@@ -73,6 +73,7 @@ public final class VesselMmdl2ExporterTest {
         testReflectiveModern2612RecordPipelineAndMissingBindingsWarn();
         testNestedWeightedMultiPartExpansionAndCap();
         testNestedWeightedMultiPartWeightNormalization();
+        testWeightedMultiPartAlternativeQuadLimit();
         testReflectiveModernErrorReporting();
         testReflectiveLegacy1710();
         testReflectiveLegacy1710RealMappings();
@@ -1850,6 +1851,87 @@ public final class VesselMmdl2ExporterTest {
             "resolveExactHalfTie exact half -> 32768");
         checkEq(32768, ReflectiveModelExportSource.resolveExactHalfTie(half.add(BigInteger.ONE), denom, 32767L),
             "resolveExactHalfTie strictly above half -> 32768");
+    }
+
+    private static void testWeightedMultiPartAlternativeQuadLimit() throws IOException {
+        SymbolTable st = buildModernSymbolTable(SymbolTable.MC_1_21_1);
+        SynSprite spr = new SynSprite(false);
+        SynQuad qDown = new SynQuad(packCubeFaceInts(0, 0.0f, 0.0f, 0.2f, 0.2f), -1, true, spr);
+        SynQuad qUp = new SynQuad(packCubeFaceInts(1, 0.2f, 0.0f, 0.4f, 0.2f), -1, true, spr);
+        SynQuad qNorth = new SynQuad(packCubeFaceInts(2, 0.4f, 0.0f, 0.6f, 0.2f), -1, true, spr);
+        Predicate<SynState> always = x -> true;
+
+        // Exact u16 boundary (32768 + 32767 = 65535) merges without error and keeps cull mask.
+        SynSimpleModel m32768 = new SynSimpleModel().put(SynDir.D0, Collections.nCopies(32768, qDown));
+        SynSimpleModel m32767 = new SynSimpleModel().put(SynDir.D1, Collections.nCopies(32767, qUp));
+        SynSimpleModel mAlt = new SynSimpleModel().put(SynDir.D2, Collections.singletonList(qNorth));
+        SynMultiPartModel mpExact = new SynMultiPartModel(Arrays.<Object>asList(
+            new SynPair(always, m32768),
+            new SynPair(always, m32767)
+        ));
+        SynShaper shaperExact = new SynShaper();
+        SynState sExact = new SynState("wmp_exact", false, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+        shaperExact.put(sExact, new SynWeightedModel(Arrays.asList(
+            new SynWrapper(mpExact, 5),
+            new SynWrapper(mAlt, 3)
+        )));
+        ReflectiveModelExportSource srcExact = ReflectiveModelExportSource.forModern(
+            st, VesselMmdl2ExporterTest.class.getClassLoader(), MethodHandles.publicLookup(),
+            shaperExact, Collections.singletonList(sExact), Collections.emptyList(), null, null, null);
+        Mmdl2Image imgExact = VesselMmdl2Exporter.decode(VesselMmdl2Exporter.export(srcExact).bytes());
+        StateEntry seExact = imgExact.state(0);
+        checkEq(VesselMmdl2Exporter.STATE_FLAG_RANDOM_VARIANT, seExact.flags(),
+            "weighted multipart at u16 limit sets RANDOM_VARIANT");
+        checkEq(2, seExact.variantCount(), "weighted multipart at u16 limit keeps both alternatives");
+        VariantEntry vMerged = imgExact.variant((int) seExact.firstVariant());
+        checkEq(5, vMerged.weight(), "merged alternative weight");
+        checkEq(VesselMmdl2Exporter.U16_MAX, vMerged.quadCount(), "merged alternative quadCount == U16_MAX");
+        checkEq((1 << VesselMmdl2Exporter.FACE_DOWN) | (1 << VesselMmdl2Exporter.FACE_UP),
+            vMerged.cullFaceMask(), "merged alternative combines cull face mask");
+        VariantEntry vOther = imgExact.variant((int) seExact.firstVariant() + 1);
+        checkEq(3, vOther.weight(), "second alternative weight");
+        checkEq(1, vOther.quadCount(), "second alternative quadCount");
+
+        // Overflow by 1 (65535 + 1 = 65536) fails explicitly instead of clamping silently.
+        SynSimpleModel m65535 = new SynSimpleModel().put(SynDir.D0, Collections.nCopies(65535, qDown));
+        SynSimpleModel m1Up = new SynSimpleModel().put(SynDir.D1, Collections.singletonList(qUp));
+        SynShaper shaperOver1 = new SynShaper();
+        SynState sOver1 = new SynState("wmp_over1", false, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+        shaperOver1.put(sOver1, new SynWeightedModel(Collections.singletonList(new SynWrapper(
+            new SynMultiPartModel(Arrays.<Object>asList(new SynPair(always, m65535), new SynPair(always, m1Up))),
+            7))));
+        ReflectiveModelExportSource srcOver1 = ReflectiveModelExportSource.forModern(
+            st, VesselMmdl2ExporterTest.class.getClassLoader(), MethodHandles.publicLookup(),
+            shaperOver1, Collections.singletonList(sOver1), Collections.emptyList(), null, null, null);
+        try {
+            VesselMmdl2Exporter.export(srcOver1);
+            failed++;
+            System.err.println("FAIL [weighted multipart 65535+1]: expected IllegalArgumentException");
+        } catch (IllegalArgumentException e) {
+            String msg = e.getMessage() == null ? "" : e.getMessage();
+            check(msg.contains("u16") && msg.contains("65536") && msg.contains("state 0"),
+                "weighted multipart 65535+1 reports overflow total: " + msg);
+        }
+
+        // Overflow with remaining room > 0 (40000 + 40000 = 80000) fails explicitly before merging.
+        SynSimpleModel m40000 = new SynSimpleModel().put(SynDir.D0, Collections.nCopies(40000, qDown));
+        SynShaper shaperOver2 = new SynShaper();
+        SynState sOver2 = new SynState("wmp_over2", false, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+        shaperOver2.put(sOver2, new SynWeightedModel(Collections.singletonList(new SynWrapper(
+            new SynMultiPartModel(Arrays.<Object>asList(new SynPair(always, m40000), new SynPair(always, m40000))),
+            2))));
+        ReflectiveModelExportSource srcOver2 = ReflectiveModelExportSource.forModern(
+            st, VesselMmdl2ExporterTest.class.getClassLoader(), MethodHandles.publicLookup(),
+            shaperOver2, Collections.singletonList(sOver2), Collections.emptyList(), null, null, null);
+        try {
+            VesselMmdl2Exporter.export(srcOver2);
+            failed++;
+            System.err.println("FAIL [weighted multipart 40000+40000]: expected IllegalArgumentException");
+        } catch (IllegalArgumentException e) {
+            String msg = e.getMessage() == null ? "" : e.getMessage();
+            check(msg.contains("u16") && msg.contains("80000") && msg.contains("state 0"),
+                "weighted multipart 40000+40000 reports overflow total: " + msg);
+        }
     }
 
     private static void testReflectiveModernErrorReporting() throws IOException {

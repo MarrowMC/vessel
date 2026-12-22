@@ -3591,16 +3591,23 @@ public final class VesselMmdl2Exporter {
                 } else if (subMeta[1]) {
                     // Merge a deterministic multipart child into one alternative so the outer
                     // weighted choice keeps all parts of that alternative together.
-                    List<QuadEntry> merged = new ArrayList<QuadEntry>();
+                    int totalQuads = 0;
+                    for (int j = 0; j < subVariants.size(); j++) {
+                        int sqSize = subVariants.get(j).quads().size();
+                        if (sqSize > U16_MAX - totalQuads) {
+                            long overflowTotal = (long) totalQuads + (long) sqSize;
+                            throw new IllegalArgumentException(
+                                "Weighted multipart alternative quad count exceeds u16: "
+                                    + overflowTotal + " (state " + stateId + ", limit " + U16_MAX + ")");
+                        }
+                        totalQuads += sqSize;
+                    }
+                    List<QuadEntry> merged = new ArrayList<QuadEntry>(totalQuads);
                     int cullMask = 0;
                     for (int j = 0; j < subVariants.size(); j++) {
                         VariantSpec sv = subVariants.get(j);
                         cullMask |= sv.cullFaceMask();
-                        List<QuadEntry> sq = sv.quads();
-                        int take = Math.min(sq.size(), U16_MAX - merged.size());
-                        for (int k = 0; k < take; k++) {
-                            merged.add(sq.get(k));
-                        }
+                        merged.addAll(sv.quads());
                     }
                     out.add(VariantSpec.of(clampWeight(weight), cullMask, merged));
                 } else {
