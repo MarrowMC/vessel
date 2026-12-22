@@ -38,6 +38,7 @@ public final class VesselPerfBenchTest {
         testInternerLifecyclePurgesAndShutdown();
         testInternerConcurrent8ThreadsStress();
         testInternerConcurrentReloadRace();
+        testInternerReentrantEqualsOnWorldUnload();
 
         testRenderKeyPackUnpack();
         testBatcher1000GlyphsCollapseToOne();
@@ -45,6 +46,7 @@ public final class VesselPerfBenchTest {
         testBatcherMultiChunkNonContiguousGather();
         testBatcherOverlapPreservesPaintersOrder();
         testBatcher3dOpaqueVsTranslucentOverlap();
+        testBatcherD24QuantizationAndDepthNoWrite();
         testBatcherScissorFlushesAndIntersection();
         testBatcherBufferCapAutoFlush();
         testBatcherFloatEmissionAndUnalignedMix();
@@ -473,6 +475,128 @@ public final class VesselPerfBenchTest {
         );
     }
 
+    private static final class CollidingEqualsKey {
+        final int id;
+        final Runnable onEquals;
+        int equalsCalls;
+
+        CollidingEqualsKey(int id, Runnable onEquals) {
+            this.id = id;
+            this.onEquals = onEquals;
+        }
+
+        @Override
+        public int hashCode() {
+            return 42;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            equalsCalls++;
+            if (onEquals != null) {
+                onEquals.run();
+            }
+            return (other instanceof CollidingEqualsKey) && ((CollidingEqualsKey) other).id == this.id;
+        }
+    }
+
+    private static void testInternerReentrantEqualsOnWorldUnload() {
+        // 1. Two unequal rows with identical hash; stored element's equals() calls onWorldUnload()
+        //    on the 2nd comparison (inside the reentrant synchronized stripe lock).
+        final VesselMemoryInterner interner = new VesselMemoryInterner(16, 1024);
+        final int[] eqCount = new int[1];
+        CollidingEqualsKey keyA = new CollidingEqualsKey(1, new Runnable() {
+            @Override
+            public void run() {
+                eqCount[0]++;
+                if (eqCount[0] == 2) {
+                    interner.onWorldUnload();
+                }
+            }
+        });
+        Object[] rowA = new Object[] { keyA };
+        Object[] rowB = new Object[] { new CollidingEqualsKey(2, null) };
+        Object[] rowBEqual = new Object[] { new CollidingEqualsKey(2, null) };
+        Object[] rowAEqual = new Object[] { new CollidingEqualsKey(1, null) };
+
+        check(interner.internStateRow(rowA) == rowA, "rowA inserted");
+        checkEq(1L, interner.stats(PoolKind.STATE_ROWS).liveEntries(), "live == 1 after rowA");
+
+        Object[] r2 = interner.internStateRow(rowB);
+        check(eqCount[0] == 2, "reentrant onWorldUnload triggered on 2nd comparison (inside lock)");
+        check(r2 == rowB, "rowB returned after reentrant onWorldUnload retry");
+        checkEq(1L, interner.stats(PoolKind.STATE_ROWS).liveEntries(),
+            "live == 1 after retry into fresh table (not detached)");
+
+        Object[] r3 = interner.internStateRow(rowBEqual);
+        check(r3 == r2, "subsequent equal row hits canonical rowB in fresh table");
+        checkEq(1L, interner.stats(PoolKind.STATE_ROWS).liveEntries(),
+            "live stays 1 (no inflated count from detached table insert)");
+
+        Object[] r4 = interner.internStateRow(rowAEqual);
+        check(r4 != rowA && r4 == rowAEqual, "pre-unload rowA is not retained in fresh table");
+        checkEq(2L, interner.stats(PoolKind.STATE_ROWS).liveEntries(), "live == 2 after rowAEqual");
+
+        // 2. Reentrant onShutdown() on 2nd comparison returns input untouched with live == 0.
+        final VesselMemoryInterner shut = new VesselMemoryInterner(16, 1024);
+        final int[] shutCount = new int[1];
+        Object[] sA = new Object[] { new CollidingEqualsKey(10, new Runnable() {
+            @Override
+            public void run() {
+                if (++shutCount[0] == 2) {
+                    shut.onShutdown();
+                }
+            }
+        }) };
+        Object[] sB = new Object[] { new CollidingEqualsKey(11, null) };
+        shut.internStateRow(sA);
+        check(shut.internStateRow(sB) == sB, "reentrant onShutdown returns input untouched");
+        check(shut.isShutdown(), "interner marked shutdown");
+        checkEq(0L, shut.stats(PoolKind.STATE_ROWS).liveEntries(), "live == 0 after reentrant onShutdown");
+
+        // 3. Reentrant insert of an equal row inside equals() hits the reentrantly inserted entry.
+        final VesselMemoryInterner dup = new VesselMemoryInterner(16, 1024);
+        final int[] dupCount = new int[1];
+        final Object[] innerRow = new Object[] { new CollidingEqualsKey(22, null) };
+        Object[] dA = new Object[] { new CollidingEqualsKey(21, new Runnable() {
+            @Override
+            public void run() {
+                if (++dupCount[0] == 2) {
+                    dup.internStateRow(innerRow);
+                }
+            }
+        }) };
+        Object[] dB = new Object[] { new CollidingEqualsKey(22, null) };
+        dup.internStateRow(dA);
+        Object[] dRes = dup.internStateRow(dB);
+        check(dRes == innerRow, "reentrant equal insert returns inner canonical row without duplicating");
+        checkEq(2L, dup.stats(PoolKind.STATE_ROWS).liveEntries(), "live == 2 (dA + innerRow)");
+
+        // 4. Always-mutating equals() terminates cleanly via bounded retry cap without corrupting count.
+        final VesselMemoryInterner spam = new VesselMemoryInterner(16, 1024);
+        final int[] spamSeq = new int[1];
+        final boolean[] inSpam = new boolean[1];
+        Object[] pA = new Object[] { new CollidingEqualsKey(31, new Runnable() {
+            @Override
+            public void run() {
+                if (!inSpam[0] && spamSeq[0] < 20) {
+                    inSpam[0] = true;
+                    try {
+                        spam.internStateRow(new Object[] { new CollidingEqualsKey(100 + spamSeq[0]++, null) });
+                    } finally {
+                        inSpam[0] = false;
+                    }
+                }
+            }
+        }) };
+        Object[] pB = new Object[] { new CollidingEqualsKey(32, null) };
+        spam.internStateRow(pA);
+        Object[] pRes = spam.internStateRow(pB);
+        check(pRes == pB, "always-mutating equals aborts cleanly and returns input");
+        checkEq(1L + (long) spamSeq[0], spam.stats(PoolKind.STATE_ROWS).liveEntries(),
+            "live count matches only actually inserted rows");
+    }
+
     private static void testRenderKeyPackUnpack() {
         long k = RenderKey.pack(
             RenderKey.MAX_SHADER_ID,
@@ -737,6 +861,121 @@ public final class VesselPerfBenchTest {
         checkEq(1L, batcher.stats().overlapFlushes(), "translucent 3D disjoint Z still flushes");
         checkEq(glassA, sink.draws.get(0).renderKey, "glassA before glassB");
         checkEq(glassB, sink.draws.get(1).renderKey, "glassB second");
+    }
+
+    private static void testBatcherD24QuantizationAndDepthNoWrite() {
+        long keyA = RenderKey.pack(1, 200, RenderKey.BLEND_NONE, RenderKey.DEPTH_LEQUAL, 0, 0);
+        long keyB = RenderKey.pack(1, 201, RenderKey.BLEND_NONE, RenderKey.DEPTH_LEQUAL, 0, 0);
+        byte[] qA1 = makeVertexBytes(11, 32);
+        byte[] qB = makeVertexBytes(22, 32);
+        byte[] qA2 = makeVertexBytes(33, 32);
+
+        // 1. Overlapping opaque A, B, A at 0.8f, 0.25f, Math.nextUp(0.25f):
+        //    the latter two collide in D24 (4194304) and must flush in exact order A1, B, A2.
+        float zNear = 0.25f;
+        float zNearUp = Math.nextUp(zNear);
+        check(zNearUp > zNear, "Math.nextUp(0.25f) > 0.25f in float");
+        RecordingSink sink = new RecordingSink();
+        VesselImmediateBatcher batcher = new VesselImmediateBatcher(sink);
+        batcher.begin(keyA);
+        batcher.emitQuad(qA1, 0, 32, 0f, 0f, 0.8f, 10f, 10f, 0.8f);
+        batcher.end();
+        batcher.begin(keyB);
+        batcher.emitQuad(qB, 0, 32, 0f, 0f, zNear, 10f, 10f, zNear);
+        batcher.end();
+        batcher.begin(keyA);
+        batcher.emitQuad(qA2, 0, 32, 0f, 0f, zNearUp, 10f, 10f, zNearUp);
+        batcher.end();
+        batcher.flushAll();
+        checkEq(3, sink.draws.size(), "D24-close LEQUAL emits 3 draws");
+        checkEq(keyA, sink.draws.get(0).renderKey, "draw 0 is A1");
+        check(Arrays.equals(qA1, sink.draws.get(0).bytes), "draw 0 payload is A1");
+        checkEq(keyB, sink.draws.get(1).renderKey, "draw 1 is B");
+        check(Arrays.equals(qB, sink.draws.get(1).bytes), "draw 1 payload is B");
+        checkEq(keyA, sink.draws.get(2).renderKey, "draw 2 is A2");
+        check(Arrays.equals(qA2, sink.draws.get(2).bytes), "draw 2 payload is A2");
+
+        // 2. Same with DEPTH_LESS.
+        long lessA = RenderKey.pack(1, 200, RenderKey.BLEND_NONE, RenderKey.DEPTH_LESS, 0, 0);
+        long lessB = RenderKey.pack(1, 201, RenderKey.BLEND_NONE, RenderKey.DEPTH_LESS, 0, 0);
+        sink.draws.clear();
+        batcher.reset();
+        batcher.begin(lessA);
+        batcher.emitQuad(qA1, 0, 32, 0f, 0f, 0.8f, 10f, 10f, 0.8f);
+        batcher.end();
+        batcher.begin(lessB);
+        batcher.emitQuad(qB, 0, 32, 0f, 0f, zNear, 10f, 10f, zNear);
+        batcher.end();
+        batcher.begin(lessA);
+        batcher.emitQuad(qA2, 0, 32, 0f, 0f, zNearUp, 10f, 10f, zNearUp);
+        batcher.end();
+        batcher.flushAll();
+        checkEq(3, sink.draws.size(), "D24-close LESS emits 3 draws");
+        check(Arrays.equals(qA1, sink.draws.get(0).bytes)
+                && Arrays.equals(qB, sink.draws.get(1).bytes)
+                && Arrays.equals(qA2, sink.draws.get(2).bytes),
+            "D24-close LESS preserves exact A1, B, A2 order");
+
+        // 3. Exact D24_EPSILON separation is NOT strictly disjoint -> flushes A1, B, A2.
+        float zExactEps = zNear + VesselImmediateBatcher.D24_EPSILON;
+        sink.draws.clear();
+        batcher.reset();
+        batcher.begin(keyA);
+        batcher.emitQuad(qA1, 0, 32, 0f, 0f, 0.8f, 10f, 10f, 0.8f);
+        batcher.end();
+        batcher.begin(keyB);
+        batcher.emitQuad(qB, 0, 32, 0f, 0f, zNear, 10f, 10f, zNear);
+        batcher.end();
+        batcher.begin(keyA);
+        batcher.emitQuad(qA2, 0, 32, 0f, 0f, zExactEps, 10f, 10f, zExactEps);
+        batcher.end();
+        batcher.flushAll();
+        checkEq(3, sink.draws.size(), "gap == D24_EPSILON flushes A1, B, A2");
+
+        // 4. Strictly larger than D24_EPSILON stays batched (0 overlap flushes).
+        float zPastEps = zNear + 2.0f * VesselImmediateBatcher.D24_EPSILON;
+        sink.draws.clear();
+        batcher.reset();
+        batcher.begin(keyA);
+        batcher.emitQuad(qA1, 0, 32, 0f, 0f, 0.8f, 10f, 10f, 0.8f);
+        batcher.end();
+        batcher.begin(keyB);
+        batcher.emitQuad(qB, 0, 32, 0f, 0f, zNear, 10f, 10f, zNear);
+        batcher.end();
+        batcher.begin(keyA);
+        batcher.emitQuad(qA2, 0, 32, 0f, 0f, zPastEps, 10f, 10f, zPastEps);
+        batcher.end();
+        batcher.flushAll();
+        checkEq(0L, batcher.stats().overlapFlushes(), "gap > D24_EPSILON stays batched");
+        checkEq(2, sink.draws.size(), "gap > D24_EPSILON merges A1+A2 into 1 draw");
+
+        // 5. DEPTH_NO_WRITE disables Z-disjoint reordering even when Z is far apart.
+        long noWriteB = RenderKey.pack(
+            1, 201, RenderKey.BLEND_NONE, RenderKey.DEPTH_LEQUAL | RenderKey.DEPTH_NO_WRITE, 0, 0);
+        sink.draws.clear();
+        batcher.reset();
+        batcher.begin(keyA);
+        batcher.emitQuad(qA1, 0, 32, 0f, 0f, 0.0f, 10f, 10f, 1.0f);
+        batcher.end();
+        batcher.begin(noWriteB);
+        batcher.emitQuad(qB, 0, 32, 0f, 0f, 5.0f, 10f, 10f, 6.0f);
+        batcher.end();
+        batcher.flushAll();
+        checkEq(1L, batcher.stats().overlapFlushes(), "DEPTH_NO_WRITE flushes on XY overlap");
+        checkEq(keyA, sink.draws.get(0).renderKey, "DEPTH_NO_WRITE preserves A before B");
+        checkEq(noWriteB, sink.draws.get(1).renderKey, "DEPTH_NO_WRITE preserves B after A");
+
+        // 6. Equal positive infinity flushes conservatively (Inf - Inf is NaN).
+        sink.draws.clear();
+        batcher.reset();
+        batcher.begin(keyA);
+        batcher.emitQuad(qA1, 0, 32, 0f, 0f, Float.POSITIVE_INFINITY, 10f, 10f, Float.POSITIVE_INFINITY);
+        batcher.end();
+        batcher.begin(keyB);
+        batcher.emitQuad(qB, 0, 32, 0f, 0f, Float.POSITIVE_INFINITY, 10f, 10f, Float.POSITIVE_INFINITY);
+        batcher.end();
+        batcher.flushAll();
+        checkEq(1L, batcher.stats().overlapFlushes(), "+Inf vs +Inf flushes conservatively");
     }
 
     private static void testBatcherScissorFlushesAndIntersection() {

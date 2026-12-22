@@ -1019,9 +1019,13 @@ public final class VesselMemoryInterner {
         private final int stripeShift;
         private final ReferenceQueue<T> queue = new ReferenceQueue<T>();
         volatile AtomicReferenceArray<WeakEntry<T>> table;
+        private static final int MAX_REENTRANT_RETRIES = 4;
         private int liveCount;
         private int threshold;
         private int generation;
+        // Monotonic counter bumped on every structural mutation (clear, resize, insert, unlink)
+        // so reentrant user callbacks inside equals() or copy() cannot mutate a detached table.
+        private long modCount;
 
         Stripe(int stripeShift) {
             this.stripeShift = stripeShift;
@@ -1053,80 +1057,120 @@ public final class VesselMemoryInterner {
             WeakInternPool<T> pool,
             boolean finalAttempt
         ) {
-            if (pool.closed) {
-                return value;
-            }
-            drainQueueLocked(pool);
-            AtomicReferenceArray<WeakEntry<T>> tab = this.table;
-            int idx = bucketIndex(hash64, tab.length());
-            long dropped = 0L;
-            WeakEntry<T> prev = null;
-            WeakEntry<T> e = tab.get(idx);
-            while (e != null) {
-                WeakEntry<T> next = e.next;
-                T existing = e.get();
-                if (existing == null) {
-                    if (e.linked && e.generation == this.generation) {
-                        e.linked = false;
-                        this.liveCount--;
-                        dropped++;
-                    }
-                    if (prev == null) {
-                        tab.set(idx, next);
-                    } else {
-                        prev.next = next;
-                    }
-                } else if (e.hash64 == hash64 && (existing == value || ops.equals(existing, value))) {
-                    if (dropped > 0L) {
-                        pool.addGlobalLive(-dropped);
-                    }
-                    pool.hits.increment();
-                    if (existing != value) {
-                        pool.bytesSaved.add(ops.estimateBytes(value));
-                    }
-                    return existing;
-                } else {
-                    prev = e;
-                }
-                e = next;
-            }
-            if (dropped > 0L) {
-                pool.addGlobalLive(-dropped);
-            }
-
-            if (!pool.tryReserveSlot()) {
-                if (sweepLocked(pool) <= 0L || !pool.tryReserveSlot()) {
-                    if (!finalAttempt) {
-                        return null;
-                    }
-                    pool.misses.increment();
-                    pool.rejectedCount.increment();
+            int retries = 0;
+            outer:
+            while (true) {
+                if (pool.closed) {
                     return value;
                 }
-            }
-
-            boolean inserted = false;
-            try {
-                if (this.liveCount >= this.threshold) {
-                    sweepLocked(pool);
-                    if (this.liveCount >= this.threshold) {
-                        resizeLocked(pool);
+                drainQueueLocked(pool);
+                int gen = this.generation;
+                AtomicReferenceArray<WeakEntry<T>> tab = this.table;
+                int idx = bucketIndex(hash64, tab.length());
+                long dropped = 0L;
+                WeakEntry<T> prev = null;
+                WeakEntry<T> e = tab.get(idx);
+                while (e != null) {
+                    WeakEntry<T> next = e.next;
+                    T existing = e.get();
+                    if (existing == null) {
+                        if (e.linked && e.generation == this.generation) {
+                            e.linked = false;
+                            this.liveCount--;
+                            this.modCount++;
+                            dropped++;
+                        }
+                        if (prev == null) {
+                            tab.set(idx, next);
+                        } else {
+                            prev.next = next;
+                        }
+                    } else if (e.hash64 == hash64) {
+                        boolean same = (existing == value);
+                        if (!same) {
+                            // Flush any liveCount debit before invoking user equals() so a
+                            // reentrant clear() or thrown exception leaves globalLive accurate.
+                            if (dropped > 0L) {
+                                pool.addGlobalLive(-dropped);
+                                dropped = 0L;
+                            }
+                            long beforeEqMod = this.modCount;
+                            same = ops.equals(existing, value);
+                            if (pool.closed) {
+                                return value;
+                            }
+                            if (this.generation != gen || this.table != tab || this.modCount != beforeEqMod) {
+                                if (++retries > MAX_REENTRANT_RETRIES) {
+                                    return value;
+                                }
+                                continue outer;
+                            }
+                        }
+                        if (same) {
+                            if (dropped > 0L) {
+                                pool.addGlobalLive(-dropped);
+                            }
+                            pool.hits.increment();
+                            if (existing != value) {
+                                pool.bytesSaved.add(ops.estimateBytes(value));
+                            }
+                            return existing;
+                        }
+                        prev = e;
+                    } else {
+                        prev = e;
                     }
-                    tab = this.table;
-                    idx = bucketIndex(hash64, tab.length());
+                    e = next;
                 }
-                T stored = defensiveCopy ? ops.copy(value) : value;
-                WeakEntry<T> entry = new WeakEntry<T>(
-                    stored, this.queue, hash64, tab.get(idx), this.generation
-                );
-                tab.set(idx, entry);
-                this.liveCount++;
-                inserted = true;
-                pool.misses.increment();
-                return stored;
-            } finally {
-                if (!inserted) {
-                    pool.addGlobalLive(-1L);
+                if (dropped > 0L) {
+                    pool.addGlobalLive(-dropped);
+                }
+
+                if (!pool.tryReserveSlot()) {
+                    if (sweepLocked(pool) <= 0L || !pool.tryReserveSlot()) {
+                        if (!finalAttempt) {
+                            return null;
+                        }
+                        pool.misses.increment();
+                        pool.rejectedCount.increment();
+                        return value;
+                    }
+                }
+
+                boolean inserted = false;
+                try {
+                    if (this.liveCount >= this.threshold) {
+                        sweepLocked(pool);
+                        if (this.liveCount >= this.threshold) {
+                            resizeLocked(pool);
+                        }
+                    }
+                    if (this.generation != gen || this.table != tab) {
+                        tab = this.table;
+                        idx = bucketIndex(hash64, tab.length());
+                        gen = this.generation;
+                    }
+                    long epoch = this.modCount;
+                    T stored = defensiveCopy ? ops.copy(value) : value;
+                    if (pool.closed || this.generation != gen || this.table != tab || this.modCount != epoch) {
+                        if (pool.closed || ++retries > MAX_REENTRANT_RETRIES) {
+                            return value;
+                        }
+                        continue outer;
+                    }
+                    WeakEntry<T> entry = new WeakEntry<T>(
+                        stored, this.queue, hash64, tab.get(idx), this.generation
+                    );
+                    tab.set(idx, entry);
+                    this.liveCount++;
+                    this.modCount++;
+                    inserted = true;
+                    pool.misses.increment();
+                    return stored;
+                } finally {
+                    if (!inserted) {
+                        pool.addGlobalLive(-1L);
+                    }
                 }
             }
         }
@@ -1150,6 +1194,7 @@ public final class VesselMemoryInterner {
             long removed = (long) this.liveCount;
             this.liveCount = 0;
             this.generation++;
+            this.modCount++;
             this.table = new AtomicReferenceArray<WeakEntry<T>>(INITIAL_STRIPE_CAPACITY);
             this.threshold = computeThreshold(INITIAL_STRIPE_CAPACITY);
             while (this.queue.poll() != null) {
@@ -1192,6 +1237,7 @@ public final class VesselMemoryInterner {
                 removed++;
             }
             if (removed > 0L) {
+                this.modCount++;
                 pool.addGlobalLive(-removed);
             }
             return removed;
@@ -1224,6 +1270,7 @@ public final class VesselMemoryInterner {
                 }
             }
             if (removed > 0L) {
+                this.modCount++;
                 pool.addGlobalLive(-removed);
             }
             return removed;
@@ -1261,6 +1308,7 @@ public final class VesselMemoryInterner {
                 }
             }
             this.table = newTab;
+            this.modCount++;
             this.threshold = computeThreshold(newCap);
             if (dropped > 0L) {
                 pool.addGlobalLive(-dropped);

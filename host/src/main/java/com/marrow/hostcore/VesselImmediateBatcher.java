@@ -40,6 +40,14 @@ public final class VesselImmediateBatcher {
     public static final int MIN_CHUNK_BYTES = 64;
     /** Default vertex count per emitted quad (4). */
     public static final int DEFAULT_QUAD_VERTICES = 4;
+    /**
+     * Conservative Z separation margin strictly larger than two 24-bit unsigned normalized
+     * depth buffer ULPs ({@code 1 / 2^22 > 2 / (2^24 - 1)}). Overlapping opaque depth-ordered
+     * quads whose Z gap is not strictly greater than this margin may quantize to the same D24
+     * value and flip {@code GL_LESS} / {@code GL_LEQUAL} tie-breaking if reordered, so they
+     * flush in submission order.
+     */
+    public static final float D24_EPSILON = 1.0f / (float) (1 << 22);
 
     private static final int INITIAL_BUCKET_CAPACITY = 16;
     private static final int INITIAL_MAP_CAPACITY = 32;
@@ -76,12 +84,26 @@ public final class VesselImmediateBatcher {
 
         /** Depth test constant: depth testing disabled. */
         public static final int DEPTH_DISABLED = 0;
-        /** Depth test constant: {@code GL_LEQUAL}. */
+        /**
+         * Depth test constant: {@code GL_LEQUAL}. Paired with {@link #BLEND_NONE}, this assumes
+         * depth writes are enabled ({@code glDepthMask(true)}) unless {@link #DEPTH_NO_WRITE}
+         * is OR'd into {@code depthTest}.
+         */
         public static final int DEPTH_LEQUAL = 1;
-        /** Depth test constant: {@code GL_LESS}. */
+        /**
+         * Depth test constant: {@code GL_LESS}. Paired with {@link #BLEND_NONE}, this assumes
+         * depth writes are enabled ({@code glDepthMask(true)}) unless {@link #DEPTH_NO_WRITE}
+         * is OR'd into {@code depthTest}.
+         */
         public static final int DEPTH_LESS = 2;
         /** Depth test constant: {@code GL_ALWAYS}. */
         public static final int DEPTH_ALWAYS = 3;
+        /**
+         * Optional flag OR'd into {@code depthTest} (bit 3, value {@code 8}) when depth writes
+         * are disabled ({@code glDepthMask(false)}). Disables Z-disjoint reordering so
+         * XY-overlapping quads flush strictly in submission order.
+         */
+        public static final int DEPTH_NO_WRITE = 1 << 3;
 
         public static final int TEXTURE_SHIFT = 0;
         public static final int SHADER_SHIFT = 20;
@@ -200,6 +222,8 @@ public final class VesselImmediateBatcher {
                 return false;
             }
             int depth = depthTest(key);
+            // DEPTH_LEQUAL and DEPTH_LESS (without DEPTH_NO_WRITE) assume glDepthMask(true)
+            // so strictly Z-disjoint opaque quads commute past D24 quantization.
             return depth == DEPTH_LEQUAL || depth == DEPTH_LESS;
         }
 
@@ -520,6 +544,23 @@ public final class VesselImmediateBatcher {
             return false;
         }
 
+        boolean overlapsXY(Bucket other) {
+            if (this.quadCount == 0 || other.quadCount == 0) {
+                return false;
+            }
+            if (this.unbounded || other.unbounded) {
+                return true;
+            }
+            if (!this.hasBounds || !other.hasBounds) {
+                return false;
+            }
+            return boxOverlaps(
+                this.minX, this.minY, 0f, this.maxX, this.maxY, 0f,
+                other.minX, other.minY, 0f, other.maxX, other.maxY, 0f,
+                false
+            );
+        }
+
         private static boolean boxOverlaps(
             float ax0, float ay0, float az0, float ax1, float ay1, float az1,
             float bx0, float by0, float bz0, float bx1, float by1, float bz1,
@@ -528,7 +569,14 @@ public final class VesselImmediateBatcher {
             if (!(ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1)) {
                 return false;
             }
-            return !checkZ || (az0 <= bz1 && bz0 <= az1);
+            if (!checkZ) {
+                return true;
+            }
+            // Compute separation in double to avoid float rounding loss or overflow.
+            // NaN (including Inf - Inf) yields false on both comparisons and flushes conservatively.
+            double gapA = (double) bz0 - (double) az1;
+            double gapB = (double) az0 - (double) bz1;
+            return !(gapA > (double) D24_EPSILON || gapB > (double) D24_EPSILON);
         }
     }
 
@@ -1218,18 +1266,47 @@ public final class VesselImmediateBatcher {
         // Flush every other pending bucket overlapping this quad in ascending submission order.
         if (activeCount > 0) {
             int flushCount = 0;
+            int targetBucketIdx = -1;
+            int firstFlushAfterTarget = -1;
             for (int i = 0; i < activeCount; i++) {
                 int idx = activeList[i];
                 Bucket b = buckets[idx];
                 if (b.renderKey == currentKey) {
+                    targetBucketIdx = idx;
                     continue;
                 }
                 boolean checkZ = currentKeyOpaqueDepth && b.opaqueDepthOrdered;
                 if (b.overlaps(effUnbounded, checkZ, x0, y0, z0, x1, y1, z1)) {
+                    if (targetBucketIdx >= 0 && firstFlushAfterTarget < 0) {
+                        firstFlushAfterTarget = flushCount;
+                    }
                     flushOrderScratch[flushCount++] = idx;
                 }
             }
             if (flushCount > 0) {
+                // If an opaque depth-ordered key has an earlier pending bucket whose XY bounds
+                // overlap a later conflicting opaque bucket being flushed, flush the earlier target
+                // bucket before it so draws stay in exact submission order (e.g. A1, B, A2).
+                if (currentKeyOpaqueDepth && targetBucketIdx >= 0 && firstFlushAfterTarget >= 0) {
+                    Bucket targetBucket = buckets[targetBucketIdx];
+                    boolean targetOverlapsFlushed = false;
+                    for (int i = firstFlushAfterTarget; i < flushCount; i++) {
+                        Bucket fb = buckets[flushOrderScratch[i]];
+                        if (fb.opaqueDepthOrdered && targetBucket.overlapsXY(fb)) {
+                            targetOverlapsFlushed = true;
+                            break;
+                        }
+                    }
+                    if (targetOverlapsFlushed) {
+                        System.arraycopy(
+                            flushOrderScratch, firstFlushAfterTarget,
+                            flushOrderScratch, firstFlushAfterTarget + 1,
+                            flushCount - firstFlushAfterTarget
+                        );
+                        flushOrderScratch[firstFlushAfterTarget] = targetBucketIdx;
+                        flushCount++;
+                    }
+                }
                 for (int i = 0; i < flushCount; i++) {
                     flushBucket(flushOrderScratch[i]);
                 }
