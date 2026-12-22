@@ -501,3 +501,93 @@ test "c2me_hooks_v2_vanilla_parity_stays_cold_and_first_reload_initializes" {
     let logs: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
     assert logs == 0u64
 }
+
+test "c2me_hooks_v2_worker_off_profiles_default_dormant_with_override_precedence" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.frame = 700u64
+        s.rng_seed = 0x1122_3344u64
+        s.recipe_count = 128u32
+    })
+
+    let holder: C2meV2Holder = C2meV2Holder.new()
+    defer holder.release()
+
+    let profiles: [str] = ["safe_mode", "safe", "low_memory", " SAFE_MODE ", "Low_Memory"]
+    let idx: u64 = 0u64
+    provide { marrow.SimHostV2(sim) } {
+        while idx < profiles.len() {
+            let prof: str = profiles[idx]
+            marrow.Save.cfg_set("vessel.enabled", "true")
+            marrow.Save.cfg_set("vessel.profile", prof)
+            marrow.Save.cfg_set("c2me.enabled", "")
+            marrow.Save.cfg_set("vessel.c2me_workers", "")
+            marrow.Save.cfg_set("vessel.worker_pool_chunks", "")
+
+            let (i0, r0, p0, g0, c0): (bool, bool, u32, bool, u32) = c2_budget_dormant_cycle()
+            assert i0 && !r0 && p0 == 0u32 && !g0 && c0 == 0u32
+            assert marrow.Core.state_handle_get() == 0u64
+            assert live_snapshot().is_none()
+            assert !live_enabled()
+
+            assert c2_budget_holder_dormant_init(holder)
+            let (hp0, hg0): (u32, bool) = c2_budget_holder_dormant_step(holder)
+            assert hp0 == 0u32 && !hg0
+            let h_snap: C2meV2Snapshot = holder.snapshot()
+            assert !h_snap.initialized && h_snap.ticks_run == 0u64
+
+            // Unset master gate with no worker overrides also stays dormant.
+            marrow.Save.cfg_set("vessel.enabled", "")
+            assert !cmk_is_enabled()
+
+            // Unset master gate remains open for explicit opt-in on safe_mode, safe, and low_memory.
+            marrow.Save.cfg_set("vessel.c2me_workers", "true")
+            assert cmk_is_enabled()
+
+            // Explicit master false overrides explicit worker opt-ins.
+            marrow.Save.cfg_set("vessel.enabled", "false")
+            marrow.Save.cfg_set("c2me.enabled", "true")
+            assert !cmk_is_enabled()
+
+            // Override precedence under explicit master true: c2me.enabled > vessel.c2me_workers > vessel.worker_pool_chunks.
+            marrow.Save.cfg_set("vessel.enabled", "true")
+            marrow.Save.cfg_set("c2me.enabled", "")
+            marrow.Save.cfg_set("vessel.c2me_workers", "")
+            marrow.Save.cfg_set("vessel.worker_pool_chunks", "true")
+            assert cmk_is_enabled()
+
+            marrow.Save.cfg_set("vessel.c2me_workers", "false")
+            assert !cmk_is_enabled()
+
+            marrow.Save.cfg_set("c2me.enabled", "true")
+            assert cmk_is_enabled()
+
+            marrow.Save.cfg_set("vessel.c2me_workers", "true")
+            marrow.Save.cfg_set("c2me.enabled", "false")
+            assert !cmk_is_enabled()
+
+            idx += 1u64
+        }
+
+        // Profiles that turn the master gate off when vessel.enabled is unset stay unchanged.
+        marrow.Save.cfg_set("vessel.enabled", "")
+        marrow.Save.cfg_set("vessel.profile", "off")
+        marrow.Save.cfg_set("c2me.enabled", "true")
+        assert !cmk_is_enabled()
+
+        marrow.Save.cfg_set("vessel.profile", "vanilla_parity")
+        assert !cmk_is_enabled()
+
+        // Explicit opt-in initializes under safe_mode and shuts down cleanly.
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set("vessel.profile", "safe_mode")
+        marrow.Save.cfg_set("c2me.enabled", "")
+        marrow.Save.cfg_set("vessel.c2me_workers", "true")
+        assert on_init()
+        assert live_enabled()
+        assert on_shutdown() == 0u32
+    }
+}

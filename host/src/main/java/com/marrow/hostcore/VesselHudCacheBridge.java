@@ -1779,6 +1779,7 @@ public final class VesselHudCacheBridge {
 
             int prevProgram = getInteger(GL_CURRENT_PROGRAM);
             int prevVao = getInteger(GL_VERTEX_ARRAY_BINDING);
+            compositeBlend.save(this, true);
             int prevActiveTex = getInteger(GL_ACTIVE_TEXTURE);
             activeTexture(GL_TEXTURE0);
             int prevTex2D = getInteger(GL_TEXTURE_BINDING_2D);
@@ -1787,7 +1788,6 @@ public final class VesselHudCacheBridge {
             boolean prevDepth = isEnabled(GL_DEPTH_TEST);
             boolean prevCull = isEnabled(GL_CULL_FACE);
             boolean prevScissor = isEnabled(GL_SCISSOR_TEST);
-            compositeBlend.save(this, true);
             boolean prevDepthMask = getBoolean(GL_DEPTH_WRITEMASK);
             readBooleans(glGetBooleanv, boolScratch, GL_COLOR_WRITEMASK, colorMaskScratch, diag, "LWJGL3.glGetBooleanv");
             boolean cmR = colorMaskScratch[0];
@@ -2729,6 +2729,7 @@ public final class VesselHudCacheBridge {
             boolean hasProgram = glUseProgram != null && capProbe.openGl20(caps);
             boolean hasBlendSep = glBlendFuncSeparate != null && capProbe.openGl14(caps);
             int prevProgram = hasProgram ? getInteger(GL_CURRENT_PROGRAM) : 0;
+            compositeBlend.save(this, hasBlendSep);
             int prevActiveTex = getInteger(GL_ACTIVE_TEXTURE);
             activeTexture(GL_TEXTURE0);
             int prevTex2D = getInteger(GL_TEXTURE_BINDING_2D);
@@ -2738,7 +2739,6 @@ public final class VesselHudCacheBridge {
             boolean prevScissor = isEnabled(GL_SCISSOR_TEST);
             boolean prevLighting = isEnabled(GL_LIGHTING);
             boolean prevAlphaTest = isEnabled(GL_ALPHA_TEST);
-            compositeBlend.save(this, hasBlendSep);
             boolean prevDepthMask = getBoolean(GL_DEPTH_WRITEMASK);
             readBooleans(glGetBooleanBuf, boolScratch, GL_COLOR_WRITEMASK, colorMaskScratch, diag, "LWJGL2.glGetBoolean");
             boolean cmR = colorMaskScratch[0];
@@ -3383,6 +3383,7 @@ public final class VesselHudCacheBridge {
         BlendMode mode = this.blendMode;
         int prevDrawFbo = gl.getInteger(GL_DRAW_FRAMEBUFFER_BINDING);
         int prevReadFbo = gl.getInteger(GL_READ_FRAMEBUFFER_BINDING);
+        savedBlend.save(gl, true);
         int prevActiveTex = gl.getInteger(GL_ACTIVE_TEXTURE);
         gl.activeTexture(GL_TEXTURE0);
         int prevTex2D = gl.getInteger(GL_TEXTURE_BINDING_2D);
@@ -3391,7 +3392,6 @@ public final class VesselHudCacheBridge {
         int vpY = savedViewport[1];
         int vpW = savedViewport[2];
         int vpH = savedViewport[3];
-        savedBlend.save(gl, true);
 
         Throwable primary = null;
         try {

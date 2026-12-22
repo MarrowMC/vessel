@@ -934,6 +934,97 @@ public final class VesselHudCacheBridgeTest {
         check(FakeGlState.extIndexedGetIntCalls >= 12, "L2 EXT used glGetIntegerIndexedEXT");
         check(FakeGlState.arbBlendFuncSepiCalls >= 3, "L2 EXT used glBlendFuncSeparateiARB");
         gl2.releaseResources();
+
+        // 8. A failed indexed blend query (isEnabledi or getIntegeri) during capture must leave
+        //    the caller's active texture unit (unit 3) untouched across cache hit and both direct
+        //    LWJGL 3 and LWJGL 2 composite paths.
+        final int unit3 = VesselHudCacheBridge.GL_TEXTURE0 + 3;
+        MockHudGl leakGl = new MockHudGl();
+        leakGl.indexedEnableSupported = true;
+        leakGl.indexedBlendFuncSupported = true;
+        leakGl.initIndexedBlendSlots(2);
+        VesselHudCacheBridge leakBridge = new VesselHudCacheBridge();
+        check(leakBridge.executeHud(key, leakGl, () -> {}) == Outcome.CACHE_MISS, "texLeak: warm cache");
+        for (int mode = 0; mode < 2; mode++) {
+            leakGl.activeTexture = unit3;
+            leakGl.throwOnIsEnabledi = (mode == 0);
+            leakGl.throwOnGetIntegeri = (mode == 1);
+            boolean threw = false;
+            try {
+                leakBridge.executeHud(key, leakGl, () -> {});
+            } catch (RuntimeException expected) {
+                threw = true;
+            } finally {
+                leakGl.throwOnIsEnabledi = false;
+                leakGl.throwOnGetIntegeri = false;
+            }
+            check(threw, "texLeak: cache hit query failure threw (mode=" + mode + ")");
+            checkEq(unit3, leakGl.activeTexture,
+                    "texLeak: cache hit preserved texture unit 3 (mode=" + mode + ")");
+        }
+        leakGl.activeTexture = unit3;
+        check(leakBridge.executeHud(key, leakGl, () -> {}) == Outcome.CACHE_HIT,
+                "texLeak: cache hit recovers cleanly after query failures");
+        checkEq(unit3, leakGl.activeTexture, "texLeak: recovery cache hit restored texture unit 3");
+        leakBridge.destroy(leakGl);
+
+        FakeGlState.reset();
+        FakeGlState.openGl40 = true;
+        initFakeGlIndexedSlots(2);
+        Lwjgl3HudGl leakGl3 = Lwjgl3HudGl.bindFromClasses(
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
+                FakeLwjgl3Gl30Indexed.class, FakeLwjgl3.class, null,
+                FakeGl40.class, FakeArbDrawBuffersBlend.class, FakeExtDrawBuffers2.class,
+                FakeLwjgl3Gl.class, diag);
+        check(leakGl3 != null, "texLeak: L3 bound");
+        for (int mode = 0; mode < 2; mode++) {
+            FakeGlState.activeTexture = unit3;
+            FakeGlState.throwOnIsEnabledi = (mode == 0);
+            FakeGlState.throwOnGetIntegeri = (mode == 1);
+            boolean threw = false;
+            try {
+                leakGl3.blitOrCompositeQuad(
+                        7, 640, 360, VesselHudCacheBridge.GL_ONE, VesselHudCacheBridge.GL_ONE_MINUS_SRC_ALPHA);
+            } catch (RuntimeException expected) {
+                threw = true;
+            } finally {
+                FakeGlState.throwOnIsEnabledi = false;
+                FakeGlState.throwOnGetIntegeri = false;
+            }
+            check(threw, "texLeak: L3 direct composite query failure threw (mode=" + mode + ")");
+            checkEq(unit3, FakeGlState.activeTexture,
+                    "texLeak: L3 direct composite preserved texture unit 3 (mode=" + mode + ")");
+        }
+        leakGl3.releaseResources();
+
+        FakeGlState.reset();
+        FakeGlState.openGl40 = true;
+        initFakeGlIndexedSlots(2);
+        Lwjgl2HudGl leakGl2 = Lwjgl2HudGl.bindFromClasses(
+                FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class,
+                FakeLwjgl2Gl30Indexed.class, null, FakeLwjgl2Ext.class,
+                FakeGl40.class, FakeArbDrawBuffersBlend.class, FakeExtDrawBuffers2.class,
+                FakeLwjgl2Context.class, diag);
+        check(leakGl2 != null, "texLeak: L2 bound");
+        for (int mode = 0; mode < 2; mode++) {
+            FakeGlState.activeTexture = unit3;
+            FakeGlState.throwOnIsEnabledi = (mode == 0);
+            FakeGlState.throwOnGetIntegeri = (mode == 1);
+            boolean threw = false;
+            try {
+                leakGl2.blitOrCompositeQuad(
+                        9, 640, 360, VesselHudCacheBridge.GL_ONE, VesselHudCacheBridge.GL_ONE_MINUS_SRC_ALPHA);
+            } catch (RuntimeException expected) {
+                threw = true;
+            } finally {
+                FakeGlState.throwOnIsEnabledi = false;
+                FakeGlState.throwOnGetIntegeri = false;
+            }
+            check(threw, "texLeak: L2 direct composite query failure threw (mode=" + mode + ")");
+            checkEq(unit3, FakeGlState.activeTexture,
+                    "texLeak: L2 direct composite preserved texture unit 3 (mode=" + mode + ")");
+        }
+        leakGl2.releaseResources();
     }
 
     // -----------------------------------------------------------------------
@@ -1564,6 +1655,8 @@ public final class VesselHudCacheBridgeTest {
         int throwOnEnableiSlot = -1;
         int throwOnBlendFuncSeparateiSlot = -1;
         boolean failOnBlendRestore;
+        boolean throwOnIsEnabledi;
+        boolean throwOnGetIntegeri;
 
         void initIndexedBlendSlots(int count) {
             maxDrawBuffers = count;
@@ -1861,6 +1954,9 @@ public final class VesselHudCacheBridgeTest {
             if (!indexedEnableSupported) {
                 return HudGl.super.isEnabledi(cap, index);
             }
+            if (throwOnIsEnabledi) {
+                throw new IllegalStateException("isEnabledi boom " + index);
+            }
             return cap == VesselHudCacheBridge.GL_BLEND && slotBlendEnabled[index];
         }
 
@@ -1906,6 +2002,9 @@ public final class VesselHudCacheBridgeTest {
         public int getIntegeri(int pname, int index) {
             if (!indexedBlendFuncSupported) {
                 return HudGl.super.getIntegeri(pname, index);
+            }
+            if (throwOnGetIntegeri) {
+                throw new IllegalStateException("getIntegeri boom " + index);
             }
             switch (pname) {
                 case VesselHudCacheBridge.GL_BLEND_SRC_RGB:
@@ -2045,6 +2144,8 @@ public final class VesselHudCacheBridgeTest {
         static boolean throwOnGl30Fbo;
         static boolean throwOnSamplerQuery;
         static boolean throwOnCoreSamplerBind;
+        static boolean throwOnIsEnabledi;
+        static boolean throwOnGetIntegeri;
 
         static void reset() {
             nextId = 1;
@@ -2129,6 +2230,8 @@ public final class VesselHudCacheBridgeTest {
             throwOnGl30Fbo = false;
             throwOnSamplerQuery = false;
             throwOnCoreSamplerBind = false;
+            throwOnIsEnabledi = false;
+            throwOnGetIntegeri = false;
         }
     }
 
@@ -2788,6 +2891,9 @@ public final class VesselHudCacheBridgeTest {
         public static void glDeleteVertexArrays(int vao) { FakeLwjgl3.glDeleteVertexArrays(vao); }
         public static void glBindVertexArray(int vao) { FakeLwjgl3.glBindVertexArray(vao); }
         public static boolean glIsEnabledi(int cap, int idx) {
+            if (FakeGlState.throwOnIsEnabledi) {
+                throw new IllegalStateException("glIsEnabledi boom " + idx);
+            }
             return cap == VesselHudCacheBridge.GL_BLEND && FakeGlState.slotBlend[idx];
         }
         public static void glEnablei(int cap, int idx) {
@@ -2803,6 +2909,9 @@ public final class VesselHudCacheBridgeTest {
             }
         }
         public static int glGetIntegeri(int pname, int idx) {
+            if (FakeGlState.throwOnGetIntegeri) {
+                throw new IllegalStateException("glGetIntegeri boom " + idx);
+            }
             switch (pname) {
                 case VesselHudCacheBridge.GL_BLEND_SRC_RGB: return FakeGlState.slotSrcRgb[idx];
                 case VesselHudCacheBridge.GL_BLEND_DST_RGB: return FakeGlState.slotDstRgb[idx];
