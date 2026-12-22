@@ -1,6 +1,6 @@
 # Third-Party Notices: `marrow/mods/ferrite`
 
-This package is an **unofficial, clean-room Marrow port** inspired by **FerriteCore**
+This package is an **unofficial MIT port** of **FerriteCore**
 (`malte0811/FerriteCore`). It is not endorsed by or affiliated with `malte0811`.
 
 ## Upstream Pinned Reference
@@ -43,7 +43,7 @@ and also exposes `KeyMode.Linear` as an explicit dense delta-stride variant.
 ## Provenance and Exclusions
 
 - **Zero upstream Java source copied:** All `.blood` files in this package are
-  original clean-room implementations authored for Marrow with zero Forge,
+  Blood implementations written for this unofficial MIT port with zero Forge,
   NeoForge, Fabric, Quilt, Mixin, or ASM hooks.
 - **Excluded upstream files (never bundled in Marrow):**
   - All `Common/src/**/*.java`, `Fabric/**`, and `NeoForge/**` source files

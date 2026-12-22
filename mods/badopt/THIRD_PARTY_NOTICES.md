@@ -1,6 +1,6 @@
 # Third-Party Notices: `marrow/mods/badopt`
 
-This package is an **unofficial, clean-room Marrow port** inspired by
+This package is an **unofficial MIT port** of
 **BadOptimizations** by Thosea (`https://github.com/imthosea/BadOptimizations`).
 It is not endorsed by or affiliated with Thosea.
 
@@ -23,13 +23,13 @@ to `ISC`. This port is strictly pinned to the final MIT-licensed release `v2.2.3
 ## Provenance and Exclusions
 
 - **Zero upstream Java source copied:** All `.blood` files in this package are
-  original clean-room implementations authored from scratch for Marrow.
+  Blood implementations written for this unofficial MIT port.
 - **Zero upstream binary assets copied:** No upstream icons, screenshots, Gradle
   wrappers, or loader manifests (`fabric.mod.json`, `mods.toml`, Mixin configs,
   access wideners) are bundled.
 - **Configuration compatibility:** Upstream config `v3` removed
   `enable_fps_string_caching`. Marrow retains `enable_fps_string_caching` and
-  `enable_remove_redundant_block_entity_checks` as clean-room toggles alongside
+  `enable_remove_redundant_block_entity_checks` as compatibility toggles alongside
   all upstream `v2.2.3` keys (defaulting both to `true` when reading upstream
   `badoptimizations.txt` files).
 

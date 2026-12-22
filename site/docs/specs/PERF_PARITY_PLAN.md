@@ -429,7 +429,7 @@ Verified directly via `javap -p` against unmodified `minecraft-1.7.10-client.jar
 ### 4.1 Hard Honesty Rules
 
 1. **Same world, same camera, same time, same render distance:**
-   - World: fresh read-only copy of `C:\Users\Lukem\code\blood-shaders\bench\mc-run\saves\blood_bench` staged into an isolated temporary `--gameDir` **before every single run** (so entity movement, chunk writes, or GC history never bleed between runs; never mutate `bench/mc-run` or PrismLauncher).
+   - World: fresh read-only copy of `<repo>\bench\mc-run\saves\blood_bench` staged into an isolated temporary `--gameDir` **before every single run** (so entity movement, chunk writes, or GC history never bleed between runs; never mutate `bench/mc-run` or PrismLauncher).
    - Camera: `x=16.5, y=84.0, z=-95.5, yaw=-88.0, pitch=5.0`.
    - World time: `world_time_ticks=4500` (daytime, `doDaylightCycle=false`, `doWeatherCycle=false`, clear weather).
    - Render distance: `rd=12`, simulation distance: `12` (explicitly pinned).

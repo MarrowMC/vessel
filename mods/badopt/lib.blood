@@ -1,6 +1,6 @@
 namespace badopt
 
-// Unofficial, clean-room Marrow port of imthosea/BadOptimizations (v2.2.3, MIT).
+// Unofficial MIT port of imthosea/BadOptimizations (v2.2.3, MIT).
 //
 // Implements the client-side dirty-flag caching state machine, shared weather
 // factor tracker (`CommonColorFactors`), `.bcfg` and `badoptimizations.txt`

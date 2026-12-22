@@ -1,6 +1,6 @@
 namespace ferrite
 
-// Unofficial, clean-room Marrow port of `malte0811/FerriteCore` (`MIT`, `1.21.1`, `v7.0.3`).
+// Unofficial MIT port of `malte0811/FerriteCore` (`MIT`, `1.21.1`, `v7.0.3`).
 //
 // Provides `FerriteConfig`, `MemorySavingsReport`, and `FerriteState` coordinating:
 // - `FastMap` and `NeighborTable` (`neighbor_table.blood`)

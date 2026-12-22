@@ -1,6 +1,6 @@
 # Third-Party Notices: `marrow/mods/dynamicfps`
 
-This package is an **unofficial, clean-room Marrow port** of **Dynamic FPS**
+This package is an **unofficial MIT port** of **Dynamic FPS**
 (`juliand665/Dynamic-FPS`). It is not endorsed by or affiliated with Julian
 Dunskus or LostLuma.
 
@@ -17,7 +17,7 @@ Dunskus or LostLuma.
 ## Provenance and Mapping Notes
 
 - **Zero upstream Java source copied:** All `.blood` files in this package are
-  original clean-room Blood implementations authored for Marrow with `caps: []`
+  Blood implementations written for this unofficial MIT port with `caps: []`
   and zero third-party loader, Mixin, or native-download hooks.
 - **State naming:** `PowerState.OnBattery` maps 1:1 to upstream
   `PowerState.UNPLUGGED`. The `bcfg` codec emits `states.on_battery` and accepts
