@@ -846,6 +846,56 @@ public final class VesselAotRuntimeTest {
         check(VesselAotRuntime.isAabbVisible((float[]) null, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0), "null planes fails open");
         check(VesselAotRuntime.isSectionVisible(planes, 0, 4, 1, 8.0, 72.0, 8.0, 0.0), "section ahead visible");
         check(!VesselAotRuntime.isSectionVisible(planes, 0, 4, -2, 8.0, 72.0, 8.0, 0.0), "section behind culled");
+
+        // Non-finite values in ANY later plane (even when plane 0 rejects the box) must fail open.
+        float[] badValsF = new float[] { Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY };
+        for (int b = 0; b < badValsF.length; b++) {
+            float[] badP = planes.clone();
+            badP[23] = badValsF[b];
+            check(
+                VesselAotRuntime.isAabbVisible(badP, -0.5, -0.5, -15.0, 0.5, 0.5, -14.0, 0.0, 0),
+                "float later-plane non-finite " + badValsF[b] + " fails open"
+            );
+            check(
+                VesselAotRuntime.isAabbVisibleCameraRelative(badP, big - 0.5, 64.0, big - 21.0, big + 0.5, 65.0, big - 20.0, big, 64.5, big, 0.0, 0),
+                "camera-relative later-plane non-finite " + badValsF[b] + " fails open"
+            );
+            double[] badD = new double[24];
+            for (int k = 0; k < 24; k++) {
+                badD[k] = planes[k];
+            }
+            badD[22] = badValsF[b];
+            check(
+                VesselAotRuntime.isAabbVisible(badD, -0.5, -0.5, -15.0, 0.5, 0.5, -14.0, 0.0, 0),
+                "double later-plane non-finite " + badValsF[b] + " fails open"
+            );
+        }
+        // Non-finite AABB, camera, epsilon, and pad fail open.
+        check(VesselAotRuntime.isAabbVisibleCameraRelative(planes, Double.NEGATIVE_INFINITY, 0.0, -15.0, -1.0, 1.0, -14.0, 0.0, 0.0, 0.0, 0.0, 0), "-Inf aabb fails open");
+        check(VesselAotRuntime.isAabbVisibleCameraRelative(planes, 0.0, 0.0, -15.0, 1.0, 1.0, -14.0, Double.NaN, 0.0, 0.0, 0.0, 0), "NaN camX fails open");
+        check(VesselAotRuntime.isAabbVisibleCameraRelative(planes, 10.0, 0.0, -15.0, 5.0, 1.0, -14.0, 1.0e308d, 0.0, 0.0, 0.0, 0), "inverted aabb before cancel fails open");
+        check(VesselAotRuntime.isAabbVisible(planes, -0.5, -0.5, -15.0, 0.5, 0.5, -14.0, Double.NaN, 0), "NaN epsilon fails open");
+        check(VesselAotRuntime.isAabbVisible(planes, -0.5, -0.5, -15.0, 0.5, 0.5, -14.0, Double.POSITIVE_INFINITY, 0), "+Inf epsilon fails open");
+        check(VesselAotRuntime.isSectionVisible(planes, 0, 4, -2, 8.0, 72.0, 8.0, Double.NaN), "NaN section pad fails open");
+
+        // Overflowed normal and degenerate zero-normal with negative d fail open.
+        double[] hugeNormal = new double[24];
+        hugeNormal[0] = 1.0e200d;
+        hugeNormal[3] = -10.0d;
+        check(VesselAotRuntime.isAabbVisible(hugeNormal, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0), "overflowed normal fails open");
+        float[] zeroNegD = new float[24];
+        zeroNegD[3] = -10.0f;
+        check(VesselAotRuntime.isAabbVisible(zeroNegD, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0), "zero-normal negative d fails open");
+
+        // frustumFromViewProj rejects non-finite vp16 and zeroes outPlanes24 fail-open.
+        float[] badVp = new float[16];
+        badVp[0] = 1.0f; badVp[5] = 1.0f; badVp[10] = -1.0f; badVp[15] = 1.0f;
+        badVp[12] = Float.NaN;
+        float[] outP = planes.clone();
+        check(!VesselAotRuntime.frustumFromViewProj(badVp, outP), "non-finite vp16 returns false");
+        for (int k = 0; k < 24; k++) {
+            check(outP[k] == 0.0f, "non-finite vp16 zeroes plane[" + k + "]");
+        }
     }
 
     private static void testDrawStateCacheDirtyChunkWorldAndStaleReject() {

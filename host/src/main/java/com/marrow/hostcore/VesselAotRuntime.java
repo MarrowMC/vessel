@@ -1193,6 +1193,12 @@ public final class VesselAotRuntime {
         if (vp16 == null || vp16.length < 16 || outPlanes24 == null || outPlanes24.length < 24) {
             return false;
         }
+        for (int i = 0; i < 16; i++) {
+            if (!Float.isFinite(vp16[i])) {
+                Arrays.fill(outPlanes24, 0, 24, 0.0f);
+                return false;
+            }
+        }
         double r3x = vp16[3];
         double r3y = vp16[7];
         double r3z = vp16[11];
@@ -1340,8 +1346,15 @@ public final class VesselAotRuntime {
         if (isCullExempt(flags) || planes24 == null || planes24.length < 24) {
             return true;
         }
-        if (!isValidAabb(minX, minY, minZ, maxX, maxY, maxZ)) {
+        if (!Double.isFinite(epsilon) || !isValidAabb(minX, minY, minZ, maxX, maxY, maxZ)) {
             return true;
+        }
+        // Validate every plane for finiteness before rejecting on any single plane so a
+        // corrupt frustum containing NaN/Inf in a later plane always fails open.
+        for (int i = 0; i < 24; i++) {
+            if (!Float.isFinite(planes24[i])) {
+                return true;
+            }
         }
         double padXZ = (flags & CULL_FLAG_CHUNK_BORDER_LEAF) != 0 ? CHUNK_BORDER_LEAF_PAD : 0.0d;
         double padY = padXZ;
@@ -1364,14 +1377,10 @@ public final class VesselAotRuntime {
         double effectiveEps = Math.max(safeEps, FRUSTUM_EPSILON + FRUSTUM_EXTENT_EPS_SCALE * halfExtentSum);
 
         for (int i = 0; i < 24; i += 4) {
-            double a = planes24[i];
-            double b = planes24[i + 1];
-            double c = planes24[i + 2];
-            double d = planes24[i + 3];
-            if (!Double.isFinite(a) || !Double.isFinite(b) || !Double.isFinite(c) || !Double.isFinite(d)) {
-                return true;
-            }
-            if (!planeAcceptsAabb(a, b, c, d, x0, y0, z0, x1, y1, z1, effectiveEps)) {
+            if (!planeAcceptsAabb(
+                planes24[i], planes24[i + 1], planes24[i + 2], planes24[i + 3],
+                x0, y0, z0, x1, y1, z1, effectiveEps
+            )) {
                 return false;
             }
         }
@@ -1396,8 +1405,13 @@ public final class VesselAotRuntime {
         if (isCullExempt(flags) || planes24 == null || planes24.length < 24) {
             return true;
         }
-        if (!isValidAabb(minX, minY, minZ, maxX, maxY, maxZ)) {
+        if (!Double.isFinite(epsilon) || !isValidAabb(minX, minY, minZ, maxX, maxY, maxZ)) {
             return true;
+        }
+        for (int i = 0; i < 24; i++) {
+            if (!Double.isFinite(planes24[i])) {
+                return true;
+            }
         }
         double padXZ = (flags & CULL_FLAG_CHUNK_BORDER_LEAF) != 0 ? CHUNK_BORDER_LEAF_PAD : 0.0d;
         double padY = padXZ;
@@ -1419,14 +1433,10 @@ public final class VesselAotRuntime {
         double effectiveEps = Math.max(safeEps, FRUSTUM_EPSILON);
 
         for (int i = 0; i < 24; i += 4) {
-            double a = planes24[i];
-            double b = planes24[i + 1];
-            double c = planes24[i + 2];
-            double d = planes24[i + 3];
-            if (!Double.isFinite(a) || !Double.isFinite(b) || !Double.isFinite(c) || !Double.isFinite(d)) {
-                return true;
-            }
-            if (!planeAcceptsAabb(a, b, c, d, x0, y0, z0, x1, y1, z1, effectiveEps)) {
+            if (!planeAcceptsAabb(
+                planes24[i], planes24[i + 1], planes24[i + 2], planes24[i + 3],
+                x0, y0, z0, x1, y1, z1, effectiveEps
+            )) {
                 return false;
             }
         }
@@ -1456,6 +1466,9 @@ public final class VesselAotRuntime {
             return true;
         }
         if (!Double.isFinite(camX) || !Double.isFinite(camY) || !Double.isFinite(camZ)) {
+            return true;
+        }
+        if (!isValidAabb(minX, minY, minZ, maxX, maxY, maxZ)) {
             return true;
         }
         return isAabbVisible(
@@ -1492,7 +1505,10 @@ public final class VesselAotRuntime {
         double wx0 = sx * SECTION_EXTENT;
         double wy0 = sy * SECTION_EXTENT;
         double wz0 = sz * SECTION_EXTENT;
-        double safePad = Double.isFinite(pad) && pad > 0.0d ? pad : 0.0d;
+        if (!Double.isFinite(pad)) {
+            return true;
+        }
+        double safePad = pad > 0.0d ? pad : 0.0d;
         double borderPad = Math.max(safePad, CHUNK_BORDER_LEAF_PAD);
         return isAabbVisible(
             planes24,
@@ -1542,8 +1558,8 @@ public final class VesselAotRuntime {
     ) {
         double lenSq = a * a + b * b + c * c;
         if (!(lenSq > 0.0d) || !Double.isFinite(lenSq)) {
-            // Degenerate zero-normal plane: treat (0,0,0,0) as uninitialized (fail open).
-            return d >= -eps;
+            // Degenerate zero-normal or overflowed-normal plane: always fail open.
+            return true;
         }
         double px = a >= 0.0d ? x1 : x0;
         double py = b >= 0.0d ? y1 : y0;
