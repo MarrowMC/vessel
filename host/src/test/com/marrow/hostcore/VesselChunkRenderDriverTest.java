@@ -51,6 +51,7 @@ public final class VesselChunkRenderDriverTest {
         testFailedReplacementUploadPreservesExistingMesh();
         testExplicitUploadOwningBackendDestroyNullZeroLeaks();
         testTextureCaptureThrowRestoresActiveTextureUnit();
+        testUnassignedSlot6VisibleFromAllSixCardinalDirections();
 
         System.out.println(
                 "[VesselChunkRenderDriverTest] passed=" + passed + " failed=" + failed);
@@ -83,7 +84,7 @@ public final class VesselChunkRenderDriverTest {
         check(!driver.renderPass(0, VesselChunkRenderDriver.PASS_SOLID, 0, 0, 0, id, id, planes),
                 "null gl returns false");
         check(!driver.uploadSection(0, 0, 0, 0, 1L, ByteBuffer.allocateDirect(0),
-                new int[24], new int[24], VesselChunkRenderDriver.CAVE_VIS_ALL),
+                new int[VesselChunkRenderDriver.BUCKET_COUNT], new int[VesselChunkRenderDriver.BUCKET_COUNT], VesselChunkRenderDriver.CAVE_VIS_ALL),
                 "upload with null gl returns false");
     }
 
@@ -123,8 +124,8 @@ public final class VesselChunkRenderDriverTest {
         FakeTerrainGl gl = new FakeTerrainGl(true, true);
         VesselChunkRenderDriver driver = new VesselChunkRenderDriver(gl);
 
-        int[] first = new int[24];
-        int[] count = new int[24];
+        int[] first = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        int[] count = new int[VesselChunkRenderDriver.BUCKET_COUNT];
         count[0] = 4;
         ByteBuffer buf = makePackedVertices(4, (byte) 0x11, 0);
         check(driver.uploadSection(0, 0, 0, 0, 1L, buf, first, count, VesselChunkRenderDriver.CAVE_VIS_ALL),
@@ -166,10 +167,10 @@ public final class VesselChunkRenderDriverTest {
 
         // Growing to MAX_U16_QUADS stays u16.
         int u16Quads = VesselChunkRenderDriver.MAX_U16_QUADS;
-        int[] bigCount = new int[24];
+        int[] bigCount = new int[VesselChunkRenderDriver.BUCKET_COUNT];
         bigCount[0] = u16Quads * 4;
         ByteBuffer u16Buf = ByteBuffer.allocateDirect(bigCount[0] * 20).order(ByteOrder.LITTLE_ENDIAN);
-        check(driver.uploadSection(0, 0, 0, 1, 1L, u16Buf, new int[24], bigCount,
+        check(driver.uploadSection(0, 0, 0, 1, 1L, u16Buf, new int[VesselChunkRenderDriver.BUCKET_COUNT], bigCount,
                 VesselChunkRenderDriver.CAVE_VIS_ALL), "upload 16383 quads");
         check(!driver.isSharedEboU32(), "16383 quads stays u16");
         checkEq(u16Quads, driver.sharedEboQuadCapacity(), "EBO cap matches 16383");
@@ -178,7 +179,7 @@ public final class VesselChunkRenderDriverTest {
         int u32Quads = VesselChunkRenderDriver.MAX_U16_QUADS + 1;
         bigCount[0] = u32Quads * 4;
         ByteBuffer u32Buf = ByteBuffer.allocateDirect(bigCount[0] * 20).order(ByteOrder.LITTLE_ENDIAN);
-        check(driver.uploadSection(0, 0, 0, 2, 1L, u32Buf, new int[24], bigCount,
+        check(driver.uploadSection(0, 0, 0, 2, 1L, u32Buf, new int[VesselChunkRenderDriver.BUCKET_COUNT], bigCount,
                 VesselChunkRenderDriver.CAVE_VIS_ALL), "upload 16384 quads");
         check(driver.isSharedEboU32(), "16384 quads promotes to u32");
         checkEq(VesselChunkRenderDriver.GL_UNSIGNED_INT, driver.sharedEboIndexType(), "EBO index type u32");
@@ -197,8 +198,8 @@ public final class VesselChunkRenderDriverTest {
     private static void testFullRegion256SectionsMdiAndFallbacks() {
         FakeTerrainGl gl = new FakeTerrainGl(true, true);
         VesselChunkRenderDriver driver = new VesselChunkRenderDriver(gl);
-        int[] first = new int[24];
-        int[] count = new int[24];
+        int[] first = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        int[] count = new int[VesselChunkRenderDriver.BUCKET_COUNT];
         // One quad in every one of the 6 facing buckets for PASS_SOLID (6 quads = 24 vertices).
         for (int f = 0; f < 6; f++) {
             first[f] = f * 4;
@@ -330,7 +331,7 @@ public final class VesselChunkRenderDriverTest {
 
         // Zero-vertex sealed underground stone section at (1,0,0) still culls (2,0,0).
         check(driver.uploadSection(0, 1, 0, 0, 3L, ByteBuffer.allocateDirect(0),
-                new int[24], new int[24], VesselChunkRenderDriver.CAVE_VIS_NONE), "empty sealed upload");
+                new int[VesselChunkRenderDriver.BUCKET_COUNT], new int[VesselChunkRenderDriver.BUCKET_COUNT], VesselChunkRenderDriver.CAVE_VIS_NONE), "empty sealed upload");
         check(driver.renderPass(0, VesselChunkRenderDriver.PASS_SOLID,
                 8.0d, 8.0d, 8.0d, id, id, planes, null, stats), "empty sealed renderPass");
         checkEq(1, stats.sectionsCaveCulled, "zero-vertex sealed section still culls (2,0,0)");
@@ -395,8 +396,8 @@ public final class VesselChunkRenderDriverTest {
         driver.setInitialRegionVertices(64);
         driver.setAutoCompact(false);
 
-        int[] first = new int[24];
-        int[] count = new int[24];
+        int[] first = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        int[] count = new int[VesselChunkRenderDriver.BUCKET_COUNT];
         count[0] = 8; // 8 vertices (2 quads) per section.
 
         // Upload A, B, C, D (32 of 64 vertices used).
@@ -467,11 +468,11 @@ public final class VesselChunkRenderDriverTest {
         checkEq((byte) 0x37, compactedBytes[24 * 20], "surviving sec 7 tag intact");
 
         // Geometric VBO grow via copyBufferSubData (used 32, upload 48 -> needs 80 -> cap 128).
-        int[] bigCount = new int[24];
+        int[] bigCount = new int[VesselChunkRenderDriver.BUCKET_COUNT];
         bigCount[0] = 48;
         int preGrowCopies = gl.copyBufferSubDataCalls;
         check(driver.uploadSection(0, 0, 1, 0, 1L, makePackedVertices(48, (byte) 0x7E, 64),
-                new int[24], bigCount, VesselChunkRenderDriver.CAVE_VIS_ALL), "grow upload succeeds");
+                new int[VesselChunkRenderDriver.BUCKET_COUNT], bigCount, VesselChunkRenderDriver.CAVE_VIS_ALL), "grow upload succeeds");
         checkEq(128, region.capacityVertices(), "capacity doubled from 64 to 128");
         checkEq(80, region.usedVertices(), "used vertices == 80");
         checkEq(1L, driver.totalGrowCount(), "totalGrowCount == 1");
@@ -504,7 +505,7 @@ public final class VesselChunkRenderDriverTest {
 
         // Empty-section upload rejects stale older generation.
         check(driver.uploadSection(0, 0, 0, 8, 10L, ByteBuffer.allocateDirect(0),
-                new int[24], new int[24], VesselChunkRenderDriver.CAVE_VIS_ALL), "empty gen 10 accepted");
+                new int[VesselChunkRenderDriver.BUCKET_COUNT], new int[VesselChunkRenderDriver.BUCKET_COUNT], VesselChunkRenderDriver.CAVE_VIS_ALL), "empty gen 10 accepted");
         check(!driver.uploadSection(0, 0, 0, 8, 9L, makePackedVertices(8, (byte) 0x99, 0),
                 first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "stale gen 9 rejected after empty gen 10");
 
@@ -856,34 +857,55 @@ public final class VesselChunkRenderDriverTest {
     private static void testValidationErrorsAndMaxRegionGuard() {
         FakeTerrainGl gl = new FakeTerrainGl(true, true);
         VesselChunkRenderDriver driver = new VesselChunkRenderDriver(gl);
-        expectThrows(IllegalArgumentException.class, "short bucketFirstVertex",
+        expectThrows(IllegalArgumentException.class, "short bucketFirstVertex (23)",
                 new Runnable() {
                     @Override public void run() {
                         driver.uploadSection(0, 0, 0, 0, 1L, ByteBuffer.allocateDirect(0),
-                                new int[23], new int[24], 0L);
+                                new int[23], new int[VesselChunkRenderDriver.BUCKET_COUNT], 0L);
+                    }
+                });
+        expectThrows(IllegalArgumentException.class, "short bucketFirstVertex (27)",
+                new Runnable() {
+                    @Override public void run() {
+                        driver.uploadSection(0, 0, 0, 0, 1L, ByteBuffer.allocateDirect(0),
+                                new int[27], new int[27], 0L);
+                    }
+                });
+        expectThrows(IllegalArgumentException.class, "oversized bucketFirstVertex (29)",
+                new Runnable() {
+                    @Override public void run() {
+                        driver.uploadSection(0, 0, 0, 0, 1L, ByteBuffer.allocateDirect(0),
+                                new int[29], new int[29], 0L);
+                    }
+                });
+        expectThrows(IllegalArgumentException.class, "mismatched legacy 24 vs 28 bucket lengths",
+                new Runnable() {
+                    @Override public void run() {
+                        driver.uploadSection(0, 0, 0, 0, 1L, ByteBuffer.allocateDirect(0),
+                                new int[24], new int[28], 0L);
                     }
                 });
         expectThrows(IllegalArgumentException.class, "misaligned vertex buffer",
                 new Runnable() {
                     @Override public void run() {
                         driver.uploadSection(0, 0, 0, 0, 1L, ByteBuffer.allocateDirect(21),
-                                new int[24], new int[24], 0L);
+                                new int[VesselChunkRenderDriver.BUCKET_COUNT], new int[VesselChunkRenderDriver.BUCKET_COUNT], 0L);
                     }
                 });
         expectThrows(IllegalArgumentException.class, "non-quad bucket count",
                 new Runnable() {
                     @Override public void run() {
-                        int[] c = new int[24];
+                        int[] c = new int[VesselChunkRenderDriver.BUCKET_COUNT];
                         c[0] = 3;
                         driver.uploadSection(0, 0, 0, 0, 1L, ByteBuffer.allocateDirect(80),
-                                new int[24], c, 0L);
+                                new int[VesselChunkRenderDriver.BUCKET_COUNT], c, 0L);
                     }
                 });
         expectThrows(IllegalArgumentException.class, "bucket out of bounds",
                 new Runnable() {
                     @Override public void run() {
-                        int[] f = new int[24];
-                        int[] c = new int[24];
+                        int[] f = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+                        int[] c = new int[VesselChunkRenderDriver.BUCKET_COUNT];
                         f[0] = 4;
                         c[0] = 4;
                         driver.uploadSection(0, 0, 0, 0, 1L, ByteBuffer.allocateDirect(80), f, c, 0L);
@@ -897,13 +919,13 @@ public final class VesselChunkRenderDriverTest {
                 });
         // Zero-vertex sealed section unloaded by onChunkUnload counts once and leaves 0 leaks.
         check(driver.uploadSection(0, 1, 2, 3, 1L, ByteBuffer.allocateDirect(0),
-                new int[24], new int[24], VesselChunkRenderDriver.CAVE_VIS_NONE), "empty sealed upload");
+                new int[VesselChunkRenderDriver.BUCKET_COUNT], new int[VesselChunkRenderDriver.BUCKET_COUNT], VesselChunkRenderDriver.CAVE_VIS_NONE), "empty sealed upload");
         checkEq(1, driver.onChunkUnload(0, 1, 3), "onChunkUnload counts empty sealed section once");
         // Wide Y span (> 256) column purge path also avoids double-counting.
         check(driver.uploadSection(0, 2, -200, 4, 1L, ByteBuffer.allocateDirect(0),
-                new int[24], new int[24], VesselChunkRenderDriver.CAVE_VIS_NONE), "wide-span low sealed");
+                new int[VesselChunkRenderDriver.BUCKET_COUNT], new int[VesselChunkRenderDriver.BUCKET_COUNT], VesselChunkRenderDriver.CAVE_VIS_NONE), "wide-span low sealed");
         check(driver.uploadSection(0, 2, 200, 4, 1L, ByteBuffer.allocateDirect(0),
-                new int[24], new int[24], VesselChunkRenderDriver.CAVE_VIS_NONE), "wide-span high sealed");
+                new int[VesselChunkRenderDriver.BUCKET_COUNT], new int[VesselChunkRenderDriver.BUCKET_COUNT], VesselChunkRenderDriver.CAVE_VIS_NONE), "wide-span high sealed");
         checkEq(2, driver.onChunkUnload(0, 2, 4), "wide-span onChunkUnload counts each section once");
         // compactFragmentedRegions + invalidateProgramCache + null frustumPlanes derived from P*MV.
         driver.setInitialRegionVertices(64);
@@ -932,8 +954,8 @@ public final class VesselChunkRenderDriverTest {
         gl.boundArrayBuffer = 99;
         VesselChunkRenderDriver driver = new VesselChunkRenderDriver(gl);
 
-        int[] first = new int[24];
-        int[] count = new int[24];
+        int[] first = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        int[] count = new int[VesselChunkRenderDriver.BUCKET_COUNT];
         count[0] = 4;
         ByteBuffer buf = makePackedVertices(4, (byte) 0x22, 0);
         check(driver.uploadSection(0, 0, 0, 0, 1L, buf, first, count, VesselChunkRenderDriver.CAVE_VIS_ALL),
@@ -950,10 +972,10 @@ public final class VesselChunkRenderDriverTest {
         gl.boundElementArrayBuffer = 777;
         gl.boundArrayBuffer = 88;
         int u32Quads = VesselChunkRenderDriver.MAX_U16_QUADS + 1;
-        int[] bigCount = new int[24];
+        int[] bigCount = new int[VesselChunkRenderDriver.BUCKET_COUNT];
         bigCount[0] = u32Quads * 4;
         ByteBuffer bigBuf = ByteBuffer.allocateDirect(bigCount[0] * 20).order(ByteOrder.LITTLE_ENDIAN);
-        check(driver.uploadSection(0, 0, 0, 1, 1L, bigBuf, new int[24], bigCount,
+        check(driver.uploadSection(0, 0, 0, 1, 1L, bigBuf, new int[VesselChunkRenderDriver.BUCKET_COUNT], bigCount,
                 VesselChunkRenderDriver.CAVE_VIS_ALL), "EBO growth succeeds on strict Core GL");
         checkEq(50, gl.boundVao, "caller VAO 50 restored after growth");
         checkEq(777, callerVao.boundEbo, "caller VAO 50 EBO binding preserved across growth");
@@ -975,8 +997,8 @@ public final class VesselChunkRenderDriverTest {
     private static void testUnloadGenerationWatermarksAndBoundedTombstones() {
         FakeTerrainGl gl = new FakeTerrainGl(true, true);
         VesselChunkRenderDriver driver = new VesselChunkRenderDriver(gl);
-        int[] first = new int[24];
-        int[] count = new int[24];
+        int[] first = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        int[] count = new int[VesselChunkRenderDriver.BUCKET_COUNT];
         count[0] = 4;
 
         // Upload gen 7, remove last section (region pruned), then stale gen 6 and duplicate gen 7 rejected.
@@ -1046,8 +1068,8 @@ public final class VesselChunkRenderDriverTest {
         driver.setInitialRegionVertices(64);
         driver.setAutoCompact(false);
 
-        int[] first = new int[24];
-        int[] count = new int[24];
+        int[] first = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        int[] count = new int[VesselChunkRenderDriver.BUCKET_COUNT];
         count[0] = 8;
         check(driver.uploadSection(0, 0, 0, 0, 1L, makePackedVertices(8, (byte) 0xAA, 0),
                 first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "initial gen 1 upload");
@@ -1057,7 +1079,7 @@ public final class VesselChunkRenderDriverTest {
 
         // Fail replacement upload (bufferSubData) -> old mesh, bytes, region, and sectionCount stay intact.
         gl.throwOnNextBufferSubData = true;
-        int[] bigCount = new int[24];
+        int[] bigCount = new int[VesselChunkRenderDriver.BUCKET_COUNT];
         bigCount[0] = 16;
         boolean threw = false;
         try {
@@ -1081,7 +1103,7 @@ public final class VesselChunkRenderDriverTest {
 
         // Replacement that requires grow also preserves old mesh when bufferSubData throws.
         gl.throwOnNextBufferSubData = true;
-        int[] hugeCount = new int[24];
+        int[] hugeCount = new int[VesselChunkRenderDriver.BUCKET_COUNT];
         hugeCount[0] = 80;
         threw = false;
         try {
@@ -1103,8 +1125,8 @@ public final class VesselChunkRenderDriverTest {
         VesselChunkRenderDriver unattached = new VesselChunkRenderDriver();
         check(unattached.gl() == null, "driver starts unattached");
 
-        int[] first = new int[24];
-        int[] count = new int[24];
+        int[] first = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        int[] count = new int[VesselChunkRenderDriver.BUCKET_COUNT];
         count[0] = 4;
         check(unattached.uploadSection(explicitGl, 0, 0, 0, 0, 1L, makePackedVertices(4, (byte) 0x55, 0),
                 first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "explicit upload on unattached driver");
@@ -1146,6 +1168,119 @@ public final class VesselChunkRenderDriverTest {
         assertZeroGlLeaks(gl, "testTextureCaptureThrowRestoresActiveTextureUnit");
     }
 
+    private static void testUnassignedSlot6VisibleFromAllSixCardinalDirections() {
+        checkEq(7, VesselChunkRenderDriver.BUCKETS_PER_PASS, "BUCKETS_PER_PASS == 7");
+        checkEq(28, VesselChunkRenderDriver.BUCKET_COUNT, "BUCKET_COUNT == 28");
+        checkEq(6, VesselChunkRenderDriver.FACE_UNASSIGNED, "FACE_UNASSIGNED == 6");
+        checkEq(27, VesselChunkRenderDriver.bucketIndex(
+                VesselChunkRenderDriver.PASS_TRANSLUCENT, VesselChunkRenderDriver.FACE_UNASSIGNED),
+                "bucketIndex(TRANSLUCENT, UNASSIGNED) == 27");
+
+        FakeTerrainGl gl = new FakeTerrainGl(true, true);
+        VesselChunkRenderDriver driver = new VesselChunkRenderDriver(gl);
+        int[] first = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        int[] count = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        int cursor = 0;
+        for (int f = 0; f < VesselChunkRenderDriver.BUCKETS_PER_PASS; f++) {
+            int b = VesselChunkRenderDriver.bucketIndex(VesselChunkRenderDriver.PASS_SOLID, f);
+            first[b] = cursor;
+            count[b] = 4;
+            cursor += 4;
+        }
+        int cutUnassigned = VesselChunkRenderDriver.bucketIndex(
+                VesselChunkRenderDriver.PASS_CUTOUT, VesselChunkRenderDriver.FACE_UNASSIGNED);
+        first[cutUnassigned] = cursor;
+        count[cutUnassigned] = 4;
+        cursor += 4;
+        int tlUnassigned = VesselChunkRenderDriver.bucketIndex(
+                VesselChunkRenderDriver.PASS_TRANSLUCENT, VesselChunkRenderDriver.FACE_UNASSIGNED);
+        first[tlUnassigned] = cursor;
+        count[tlUnassigned] = 4;
+        cursor += 4;
+
+        ByteBuffer verts = makePackedVertices(cursor, (byte) 0x33, 0);
+        check(driver.uploadSection(0, 0, 0, 0, 1L, verts, first, count, VesselChunkRenderDriver.CAVE_VIS_ALL),
+                "upload 28-bucket section with slot 6 quads");
+
+        float[] openPlanes = new float[24];
+        float[] id = identity4x4();
+        RenderStats stats = new RenderStats();
+        double[][] cams = {
+                { 8.0d, -24.0d, 8.0d },
+                { 8.0d, 40.0d, 8.0d },
+                { 8.0d, 8.0d, -24.0d },
+                { 8.0d, 8.0d, 40.0d },
+                { -24.0d, 8.0d, 8.0d },
+                { 40.0d, 8.0d, 8.0d }
+        };
+        for (int d = 0; d < cams.length; d++) {
+            double cx = cams[d][0];
+            double cy = cams[d][1];
+            double cz = cams[d][2];
+            check(driver.renderPass(0, VesselChunkRenderDriver.PASS_SOLID, cx, cy, cz, id, id, openPlanes, null, stats),
+                    "solid dir " + d);
+            checkEq(6, stats.quadsDrawn, "solid dir " + d + " draws 5 cardinal + 1 unassigned");
+            checkEq(1, stats.facesBackfaceCulled, "solid dir " + d + " culls 1 opposite cardinal face");
+
+            check(driver.renderPass(0, VesselChunkRenderDriver.PASS_CUTOUT, cx, cy, cz, id, id, openPlanes, null, stats),
+                    "cutout dir " + d);
+            checkEq(1, stats.quadsDrawn, "cutout dir " + d + " keeps slot 6 quad");
+            checkEq(0, stats.facesBackfaceCulled, "cutout dir " + d + " culls 0");
+
+            check(driver.renderPass(0, VesselChunkRenderDriver.PASS_TRANSLUCENT, cx, cy, cz, id, id, openPlanes, null, stats),
+                    "translucent dir " + d);
+            checkEq(1, stats.quadsDrawn, "translucent dir " + d + " keeps slot 27 quad");
+            checkEq(0, stats.facesBackfaceCulled, "translucent dir " + d + " culls 0");
+        }
+
+        // Diagonal corner culls 3 cardinal faces while keeping the other 3 plus slot 6.
+        check(driver.renderPass(0, VesselChunkRenderDriver.PASS_SOLID, -24.0d, -24.0d, -24.0d, id, id, openPlanes, null, stats),
+                "solid diagonal");
+        checkEq(4, stats.quadsDrawn, "solid diagonal draws 3 cardinal + 1 unassigned");
+        checkEq(3, stats.facesBackfaceCulled, "solid diagonal culls 3 cardinal");
+        check(driver.renderPass(0, VesselChunkRenderDriver.PASS_CUTOUT, -24.0d, -24.0d, -24.0d, id, id, openPlanes, null, stats),
+                "cutout diagonal");
+        checkEq(1, stats.quadsDrawn, "cutout diagonal keeps slot 6");
+
+        driver.setBackfaceCullingEnabled(false);
+        check(driver.renderPass(0, VesselChunkRenderDriver.PASS_SOLID, -24.0d, -24.0d, -24.0d, id, id, openPlanes, null, stats),
+                "solid cull disabled");
+        checkEq(7, stats.quadsDrawn, "solid cull disabled draws all 7 buckets");
+        driver.setBackfaceCullingEnabled(true);
+
+        // Legacy 24-element upload expands cleanly into 28 slots and clears prior slot 6 quads.
+        int[] legacyFirst = new int[24];
+        int[] legacyCount = new int[24];
+        int legacyCutNorth = VesselChunkRenderDriver.PASS_CUTOUT * 6 + VesselChunkRenderDriver.FACE_NORTH;
+        int legacyTlEast = VesselChunkRenderDriver.PASS_TRANSLUCENT * 6 + VesselChunkRenderDriver.FACE_EAST;
+        legacyFirst[legacyCutNorth] = 0;
+        legacyCount[legacyCutNorth] = 4;
+        legacyFirst[legacyTlEast] = 4;
+        legacyCount[legacyTlEast] = 4;
+        ByteBuffer legacyVerts = makePackedVertices(8, (byte) 0x44, 0);
+        check(driver.uploadSection(0, 0, 0, 0, 2L, legacyVerts, legacyFirst, legacyCount, VesselChunkRenderDriver.CAVE_VIS_ALL),
+                "legacy 24-bucket replacement accepted");
+        check(driver.renderPass(0, VesselChunkRenderDriver.PASS_SOLID, 8.0d, 8.0d, 8.0d, id, id, openPlanes, null, stats),
+                "legacy solid empty");
+        checkEq(0, stats.quadsDrawn, "legacy replacement clears old solid slot 6");
+        check(driver.renderPass(0, VesselChunkRenderDriver.PASS_CUTOUT, 8.0d, 8.0d, -24.0d, id, id, openPlanes, null, stats),
+                "legacy cutout north visible from north");
+        checkEq(1, stats.quadsDrawn, "legacy cutout north drawn");
+        check(driver.renderPass(0, VesselChunkRenderDriver.PASS_CUTOUT, 8.0d, 8.0d, 40.0d, id, id, openPlanes, null, stats),
+                "legacy cutout north culled from south");
+        checkEq(0, stats.quadsDrawn, "legacy cutout north culled from south");
+        checkEq(1, stats.facesBackfaceCulled, "legacy cutout north recorded as backface culled");
+        check(driver.renderPass(0, VesselChunkRenderDriver.PASS_TRANSLUCENT, 40.0d, 8.0d, 8.0d, id, id, openPlanes, null, stats),
+                "legacy translucent east visible from east");
+        checkEq(1, stats.quadsDrawn, "legacy translucent east drawn");
+        check(driver.renderPass(0, VesselChunkRenderDriver.PASS_TRANSLUCENT, -24.0d, 8.0d, 8.0d, id, id, openPlanes, null, stats),
+                "legacy translucent east culled from west");
+        checkEq(0, stats.quadsDrawn, "legacy translucent east culled from west");
+
+        driver.destroy(gl);
+        assertZeroGlLeaks(gl, "testUnassignedSlot6VisibleFromAllSixCardinalDirections");
+    }
+
     // -----------------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------------
@@ -1160,8 +1295,8 @@ public final class VesselChunkRenderDriverTest {
             int pass,
             int face,
             long caveMask) {
-        int[] first = new int[24];
-        int[] count = new int[24];
+        int[] first = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        int[] count = new int[VesselChunkRenderDriver.BUCKET_COUNT];
         count[VesselChunkRenderDriver.bucketIndex(pass, face)] = 4;
         ByteBuffer verts = makePackedVertices(4, (byte) (0x10 + (sx & 0xF)),
                 VesselChunkRenderDriver.sectionSlot(sx, sy, sz));

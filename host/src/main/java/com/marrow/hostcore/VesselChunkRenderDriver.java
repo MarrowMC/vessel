@@ -15,7 +15,7 @@ import java.util.Arrays;
  * {@code 26.1.2}.
  *
  * <p>Consumes the packed 20-byte little-endian {@code FastTerrainVertex} format,
- * 24 {@code (pass, facing)} bucket slices, and 36-bit symmetric CaveGraph
+ * 28 {@code (pass, facing)} bucket slices, and 36-bit symmetric CaveGraph
  * visibility masks emitted by {@code packages/engine/chunk/fast_mesher.blood}.
  *
  * <p>Pure Java 8 with zero compile-time OpenGL, Minecraft, or external loader
@@ -77,8 +77,23 @@ public final class VesselChunkRenderDriver {
     /** Number of canonical cardinal faces. */
     public static final int FACE_COUNT = 6;
 
-    /** Total number of {@code (pass, facing)} buckets per section ({@code 4 * 6 = 24}). */
-    public static final int BUCKET_COUNT = PASS_COUNT * FACE_COUNT;
+    /** Bucket slot {@code 6} for unculled non-axis-aligned quads (never backface-culled). */
+    public static final int FACE_UNASSIGNED = 6;
+
+    /** Number of facing buckets per pass ({@code 6} cardinal faces plus {@link #FACE_UNASSIGNED}). */
+    public static final int BUCKETS_PER_PASS = FACE_COUNT + 1;
+
+    /** Total number of {@code (pass, facing)} buckets per section ({@code 4 * 7 = 28}). */
+    public static final int BUCKET_COUNT = PASS_COUNT * BUCKETS_PER_PASS;
+
+    /** Legacy {@code (pass, facing)} bucket count ({@code 4 * 6 = 24}) accepted and expanded on upload. */
+    public static final int LEGACY_BUCKET_COUNT_24 = PASS_COUNT * FACE_COUNT;
+
+    /** 7-bit facing mask covering all 6 cardinal faces plus {@link #FACE_UNASSIGNED} ({@code 0x7F}). */
+    public static final int ALL_BUCKET_FACE_MASK = 0x7F;
+
+    /** Bitmask for {@link #FACE_UNASSIGNED} ({@code 1 << 6 = 0x40}). */
+    private static final int FACE_BIT_UNASSIGNED = 1 << FACE_UNASSIGNED;
 
     /** 36-bit CaveGraph visibility mask with all {@code 6 x 6} face pairs open. */
     public static final long CAVE_VIS_ALL = 0x0000_000F_FFFF_FFFFL;
@@ -305,20 +320,21 @@ public final class VesselChunkRenderDriver {
             + "out vec3 v_Normal;\n"
             + "flat out uint v_MaterialBits;\n"
             + "\n"
-            + "const vec3 FACE_NORMALS[6] = vec3[6](\n"
+            + "const vec3 FACE_NORMALS[7] = vec3[7](\n"
             + "    vec3( 0.0, -1.0,  0.0),\n"
             + "    vec3( 0.0,  1.0,  0.0),\n"
             + "    vec3( 0.0,  0.0, -1.0),\n"
             + "    vec3( 0.0,  0.0,  1.0),\n"
             + "    vec3(-1.0,  0.0,  0.0),\n"
-            + "    vec3( 1.0,  0.0,  0.0)\n"
+            + "    vec3( 1.0,  0.0,  0.0),\n"
+            + "    vec3( 0.0,  1.0,  0.0)\n"
             + ");\n"
             + "\n"
             + "void main() {\n"
             + "    vec3 localPos = vec3(a_PosChunkId.xyz) * (16.0 / 65535.0);\n"
             + "    uint chunkId = a_PosChunkId.w & 255u;\n"
             + "    vec3 camRel = u_RegionOrigin + u_ChunkOffsets[chunkId] + localPos;\n"
-            + "    uint faceIdx = min(a_MatFacing.y, 5u);\n"
+            + "    uint faceIdx = min(a_MatFacing.y, 6u);\n"
             + "    v_Color = a_Color;\n"
             + "    v_Uv = a_Uv;\n"
             + "    v_LightUv = (a_Light * 255.0 + 8.0) * (1.0 / 256.0);\n"
@@ -490,9 +506,9 @@ public final class VesselChunkRenderDriver {
         return ((slot >>> REGION_SHIFT_X) & (REGION_DIM_Z - 1)) * SECTION_BLOCKS;
     }
 
-    /** Returns the flat bucket index {@code pass * 6 + facing} in {@code 0..23}. */
+    /** Returns the flat bucket index {@code pass * 7 + facing} in {@code 0..27}. */
     public static int bucketIndex(int pass, int facing) {
-        return pass * FACE_COUNT + facing;
+        return pass * BUCKETS_PER_PASS + facing;
     }
 
     /** Returns the opposite cardinal face ({@code face ^ 1}). */
@@ -891,12 +907,18 @@ public final class VesselChunkRenderDriver {
             int[] bucketFirstVertex,
             int[] bucketVertexCount,
             long caveVisMask36) {
-        if (bucketFirstVertex == null || bucketFirstVertex.length != BUCKET_COUNT) {
-            throw new IllegalArgumentException("bucketFirstVertex must have length " + BUCKET_COUNT);
+        if (bucketFirstVertex == null
+                || (bucketFirstVertex.length != BUCKET_COUNT
+                        && bucketFirstVertex.length != LEGACY_BUCKET_COUNT_24)) {
+            throw new IllegalArgumentException(
+                    "bucketFirstVertex must have length " + BUCKET_COUNT
+                            + " (or legacy " + LEGACY_BUCKET_COUNT_24 + ")");
         }
-        if (bucketVertexCount == null || bucketVertexCount.length != BUCKET_COUNT) {
-            throw new IllegalArgumentException("bucketVertexCount must have length " + BUCKET_COUNT);
+        if (bucketVertexCount == null || bucketVertexCount.length != bucketFirstVertex.length) {
+            throw new IllegalArgumentException(
+                    "bucketVertexCount must match bucketFirstVertex length " + bucketFirstVertex.length);
         }
+        boolean legacy24 = bucketFirstVertex.length == LEGACY_BUCKET_COUNT_24;
         int remainingBytes = packedVertices20B != null ? packedVertices20B.remaining() : 0;
         if (remainingBytes % VERTEX_BYTES != 0) {
             throw new IllegalArgumentException(
@@ -906,23 +928,29 @@ public final class VesselChunkRenderDriver {
         int totalVertices = remainingBytes / VERTEX_BYTES;
         int maxBucketQuads = 0;
         int nonEmptyBucketMask = 0;
-        for (int b = 0; b < BUCKET_COUNT; b++) {
-            int first = bucketFirstVertex[b];
-            int count = bucketVertexCount[b];
-            if (first < 0 || count < 0 || (count & (VERTS_PER_QUAD - 1)) != 0) {
-                throw new IllegalArgumentException(
-                        "Invalid bucket[" + b + "] range: first=" + first + " count=" + count);
-            }
-            if ((long) first + count > totalVertices) {
-                throw new IllegalArgumentException(
-                        "Bucket[" + b + "] exceeds vertex buffer: first=" + first
-                                + " count=" + count + " totalVertices=" + totalVertices);
-            }
-            if (count > 0) {
-                nonEmptyBucketMask |= (1 << b);
-                int quads = count >>> 2;
-                if (quads > maxBucketQuads) {
-                    maxBucketQuads = quads;
+        int srcPerPass = legacy24 ? FACE_COUNT : BUCKETS_PER_PASS;
+        for (int p = 0; p < PASS_COUNT; p++) {
+            int srcBase = p * srcPerPass;
+            int dstBase = p * BUCKETS_PER_PASS;
+            for (int f = 0; f < srcPerPass; f++) {
+                int sb = srcBase + f;
+                int first = bucketFirstVertex[sb];
+                int count = bucketVertexCount[sb];
+                if (first < 0 || count < 0 || (count & (VERTS_PER_QUAD - 1)) != 0) {
+                    throw new IllegalArgumentException(
+                            "Invalid bucket[" + sb + "] range: first=" + first + " count=" + count);
+                }
+                if ((long) first + count > totalVertices) {
+                    throw new IllegalArgumentException(
+                            "Bucket[" + sb + "] exceeds vertex buffer: first=" + first
+                                    + " count=" + count + " totalVertices=" + totalVertices);
+                }
+                if (count > 0) {
+                    nonEmptyBucketMask |= (1 << (dstBase + f));
+                    int quads = count >>> 2;
+                    if (quads > maxBucketQuads) {
+                        maxBucketQuads = quads;
+                    }
                 }
             }
         }
@@ -1087,8 +1115,7 @@ public final class VesselChunkRenderDriver {
             entry.vertexCount = totalVertices;
             entry.caveVisMask36 = maskedCave;
             entry.nonEmptyBucketMask = nonEmptyBucketMask;
-            System.arraycopy(bucketFirstVertex, 0, entry.bucketFirstVertex, 0, BUCKET_COUNT);
-            System.arraycopy(bucketVertexCount, 0, entry.bucketVertexCount, 0, BUCKET_COUNT);
+            copyBucketsToEntry(bucketFirstVertex, bucketVertexCount, legacy24, entry);
 
             state.sectionGenerations.put(secKey, generation);
             state.unloadedSectionGenerations.remove(secKey);
@@ -1556,7 +1583,7 @@ public final class VesselChunkRenderDriver {
         int camSy = finiteCam ? floorDiv16(camY) : 0;
         int camSz = finiteCam ? floorDiv16(camZ) : 0;
         boolean descending = (pass == PASS_TRANSLUCENT);
-        int passBucketBase = pass * FACE_COUNT;
+        int passBucketBase = pass * BUCKETS_PER_PASS;
 
         // Level 1: per-region coarse camera-relative frustum cull.
         int visRegionCount = 0;
@@ -1774,7 +1801,7 @@ public final class VesselChunkRenderDriver {
                     if (useMdi) {
                         indirectBuf.clear();
                     }
-                    int passMask = 0x3F << passBucketBase;
+                    int passMask = ALL_BUCKET_FACE_MASK << passBucketBase;
                     for (int s = 0; s < visSecCount; s++) {
                         SectionEntry sec = scratchVisSections[s];
                         if ((sec.nonEmptyBucketMask & passMask) == 0) {
@@ -1782,8 +1809,8 @@ public final class VesselChunkRenderDriver {
                         }
                         int visibleFaces = (backfaceCullingEnabled && finiteCam)
                                 ? computeVisibleFaceMask(sec.sx, sec.sy, sec.sz, camSx, camSy, camSz)
-                                : 0x3F;
-                        for (int face = 0; face < FACE_COUNT; face++) {
+                                : ALL_BUCKET_FACE_MASK;
+                        for (int face = 0; face < BUCKETS_PER_PASS; face++) {
                             int b = passBucketBase + face;
                             int vCount = sec.bucketVertexCount[b];
                             if (vCount == 0) {
@@ -1981,8 +2008,25 @@ public final class VesselChunkRenderDriver {
         }
     }
 
+    private static void copyBucketsToEntry(
+            int[] srcFirst, int[] srcCount, boolean legacy24, SectionEntry entry) {
+        if (!legacy24) {
+            System.arraycopy(srcFirst, 0, entry.bucketFirstVertex, 0, BUCKET_COUNT);
+            System.arraycopy(srcCount, 0, entry.bucketVertexCount, 0, BUCKET_COUNT);
+            return;
+        }
+        for (int p = 0; p < PASS_COUNT; p++) {
+            int srcBase = p * FACE_COUNT;
+            int dstBase = p * BUCKETS_PER_PASS;
+            System.arraycopy(srcFirst, srcBase, entry.bucketFirstVertex, dstBase, FACE_COUNT);
+            System.arraycopy(srcCount, srcBase, entry.bucketVertexCount, dstBase, FACE_COUNT);
+            entry.bucketFirstVertex[dstBase + FACE_UNASSIGNED] = 0;
+            entry.bucketVertexCount[dstBase + FACE_UNASSIGNED] = 0;
+        }
+    }
+
     private static int computeVisibleFaceMask(int sx, int sy, int sz, int camSx, int camSy, int camSz) {
-        int mask = 0;
+        int mask = FACE_BIT_UNASSIGNED;
         if (camSy <= sy) mask |= (1 << FACE_DOWN);
         if (camSy >= sy) mask |= (1 << FACE_UP);
         if (camSz <= sz) mask |= (1 << FACE_NORTH);
