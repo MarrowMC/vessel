@@ -983,10 +983,12 @@ public final class VesselSuite implements AutoCloseable {
             LightBridgeBinding binding = lightBridgeBinding;
             if (binding != null && binding.matchesReceiver(engine)) {
                 try {
-                    return binding.bridge.runLightUpdates(engine);
+                    // LevelLightEngine.checkBlock is a notification hook, so vanilla also enqueues
+                    // every dirty block. Drain the bound bridge, then return FAIL_OPEN so vanilla
+                    // drains its own queue until a delegate above returns >= 0 to own all work.
+                    binding.bridge.runLightUpdates(engine);
                 } catch (Throwable t) {
                     recordFailure("runLightUpdates", "LevelLightEngineBridge", t);
-                    return LevelLightEngineBridge.FAIL_OPEN;
                 }
             }
             return LevelLightEngineBridge.FAIL_OPEN;
@@ -2633,9 +2635,12 @@ public final class VesselSuite implements AutoCloseable {
      * {@link VesselRuntime.HotLoopGateAdapter#onCheckLightBlock} forward to {@code bridge} only
      * when {@code vanillaLightEngine} is non-null and identical ({@code ==}) to the callback
      * receiver; all other receivers (including {@code null} or another world's
-     * {@code LevelLightEngine} of the same class) fail open without modifying {@code bridge}. The
-     * receiver is held via a {@link WeakReference} so a retired instance is not pinned if a caller
-     * forgets to detach it.
+     * {@code LevelLightEngine} of the same class) fail open without modifying {@code bridge}.
+     * Because {@code LevelLightEngine.checkBlock} is a notification hook and vanilla also enqueues
+     * the dirty block, {@code runLightUpdates} drains the matching {@code bridge} and still returns
+     * {@link LevelLightEngineBridge#FAIL_OPEN} so vanilla drains its own queue unless a
+     * {@link #hotLoopGateDelegate()} returns a non-negative count. The receiver is held via a
+     * {@link WeakReference} so a retired instance is not pinned if a caller forgets to detach it.
      *
      * <p>Cleared automatically on shutdown, published startup rollback, and {@link #resetForTest()}
      * without closing the caller-owned bridge.

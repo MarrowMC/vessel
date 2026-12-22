@@ -114,6 +114,7 @@ public final class VesselSuiteTest {
             testHotLoopGateAdapterDelegationAndFailOpen();
             testLightmapRenderStateGate();
             testLightBridgeReceiverIdentityIsolation();
+            testLightBridgeDrainsAndFailsOpenWithoutDelegate();
             testDelayedUnloadFromPriorLifecycleDoesNotTouchNewLightEngine();
             testUnloadAfterMatchReleasePreservesReattachedBridgeQueue();
             testServerTickBridgeDirectFallbackAndIsolation();
@@ -5602,8 +5603,12 @@ public final class VesselSuiteTest {
             // Unloading an unrelated dimension must preserve dim 0 pending light updates.
             suite.onWorldUnload(1);
             checkEq(1, lightBridge.pendingCount(), "onWorldUnload(1) preserved dim 0 light bridge queue");
+            long handledBefore = lightBridge.handledUpdates();
             int lightHandled = VesselRuntime.runLightUpdates(fakeLle);
-            check(lightHandled >= 1, "runLightUpdates drained through LevelLightEngineBridge");
+            checkEq(Integer.valueOf(LevelLightEngineBridge.FAIL_OPEN), Integer.valueOf(lightHandled),
+                "runLightUpdates fails open to vanilla after draining LevelLightEngineBridge");
+            checkEq(Long.valueOf(handledBefore + 1L), Long.valueOf(lightBridge.handledUpdates()),
+                "runLightUpdates drained queued update through LevelLightEngineBridge");
             checkEq(0, lightBridge.pendingCount(), "light bridge queue empty after runLightUpdates");
             check(VesselRuntime.onHudRenderHead(new Object(), null) && partialHudCalls.get() == 1,
                 "partial delegate onHudRenderHead still active alongside light bridge");
@@ -5640,8 +5645,14 @@ public final class VesselSuiteTest {
             checkEq(Integer.valueOf(9), Integer.valueOf(VesselRuntime.runLightUpdates(fakeLle)),
                 "delegate runLightUpdates >= 0 overrides light bridge");
             delegateLightReturn.set(-1);
-            checkEq(Integer.valueOf(0), Integer.valueOf(VesselRuntime.runLightUpdates(fakeLle)),
-                "delegate runLightUpdates -1 falls through to light bridge");
+            check(lightBridge.checkBlock(fakeLle, fakePos), "queued block for delegate fallthrough check");
+            long handledBeforeFallthrough = lightBridge.handledUpdates();
+            checkEq(Integer.valueOf(LevelLightEngineBridge.FAIL_OPEN),
+                Integer.valueOf(VesselRuntime.runLightUpdates(fakeLle)),
+                "delegate runLightUpdates -1 falls through to light bridge and fails open to vanilla");
+            checkEq(0, lightBridge.pendingCount(), "delegate -1 fallthrough drained light bridge");
+            checkEq(Long.valueOf(handledBeforeFallthrough + 1L), Long.valueOf(lightBridge.handledUpdates()),
+                "delegate -1 fallthrough processed queued light update");
             VesselRuntime.onCheckLightBlock(fakeLle, fakePos);
             checkEq(1, checkLightCalls.get(), "delegate onCheckLightBlock called");
             VesselRuntime.onBufferSourceEndBatch("src");
@@ -5935,14 +5946,23 @@ public final class VesselSuiteTest {
                 "null receiver runLightUpdates returns FAIL_OPEN");
             checkEq(1, bridge.pendingCount(), "foreign runLightUpdates did not drain world A queue");
 
-            // Draining world A processes only A's coordinate and does not trigger false vanillaPending.
-            checkEq(Integer.valueOf(1), Integer.valueOf(VesselRuntime.runLightUpdates(lleA)),
+            // Draining world A processes only A's coordinate, does not trigger false
+            // vanillaPending, and returns FAIL_OPEN so vanilla also drains its own queue.
+            checkEq(Integer.valueOf(LevelLightEngineBridge.FAIL_OPEN),
+                Integer.valueOf(VesselRuntime.runLightUpdates(lleA)),
+                "world A runLightUpdates returns FAIL_OPEN after draining bridge");
+            checkEq(Long.valueOf(1L), Long.valueOf(bridge.handledUpdates()),
                 "world A runLightUpdates drained 1 update");
             checkEq(0, bridge.pendingCount(), "world A queue empty after drain");
             check(storeA.getLightArray(false, 0, 4, 0) != null, "world A store updated at posA");
             check(storeA.getLightArray(false, 1, 4, 1) == null, "world A store still untouched at posB");
-            checkEq(Integer.valueOf(0), Integer.valueOf(VesselRuntime.runLightUpdates(lleA)),
-                "world A steady runLightUpdates returns 0 (no stale vanillaPending from B)");
+            checkEq(Integer.valueOf(LevelLightEngineBridge.FAIL_OPEN),
+                Integer.valueOf(VesselRuntime.runLightUpdates(lleA)),
+                "world A steady runLightUpdates returns FAIL_OPEN for vanilla");
+            checkEq(Long.valueOf(1L), Long.valueOf(bridge.handledUpdates()),
+                "world A steady runLightUpdates executed no extra updates");
+            checkEq(Long.valueOf(0L), Long.valueOf(bridge.failOpenCount()),
+                "world A steady runLightUpdates recorded no stale vanillaPending from B");
 
             // Match uses reference identity (==), not equals().
             AlwaysEqualReceiver eqA = new AlwaysEqualReceiver();
@@ -5968,6 +5988,82 @@ public final class VesselSuiteTest {
         } finally {
             bridge.close();
             suite.resetForTest();
+        }
+    }
+
+    private static void testLightBridgeDrainsAndFailsOpenWithoutDelegate() {
+        resetGlobals();
+        final VesselSuite suite = newTestSuite(1, "lb-fo");
+        final LevelLightEngineBridge bridge = bindSyntheticLightBridge();
+        try {
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for light bridge fail-open test");
+            check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_BALANCED),
+                "apply balanced for light bridge fail-open test");
+            check(suite.hotLoopGateDelegate() == null, "no delegate installed initially");
+
+            VesselLightSimTest.FakeLevelLightEngine fakeLle = new VesselLightSimTest.FakeLevelLightEngine();
+            VesselLightSimTest.FakeBlockPos fakePos = new VesselLightSimTest.FakeBlockPos(8, 64, 8);
+            SimpleLightStore store = new SimpleLightStore();
+            store.setEmission(8, 64, 8, 14);
+            bridge.attach(suite.lightEngine(), store);
+            suite.setLevelLightEngineBridge(bridge, fakeLle);
+
+            // checkBlock is a notification hook, so vanilla also enqueues the position.
+            // With no delegate installed, runLightUpdates drains the bridge and returns FAIL_OPEN
+            // on both the draining call and a subsequent steady-state call.
+            VesselRuntime.onCheckLightBlock(fakeLle, fakePos);
+            checkEq(1, bridge.pendingCount(), "checkBlock queued position on bound bridge");
+            checkEq(Integer.valueOf(LevelLightEngineBridge.FAIL_OPEN),
+                Integer.valueOf(VesselRuntime.runLightUpdates(fakeLle)),
+                "no-delegate runLightUpdates returns FAIL_OPEN on draining call");
+            checkEq(0, bridge.pendingCount(), "no-delegate runLightUpdates drained bridge queue");
+            checkEq(Long.valueOf(1L), Long.valueOf(bridge.handledUpdates()),
+                "no-delegate runLightUpdates executed queued bridge update");
+            checkEq(Long.valueOf(0L), Long.valueOf(bridge.failOpenCount()),
+                "no-delegate draining call did not increment bridge failOpenCount");
+            check(store.getLightArray(false, 0, 4, 0) != null,
+                "no-delegate runLightUpdates propagated light into store");
+
+            checkEq(Integer.valueOf(LevelLightEngineBridge.FAIL_OPEN),
+                Integer.valueOf(VesselRuntime.runLightUpdates(fakeLle)),
+                "no-delegate steady-state runLightUpdates still returns FAIL_OPEN");
+            checkEq(Long.valueOf(1L), Long.valueOf(bridge.handledUpdates()),
+                "no-delegate steady-state runLightUpdates processed no extra updates");
+            checkEq(Long.valueOf(0L), Long.valueOf(bridge.failOpenCount()),
+                "no-delegate steady-state call did not increment bridge failOpenCount");
+
+            // An explicit delegate returning >= 0 (including 0) still short-circuits vanilla and bridge.
+            final AtomicInteger delegateResult = new AtomicInteger(0);
+            suite.setHotLoopGateDelegate(new VesselRuntime.HotLoopGateAdapter() {
+                @Override
+                public int runLightUpdates(Object engine) {
+                    return delegateResult.get();
+                }
+            });
+            VesselRuntime.onCheckLightBlock(fakeLle, fakePos);
+            checkEq(1, bridge.pendingCount(), "re-queued position before delegate short-circuit");
+            checkEq(Integer.valueOf(0), Integer.valueOf(VesselRuntime.runLightUpdates(fakeLle)),
+                "explicit delegate returning 0 short-circuits");
+            checkEq(1, bridge.pendingCount(), "delegate 0 left bridge queue untouched");
+            delegateResult.set(4);
+            checkEq(Integer.valueOf(4), Integer.valueOf(VesselRuntime.runLightUpdates(fakeLle)),
+                "explicit delegate returning positive count short-circuits");
+            checkEq(1, bridge.pendingCount(), "delegate positive count left bridge queue untouched");
+            checkEq(Long.valueOf(1L), Long.valueOf(bridge.handledUpdates()),
+                "short-circuiting delegate did not execute bridge updates");
+
+            // Returning a negative count from the delegate drains the bridge and returns FAIL_OPEN.
+            delegateResult.set(LevelLightEngineBridge.FAIL_OPEN);
+            checkEq(Integer.valueOf(LevelLightEngineBridge.FAIL_OPEN),
+                Integer.valueOf(VesselRuntime.runLightUpdates(fakeLle)),
+                "delegate returning FAIL_OPEN falls through and returns FAIL_OPEN");
+            checkEq(0, bridge.pendingCount(), "delegate FAIL_OPEN fallthrough drained bridge");
+            checkEq(Long.valueOf(2L), Long.valueOf(bridge.handledUpdates()),
+                "delegate FAIL_OPEN fallthrough executed queued bridge update");
+        } finally {
+            bridge.close();
+            suite.resetForTest();
+            resetGlobals();
         }
     }
 
@@ -6173,7 +6269,11 @@ public final class VesselSuiteTest {
         check(suite.lightEngine(dim) == newEngine, label + " new engine retained");
         check(newEngine.cachedQueueCapacity() > 0, label + " new engine still active");
         checkEq(80, newEngine.getHeightmapValue(newStore, 0, 0, 0, 0), label + " new engine heightmap intact");
-        checkEq(Integer.valueOf(1), Integer.valueOf(VesselRuntime.runLightUpdates(newLle)),
+        long handledBefore = bridge.handledUpdates();
+        checkEq(Integer.valueOf(LevelLightEngineBridge.FAIL_OPEN),
+            Integer.valueOf(VesselRuntime.runLightUpdates(newLle)),
+            label + " runLightUpdates returns FAIL_OPEN after draining new update");
+        checkEq(Long.valueOf(handledBefore + 1L), Long.valueOf(bridge.handledUpdates()),
             label + " new update drained after old unload completed");
         check(newStore.getLightArray(false, 0, 4, 0) != null, label + " new store updated");
         checkEq(0, bridge.pendingCount(), label + " new queue empty after drain");
