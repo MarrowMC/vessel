@@ -29,6 +29,7 @@ test "dynamicfps_hooks_v2_zero_arg_under_sim_host_v2" {
     })
     let active_in: bool = provide { marrow.SimHostV2(sim) } { on_input() }
     assert active_in
+    assert provide { marrow.SimHostV2(sim) } { on_shutdown() }
 }
 
 test "dynamicfps_hooks_v2_holder_persists_state_across_calls" {
@@ -70,4 +71,74 @@ test "dynamicfps_hooks_v2_holder_persists_state_across_calls" {
 
     assert provide { marrow.SimHostV2(sim) } { h.on_shutdown() }
     assert !peer.snapshot().initialized
+}
+
+test "dynamicfps_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.time_ns = 1_000_000u64
+        s.pointer_x = 10.0f32
+        s.pointer_y = 20.0f32
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        let h1: u64 = marrow.Core.state_handle_get()
+        assert h1 != 0u64
+        assert live_generation() == 1u64
+        assert live_enabled()
+        assert on_frame_begin()
+        assert !on_input()
+        assert marrow.Core.state_handle_get() == h1
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.pointer_x = 55.0f32
+        s.time_ns = 5_000_000u64
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert on_input()
+        assert on_frame_begin()
+        if live_snapshot() is .Some(snap) {
+            assert snap.initialized
+            assert snap.frames_rendered == 2u64
+            assert snap.activity_events == 1u64
+        } else {
+            assert false
+        }
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert("vessel.dynamic_fps", "off")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let h_before: u64 = marrow.Core.state_handle_get()
+        assert on_config_reload() == NO_FRAME_RATE_LIMIT
+        assert live_generation() == 2u64
+        assert !live_enabled()
+        if live_snapshot() is .Some(snap) {
+            assert snap.reloads == 1u64
+        } else {
+            assert false
+        }
+        assert on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_generation() == 0u64
+        assert !std.hot.try_box_drop<DynamicFpsLiveBox>(h_before)
+        assert on_shutdown()
+
+        let foreign_h: u64 = match std.hot.try_box_new_shared<u64>(99u64) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                0u64
+            }
+        }
+        marrow.Core.state_handle_set(foreign_h)
+        assert live_snapshot().is_none()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert std.hot.try_box_into_inner<u64>(foreign_h) == .Some(99u64)
+    }
 }

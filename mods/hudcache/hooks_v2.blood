@@ -5,11 +5,10 @@ namespace hudcache
 // Declared manifest capabilities: `[.Render, .Hud]` (grants `marrow.Core`, `marrow.UiV2`, `marrow.GpuV2`).
 // Declared manifest hooks: `[.Init, .Shutdown, .Resize, .Hud2d]`.
 //
-// Blood 0.0.12 forbids module-scoped mutable globals (`static`, top-level `let`,
-// and interior-mutable `const`) and `manifest.emit_fused_bmod_shim` provides no
-// per-mod state slot across 0-arg calls. `HudCacheV2Holder` persists state across
-// calls for host drivers and `marrow.SimHostV2` tests, while the 0-arg `on_*()`
-// entrypoints execute `HudCacheCompositor` cache evaluation against live v2 services.
+// `HudCacheV2Holder` persists state for explicit host drivers and `SimHostV2`
+// tests. The 0-arg `on_*()` entrypoints persist `HudCacheV2State` in a type- and
+// generation-tagged `std.hot` shared box anchored via `marrow.Core.state_handle_get`
+// and `state_handle_set` (zero `.WorldWrite` required).
 
 /// Return code from `on_hud_2d` matching `HudCacheAction.RedrawIntoFbo`.
 pub const HUD_ACTION_REDRAW: u8 = 1u8
@@ -240,30 +239,341 @@ pub fn HudCacheV2Holder.on_hud_2d(h: HudCacheV2Holder) -> u8 needs { marrow.Core
     }
 }
 
+/// Distinct 64-bit type-integrity tag (`VSHUDC01`) guarding `HudCacheLiveBox` in `std.hot`.
+pub const HUDCACHE_LIVE_BOX_TAG: u64 = 0x5653_4855_4443_3031u64
+
+priv struct HudCacheLiveBox {
+    pub tag: u64
+    pub generation: u64
+    pub enabled: bool
+    pub state: HudCacheV2State
+}
+
+priv enum HudCacheLiveClaim {
+    Ready { handle: u64, persisted: bool, fresh: bool, slot: HudCacheLiveBox },
+    Busy,
+    Missing,
+}
+
+priv fn hck_next_gen(gen: u64) -> u64 {
+    if gen == std.u64.MAX {
+        1u64
+    } else {
+        gen + 1u64
+    }
+}
+
+priv fn hck_eq_ascii_lower(a: str, lower_b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = lower_b
+    if ba.len() != bb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ba.len() {
+        let ca: u8 = ba[i]
+        let la: u8 = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        if la != bb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn hck_cfg_opt_bool(key: str) -> Option<bool> needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str(key, "")
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if hck_eq_ascii_lower(trimmed, "true")
+        || hck_eq_ascii_lower(trimmed, "1")
+        || hck_eq_ascii_lower(trimmed, "yes")
+        || hck_eq_ascii_lower(trimmed, "on")
+    {
+        return .Some(true)
+    }
+    if hck_eq_ascii_lower(trimmed, "false")
+        || hck_eq_ascii_lower(trimmed, "0")
+        || hck_eq_ascii_lower(trimmed, "no")
+        || hck_eq_ascii_lower(trimmed, "off")
+    {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn hck_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
+    match hck_cfg_opt_bool(key) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+priv fn hck_cfg_opt_u64(key: str) -> Option<u64> needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str(key, "")
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn hck_fresh_box(gen: u64) -> HudCacheLiveBox {
+    HudCacheLiveBox {
+        tag: HUDCACHE_LIVE_BOX_TAG,
+        generation: gen,
+        enabled: true,
+        state: HudCacheV2State.new(),
+    }
+}
+
+priv fn hck_try_claim_existing() -> HudCacheLiveClaim needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
+        return .Missing
+    }
+    match std.hot.try_box_claim<HudCacheLiveBox>(h) {
+        .Claimed { value } => {
+            if value.tag == HUDCACHE_LIVE_BOX_TAG {
+                .Ready { handle: h, persisted: true, fresh: false, slot: move value }
+            } else {
+                let _: Option<HudCacheLiveBox> = std.hot.try_box_put<HudCacheLiveBox>(h, move value)
+                let _: bool = std.hot.try_box_drop<HudCacheLiveBox>(h)
+                marrow.Core.state_handle_set(0u64)
+                .Missing
+            }
+        }
+        .Busy => .Busy,
+        .Invalid => {
+            marrow.Core.state_handle_set(0u64)
+            .Missing
+        }
+    }
+}
+
+priv fn hck_acquire_live_box(load_cfg: bool) -> HudCacheLiveClaim needs { marrow.Core } {
+    match hck_try_claim_existing() {
+        .Ready { handle, persisted, fresh, slot } => {
+            return .Ready { handle, persisted, fresh, slot: move slot }
+        }
+        .Busy => return .Busy,
+        .Missing => {},
+    }
+    let initial: HudCacheLiveBox = hck_fresh_box(1u64)
+    if load_cfg {
+        initial.enabled = hck_apply_cfg(mut initial.state)
+    }
+    let new_h: u64 = match std.hot.try_box_new_shared<HudCacheLiveBox>(move initial) {
+        .Ok(val) => val,
+        .Err(err_box) => {
+            return .Ready { handle: 0u64, persisted: false, fresh: true, slot: move err_box }
+        }
+    }
+    marrow.Core.state_handle_set(new_h)
+    if marrow.Core.state_handle_get() != new_h {
+        let fallback: HudCacheLiveBox = std.hot.try_box_into_inner<HudCacheLiveBox>(new_h) ?? hck_fresh_box(1u64)
+        return .Ready { handle: 0u64, persisted: false, fresh: true, slot: move fallback }
+    }
+    match std.hot.try_box_claim<HudCacheLiveBox>(new_h) {
+        .Claimed { value } => .Ready { handle: new_h, persisted: true, fresh: true, slot: move value },
+        .Busy => .Busy,
+        .Invalid => .Ready { handle: 0u64, persisted: false, fresh: true, slot: hck_fresh_box(1u64) },
+    }
+}
+
+priv fn hck_release_live_box(handle: u64, persisted: bool, move slot: HudCacheLiveBox) {
+    if persisted && handle != 0u64 {
+        let _: Option<HudCacheLiveBox> = std.hot.try_box_put<HudCacheLiveBox>(handle, move slot)
+    }
+}
+
+priv fn hck_drop_claimed_box(handle: u64, persisted: bool, move slot: HudCacheLiveBox) needs { marrow.Core } {
+    if persisted && handle != 0u64 {
+        let _: Option<HudCacheLiveBox> = std.hot.try_box_put<HudCacheLiveBox>(handle, move slot)
+        let _: bool = std.hot.try_box_drop<HudCacheLiveBox>(handle)
+        marrow.Core.state_handle_set(0u64)
+    }
+}
+
+/// Returns a read-only `HudCacheV2Snapshot` of the anchored resident `std.hot` state box,
+/// or `.None` when uninitialized, invalid, or currently claimed elsewhere.
+pub fn live_snapshot() -> Option<HudCacheV2Snapshot> needs { marrow.Core } {
+    match hck_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let snap: HudCacheV2Snapshot = slot.state.snapshot()
+            hck_release_live_box(handle, persisted, move slot)
+            .Some(snap)
+        }
+        .Busy => .None,
+        .Missing => .None,
+    }
+}
+
+/// Returns the monotonic generation counter of the anchored resident `std.hot` box,
+/// or `0` when no valid box is anchored or it is currently claimed elsewhere.
+pub fn live_generation() -> u64 needs { marrow.Core } {
+    match hck_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let gen: u64 = slot.generation
+            hck_release_live_box(handle, persisted, move slot)
+            gen
+        }
+        .Busy => 0u64,
+        .Missing => 0u64,
+    }
+}
+
+/// Returns `true` when a valid resident `std.hot` box is anchored and enabled by config.
+pub fn live_enabled() -> bool needs { marrow.Core } {
+    match hck_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let on: bool = slot.enabled
+            hck_release_live_box(handle, persisted, move slot)
+            on
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+priv fn hck_apply_cfg(mut st: HudCacheV2State) -> bool needs { marrow.Core } {
+    let master_on: bool = hck_cfg_bool("vessel.enabled", true)
+    let mod_on: bool = match hck_cfg_opt_bool("hudcache.enabled") {
+        .Some(v) => v,
+        .None => hck_cfg_bool("vessel.hud_cache", true),
+    }
+    let enabled: bool = master_on && mod_on
+    let hz_opt: Option<u64> = match hck_cfg_opt_u64("hudcache.refresh_hz") {
+        .Some(v) => .Some(v),
+        .None => hck_cfg_opt_u64("vessel.hud_hz"),
+    }
+    let hz: u32 = match hz_opt {
+        .Some(raw_hz) => {
+            let lo: u64 = MIN_REFRESH_HZ.to_u64()
+            let hi: u64 = MAX_REFRESH_HZ.to_u64()
+            if raw_hz < lo {
+                MIN_REFRESH_HZ
+            } else if raw_hz > hi {
+                MAX_REFRESH_HZ
+            } else {
+                raw_hz.to_u32()
+            }
+        }
+        .None => DEFAULT_REFRESH_HZ,
+    }
+    st.compositor.state.set_refresh_hz(hz)
+    st.compositor.state.bypass_when_screen_open = hck_cfg_bool("hudcache.bypass_when_screen_open", true)
+    st.compositor.state.bypass_when_debug_open = hck_cfg_bool("hudcache.bypass_when_debug_open", false)
+    st.compositor.state.enable_batch_blit = hck_cfg_bool("hudcache.enable_batch_blit", true)
+    enabled
+}
+
 /// Standalone 0-argument `.Init` entrypoint for fused `.bmod` dispatch.
 pub fn on_init() -> bool needs { marrow.Core, marrow.UiV2 } {
-    let h: HudCacheV2Holder = HudCacheV2Holder.new()
-    defer h.release()
-    h.on_init()
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+    let w: u32 = clamp_viewport_dim(vw)
+    let hh: u32 = clamp_viewport_dim(vh)
+    match hck_acquire_live_box(false) {
+        .Ready { handle, persisted, fresh, slot } => {
+            let box_val: HudCacheLiveBox = move slot
+            if !fresh {
+                box_val.generation = hck_next_gen(box_val.generation)
+            }
+            let ok: bool = box_val.state.apply_init(now_ns, w, hh)
+            box_val.enabled = hck_apply_cfg(mut box_val.state)
+            hck_release_live_box(handle, persisted, move box_val)
+            marrow.Core.log(marrow.LogLevel.Info, "hudcache: initialized compositor")
+            ok
+        }
+        .Busy => false,
+        .Missing => false,
+    }
 }
 
 /// Standalone 0-argument `.Shutdown` entrypoint for fused `.bmod` dispatch.
 pub fn on_shutdown() -> bool needs { marrow.Core } {
-    let h: HudCacheV2Holder = HudCacheV2Holder.new()
-    defer h.release()
-    h.on_shutdown()
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    match hck_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: HudCacheLiveBox = move slot
+            let ok: bool = box_val.state.apply_shutdown(now_ns)
+            hck_drop_claimed_box(handle, persisted, move box_val)
+            ok
+        }
+        .Busy => false,
+        .Missing => true,
+    }
+}
+
+/// Standalone 0-argument config-reload entrypoint updating resident `HudCacheV2State` toggles.
+pub fn on_config_reload() -> bool needs { marrow.Core } {
+    match hck_acquire_live_box(false) {
+        .Ready { handle, persisted, fresh, slot } => {
+            let box_val: HudCacheLiveBox = move slot
+            if !fresh {
+                box_val.generation = hck_next_gen(box_val.generation)
+            }
+            box_val.enabled = hck_apply_cfg(mut box_val.state)
+            box_val.state.compositor.invalidate()
+            let on: bool = box_val.enabled
+            hck_release_live_box(handle, persisted, move box_val)
+            on
+        }
+        .Busy => false,
+        .Missing => false,
+    }
 }
 
 /// Standalone 0-argument `.Resize` entrypoint for fused `.bmod` dispatch.
 pub fn on_resize() -> u64 needs { marrow.Core, marrow.UiV2 } {
-    let h: HudCacheV2Holder = HudCacheV2Holder.new()
-    defer h.release()
-    h.on_resize()
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+    let w: u32 = clamp_viewport_dim(vw)
+    let hh: u32 = clamp_viewport_dim(vh)
+    match hck_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: HudCacheLiveBox = move slot
+            let area: u64 = box_val.state.apply_resize(now_ns, w, hh)
+            hck_release_live_box(handle, persisted, move box_val)
+            area
+        }
+        .Busy => w.to_u64() * hh.to_u64(),
+        .Missing => w.to_u64() * hh.to_u64(),
+    }
 }
 
 /// Standalone 0-argument `.Hud2d` entrypoint for fused `.bmod` dispatch.
 pub fn on_hud_2d() -> u8 needs { marrow.Core, marrow.UiV2 } {
-    let h: HudCacheV2Holder = HudCacheV2Holder.new()
-    defer h.release()
-    h.on_hud_2d()
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    let tick: u64 = marrow.Core.tick()
+    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+    let w: u32 = clamp_viewport_dim(vw)
+    let hh: u32 = clamp_viewport_dim(vh)
+    match hck_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: HudCacheLiveBox = move slot
+            let code: u8 = if box_val.enabled {
+                box_val.state.apply_hud_2d(now_ns, w, hh, tick)
+            } else {
+                box_val.state.last_time_ns = now_ns
+                box_val.state.last_w = w
+                box_val.state.last_h = hh
+                box_val.state.last_action = HUD_ACTION_BYPASS
+                box_val.state.frames_evaluated = std.u64.saturating_add(box_val.state.frames_evaluated, 1u64)
+                HUD_ACTION_BYPASS
+            }
+            hck_release_live_box(handle, persisted, move box_val)
+            code
+        }
+        .Busy => HUD_ACTION_BYPASS,
+        .Missing => HUD_ACTION_BYPASS,
+    }
 }

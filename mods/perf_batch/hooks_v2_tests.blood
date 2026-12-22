@@ -16,6 +16,7 @@ test "perf_batch_hooks_v2_zero_arg_under_sim_host_v2" {
     assert slot == 0u32
     assert bounds == 1u64
     assert fence >= 1u64
+    assert provide { marrow.SimHostV2(sim) } { on_shutdown() }
 }
 
 test "perf_batch_hooks_v2_holder_persists_state_across_calls" {
@@ -56,4 +57,48 @@ test "perf_batch_hooks_v2_holder_persists_state_across_calls" {
     assert snap.gl_invalidations == 2u64
     assert snap.last_viewport_w == 1920u32
     assert snap.last_viewport_h == 1080u32
+}
+
+test "perf_batch_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1920i32
+        s.viewport_h = 1080i32
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        let h1: u64 = marrow.Core.state_handle_get()
+        assert h1 != 0u64
+        assert live_generation() == 1u64
+        assert live_enabled()
+        assert on_frame_begin() == 0u32
+        assert on_hud_2d() == 1u64
+        assert on_frame_end() >= 1u64
+        if live_snapshot() is .Some(snap) {
+            assert snap.gl_invalidations == 3u64
+            assert snap.frames_completed == 1u64
+        } else {
+            assert false
+        }
+        assert on_frame_begin() == 1u32
+        assert on_frame_end() >= 2u64
+        assert marrow.Core.state_handle_get() == h1
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert("vessel.perf_batch", "false")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let h_before: u64 = marrow.Core.state_handle_get()
+        assert !on_config_reload()
+        assert live_generation() == 2u64
+        assert !live_enabled()
+        assert on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert !std.hot.try_box_drop<PerfBatchLiveBox>(h_before)
+        assert on_shutdown()
+    }
 }

@@ -30,6 +30,7 @@ test "hudcache_hooks_v2_zero_arg_under_sim_host_v2" {
     })
     let bypass: u8 = provide { marrow.SimHostV2(sim) } { on_hud_2d() }
     assert bypass == HUD_ACTION_BYPASS
+    assert provide { marrow.SimHostV2(sim) } { on_shutdown() }
 }
 
 test "hudcache_hooks_v2_holder_persists_state_across_calls" {
@@ -75,4 +76,49 @@ test "hudcache_hooks_v2_holder_persists_state_across_calls" {
 
     assert provide { marrow.SimHostV2(sim) } { h.on_shutdown() }
     assert !peer.snapshot().initialized
+}
+
+test "hudcache_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.time_ns = 10_000_000u64
+        s.frame = 50u64
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        let h1: u64 = marrow.Core.state_handle_get()
+        assert h1 != 0u64
+        assert live_generation() == 1u64
+        assert live_enabled()
+        assert on_hud_2d() == HUD_ACTION_REDRAW
+        assert on_hud_2d() == HUD_ACTION_BLIT
+        assert marrow.Core.state_handle_get() == h1
+        if live_snapshot() is .Some(snap) {
+            assert snap.cache_misses == 1u64
+            assert snap.cache_hits == 1u64
+        } else {
+            assert false
+        }
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert("vessel.hud_cache", "no")
+        s.config.insert("vessel.hud_hz", "60")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let h_before: u64 = marrow.Core.state_handle_get()
+        assert !on_config_reload()
+        assert live_generation() == 2u64
+        assert !live_enabled()
+        assert on_hud_2d() == HUD_ACTION_BYPASS
+        assert on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert !std.hot.try_box_drop<HudCacheLiveBox>(h_before)
+        assert on_shutdown()
+    }
 }

@@ -6,12 +6,10 @@ namespace perf_terrain
 // `marrow.GpuV2`, `marrow.WorldRead`, `marrow.DataV2`).
 // Declared manifest hooks: `[.FrameBegin, .ClientTick]`.
 //
-// Blood 0.0.12 forbids module-scoped mutable globals (`static`, top-level `let`,
-// and interior-mutable `const`) and `manifest.emit_fused_bmod_shim` provides no
-// per-mod state slot across 0-arg calls. `PerfTerrainV2Holder` persists state across
-// calls for host drivers and `marrow.SimHostV2` tests, while the 0-arg `on_*()`
-// entrypoints execute `SectionBuildQueue` and `section_visible_face_mask` logic
-// against live v2 services.
+// `PerfTerrainV2Holder` persists state for explicit host drivers and `SimHostV2`
+// tests. The 0-arg `on_*()` entrypoints persist `PerfTerrainV2State` in a type- and
+// generation-tagged `std.hot` shared box anchored via `marrow.Core.state_handle_get`
+// and `state_handle_set` (zero `.WorldWrite` required).
 
 priv const V2_QUEUE_CAP: u32 = 64u32
 priv const V2_DRAIN_SLOTS: u64 = 12u64
@@ -238,16 +236,292 @@ pub fn PerfTerrainV2Holder.on_client_tick(h: PerfTerrainV2Holder) -> u32 needs {
     }
 }
 
+/// Distinct 64-bit type-integrity tag (`VSPTER01`) guarding `PerfTerrainLiveBox` in `std.hot`.
+pub const PERF_TERRAIN_LIVE_BOX_TAG: u64 = 0x5653_5054_4552_3031u64
+
+priv struct PerfTerrainLiveBox {
+    pub tag: u64
+    pub generation: u64
+    pub enabled: bool
+    pub state: PerfTerrainV2State
+}
+
+priv enum PerfTerrainLiveClaim {
+    Ready { handle: u64, persisted: bool, fresh: bool, slot: PerfTerrainLiveBox },
+    Busy,
+    Missing,
+}
+
+priv fn prk_next_gen(gen: u64) -> u64 {
+    if gen == std.u64.MAX {
+        1u64
+    } else {
+        gen + 1u64
+    }
+}
+
+priv fn prk_eq_ascii_lower(a: str, lower_b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = lower_b
+    if ba.len() != bb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ba.len() {
+        let ca: u8 = ba[i]
+        let la: u8 = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        if la != bb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn prk_cfg_opt_bool(key: str) -> Option<bool> needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str(key, "")
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if prk_eq_ascii_lower(trimmed, "true")
+        || prk_eq_ascii_lower(trimmed, "1")
+        || prk_eq_ascii_lower(trimmed, "yes")
+        || prk_eq_ascii_lower(trimmed, "on")
+    {
+        return .Some(true)
+    }
+    if prk_eq_ascii_lower(trimmed, "false")
+        || prk_eq_ascii_lower(trimmed, "0")
+        || prk_eq_ascii_lower(trimmed, "no")
+        || prk_eq_ascii_lower(trimmed, "off")
+    {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn prk_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
+    match prk_cfg_opt_bool(key) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+priv fn prk_fresh_box(gen: u64) -> PerfTerrainLiveBox {
+    PerfTerrainLiveBox {
+        tag: PERF_TERRAIN_LIVE_BOX_TAG,
+        generation: gen,
+        enabled: true,
+        state: PerfTerrainV2State.new(),
+    }
+}
+
+priv fn prk_try_claim_existing() -> PerfTerrainLiveClaim needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
+        return .Missing
+    }
+    match std.hot.try_box_claim<PerfTerrainLiveBox>(h) {
+        .Claimed { value } => {
+            if value.tag == PERF_TERRAIN_LIVE_BOX_TAG {
+                .Ready { handle: h, persisted: true, fresh: false, slot: move value }
+            } else {
+                let _: Option<PerfTerrainLiveBox> = std.hot.try_box_put<PerfTerrainLiveBox>(h, move value)
+                let _: bool = std.hot.try_box_drop<PerfTerrainLiveBox>(h)
+                marrow.Core.state_handle_set(0u64)
+                .Missing
+            }
+        }
+        .Busy => .Busy,
+        .Invalid => {
+            marrow.Core.state_handle_set(0u64)
+            .Missing
+        }
+    }
+}
+
+priv fn prk_acquire_live_box(load_cfg: bool) -> PerfTerrainLiveClaim needs { marrow.Core } {
+    match prk_try_claim_existing() {
+        .Ready { handle, persisted, fresh, slot } => {
+            return .Ready { handle, persisted, fresh, slot: move slot }
+        }
+        .Busy => return .Busy,
+        .Missing => {},
+    }
+    let initial: PerfTerrainLiveBox = prk_fresh_box(1u64)
+    if load_cfg {
+        initial.enabled = prk_apply_cfg(mut initial.state)
+    }
+    let new_h: u64 = match std.hot.try_box_new_shared<PerfTerrainLiveBox>(move initial) {
+        .Ok(val) => val,
+        .Err(err_box) => {
+            return .Ready { handle: 0u64, persisted: false, fresh: true, slot: move err_box }
+        }
+    }
+    marrow.Core.state_handle_set(new_h)
+    if marrow.Core.state_handle_get() != new_h {
+        let fallback: PerfTerrainLiveBox = std.hot.try_box_into_inner<PerfTerrainLiveBox>(new_h) ?? prk_fresh_box(1u64)
+        return .Ready { handle: 0u64, persisted: false, fresh: true, slot: move fallback }
+    }
+    match std.hot.try_box_claim<PerfTerrainLiveBox>(new_h) {
+        .Claimed { value } => .Ready { handle: new_h, persisted: true, fresh: true, slot: move value },
+        .Busy => .Busy,
+        .Invalid => .Ready { handle: 0u64, persisted: false, fresh: true, slot: prk_fresh_box(1u64) },
+    }
+}
+
+priv fn prk_release_live_box(handle: u64, persisted: bool, move slot: PerfTerrainLiveBox) {
+    if persisted && handle != 0u64 {
+        let _: Option<PerfTerrainLiveBox> = std.hot.try_box_put<PerfTerrainLiveBox>(handle, move slot)
+    }
+}
+
+priv fn prk_drop_claimed_box(handle: u64, persisted: bool, move slot: PerfTerrainLiveBox) needs { marrow.Core } {
+    if persisted && handle != 0u64 {
+        let _: Option<PerfTerrainLiveBox> = std.hot.try_box_put<PerfTerrainLiveBox>(handle, move slot)
+        let _: bool = std.hot.try_box_drop<PerfTerrainLiveBox>(handle)
+        marrow.Core.state_handle_set(0u64)
+    }
+}
+
+/// Returns a read-only `PerfTerrainV2Snapshot` of the anchored resident `std.hot` state box,
+/// or `.None` when uninitialized, invalid, or currently claimed elsewhere.
+pub fn live_snapshot() -> Option<PerfTerrainV2Snapshot> needs { marrow.Core } {
+    match prk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let snap: PerfTerrainV2Snapshot = slot.state.snapshot()
+            prk_release_live_box(handle, persisted, move slot)
+            .Some(snap)
+        }
+        .Busy => .None,
+        .Missing => .None,
+    }
+}
+
+/// Returns the monotonic generation counter of the anchored resident `std.hot` box,
+/// or `0` when no valid box is anchored or it is currently claimed elsewhere.
+pub fn live_generation() -> u64 needs { marrow.Core } {
+    match prk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let gen: u64 = slot.generation
+            prk_release_live_box(handle, persisted, move slot)
+            gen
+        }
+        .Busy => 0u64,
+        .Missing => 0u64,
+    }
+}
+
+/// Returns `true` when a valid resident `std.hot` box is anchored and enabled by config.
+pub fn live_enabled() -> bool needs { marrow.Core } {
+    match prk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let on: bool = slot.enabled
+            prk_release_live_box(handle, persisted, move slot)
+            on
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+priv fn prk_apply_cfg(mut st: PerfTerrainV2State) -> bool needs { marrow.Core } {
+    let _ = st.last_tick
+    let master_on: bool = prk_cfg_bool("vessel.enabled", true)
+    let mod_on: bool = match prk_cfg_opt_bool("perf_terrain.enabled") {
+        .Some(v) => v,
+        .None => prk_cfg_bool("vessel.terrain_region_arena", true),
+    }
+    master_on && mod_on
+}
+
+/// Standalone 0-argument init entrypoint anchoring resident `PerfTerrainV2State` in `std.hot`.
+pub fn on_init() -> bool needs { marrow.Core } {
+    match prk_acquire_live_box(false) {
+        .Ready { handle, persisted, fresh, slot } => {
+            let box_val: PerfTerrainLiveBox = move slot
+            if !fresh {
+                box_val.generation = prk_next_gen(box_val.generation)
+            }
+            box_val.state = PerfTerrainV2State.new()
+            box_val.enabled = prk_apply_cfg(mut box_val.state)
+            prk_release_live_box(handle, persisted, move box_val)
+            marrow.Core.log(marrow.LogLevel.Info, "perf_terrain: initialized resident state")
+            true
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+/// Standalone 0-argument shutdown entrypoint dropping the resident `std.hot` state box.
+pub fn on_shutdown() -> bool needs { marrow.Core } {
+    match prk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            prk_drop_claimed_box(handle, persisted, move slot)
+            true
+        }
+        .Busy => false,
+        .Missing => true,
+    }
+}
+
+/// Standalone 0-argument config-reload entrypoint updating resident `PerfTerrainV2State` toggles.
+pub fn on_config_reload() -> bool needs { marrow.Core } {
+    match prk_acquire_live_box(false) {
+        .Ready { handle, persisted, fresh, slot } => {
+            let box_val: PerfTerrainLiveBox = move slot
+            if !fresh {
+                box_val.generation = prk_next_gen(box_val.generation)
+            }
+            box_val.enabled = prk_apply_cfg(mut box_val.state)
+            let on: bool = box_val.enabled
+            prk_release_live_box(handle, persisted, move box_val)
+            on
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
 /// Standalone 0-argument `.FrameBegin` entrypoint for fused `.bmod` dispatch.
 pub fn on_frame_begin() -> u32 needs { marrow.Core, marrow.WorldRead } {
-    let h: PerfTerrainV2Holder = PerfTerrainV2Holder.new()
-    defer h.release()
-    h.on_frame_begin()
+    let tick: u64 = marrow.Core.tick()
+    match prk_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: PerfTerrainLiveBox = move slot
+            let out: u32 = if box_val.enabled {
+                let loaded: bool = marrow.WorldRead.is_loaded(V2_OVERWORLD_DIM, 0i32, 0i32)
+                box_val.state.apply_frame_begin(tick, loaded)
+            } else {
+                0u32
+            }
+            prk_release_live_box(handle, persisted, move box_val)
+            out
+        }
+        .Busy => 0u32,
+        .Missing => 0u32,
+    }
 }
 
 /// Standalone 0-argument `.ClientTick` entrypoint for fused `.bmod` dispatch.
 pub fn on_client_tick() -> u32 needs { marrow.Core, marrow.WorldRead } {
-    let h: PerfTerrainV2Holder = PerfTerrainV2Holder.new()
-    defer h.release()
-    h.on_client_tick()
+    let tick: u64 = marrow.Core.tick()
+    match prk_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: PerfTerrainLiveBox = move slot
+            let out: u32 = if box_val.enabled {
+                let mask: u32 = probe_origin_ring_mask()
+                let blk: u32 = marrow.WorldRead.get_block(V2_OVERWORLD_DIM, 0i32, 64i32, 0i32)
+                box_val.state.apply_client_tick(tick, mask, blk)
+            } else {
+                0u32
+            }
+            prk_release_live_box(handle, persisted, move box_val)
+            out
+        }
+        .Busy => 0u32,
+        .Missing => 0u32,
+    }
 }

@@ -7,12 +7,12 @@ namespace entitycull
 // `marrow.Save`, `marrow.DataV2`).
 // Declared manifest hooks: `[.FrameBegin, .ChunkLoad, .ChunkUnload, .BlockPlace, .BlockBreak]`.
 //
-// Blood 0.0.12 has no module-scoped mutable globals (`static`, top-level `let`,
-// and `OnceLock` do not exist). `EntityCullV2Holder` persists full `OpacityGrid`,
-// `CullCache`, and `AdaptiveCullCache` state across calls for host drivers and
-// `marrow.SimHostV2` tests, while the 0-arg `on_*()` entrypoints also persist
-// the monotonic `world_edit_gen` counter through `marrow.Save` (and never call
-// `marrow.WorldWrite`).
+// `EntityCullV2Holder` persists state for explicit host drivers and `SimHostV2`
+// tests. The 0-arg `on_*()` entrypoints persist full `EntityCullV2State`
+// (`OpacityGrid`, `CullCache`, `AdaptiveCullCache`) in a type- and
+// generation-tagged `std.hot` shared box anchored via `marrow.Core.state_handle_get`
+// and `state_handle_set`, while continuing to mirror `world_edit_gen` through
+// `marrow.Save` across reloads (and never calling `marrow.WorldWrite`).
 
 priv const V2_OVERWORLD_DIM: i32 = 0i32
 priv const V2_ORIGIN_SY: i32 = 4i32
@@ -327,37 +327,379 @@ pub fn EntityCullV2Holder.on_block_break(h: EntityCullV2Holder) -> u64 needs {
     next_gen
 }
 
+/// Distinct 64-bit type-integrity tag (`VSECUL01`) guarding `EntityCullLiveBox` in `std.hot`.
+pub const ENTITYCULL_LIVE_BOX_TAG: u64 = 0x5653_4543_554C_3031u64
+
+priv struct EntityCullLiveBox {
+    pub tag: u64
+    pub generation: u64
+    pub enabled: bool
+    pub state: EntityCullV2State
+}
+
+priv enum EntityCullLiveClaim {
+    Ready { handle: u64, persisted: bool, fresh: bool, slot: EntityCullLiveBox },
+    Busy,
+    Missing,
+}
+
+priv fn eck_next_gen(gen: u64) -> u64 {
+    if gen == std.u64.MAX {
+        1u64
+    } else {
+        gen + 1u64
+    }
+}
+
+priv fn eck_eq_ascii_lower(a: str, lower_b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = lower_b
+    if ba.len() != bb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ba.len() {
+        let ca: u8 = ba[i]
+        let la: u8 = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        if la != bb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn eck_cfg_opt_bool(key: str) -> Option<bool> needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str(key, "")
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if eck_eq_ascii_lower(trimmed, "true")
+        || eck_eq_ascii_lower(trimmed, "1")
+        || eck_eq_ascii_lower(trimmed, "yes")
+        || eck_eq_ascii_lower(trimmed, "on")
+    {
+        return .Some(true)
+    }
+    if eck_eq_ascii_lower(trimmed, "false")
+        || eck_eq_ascii_lower(trimmed, "0")
+        || eck_eq_ascii_lower(trimmed, "no")
+        || eck_eq_ascii_lower(trimmed, "off")
+    {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn eck_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
+    match eck_cfg_opt_bool(key) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+priv fn eck_cfg_opt_u64(key: str) -> Option<u64> needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str(key, "")
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn eck_fresh_box(gen: u64) -> EntityCullLiveBox {
+    EntityCullLiveBox {
+        tag: ENTITYCULL_LIVE_BOX_TAG,
+        generation: gen,
+        enabled: true,
+        state: EntityCullV2State.new(),
+    }
+}
+
+priv fn eck_try_claim_existing() -> EntityCullLiveClaim needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
+        return .Missing
+    }
+    match std.hot.try_box_claim<EntityCullLiveBox>(h) {
+        .Claimed { value } => {
+            if value.tag == ENTITYCULL_LIVE_BOX_TAG {
+                .Ready { handle: h, persisted: true, fresh: false, slot: move value }
+            } else {
+                let _: Option<EntityCullLiveBox> = std.hot.try_box_put<EntityCullLiveBox>(h, move value)
+                let _: bool = std.hot.try_box_drop<EntityCullLiveBox>(h)
+                marrow.Core.state_handle_set(0u64)
+                .Missing
+            }
+        }
+        .Busy => .Busy,
+        .Invalid => {
+            marrow.Core.state_handle_set(0u64)
+            .Missing
+        }
+    }
+}
+
+priv fn eck_acquire_live_box(load_cfg: bool) -> EntityCullLiveClaim needs { marrow.Core } {
+    match eck_try_claim_existing() {
+        .Ready { handle, persisted, fresh, slot } => {
+            return .Ready { handle, persisted, fresh, slot: move slot }
+        }
+        .Busy => return .Busy,
+        .Missing => {},
+    }
+    let initial: EntityCullLiveBox = eck_fresh_box(1u64)
+    if load_cfg {
+        initial.enabled = eck_apply_cfg(mut initial.state)
+    }
+    let new_h: u64 = match std.hot.try_box_new_shared<EntityCullLiveBox>(move initial) {
+        .Ok(val) => val,
+        .Err(err_box) => {
+            return .Ready { handle: 0u64, persisted: false, fresh: true, slot: move err_box }
+        }
+    }
+    marrow.Core.state_handle_set(new_h)
+    if marrow.Core.state_handle_get() != new_h {
+        let fallback: EntityCullLiveBox = std.hot.try_box_into_inner<EntityCullLiveBox>(new_h) ?? eck_fresh_box(1u64)
+        return .Ready { handle: 0u64, persisted: false, fresh: true, slot: move fallback }
+    }
+    match std.hot.try_box_claim<EntityCullLiveBox>(new_h) {
+        .Claimed { value } => .Ready { handle: new_h, persisted: true, fresh: true, slot: move value },
+        .Busy => .Busy,
+        .Invalid => .Ready { handle: 0u64, persisted: false, fresh: true, slot: eck_fresh_box(1u64) },
+    }
+}
+
+priv fn eck_release_live_box(handle: u64, persisted: bool, move slot: EntityCullLiveBox) {
+    if persisted && handle != 0u64 {
+        let _: Option<EntityCullLiveBox> = std.hot.try_box_put<EntityCullLiveBox>(handle, move slot)
+    }
+}
+
+priv fn eck_drop_claimed_box(handle: u64, persisted: bool, move slot: EntityCullLiveBox) needs { marrow.Core } {
+    if persisted && handle != 0u64 {
+        let _: Option<EntityCullLiveBox> = std.hot.try_box_put<EntityCullLiveBox>(handle, move slot)
+        let _: bool = std.hot.try_box_drop<EntityCullLiveBox>(handle)
+        marrow.Core.state_handle_set(0u64)
+    }
+}
+
+/// Returns a read-only `EntityCullV2Snapshot` of the anchored resident `std.hot` state box,
+/// or `.None` when uninitialized, invalid, or currently claimed elsewhere.
+pub fn live_snapshot() -> Option<EntityCullV2Snapshot> needs { marrow.Core } {
+    match eck_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let snap: EntityCullV2Snapshot = slot.state.snapshot()
+            eck_release_live_box(handle, persisted, move slot)
+            .Some(snap)
+        }
+        .Busy => .None,
+        .Missing => .None,
+    }
+}
+
+/// Returns the monotonic generation counter of the anchored resident `std.hot` box,
+/// or `0` when no valid box is anchored or it is currently claimed elsewhere.
+pub fn live_generation() -> u64 needs { marrow.Core } {
+    match eck_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let gen: u64 = slot.generation
+            eck_release_live_box(handle, persisted, move slot)
+            gen
+        }
+        .Busy => 0u64,
+        .Missing => 0u64,
+    }
+}
+
+/// Returns `true` when a valid resident `std.hot` box is anchored and enabled by config.
+pub fn live_enabled() -> bool needs { marrow.Core } {
+    match eck_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let on: bool = slot.enabled
+            eck_release_live_box(handle, persisted, move slot)
+            on
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+priv fn eck_apply_cfg(mut st: EntityCullV2State) -> bool needs { marrow.Core } {
+    let master_on: bool = eck_cfg_bool("vessel.enabled", true)
+    let mod_on: bool = match eck_cfg_opt_bool("entitycull.enabled") {
+        .Some(v) => v,
+        .None => eck_cfg_bool("vessel.entity_cull_bfs", true),
+    }
+    let enabled: bool = master_on && mod_on
+    let cfg: CullConfig = CullConfig.new()
+    if eck_cfg_opt_u64("entitycull.max_steps") is .Some(raw_steps) {
+        let clamped: u64 = if raw_steps < 1u64 {
+            1u64
+        } else if raw_steps > 512u64 {
+            512u64
+        } else {
+            raw_steps
+        }
+        cfg.max_steps = clamped.to_u32()
+    }
+    if eck_cfg_opt_u64("entitycull.ttl_ticks") is .Some(raw_ttl) {
+        cfg.ttl_ticks = if raw_ttl > 200u64 { 200u64 } else { raw_ttl }
+    }
+    st.config = cfg
+    enabled
+}
+
+/// Standalone 0-argument init entrypoint anchoring resident `EntityCullV2State` in `std.hot`.
+pub fn on_init() -> bool needs { marrow.Core } {
+    match eck_acquire_live_box(false) {
+        .Ready { handle, persisted, fresh, slot } => {
+            let box_val: EntityCullLiveBox = move slot
+            if !fresh {
+                box_val.generation = eck_next_gen(box_val.generation)
+            }
+            box_val.state = EntityCullV2State.new()
+            box_val.enabled = eck_apply_cfg(mut box_val.state)
+            eck_release_live_box(handle, persisted, move box_val)
+            marrow.Core.log(marrow.LogLevel.Info, "entitycull: initialized resident state")
+            true
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+/// Standalone 0-argument shutdown entrypoint dropping the resident `std.hot` state box.
+pub fn on_shutdown() -> bool needs { marrow.Core } {
+    match eck_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: EntityCullLiveBox = move slot
+            box_val.state.cache.clear()
+            eck_drop_claimed_box(handle, persisted, move box_val)
+            true
+        }
+        .Busy => false,
+        .Missing => true,
+    }
+}
+
+/// Standalone 0-argument config-reload entrypoint updating resident `EntityCullV2State` toggles.
+pub fn on_config_reload() -> bool needs { marrow.Core } {
+    match eck_acquire_live_box(false) {
+        .Ready { handle, persisted, fresh, slot } => {
+            let box_val: EntityCullLiveBox = move slot
+            if !fresh {
+                box_val.generation = eck_next_gen(box_val.generation)
+            }
+            box_val.enabled = eck_apply_cfg(mut box_val.state)
+            box_val.state.cache.clear()
+            let on: bool = box_val.enabled
+            eck_release_live_box(handle, persisted, move box_val)
+            on
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
 /// Standalone 0-argument `.FrameBegin` entrypoint for fused `.bmod` dispatch.
 pub fn on_frame_begin() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Save } {
-    let h: EntityCullV2Holder = EntityCullV2Holder.new()
-    defer h.release()
-    h.on_frame_begin()
+    let tick: u64 = marrow.Core.tick()
+    match eck_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: EntityCullLiveBox = move slot
+            let out: u64 = if box_val.enabled {
+                let saved_gen: u64 = load_saved_edit_gen()
+                let players: [u32; 8] = [0u32; 8]
+                let count: u64 = marrow.WorldRead.player_list(mut players).to_u64()
+                let n: u64 = if count > V2_MAX_PLAYERS_SAMPLED { V2_MAX_PLAYERS_SAMPLED } else { count }
+                box_val.state.apply_frame_begin(tick, saved_gen, players[0u64..n])
+            } else {
+                0u64
+            }
+            eck_release_live_box(handle, persisted, move box_val)
+            out
+        }
+        .Busy => 0u64,
+        .Missing => 0u64,
+    }
 }
 
 /// Standalone 0-argument `.ChunkLoad` entrypoint for fused `.bmod` dispatch.
 pub fn on_chunk_load() -> u64 needs { marrow.Core, marrow.WorldRead } {
-    let h: EntityCullV2Holder = EntityCullV2Holder.new()
-    defer h.release()
-    h.on_chunk_load()
+    let tick: u64 = marrow.Core.tick()
+    let loaded: bool = marrow.WorldRead.is_loaded(V2_OVERWORLD_DIM, 0i32, 0i32)
+    let blk: u32 = if loaded {
+        marrow.WorldRead.get_block(V2_OVERWORLD_DIM, 0i32, 64i32, 0i32)
+    } else {
+        0u32
+    }
+    match eck_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: EntityCullLiveBox = move slot
+            let out: u64 = box_val.state.apply_chunk_load(tick, loaded, blk)
+            eck_release_live_box(handle, persisted, move box_val)
+            out
+        }
+        .Busy => 0u64,
+        .Missing => 0u64,
+    }
 }
 
 /// Standalone 0-argument `.ChunkUnload` entrypoint for fused `.bmod` dispatch.
 pub fn on_chunk_unload() -> bool needs { marrow.Core, marrow.WorldRead } {
-    let h: EntityCullV2Holder = EntityCullV2Holder.new()
-    defer h.release()
-    h.on_chunk_unload()
+    let tick: u64 = marrow.Core.tick()
+    let still_loaded: bool = marrow.WorldRead.is_loaded(V2_OVERWORLD_DIM, 0i32, 0i32)
+    match eck_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: EntityCullLiveBox = move slot
+            let out: bool = box_val.state.apply_chunk_unload(tick, still_loaded)
+            eck_release_live_box(handle, persisted, move box_val)
+            out
+        }
+        .Busy => false,
+        .Missing => false,
+    }
 }
 
 /// Standalone 0-argument `.BlockPlace` entrypoint for fused `.bmod` dispatch.
 pub fn on_block_place() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Save } {
-    let h: EntityCullV2Holder = EntityCullV2Holder.new()
-    defer h.release()
-    h.on_block_place()
+    let tick: u64 = marrow.Core.tick()
+    let saved_gen: u64 = load_saved_edit_gen()
+    let blk: u32 = marrow.WorldRead.get_block(V2_OVERWORLD_DIM, 0i32, 64i32, 0i32)
+    match eck_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: EntityCullLiveBox = move slot
+            let next_gen: u64 = box_val.state.apply_block_change(tick, saved_gen, blk)
+            eck_release_live_box(handle, persisted, move box_val)
+            store_saved_edit_gen(next_gen)
+            next_gen
+        }
+        .Busy => saved_gen,
+        .Missing => saved_gen,
+    }
 }
 
 /// Standalone 0-argument `.BlockBreak` entrypoint for fused `.bmod` dispatch.
 pub fn on_block_break() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Save } {
-    let h: EntityCullV2Holder = EntityCullV2Holder.new()
-    defer h.release()
-    h.on_block_break()
+    let tick: u64 = marrow.Core.tick()
+    let saved_gen: u64 = load_saved_edit_gen()
+    let blk: u32 = marrow.WorldRead.get_block(V2_OVERWORLD_DIM, 0i32, 64i32, 0i32)
+    match eck_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: EntityCullLiveBox = move slot
+            let next_gen: u64 = box_val.state.apply_block_change(tick, saved_gen, blk)
+            eck_release_live_box(handle, persisted, move box_val)
+            store_saved_edit_gen(next_gen)
+            next_gen
+        }
+        .Busy => saved_gen,
+        .Missing => saved_gen,
+    }
 }

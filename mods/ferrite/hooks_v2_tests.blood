@@ -46,3 +46,73 @@ test "ferrite_hooks_v2_holder_persists_state_across_calls" {
     assert provide { marrow.SimHostV2(sim) } { h.on_shutdown() }
     assert !h.snapshot().initialized
 }
+
+test "ferrite_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 260102u32
+        s.frame = 3u64
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        let h1: u64 = marrow.Core.state_handle_get()
+        assert h1 != 0u64
+        assert live_generation() == 1u64
+        assert live_enabled()
+        assert on_config_reload()
+        assert on_config_reload()
+        assert live_generation() == 3u64
+        assert marrow.Core.state_handle_get() == h1
+        if live_snapshot() is .Some(snap) {
+            assert snap.initialized
+            assert snap.mc_code == 260102u32
+            assert snap.reload_count == 2u64
+        } else {
+            assert false
+        }
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert(CFG_ENABLE_NEIGHBOR_TABLE.clone(), "false")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert on_config_reload()
+        if live_config() is .Some(cfg) {
+            assert !cfg.enable_neighbor_table
+            assert !cfg.enable_fast_map
+        } else {
+            assert false
+        }
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert("ferrite.enabled", "false")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let h_before: u64 = marrow.Core.state_handle_get()
+        assert on_config_reload()
+        assert !live_enabled()
+        assert on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_config().is_none()
+        assert !std.hot.try_box_drop<FerriteLiveBox>(h_before)
+        assert on_shutdown()
+
+        // Distinct mod slots maintain isolated handles.
+        marrow.sim_set_active_mod_slot(sim, 1u16)
+        assert on_init()
+        let s1: u64 = marrow.Core.state_handle_get()
+        marrow.sim_set_active_mod_slot(sim, 2u16)
+        assert marrow.Core.state_handle_get() == 0u64
+        assert on_init()
+        let s2: u64 = marrow.Core.state_handle_get()
+        assert s1 != 0u64 && s2 != 0u64 && s1 != s2
+        assert on_shutdown()
+        marrow.sim_set_active_mod_slot(sim, 1u16)
+        assert marrow.Core.state_handle_get() == s1
+        assert on_shutdown()
+    }
+}

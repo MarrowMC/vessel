@@ -62,3 +62,75 @@ test "c2me_hooks_v2_holder_persists_state_across_calls" {
     assert end.shutdown_canceled == canceled
     assert end.pending_count == 0u32
 }
+
+test "c2me_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.frame = 7u64
+        s.rng_seed = 42u64
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.Core.state_handle_get() == 0u64
+        assert on_init()
+        let h1: u64 = marrow.Core.state_handle_get()
+        assert h1 != 0u64
+        assert live_generation() == 1u64
+        assert live_enabled()
+
+        let _ = on_server_tick()
+        let _ = on_server_tick()
+        assert on_chunk_gen()
+        assert marrow.Core.state_handle_get() == h1
+
+        if live_snapshot() is .Some(snap) {
+            assert snap.initialized
+            assert snap.ticks_run == 2u64
+            assert snap.chunks_processed == 1u64
+        } else {
+            assert false
+        }
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert("c2me.enabled", "false")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert !on_config_reload()
+        assert live_generation() == 2u64
+        assert !live_enabled()
+        assert !on_chunk_gen()
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert("c2me.enabled", "true")
+        s.config.insert("c2me.worker_threads", "2")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let h_before: u64 = marrow.Core.state_handle_get()
+        assert on_config_reload()
+        assert live_generation() == 3u64
+        assert live_enabled()
+        assert on_chunk_gen()
+        assert on_shutdown() == 0u32
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_snapshot().is_none()
+        assert !std.hot.try_box_drop<C2meLiveBox>(h_before)
+        assert on_shutdown() == 0u32
+
+        let foreign_h: u64 = match std.hot.try_box_new_shared<u64>(77u64) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                0u64
+            }
+        }
+        marrow.Core.state_handle_set(foreign_h)
+        assert on_shutdown() == 0u32
+        assert marrow.Core.state_handle_get() == 0u64
+        assert std.hot.try_box_into_inner<u64>(foreign_h) == .Some(77u64)
+    }
+}

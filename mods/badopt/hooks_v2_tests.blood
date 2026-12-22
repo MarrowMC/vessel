@@ -18,6 +18,7 @@ test "badopt_hooks_v2_zero_arg_under_sim_host_v2" {
     assert tick_rc == 1i64
     assert recomputed
     assert reload_ok
+    assert provide { marrow.SimHostV2(sim) } { on_shutdown() }
 }
 
 test "badopt_hooks_v2_holder_persists_state_across_calls" {
@@ -52,4 +53,88 @@ test "badopt_hooks_v2_holder_persists_state_across_calls" {
     let end: BadOptV2Snapshot = peer.snapshot()
     assert !end.sky_angle_initialized
     assert end.reloads == 1u64
+}
+
+test "badopt_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 6000u64
+        s.mc_version = 12101u32
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_generation() == 0u64
+        assert live_snapshot().is_none()
+        assert !live_enabled()
+
+        assert on_init()
+        let h1: u64 = marrow.Core.state_handle_get()
+        assert h1 != 0u64
+        assert live_generation() == 1u64
+        assert live_enabled()
+
+        assert on_client_tick() == 1i64
+        assert on_client_tick() == 2i64
+        assert on_frame_begin()
+        assert !on_frame_begin()
+        assert marrow.Core.state_handle_get() == h1
+
+        if live_snapshot() is .Some(snap) {
+            assert snap.client_tick == 2i64
+            assert snap.sky_angle_misses == 1u64
+            assert snap.sky_angle_hits == 1u64
+        } else {
+            assert false
+        }
+    }
+
+    // Toggle off via vessel.badopt and verify reload bumps generation and disables caching.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert("vessel.badopt", "false")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert !on_config_reload()
+        assert live_generation() == 2u64
+        assert !live_enabled()
+        assert on_client_tick() == 0i64
+        assert on_client_tick() == 0i64
+        assert on_frame_begin()
+        assert on_frame_begin()
+    }
+
+    // Re-enable via explicit badopt.enabled override.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert("badopt.enabled", "true")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let h_before: u64 = marrow.Core.state_handle_get()
+        assert on_config_reload()
+        assert live_generation() == 3u64
+        assert live_enabled()
+        assert on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_generation() == 0u64
+        assert live_snapshot().is_none()
+        assert !std.hot.try_box_drop<BadOptLiveBox>(h_before)
+        assert on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // Foreign handle of another type is cleared without dropping the foreign box.
+        let foreign_h: u64 = match std.hot.try_box_new_shared<u64>(42u64) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                0u64
+            }
+        }
+        marrow.Core.state_handle_set(foreign_h)
+        assert on_init()
+        let h_rec: u64 = marrow.Core.state_handle_get()
+        assert h_rec != 0u64 && h_rec != foreign_h
+        assert on_shutdown()
+        assert std.hot.try_box_into_inner<u64>(foreign_h) == .Some(42u64)
+    }
 }
