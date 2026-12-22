@@ -18,6 +18,7 @@ import com.marrow.hostcore.VesselLightEngine.LevelLightEngineBridge;
 import com.marrow.hostcore.VesselLightEngine.LightStats;
 import com.marrow.hostcore.VesselMmdl2Exporter.ExportResult;
 import com.marrow.hostcore.VesselMmdl2Exporter.ExportStats;
+import com.marrow.hostcore.VesselServerAccel.RecipeLookupCache;
 import com.marrow.hostcore.VesselServerAccel.ServerAccelStats;
 import com.marrow.hostcore.VesselServerAccel.ServerTickBridge;
 import com.marrow.hostcore.VesselMmdl2Exporter.ModelExportSource;
@@ -34,6 +35,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -109,8 +111,8 @@ import java.util.function.ToLongFunction;
  * <p>Lock hierarchy (strictly acyclic):
  * {@code this.terrainDriverLock -> this.lock -> VesselConfigBridge.LOCK -> VesselPatchHooks.CONFIG_LOCK}
  * and {@code this.lock -> LevelLightEngineBridge.pendingLock} (via
- * {@link LevelLightEngineBridge#onWorldUnload()}, which is a leaf queue-clear with no callbacks or
- * nested locks). {@link VesselLightEngine#onWorldUnload()} and
+ * {@code LevelLightEngineBridge.onWorldUnloadIfEngine(VesselLightEngine)}, which is an atomic leaf
+ * engine-check and queue-clear with no callbacks or nested locks). {@link VesselLightEngine#onWorldUnload()} and
  * {@link VesselLightEngine#onShutdown()} always execute outside {@code this.lock}.
  * {@code VesselConfigBridge#applyConfig(String, String)} and
  * {@code VesselConfigBridge#applySystemProperties()} are always invoked outside {@code this.lock}
@@ -120,7 +122,11 @@ import java.util.function.ToLongFunction;
  * are strictly disjoint from each other and from {@code this.lock} and
  * {@code this.terrainDriverLock}. {@code this.serverAccelSyncLock} serializes
  * {@link VesselServerAccel#setEnabled(boolean)} updates outside {@code this.lock} against
- * concurrent {@link #applyConfig(String, String)} calls. {@code this.terrainDriverLock} serializes
+ * concurrent {@link #applyConfig(String, String)} calls. The direct {@link ServerTickBridge}
+ * recipe fallback also acquires {@code RecipeLookupCache.lock} strictly as a leaf lock outside
+ * {@code this.lock} and {@code this.terrainDriverLock} (and never while calling
+ * {@link ServerTickBridge} or {@link ServerTickKeyReader}) to verify owner-manager identity and
+ * snapshot the reload generation. {@code this.terrainDriverLock} serializes
  * suite-mediated {@link VesselChunkRenderDriver} operations ({@link #withChunkRenderDriver(Consumer)}),
  * backend replacement, shutdown, and {@link #formatStatusJson()} snapshots.
  * {@code this.cullSyncLock} is only acquired off the steady-state fast path to serialize
@@ -182,6 +188,12 @@ public final class VesselSuite implements AutoCloseable {
         final double[] aabb6 = new double[6];
         final int[] pos3 = new int[3];
         final long[] key1 = new long[1];
+        final HopperTickKey hopperKey = new HopperTickKey();
+        final RecipeLookupKey recipeKey = new RecipeLookupKey();
+        final GoalTickKey goalKey = new GoalTickKey();
+        boolean inHopperFallback;
+        boolean inRecipeFallback;
+        boolean inGoalFallback;
     }
 
     private static final class ServerAccelSlot {
@@ -256,6 +268,224 @@ public final class VesselSuite implements AutoCloseable {
          * to recompute the lightmap).
          */
         boolean readLightmapEnvKey(float partialTick, long[] outEnvKey1);
+    }
+
+    /**
+     * Reusable per-thread scratch container populated by {@link ServerTickKeyReader#readHopperTick}
+     * for non-reentrant {@link ServerTickBridge#canSkipHopperPushItemsTick} lookups.
+     *
+     * <p>All fields are cleared before and after every lookup so values never leak across calls.
+     */
+    public static final class HopperTickKey {
+        /** Dimension identifier matching {@link VesselServerAccel.HopperSleepCache}. */
+        public int dim;
+        /** Hopper block X coordinate. */
+        public int x;
+        /** Hopper block Y coordinate. */
+        public int y;
+        /** Hopper block Z coordinate. */
+        public int z;
+        /** Source container inventory revision counter. */
+        public long sourceRev;
+        /** Destination container inventory revision counter. */
+        public long destRev;
+        /** Explicit pickup entity epoch used when {@link #hasEntityEpoch} is {@code true}. */
+        public long entityEpoch;
+        /**
+         * {@code true} to pass {@link #entityEpoch} directly instead of querying
+         * {@link VesselServerAccel#entitySectionBucket()}.
+         */
+        public boolean hasEntityEpoch;
+        /** Encoded block state matching entries recorded in {@code HopperSleepCache}. */
+        public int blockState;
+        /** {@code true} when the hopper is locked by redstone power. */
+        public boolean redstoneLocked;
+        /** Current authoritative server tick. */
+        public long currentTick;
+
+        HopperTickKey() {
+        }
+
+        /** Sets {@link #entityEpoch} and marks {@link #hasEntityEpoch} {@code true}. */
+        public void setEntityEpoch(long entityEpoch) {
+            this.entityEpoch = entityEpoch;
+            this.hasEntityEpoch = true;
+        }
+
+        void reset() {
+            this.dim = 0;
+            this.x = 0;
+            this.y = 0;
+            this.z = 0;
+            this.sourceRev = 0L;
+            this.destRev = 0L;
+            this.entityEpoch = 0L;
+            this.hasEntityEpoch = false;
+            this.blockState = 0;
+            this.redstoneLocked = false;
+            this.currentTick = 0L;
+        }
+    }
+
+    /**
+     * Reusable per-thread scratch container populated by {@link ServerTickKeyReader#readRecipeKey}
+     * for non-reentrant {@link ServerTickBridge#lookupCachedRecipe} lookups.
+     *
+     * <p>All fields and the {@link #exactKey} array reference are cleared before and after every
+     * lookup, and internal scratch buffers larger than 64 elements are released immediately so no
+     * thread-local retains oversized arrays or caller-owned buffers.
+     */
+    public static final class RecipeLookupKey {
+        private static final int DEFAULT_BUFFER_LEN = 16;
+        private static final int MAX_RETAINED_BUFFER_LEN = 64;
+        private static final long[] EMPTY_LONGS = new long[0];
+
+        private long[] buffer = new long[DEFAULT_BUFFER_LEN];
+        /** Numeric recipe-type identifier matching {@link RecipeLookupCache}. */
+        public int recipeTypeId;
+        /** Crafting grid width (must be {@code >= 0}). */
+        public int width;
+        /** Crafting grid height (must be {@code >= 0}). */
+        public int height;
+        /** Optional precomputed ingredient hash; set via {@link #setIngredientKeyHash(long)}. */
+        public long ingredientKeyHash;
+        /**
+         * {@code true} when {@link #ingredientKeyHash} was supplied by the reader; otherwise the
+         * hash is computed via {@link RecipeLookupCache#hashIngredients(long[], int, int)}.
+         */
+        public boolean hasIngredientKeyHash;
+        /** Array holding the exact ingredient key slice (cleared in {@code finally}). */
+        public long[] exactKey;
+        /** Starting offset inside {@link #exactKey} (must be {@code >= 0}). */
+        public int exactKeyOffset;
+        /** Number of {@code long} elements in {@link #exactKey} (must be {@code >= 0}). */
+        public int exactKeyLen;
+
+        RecipeLookupKey() {
+        }
+
+        /** Sets {@link #ingredientKeyHash} and marks {@link #hasIngredientKeyHash} {@code true}. */
+        public void setIngredientKeyHash(long hash) {
+            this.ingredientKeyHash = hash;
+            this.hasIngredientKeyHash = true;
+        }
+
+        /**
+         * Returns a reusable scratch array of at least {@code minLen} elements, assigning it to
+         * {@link #exactKey} with {@link #exactKeyOffset} reset to {@code 0}.
+         *
+         * @throws IllegalArgumentException if {@code minLen < 0}
+         */
+        public long[] ensureExactKeyCapacity(int minLen) {
+            if (minLen < 0) {
+                throw new IllegalArgumentException("minLen must be >= 0, got " + minLen);
+            }
+            if (buffer.length < minLen) {
+                int doubled = buffer.length << 1;
+                int floor = Math.max(DEFAULT_BUFFER_LEN, doubled);
+                int next = Math.max(minLen, floor);
+                buffer = new long[next];
+            }
+            this.exactKey = buffer;
+            this.exactKeyOffset = 0;
+            return buffer;
+        }
+
+        boolean isValid() {
+            if (width < 0 || height < 0 || exactKeyLen < 0 || exactKeyOffset < 0) {
+                return false;
+            }
+            if (exactKeyLen == 0) {
+                return exactKey == null || exactKeyOffset <= exactKey.length;
+            }
+            return exactKey != null && exactKeyOffset <= exactKey.length - exactKeyLen;
+        }
+
+        void reset() {
+            this.recipeTypeId = 0;
+            this.width = 0;
+            this.height = 0;
+            this.ingredientKeyHash = 0L;
+            this.hasIngredientKeyHash = false;
+            this.exactKey = null;
+            this.exactKeyOffset = 0;
+            this.exactKeyLen = 0;
+            if (buffer.length > MAX_RETAINED_BUFFER_LEN) {
+                buffer = EMPTY_LONGS;
+            }
+        }
+    }
+
+    /**
+     * Reusable per-thread scratch container populated by {@link ServerTickKeyReader#readGoalTick}
+     * for non-reentrant {@link ServerTickBridge#shouldRunGoalTick} checks.
+     *
+     * <p>All fields are cleared before and after every lookup so values never leak across calls.
+     */
+    public static final class GoalTickKey {
+        /** Entity identifier matching {@link VesselServerAccel.GoalCooldownTable}. */
+        public int entityId;
+        /** Goal or selector identifier matching {@link VesselServerAccel.GoalCooldownTable}. */
+        public int goalOrSelectorId;
+        /** Current authoritative server tick. */
+        public long currentTick;
+
+        GoalTickKey() {
+        }
+
+        void reset() {
+            this.entityId = 0;
+            this.goalOrSelectorId = 0;
+            this.currentTick = 0L;
+        }
+    }
+
+    /**
+     * Optional zero-allocation reader supplying authoritative typed keys for the direct,
+     * non-reentrant {@link ServerTickBridge} fallback used when {@link #hotLoopGateDelegate()} is
+     * {@code null}.
+     *
+     * <p>Every method is a Java 8 {@code default} returning {@code false} (fail open) so adapters
+     * can implement only the server-tick hooks they bind. {@code PersistentEntitySectionManager.tick}
+     * is intentionally omitted because {@link ServerTickBridge} has no non-reentrant manager-level
+     * skip predicate.
+     */
+    public interface ServerTickKeyReader {
+        /**
+         * Populates {@code out} for {@code HopperBlockEntity.pushItemsTick} and returns
+         * {@code true}, or returns {@code false} to fail open to vanilla execution.
+         */
+        default boolean readHopperTick(
+            Object level,
+            Object pos,
+            Object blockState,
+            Object hopper,
+            HopperTickKey out
+        ) {
+            return false;
+        }
+
+        /**
+         * Populates {@code out} for a pure cached {@code RecipeManager.getRecipeFor} lookup and
+         * returns {@code true}, or returns {@code false} to fail open to vanilla execution.
+         */
+        default boolean readRecipeKey(
+            Object mgr,
+            Object type,
+            Object input,
+            Object level,
+            RecipeLookupKey out
+        ) {
+            return false;
+        }
+
+        /**
+         * Populates {@code out} for a pure {@code GoalSelector.tick} cooldown check and returns
+         * {@code true}, or returns {@code false} to fail open to vanilla execution.
+         */
+        default boolean readGoalTick(Object selector, GoalTickKey out) {
+            return false;
+        }
     }
 
     /**
@@ -787,15 +1017,15 @@ public final class VesselSuite implements AutoCloseable {
                 return false;
             }
             VesselRuntime.HotLoopGateAdapter delegate = hotLoopGateDelegate;
-            if (delegate == null) {
-                return false;
+            if (delegate != null) {
+                try {
+                    return delegate.onHopperPushTick(level, pos, blockState, hopper);
+                } catch (Throwable t) {
+                    recordFailure("onHopperPushTick", "HotLoopGateAdapter", t);
+                    return false;
+                }
             }
-            try {
-                return delegate.onHopperPushTick(level, pos, blockState, hopper);
-            } catch (Throwable t) {
-                recordFailure("onHopperPushTick", "HotLoopGateAdapter", t);
-                return false;
-            }
+            return evaluateHopperPushTickViaBridge(level, pos, blockState, hopper);
         }
 
         @Override
@@ -806,15 +1036,15 @@ public final class VesselSuite implements AutoCloseable {
                 return null;
             }
             VesselRuntime.HotLoopGateAdapter delegate = hotLoopGateDelegate;
-            if (delegate == null) {
-                return null;
+            if (delegate != null) {
+                try {
+                    return delegate.onGetRecipeFor(mgr, type, input, level);
+                } catch (Throwable t) {
+                    recordFailure("onGetRecipeFor", "HotLoopGateAdapter", t);
+                    return null;
+                }
             }
-            try {
-                return delegate.onGetRecipeFor(mgr, type, input, level);
-            } catch (Throwable t) {
-                recordFailure("onGetRecipeFor", "HotLoopGateAdapter", t);
-                return null;
-            }
+            return evaluateRecipeLookupViaBridge(mgr, type, input, level);
         }
 
         @Override
@@ -825,15 +1055,15 @@ public final class VesselSuite implements AutoCloseable {
                 return false;
             }
             VesselRuntime.HotLoopGateAdapter delegate = hotLoopGateDelegate;
-            if (delegate == null) {
-                return false;
+            if (delegate != null) {
+                try {
+                    return delegate.onGoalSelectorTick(selector);
+                } catch (Throwable t) {
+                    recordFailure("onGoalSelectorTick", "HotLoopGateAdapter", t);
+                    return false;
+                }
             }
-            try {
-                return delegate.onGoalSelectorTick(selector);
-            } catch (Throwable t) {
-                recordFailure("onGoalSelectorTick", "HotLoopGateAdapter", t);
-                return false;
-            }
+            return evaluateGoalSelectorTickViaBridge(selector);
         }
 
         @Override
@@ -845,6 +1075,12 @@ public final class VesselSuite implements AutoCloseable {
             }
             VesselRuntime.HotLoopGateAdapter delegate = hotLoopGateDelegate;
             if (delegate == null) {
+                // ServerTickBridge exposes no strictly safe non-reentrant skip predicate for
+                // PersistentEntitySectionManager.tick(): shouldTickEntitySection only covers one
+                // section (and must not suppress manager-wide load/unload work), while
+                // tickEntitySectionManager invokes the vanilla handle directly and converts
+                // non-Error Throwables into RESULT_FAIL_OPEN (risking double execution or
+                // swallowed errors inside a HEAD_VETO hook). Fail open without a delegate.
                 return false;
             }
             try {
@@ -861,6 +1097,200 @@ public final class VesselSuite implements AutoCloseable {
                 return false;
             }
             return evaluateSkipBlockEntityRender(blockEntity, "HotLoopGateAdapter");
+        }
+    }
+
+    private boolean isServerTickBridgeReady(ServerTickBridge bridge, ServerAccelSlot suiteSlot) {
+        if (suiteSlot != null && serverAccel() != suiteSlot.accel) {
+            return false;
+        }
+        return bridge.isEnabled();
+    }
+
+    private boolean isSuiteServerAccelConsistent(ServerAccelSlot slot, long expectedDisableGen) {
+        return state == STATE_RUNNING
+            && this.serverAccelSlot == slot
+            && VesselConfigBridge.isServerAccelEnabled()
+            && inFlightServerAccelDisables.get() == 0
+            && serverAccelDisableGen.get() == expectedDisableGen
+            && slot.syncedDisableGen == expectedDisableGen;
+    }
+
+    private boolean evaluateHopperPushTickViaBridge(
+        Object level,
+        Object pos,
+        Object blockState,
+        Object hopper
+    ) {
+        ServerTickBridge bridge = serverTickBridge;
+        ServerTickKeyReader reader = serverTickKeyReader;
+        if (bridge == null
+            || reader == null
+            || level == null
+            || pos == null
+            || blockState == null
+            || hopper == null
+            || bridge.isClosed()
+            || !bridge.isHopperBound()) {
+            return false;
+        }
+        ServerAccelSlot slot = this.serverAccelSlot;
+        ServerAccelSlot suiteSlot = (slot != null && slot.accel == bridge.accel()) ? slot : null;
+        if (!isServerTickBridgeReady(bridge, suiteSlot)) {
+            return false;
+        }
+        long disableGen = suiteSlot != null ? serverAccelDisableGen.get() : 0L;
+        if (suiteSlot != null && !isSuiteServerAccelConsistent(suiteSlot, disableGen)) {
+            return false;
+        }
+        GateScratch scratch = GATE_SCRATCH.get();
+        if (scratch.inHopperFallback) {
+            return false;
+        }
+        HopperTickKey key = scratch.hopperKey;
+        scratch.inHopperFallback = true;
+        try {
+            key.reset();
+            if (!reader.readHopperTick(level, pos, blockState, hopper, key)) {
+                return false;
+            }
+            boolean skip = key.hasEntityEpoch
+                ? bridge.canSkipHopperPushItemsTick(
+                    key.dim, key.x, key.y, key.z,
+                    key.sourceRev, key.destRev, key.entityEpoch,
+                    key.blockState, key.redstoneLocked, key.currentTick
+                )
+                : bridge.canSkipHopperPushItemsTick(
+                    key.dim, key.x, key.y, key.z,
+                    key.sourceRev, key.destRev,
+                    key.blockState, key.redstoneLocked, key.currentTick
+                );
+            if (!skip) {
+                return false;
+            }
+            return suiteSlot == null || isSuiteServerAccelConsistent(suiteSlot, disableGen);
+        } catch (Throwable t) {
+            recordFailure("onHopperPushTick", "ServerTickBridge", t);
+            return false;
+        } finally {
+            key.reset();
+            scratch.inHopperFallback = false;
+        }
+    }
+
+    private Object evaluateRecipeLookupViaBridge(
+        Object mgr,
+        Object type,
+        Object input,
+        Object level
+    ) {
+        ServerTickBridge bridge = serverTickBridge;
+        ServerTickKeyReader reader = serverTickKeyReader;
+        if (bridge == null
+            || reader == null
+            || mgr == null
+            || bridge.isClosed()
+            || !bridge.isRecipeBound()) {
+            return null;
+        }
+        ServerAccelSlot slot = this.serverAccelSlot;
+        ServerAccelSlot suiteSlot = (slot != null && slot.accel == bridge.accel()) ? slot : null;
+        if (!isServerTickBridgeReady(bridge, suiteSlot)) {
+            return null;
+        }
+        long disableGen = suiteSlot != null ? serverAccelDisableGen.get() : 0L;
+        if (suiteSlot != null && !isSuiteServerAccelConsistent(suiteSlot, disableGen)) {
+            return null;
+        }
+        RecipeLookupCache cache = bridge.accel().recipeLookupCache();
+        final long genBefore;
+        synchronized (cache.lock) {
+            if (!cache.isEnabledUnlocked() || cache.currentOwnerManagerUnlocked() != mgr) {
+                return null;
+            }
+            genBefore = cache.reloadGenerationUnlocked();
+        }
+        GateScratch scratch = GATE_SCRATCH.get();
+        if (scratch.inRecipeFallback) {
+            return null;
+        }
+        RecipeLookupKey key = scratch.recipeKey;
+        scratch.inRecipeFallback = true;
+        try {
+            key.reset();
+            if (!reader.readRecipeKey(mgr, type, input, level, key) || !key.isValid()) {
+                return null;
+            }
+            long hash = key.hasIngredientKeyHash
+                ? key.ingredientKeyHash
+                : RecipeLookupCache.hashIngredients(key.exactKey, key.exactKeyOffset, key.exactKeyLen);
+            Object cached = bridge.lookupCachedRecipe(
+                key.recipeTypeId,
+                key.width,
+                key.height,
+                hash,
+                key.exactKey,
+                key.exactKeyOffset,
+                key.exactKeyLen
+            );
+            if (cached == null || cache.reloadGeneration() != genBefore) {
+                return null;
+            }
+            if (suiteSlot != null && !isSuiteServerAccelConsistent(suiteSlot, disableGen)) {
+                return null;
+            }
+            return cached == RecipeLookupCache.NO_MATCH
+                ? Optional.empty()
+                : Optional.of(cached);
+        } catch (Throwable t) {
+            recordFailure("onGetRecipeFor", "ServerTickBridge", t);
+            return null;
+        } finally {
+            key.reset();
+            scratch.inRecipeFallback = false;
+        }
+    }
+
+    private boolean evaluateGoalSelectorTickViaBridge(Object selector) {
+        ServerTickBridge bridge = serverTickBridge;
+        ServerTickKeyReader reader = serverTickKeyReader;
+        if (bridge == null
+            || reader == null
+            || selector == null
+            || bridge.isClosed()
+            || !bridge.isGoalSelectorBound()) {
+            return false;
+        }
+        ServerAccelSlot slot = this.serverAccelSlot;
+        ServerAccelSlot suiteSlot = (slot != null && slot.accel == bridge.accel()) ? slot : null;
+        if (!isServerTickBridgeReady(bridge, suiteSlot)) {
+            return false;
+        }
+        long disableGen = suiteSlot != null ? serverAccelDisableGen.get() : 0L;
+        if (suiteSlot != null && !isSuiteServerAccelConsistent(suiteSlot, disableGen)) {
+            return false;
+        }
+        GateScratch scratch = GATE_SCRATCH.get();
+        if (scratch.inGoalFallback) {
+            return false;
+        }
+        GoalTickKey key = scratch.goalKey;
+        scratch.inGoalFallback = true;
+        try {
+            key.reset();
+            if (!reader.readGoalTick(selector, key)) {
+                return false;
+            }
+            if (bridge.shouldRunGoalTick(key.entityId, key.goalOrSelectorId, key.currentTick)) {
+                return false;
+            }
+            return suiteSlot == null || isSuiteServerAccelConsistent(suiteSlot, disableGen);
+        } catch (Throwable t) {
+            recordFailure("onGoalSelectorTick", "ServerTickBridge", t);
+            return false;
+        } finally {
+            key.reset();
+            scratch.inGoalFallback = false;
         }
     }
 
@@ -923,6 +1353,7 @@ public final class VesselSuite implements AutoCloseable {
     private volatile VesselRuntime.HotLoopGateAdapter hotLoopGateDelegate;
     private volatile LightBridgeBinding lightBridgeBinding;
     private volatile ServerTickBridge serverTickBridge;
+    private volatile ServerTickKeyReader serverTickKeyReader;
     private volatile EntityAabbReader entityAabbReader;
     private volatile BlockEntityPosReader blockEntityPosReader;
     private volatile LightmapKeyProvider lightmapKeyProvider;
@@ -2119,7 +2550,9 @@ public final class VesselSuite implements AutoCloseable {
      * created enabled {@link VesselChunkRenderDriver} bound to that {@link TerrainGl} (without
      * lazily allocating the driver), returning {@code false} whenever no delegate explicitly
      * accepts the task. Server-tick callbacks additionally require
-     * {@link VesselConfigBridge#isServerAccelEnabled()}. Callers that also attach a
+     * {@link VesselConfigBridge#isServerAccelEnabled()}; when a delegate is attached it takes
+     * strict priority over the direct {@link ServerTickBridge} fallback, and
+     * {@code onEntitySectionTick} always requires a delegate. Callers that also attach a
      * {@link LevelLightEngineBridge} via
      * {@link #setLevelLightEngineBridge(LevelLightEngineBridge, Object)} should not call that same
      * bridge again from {@code onCheckLightBlock}.
@@ -2148,10 +2581,9 @@ public final class VesselSuite implements AutoCloseable {
      * <p>Callers remain responsible for attaching a {@link VesselLightEngine} and
      * {@link VesselLightEngine.SectionLightStore} and for closing the bridge after detach or
      * shutdown. When the matching dimension's engine unloads in {@link #onWorldUnload(int)}, the
-     * bridge's pending queue is cleared via {@link LevelLightEngineBridge#onWorldUnload()} while
-     * holding the suite lock, before releasing it to unload or shut down the engine. Detach via
-     * {@code setLevelLightEngineBridge(null)} before reattaching the same bridge instance to a
-     * different engine concurrently with {@link #onWorldUnload(int)}.
+     * bridge's pending queue is cleared atomically via
+     * {@code LevelLightEngineBridge.onWorldUnloadIfEngine(VesselLightEngine)} while holding the
+     * suite lock, before releasing it to unload or shut down the engine.
      */
     public void setLevelLightEngineBridge(LevelLightEngineBridge bridge) {
         setLevelLightEngineBridge(bridge, null);
@@ -2199,10 +2631,12 @@ public final class VesselSuite implements AutoCloseable {
 
     /**
      * Attaches (or clears when {@code null}) a caller-owned {@link ServerTickBridge} for
-     * version-specific hot-loop delegates to consult via {@link #serverTickBridge()}.
+     * version-specific hot-loop delegates to consult via {@link #serverTickBridge()} and for the
+     * direct non-reentrant {@code HEAD_VETO} fallback when {@link #hotLoopGateDelegate()} is
+     * {@code null} and a {@link ServerTickKeyReader} is attached.
      *
-     * <p>Cleared automatically on shutdown and {@link #resetForTest()} without closing the
-     * caller-owned bridge.
+     * <p>Cleared automatically on shutdown, published startup rollback, and {@link #resetForTest()}
+     * without closing the caller-owned bridge.
      */
     public void setServerTickBridge(ServerTickBridge bridge) {
         synchronized (lock) {
@@ -2213,6 +2647,29 @@ public final class VesselSuite implements AutoCloseable {
     /** Returns the currently attached {@link ServerTickBridge}, or {@code null}. */
     public ServerTickBridge serverTickBridge() {
         return serverTickBridge;
+    }
+
+    /**
+     * Attaches (or clears when {@code null}) the {@link ServerTickKeyReader} used by the direct,
+     * non-reentrant {@link ServerTickBridge} fallback for {@code onHopperPushTick}
+     * ({@link ServerTickBridge#canSkipHopperPushItemsTick}), {@code onGetRecipeFor}
+     * ({@link ServerTickBridge#lookupCachedRecipe}, scoped strictly to the cache's owning
+     * {@code RecipeManager}), and {@code onGoalSelectorTick}
+     * ({@link ServerTickBridge#shouldRunGoalTick}) when {@link #hotLoopGateDelegate()} is
+     * {@code null}.
+     *
+     * <p>When unset, those callbacks fail open whenever no delegate is attached. Cleared
+     * automatically on shutdown, published startup rollback, and {@link #resetForTest()}.
+     */
+    public void setServerTickKeyReader(ServerTickKeyReader reader) {
+        synchronized (lock) {
+            this.serverTickKeyReader = reader;
+        }
+    }
+
+    /** Returns the currently attached {@link ServerTickKeyReader}, or {@code null}. */
+    public ServerTickKeyReader serverTickKeyReader() {
+        return serverTickKeyReader;
     }
 
     /**
@@ -2837,8 +3294,8 @@ public final class VesselSuite implements AutoCloseable {
                 if (state == STATE_RUNNING && this.shutdownGeneration == gen) {
                     light = this.lightEngine;
                     LightBridgeBinding binding = this.lightBridgeBinding;
-                    if (binding != null && light != null && binding.bridge.engine() == light) {
-                        bridgeUnloadErr = unloadLightBridgeLocked(binding.bridge);
+                    if (binding != null && light != null) {
+                        bridgeUnloadErr = unloadLightBridgeLocked(binding.bridge, light);
                     }
                 }
             }
@@ -3175,6 +3632,7 @@ public final class VesselSuite implements AutoCloseable {
                 this.hotLoopGateDelegate = null;
                 this.lightBridgeBinding = null;
                 this.serverTickBridge = null;
+                this.serverTickKeyReader = null;
                 this.entityAabbReader = null;
                 this.blockEntityPosReader = null;
                 this.lightmapKeyProvider = null;
@@ -3981,6 +4439,7 @@ public final class VesselSuite implements AutoCloseable {
                 this.hotLoopGateDelegate = null;
                 this.lightBridgeBinding = null;
                 this.serverTickBridge = null;
+                this.serverTickKeyReader = null;
                 this.entityAabbReader = null;
                 this.blockEntityPosReader = null;
                 this.lightmapKeyProvider = null;
@@ -4066,9 +4525,12 @@ public final class VesselSuite implements AutoCloseable {
         }
     }
 
-    private static Throwable unloadLightBridgeLocked(LevelLightEngineBridge bridge) {
+    private static Throwable unloadLightBridgeLocked(
+        LevelLightEngineBridge bridge,
+        VesselLightEngine expectedEngine
+    ) {
         try {
-            bridge.onWorldUnload();
+            bridge.onWorldUnloadIfEngine(expectedEngine);
             return null;
         } catch (Throwable t) {
             if (t instanceof VirtualMachineError) {
@@ -4108,8 +4570,8 @@ public final class VesselSuite implements AutoCloseable {
                 hasExtraDimLightEngines = !dimLightEngines.isEmpty();
                 if (removed != null) {
                     LightBridgeBinding binding = this.lightBridgeBinding;
-                    if (binding != null && binding.bridge.engine() == removed) {
-                        bridgeUnloadErr = unloadLightBridgeLocked(binding.bridge);
+                    if (binding != null) {
+                        bridgeUnloadErr = unloadLightBridgeLocked(binding.bridge, removed);
                     }
                 }
             }

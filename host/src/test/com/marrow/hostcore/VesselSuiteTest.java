@@ -15,6 +15,7 @@ import com.marrow.hostcore.VesselLightEngine.LevelLightEngineBridge;
 import com.marrow.hostcore.VesselLightEngine.LightStats;
 import com.marrow.hostcore.VesselLightEngine.SectionLightStore;
 import com.marrow.hostcore.VesselMmdl2Exporter.BiomeColorEntry;
+import com.marrow.hostcore.VesselServerAccel.RecipeLookupCache;
 import com.marrow.hostcore.VesselServerAccel.ServerAccelStats;
 import com.marrow.hostcore.VesselServerAccel.ServerTickBridge;
 import com.marrow.hostcore.VesselMmdl2Exporter.ExportResult;
@@ -22,9 +23,13 @@ import com.marrow.hostcore.VesselMmdl2Exporter.ModelExportSource;
 import com.marrow.hostcore.VesselMmdl2Exporter.StateSpec;
 import com.marrow.hostcore.VesselSuite.BlockEntityPosReader;
 import com.marrow.hostcore.VesselSuite.EntityAabbReader;
+import com.marrow.hostcore.VesselSuite.GoalTickKey;
+import com.marrow.hostcore.VesselSuite.HopperTickKey;
 import com.marrow.hostcore.VesselSuite.Lease;
 import com.marrow.hostcore.VesselSuite.LifecycleListener;
 import com.marrow.hostcore.VesselSuite.LightmapKeyProvider;
+import com.marrow.hostcore.VesselSuite.RecipeLookupKey;
+import com.marrow.hostcore.VesselSuite.ServerTickKeyReader;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -44,6 +49,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.IntFunction;
@@ -110,6 +116,8 @@ public final class VesselSuiteTest {
             testLightBridgeReceiverIdentityIsolation();
             testDelayedUnloadFromPriorLifecycleDoesNotTouchNewLightEngine();
             testUnloadAfterMatchReleasePreservesReattachedBridgeQueue();
+            testServerTickBridgeDirectFallbackAndIsolation();
+            testAllEngineSettersClearedWithoutClosingCallerBridges();
             testConstructorAndArgumentValidation();
         } finally {
             MarrowBridge.errorSink = savedSink;
@@ -6358,6 +6366,878 @@ public final class VesselSuiteTest {
                 suite.ensureChunkIoPool();
             }
         });
+    }
+
+    public static final class PatchedFakeHopper {
+        final AtomicInteger bodyCalls = new AtomicInteger();
+
+        public static void push(
+            VesselServerAccelTest.FakeLevel lvl,
+            VesselServerAccelTest.FakeBlockPos pos,
+            VesselServerAccelTest.FakeBlockState st,
+            PatchedFakeHopper hopper
+        ) {
+            if (VesselRuntime.onHopperPushTick(lvl, pos, st, hopper)) {
+                return;
+            }
+            hopper.bodyCalls.incrementAndGet();
+        }
+    }
+
+    public static final class PatchedFakeRecipeManager {
+        final AtomicInteger bodyCalls = new AtomicInteger();
+        volatile Optional<?> nextReturn = Optional.empty();
+
+        public Optional<?> lookup(
+            VesselServerAccelTest.FakeRecipeType type,
+            VesselServerAccelTest.FakeRecipeInput input,
+            VesselServerAccelTest.FakeLevel level
+        ) {
+            Object cached = VesselRuntime.onGetRecipeFor(this, type, input, level);
+            if (cached instanceof Optional<?>) {
+                return (Optional<?>) cached;
+            }
+            bodyCalls.incrementAndGet();
+            return nextReturn;
+        }
+    }
+
+    public static final class PatchedFakeGoalSelector {
+        final AtomicInteger bodyCalls = new AtomicInteger();
+
+        public void step() {
+            if (VesselRuntime.onGoalSelectorTick(this)) {
+                return;
+            }
+            bodyCalls.incrementAndGet();
+        }
+    }
+
+    public static final class PatchedFakeEntitySectionManager {
+        final AtomicInteger bodyCalls = new AtomicInteger();
+
+        public void step() {
+            if (VesselRuntime.onEntitySectionTick(this)) {
+                return;
+            }
+            bodyCalls.incrementAndGet();
+        }
+    }
+
+    private static final class CloseTrackingBatchSink implements BatchFlushSink, AutoCloseable {
+        final AtomicInteger closeCalls = new AtomicInteger();
+
+        @Override
+        public void flush(long key, ByteBuffer vertices, int vertexCount, int quadCount) {
+        }
+
+        @Override
+        public void close() {
+            closeCalls.incrementAndGet();
+        }
+    }
+
+    private static ServerTickBridge bindSyntheticServerTickBridge(VesselServerAccel accel) {
+        ClassLoader cl = VesselSuiteTest.class.getClassLoader();
+        String nLvl = VesselServerAccelTest.FakeLevel.class.getName().replace('.', '/');
+        String nSt = VesselServerAccelTest.FakeBlockState.class.getName().replace('.', '/');
+        String nBp = VesselServerAccelTest.FakeBlockPos.class.getName().replace('.', '/');
+        String nHop = PatchedFakeHopper.class.getName().replace('.', '/');
+        String nRt = VesselServerAccelTest.FakeRecipeType.class.getName().replace('.', '/');
+        String nRi = VesselServerAccelTest.FakeRecipeInput.class.getName().replace('.', '/');
+        String nRm = PatchedFakeRecipeManager.class.getName().replace('.', '/');
+        String nGs = PatchedFakeGoalSelector.class.getName().replace('.', '/');
+        String nPesm = PatchedFakeEntitySectionManager.class.getName().replace('.', '/');
+        SymbolTable sym = VesselLightSimTest.buildSyntheticSymbolTable(SymbolTable.MC_1_21_1, new String[][] {
+            {"C\t" + ServerTickBridge.CLS_HOPPER_BLOCK_ENTITY, nHop, ""},
+            {"M\t" + ServerTickBridge.CLS_HOPPER_BLOCK_ENTITY + "\tpushItemsTick\t"
+                + ServerTickBridge.DESC_HOPPER_PUSH_ITEMS_TICK,
+                "push", "(L" + nLvl + ";L" + nBp + ";L" + nSt + ";L" + nHop + ";)V"},
+            {"C\t" + ServerTickBridge.CLS_BLOCK_POS, nBp, ""},
+            {"M\t" + ServerTickBridge.CLS_BLOCK_POS + "\tgetX\t()I", "x", "()I"},
+            {"M\t" + ServerTickBridge.CLS_BLOCK_POS + "\tgetY\t()I", "y", "()I"},
+            {"M\t" + ServerTickBridge.CLS_BLOCK_POS + "\tgetZ\t()I", "z", "()I"},
+            {"M\t" + ServerTickBridge.CLS_BLOCK_POS + "\tasLong\t()J", "toLong", "()J"},
+            {"C\t" + ServerTickBridge.CLS_RECIPE_MANAGER, nRm, ""},
+            {"M\t" + ServerTickBridge.CLS_RECIPE_MANAGER + "\tgetRecipeFor\t"
+                + ServerTickBridge.DESC_RECIPE_GET_RECIPE_FOR,
+                "lookup", "(L" + nRt + ";L" + nRi + ";L" + nLvl + ";)Ljava/util/Optional;"},
+            {"C\t" + ServerTickBridge.CLS_GOAL_SELECTOR, nGs, ""},
+            {"M\t" + ServerTickBridge.CLS_GOAL_SELECTOR + "\ttick\t()V", "step", "()V"},
+            {"C\t" + ServerTickBridge.CLS_PERSISTENT_ENTITY_SECTION_MANAGER, nPesm, ""},
+            {"M\t" + ServerTickBridge.CLS_PERSISTENT_ENTITY_SECTION_MANAGER + "\ttick\t()V", "step", "()V"},
+        });
+        return ServerTickBridge.bind(accel, sym, cl, null);
+    }
+
+    private static void testServerTickBridgeDirectFallbackAndIsolation() throws Exception {
+        resetGlobals();
+        final VesselSuite suite = newTestSuite(1, "stb-fb");
+        ServerTickBridge boundBridge = null;
+        ServerTickBridge unboundBridge = null;
+        try {
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"), "enable server_accel");
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init suite for server tick fallback");
+            check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_BALANCED),
+                "apply balanced profile");
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"), "re-enable server_accel");
+            VesselServerAccel accel = suite.serverAccel();
+            check(accel != null, "suite.serverAccel() non-null when enabled");
+
+            boundBridge = bindSyntheticServerTickBridge(accel);
+            unboundBridge = ServerTickBridge.bind(
+                accel, SymbolTable.identity(SymbolTable.MC_26_1_2), VesselSuiteTest.class.getClassLoader(), null
+            );
+            check(boundBridge.isAllBound(), "synthetic ServerTickBridge isAllBound");
+            check(!unboundBridge.isAnyBound(), "identity ServerTickBridge is unbound");
+
+            final VesselServerAccelTest.FakeLevel lvl = new VesselServerAccelTest.FakeLevel();
+            final VesselServerAccelTest.FakeBlockPos pos = new VesselServerAccelTest.FakeBlockPos(3, 65, -2);
+            final VesselServerAccelTest.FakeBlockState st = new VesselServerAccelTest.FakeBlockState();
+            final PatchedFakeHopper hopper = new PatchedFakeHopper();
+            final VesselServerAccelTest.FakeRecipeType rType = new VesselServerAccelTest.FakeRecipeType();
+            final VesselServerAccelTest.FakeRecipeInput rInput = new VesselServerAccelTest.FakeRecipeInput();
+            final PatchedFakeRecipeManager mgr1 = new PatchedFakeRecipeManager();
+            final PatchedFakeRecipeManager mgr2 = new PatchedFakeRecipeManager();
+            final PatchedFakeGoalSelector goal = new PatchedFakeGoalSelector();
+            final PatchedFakeEntitySectionManager pesm = new PatchedFakeEntitySectionManager();
+
+            final AtomicInteger readerHopperCalls = new AtomicInteger();
+            final AtomicInteger readerRecipeCalls = new AtomicInteger();
+            final AtomicInteger readerGoalCalls = new AtomicInteger();
+            final AtomicBoolean hopperReturn = new AtomicBoolean(true);
+            final AtomicBoolean hopperUseExplicitEpoch = new AtomicBoolean(true);
+            final AtomicLong hopperEpoch = new AtomicLong(42L);
+            final AtomicLong hopperSourceRev = new AtomicLong(11L);
+            final AtomicLong hopperTick = new AtomicLong(12L);
+            final AtomicBoolean hopperReenter = new AtomicBoolean(false);
+            final AtomicReference<Boolean> hopperReenterResult = new AtomicReference<Boolean>();
+            final AtomicReference<Throwable> hopperThrow = new AtomicReference<Throwable>();
+
+            final AtomicBoolean recipeReturn = new AtomicBoolean(true);
+            final AtomicReference<long[]> recipeExact = new AtomicReference<long[]>(new long[] {101L, 202L});
+            final AtomicInteger recipeOffset = new AtomicInteger(0);
+            final AtomicInteger recipeLen = new AtomicInteger(2);
+            final AtomicInteger recipeWidth = new AtomicInteger(2);
+            final AtomicInteger recipeHeight = new AtomicInteger(1);
+            final AtomicBoolean recipeExplicitHash = new AtomicBoolean(false);
+            final AtomicLong recipeHash = new AtomicLong(0L);
+            final AtomicBoolean recipeUseScratch = new AtomicBoolean(true);
+            final AtomicInteger recipeEnsureCap = new AtomicInteger(0);
+            final AtomicInteger observedScratchLen = new AtomicInteger(-1);
+            final AtomicReference<RecipeLookupKey> capturedRecipeKey = new AtomicReference<RecipeLookupKey>();
+            final AtomicBoolean recipeReenter = new AtomicBoolean(false);
+            final AtomicReference<Object> recipeReenterResult = new AtomicReference<Object>(new Object());
+            final AtomicReference<Runnable> recipeSideEffect = new AtomicReference<Runnable>();
+            final AtomicReference<Throwable> recipeThrow = new AtomicReference<Throwable>();
+
+            final AtomicBoolean goalReturn = new AtomicBoolean(true);
+            final AtomicLong goalTick = new AtomicLong(100L);
+            final AtomicBoolean goalReenter = new AtomicBoolean(false);
+            final AtomicReference<Boolean> goalReenterResult = new AtomicReference<Boolean>();
+            final AtomicReference<Throwable> goalThrow = new AtomicReference<Throwable>();
+
+            final ServerTickKeyReader reader = new ServerTickKeyReader() {
+                @Override
+                public boolean readHopperTick(Object l, Object p, Object b, Object h, HopperTickKey out) {
+                    readerHopperCalls.incrementAndGet();
+                    Throwable t = hopperThrow.get();
+                    if (t != null) {
+                        rethrowUncheckedForTest(t);
+                    }
+                    if (!hopperReturn.get()) {
+                        return false;
+                    }
+                    check(!out.hasEntityEpoch && out.dim == 0 && out.currentTick == 0L,
+                        "HopperTickKey reset before reader call");
+                    out.dim = 0;
+                    out.x = 3;
+                    out.y = 65;
+                    out.z = -2;
+                    out.sourceRev = hopperSourceRev.get();
+                    out.destRev = 22L;
+                    if (hopperUseExplicitEpoch.get()) {
+                        out.setEntityEpoch(hopperEpoch.get());
+                    }
+                    out.blockState = 7;
+                    out.redstoneLocked = false;
+                    out.currentTick = hopperTick.get();
+                    if (hopperReenter.compareAndSet(true, false)) {
+                        hopperReenterResult.set(Boolean.valueOf(VesselRuntime.onHopperPushTick(l, p, b, h)));
+                    }
+                    return true;
+                }
+
+                @Override
+                public boolean readRecipeKey(Object m, Object ty, Object in, Object l, RecipeLookupKey out) {
+                    readerRecipeCalls.incrementAndGet();
+                    capturedRecipeKey.set(out);
+                    Throwable t = recipeThrow.get();
+                    if (t != null) {
+                        rethrowUncheckedForTest(t);
+                    }
+                    if (!recipeReturn.get()) {
+                        return false;
+                    }
+                    check(out.exactKey == null && out.exactKeyLen == 0 && !out.hasIngredientKeyHash,
+                        "RecipeLookupKey reset before reader call");
+                    out.recipeTypeId = 5;
+                    out.width = recipeWidth.get();
+                    out.height = recipeHeight.get();
+                    int cap = recipeEnsureCap.get();
+                    long[] src = recipeExact.get();
+                    int len = recipeLen.get();
+                    if (cap > 0) {
+                        long[] buf = out.ensureExactKeyCapacity(cap);
+                        observedScratchLen.set(buf.length);
+                        if (src != null && len > 0 && len <= buf.length) {
+                            System.arraycopy(src, 0, buf, 0, len);
+                        }
+                        out.exactKeyLen = len;
+                    } else if (recipeUseScratch.get() && src != null && len >= 0 && len <= src.length) {
+                        long[] buf = out.ensureExactKeyCapacity(len);
+                        observedScratchLen.set(buf.length);
+                        if (len > 0) {
+                            System.arraycopy(src, 0, buf, 0, len);
+                        }
+                        out.exactKeyLen = len;
+                    } else {
+                        out.exactKey = src;
+                        out.exactKeyOffset = recipeOffset.get();
+                        out.exactKeyLen = len;
+                    }
+                    if (recipeExplicitHash.get()) {
+                        out.setIngredientKeyHash(recipeHash.get());
+                    }
+                    Runnable fx = recipeSideEffect.getAndSet(null);
+                    if (fx != null) {
+                        fx.run();
+                    }
+                    if (recipeReenter.compareAndSet(true, false)) {
+                        recipeReenterResult.set(VesselRuntime.onGetRecipeFor(m, ty, in, l));
+                    }
+                    return true;
+                }
+
+                @Override
+                public boolean readGoalTick(Object selector, GoalTickKey out) {
+                    readerGoalCalls.incrementAndGet();
+                    Throwable t = goalThrow.get();
+                    if (t != null) {
+                        rethrowUncheckedForTest(t);
+                    }
+                    if (!goalReturn.get()) {
+                        return false;
+                    }
+                    check(out.entityId == 0 && out.goalOrSelectorId == 0 && out.currentTick == 0L,
+                        "GoalTickKey reset before reader call");
+                    out.entityId = 7;
+                    out.goalOrSelectorId = 2;
+                    out.currentTick = goalTick.get();
+                    if (goalReenter.compareAndSet(true, false)) {
+                        goalReenterResult.set(Boolean.valueOf(VesselRuntime.onGoalSelectorTick(selector)));
+                    }
+                    return true;
+                }
+            };
+
+            // Default ServerTickKeyReader interface methods all fail open.
+            ServerTickKeyReader emptyReader = new ServerTickKeyReader() {};
+            suite.setServerTickBridge(boundBridge);
+            suite.setServerTickKeyReader(null);
+
+            // Reader absent -> all 4 callbacks fail open with zero vanilla invocations.
+            boundBridge.recordHopperPushItemsTick(0, 3, 65, -2, 11L, 22L, 42L, 7, false, true, 10L);
+            accel.goalCooldownTable().setCooldown(7, 2, 100L, 5L);
+            accel.entitySectionBucket().markSectionTracked(0, 0, 0, 0);
+            check(!VesselRuntime.onHopperPushTick(lvl, pos, st, hopper), "hopper fails open without reader");
+            check(VesselRuntime.onGetRecipeFor(mgr1, rType, rInput, lvl) == null, "recipe fails open without reader");
+            check(!VesselRuntime.onGoalSelectorTick(goal), "goal fails open without reader");
+            check(!VesselRuntime.onEntitySectionTick(pesm), "entitySection fails open without delegate");
+
+            // Unbound bridge skips reader and does not increment failOpenCount.
+            long unboundFailOpens = unboundBridge.failOpenCount();
+            suite.setServerTickBridge(unboundBridge);
+            suite.setServerTickKeyReader(reader);
+            check(!VesselRuntime.onHopperPushTick(lvl, pos, st, hopper), "unbound hopper fails open");
+            check(VesselRuntime.onGetRecipeFor(mgr1, rType, rInput, lvl) == null, "unbound recipe fails open");
+            check(!VesselRuntime.onGoalSelectorTick(goal), "unbound goal fails open");
+            check(!VesselRuntime.onEntitySectionTick(pesm), "unbound entitySection fails open");
+            checkEq(0, readerHopperCalls.get() + readerRecipeCalls.get() + readerGoalCalls.get(),
+                "unbound bridge skips ServerTickKeyReader");
+            checkEq(Long.valueOf(unboundFailOpens), Long.valueOf(unboundBridge.failOpenCount()),
+                "unbound bridge failOpenCount untouched");
+
+            // Enabled=false fast path skips reader.
+            suite.setServerTickBridge(boundBridge);
+            check(suite.applyConfig(VesselConfigBridge.KEY_ENABLED, "false"), "disable vessel");
+            check(!VesselRuntime.onHopperPushTick(lvl, pos, st, hopper), "disabled vessel hopper false");
+            check(VesselRuntime.onGetRecipeFor(mgr1, rType, rInput, lvl) == null, "disabled vessel recipe null");
+            check(!VesselRuntime.onGoalSelectorTick(goal), "disabled vessel goal false");
+            checkEq(0, readerHopperCalls.get() + readerRecipeCalls.get() + readerGoalCalls.get(),
+                "disabled vessel skips reader");
+            check(suite.applyConfig(VesselConfigBridge.KEY_ENABLED, "true"), "re-enable vessel");
+
+            // Re-seed after enable toggle.
+            boundBridge.recordHopperPushItemsTick(0, 3, 65, -2, 11L, 22L, 42L, 7, false, true, 10L);
+            accel.goalCooldownTable().setCooldown(7, 2, 100L, 5L);
+
+            // Empty default reader methods fail open.
+            suite.setServerTickKeyReader(emptyReader);
+            check(!VesselRuntime.onHopperPushTick(lvl, pos, st, hopper), "empty reader hopper false");
+            check(!VesselRuntime.onGoalSelectorTick(goal), "empty reader goal false");
+            suite.setServerTickKeyReader(reader);
+
+            // bridge.setEnabled(false) skips reader.
+            boundBridge.setEnabled(false);
+            check(!VesselRuntime.onHopperPushTick(lvl, pos, st, hopper), "disabled bridge hopper false");
+            check(!VesselRuntime.onGoalSelectorTick(goal), "disabled bridge goal false");
+            checkEq(0, readerHopperCalls.get() + readerGoalCalls.get(), "disabled bridge skips reader");
+            boundBridge.setEnabled(true);
+
+            // server_accel=false blocks fallback without calling reader.
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "false"), "disable server_accel");
+            check(!VesselRuntime.onHopperPushTick(lvl, pos, st, hopper), "server_accel=false hopper false");
+            check(VesselRuntime.onGetRecipeFor(mgr1, rType, rInput, lvl) == null, "server_accel=false recipe null");
+            check(!VesselRuntime.onGoalSelectorTick(goal), "server_accel=false goal false");
+            checkEq(0, readerHopperCalls.get() + readerRecipeCalls.get() + readerGoalCalls.get(),
+                "server_accel=false skips reader");
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"), "re-enable server_accel");
+            boundBridge.recordHopperPushItemsTick(0, 3, 65, -2, 11L, 22L, 42L, 7, false, true, 10L);
+            accel.goalCooldownTable().setCooldown(7, 2, 100L, 5L);
+
+            // Hopper fallback: explicit epoch hit, reentrancy safe, patched vanilla method skipped.
+            hopperReenter.set(true);
+            PatchedFakeHopper.push(lvl, pos, st, hopper);
+            checkEq(0, hopper.bodyCalls.get(), "sleeping hopper skipped via patched HEAD_VETO");
+            checkEq(Boolean.FALSE, hopperReenterResult.get(), "reentrant hopper lookup fails open");
+            check(!VesselRuntime.onHopperPushTick(null, pos, st, hopper), "null hopper level fails open");
+            check(!VesselRuntime.onHopperPushTick(lvl, null, st, hopper), "null hopper pos fails open");
+            check(!VesselRuntime.onHopperPushTick(lvl, pos, null, hopper), "null hopper state fails open");
+            check(!VesselRuntime.onHopperPushTick(lvl, pos, st, null), "null hopper obj fails open");
+
+            // Hopper fallback: implicit epoch uses EntitySectionBucket (after HopperTickKey.reset()).
+            hopperUseExplicitEpoch.set(false);
+            hopperTick.set(20L);
+            PatchedFakeHopper.push(lvl, pos, st, hopper);
+            checkEq(1, hopper.bodyCalls.get(), "untracked implicit hopper epoch runs vanilla body");
+            for (int sy = 3; sy <= 5; sy++) {
+                accel.entitySectionBucket().markSectionTracked(0, 0, sy, -1);
+            }
+            boundBridge.recordHopperPushItemsTick(0, 3, 65, -2, 11L, 22L, 7, false, true, 20L);
+            hopperTick.set(21L);
+            check(VesselRuntime.onHopperPushTick(lvl, pos, st, hopper), "tracked implicit hopper epoch skips");
+            hopperReturn.set(false);
+            check(!VesselRuntime.onHopperPushTick(lvl, pos, st, hopper), "hopper reader=false fails open");
+            hopperReturn.set(true);
+            hopperSourceRev.set(99L);
+            check(!VesselRuntime.onHopperPushTick(lvl, pos, st, hopper), "mismatched sourceRev fails open");
+            hopperSourceRev.set(11L);
+            hopperUseExplicitEpoch.set(true);
+            boundBridge.recordHopperPushItemsTick(0, 3, 65, -2, 11L, 22L, 42L, 7, false, true, 30L);
+            hopperTick.set(31L);
+
+            // Recipe fallback: unowned cache fails open.
+            long[] posKey = new long[] {101L, 202L};
+            long posHash = RecipeLookupCache.hashIngredients(posKey, 0, posKey.length);
+            long[] negKey = new long[] {303L};
+            long negHash = RecipeLookupCache.hashIngredients(negKey, 0, negKey.length);
+            long[] missKey = new long[] {404L};
+            long[] emptyKey = new long[0];
+            long emptyHash = RecipeLookupCache.hashIngredients(emptyKey, 0, 0);
+            accel.recipeLookupCache().put(5, 2, 1, posHash, posKey, posKey.length, "unowned:recipe");
+            check(VesselRuntime.onGetRecipeFor(mgr1, rType, rInput, lvl) == null,
+                "unowned RecipeLookupCache fails open");
+            accel.recipeLookupCache().clear();
+
+            // Populate mgr1 positive, negative, and empty-key entries via getRecipeFor (with reader
+            // disabled during seeding because PatchedFakeRecipeManager.lookup fires onGetRecipeFor
+            // with our single shared test reader state).
+            recipeReturn.set(false);
+            mgr1.nextReturn = Optional.of("marrow:steel_ingot");
+            Optional<?> seededPos = boundBridge.getRecipeFor(
+                mgr1, rType, rInput, lvl, 5, 2, 1, posHash, posKey, posKey.length);
+            check(seededPos != null && "marrow:steel_ingot".equals(seededPos.orElse(null)),
+                "seeded positive recipe for mgr1");
+            mgr1.nextReturn = Optional.empty();
+            Optional<?> seededNeg = boundBridge.getRecipeFor(
+                mgr1, rType, rInput, lvl, 5, 1, 1, negHash, negKey, negKey.length);
+            check(seededNeg != null && !seededNeg.isPresent(), "seeded negative recipe for mgr1");
+            mgr1.nextReturn = Optional.of("marrow:empty_grid_recipe");
+            Optional<?> seededEmpty = boundBridge.getRecipeFor(
+                mgr1, rType, rInput, lvl, 5, 0, 0, emptyHash, emptyKey, 0);
+            check(seededEmpty != null && "marrow:empty_grid_recipe".equals(seededEmpty.orElse(null)),
+                "seeded empty-key recipe for mgr1");
+            recipeReturn.set(true);
+            int mgr1CallsAfterSeed = mgr1.bodyCalls.get();
+
+            // Positive hit (auto-hash) + reentrancy guard + no vanilla invocation.
+            recipeExact.set(posKey);
+            recipeWidth.set(2);
+            recipeHeight.set(1);
+            recipeLen.set(2);
+            recipeExplicitHash.set(false);
+            recipeReenter.set(true);
+            Optional<?> hitPos = mgr1.lookup(rType, rInput, lvl);
+            check(hitPos != null && "marrow:steel_ingot".equals(hitPos.orElse(null)),
+                "recipe fallback returns cached Optional.of on positive hit");
+            check(recipeReenterResult.get() == null, "reentrant recipe lookup fails open");
+            checkEq(mgr1CallsAfterSeed, mgr1.bodyCalls.get(), "recipe positive hit skipped vanilla body");
+            check(capturedRecipeKey.get() != null && capturedRecipeKey.get().exactKey == null,
+                "RecipeLookupKey.exactKey cleared in finally");
+
+            // Explicit hash positive hit using caller-owned sliced array (not pinned).
+            recipeUseScratch.set(false);
+            recipeExact.set(new long[] {999L, 101L, 202L, 888L});
+            recipeOffset.set(1);
+            recipeLen.set(2);
+            recipeExplicitHash.set(true);
+            recipeHash.set(posHash);
+            Object hitSlice = VesselRuntime.onGetRecipeFor(mgr1, rType, rInput, lvl);
+            check(hitSlice instanceof Optional<?> && "marrow:steel_ingot".equals(((Optional<?>) hitSlice).orElse(null)),
+                "recipe fallback supports explicit hash and sliced caller array");
+            check(capturedRecipeKey.get().exactKey == null, "caller-owned exactKey cleared after lookup");
+            recipeUseScratch.set(true);
+            recipeExplicitHash.set(false);
+
+            // Oversized scratch buffer (> 64) is released on reset and next small request gets default 16.
+            recipeExact.set(posKey);
+            recipeLen.set(2);
+            recipeEnsureCap.set(128);
+            VesselRuntime.onGetRecipeFor(mgr1, rType, rInput, lvl);
+            check(observedScratchLen.get() >= 128, "oversized ensureExactKeyCapacity allocated >= 128");
+            recipeEnsureCap.set(0);
+            VesselRuntime.onGetRecipeFor(mgr1, rType, rInput, lvl);
+            checkEq(16, observedScratchLen.get(), "oversized scratch buffer released back to default 16");
+
+            // Negative cached hit -> Optional.empty() (not null!).
+            recipeExact.set(negKey);
+            recipeWidth.set(1);
+            recipeHeight.set(1);
+            recipeLen.set(1);
+            Object hitNeg = VesselRuntime.onGetRecipeFor(mgr1, rType, rInput, lvl);
+            check(hitNeg instanceof Optional<?> && !((Optional<?>) hitNeg).isPresent(),
+                "recipe fallback returns Optional.empty on cached NO_MATCH");
+            checkEq(mgr1CallsAfterSeed, mgr1.bodyCalls.get(), "recipe negative hit skipped vanilla body");
+
+            // Empty 0-length key with null exactKey array.
+            recipeUseScratch.set(false);
+            recipeExact.set(null);
+            recipeOffset.set(0);
+            recipeLen.set(0);
+            recipeWidth.set(0);
+            recipeHeight.set(0);
+            Object hitEmpty = VesselRuntime.onGetRecipeFor(mgr1, rType, rInput, lvl);
+            check(hitEmpty instanceof Optional<?>
+                && "marrow:empty_grid_recipe".equals(((Optional<?>) hitEmpty).orElse(null)),
+                "recipe fallback supports 0-length null exactKey");
+            recipeUseScratch.set(true);
+
+            // Miss returns null without calling vanilla via bridge; invalid keys fail open with 0 errors.
+            recipeExact.set(missKey);
+            recipeWidth.set(1);
+            recipeHeight.set(1);
+            recipeLen.set(1);
+            check(VesselRuntime.onGetRecipeFor(mgr1, rType, rInput, lvl) == null, "recipe miss returns null");
+            checkEq(mgr1CallsAfterSeed, mgr1.bodyCalls.get(), "recipe miss did not invoke vanilla from bridge");
+            suite.resetErrorsForTest();
+            recipeWidth.set(-1);
+            check(VesselRuntime.onGetRecipeFor(mgr1, rType, rInput, lvl) == null, "negative width fails open");
+            recipeWidth.set(1);
+            recipeUseScratch.set(false);
+            recipeExact.set(new long[2]);
+            recipeOffset.set(1);
+            recipeLen.set(3);
+            check(VesselRuntime.onGetRecipeFor(mgr1, rType, rInput, lvl) == null, "oob slice fails open");
+            recipeLen.set(-1);
+            check(VesselRuntime.onGetRecipeFor(mgr1, rType, rInput, lvl) == null, "negative len fails open");
+            recipeUseScratch.set(true);
+            checkEq(Long.valueOf(0L), Long.valueOf(suite.errorCount()), "invalid recipe keys record 0 errors");
+
+            // Null or foreign RecipeManager fails open without invoking reader.
+            int recipeReadsBefore = readerRecipeCalls.get();
+            check(VesselRuntime.onGetRecipeFor(null, rType, rInput, lvl) == null, "null mgr fails open");
+            check(VesselRuntime.onGetRecipeFor(mgr2, rType, rInput, lvl) == null, "foreign mgr2 fails open");
+            checkEq(recipeReadsBefore, readerRecipeCalls.get(), "null/foreign mgr skips reader");
+
+            // Reload / manager-swap race during readRecipeKey discards mgr2's cached entry.
+            final ServerTickBridge bridgeRef = boundBridge;
+            recipeExact.set(posKey);
+            recipeWidth.set(2);
+            recipeHeight.set(1);
+            recipeLen.set(2);
+            recipeSideEffect.set(new Runnable() {
+                @Override
+                public void run() {
+                    mgr2.nextReturn = Optional.of("marrow:mgr2_poison");
+                    bridgeRef.getRecipeFor(mgr2, rType, rInput, lvl, 5, 2, 1, posHash, posKey, posKey.length);
+                }
+            });
+            check(VesselRuntime.onGetRecipeFor(mgr1, rType, rInput, lvl) == null,
+                "manager swap during readRecipeKey discards foreign recipe");
+            Object mgr2Hit = VesselRuntime.onGetRecipeFor(mgr2, rType, rInput, lvl);
+            check(mgr2Hit instanceof Optional<?> && "marrow:mgr2_poison".equals(((Optional<?>) mgr2Hit).orElse(null)),
+                "new owning mgr2 serves its own cached recipe");
+
+            // Goal fallback: active cooldown vetoes, reentrancy safe, expiry runs vanilla body.
+            goalTick.set(100L);
+            goalReenter.set(true);
+            goal.step();
+            checkEq(0, goal.bodyCalls.get(), "cooled goal skipped via patched HEAD_VETO");
+            checkEq(Boolean.FALSE, goalReenterResult.get(), "reentrant goal lookup fails open");
+            goalTick.set(104L);
+            check(VesselRuntime.onGoalSelectorTick(goal), "goal still cooled at tick 104");
+            check(!VesselRuntime.onGoalSelectorTick(null), "null goal selector fails open");
+            goalTick.set(105L);
+            goal.step();
+            checkEq(1, goal.bodyCalls.get(), "expired goal executes vanilla body");
+            accel.goalCooldownTable().setCooldown(7, 2, 110L, 5L);
+            goalTick.set(111L);
+            goalReturn.set(false);
+            check(!VesselRuntime.onGoalSelectorTick(goal), "goal reader=false fails open");
+            goalReturn.set(true);
+
+            // Entity section manager fallback stays fail-open without delegate (even with empty section).
+            accel.entitySectionBucket().markSectionTracked(0, 0, 0, 0);
+            check(!VesselRuntime.onEntitySectionTick(pesm), "entitySection stays fail-open without delegate");
+            pesm.step();
+            checkEq(1, pesm.bodyCalls.get(), "entitySection patched step executes once without recursion");
+
+            // Delegate strict priority: even false/null delegate return skips direct bridge fallback.
+            int rHopBefore = readerHopperCalls.get();
+            int rRecBefore = readerRecipeCalls.get();
+            int rGoalBefore = readerGoalCalls.get();
+            suite.setHotLoopGateDelegate(new VesselRuntime.HotLoopGateAdapter() {
+                @Override
+                public boolean onHopperPushTick(Object l, Object p, Object s, Object h) {
+                    return false;
+                }
+
+                @Override
+                public Object onGetRecipeFor(Object m, Object t, Object i, Object l) {
+                    return null;
+                }
+
+                @Override
+                public boolean onGoalSelectorTick(Object s) {
+                    return false;
+                }
+
+                @Override
+                public boolean onEntitySectionTick(Object m) {
+                    return true;
+                }
+            });
+            check(!VesselRuntime.onHopperPushTick(lvl, pos, st, hopper), "delegate false overrides sleeping hopper");
+            check(VesselRuntime.onGetRecipeFor(mgr2, rType, rInput, lvl) == null,
+                "delegate null overrides cached recipe");
+            check(!VesselRuntime.onGoalSelectorTick(goal), "delegate false overrides cooled goal");
+            check(VesselRuntime.onEntitySectionTick(pesm), "delegate true handles entitySection");
+            checkEq(rHopBefore, readerHopperCalls.get(), "delegate skipped hopper reader");
+            checkEq(rRecBefore, readerRecipeCalls.get(), "delegate skipped recipe reader");
+            checkEq(rGoalBefore, readerGoalCalls.get(), "delegate skipped goal reader");
+            suite.setHotLoopGateDelegate(null);
+
+            // Fault isolation: RuntimeException recorded & fail-open; VME & ThreadDeath propagate.
+            suite.resetErrorsForTest();
+            hopperThrow.set(new IllegalStateException("hopper-reader-boom"));
+            check(!VesselRuntime.onHopperPushTick(lvl, pos, st, hopper), "throwing hopper reader fails open");
+            checkEq("onHopperPushTick:ServerTickBridge", suite.lastErrorSource(), "hopper throw source");
+            hopperThrow.set(null);
+            check(VesselRuntime.onHopperPushTick(lvl, pos, st, hopper), "hopper guard cleared after throw");
+
+            recipeThrow.set(new IllegalStateException("recipe-reader-boom"));
+            check(VesselRuntime.onGetRecipeFor(mgr2, rType, rInput, lvl) == null, "throwing recipe reader fails open");
+            checkEq("onGetRecipeFor:ServerTickBridge", suite.lastErrorSource(), "recipe throw source");
+            recipeThrow.set(null);
+            check(VesselRuntime.onGetRecipeFor(mgr2, rType, rInput, lvl) instanceof Optional<?>,
+                "recipe guard cleared after throw");
+
+            goalThrow.set(new IllegalStateException("goal-reader-boom"));
+            check(!VesselRuntime.onGoalSelectorTick(goal), "throwing goal reader fails open");
+            checkEq("onGoalSelectorTick:ServerTickBridge", suite.lastErrorSource(), "goal throw source");
+            goalThrow.set(null);
+            check(VesselRuntime.onGoalSelectorTick(goal), "goal guard cleared after throw");
+
+            hopperThrow.set(new InternalError("hopper-reader-vme"));
+            expectThrows(InternalError.class, "hopper reader VME propagates through VesselRuntime", new Runnable() {
+                @Override
+                public void run() {
+                    VesselRuntime.onHopperPushTick(lvl, pos, st, hopper);
+                }
+            });
+            hopperThrow.set(null);
+            check(VesselRuntime.onHopperPushTick(lvl, pos, st, hopper), "hopper guard cleared after VME");
+
+            goalThrow.set(new ThreadDeath());
+            final VesselRuntime.HotLoopGateAdapter activeAdapter = suite.hotLoopGateAdapter();
+            expectThrows(ThreadDeath.class, "goal reader ThreadDeath propagates out of suite adapter", new Runnable() {
+                @Override
+                public void run() {
+                    activeAdapter.onGoalSelectorTick(goal);
+                }
+            });
+            goalThrow.set(null);
+            check(VesselRuntime.onGoalSelectorTick(goal), "goal guard cleared after ThreadDeath");
+
+            // Concurrent disable/re-enable race paused before sync invalidates cached hopper skip.
+            final CountDownLatch disableHookEntered = new CountDownLatch(1);
+            final CountDownLatch releaseDisableHook = new CountDownLatch(1);
+            final AtomicBoolean armedHook = new AtomicBoolean(true);
+            suite.beforeServerAccelSyncHookForTest = new Runnable() {
+                @Override
+                public void run() {
+                    if (armedHook.compareAndSet(true, false)) {
+                        disableHookEntered.countDown();
+                        try {
+                            if (!releaseDisableHook.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                                Thread.currentThread().interrupt();
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            };
+            Thread disabler = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "false");
+                }
+            }, "vessel-suite-test-stb-disable");
+            disabler.start();
+            try {
+                check(disableHookEntered.await(TIMEOUT_MS, TimeUnit.MILLISECONDS),
+                    "disable reached beforeServerAccelSyncHookForTest");
+                check(!VesselRuntime.onHopperPushTick(lvl, pos, st, hopper),
+                    "hopper fails open while server_accel is disabled awaiting sync");
+                check(VesselConfigBridge.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"),
+                    "re-enable config directly before sync completes");
+                check(!VesselRuntime.onHopperPushTick(lvl, pos, st, hopper),
+                    "hopper fallback syncs and evicts stale cache across unsynced disable/re-enable");
+            } finally {
+                releaseDisableHook.countDown();
+                disabler.join(TIMEOUT_MS);
+                suite.beforeServerAccelSyncHookForTest = null;
+                check(!disabler.isAlive(), "disabler thread exited cleanly");
+            }
+
+            // Closed bridge skips reader and fails open.
+            boundBridge.close();
+            int readsBeforeClosed = readerHopperCalls.get();
+            check(!VesselRuntime.onHopperPushTick(lvl, pos, st, hopper), "closed bridge hopper fails open");
+            checkEq(readsBeforeClosed, readerHopperCalls.get(), "closed bridge skips reader");
+
+            // RecipeLookupKey negative capacity rejected.
+            expectThrows(IllegalArgumentException.class, "negative ensureExactKeyCapacity rejected", new Runnable() {
+                @Override
+                public void run() {
+                    new RecipeLookupKey().ensureExactKeyCapacity(-1);
+                }
+            });
+        } finally {
+            if (boundBridge != null) {
+                boundBridge.close();
+            }
+            if (unboundBridge != null) {
+                unboundBridge.close();
+            }
+            suite.resetForTest();
+        }
+    }
+
+    private static void testAllEngineSettersClearedWithoutClosingCallerBridges() {
+        resetGlobals();
+        final VesselSuite suite = newTestSuite(1, "setter-parity");
+        final VesselServerAccel callerAccel = new VesselServerAccel();
+        final LevelLightEngineBridge lightBridge = LevelLightEngineBridge.bind(
+            SymbolTable.identity(SymbolTable.MC_26_1_2), VesselSuiteTest.class.getClassLoader(), null
+        );
+        final ServerTickBridge tickBridge = ServerTickBridge.bind(
+            callerAccel, SymbolTable.identity(SymbolTable.MC_26_1_2), VesselSuiteTest.class.getClassLoader(), null
+        );
+        final CloseTrackingBatchSink batchSink = new CloseTrackingBatchSink();
+        final StubHudGl hudGl = new StubHudGl();
+        final StubTerrainGl terrainGl = new StubTerrainGl();
+        final EntityAabbReader entityReader = new EntityAabbReader() {
+            @Override
+            public boolean readEntityAabb(Object entity, double[] outMinMax6) {
+                return false;
+            }
+        };
+        final BlockEntityPosReader beReader = new BlockEntityPosReader() {
+            @Override
+            public boolean readBlockEntityPos(Object blockEntity, int[] outXyz3) {
+                return false;
+            }
+        };
+        final LightmapKeyProvider lmProvider = new LightmapKeyProvider() {
+            @Override
+            public boolean readLightmapEnvKey(float partialTick, long[] outEnvKey1) {
+                return false;
+            }
+        };
+        final ToLongFunction<Object> lmStateProvider = new ToLongFunction<Object>() {
+            @Override
+            public long applyAsLong(Object value) {
+                return 0L;
+            }
+        };
+        final Object lightReceiver = new Object();
+        final ServerTickKeyReader tickReader = new ServerTickKeyReader() {};
+        final VesselRuntime.HotLoopGateAdapter gateDelegate = new VesselRuntime.HotLoopGateAdapter() {};
+        final VesselPatchHooks.QuadInterner quadInterner = new VesselPatchHooks.QuadInterner() {
+            @Override
+            public int[] intern(int[] vertices) {
+                return vertices;
+            }
+        };
+        try {
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for setter parity test");
+            suite.setHudGl(hudGl);
+            suite.setTerrainGl(terrainGl);
+            suite.setImmediateBatchSink(batchSink);
+            suite.setEntityAabbReader(entityReader);
+            suite.setBlockEntityPosReader(beReader);
+            suite.setLightmapKeyProvider(lmProvider);
+            suite.setLightmapRenderStateKeyProvider(lmStateProvider);
+            suite.setLevelLightEngineBridge(lightBridge, lightReceiver);
+            suite.setServerTickBridge(tickBridge);
+            suite.setServerTickKeyReader(tickReader);
+            suite.setHotLoopGateDelegate(gateDelegate);
+            suite.setQuadInterner(quadInterner);
+
+            check(suite.hudGl() == hudGl, "hudGl attached");
+            check(suite.terrainGl() == terrainGl, "terrainGl attached");
+            check(suite.immediateBatchSink() == batchSink, "immediateBatchSink attached");
+            check(suite.entityAabbReader() == entityReader, "entityAabbReader attached");
+            check(suite.blockEntityPosReader() == beReader, "blockEntityPosReader attached");
+            check(suite.lightmapKeyProvider() == lmProvider, "lightmapKeyProvider attached");
+            check(suite.lightmapRenderStateKeyProvider() == lmStateProvider, "lightmapRenderStateKeyProvider attached");
+            check(suite.levelLightEngineBridge() == lightBridge, "levelLightEngineBridge attached");
+            check(suite.levelLightEngineReceiver() == lightReceiver, "levelLightEngineReceiver attached");
+            check(suite.serverTickBridge() == tickBridge, "serverTickBridge attached");
+            check(suite.serverTickKeyReader() == tickReader, "serverTickKeyReader attached");
+            check(suite.hotLoopGateDelegate() == gateDelegate, "hotLoopGateDelegate attached");
+            check(suite.quadInterner() == quadInterner, "quadInterner attached");
+
+            check(suite.shutdown(TIMEOUT_MS), "shutdown clears all engine setters");
+            checkAllSettersNull(suite, "shutdown");
+            check(!tickBridge.isClosed(), "shutdown did not close caller-owned ServerTickBridge");
+            checkEq(0, batchSink.closeCalls.get(), "shutdown did not close caller-owned BatchFlushSink");
+            check(lightBridge.isEnabled(),
+                "shutdown did not close caller-owned LevelLightEngineBridge");
+
+            // Re-attach while stopped and verify resetForTest clears all without closing.
+            suite.setHudGl(hudGl);
+            suite.setTerrainGl(terrainGl);
+            suite.setImmediateBatchSink(batchSink);
+            suite.setEntityAabbReader(entityReader);
+            suite.setBlockEntityPosReader(beReader);
+            suite.setLightmapKeyProvider(lmProvider);
+            suite.setLightmapRenderStateKeyProvider(lmStateProvider);
+            suite.setLevelLightEngineBridge(lightBridge, lightReceiver);
+            suite.setServerTickBridge(tickBridge);
+            suite.setServerTickKeyReader(tickReader);
+            suite.setHotLoopGateDelegate(gateDelegate);
+            suite.setQuadInterner(quadInterner);
+
+            suite.resetForTest();
+            checkAllSettersNull(suite, "resetForTest");
+            check(lightBridge.isEnabled(), "resetForTest did not close caller-owned LevelLightEngineBridge");
+            check(!tickBridge.isClosed(), "resetForTest did not close caller-owned ServerTickBridge");
+            checkEq(0, batchSink.closeCalls.get(), "resetForTest did not close caller-owned BatchFlushSink");
+
+            // Direct bridge.attach(...) reattachment before onWorldUnload preserves new engine's queue
+            // via atomic onWorldUnloadIfEngine(expectedEngine) (both dim 0 and extra dimensions).
+            final LevelLightEngineBridge boundLight = bindSyntheticLightBridge();
+            final VesselLightEngine otherEngine = VesselLightEngine.forVersion(HostAbi.MC_1_21_1);
+            try {
+                check(suite.initialize(HostAbi.MC_1_21_1, false), "init for light bridge atomic unload check");
+                VesselLightSimTest.FakeLevelLightEngine fakeLle = new VesselLightSimTest.FakeLevelLightEngine();
+                VesselLightSimTest.FakeBlockPos fakePos = new VesselLightSimTest.FakeBlockPos(4, 64, 4);
+                SimpleLightStore store = new SimpleLightStore();
+                store.setEmission(4, 64, 4, 15);
+                boundLight.attach(suite.lightEngine(0), store);
+                suite.setLevelLightEngineBridge(boundLight, fakeLle);
+                // Reattach bridge directly to otherEngine (without calling setLevelLightEngineBridge).
+                boundLight.attach(otherEngine, store);
+                VesselPatchHooks.setEnabled(true);
+                VesselRuntime.onCheckLightBlock(fakeLle, fakePos);
+                checkEq(1, boundLight.pendingCount(), "queued on reattached otherEngine before dim 0 unload");
+                suite.onWorldUnload(0);
+                checkEq(1, boundLight.pendingCount(),
+                    "dim 0 onWorldUnload preserved directly reattached otherEngine queue");
+                // Same check for extra dimension 2.
+                VesselLightEngine dim2 = suite.lightEngine(2);
+                boundLight.attach(dim2, store);
+                VesselRuntime.onCheckLightBlock(fakeLle, fakePos);
+                boundLight.attach(otherEngine, store);
+                int pendingBeforeDim2Unload = boundLight.pendingCount();
+                check(pendingBeforeDim2Unload >= 1, "dim 2 reattached pending count is non-empty");
+                suite.onWorldUnload(2);
+                checkEq(pendingBeforeDim2Unload, boundLight.pendingCount(),
+                    "dim 2 onWorldUnload preserved directly reattached otherEngine queue");
+                // Still clears when attached to the unloading dim 0 engine.
+                boundLight.attach(suite.lightEngine(0), store);
+                VesselRuntime.onCheckLightBlock(fakeLle, fakePos);
+                check(boundLight.pendingCount() >= 1, "queued on dim 0 engine before unload");
+                suite.onWorldUnload(0);
+                checkEq(0, boundLight.pendingCount(), "dim 0 onWorldUnload cleared matching engine queue");
+            } finally {
+                boundLight.close();
+                otherEngine.onShutdown();
+                suite.resetForTest();
+            }
+
+            // Published STATE_STARTING rollback clears serverTickKeyReader too.
+            suite.setServerTickKeyReader(tickReader);
+            suite.registerSubsystem("setter-rb", new LifecycleListener() {
+                @Override
+                public void onConfigChanged(String key, String value, boolean bench, boolean mdi, boolean srv) {
+                    throw new StackOverflowError("synthetic-setter-rb");
+                }
+            });
+            expectThrows(StackOverflowError.class, "published rollback throws VME", new Runnable() {
+                @Override
+                public void run() {
+                    suite.initialize(HostAbi.MC_1_21_1, false);
+                }
+            });
+            check(suite.serverTickKeyReader() == null, "published rollback cleared serverTickKeyReader");
+        } finally {
+            lightBridge.close();
+            tickBridge.close();
+            batchSink.close();
+            callerAccel.onShutdown();
+            suite.resetForTest();
+        }
+    }
+
+    private static void checkAllSettersNull(VesselSuite suite, String phase) {
+        check(suite.hudGl() == null, phase + " cleared hudGl");
+        check(suite.terrainGl() == null, phase + " cleared terrainGl");
+        check(suite.immediateBatchSink() == null, phase + " cleared immediateBatchSink");
+        check(suite.entityAabbReader() == null, phase + " cleared entityAabbReader");
+        check(suite.blockEntityPosReader() == null, phase + " cleared blockEntityPosReader");
+        check(suite.lightmapKeyProvider() == null, phase + " cleared lightmapKeyProvider");
+        check(suite.lightmapRenderStateKeyProvider() == null, phase + " cleared lightmapRenderStateKeyProvider");
+        check(suite.levelLightEngineBridge() == null, phase + " cleared levelLightEngineBridge");
+        check(suite.levelLightEngineReceiver() == null, phase + " cleared levelLightEngineReceiver");
+        check(suite.serverTickBridge() == null, phase + " cleared serverTickBridge");
+        check(suite.serverTickKeyReader() == null, phase + " cleared serverTickKeyReader");
+        check(suite.hotLoopGateDelegate() == null, phase + " cleared hotLoopGateDelegate");
+        check(suite.quadInterner() == null, phase + " cleared quadInterner");
+    }
+
+    private static void rethrowUncheckedForTest(Throwable t) {
+        if (t instanceof RuntimeException) {
+            throw (RuntimeException) t;
+        }
+        if (t instanceof Error) {
+            throw (Error) t;
+        }
+        throw new IllegalStateException(t);
     }
 
     private static void restoreProperty(String key, String previous) {
