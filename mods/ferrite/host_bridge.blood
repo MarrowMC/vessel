@@ -1,0 +1,556 @@
+namespace ferrite
+
+// Compact flat binary schema-registration and zero-allocation neighbor-lookup
+// bridge between Java `StateHolder` / `BlockState` (across `1.7.10`, `1.21.1`,
+// and `26.1.2`) and `ferrite.FastMap` + `NeighborTable`.
+//
+// Private items and fields in this file use the `fhb_` / `FHB_` prefix to avoid
+// collisions across `namespace ferrite`.
+
+/// Fixed byte length of the little-endian block schema registration header.
+///
+/// Layout (all integers little-endian):
+/// - `0..4`: `block_idx: u32` (dense block identifier in `0..MAX_BLOCK_COUNT`)
+/// - `4..8`: `base_state_id: u32` (first global `BlockState` ID owned by the block)
+/// - `8`: `prop_count: u8` (number of properties; `0` denotes a single-state block)
+/// - `9`: `key_mode: u8` (`KEY_MODE_COMPACT`, `KEY_MODE_BINARY`, or `KEY_MODE_LINEAR`)
+/// - `10..(10 + 2 * prop_count)`: `prop_cards: [u16; prop_count]` (each `>= 1`)
+pub const BLOCK_SCHEMA_HEADER_BYTES: u64 = 10u64
+
+/// Exclusive upper bound on dense `block_idx` accepted by `FerriteBlockRegistry`.
+pub const MAX_BLOCK_COUNT: u32 = 262144u32
+
+/// Wire discriminant selecting `KeyMode.Compact` (dense mixed-radix).
+pub const KEY_MODE_COMPACT: u8 = 0u8
+
+/// Wire discriminant selecting `KeyMode.Binary` (power-of-two bitmask/shift).
+pub const KEY_MODE_BINARY: u8 = 1u8
+
+/// Wire discriminant selecting `KeyMode.Linear` (dense linear delta-stride).
+pub const KEY_MODE_LINEAR: u8 = 2u8
+
+/// Sentinel `map_idx` stored for unoccupied slots in `FerriteBlockRegistry`.
+pub const INVALID_MAP_IDX: u32 = 0xFFFF_FFFFu32
+
+/// Sentinel resource ID returned when `ferrite_intern_resource_bytes` rejects input.
+pub const INVALID_RESOURCE_ID: u32 = 0xFFFF_FFFFu32
+
+priv const FHB_BPS_SCALE: u64 = 10000u64
+priv const FHB_MAX_PROPS: u64 = 255u64
+priv const FHB_LO32_MASK: u64 = 0xFFFF_FFFFu64
+
+/// Snapshot describing one registered block schema inside `FerriteBlockRegistry`.
+@derive(Copy, Eq)
+pub struct FerriteBlockEntry {
+    /// Dense block index passed during registration.
+    pub block_idx: u32
+    /// First global `BlockState` ID owned by this block.
+    pub base_state_id: u32
+    /// Index of the owning `NeighborTable` inside the registry state.
+    pub map_idx: u32
+    /// Total number of valid dense states owned by this block (`>= 1`).
+    pub state_count: u32
+}
+
+/// Host bridge mapping dense `block_idx -> (base_state_id, map_idx)` and global
+/// `BlockState` IDs to shared `FastMap` / `NeighborTable` schemas.
+pub struct FerriteBlockRegistry {
+    /// Underlying FerriteCore state holding shared tables and intern pools.
+    priv fhb_state: FerriteState
+    /// Dense `block_idx -> base_state_id` column (`INVALID_STATE_ID` when empty).
+    priv fhb_block_bases: Vec<u32>
+    /// Dense `block_idx -> map_idx` column (`INVALID_MAP_IDX` when empty).
+    priv fhb_block_maps: Vec<u32>
+    /// Strictly ascending `base_state_id` column for binary search lookup.
+    priv fhb_sorted_bases: Vec<u32>
+    /// Exclusive end state ID (`base_state_id + state_count`) per sorted entry.
+    priv fhb_sorted_ends: Vec<u32>
+    /// `NeighborTable` index (`map_idx`) parallel to `fhb_sorted_bases`.
+    priv fhb_sorted_maps: Vec<u32>
+    /// Dense `block_idx` parallel to `fhb_sorted_bases`.
+    priv fhb_sorted_blocks: Vec<u32>
+}
+
+priv fn fhb_lower_bound_u32(xs: [u32], target: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u32)
+        if xs[mid] < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn fhb_find_state_slot(bases: [u32], ends: [u32], global_state_id: u32) -> u64 {
+    let n: u64 = bases.len()
+    if n == 0u64 || global_state_id == INVALID_STATE_ID {
+        return n
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u32)
+        if bases[mid] <= global_state_id {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 {
+        return n
+    }
+    let idx: u64 = lo - 1u64
+    if global_state_id < ends[idx] {
+        idx
+    } else {
+        n
+    }
+}
+
+priv fn fhb_insert_u32_at(mut xs: Vec<u32>, pos: u64, val: u32) {
+    xs.push(val)
+    let i: u64 = xs.len() - 1u64
+    while i > pos {
+        xs[i] = xs[i - 1u64]
+        i -= 1u64
+    }
+    xs[pos] = val
+}
+
+priv fn fhb_build_table_from_counts(
+    counts: [u32],
+    mode: KeyMode,
+    policy: NeighborPolicy,
+) -> Option<NeighborTable> {
+    try {
+        let map: FastMap = FastMap.from_counts(counts, mode)?
+        .Some(NeighborTable.from_map(move map, policy))
+    } catch {
+        FastMapError.EmptyProperty => .None,
+        FastMapError.StateSpaceOverflow => .None,
+        FastMapError.InvalidRange => .None,
+        FastMapError.NonPowerOfTwoFactor => .None,
+    }
+}
+
+priv fn fhb_sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn fhb_ratio_bps(num: u64, den: u64) -> u32 {
+    if den == 0u64 {
+        return 0u32
+    }
+    if num >= den {
+        return FHB_BPS_SCALE.to_u32()
+    }
+    if num <= std.u64.MAX / FHB_BPS_SCALE {
+        return ((num * FHB_BPS_SCALE) / den).to_u32()
+    }
+    // Exact floor((num * 10000) / den) via 32-bit limb comparison for 0 <= num < den.
+    let n_lo_raw: u64 = (num & FHB_LO32_MASK) * FHB_BPS_SCALE
+    let n_hi: u64 = (num >> 32u32) * FHB_BPS_SCALE + (n_lo_raw >> 32u32)
+    let n_lo: u64 = n_lo_raw & FHB_LO32_MASK
+    let d_lo_base: u64 = den & FHB_LO32_MASK
+    let d_hi_base: u64 = den >> 32u32
+    let lo: u64 = 0u64
+    let hi: u64 = FHB_BPS_SCALE - 1u64
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo + 1u64) >> 1u32)
+        let p_lo_raw: u64 = d_lo_base * mid
+        let p_hi: u64 = d_hi_base * mid + (p_lo_raw >> 32u32)
+        let p_lo: u64 = p_lo_raw & FHB_LO32_MASK
+        if p_hi < n_hi || (p_hi == n_hi && p_lo <= n_lo) {
+            lo = mid
+        } else {
+            hi = mid - 1u64
+        }
+    }
+    lo.to_u32()
+}
+
+/// Decodes a wire `key_mode` byte into a `KeyMode`, or `.None` if out of range.
+pub fn decode_key_mode(raw: u8) -> Option<KeyMode> {
+    if raw == KEY_MODE_COMPACT {
+        .Some(KeyMode.Compact)
+    } else if raw == KEY_MODE_BINARY {
+        .Some(KeyMode.Binary)
+    } else if raw == KEY_MODE_LINEAR {
+        .Some(KeyMode.Linear)
+    } else {
+        .None
+    }
+}
+
+/// Encodes a `KeyMode` into its single-byte wire discriminant.
+pub fn encode_key_mode(mode: KeyMode) -> u8 {
+    match mode {
+        KeyMode.Compact => KEY_MODE_COMPACT,
+        KeyMode.Binary => KEY_MODE_BINARY,
+        KeyMode.Linear => KEY_MODE_LINEAR,
+    }
+}
+
+/// Encodes a block schema into the exact little-endian wire layout accepted by
+/// `register_block_schema_le`, returning `.None` if `prop_cards.len() > 255`.
+pub fn encode_block_schema_le(
+    block_idx: u32,
+    base_state_id: u32,
+    mode: KeyMode,
+    prop_cards: [u16],
+) -> Option<Vec<u8>> {
+    let n: u64 = prop_cards.len()
+    if n > FHB_MAX_PROPS {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(BLOCK_SCHEMA_HEADER_BYTES + n * 2u64)
+    out.push((block_idx & 0xFFu32).to_u8())
+    out.push(((block_idx >> 8u32) & 0xFFu32).to_u8())
+    out.push(((block_idx >> 16u32) & 0xFFu32).to_u8())
+    out.push(((block_idx >> 24u32) & 0xFFu32).to_u8())
+    out.push((base_state_id & 0xFFu32).to_u8())
+    out.push(((base_state_id >> 8u32) & 0xFFu32).to_u8())
+    out.push(((base_state_id >> 16u32) & 0xFFu32).to_u8())
+    out.push(((base_state_id >> 24u32) & 0xFFu32).to_u8())
+    out.push(n.to_u8())
+    out.push(encode_key_mode(mode))
+    let i: u64 = 0u64
+    while i < n {
+        let c: u16 = prop_cards[i]
+        out.push((c & 0xFFu16).to_u8())
+        out.push(((c >> 8u16) & 0xFFu16).to_u8())
+        i += 1u64
+    }
+    .Some(move out)
+}
+
+/// Creates an empty `FerriteBlockRegistry` using `FerriteConfig.default()`.
+pub fn FerriteBlockRegistry.new() -> FerriteBlockRegistry {
+    FerriteBlockRegistry.with_config(FerriteConfig.default())
+}
+
+/// Creates an empty `FerriteBlockRegistry` configured with normalized `cfg`.
+pub fn FerriteBlockRegistry.with_config(cfg: FerriteConfig) -> FerriteBlockRegistry {
+    FerriteBlockRegistry {
+        fhb_state: FerriteState.with_config(cfg)
+        fhb_block_bases: Vec.new<u32>()
+        fhb_block_maps: Vec.new<u32>()
+        fhb_sorted_bases: Vec.new<u32>()
+        fhb_sorted_ends: Vec.new<u32>()
+        fhb_sorted_maps: Vec.new<u32>()
+        fhb_sorted_blocks: Vec.new<u32>()
+    }
+}
+
+/// Returns the number of registered block schemas in `reg`.
+pub fn FerriteBlockRegistry.block_count(reg: FerriteBlockRegistry) -> u32 {
+    reg.fhb_sorted_bases.len().to_u32()
+}
+
+/// Looks up the registered `(base_state_id, map_idx, state_count)` entry for
+/// dense `block_idx`, or `.None` if `block_idx` is not registered.
+pub fn FerriteBlockRegistry.lookup_block(
+    reg: FerriteBlockRegistry,
+    block_idx: u32,
+) -> Option<FerriteBlockEntry> {
+    let idx: u64 = block_idx.to_u64()
+    if idx >= reg.fhb_block_maps.len() {
+        return .None
+    }
+    let map_idx: u32 = reg.fhb_block_maps[idx]
+    if map_idx == INVALID_MAP_IDX {
+        return .None
+    }
+    let m_idx: u64 = map_idx.to_u64()
+    if m_idx >= reg.fhb_state.tables.len() {
+        return .None
+    }
+    .Some(FerriteBlockEntry {
+        block_idx: block_idx
+        base_state_id: reg.fhb_block_bases[idx]
+        map_idx: map_idx
+        state_count: reg.fhb_state.tables[m_idx].map.state_count
+    })
+}
+
+/// Looks up the registered block entry owning `global_state_id`, or `.None` if
+/// `global_state_id` does not fall inside any registered block range.
+pub fn FerriteBlockRegistry.lookup_state(
+    reg: FerriteBlockRegistry,
+    global_state_id: u32,
+) -> Option<FerriteBlockEntry> {
+    let slot: u64 = fhb_find_state_slot(
+        reg.fhb_sorted_bases.view_of(),
+        reg.fhb_sorted_ends.view_of(),
+        global_state_id,
+    )
+    if slot >= reg.fhb_sorted_bases.len() {
+        return .None
+    }
+    let base: u32 = reg.fhb_sorted_bases[slot]
+    let end: u32 = reg.fhb_sorted_ends[slot]
+    .Some(FerriteBlockEntry {
+        block_idx: reg.fhb_sorted_blocks[slot]
+        base_state_id: base
+        map_idx: reg.fhb_sorted_maps[slot]
+        state_count: end - base
+    })
+}
+
+/// Reads the current dense value index of `prop_idx` for `global_state_id`, or
+/// `.None` if either `global_state_id` or `prop_idx` is invalid.
+pub fn FerriteBlockRegistry.get_value(
+    reg: FerriteBlockRegistry,
+    global_state_id: u32,
+    prop_idx: u8,
+) -> Option<u32> {
+    let slot: u64 = fhb_find_state_slot(
+        reg.fhb_sorted_bases.view_of(),
+        reg.fhb_sorted_ends.view_of(),
+        global_state_id,
+    )
+    if slot >= reg.fhb_sorted_bases.len() {
+        return .None
+    }
+    let local_id: u32 = global_state_id - reg.fhb_sorted_bases[slot]
+    let map_idx: u64 = reg.fhb_sorted_maps[slot].to_u64()
+    if map_idx >= reg.fhb_state.tables.len() {
+        return .None
+    }
+    NeighborTable.get_value(reg.fhb_state.tables[map_idx], local_id, prop_idx.to_u32())
+}
+
+/// Formats an interned resource tuple ID back to `namespace:path[#variant]`,
+/// or returns `.None` if `id` is out of bounds.
+pub fn FerriteBlockRegistry.format_resource(reg: FerriteBlockRegistry, id: u32) -> Option<str> {
+    ResourceKeyPool.format_id(reg.fhb_state.resource_keys, id)
+}
+
+/// Evicts transient intern pools after a resource reload while retaining all
+/// registered block schemas.
+pub fn FerriteBlockRegistry.on_resource_reload(mut reg: FerriteBlockRegistry) {
+    FerriteState.on_resource_reload(mut reg.fhb_state)
+}
+
+/// Removes all registered block schemas and clears all intern pools.
+pub fn FerriteBlockRegistry.clear(mut reg: FerriteBlockRegistry) {
+    FerriteState.on_shutdown(mut reg.fhb_state)
+    reg.fhb_block_bases.clear()
+    reg.fhb_block_maps.clear()
+    reg.fhb_sorted_bases.clear()
+    reg.fhb_sorted_ends.clear()
+    reg.fhb_sorted_maps.clear()
+    reg.fhb_sorted_blocks.clear()
+}
+
+/// Decodes a compact flat little-endian block schema from `raw` and registers it
+/// in `reg`, returning `.Some(map_idx)` on success.
+///
+/// Strictly bounds-checked: rejects truncated payloads, trailing bytes, unknown
+/// `key_mode` values, `block_idx >= MAX_BLOCK_COUNT`, duplicate `block_idx`,
+/// zero-cardinality properties, `FastMap` state-space overflow, global state
+/// ranges reaching `INVALID_STATE_ID` (`0xFFFF_FFFF`), and ranges overlapping
+/// any already-registered block. Leaves `reg` untouched whenever `.None` is
+/// returned.
+pub fn register_block_schema_le(mut reg: FerriteBlockRegistry, raw: [u8]) -> Option<u32> {
+    if raw.len() < BLOCK_SCHEMA_HEADER_BYTES {
+        return .None
+    }
+    let block_idx: u32 = std.bytes.load_u32_le(raw, 0u64)
+    let base_state_id: u32 = std.bytes.load_u32_le(raw, 4u64)
+    let prop_count: u64 = raw[8u64].to_u64()
+    let mode_raw: u8 = raw[9u64]
+    let expected_len: u64 = BLOCK_SCHEMA_HEADER_BYTES + prop_count * 2u64
+    if raw.len() != expected_len {
+        return .None
+    }
+    if block_idx >= MAX_BLOCK_COUNT {
+        return .None
+    }
+    let b_idx: u64 = block_idx.to_u64()
+    if b_idx < reg.fhb_block_maps.len() && reg.fhb_block_maps[b_idx] != INVALID_MAP_IDX {
+        return .None
+    }
+    let mode: KeyMode = match decode_key_mode(mode_raw) {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    let counts: Vec<u32> = Vec.with_capacity<u32>(prop_count)
+    let state_count: u64 = 1u64
+    let i: u64 = 0u64
+    while i < prop_count {
+        let card: u32 = std.bytes.load_u16_le(raw, BLOCK_SCHEMA_HEADER_BYTES + i * 2u64).to_u32()
+        if card == 0u32 {
+            return .None
+        }
+        let card_u64: u64 = card.to_u64()
+        if state_count > (MAX_FAST_MAP_STATES - 1u64) / card_u64 {
+            return .None
+        }
+        state_count = state_count * card_u64
+        counts.push(card)
+        i += 1u64
+    }
+    let end_u64: u64 = base_state_id.to_u64() + state_count
+    if end_u64 > INVALID_STATE_ID.to_u64() {
+        return .None
+    }
+    let end_u32: u32 = end_u64.to_u32()
+    let insert_pos: u64 = fhb_lower_bound_u32(reg.fhb_sorted_bases.view_of(), base_state_id)
+    if insert_pos > 0u64 && reg.fhb_sorted_ends[insert_pos - 1u64] > base_state_id {
+        return .None
+    }
+    if insert_pos < reg.fhb_sorted_bases.len() && end_u32 > reg.fhb_sorted_bases[insert_pos] {
+        return .None
+    }
+    if reg.fhb_state.tables.len() >= INVALID_MAP_IDX.to_u64() {
+        return .None
+    }
+    let policy: NeighborPolicy = FerriteConfig.neighbor_policy(reg.fhb_state.config)
+    let table: NeighborTable = match fhb_build_table_from_counts(counts.view_of(), mode, policy) {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let map_idx: u32 = reg.fhb_state.tables.len().to_u32()
+    while reg.fhb_block_maps.len() <= b_idx {
+        reg.fhb_block_bases.push(INVALID_STATE_ID)
+        reg.fhb_block_maps.push(INVALID_MAP_IDX)
+    }
+    reg.fhb_block_bases[b_idx] = base_state_id
+    reg.fhb_block_maps[b_idx] = map_idx
+    fhb_insert_u32_at(mut reg.fhb_sorted_bases, insert_pos, base_state_id)
+    fhb_insert_u32_at(mut reg.fhb_sorted_ends, insert_pos, end_u32)
+    fhb_insert_u32_at(mut reg.fhb_sorted_maps, insert_pos, map_idx)
+    fhb_insert_u32_at(mut reg.fhb_sorted_blocks, insert_pos, block_idx)
+    reg.fhb_state.tables.push(move table)
+    .Some(map_idx)
+}
+
+/// Computes the global neighbor `BlockState` ID after updating `prop_idx` to
+/// `val_idx` on `global_state_id`.
+///
+/// Uses a zero-allocation binary search on sorted `base_state_id` ranges plus
+/// `NeighborTable.with_property`. Returns `INVALID_STATE_ID` (`0xFFFF_FFFF`)
+/// when `global_state_id`, `prop_idx`, or `val_idx` is invalid.
+@budget(max_heap_allocs: 0)
+pub fn ferrite_cycle_or_set_state(
+    reg: FerriteBlockRegistry,
+    global_state_id: u32,
+    prop_idx: u8,
+    val_idx: u16,
+) -> u32 {
+    let slot: u64 = fhb_find_state_slot(
+        reg.fhb_sorted_bases.view_of(),
+        reg.fhb_sorted_ends.view_of(),
+        global_state_id,
+    )
+    if slot >= reg.fhb_sorted_bases.len() {
+        return INVALID_STATE_ID
+    }
+    let base: u32 = reg.fhb_sorted_bases[slot]
+    let map_idx: u64 = reg.fhb_sorted_maps[slot].to_u64()
+    if map_idx >= reg.fhb_state.tables.len() {
+        return INVALID_STATE_ID
+    }
+    let local_id: u32 = global_state_id - base
+    match NeighborTable.with_property(
+        reg.fhb_state.tables[map_idx],
+        local_id,
+        prop_idx.to_u32(),
+        val_idx.to_u32(),
+    ) {
+        .Some(next_local) => base + next_local,
+        .None => INVALID_STATE_ID,
+    }
+}
+
+/// Validates `raw_utf8` as UTF-8 and interns it into `reg`'s shared
+/// `ResourceKeyPool` as `[namespace:]path[#variant]`, defaulting an omitted
+/// namespace to `"minecraft"`.
+///
+/// Returns the canonical tuple ID, or `INVALID_RESOURCE_ID` (`0xFFFF_FFFF`)
+/// when `raw_utf8` is not valid UTF-8.
+pub fn ferrite_intern_resource_bytes(mut reg: FerriteBlockRegistry, raw_utf8: [u8]) -> u32 {
+    let spec: str = try {
+        std.bytes.to_str(raw_utf8)?
+    } catch {
+        std.Malformed { .. } => return INVALID_RESOURCE_ID,
+    }
+    let rid: ResourceLocationId = FerriteState.intern_resource(mut reg.fhb_state, spec)
+    rid.id
+}
+
+/// Computes an aggregated `MemorySavingsReport` summing exact naive-vs-compact
+/// RAM saved across all registered blocks and deduplication pools in `reg`.
+///
+/// Uses saturating accumulation and overflow-safe basis-point scaling so huge
+/// multi-billion-state schemas cannot trap during reporting.
+pub fn ferrite_registry_stats(reg: FerriteBlockRegistry) -> MemorySavingsReport {
+    let total_states: u64 = 0u64
+    let fm_bytes: u64 = 0u64
+    let naive_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < reg.fhb_state.tables.len() {
+        let sc: u64 = reg.fhb_state.tables[i].map.state_count.to_u64()
+        let fm: u64 = NeighborTable.memory_bytes(reg.fhb_state.tables[i])
+        let nb: u64 = NeighborTable.naive_table_bytes(reg.fhb_state.tables[i])
+        total_states = fhb_sat_add_u64(total_states, sc)
+        fm_bytes = fhb_sat_add_u64(fm_bytes, fm)
+        naive_bytes = fhb_sat_add_u64(naive_bytes, nb)
+        i += 1u64
+    }
+    let nt_saved: u64 = if reg.fhb_state.config.enable_neighbor_table && naive_bytes > fm_bytes {
+        naive_bytes - fm_bytes
+    } else {
+        0u64
+    }
+    let reduction_bps: u32 = fhb_ratio_bps(nt_saved, naive_bytes)
+    let ss: PoolStats = StringInterner.stats(reg.fhb_state.strings)
+    let rs: PoolStats = ResourceKeyPool.stats(reg.fhb_state.resource_keys)
+    let qs: PoolStats = QuadDeduplicator.stats(reg.fhb_state.quads)
+    let sh: PoolStats = ShapeCache.stats(reg.fhb_state.shapes)
+    let total_hits: u64 = fhb_sat_add_u64(
+        fhb_sat_add_u64(ss.dedup_hits, rs.dedup_hits),
+        fhb_sat_add_u64(qs.dedup_hits, sh.dedup_hits),
+    )
+    let total_unique: u64 = fhb_sat_add_u64(
+        fhb_sat_add_u64(ss.unique_entries.to_u64(), rs.unique_entries.to_u64()),
+        fhb_sat_add_u64(qs.unique_entries.to_u64(), sh.unique_entries.to_u64()),
+    )
+    let pool_saved: u64 = fhb_sat_add_u64(
+        fhb_sat_add_u64(ss.estimated_bytes_saved, rs.estimated_bytes_saved),
+        fhb_sat_add_u64(qs.estimated_bytes_saved, sh.estimated_bytes_saved),
+    )
+    let total_saved: u64 = fhb_sat_add_u64(nt_saved, pool_saved)
+    MemorySavingsReport {
+        block_schemas: reg.fhb_state.tables.len().to_u32()
+        total_block_states: total_states
+        fast_map_bytes: fm_bytes
+        naive_neighbor_table_bytes: naive_bytes
+        neighbor_table_bytes_saved: nt_saved
+        reduction_bps: reduction_bps
+        string_unique: ss.unique_entries
+        string_hits: ss.dedup_hits
+        string_bytes_saved: ss.estimated_bytes_saved
+        resource_key_unique: rs.unique_entries
+        resource_key_hits: rs.dedup_hits
+        resource_key_bytes_saved: rs.estimated_bytes_saved
+        quad_unique: qs.unique_entries
+        quad_hits: qs.dedup_hits
+        quad_bytes_saved: qs.estimated_bytes_saved
+        shape_unique: sh.unique_entries
+        shape_hits: sh.dedup_hits
+        shape_bytes_saved: sh.estimated_bytes_saved
+        total_dedup_hits: total_hits
+        total_unique_entries: total_unique
+        total_bytes_saved: total_saved
+    }
+}
