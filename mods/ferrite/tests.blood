@@ -247,7 +247,7 @@ test "startup_deduplicator_reload_lifecycle_and_sim_host" {
 }
 
 test "ferrite_mcpt_superset_and_malformed_matrix_guards" {
-    // Ferrite-only 8-target table, full 29-target Vessel table, and 30-target superset all pass.
+    // Ferrite-only 8-target table, full 34-target Vessel table, and 35-target superset all pass.
     let f_only: Vec<patch.PatchTarget> = ferrite_mcpt_targets(FerriteConfig.default())
     let pb8: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
     pb8.add_all(f_only.view_of())
@@ -256,11 +256,11 @@ test "ferrite_mcpt_superset_and_malformed_matrix_guards" {
     assert verify_ferrite_mcpt_superset(raw8.view_of())
 
     let all: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
-    assert all.len() == 29u64
+    assert all.len() == 34u64
     let pb20: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
     pb20.add_all(all.view_of())
     let raw20: Vec<u8> = patch.PatchSetBuilder.finish(move pb20)?
-    assert patch.mcpt_count(raw20.view_of()) == 29u32
+    assert patch.mcpt_count(raw20.view_of()) == 34u32
     assert verify_ferrite_mcpt_superset(raw20.view_of())
 
     let pb21: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
@@ -279,7 +279,7 @@ test "ferrite_mcpt_superset_and_malformed_matrix_guards" {
         flags: patch.PATCH_FLAG_OPTIONAL,
     })
     let raw21: Vec<u8> = patch.PatchSetBuilder.finish(move pb21)?
-    assert patch.mcpt_count(raw21.view_of()) == 30u32
+    assert patch.mcpt_count(raw21.view_of()) == 35u32
     assert verify_ferrite_mcpt_superset(raw21.view_of())
 
     // Mutating 26.1.2 StateHolder.initializeNeighbors flags (0x0031) fails superset check.

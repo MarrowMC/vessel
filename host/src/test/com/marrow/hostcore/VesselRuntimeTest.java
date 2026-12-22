@@ -116,7 +116,7 @@ public final class VesselRuntimeTest {
             return;
         }
         List<Map<String, String>> targets = extractPatchTargets(fnBody);
-        checkEq(Integer.valueOf(29), Integer.valueOf(targets.size()), "vessel_aot_patch_set() target count");
+        checkEq(Integer.valueOf(34), Integer.valueOf(targets.size()), "vessel_aot_patch_set() target count");
 
         Set<String> vesselMethods = collectPublicStaticDescriptors(VesselRuntime.class);
         int vesselCount = 0;
@@ -144,7 +144,7 @@ public final class VesselRuntimeTest {
                 fail("Unexpected helper_class in vessel_aot_patch_set(): " + cls + "." + key);
             }
         }
-        checkEq(Integer.valueOf(27), Integer.valueOf(vesselCount), "27 VesselRuntime targets in spec.blood");
+        checkEq(Integer.valueOf(32), Integer.valueOf(vesselCount), "32 VesselRuntime targets in spec.blood");
         checkEq(Integer.valueOf(2), Integer.valueOf(terrainCount), "2 onTerrainDraw targets in spec.blood");
 
         // Verify companion Track 5A and bootstrap API descriptors.
