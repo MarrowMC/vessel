@@ -1,10 +1,14 @@
 package com.marrow.bridge;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.ref.Reference;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -19,8 +23,12 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 /**
- * Pure Java 8, zero-FFM, zero-reflection bootstrap-classloader runtime helpers invoked directly
- * via {@code INVOKESTATIC} by {@code MCPT1} AOT-patched Minecraft classes.
+ * Pure Java 8, zero-FFM, {@code java.base}-only bootstrap-classloader runtime helpers invoked
+ * directly via {@code INVOKESTATIC} by {@code MCPT1} AOT-patched Minecraft classes.
+ *
+ * <p>All hot paths execute without reflection: default structural binders and key extractors
+ * perform one-time class-layout discovery inside a {@link ClassValue}-cached helper
+ * ({@code LayoutInspector}) and invoke pre-adapted {@link MethodHandle}s via {@code invokeExact}.
  *
  * <p>Packaged inside {@code marrow-bridge-core.jar} alongside {@link MarrowBridge} and compiled
  * with {@code --release 8} against {@code java.base} only so transformed vanilla classes across
@@ -73,45 +81,162 @@ public final class VesselRuntime {
     public static volatile int rendererEpoch = 1;
 
     /**
-     * Optional bootstrap-registered writer for injected {@code StateHolder.marrow$matrix} and
-     * {@code StateHolder.marrow$stateIdx} fields.
+     * Default {@link ClassValue}-cached {@link StateFieldBinder} that reads and writes injected
+     * {@code StateHolder} synthetic fields ({@code marrow$matrix}/{@code marrow$stateIdx},
+     * {@code marrow$stateMatrix}/{@code marrow$stateIndex}, or
+     * {@code marrow$compactState}/{@code marrow$neighbors}) with zero {@code WeakIdentityKey}
+     * allocations, falling back to the weak-identity store only for un-injected classes.
      */
-    public static volatile StateFieldBinder stateFieldBinder;
+    public static final StateFieldBinder DEFAULT_STATE_FIELD_BINDER = new DefaultStateFieldBinder();
 
     /**
-     * Optional bootstrap-registered structural key extractor for non-record {@code BakedQuad}
-     * objects (such as Minecraft 1.21.1 {@code BakedQuad}).
+     * Default {@link ClassValue}-cached {@link StructuralKeyExtractor} for {@code BakedQuad}
+     * objects. Computes a 64-bit structural hash plus exact equality over the {@code int[]}
+     * vertex buffer and metadata fields, and interns duplicate {@code int[]} vertex buffers
+     * in-place through the reload-scoped weak vertex pool when writable.
      */
-    public static volatile StructuralKeyExtractor quadKeyExtractor;
+    public static final StructuralKeyExtractor DEFAULT_QUAD_KEY_EXTRACTOR = new DefaultQuadKeyExtractor();
 
     /**
-     * Optional bootstrap-registered structural key extractor for {@code VoxelShape} instances.
+     * Default {@link ClassValue}-cached {@link StructuralKeyExtractor} for {@code VoxelShape} and
+     * {@code DiscreteVoxelShape} objects. Returns objects that already override {@code equals} and
+     * {@code hashCode} directly; otherwise encodes coordinates, {@link BitSet} words, and
+     * primitive/nested structural fields without hardcoded obfuscated names.
      */
-    public static volatile StructuralKeyExtractor shapeKeyExtractor;
+    public static final StructuralKeyExtractor DEFAULT_SHAPE_KEY_EXTRACTOR = new DefaultShapeKeyExtractor();
 
     /**
-     * Optional bootstrap-registered accessor for injected {@code EntityType}
+     * Default {@link ClassValue}-cached {@link RendererCacheAdapter} reading and writing injected
+     * {@code (marrow$cachedRenderer, marrow$rendererEpoch)} fields on {@code EntityType}.
+     */
+    public static final RendererCacheAdapter DEFAULT_ENTITY_RENDERER_CACHE =
+        new DefaultRendererCacheAdapter(true);
+
+    /**
+     * Default {@link ClassValue}-cached {@link RendererCacheAdapter} reading and writing injected
+     * {@code (marrow$cachedRenderer, marrow$rendererEpoch)} fields on {@code BlockEntityType}.
+     */
+    public static final RendererCacheAdapter DEFAULT_BLOCK_ENTITY_RENDERER_CACHE =
+        new DefaultRendererCacheAdapter(false);
+
+    /** Default no-op {@link TerrainDrawHandler} that always returns {@code false} (no veto). */
+    public static final TerrainDrawHandler DEFAULT_TERRAIN_DRAW_HANDLER = new TerrainDrawHandler() {};
+
+    /**
+     * Bootstrap-registered writer for injected {@code StateHolder} synthetic fields.
+     * Defaults to {@link #DEFAULT_STATE_FIELD_BINDER}.
+     */
+    public static volatile StateFieldBinder stateFieldBinder = DEFAULT_STATE_FIELD_BINDER;
+
+    /**
+     * Bootstrap-registered structural key extractor for non-record {@code BakedQuad} objects
+     * (such as Minecraft 1.21.1 {@code BakedQuad}). Defaults to {@link #DEFAULT_QUAD_KEY_EXTRACTOR}.
+     */
+    public static volatile StructuralKeyExtractor quadKeyExtractor = DEFAULT_QUAD_KEY_EXTRACTOR;
+
+    /**
+     * Bootstrap-registered structural key extractor for {@code VoxelShape} instances.
+     * Defaults to {@link #DEFAULT_SHAPE_KEY_EXTRACTOR}.
+     */
+    public static volatile StructuralKeyExtractor shapeKeyExtractor = DEFAULT_SHAPE_KEY_EXTRACTOR;
+
+    /**
+     * Bootstrap-registered accessor for injected {@code EntityType}
      * {@code (marrow$cachedRenderer, marrow$rendererEpoch)} fields.
+     * Defaults to {@link #DEFAULT_ENTITY_RENDERER_CACHE}.
      */
-    public static volatile RendererCacheAdapter entityRendererCache;
+    public static volatile RendererCacheAdapter entityRendererCache = DEFAULT_ENTITY_RENDERER_CACHE;
 
     /**
-     * Optional bootstrap-registered accessor for injected {@code BlockEntityType}
+     * Bootstrap-registered accessor for injected {@code BlockEntityType}
      * {@code (marrow$cachedRenderer, marrow$rendererEpoch)} fields.
+     * Defaults to {@link #DEFAULT_BLOCK_ENTITY_RENDERER_CACHE}.
      */
-    public static volatile RendererCacheAdapter blockEntityRendererCache;
+    public static volatile RendererCacheAdapter blockEntityRendererCache =
+        DEFAULT_BLOCK_ENTITY_RENDERER_CACHE;
 
-    /** Optional terrain-draw head-veto delegate invoked when {@link #HOOK_TERRAIN_DRAW} is active. */
-    public static volatile TerrainDrawHandler terrainDrawHandler;
+    /**
+     * Terrain-draw head-veto delegate invoked when {@link #HOOK_TERRAIN_DRAW} is active.
+     * Defaults to {@link #DEFAULT_TERRAIN_DRAW_HANDLER}.
+     */
+    public static volatile TerrainDrawHandler terrainDrawHandler = DEFAULT_TERRAIN_DRAW_HANDLER;
 
-    // Reload-scoped deduplication pools. All three are strictly null outside beginReload..endReload.
+    // Reload-scoped deduplication pools. All four are strictly null outside beginReload..endReload.
     private static final Object RELOAD_LOCK = new Object();
     private static volatile ConcurrentHashMap<IntArrayKey, int[]> QUAD_POOL;
     private static volatile ConcurrentHashMap<Object, Object> BAKED_QUAD_POOL;
     private static volatile ConcurrentHashMap<Object, Object> SHAPE_POOL;
+    private static volatile WeakIntArrayPool VERTEX_INTERN_POOL;
     private static final AtomicLong INTERNED_COUNT = new AtomicLong();
     private static final AtomicLong DEDUP_HITS = new AtomicLong();
     private static final AtomicLong BYTES_SAVED = new AtomicLong();
+    private static final AtomicLong QUAD_DEDUP_HITS = new AtomicLong();
+    private static final AtomicLong QUAD_DEDUP_MISSES = new AtomicLong();
+    private static final AtomicLong SHAPE_DEDUP_HITS = new AtomicLong();
+    private static final AtomicLong SHAPE_DEDUP_MISSES = new AtomicLong();
+    private static final AtomicLong VERTEX_INTERN_HITS = new AtomicLong();
+    private static final AtomicLong WEAK_KEY_FALLBACKS = new AtomicLong();
+    private static final AtomicLong WEAK_KEY_ALLOCATIONS = new AtomicLong();
+
+    // Per-class structural descriptors cached via ClassValue (no reflection on hot paths).
+    private static final ClassValue<StateClassBinding> STATE_BINDINGS =
+        new ClassValue<StateClassBinding>() {
+            @Override
+            protected StateClassBinding computeValue(Class<?> type) {
+                return LayoutInspector.inspectStateHolder(type);
+            }
+        };
+    private static final ClassValue<RendererFieldBinding> RENDERER_BINDINGS =
+        new ClassValue<RendererFieldBinding>() {
+            @Override
+            protected RendererFieldBinding computeValue(Class<?> type) {
+                return LayoutInspector.inspectRendererType(type);
+            }
+        };
+    private static final ClassValue<QuadClassLayout> QUAD_LAYOUTS =
+        new ClassValue<QuadClassLayout>() {
+            @Override
+            protected QuadClassLayout computeValue(Class<?> type) {
+                return LayoutInspector.inspectBakedQuad(type);
+            }
+        };
+    private static final ClassValue<ShapeClassLayout> SHAPE_LAYOUTS =
+        new ClassValue<ShapeClassLayout>() {
+            @Override
+            protected ShapeClassLayout computeValue(Class<?> type) {
+                return LayoutInspector.inspectShape(type);
+            }
+        };
+    private static final ClassValue<DoubleListAccessor> DOUBLE_LIST_ACCESSORS =
+        new ClassValue<DoubleListAccessor>() {
+            @Override
+            protected DoubleListAccessor computeValue(Class<?> type) {
+                return LayoutInspector.inspectDoubleList(type);
+            }
+        };
+
+    // Reusable per-thread lookup probes (all cleared in finally blocks so zero referents leak).
+    private static final ThreadLocal<IdentityProbe> IDENTITY_PROBE =
+        new ThreadLocal<IdentityProbe>() {
+            @Override
+            protected IdentityProbe initialValue() {
+                return new IdentityProbe();
+            }
+        };
+    private static final ThreadLocal<IntArrayProbe> INT_ARRAY_PROBE =
+        new ThreadLocal<IntArrayProbe>() {
+            @Override
+            protected IntArrayProbe initialValue() {
+                return new IntArrayProbe();
+            }
+        };
+    private static final ThreadLocal<ShapeBuffer> SHAPE_BUFFER =
+        new ThreadLocal<ShapeBuffer>() {
+            @Override
+            protected ShapeBuffer initialValue() {
+                return new ShapeBuffer();
+            }
+        };
 
     // Thread-local 1-slot builders for amortized O(1) SharedStateMatrix assembly during StateDefinition init.
     private static final ThreadLocal<Builder121> STATE_BUILDER_121 = new ThreadLocal<Builder121>();
@@ -864,12 +989,35 @@ public final class VesselRuntime {
         if (self == null || prop == null) {
             return null;
         }
-        StateSlot slot = getFallbackStateSlot(self);
-        if (slot == null) {
-            return null;
+        SharedStateMatrix matrix = null;
+        int stateIdx = -1;
+        StateFieldBinder binder = stateFieldBinder;
+        if (binder == DEFAULT_STATE_FIELD_BINDER) {
+            StateClassBinding binding = STATE_BINDINGS.get(self.getClass());
+            if (binding.mode == StateClassBinding.MODE_PAIR) {
+                matrix = binding.readMatrix(self);
+                if (matrix == null) {
+                    return null;
+                }
+                stateIdx = binding.readIndex(self);
+            } else if (binding.mode == StateClassBinding.MODE_SLOT) {
+                StateSlot slot = binding.readSlot(self);
+                if (slot == null) {
+                    return null;
+                }
+                matrix = slot.matrix;
+                stateIdx = slot.stateIndex;
+            }
         }
-        SharedStateMatrix matrix = slot.matrix;
-        Object neighbor = matrix.getNeighborByProperty(slot.stateIndex, prop, val);
+        if (matrix == null) {
+            StateSlot slot = getFallbackStateSlot(self);
+            if (slot == null) {
+                return null;
+            }
+            matrix = slot.matrix;
+            stateIdx = slot.stateIndex;
+        }
+        Object neighbor = matrix.getNeighborByProperty(stateIdx, prop, val);
         if (neighbor != null) {
             return neighbor;
         }
@@ -891,19 +1039,47 @@ public final class VesselRuntime {
     }
 
     /**
-     * Returns the {@link SharedStateMatrix} stored in the fallback weak-identity cache for
-     * {@code stateHolder} when {@link #stateFieldBinder} is {@code null}, or {@code null}.
+     * Returns the {@link SharedStateMatrix} bound to {@code stateHolder} via injected fields (when
+     * {@link #DEFAULT_STATE_FIELD_BINDER} is active) or the fallback weak-identity cache, or
+     * {@code null} if unbound.
      */
     public static SharedStateMatrix installedMatrixOf(Object stateHolder) {
+        if (stateHolder == null) {
+            return null;
+        }
+        if (stateFieldBinder == DEFAULT_STATE_FIELD_BINDER) {
+            StateClassBinding binding = STATE_BINDINGS.get(stateHolder.getClass());
+            if (binding.mode == StateClassBinding.MODE_PAIR) {
+                return binding.readMatrix(stateHolder);
+            }
+            if (binding.mode == StateClassBinding.MODE_SLOT) {
+                StateSlot slot = binding.readSlot(stateHolder);
+                return slot == null ? null : slot.matrix;
+            }
+        }
         StateSlot slot = getFallbackStateSlot(stateHolder);
         return slot == null ? null : slot.matrix;
     }
 
     /**
-     * Returns the flat state index stored in the fallback weak-identity cache for
-     * {@code stateHolder} when {@link #stateFieldBinder} is {@code null}, or {@code -1}.
+     * Returns the flat state index bound to {@code stateHolder} via injected fields (when
+     * {@link #DEFAULT_STATE_FIELD_BINDER} is active) or the fallback weak-identity cache, or
+     * {@code -1} if unbound.
      */
     public static int installedStateIndexOf(Object stateHolder) {
+        if (stateHolder == null) {
+            return -1;
+        }
+        if (stateFieldBinder == DEFAULT_STATE_FIELD_BINDER) {
+            StateClassBinding binding = STATE_BINDINGS.get(stateHolder.getClass());
+            if (binding.mode == StateClassBinding.MODE_PAIR) {
+                return binding.readMatrix(stateHolder) == null ? -1 : binding.readIndex(stateHolder);
+            }
+            if (binding.mode == StateClassBinding.MODE_SLOT) {
+                StateSlot slot = binding.readSlot(stateHolder);
+                return slot == null ? -1 : slot.stateIndex;
+            }
+        }
         StateSlot slot = getFallbackStateSlot(stateHolder);
         return slot == null ? -1 : slot.stateIndex;
     }
@@ -923,6 +1099,11 @@ public final class VesselRuntime {
             binder.bind(self, matrix, stateIdx);
             return;
         }
+        putFallbackStateSlot(self, matrix, stateIdx);
+    }
+
+    private static void putFallbackStateSlot(Object self, SharedStateMatrix matrix, int stateIdx) {
+        WEAK_KEY_FALLBACKS.incrementAndGet();
         WeakIdentityCache<StateSlot> cache = stateFallbackCache;
         if (cache == null) {
             synchronized (STATE_FALLBACK_LOCK) {
@@ -941,7 +1122,11 @@ public final class VesselRuntime {
             return null;
         }
         WeakIdentityCache<StateSlot> cache = stateFallbackCache;
-        return cache == null ? null : cache.get(stateHolder);
+        if (cache == null) {
+            return null;
+        }
+        WEAK_KEY_FALLBACKS.incrementAndGet();
+        return cache.get(stateHolder);
     }
 
     // -------------------------------------------------------------------------
@@ -957,13 +1142,15 @@ public final class VesselRuntime {
             QUAD_POOL = new ConcurrentHashMap<IntArrayKey, int[]>();
             BAKED_QUAD_POOL = new ConcurrentHashMap<Object, Object>();
             SHAPE_POOL = new ConcurrentHashMap<Object, Object>();
+            VERTEX_INTERN_POOL = new WeakIntArrayPool();
         }
     }
 
     /**
      * Closes the active reload-scoped deduplication window by setting {@code QUAD_POOL},
-     * {@code BAKED_QUAD_POOL}, and {@code SHAPE_POOL} to {@code null} so zero bytes are retained
-     * during gameplay. Atomic counters remain readable. Safe to call repeatedly.
+     * {@code BAKED_QUAD_POOL}, {@code SHAPE_POOL}, and the weak vertex intern pool to {@code null}
+     * so zero bytes are retained during gameplay, clears calling-thread builders, and bumps the
+     * renderer cache epoch. Atomic counters remain readable. Safe to call repeatedly.
      *
      * <p>Exact {@code spec.blood} descriptor: {@code ()V}.
      */
@@ -972,9 +1159,88 @@ public final class VesselRuntime {
             QUAD_POOL = null;
             BAKED_QUAD_POOL = null;
             SHAPE_POOL = null;
+            VERTEX_INTERN_POOL = null;
         }
         STATE_BUILDER_121.remove();
         STATE_BUILDER_26.remove();
+        bumpRendererEpoch();
+    }
+
+    /**
+     * Resource-reload cleanup hook. Clears all reload-scoped deduplication pools (including the
+     * weak vertex intern pool) and bumps the global renderer cache epoch so zero entries remain
+     * retained after reload completion.
+     */
+    public static void onResourceReload() {
+        endReload();
+    }
+
+    /**
+     * World-unload cleanup hook. Releases the weak vertex intern pool and calling-thread state
+     * assembly builders without disturbing active static state bindings or telemetry counters.
+     */
+    public static void onWorldUnload() {
+        synchronized (RELOAD_LOCK) {
+            VERTEX_INTERN_POOL = null;
+        }
+        STATE_BUILDER_121.remove();
+        STATE_BUILDER_26.remove();
+    }
+
+    /**
+     * Shutdown cleanup hook. Clears all reload-scoped deduplication pools, the weak-identity state
+     * fallback cache, renderer fallback caches (via epoch bump), thread-local assembly builders,
+     * and any pending deferred {@code DataFixers} optimize types.
+     */
+    public static void onShutdown() {
+        endReload();
+        clearInstalledStateFallbackForTest();
+        synchronized (DFU_LOCK) {
+            pendingOptimizeTypes = Collections.emptySet();
+        }
+    }
+
+    /**
+     * Full runtime reset for isolated host restarts or tests. Performs {@link #onShutdown()},
+     * restores all six adapter hooks to their built-in defaults, and resets telemetry counters,
+     * error state, and lazy {@code DataFixers} state.
+     */
+    public static void reset() {
+        onShutdown();
+        installDefaultHooks();
+        resetDedupCounters();
+        resetErrorsForTest();
+        resetLazyDataFixerForTest();
+    }
+
+    /** Restores all six adapter hook fields to their non-null built-in {@code DEFAULT_*} values. */
+    public static void installDefaultHooks() {
+        stateFieldBinder = DEFAULT_STATE_FIELD_BINDER;
+        quadKeyExtractor = DEFAULT_QUAD_KEY_EXTRACTOR;
+        shapeKeyExtractor = DEFAULT_SHAPE_KEY_EXTRACTOR;
+        entityRendererCache = DEFAULT_ENTITY_RENDERER_CACHE;
+        blockEntityRendererCache = DEFAULT_BLOCK_ENTITY_RENDERER_CACHE;
+        terrainDrawHandler = DEFAULT_TERRAIN_DRAW_HANDLER;
+    }
+
+    /**
+     * Convenience installer for {@code HostCoreRuntime} to register all six adapter hooks at once.
+     * Any {@code null} argument selects the corresponding non-null built-in {@code DEFAULT_*} hook.
+     */
+    public static void install(
+        StateFieldBinder stateBinder,
+        StructuralKeyExtractor quadExtractor,
+        StructuralKeyExtractor shapeExtractor,
+        RendererCacheAdapter entityCache,
+        RendererCacheAdapter blockEntityCache,
+        TerrainDrawHandler terrainHandler
+    ) {
+        stateFieldBinder = stateBinder != null ? stateBinder : DEFAULT_STATE_FIELD_BINDER;
+        quadKeyExtractor = quadExtractor != null ? quadExtractor : DEFAULT_QUAD_KEY_EXTRACTOR;
+        shapeKeyExtractor = shapeExtractor != null ? shapeExtractor : DEFAULT_SHAPE_KEY_EXTRACTOR;
+        entityRendererCache = entityCache != null ? entityCache : DEFAULT_ENTITY_RENDERER_CACHE;
+        blockEntityRendererCache = blockEntityCache != null ? blockEntityCache : DEFAULT_BLOCK_ENTITY_RENDERER_CACHE;
+        terrainDrawHandler = terrainHandler != null ? terrainHandler : DEFAULT_TERRAIN_DRAW_HANDLER;
     }
 
     /** Returns {@code true} when a reload deduplication window is currently active. */
@@ -984,7 +1250,10 @@ public final class VesselRuntime {
 
     /** Returns {@code true} if any reload-scoped deduplication pool reference is non-null. */
     public static boolean hasRetainedPools() {
-        return QUAD_POOL != null || BAKED_QUAD_POOL != null || SHAPE_POOL != null;
+        return QUAD_POOL != null
+            || BAKED_QUAD_POOL != null
+            || SHAPE_POOL != null
+            || VERTEX_INTERN_POOL != null;
     }
 
     /**
@@ -1006,10 +1275,12 @@ public final class VesselRuntime {
             existing = pool.putIfAbsent(key, vertices);
             if (existing == null) {
                 INTERNED_COUNT.incrementAndGet();
+                QUAD_DEDUP_MISSES.incrementAndGet();
                 return vertices;
             }
         }
         DEDUP_HITS.incrementAndGet();
+        QUAD_DEDUP_HITS.incrementAndGet();
         if (existing != vertices) {
             BYTES_SAVED.addAndGet(estimatedIntArrayBytes(vertices.length));
         }
@@ -1030,11 +1301,66 @@ public final class VesselRuntime {
         if (pool == null) {
             return shape;
         }
-        Object key = extractStructuralKey(shapeKeyExtractor, shape, "dedupShape");
+        StructuralKeyExtractor extractor = shapeKeyExtractor;
+        if (extractor == DEFAULT_SHAPE_KEY_EXTRACTOR) {
+            return dedupShapeDefault(pool, shape);
+        }
+        Object key = extractStructuralKey(extractor, shape, "dedupShape");
         if (key == null) {
+            SHAPE_DEDUP_MISSES.incrementAndGet();
             return shape;
         }
-        return internInPool(pool, key, shape);
+        return internInPool(pool, key, shape, SHAPE_DEDUP_HITS, SHAPE_DEDUP_MISSES);
+    }
+
+    private static Object dedupShapeDefault(ConcurrentHashMap<Object, Object> pool, Object shape) {
+        Class<?> cls = shape.getClass();
+        ShapeClassLayout layout = SHAPE_LAYOUTS.get(cls);
+        if (layout.mode == ShapeClassLayout.MODE_VALUE) {
+            return internInPool(pool, shape, shape, SHAPE_DEDUP_HITS, SHAPE_DEDUP_MISSES);
+        }
+        if (layout.mode == ShapeClassLayout.MODE_UNSUPPORTED) {
+            SHAPE_DEDUP_MISSES.incrementAndGet();
+            return shape;
+        }
+        ShapeBuffer buf = SHAPE_BUFFER.get();
+        buf.begin(cls);
+        try {
+            if (!buf.encodeRoot(shape, layout)) {
+                SHAPE_DEDUP_MISSES.incrementAndGet();
+                return shape;
+            }
+            buf.finishHash();
+            Object existing = pool.get(buf);
+            if (existing == null) {
+                VoxelShapeKey key = buf.snapshot();
+                existing = pool.putIfAbsent(key, shape);
+                if (existing == null) {
+                    INTERNED_COUNT.incrementAndGet();
+                    SHAPE_DEDUP_MISSES.incrementAndGet();
+                    return shape;
+                }
+            }
+            if (!cls.isInstance(existing)) {
+                SHAPE_DEDUP_MISSES.incrementAndGet();
+                return shape;
+            }
+            DEDUP_HITS.incrementAndGet();
+            SHAPE_DEDUP_HITS.incrementAndGet();
+            if (existing != shape) {
+                BYTES_SAVED.addAndGet(estimatedObjectBytes(shape));
+            }
+            return existing;
+        } catch (Throwable t) {
+            reportError("dedupShape", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            SHAPE_DEDUP_MISSES.incrementAndGet();
+            return shape;
+        } finally {
+            buf.clearRefs();
+        }
     }
 
     /**
@@ -1054,9 +1380,10 @@ public final class VesselRuntime {
         }
         Object key = extractStructuralKey(quadKeyExtractor, quad, "internBakedQuad");
         if (key == null) {
+            QUAD_DEDUP_MISSES.incrementAndGet();
             return quad;
         }
-        return internInPool(pool, key, quad);
+        return internInPool(pool, key, quad, QUAD_DEDUP_HITS, QUAD_DEDUP_MISSES);
     }
 
     /**
@@ -1083,6 +1410,47 @@ public final class VesselRuntime {
         return BYTES_SAVED.get();
     }
 
+    /** Returns the cumulative number of quad ({@code int[]} and {@code BakedQuad}) dedup hits. */
+    public static long quadDedupHits() {
+        return QUAD_DEDUP_HITS.get();
+    }
+
+    /** Returns the cumulative number of quad ({@code int[]} and {@code BakedQuad}) dedup misses. */
+    public static long quadDedupMisses() {
+        return QUAD_DEDUP_MISSES.get();
+    }
+
+    /** Returns the cumulative number of {@code VoxelShape} dedup hits. */
+    public static long shapeDedupHits() {
+        return SHAPE_DEDUP_HITS.get();
+    }
+
+    /** Returns the cumulative number of {@code VoxelShape} dedup misses. */
+    public static long shapeDedupMisses() {
+        return SHAPE_DEDUP_MISSES.get();
+    }
+
+    /** Returns the cumulative number of duplicate {@code int[]} vertex arrays interned in-place. */
+    public static long vertexInternHits() {
+        return VERTEX_INTERN_HITS.get();
+    }
+
+    /**
+     * Returns the cumulative number of times state-holder or renderer-cache operations fell back
+     * to a weak-identity map instead of reading/writing injected {@code marrow$*} fields directly.
+     */
+    public static long weakKeyFallbacks() {
+        return WEAK_KEY_FALLBACKS.get();
+    }
+
+    /**
+     * Returns the cumulative number of {@code WeakIdentityKey} instances allocated (only on map
+     * insertions; lookups reuse a per-thread zero-allocation identity probe).
+     */
+    public static long weakKeyAllocations() {
+        return WEAK_KEY_ALLOCATIONS.get();
+    }
+
     /** Returns the number of entries currently retained in the quad vertex pool. */
     public static long retainedQuadCount() {
         ConcurrentHashMap<IntArrayKey, int[]> pool = QUAD_POOL;
@@ -1101,16 +1469,32 @@ public final class VesselRuntime {
         return pool == null ? 0L : pool.mappingCount();
     }
 
-    /** Returns the total number of entries currently retained across all reload-scoped pools. */
-    public static long retainedEntryCount() {
-        return retainedQuadCount() + retainedBakedQuadCount() + retainedShapeCount();
+    /** Returns the number of live entries currently retained in the weak vertex intern pool. */
+    public static long retainedVertexCount() {
+        WeakIntArrayPool pool = VERTEX_INTERN_POOL;
+        return pool == null ? 0L : pool.size();
     }
 
-    /** Resets {@code internedCount}, {@code dedupHits}, and {@code bytesSaved} to {@code 0}. */
+    /** Returns the total number of entries currently retained across all reload-scoped pools. */
+    public static long retainedEntryCount() {
+        return retainedQuadCount()
+            + retainedBakedQuadCount()
+            + retainedShapeCount()
+            + retainedVertexCount();
+    }
+
+    /** Resets all deduplication and weak-key fallback telemetry counters to {@code 0}. */
     public static void resetDedupCounters() {
         INTERNED_COUNT.set(0L);
         DEDUP_HITS.set(0L);
         BYTES_SAVED.set(0L);
+        QUAD_DEDUP_HITS.set(0L);
+        QUAD_DEDUP_MISSES.set(0L);
+        SHAPE_DEDUP_HITS.set(0L);
+        SHAPE_DEDUP_MISSES.set(0L);
+        VERTEX_INTERN_HITS.set(0L);
+        WEAK_KEY_FALLBACKS.set(0L);
+        WEAK_KEY_ALLOCATIONS.set(0L);
     }
 
     private static Object extractStructuralKey(StructuralKeyExtractor extractor, Object value, String hook) {
@@ -1128,23 +1512,56 @@ public final class VesselRuntime {
         }
     }
 
-    private static Object internInPool(ConcurrentHashMap<Object, Object> pool, Object key, Object value) {
+    private static Object internInPool(
+        ConcurrentHashMap<Object, Object> pool,
+        Object key,
+        Object value,
+        AtomicLong kindHits,
+        AtomicLong kindMisses
+    ) {
         Object existing = pool.get(key);
         if (existing == null) {
             existing = pool.putIfAbsent(key, value);
             if (existing == null) {
                 INTERNED_COUNT.incrementAndGet();
+                kindMisses.incrementAndGet();
                 return value;
             }
         }
         if (!value.getClass().isInstance(existing)) {
+            kindMisses.incrementAndGet();
             return value;
         }
         DEDUP_HITS.incrementAndGet();
+        kindHits.incrementAndGet();
         if (existing != value) {
             BYTES_SAVED.addAndGet(estimatedObjectBytes(value));
         }
         return existing;
+    }
+
+    private static int[] internVerticesInPlace(Object quad, int[] vertices, MethodHandle setter) {
+        if (vertices == null) {
+            return null;
+        }
+        WeakIntArrayPool pool = VERTEX_INTERN_POOL;
+        if (pool == null) {
+            return vertices;
+        }
+        int[] canonical = pool.intern(vertices);
+        if (canonical != vertices && setter != null) {
+            try {
+                setter.invokeExact(quad, canonical);
+                VERTEX_INTERN_HITS.incrementAndGet();
+                BYTES_SAVED.addAndGet(estimatedIntArrayBytes(vertices.length));
+            } catch (Throwable t) {
+                reportError("internVerticesInPlace", t);
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+            }
+        }
+        return canonical;
     }
 
     // -------------------------------------------------------------------------
@@ -1409,7 +1826,19 @@ public final class VesselRuntime {
         }
         int ep = rendererEpoch;
         RendererCacheAdapter adapter = isEntity ? entityRendererCache : blockEntityRendererCache;
-        if (adapter != null) {
+        if (adapter instanceof DefaultRendererCacheAdapter) {
+            RendererFieldBinding binding = RENDERER_BINDINGS.get(type.getClass());
+            if (binding.hasFields()) {
+                if (binding.getEpoch(type) == ep) {
+                    return binding.getRenderer(type);
+                }
+                Object resolved = lookupRendererMap(rendererMap, type);
+                if (rendererEpoch == ep) {
+                    binding.set(type, resolved, ep);
+                }
+                return resolved;
+            }
+        } else if (adapter != null) {
             if (adapter.getEpoch(type) == ep) {
                 return adapter.getRenderer(type);
             }
@@ -1421,6 +1850,7 @@ public final class VesselRuntime {
         }
         EpochFallbackCache cache = isEntity ? entityFallbackCache : blockEntityFallbackCache;
         if (cache != null && cache.epoch == ep) {
+            WEAK_KEY_FALLBACKS.incrementAndGet();
             Object cached = cache.entries.get(type);
             if (cached != null) {
                 return cached == NULL_RENDERER ? null : cached;
@@ -1440,7 +1870,14 @@ public final class VesselRuntime {
             return resolved;
         }
         RendererCacheAdapter adapter = isEntity ? entityRendererCache : blockEntityRendererCache;
-        if (adapter != null) {
+        if (adapter instanceof DefaultRendererCacheAdapter) {
+            RendererFieldBinding binding = RENDERER_BINDINGS.get(type.getClass());
+            if (binding.hasFields()) {
+                binding.set(type, resolved, epoch);
+            } else {
+                storeFallbackRenderer(type, resolved, epoch, isEntity);
+            }
+        } else if (adapter != null) {
             adapter.set(type, resolved, epoch);
         } else {
             storeFallbackRenderer(type, resolved, epoch, isEntity);
@@ -1459,6 +1896,7 @@ public final class VesselRuntime {
         if (rendererEpoch != epoch) {
             return;
         }
+        WEAK_KEY_FALLBACKS.incrementAndGet();
         EpochFallbackCache cache;
         synchronized (EPOCH_LOCK) {
             if (rendererEpoch != epoch) {
@@ -1946,7 +2384,14 @@ public final class VesselRuntime {
 
         V get(Object key) {
             expunge();
-            return map.get(new WeakIdentityKey(key, null));
+            IdentityProbe probe = IDENTITY_PROBE.get();
+            probe.referent = key;
+            probe.hash = System.identityHashCode(key);
+            try {
+                return map.get(probe);
+            } finally {
+                probe.referent = null;
+            }
         }
 
         void put(Object key, V value) {
@@ -1962,12 +2407,32 @@ public final class VesselRuntime {
         }
     }
 
+    private static final class IdentityProbe {
+        Object referent;
+        int hash;
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (o instanceof WeakIdentityKey) {
+                WeakIdentityKey other = (WeakIdentityKey) o;
+                return this.hash == other.hash && this.referent != null && this.referent == other.get();
+            }
+            return this == o;
+        }
+    }
+
     private static final class WeakIdentityKey extends WeakReference<Object> {
-        private final int hash;
+        final int hash;
 
         WeakIdentityKey(Object referent, ReferenceQueue<Object> queue) {
             super(referent, queue);
             this.hash = System.identityHashCode(referent);
+            WEAK_KEY_ALLOCATIONS.incrementAndGet();
         }
 
         @Override
@@ -1980,16 +2445,139 @@ public final class VesselRuntime {
             if (this == o) {
                 return true;
             }
-            if (!(o instanceof WeakIdentityKey)) {
-                return false;
+            if (o instanceof WeakIdentityKey) {
+                WeakIdentityKey other = (WeakIdentityKey) o;
+                if (this.hash != other.hash) {
+                    return false;
+                }
+                Object a = this.get();
+                Object b = other.get();
+                return a != null && a == b;
             }
-            WeakIdentityKey other = (WeakIdentityKey) o;
-            if (this.hash != other.hash) {
-                return false;
+            if (o instanceof IdentityProbe) {
+                IdentityProbe probe = (IdentityProbe) o;
+                if (this.hash != probe.hash) {
+                    return false;
+                }
+                Object a = this.get();
+                return a != null && a == probe.referent;
             }
-            Object a = this.get();
-            Object b = other.get();
-            return a != null && a == b;
+            return false;
+        }
+    }
+
+    /** Weak canonical pool for duplicate {@code int[]} quad vertex buffers. */
+    private static final class WeakIntArrayPool {
+        private final ConcurrentHashMap<WeakIntArrayKey, WeakIntArrayKey> map =
+            new ConcurrentHashMap<WeakIntArrayKey, WeakIntArrayKey>();
+        private final ReferenceQueue<int[]> queue = new ReferenceQueue<int[]>();
+
+        int[] intern(int[] values) {
+            expunge();
+            int hash = hashIntArray(values);
+            IntArrayProbe probe = INT_ARRAY_PROBE.get();
+            probe.values = values;
+            probe.hash = hash;
+            try {
+                while (true) {
+                    WeakIntArrayKey existingKey = map.get(probe);
+                    if (existingKey != null) {
+                        int[] existing = existingKey.get();
+                        if (existing != null) {
+                            return existing;
+                        }
+                        map.remove(existingKey, existingKey);
+                        continue;
+                    }
+                    WeakIntArrayKey fresh = new WeakIntArrayKey(values, hash, queue);
+                    WeakIntArrayKey raced = map.putIfAbsent(fresh, fresh);
+                    if (raced == null) {
+                        return values;
+                    }
+                    int[] existing = raced.get();
+                    if (existing != null) {
+                        return existing;
+                    }
+                    map.remove(raced, raced);
+                }
+            } finally {
+                probe.values = null;
+            }
+        }
+
+        long size() {
+            expunge();
+            return map.mappingCount();
+        }
+
+        private void expunge() {
+            Reference<?> ref;
+            while ((ref = queue.poll()) != null) {
+                map.remove(ref);
+            }
+        }
+    }
+
+    private static final class IntArrayProbe {
+        int[] values;
+        int hash;
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (o instanceof WeakIntArrayKey) {
+                WeakIntArrayKey other = (WeakIntArrayKey) o;
+                if (this.hash != other.hash) {
+                    return false;
+                }
+                int[] b = other.get();
+                return b != null && this.values != null && (this.values == b || Arrays.equals(this.values, b));
+            }
+            return this == o;
+        }
+    }
+
+    private static final class WeakIntArrayKey extends WeakReference<int[]> {
+        final int hash;
+
+        WeakIntArrayKey(int[] values, int hash, ReferenceQueue<int[]> queue) {
+            super(values, queue);
+            this.hash = hash;
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (o instanceof WeakIntArrayKey) {
+                WeakIntArrayKey other = (WeakIntArrayKey) o;
+                if (this.hash != other.hash) {
+                    return false;
+                }
+                int[] a = this.get();
+                int[] b = other.get();
+                return a != null && b != null && (a == b || Arrays.equals(a, b));
+            }
+            if (o instanceof IntArrayProbe) {
+                IntArrayProbe probe = (IntArrayProbe) o;
+                if (this.hash != probe.hash) {
+                    return false;
+                }
+                int[] a = this.get();
+                int[] b = probe.values;
+                return a != null && b != null && (a == b || Arrays.equals(a, b));
+            }
+            return false;
         }
     }
 
@@ -2042,5 +2630,1732 @@ public final class VesselRuntime {
         h *= 0xC2B2AE3D;
         h ^= h >>> 16;
         return h;
+    }
+
+    private static long mix64(long h, long k) {
+        k *= 0xBF58476D1CE4E5B9L;
+        k ^= k >>> 31;
+        k *= 0x94D049BB133111EBL;
+        h ^= k;
+        h = Long.rotateLeft(h, 27) * 0x9E3779B97F4A7C15L + 0x52DCE729L;
+        return h;
+    }
+
+    private static long fmix64(long h) {
+        h ^= h >>> 30;
+        h *= 0xBF58476D1CE4E5B9L;
+        h ^= h >>> 27;
+        h *= 0x94D049BB133111EBL;
+        h ^= h >>> 31;
+        return h;
+    }
+
+    private static long mixIntArray64(long h, int[] values) {
+        if (values == null) {
+            return mix64(h, 0x517CC1B727220A95L);
+        }
+        int len = values.length;
+        h = mix64(h, (long) len + 1L);
+        int i = 0;
+        while (i + 1 < len) {
+            long pair = (((long) values[i]) << 32) | (values[i + 1] & 0xFFFFFFFFL);
+            h = mix64(h, pair);
+            i += 2;
+        }
+        if (i < len) {
+            h = mix64(h, values[i] & 0xFFFFFFFFL);
+        }
+        return h;
+    }
+
+    private static long canonicalDoubleBits(double d) {
+        return d == 0.0d ? 0L : Double.doubleToLongBits(d);
+    }
+
+    // -------------------------------------------------------------------------
+    // Default ClassValue-cached adapter implementations and structural layouts
+    // -------------------------------------------------------------------------
+
+    private static final class DefaultStateFieldBinder implements StateFieldBinder {
+        @Override
+        public void bind(Object stateHolder, SharedStateMatrix matrix, int stateIndex) {
+            if (stateHolder == null) {
+                return;
+            }
+            StateClassBinding binding = STATE_BINDINGS.get(stateHolder.getClass());
+            if (binding.mode == StateClassBinding.MODE_PAIR) {
+                if (binding.writePair(stateHolder, matrix, stateIndex)) {
+                    return;
+                }
+            } else if (binding.mode == StateClassBinding.MODE_SLOT) {
+                if (binding.writeSlot(stateHolder, new StateSlot(matrix, stateIndex))) {
+                    return;
+                }
+            }
+            putFallbackStateSlot(stateHolder, matrix, stateIndex);
+        }
+    }
+
+    private static final class StateClassBinding {
+        static final int MODE_NONE = 0;
+        static final int MODE_PAIR = 1;
+        static final int MODE_SLOT = 2;
+        static final StateClassBinding NONE = new StateClassBinding(MODE_NONE, null, null, null, null);
+
+        final int mode;
+        final MethodHandle refGetter;
+        final MethodHandle refSetter;
+        final MethodHandle idxGetter;
+        final MethodHandle idxSetter;
+
+        StateClassBinding(
+            int mode,
+            MethodHandle refGetter,
+            MethodHandle refSetter,
+            MethodHandle idxGetter,
+            MethodHandle idxSetter
+        ) {
+            this.mode = mode;
+            this.refGetter = refGetter;
+            this.refSetter = refSetter;
+            this.idxGetter = idxGetter;
+            this.idxSetter = idxSetter;
+        }
+
+        boolean writePair(Object self, SharedStateMatrix matrix, int stateIdx) {
+            try {
+                // Write index before matrix so readers seeing a non-null matrix observe the index.
+                idxSetter.invokeExact(self, stateIdx);
+                Object matObj = matrix;
+                refSetter.invokeExact(self, matObj);
+                return true;
+            } catch (Throwable t) {
+                reportError("stateFieldBinder.writePair", t);
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                return false;
+            }
+        }
+
+        boolean writeSlot(Object self, StateSlot slot) {
+            try {
+                Object slotObj = slot;
+                refSetter.invokeExact(self, slotObj);
+                return true;
+            } catch (Throwable t) {
+                reportError("stateFieldBinder.writeSlot", t);
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                return false;
+            }
+        }
+
+        SharedStateMatrix readMatrix(Object self) {
+            try {
+                Object raw = refGetter.invokeExact(self);
+                return raw instanceof SharedStateMatrix ? (SharedStateMatrix) raw : null;
+            } catch (Throwable t) {
+                reportError("stateFieldBinder.readMatrix", t);
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                return null;
+            }
+        }
+
+        int readIndex(Object self) {
+            try {
+                return (int) idxGetter.invokeExact(self);
+            } catch (Throwable t) {
+                reportError("stateFieldBinder.readIndex", t);
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                return -1;
+            }
+        }
+
+        StateSlot readSlot(Object self) {
+            try {
+                Object raw = refGetter.invokeExact(self);
+                return raw instanceof StateSlot ? (StateSlot) raw : null;
+            } catch (Throwable t) {
+                reportError("stateFieldBinder.readSlot", t);
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                return null;
+            }
+        }
+    }
+
+    private static final class DefaultRendererCacheAdapter implements RendererCacheAdapter {
+        private final boolean isEntity;
+
+        DefaultRendererCacheAdapter(boolean isEntity) {
+            this.isEntity = isEntity;
+        }
+
+        @Override
+        public int getEpoch(Object type) {
+            if (type == null) {
+                return 0;
+            }
+            RendererFieldBinding binding = RENDERER_BINDINGS.get(type.getClass());
+            if (binding.hasFields()) {
+                return binding.getEpoch(type);
+            }
+            EpochFallbackCache cache = isEntity ? entityFallbackCache : blockEntityFallbackCache;
+            if (cache == null) {
+                return 0;
+            }
+            WEAK_KEY_FALLBACKS.incrementAndGet();
+            return cache.entries.get(type) != null ? cache.epoch : 0;
+        }
+
+        @Override
+        public Object getRenderer(Object type) {
+            if (type == null) {
+                return null;
+            }
+            RendererFieldBinding binding = RENDERER_BINDINGS.get(type.getClass());
+            if (binding.hasFields()) {
+                return binding.getRenderer(type);
+            }
+            EpochFallbackCache cache = isEntity ? entityFallbackCache : blockEntityFallbackCache;
+            if (cache == null) {
+                return null;
+            }
+            WEAK_KEY_FALLBACKS.incrementAndGet();
+            Object cached = cache.entries.get(type);
+            return cached == NULL_RENDERER ? null : cached;
+        }
+
+        @Override
+        public void set(Object type, Object renderer, int epoch) {
+            if (type == null) {
+                return;
+            }
+            RendererFieldBinding binding = RENDERER_BINDINGS.get(type.getClass());
+            if (binding.hasFields()) {
+                binding.set(type, renderer, epoch);
+                return;
+            }
+            storeFallbackRenderer(type, renderer, epoch, isEntity);
+        }
+    }
+
+    private static final class RendererFieldBinding {
+        static final RendererFieldBinding NONE = new RendererFieldBinding(null, null, null, null);
+
+        private final MethodHandle rendererGetter;
+        private final MethodHandle rendererSetter;
+        private final MethodHandle epochGetter;
+        private final MethodHandle epochSetter;
+
+        RendererFieldBinding(
+            MethodHandle rendererGetter,
+            MethodHandle rendererSetter,
+            MethodHandle epochGetter,
+            MethodHandle epochSetter
+        ) {
+            this.rendererGetter = rendererGetter;
+            this.rendererSetter = rendererSetter;
+            this.epochGetter = epochGetter;
+            this.epochSetter = epochSetter;
+        }
+
+        boolean hasFields() {
+            return epochGetter != null;
+        }
+
+        int getEpoch(Object type) {
+            try {
+                return (int) epochGetter.invokeExact(type);
+            } catch (Throwable t) {
+                reportError("rendererCache.getEpoch", t);
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                return 0;
+            }
+        }
+
+        Object getRenderer(Object type) {
+            try {
+                return rendererGetter.invokeExact(type);
+            } catch (Throwable t) {
+                reportError("rendererCache.getRenderer", t);
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                return null;
+            }
+        }
+
+        void set(Object type, Object renderer, int epoch) {
+            try {
+                rendererSetter.invokeExact(type, renderer);
+                epochSetter.invokeExact(type, epoch);
+            } catch (Throwable t) {
+                reportError("rendererCache.set", t);
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+            }
+        }
+    }
+
+    private static final class DefaultQuadKeyExtractor implements StructuralKeyExtractor {
+        @Override
+        public Object extractKey(Object quad) {
+            if (quad == null) {
+                return null;
+            }
+            Class<?> cls = quad.getClass();
+            QuadClassLayout layout = QUAD_LAYOUTS.get(cls);
+            if (layout.mode == QuadClassLayout.MODE_VALUE) {
+                return quad;
+            }
+            if (layout.mode == QuadClassLayout.MODE_UNSUPPORTED) {
+                return null;
+            }
+            try {
+                if (layout.mode == QuadClassLayout.MODE_CANONICAL) {
+                    int[] vertices = (int[]) layout.verticesGetter.invokeExact(quad);
+                    if (vertices == null) {
+                        return null;
+                    }
+                    vertices = internVerticesInPlace(quad, vertices, layout.verticesSetter);
+                    int tint = (int) layout.tintGetter.invokeExact(quad);
+                    Object dir = layout.directionGetter.invokeExact(quad);
+                    Object sprite = layout.spriteGetter.invokeExact(quad);
+                    boolean shade = (boolean) layout.shadeGetter.invokeExact(quad);
+                    return new CanonicalBakedQuadKey(cls, vertices, tint, dir, sprite, shade);
+                }
+                return layout.extractGeneral(cls, quad);
+            } catch (Throwable t) {
+                reportError("quadKeyExtractor", t);
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                return null;
+            }
+        }
+    }
+
+    private static final class QuadClassLayout {
+        static final int MODE_UNSUPPORTED = 0;
+        static final int MODE_VALUE = 1;
+        static final int MODE_CANONICAL = 2;
+        static final int MODE_GENERAL = 3;
+        static final int MIN_QUAD_VERTEX_INTS = 32;
+        static final QuadClassLayout UNSUPPORTED = new QuadClassLayout(MODE_UNSUPPORTED);
+        static final QuadClassLayout VALUE = new QuadClassLayout(MODE_VALUE);
+
+        final int mode;
+        // Canonical 5-field layout: (int[] vertices, int tintIndex, Enum direction, Object sprite, boolean shade).
+        final MethodHandle verticesGetter;
+        final MethodHandle verticesSetter;
+        final MethodHandle tintGetter;
+        final MethodHandle directionGetter;
+        final MethodHandle spriteGetter;
+        final MethodHandle shadeGetter;
+
+        // General layout.
+        final MethodHandle[] intArrayGetters;
+        final MethodHandle[] intArraySetters;
+        final MethodHandle getVerticesMethod;
+        final MethodHandle[] intGetters;
+        final MethodHandle[] longGetters;
+        final MethodHandle[] floatGetters;
+        final MethodHandle[] doubleGetters;
+        final MethodHandle[] boolGetters;
+        final MethodHandle[] refGetters;
+
+        private QuadClassLayout(int mode) {
+            this.mode = mode;
+            this.verticesGetter = null;
+            this.verticesSetter = null;
+            this.tintGetter = null;
+            this.directionGetter = null;
+            this.spriteGetter = null;
+            this.shadeGetter = null;
+            this.intArrayGetters = null;
+            this.intArraySetters = null;
+            this.getVerticesMethod = null;
+            this.intGetters = null;
+            this.longGetters = null;
+            this.floatGetters = null;
+            this.doubleGetters = null;
+            this.boolGetters = null;
+            this.refGetters = null;
+        }
+
+        QuadClassLayout(
+            MethodHandle verticesGetter,
+            MethodHandle verticesSetter,
+            MethodHandle tintGetter,
+            MethodHandle directionGetter,
+            MethodHandle spriteGetter,
+            MethodHandle shadeGetter
+        ) {
+            this.mode = MODE_CANONICAL;
+            this.verticesGetter = verticesGetter;
+            this.verticesSetter = verticesSetter;
+            this.tintGetter = tintGetter;
+            this.directionGetter = directionGetter;
+            this.spriteGetter = spriteGetter;
+            this.shadeGetter = shadeGetter;
+            this.intArrayGetters = null;
+            this.intArraySetters = null;
+            this.getVerticesMethod = null;
+            this.intGetters = null;
+            this.longGetters = null;
+            this.floatGetters = null;
+            this.doubleGetters = null;
+            this.boolGetters = null;
+            this.refGetters = null;
+        }
+
+        QuadClassLayout(
+            MethodHandle[] intArrayGetters,
+            MethodHandle[] intArraySetters,
+            MethodHandle getVerticesMethod,
+            MethodHandle[] intGetters,
+            MethodHandle[] longGetters,
+            MethodHandle[] floatGetters,
+            MethodHandle[] doubleGetters,
+            MethodHandle[] boolGetters,
+            MethodHandle[] refGetters
+        ) {
+            this.mode = MODE_GENERAL;
+            this.verticesGetter = null;
+            this.verticesSetter = null;
+            this.tintGetter = null;
+            this.directionGetter = null;
+            this.spriteGetter = null;
+            this.shadeGetter = null;
+            this.intArrayGetters = intArrayGetters;
+            this.intArraySetters = intArraySetters;
+            this.getVerticesMethod = getVerticesMethod;
+            this.intGetters = intGetters;
+            this.longGetters = longGetters;
+            this.floatGetters = floatGetters;
+            this.doubleGetters = doubleGetters;
+            this.boolGetters = boolGetters;
+            this.refGetters = refGetters;
+        }
+
+        Object extractGeneral(Class<?> cls, Object quad) throws Throwable {
+            int[][] intArrays = new int[intArrayGetters.length][];
+            int primaryIdx = -1;
+            int firstNonNull = -1;
+            for (int i = 0; i < intArrayGetters.length; i++) {
+                int[] arr = (int[]) intArrayGetters[i].invokeExact(quad);
+                intArrays[i] = arr;
+                if (arr != null) {
+                    if (firstNonNull < 0) {
+                        firstNonNull = i;
+                    }
+                    if (primaryIdx < 0 && arr.length >= MIN_QUAD_VERTEX_INTS) {
+                        primaryIdx = i;
+                    }
+                }
+            }
+            int[] primary = null;
+            if (primaryIdx >= 0) {
+                primary = internVerticesInPlace(quad, intArrays[primaryIdx], intArraySetters[primaryIdx]);
+                intArrays[primaryIdx] = primary;
+            } else if (getVerticesMethod != null) {
+                int[] viaMethod = (int[]) getVerticesMethod.invokeExact(quad);
+                if (viaMethod != null) {
+                    primary = internVerticesInPlace(quad, viaMethod, null);
+                }
+            }
+            if (primary == null && firstNonNull >= 0) {
+                primary = internVerticesInPlace(quad, intArrays[firstNonNull], intArraySetters[firstNonNull]);
+                intArrays[firstNonNull] = primary;
+            }
+            if (primary == null) {
+                return null;
+            }
+
+            long h = mix64(0x243F6A8885A308D3L, System.identityHashCode(cls));
+            h = mixIntArray64(h, primary);
+            for (int i = 0; i < intArrays.length; i++) {
+                h = mixIntArray64(h, intArrays[i]);
+            }
+
+            int boolWords = (boolGetters.length + 63) >>> 6;
+            int primLen = intGetters.length + longGetters.length + floatGetters.length
+                + doubleGetters.length + boolWords;
+            long[] prims = primLen == 0 ? EMPTY_LONGS : new long[primLen];
+            int pi = 0;
+            for (int i = 0; i < intGetters.length; i++) {
+                long v = (int) intGetters[i].invokeExact(quad);
+                prims[pi++] = v;
+                h = mix64(h, v);
+            }
+            for (int i = 0; i < longGetters.length; i++) {
+                long v = (long) longGetters[i].invokeExact(quad);
+                prims[pi++] = v;
+                h = mix64(h, v);
+            }
+            for (int i = 0; i < floatGetters.length; i++) {
+                float f = (float) floatGetters[i].invokeExact(quad);
+                long v = f == 0.0f ? 0L : Float.floatToIntBits(f);
+                prims[pi++] = v;
+                h = mix64(h, v);
+            }
+            for (int i = 0; i < doubleGetters.length; i++) {
+                double d = (double) doubleGetters[i].invokeExact(quad);
+                long v = canonicalDoubleBits(d);
+                prims[pi++] = v;
+                h = mix64(h, v);
+            }
+            for (int w = 0; w < boolWords; w++) {
+                long bits = 0L;
+                int base = w << 6;
+                int end = Math.min(boolGetters.length, base + 64);
+                for (int i = base; i < end; i++) {
+                    if ((boolean) boolGetters[i].invokeExact(quad)) {
+                        bits |= 1L << (i - base);
+                    }
+                }
+                prims[pi++] = bits;
+                h = mix64(h, bits);
+            }
+
+            Object[] refs = refGetters.length == 0 ? EMPTY_OBJECTS : new Object[refGetters.length];
+            for (int i = 0; i < refGetters.length; i++) {
+                Object r = refGetters[i].invokeExact(quad);
+                refs[i] = r;
+                h = mixRef64(h, r);
+            }
+            return new GeneralBakedQuadKey(cls, fmix64(h), primary, intArrays, prims, refs);
+        }
+    }
+
+    private static final long[] EMPTY_LONGS = new long[0];
+
+    private static long mixRef64(long h, Object r) {
+        if (r == null) {
+            return mix64(h, 0x9E3779B97F4A7C15L);
+        }
+        if (r instanceof Enum<?>) {
+            Enum<?> e = (Enum<?>) r;
+            h = mix64(h, System.identityHashCode(e.getDeclaringClass()));
+            return mix64(h, (long) e.ordinal() + 1L);
+        }
+        if (r instanceof int[]) {
+            return mixIntArray64(h, (int[]) r);
+        }
+        if (r instanceof float[]) {
+            float[] a = (float[]) r;
+            h = mix64(h, (long) a.length + 1L);
+            for (int i = 0; i < a.length; i++) {
+                h = mix64(h, a[i] == 0.0f ? 0L : Float.floatToIntBits(a[i]));
+            }
+            return h;
+        }
+        if (r instanceof double[]) {
+            double[] a = (double[]) r;
+            h = mix64(h, (long) a.length + 1L);
+            for (int i = 0; i < a.length; i++) {
+                h = mix64(h, canonicalDoubleBits(a[i]));
+            }
+            return h;
+        }
+        if (r instanceof boolean[]) {
+            return mix64(h, Arrays.hashCode((boolean[]) r));
+        }
+        if (r instanceof byte[]) {
+            return mix64(h, Arrays.hashCode((byte[]) r));
+        }
+        if (r instanceof short[]) {
+            return mix64(h, Arrays.hashCode((short[]) r));
+        }
+        if (r instanceof char[]) {
+            return mix64(h, Arrays.hashCode((char[]) r));
+        }
+        if (r instanceof long[]) {
+            return mix64(h, Arrays.hashCode((long[]) r));
+        }
+        if (r instanceof Object[]) {
+            return mix64(h, Arrays.deepHashCode((Object[]) r));
+        }
+        return mix64(h, r.hashCode());
+    }
+
+    private static boolean deepFieldEquals(Object a, Object b) {
+        if (a == b) {
+            return true;
+        }
+        if (a == null || b == null) {
+            return false;
+        }
+        if (a.getClass().isArray() && b.getClass().isArray()) {
+            if (a instanceof int[] && b instanceof int[]) {
+                return Arrays.equals((int[]) a, (int[]) b);
+            }
+            if (a instanceof float[] && b instanceof float[]) {
+                return Arrays.equals((float[]) a, (float[]) b);
+            }
+            if (a instanceof double[] && b instanceof double[]) {
+                return Arrays.equals((double[]) a, (double[]) b);
+            }
+            if (a instanceof long[] && b instanceof long[]) {
+                return Arrays.equals((long[]) a, (long[]) b);
+            }
+            if (a instanceof boolean[] && b instanceof boolean[]) {
+                return Arrays.equals((boolean[]) a, (boolean[]) b);
+            }
+            if (a instanceof byte[] && b instanceof byte[]) {
+                return Arrays.equals((byte[]) a, (byte[]) b);
+            }
+            if (a instanceof short[] && b instanceof short[]) {
+                return Arrays.equals((short[]) a, (short[]) b);
+            }
+            if (a instanceof char[] && b instanceof char[]) {
+                return Arrays.equals((char[]) a, (char[]) b);
+            }
+            if (a instanceof Object[] && b instanceof Object[]) {
+                return Arrays.deepEquals((Object[]) a, (Object[]) b);
+            }
+            return false;
+        }
+        return a.equals(b);
+    }
+
+    private static final class CanonicalBakedQuadKey {
+        private final Class<?> type;
+        private final long hash64;
+        private final int hash32;
+        private final int[] vertices;
+        private final int tintIndex;
+        private final Object direction;
+        private final Object sprite;
+        private final boolean shade;
+
+        CanonicalBakedQuadKey(
+            Class<?> type,
+            int[] vertices,
+            int tintIndex,
+            Object direction,
+            Object sprite,
+            boolean shade
+        ) {
+            this.type = type;
+            this.vertices = vertices;
+            this.tintIndex = tintIndex;
+            this.direction = direction;
+            this.sprite = sprite;
+            this.shade = shade;
+            long h = mix64(0x13198A2E03707344L, System.identityHashCode(type));
+            h = mixIntArray64(h, vertices);
+            h = mix64(h, tintIndex);
+            h = mixRef64(h, direction);
+            h = mix64(h, sprite == null ? 0L : sprite.hashCode());
+            h = mix64(h, shade ? 1L : 2L);
+            this.hash64 = fmix64(h);
+            this.hash32 = (int) (this.hash64 ^ (this.hash64 >>> 32));
+        }
+
+        @Override
+        public int hashCode() {
+            return hash32;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof CanonicalBakedQuadKey)) {
+                return false;
+            }
+            CanonicalBakedQuadKey other = (CanonicalBakedQuadKey) o;
+            return this.hash64 == other.hash64
+                && this.type == other.type
+                && this.tintIndex == other.tintIndex
+                && this.shade == other.shade
+                && Objects.equals(this.direction, other.direction)
+                && Objects.equals(this.sprite, other.sprite)
+                && (this.vertices == other.vertices || Arrays.equals(this.vertices, other.vertices));
+        }
+    }
+
+    private static final class GeneralBakedQuadKey {
+        private final Class<?> type;
+        private final long hash64;
+        private final int hash32;
+        private final int[] primary;
+        private final int[][] intArrays;
+        private final long[] primitives;
+        private final Object[] refs;
+
+        GeneralBakedQuadKey(
+            Class<?> type,
+            long hash64,
+            int[] primary,
+            int[][] intArrays,
+            long[] primitives,
+            Object[] refs
+        ) {
+            this.type = type;
+            this.hash64 = hash64;
+            this.hash32 = (int) (hash64 ^ (hash64 >>> 32));
+            this.primary = primary;
+            this.intArrays = intArrays;
+            this.primitives = primitives;
+            this.refs = refs;
+        }
+
+        @Override
+        public int hashCode() {
+            return hash32;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof GeneralBakedQuadKey)) {
+                return false;
+            }
+            GeneralBakedQuadKey other = (GeneralBakedQuadKey) o;
+            if (this.hash64 != other.hash64
+                || this.type != other.type
+                || this.intArrays.length != other.intArrays.length
+                || this.refs.length != other.refs.length
+                || !(this.primary == other.primary || Arrays.equals(this.primary, other.primary))
+                || !Arrays.equals(this.primitives, other.primitives)) {
+                return false;
+            }
+            for (int i = 0; i < this.intArrays.length; i++) {
+                if (this.intArrays[i] != other.intArrays[i]
+                    && !Arrays.equals(this.intArrays[i], other.intArrays[i])) {
+                    return false;
+                }
+            }
+            for (int i = 0; i < this.refs.length; i++) {
+                if (!deepFieldEquals(this.refs[i], other.refs[i])) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    private static final class DefaultShapeKeyExtractor implements StructuralKeyExtractor {
+        @Override
+        public Object extractKey(Object shape) {
+            if (shape == null) {
+                return null;
+            }
+            Class<?> cls = shape.getClass();
+            ShapeClassLayout layout = SHAPE_LAYOUTS.get(cls);
+            if (layout.mode == ShapeClassLayout.MODE_VALUE) {
+                return shape;
+            }
+            if (layout.mode == ShapeClassLayout.MODE_UNSUPPORTED) {
+                return null;
+            }
+            ShapeBuffer buf = SHAPE_BUFFER.get();
+            buf.begin(cls);
+            try {
+                if (!buf.encodeRoot(shape, layout)) {
+                    return null;
+                }
+                buf.finishHash();
+                return buf.snapshot();
+            } catch (Throwable t) {
+                reportError("shapeKeyExtractor", t);
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                return null;
+            } finally {
+                buf.clearRefs();
+            }
+        }
+    }
+
+    private static final class ShapeClassLayout {
+        static final int MODE_UNSUPPORTED = 0;
+        static final int MODE_VALUE = 1;
+        static final int MODE_STRUCTURAL = 2;
+        static final byte KIND_INT = 1;
+        static final byte KIND_LONG = 2;
+        static final byte KIND_FLOAT = 3;
+        static final byte KIND_DOUBLE = 4;
+        static final byte KIND_BOOL = 5;
+        static final byte KIND_REF = 6;
+        static final ShapeClassLayout UNSUPPORTED = new ShapeClassLayout(MODE_UNSUPPORTED, false, null, null);
+        static final ShapeClassLayout VALUE = new ShapeClassLayout(MODE_VALUE, false, null, null);
+
+        final int mode;
+        final boolean hasShapeTypedField;
+        final byte[] kinds;
+        final MethodHandle[] getters;
+
+        ShapeClassLayout(int mode, boolean hasShapeTypedField, byte[] kinds, MethodHandle[] getters) {
+            this.mode = mode;
+            this.hasShapeTypedField = hasShapeTypedField;
+            this.kinds = kinds;
+            this.getters = getters;
+        }
+    }
+
+    private static final class DoubleListAccessor {
+        static final int MODE_NONE = 0;
+        static final int MODE_TO_ARRAY = 1;
+        static final int MODE_INDEXED = 2;
+        static final int MODE_LIST = 3;
+        static final int MAX_ELEMENTS = 16384;
+        static final DoubleListAccessor NONE = new DoubleListAccessor(MODE_NONE, null, null);
+        static final DoubleListAccessor LIST = new DoubleListAccessor(MODE_LIST, null, null);
+
+        final int mode;
+        final MethodHandle primary;
+        final MethodHandle secondary;
+
+        DoubleListAccessor(int mode, MethodHandle primary, MethodHandle secondary) {
+            this.mode = mode;
+            this.primary = primary;
+            this.secondary = secondary;
+        }
+
+        boolean appendTo(Object obj, ShapeBuffer buf) throws Throwable {
+            if (mode == MODE_TO_ARRAY) {
+                double[] arr = (double[]) primary.invokeExact(obj);
+                if (arr == null || arr.length > MAX_ELEMENTS) {
+                    return false;
+                }
+                buf.appendLong(ShapeBuffer.TAG_DOUBLE_LIST);
+                buf.appendLong(arr.length);
+                for (int i = 0; i < arr.length; i++) {
+                    buf.appendLong(canonicalDoubleBits(arr[i]));
+                }
+                return true;
+            }
+            if (mode == MODE_INDEXED) {
+                int size = (int) primary.invokeExact(obj);
+                if (size < 0 || size > MAX_ELEMENTS) {
+                    return false;
+                }
+                buf.appendLong(ShapeBuffer.TAG_DOUBLE_LIST);
+                buf.appendLong(size);
+                for (int i = 0; i < size; i++) {
+                    double d = (double) secondary.invokeExact(obj, i);
+                    buf.appendLong(canonicalDoubleBits(d));
+                }
+                return true;
+            }
+            if (mode == MODE_LIST) {
+                List<?> list = (List<?>) obj;
+                int size = list.size();
+                if (size < 0 || size > MAX_ELEMENTS) {
+                    return false;
+                }
+                buf.appendLong(ShapeBuffer.TAG_DOUBLE_LIST);
+                buf.appendLong(size);
+                for (int i = 0; i < size; i++) {
+                    Object elem = list.get(i);
+                    if (!(elem instanceof Number)) {
+                        return false;
+                    }
+                    buf.appendLong(canonicalDoubleBits(((Number) elem).doubleValue()));
+                }
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private static final class ShapeBuffer {
+        static final int MAX_DEPTH = 4;
+        static final long TAG_NULL = 0x1001L;
+        static final long TAG_BITSET = 0x1002L;
+        static final long TAG_DOUBLE_ARRAY = 0x1003L;
+        static final long TAG_DOUBLE_LIST = 0x1004L;
+        static final long TAG_FLOAT_ARRAY = 0x1005L;
+        static final long TAG_INT_ARRAY = 0x1006L;
+        static final long TAG_LONG_ARRAY = 0x1007L;
+        static final long TAG_BOOL_ARRAY = 0x1008L;
+        static final long TAG_BYTE_ARRAY = 0x1009L;
+        static final long TAG_SHORT_ARRAY = 0x100AL;
+        static final long TAG_CHAR_ARRAY = 0x100BL;
+        static final long TAG_REF = 0x100CL;
+        static final long TAG_NESTED = 0x100DL;
+
+        Class<?> type;
+        long[] data = new long[64];
+        int dataLen;
+        Object[] refs = new Object[8];
+        int refLen;
+        Object[] stack = new Object[MAX_DEPTH + 1];
+        int stackDepth;
+        boolean sawShapeSignal;
+        long hash64;
+        int hash32;
+
+        void begin(Class<?> rootType) {
+            this.type = rootType;
+            this.dataLen = 0;
+            this.refLen = 0;
+            this.stackDepth = 0;
+            this.sawShapeSignal = false;
+            this.hash64 = mix64(0xA4093822299F31D0L, System.identityHashCode(rootType));
+        }
+
+        void appendLong(long v) {
+            if (dataLen == data.length) {
+                data = Arrays.copyOf(data, data.length << 1);
+            }
+            data[dataLen++] = v;
+            hash64 = mix64(hash64, v);
+        }
+
+        void appendRef(Object r) {
+            if (refLen == refs.length) {
+                refs = Arrays.copyOf(refs, refs.length << 1);
+            }
+            refs[refLen++] = r;
+            hash64 = mixRef64(hash64, r);
+        }
+
+        boolean encodeRoot(Object root, ShapeClassLayout layout) throws Throwable {
+            stack[stackDepth++] = root;
+            try {
+                if (!encodeFields(root, layout, 0)) {
+                    return false;
+                }
+                return sawShapeSignal;
+            } finally {
+                stack[--stackDepth] = null;
+            }
+        }
+
+        private boolean encodeFields(Object obj, ShapeClassLayout layout, int depth) throws Throwable {
+            if (layout.hasShapeTypedField) {
+                sawShapeSignal = true;
+            }
+            byte[] kinds = layout.kinds;
+            MethodHandle[] getters = layout.getters;
+            for (int i = 0; i < kinds.length; i++) {
+                switch (kinds[i]) {
+                    case ShapeClassLayout.KIND_INT:
+                        appendLong((int) getters[i].invokeExact(obj));
+                        break;
+                    case ShapeClassLayout.KIND_LONG:
+                        appendLong((long) getters[i].invokeExact(obj));
+                        break;
+                    case ShapeClassLayout.KIND_FLOAT: {
+                        float f = (float) getters[i].invokeExact(obj);
+                        appendLong(f == 0.0f ? 0L : Float.floatToIntBits(f));
+                        break;
+                    }
+                    case ShapeClassLayout.KIND_DOUBLE:
+                        appendLong(canonicalDoubleBits((double) getters[i].invokeExact(obj)));
+                        break;
+                    case ShapeClassLayout.KIND_BOOL:
+                        appendLong((boolean) getters[i].invokeExact(obj) ? 1L : 0L);
+                        break;
+                    case ShapeClassLayout.KIND_REF: {
+                        Object val = getters[i].invokeExact(obj);
+                        if (!encodeObject(val, depth)) {
+                            return false;
+                        }
+                        break;
+                    }
+                    default:
+                        return false;
+                }
+            }
+            return true;
+        }
+
+        private boolean encodeObject(Object val, int depth) throws Throwable {
+            if (val == null) {
+                appendLong(TAG_NULL);
+                return true;
+            }
+            if (val instanceof BitSet) {
+                sawShapeSignal = true;
+                long[] words = ((BitSet) val).toLongArray();
+                if (words.length > DoubleListAccessor.MAX_ELEMENTS) {
+                    return false;
+                }
+                appendLong(TAG_BITSET);
+                appendLong(words.length);
+                for (int i = 0; i < words.length; i++) {
+                    appendLong(words[i]);
+                }
+                return true;
+            }
+            if (val instanceof double[]) {
+                sawShapeSignal = true;
+                double[] a = (double[]) val;
+                if (a.length > DoubleListAccessor.MAX_ELEMENTS) {
+                    return false;
+                }
+                appendLong(TAG_DOUBLE_ARRAY);
+                appendLong(a.length);
+                for (int i = 0; i < a.length; i++) {
+                    appendLong(canonicalDoubleBits(a[i]));
+                }
+                return true;
+            }
+            if (val instanceof float[]) {
+                sawShapeSignal = true;
+                float[] a = (float[]) val;
+                if (a.length > DoubleListAccessor.MAX_ELEMENTS) {
+                    return false;
+                }
+                appendLong(TAG_FLOAT_ARRAY);
+                appendLong(a.length);
+                for (int i = 0; i < a.length; i++) {
+                    appendLong(a[i] == 0.0f ? 0L : Float.floatToIntBits(a[i]));
+                }
+                return true;
+            }
+            if (val instanceof int[]) {
+                sawShapeSignal = true;
+                int[] a = (int[]) val;
+                if (a.length > DoubleListAccessor.MAX_ELEMENTS) {
+                    return false;
+                }
+                appendLong(TAG_INT_ARRAY);
+                appendLong(a.length);
+                for (int i = 0; i < a.length; i++) {
+                    appendLong(a[i]);
+                }
+                return true;
+            }
+            if (val instanceof long[]) {
+                sawShapeSignal = true;
+                long[] a = (long[]) val;
+                if (a.length > DoubleListAccessor.MAX_ELEMENTS) {
+                    return false;
+                }
+                appendLong(TAG_LONG_ARRAY);
+                appendLong(a.length);
+                for (int i = 0; i < a.length; i++) {
+                    appendLong(a[i]);
+                }
+                return true;
+            }
+            if (val instanceof boolean[]) {
+                boolean[] a = (boolean[]) val;
+                if (a.length > DoubleListAccessor.MAX_ELEMENTS) {
+                    return false;
+                }
+                appendLong(TAG_BOOL_ARRAY);
+                appendLong(a.length);
+                for (int i = 0; i < a.length; i++) {
+                    appendLong(a[i] ? 1L : 0L);
+                }
+                return true;
+            }
+            if (val instanceof byte[]) {
+                byte[] a = (byte[]) val;
+                if (a.length > DoubleListAccessor.MAX_ELEMENTS) {
+                    return false;
+                }
+                appendLong(TAG_BYTE_ARRAY);
+                appendLong(a.length);
+                for (int i = 0; i < a.length; i++) {
+                    appendLong(a[i]);
+                }
+                return true;
+            }
+            if (val instanceof short[]) {
+                short[] a = (short[]) val;
+                if (a.length > DoubleListAccessor.MAX_ELEMENTS) {
+                    return false;
+                }
+                appendLong(TAG_SHORT_ARRAY);
+                appendLong(a.length);
+                for (int i = 0; i < a.length; i++) {
+                    appendLong(a[i]);
+                }
+                return true;
+            }
+            if (val instanceof char[]) {
+                char[] a = (char[]) val;
+                if (a.length > DoubleListAccessor.MAX_ELEMENTS) {
+                    return false;
+                }
+                appendLong(TAG_CHAR_ARRAY);
+                appendLong(a.length);
+                for (int i = 0; i < a.length; i++) {
+                    appendLong(a[i]);
+                }
+                return true;
+            }
+            if (val instanceof Enum<?>
+                || val instanceof Number
+                || val instanceof Boolean
+                || val instanceof String
+                || val instanceof Character
+                || val instanceof Class<?>) {
+                appendLong(TAG_REF);
+                appendRef(val);
+                return true;
+            }
+            Class<?> valCls = val.getClass();
+            if (valCls.isArray()) {
+                return false;
+            }
+            DoubleListAccessor dla = DOUBLE_LIST_ACCESSORS.get(valCls);
+            if (dla.mode != DoubleListAccessor.MODE_NONE) {
+                sawShapeSignal = true;
+                return dla.appendTo(val, this);
+            }
+            if (depth >= MAX_DEPTH) {
+                return false;
+            }
+            for (int i = 0; i < stackDepth; i++) {
+                if (stack[i] == val) {
+                    return false;
+                }
+            }
+            ShapeClassLayout nested = SHAPE_LAYOUTS.get(valCls);
+            if (nested.mode == ShapeClassLayout.MODE_VALUE) {
+                appendLong(TAG_REF);
+                appendRef(val);
+                return true;
+            }
+            if (nested.mode == ShapeClassLayout.MODE_UNSUPPORTED) {
+                return false;
+            }
+            appendLong(TAG_NESTED);
+            appendRef(valCls);
+            stack[stackDepth++] = val;
+            try {
+                return encodeFields(val, nested, depth + 1);
+            } finally {
+                stack[--stackDepth] = null;
+            }
+        }
+
+        void finishHash() {
+            this.hash64 = fmix64(this.hash64 ^ (long) dataLen ^ ((long) refLen << 32));
+            this.hash32 = (int) (this.hash64 ^ (this.hash64 >>> 32));
+        }
+
+        VoxelShapeKey snapshot() {
+            long[] copiedData = dataLen == 0 ? EMPTY_LONGS : Arrays.copyOf(data, dataLen);
+            Object[] copiedRefs = refLen == 0 ? EMPTY_OBJECTS : Arrays.copyOf(refs, refLen);
+            return new VoxelShapeKey(type, hash64, hash32, copiedData, copiedRefs);
+        }
+
+        void clearRefs() {
+            type = null;
+            if (refLen > 0) {
+                Arrays.fill(refs, 0, refLen, null);
+                refLen = 0;
+            }
+            if (stackDepth > 0) {
+                Arrays.fill(stack, 0, stackDepth, null);
+                stackDepth = 0;
+            }
+            dataLen = 0;
+        }
+
+        boolean matchesKey(VoxelShapeKey key) {
+            if (this.hash64 != key.hash64
+                || this.type != key.type
+                || this.dataLen != key.data.length
+                || this.refLen != key.refs.length) {
+                return false;
+            }
+            for (int i = 0; i < dataLen; i++) {
+                if (this.data[i] != key.data[i]) {
+                    return false;
+                }
+            }
+            for (int i = 0; i < refLen; i++) {
+                if (!Objects.equals(this.refs[i], key.refs[i])) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        @Override
+        public int hashCode() {
+            return hash32;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (o instanceof VoxelShapeKey) {
+                return matchesKey((VoxelShapeKey) o);
+            }
+            return this == o;
+        }
+    }
+
+    private static final class VoxelShapeKey {
+        final Class<?> type;
+        final long hash64;
+        final int hash32;
+        final long[] data;
+        final Object[] refs;
+
+        VoxelShapeKey(Class<?> type, long hash64, int hash32, long[] data, Object[] refs) {
+            this.type = type;
+            this.hash64 = hash64;
+            this.hash32 = hash32;
+            this.data = data;
+            this.refs = refs;
+        }
+
+        @Override
+        public int hashCode() {
+            return hash32;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (o instanceof VoxelShapeKey) {
+                VoxelShapeKey other = (VoxelShapeKey) o;
+                return this.hash64 == other.hash64
+                    && this.type == other.type
+                    && Arrays.equals(this.data, other.data)
+                    && Arrays.equals(this.refs, other.refs);
+            }
+            if (o instanceof ShapeBuffer) {
+                return ((ShapeBuffer) o).matchesKey(this);
+            }
+            return false;
+        }
+    }
+
+    /**
+     * Cold, one-time class-layout discovery helper invoked strictly inside {@link ClassValue}.
+     * Confines {@code java.lang.reflect} usage to a nested class so {@code VesselRuntime.class}
+     * itself stays free of reflection references and all hot paths execute via pre-adapted
+     * {@link MethodHandle}s.
+     */
+    private static final class LayoutInspector {
+        private static final String[] STATE_MATRIX_FIELDS = new String[] {
+            "marrow$matrix",
+            "marrow$stateMatrix",
+            "marrow$compactState",
+            "marrow$neighbors"
+        };
+        private static final String[] STATE_INDEX_FIELDS = new String[] {
+            "marrow$stateIdx",
+            "marrow$stateIndex",
+            "marrow$compactStateIdx",
+            "marrow$neighbors"
+        };
+        private static final String RENDERER_CACHE_FIELD = "marrow$cachedRenderer";
+        private static final String RENDERER_EPOCH_FIELD = "marrow$rendererEpoch";
+        private static final MethodHandle[] EMPTY_HANDLES = new MethodHandle[0];
+
+        private static final MethodType OBJ_TO_OBJ = MethodType.methodType(Object.class, Object.class);
+        private static final MethodType OBJ_TO_INT = MethodType.methodType(int.class, Object.class);
+        private static final MethodType OBJ_TO_LONG = MethodType.methodType(long.class, Object.class);
+        private static final MethodType OBJ_TO_FLOAT = MethodType.methodType(float.class, Object.class);
+        private static final MethodType OBJ_TO_DOUBLE = MethodType.methodType(double.class, Object.class);
+        private static final MethodType OBJ_TO_BOOL = MethodType.methodType(boolean.class, Object.class);
+        private static final MethodType OBJ_TO_INT_ARR = MethodType.methodType(int[].class, Object.class);
+        private static final MethodType OBJ_TO_DBL_ARR = MethodType.methodType(double[].class, Object.class);
+        private static final MethodType OBJ_INT_TO_DBL = MethodType.methodType(double.class, Object.class, int.class);
+        private static final MethodType SET_OBJ = MethodType.methodType(void.class, Object.class, Object.class);
+        private static final MethodType SET_INT = MethodType.methodType(void.class, Object.class, int.class);
+        private static final MethodType SET_INT_ARR = MethodType.methodType(void.class, Object.class, int[].class);
+
+        private LayoutInspector() {}
+
+        static StateClassBinding inspectStateHolder(Class<?> cls) {
+            if (cls == null || cls == Object.class || cls.isInterface() || cls.isArray() || cls.isPrimitive()) {
+                return StateClassBinding.NONE;
+            }
+            java.lang.reflect.Field matrixField = findNamedField(cls, STATE_MATRIX_FIELDS, true);
+            java.lang.reflect.Field indexField = findNamedField(cls, STATE_INDEX_FIELDS, false);
+            if (matrixField == null) {
+                return StateClassBinding.NONE;
+            }
+            MethodHandle matGet = unreflectGetter(matrixField, OBJ_TO_OBJ);
+            MethodHandle matSet = unreflectSetter(matrixField, SET_OBJ, false);
+            if (matGet == null || matSet == null) {
+                return StateClassBinding.NONE;
+            }
+            if (indexField != null && indexField != matrixField) {
+                MethodHandle idxGet = unreflectGetter(indexField, OBJ_TO_INT);
+                MethodHandle idxSet = unreflectSetter(indexField, SET_INT, false);
+                if (idxGet != null && idxSet != null) {
+                    return new StateClassBinding(StateClassBinding.MODE_PAIR, matGet, matSet, idxGet, idxSet);
+                }
+            }
+            if (matrixField.getType() == Object.class) {
+                return new StateClassBinding(StateClassBinding.MODE_SLOT, matGet, matSet, null, null);
+            }
+            return StateClassBinding.NONE;
+        }
+
+        static RendererFieldBinding inspectRendererType(Class<?> cls) {
+            if (cls == null || cls == Object.class || cls.isInterface() || cls.isArray() || cls.isPrimitive()) {
+                return RendererFieldBinding.NONE;
+            }
+            java.lang.reflect.Field refField = findDeclaredInstanceField(cls, RENDERER_CACHE_FIELD);
+            java.lang.reflect.Field epochField = findDeclaredInstanceField(cls, RENDERER_EPOCH_FIELD);
+            if (refField == null || epochField == null
+                || refField.getType().isPrimitive()
+                || epochField.getType() != int.class) {
+                return RendererFieldBinding.NONE;
+            }
+            MethodHandle rg = unreflectGetter(refField, OBJ_TO_OBJ);
+            MethodHandle rs = unreflectSetter(refField, SET_OBJ, false);
+            MethodHandle eg = unreflectGetter(epochField, OBJ_TO_INT);
+            MethodHandle es = unreflectSetter(epochField, SET_INT, false);
+            if (rg == null || rs == null || eg == null || es == null) {
+                return RendererFieldBinding.NONE;
+            }
+            return new RendererFieldBinding(rg, rs, eg, es);
+        }
+
+        static QuadClassLayout inspectBakedQuad(Class<?> cls) {
+            if (cls == null || cls == Object.class || cls.isInterface() || cls.isArray() || cls.isPrimitive()) {
+                return QuadClassLayout.UNSUPPORTED;
+            }
+            if (isJdkInternalOrCore(cls)) {
+                return overridesEqualsAndHashCode(cls) ? QuadClassLayout.VALUE : QuadClassLayout.UNSUPPORTED;
+            }
+            List<java.lang.reflect.Field> fields = collectInstanceFields(cls, false);
+            List<java.lang.reflect.Field> intArrayFields = new ArrayList<java.lang.reflect.Field>();
+            List<MethodHandle> intGetters = new ArrayList<MethodHandle>();
+            List<MethodHandle> longGetters = new ArrayList<MethodHandle>();
+            List<MethodHandle> floatGetters = new ArrayList<MethodHandle>();
+            List<MethodHandle> doubleGetters = new ArrayList<MethodHandle>();
+            List<MethodHandle> boolGetters = new ArrayList<MethodHandle>();
+            List<MethodHandle> refGetters = new ArrayList<MethodHandle>();
+            List<Class<?>> refTypes = new ArrayList<Class<?>>();
+            boolean sawInaccessibleNonArray = false;
+
+            for (int i = 0; i < fields.size(); i++) {
+                java.lang.reflect.Field f = fields.get(i);
+                Class<?> ft = f.getType();
+                if (ft == int[].class) {
+                    intArrayFields.add(f);
+                } else if (ft == int.class || ft == short.class || ft == byte.class || ft == char.class) {
+                    MethodHandle g = unreflectGetter(f, OBJ_TO_INT);
+                    if (g == null) {
+                        sawInaccessibleNonArray = true;
+                        break;
+                    }
+                    intGetters.add(g);
+                } else if (ft == long.class) {
+                    MethodHandle g = unreflectGetter(f, OBJ_TO_LONG);
+                    if (g == null) {
+                        sawInaccessibleNonArray = true;
+                        break;
+                    }
+                    longGetters.add(g);
+                } else if (ft == float.class) {
+                    MethodHandle g = unreflectGetter(f, OBJ_TO_FLOAT);
+                    if (g == null) {
+                        sawInaccessibleNonArray = true;
+                        break;
+                    }
+                    floatGetters.add(g);
+                } else if (ft == double.class) {
+                    MethodHandle g = unreflectGetter(f, OBJ_TO_DOUBLE);
+                    if (g == null) {
+                        sawInaccessibleNonArray = true;
+                        break;
+                    }
+                    doubleGetters.add(g);
+                } else if (ft == boolean.class) {
+                    MethodHandle g = unreflectGetter(f, OBJ_TO_BOOL);
+                    if (g == null) {
+                        sawInaccessibleNonArray = true;
+                        break;
+                    }
+                    boolGetters.add(g);
+                } else {
+                    MethodHandle g = unreflectGetter(f, OBJ_TO_OBJ);
+                    if (g == null) {
+                        sawInaccessibleNonArray = true;
+                        break;
+                    }
+                    refGetters.add(g);
+                    refTypes.add(ft);
+                }
+            }
+
+            if (sawInaccessibleNonArray) {
+                return overridesEqualsAndHashCode(cls) ? QuadClassLayout.VALUE : QuadClassLayout.UNSUPPORTED;
+            }
+
+            // Prefer field explicitly named "vertices" when un-obfuscated; otherwise declaration order.
+            List<MethodHandle> iaGetters = new ArrayList<MethodHandle>(intArrayFields.size());
+            List<MethodHandle> iaSetters = new ArrayList<MethodHandle>(intArrayFields.size());
+            int namedIdx = -1;
+            for (int i = 0; i < intArrayFields.size(); i++) {
+                if ("vertices".equals(intArrayFields.get(i).getName())) {
+                    namedIdx = i;
+                    break;
+                }
+            }
+            if (namedIdx >= 0) {
+                java.lang.reflect.Field vf = intArrayFields.get(namedIdx);
+                MethodHandle vg = unreflectGetter(vf, OBJ_TO_INT_ARR);
+                if (vg != null) {
+                    iaGetters.add(vg);
+                    iaSetters.add(unreflectSetter(vf, SET_INT_ARR, true));
+                }
+            }
+            for (int i = 0; i < intArrayFields.size(); i++) {
+                if (i == namedIdx) {
+                    continue;
+                }
+                java.lang.reflect.Field vf = intArrayFields.get(i);
+                MethodHandle vg = unreflectGetter(vf, OBJ_TO_INT_ARR);
+                if (vg != null) {
+                    iaGetters.add(vg);
+                    iaSetters.add(unreflectSetter(vf, SET_INT_ARR, true));
+                }
+            }
+
+            MethodHandle getVerticesMethod = findZeroArgMethod(cls, "getVertices", int[].class, OBJ_TO_INT_ARR);
+            if (iaGetters.isEmpty() && getVerticesMethod == null) {
+                return overridesEqualsAndHashCode(cls) ? QuadClassLayout.VALUE : QuadClassLayout.UNSUPPORTED;
+            }
+            if (iaGetters.size() != intArrayFields.size() && getVerticesMethod == null) {
+                return QuadClassLayout.UNSUPPORTED;
+            }
+
+            // Fast path for standard 5-field BakedQuad: (int[], int, Enum, Object, boolean).
+            if (iaGetters.size() == 1
+                && intArrayFields.size() == 1
+                && intGetters.size() == 1
+                && longGetters.isEmpty()
+                && floatGetters.isEmpty()
+                && doubleGetters.isEmpty()
+                && boolGetters.size() == 1
+                && refGetters.size() == 2) {
+                int enumIdx = -1;
+                if (Enum.class.isAssignableFrom(refTypes.get(0)) && !Enum.class.isAssignableFrom(refTypes.get(1))) {
+                    enumIdx = 0;
+                } else if (Enum.class.isAssignableFrom(refTypes.get(1)) && !Enum.class.isAssignableFrom(refTypes.get(0))) {
+                    enumIdx = 1;
+                }
+                if (enumIdx >= 0) {
+                    int spriteIdx = 1 - enumIdx;
+                    if (!refTypes.get(spriteIdx).isArray()) {
+                        return new QuadClassLayout(
+                            iaGetters.get(0),
+                            iaSetters.get(0),
+                            intGetters.get(0),
+                            refGetters.get(enumIdx),
+                            refGetters.get(spriteIdx),
+                            boolGetters.get(0)
+                        );
+                    }
+                }
+            }
+
+            return new QuadClassLayout(
+                toArray(iaGetters),
+                toArray(iaSetters),
+                getVerticesMethod,
+                toArray(intGetters),
+                toArray(longGetters),
+                toArray(floatGetters),
+                toArray(doubleGetters),
+                toArray(boolGetters),
+                toArray(refGetters)
+            );
+        }
+
+        static ShapeClassLayout inspectShape(Class<?> cls) {
+            if (cls == null || cls == Object.class || cls.isInterface() || cls.isArray() || cls.isPrimitive()) {
+                return ShapeClassLayout.UNSUPPORTED;
+            }
+            if (overridesEqualsAndHashCode(cls)) {
+                return ShapeClassLayout.VALUE;
+            }
+            if (isJdkInternalOrCore(cls)) {
+                return ShapeClassLayout.UNSUPPORTED;
+            }
+            List<java.lang.reflect.Field> fields = collectInstanceFields(cls, true);
+            if (fields.isEmpty()) {
+                return ShapeClassLayout.UNSUPPORTED;
+            }
+            byte[] kinds = new byte[fields.size()];
+            MethodHandle[] getters = new MethodHandle[fields.size()];
+            boolean hasShapeTypedField = false;
+            for (int i = 0; i < fields.size(); i++) {
+                java.lang.reflect.Field f = fields.get(i);
+                Class<?> ft = f.getType();
+                MethodHandle g;
+                byte kind;
+                if (ft == int.class || ft == short.class || ft == byte.class || ft == char.class) {
+                    kind = ShapeClassLayout.KIND_INT;
+                    g = unreflectGetter(f, OBJ_TO_INT);
+                } else if (ft == long.class) {
+                    kind = ShapeClassLayout.KIND_LONG;
+                    g = unreflectGetter(f, OBJ_TO_LONG);
+                } else if (ft == float.class) {
+                    kind = ShapeClassLayout.KIND_FLOAT;
+                    g = unreflectGetter(f, OBJ_TO_FLOAT);
+                    hasShapeTypedField = true;
+                } else if (ft == double.class) {
+                    kind = ShapeClassLayout.KIND_DOUBLE;
+                    g = unreflectGetter(f, OBJ_TO_DOUBLE);
+                    hasShapeTypedField = true;
+                } else if (ft == boolean.class) {
+                    kind = ShapeClassLayout.KIND_BOOL;
+                    g = unreflectGetter(f, OBJ_TO_BOOL);
+                } else {
+                    kind = ShapeClassLayout.KIND_REF;
+                    g = unreflectGetter(f, OBJ_TO_OBJ);
+                    if (ft == BitSet.class
+                        || ft == double[].class
+                        || ft == float[].class
+                        || ft == int[].class
+                        || ft == long[].class
+                        || List.class.isAssignableFrom(ft)) {
+                        hasShapeTypedField = true;
+                    }
+                }
+                if (g == null) {
+                    return ShapeClassLayout.UNSUPPORTED;
+                }
+                kinds[i] = kind;
+                getters[i] = g;
+            }
+            return new ShapeClassLayout(ShapeClassLayout.MODE_STRUCTURAL, hasShapeTypedField, kinds, getters);
+        }
+
+        static DoubleListAccessor inspectDoubleList(Class<?> cls) {
+            if (cls == null || cls.isArray() || cls.isPrimitive()) {
+                return DoubleListAccessor.NONE;
+            }
+            MethodHandle toArr = findZeroArgMethod(cls, "toDoubleArray", double[].class, OBJ_TO_DBL_ARR);
+            if (toArr != null) {
+                return new DoubleListAccessor(DoubleListAccessor.MODE_TO_ARRAY, toArr, null);
+            }
+            MethodHandle size = findZeroArgMethod(cls, "size", int.class, OBJ_TO_INT);
+            MethodHandle getDouble = findOneIntArgMethod(cls, "getDouble", double.class, OBJ_INT_TO_DBL);
+            if (size != null && getDouble != null) {
+                return new DoubleListAccessor(DoubleListAccessor.MODE_INDEXED, size, getDouble);
+            }
+            if (List.class.isAssignableFrom(cls)) {
+                return DoubleListAccessor.LIST;
+            }
+            return DoubleListAccessor.NONE;
+        }
+
+        private static java.lang.reflect.Field findNamedField(Class<?> cls, String[] names, boolean wantMatrix) {
+            for (int n = 0; n < names.length; n++) {
+                java.lang.reflect.Field f = findDeclaredInstanceField(cls, names[n]);
+                if (f == null) {
+                    continue;
+                }
+                Class<?> ft = f.getType();
+                if (wantMatrix) {
+                    if (ft == SharedStateMatrix.class || ft == Object.class) {
+                        return f;
+                    }
+                } else {
+                    if (ft == int.class) {
+                        return f;
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static java.lang.reflect.Field findDeclaredInstanceField(Class<?> cls, String name) {
+            for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+                try {
+                    java.lang.reflect.Field f = c.getDeclaredField(name);
+                    if (!java.lang.reflect.Modifier.isStatic(f.getModifiers())) {
+                        return f;
+                    }
+                } catch (NoSuchFieldException ignored) {
+                    // Continue searching superclass hierarchy.
+                }
+            }
+            return null;
+        }
+
+        private static List<java.lang.reflect.Field> collectInstanceFields(Class<?> cls, boolean skipSelfArrays) {
+            List<Class<?>> chain = new ArrayList<Class<?>>(4);
+            for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+                chain.add(c);
+            }
+            List<java.lang.reflect.Field> out = new ArrayList<java.lang.reflect.Field>(8);
+            for (int ci = chain.size() - 1; ci >= 0; ci--) {
+                Class<?> c = chain.get(ci);
+                java.lang.reflect.Field[] declared = c.getDeclaredFields();
+                for (int i = 0; i < declared.length; i++) {
+                    java.lang.reflect.Field f = declared[i];
+                    int mods = f.getModifiers();
+                    if (java.lang.reflect.Modifier.isStatic(mods)
+                        || java.lang.reflect.Modifier.isTransient(mods)
+                        || f.isSynthetic()
+                        || f.getName().startsWith("marrow$")) {
+                        continue;
+                    }
+                    if (skipSelfArrays && f.getType().isArray()) {
+                        Class<?> comp = f.getType().getComponentType();
+                        if (comp != Object.class && comp.isAssignableFrom(cls)) {
+                            continue;
+                        }
+                    }
+                    out.add(f);
+                }
+            }
+            return out;
+        }
+
+        private static boolean overridesEqualsAndHashCode(Class<?> cls) {
+            try {
+                java.lang.reflect.Method eq = cls.getMethod("equals", Object.class);
+                java.lang.reflect.Method hc = cls.getMethod("hashCode");
+                return eq.getDeclaringClass() != Object.class && hc.getDeclaringClass() != Object.class;
+            } catch (NoSuchMethodException e) {
+                return false;
+            }
+        }
+
+        private static boolean isJdkInternalOrCore(Class<?> cls) {
+            String name = cls.getName();
+            return name.startsWith("java.")
+                || name.startsWith("javax.")
+                || name.startsWith("jdk.")
+                || name.startsWith("sun.");
+        }
+
+        private static MethodHandle unreflectGetter(java.lang.reflect.Field f, MethodType adapted) {
+            try {
+                return MethodHandles.publicLookup().unreflectGetter(f).asType(adapted);
+            } catch (IllegalAccessException | RuntimeException ignored) {
+                // Fall back to private lookup after setAccessible.
+            }
+            try {
+                f.setAccessible(true);
+                return MethodHandles.lookup().unreflectGetter(f).asType(adapted);
+            } catch (IllegalAccessException | RuntimeException ignored) {
+                return null;
+            }
+        }
+
+        private static MethodHandle unreflectSetter(
+            java.lang.reflect.Field f,
+            MethodType adapted,
+            boolean allowFinal
+        ) {
+            boolean isFinal = java.lang.reflect.Modifier.isFinal(f.getModifiers());
+            if (isFinal && !allowFinal) {
+                return null;
+            }
+            if (!isFinal) {
+                try {
+                    return MethodHandles.publicLookup().unreflectSetter(f).asType(adapted);
+                } catch (IllegalAccessException | RuntimeException ignored) {
+                    // Fall back to private lookup after setAccessible.
+                }
+            }
+            try {
+                f.setAccessible(true);
+                return MethodHandles.lookup().unreflectSetter(f).asType(adapted);
+            } catch (IllegalAccessException | RuntimeException ignored) {
+                return null;
+            }
+        }
+
+        private static MethodHandle findZeroArgMethod(
+            Class<?> cls,
+            String name,
+            Class<?> returnType,
+            MethodType adapted
+        ) {
+            try {
+                java.lang.reflect.Method m = cls.getMethod(name);
+                if (!java.lang.reflect.Modifier.isStatic(m.getModifiers()) && m.getReturnType() == returnType) {
+                    MethodHandle h = unreflectMethod(m, adapted);
+                    if (h != null) {
+                        return h;
+                    }
+                }
+            } catch (NoSuchMethodException ignored) {
+                // Check declared hierarchy below.
+            }
+            for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+                try {
+                    java.lang.reflect.Method m = c.getDeclaredMethod(name);
+                    if (!java.lang.reflect.Modifier.isStatic(m.getModifiers()) && m.getReturnType() == returnType) {
+                        return unreflectMethod(m, adapted);
+                    }
+                } catch (NoSuchMethodException ignored) {
+                    // Continue searching superclass hierarchy.
+                }
+            }
+            return null;
+        }
+
+        private static MethodHandle findOneIntArgMethod(
+            Class<?> cls,
+            String name,
+            Class<?> returnType,
+            MethodType adapted
+        ) {
+            try {
+                java.lang.reflect.Method m = cls.getMethod(name, int.class);
+                if (!java.lang.reflect.Modifier.isStatic(m.getModifiers()) && m.getReturnType() == returnType) {
+                    MethodHandle h = unreflectMethod(m, adapted);
+                    if (h != null) {
+                        return h;
+                    }
+                }
+            } catch (NoSuchMethodException ignored) {
+                // Check declared hierarchy below.
+            }
+            for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+                try {
+                    java.lang.reflect.Method m = c.getDeclaredMethod(name, int.class);
+                    if (!java.lang.reflect.Modifier.isStatic(m.getModifiers()) && m.getReturnType() == returnType) {
+                        return unreflectMethod(m, adapted);
+                    }
+                } catch (NoSuchMethodException ignored) {
+                    // Continue searching superclass hierarchy.
+                }
+            }
+            return null;
+        }
+
+        private static MethodHandle unreflectMethod(java.lang.reflect.Method m, MethodType adapted) {
+            try {
+                return MethodHandles.publicLookup().unreflect(m).asType(adapted);
+            } catch (IllegalAccessException | RuntimeException ignored) {
+                // Fall back to private lookup after setAccessible.
+            }
+            try {
+                m.setAccessible(true);
+                return MethodHandles.lookup().unreflect(m).asType(adapted);
+            } catch (IllegalAccessException | RuntimeException ignored) {
+                return null;
+            }
+        }
+
+        private static MethodHandle[] toArray(List<MethodHandle> list) {
+            return list.isEmpty() ? EMPTY_HANDLES : list.toArray(new MethodHandle[list.size()]);
+        }
     }
 }

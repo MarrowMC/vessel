@@ -20,6 +20,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -61,18 +62,24 @@ public final class VesselRuntimeTest {
 
     /** Entry point; exits with code {@code 0} when all checks pass, {@code 1} otherwise. */
     public static void main(String[] args) throws Exception {
+        testDefaultHooksNonNullAndInstall();
         testSpecBloodDescriptorsExact();
         testClassfileConstraints();
         testSharedStateMatrixExhaustive();
         testSharedStateMatrixFromStateMapAndFallback();
         testSharedStateMatrixValidationAndCopies();
         testInstallCompactNeighboursAndMatrix();
+        testDefaultStateFieldBinderZeroWeakKeyFallback();
         testDeduplicationLifecycleAndZeroRetention();
+        testDefaultQuadDedup10kAndVertexInterning();
+        testDefaultShapeDedup10kAndCleanup();
         testDeduplicationConcurrent4Threads();
         testDeduplicationConcurrentReloadRace();
         testLazyDataFixerAndDeferOptimize();
         testRendererEpochAndCaching();
+        testDefaultRendererCacheZeroWeakKeyFallback();
         testOnTerrainDrawDelegates();
+        testResetRestoresDefaultsAndClearsState();
 
         System.out.println("[VesselRuntimeTest] passed=" + passed + " failed=" + failed);
         if (failed != 0) {
@@ -159,17 +166,24 @@ public final class VesselRuntimeTest {
             checkEq(Integer.valueOf(0xCAFEBABE), Integer.valueOf(magic), "classfile magic");
             checkEq(Integer.valueOf(52), Integer.valueOf(major), "VesselRuntime compiled to Java 8 (major 52)");
 
-            List<String> utf8 = readConstantPoolUtf8(bytes);
-            for (int i = 0; i < utf8.size(); i++) {
-                String s = utf8.get(i);
-                if (s.contains("java/lang/reflect/")
-                    || s.contains("sun/misc/Unsafe")
-                    || s.contains("jdk/internal/")
-                    || s.contains("java/lang/foreign/")) {
-                    fail("Forbidden reference in VesselRuntime constant pool: " + s);
-                }
-            }
+            checkConstantPool(bytes, "VesselRuntime", false);
             passed++;
+        }
+
+        // Verify all nested classes are Java 8, java.base-only, and confine java.lang.reflect
+        // strictly to the cold one-time ClassValue LayoutInspector helper.
+        Class<?>[] nested = VesselRuntime.class.getDeclaredClasses();
+        check(nested.length >= 10, "expected nested helper classes in VesselRuntime");
+        for (int i = 0; i < nested.length; i++) {
+            Class<?> nc = nested[i];
+            byte[] nBytes = readClassBytes(nc);
+            check(nBytes != null && nBytes.length > 10, "read " + nc.getSimpleName() + ".class bytes");
+            if (nBytes != null) {
+                int nMajor = ((nBytes[6] & 0xFF) << 8) | (nBytes[7] & 0xFF);
+                checkEq(Integer.valueOf(52), Integer.valueOf(nMajor), nc.getSimpleName() + " major 52");
+                boolean allowReflect = "LayoutInspector".equals(nc.getSimpleName());
+                checkConstantPool(nBytes, nc.getSimpleName(), allowReflect);
+            }
         }
 
         Field epField = VesselRuntime.class.getDeclaredField("rendererEpoch");
@@ -855,6 +869,8 @@ public final class VesselRuntimeTest {
         final int threads = 4;
         final int unique = 64;
         final int rounds = 10;
+        StructuralKeyExtractor prevQuadExt = VesselRuntime.quadKeyExtractor;
+        StructuralKeyExtractor prevShapeExt = VesselRuntime.shapeKeyExtractor;
         VesselRuntime.endReload();
         VesselRuntime.resetDedupCounters();
         VesselRuntime.quadKeyExtractor = null;
@@ -945,6 +961,8 @@ public final class VesselRuntimeTest {
         VesselRuntime.endReload();
         assertPoolsNull("after 4-thread endReload");
         checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.retainedEntryCount()), "0 retained after 4-thread endReload");
+        VesselRuntime.quadKeyExtractor = prevQuadExt;
+        VesselRuntime.shapeKeyExtractor = prevShapeExt;
         VesselRuntime.resetDedupCounters();
     }
 
@@ -1387,13 +1405,38 @@ public final class VesselRuntimeTest {
         }
     }
 
+    private static void checkConstantPool(byte[] bytes, String label, boolean allowReflect) throws IOException {
+        List<String> utf8 = readConstantPoolUtf8(bytes);
+        for (int i = 0; i < utf8.size(); i++) {
+            String s = utf8.get(i);
+            boolean badReflect = !allowReflect && s.contains("java/lang/reflect/");
+            if (badReflect
+                || s.contains("sun/misc/Unsafe")
+                || s.contains("jdk/internal/")
+                || s.contains("java/lang/foreign/")
+                || s.contains("java/awt/")
+                || s.contains("javax/swing/")
+                || s.contains("java/util/logging/")
+                || s.contains("org/lwjgl/")
+                || s.contains("org/spongepowered/")) {
+                fail("Forbidden reference in " + label + " constant pool: " + s);
+            }
+        }
+    }
+
     private static void assertPoolsNull(String label) throws Exception {
-        String[] fields = new String[] { "QUAD_POOL", "BAKED_QUAD_POOL", "SHAPE_POOL" };
+        String[] fields = new String[] { "QUAD_POOL", "BAKED_QUAD_POOL", "SHAPE_POOL", "VERTEX_INTERN_POOL" };
         for (int i = 0; i < fields.length; i++) {
             Field f = VesselRuntime.class.getDeclaredField(fields[i]);
             f.setAccessible(true);
             check(f.get(null) == null, fields[i] + " == null (" + label + ")");
         }
+    }
+
+    private static void assertFieldNull(String fieldName, String label) throws Exception {
+        Field f = VesselRuntime.class.getDeclaredField(fieldName);
+        f.setAccessible(true);
+        check(f.get(null) == null, fieldName + " == null (" + label + ")");
     }
 
     private static int[] makeQuad(int seed) {
@@ -1615,6 +1658,808 @@ public final class VesselRuntimeTest {
             }
         }
         return out;
+    }
+
+    private static void testDefaultHooksNonNullAndInstall() {
+        // Must run first before any other test touches the 6 static hook slots.
+        check(VesselRuntime.stateFieldBinder != null, "default stateFieldBinder non-null");
+        check(VesselRuntime.quadKeyExtractor != null, "default quadKeyExtractor non-null");
+        check(VesselRuntime.shapeKeyExtractor != null, "default shapeKeyExtractor non-null");
+        check(VesselRuntime.entityRendererCache != null, "default entityRendererCache non-null");
+        check(VesselRuntime.blockEntityRendererCache != null, "default blockEntityRendererCache non-null");
+        check(VesselRuntime.terrainDrawHandler != null, "default terrainDrawHandler non-null");
+
+        check(VesselRuntime.stateFieldBinder == VesselRuntime.DEFAULT_STATE_FIELD_BINDER, "stateFieldBinder is DEFAULT");
+        check(VesselRuntime.quadKeyExtractor == VesselRuntime.DEFAULT_QUAD_KEY_EXTRACTOR, "quadKeyExtractor is DEFAULT");
+        check(VesselRuntime.shapeKeyExtractor == VesselRuntime.DEFAULT_SHAPE_KEY_EXTRACTOR, "shapeKeyExtractor is DEFAULT");
+        check(VesselRuntime.entityRendererCache == VesselRuntime.DEFAULT_ENTITY_RENDERER_CACHE, "entityRendererCache is DEFAULT");
+        check(VesselRuntime.blockEntityRendererCache == VesselRuntime.DEFAULT_BLOCK_ENTITY_RENDERER_CACHE, "blockEntityRendererCache is DEFAULT");
+        check(VesselRuntime.terrainDrawHandler == VesselRuntime.DEFAULT_TERRAIN_DRAW_HANDLER, "terrainDrawHandler is DEFAULT");
+
+        long prevMask = MarrowBridge.activeHooksMask;
+        try {
+            MarrowBridge.activeHooksMask = VesselRuntime.HOOK_TERRAIN_DRAW;
+            check(!VesselRuntime.onTerrainDraw(null, null, 0.0, 0.0, 0.0, null, null, 12101), "default terrain 121 no veto");
+            check(!VesselRuntime.onTerrainDraw(null, null, null, 260102), "default terrain 26 no veto");
+
+            StateFieldBinder customBinder = new StateFieldBinder() {
+                @Override
+                public void bind(Object sh, SharedStateMatrix m, int idx) {}
+            };
+            StructuralKeyExtractor customQuad = new StructuralKeyExtractor() {
+                @Override
+                public Object extractKey(Object v) {
+                    return v;
+                }
+            };
+            VesselRuntime.install(customBinder, customQuad, null, null, null, null);
+            check(VesselRuntime.stateFieldBinder == customBinder, "install sets custom stateFieldBinder");
+            check(VesselRuntime.quadKeyExtractor == customQuad, "install sets custom quadKeyExtractor");
+            check(VesselRuntime.shapeKeyExtractor == VesselRuntime.DEFAULT_SHAPE_KEY_EXTRACTOR, "install null -> default shape");
+            check(VesselRuntime.entityRendererCache == VesselRuntime.DEFAULT_ENTITY_RENDERER_CACHE, "install null -> default entity");
+            check(VesselRuntime.blockEntityRendererCache == VesselRuntime.DEFAULT_BLOCK_ENTITY_RENDERER_CACHE, "install null -> default block");
+            check(VesselRuntime.terrainDrawHandler == VesselRuntime.DEFAULT_TERRAIN_DRAW_HANDLER, "install null -> default terrain");
+
+            VesselRuntime.installDefaultHooks();
+            check(VesselRuntime.stateFieldBinder == VesselRuntime.DEFAULT_STATE_FIELD_BINDER, "installDefaultHooks restores binder");
+            check(VesselRuntime.quadKeyExtractor == VesselRuntime.DEFAULT_QUAD_KEY_EXTRACTOR, "installDefaultHooks restores quad");
+        } finally {
+            MarrowBridge.activeHooksMask = prevMask;
+            VesselRuntime.installDefaultHooks();
+        }
+    }
+
+    private static void testDefaultStateFieldBinderZeroWeakKeyFallback() throws Exception {
+        StateFieldBinder prevBinder = VesselRuntime.stateFieldBinder;
+        VesselRuntime.stateFieldBinder = VesselRuntime.DEFAULT_STATE_FIELD_BINDER;
+        VesselRuntime.clearInstalledStateFallbackForTest();
+        VesselRuntime.resetDedupCounters();
+        VesselRuntime.resetErrorsForTest();
+        try {
+            verifyStateVariant("inherited-matrix-idx", new StateFactory() {
+                @Override
+                public Object create(String label) {
+                    return new InjectedStateSub(label);
+                }
+            });
+            verifyStateVariant("private-stateMatrix-stateIndex", new StateFactory() {
+                @Override
+                public Object create(String label) {
+                    return new PrivateInjectedState(label);
+                }
+            });
+            verifyStateVariant("compactState-neighbors", new StateFactory() {
+                @Override
+                public Object create(String label) {
+                    return new CompactPairState(label);
+                }
+            });
+            verifyStateVariant("single-compactState-slot", new StateFactory() {
+                @Override
+                public Object create(String label) {
+                    return new CompactSlotState(label);
+                }
+            });
+
+            // 26.1.2 neighbor matrix binding with default binder also stays at 0 weak-key fallbacks.
+            InjectedStateSub s0 = new InjectedStateSub("m0");
+            InjectedStateSub s1 = new InjectedStateSub("m1");
+            VesselRuntime.installCompactNeighborMatrix(s0, new Object[][] { new Object[] { s0, s1 } });
+            VesselRuntime.installCompactNeighborMatrix(s1, new Object[][] { new Object[] { s0, s1 } });
+            check(s0.marrow$matrix != null && s0.marrow$matrix == s1.marrow$matrix, "26 default binder shared matrix");
+            checkEq(Integer.valueOf(0), Integer.valueOf(s0.marrow$stateIdx), "26 default binder s0 idx");
+            checkEq(Integer.valueOf(1), Integer.valueOf(s1.marrow$stateIdx), "26 default binder s1 idx");
+
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.weakKeyFallbacks()), "0 weakKeyFallbacks on injected states");
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.weakKeyAllocations()), "0 weakKeyAllocations on injected states");
+            assertFieldNull("stateFallbackCache", "injected states never create stateFallbackCache");
+
+            // Un-injected class (no marrow$* fields) safely falls back without breaking lookups,
+            // AND repeated lookups allocate 0 WeakIdentityKey objects via IdentityProbe.
+            FakeState u0 = new FakeState("u0");
+            FakeState u1 = new FakeState("u1");
+            Map<Map<String, Object>, FakeState> uMap = new LinkedHashMap<Map<String, Object>, FakeState>();
+            uMap.put(Collections.<String, Object>singletonMap("lit", Boolean.FALSE), u0);
+            uMap.put(Collections.<String, Object>singletonMap("lit", Boolean.TRUE), u1);
+            VesselRuntime.installCompactNeighbours(u0, uMap);
+            VesselRuntime.installCompactNeighbours(u1, uMap);
+            long allocsAfterInstall = VesselRuntime.weakKeyAllocations();
+            check(VesselRuntime.weakKeyFallbacks() >= 2L, "un-injected state records fallback");
+            for (int i = 0; i < 10_000; i++) {
+                Object next = VesselRuntime.lookupNeighbour(u0, "lit", Boolean.TRUE);
+                if (next != u1) {
+                    fail("un-injected fallback lookup mismatch at " + i);
+                    break;
+                }
+            }
+            passed++;
+            checkEq(
+                Long.valueOf(allocsAfterInstall),
+                Long.valueOf(VesselRuntime.weakKeyAllocations()),
+                "0 WeakIdentityKey allocations across 10k fallback lookups"
+            );
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.errorCount()), "0 errors in default state binder");
+        } finally {
+            VesselRuntime.stateFieldBinder = prevBinder;
+            VesselRuntime.clearInstalledStateFallbackForTest();
+            VesselRuntime.resetDedupCounters();
+            VesselRuntime.resetErrorsForTest();
+        }
+    }
+
+    private static void verifyStateVariant(String label, StateFactory factory) {
+        String[] p0 = new String[] { "n", "s" };
+        String[] p1 = new String[] { "0", "1", "2" };
+        Boolean[] p2 = new Boolean[] { Boolean.FALSE, Boolean.TRUE };
+        Map<Map<String, Object>, Object> full = new LinkedHashMap<Map<String, Object>, Object>();
+        List<Object> list = new ArrayList<Object>(12);
+        for (int i = 0; i < 2; i++) {
+            for (int j = 0; j < 3; j++) {
+                for (int k = 0; k < 2; k++) {
+                    Map<String, Object> key = new LinkedHashMap<String, Object>();
+                    key.put("facing", p0[i]);
+                    key.put("age", p1[j]);
+                    key.put("lit", p2[k]);
+                    Object st = factory.create(label + ":" + i + "," + j + "," + k);
+                    full.put(key, st);
+                    list.add(st);
+                }
+            }
+        }
+        for (int i = 0; i < list.size(); i++) {
+            VesselRuntime.installCompactNeighbours(list.get(i), full);
+        }
+        final Object s0 = list.get(0);
+        SharedStateMatrix shared = VesselRuntime.installedMatrixOf(s0);
+        check(shared != null && shared.isCartesian(), label + " shared matrix installed");
+        for (int i = 0; i < list.size(); i++) {
+            if (VesselRuntime.installedMatrixOf(list.get(i)) != shared
+                || VesselRuntime.installedStateIndexOf(list.get(i)) != i) {
+                fail(label + " slot mismatch at " + i);
+                return;
+            }
+        }
+        passed++;
+        for (int r = 0; r < 2_500; r++) {
+            int src = r % 12;
+            int targetAge = r % 3;
+            int expected = (src / 6) * 6 + targetAge * 2 + (src & 1);
+            Object got = VesselRuntime.lookupNeighbour(list.get(src), "age", p1[targetAge]);
+            if (got != list.get(expected)) {
+                fail(label + " lookup mismatch at r=" + r);
+                return;
+            }
+        }
+        passed++;
+        check(VesselRuntime.lookupNeighbour(s0, "unknown_prop", "x") == null, label + " unknown prop -> null");
+        check(VesselRuntime.lookupNeighbour(factory.create("unbound"), "age", "0") == null, label + " unbound -> null");
+        check(VesselRuntime.installedMatrixOf(factory.create("unbound2")) == null, label + " unbound matrix -> null");
+        checkEq(Integer.valueOf(-1), Integer.valueOf(VesselRuntime.installedStateIndexOf(factory.create("unbound3"))),
+            label + " unbound idx -> -1");
+        expectThrows(IllegalArgumentException.class, label + " invalid val throws", new Action() {
+            @Override
+            public void run() {
+                VesselRuntime.lookupNeighbour(s0, "age", "99");
+            }
+        });
+        expectThrows(IllegalArgumentException.class, label + " null val throws", new Action() {
+            @Override
+            public void run() {
+                VesselRuntime.lookupNeighbour(s0, "age", null);
+            }
+        });
+    }
+
+    private static void testDefaultQuadDedup10kAndVertexInterning() throws Exception {
+        StructuralKeyExtractor prevQuad = VesselRuntime.quadKeyExtractor;
+        VesselRuntime.quadKeyExtractor = VesselRuntime.DEFAULT_QUAD_KEY_EXTRACTOR;
+        VesselRuntime.endReload();
+        VesselRuntime.resetDedupCounters();
+        VesselRuntime.resetErrorsForTest();
+        try {
+            VesselRuntime.beginReload();
+            Object[] sprites = new Object[10];
+            for (int i = 0; i < sprites.length; i++) {
+                sprites[i] = new Object();
+            }
+            FakeDirection[] dirs = FakeDirection.values();
+            final int unique = 200;
+            final int total = 10_000;
+            SyntheticBakedQuad[] canonical = new SyntheticBakedQuad[unique];
+            for (int i = 0; i < total; i++) {
+                int u = i % unique;
+                SyntheticBakedQuad q = new SyntheticBakedQuad(
+                    makeQuad(u),
+                    (u % 5) - 1,
+                    dirs[u % dirs.length],
+                    sprites[u % sprites.length],
+                    (u & 1) == 0
+                );
+                Object interned = VesselRuntime.internBakedQuad(q);
+                if (canonical[u] == null) {
+                    canonical[u] = (SyntheticBakedQuad) interned;
+                } else if (interned != canonical[u]) {
+                    fail("quad dedup divergence at i=" + i + " u=" + u);
+                    break;
+                }
+            }
+            passed++;
+            long hits = VesselRuntime.quadDedupHits();
+            long misses = VesselRuntime.quadDedupMisses();
+            double hitRate = (double) hits / (double) (hits + misses);
+            checkEq(Long.valueOf(total - unique), Long.valueOf(hits), "10k quad hits");
+            checkEq(Long.valueOf(unique), Long.valueOf(misses), "10k quad misses");
+            check(hitRate >= 0.80d, "10k quad hit rate >= 80% (got " + hitRate + ")");
+            checkEq(Long.valueOf(unique), Long.valueOf(VesselRuntime.retainedBakedQuadCount()), "retainedBakedQuadCount == 200");
+            checkEq(Long.valueOf(unique), Long.valueOf(VesselRuntime.retainedVertexCount()), "retainedVertexCount == 200");
+            check(VesselRuntime.vertexInternHits() == total - unique, "in-place vertexInternHits == 9800");
+            check(VesselRuntime.bytesSaved() > 0L, "quad bytesSaved > 0");
+
+            // Distinguish tintIndex, direction, sprite, shade, and vertices while still interning int[] in-place.
+            Object spriteA = new Object();
+            Object spriteB = new Object();
+            SyntheticBakedQuad base = new SyntheticBakedQuad(makeQuad(9001), -1, FakeDirection.UP, spriteA, true);
+            SyntheticBakedQuad same = new SyntheticBakedQuad(makeQuad(9001), -1, FakeDirection.UP, spriteA, true);
+            SyntheticBakedQuad diffTint = new SyntheticBakedQuad(makeQuad(9001), 0, FakeDirection.UP, spriteA, true);
+            SyntheticBakedQuad diffDir = new SyntheticBakedQuad(makeQuad(9001), -1, FakeDirection.DOWN, spriteA, true);
+            SyntheticBakedQuad diffSprite = new SyntheticBakedQuad(makeQuad(9001), -1, FakeDirection.UP, spriteB, true);
+            SyntheticBakedQuad diffShade = new SyntheticBakedQuad(makeQuad(9001), -1, FakeDirection.UP, spriteA, false);
+            int[] tweaked = makeQuad(9001);
+            tweaked[17] ^= 1;
+            SyntheticBakedQuad diffVerts = new SyntheticBakedQuad(tweaked, -1, FakeDirection.UP, spriteA, true);
+            SyntheticBakedQuad nullVerts = new SyntheticBakedQuad(null, -1, FakeDirection.UP, spriteA, true);
+
+            check(VesselRuntime.internBakedQuad(base) == base, "base quad canonical");
+            check(VesselRuntime.internBakedQuad(same) == base, "identical quad returns base");
+            check(same.vertices == base.vertices, "identical quad int[] interned in-place");
+            check(VesselRuntime.internBakedQuad(diffTint) == diffTint && diffTint != base, "diff tintIndex distinct");
+            check(diffTint.vertices == base.vertices, "diff tintIndex still shares interned int[] vertices");
+            check(VesselRuntime.internBakedQuad(diffDir) == diffDir && diffDir != base, "diff direction distinct");
+            check(diffDir.vertices == base.vertices, "diff direction still shares interned int[] vertices");
+            check(VesselRuntime.internBakedQuad(diffSprite) == diffSprite && diffSprite != base, "diff sprite distinct");
+            check(VesselRuntime.internBakedQuad(diffShade) == diffShade && diffShade != base, "diff shade distinct");
+            check(VesselRuntime.internBakedQuad(diffVerts) == diffVerts && diffVerts != base, "diff vertices distinct");
+            check(VesselRuntime.internBakedQuad(nullVerts) == nullVerts, "null vertices skipped cleanly");
+
+            // General layout subclass with extra fields (lightEmission, hasAmbientOcclusion).
+            ExtendedBakedQuad ex1 = new ExtendedBakedQuad(makeQuad(9002), 1, FakeDirection.NORTH, spriteA, true, 15, true);
+            ExtendedBakedQuad ex2 = new ExtendedBakedQuad(makeQuad(9002), 1, FakeDirection.NORTH, spriteA, true, 15, true);
+            ExtendedBakedQuad ex3 = new ExtendedBakedQuad(makeQuad(9002), 1, FakeDirection.NORTH, spriteA, true, 7, true);
+            ExtendedBakedQuad ex4 = new ExtendedBakedQuad(makeQuad(9002), 1, FakeDirection.NORTH, spriteA, true, 15, false);
+            check(VesselRuntime.internBakedQuad(ex1) == ex1, "extended quad canonical");
+            check(VesselRuntime.internBakedQuad(ex2) == ex1, "extended quad duplicate dedups");
+            check(VesselRuntime.internBakedQuad(ex3) == ex3, "extended quad diff light distinct");
+            check(VesselRuntime.internBakedQuad(ex4) == ex4, "extended quad diff AO distinct");
+
+            // Multi-int[] layout picks the first int[] with length >= 32 (plus getVertices support).
+            MultiIntArrayQuad mq1 = new MultiIntArrayQuad(new int[] { 1, 2 }, makeQuad(9003), 3);
+            MultiIntArrayQuad mq2 = new MultiIntArrayQuad(new int[] { 1, 2 }, makeQuad(9003), 3);
+            MultiIntArrayQuad mq3 = new MultiIntArrayQuad(new int[] { 1, 3 }, makeQuad(9003), 3);
+            check(VesselRuntime.internBakedQuad(mq1) == mq1, "multi-int[] quad canonical");
+            check(VesselRuntime.internBakedQuad(mq2) == mq1, "multi-int[] quad dedups");
+            check(mq3 != mq1 && VesselRuntime.internBakedQuad(mq3) == mq3, "multi-int[] quad diff header distinct");
+            check(mq3.verts == mq1.verts, "multi-int[] quad length>=32 field interned in-place");
+
+            // Value-equality quad (no int[], like a 26.1.2 record) dedups directly via equals/hashCode.
+            ValueQuad vq1 = new ValueQuad(123, 456L);
+            ValueQuad vq2 = new ValueQuad(123, 456L);
+            check(VesselRuntime.internBakedQuad(vq1) == vq1, "value quad canonical");
+            check(VesselRuntime.internBakedQuad(vq2) == vq1, "value quad dedups");
+
+            // Unsupported identity-only object is skipped (not retained).
+            long beforeUnsupported = VesselRuntime.retainedBakedQuadCount();
+            IdentityQuad iq = new IdentityQuad(77);
+            check(VesselRuntime.internBakedQuad(iq) == iq, "unsupported identity quad untouched");
+            checkEq(Long.valueOf(beforeUnsupported), Long.valueOf(VesselRuntime.retainedBakedQuadCount()),
+                "unsupported quad not retained");
+
+            // onWorldUnload releases the weak vertex pool while onResourceReload clears all pools.
+            check(VesselRuntime.retainedVertexCount() > 0L, "vertex pool populated before onWorldUnload");
+            VesselRuntime.onWorldUnload();
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.retainedVertexCount()), "onWorldUnload clears vertex pool");
+            VesselRuntime.onResourceReload();
+            check(!VesselRuntime.isReloadActive(), "onResourceReload ends reload");
+            check(!VesselRuntime.hasRetainedPools(), "onResourceReload clears all pools");
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.retainedEntryCount()), "onResourceReload retained == 0");
+            assertPoolsNull("after onResourceReload (quad)");
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.errorCount()), "0 errors in quad dedup");
+        } finally {
+            VesselRuntime.quadKeyExtractor = prevQuad;
+            VesselRuntime.endReload();
+            VesselRuntime.resetDedupCounters();
+            VesselRuntime.resetErrorsForTest();
+        }
+    }
+
+    private static void testDefaultShapeDedup10kAndCleanup() throws Exception {
+        StructuralKeyExtractor prevShape = VesselRuntime.shapeKeyExtractor;
+        VesselRuntime.shapeKeyExtractor = VesselRuntime.DEFAULT_SHAPE_KEY_EXTRACTOR;
+        VesselRuntime.endReload();
+        VesselRuntime.resetDedupCounters();
+        VesselRuntime.resetErrorsForTest();
+        try {
+            VesselRuntime.beginReload();
+            final int unique = 200;
+            final int total = 10_000;
+            SyntheticArrayShape[] canonical = new SyntheticArrayShape[unique];
+            for (int i = 0; i < total; i++) {
+                int u = i % unique;
+                SyntheticArrayShape sh = makeSyntheticShape(u, false);
+                Object interned = VesselRuntime.internVoxelShape(sh);
+                if (canonical[u] == null) {
+                    canonical[u] = (SyntheticArrayShape) interned;
+                } else if (interned != canonical[u]) {
+                    fail("shape dedup divergence at i=" + i + " u=" + u);
+                    break;
+                }
+            }
+            passed++;
+            long hits = VesselRuntime.shapeDedupHits();
+            long misses = VesselRuntime.shapeDedupMisses();
+            double hitRate = (double) hits / (double) (hits + misses);
+            checkEq(Long.valueOf(total - unique), Long.valueOf(hits), "10k shape hits");
+            checkEq(Long.valueOf(unique), Long.valueOf(misses), "10k shape misses");
+            check(hitRate >= 0.80d, "10k shape hit rate >= 80% (got " + hitRate + ")");
+            checkEq(Long.valueOf(unique), Long.valueOf(VesselRuntime.retainedShapeCount()), "retainedShapeCount == 200");
+
+            // Lazily populated VoxelShape[] faces cache does not prevent deduplication.
+            SyntheticArrayShape withFaces = makeSyntheticShape(5, true);
+            check(VesselRuntime.internVoxelShape(withFaces) == canonical[5], "faces cache ignored during shape dedup");
+
+            // Negative zero vs positive zero coordinates normalize identically.
+            RawDoubleArrayShape negZero = new RawDoubleArrayShape(new double[] { -0.0, 1.0 }, new double[] { 0.0, 1.0 }, new double[] { 0.0, 1.0 });
+            RawDoubleArrayShape posZero = new RawDoubleArrayShape(new double[] { 0.0, 1.0 }, new double[] { 0.0, 1.0 }, new double[] { 0.0, 1.0 });
+            RawDoubleArrayShape tinyDiff = new RawDoubleArrayShape(new double[] { 0.0, 1.0 + 1e-9 }, new double[] { 0.0, 1.0 }, new double[] { 0.0, 1.0 });
+            check(VesselRuntime.dedupShape(negZero) == negZero, "negZero shape canonical");
+            check(VesselRuntime.dedupShape(posZero) == negZero, "-0.0 and +0.0 shape dedup");
+            check(VesselRuntime.dedupShape(tinyDiff) == tinyDiff, "1e-9 coordinate difference stays distinct");
+
+            // Distinct BitSet bit and discrete bounds stay distinct.
+            BitSet bsA = new BitSet();
+            bsA.set(0);
+            bsA.set(3);
+            BitSet bsB = new BitSet();
+            bsB.set(0);
+            bsB.set(4);
+            ToArrayDoubleList ax = new ToArrayDoubleList(new double[] { 0.0, 0.5, 1.0 });
+            SyntheticArrayShape bitA = new SyntheticArrayShape(new SyntheticBitSetDiscreteShape(2, 2, 2, bsA, 0, 0, 0, 2, 2, 2), ax, ax, ax);
+            SyntheticArrayShape bitACopy = new SyntheticArrayShape(new SyntheticBitSetDiscreteShape(2, 2, 2, (BitSet) bsA.clone(), 0, 0, 0, 2, 2, 2), ax, ax, ax);
+            SyntheticArrayShape bitB = new SyntheticArrayShape(new SyntheticBitSetDiscreteShape(2, 2, 2, bsB, 0, 0, 0, 2, 2, 2), ax, ax, ax);
+            SyntheticArrayShape boundsDiff = new SyntheticArrayShape(new SyntheticBitSetDiscreteShape(2, 2, 2, bsA, 1, 0, 0, 2, 2, 2), ax, ax, ax);
+            check(VesselRuntime.internVoxelShape(bitA) == bitA, "bitA canonical");
+            check(VesselRuntime.internVoxelShape(bitACopy) == bitA, "bitACopy dedups");
+            check(VesselRuntime.internVoxelShape(bitB) == bitB, "diff BitSet distinct");
+            check(VesselRuntime.internVoxelShape(boundsDiff) == boundsDiff, "diff discrete bounds distinct");
+
+            // List<Double>-based shape deduplicates cleanly; cyclic and opaque objects are skipped safely.
+            ListShape ls1 = new ListShape(Arrays.asList(Double.valueOf(0.0), Double.valueOf(0.25), Double.valueOf(1.0)));
+            ListShape ls2 = new ListShape(Arrays.asList(Double.valueOf(0.0), Double.valueOf(0.25), Double.valueOf(1.0)));
+            ListShape ls3 = new ListShape(Arrays.asList(Double.valueOf(0.0), Double.valueOf(0.50), Double.valueOf(1.0)));
+            check(VesselRuntime.dedupShape(ls1) == ls1, "ListShape canonical");
+            check(VesselRuntime.dedupShape(ls2) == ls1, "ListShape dedups");
+            check(VesselRuntime.dedupShape(ls3) == ls3, "ListShape diff distinct");
+
+            CyclicShape cyc = new CyclicShape(new double[] { 0.0, 1.0 });
+            cyc.next = cyc;
+            check(VesselRuntime.dedupShape(cyc) == cyc, "cyclic shape skipped without StackOverflowError");
+            Object plain = new Object();
+            check(VesselRuntime.dedupShape(plain) == plain, "plain Object skipped");
+
+            // onShutdown clears pools, fallback state cache, renderer fallback caches, and pending DFU set.
+            VesselRuntime.stateFieldBinder = null;
+            FakeState fs = new FakeState("shutdown-state");
+            VesselRuntime.installCompactNeighbours(fs, Collections.singletonMap(Collections.<Object, Object>emptyMap(), fs));
+            VesselRuntime.stateFieldBinder = VesselRuntime.DEFAULT_STATE_FIELD_BINDER;
+            VesselRuntime.resolveEntityRenderer(new Object(), Collections.emptyMap());
+            VesselRuntime.deferDataFixerOptimize(Collections.singleton("chunk"));
+
+            VesselRuntime.onShutdown();
+            check(!VesselRuntime.isReloadActive(), "onShutdown ends reload");
+            check(!VesselRuntime.hasRetainedPools(), "onShutdown hasRetainedPools false");
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.retainedEntryCount()), "onShutdown retained == 0");
+            assertPoolsNull("after onShutdown");
+            assertFieldNull("stateFallbackCache", "after onShutdown");
+            assertFieldNull("entityFallbackCache", "after onShutdown");
+            assertFieldNull("blockEntityFallbackCache", "after onShutdown");
+            check(VesselRuntime.pendingOptimizeTypes().isEmpty(), "onShutdown clears pendingOptimizeTypes");
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.errorCount()), "0 errors in shape dedup");
+        } finally {
+            VesselRuntime.shapeKeyExtractor = prevShape;
+            VesselRuntime.installDefaultHooks();
+            VesselRuntime.onShutdown();
+            VesselRuntime.resetDedupCounters();
+            VesselRuntime.resetErrorsForTest();
+        }
+    }
+
+    private static void testDefaultRendererCacheZeroWeakKeyFallback() throws Exception {
+        VesselRuntime.installDefaultHooks();
+        VesselRuntime.bumpRendererEpoch();
+        VesselRuntime.resetDedupCounters();
+        VesselRuntime.resetErrorsForTest();
+        try {
+            int ep1 = VesselRuntime.currentRendererEpoch();
+            FakeType zombie = new FakeType("zombie-def");
+            FakeType furnace = new FakeType("furnace-def");
+            Object r1 = new Object();
+            Object r2 = new Object();
+            CountingMap eMap = new CountingMap();
+            eMap.put(zombie, r1);
+            CountingMap bMap = new CountingMap();
+            bMap.put(furnace, null);
+
+            check(VesselRuntime.resolveEntityRenderer(zombie, eMap) == r1, "def renderer zombie miss");
+            check(VesselRuntime.resolveEntityRenderer(zombie, eMap) == r1, "def renderer zombie hit");
+            checkEq(Integer.valueOf(1), Integer.valueOf(eMap.gets), "def renderer 1 entity get");
+            checkEq(Integer.valueOf(ep1), Integer.valueOf(zombie.marrow$rendererEpoch), "def renderer stamped epoch");
+            check(zombie.marrow$cachedRenderer == r1, "def renderer wrote marrow$cachedRenderer");
+
+            check(VesselRuntime.resolveBlockEntityRenderer(furnace, bMap) == null, "def renderer null miss");
+            check(VesselRuntime.resolveBlockEntityRenderer(furnace, bMap) == null, "def renderer null hit");
+            checkEq(Integer.valueOf(1), Integer.valueOf(bMap.gets), "def renderer cached null");
+
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.weakKeyFallbacks()), "0 weakKeyFallbacks for injected renderer types");
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.weakKeyAllocations()), "0 weakKeyAllocations for injected renderer types");
+            assertFieldNull("entityFallbackCache", "def renderer entityFallbackCache null");
+            assertFieldNull("blockEntityFallbackCache", "def renderer blockEntityFallbackCache null");
+
+            // onResourceReload bumps epoch and invalidates cached renderer.
+            eMap.put(zombie, r2);
+            VesselRuntime.onResourceReload();
+            check(VesselRuntime.currentRendererEpoch() != ep1, "onResourceReload bumped rendererEpoch");
+            check(VesselRuntime.resolveEntityRenderer(zombie, eMap) == r2, "def renderer refreshed after reload");
+            checkEq(Integer.valueOf(2), Integer.valueOf(eMap.gets), "def renderer 2 entity gets after reload");
+
+            // Direct adapter interface contract on injected and plain objects.
+            checkEq(Integer.valueOf(VesselRuntime.currentRendererEpoch()),
+                Integer.valueOf(VesselRuntime.DEFAULT_ENTITY_RENDERER_CACHE.getEpoch(zombie)), "direct getEpoch");
+            check(VesselRuntime.DEFAULT_ENTITY_RENDERER_CACHE.getRenderer(zombie) == r2, "direct getRenderer");
+            Object plain = new Object();
+            Object rPlain = new Object();
+            checkEq(Integer.valueOf(0), Integer.valueOf(VesselRuntime.DEFAULT_ENTITY_RENDERER_CACHE.getEpoch(plain)),
+                "plain getEpoch 0 before set");
+            VesselRuntime.DEFAULT_ENTITY_RENDERER_CACHE.set(plain, rPlain, VesselRuntime.currentRendererEpoch());
+            checkEq(Integer.valueOf(VesselRuntime.currentRendererEpoch()),
+                Integer.valueOf(VesselRuntime.DEFAULT_ENTITY_RENDERER_CACHE.getEpoch(plain)), "plain getEpoch after set");
+            check(VesselRuntime.DEFAULT_ENTITY_RENDERER_CACHE.getRenderer(plain) == rPlain, "plain getRenderer after set");
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.errorCount()), "0 errors in def renderer cache");
+        } finally {
+            VesselRuntime.onShutdown();
+            VesselRuntime.resetDedupCounters();
+            VesselRuntime.resetErrorsForTest();
+        }
+    }
+
+    private static void testResetRestoresDefaultsAndClearsState() throws Exception {
+        VesselRuntime.stateFieldBinder = null;
+        VesselRuntime.quadKeyExtractor = null;
+        VesselRuntime.shapeKeyExtractor = null;
+        VesselRuntime.entityRendererCache = null;
+        VesselRuntime.blockEntityRendererCache = null;
+        VesselRuntime.terrainDrawHandler = null;
+        VesselRuntime.beginReload();
+        VesselRuntime.dedupQuad(makeQuad(1));
+        VesselRuntime.dedupQuad(makeQuad(1));
+        VesselRuntime.deferDataFixerOptimize(Collections.singleton("player"));
+        VesselRuntime.getOrCreateLazy(new Supplier<Object>() {
+            @Override
+            public Object get() {
+                return "dfu";
+            }
+        });
+
+        VesselRuntime.reset();
+        check(VesselRuntime.stateFieldBinder == VesselRuntime.DEFAULT_STATE_FIELD_BINDER, "reset restores binder");
+        check(VesselRuntime.quadKeyExtractor == VesselRuntime.DEFAULT_QUAD_KEY_EXTRACTOR, "reset restores quad");
+        check(VesselRuntime.shapeKeyExtractor == VesselRuntime.DEFAULT_SHAPE_KEY_EXTRACTOR, "reset restores shape");
+        check(VesselRuntime.entityRendererCache == VesselRuntime.DEFAULT_ENTITY_RENDERER_CACHE, "reset restores entity");
+        check(VesselRuntime.blockEntityRendererCache == VesselRuntime.DEFAULT_BLOCK_ENTITY_RENDERER_CACHE, "reset restores block");
+        check(VesselRuntime.terrainDrawHandler == VesselRuntime.DEFAULT_TERRAIN_DRAW_HANDLER, "reset restores terrain");
+        check(!VesselRuntime.isReloadActive(), "reset ends reload");
+        checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.retainedEntryCount()), "reset retained == 0");
+        checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.internedCount()), "reset interned == 0");
+        checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.quadDedupHits()), "reset quadDedupHits == 0");
+        checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.quadDedupMisses()), "reset quadDedupMisses == 0");
+        checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.shapeDedupHits()), "reset shapeDedupHits == 0");
+        checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.shapeDedupMisses()), "reset shapeDedupMisses == 0");
+        checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.vertexInternHits()), "reset vertexInternHits == 0");
+        checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.weakKeyFallbacks()), "reset weakKeyFallbacks == 0");
+        checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.weakKeyAllocations()), "reset weakKeyAllocations == 0");
+        check(!VesselRuntime.isDataFixerInitialized(), "reset clears DFU");
+        check(VesselRuntime.pendingOptimizeTypes().isEmpty(), "reset clears pending optimize types");
+        assertPoolsNull("after reset");
+    }
+
+    private static SyntheticArrayShape makeSyntheticShape(int seed, boolean populateFaces) {
+        BitSet bs = new BitSet();
+        bs.set(seed & 63);
+        bs.set(64 + ((seed >>> 6) & 63));
+        int xMax = 1 + (seed & 3);
+        int yMax = 1 + ((seed >>> 2) & 3);
+        int zMax = 1 + ((seed >>> 4) & 3);
+        SyntheticBitSetDiscreteShape discrete = new SyntheticBitSetDiscreteShape(
+            4, 4, 4, bs, 0, 0, 0, xMax, yMax, zMax
+        );
+        IndexedDoubleList xs = new IndexedDoubleList(new double[] { 0.0, (seed % 16 + 0.5) / 16.0, 1.0 });
+        IndexedDoubleList ys = new IndexedDoubleList(new double[] { 0.0, ((seed / 16) + 0.25) / 16.0, 1.0 });
+        IndexedDoubleList zs = new IndexedDoubleList(new double[] { 0.0, ((seed + 7) % 16 + 0.5) / 16.0, 1.0 });
+        SyntheticArrayShape shape = new SyntheticArrayShape(discrete, xs, ys, zs);
+        if (populateFaces) {
+            shape.faces = new SyntheticVoxelShape[] { shape };
+        }
+        return shape;
+    }
+
+    private interface StateFactory {
+        Object create(String label);
+    }
+
+    private static class BaseInjectedState {
+        public SharedStateMatrix marrow$matrix;
+        public int marrow$stateIdx;
+    }
+
+    private static final class InjectedStateSub extends BaseInjectedState {
+        final String name;
+
+        InjectedStateSub(String name) {
+            this.name = name;
+        }
+    }
+
+    private static final class PrivateInjectedState {
+        final String name;
+        @SuppressWarnings("unused")
+        private Object marrow$stateMatrix;
+        @SuppressWarnings("unused")
+        private int marrow$stateIndex;
+
+        PrivateInjectedState(String name) {
+            this.name = name;
+        }
+    }
+
+    private static final class CompactPairState {
+        final String name;
+        @SuppressWarnings("unused")
+        Object marrow$compactState;
+        @SuppressWarnings("unused")
+        int marrow$neighbors;
+
+        CompactPairState(String name) {
+            this.name = name;
+        }
+    }
+
+    private static final class CompactSlotState {
+        final String name;
+        @SuppressWarnings("unused")
+        private Object marrow$compactState;
+
+        CompactSlotState(String name) {
+            this.name = name;
+        }
+    }
+
+    private enum FakeDirection {
+        DOWN, UP, NORTH, SOUTH, WEST, EAST
+    }
+
+    private static class SyntheticBakedQuad {
+        protected final int[] vertices;
+        protected final int tintIndex;
+        protected final FakeDirection direction;
+        protected final Object sprite;
+        private final boolean shade;
+
+        SyntheticBakedQuad(int[] vertices, int tintIndex, FakeDirection direction, Object sprite, boolean shade) {
+            this.vertices = vertices;
+            this.tintIndex = tintIndex;
+            this.direction = direction;
+            this.sprite = sprite;
+            this.shade = shade;
+        }
+
+        @SuppressWarnings("unused")
+        public boolean isShade() {
+            return shade;
+        }
+    }
+
+    private static final class ExtendedBakedQuad extends SyntheticBakedQuad {
+        @SuppressWarnings("unused")
+        final int lightEmission;
+        @SuppressWarnings("unused")
+        final boolean hasAmbientOcclusion;
+
+        ExtendedBakedQuad(
+            int[] vertices,
+            int tintIndex,
+            FakeDirection direction,
+            Object sprite,
+            boolean shade,
+            int lightEmission,
+            boolean hasAmbientOcclusion
+        ) {
+            super(vertices, tintIndex, direction, sprite, shade);
+            this.lightEmission = lightEmission;
+            this.hasAmbientOcclusion = hasAmbientOcclusion;
+        }
+    }
+
+    private static final class MultiIntArrayQuad {
+        final int[] header;
+        final int[] verts;
+        final int tint;
+
+        MultiIntArrayQuad(int[] header, int[] verts, int tint) {
+            this.header = header;
+            this.verts = verts;
+            this.tint = tint;
+        }
+
+        @SuppressWarnings("unused")
+        int[] getVertices() {
+            return verts;
+        }
+    }
+
+    private static final class ValueQuad {
+        final int a;
+        final long b;
+
+        ValueQuad(int a, long b) {
+            this.a = a;
+            this.b = b;
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * a + (int) (b ^ (b >>> 32));
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (!(o instanceof ValueQuad)) {
+                return false;
+            }
+            ValueQuad other = (ValueQuad) o;
+            return this.a == other.a && this.b == other.b;
+        }
+    }
+
+    private static abstract class SyntheticDiscreteShape {
+        protected final int xSize;
+        protected final int ySize;
+        protected final int zSize;
+
+        SyntheticDiscreteShape(int xSize, int ySize, int zSize) {
+            this.xSize = xSize;
+            this.ySize = ySize;
+            this.zSize = zSize;
+        }
+    }
+
+    private static final class SyntheticBitSetDiscreteShape extends SyntheticDiscreteShape {
+        @SuppressWarnings("unused")
+        private final BitSet storage;
+        @SuppressWarnings("unused")
+        private final int xMin;
+        @SuppressWarnings("unused")
+        private final int yMin;
+        @SuppressWarnings("unused")
+        private final int zMin;
+        @SuppressWarnings("unused")
+        private final int xMax;
+        @SuppressWarnings("unused")
+        private final int yMax;
+        @SuppressWarnings("unused")
+        private final int zMax;
+
+        SyntheticBitSetDiscreteShape(
+            int xSize, int ySize, int zSize, BitSet storage,
+            int xMin, int yMin, int zMin, int xMax, int yMax, int zMax
+        ) {
+            super(xSize, ySize, zSize);
+            this.storage = storage;
+            this.xMin = xMin;
+            this.yMin = yMin;
+            this.zMin = zMin;
+            this.xMax = xMax;
+            this.yMax = yMax;
+            this.zMax = zMax;
+        }
+    }
+
+    private static final class IndexedDoubleList {
+        private final double[] values;
+
+        IndexedDoubleList(double[] values) {
+            this.values = values;
+        }
+
+        @SuppressWarnings("unused")
+        public int size() {
+            return values.length;
+        }
+
+        @SuppressWarnings("unused")
+        public double getDouble(int i) {
+            return values[i];
+        }
+    }
+
+    private static final class ToArrayDoubleList {
+        private final double[] values;
+
+        ToArrayDoubleList(double[] values) {
+            this.values = values;
+        }
+
+        @SuppressWarnings("unused")
+        public double[] toDoubleArray() {
+            return values;
+        }
+    }
+
+    private static abstract class SyntheticVoxelShape {
+        protected final SyntheticDiscreteShape shape;
+        SyntheticVoxelShape[] faces;
+
+        SyntheticVoxelShape(SyntheticDiscreteShape shape) {
+            this.shape = shape;
+        }
+    }
+
+    private static final class SyntheticArrayShape extends SyntheticVoxelShape {
+        @SuppressWarnings("unused")
+        private final Object xs;
+        @SuppressWarnings("unused")
+        private final Object ys;
+        @SuppressWarnings("unused")
+        private final Object zs;
+
+        SyntheticArrayShape(SyntheticDiscreteShape shape, Object xs, Object ys, Object zs) {
+            super(shape);
+            this.xs = xs;
+            this.ys = ys;
+            this.zs = zs;
+        }
+    }
+
+    private static final class RawDoubleArrayShape {
+        @SuppressWarnings("unused")
+        final double[] xs;
+        @SuppressWarnings("unused")
+        final double[] ys;
+        @SuppressWarnings("unused")
+        final double[] zs;
+
+        RawDoubleArrayShape(double[] xs, double[] ys, double[] zs) {
+            this.xs = xs;
+            this.ys = ys;
+            this.zs = zs;
+        }
+    }
+
+    private static final class ListShape {
+        @SuppressWarnings("unused")
+        final List<Double> xs;
+
+        ListShape(List<Double> xs) {
+            this.xs = xs;
+        }
+    }
+
+    private static final class CyclicShape {
+        @SuppressWarnings("unused")
+        final double[] xs;
+        @SuppressWarnings("unused")
+        CyclicShape next;
+
+        CyclicShape(double[] xs) {
+            this.xs = xs;
+        }
     }
 
     private static final class FakeState {
