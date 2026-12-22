@@ -6,7 +6,7 @@ Mod {
     side: .Client
     mc: ["1.7.10", "1.21.1", "26.1.2"]
     caps: [.Render, .WorldRead]
-    hooks: [.Init, .Shutdown, .ConfigReload, .FrameBegin, .ClientTick]
+    hooks: [.Init, .Shutdown, .ConfigReload, .FrameBegin, .ClientTick, .VesselTerrainRebuild, .VesselTerrainDraw]
     deps: []
     license: "MIT"
     authors: ["Marrow Contributors"]

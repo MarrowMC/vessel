@@ -285,3 +285,119 @@ test "perf_terrain_hooks_v2_28_bucket_origin_table_and_tripwire_emit" {
     assert d_t == 7u32
 }
 
+@budget(max_heap_allocs: 0)
+priv fn pt_budget_terrain_hooks() -> (u32, u32) needs { marrow.Core } {
+    (on_vessel_terrain_rebuild(), on_vessel_terrain_draw())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_budget_all_hot_hooks() -> (u32, u32, u32, u32) needs { marrow.Core, marrow.WorldRead } {
+    (on_vessel_terrain_rebuild(), on_vessel_terrain_draw(), on_frame_begin(), on_client_tick())
+}
+
+test "perf_terrain_hooks_v2_terrain_hooks_disabled_fast_path_and_budget" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // Uninitialized fast path returns (0, 0) without allocating a box.
+    provide { marrow.SimHostV2(sim) } {
+        let (r0, d0): (u32, u32) = pt_budget_terrain_hooks()
+        assert r0 == 0u32
+        assert d0 == 0u32
+        assert marrow.Core.state_handle_get() == 0u64
+        assert !live_mdi_enabled()
+        assert live_terrain_hook_counts() == (0u64, 0u64)
+    }
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.terrain_mdi", "false")
+        assert on_init()
+        assert live_enabled()
+        assert !live_mdi_enabled()
+        assert on_client_tick() == 1u32
+
+        // Disabled MDI hooks skip rebuild drain and draw emission with 0 heap allocs.
+        let (r_off, d_off): (u32, u32) = pt_budget_terrain_hooks()
+        assert r_off == 0u32
+        assert d_off == 0u32
+        assert live_terrain_hook_counts() == (0u64, 0u64)
+        let .Some(s_off) = live_snapshot() else {
+            assert false
+            return
+        }
+        assert s_off.pending_count == 1u32
+
+        // vessel.mdi_terrain = "false" disables both module and MDI hooks.
+        marrow.Save.cfg_set("vessel.terrain_mdi", "")
+        marrow.Save.cfg_set("vessel.mdi_terrain", "false")
+        assert !on_config_reload()
+        assert !live_enabled()
+        assert !live_mdi_enabled()
+        assert pt_budget_all_hot_hooks() == (0u32, 0u32, 0u32, 0u32)
+
+        // Arm B master disable (vessel.enabled = "false") stays zero-alloc across all hot hooks.
+        marrow.Save.cfg_set("vessel.mdi_terrain", "true")
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        assert !on_config_reload()
+        assert !live_enabled()
+        assert !live_mdi_enabled()
+        assert pt_budget_all_hot_hooks() == (0u32, 0u32, 0u32, 0u32)
+
+        // Re-enabling drains queued section on on_vessel_terrain_rebuild and stays zero-alloc.
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert on_config_reload()
+        assert live_enabled()
+        assert live_mdi_enabled()
+        let (r_on, d_empty): (u32, u32) = pt_budget_terrain_hooks()
+        assert r_on == 1u32
+        assert d_empty == 0u32
+        assert live_terrain_hook_counts() == (1u64, 1u64)
+
+        // Populate one 28-bucket section into origin_table and verify zero-alloc draw emission.
+        let tbl: chunk.BakedModelTable = chunk.baked_model_table_new(2u32)
+        let q28: Vec<chunk.BakedModelQuad> = Vec.with_capacity<chunk.BakedModelQuad>(28u64)
+        let p: u8 = 0u8
+        while p < 4u8 {
+            let f: u8 = 0u8
+            while f < 6u8 {
+                q28.push(chunk.baked_quad_box_face(
+                    0i16, 0i16, 0i16, 64i16, 64i16, 64i16, f, 0u32, chunk.BAKED_CULL_NONE, chunk.BAKED_TINT_NONE, false, p,
+                ))
+                f += 1u8
+            }
+            q28.push(chunk.baked_quad_cross(0u8, 0u32, chunk.BAKED_TINT_NONE, p))
+            p += 1u8
+        }
+        assert chunk.baked_model_table_set_state(mut tbl, 1u32, q28.view_of(), chunk.BakedOcclusion.None)
+        let pad: chunk.PaddedSection = chunk.padded_section_new()
+        chunk.padded_section_fill_light(mut pad, 0u8, 15u8)
+        chunk.padded_section_set(mut pad, 2u32, 2u32, 2u32, 1u16)
+        let sprites: [chunk.SpriteRect; 1] = [chunk.sprite_rect_full()]
+        let no_tints: [u32] = []
+        let mesh: chunk.BakedSectionMesh = chunk.baked_section_mesh_with_capacity(32u64)
+        let _ms: chunk.MeshStats = chunk.mesh_section_baked(pad, tbl, sprites, no_tints, chunk.baked_mesh_options_default(0u16), mut mesh)
+
+        let h: u64 = marrow.Core.state_handle_get()
+        let claimed_ok: bool = match std.hot.try_box_claim<PerfTerrainLiveBox>(h) {
+            .Claimed { value } => {
+                let box_val: PerfTerrainLiveBox = move value
+                box_val.state.has_camera = false
+                box_val.state.origin_table = chunk.region_origin_table_new(256u32, 384u32)
+                let ins: Option<u16> = chunk.region_origin_table_upsert(mut box_val.state.origin_table, 0i32, 0i32, 0i32, mesh)
+                let _: Option<PerfTerrainLiveBox> = std.hot.try_box_put<PerfTerrainLiveBox>(h, move box_val)
+                ins == .Some(0u16)
+            }
+            .Busy => false,
+            .Invalid => false,
+        }
+        assert claimed_ok
+
+        let (r_idle, d_full): (u32, u32) = pt_budget_terrain_hooks()
+        assert r_idle == 0u32
+        assert d_full == 28u32
+        assert live_terrain_hook_counts() == (2u64, 2u64)
+        assert on_shutdown()
+    }
+}
+

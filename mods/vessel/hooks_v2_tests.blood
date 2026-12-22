@@ -391,3 +391,185 @@ test "vessel_hooks_v2_is_hud_hidden_and_bridge_aliases" {
         assert on_shutdown()
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn v2_budget_dormant_cycle() -> (bool, u32, bool, bool, bool, bool) needs { marrow.Core } {
+    let init_ok: bool = on_init()
+    let reloaded: u32 = on_config_reload()
+    let no_cam: bool = sync_camera_dim() is .None
+    let no_snap: bool = snapshot() is .None
+    let no_bridge: bool = effective_bridge_config() is .None
+    let shut_ok: bool = on_shutdown()
+    (init_ok, reloaded, no_cam, no_snap, no_bridge, shut_ok)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2_budget_dormant_reload_anchored() -> (u32, bool) needs { marrow.Core } {
+    let reloaded: u32 = on_config_reload()
+    let no_cam: bool = sync_camera_dim() is .None
+    (reloaded, no_cam)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2_budget_publish_dormant_noop() -> u32 needs { marrow.Core, marrow.Save } {
+    sync_effective_config()
+}
+
+test "vessel_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.config.insert("vessel.enabled", "false")
+        s.config.insert("vessel.profile", "max")
+        s.config.insert("hud.hidden", "1")
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        let (init_ok, reloaded, no_cam, no_snap, no_bridge, shut_ok): (bool, u32, bool, bool, bool, bool) = v2_budget_dormant_cycle()
+        assert init_ok
+        assert reloaded == 0u32
+        assert no_cam
+        assert no_snap
+        assert no_bridge
+        assert shut_ok
+        assert marrow.Core.state_handle_get() == 0u64
+        assert v2_budget_publish_dormant_noop() == 0u32
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+
+    let log_count_off: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        s.logs.len()
+    })
+    assert log_count_off == 0u64
+
+    // Re-enabling anchors the holder, publishes effective bridge config, and emits a summary log.
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert on_init()
+        assert marrow.Core.state_handle_get() != 0u64
+        let .Some(b_on) = effective_bridge_config() else {
+            assert false
+            return
+        }
+        assert b_on.enabled
+        assert b_on.mdi_terrain
+    }
+
+    let log_count_on: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        s.logs.len()
+    })
+    assert log_count_on == 1u64
+
+    // Disabling an already-anchored holder stays zero-alloc, preserves reload_count, and emits no new log.
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        let (reloaded_off, no_cam_off): (u32, bool) = v2_budget_dormant_reload_anchored()
+        assert reloaded_off == 0u32
+        assert no_cam_off
+        let .Some(s_off) = snapshot() else {
+            assert false
+            return
+        }
+        assert s_off.reload_count == 1u64
+        assert s_off.active_modules_mask == 0u64
+        let .Some(b_off) = effective_bridge_config() else {
+            assert false
+            return
+        }
+        assert b_off == VesselBridgeConfig.disabled()
+        assert b_off.profile_name() == "off"
+        assert on_shutdown()
+    }
+
+    let log_count_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        s.logs.len()
+    })
+    assert log_count_after == 1u64
+}
+
+test "vessel_hooks_v2_bridge_config_projection_and_save_publish" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let van: VesselBridgeConfig = VesselBridgeConfig.from_control(VesselControlConfig.for_profile(.VanillaParity))
+    assert van == VesselBridgeConfig.disabled()
+    assert van.profile_name() == "off"
+    assert van.feature_mask == 0u32
+
+    let safe_cfg: VesselControlConfig = VesselControlConfig.for_profile(.SafeMode)
+    let safe_b: VesselBridgeConfig = VesselBridgeConfig.from_control(safe_cfg)
+    assert safe_b.enabled
+    assert safe_b.frame_pacer
+    assert !safe_b.mdi_terrain
+    assert safe_b.feature_mask == BRIDGE_MASK_FRAME_PACER
+
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.profile", "low_memory")
+        marrow.Save.cfg_set("vessel.terrain_mdi", "false")
+        marrow.Save.cfg_set("vessel.badopt", "false")
+        marrow.Save.cfg_set("vessel.benchmark_mode", "true")
+
+        assert on_init()
+        // Core-only on_init does not mutate marrow.Save keys directly.
+        assert marrow.Save.cfg_get("vessel.mdi_terrain", "") == ""
+        let .Some(b0) = effective_bridge_config() else {
+            assert false
+            return
+        }
+        assert b0.enabled
+        assert !b0.mdi_terrain
+        assert !b0.section_cull
+        assert !b0.badopt_caches
+        assert b0.entity_cull
+        assert b0.be_cull
+        assert b0.quad_intern
+        assert b0.immediate_batch
+        assert b0.frame_pacer
+
+        let summary: str = format_bridge_config_summary(b0)
+        assert summary.contains("enabled=true")
+        assert summary.contains("mdi_terrain=false")
+        assert summary.contains("entity_cull=true")
+        assert summary.contains("lightmap_cache=false")
+        assert summary.contains("frame_pacer=true")
+
+        // Explicit Save publisher writes the 11 canonical VesselConfigBridge keys once.
+        assert sync_effective_config() == 11u32
+        assert sync_effective_config() == 0u32
+        assert marrow.Save.cfg_get("vessel.enabled", "") == "true"
+        assert marrow.Save.cfg_get("vessel.mdi_terrain", "") == "false"
+        assert marrow.Save.cfg_get("vessel.section_cull", "") == "false"
+        assert marrow.Save.cfg_get("vessel.entity_cull", "") == "true"
+        assert marrow.Save.cfg_get("vessel.be_cull", "") == "true"
+        assert marrow.Save.cfg_get("vessel.lightmap_cache", "") == "false"
+        assert marrow.Save.cfg_get("vessel.fog_cache", "") == "false"
+        assert marrow.Save.cfg_get("vessel.sky_cache", "") == "false"
+        assert marrow.Save.cfg_get("vessel.quad_intern", "") == "true"
+        assert marrow.Save.cfg_get("vessel.immediate_batch", "") == "true"
+        assert marrow.Save.cfg_get("vessel.frame_pacer", "") == "true"
+        // Profile and unowned bridge keys remain untouched.
+        assert marrow.Save.cfg_get("vessel.profile", "") == "low_memory"
+        assert marrow.Save.cfg_get("vessel.benchmark_mode", "") == "true"
+
+        // Canonical vessel.mdi_terrain overrides vessel.terrain_mdi alias.
+        marrow.Save.cfg_set("vessel.mdi_terrain", "true")
+        let _: u32 = on_config_reload()
+        let .Some(b1) = effective_bridge_config() else {
+            assert false
+            return
+        }
+        assert b1.mdi_terrain
+        assert b1.section_cull
+        assert sync_effective_config() == 1u32
+        assert marrow.Save.cfg_get("vessel.section_cull", "") == "true"
+
+        // Publishing disabled state writes only vessel.enabled = "false" without clobbering toggles.
+        assert publish_bridge_config(VesselBridgeConfig.disabled()) == 1u32
+        assert marrow.Save.cfg_get("vessel.enabled", "") == "false"
+        assert marrow.Save.cfg_get("vessel.mdi_terrain", "") == "true"
+        assert publish_bridge_config(VesselBridgeConfig.disabled()) == 0u32
+        assert on_shutdown()
+    }
+}

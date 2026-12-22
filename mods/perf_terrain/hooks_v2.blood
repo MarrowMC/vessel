@@ -4,7 +4,10 @@ namespace perf_terrain
 //
 // Declared manifest capabilities: `[.Render, .WorldRead]` (grants `marrow.Core`,
 // `marrow.GpuV2`, `marrow.WorldRead`, `marrow.DataV2`).
-// Declared manifest hooks: `[.Init, .Shutdown, .ConfigReload, .FrameBegin, .ClientTick]`.
+// Declared manifest hooks: `[.Init, .Shutdown, .ConfigReload, .FrameBegin, .ClientTick, .VesselTerrainRebuild, .VesselTerrainDraw]`.
+// Note: `packages/core/manifest/caps.blood` names bits 40 and 41 `.VesselTerrainRebuild`
+// and `.VesselTerrainDraw` (matching `wire.HOOK_TERRAIN_REBUILD` and `wire.HOOK_TERRAIN_DRAW`
+// and dispatching `on_vessel_terrain_rebuild()` / `on_vessel_terrain_draw()`).
 //
 // `PerfTerrainV2Holder` persists state for explicit host drivers and `SimHostV2`
 // tests. The 0-arg `on_*()` entrypoints persist `PerfTerrainV2State` in a type- and
@@ -483,12 +486,16 @@ priv struct PerfTerrainLiveBox {
     pub tag: u64
     pub generation: u64
     pub enabled: bool
+    pub mdi_enabled: bool
     pub has_center_probe: bool
     pub center_loaded: bool
     pub center_tick: u64
     pub center_dim: i32
     pub center_sx: i32
     pub center_sz: i32
+    pub terrain_rebuilds_seen: u64
+    pub terrain_draws_seen: u64
+    pub draw_batch: chunk.MultiDrawBatch
     pub state: PerfTerrainV2State
 }
 
@@ -559,12 +566,16 @@ priv fn prk_fresh_box(gen: u64) -> PerfTerrainLiveBox {
         tag: PERF_TERRAIN_LIVE_BOX_TAG,
         generation: gen,
         enabled: true,
+        mdi_enabled: true,
         has_center_probe: false,
         center_loaded: false,
         center_tick: 0u64,
         center_dim: V2_OVERWORLD_DIM,
         center_sx: 0i32,
         center_sz: 0i32,
+        terrain_rebuilds_seen: 0u64,
+        terrain_draws_seen: 0u64,
+        draw_batch: chunk.multi_draw_batch_new(64u64),
         state: PerfTerrainV2State.new(),
     }
 }
@@ -604,6 +615,7 @@ priv fn prk_acquire_live_box(load_cfg: bool) -> PerfTerrainLiveClaim needs { mar
     let initial: PerfTerrainLiveBox = prk_fresh_box(1u64)
     if load_cfg {
         initial.enabled = prk_apply_cfg(mut initial.state)
+        initial.mdi_enabled = prk_cfg_mdi_enabled(initial.enabled)
     }
     let new_h: u64 = match std.hot.try_box_new_shared<PerfTerrainLiveBox>(move initial) {
         .Ok(val) => val,
@@ -678,17 +690,79 @@ pub fn live_enabled() -> bool needs { marrow.Core } {
     }
 }
 
+/// Returns `true` when a valid resident `std.hot` box is anchored and Blood MDI hooks are enabled.
+pub fn live_mdi_enabled() -> bool needs { marrow.Core } {
+    match prk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let on: bool = slot.enabled && slot.mdi_enabled
+            prk_release_live_box(handle, persisted, move slot)
+            on
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+/// Returns `(terrain_rebuilds_seen, terrain_draws_seen)` for the anchored resident box,
+/// or `(0, 0)` when uninitialized, invalid, or currently claimed elsewhere.
+pub fn live_terrain_hook_counts() -> (u64, u64) needs { marrow.Core } {
+    match prk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let counts: (u64, u64) = (slot.terrain_rebuilds_seen, slot.terrain_draws_seen)
+            prk_release_live_box(handle, persisted, move slot)
+            counts
+        }
+        .Busy => (0u64, 0u64),
+        .Missing => (0u64, 0u64),
+    }
+}
+
 priv fn prk_apply_cfg(mut st: PerfTerrainV2State) -> bool needs { marrow.Core } {
     let _ = st.last_tick
-    let master_on: bool = prk_cfg_bool("vessel.enabled", true)
-    let mod_on: bool = match prk_cfg_opt_bool("perf_terrain.enabled") {
+    if !prk_cfg_bool("vessel.enabled", true) {
+        return false
+    }
+    match prk_cfg_opt_bool("perf_terrain.enabled") {
         .Some(v) => v,
         .None => match prk_cfg_opt_bool("vessel.terrain_region_arena") {
             .Some(v) => v,
             .None => prk_cfg_bool("vessel.mdi_terrain", true),
         },
     }
-    master_on && mod_on
+}
+
+// Precedence for Blood MDI hooks: `vessel.terrain_mdi` > `vessel.mdi_terrain` >
+// `vessel.terrain_region_arena` > `true` (always false when `!enabled`).
+priv fn prk_cfg_mdi_enabled(enabled: bool) -> bool needs { marrow.Core } {
+    if !enabled {
+        return false
+    }
+    match prk_cfg_opt_bool("vessel.terrain_mdi") {
+        .Some(v) => v,
+        .None => match prk_cfg_opt_bool("vessel.mdi_terrain") {
+            .Some(v) => v,
+            .None => prk_cfg_bool("vessel.terrain_region_arena", true),
+        },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn PerfTerrainV2State.apply_terrain_rebuild(mut st: PerfTerrainV2State) -> u32 {
+    if st.queue.pending_count() == 0u32 {
+        return 0u32
+    }
+    let out: [SectionBuildTask; 12] = [SectionBuildTask.empty(); 12]
+    let budget: RebuildBudget = RebuildBudget { max_immediate: 4u32, max_async: 8u32 }
+    let stats: DrainStats = st.queue.drain_frame(
+        st.last_cam_sx,
+        st.last_cam_sy,
+        st.last_cam_sz,
+        budget,
+        mut out[0u64..V2_DRAIN_SLOTS],
+    )
+    let drained: u32 = stats.immediate_popped + stats.near_popped + stats.far_popped
+    st.drained_total = std.u64.saturating_add(st.drained_total, drained.to_u64())
+    drained
 }
 
 /// Standalone 0-argument init entrypoint anchoring resident `PerfTerrainV2State` in `std.hot`.
@@ -701,7 +775,10 @@ pub fn on_init() -> bool needs { marrow.Core } {
             }
             box_val.state = PerfTerrainV2State.new()
             box_val.has_center_probe = false
+            box_val.terrain_rebuilds_seen = 0u64
+            box_val.terrain_draws_seen = 0u64
             box_val.enabled = prk_apply_cfg(mut box_val.state)
+            box_val.mdi_enabled = prk_cfg_mdi_enabled(box_val.enabled)
             prk_release_live_box(handle, persisted, move box_val)
             marrow.Core.log(marrow.LogLevel.Info, "perf_terrain: initialized resident state")
             true
@@ -734,6 +811,7 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
                 box_val.generation = prk_next_gen(box_val.generation)
             }
             box_val.enabled = prk_apply_cfg(mut box_val.state)
+            box_val.mdi_enabled = prk_cfg_mdi_enabled(box_val.enabled)
             box_val.has_center_probe = false
             let on: bool = box_val.enabled
             prk_release_live_box(handle, persisted, move box_val)
@@ -807,6 +885,59 @@ pub fn on_client_tick() -> u32 needs { marrow.Core, marrow.WorldRead } {
                 box_val.center_sz = cam_sz
                 let blk: u32 = marrow.WorldRead.get_block(dim, prk_clamp_block(cx), prk_clamp_block(cy), prk_clamp_block(cz))
                 box_val.state.apply_client_tick_at(tick, dim, cam_sx, cam_sy, cam_sz, mask, blk)
+            } else {
+                0u32
+            }
+            prk_release_live_box(handle, persisted, move box_val)
+            out
+        }
+        .Busy => 0u32,
+        .Missing => 0u32,
+    }
+}
+
+/// Standalone 0-argument `.VesselTerrainRebuild` (hook bit 40) entrypoint for fused `.bmod` dispatch.
+///
+/// Immediately returns `0` with zero heap allocations when uninitialized, busy, disabled, or
+/// when `vessel.terrain_mdi` (or `vessel.mdi_terrain` / `vessel.terrain_region_arena`) is off.
+pub fn on_vessel_terrain_rebuild() -> u32 needs { marrow.Core } {
+    match prk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: PerfTerrainLiveBox = move slot
+            let out: u32 = if box_val.enabled && box_val.mdi_enabled {
+                box_val.terrain_rebuilds_seen = std.u64.saturating_add(box_val.terrain_rebuilds_seen, 1u64)
+                box_val.state.apply_terrain_rebuild()
+            } else {
+                0u32
+            }
+            prk_release_live_box(handle, persisted, move box_val)
+            out
+        }
+        .Busy => 0u32,
+        .Missing => 0u32,
+    }
+}
+
+/// Standalone 0-argument `.VesselTerrainDraw` (hook bit 41) entrypoint for fused `.bmod` dispatch.
+///
+/// Immediately returns `0` with zero heap allocations when uninitialized, busy, disabled, or
+/// when `vessel.terrain_mdi` (or `vessel.mdi_terrain` / `vessel.terrain_region_arena`) is off.
+pub fn on_vessel_terrain_draw() -> u32 needs { marrow.Core } {
+    match prk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: PerfTerrainLiveBox = move slot
+            let out: u32 = if box_val.enabled && box_val.mdi_enabled {
+                box_val.terrain_draws_seen = std.u64.saturating_add(box_val.terrain_draws_seen, 1u64)
+                if box_val.state.origin_table.active_count == 0u32 {
+                    0u32
+                } else {
+                    let masks: [u8; 256] = [0u8; 256]
+                    let n_solid: u32 = box_val.state.emit_pass_batch(RenderPass.Solid, mut masks, mut box_val.draw_batch)
+                    let n_cutout: u32 = box_val.state.emit_pass_batch(RenderPass.Cutout, mut masks, mut box_val.draw_batch)
+                    let n_trans: u32 = box_val.state.emit_pass_batch(RenderPass.Translucent, mut masks, mut box_val.draw_batch)
+                    let n_trip: u32 = box_val.state.emit_pass_batch(RenderPass.Tripwire, mut masks, mut box_val.draw_batch)
+                    n_solid + n_cutout + n_trans + n_trip
+                }
             } else {
                 0u32
             }
