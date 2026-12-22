@@ -2,19 +2,32 @@ package com.marrow.hostcore;
 
 import com.marrow.bridge.MarrowBridge;
 import com.marrow.bridge.VesselRuntime;
+import com.marrow.hostcore.VesselChunkRenderDriver.TerrainGl;
 import com.marrow.hostcore.VesselCullBridge.ChunkOpacityLookup;
 import com.marrow.hostcore.VesselCullBridge.SectionVisBitset;
 import com.marrow.hostcore.VesselHudCacheBridge.HudGl;
 import com.marrow.hostcore.VesselHudCacheBridge.HudStateKey;
 import com.marrow.hostcore.VesselHudCacheBridge.Outcome;
+import com.marrow.hostcore.VesselImmediateBatcher.BatchFlushSink;
+import com.marrow.hostcore.VesselImmediateBatcher.RenderKey;
+import com.marrow.hostcore.VesselMmdl2Exporter.BiomeColorEntry;
+import com.marrow.hostcore.VesselMmdl2Exporter.ExportResult;
+import com.marrow.hostcore.VesselMmdl2Exporter.ModelExportSource;
+import com.marrow.hostcore.VesselMmdl2Exporter.StateSpec;
+import com.marrow.hostcore.VesselSuite.BlockEntityPosReader;
+import com.marrow.hostcore.VesselSuite.EntityAabbReader;
 import com.marrow.hostcore.VesselSuite.LifecycleListener;
+import com.marrow.hostcore.VesselSuite.LightmapKeyProvider;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -54,6 +67,9 @@ public final class VesselSuiteTest {
             testCullBridgeLifecycleSyncAndShutdown();
             testHudCacheAndSimIoLifecycle();
             testVesselRuntimeLifecycleForwarding();
+            testChunkRenderDriverLifecycleAndFaultIsolation();
+            testRenderGateAdapterLifecycleAndDelegation();
+            testMmdl2MemoryInternerAndImmediateBatcherLifecycle();
             testConstructorAndArgumentValidation();
         } finally {
             MarrowBridge.errorSink = savedSink;
@@ -119,6 +135,14 @@ public final class VesselSuiteTest {
             check(suite.chunkIoPool() == null, "chunkIoPool null initially");
             check(suite.cullBridge() == null, "cullBridge null initially");
             check(suite.hudCacheBridge() == null, "hudCacheBridge null initially");
+            check(suite.chunkRenderDriver() == null, "chunkRenderDriver null initially");
+            check(suite.memoryInterner() == null, "memoryInterner null initially");
+            check(suite.immediateBatcher() == null, "immediateBatcher null initially");
+            check(suite.renderGateAdapter() == null, "renderGateAdapter null initially");
+            check(!suite.hasMmdl2Export(), "hasMmdl2Export false initially");
+            checkEq(0, suite.lastMmdl2Crc32(), "lastMmdl2Crc32 0 initially");
+            checkEq(0, suite.lastMmdl2Bytes(), "lastMmdl2Bytes 0 initially");
+            check(suite.lastMmdl2Stats() == null, "lastMmdl2Stats null initially");
             check(suite.chunkTickSkipper() == null, "chunkTickSkipper null initially");
             check(suite.poiAdapter() == null, "poiAdapter null initially");
             check(suite.startupTimer() == null, "startupTimer null initially");
@@ -131,6 +155,10 @@ public final class VesselSuiteTest {
             check(preJson.containsKey("cull") && preJson.get("cull") == null, "pre-init cull null");
             check(preJson.containsKey("hud_cache") && preJson.get("hud_cache") == null, "pre-init hud_cache null");
             check(preJson.containsKey("sim_io") && preJson.get("sim_io") == null, "pre-init sim_io null");
+            check(preJson.containsKey("terrain_driver") && preJson.get("terrain_driver") == null, "pre-init terrain_driver null");
+            check(preJson.containsKey("mmdl2") && preJson.get("mmdl2") == null, "pre-init mmdl2 null");
+            check(preJson.containsKey("memory_interner") && preJson.get("memory_interner") == null, "pre-init memory_interner null");
+            check(preJson.containsKey("immediate_batcher") && preJson.get("immediate_batcher") == null, "pre-init immediate_batcher null");
             check(preJson.containsKey("startup") && preJson.get("startup") == null, "pre-init startup null");
 
             // No-op lifecycle calls before init must not throw or increment errors.
@@ -154,20 +182,30 @@ public final class VesselSuiteTest {
             checkEq(1, suite.startupTimer().phaseCount(), "vessel_init recorded once");
             checkEq(2, countLiveThreads(prefix), "2 chunk IO worker threads started");
 
+            check(suite.memoryInterner() != null, "memoryInterner created");
+            check(suite.renderGateAdapter() != null, "renderGateAdapter created");
+            checkEq(0, suite.subsystemCount(), "built-in subsystems do not alter subsystemCount");
+            checkEq(Collections.<String>emptyList(), suite.subsystemNames(), "built-in subsystems do not alter subsystemNames");
+
             // Idempotent double-init keeps original state and pool.
             VesselDynamicFramePacer firstPacer = suite.framePacer();
             VesselChunkIoPool firstPool = suite.chunkIoPool();
             VesselCullBridge firstCull = suite.cullBridge();
+            VesselMemoryInterner firstMem = suite.memoryInterner();
+            VesselRuntime.RenderGateAdapter firstGate = suite.renderGateAdapter();
             check(!suite.initialize(HostAbi.MC_1_7_10, true), "second initialize returns false");
             checkEq(HostAbi.MC_1_21_1, suite.mcVersion(), "double-init preserves mcVersion");
             check(suite.framePacer() == firstPacer, "double-init preserves framePacer");
             check(suite.chunkIoPool() == firstPool, "double-init preserves chunkIoPool");
             check(suite.cullBridge() == firstCull, "double-init preserves cullBridge");
+            check(suite.memoryInterner() == firstMem, "double-init preserves memoryInterner");
+            check(suite.renderGateAdapter() == firstGate, "double-init preserves renderGateAdapter");
             checkEq(2, countLiveThreads(prefix), "double-init does not leak threads");
 
             // Delegates are bound in VesselPatchHooks immediately.
             check(VesselPatchHooks.framePacer() != null, "VesselPatchHooks framePacer bound");
             check(VesselPatchHooks.renderFactorCache() != null, "VesselPatchHooks renderFactorCache bound");
+            check(VesselPatchHooks.quadInterner() != null, "VesselPatchHooks default quadInterner bound");
 
             // Disabled by default: hooks fail open without calling delegates.
             check(!VesselPatchHooks.isEnabled(), "VesselPatchHooks disabled by default");
@@ -206,7 +244,13 @@ public final class VesselSuiteTest {
             check(!VesselPatchHooks.shouldRecomputeSky(Long.MAX_VALUE), "sky MAX_VALUE skips");
             checkEq(1L, suite.renderFactorCache().skySkips(), "live skySkips=1");
 
-            // QuadInterner delegation.
+            // Default QuadInterner delegates to VesselMemoryInterner.
+            int[] defaultQuadA = new int[] {7, 8, 9, 10};
+            int[] defaultQuadB = new int[] {7, 8, 9, 10};
+            check(VesselPatchHooks.internQuadVertices(defaultQuadA) == defaultQuadA, "default quad interner records first");
+            check(VesselPatchHooks.internQuadVertices(defaultQuadB) == defaultQuadA, "default quad interner deduplicates via VesselMemoryInterner");
+
+            // Explicit QuadInterner override.
             final int[] canonical = new int[] {1, 2, 3, 4};
             suite.setQuadInterner(new VesselPatchHooks.QuadInterner() {
                 @Override
@@ -222,12 +266,21 @@ public final class VesselSuiteTest {
             check(suite.framePacer() == null, "framePacer cleared after shutdown");
             check(suite.chunkIoPool() == null, "chunkIoPool cleared after shutdown");
             check(suite.cullBridge() == null, "cullBridge cleared after shutdown");
+            check(suite.chunkRenderDriver() == null, "chunkRenderDriver cleared after shutdown");
+            check(suite.memoryInterner() == null, "memoryInterner cleared after shutdown");
+            check(suite.immediateBatcher() == null, "immediateBatcher cleared after shutdown");
+            check(suite.renderGateAdapter() == null, "renderGateAdapter cleared after shutdown");
             check(firstCull.isShutdown(), "cullBridge shut down");
+            check(firstMem.isShutdown(), "memoryInterner shut down");
             check(suite.startupTimer() != null, "startupTimer retained for post-shutdown inspection");
             checkEq(0, countLiveThreads(prefix), "0 leaked chunk IO threads after shutdown");
             checkEq(0, countLiveThreads(VesselCullBridge.WORKER_THREAD_PREFIX), "0 leaked cull worker threads after shutdown");
             Map<String, Object> postJson = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
             check(postJson.containsKey("cull") && postJson.get("cull") == null, "post-shutdown cull null");
+            check(postJson.containsKey("terrain_driver") && postJson.get("terrain_driver") == null, "post-shutdown terrain_driver null");
+            check(postJson.containsKey("mmdl2") && postJson.get("mmdl2") == null, "post-shutdown mmdl2 null");
+            check(postJson.containsKey("memory_interner") && postJson.get("memory_interner") == null, "post-shutdown memory_interner null");
+            check(postJson.containsKey("immediate_batcher") && postJson.get("immediate_batcher") == null, "post-shutdown immediate_batcher null");
 
             // Double-shutdown is idempotent.
             check(suite.shutdown(TIMEOUT_MS), "double-shutdown returns true");
@@ -796,11 +849,41 @@ public final class VesselSuiteTest {
         try {
             check(suite.initialize(HostAbi.MC_1_21_1, false), "initial init ok");
             final VesselPatchHooks.FramePacer pacer1 = VesselPatchHooks.framePacer();
+            final VesselRuntime.RenderGateAdapter gate1 = suite.renderGateAdapter();
+            final VesselMemoryInterner mem1 = suite.memoryInterner();
+            final AtomicBoolean gateClearedWhileClosing = new AtomicBoolean(false);
+            final AtomicBoolean lazyGettersNullWhileClosing = new AtomicBoolean(false);
             check(pacer1 != null, "pacer1 registered");
+            check(gate1 != null, "gate1 registered");
+            check(mem1 != null, "mem1 created");
+            suite.setEntityAabbReader(new EntityAabbReader() {
+                @Override
+                public boolean readEntityAabb(Object entity, double[] outMinMax6) {
+                    outMinMax6[0] = 7.5d;
+                    outMinMax6[1] = 71.0d;
+                    outMinMax6[2] = -40.0d;
+                    outMinMax6[3] = 8.5d;
+                    outMinMax6[4] = 73.0d;
+                    outMinMax6[5] = -39.0d;
+                    return true;
+                }
+            });
+            check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_BALANCED), "apply balanced for closing test");
+            suite.onFrameBegin(0, 8.0d, 72.0d, 8.0d, 0.0f, 0.0f, 70.0f, 1.5f, 0.05f, 256.0f, 1L);
+            check(VesselRuntime.shouldSkipEntityRender("behind", 8.0d, 72.0d, 8.0d), "render gate active before shutdown");
 
             suite.registerSubsystem("gate", new LifecycleListener() {
                 @Override
                 public void onShutdown() {
+                    gateClearedWhileClosing.set(
+                        suite.renderGateAdapter() == null
+                            && !VesselRuntime.shouldSkipEntityRender("behind", 8.0d, 72.0d, 8.0d)
+                    );
+                    lazyGettersNullWhileClosing.set(
+                        suite.chunkRenderDriver() == null
+                            && suite.immediateBatcher() == null
+                            && suite.memoryInterner() == null
+                    );
                     enteredShutdown.countDown();
                     // Reentrant initialize on the closing thread must fail fast instead of deadlocking.
                     try {
@@ -864,7 +947,29 @@ public final class VesselSuiteTest {
             check(suite.isInitialized(), "suite initialized after concurrent initialize completed");
             checkEq(HostAbi.MC_26_1_2, suite.mcVersion(), "mcVersion updated to 26.1.2");
             VesselPatchHooks.FramePacer pacer2 = VesselPatchHooks.framePacer();
+            VesselRuntime.RenderGateAdapter gate2 = suite.renderGateAdapter();
+            VesselMemoryInterner mem2 = suite.memoryInterner();
+            check(gateClearedWhileClosing.get(), "render gate cleared inside STATE_CLOSING before listeners");
+            check(lazyGettersNullWhileClosing.get(), "lazy getters return null inside STATE_CLOSING");
+            check(mem1.isShutdown(), "mem1 shut down before re-init completed");
             check(pacer2 != null && pacer2 != pacer1, "fresh framePacer survived old shutdown completion");
+            check(gate2 != null && gate2 != gate1, "fresh renderGateAdapter survived old shutdown completion");
+            check(mem2 != null && mem2 != mem1 && !mem2.isShutdown(), "fresh memoryInterner survived old shutdown completion");
+            suite.setEntityAabbReader(new EntityAabbReader() {
+                @Override
+                public boolean readEntityAabb(Object entity, double[] outMinMax6) {
+                    outMinMax6[0] = 7.5d;
+                    outMinMax6[1] = 71.0d;
+                    outMinMax6[2] = -40.0d;
+                    outMinMax6[3] = 8.5d;
+                    outMinMax6[4] = 73.0d;
+                    outMinMax6[5] = -39.0d;
+                    return true;
+                }
+            });
+            check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_BALANCED), "apply balanced after re-init");
+            suite.onFrameBegin(0, 8.0d, 72.0d, 8.0d, 0.0f, 0.0f, 70.0f, 1.5f, 0.05f, 256.0f, 2L);
+            check(VesselRuntime.shouldSkipEntityRender("behind", 8.0d, 72.0d, 8.0d), "fresh render gate active in VesselRuntime");
             check(suite.shutdown(TIMEOUT_MS), "final shutdown ok");
         } finally {
             releaseShutdown.countDown();
@@ -877,7 +982,25 @@ public final class VesselSuiteTest {
         String prefix = TEST_THREAD_PREFIX + "vme-";
         final VesselSuite suite = new VesselSuite(1, prefix);
         try {
+            StubTerrainGl terrainGl = new StubTerrainGl();
+            suite.setTerrainGl(terrainGl);
             check(suite.initialize(HostAbi.MC_1_21_1, true), "init for VME test");
+            VesselChunkRenderDriver driver = suite.chunkRenderDriver();
+            uploadSingleQuadSection(driver, 0, 0, 0, 0, 1L);
+            VesselMemoryInterner mem = suite.memoryInterner();
+            VesselImmediateBatcher batcher = suite.immediateBatcher();
+            suite.setEntityAabbReader(new EntityAabbReader() {
+                @Override
+                public boolean readEntityAabb(Object entity, double[] outMinMax6) {
+                    outMinMax6[0] = 7.5d;
+                    outMinMax6[1] = 71.0d;
+                    outMinMax6[2] = -40.0d;
+                    outMinMax6[3] = 8.5d;
+                    outMinMax6[4] = 73.0d;
+                    outMinMax6[5] = -39.0d;
+                    return true;
+                }
+            });
             VesselCullBridge cull = suite.cullBridge();
             cull.setOpacityLookup(new ChunkOpacityLookup() {
                 @Override
@@ -904,6 +1027,13 @@ public final class VesselSuiteTest {
             check(!suite.isInitialized(), "suite marked uninitialized despite VME");
             check(cull.isShutdown(), "cullBridge shut down on VME");
             check(!cull.isWorkerAlive(), "cull worker stopped on VME");
+            check(terrainGl.buffers.isEmpty() && terrainGl.vaos.isEmpty() && terrainGl.programs.isEmpty(), "terrain driver GL handles released on VME");
+            check(mem.isShutdown(), "memoryInterner shut down on VME");
+            check(batcher.isDestroyed(), "immediateBatcher destroyed on VME");
+            check(suite.renderGateAdapter() == null, "renderGateAdapter cleared on VME");
+            VesselPatchHooks.setEnabled(true);
+            VesselPatchHooks.beginFrame(0, 8.0d, 72.0d, 8.0d, 0.0f, 0.0f, 70.0f, 1.5f, 0.05f, 256.0f, 2L);
+            check(!VesselRuntime.shouldSkipEntityRender("behind", 8.0d, 72.0d, 8.0d), "VesselRuntime render gate cleared on VME");
             checkEq(0, countLiveThreads(prefix), "pool still shut down on VME");
             checkEq(0, countLiveThreads(VesselCullBridge.WORKER_THREAD_PREFIX), "0 cull workers leaked on VME");
         } finally {
@@ -1248,6 +1378,578 @@ public final class VesselSuiteTest {
             checkEq(0L, suite.errorCount(), "0 errors during VesselRuntime forwarding");
             // Keep strong reference to quad until after assertions on weak vertex pool.
             check(quad.vertices == rawVerts, "synthetic quad reference intact");
+        } finally {
+            suite.resetForTest();
+        }
+    }
+
+    private static final class StubTerrainGl implements TerrainGl {
+        int nextBuf = 1;
+        int nextVao = 100;
+        int nextProg = 1000;
+        int totalCalls;
+        int uniformLocationQueries;
+        boolean throwOnDeleteBuffersOnce;
+        int currentProgram;
+        int boundVao;
+        int boundArrayBuffer;
+        int boundElementArrayBuffer;
+        int boundIndirectBuffer;
+        int boundCopyRead;
+        int boundCopyWrite;
+        int activeTexture = VesselChunkRenderDriver.GL_TEXTURE0;
+        final Set<Integer> buffers = new HashSet<Integer>();
+        final Set<Integer> vaos = new HashSet<Integer>();
+        final Set<Integer> programs = new HashSet<Integer>();
+
+        @Override
+        public int genBuffers() {
+            totalCalls++;
+            int id = nextBuf++;
+            buffers.add(Integer.valueOf(id));
+            return id;
+        }
+
+        @Override
+        public void deleteBuffers(int buffer) {
+            totalCalls++;
+            if (throwOnDeleteBuffersOnce) {
+                throwOnDeleteBuffersOnce = false;
+                buffers.remove(Integer.valueOf(buffer));
+                throw new RuntimeException("synthetic deleteBuffers failure");
+            }
+            if (!buffers.remove(Integer.valueOf(buffer))) {
+                throw new IllegalStateException("Unknown or duplicate deleteBuffers(" + buffer + ")");
+            }
+        }
+
+        @Override
+        public void bindBuffer(int target, int buffer) {
+            totalCalls++;
+            if (target == VesselChunkRenderDriver.GL_ARRAY_BUFFER) {
+                boundArrayBuffer = buffer;
+            } else if (target == VesselChunkRenderDriver.GL_ELEMENT_ARRAY_BUFFER) {
+                boundElementArrayBuffer = buffer;
+            } else if (target == VesselChunkRenderDriver.GL_DRAW_INDIRECT_BUFFER) {
+                boundIndirectBuffer = buffer;
+            } else if (target == VesselChunkRenderDriver.GL_COPY_READ_BUFFER) {
+                boundCopyRead = buffer;
+            } else if (target == VesselChunkRenderDriver.GL_COPY_WRITE_BUFFER) {
+                boundCopyWrite = buffer;
+            }
+        }
+
+        @Override public void bufferData(int target, long sizeBytes, int usage) { totalCalls++; }
+        @Override public void bufferData(int target, ByteBuffer data, int usage) { totalCalls++; }
+        @Override public void bufferSubData(int target, long offsetBytes, ByteBuffer data) { totalCalls++; }
+        @Override public void copyBufferSubData(int rt, int wt, long ro, long wo, long sz) { totalCalls++; }
+
+        @Override
+        public int genVertexArrays() {
+            totalCalls++;
+            int id = nextVao++;
+            vaos.add(Integer.valueOf(id));
+            return id;
+        }
+
+        @Override
+        public void deleteVertexArrays(int vao) {
+            totalCalls++;
+            if (!vaos.remove(Integer.valueOf(vao))) {
+                throw new IllegalStateException("Unknown or duplicate deleteVertexArrays(" + vao + ")");
+            }
+        }
+
+        @Override public void bindVertexArray(int vao) { totalCalls++; boundVao = vao; }
+        @Override public void enableVertexAttribArray(int index) { totalCalls++; }
+        @Override public void vertexAttribIPointer(int i, int s, int t, int st, long off) { totalCalls++; }
+        @Override public void vertexAttribPointer(int i, int s, int t, boolean n, int st, long off) { totalCalls++; }
+        @Override public void multiDrawElementsIndirect(int m, int it, long off, int dc, int st) { totalCalls++; }
+        @Override public void multiDrawElementsBaseVertex(int m, int[] c, int it, int[] i, int[] bv, int dc) { totalCalls++; }
+        @Override public void drawElementsBaseVertex(int m, int c, int it, long off, int bv) { totalCalls++; }
+
+        @Override
+        public int createProgram(String vertexSource, String fragmentSource) {
+            totalCalls++;
+            int id = nextProg++;
+            programs.add(Integer.valueOf(id));
+            return id;
+        }
+
+        @Override public void useProgram(int program) { totalCalls++; currentProgram = program; }
+
+        @Override
+        public void deleteProgram(int program) {
+            totalCalls++;
+            if (!programs.remove(Integer.valueOf(program))) {
+                throw new IllegalStateException("Unknown or duplicate deleteProgram(" + program + ")");
+            }
+        }
+
+        @Override
+        public int getUniformLocation(int program, String name) {
+            totalCalls++;
+            uniformLocationQueries++;
+            return 1;
+        }
+
+        @Override public void uniformMatrix4fv(int loc, boolean transpose, float[] m16) { totalCalls++; }
+        @Override public void uniform3f(int loc, float x, float y, float z) { totalCalls++; }
+        @Override public void uniform4f(int loc, float x, float y, float z, float w) { totalCalls++; }
+        @Override public void uniform1i(int loc, int value) { totalCalls++; }
+        @Override public void uniform1f(int loc, float value) { totalCalls++; }
+
+        @Override
+        public int getInteger(int pname) {
+            totalCalls++;
+            switch (pname) {
+                case VesselChunkRenderDriver.GL_CURRENT_PROGRAM: return currentProgram;
+                case VesselChunkRenderDriver.GL_VERTEX_ARRAY_BINDING: return boundVao;
+                case VesselChunkRenderDriver.GL_ARRAY_BUFFER_BINDING: return boundArrayBuffer;
+                case VesselChunkRenderDriver.GL_ELEMENT_ARRAY_BUFFER_BINDING: return boundElementArrayBuffer;
+                case VesselChunkRenderDriver.GL_DRAW_INDIRECT_BUFFER_BINDING: return boundIndirectBuffer;
+                case VesselChunkRenderDriver.GL_COPY_READ_BUFFER_BINDING: return boundCopyRead;
+                case VesselChunkRenderDriver.GL_COPY_WRITE_BUFFER_BINDING: return boundCopyWrite;
+                case VesselChunkRenderDriver.GL_ACTIVE_TEXTURE: return activeTexture;
+                case VesselChunkRenderDriver.GL_TEXTURE_BINDING_2D: return 0;
+                default: return 0;
+            }
+        }
+
+        @Override public void activeTexture(int textureUnit) { totalCalls++; activeTexture = textureUnit; }
+        @Override public void bindTexture(int target, int texture) { totalCalls++; }
+        @Override public boolean isMdiSupported() { return true; }
+        @Override public boolean isMultiBaseVertexSupported() { return true; }
+    }
+
+    private static void uploadSingleQuadSection(
+        VesselChunkRenderDriver driver,
+        int dim,
+        int sx,
+        int sy,
+        int sz,
+        long gen
+    ) {
+        int[] first = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        int[] count = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        count[VesselChunkRenderDriver.bucketIndex(VesselChunkRenderDriver.PASS_SOLID, 0)] = 4;
+        ByteBuffer verts = ByteBuffer.allocateDirect(4 * VesselChunkRenderDriver.VERTEX_BYTES)
+            .order(ByteOrder.LITTLE_ENDIAN);
+        check(
+            driver.uploadSection(dim, sx, sy, sz, gen, verts, first, count, VesselChunkRenderDriver.CAVE_VIS_ALL),
+            "uploadSingleQuadSection(" + dim + "," + sx + "," + sy + "," + sz + ")"
+        );
+    }
+
+    private static void testChunkRenderDriverLifecycleAndFaultIsolation() {
+        resetGlobals();
+        VesselSuite suite = newTestSuite(1, "terrain");
+        try {
+            StubTerrainGl gl = new StubTerrainGl();
+            suite.setTerrainGl(gl);
+            check(suite.terrainGl() == gl, "terrainGl stored before init");
+            check(suite.chunkRenderDriver() == null, "chunkRenderDriver null before init");
+            checkEq(0, gl.totalCalls, "setTerrainGl touches zero GL calls");
+
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for terrain driver test");
+            checkEq(0, gl.totalCalls, "initialize touches zero GL calls");
+            Map<String, Object> beforeAccess = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            check(
+                beforeAccess.containsKey("terrain_driver") && beforeAccess.get("terrain_driver") == null,
+                "terrain_driver stays null in JSON until lazily created"
+            );
+
+            // Shutdown without accessing chunkRenderDriver touches zero GL calls.
+            check(suite.shutdown(TIMEOUT_MS), "shutdown without driver succeeds");
+            checkEq(0, gl.totalCalls, "shutdown without driver touches zero GL calls");
+            check(suite.terrainGl() == null, "terrainGl cleared on shutdown");
+
+            // Re-init, create driver first, then attach TerrainGl via setTerrainGl.
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "re-init for terrain driver lifecycle");
+            VesselChunkRenderDriver driver = suite.chunkRenderDriver();
+            check(driver != null, "chunkRenderDriver lazily created");
+            check(suite.chunkRenderDriver() == driver, "chunkRenderDriver cached across calls");
+            check(driver.gl() == null, "driver gl initially null when not attached");
+            suite.setTerrainGl(gl);
+            check(driver.gl() == gl, "setTerrainGl propagated to live driver");
+            checkEq(0, gl.totalCalls, "lazy creation and setTerrainGl touch zero GL calls");
+
+            uploadSingleQuadSection(driver, 0, 2, -1, 3, 1L);
+            uploadSingleQuadSection(driver, 0, 2, 0, 3, 1L);
+            uploadSingleQuadSection(driver, 0, 2, 4, 3, 1L);
+            uploadSingleQuadSection(driver, 0, 3, 0, 3, 1L);
+            uploadSingleQuadSection(driver, -1, 0, 0, 0, 1L);
+            check(!gl.buffers.isEmpty() && !gl.vaos.isEmpty(), "uploads allocated GL buffers and VAOs");
+
+            float[] id = new float[16];
+            ShaderGbufferBridge.setIdentity4x4(id);
+            float[] allVisiblePlanes = new float[24];
+            check(driver.renderPass(0, VesselChunkRenderDriver.PASS_SOLID, 0.0d, 0.0d, 0.0d, id, id, allVisiblePlanes), "first renderPass drew");
+            check(driver.builtInProgramId() > 0, "built-in program allocated");
+            int queriesAfter1 = gl.uniformLocationQueries;
+            check(queriesAfter1 > 0, "first renderPass queried uniform locations");
+            check(driver.renderPass(0, VesselChunkRenderDriver.PASS_SOLID, 0.0d, 0.0d, 0.0d, id, id, allVisiblePlanes), "second renderPass drew");
+            checkEq(queriesAfter1, gl.uniformLocationQueries, "second renderPass reused cached program uniforms");
+
+            // onResourceReload invalidates uniform cache without deleting program or region buffers.
+            int progBeforeReload = driver.builtInProgramId();
+            suite.onResourceReload();
+            checkEq(progBeforeReload, driver.builtInProgramId(), "onResourceReload kept built-in program");
+            checkEq(5, driver.activeSectionCount(), "onResourceReload kept active sections");
+            check(driver.renderPass(0, VesselChunkRenderDriver.PASS_SOLID, 0.0d, 0.0d, 0.0d, id, id, allVisiblePlanes), "third renderPass drew");
+            check(gl.uniformLocationQueries > queriesAfter1, "onResourceReload invalidated program uniform cache");
+
+            // Inspect terrain_driver JSON stats.
+            Map<String, Object> root = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            Map<String, Object> td = asObject(root.get("terrain_driver"));
+            checkEq(Boolean.TRUE, td.get("enabled"), "json.terrain_driver.enabled");
+            checkEq(Boolean.TRUE, td.get("gl_attached"), "json.terrain_driver.gl_attached");
+            checkEq(Long.valueOf(5L), td.get("active_sections"), "json.terrain_driver.active_sections");
+            checkEq(Long.valueOf(4L), td.get("active_regions"), "json.terrain_driver.active_regions");
+            check(((Long) td.get("vram_bytes_used")).longValue() > 0L, "json.terrain_driver.vram_bytes_used>0");
+            check(((Long) td.get("vram_bytes_capacity")).longValue() > 0L, "json.terrain_driver.vram_bytes_capacity>0");
+            check(((Long) td.get("built_in_program_id")).longValue() > 0L, "json.terrain_driver.built_in_program_id>0");
+            check(((Long) td.get("draw_calls")).longValue() >= 1L, "json.terrain_driver.draw_calls>=1");
+
+            // onChunkUnload evicts all 3 sections in column (2, 3) and keeps neighbor (3, 3) + dim -1.
+            suite.onChunkUnload(0, 2, 3);
+            checkEq(2, driver.activeSectionCount(), "onChunkUnload evicted 3 sections in column (2,3)");
+            checkEq(2, driver.activeRegionCount(), "onChunkUnload freed 2 empty regions");
+
+            // onWorldUnload fault isolation: driver throw is recorded and sibling listener still runs.
+            final List<String> log = new ArrayList<String>();
+            suite.registerSubsystem("sibling", new RecordingListener("sibling", log));
+            gl.throwOnDeleteBuffersOnce = true;
+            suite.onWorldUnload(0);
+            checkEq(1L, suite.errorCount(), "driver onWorldUnload throw recorded");
+            checkEq("onWorldUnload:VesselChunkRenderDriver", suite.lastErrorSource(), "driver error source recorded");
+            checkEq(Collections.singletonList("sibling:world:0"), log, "sibling listener still ran on driver failure");
+            checkEq(1, driver.activeRegionCount(), "dim -1 region survived dim 0 unload");
+
+            // shutdown destroys remaining dim -1 buffers, shared EBO, indirect buffer, and program.
+            check(suite.shutdown(TIMEOUT_MS), "shutdown after terrain lifecycle returned true");
+            check(suite.chunkRenderDriver() == null, "chunkRenderDriver null after shutdown");
+            check(suite.terrainGl() == null, "terrainGl null after shutdown");
+            checkEq(0, driver.activeRegionCount(), "driver has 0 active regions after shutdown");
+            checkEq(0, driver.activeSectionCount(), "driver has 0 active sections after shutdown");
+            checkEq(0, driver.builtInProgramId(), "driver program cleared after shutdown");
+            checkEq(0, driver.sharedEboId(), "driver shared EBO cleared after shutdown");
+            check(gl.buffers.isEmpty(), "0 leaked GL buffers after shutdown");
+            check(gl.vaos.isEmpty(), "0 leaked GL VAOs after shutdown");
+            check(gl.programs.isEmpty(), "0 leaked GL programs after shutdown");
+            Map<String, Object> post = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            check(post.containsKey("terrain_driver") && post.get("terrain_driver") == null, "terrain_driver null after shutdown");
+        } finally {
+            suite.resetForTest();
+        }
+    }
+
+    private static void testRenderGateAdapterLifecycleAndDelegation() {
+        resetGlobals();
+        VesselSuite suite = newTestSuite(1, "rgate");
+        try {
+            // resetForTest while stopped still clears any stray VesselRuntime RenderGateAdapter.
+            VesselRuntime.registerRenderGateAdapter(new VesselRuntime.RenderGateAdapter() {
+                @Override public boolean shouldSkipLightmapUpdate(float partialTick) { return true; }
+                @Override public boolean shouldSkipEntityRender(Object e, double x, double y, double z) { return true; }
+                @Override public boolean shouldSkipBlockEntityRender(Object b, double x, double y, double z) { return true; }
+            });
+            check(VesselRuntime.shouldSkipLightmapUpdate(0.5f), "stray adapter active before resetForTest");
+            suite.resetForTest();
+            check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f), "resetForTest cleared stray lightmap gate");
+            check(!VesselRuntime.shouldSkipEntityRender("e", 0.0d, 0.0d, 0.0d), "resetForTest cleared stray entity gate");
+            check(!VesselRuntime.shouldSkipBlockEntityRender("b", 0.0d, 0.0d, 0.0d), "resetForTest cleared stray be gate");
+
+            final AtomicInteger entityReads = new AtomicInteger();
+            final AtomicBoolean entityAvailable = new AtomicBoolean(true);
+            final AtomicBoolean entityThrow = new AtomicBoolean(false);
+            final double[] entityBounds = new double[] {7.5d, 71.0d, 40.0d, 8.5d, 73.0d, 41.0d};
+            final AtomicInteger entityFlags = new AtomicInteger(VesselPatchHooks.CULL_FLAG_NONE);
+
+            final AtomicBoolean beThrow = new AtomicBoolean(false);
+            final int[] bePos = new int[] {8, 72, 40};
+            final AtomicInteger beFlags = new AtomicInteger(VesselPatchHooks.CULL_FLAG_NONE);
+
+            final AtomicBoolean lmAvailable = new AtomicBoolean(true);
+            final AtomicBoolean lmThrow = new AtomicBoolean(false);
+            final long[] lmKey = new long[] {100L};
+
+            EntityAabbReader entityReader = new EntityAabbReader() {
+                @Override
+                public boolean readEntityAabb(Object entity, double[] outMinMax6) {
+                    entityReads.incrementAndGet();
+                    if (entityThrow.get()) {
+                        throw new RuntimeException("entity-reader-boom");
+                    }
+                    if (!entityAvailable.get()) {
+                        return false;
+                    }
+                    System.arraycopy(entityBounds, 0, outMinMax6, 0, 6);
+                    return true;
+                }
+
+                @Override
+                public int readCullFlags(Object entity) {
+                    return entityFlags.get();
+                }
+            };
+            BlockEntityPosReader beReader = new BlockEntityPosReader() {
+                @Override
+                public boolean readBlockEntityPos(Object blockEntity, int[] outXyz3) {
+                    if (beThrow.get()) {
+                        throw new RuntimeException("be-reader-boom");
+                    }
+                    System.arraycopy(bePos, 0, outXyz3, 0, 3);
+                    return true;
+                }
+
+                @Override
+                public int readCullFlags(Object blockEntity) {
+                    return beFlags.get();
+                }
+            };
+            LightmapKeyProvider lmProvider = new LightmapKeyProvider() {
+                @Override
+                public boolean readLightmapEnvKey(float partialTick, long[] outEnvKey1) {
+                    if (lmThrow.get()) {
+                        throw new RuntimeException("lm-provider-boom");
+                    }
+                    if (!lmAvailable.get()) {
+                        return false;
+                    }
+                    outEnvKey1[0] = lmKey[0];
+                    return true;
+                }
+            };
+
+            suite.setEntityAabbReader(entityReader);
+            suite.setBlockEntityPosReader(beReader);
+            suite.setLightmapKeyProvider(lmProvider);
+            check(suite.entityAabbReader() == entityReader, "entityAabbReader stored");
+            check(suite.blockEntityPosReader() == beReader, "blockEntityPosReader stored");
+            check(suite.lightmapKeyProvider() == lmProvider, "lightmapKeyProvider stored");
+
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for render gate test");
+            VesselRuntime.RenderGateAdapter activeGate = suite.renderGateAdapter();
+            check(activeGate != null, "renderGateAdapter registered on init");
+
+            // Disabled by default: fail open without reading entity AABB.
+            check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f), "disabled lightmap gate fails open");
+            check(!VesselRuntime.shouldSkipEntityRender("e", 8.0d, 72.0d, 8.0d), "disabled entity gate fails open");
+            check(!VesselRuntime.shouldSkipBlockEntityRender("b", 8.0d, 72.0d, 8.0d), "disabled be gate fails open");
+            checkEq(0, entityReads.get(), "disabled entity gate did not invoke reader");
+
+            check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_BALANCED), "apply balanced");
+            suite.onFrameBegin(0, 8.0d, 72.0d, 8.0d, 0.0f, 0.0f, 70.0f, 1.5f, 0.05f, 256.0f, 1L);
+
+            // Lightmap skip inverted polarity (true = skip vanilla update).
+            check(!VesselRuntime.shouldSkipLightmapUpdate(0.25f), "first lightmap key recomputes");
+            check(VesselRuntime.shouldSkipLightmapUpdate(0.25f), "steady lightmap key skips");
+            check(!VesselRuntime.shouldSkipLightmapUpdate(Float.NaN), "NaN partialTick fails open");
+            lmKey[0] = 101L;
+            check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f), "changed lightmap key recomputes");
+            check(VesselRuntime.shouldSkipLightmapUpdate(0.5f), "changed steady lightmap key skips");
+            lmAvailable.set(false);
+            check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f), "unavailable lightmap key fails open");
+            lmAvailable.set(true);
+            lmThrow.set(true);
+            check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f), "throwing lightmap provider fails open");
+            checkEq("shouldSkipLightmapUpdate:RenderGateAdapter", suite.lastErrorSource(), "lightmap error source");
+            lmThrow.set(false);
+            suite.setLightmapKeyProvider(null);
+            check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f), "null lightmap provider fails open");
+
+            // Entity skip inverted polarity (true = skip vanilla render).
+            check(!VesselRuntime.shouldSkipEntityRender("ahead", 8.0d, 72.0d, 8.0d), "entity ahead renders");
+            entityBounds[2] = -40.0d;
+            entityBounds[5] = -39.0d;
+            check(VesselRuntime.shouldSkipEntityRender("behind", 8.0d, 72.0d, 8.0d), "entity behind skipped");
+            entityFlags.set(VesselPatchHooks.CULL_FLAG_BOSS);
+            check(!VesselRuntime.shouldSkipEntityRender("boss", 8.0d, 72.0d, 8.0d), "boss entity exempt");
+            entityFlags.set(VesselPatchHooks.CULL_FLAG_NONE);
+            check(!VesselRuntime.shouldSkipEntityRender(null, 8.0d, 72.0d, 8.0d), "null entity fails open");
+            check(!VesselRuntime.shouldSkipEntityRender("behind", Double.NaN, 72.0d, 8.0d), "NaN camX fails open");
+            entityAvailable.set(false);
+            check(!VesselRuntime.shouldSkipEntityRender("behind", 8.0d, 72.0d, 8.0d), "unavailable entity AABB fails open");
+            entityAvailable.set(true);
+            entityThrow.set(true);
+            check(!VesselRuntime.shouldSkipEntityRender("behind", 8.0d, 72.0d, 8.0d), "throwing entity reader fails open");
+            checkEq("shouldSkipEntityRender:RenderGateAdapter", suite.lastErrorSource(), "entity error source");
+            entityThrow.set(false);
+
+            int readsBeforeMaskOff = entityReads.get();
+            VesselPatchHooks.disableFeature(VesselPatchHooks.MASK_ENTITY_CULL);
+            check(!VesselRuntime.shouldSkipEntityRender("behind", 8.0d, 72.0d, 8.0d), "MASK_ENTITY_CULL off fails open");
+            checkEq(readsBeforeMaskOff, entityReads.get(), "MASK_ENTITY_CULL off skips entity reader");
+            VesselPatchHooks.enableFeature(VesselPatchHooks.MASK_ENTITY_CULL);
+            check(VesselRuntime.shouldSkipEntityRender("behind", 8.0d, 72.0d, 8.0d), "entity behind skipped after re-enable");
+
+            // Block-entity skip inverted polarity.
+            check(!VesselRuntime.shouldSkipBlockEntityRender("ahead", 8.0d, 72.0d, 8.0d), "block entity ahead renders");
+            bePos[2] = -40;
+            check(VesselRuntime.shouldSkipBlockEntityRender("behind", 8.0d, 72.0d, 8.0d), "block entity behind skipped");
+            beFlags.set(VesselPatchHooks.CULL_FLAG_BEACON);
+            check(!VesselRuntime.shouldSkipBlockEntityRender("beacon", 8.0d, 72.0d, 8.0d), "beacon block entity exempt");
+            beFlags.set(VesselPatchHooks.CULL_FLAG_NONE);
+            check(!VesselRuntime.shouldSkipBlockEntityRender(null, 8.0d, 72.0d, 8.0d), "null block entity fails open");
+            beThrow.set(true);
+            check(!VesselRuntime.shouldSkipBlockEntityRender("behind", 8.0d, 72.0d, 8.0d), "throwing be reader fails open");
+            checkEq("shouldSkipBlockEntityRender:RenderGateAdapter", suite.lastErrorSource(), "be error source");
+            beThrow.set(false);
+
+            checkEq(3L, suite.errorCount(), "3 render-gate throw errors recorded");
+
+            // Shutdown clears adapter in VesselRuntime and all bound readers.
+            check(suite.shutdown(TIMEOUT_MS), "shutdown clears render gate");
+            check(suite.renderGateAdapter() == null, "renderGateAdapter getter null after shutdown");
+            check(suite.entityAabbReader() == null, "entityAabbReader cleared after shutdown");
+            check(suite.blockEntityPosReader() == null, "blockEntityPosReader cleared after shutdown");
+            check(suite.lightmapKeyProvider() == null, "lightmapKeyProvider cleared after shutdown");
+            VesselPatchHooks.setEnabled(true);
+            VesselPatchHooks.beginFrame(0, 8.0d, 72.0d, 8.0d, 0.0f, 0.0f, 70.0f, 1.5f, 0.05f, 256.0f, 2L);
+            check(!VesselRuntime.shouldSkipEntityRender("behind", 8.0d, 72.0d, 8.0d), "VesselRuntime gate cleared after shutdown");
+            check(!activeGate.shouldSkipEntityRender("behind", 8.0d, 72.0d, 8.0d), "stale adapter reference fails open after shutdown");
+        } finally {
+            suite.resetForTest();
+        }
+    }
+
+    private static void testMmdl2MemoryInternerAndImmediateBatcherLifecycle() {
+        resetGlobals();
+        final VesselSuite suite = newTestSuite(1, "mmi");
+        try {
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for mmdl2/interner/batcher test");
+            check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_SAFE), "apply safe");
+
+            // 1. VesselMmdl2Exporter telemetry + reload/shutdown clearing.
+            ModelExportSource source = new ModelExportSource() {
+                @Override public int stateCount() { return 1; }
+                @Override public StateSpec exportState(int stateId) { return null; }
+                @Override public int biomeCount() { return 1; }
+                @Override public BiomeColorEntry exportBiome(int biomeId) {
+                    return new BiomeColorEntry(0xFF00FF00, 0xFF00AA00, 0xFF0000FF);
+                }
+            };
+            ExportResult exported = suite.exportMmdl2(source);
+            check(suite.hasMmdl2Export(), "hasMmdl2Export true after exportMmdl2");
+            checkEq(Integer.valueOf(exported.crc32()), Integer.valueOf(suite.lastMmdl2Crc32()), "lastMmdl2Crc32 matches");
+            checkEq(Integer.valueOf(exported.byteLength()), Integer.valueOf(suite.lastMmdl2Bytes()), "lastMmdl2Bytes matches");
+            check(suite.lastMmdl2Stats() != null, "lastMmdl2Stats recorded");
+            checkEq(1, suite.lastMmdl2Stats().stateCount(), "lastMmdl2Stats.stateCount=1");
+            checkEq(1, suite.lastMmdl2Stats().biomeCount(), "lastMmdl2Stats.biomeCount=1");
+
+            // 2. VesselMemoryInterner default hook + world unload / resource reload purge.
+            VesselMemoryInterner mem = suite.memoryInterner();
+            check(mem != null && !mem.isShutdown(), "memoryInterner active");
+            int[] quadA = new int[32];
+            int[] quadB = new int[32];
+            quadA[0] = 0x11223344;
+            quadB[0] = 0x11223344;
+            check(VesselPatchHooks.internQuadVertices(quadA) == quadA, "first quad stored");
+            check(VesselPatchHooks.internQuadVertices(quadB) == quadA, "duplicate quad interned");
+            check(mem.stats().liveEntries() >= 1L, "memoryInterner tracks live entry");
+            check(mem.stats().hits() >= 1L, "memoryInterner recorded hit");
+
+            // 3. VesselImmediateBatcher lazy creation, sink guard, batching, and JSON.
+            Map<String, Object> beforeBatcher = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            check(
+                beforeBatcher.containsKey("immediate_batcher") && beforeBatcher.get("immediate_batcher") == null,
+                "immediate_batcher null in JSON before lazy access"
+            );
+            final VesselImmediateBatcher batcher = suite.immediateBatcher();
+            check(batcher != null && !batcher.isDestroyed(), "immediateBatcher lazily created");
+            final long key = RenderKey.pack(1, 2, 0, false, 0, 0);
+            final byte[] quadBytes = new byte[64];
+            batcher.begin(key);
+            batcher.emitQuad(quadBytes, 0, quadBytes.length, 0f, 0f, 10f, 10f);
+            batcher.end();
+            expectThrows(IllegalStateException.class, "flushing without BatchFlushSink throws", new Runnable() {
+                @Override
+                public void run() {
+                    batcher.flushAll();
+                }
+            });
+
+            final List<Integer> flushedQuadCounts = new ArrayList<Integer>();
+            final List<Integer> flushedByteCounts = new ArrayList<Integer>();
+            BatchFlushSink sink = new BatchFlushSink() {
+                @Override
+                public void flush(long renderKey, ByteBuffer vertices, int vertexCount, int quadCount) {
+                    checkEq(Long.valueOf(key), Long.valueOf(renderKey), "flushed renderKey matches");
+                    flushedQuadCounts.add(Integer.valueOf(quadCount));
+                    flushedByteCounts.add(Integer.valueOf(vertices.remaining()));
+                }
+            };
+            suite.setImmediateBatchSink(sink);
+            check(suite.immediateBatchSink() == sink, "immediateBatchSink stored");
+            batcher.begin(key);
+            batcher.emitQuad(quadBytes, 0, quadBytes.length, 0f, 0f, 10f, 10f);
+            batcher.end();
+            batcher.begin(key);
+            batcher.emitQuad(quadBytes, 0, quadBytes.length, 20f, 0f, 30f, 10f);
+            batcher.end();
+            checkEq(1, batcher.flushAll(), "2 same-key draws flushed in 1 batch");
+            checkEq(Collections.singletonList(Integer.valueOf(2)), flushedQuadCounts, "flushed 2 quads");
+            checkEq(Collections.singletonList(Integer.valueOf(128)), flushedByteCounts, "flushed 128 bytes");
+
+            // Check formatStatusJson contains mmdl2, memory_interner, and immediate_batcher.
+            Map<String, Object> root = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            Map<String, Object> mmdl2Json = asObject(root.get("mmdl2"));
+            checkEq(Long.valueOf(Integer.toUnsignedLong(exported.crc32())), mmdl2Json.get("crc32"), "json.mmdl2.crc32");
+            checkEq(Long.valueOf(exported.byteLength()), mmdl2Json.get("bytes"), "json.mmdl2.bytes");
+            checkEq(Long.valueOf(1L), mmdl2Json.get("states"), "json.mmdl2.states");
+            checkEq(Long.valueOf(1L), mmdl2Json.get("biomes"), "json.mmdl2.biomes");
+
+            Map<String, Object> memJson = asObject(root.get("memory_interner"));
+            checkEq(Boolean.FALSE, memJson.get("shutdown"), "json.memory_interner.shutdown");
+            checkEq(Long.valueOf(1L), memJson.get("hits"), "json.memory_interner.hits");
+            checkEq(Long.valueOf(1L), memJson.get("misses"), "json.memory_interner.misses");
+            check(((Long) memJson.get("live_entries")).longValue() >= 1L, "json.memory_interner.live_entries>=1");
+            check(((Long) memJson.get("estimated_bytes_saved")).longValue() > 0L, "json.memory_interner.saved>0");
+
+            Map<String, Object> batchJson = asObject(root.get("immediate_batcher"));
+            checkEq(Boolean.TRUE, batchJson.get("sink_attached"), "json.immediate_batcher.sink_attached");
+            checkEq(Boolean.FALSE, batchJson.get("destroyed"), "json.immediate_batcher.destroyed");
+            checkEq(Long.valueOf(0L), batchJson.get("pending_draws"), "json.immediate_batcher.pending_draws");
+            checkEq(Long.valueOf(3L), batchJson.get("submitted_quads"), "json.immediate_batcher.submitted_quads");
+            checkEq(Long.valueOf(3L), batchJson.get("submitted_draws"), "json.immediate_batcher.submitted_draws");
+            checkEq(Long.valueOf(2L), batchJson.get("flushed_draws"), "json.immediate_batcher.flushed_draws");
+            checkEq(Long.valueOf(192L), batchJson.get("bytes_staged"), "json.immediate_batcher.bytes_staged");
+
+            // World unload purges memoryInterner while preserving cumulative stats and MMD2 export.
+            suite.onWorldUnload(0);
+            checkEq(0L, mem.stats().liveEntries(), "onWorldUnload purged memoryInterner");
+            checkEq(1L, mem.stats().hits(), "onWorldUnload kept memoryInterner hit counter");
+            check(suite.hasMmdl2Export(), "onWorldUnload kept cached MMD2 export");
+
+            // Re-intern and verify onResourceReload purges memoryInterner and clears MMD2 cache.
+            int[] quadC = new int[32];
+            quadC[0] = 0x55667788;
+            VesselPatchHooks.internQuadVertices(quadC);
+            check(mem.stats().liveEntries() >= 1L, "re-interned quad live");
+            suite.onResourceReload();
+            checkEq(0L, mem.stats().liveEntries(), "onResourceReload purged memoryInterner");
+            check(!suite.hasMmdl2Export(), "onResourceReload cleared MMD2 export");
+            checkEq(0, suite.lastMmdl2Crc32(), "onResourceReload cleared lastMmdl2Crc32");
+            checkEq(0, suite.lastMmdl2Bytes(), "onResourceReload cleared lastMmdl2Bytes");
+            check(suite.lastMmdl2Stats() == null, "onResourceReload cleared lastMmdl2Stats");
+
+            suite.recordMmdl2Export(exported);
+            check(suite.hasMmdl2Export(), "recordMmdl2Export restores telemetry");
+            suite.recordMmdl2Export(null);
+            check(!suite.hasMmdl2Export(), "recordMmdl2Export(null) clears telemetry");
+            suite.recordMmdl2Export(exported);
+
+            // Shutdown closes memoryInterner, destroys immediateBatcher, and clears MMD2 telemetry.
+            check(suite.shutdown(TIMEOUT_MS), "shutdown returned true");
+            check(mem.isShutdown(), "memoryInterner shut down");
+            check(suite.memoryInterner() == null, "memoryInterner getter null after shutdown");
+            check(batcher.isDestroyed(), "immediateBatcher destroyed on shutdown");
+            check(suite.immediateBatcher() == null, "immediateBatcher getter null after shutdown");
+            check(suite.immediateBatchSink() == null, "immediateBatchSink cleared on shutdown");
+            check(!suite.hasMmdl2Export(), "MMD2 export cleared on shutdown");
+            checkEq(0L, suite.errorCount(), "0 errors in mmdl2/interner/batcher lifecycle");
+            check(quadA[0] == 0x11223344 && quadC[0] == 0x55667788, "strong refs retained during test");
         } finally {
             suite.resetForTest();
         }
