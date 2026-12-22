@@ -124,6 +124,7 @@ public final class VesselSuiteTest {
             testAllEngineSettersClearedWithoutClosingCallerBridges();
             testAttachAllIfReadyRejectsClosingAndRestartedSuite();
             testSectionCompileDelegateSlotIsolationAndLifecycle();
+            testRetiredHotLoopAdapterCannotVetoWithNextRunDriver();
             testConstructorAndArgumentValidation();
         } finally {
             MarrowBridge.errorSink = savedSink;
@@ -8643,6 +8644,135 @@ public final class VesselSuiteTest {
                 checkEq(Integer.valueOf(0), Integer.valueOf(scACloseCalls.get()),
                     "resetForTest() did not close caller-owned sectionCompileDelegate");
             } finally {
+                suite.resetForTest();
+            }
+        }
+    }
+
+    private static void testRetiredHotLoopAdapterCannotVetoWithNextRunDriver() throws Exception {
+        for (int slot = 0; slot < 2; slot++) {
+            final boolean useDedicatedSlot = (slot == 0);
+            final String tag = useDedicatedSlot ? "retired-scd" : "retired-gate";
+            final VesselSuite suite = newTestSuite(1, tag);
+            final AtomicInteger delegateACalls = new AtomicInteger();
+            final AtomicInteger delegateBCalls = new AtomicInteger();
+            final AtomicBoolean pausedResult = new AtomicBoolean(true);
+            final AtomicReference<Throwable> workerErr = new AtomicReference<Throwable>();
+            final CountDownLatch pausedAfterDelegateRead = new CountDownLatch(1);
+            final CountDownLatch resumeAfterRestart = new CountDownLatch(1);
+            final Object task = new Object();
+
+            final VesselRuntime.HotLoopGateAdapter delegateA = new VesselRuntime.HotLoopGateAdapter() {
+                @Override
+                public boolean vetoSectionCompile(Object t) {
+                    delegateACalls.incrementAndGet();
+                    return true;
+                }
+            };
+            final VesselRuntime.HotLoopGateAdapter delegateB = new VesselRuntime.HotLoopGateAdapter() {
+                @Override
+                public boolean vetoSectionCompile(Object t) {
+                    delegateBCalls.incrementAndGet();
+                    return true;
+                }
+            };
+
+            try {
+                // Run 1: delegate A is installed, MDI is enabled, and no chunkRenderDriver exists.
+                check(suite.initialize(HostAbi.MC_1_21_1, false), tag + " run1 init");
+                check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_BALANCED),
+                    tag + " run1 balanced profile");
+                check(suite.applyConfig(VesselConfigBridge.KEY_MDI_TERRAIN, "true"), tag + " run1 mdi=true");
+                VesselPatchHooks.setEnabled(true);
+                if (useDedicatedSlot) {
+                    suite.setSectionCompileDelegate(delegateA);
+                } else {
+                    suite.setHotLoopGateDelegate(delegateA);
+                }
+                final VesselRuntime.HotLoopGateAdapter staleAdapter = suite.hotLoopGateAdapter();
+                check(staleAdapter != null, tag + " run1 adapter present");
+
+                final AtomicBoolean armed = new AtomicBoolean(true);
+                suite.afterVetoDelegateReadHookForTest = new Runnable() {
+                    @Override
+                    public void run() {
+                        if (armed.compareAndSet(true, false)) {
+                            pausedAfterDelegateRead.countDown();
+                            try {
+                                if (!resumeAfterRestart.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                                    workerErr.set(new AssertionError(tag + " timed out awaiting resume"));
+                                }
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                workerErr.set(e);
+                            }
+                        }
+                    }
+                };
+
+                Thread worker = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            pausedResult.set(staleAdapter.vetoSectionCompile(task));
+                        } catch (Throwable t) {
+                            workerErr.set(t);
+                            if (t instanceof VirtualMachineError) {
+                                throw (VirtualMachineError) t;
+                            }
+                        } finally {
+                            pausedAfterDelegateRead.countDown();
+                        }
+                    }
+                }, "vst-" + tag);
+                worker.start();
+                try {
+                    check(pausedAfterDelegateRead.await(TIMEOUT_MS, TimeUnit.MILLISECONDS),
+                        tag + " worker paused after reading delegate A");
+                    suite.afterVetoDelegateReadHookForTest = null;
+
+                    // Shut down Run 1 and restart Run 2 with an enabled driver and no delegate.
+                    check(suite.shutdown(TIMEOUT_MS), tag + " run1 shutdown");
+                    check(suite.sectionCompileDelegate() == null && suite.hotLoopGateDelegate() == null,
+                        tag + " run1 delegates cleared");
+
+                    check(suite.initialize(HostAbi.MC_1_21_1, false), tag + " run2 init");
+                    check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_BALANCED),
+                        tag + " run2 balanced profile");
+                    check(suite.applyConfig(VesselConfigBridge.KEY_MDI_TERRAIN, "true"), tag + " run2 mdi=true");
+                    VesselPatchHooks.setEnabled(true);
+                    suite.setTerrainGl(new StubTerrainGl());
+                    VesselChunkRenderDriver driver2 = suite.chunkRenderDriver();
+                    check(driver2 != null, tag + " run2 driver created");
+                    driver2.setEnabled(true);
+                    check(suite.hotLoopGateAdapter() != staleAdapter, tag + " run2 installed fresh adapter");
+                } finally {
+                    resumeAfterRestart.countDown();
+                }
+
+                worker.join(TIMEOUT_MS);
+                check(!worker.isAlive(), tag + " worker exited");
+                check(workerErr.get() == null, tag + " worker error: " + workerErr.get());
+                check(!pausedResult.get(), tag + " paused callback from run1 must return false in run2");
+                checkEq(Integer.valueOf(0), Integer.valueOf(delegateACalls.get()),
+                    tag + " retired delegate A must not be invoked");
+
+                // Calling staleAdapter directly after run2 attaches delegate B also fails open.
+                suite.setSectionCompileDelegate(delegateB);
+                check(!staleAdapter.vetoSectionCompile(task),
+                    tag + " retained stale adapter returns false in run2");
+                checkEq(Integer.valueOf(0), Integer.valueOf(delegateACalls.get()),
+                    tag + " delegate A still untouched");
+                checkEq(Integer.valueOf(0), Integer.valueOf(delegateBCalls.get()),
+                    tag + " delegate B skipped via stale adapter");
+
+                // Run 2's active adapter remains fully functional.
+                check(VesselRuntime.vetoSectionCompile(task), tag + " run2 active adapter vetoes via delegate B");
+                checkEq(Integer.valueOf(1), Integer.valueOf(delegateBCalls.get()),
+                    tag + " delegate B invoked once via active adapter");
+                checkEq(Long.valueOf(0L), Long.valueOf(suite.errorCount()), tag + " zero suite errors");
+            } finally {
+                suite.afterVetoDelegateReadHookForTest = null;
                 suite.resetForTest();
             }
         }

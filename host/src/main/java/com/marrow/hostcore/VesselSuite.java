@@ -755,6 +755,7 @@ public final class VesselSuite implements AutoCloseable {
     volatile Runnable beforeServerAccelSyncHookForTest;
     volatile Runnable beforeLightUnloadHookForTest;
     volatile Runnable afterLightUnloadMatchHookForTest;
+    volatile Runnable afterVetoDelegateReadHookForTest;
     private final int chunkIoWorkerCount;
     private final String chunkIoThreadPrefix;
     private final LongSupplier nanoClock;
@@ -881,7 +882,10 @@ public final class VesselSuite implements AutoCloseable {
     private final class SuiteHotLoopGateAdapter implements VesselRuntime.HotLoopGateAdapter {
         @Override
         public boolean vetoSectionCompile(Object task) {
-            if (!VesselPatchHooks.ENABLED || state != STATE_RUNNING || task == null) {
+            if (!VesselPatchHooks.ENABLED
+                || state != STATE_RUNNING
+                || hotLoopGateAdapter != this
+                || task == null) {
                 return false;
             }
             if (!VesselConfigBridge.isMdiTerrainEnabled()) {
@@ -894,9 +898,16 @@ public final class VesselSuite implements AutoCloseable {
             if (delegate == null) {
                 return false;
             }
+            Runnable pauseHook = afterVetoDelegateReadHookForTest;
+            if (pauseHook != null) {
+                pauseHook.run();
+            }
             TerrainGl attached = terrainGl;
             VesselChunkRenderDriver driver = chunkRenderDriver;
             if (attached == null || driver == null || driver.gl() != attached || !driver.isEnabled()) {
+                return false;
+            }
+            if (state != STATE_RUNNING || hotLoopGateAdapter != this) {
                 return false;
             }
             try {
@@ -4685,6 +4696,7 @@ public final class VesselSuite implements AutoCloseable {
         this.beforeServerAccelSyncHookForTest = null;
         this.beforeLightUnloadHookForTest = null;
         this.afterLightUnloadMatchHookForTest = null;
+        this.afterVetoDelegateReadHookForTest = null;
         GATE_SCRATCH.remove();
         VesselRuntime.registerRenderGateAdapter(null);
         VesselRuntime.setHotLoopGateAdapter(null);
