@@ -54,7 +54,7 @@
     "blade": {
       "machine": "blade",
       "os": "Windows 11 x86_64",
-      "gpu": "Intel Iris Xe Graphics",
+      "gpu": "NVIDIA GeForce RTX 3080 Ti Laptop",
       "gl_version": null,
       "java_version": null,
       "fanless": false,

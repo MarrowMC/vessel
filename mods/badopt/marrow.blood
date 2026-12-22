@@ -1,4 +1,4 @@
-// Unofficial, clean-room Marrow port of imthosea/BadOptimizations (v2.2.3, MIT).
+// Unofficial MIT port of imthosea/BadOptimizations (v2.2.3, MIT).
 Mod {
     id: "badopt"
     name: "BadOptimizations (Unofficial Marrow Port)"
@@ -8,4 +8,7 @@ Mod {
     caps: [.Render, .WorldRead]
     hooks: [.ClientTick, .FrameBegin, .ConfigReload]
     deps: []
+    license: "MIT"
+    authors: ["Thosea", "Marrow Contributors"]
+    repo: "https://github.com/Hona/marrow"
 }

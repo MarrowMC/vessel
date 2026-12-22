@@ -1,4 +1,4 @@
-// Unofficial, clean-room Marrow port of malte0811/FerriteCore (MIT, MC 1.21.1).
+// Unofficial MIT port of malte0811/FerriteCore (v7.0.3, MIT, MC 1.21.1).
 Mod {
     id: "ferrite"
     name: "FerriteCore (Unofficial Marrow Port)"
@@ -9,6 +9,6 @@ Mod {
     hooks: [.Init, .Shutdown, .ConfigReload]
     deps: []
     license: "MIT"
-    authors: ["Marrow Contributors"]
+    authors: ["malte0811", "Marrow Contributors"]
     repo: "https://github.com/Hona/marrow"
 }

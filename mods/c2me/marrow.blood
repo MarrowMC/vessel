@@ -10,4 +10,7 @@ Mod {
     caps: [.Gen]
     hooks: [.Init, .Shutdown, .ServerTick, .ChunkGen]
     deps: []
+    license: "MIT"
+    authors: ["ishland", "Marrow Contributors"]
+    repo: "https://github.com/Hona/marrow"
 }

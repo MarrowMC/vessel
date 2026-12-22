@@ -1,4 +1,4 @@
-// Unofficial clean-room Marrow port of juliand665/Dynamic-FPS (MIT).
+// Unofficial MIT port of juliand665/Dynamic-FPS (v3.11.10, MIT).
 Mod {
     id: "dynamicfps"
     name: "Dynamic FPS (Unofficial Marrow Port)"
