@@ -193,7 +193,7 @@ pub fn PerfStartupV2Holder.on_config_reload(h: PerfStartupV2Holder) -> u64 needs
     marrow.Core,
     marrow.Assets,
 } {
-    if !ptk_is_enabled() {
+    let .Some(cfg) = ptk_read_cfg() else {
         let tick_off: u64 = marrow.Core.tick()
         return std.sync.Shared.with_mutex(h.inner) { mut st =>
             st.last_tick = tick_off
@@ -205,6 +205,7 @@ pub fn PerfStartupV2Holder.on_config_reload(h: PerfStartupV2Holder) -> u64 needs
     let hash: u64 = std.hash.xxh64(V2_MANIFEST_ASSET_PATH, 0u64)
     let present: bool = marrow.Assets.asset_exists(hash)
     std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.state.apply_config(cfg)
         st.apply_config_reload(tick, present)
     }
 }
@@ -441,8 +442,19 @@ pub fn live_enabled() -> bool needs { marrow.Core } {
     }
 }
 
-priv fn ptk_apply_cfg(mut st: PerfStartupV2State) -> bool needs { marrow.Core } {
+priv fn ptk_read_cfg() -> Option<StartupConfig> needs { marrow.Core } {
     if !ptk_is_enabled() {
+        return .None
+    }
+    let cfg: StartupConfig = StartupConfig.default()
+    cfg.dynamic_resources = ptk_cfg_bool("perf_startup.dynamic_resources", cfg.dynamic_resources)
+    cfg.intern_locations = ptk_cfg_bool("perf_startup.intern_locations", cfg.intern_locations)
+    cfg.compact_quads = ptk_cfg_bool("perf_startup.compact_quads", cfg.compact_quads)
+    .Some(cfg)
+}
+
+priv fn ptk_apply_cfg(mut st: PerfStartupV2State) -> bool needs { marrow.Core } {
+    let .Some(cfg) = ptk_read_cfg() else {
         st.state.dynamic_resources = false
         st.state.intern_locations = false
         st.state.compact_quads = false
@@ -451,10 +463,6 @@ priv fn ptk_apply_cfg(mut st: PerfStartupV2State) -> bool needs { marrow.Core } 
         st.state.assets.invalidate()
         return false
     }
-    let cfg: StartupConfig = StartupConfig.default()
-    cfg.dynamic_resources = ptk_cfg_bool("perf_startup.dynamic_resources", cfg.dynamic_resources)
-    cfg.intern_locations = ptk_cfg_bool("perf_startup.intern_locations", cfg.intern_locations)
-    cfg.compact_quads = ptk_cfg_bool("perf_startup.compact_quads", cfg.compact_quads)
     st.state.apply_config(cfg)
     true
 }
@@ -528,7 +536,7 @@ pub fn on_shutdown() -> bool needs { marrow.Core } {
 }
 
 /// Standalone 0-argument `.ConfigReload` entrypoint for fused `.bmod` dispatch.
-pub fn on_config_reload() -> u64 needs { marrow.Core, marrow.Assets } {
+pub fn on_config_reload() -> u64 needs { marrow.Core, marrow.Assets, marrow.DataV2 } {
     if !ptk_is_enabled() {
         return match ptk_try_claim_existing() {
             .Ready { handle, persisted, fresh: _, slot } => {
@@ -557,6 +565,11 @@ pub fn on_config_reload() -> u64 needs { marrow.Core, marrow.Assets } {
             }
             box_val.enabled = ptk_apply_cfg(mut box_val.state)
             let reloads: u64 = if box_val.enabled {
+                if !box_val.state.state.initialized {
+                    let mc: u32 = marrow.Core.mc_code()
+                    let recipes: u32 = marrow.DataV2.recipe_count()
+                    let _init_ok: bool = ptk_init_state(mut box_val.state, mc, tick, recipes, present)
+                }
                 box_val.state.apply_config_reload(tick, present)
             } else {
                 box_val.state.last_tick = tick

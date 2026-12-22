@@ -291,3 +291,192 @@ test "perf_startup_hooks_v2_disabled_skips_probes_and_clears_mcpt" {
     let logs_on: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
     assert logs_on == 1u64
 }
+
+@derive(Copy)
+priv struct PtkDataProbeState {
+    pub calls: u32
+    pub deny: bool
+}
+
+priv layer PtkDataProbeInvoker(st: std.sync.Shared<std.sync.Mutex<PtkDataProbeState>>): marrow.VtableInvoker {
+    fn call(
+        _ctx: marrow.VtableCallCtx,
+        _svc_id: u32,
+        _op: u32,
+        _in_bytes: [u8],
+        mut out_buf: [u8],
+    ) -> i32 {
+        let denied: bool = std.sync.Shared.with_mutex<PtkDataProbeState, bool>(st, |mut s: PtkDataProbeState| -> bool {
+            s.calls += 1u32
+            s.deny
+        })
+        if denied {
+            assert false
+            return -1i32
+        }
+        if out_buf.len() >= 4u64 {
+            wire.put_u32_le(mut out_buf, 0u64, 77u32)
+            4i32
+        } else {
+            -1i32
+        }
+    }
+}
+
+test "perf_startup_hooks_v2_first_enable_on_reload_initializes_and_holder_restores_cfg" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let hash: u64 = std.hash.xxh64("perf_startup:manifest.json", 0u64)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.frame = 10u64
+        s.recipe_count = 42u32
+        s.assets.insert(hash, [123u8, 125u8])
+        s.config.insert("vessel.enabled", "false")
+    })
+
+    let probe_st: std.sync.Shared<std.sync.Mutex<PtkDataProbeState>> = std.sync.Shared.new_mutex<PtkDataProbeState>(
+        PtkDataProbeState { calls: 0u32, deny: false },
+    )
+    defer std.sync.Shared.release_mutex<PtkDataProbeState>(move probe_st)
+    let data_ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+        vtable_addr: 1u64
+        host_ctx: 1u64
+        mod_slot: 0u32
+        granted_caps: std.u64.MAX
+    }
+
+    provide { marrow.SimHostV2(sim) } {
+        // Confirm the counting DataV2 probe layer intercepts recipe_count before denying calls.
+        provide { marrow.VtableInvoker = PtkDataProbeInvoker(probe_st) } {
+            provide { marrow.DataV2 = marrow.BmodDataLayer(data_ctx) } {
+                assert marrow.DataV2.recipe_count() == 77u32
+            }
+        }
+        std.sync.Shared.with_mutex<PtkDataProbeState, ()>(probe_st, |mut s: PtkDataProbeState| {
+            assert s.calls == 1u32
+            s.calls = 0u32
+            s.deny = true
+        })
+
+        // Disabled launch and disabled reload stay probe-free for both Assets and DataV2.
+        provide { marrow.Assets = PtkDenyAssets } {
+            provide { marrow.VtableInvoker = PtkDataProbeInvoker(probe_st) } {
+                provide { marrow.DataV2 = marrow.BmodDataLayer(data_ctx) } {
+                    assert on_init()
+                    assert on_config_reload() == 0u64
+                    assert marrow.Core.state_handle_get() == 0u64
+                    assert !live_enabled()
+                }
+            }
+        }
+        let disabled_data_calls: u32 = std.sync.Shared.with_mutex<PtkDataProbeState, u32>(
+            probe_st,
+            |mut s: PtkDataProbeState| -> u32 { s.calls },
+        )
+        assert disabled_data_calls == 0u32
+
+        // First enable via config reload initializes metadata, recipes, and interned manifest.
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert on_config_reload() == 1u64
+        assert live_enabled()
+        let h_live: u64 = marrow.Core.state_handle_get()
+        assert h_live != 0u64
+        if live_snapshot() is .Some(snap) {
+            assert snap.initialized
+            assert snap.mc_code == 12101u32
+            assert snap.recipe_count == 42u32
+            assert snap.manifest_present
+            assert snap.manifest_interned
+            assert snap.reload_count == 1u64
+        } else {
+            assert false
+        }
+        match std.hot.try_box_claim<PerfStartupLiveBox>(h_live) {
+            .Claimed { value } => {
+                assert value.state.state.dynamic_resources
+                assert value.state.state.intern_locations
+                assert value.state.state.compact_quads
+                assert value.state.state.mcpt.effective_mask_64() == VESSEL_MCPT1_ALL_MASK_64
+                let _: Option<PerfStartupLiveBox> = std.hot.try_box_put<PerfStartupLiveBox>(h_live, move value)
+            }
+            .Busy => assert false,
+            .Invalid => assert false,
+        }
+
+        // Subsequent enabled reload skips redundant DataV2 recipe_count probing.
+        provide { marrow.VtableInvoker = PtkDataProbeInvoker(probe_st) } {
+            provide { marrow.DataV2 = marrow.BmodDataLayer(data_ctx) } {
+                assert on_config_reload() == 2u64
+            }
+        }
+
+        // Disabled on_init resets an anchored box to uninitialized; next enabled reload re-initializes it.
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        provide { marrow.Assets = PtkDenyAssets } {
+            provide { marrow.VtableInvoker = PtkDataProbeInvoker(probe_st) } {
+                provide { marrow.DataV2 = marrow.BmodDataLayer(data_ctx) } {
+                    assert on_init()
+                }
+            }
+        }
+        if live_snapshot() is .Some(snap_reset) {
+            assert !snap_reset.initialized
+            assert snap_reset.recipe_count == 0u32
+            assert !snap_reset.manifest_interned
+        } else {
+            assert false
+        }
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert on_config_reload() == 1u64
+        if live_snapshot() is .Some(snap_reinit) {
+            assert snap_reinit.initialized
+            assert snap_reinit.mc_code == 12101u32
+            assert snap_reinit.recipe_count == 42u32
+            assert snap_reinit.manifest_present
+            assert snap_reinit.manifest_interned
+            assert snap_reinit.reload_count == 1u64
+        } else {
+            assert false
+        }
+        assert on_shutdown()
+    }
+
+    // PerfStartupV2Holder restores configured toggles and MCPT mask after disable -> enable reload.
+    let holder: PerfStartupV2Holder = PerfStartupV2Holder.new()
+    defer holder.release()
+    provide { marrow.SimHostV2(sim) } {
+        assert holder.on_init()
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        provide { marrow.Assets = PtkDenyAssets } {
+            assert holder.on_config_reload() == 1u64
+        }
+        std.sync.Shared.with_mutex<PerfStartupV2State, ()>(holder.inner, |mut st: PerfStartupV2State| {
+            assert !st.state.dynamic_resources
+            assert !st.state.intern_locations
+            assert !st.state.compact_quads
+            assert st.state.mcpt == McptToggleConfig.all_disabled()
+            assert st.state.mcpt.effective_mask_64() == 0u64
+        })
+
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set("perf_startup.compact_quads", "false")
+        assert holder.on_config_reload() == 2u64
+        std.sync.Shared.with_mutex<PerfStartupV2State, ()>(holder.inner, |mut st: PerfStartupV2State| {
+            assert st.state.dynamic_resources
+            assert st.state.intern_locations
+            assert !st.state.compact_quads
+            assert st.state.mcpt.effective_mask_64() == VESSEL_MCPT1_ALL_MASK_64
+        })
+
+        marrow.Save.cfg_set("perf_startup.compact_quads", "true")
+        assert holder.on_config_reload() == 3u64
+        std.sync.Shared.with_mutex<PerfStartupV2State, ()>(holder.inner, |mut st: PerfStartupV2State| {
+            assert st.state.dynamic_resources
+            assert st.state.intern_locations
+            assert st.state.compact_quads
+            assert st.state.mcpt.effective_mask_64() == VESSEL_MCPT1_ALL_MASK_64
+        })
+    }
+}
