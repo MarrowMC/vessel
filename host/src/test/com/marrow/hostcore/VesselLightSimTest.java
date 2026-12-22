@@ -292,6 +292,7 @@ public final class VesselLightSimTest {
         testDataLayerAdapterBinding();
         testLevelLightEngineBridgeModernAndLegacy();
         testLevelLightEngineBridgeFallbackAndRetention();
+        testLevelLightEngineBridgeWorldUnloadEpochIsolation();
         testSkyLightOpenSkyUniformSkip();
         testSkyLightRoofPenumbraHoleAndPlug();
         testSkyLightLeavesSlabAndCrossChunk();
@@ -2219,6 +2220,7 @@ public final class VesselLightSimTest {
         int vanillaCheckCalls;
         int vanillaRunReturn = 7;
         int failCheckAfter = -1;
+        volatile Runnable onMarkBlock;
 
         public int runUpdates() {
             vanillaRunCalls++;
@@ -2227,6 +2229,10 @@ public final class VesselLightSimTest {
 
         public void markBlock(FakeBlockPos pos) {
             if (pos != null) {
+                Runnable hook = onMarkBlock;
+                if (hook != null) {
+                    hook.run();
+                }
                 if (failCheckAfter >= 0 && vanillaCheckCalls >= failCheckAfter) {
                     throw new IllegalStateException("injected vanilla check error");
                 }
@@ -2648,6 +2654,325 @@ public final class VesselLightSimTest {
         bNoCtor.close();
         bThrow.close();
         bRetain.close();
+    }
+
+    private static void testLevelLightEngineBridgeWorldUnloadEpochIsolation() throws Exception {
+        ClassLoader cl = VesselLightSimTest.class.getClassLoader();
+        String nLle = FakeLevelLightEngine.class.getName().replace('.', '/');
+        String nBp = FakeBlockPos.class.getName().replace('.', '/');
+        String nDl = FakeDataLayer.class.getName().replace('.', '/');
+        String cLle = VesselLightEngine.LevelLightEngineBridge.CLS_LEVEL_LIGHT_ENGINE;
+        String cBp = VesselLightEngine.LevelLightEngineBridge.CLS_BLOCK_POS;
+        String cDl = DataLayerAdapter.CLS_DATA_LAYER;
+
+        SymbolTable sym = buildSyntheticSymbolTable(SymbolTable.MC_1_21_1, new String[][]{
+            {"C\t" + cLle, nLle, ""},
+            {"C\t" + cBp, nBp, ""},
+            {"C\t" + cDl, nDl, ""},
+            {"M\t" + cLle + "\trunLightUpdates\t()I", "runUpdates", "()I"},
+            {"M\t" + cLle + "\tcheckBlock\t(L" + cBp + ";)V", "markBlock", "(L" + nBp + ";)V"},
+            {"M\t" + cBp + "\t<init>\t(III)V", "<init>", "(III)V"},
+            {"M\t" + cBp + "\tgetX\t()I", "gx", "()I"},
+            {"M\t" + cBp + "\tgetY\t()I", "gy", "()I"},
+            {"M\t" + cBp + "\tgetZ\t()I", "gz", "()I"},
+            {"F\t" + cDl + "\tdata", "data", "[B"},
+        });
+
+        final class GatedStore implements SectionLightStore {
+            final TestLightStore delegate = new TestLightStore(-1, 5, false);
+            final List<Integer> seenX = new ArrayList<Integer>();
+            final CountDownLatch entered = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+            final int pauseAtX;
+            final boolean throwAfterRelease;
+            volatile boolean latchFailed;
+
+            GatedStore(int pauseAtX, boolean throwAfterRelease) {
+                this.pauseAtX = pauseAtX;
+                this.throwAfterRelease = throwAfterRelease;
+                this.delegate.loadChunk(0, 0);
+            }
+
+            @Override public byte[] getLightArray(boolean isSky, int sx, int sy, int sz) {
+                return delegate.getLightArray(isSky, sx, sy, sz);
+            }
+            @Override public int getUniformLight(boolean isSky, int sx, int sy, int sz) {
+                return delegate.getUniformLight(isSky, sx, sy, sz);
+            }
+            @Override public byte[] getOrCreateLightArray(boolean isSky, int sx, int sy, int sz, int fillLevel) {
+                return delegate.getOrCreateLightArray(isSky, sx, sy, sz, fillLevel);
+            }
+            @Override public void setUniformLight(boolean isSky, int sx, int sy, int sz, int level) {
+                delegate.setUniformLight(isSky, sx, sy, sz, level);
+            }
+            @Override public boolean isSectionEmpty(int sx, int sy, int sz) {
+                return delegate.isSectionEmpty(sx, sy, sz);
+            }
+            @Override public int getBlockEmission(int wx, int wy, int wz) {
+                synchronized (seenX) {
+                    seenX.add(Integer.valueOf(wx));
+                }
+                if (wx == pauseAtX && entered.getCount() > 0L) {
+                    entered.countDown();
+                    try {
+                        if (!release.await(5L, TimeUnit.SECONDS)) {
+                            latchFailed = true;
+                        }
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        latchFailed = true;
+                    }
+                    if (throwAfterRelease) {
+                        throw new IllegalStateException("injected unload-race error");
+                    }
+                }
+                return delegate.getBlockEmission(wx, wy, wz);
+            }
+            @Override public int getBlockOpacity(int wx, int wy, int wz) {
+                return delegate.getBlockOpacity(wx, wy, wz);
+            }
+            boolean saw(int x) {
+                synchronized (seenX) {
+                    return seenX.contains(Integer.valueOf(x));
+                }
+            }
+        }
+
+        // 1. Paused unbounded drain on store A must not consume world B's queued update after onWorldUnload().
+        {
+            final VesselLightEngine engineA = new VesselLightEngine(0, 4);
+            final VesselLightEngine engineB = new VesselLightEngine(0, 4);
+            final GatedStore storeA = new GatedStore(1, false);
+            final GatedStore storeB = new GatedStore(Integer.MIN_VALUE, false);
+            final FakeLevelLightEngine lleA = new FakeLevelLightEngine();
+            final FakeLevelLightEngine lleB = new FakeLevelLightEngine();
+            final VesselLightEngine.LevelLightEngineBridge bridge =
+                VesselLightEngine.LevelLightEngineBridge.bind(sym, cl, 8, null);
+            bridge.setSkyLightEnabled(false);
+            bridge.attach(engineA, storeA);
+            check(bridge.checkBlock(lleA, 1, 64, 1), "epoch-1 enqueue A");
+
+            final AtomicInteger drainAResult = new AtomicInteger(Integer.MIN_VALUE);
+            final AtomicReference<Throwable> drainAErr = new AtomicReference<Throwable>();
+            Thread tA = new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        drainAResult.set(bridge.runLightUpdates(lleA));
+                    } catch (Throwable t) {
+                        drainAErr.set(t);
+                    }
+                }
+            }, "vle-epoch-1");
+            tA.start();
+            try {
+                check(storeA.entered.await(5L, TimeUnit.SECONDS), "epoch-1 drain A entered store A");
+                bridge.onWorldUnload();
+                bridge.attach(engineB, storeB);
+                check(bridge.checkBlock(lleB, 9, 64, 9), "epoch-1 enqueue B");
+                checkEq(1, bridge.pendingCount(), "epoch-1 B queued before A resumes");
+                storeA.release.countDown();
+                tA.join(5000L);
+            } finally {
+                storeA.release.countDown();
+                tA.join(5000L);
+            }
+            check(!tA.isAlive(), "epoch-1 drain A finished");
+            check(drainAErr.get() == null, "epoch-1 drain A did not throw: " + drainAErr.get());
+            check(!storeA.latchFailed, "epoch-1 latch did not time out");
+            check(storeA.saw(1), "epoch-1 store A processed A");
+            check(!storeA.saw(9), "epoch-1 store A never touched B's coordinate");
+            checkEq(0, lleA.checkedCoords.size(), "epoch-1 lleA received no handoff");
+            checkEq(1, bridge.pendingCount(), "epoch-1 B remained queued after stale drain resumed");
+            checkEq(1, bridge.runLightUpdates(lleB), "epoch-1 drain B processed B");
+            check(storeB.saw(9), "epoch-1 store B processed B");
+            checkEq(0, bridge.pendingCount(), "epoch-1 queue empty after drain B");
+            bridge.close();
+        }
+
+        // 2. Throwing stale drain on store A must not hand off B's position to lleA or clear B's vanillaPending.
+        {
+            final VesselLightEngine engineA = new VesselLightEngine(0, 4);
+            final VesselLightEngine engineB = new VesselLightEngine(0, 4);
+            final GatedStore storeA = new GatedStore(2, true);
+            final GatedStore storeB = new GatedStore(Integer.MIN_VALUE, false);
+            final FakeLevelLightEngine lleA = new FakeLevelLightEngine();
+            final FakeLevelLightEngine lleB = new FakeLevelLightEngine();
+            final VesselLightEngine.LevelLightEngineBridge bridge =
+                VesselLightEngine.LevelLightEngineBridge.bind(sym, cl, 8, null);
+            bridge.setSkyLightEnabled(false);
+            bridge.attach(engineA, storeA);
+            check(bridge.checkBlock(lleA, 2, 64, 2), "epoch-2 enqueue A");
+
+            final AtomicInteger drainAResult = new AtomicInteger(Integer.MIN_VALUE);
+            Thread tA = new Thread(new Runnable() {
+                @Override public void run() {
+                    drainAResult.set(bridge.runLightUpdates(lleA));
+                }
+            }, "vle-epoch-2");
+            tA.start();
+            try {
+                check(storeA.entered.await(5L, TimeUnit.SECONDS), "epoch-2 drain A entered store A");
+                bridge.onWorldUnload();
+                bridge.attach(engineB, storeB);
+                // Queue B1, then mark vanillaPending for B via a disabled fail-open check (keeping queue intact:
+                // verify non-handoff of B1 separately in sub-case below).
+                check(bridge.checkBlock(lleB, 11, 64, 11), "epoch-2 enqueue B");
+                storeA.release.countDown();
+                tA.join(5000L);
+            } finally {
+                storeA.release.countDown();
+                tA.join(5000L);
+            }
+            check(!tA.isAlive(), "epoch-2 drain A finished");
+            checkEq(-1, drainAResult.get(), "epoch-2 throwing drain A returned -1");
+            checkEq(0, lleA.checkedCoords.size(), "epoch-2 throwing drain A did not forward B to lleA");
+            checkEq(1, bridge.pendingCount(), "epoch-2 B remained queued after throwing drain A");
+            checkEq(1, bridge.runLightUpdates(lleB), "epoch-2 drain B processed B");
+            check(storeB.saw(11), "epoch-2 store B processed B");
+
+            // 2b. Throwing stale drain must also leave world B's vanillaPending intact.
+            final GatedStore storeA2 = new GatedStore(3, true);
+            bridge.onWorldUnload();
+            bridge.attach(engineA, storeA2);
+            check(bridge.checkBlock(lleA, 3, 64, 3), "epoch-2b enqueue A2");
+            Thread tA2 = new Thread(new Runnable() {
+                @Override public void run() {
+                    bridge.runLightUpdates(lleA);
+                }
+            }, "vle-epoch-2b");
+            tA2.start();
+            try {
+                check(storeA2.entered.await(5L, TimeUnit.SECONDS), "epoch-2b drain A2 entered store A2");
+                bridge.onWorldUnload();
+                bridge.attach(engineB, storeB);
+                bridge.setEnabled(false);
+                check(!bridge.checkBlock(lleB, 12, 64, 12), "epoch-2b disabled check sets B vanillaPending");
+                bridge.setEnabled(true);
+                storeA2.release.countDown();
+                tA2.join(5000L);
+            } finally {
+                storeA2.release.countDown();
+                tA2.join(5000L);
+            }
+            check(!tA2.isAlive(), "epoch-2b drain A2 finished");
+            checkEq(-1, bridge.runLightUpdates(lleB), "epoch-2b B vanillaPending preserved across stale throw");
+            checkEq(0, bridge.runLightUpdates(lleB), "epoch-2b B vanillaPending cleared by B drain");
+            bridge.close();
+        }
+
+        // 3. Overflow handoff blocked in lleA.markBlock and overflow handoff waiting on drainLock
+        //    must stop on epoch change without consuming B or setting B's vanillaPending.
+        {
+            final VesselLightEngine engineA = new VesselLightEngine(0, 4);
+            final VesselLightEngine engineB = new VesselLightEngine(0, 4);
+            final GatedStore storeA = new GatedStore(Integer.MIN_VALUE, false);
+            final GatedStore storeB = new GatedStore(Integer.MIN_VALUE, false);
+            final FakeLevelLightEngine lleA = new FakeLevelLightEngine();
+            final FakeLevelLightEngine lleB = new FakeLevelLightEngine();
+            final CountDownLatch handoffEntered = new CountDownLatch(1);
+            final CountDownLatch handoffRelease = new CountDownLatch(1);
+            final VesselLightEngine.LevelLightEngineBridge bridge =
+                VesselLightEngine.LevelLightEngineBridge.bind(sym, cl, 2, null);
+            bridge.setSkyLightEnabled(false);
+            bridge.attach(engineA, storeA);
+            check(bridge.checkBlock(lleA, 1, 64, 1), "epoch-3 enqueue A1");
+            check(bridge.checkBlock(lleA, 2, 64, 2), "epoch-3 enqueue A2");
+
+            lleA.onMarkBlock = new Runnable() {
+                @Override public void run() {
+                    if (handoffEntered.getCount() > 0L) {
+                        handoffEntered.countDown();
+                        try {
+                            handoffRelease.await(5L, TimeUnit.SECONDS);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            };
+            Thread tOv = new Thread(new Runnable() {
+                @Override public void run() {
+                    bridge.checkBlock(lleA, 3, 64, 3);
+                }
+            }, "vle-epoch-3");
+            tOv.start();
+            try {
+                check(handoffEntered.await(5L, TimeUnit.SECONDS), "epoch-3 overflow handoff entered markBlock");
+                bridge.onWorldUnload();
+                bridge.attach(engineB, storeB);
+                check(bridge.checkBlock(lleB, 14, 64, 14), "epoch-3 enqueue B");
+                handoffRelease.countDown();
+                tOv.join(5000L);
+            } finally {
+                handoffRelease.countDown();
+                tOv.join(5000L);
+            }
+            check(!tOv.isAlive(), "epoch-3 overflow thread finished");
+            checkEq(1, lleA.checkedCoords.size(), "epoch-3 lleA only received A1 before unload");
+            check("1,64,1".equals(lleA.checkedCoords.get(0)), "epoch-3 lleA received A1, not B");
+            checkEq(1, bridge.pendingCount(), "epoch-3 B stayed queued after stale overflow handoff");
+            checkEq(1, bridge.runLightUpdates(lleB), "epoch-3 B drained cleanly without stale vanillaPending");
+            check(storeB.saw(14), "epoch-3 store B processed B");
+            bridge.close();
+        }
+
+        // 4. Overflow handoff queued behind drainLock during a paused drain must not touch world B.
+        {
+            final VesselLightEngine engineA = new VesselLightEngine(0, 4);
+            final VesselLightEngine engineB = new VesselLightEngine(0, 4);
+            final GatedStore storeA = new GatedStore(4, false);
+            final GatedStore storeB = new GatedStore(Integer.MIN_VALUE, false);
+            final FakeLevelLightEngine lleA = new FakeLevelLightEngine();
+            final FakeLevelLightEngine lleB = new FakeLevelLightEngine();
+            final VesselLightEngine.LevelLightEngineBridge bridge =
+                VesselLightEngine.LevelLightEngineBridge.bind(sym, cl, 1, null);
+            bridge.setSkyLightEnabled(false);
+            bridge.attach(engineA, storeA);
+            check(bridge.checkBlock(lleA, 4, 64, 4), "epoch-4 enqueue A1");
+
+            Thread tDrain = new Thread(new Runnable() {
+                @Override public void run() {
+                    bridge.runLightUpdates(lleA);
+                }
+            }, "vle-epoch-4-drain");
+            final CountDownLatch ovStarted = new CountDownLatch(1);
+            Thread tOv = new Thread(new Runnable() {
+                @Override public void run() {
+                    ovStarted.countDown();
+                    bridge.checkBlock(lleA, 5, 64, 5);
+                }
+            }, "vle-epoch-4-ov");
+            tDrain.start();
+            try {
+                check(storeA.entered.await(5L, TimeUnit.SECONDS), "epoch-4 drain A entered store A");
+                tOv.start();
+                check(ovStarted.await(5L, TimeUnit.SECONDS), "epoch-4 overflow thread started");
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                while (tOv.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                    Thread.yield();
+                }
+                check(tOv.getState() == Thread.State.BLOCKED, "epoch-4 overflow thread blocked on drainLock");
+                bridge.onWorldUnload();
+                bridge.attach(engineB, storeB);
+                check(bridge.checkBlock(lleB, 15, 64, 15), "epoch-4 enqueue B");
+                storeA.release.countDown();
+                tDrain.join(5000L);
+                tOv.join(5000L);
+            } finally {
+                storeA.release.countDown();
+                tDrain.join(5000L);
+                if (tOv.isAlive()) {
+                    tOv.join(5000L);
+                }
+            }
+            check(!tDrain.isAlive() && !tOv.isAlive(), "epoch-4 threads finished");
+            check(!storeA.saw(15), "epoch-4 store A never touched B");
+            checkEq(0, lleA.checkedCoords.size(), "epoch-4 stale overflow never forwarded B to lleA");
+            checkEq(1, bridge.pendingCount(), "epoch-4 B remained queued");
+            checkEq(1, bridge.runLightUpdates(lleB), "epoch-4 B drained cleanly without stale vanillaPending");
+            check(storeB.saw(15), "epoch-4 store B processed B");
+            bridge.close();
+        }
     }
 
     // -------------------------------------------------------------------------
