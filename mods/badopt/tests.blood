@@ -315,33 +315,36 @@ test "badopt_lightmap_thresholds_and_effects" {
     dark.player_tick = 22i64
     assert should_recompute_lightmap(mut st, cfg, dark)
 
-    // Clear darkness, then test conduit power, dimension, sky darkness, gamma, and hook.
+    // Clearing darkness recomputes once on the first clear tick, then hits cache again.
     let clean: LightmapSample = base_lightmap(23i64, 1000i64)
+    assert should_recompute_lightmap(mut st, cfg, clean)
+    clean.player_tick = 24i64
     assert !should_recompute_lightmap(mut st, cfg, clean)
 
-    let cp: LightmapSample = base_lightmap(24i64, 1000i64)
+    // Test conduit power, dimension, sky darkness, gamma, and hook.
+    let cp: LightmapSample = base_lightmap(25i64, 1000i64)
     cp.has_conduit_power = true
     assert should_recompute_lightmap(mut st, cfg, cp)
-    cp.player_tick = 25i64
+    cp.player_tick = 26i64
     assert !should_recompute_lightmap(mut st, cfg, cp)
 
-    cp.player_tick = 26i64
+    cp.player_tick = 27i64
     cp.dimension_id = -1i32
     assert should_recompute_lightmap(mut st, cfg, cp)
 
-    cp.player_tick = 27i64
+    cp.player_tick = 28i64
     cp.sky_darkness = 0.25f32
     assert should_recompute_lightmap(mut st, cfg, cp)
 
-    cp.player_tick = 28i64
+    cp.player_tick = 29i64
     cp.gamma = 1.0f64
     assert should_recompute_lightmap(mut st, cfg, cp)
 
-    cp.player_tick = 29i64
+    cp.player_tick = 30i64
     cp.cache_hook_dirty = true
     assert should_recompute_lightmap(mut st, cfg, cp)
 
-    cp.player_tick = 30i64
+    cp.player_tick = 31i64
     cp.cache_hook_dirty = false
     assert !should_recompute_lightmap(mut st, cfg, cp)
 
@@ -1026,4 +1029,38 @@ test "badopt_non_finite_weather_sky_angle_fov_and_stats_guards" {
     st.stats.lightmap_misses = std.u64.MAX
     st.stats.fog_misses = 10u64
     assert st.stats.total_misses() == std.u64.MAX
+}
+
+test "badopt_lightmap_darkness_clear_recomputes_once" {
+    let cfg: BadOptConfig = BadOptConfig.new()
+    let st: BadOptState = BadOptState.new()
+
+    // Frozen day time, all other fields unchanged.
+    assert should_recompute_lightmap(mut st, cfg, base_lightmap(1i64, 6000i64))
+    assert !st.lightmap.last_darkness
+    assert !should_recompute_lightmap(mut st, cfg, base_lightmap(2i64, 6000i64))
+
+    // Applying darkness recomputes every tick while active and records last_darkness.
+    let dark: LightmapSample = base_lightmap(3i64, 6000i64)
+    dark.has_darkness = true
+    assert should_recompute_lightmap(mut st, cfg, dark)
+    assert st.lightmap.last_darkness
+    dark.player_tick = 4i64
+    assert should_recompute_lightmap(mut st, cfg, dark)
+    assert st.lightmap.last_darkness
+
+    // First clear tick recomputes and clears last_darkness; second clear tick hits.
+    assert should_recompute_lightmap(mut st, cfg, base_lightmap(5i64, 6000i64))
+    assert !st.lightmap.last_darkness
+    assert !should_recompute_lightmap(mut st, cfg, base_lightmap(6i64, 6000i64))
+
+    // Cold initialization while dark also invalidates on the first clear tick.
+    let cold_dark: BadOptState = BadOptState.new()
+    let init_dark: LightmapSample = base_lightmap(10i64, 6000i64)
+    init_dark.has_darkness = true
+    assert should_recompute_lightmap(mut cold_dark, cfg, init_dark)
+    assert cold_dark.lightmap.last_darkness
+    assert should_recompute_lightmap(mut cold_dark, cfg, base_lightmap(11i64, 6000i64))
+    assert !cold_dark.lightmap.last_darkness
+    assert !should_recompute_lightmap(mut cold_dark, cfg, base_lightmap(12i64, 6000i64))
 }

@@ -536,6 +536,8 @@ pub struct LightmapCache {
     pub last_dimension: i32 = 0i32
     /// Previously observed Night Vision presence.
     pub last_night_vision: bool = false
+    /// Previously observed Darkness presence.
+    pub last_darkness: bool = false
     /// Previously observed Conduit Power presence.
     pub last_conduit_power: bool = false
     /// Previously observed sky darkness factor.
@@ -1208,6 +1210,7 @@ priv fn snapshot_lightmap(mut cache: LightmapCache, s: LightmapSample) {
     cache.last_gamma = s.gamma
     cache.last_dimension = s.dimension_id
     cache.last_night_vision = s.has_night_vision
+    cache.last_darkness = s.has_darkness
     cache.last_conduit_power = s.has_conduit_power
     cache.previous_sky_darkness = s.sky_darkness
 }
@@ -1221,6 +1224,7 @@ priv fn is_lightmap_local_dirty(mut st: BadOptState, cfg: BadOptConfig, s: Light
         || (s.has_night_vision
             && s.night_vision_duration_ticks >= 0i32
             && s.night_vision_duration_ticks <= NIGHT_VISION_FLICKER_TICKS)
+        || (st.lightmap.last_darkness != s.has_darkness)
         || s.has_darkness
         || (st.lightmap.last_conduit_power != s.has_conduit_power)
         || (st.lightmap.last_dimension != s.dimension_id)
