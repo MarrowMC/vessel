@@ -20,6 +20,7 @@ import com.marrow.hostcore.VesselMmdl2Exporter.VariantSpec;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.invoke.MethodHandles;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -1691,9 +1692,19 @@ public final class VesselMmdl2ExporterTest {
         }
         shaper.put(sFullCap, new SynMultiPartModel(groups8));
 
+        // 8: Exact half-tie [600, 1100] x [1100, 1200] x [1, 2]: (600,1100,2) and (1100,1200,1)
+        //    both weigh 1,320,000 (exact half of 2,640,000) and must both round to 32768.
+        SynState sHalfTie = new SynState(
+            "mp_half_tie", false, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+        shaper.put(sHalfTie, new SynMultiPartModel(Arrays.<Object>asList(
+            new SynPair(always, new SynWeightedModel(Arrays.asList(new SynWrapper(m0, 600), new SynWrapper(m1, 1100)))),
+            new SynPair(always, new SynWeightedModel(Arrays.asList(new SynWrapper(m2, 1100), new SynWrapper(m3, 1200)))),
+            new SynPair(always, new SynWeightedModel(Arrays.asList(new SynWrapper(m0, 1), new SynWrapper(m1, 2))))
+        )));
+
         HostDiagRing diag = new HostDiagRing(64, 0L);
         List<SynState> states = Arrays.asList(
-            sOverflow32, sSmall, sBoundary, sOver, sExtreme, sThreeToOne, sEqual, sFullCap);
+            sOverflow32, sSmall, sBoundary, sOver, sExtreme, sThreeToOne, sEqual, sFullCap, sHalfTie);
         ReflectiveModelExportSource src = ReflectiveModelExportSource.forModern(
             st, VesselMmdl2ExporterTest.class.getClassLoader(), MethodHandles.publicLookup(),
             shaper, states, Collections.emptyList(), null, null, diag);
@@ -1795,6 +1806,26 @@ public final class VesselMmdl2ExporterTest {
         checkEq(32768, ReflectiveModelExportSource.quantizeNormalizedWeight(0.5, 1.0), "quantize 0.5/1.0 -> 32768");
         checkEq(65535, ReflectiveModelExportSource.quantizeNormalizedWeight(Double.MAX_VALUE, Double.MIN_VALUE),
             "quantize weight >= maxWeight without overflow -> 65535");
+
+        // Verify [600, 1100] x [1100, 1200] x [1, 2] half-tie symmetry.
+        StateEntry e8 = img.state(8);
+        checkEq(8, e8.variantCount(), "[600,1100]x[1100,1200]x[1,2] produces 8 combinations");
+        int wTieA = img.variant((int) e8.firstVariant() + 1).weight(); // 600 * 1100 * 2 = 1,320,000
+        int wTieB = img.variant((int) e8.firstVariant() + 6).weight(); // 1100 * 1200 * 1 = 1,320,000
+        int wTieMax = img.variant((int) e8.firstVariant() + 7).weight(); // 1100 * 1200 * 2 = 2,640,000
+        checkEq(32768, wTieA, "(600,1100,2) exact half-tie rounds to 32768");
+        checkEq(32768, wTieB, "(1100,1200,1) exact half-tie rounds to 32768");
+        checkEq(65535, wTieMax, "(1100,1200,2) max product maps to 65535");
+
+        // Verify BigInteger exact half-tie resolver for below, equal, and above half.
+        BigInteger denom = new BigInteger("264000000000000000000");
+        BigInteger half = new BigInteger("132000000000000000000");
+        checkEq(32767, ReflectiveModelExportSource.resolveExactHalfTie(half.subtract(BigInteger.ONE), denom, 32767L),
+            "resolveExactHalfTie strictly below half -> 32767");
+        checkEq(32768, ReflectiveModelExportSource.resolveExactHalfTie(half, denom, 32767L),
+            "resolveExactHalfTie exact half -> 32768");
+        checkEq(32768, ReflectiveModelExportSource.resolveExactHalfTie(half.add(BigInteger.ONE), denom, 32767L),
+            "resolveExactHalfTie strictly above half -> 32768");
     }
 
     private static void testReflectiveModernErrorReporting() throws IOException {

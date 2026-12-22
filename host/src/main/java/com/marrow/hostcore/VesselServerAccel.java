@@ -495,6 +495,7 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
         private final int[] blockStates;
         private final boolean[] redstoneLockedFlags;
         private final long[] sleepStartTicks;
+        private final long[] lastObservedTicks;
 
         private boolean enabled = true;
         long skips;
@@ -534,6 +535,7 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
             this.blockStates = new int[maxEntries];
             this.redstoneLockedFlags = new boolean[maxEntries];
             this.sleepStartTicks = new long[maxEntries];
+            this.lastObservedTicks = new long[maxEntries];
         }
 
         /** Returns the configured maximum entry count. */
@@ -620,6 +622,7 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
                 long start = sleepStartTicks[e];
                 long elapsed = currentTick - start;
                 boolean matches = currentTick >= start
+                    && currentTick >= lastObservedTicks[e]
                     && elapsed >= 0L
                     && elapsed < maxSleepTicks
                     && sourceRevs[e] == sourceRev
@@ -628,11 +631,12 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
                     && blockStates[e] == blockState
                     && redstoneLockedFlags[e] == redstoneLocked;
                 if (!matches) {
-                    // Remove immediately to prevent stale A -> B -> A false hits.
+                    // Remove immediately on mismatch, expiry, or clock regression (prevents A -> B -> A).
                     index.remove(e);
                     runs++;
                     return false;
                 }
+                lastObservedTicks[e] = currentTick;
                 index.moveToHead(e);
                 skips++;
                 return true;
@@ -881,6 +885,7 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
             blockStates[e] = blockState;
             redstoneLockedFlags[e] = redstoneLocked;
             sleepStartTicks[e] = currentTick;
+            lastObservedTicks[e] = currentTick;
         }
 
         private int findUnlocked(int dim, int x, int y, int z, int hash) {
@@ -1004,6 +1009,7 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
         private final Object[] values;
 
         private boolean enabled = true;
+        private long reloadGeneration = 0L;
         long hits;
         long misses;
         long evictions;
@@ -1076,6 +1082,16 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
         public long evictions() {
             synchronized (lock) {
                 return evictions;
+            }
+        }
+
+        /**
+         * Returns the monotonic reload generation incremented by {@link #onResourceReload()},
+         * {@link #onDatapackReload()}, {@link #clear()}, and disabling the cache.
+         */
+        public long reloadGeneration() {
+            synchronized (lock) {
+                return reloadGeneration;
             }
         }
 
@@ -1173,12 +1189,73 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
             int exactKeyLen,
             Object recipeOrNull
         ) {
+            return putInternal(
+                recipeTypeId, width, height, ingredientKeyHash, exactKey, exactKeyOffset, exactKeyLen,
+                recipeOrNull, false, 0L
+            );
+        }
+
+        /**
+         * Inserts or updates a cached recipe for {@code exactKey[0 .. exactKeyLen)} only if
+         * {@link #reloadGeneration()} still equals {@code expectedGeneration} under the cache lock.
+         */
+        public boolean putIfGeneration(
+            int recipeTypeId,
+            int width,
+            int height,
+            long ingredientKeyHash,
+            long[] exactKey,
+            int exactKeyLen,
+            Object recipeOrNull,
+            long expectedGeneration
+        ) {
+            return putIfGeneration(
+                recipeTypeId, width, height, ingredientKeyHash, exactKey, 0, exactKeyLen,
+                recipeOrNull, expectedGeneration
+            );
+        }
+
+        /**
+         * Inserts or updates a cached recipe for
+         * {@code exactKey[exactKeyOffset .. exactKeyOffset + exactKeyLen)} only if
+         * {@link #reloadGeneration()} still equals {@code expectedGeneration} under the cache lock.
+         * Returns {@code false} if disabled, invalid, or rejected due to a concurrent reload/clear.
+         */
+        public boolean putIfGeneration(
+            int recipeTypeId,
+            int width,
+            int height,
+            long ingredientKeyHash,
+            long[] exactKey,
+            int exactKeyOffset,
+            int exactKeyLen,
+            Object recipeOrNull,
+            long expectedGeneration
+        ) {
+            return putInternal(
+                recipeTypeId, width, height, ingredientKeyHash, exactKey, exactKeyOffset, exactKeyLen,
+                recipeOrNull, true, expectedGeneration
+            );
+        }
+
+        private boolean putInternal(
+            int recipeTypeId,
+            int width,
+            int height,
+            long ingredientKeyHash,
+            long[] exactKey,
+            int exactKeyOffset,
+            int exactKeyLen,
+            Object recipeOrNull,
+            boolean checkGeneration,
+            long expectedGeneration
+        ) {
             if (!isValidKey(width, height, exactKey, exactKeyOffset, exactKeyLen)) {
                 return false;
             }
             Object stored = recipeOrNull == null ? NO_MATCH : recipeOrNull;
             synchronized (lock) {
-                if (!enabled) {
+                if (!enabled || (checkGeneration && reloadGeneration != expectedGeneration)) {
                     return false;
                 }
                 int hash = hashRecipeKey(recipeTypeId, width, height, ingredientKeyHash, exactKeyLen);
@@ -1252,6 +1329,7 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
         }
 
         private void clearUnlocked() {
+            reloadGeneration++;
             for (int e = index.lruHead; e != EMPTY; e = index.lruNext[e]) {
                 exactKeys[e] = null;
                 values[e] = null;
@@ -1339,6 +1417,7 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
         private final int[] entityIds;
         private final int[] goalIds;
         private final long[] nextEligibleTicks;
+        private final long[] lastObservedTicks;
 
         private boolean enabled = true;
         long skips;
@@ -1357,6 +1436,7 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
             this.entityIds = new int[maxEntries];
             this.goalIds = new int[maxEntries];
             this.nextEligibleTicks = new long[maxEntries];
+            this.lastObservedTicks = new long[maxEntries];
         }
 
         /**
@@ -1447,11 +1527,12 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
                     runs++;
                     return true;
                 }
-                if (currentTick >= nextEligibleTicks[e]) {
+                if (currentTick < lastObservedTicks[e] || currentTick >= nextEligibleTicks[e]) {
                     index.remove(e);
                     runs++;
                     return true;
                 }
+                lastObservedTicks[e] = currentTick;
                 index.moveToHead(e);
                 skips++;
                 return false;
@@ -1495,7 +1576,8 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
                 }
                 int e = findUnlocked(entityId, sensorOrGoalId, hashPair(entityId, sensorOrGoalId));
                 if (e != EMPTY) {
-                    if (currentTick < nextEligibleTicks[e]) {
+                    if (currentTick >= lastObservedTicks[e] && currentTick < nextEligibleTicks[e]) {
+                        lastObservedTicks[e] = currentTick;
                         index.moveToHead(e);
                         skips++;
                         return false;
@@ -1581,6 +1663,7 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
                 }
                 if (entityIds[e] == entityId && goalIds[e] == sensorOrGoalId) {
                     nextEligibleTicks[e] = nextEligible;
+                    lastObservedTicks[e] = currentTick;
                     index.moveToHead(e);
                     return true;
                 }
@@ -1595,6 +1678,7 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
             entityIds[e] = entityId;
             goalIds[e] = sensorOrGoalId;
             nextEligibleTicks[e] = nextEligible;
+            lastObservedTicks[e] = currentTick;
             index.insert(e, slot, hash);
             return true;
         }
@@ -1707,9 +1791,10 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
         }
 
         /**
-         * Explicitly registers an empty tracked section (for example after loading a chunk with no
-         * entities in that section). Returns {@code true} if newly registered, {@code false} if
-         * already tracked or disabled.
+         * Explicitly registers a confirmed-empty tracked section (for example after loading a chunk
+         * with no entities in that section), or promotes an unknown-membership entry to confirmed
+         * empty. Returns {@code true} if newly tracked (or promoted from unknown), {@code false} if
+         * membership was already tracked or disabled.
          */
         public boolean markSectionTracked(int dim, int sx, int sy, int sz) {
             synchronized (lock) {
@@ -1719,18 +1804,99 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
                 int hash = hashCoord4(dim, sx, sy, sz);
                 int e = findUnlocked(dim, sx, sy, sz, hash);
                 if (e != EMPTY) {
+                    if (counts[e] == UNKNOWN_SECTION_COUNT) {
+                        counts[e] = 0;
+                        entityArrays[e] = EMPTY_INTS;
+                        generations[e] = nextGenUnlocked();
+                        index.moveToHead(e);
+                        return true;
+                    }
                     index.moveToHead(e);
                     return false;
                 }
-                createSectionUnlocked(dim, sx, sy, sz, hash);
+                createSectionUnlocked(dim, sx, sy, sz, hash, 0);
                 return true;
             }
         }
 
         /**
-         * Adds {@code entityId} to section {@code (dim, sx, sy, sz)}, creating the section entry if
-         * untracked and bumping its generation counter. Duplicate adds are ignored and return
-         * {@code false}.
+         * Replaces section {@code (dim, sx, sy, sz)} with a complete snapshot of {@code entityIds}
+         * (deduplicated; {@code null} or empty marks the section tracked and empty) and bumps its
+         * generation counter.
+         */
+        public void setSectionSnapshot(int dim, int sx, int sy, int sz, int[] entityIds) {
+            if (entityIds == null) {
+                setSectionSnapshot(dim, sx, sy, sz, EMPTY_INTS, 0, 0);
+                return;
+            }
+            setSectionSnapshot(dim, sx, sy, sz, entityIds, 0, entityIds.length);
+        }
+
+        /**
+         * Replaces section {@code (dim, sx, sy, sz)} with a complete deduplicated snapshot of
+         * {@code entityIds[0 .. length)} and bumps its generation counter.
+         */
+        public void setSectionSnapshot(int dim, int sx, int sy, int sz, int[] entityIds, int length) {
+            setSectionSnapshot(dim, sx, sy, sz, entityIds, 0, length);
+        }
+
+        /**
+         * Replaces section {@code (dim, sx, sy, sz)} with a complete deduplicated snapshot of
+         * {@code entityIds[offset .. offset + length)} and bumps its generation counter.
+         */
+        public void setSectionSnapshot(
+            int dim,
+            int sx,
+            int sy,
+            int sz,
+            int[] entityIds,
+            int offset,
+            int length
+        ) {
+            if (length < 0 || offset < 0 || (length > 0 && (entityIds == null || offset > entityIds.length - length))) {
+                throw new IndexOutOfBoundsException("offset=" + offset + ", length=" + length);
+            }
+            int[] uniqueIds;
+            int uniqueCount;
+            if (length == 0) {
+                uniqueIds = EMPTY_INTS;
+                uniqueCount = 0;
+            } else {
+                int[] copy = Arrays.copyOfRange(entityIds, offset, offset + length);
+                Arrays.sort(copy);
+                int w = 1;
+                for (int r = 1; r < copy.length; r++) {
+                    if (copy[r] != copy[w - 1]) {
+                        copy[w++] = copy[r];
+                    }
+                }
+                uniqueIds = w == copy.length ? copy : Arrays.copyOf(copy, w);
+                uniqueCount = w;
+            }
+            synchronized (lock) {
+                if (!enabled) {
+                    return;
+                }
+                int hash = hashCoord4(dim, sx, sy, sz);
+                int e = findUnlocked(dim, sx, sy, sz, hash);
+                if (e == EMPTY) {
+                    e = createSectionUnlocked(dim, sx, sy, sz, hash, uniqueCount);
+                    entityArrays[e] = uniqueIds;
+                } else {
+                    counts[e] = uniqueCount;
+                    entityArrays[e] = uniqueIds;
+                    generations[e] = nextGenUnlocked();
+                    index.moveToHead(e);
+                }
+            }
+        }
+
+        /**
+         * Adds {@code entityId} to section {@code (dim, sx, sy, sz)} and bumps its generation
+         * counter. When the section is untracked or evicted, records an unknown-membership entry
+         * ({@link #UNKNOWN_SECTION_COUNT}) so {@link #pickupEpoch} advances without silently
+         * promoting membership to tracked, and returns {@code false}. Duplicate adds in a tracked
+         * section are ignored and return {@code false}.
          */
         public boolean addEntity(int dim, int sx, int sy, int sz, int entityId) {
             synchronized (lock) {
@@ -1743,7 +1909,9 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
 
         /**
          * Removes {@code entityId} from section {@code (dim, sx, sy, sz)} and bumps its generation
-         * counter. Keeps the section tracked with count {@code 0} when the last entity leaves.
+         * counter. Keeps a tracked section at count {@code 0} when the last entity leaves. When
+         * the section is untracked or evicted, keeps membership as {@link #UNKNOWN_SECTION_COUNT}
+         * while advancing {@link #pickupEpoch}, and returns {@code false}.
          */
         public boolean removeEntity(int dim, int sx, int sy, int sz, int entityId) {
             synchronized (lock) {
@@ -1791,20 +1959,20 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
                 if (fromDim == toDim && fromSx == toSx && fromSy == toSy && fromSz == toSz) {
                     int hash = hashCoord4(fromDim, fromSx, fromSy, fromSz);
                     int e = findUnlocked(fromDim, fromSx, fromSy, fromSz, hash);
-                    if (e != EMPTY) {
-                        if (indexOf(entityArrays[e], counts[e], entityId) >= 0) {
-                            generations[e] = nextGenUnlocked();
-                            index.moveToHead(e);
-                            return true;
-                        }
-                        appendEntityUnlocked(e, entityId);
+                    if (e == EMPTY) {
+                        createSectionUnlocked(fromDim, fromSx, fromSy, fromSz, hash, UNKNOWN_SECTION_COUNT);
+                        return true;
+                    }
+                    if (counts[e] == UNKNOWN_SECTION_COUNT) {
                         generations[e] = nextGenUnlocked();
                         index.moveToHead(e);
                         return true;
                     }
-                    int created = createSectionUnlocked(fromDim, fromSx, fromSy, fromSz, hash);
-                    appendEntityUnlocked(created, entityId);
-                    generations[created] = nextGenUnlocked();
+                    if (indexOf(entityArrays[e], counts[e], entityId) < 0) {
+                        appendEntityUnlocked(e, entityId);
+                    }
+                    generations[e] = nextGenUnlocked();
+                    index.moveToHead(e);
                     return true;
                 }
                 removeEntityUnlocked(fromDim, fromSx, fromSy, fromSz, entityId);
@@ -1988,14 +2156,20 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
             int hash = hashCoord4(dim, sx, sy, sz);
             int e = findUnlocked(dim, sx, sy, sz, hash);
             if (e == EMPTY) {
-                e = createSectionUnlocked(dim, sx, sy, sz, hash);
-            } else {
-                if (indexOf(entityArrays[e], counts[e], entityId) >= 0) {
-                    index.moveToHead(e);
-                    return false;
-                }
-                index.moveToHead(e);
+                createSectionUnlocked(dim, sx, sy, sz, hash, UNKNOWN_SECTION_COUNT);
+                return false;
             }
+            int cnt = counts[e];
+            if (cnt == UNKNOWN_SECTION_COUNT) {
+                generations[e] = nextGenUnlocked();
+                index.moveToHead(e);
+                return false;
+            }
+            if (indexOf(entityArrays[e], cnt, entityId) >= 0) {
+                index.moveToHead(e);
+                return false;
+            }
+            index.moveToHead(e);
             appendEntityUnlocked(e, entityId);
             generations[e] = nextGenUnlocked();
             return true;
@@ -2005,9 +2179,15 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
             int hash = hashCoord4(dim, sx, sy, sz);
             int e = findUnlocked(dim, sx, sy, sz, hash);
             if (e == EMPTY) {
+                createSectionUnlocked(dim, sx, sy, sz, hash, UNKNOWN_SECTION_COUNT);
                 return false;
             }
             int cnt = counts[e];
+            if (cnt == UNKNOWN_SECTION_COUNT) {
+                generations[e] = nextGenUnlocked();
+                index.moveToHead(e);
+                return false;
+            }
             int[] arr = entityArrays[e];
             int pos = indexOf(arr, cnt, entityId);
             if (pos < 0) {
@@ -2028,7 +2208,7 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
             return true;
         }
 
-        private int createSectionUnlocked(int dim, int sx, int sy, int sz, int hash) {
+        private int createSectionUnlocked(int dim, int sx, int sy, int sz, int hash, int initialCount) {
             if (index.size == index.maxEntries) {
                 int victim = index.lruTail;
                 entityArrays[victim] = null;
@@ -2043,7 +2223,7 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
             sxs[e] = sx;
             sys[e] = sy;
             szs[e] = sz;
-            counts[e] = 0;
+            counts[e] = initialCount;
             entityArrays[e] = EMPTY_INTS;
             generations[e] = nextGenUnlocked();
             index.insert(e, slot, hash);

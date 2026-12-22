@@ -218,6 +218,28 @@ public final class VesselServerAccelTest {
         check(!cache.canSkipHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, 199L), "rollback wakes");
         checkEq(0, cache.size(), "rollback removed entry");
 
+        // Clock rollback inside [start, start + maxSleepTicks) after a later hit also wakes and removes,
+        // while normal forward hits preserve the original sleepStartTick for elapsed-time checks.
+        cache.recordHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, true, 100L);
+        check(cache.canSkipHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, 170L), "hit at 170 skips");
+        check(!cache.canSkipHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, 110L),
+            "mid-window rollback 170 -> 110 wakes hopper");
+        checkEq(0, cache.size(), "mid-window rollback removed entry");
+        check(!cache.canSkipHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, 171L),
+            "removed hopper stays awake after rollback");
+
+        cache.recordHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, true, 100L);
+        check(cache.canSkipHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, 170L), "forward hit at 170");
+        check(cache.canSkipHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, 179L), "elapsed 79 still skips");
+        check(!cache.canSkipHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, 180L),
+            "sleepStartTick stayed 100 (elapsed 80 wakes despite hit at 170)");
+
+        // Wrap from Long.MAX_VALUE to Long.MIN_VALUE expires immediately.
+        cache.recordHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, true, Long.MAX_VALUE - 5L);
+        check(cache.canSkipHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, Long.MAX_VALUE - 1L), "near-max skips");
+        check(!cache.canSkipHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, Long.MIN_VALUE), "wrap wakes hopper");
+        checkEq(0, cache.size(), "wrap removed hopper entry");
+
         // Signed subtraction overflow guard.
         cache.recordHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, true, Long.MIN_VALUE);
         check(!cache.canSkipHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, Long.MAX_VALUE), "tick diff overflow wakes");
@@ -349,17 +371,39 @@ public final class VesselServerAccelTest {
         check(cache.get(1, 1, 1, 1L, keys[0], 1) == recipes[0], "0 retained");
         check(cache.get(1, 1, 1, 5L, keys[4], 1) == recipes[4], "4 retained");
 
+        long g0 = cache.reloadGeneration();
+        checkEq(0L, g0, "initial reloadGeneration is 0");
         cache.onResourceReload();
+        checkEq(g0 + 1L, cache.reloadGeneration(), "onResourceReload increments reloadGeneration");
         checkEq(0, cache.size(), "onResourceReload clears");
         check(cache.get(1, 1, 1, 1L, keys[0], 1) == null, "0 gone after resource reload");
 
-        cache.put(1, 1, 1, 1L, keys[0], 1, recipes[0]);
-        cache.onDatapackReload();
-        checkEq(0, cache.size(), "onDatapackReload clears");
+        // Stale putIfGeneration from before reload is rejected (both recipe and NO_MATCH).
+        check(!cache.putIfGeneration(1, 1, 1, 1L, keys[0], 1, recipes[0], g0),
+            "stale putIfGeneration rejected after onResourceReload");
+        check(!cache.putIfGeneration(1, 1, 1, 2L, keys[1], 0, 1, null, g0),
+            "stale NO_MATCH putIfGeneration rejected after onResourceReload");
+        checkEq(0, cache.size(), "rejected stale puts leave cache empty");
 
+        // Matching generation succeeds.
+        long g1 = cache.reloadGeneration();
+        check(cache.putIfGeneration(1, 1, 1, 1L, keys[0], 1, recipes[0], g1),
+            "matching putIfGeneration succeeds");
+        check(cache.get(1, 1, 1, 1L, keys[0], 1) == recipes[0], "putIfGeneration value cached");
+
+        cache.onDatapackReload();
+        checkEq(g1 + 1L, cache.reloadGeneration(), "onDatapackReload increments reloadGeneration");
+        checkEq(0, cache.size(), "onDatapackReload clears");
+        check(!cache.putIfGeneration(1, 1, 1, 1L, keys[0], 1, recipes[0], g1),
+            "stale putIfGeneration rejected after onDatapackReload");
+
+        long g2 = cache.reloadGeneration();
         cache.put(1, 1, 1, 1L, keys[0], 1, recipes[0]);
         cache.clear();
+        checkEq(g2 + 1L, cache.reloadGeneration(), "clear increments reloadGeneration");
         checkEq(0, cache.size(), "clear empties");
+        check(!cache.putIfGeneration(1, 1, 1, 1L, keys[0], 1, recipes[0], g2),
+            "stale putIfGeneration rejected after clear");
     }
 
     private static void testRecipeCacheInvalidInputsFailOpen() {
@@ -433,6 +477,27 @@ public final class VesselServerAccelTest {
         // Extreme negative currentTick + Long.MAX_VALUE cooldown.
         check(table.setCooldown(1, 3, -100L, Long.MAX_VALUE), "negative tick + max cooldown");
         checkEq(Long.MAX_VALUE - 100L, table.nextEligibleTick(1, 3), "exact non-overflow sum");
+
+        // Clock wrap from Long.MAX_VALUE - 1 to Long.MIN_VALUE expires and runs in shouldRunGoal & tryStartGoal.
+        check(table.setCooldown(2, 1, Long.MAX_VALUE - 1L, 2L), "arm near Long.MAX_VALUE");
+        checkEq(Long.MAX_VALUE, table.nextEligibleTick(2, 1), "saturated to Long.MAX_VALUE");
+        check(table.shouldRunGoal(2, 1, Long.MIN_VALUE), "shouldRunGoal wraps to Long.MIN_VALUE and runs");
+        checkEq(GoalCooldownTable.NO_COOLDOWN, table.nextEligibleTick(2, 1), "wrapped entry removed");
+
+        check(table.setCooldown(2, 2, Long.MAX_VALUE - 1L, 2L), "arm near Long.MAX_VALUE for tryStartGoal");
+        check(table.tryStartGoal(2, 2, Long.MIN_VALUE, 5L), "tryStartGoal wraps to Long.MIN_VALUE and runs");
+        checkEq(Long.MIN_VALUE + 5L, table.nextEligibleTick(2, 2), "tryStartGoal re-armed at Long.MIN_VALUE + 5");
+
+        // Mid-cooldown clock rollback after a forward observation also expires and runs.
+        check(table.setCooldown(3, 1, 100L, 50L), "arm 100..150");
+        check(!table.shouldRunGoal(3, 1, 120L), "skip at 120 updates lastObservedTick");
+        check(table.shouldRunGoal(3, 1, 110L), "rollback 120 -> 110 runs");
+        check(table.shouldRunGoal(3, 1, 125L), "removed entry stays eligible at 125");
+
+        check(table.setCooldown(3, 2, 100L, 50L), "arm 100..150 for tryStartGoal");
+        check(!table.tryStartGoal(3, 2, 120L, 10L), "tryStartGoal skips at 120");
+        check(table.tryStartGoal(3, 2, 115L, 10L), "tryStartGoal rollback 120 -> 115 runs");
+        checkEq(125L, table.nextEligibleTick(3, 2), "tryStartGoal re-armed to 125");
     }
 
     private static void testGoalCooldownRemoveUnloadAndEviction() {
@@ -468,9 +533,29 @@ public final class VesselServerAccelTest {
         checkEq(0L, bucket.sectionGeneration(0, 0, 4, 0), "unknown section gen=0");
         check(bucket.hasAnyEntity(0, 0, 4, 0), "unknown section fails open true");
 
+        // Incremental add/remove on an untracked section keeps membership unknown (-1 / hasAnyEntity true)
+        // while bumping pickupEpoch so hoppers still wake up.
+        check(!bucket.addEntity(0, 0, 4, 0, 99), "add on untracked returns false");
+        long epUnknown1 = bucket.pickupEpoch(0, 0, 64, 0);
+        check(epUnknown1 != 0L, "add on untracked bumps pickupEpoch");
+        checkEq(-1, bucket.sectionEntityCount(0, 0, 4, 0), "untracked add keeps count=-1");
+        check(bucket.hasAnyEntity(0, 0, 4, 0), "untracked add keeps hasAnyEntity=true");
+        checkEq(-1, bucket.copyEntities(0, 0, 4, 0, new int[4]), "untracked copyEntities returns -1");
+
+        check(!bucket.removeEntity(0, 0, 4, 0, 99), "remove on untracked returns false");
+        long epUnknown2 = bucket.pickupEpoch(0, 0, 64, 0);
+        check(epUnknown2 != epUnknown1 && epUnknown2 != 0L, "remove on untracked bumps pickupEpoch");
+        checkEq(-1, bucket.sectionEntityCount(0, 0, 4, 0), "untracked remove keeps count=-1 (never drops to 0)");
+        check(bucket.hasAnyEntity(0, 0, 4, 0), "untracked remove keeps hasAnyEntity=true");
+
+        // Confirming empty via markSectionTracked promotes unknown section to tracked empty (count=0).
+        check(bucket.markSectionTracked(0, 0, 4, 0), "markSectionTracked promotes unknown to tracked empty");
+        checkEq(0, bucket.sectionEntityCount(0, 0, 4, 0), "promoted empty count=0");
+        check(!bucket.hasAnyEntity(0, 0, 4, 0), "promoted empty hasAnyEntity=false");
+
         check(bucket.addEntity(0, 0, 4, 0, 101), "add 101");
         long g1 = bucket.sectionGeneration(0, 0, 4, 0);
-        check(g1 != 0L, "gen non-zero after add");
+        check(g1 != 0L && g1 != epUnknown2, "gen non-zero and distinct after add");
         checkEq(1, bucket.sectionEntityCount(0, 0, 4, 0), "count=1");
         check(bucket.hasAnyEntity(0, 0, 4, 0), "hasAnyEntity true");
 
@@ -487,7 +572,7 @@ public final class VesselServerAccelTest {
         check(!bucket.hasAnyEntity(0, 0, 4, 0), "tracked empty hasAnyEntity=false");
         check(!bucket.removeEntity(0, 0, 4, 0, 101), "double remove returns false");
 
-        // Explicit markSectionTracked.
+        // Explicit markSectionTracked on brand-new section and already-tracked section.
         check(bucket.markSectionTracked(0, 1, 2, 3), "mark empty section tracked");
         check(!bucket.markSectionTracked(0, 1, 2, 3), "re-mark returns false");
         checkEq(0, bucket.sectionEntityCount(0, 1, 2, 3), "marked empty count=0");
@@ -501,21 +586,57 @@ public final class VesselServerAccelTest {
         check(g4 != g3, "same-section move bumps gen");
         checkEq(1, bucket.sectionEntityCount(0, 0, 4, 0), "count remains 1");
 
-        // Move across sections updates both and bumps both generations.
+        // Move across tracked sections updates both and bumps both generations.
+        bucket.markSectionTracked(0, 0, 5, 0);
         check(bucket.moveEntity(0, 0, 4, 0, 0, 5, 0, 202), "cross-section move");
         checkEq(0, bucket.sectionEntityCount(0, 0, 4, 0), "source tracked empty=0");
         checkEq(1, bucket.sectionEntityCount(0, 0, 5, 0), "dest count=1");
         check(bucket.sectionGeneration(0, 0, 4, 0) != g4, "source gen bumped");
         check(bucket.sectionGeneration(0, 0, 5, 0) != 0L, "dest gen non-zero");
 
-        // Cross-dimension move.
-        check(bucket.moveEntity(0, 0, 5, 0, -1, 0, 5, 0, 202), "cross-dim move");
+        // Cross-dimension move into untracked section keeps destination unknown (-1) while clearing tracked source.
+        check(bucket.moveEntity(0, 0, 5, 0, -1, 0, 5, 0, 202), "cross-dim move to untracked");
         checkEq(0, bucket.sectionEntityCount(0, 0, 5, 0), "old dim empty=0");
-        checkEq(1, bucket.sectionEntityCount(-1, 0, 5, 0), "new dim count=1");
+        checkEq(-1, bucket.sectionEntityCount(-1, 0, 5, 0), "untracked new dim stays -1");
+        check(bucket.hasAnyEntity(-1, 0, 5, 0), "untracked new dim fails open true");
+
+        // Cross-dimension move into tracked section.
+        bucket.markSectionTracked(-1, 0, 6, 0);
+        bucket.setSectionSnapshot(-1, 0, 5, 0, new int[] { 202, 202 });
+        checkEq(1, bucket.sectionEntityCount(-1, 0, 5, 0), "snapshot deduplicates ids");
+        check(bucket.moveEntity(-1, 0, 5, 0, -1, 0, 6, 0, 202), "cross-section move to tracked");
+        checkEq(0, bucket.sectionEntityCount(-1, 0, 5, 0), "old section empty=0");
+        checkEq(1, bucket.sectionEntityCount(-1, 0, 6, 0), "tracked dest count=1");
+
+        // Eviction + add/remove regression with capacity 1: entity 1 in A must never be lost to count=0.
+        EntitySectionBucket cap1 = new EntitySectionBucket(1);
+        cap1.setSectionSnapshot(0, 0, 0, 0, new int[] { 1 });
+        checkEq(1, cap1.sectionEntityCount(0, 0, 0, 0), "cap1 A has entity 1");
+        cap1.markSectionTracked(0, 1, 0, 0); // evicts A
+        checkEq(-1, cap1.sectionEntityCount(0, 0, 0, 0), "cap1 evicted A is unknown -1");
+        cap1.addEntity(0, 0, 0, 0, 2);
+        long epA1 = cap1.pickupEpoch(0, 0, 0, 0);
+        check(epA1 != 0L, "cap1 add 2 to evicted A bumps pickupEpoch");
+        checkEq(-1, cap1.sectionEntityCount(0, 0, 0, 0), "cap1 A stays -1 after add 2");
+        cap1.removeEntity(0, 0, 0, 0, 2);
+        long epA2 = cap1.pickupEpoch(0, 0, 0, 0);
+        check(epA2 != epA1 && epA2 != 0L, "cap1 remove 2 from evicted A bumps pickupEpoch");
+        checkEq(-1, cap1.sectionEntityCount(0, 0, 0, 0), "cap1 A stays -1 after remove 2 (entity 1 not lost)");
+        check(cap1.hasAnyEntity(0, 0, 0, 0), "cap1 A fails open true after add+remove 2");
+        cap1.setSectionSnapshot(0, 0, 0, 0, new int[] { 1 });
+        checkEq(1, cap1.sectionEntityCount(0, 0, 0, 0), "cap1 A restored via setSectionSnapshot");
+        check(cap1.removeEntity(0, 0, 0, 0, 1), "cap1 remove 1 after snapshot");
+        checkEq(0, cap1.sectionEntityCount(0, 0, 0, 0), "cap1 A count=0 after snapshot + remove 1");
+        check(!cap1.hasAnyEntity(0, 0, 0, 0), "cap1 A hasAnyEntity=false after confirmed empty");
+        cap1.setSectionSnapshot(0, 0, 0, 0, new int[] { 9, 10, 11 }, 1, 2);
+        checkEq(2, cap1.sectionEntityCount(0, 0, 0, 0), "snapshot slice sets count=2");
+        cap1.setSectionSnapshot(0, 0, 0, 0, null);
+        checkEq(0, cap1.sectionEntityCount(0, 0, 0, 0), "null snapshot sets count=0");
     }
 
     private static void testEntitySectionBucketGrowthShrinkAndCopy() {
         EntitySectionBucket bucket = new EntitySectionBucket(16);
+        bucket.markSectionTracked(0, 0, 0, 0);
         for (int i = 0; i < 120; i++) {
             check(bucket.addEntity(0, 0, 0, 0, 1000 + i), "add bulk " + i);
         }

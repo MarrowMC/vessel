@@ -14,8 +14,11 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
@@ -39,6 +42,7 @@ public final class VesselPerfBenchTest {
         testInternerConcurrent8ThreadsStress();
         testInternerConcurrentReloadRace();
         testInternerReentrantEqualsOnWorldUnload();
+        testInternerCrossStripeEqualsShutdownNoDeadlock();
 
         testRenderKeyPackUnpack();
         testBatcher1000GlyphsCollapseToOne();
@@ -477,17 +481,23 @@ public final class VesselPerfBenchTest {
 
     private static final class CollidingEqualsKey {
         final int id;
+        final int hash;
         final Runnable onEquals;
         int equalsCalls;
 
         CollidingEqualsKey(int id, Runnable onEquals) {
+            this(id, 42, onEquals);
+        }
+
+        CollidingEqualsKey(int id, int hash, Runnable onEquals) {
             this.id = id;
+            this.hash = hash;
             this.onEquals = onEquals;
         }
 
         @Override
         public int hashCode() {
-            return 42;
+            return hash;
         }
 
         @Override
@@ -595,6 +605,96 @@ public final class VesselPerfBenchTest {
         check(pRes == pB, "always-mutating equals aborts cleanly and returns input");
         checkEq(1L + (long) spamSeq[0], spam.stats(PoolKind.STATE_ROWS).liveEntries(),
             "live count matches only actually inserted rows");
+    }
+
+    private static void testInternerCrossStripeEqualsShutdownNoDeadlock() throws Exception {
+        final VesselMemoryInterner interner = new VesselMemoryInterner(2, 1024);
+        int hashStripe0 = -1;
+        int hashStripe1 = -1;
+        for (int h = 0; h < 1024 && (hashStripe0 < 0 || hashStripe1 < 0); h++) {
+            Object[] probe = new Object[] { new CollidingEqualsKey(0, h, null) };
+            int s = interner.stateRowStripeIndex(probe);
+            if (s == 0 && hashStripe0 < 0) {
+                hashStripe0 = h;
+            } else if (s == 1 && hashStripe1 < 0) {
+                hashStripe1 = h;
+            }
+        }
+        check(hashStripe0 >= 0 && hashStripe1 >= 0, "found colliding row hashes for stripes 0 and 1");
+
+        final CyclicBarrier bothInSlowEquals = new CyclicBarrier(2);
+        final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+        final int[] eqCalls = new int[2];
+        final AtomicBoolean[] passedBarrier = new AtomicBoolean[] { new AtomicBoolean(), new AtomicBoolean() };
+
+        final Object[] rowA0 = new Object[] { new CollidingEqualsKey(1, hashStripe0, new Runnable() {
+            @Override
+            public void run() {
+                if (++eqCalls[0] == 2) {
+                    try {
+                        bothInSlowEquals.await(4L, TimeUnit.SECONDS);
+                        passedBarrier[0].set(true);
+                    } catch (InterruptedException | BrokenBarrierException | TimeoutException ex) {
+                        err.compareAndSet(null, ex);
+                        return;
+                    }
+                    interner.onShutdown();
+                }
+            }
+        }) };
+        final Object[] rowA1 = new Object[] { new CollidingEqualsKey(10, hashStripe1, new Runnable() {
+            @Override
+            public void run() {
+                if (++eqCalls[1] == 2) {
+                    try {
+                        bothInSlowEquals.await(4L, TimeUnit.SECONDS);
+                        passedBarrier[1].set(true);
+                    } catch (InterruptedException | BrokenBarrierException | TimeoutException ex) {
+                        err.compareAndSet(null, ex);
+                        return;
+                    }
+                    interner.onShutdown();
+                }
+            }
+        }) };
+        final Object[] rowB0 = new Object[] { new CollidingEqualsKey(2, hashStripe0, null) };
+        final Object[] rowB1 = new Object[] { new CollidingEqualsKey(11, hashStripe1, null) };
+
+        check(interner.internStateRow(rowA0) == rowA0, "stripe 0 seed inserted");
+        check(interner.internStateRow(rowA1) == rowA1, "stripe 1 seed inserted");
+
+        final Object[][] results = new Object[2][];
+        Thread t0 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                results[0] = interner.internStateRow(rowB0);
+            }
+        }, "interner-xstripe-0");
+        Thread t1 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                results[1] = interner.internStateRow(rowB1);
+            }
+        }, "interner-xstripe-1");
+        t0.setDaemon(true);
+        t1.setDaemon(true);
+        t0.start();
+        t1.start();
+        t0.join(5000L);
+        t1.join(5000L);
+
+        check(!t0.isAlive() && !t1.isAlive(), "cross-stripe equals -> onShutdown finished within 5s (no deadlock)");
+        if (err.get() != null) {
+            err.get().printStackTrace(System.err);
+        }
+        check(err.get() == null, "cross-stripe equals -> onShutdown barrier error-free");
+        check(passedBarrier[0].get() && passedBarrier[1].get(),
+            "both threads overlapped in slow-path equals before calling onShutdown");
+        check(results[0] == rowB0, "stripe 0 caller received input untouched after shutdown");
+        check(results[1] == rowB1, "stripe 1 caller received input untouched after shutdown");
+        check(interner.isShutdown(), "interner marked shutdown after cross-stripe shutdown");
+        checkEq(0L, interner.stats(PoolKind.STATE_ROWS).liveEntries(),
+            "live == 0 after cross-stripe equals -> onShutdown");
     }
 
     private static void testRenderKeyPackUnpack() {

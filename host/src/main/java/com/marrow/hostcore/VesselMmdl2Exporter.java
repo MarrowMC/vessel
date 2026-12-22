@@ -6,6 +6,7 @@ import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -239,6 +240,8 @@ public final class VesselMmdl2Exporter {
     private static final float POS_SCALE_F = 4096.0f;
     private static final double U16_MAX_D = 65535.0;
     private static final double INV_U16_D = 1.0 / 65535.0;
+    private static final BigInteger BIG_U16_MAX = BigInteger.valueOf(U16_MAX);
+    private static final double HALF_TIE_EPS = 1.0e-9;
     private static final long U32_MAX = 0xFFFFFFFFL;
     private static final long LCG_MULT = 25214903917L;
     private static final long LCG_ADD = 11L;
@@ -3309,6 +3312,7 @@ public final class VesselMmdl2Exporter {
             boolean exactFitsU16 = true;
             int exactMaxProduct = 1;
             boolean capped = false;
+            List<int[]> keptMultiGroups = null;
             for (int gi = 0; gi < groups.size(); gi++) {
                 List<VariantSpec> group = groups.get(gi);
                 int maxKeep = group.size();
@@ -3317,12 +3321,23 @@ public final class VesselMmdl2Exporter {
                     capped = true;
                     group = topWeightedAlternatives(group, maxKeep);
                 }
+                int groupSize = group.size();
+                int[] groupWeights = groupSize > 1 ? new int[groupSize] : null;
                 int groupMaxW = 1;
-                for (int ai = 0; ai < group.size(); ai++) {
+                for (int ai = 0; ai < groupSize; ai++) {
                     int altW = Math.max(1, group.get(ai).weight());
+                    if (groupWeights != null) {
+                        groupWeights[ai] = altW;
+                    }
                     if (altW > groupMaxW) {
                         groupMaxW = altW;
                     }
+                }
+                if (groupWeights != null) {
+                    if (keptMultiGroups == null) {
+                        keptMultiGroups = new ArrayList<int[]>(8);
+                    }
+                    keptMultiGroups.add(groupWeights);
                 }
                 if (exactFitsU16) {
                     if (exactMaxProduct > U16_MAX / groupMaxW) {
@@ -3378,11 +3393,29 @@ public final class VesselMmdl2Exporter {
                 }
             }
             List<VariantSpec> out = new ArrayList<VariantSpec>(combos.size());
+            BigInteger exactMaxBig = null;
             for (int i = 0; i < combos.size(); i++) {
                 WeightedCombo c = combos.get(i);
-                int w = exactFitsU16
-                    ? clampWeight(c.exactWeight)
-                    : quantizeNormalizedWeight(c.normWeight, maxNorm);
+                int w;
+                if (exactFitsU16) {
+                    w = clampWeight(c.exactWeight);
+                } else {
+                    w = quantizeNormalizedWeight(c.normWeight, maxNorm);
+                    if (keptMultiGroups != null
+                            && maxNorm > 0.0 && Double.isFinite(maxNorm)
+                            && c.normWeight > 0.0 && Double.isFinite(c.normWeight)
+                            && c.normWeight < maxNorm) {
+                        double scaled = (c.normWeight / maxNorm) * U16_MAX_D;
+                        double floorD = Math.floor(scaled);
+                        if (Double.isFinite(scaled) && Math.abs(scaled - floorD - 0.5) < HALF_TIE_EPS) {
+                            if (exactMaxBig == null) {
+                                exactMaxBig = computeMaxWeightProduct(keptMultiGroups);
+                            }
+                            BigInteger prod = computeComboWeightProduct(keptMultiGroups, i);
+                            w = resolveExactHalfTie(prod, exactMaxBig, (long) floorD);
+                        }
+                    }
+                }
                 out.add(VariantSpec.of(w, c.cullMask, c.quads));
             }
             if (out.size() > 1) {
@@ -3927,6 +3960,42 @@ public final class VesselMmdl2Exporter {
                 return 1;
             }
             return clampWeight(Math.round(ratio * U16_MAX_D));
+        }
+
+        // Resolves a near-half tie for (product * U16_MAX) / maxProduct using exact BigInteger math.
+        // Rounds half up: 2 * product * U16_MAX >= (2 * floor + 1) * maxProduct -> floor + 1.
+        // Package-private for unit tests.
+        static int resolveExactHalfTie(BigInteger product, BigInteger maxProduct, long floor) {
+            BigInteger lhs = product.multiply(BIG_U16_MAX).shiftLeft(1);
+            BigInteger rhs = maxProduct.multiply(BigInteger.valueOf(floor * 2L + 1L));
+            return clampWeight(lhs.compareTo(rhs) >= 0 ? floor + 1L : floor);
+        }
+
+        private static BigInteger computeMaxWeightProduct(List<int[]> keptMultiGroups) {
+            BigInteger maxProd = BigInteger.ONE;
+            for (int k = 0; k < keptMultiGroups.size(); k++) {
+                int[] gw = keptMultiGroups.get(k);
+                int gMax = 1;
+                for (int ai = 0; ai < gw.length; ai++) {
+                    if (gw[ai] > gMax) {
+                        gMax = gw[ai];
+                    }
+                }
+                maxProd = maxProd.multiply(BigInteger.valueOf(gMax));
+            }
+            return maxProd;
+        }
+
+        private static BigInteger computeComboWeightProduct(List<int[]> keptMultiGroups, int comboIndex) {
+            BigInteger prod = BigInteger.ONE;
+            int rem = comboIndex;
+            for (int k = keptMultiGroups.size() - 1; k >= 0; k--) {
+                int[] gw = keptMultiGroups.get(k);
+                int ai = rem % gw.length;
+                rem /= gw.length;
+                prod = prod.multiply(BigInteger.valueOf(gw[ai]));
+            }
+            return prod;
         }
 
         private static List<String> computeMissingModernBindings(ModernHandles m, boolean is26) {
