@@ -16,6 +16,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -327,6 +328,30 @@ public final class VesselRuntime {
         void set(Object type, Object renderer, int epoch);
     }
 
+    /**
+     * Immutable renderer cache entry binding a backing renderer {@link Map} identity and global
+     * {@link #rendererEpoch} to the resolved renderer reference (or {@code null} when absent).
+     * Published through a single {@code volatile} reference so concurrent reloads and cache fills
+     * never pair an older renderer with a newer epoch or a different renderer map.
+     */
+    public static final class RendererCacheEntry {
+        /** Identity-compared backing renderer map from which {@link #renderer} was resolved. */
+        public final Object map;
+
+        /** Global {@link VesselRuntime#rendererEpoch} sampled before reading {@link #map}. */
+        public final int epoch;
+
+        /** Cached renderer instance, or {@code null} when absent (never {@link #NULL_RENDERER_SENTINEL}). */
+        public final Object renderer;
+
+        /** Creates an immutable cache entry, unwrapping {@link #NULL_RENDERER_SENTINEL} to {@code null}. */
+        public RendererCacheEntry(Object map, int epoch, Object renderer) {
+            this.map = map;
+            this.epoch = epoch;
+            this.renderer = renderer == NULL_RENDERER_SENTINEL ? null : renderer;
+        }
+    }
+
     /** Head-veto handler for terrain section/group rendering passes. */
     public interface TerrainDrawHandler {
         /**
@@ -432,8 +457,9 @@ public final class VesselRuntime {
         }
 
         /**
-         * Looks up a cached recipe result. Returns a non-null result (typically an
-         * {@code Optional}) when handled, or {@code null} to fall through to vanilla lookup.
+         * Looks up a cached recipe result. Returns a non-null {@link Optional} when handled, or
+         * {@code null} to fall through to vanilla lookup. Any non-null value that is not an
+         * {@link Optional} is treated as {@code null} by {@link VesselRuntime#onGetRecipeFor}.
          */
         default Object onGetRecipeFor(Object mgr, Object type, Object input, Object level) {
             return null;
@@ -1902,21 +1928,25 @@ public final class VesselRuntime {
             if (result != null) {
                 return result;
             }
-            if (dfuInitializing) {
-                throw new IllegalStateException("Recursive lazy DataFixer initialization");
-            }
-            dfuInitializing = true;
-            try {
-                Object created = Objects.requireNonNull(
-                    supplier.get(),
-                    "Lazy DataFixer supplier returned null"
-                );
-                lazyDfuValue = created;
-                lazyDfuSupplier = null;
-                return created;
-            } finally {
-                dfuInitializing = false;
-            }
+            return createLazyLocked(supplier);
+        }
+    }
+
+    private static Object createLazyLocked(Supplier<Object> supplier) {
+        if (dfuInitializing) {
+            throw new IllegalStateException("Recursive lazy DataFixer initialization");
+        }
+        dfuInitializing = true;
+        try {
+            Object created = Objects.requireNonNull(
+                supplier.get(),
+                "Lazy DataFixer supplier returned null"
+            );
+            lazyDfuValue = created;
+            lazyDfuSupplier = null;
+            return created;
+        } finally {
+            dfuInitializing = false;
         }
     }
 
@@ -1940,20 +1970,17 @@ public final class VesselRuntime {
         if (result != null) {
             return result;
         }
-        Supplier<Object> supplier = lazyDfuSupplier;
-        if (supplier == null) {
-            synchronized (DFU_LOCK) {
-                result = lazyDfuValue;
-                if (result != null) {
-                    return result;
-                }
-                supplier = lazyDfuSupplier;
-                if (supplier == null) {
-                    return null;
-                }
+        synchronized (DFU_LOCK) {
+            result = lazyDfuValue;
+            if (result != null) {
+                return result;
             }
+            Supplier<Object> supplier = lazyDfuSupplier;
+            if (supplier == null) {
+                return null;
+            }
+            return createLazyLocked(supplier);
         }
-        return getOrCreateLazy(supplier);
     }
 
     /**
@@ -2105,8 +2132,8 @@ public final class VesselRuntime {
     }
 
     /**
-     * Slow-path cache fill invoked after an inline {@code type.marrow$rendererEpoch != epoch}
-     * check misses on an {@code EntityType}. Descriptor:
+     * Slow-path cache fill invoked after an inline {@link RendererCacheEntry} lookup misses on an
+     * {@code EntityType}. Descriptor:
      * {@code (Ljava/lang/Object;Ljava/lang/Object;I)Ljava/lang/Object;}.
      */
     public static Object cacheEntityRenderer(Object type, Object rendererMap, int epoch) {
@@ -2114,8 +2141,8 @@ public final class VesselRuntime {
     }
 
     /**
-     * Slow-path cache fill invoked after an inline {@code type.marrow$rendererEpoch != epoch}
-     * check misses on a {@code BlockEntityType}. Descriptor:
+     * Slow-path cache fill invoked after an inline {@link RendererCacheEntry} lookup misses on a
+     * {@code BlockEntityType}. Descriptor:
      * {@code (Ljava/lang/Object;Ljava/lang/Object;I)Ljava/lang/Object;}.
      */
     public static Object cacheBlockEntityRenderer(Object type, Object rendererMap, int epoch) {
@@ -2249,13 +2276,16 @@ public final class VesselRuntime {
         if (adapter instanceof DefaultRendererCacheAdapter) {
             RendererFieldBinding binding = RENDERER_BINDINGS.get(type.getClass());
             if (binding.hasFields()) {
-                if (binding.getEpoch(type) == ep) {
-                    Object cached = binding.getRenderer(type);
-                    return cached == NULL_RENDERER_SENTINEL ? null : cached;
+                Object raw = binding.getRenderer(type);
+                if (raw instanceof RendererCacheEntry) {
+                    RendererCacheEntry entry = (RendererCacheEntry) raw;
+                    if (entry.epoch == ep && entry.map == rendererMap) {
+                        return entry.renderer;
+                    }
                 }
                 Object resolved = lookupRendererMap(rendererMap, type);
-                if (rendererEpoch == ep) {
-                    binding.set(type, resolved, ep);
+                if (rendererEpoch == ep && rendererMap instanceof Map<?, ?>) {
+                    binding.setEntry(type, new RendererCacheEntry(rendererMap, ep, resolved));
                 }
                 return resolved;
             }
@@ -2274,12 +2304,17 @@ public final class VesselRuntime {
         if (cache != null && cache.epoch == ep) {
             WEAK_KEY_FALLBACKS.incrementAndGet();
             Object cached = cache.entries.get(type);
-            if (cached != null) {
-                return cached == NULL_RENDERER_SENTINEL ? null : cached;
+            if (cached instanceof RendererCacheEntry) {
+                RendererCacheEntry entry = (RendererCacheEntry) cached;
+                if (entry.epoch == ep && entry.map == rendererMap) {
+                    return entry.renderer;
+                }
             }
         }
         Object resolved = lookupRendererMap(rendererMap, type);
-        storeFallbackRenderer(type, resolved, ep, isEntity);
+        if (rendererMap instanceof Map<?, ?>) {
+            storeFallbackRenderer(type, rendererMap, resolved, ep, isEntity);
+        }
         return resolved;
     }
 
@@ -2288,21 +2323,21 @@ public final class VesselRuntime {
             return null;
         }
         Object resolved = lookupRendererMap(rendererMap, type);
-        if (epoch != rendererEpoch) {
+        if (epoch != rendererEpoch || !(rendererMap instanceof Map<?, ?>)) {
             return resolved;
         }
         RendererCacheAdapter adapter = isEntity ? entityRendererCache : blockEntityRendererCache;
         if (adapter instanceof DefaultRendererCacheAdapter) {
             RendererFieldBinding binding = RENDERER_BINDINGS.get(type.getClass());
             if (binding.hasFields()) {
-                binding.set(type, resolved, epoch);
+                binding.setEntry(type, new RendererCacheEntry(rendererMap, epoch, resolved));
             } else {
-                storeFallbackRenderer(type, resolved, epoch, isEntity);
+                storeFallbackRenderer(type, rendererMap, resolved, epoch, isEntity);
             }
         } else if (adapter != null) {
             adapter.set(type, resolved, epoch);
         } else {
-            storeFallbackRenderer(type, resolved, epoch, isEntity);
+            storeFallbackRenderer(type, rendererMap, resolved, epoch, isEntity);
         }
         return resolved;
     }
@@ -2314,7 +2349,13 @@ public final class VesselRuntime {
         return null;
     }
 
-    private static void storeFallbackRenderer(Object type, Object resolved, int epoch, boolean isEntity) {
+    private static void storeFallbackRenderer(
+        Object type,
+        Object rendererMap,
+        Object resolved,
+        int epoch,
+        boolean isEntity
+    ) {
         if (rendererEpoch != epoch) {
             return;
         }
@@ -2334,7 +2375,10 @@ public final class VesselRuntime {
                 }
             }
         }
-        cache.entries.put(type, resolved == null ? NULL_RENDERER_SENTINEL : resolved);
+        Object stored = rendererMap != null
+            ? new RendererCacheEntry(rendererMap, epoch, resolved)
+            : (resolved == null ? NULL_RENDERER_SENTINEL : resolved);
+        cache.entries.put(type, stored);
     }
 
     /**
@@ -2652,7 +2696,7 @@ public final class VesselRuntime {
 
     /**
      * Bootstrap gate for {@code RecipeManager.getRecipeFor}. Returns {@code null} (fall through to
-     * vanilla) when {@link #hotLoopGate} is {@code null}.
+     * vanilla) when {@link #hotLoopGate} is {@code null} or returns a non-{@link Optional} object.
      * Descriptor: {@code (Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;}.
      */
     public static Object onGetRecipeFor(Object mgr, Object type, Object input, Object level) {
@@ -2796,7 +2840,8 @@ public final class VesselRuntime {
         Object level
     ) {
         try {
-            return adapter.onGetRecipeFor(mgr, type, input, level);
+            Object result = adapter.onGetRecipeFor(mgr, type, input, level);
+            return result instanceof Optional<?> ? result : null;
         } catch (Throwable t) {
             reportError("onGetRecipeFor", t);
             if (t instanceof VirtualMachineError) {
@@ -3670,6 +3715,10 @@ public final class VesselRuntime {
             }
             RendererFieldBinding binding = RENDERER_BINDINGS.get(type.getClass());
             if (binding.hasFields()) {
+                Object raw = binding.getRenderer(type);
+                if (raw instanceof RendererCacheEntry) {
+                    return ((RendererCacheEntry) raw).epoch;
+                }
                 return binding.getEpoch(type);
             }
             EpochFallbackCache cache = isEntity ? entityFallbackCache : blockEntityFallbackCache;
@@ -3677,7 +3726,11 @@ public final class VesselRuntime {
                 return 0;
             }
             WEAK_KEY_FALLBACKS.incrementAndGet();
-            return cache.entries.get(type) != null ? cache.epoch : 0;
+            Object cached = cache.entries.get(type);
+            if (cached instanceof RendererCacheEntry) {
+                return ((RendererCacheEntry) cached).epoch;
+            }
+            return cached != null ? cache.epoch : 0;
         }
 
         @Override
@@ -3688,6 +3741,9 @@ public final class VesselRuntime {
             RendererFieldBinding binding = RENDERER_BINDINGS.get(type.getClass());
             if (binding.hasFields()) {
                 Object cached = binding.getRenderer(type);
+                if (cached instanceof RendererCacheEntry) {
+                    cached = ((RendererCacheEntry) cached).renderer;
+                }
                 return cached == NULL_RENDERER_SENTINEL ? null : cached;
             }
             EpochFallbackCache cache = isEntity ? entityFallbackCache : blockEntityFallbackCache;
@@ -3696,6 +3752,9 @@ public final class VesselRuntime {
             }
             WEAK_KEY_FALLBACKS.incrementAndGet();
             Object cached = cache.entries.get(type);
+            if (cached instanceof RendererCacheEntry) {
+                cached = ((RendererCacheEntry) cached).renderer;
+            }
             return cached == NULL_RENDERER_SENTINEL ? null : cached;
         }
 
@@ -3709,7 +3768,7 @@ public final class VesselRuntime {
                 binding.set(type, renderer, epoch);
                 return;
             }
-            storeFallbackRenderer(type, renderer, epoch, isEntity);
+            storeFallbackRenderer(type, null, renderer, epoch, isEntity);
         }
     }
 
@@ -3765,6 +3824,21 @@ public final class VesselRuntime {
             try {
                 rendererSetter.invokeExact(type, renderer);
                 epochSetter.invokeExact(type, epoch);
+            } catch (Throwable t) {
+                reportError("rendererCache.set", t);
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+            }
+        }
+
+        void setEntry(Object type, RendererCacheEntry entry) {
+            try {
+                Object boxed = entry;
+                rendererSetter.invokeExact(type, boxed);
+                if (epochSetter != null && rendererEpoch == entry.epoch) {
+                    epochSetter.invokeExact(type, entry.epoch);
+                }
             } catch (Throwable t) {
                 reportError("rendererCache.set", t);
                 if (t instanceof VirtualMachineError) {
@@ -4942,8 +5016,10 @@ public final class VesselRuntime {
             java.lang.reflect.Field refField = findDeclaredInstanceField(cls, RENDERER_CACHE_FIELD);
             java.lang.reflect.Field epochField = findDeclaredInstanceField(cls, RENDERER_EPOCH_FIELD);
             if (refField == null || epochField == null
-                || refField.getType().isPrimitive()
-                || epochField.getType() != int.class) {
+                || refField.getType() != Object.class
+                || epochField.getType() != int.class
+                || !java.lang.reflect.Modifier.isVolatile(refField.getModifiers())
+                || !java.lang.reflect.Modifier.isVolatile(epochField.getModifiers())) {
                 return RendererFieldBinding.NONE;
             }
             MethodHandle rg = unreflectGetter(refField, OBJ_TO_OBJ);

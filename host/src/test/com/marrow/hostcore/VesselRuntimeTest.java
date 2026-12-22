@@ -5,6 +5,7 @@ import com.marrow.bridge.VesselRuntime;
 import com.marrow.bridge.VesselRuntime.HotLoopGateAdapter;
 import com.marrow.bridge.VesselRuntime.RenderGateAdapter;
 import com.marrow.bridge.VesselRuntime.RendererCacheAdapter;
+import com.marrow.bridge.VesselRuntime.RendererCacheEntry;
 import com.marrow.bridge.VesselRuntime.SharedStateMatrix;
 import com.marrow.bridge.VesselRuntime.StateFieldBinder;
 import com.marrow.bridge.VesselRuntime.StructuralKeyExtractor;
@@ -34,6 +35,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -91,6 +93,8 @@ public final class VesselRuntimeTest {
         testRenderGateAdapterLifecycle();
         testHotLoopGateAdapterLifecycle();
         testNullRendererSentinelContract();
+        testRendererCacheMapIdentityAndStaleWriterRace();
+        testLazyDataFixerStaleSupplierAcrossReset();
         testResetRestoresDefaultsAndClearsState();
 
         System.out.println("[VesselRuntimeTest] passed=" + passed + " failed=" + failed);
@@ -2104,7 +2108,15 @@ public final class VesselRuntimeTest {
             check(VesselRuntime.resolveEntityRenderer(zombie, eMap) == r1, "def renderer zombie hit");
             checkEq(Integer.valueOf(1), Integer.valueOf(eMap.gets), "def renderer 1 entity get");
             checkEq(Integer.valueOf(ep1), Integer.valueOf(zombie.marrow$rendererEpoch), "def renderer stamped epoch");
-            check(zombie.marrow$cachedRenderer == r1, "def renderer wrote marrow$cachedRenderer");
+            check(
+                zombie.marrow$cachedRenderer instanceof RendererCacheEntry
+                    && ((RendererCacheEntry) zombie.marrow$cachedRenderer).renderer == r1
+                    && ((RendererCacheEntry) zombie.marrow$cachedRenderer).map == eMap
+                    && ((RendererCacheEntry) zombie.marrow$cachedRenderer).epoch == ep1,
+                "def renderer wrote RendererCacheEntry(eMap, ep1, r1)"
+            );
+            check(VesselRuntime.DEFAULT_ENTITY_RENDERER_CACHE.getRenderer(zombie) == r1, "def renderer adapter unwraps entry");
+            checkEq(Integer.valueOf(ep1), Integer.valueOf(VesselRuntime.DEFAULT_ENTITY_RENDERER_CACHE.getEpoch(zombie)), "def renderer adapter reads entry epoch");
 
             check(VesselRuntime.resolveBlockEntityRenderer(furnace, bMap) == null, "def renderer null miss");
             check(VesselRuntime.resolveBlockEntityRenderer(furnace, bMap) == null, "def renderer null hit");
@@ -2265,7 +2277,13 @@ public final class VesselRuntimeTest {
             // Cache miss then hit on second call with zero weak-key fallbacks.
             check(VesselRuntime.getEntityRendererCached(eDisp, zombie) == zr1, "entity wrapper miss -> zr1");
             checkEq(Integer.valueOf(1), Integer.valueOf(eMap.gets), "entity wrapper 1 map get");
-            check(zombieType.marrow$cachedRenderer == zr1, "entity wrapper wrote cachedRenderer");
+            check(
+                zombieType.marrow$cachedRenderer instanceof RendererCacheEntry
+                    && ((RendererCacheEntry) zombieType.marrow$cachedRenderer).renderer == zr1
+                    && ((RendererCacheEntry) zombieType.marrow$cachedRenderer).map == eMap
+                    && ((RendererCacheEntry) zombieType.marrow$cachedRenderer).epoch == ep1,
+                "entity wrapper wrote RendererCacheEntry"
+            );
             checkEq(Integer.valueOf(ep1), Integer.valueOf(zombieType.marrow$rendererEpoch), "entity wrapper stamped epoch");
 
             eMap.put(zombieType, zr2);
@@ -3177,7 +3195,7 @@ public final class VesselRuntimeTest {
             // Full delegate dispatch verifies exact arguments and return propagation.
             final boolean[] flag = new boolean[] { true };
             final int[] lightRet = new int[] { 0 };
-            final Object recipeResult = new Object();
+            final Object recipeResult = Optional.of(new Object());
             final Object[] recipeRet = new Object[] { recipeResult };
             final boolean[] shouldThrow = new boolean[] { false };
             final AtomicInteger calls = new AtomicInteger();
@@ -3332,6 +3350,14 @@ public final class VesselRuntimeTest {
             checkEq(Integer.valueOf(42), Integer.valueOf(VesselRuntime.runLightUpdates(engine)), "delegate runLightUpdates 42");
             check(!VesselRuntime.onHopperPushTick(level, pos, state, hopper), "delegate onHopperPushTick false");
             check(VesselRuntime.onGetRecipeFor(mgr, rType, input, level) == null, "delegate onGetRecipeFor null");
+            recipeRet[0] = Optional.empty();
+            check(VesselRuntime.onGetRecipeFor(mgr, rType, input, level) == Optional.empty(), "delegate onGetRecipeFor Optional.empty");
+            Object populatedRecipe = Optional.of("recipe-hit");
+            recipeRet[0] = populatedRecipe;
+            check(VesselRuntime.onGetRecipeFor(mgr, rType, input, level) == populatedRecipe, "delegate onGetRecipeFor populated Optional");
+            recipeRet[0] = new Object();
+            check(VesselRuntime.onGetRecipeFor(mgr, rType, input, level) == null, "delegate onGetRecipeFor non-Optional falls through as null");
+            recipeRet[0] = null;
             check(!VesselRuntime.onGoalSelectorTick(selector), "delegate onGoalSelectorTick false");
             check(!VesselRuntime.onEntitySectionTick(manager), "delegate onEntitySectionTick false");
             check(!VesselRuntime.shouldSkipBlockEntityRender(be), "delegate shouldSkipBlockEntityRender(Object) false");
@@ -3521,25 +3547,38 @@ public final class VesselRuntimeTest {
 
             int ep = VesselRuntime.currentRendererEpoch();
             FakeType beType = new FakeType("sentinel-be");
-            beType.marrow$cachedRenderer = VesselRuntime.NULL_RENDERER_SENTINEL;
-            beType.marrow$rendererEpoch = ep;
             CountingMap bMap = new CountingMap();
             Object realBeRenderer = new Object();
             bMap.put(beType, realBeRenderer);
+            beType.marrow$cachedRenderer = new RendererCacheEntry(bMap, ep, VesselRuntime.NULL_RENDERER_SENTINEL);
+            beType.marrow$rendererEpoch = ep;
             FakeBlockEntityDispatcher bDisp = new FakeBlockEntityDispatcher(bMap);
             FakeBlockEntity be = new FakeBlockEntity(beType);
 
+            check(((RendererCacheEntry) beType.marrow$cachedRenderer).renderer == null, "entry constructor unwraps sentinel");
             check(VesselRuntime.getBlockEntityRendererCached(bDisp, be) == null, "sentinel BE wrapper unwraps to null");
             check(VesselRuntime.resolveBlockEntityRenderer(beType, bMap) == null, "sentinel BE resolve unwraps to null");
             check(VesselRuntime.DEFAULT_BLOCK_ENTITY_RENDERER_CACHE.getRenderer(beType) == null, "sentinel BE adapter unwraps to null");
             checkEq(Integer.valueOf(0), Integer.valueOf(bMap.gets), "sentinel BE hit skips map get");
 
+            // Raw null renderer entry also caches cleanly without sentinel.
+            beType.marrow$cachedRenderer = new RendererCacheEntry(bMap, ep, null);
+            check(VesselRuntime.resolveBlockEntityRenderer(beType, bMap) == null, "raw null BE entry hits as null");
+            checkEq(Integer.valueOf(0), Integer.valueOf(bMap.gets), "raw null BE hit skips map get");
+
+            // Raw un-wrapped NULL_RENDERER_SENTINEL unwraps in adapter and misses map-bound lookups.
+            beType.marrow$cachedRenderer = VesselRuntime.NULL_RENDERER_SENTINEL;
+            check(VesselRuntime.DEFAULT_BLOCK_ENTITY_RENDERER_CACHE.getRenderer(beType) == null, "raw sentinel adapter unwraps to null");
+            check(VesselRuntime.resolveBlockEntityRenderer(beType, bMap) == realBeRenderer, "raw sentinel does not match map-bound entry");
+            checkEq(Integer.valueOf(1), Integer.valueOf(bMap.gets), "raw sentinel misses once to publish bound entry");
+            beType.marrow$cachedRenderer = new RendererCacheEntry(bMap, ep, VesselRuntime.NULL_RENDERER_SENTINEL);
+
             FakeType eType = new FakeType("sentinel-entity");
-            eType.marrow$cachedRenderer = VesselRuntime.NULL_RENDERER_SENTINEL;
-            eType.marrow$rendererEpoch = ep;
             CountingMap eMap = new CountingMap();
             Object realEntityRenderer = new Object();
             eMap.put(eType, realEntityRenderer);
+            eType.marrow$cachedRenderer = new RendererCacheEntry(eMap, ep, VesselRuntime.NULL_RENDERER_SENTINEL);
+            eType.marrow$rendererEpoch = ep;
             FakeEntityDispatcher eDisp = new FakeEntityDispatcher(eMap);
             FakeEntity ent = new FakeEntity(eType);
 
@@ -3554,7 +3593,7 @@ public final class VesselRuntimeTest {
             FakeBlockEntity plainBe = new FakeBlockEntity(plainBeType);
             check(VesselRuntime.getBlockEntityRendererCached(bDisp, plainBe) == null, "plain BE null miss -> null");
             check(VesselRuntime.getBlockEntityRendererCached(bDisp, plainBe) == null, "plain BE null hit -> null");
-            checkEq(Integer.valueOf(1), Integer.valueOf(bMap.gets), "plain BE null cached in fallback");
+            checkEq(Integer.valueOf(2), Integer.valueOf(bMap.gets), "plain BE null cached in fallback");
 
             // Custom adapter returning NULL_RENDERER_SENTINEL also unwraps to null.
             final int currentEp = ep;
@@ -3584,6 +3623,208 @@ public final class VesselRuntimeTest {
             VesselRuntime.entityRendererCache = prevEntity;
             VesselRuntime.blockEntityRendererCache = prevBlock;
             VesselRuntime.reset();
+        }
+    }
+
+    private static void testRendererCacheMapIdentityAndStaleWriterRace() throws Exception {
+        RendererCacheAdapter prevEntity = VesselRuntime.entityRendererCache;
+        RendererCacheAdapter prevBlock = VesselRuntime.blockEntityRendererCache;
+        VesselRuntime.reset();
+        try {
+            final FakeType zombie = new FakeType("race-zombie");
+            final Object oldRenderer = new Object();
+            final Object newRenderer = new Object();
+            final CountDownLatch inOldGet = new CountDownLatch(1);
+            final CountDownLatch releaseOldGet = new CountDownLatch(1);
+            final Map<Object, Object> oldMap = new HashMap<Object, Object>() {
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                public Object get(Object key) {
+                    inOldGet.countDown();
+                    try {
+                        releaseOldGet.await(10L, TimeUnit.SECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return super.get(key);
+                }
+            };
+            oldMap.put(zombie, oldRenderer);
+            final CountingMap newMap = new CountingMap();
+            newMap.put(zombie, newRenderer);
+
+            // 1. Stale map sampled before reload, resumed under new epoch, must not poison newMap.
+            final int epBefore = VesselRuntime.currentRendererEpoch();
+            final int epAfter = VesselRuntime.bumpRendererEpoch();
+            check(epAfter != epBefore, "epoch bumped before stale-map cache fill");
+            check(VesselRuntime.cacheEntityRenderer(zombie, oldMapWithoutBlock(zombie, oldRenderer), epAfter) == oldRenderer,
+                "stale map fill returns oldRenderer to stale caller");
+            check(VesselRuntime.resolveEntityRenderer(zombie, newMap) == newRenderer,
+                "lookup with newMap misses stale-map entry at same epoch");
+            checkEq(Integer.valueOf(1), Integer.valueOf(newMap.gets), "newMap queried once");
+            check(VesselRuntime.resolveEntityRenderer(zombie, newMap) == newRenderer,
+                "subsequent lookup with newMap hits cache");
+            checkEq(Integer.valueOf(1), Integer.valueOf(newMap.gets), "newMap cached after refresh");
+
+            // 2. Concurrent stale writer paused inside oldMap.get during reload cannot corrupt new epoch.
+            final FakeType zombie2 = new FakeType("race-zombie-2");
+            oldMap.put(zombie2, oldRenderer);
+            final CountingMap newMap2 = new CountingMap();
+            newMap2.put(zombie2, newRenderer);
+            final int ep1 = VesselRuntime.bumpRendererEpoch();
+            final AtomicReference<Object> staleRes = new AtomicReference<Object>();
+            final AtomicReference<Throwable> staleErr = new AtomicReference<Throwable>();
+            Thread staleWriter = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        staleRes.set(VesselRuntime.cacheEntityRenderer(zombie2, oldMap, ep1));
+                    } catch (Throwable t) {
+                        staleErr.set(t);
+                    }
+                }
+            }, "vessel-renderer-stale-writer");
+            staleWriter.start();
+            check(inOldGet.await(10L, TimeUnit.SECONDS), "stale writer entered oldMap.get");
+            int ep2 = VesselRuntime.bumpRendererEpoch();
+            check(VesselRuntime.resolveEntityRenderer(zombie2, newMap2) == newRenderer, "new epoch resolves newRenderer");
+            releaseOldGet.countDown();
+            staleWriter.join(10000L);
+            check(staleErr.get() == null, "stale writer zero errors");
+            check(staleRes.get() == oldRenderer, "stale writer returned oldRenderer");
+            check(VesselRuntime.resolveEntityRenderer(zombie2, newMap2) == newRenderer,
+                "new epoch still returns newRenderer after stale writer finishes");
+            checkEq(Integer.valueOf(ep2), Integer.valueOf(VesselRuntime.DEFAULT_ENTITY_RENDERER_CACHE.getEpoch(zombie2)),
+                "epoch remains ep2");
+
+            // 3. Fallback cache for un-injected type also validates map identity at same epoch.
+            Object plain = new Object();
+            Map<Object, Object> plainOld = Collections.<Object, Object>singletonMap(plain, oldRenderer);
+            CountingMap plainNew = new CountingMap();
+            plainNew.put(plain, newRenderer);
+            check(VesselRuntime.cacheBlockEntityRenderer(plain, plainOld, ep2) == oldRenderer, "fallback stale map fill");
+            check(VesselRuntime.resolveBlockEntityRenderer(plain, plainNew) == newRenderer,
+                "fallback lookup with plainNew misses plainOld at same epoch");
+            checkEq(Integer.valueOf(1), Integer.valueOf(plainNew.gets), "fallback plainNew queried once");
+            check(VesselRuntime.resolveBlockEntityRenderer(plain, plainNew) == newRenderer,
+                "fallback plainNew cached");
+            checkEq(Integer.valueOf(1), Integer.valueOf(plainNew.gets), "fallback plainNew hit skips map");
+
+            // 4. Non-volatile renderer fields are declined by default inspector (uses fallback cache safely).
+            PlainNonVolatileRendererType nonVol = new PlainNonVolatileRendererType();
+            CountingMap nvMap = new CountingMap();
+            nvMap.put(nonVol, newRenderer);
+            check(VesselRuntime.resolveEntityRenderer(nonVol, nvMap) == newRenderer, "non-volatile type resolves via fallback");
+            check(nonVol.marrow$cachedRenderer == null, "non-volatile marrow$cachedRenderer left untouched");
+            checkEq(Integer.valueOf(0), Integer.valueOf(nonVol.marrow$rendererEpoch), "non-volatile marrow$rendererEpoch left untouched");
+            check(VesselRuntime.weakKeyFallbacks() > 0L, "non-volatile type incremented fallback counter");
+        } finally {
+            VesselRuntime.entityRendererCache = prevEntity;
+            VesselRuntime.blockEntityRendererCache = prevBlock;
+            VesselRuntime.reset();
+        }
+    }
+
+    private static Map<Object, Object> oldMapWithoutBlock(Object key, Object val) {
+        Map<Object, Object> m = new HashMap<Object, Object>();
+        m.put(key, val);
+        return m;
+    }
+
+    private static void awaitThreadBlocked(Thread t, String label) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10L);
+        while (t.getState() != Thread.State.BLOCKED) {
+            if (System.nanoTime() > deadline) {
+                fail(label + " timed out waiting for BLOCKED (state=" + t.getState() + ")");
+                return;
+            }
+            Thread.yield();
+        }
+    }
+
+    private static void testLazyDataFixerStaleSupplierAcrossReset() throws Exception {
+        VesselRuntime.resetLazyDataFixerForTest();
+        try {
+            Field lockField = VesselRuntime.class.getDeclaredField("DFU_LOCK");
+            lockField.setAccessible(true);
+            Object dfuLock = lockField.get(null);
+
+            // 1. Reset while waiter is queued before DFU_LOCK skips the stale registered supplier.
+            final AtomicInteger calls1 = new AtomicInteger();
+            final Object built1 = new Object();
+            final Supplier<Object> sup1 = new Supplier<Object>() {
+                @Override
+                public Object get() {
+                    calls1.incrementAndGet();
+                    return built1;
+                }
+            };
+            VesselRuntime.registerDataFixerSupplier(sup1);
+            final AtomicReference<Object> waiterRes1 = new AtomicReference<Object>(new Object());
+            final AtomicReference<Throwable> waiterErr1 = new AtomicReference<Throwable>();
+            final CountDownLatch started1 = new CountDownLatch(1);
+            Thread waiter1 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    started1.countDown();
+                    try {
+                        waiterRes1.set(VesselRuntime.lazyDataFixer());
+                    } catch (Throwable t) {
+                        waiterErr1.set(t);
+                    }
+                }
+            }, "vessel-dfu-reset-waiter-1");
+            synchronized (dfuLock) {
+                waiter1.start();
+                check(started1.await(10L, TimeUnit.SECONDS), "DFU waiter 1 started");
+                awaitThreadBlocked(waiter1, "DFU waiter 1");
+                VesselRuntime.resetLazyDataFixerForTest();
+            }
+            waiter1.join(10000L);
+            check(waiterErr1.get() == null, "DFU waiter 1 zero errors");
+            check(waiterRes1.get() == null, "DFU waiter 1 returns null after reset clears supplier");
+            checkEq(Integer.valueOf(0), Integer.valueOf(calls1.get()), "stale DFU supplier not invoked after reset");
+
+            // 2. Init + reset while waiter is blocked invokes supplier once and returns null to waiter.
+            final AtomicInteger calls2 = new AtomicInteger();
+            final Object built2 = new Object();
+            VesselRuntime.registerDataFixerSupplier(new Supplier<Object>() {
+                @Override
+                public Object get() {
+                    calls2.incrementAndGet();
+                    return built2;
+                }
+            });
+            final AtomicReference<Object> waiterRes2 = new AtomicReference<Object>(new Object());
+            final AtomicReference<Throwable> waiterErr2 = new AtomicReference<Throwable>();
+            final CountDownLatch started2 = new CountDownLatch(1);
+            Thread waiter2 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    started2.countDown();
+                    try {
+                        waiterRes2.set(VesselRuntime.lazyDataFixer());
+                    } catch (Throwable t) {
+                        waiterErr2.set(t);
+                    }
+                }
+            }, "vessel-dfu-reset-waiter-2");
+            Object first;
+            synchronized (dfuLock) {
+                waiter2.start();
+                check(started2.await(10L, TimeUnit.SECONDS), "DFU waiter 2 started");
+                awaitThreadBlocked(waiter2, "DFU waiter 2");
+                first = VesselRuntime.lazyDataFixer();
+                VesselRuntime.resetLazyDataFixerForTest();
+            }
+            waiter2.join(10000L);
+            check(first == built2, "main thread received built2");
+            check(waiterErr2.get() == null, "DFU waiter 2 zero errors");
+            check(waiterRes2.get() == null, "DFU waiter 2 returns null after init + reset");
+            checkEq(Integer.valueOf(1), Integer.valueOf(calls2.get()), "DFU supplier ran exactly once across init + reset");
+        } finally {
+            VesselRuntime.resetLazyDataFixerForTest();
         }
     }
 
@@ -3936,10 +4177,15 @@ public final class VesselRuntimeTest {
         }
     }
 
-    private static final class FakeType {
-        final String name;
+    private static final class PlainNonVolatileRendererType {
         Object marrow$cachedRenderer;
         int marrow$rendererEpoch;
+    }
+
+    private static final class FakeType {
+        final String name;
+        volatile Object marrow$cachedRenderer;
+        volatile int marrow$rendererEpoch;
 
         FakeType(String name) {
             this.name = name;
@@ -4017,13 +4263,13 @@ public final class VesselRuntimeTest {
     }
 
     private static final class MappedEntityType {
-        Object marrow$cachedRenderer;
-        int marrow$rendererEpoch;
+        volatile Object marrow$cachedRenderer;
+        volatile int marrow$rendererEpoch;
     }
 
     private static final class MappedBeType {
-        Object marrow$cachedRenderer;
-        int marrow$rendererEpoch;
+        volatile Object marrow$cachedRenderer;
+        volatile int marrow$rendererEpoch;
     }
 
     private static class MappedEntity {
