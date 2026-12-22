@@ -378,3 +378,126 @@ test "c2me_hooks_v2_alias_key_and_precedence" {
         assert on_shutdown() == 0u32
     }
 }
+
+test "c2me_hooks_v2_vanilla_parity_stays_cold_and_first_reload_initializes" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.frame = 301u64
+        s.rng_seed = 0xCAFE_1234u64
+        s.recipe_count = 412u32
+        s.config.insert("vessel.enabled", "true")
+        s.config.insert("vessel.profile", "vanilla_parity")
+        s.config.insert("vessel.c2me_workers", "false")
+    })
+
+    let holder: C2meV2Holder = C2meV2Holder.new()
+    defer holder.release()
+
+    provide { marrow.SimHostV2(sim) } {
+        // Explicit master with vanilla_parity and module off stays dormant and allocates no box.
+        let (i0, r0, p0, g0, c0): (bool, bool, u32, bool, u32) = c2_budget_dormant_cycle()
+        assert i0 && !r0 && p0 == 0u32 && !g0 && c0 == 0u32
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_snapshot().is_none()
+        assert live_generation() == 0u64
+        assert !live_enabled()
+
+        // Clearing the explicit worker flag under vanilla_parity still stays dormant without opt-in.
+        marrow.Save.cfg_set("vessel.c2me_workers", "")
+        let (i1, r1, p1, g1, c1): (bool, bool, u32, bool, u32) = c2_budget_dormant_cycle()
+        assert i1 && !r1 && p1 == 0u32 && !g1 && c1 == 0u32
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // Explicit holder hooks also honor the effective module toggle while dormant.
+        assert c2_budget_holder_dormant_init(holder)
+        let (hp0, hg0): (u32, bool) = c2_budget_holder_dormant_step(holder)
+        assert hp0 == 0u32 && !hg0
+        let h_snap: C2meV2Snapshot = holder.snapshot()
+        assert !h_snap.initialized && h_snap.recipe_count == 0u32 && h_snap.ticks_run == 0u64
+
+        // Direct mod-local disable under balanced profile also skips cold box allocation.
+        marrow.Save.cfg_set("vessel.profile", "balanced")
+        marrow.Save.cfg_set("c2me.enabled", "false")
+        let (i2, r2, p2, g2, c2): (bool, bool, u32, bool, u32) = c2_budget_dormant_cycle()
+        assert i2 && !r2 && p2 == 0u32 && !g2 && c2 == 0u32
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // First enabled reload under vanilla_parity opt-in runs apply_init before overrides.
+        marrow.Save.cfg_set("vessel.profile", "vanilla_parity")
+        marrow.Save.cfg_set("c2me.enabled", "")
+        marrow.Save.cfg_set("vessel.c2me_workers", "true")
+        marrow.Save.cfg_set("c2me.worker_threads", "2")
+        assert on_config_reload()
+        assert live_enabled()
+        assert live_generation() == 1u64
+        match cmk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                assert slot.state.initialized
+                assert slot.state.mc_code == 12101u32
+                assert slot.state.last_tick == 301u64
+                assert slot.state.rng_seed == 0xCAFE_1234u64
+                assert slot.state.recipe_count == 412u32
+                assert slot.state.config.global_executor_parallelism == 2u32
+                cmk_release_live_box(handle, persisted, move slot)
+            }
+            _ => assert false,
+        }
+
+        // Subsequent enabled reload preserves initialized counters and applies new overrides.
+        let _ = on_server_tick()
+        marrow.Save.cfg_set("c2me.worker_threads", "3")
+        assert on_config_reload()
+        assert live_generation() == 2u64
+        match cmk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                assert slot.state.initialized
+                assert slot.state.ticks_run == 1u64
+                assert slot.state.recipe_count == 412u32
+                assert slot.state.config.global_executor_parallelism == 3u32
+                cmk_release_live_box(handle, persisted, move slot)
+            }
+            _ => assert false,
+        }
+
+        // Disabled on_init resets initialized=false on an anchored box so re-enable re-initializes.
+        marrow.Save.cfg_set("vessel.c2me_workers", "false")
+        assert on_init()
+        assert !live_enabled()
+        if live_snapshot() is .Some(snap_off) {
+            assert !snap_off.initialized
+        } else {
+            assert false
+        }
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 600u64
+        s.rng_seed = 0xBEEF_5678u64
+        s.recipe_count = 519u32
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("c2me.enabled", "true")
+        marrow.Save.cfg_set("c2me.worker_threads", "4")
+        assert on_config_reload()
+        assert live_enabled()
+        match cmk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                assert slot.state.initialized
+                assert slot.state.last_tick == 600u64
+                assert slot.state.rng_seed == 0xBEEF_5678u64
+                assert slot.state.recipe_count == 519u32
+                assert slot.state.config.global_executor_parallelism == 4u32
+                cmk_release_live_box(handle, persisted, move slot)
+            }
+            _ => assert false,
+        }
+        assert on_shutdown() == 0u32
+    }
+
+    let logs: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs == 0u64
+}
