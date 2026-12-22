@@ -1,0 +1,1708 @@
+package com.marrow.hostcore;
+
+import com.marrow.bridge.MarrowBridge;
+import com.marrow.bridge.VesselRuntime;
+import com.marrow.bridge.VesselRuntime.RendererCacheAdapter;
+import com.marrow.bridge.VesselRuntime.SharedStateMatrix;
+import com.marrow.bridge.VesselRuntime.StateFieldBinder;
+import com.marrow.bridge.VesselRuntime.StructuralKeyExtractor;
+import com.marrow.bridge.VesselRuntime.TerrainDrawHandler;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Pure Java 8 verification suite for {@link VesselRuntime}.
+ *
+ * <p>Validates exact JVM descriptors against {@code packages/core/patch/spec.blood}, classfile
+ * major version 52 and absence of reflection/FFM/Unsafe references, exhaustive
+ * {@link SharedStateMatrix} indexing, 4-thread concurrent quad/shape deduplication and
+ * {@code endReload()} zero-retention, lazy {@code DataFixers} initialization and deferred
+ * optimization, renderer epoch invalidation (including cached {@code null} renderers), and
+ * {@code onTerrainDraw} head-veto delegates.
+ */
+public final class VesselRuntimeTest {
+    private static final Pattern FIELD_STR = Pattern.compile(
+        "\\b(owner_mojang|member_mojang|desc_mojang|helper_class|helper_method|helper_desc)\\s*:\\s*r?\"([^\"]*)\""
+    );
+
+    private static int passed;
+    private static int failed;
+
+    private VesselRuntimeTest() {}
+
+    /** Entry point; exits with code {@code 0} when all checks pass, {@code 1} otherwise. */
+    public static void main(String[] args) throws Exception {
+        testSpecBloodDescriptorsExact();
+        testClassfileConstraints();
+        testSharedStateMatrixExhaustive();
+        testSharedStateMatrixFromStateMapAndFallback();
+        testSharedStateMatrixValidationAndCopies();
+        testInstallCompactNeighboursAndMatrix();
+        testDeduplicationLifecycleAndZeroRetention();
+        testDeduplicationConcurrent4Threads();
+        testDeduplicationConcurrentReloadRace();
+        testLazyDataFixerAndDeferOptimize();
+        testRendererEpochAndCaching();
+        testOnTerrainDrawDelegates();
+
+        System.out.println("[VesselRuntimeTest] passed=" + passed + " failed=" + failed);
+        if (failed != 0) {
+            System.exit(1);
+        }
+    }
+
+    private static void testSpecBloodDescriptorsExact() throws IOException {
+        Path specPath = locateSpecBlood();
+        check(specPath != null && Files.isRegularFile(specPath), "locate packages/core/patch/spec.blood");
+        if (specPath == null) {
+            return;
+        }
+        String src = new String(Files.readAllBytes(specPath), StandardCharsets.UTF_8);
+        String fnBody = extractFunctionBody(src, "pub fn vessel_aot_patch_set()");
+        check(fnBody != null, "found vessel_aot_patch_set() body in spec.blood");
+        if (fnBody == null) {
+            return;
+        }
+        List<Map<String, String>> targets = extractPatchTargets(fnBody);
+        checkEq(Integer.valueOf(15), Integer.valueOf(targets.size()), "vessel_aot_patch_set() target count");
+
+        Set<String> vesselMethods = collectPublicStaticDescriptors(VesselRuntime.class);
+        int vesselCount = 0;
+        int terrainCount = 0;
+        for (int i = 0; i < targets.size(); i++) {
+            Map<String, String> t = targets.get(i);
+            String cls = t.get("helper_class");
+            String name = t.get("helper_method");
+            String desc = t.get("helper_desc");
+            String key = name + desc;
+            if ("com/marrow/bridge/VesselRuntime".equals(cls)) {
+                vesselCount++;
+                check(
+                    vesselMethods.contains(key),
+                    "VesselRuntime has exact public static " + key
+                        + " (for " + t.get("owner_mojang") + "." + t.get("member_mojang") + ")"
+                );
+            } else if ("com/marrow/bridge/MarrowBridge".equals(cls) && "onTerrainDraw".equals(name)) {
+                terrainCount++;
+                check(
+                    vesselMethods.contains(key),
+                    "VesselRuntime delegate matches MarrowBridge." + key
+                );
+            } else {
+                fail("Unexpected helper_class in vessel_aot_patch_set(): " + cls + "." + key);
+            }
+        }
+        checkEq(Integer.valueOf(13), Integer.valueOf(vesselCount), "13 VesselRuntime targets in spec.blood");
+        checkEq(Integer.valueOf(2), Integer.valueOf(terrainCount), "2 onTerrainDraw targets in spec.blood");
+
+        // Verify companion Track 5A and bootstrap API descriptors.
+        String[] requiredExtras = new String[] {
+            "installCompactNeighbours(Ljava/lang/Object;Ljava/util/Map;Ljava/util/Map;)V",
+            "installCompactNeighborMatrix(Ljava/lang/Object;Ljava/lang/Object;[[Ljava/lang/Object;)V",
+            "lookupNeighbour(Ljava/lang/Object;ILjava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            "lookupNeighborMatrix(Ljava/lang/Object;III)Ljava/lang/Object;",
+            "dedupQuad([I)[I",
+            "dedupShape(Ljava/lang/Object;)Ljava/lang/Object;",
+            "beginReload()V",
+            "endReload()V",
+            "deferDataFixerOptimize(Ljava/util/Set;)Ljava/util/concurrent/CompletableFuture;",
+            "getOrCreateLazy(Ljava/util/function/Supplier;)Ljava/lang/Object;",
+            "currentRendererEpoch()I",
+            "bumpRendererEpoch()I",
+            "cacheEntityRenderer(Ljava/lang/Object;Ljava/lang/Object;I)Ljava/lang/Object;",
+            "cacheBlockEntityRenderer(Ljava/lang/Object;Ljava/lang/Object;I)Ljava/lang/Object;"
+        };
+        for (int i = 0; i < requiredExtras.length; i++) {
+            check(vesselMethods.contains(requiredExtras[i]), "VesselRuntime has " + requiredExtras[i]);
+        }
+        checkEq(Long.valueOf(1L << 41), Long.valueOf(VesselRuntime.HOOK_TERRAIN_DRAW), "HOOK_TERRAIN_DRAW bit");
+    }
+
+    private static void testClassfileConstraints() throws Exception {
+        byte[] bytes = readClassBytes(VesselRuntime.class);
+        check(bytes != null && bytes.length > 10, "read VesselRuntime.class bytes");
+        if (bytes != null) {
+            int magic = ((bytes[0] & 0xFF) << 24)
+                | ((bytes[1] & 0xFF) << 16)
+                | ((bytes[2] & 0xFF) << 8)
+                | (bytes[3] & 0xFF);
+            int major = ((bytes[6] & 0xFF) << 8) | (bytes[7] & 0xFF);
+            checkEq(Integer.valueOf(0xCAFEBABE), Integer.valueOf(magic), "classfile magic");
+            checkEq(Integer.valueOf(52), Integer.valueOf(major), "VesselRuntime compiled to Java 8 (major 52)");
+
+            List<String> utf8 = readConstantPoolUtf8(bytes);
+            for (int i = 0; i < utf8.size(); i++) {
+                String s = utf8.get(i);
+                if (s.contains("java/lang/reflect/")
+                    || s.contains("sun/misc/Unsafe")
+                    || s.contains("jdk/internal/")
+                    || s.contains("java/lang/foreign/")) {
+                    fail("Forbidden reference in VesselRuntime constant pool: " + s);
+                }
+            }
+            passed++;
+        }
+
+        Field epField = VesselRuntime.class.getDeclaredField("rendererEpoch");
+        int mods = epField.getModifiers();
+        check(
+            Modifier.isPublic(mods) && Modifier.isStatic(mods) && Modifier.isVolatile(mods)
+                && epField.getType() == int.class,
+            "rendererEpoch is public static volatile int"
+        );
+        checkEq(Integer.valueOf(1), Integer.valueOf(VesselRuntime.currentRendererEpoch()), "initial rendererEpoch == 1");
+    }
+
+    private static void testSharedStateMatrixExhaustive() {
+        checkEq(Integer.valueOf(0), Integer.valueOf(SharedStateMatrix.SINGLETON.propertyCount()), "SINGLETON props");
+        checkEq(Integer.valueOf(0), Integer.valueOf(SharedStateMatrix.SINGLETON.stateCount()), "SINGLETON states");
+        check(SharedStateMatrix.SINGLETON.isCartesian(), "SINGLETON isCartesian");
+        check(VesselRuntime.lookupNeighbour(SharedStateMatrix.SINGLETON, 0, "p", "v") == null, "SINGLETON lookup null");
+        check(VesselRuntime.lookupNeighbour(null, 0, "p", "v") == null, "null matrix lookup null");
+
+        Object stone = new Object();
+        SharedStateMatrix single = SharedStateMatrix.ofSingleton(stone);
+        checkEq(Integer.valueOf(0), Integer.valueOf(single.propertyCount()), "singleton props");
+        checkEq(Integer.valueOf(1), Integer.valueOf(single.stateCount()), "singleton states");
+        check(single.state(0) == stone, "singleton state(0)");
+        checkEq(Integer.valueOf(0), Integer.valueOf(single.indexOf()), "singleton indexOf()");
+        checkEq(Integer.valueOf(0), Integer.valueOf(single.decode(0).length), "singleton decode(0)");
+        expectThrows(IndexOutOfBoundsException.class, "singleton state(1)", new Action() {
+            @Override
+            public void run() {
+                single.state(1);
+            }
+        });
+
+        verifyRadicesExhaustive("redstone_wire-1296", new int[] { 3, 3, 3, 3, 16 }, 1296);
+        verifyRadicesExhaustive("extended-1536", new int[] { 4, 4, 3, 2, 16 }, 1536);
+        verifyRadicesExhaustive("stairs-80", new int[] { 4, 2, 5, 2 }, 80);
+        verifyRadicesExhaustive("power-16", new int[] { 16 }, 16);
+        verifyRadicesExhaustive("unit-mixed-6", new int[] { 1, 3, 1, 2, 1 }, 6);
+        verifyRadicesExhaustive("unit-1", new int[] { 1 }, 1);
+        verifyRadicesExhaustive("empty-radices-1", new int[0], 1);
+
+        // Named properties including equals-only non-identical value keys (like boxed Integer > 127).
+        Object[] props = new Object[] { "facing", "level" };
+        Object[][] propValues = new Object[][] {
+            new Object[] { "north", "south", "east" },
+            new Object[] { new ValueKey(200), new ValueKey(300) }
+        };
+        Object[] states = new Object[6];
+        for (int i = 0; i < 6; i++) {
+            states[i] = "S" + i;
+        }
+        SharedStateMatrix named = SharedStateMatrix.ofProperties(states, props, propValues);
+        checkEq(Integer.valueOf(2), Integer.valueOf(named.propertyCount()), "named props");
+        checkEq(Integer.valueOf(6), Integer.valueOf(named.stateCount()), "named states");
+        check(named.getNeighborByProperty(0, "facing", "east") == states[4], "identity prop+val lookup");
+        check(
+            VesselRuntime.lookupNeighbour(named, 0, new String("level"), new ValueKey(300)) == states[1],
+            "equals-based prop+val lookup"
+        );
+        check(named.getNeighborByProperty(5, "level", new ValueKey(200)) == states[4], "level flip back");
+        check(named.getNeighborByProperty(0, "missing", "north") == null, "unknown prop returns null");
+        check(named.getNeighborByProperty(0, "facing", "west") == null, "unknown val returns null");
+        check(named.getNeighborByProperty(0, null, "north") == null, "null prop returns null");
+        check(named.getNeighborByProperty(0, "facing", null) == null, "null val returns null");
+        check(named.getNeighborByProperty(-1, "facing", "north") == null, "neg stateIdx returns null");
+        check(named.getNeighborByProperty(6, "facing", "north") == null, "oob stateIdx returns null");
+        checkEq(Integer.valueOf(1), Integer.valueOf(named.propertyIndex(new String("level"))), "propertyIndex");
+        checkEq(Integer.valueOf(-1), Integer.valueOf(named.propertyIndex("nope")), "propertyIndex miss");
+        checkEq(Integer.valueOf(1), Integer.valueOf(named.propertyValueIndex(1, new ValueKey(300))), "propertyValueIndex");
+        checkEq(Integer.valueOf(4), Integer.valueOf(named.indexOfState(states[4])), "indexOfState hit");
+        checkEq(Integer.valueOf(-1), Integer.valueOf(named.indexOfState(new Object())), "indexOfState miss");
+    }
+
+    private static void verifyRadicesExhaustive(String label, int[] radices, int expectedCount) {
+        Object[] states = new Object[expectedCount];
+        for (int i = 0; i < expectedCount; i++) {
+            states[i] = new Object();
+        }
+        SharedStateMatrix m = SharedStateMatrix.ofRadices(states, radices);
+        checkEq(Integer.valueOf(radices.length), Integer.valueOf(m.propertyCount()), label + " propCount");
+        checkEq(Integer.valueOf(expectedCount), Integer.valueOf(m.stateCount()), label + " stateCount");
+        check(m.isCartesian(), label + " isCartesian");
+
+        int[] expectedStrides = new int[radices.length];
+        int stride = 1;
+        for (int p = radices.length - 1; p >= 0; p--) {
+            expectedStrides[p] = stride;
+            stride *= radices[p];
+        }
+        check(Arrays.equals(expectedStrides, m.strides()), label + " strides");
+        check(Arrays.equals(radices, m.radices()), label + " radices");
+
+        int k = radices.length;
+        int[] coords = new int[k];
+        int checkedTransitions = 0;
+        for (int s = 0; s < expectedCount; s++) {
+            if (m.state(s) != states[s]) {
+                fail(label + " state(" + s + ") mismatch");
+                return;
+            }
+            int[] decoded = m.decode(s);
+            if (!Arrays.equals(coords, decoded)) {
+                fail(label + " decode(" + s + ") mismatch: " + Arrays.toString(decoded));
+                return;
+            }
+            if (m.indexOf(coords) != s) {
+                fail(label + " indexOf(" + Arrays.toString(coords) + ") mismatch");
+                return;
+            }
+            for (int p = 0; p < k; p++) {
+                if (m.valueIndex(s, p) != coords[p]) {
+                    fail(label + " valueIndex(" + s + "," + p + ") mismatch");
+                    return;
+                }
+                int orig = coords[p];
+                for (int v = 0; v < radices[p]; v++) {
+                    coords[p] = v;
+                    int expectedNbr = 0;
+                    for (int q = 0; q < k; q++) {
+                        expectedNbr += coords[q] * expectedStrides[q];
+                    }
+                    int actualIdx = m.neighborIndex(s, p, v);
+                    Object actualObj = m.getNeighbor(s, p, v);
+                    Object staticObj = VesselRuntime.lookupNeighborMatrix(m, s, p, v);
+                    if (actualIdx != expectedNbr || actualObj != states[expectedNbr] || staticObj != states[expectedNbr]) {
+                        fail(label + " neighbor(" + s + "," + p + "," + v + ") expected=" + expectedNbr + " got=" + actualIdx);
+                        return;
+                    }
+                    checkedTransitions++;
+                }
+                coords[p] = orig;
+            }
+            // Increment mixed-radix odometer.
+            for (int p = k - 1; p >= 0; p--) {
+                coords[p]++;
+                if (coords[p] < radices[p]) {
+                    break;
+                }
+                coords[p] = 0;
+            }
+        }
+        passed++;
+        check(checkedTransitions >= 0, label + " checked " + checkedTransitions + " transitions");
+    }
+
+    private static void testSharedStateMatrixFromStateMapAndFallback() {
+        check(SharedStateMatrix.fromStateMap(null) == SharedStateMatrix.SINGLETON, "fromStateMap(null)");
+        check(
+            SharedStateMatrix.fromStateMap(Collections.<Object, Object>emptyMap()) == SharedStateMatrix.SINGLETON,
+            "fromStateMap(empty)"
+        );
+
+        Object only = new Object();
+        Map<Map<String, Object>, Object> zeroProp = new LinkedHashMap<Map<String, Object>, Object>();
+        zeroProp.put(Collections.<String, Object>emptyMap(), only);
+        SharedStateMatrix zm = SharedStateMatrix.fromStateMap(zeroProp);
+        checkEq(Integer.valueOf(0), Integer.valueOf(zm.propertyCount()), "zeroProp props");
+        checkEq(Integer.valueOf(1), Integer.valueOf(zm.stateCount()), "zeroProp states");
+        check(zm.state(0) == only, "zeroProp state(0)");
+
+        // Unordered Cartesian 2x3 map (inserted in reverse order).
+        String[] aVals = new String[] { "a0", "a1" };
+        String[] bVals = new String[] { "b0", "b1", "b2" };
+        Map<Map<String, Object>, Object> revMap = new LinkedHashMap<Map<String, Object>, Object>();
+        for (int a = 1; a >= 0; a--) {
+            for (int b = 2; b >= 0; b--) {
+                Map<String, Object> k = new LinkedHashMap<String, Object>();
+                k.put("a", aVals[a]);
+                k.put("b", bVals[b]);
+                revMap.put(k, new FakeState("S_" + a + "_" + b));
+            }
+        }
+        SharedStateMatrix cm = SharedStateMatrix.fromStateMap(revMap);
+        check(cm.isCartesian(), "reversed Cartesian map stays Cartesian");
+        checkEq(Integer.valueOf(6), Integer.valueOf(cm.stateCount()), "Cartesian map count");
+        verifyMapParity("reversed-cartesian", cm, revMap, new String[] { "a", "b" }, new Object[][] { aVals, bVals });
+
+        // Non-Cartesian partial map (drop (a1, b2)).
+        Map<Map<String, Object>, Object> partial = new LinkedHashMap<Map<String, Object>, Object>(revMap);
+        Map<String, Object> dropped = new LinkedHashMap<String, Object>();
+        dropped.put("a", "a1");
+        dropped.put("b", "b2");
+        partial.remove(dropped);
+        final SharedStateMatrix pm = SharedStateMatrix.fromStateMap(partial);
+        check(!pm.isCartesian(), "partial map uses fallbackFlat");
+        checkEq(Integer.valueOf(5), Integer.valueOf(pm.stateCount()), "partial map count");
+        verifyMapParity("partial-non-cartesian", pm, partial, new String[] { "a", "b" }, new Object[][] { aVals, bVals });
+        expectThrows(UnsupportedOperationException.class, "fallback stride throws", new Action() {
+            @Override
+            public void run() {
+                pm.stride(0);
+            }
+        });
+        expectThrows(UnsupportedOperationException.class, "fallback neighborIndex throws", new Action() {
+            @Override
+            public void run() {
+                pm.neighborIndex(0, 0, 0);
+            }
+        });
+        expectThrows(UnsupportedOperationException.class, "fallback valueIndex throws", new Action() {
+            @Override
+            public void run() {
+                pm.valueIndex(0, 0);
+            }
+        });
+        expectThrows(UnsupportedOperationException.class, "fallback indexOf throws", new Action() {
+            @Override
+            public void run() {
+                pm.indexOf(0, 0);
+            }
+        });
+        expectThrows(UnsupportedOperationException.class, "fallback decode throws", new Action() {
+            @Override
+            public void run() {
+                pm.decode(0);
+            }
+        });
+
+        // Non-Cartesian map with varying property key sets.
+        Map<Map<String, Object>, Object> ragged = new LinkedHashMap<Map<String, Object>, Object>();
+        Map<String, Object> rk0 = new LinkedHashMap<String, Object>();
+        rk0.put("a", "x");
+        Map<String, Object> rk1 = new LinkedHashMap<String, Object>();
+        rk1.put("a", "x");
+        rk1.put("c", "z");
+        Object rs0 = new FakeState("r0");
+        Object rs1 = new FakeState("r1");
+        ragged.put(rk0, rs0);
+        ragged.put(rk1, rs1);
+        SharedStateMatrix rm = SharedStateMatrix.fromStateMap(ragged);
+        check(!rm.isCartesian(), "ragged map uses fallbackFlat");
+        check(rm.getNeighborByProperty(rm.indexOfState(rs0), "c", "z") == null, "ragged missing prop returns null");
+        check(rm.getNeighborByProperty(rm.indexOfState(rs1), "c", "z") == rs1, "ragged self prop returns self");
+
+        // Non-Map key rejected.
+        final Map<Object, Object> badKey = Collections.<Object, Object>singletonMap("not-a-map", new Object());
+        expectThrows(IllegalArgumentException.class, "non-Map key rejected", new Action() {
+            @Override
+            public void run() {
+                SharedStateMatrix.fromStateMap(badKey);
+            }
+        });
+    }
+
+    private static void verifyMapParity(
+        String label,
+        SharedStateMatrix matrix,
+        Map<Map<String, Object>, Object> fullMap,
+        String[] props,
+        Object[][] values
+    ) {
+        for (Map.Entry<Map<String, Object>, Object> e : fullMap.entrySet()) {
+            Object state = e.getValue();
+            int idx = matrix.indexOfState(state);
+            if (idx < 0) {
+                fail(label + " missing state " + state);
+                return;
+            }
+            for (int p = 0; p < props.length; p++) {
+                for (int v = 0; v < values[p].length; v++) {
+                    Map<String, Object> probe = new HashMap<String, Object>(e.getKey());
+                    probe.put(props[p], values[p][v]);
+                    Object expected = fullMap.get(probe);
+                    Object actual = matrix.getNeighborByProperty(idx, props[p], values[p][v]);
+                    if (expected != actual) {
+                        fail(label + " parity mismatch for " + state + " " + props[p] + "=" + values[p][v]
+                            + ": expected=" + expected + " actual=" + actual);
+                        return;
+                    }
+                }
+            }
+        }
+        passed++;
+    }
+
+    private static void testSharedStateMatrixValidationAndCopies() {
+        final Object[] two = new Object[] { "a", "b" };
+        final int[] rad = new int[] { 2 };
+        final SharedStateMatrix m = SharedStateMatrix.ofRadices(two, rad);
+        two[0] = "mutated";
+        rad[0] = 99;
+        checkEq("a", m.state(0), "states defensively copied");
+        checkEq(Integer.valueOf(2), Integer.valueOf(m.radix(0)), "radices defensively copied");
+        int[] returnedRad = m.radices();
+        returnedRad[0] = 77;
+        checkEq(Integer.valueOf(2), Integer.valueOf(m.radix(0)), "radices() returns copy");
+        int[] returnedStr = m.strides();
+        returnedStr[0] = 77;
+        checkEq(Integer.valueOf(1), Integer.valueOf(m.stride(0)), "strides() returns copy");
+
+        expectThrows(IllegalArgumentException.class, "radix 0", new Action() {
+            @Override
+            public void run() {
+                SharedStateMatrix.ofRadices(new Object[0], 0);
+            }
+        });
+        expectThrows(IllegalArgumentException.class, "radix -2", new Action() {
+            @Override
+            public void run() {
+                SharedStateMatrix.ofRadices(new Object[0], -2);
+            }
+        });
+        expectThrows(IllegalArgumentException.class, "radix overflow", new Action() {
+            @Override
+            public void run() {
+                SharedStateMatrix.ofRadices(new Object[0], 50000, 50000);
+            }
+        });
+        expectThrows(IllegalArgumentException.class, "states length mismatch", new Action() {
+            @Override
+            public void run() {
+                SharedStateMatrix.ofRadices(new Object[] { "only" }, 2);
+            }
+        });
+        expectThrows(NullPointerException.class, "null state slot", new Action() {
+            @Override
+            public void run() {
+                SharedStateMatrix.ofRadices(new Object[] { "ok", null }, 2);
+            }
+        });
+        expectThrows(IndexOutOfBoundsException.class, "neighborIndex valIdx oob", new Action() {
+            @Override
+            public void run() {
+                m.neighborIndex(0, 0, 2);
+            }
+        });
+        expectThrows(IndexOutOfBoundsException.class, "getNeighbor propIdx oob", new Action() {
+            @Override
+            public void run() {
+                m.getNeighbor(0, 1, 0);
+            }
+        });
+        expectThrows(IndexOutOfBoundsException.class, "lookupNeighborMatrix valIdx neg", new Action() {
+            @Override
+            public void run() {
+                VesselRuntime.lookupNeighborMatrix(m, 0, 0, -1);
+            }
+        });
+        expectThrows(NullPointerException.class, "lookupNeighborMatrix null matrix", new Action() {
+            @Override
+            public void run() {
+                VesselRuntime.lookupNeighborMatrix(null, 0, 0, 0);
+            }
+        });
+        expectThrows(IllegalArgumentException.class, "ofProperties length mismatch", new Action() {
+            @Override
+            public void run() {
+                SharedStateMatrix.ofProperties(new Object[] { "s" }, new Object[] { "p" }, new Object[0][]);
+            }
+        });
+        expectThrows(IllegalArgumentException.class, "ofProperties empty row", new Action() {
+            @Override
+            public void run() {
+                SharedStateMatrix.ofProperties(new Object[0], new Object[] { "p" }, new Object[][] { new Object[0] });
+            }
+        });
+    }
+
+    private static void testInstallCompactNeighboursAndMatrix() {
+        StateFieldBinder prevBinder = VesselRuntime.stateFieldBinder;
+        VesselRuntime.clearInstalledStateFallbackForTest();
+        try {
+            VesselRuntime.stateFieldBinder = new StateFieldBinder() {
+                @Override
+                public void bind(Object stateHolder, SharedStateMatrix matrix, int stateIndex) {
+                    FakeState fs = (FakeState) stateHolder;
+                    fs.matrix = matrix;
+                    fs.stateIdx = stateIndex;
+                }
+            };
+
+            // 1.21.1 2-arg installCompactNeighbours across a 2x3x2 = 12-state block.
+            String[] p0 = new String[] { "n", "s" };
+            String[] p1 = new String[] { "0", "1", "2" };
+            Boolean[] p2 = new Boolean[] { Boolean.FALSE, Boolean.TRUE };
+            final Map<Map<String, Object>, FakeState> full = new LinkedHashMap<Map<String, Object>, FakeState>();
+            List<FakeState> list = new ArrayList<FakeState>();
+            for (int i = 0; i < 2; i++) {
+                for (int j = 0; j < 3; j++) {
+                    for (int k = 0; k < 2; k++) {
+                        Map<String, Object> key = new LinkedHashMap<String, Object>();
+                        key.put("facing", p0[i]);
+                        key.put("age", p1[j]);
+                        key.put("lit", p2[k]);
+                        FakeState fs = new FakeState(i + "," + j + "," + k);
+                        full.put(key, fs);
+                        list.add(fs);
+                    }
+                }
+            }
+            for (int i = 0; i < list.size(); i++) {
+                VesselRuntime.installCompactNeighbours(list.get(i), full);
+            }
+            SharedStateMatrix shared = list.get(0).matrix;
+            check(shared != null && shared.isCartesian(), "1.21.1 installed shared Cartesian matrix");
+            for (int i = 0; i < list.size(); i++) {
+                check(list.get(i).matrix == shared, "state " + i + " shares same matrix");
+                checkEq(Integer.valueOf(i), Integer.valueOf(list.get(i).stateIdx), "state " + i + " index");
+            }
+            check(
+                VesselRuntime.lookupNeighbour(list.get(0).matrix, list.get(0).stateIdx, "age", "2") == list.get(4),
+                "1.21.1 lookupNeighbour age=2"
+            );
+
+            // Missing self in fullMap throws IllegalArgumentException.
+            expectThrows(IllegalArgumentException.class, "missing self rejected", new Action() {
+                @Override
+                public void run() {
+                    VesselRuntime.installCompactNeighbours(new FakeState("stranger"), full);
+                }
+            });
+
+            // 1.21.1 3-arg zero-property singleton.
+            FakeState stone = new FakeState("stone");
+            Map<Map<String, Object>, FakeState> stoneMap = Collections.singletonMap(
+                Collections.<String, Object>emptyMap(), stone
+            );
+            VesselRuntime.installCompactNeighbours(stone, Collections.<String, Object>emptyMap(), stoneMap);
+            check(stone.matrix != null && stone.matrix.stateCount() == 1 && stone.stateIdx == 0, "1.21.1 3-arg stone");
+
+            // 26.1.2 2-arg installCompactNeighborMatrix with null on diagonal (2x3).
+            FakeState[] s26 = new FakeState[6];
+            for (int i = 0; i < 6; i++) {
+                s26[i] = new FakeState("b" + i);
+            }
+            for (int i = 0; i < 6; i++) {
+                int a = i / 3;
+                int b = i % 3;
+                Object[][] nbrs = new Object[][] {
+                    new Object[] { a == 0 ? null : s26[b], a == 1 ? null : s26[3 + b] },
+                    new Object[] { b == 0 ? null : s26[a * 3], b == 1 ? null : s26[a * 3 + 1], b == 2 ? null : s26[a * 3 + 2] }
+                };
+                VesselRuntime.installCompactNeighborMatrix(s26[i], nbrs);
+            }
+            SharedStateMatrix m26 = s26[0].matrix;
+            check(m26 != null && m26.isCartesian() && m26.stateCount() == 6, "26.1.2 2-arg Cartesian");
+            for (int i = 0; i < 6; i++) {
+                check(s26[i].matrix == m26, "26.1.2 state " + i + " shares matrix");
+                int a = i / 3;
+                int b = i % 3;
+                check(VesselRuntime.lookupNeighborMatrix(m26, s26[i].stateIdx, 0, 1 - a) == s26[(1 - a) * 3 + b], "26.1.2 flip p0");
+                check(VesselRuntime.lookupNeighborMatrix(m26, s26[i].stateIdx, 1, (b + 1) % 3) == s26[a * 3 + ((b + 1) % 3)], "26.1.2 flip p1");
+            }
+
+            // 26.1.2 3-arg with two distinct owners sharing identical [2] radices.
+            Object ownerA = new Object();
+            Object ownerB = new Object();
+            FakeState a0 = new FakeState("a0");
+            FakeState a1 = new FakeState("a1");
+            FakeState b0 = new FakeState("b0");
+            FakeState b1 = new FakeState("b1");
+            VesselRuntime.installCompactNeighborMatrix(a0, ownerA, new Object[][] { new Object[] { a0, a1 } });
+            VesselRuntime.installCompactNeighborMatrix(a1, ownerA, new Object[][] { new Object[] { a0, a1 } });
+            VesselRuntime.installCompactNeighborMatrix(b0, ownerB, new Object[][] { new Object[] { b0, b1 } });
+            VesselRuntime.installCompactNeighborMatrix(b1, ownerB, new Object[][] { new Object[] { b0, b1 } });
+            check(a0.matrix == a1.matrix && b0.matrix == b1.matrix && a0.matrix != b0.matrix, "distinct owners distinct matrices");
+
+            // 26.1.2 zero-property block.
+            FakeState z26 = new FakeState("z26");
+            VesselRuntime.installCompactNeighborMatrix(z26, new Object[0][]);
+            check(z26.matrix != null && z26.matrix.stateCount() == 1 && z26.stateIdx == 0, "26.1.2 0-prop singleton");
+
+            // 26.1.2 non-Cartesian conflict on late state switches cleanly to fallbackFlat.
+            Object ncOwner = new Object();
+            FakeState n0 = new FakeState("n0");
+            FakeState n1 = new FakeState("n1");
+            FakeState n2 = new FakeState("n2");
+            FakeState n3 = new FakeState("n3");
+            // n0=(0,0), n1=(0,1), n2=(1,0), n3=(1,1) except n2 claims p1=1 -> n0 (breaks Cartesian!).
+            VesselRuntime.installCompactNeighborMatrix(n0, ncOwner, new Object[][] { { n0, n2 }, { n0, n1 } });
+            VesselRuntime.installCompactNeighborMatrix(n1, ncOwner, new Object[][] { { n1, n3 }, { n0, n1 } });
+            VesselRuntime.installCompactNeighborMatrix(n2, ncOwner, new Object[][] { { n0, n2 }, { n2, n0 } });
+            VesselRuntime.installCompactNeighborMatrix(n3, ncOwner, new Object[][] { { n1, n3 }, { n2, n3 } });
+            check(n0.matrix == n2.matrix && !n0.matrix.isCartesian(), "26.1.2 conflict triggers fallback");
+            check(VesselRuntime.lookupNeighborMatrix(n0.matrix, n0.stateIdx, 0, 1) == n2, "nc n0 p0=1");
+            check(VesselRuntime.lookupNeighborMatrix(n1.matrix, n1.stateIdx, 0, 1) == n3, "nc n1 p0=1");
+            check(VesselRuntime.lookupNeighborMatrix(n2.matrix, n2.stateIdx, 1, 1) == n0, "nc n2 p1=1 preserved");
+            check(VesselRuntime.lookupNeighborMatrix(n3.matrix, n3.stateIdx, 0, 0) == n1, "nc n3 p0=0 preserved");
+
+            // 26.1.2 2-arg (owner == null) immediate fallback chains state 1 via reachableStates.
+            FakeState f0 = new FakeState("f0");
+            FakeState f1 = new FakeState("f1");
+            VesselRuntime.installCompactNeighborMatrix(f0, new Object[][] { { null, f1 }, { null, null } });
+            VesselRuntime.installCompactNeighborMatrix(f1, new Object[][] { { f0, null }, { null, null } });
+            check(f0.matrix == f1.matrix && !f0.matrix.isCartesian(), "26.1.2 2-arg fallback chains");
+            check(VesselRuntime.lookupNeighborMatrix(f0.matrix, f0.stateIdx, 0, 1) == f1, "2-arg fallback f0->f1");
+            check(VesselRuntime.lookupNeighborMatrix(f1.matrix, f1.stateIdx, 0, 0) == f0, "2-arg fallback f1->f0");
+
+            // Fallback weak-identity storage when stateFieldBinder == null.
+            VesselRuntime.stateFieldBinder = null;
+            FakeState wb0 = new FakeState("wb0");
+            FakeState wb1 = new FakeState("wb1");
+            VesselRuntime.installCompactNeighborMatrix(wb0, new Object[][] { { wb0, wb1 } });
+            VesselRuntime.installCompactNeighborMatrix(wb1, new Object[][] { { wb0, wb1 } });
+            SharedStateMatrix wm = VesselRuntime.installedMatrixOf(wb0);
+            check(wm != null && wm == VesselRuntime.installedMatrixOf(wb1), "fallback store shared matrix");
+            checkEq(Integer.valueOf(0), Integer.valueOf(VesselRuntime.installedStateIndexOf(wb0)), "fallback wb0 idx");
+            checkEq(Integer.valueOf(1), Integer.valueOf(VesselRuntime.installedStateIndexOf(wb1)), "fallback wb1 idx");
+            check(VesselRuntime.installedMatrixOf(null) == null, "fallback null matrix");
+            checkEq(Integer.valueOf(-1), Integer.valueOf(VesselRuntime.installedStateIndexOf(null)), "fallback null idx");
+
+            // Null self safely ignored.
+            VesselRuntime.installCompactNeighbours(null, full);
+            VesselRuntime.installCompactNeighborMatrix(null, new Object[0][]);
+            passed++;
+        } finally {
+            VesselRuntime.stateFieldBinder = prevBinder;
+            VesselRuntime.clearInstalledStateFallbackForTest();
+        }
+    }
+
+    private static void testDeduplicationLifecycleAndZeroRetention() throws Exception {
+        StructuralKeyExtractor prevQuadExt = VesselRuntime.quadKeyExtractor;
+        StructuralKeyExtractor prevShapeExt = VesselRuntime.shapeKeyExtractor;
+        MarrowBridge.ErrorSink prevSink = MarrowBridge.errorSink;
+        VesselRuntime.endReload();
+        VesselRuntime.resetDedupCounters();
+        VesselRuntime.resetErrorsForTest();
+        try {
+            check(!VesselRuntime.isReloadActive(), "inactive before beginReload");
+            check(!VesselRuntime.hasRetainedPools(), "no retained pools before beginReload");
+            assertPoolsNull("before beginReload");
+
+            int[] rawA = makeQuad(1);
+            int[] rawB = makeQuad(1);
+            FakeShape shapeA = new FakeShape(10);
+            FakeShape shapeB = new FakeShape(10);
+            check(VesselRuntime.dedupQuad(rawA) == rawA, "inactive dedupQuad untouched");
+            check(VesselRuntime.dedupQuad(rawB) == rawB, "inactive dedupQuad does not intern");
+            check(VesselRuntime.dedupShape(shapeA) == shapeA, "inactive dedupShape untouched");
+            check(VesselRuntime.internVoxelShape(shapeB) == shapeB, "inactive internVoxelShape untouched");
+            check(VesselRuntime.internBakedQuad(shapeB) == shapeB, "inactive internBakedQuad untouched");
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.internedCount()), "0 interned when inactive");
+            assertPoolsNull("still null when inactive");
+
+            VesselRuntime.beginReload();
+            check(VesselRuntime.isReloadActive(), "active after beginReload");
+            check(VesselRuntime.hasRetainedPools(), "hasRetainedPools true during reload");
+
+            check(VesselRuntime.dedupQuad(null) == null, "dedupQuad(null)");
+            check(VesselRuntime.dedupShape(null) == null, "dedupShape(null)");
+            check(VesselRuntime.internBakedQuad(null) == null, "internBakedQuad(null)");
+            check(VesselRuntime.internVoxelShape(null) == null, "internVoxelShape(null)");
+
+            int[] q1 = makeQuad(7);
+            int[] q2 = makeQuad(7);
+            int[] q3 = makeQuad(8);
+            int[] e1 = new int[0];
+            int[] e2 = new int[0];
+            check(VesselRuntime.dedupQuad(q1) == q1, "first q1 canonical");
+            check(VesselRuntime.dedupQuad(q2) == q1, "duplicate q2 returns q1");
+            check(VesselRuntime.dedupQuad(q1) == q1, "same-ref q1 returns q1");
+            check(VesselRuntime.dedupQuad(q3) == q3, "distinct q3 canonical");
+            check(VesselRuntime.dedupQuad(e1) == e1, "empty e1 canonical");
+            check(VesselRuntime.dedupQuad(e2) == e1, "duplicate e2 returns e1");
+            check(VesselRuntime.internBakedQuad(makeQuad(7)) == q1, "internBakedQuad(int[]) delegates to dedupQuad");
+
+            FakeShape s1 = new FakeShape(42);
+            FakeShape s2 = new FakeShape(42);
+            FakeShape s3 = new FakeShape(43);
+            FakeShapeSub sSub = new FakeShapeSub(42);
+            check(VesselRuntime.dedupShape(s1) == s1, "first s1 canonical");
+            check(VesselRuntime.internVoxelShape(s2) == s1, "duplicate s2 returns s1");
+            check(VesselRuntime.dedupShape(s3) == s3, "distinct s3 canonical");
+            // Subclass safety: existing FakeShape is not assignable to FakeShapeSub.
+            check(VesselRuntime.dedupShape(sSub) == sSub, "incompatible subclass returned untouched");
+
+            // Non-record BakedQuad object using quadKeyExtractor.
+            VesselRuntime.quadKeyExtractor = new StructuralKeyExtractor() {
+                @Override
+                public Object extractKey(Object value) {
+                    int id = ((IdentityQuad) value).id;
+                    return id < 0 ? null : Integer.valueOf(id);
+                }
+            };
+            IdentityQuad iq1 = new IdentityQuad(5);
+            IdentityQuad iq2 = new IdentityQuad(5);
+            IdentityQuad iqSkip = new IdentityQuad(-1);
+            check(VesselRuntime.internBakedQuad(iq1) == iq1, "iq1 canonical");
+            check(VesselRuntime.internBakedQuad(iq2) == iq1, "iq2 returns iq1 via extractor");
+            check(VesselRuntime.internBakedQuad(iqSkip) == iqSkip, "null extractor key skips dedup");
+
+            // Throwing extractor reports error and returns original untouched.
+            final AtomicInteger sinkCalls = new AtomicInteger();
+            MarrowBridge.errorSink = new MarrowBridge.ErrorSink() {
+                @Override
+                public void onHookError(String hook, Throwable error) {
+                    sinkCalls.incrementAndGet();
+                }
+            };
+            VesselRuntime.shapeKeyExtractor = new StructuralKeyExtractor() {
+                @Override
+                public Object extractKey(Object value) {
+                    throw new IllegalStateException("boom");
+                }
+            };
+            FakeShape sErr = new FakeShape(99);
+            check(VesselRuntime.dedupShape(sErr) == sErr, "throwing extractor returns original");
+            checkEq(Integer.valueOf(1), Integer.valueOf(sinkCalls.get()), "throwing extractor reported to errorSink");
+            checkEq(Long.valueOf(1L), Long.valueOf(VesselRuntime.errorCount()), "throwing extractor increments errorCount");
+            VesselRuntime.shapeKeyExtractor = null;
+            MarrowBridge.errorSink = prevSink;
+
+            // Expected counts:
+            // interned: q1, q3, e1, s1, s3, iq1 = 6
+            // hits: q2, q1(same), e2, internBakedQuad(q7), s2, iq2 = 6
+            // saved: q2(144) + e2(16) + q7(144) + s2(16) + iq2(16) = 336 (q1 same-ref adds 0)
+            checkEq(Long.valueOf(6L), Long.valueOf(VesselRuntime.internedCount()), "internedCount");
+            checkEq(Long.valueOf(6L), Long.valueOf(VesselRuntime.dedupHits()), "dedupHits");
+            checkEq(Long.valueOf(336L), Long.valueOf(VesselRuntime.bytesSaved()), "bytesSaved");
+            checkEq(Long.valueOf(3L), Long.valueOf(VesselRuntime.retainedQuadCount()), "retainedQuadCount");
+            checkEq(Long.valueOf(1L), Long.valueOf(VesselRuntime.retainedBakedQuadCount()), "retainedBakedQuadCount");
+            checkEq(Long.valueOf(2L), Long.valueOf(VesselRuntime.retainedShapeCount()), "retainedShapeCount");
+            checkEq(Long.valueOf(6L), Long.valueOf(VesselRuntime.retainedEntryCount()), "retainedEntryCount");
+
+            VesselRuntime.endReload();
+            check(!VesselRuntime.isReloadActive(), "inactive after endReload");
+            check(!VesselRuntime.hasRetainedPools(), "no retained pools after endReload");
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.retainedEntryCount()), "0 retained after endReload");
+            assertPoolsNull("after endReload");
+            // Counters preserved across endReload.
+            checkEq(Long.valueOf(6L), Long.valueOf(VesselRuntime.internedCount()), "internedCount preserved");
+            checkEq(Long.valueOf(6L), Long.valueOf(VesselRuntime.dedupHits()), "dedupHits preserved");
+            checkEq(Long.valueOf(336L), Long.valueOf(VesselRuntime.bytesSaved()), "bytesSaved preserved");
+
+            // Idempotent endReload.
+            VesselRuntime.endReload();
+            assertPoolsNull("after second endReload");
+
+            // After endReload, new duplicate is not deduplicated.
+            int[] post = makeQuad(7);
+            check(VesselRuntime.dedupQuad(post) == post, "post-reload quad untouched");
+
+            // Fresh reload does not retain previous canonical instance.
+            VesselRuntime.beginReload();
+            int[] fresh = makeQuad(7);
+            check(VesselRuntime.dedupQuad(fresh) == fresh && fresh != q1, "fresh reload starts empty");
+            VesselRuntime.endReload();
+            assertPoolsNull("after fresh endReload");
+        } finally {
+            VesselRuntime.quadKeyExtractor = prevQuadExt;
+            VesselRuntime.shapeKeyExtractor = prevShapeExt;
+            MarrowBridge.errorSink = prevSink;
+            VesselRuntime.endReload();
+            VesselRuntime.resetDedupCounters();
+            VesselRuntime.resetErrorsForTest();
+        }
+    }
+
+    private static void testDeduplicationConcurrent4Threads() throws Exception {
+        final int threads = 4;
+        final int unique = 64;
+        final int rounds = 10;
+        VesselRuntime.endReload();
+        VesselRuntime.resetDedupCounters();
+        VesselRuntime.quadKeyExtractor = null;
+        VesselRuntime.shapeKeyExtractor = null;
+        VesselRuntime.beginReload();
+
+        final AtomicReferenceArray<int[]> canonicalQuads = new AtomicReferenceArray<int[]>(unique);
+        final AtomicReferenceArray<Object> canonicalShapes = new AtomicReferenceArray<Object>(unique);
+        final CountDownLatch ready = new CountDownLatch(threads);
+        final CountDownLatch start = new CountDownLatch(1);
+        final AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
+
+        Thread[] workers = new Thread[threads];
+        for (int t = 0; t < threads; t++) {
+            final int tid = t;
+            workers[t] = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    ready.countDown();
+                    try {
+                        start.await(10L, TimeUnit.SECONDS);
+                        for (int r = 0; r < rounds; r++) {
+                            for (int i = 0; i < unique; i++) {
+                                int key = (i + tid * 13 + r * 7) % unique;
+                                int[] q = makeQuad(key);
+                                int[] cq = VesselRuntime.dedupQuad(q);
+                                if (!Arrays.equals(q, cq)) {
+                                    failure.compareAndSet(null, new AssertionError("corrupt quad " + key));
+                                    return;
+                                }
+                                int[] prevQ = canonicalQuads.get(key);
+                                if (prevQ == null) {
+                                    if (!canonicalQuads.compareAndSet(key, null, cq)
+                                        && canonicalQuads.get(key) != cq) {
+                                        failure.compareAndSet(null, new AssertionError("divergent quad " + key));
+                                        return;
+                                    }
+                                } else if (prevQ != cq) {
+                                    failure.compareAndSet(null, new AssertionError("non-canonical quad " + key));
+                                    return;
+                                }
+
+                                FakeShape s = new FakeShape(key);
+                                Object cs = VesselRuntime.dedupShape(s);
+                                if (!s.equals(cs)) {
+                                    failure.compareAndSet(null, new AssertionError("corrupt shape " + key));
+                                    return;
+                                }
+                                Object prevS = canonicalShapes.get(key);
+                                if (prevS == null) {
+                                    if (!canonicalShapes.compareAndSet(key, null, cs)
+                                        && canonicalShapes.get(key) != cs) {
+                                        failure.compareAndSet(null, new AssertionError("divergent shape " + key));
+                                        return;
+                                    }
+                                } else if (prevS != cs) {
+                                    failure.compareAndSet(null, new AssertionError("non-canonical shape " + key));
+                                    return;
+                                }
+                            }
+                        }
+                    } catch (Throwable err) {
+                        failure.compareAndSet(null, err);
+                    }
+                }
+            }, "vessel-dedup-" + tid);
+            workers[t].start();
+        }
+        check(ready.await(10L, TimeUnit.SECONDS), "4 dedup workers ready");
+        start.countDown();
+        for (int t = 0; t < threads; t++) {
+            workers[t].join(15000L);
+            check(!workers[t].isAlive(), "worker " + t + " finished");
+        }
+        check(failure.get() == null, "4-thread concurrent dedup zero errors: " + failure.get());
+        long totalPerKind = (long) threads * (long) rounds * (long) unique;
+        long hitsPerKind = totalPerKind - (long) unique;
+        checkEq(Long.valueOf(unique), Long.valueOf(VesselRuntime.retainedQuadCount()), "concurrent retained quads");
+        checkEq(Long.valueOf(unique), Long.valueOf(VesselRuntime.retainedShapeCount()), "concurrent retained shapes");
+        checkEq(Long.valueOf(unique * 2L), Long.valueOf(VesselRuntime.internedCount()), "concurrent internedCount");
+        checkEq(Long.valueOf(hitsPerKind * 2L), Long.valueOf(VesselRuntime.dedupHits()), "concurrent dedupHits");
+        checkEq(
+            Long.valueOf(hitsPerKind * (144L + 16L)),
+            Long.valueOf(VesselRuntime.bytesSaved()),
+            "concurrent bytesSaved"
+        );
+
+        VesselRuntime.endReload();
+        assertPoolsNull("after 4-thread endReload");
+        checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.retainedEntryCount()), "0 retained after 4-thread endReload");
+        VesselRuntime.resetDedupCounters();
+    }
+
+    private static void testDeduplicationConcurrentReloadRace() throws Exception {
+        final int threads = 4;
+        final CountDownLatch start = new CountDownLatch(1);
+        final AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
+        VesselRuntime.beginReload();
+        Thread[] workers = new Thread[threads];
+        for (int t = 0; t < threads; t++) {
+            final int tid = t;
+            workers[t] = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        start.await(10L, TimeUnit.SECONDS);
+                        for (int i = 0; i < 400; i++) {
+                            if (tid == 0 && (i & 15) == 0) {
+                                VesselRuntime.endReload();
+                                VesselRuntime.beginReload();
+                            }
+                            int[] q = makeQuad(i & 15);
+                            if (!Arrays.equals(q, VesselRuntime.dedupQuad(q))) {
+                                failure.compareAndSet(null, new AssertionError("corrupt quad in reload race"));
+                                return;
+                            }
+                            FakeShape s = new FakeShape(i & 15);
+                            if (!s.equals(VesselRuntime.dedupShape(s))) {
+                                failure.compareAndSet(null, new AssertionError("corrupt shape in reload race"));
+                                return;
+                            }
+                        }
+                    } catch (Throwable err) {
+                        failure.compareAndSet(null, err);
+                    }
+                }
+            }, "vessel-race-" + tid);
+            workers[t].start();
+        }
+        start.countDown();
+        for (int t = 0; t < threads; t++) {
+            workers[t].join(15000L);
+        }
+        VesselRuntime.endReload();
+        check(failure.get() == null, "reload race zero errors: " + failure.get());
+        assertPoolsNull("after reload race endReload");
+        VesselRuntime.resetDedupCounters();
+    }
+
+    private static void testLazyDataFixerAndDeferOptimize() throws Exception {
+        VesselRuntime.resetLazyDataFixerForTest();
+        try {
+            check(!VesselRuntime.isDataFixerInitialized(), "DFU starts uninitialized");
+            check(VesselRuntime.getDataFixerIfInitialized() == null, "DFU value initially null");
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.deferredOptimizeCount()), "deferred count 0");
+
+            CompletableFuture<Void> fEmpty = VesselRuntime.deferDataFixerOptimize(Collections.emptySet());
+            check(fEmpty != null, "deferDataFixerOptimize(emptySet) non-null");
+            if (fEmpty != null) {
+                check(fEmpty.isDone() && !fEmpty.isCompletedExceptionally(), "empty future completed");
+                check(fEmpty.join() == null, "empty future join() == null");
+            }
+            check(!VesselRuntime.isDataFixerInitialized(), "defer does not initialize DFU");
+            checkEq(Long.valueOf(1L), Long.valueOf(VesselRuntime.deferredOptimizeCount()), "deferred count 1");
+
+            Set<String> mutable = new LinkedHashSet<String>();
+            mutable.add("player");
+            mutable.add("chunk");
+            CompletableFuture<Void> fSet = VesselRuntime.deferDataFixerOptimize(mutable);
+            check(fSet != null && fSet.isDone() && fSet.join() == null, "non-empty future completed");
+            mutable.add("mutated_after");
+            final Set<Object> pending = VesselRuntime.pendingOptimizeTypes();
+            checkEq(new HashSet<Object>(Arrays.asList("player", "chunk")), pending, "pending snapshot isolated");
+            expectThrows(UnsupportedOperationException.class, "pending set unmodifiable", new Action() {
+                @Override
+                public void run() {
+                    pending.add("x");
+                }
+            });
+            Set<Object> consumed = VesselRuntime.consumePendingOptimizeTypes();
+            checkEq(Integer.valueOf(2), Integer.valueOf(consumed.size()), "consumed size 2");
+            check(VesselRuntime.pendingOptimizeTypes().isEmpty(), "pending cleared after consume");
+
+            CompletableFuture<Void> fNull = VesselRuntime.deferDataFixerOptimize(null);
+            check(fNull != null && fNull.isDone() && fNull.join() == null, "null set returns completed future");
+
+            // Unregistered lazyDataFixer throws IllegalStateException.
+            expectThrows(IllegalStateException.class, "unregistered lazyDataFixer", new Action() {
+                @Override
+                public void run() {
+                    VesselRuntime.lazyDataFixer();
+                }
+            });
+            expectThrows(IllegalStateException.class, "unregistered lazyDataFixerResult", new Action() {
+                @Override
+                public void run() {
+                    VesselRuntime.lazyDataFixerResult();
+                }
+            });
+
+            // Edge cases on getOrCreateLazy.
+            expectThrows(NullPointerException.class, "null supplier", new Action() {
+                @Override
+                public void run() {
+                    VesselRuntime.getOrCreateLazy(null);
+                }
+            });
+            expectThrows(NullPointerException.class, "supplier returning null", new Action() {
+                @Override
+                public void run() {
+                    VesselRuntime.getOrCreateLazy(new Supplier<Object>() {
+                        @Override
+                        public Object get() {
+                            return null;
+                        }
+                    });
+                }
+            });
+            expectThrows(IllegalArgumentException.class, "throwing supplier", new Action() {
+                @Override
+                public void run() {
+                    VesselRuntime.getOrCreateLazy(new Supplier<Object>() {
+                        @Override
+                        public Object get() {
+                            throw new IllegalArgumentException("init fail");
+                        }
+                    });
+                }
+            });
+            expectThrows(IllegalStateException.class, "recursive supplier", new Action() {
+                @Override
+                public void run() {
+                    final Supplier<Object> rec = new Supplier<Object>() {
+                        @Override
+                        public Object get() {
+                            return VesselRuntime.getOrCreateLazy(this);
+                        }
+                    };
+                    VesselRuntime.getOrCreateLazy(rec);
+                }
+            });
+            check(!VesselRuntime.isDataFixerInitialized(), "still uninitialized after failed init attempts");
+
+            // 8-thread concurrent getOrCreateLazy invokes supplier exactly once.
+            final int threads = 8;
+            final AtomicInteger calls = new AtomicInteger();
+            final Object singleton = new Object();
+            final CountDownLatch ready = new CountDownLatch(threads);
+            final CountDownLatch start = new CountDownLatch(1);
+            final AtomicReferenceArray<Object> results = new AtomicReferenceArray<Object>(threads);
+            final AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
+            final Supplier<Object> sup = new Supplier<Object>() {
+                @Override
+                public Object get() {
+                    calls.incrementAndGet();
+                    return singleton;
+                }
+            };
+            Thread[] workers = new Thread[threads];
+            for (int t = 0; t < threads; t++) {
+                final int tid = t;
+                workers[t] = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        ready.countDown();
+                        try {
+                            start.await(10L, TimeUnit.SECONDS);
+                            results.set(tid, VesselRuntime.getOrCreateLazy(sup));
+                        } catch (Throwable err) {
+                            failure.compareAndSet(null, err);
+                        }
+                    }
+                }, "vessel-dfu-" + tid);
+                workers[t].start();
+            }
+            check(ready.await(10L, TimeUnit.SECONDS), "8 DFU threads ready");
+            start.countDown();
+            for (int t = 0; t < threads; t++) {
+                workers[t].join(15000L);
+            }
+            check(failure.get() == null, "DFU contention zero errors");
+            checkEq(Integer.valueOf(1), Integer.valueOf(calls.get()), "DFU supplier called exactly once");
+            for (int t = 0; t < threads; t++) {
+                check(results.get(t) == singleton, "DFU thread " + t + " got singleton");
+            }
+            check(VesselRuntime.isDataFixerInitialized(), "DFU initialized");
+            check(VesselRuntime.lazyDataFixer() == singleton, "lazyDataFixer returns singleton");
+            check(VesselRuntime.lazyDataFixerResult() == singleton, "lazyDataFixerResult returns singleton");
+
+            // Supplier registration is lazy and ignored once initialized.
+            VesselRuntime.resetLazyDataFixerForTest();
+            final AtomicInteger regCalls = new AtomicInteger();
+            final Object registered = new Object();
+            VesselRuntime.registerDataFixerSupplier(new Supplier<Object>() {
+                @Override
+                public Object get() {
+                    regCalls.incrementAndGet();
+                    return registered;
+                }
+            });
+            checkEq(Integer.valueOf(0), Integer.valueOf(regCalls.get()), "registerDataFixerSupplier is lazy");
+            check(VesselRuntime.lazyDataFixerResult() == registered, "lazyDataFixerResult builds registered");
+            check(VesselRuntime.lazyDataFixer() == registered, "lazyDataFixer reuses registered");
+            checkEq(Integer.valueOf(1), Integer.valueOf(regCalls.get()), "registered supplier called once");
+            VesselRuntime.registerDataFixerSupplier(new Supplier<Object>() {
+                @Override
+                public Object get() {
+                    throw new AssertionError("must not replace initialized DFU");
+                }
+            });
+            check(VesselRuntime.lazyDataFixer() == registered, "post-init register ignored");
+        } finally {
+            VesselRuntime.resetLazyDataFixerForTest();
+        }
+    }
+
+    private static void testRendererEpochAndCaching() throws Exception {
+        RendererCacheAdapter prevEntity = VesselRuntime.entityRendererCache;
+        RendererCacheAdapter prevBlock = VesselRuntime.blockEntityRendererCache;
+        try {
+            RendererCacheAdapter adapter = new RendererCacheAdapter() {
+                @Override
+                public int getEpoch(Object type) {
+                    return ((FakeType) type).marrow$rendererEpoch;
+                }
+
+                @Override
+                public Object getRenderer(Object type) {
+                    return ((FakeType) type).marrow$cachedRenderer;
+                }
+
+                @Override
+                public void set(Object type, Object renderer, int epoch) {
+                    FakeType ft = (FakeType) type;
+                    ft.marrow$cachedRenderer = renderer;
+                    ft.marrow$rendererEpoch = epoch;
+                }
+            };
+            VesselRuntime.entityRendererCache = adapter;
+            VesselRuntime.blockEntityRendererCache = adapter;
+
+            int ep1 = VesselRuntime.currentRendererEpoch();
+            check(ep1 != 0, "currentRendererEpoch non-zero");
+
+            FakeType zombie = new FakeType("zombie");
+            FakeType furnace = new FakeType("furnace");
+            FakeType hopper = new FakeType("hopper");
+            Object zombieRenderer1 = new Object();
+            Object zombieRenderer2 = new Object();
+            Object furnaceRenderer2 = new Object();
+
+            CountingMap entityMap = new CountingMap();
+            entityMap.put(zombie, zombieRenderer1);
+            CountingMap blockMap = new CountingMap();
+            blockMap.put(hopper, null); // explicit null; furnace is absent -> also null
+
+            check(VesselRuntime.resolveEntityRenderer(zombie, entityMap) == zombieRenderer1, "zombie miss -> r1");
+            checkEq(Integer.valueOf(1), Integer.valueOf(entityMap.gets), "entityMap 1 get");
+            checkEq(Integer.valueOf(ep1), Integer.valueOf(zombie.marrow$rendererEpoch), "zombie epoch stamped");
+            check(VesselRuntime.resolveEntityRenderer(zombie, entityMap) == zombieRenderer1, "zombie hit -> r1");
+            checkEq(Integer.valueOf(1), Integer.valueOf(entityMap.gets), "entityMap still 1 get");
+
+            // Null renderers (furnace & hopper) MUST be cached on epoch hit!
+            check(VesselRuntime.resolveBlockEntityRenderer(furnace, blockMap) == null, "furnace miss -> null");
+            check(VesselRuntime.resolveBlockEntityRenderer(hopper, blockMap) == null, "hopper miss -> null");
+            checkEq(Integer.valueOf(2), Integer.valueOf(blockMap.gets), "blockMap 2 gets");
+            checkEq(Integer.valueOf(ep1), Integer.valueOf(furnace.marrow$rendererEpoch), "furnace epoch stamped");
+            checkEq(Integer.valueOf(ep1), Integer.valueOf(hopper.marrow$rendererEpoch), "hopper epoch stamped");
+            check(VesselRuntime.resolveBlockEntityRenderer(furnace, blockMap) == null, "furnace hit -> null");
+            check(VesselRuntime.resolveBlockEntityRenderer(hopper, blockMap) == null, "hopper hit -> null");
+            checkEq(Integer.valueOf(2), Integer.valueOf(blockMap.gets), "blockMap still 2 gets (null cached)");
+
+            // Bump epoch invalidates all cached renderers in O(1).
+            entityMap.put(zombie, zombieRenderer2);
+            blockMap.put(furnace, furnaceRenderer2);
+            int ep2 = VesselRuntime.bumpRendererEpoch();
+            checkEq(Integer.valueOf(ep1 + 1), Integer.valueOf(ep2), "bumpRendererEpoch increments");
+            checkEq(Integer.valueOf(ep2), Integer.valueOf(VesselRuntime.currentRendererEpoch()), "current matches bump");
+
+            check(VesselRuntime.resolveEntityRenderer(zombie, entityMap) == zombieRenderer2, "zombie refreshed -> r2");
+            checkEq(Integer.valueOf(2), Integer.valueOf(entityMap.gets), "entityMap 2 gets after bump");
+            check(VesselRuntime.resolveBlockEntityRenderer(furnace, blockMap) == furnaceRenderer2, "furnace refreshed");
+            checkEq(Integer.valueOf(3), Integer.valueOf(blockMap.gets), "blockMap 3 gets after bump");
+            check(VesselRuntime.resolveBlockEntityRenderer(furnace, blockMap) == furnaceRenderer2, "furnace hit -> r2");
+            checkEq(Integer.valueOf(3), Integer.valueOf(blockMap.gets), "blockMap still 3 gets");
+
+            // Stale epoch cache fill must not overwrite current epoch slot.
+            entityMap.put(zombie, zombieRenderer1);
+            VesselRuntime.cacheEntityRenderer(zombie, entityMap, ep1);
+            check(zombie.marrow$cachedRenderer == zombieRenderer2, "stale cacheEntityRenderer ignored");
+            checkEq(Integer.valueOf(ep2), Integer.valueOf(zombie.marrow$rendererEpoch), "epoch unchanged");
+
+            // Matching epoch cacheBlockEntityRenderer updates slot.
+            FakeType chest = new FakeType("chest");
+            Object chestRenderer = new Object();
+            blockMap.put(chest, chestRenderer);
+            check(VesselRuntime.cacheBlockEntityRenderer(chest, blockMap, ep2) == chestRenderer, "cacheBlockEntityRenderer");
+            check(chest.marrow$cachedRenderer == chestRenderer && chest.marrow$rendererEpoch == ep2, "chest slot filled");
+
+            // Null type returns null safely.
+            check(VesselRuntime.resolveEntityRenderer(null, entityMap) == null, "null entity type");
+            check(VesselRuntime.resolveBlockEntityRenderer(null, blockMap) == null, "null block entity type");
+            check(VesselRuntime.cacheEntityRenderer(null, entityMap, ep2) == null, "null cache entity type");
+
+            // Fallback cache when adapters are null.
+            VesselRuntime.entityRendererCache = null;
+            VesselRuntime.blockEntityRendererCache = null;
+            CountingMap fbMap = new CountingMap();
+            Object pigType = new Object();
+            Object pigRenderer = new Object();
+            Object barrelType = new Object();
+            fbMap.put(pigType, pigRenderer);
+            check(VesselRuntime.resolveEntityRenderer(pigType, fbMap) == pigRenderer, "fb entity miss");
+            check(VesselRuntime.resolveEntityRenderer(pigType, fbMap) == pigRenderer, "fb entity hit");
+            check(VesselRuntime.resolveBlockEntityRenderer(barrelType, fbMap) == null, "fb null miss");
+            check(VesselRuntime.resolveBlockEntityRenderer(barrelType, fbMap) == null, "fb null hit");
+            checkEq(Integer.valueOf(2), Integer.valueOf(fbMap.gets), "fb cached non-null and null");
+            check(VesselRuntime.resolveEntityRenderer(new Object(), "not-a-map") == null, "non-Map returns null");
+
+            VesselRuntime.bumpRendererEpoch();
+            Field eFb = VesselRuntime.class.getDeclaredField("entityFallbackCache");
+            Field bFb = VesselRuntime.class.getDeclaredField("blockEntityFallbackCache");
+            eFb.setAccessible(true);
+            bFb.setAccessible(true);
+            check(eFb.get(null) == null && bFb.get(null) == null, "bumpRendererEpoch clears fallback caches");
+
+            // Wraparound skips 0.
+            Field epField = VesselRuntime.class.getDeclaredField("rendererEpoch");
+            epField.setInt(null, Integer.MAX_VALUE);
+            int wrapped = VesselRuntime.bumpRendererEpoch();
+            checkEq(Integer.valueOf(Integer.MIN_VALUE), Integer.valueOf(wrapped), "MAX_VALUE wraps to MIN_VALUE");
+            epField.setInt(null, -1);
+            int skipped = VesselRuntime.bumpRendererEpoch();
+            checkEq(Integer.valueOf(1), Integer.valueOf(skipped), "-1 wraps to 1 (skips 0)");
+        } finally {
+            VesselRuntime.entityRendererCache = prevEntity;
+            VesselRuntime.blockEntityRendererCache = prevBlock;
+            VesselRuntime.bumpRendererEpoch();
+        }
+    }
+
+    private static void testOnTerrainDrawDelegates() {
+        long prevMask = MarrowBridge.activeHooksMask;
+        MarrowBridge.ErrorSink prevSink = MarrowBridge.errorSink;
+        TerrainDrawHandler prevHandler = VesselRuntime.terrainDrawHandler;
+        VesselRuntime.resetErrorsForTest();
+        try {
+            final AtomicInteger calls121 = new AtomicInteger();
+            final AtomicInteger calls26 = new AtomicInteger();
+            final double[] lastCam = new double[3];
+            final int[] lastTag = new int[2];
+            final boolean[] veto = new boolean[] { true };
+            final boolean[] shouldThrow = new boolean[] { false };
+
+            TerrainDrawHandler handler = new TerrainDrawHandler() {
+                @Override
+                public boolean onTerrainDraw(
+                    Object lr, Object rt, double cx, double cy, double cz, Object mv, Object proj, int tag
+                ) {
+                    calls121.incrementAndGet();
+                    lastCam[0] = cx;
+                    lastCam[1] = cy;
+                    lastCam[2] = cz;
+                    lastTag[0] = tag;
+                    if (shouldThrow[0]) {
+                        throw new IllegalStateException("terrain 121 fail");
+                    }
+                    return veto[0];
+                }
+
+                @Override
+                public boolean onTerrainDraw(Object sr, Object group, Object sampler, int tag) {
+                    calls26.incrementAndGet();
+                    lastTag[1] = tag;
+                    if (shouldThrow[0]) {
+                        throw new IllegalStateException("terrain 26 fail");
+                    }
+                    return veto[0];
+                }
+            };
+
+            // Fast-gate skips when HOOK_TERRAIN_DRAW bit is 0.
+            MarrowBridge.activeHooksMask = 0L;
+            VesselRuntime.terrainDrawHandler = handler;
+            check(!VesselRuntime.onTerrainDraw(null, null, 1.0, 2.0, 3.0, null, null, 12101), "121 gated off");
+            check(!VesselRuntime.onTerrainDraw(null, null, null, 260102), "26 gated off");
+            checkEq(Integer.valueOf(0), Integer.valueOf(calls121.get()), "121 handler not called when gated");
+            checkEq(Integer.valueOf(0), Integer.valueOf(calls26.get()), "26 handler not called when gated");
+
+            // Null handler returns false when bit is 1.
+            MarrowBridge.activeHooksMask = VesselRuntime.HOOK_TERRAIN_DRAW;
+            VesselRuntime.terrainDrawHandler = null;
+            check(!VesselRuntime.onTerrainDraw(null, null, 1.0, 2.0, 3.0, null, null, 12101), "121 null handler");
+            check(!VesselRuntime.onTerrainDraw(null, null, null, 260102), "26 null handler");
+
+            // Active handler returns true and forwards args.
+            VesselRuntime.terrainDrawHandler = handler;
+            check(VesselRuntime.onTerrainDraw("lr", "solid", 10.5, 64.0, -3.25, "mv", "p", 12101), "121 veto true");
+            check(lastCam[0] == 10.5 && lastCam[1] == 64.0 && lastCam[2] == -3.25 && lastTag[0] == 12101, "121 args");
+            check(VesselRuntime.onTerrainDraw("sr", "opaque", "smp", 260102), "26 veto true");
+            checkEq(Integer.valueOf(260102), Integer.valueOf(lastTag[1]), "26 tag");
+
+            // Active handler returns false.
+            veto[0] = false;
+            check(!VesselRuntime.onTerrainDraw("lr", "custom", 0.0, 0.0, 0.0, "mv", "p", 12101), "121 veto false");
+            check(!VesselRuntime.onTerrainDraw("sr", "custom", "smp", 260102), "26 veto false");
+
+            // Throwing handler returns false and reports error (never silent).
+            final AtomicInteger sinkCount = new AtomicInteger();
+            MarrowBridge.errorSink = new MarrowBridge.ErrorSink() {
+                @Override
+                public void onHookError(String hook, Throwable error) {
+                    sinkCount.incrementAndGet();
+                }
+            };
+            shouldThrow[0] = true;
+            check(!VesselRuntime.onTerrainDraw("lr", "solid", 0.0, 0.0, 0.0, "mv", "p", 12101), "121 throw returns false");
+            check(!VesselRuntime.onTerrainDraw("sr", "opaque", "smp", 260102), "26 throw returns false");
+            checkEq(Long.valueOf(2L), Long.valueOf(VesselRuntime.errorCount()), "errorCount == 2");
+            checkEq(Integer.valueOf(2), Integer.valueOf(sinkCount.get()), "errorSink notified twice");
+            check(VesselRuntime.lastError() instanceof IllegalStateException, "lastError captured");
+
+            // Default TerrainDrawHandler methods return false.
+            VesselRuntime.terrainDrawHandler = new TerrainDrawHandler() {};
+            check(!VesselRuntime.onTerrainDraw(null, null, 0.0, 0.0, 0.0, null, null, 12101), "default 121 false");
+            check(!VesselRuntime.onTerrainDraw(null, null, null, 260102), "default 26 false");
+        } finally {
+            MarrowBridge.activeHooksMask = prevMask;
+            MarrowBridge.errorSink = prevSink;
+            VesselRuntime.terrainDrawHandler = prevHandler;
+            VesselRuntime.resetErrorsForTest();
+        }
+    }
+
+    private static void assertPoolsNull(String label) throws Exception {
+        String[] fields = new String[] { "QUAD_POOL", "BAKED_QUAD_POOL", "SHAPE_POOL" };
+        for (int i = 0; i < fields.length; i++) {
+            Field f = VesselRuntime.class.getDeclaredField(fields[i]);
+            f.setAccessible(true);
+            check(f.get(null) == null, fields[i] + " == null (" + label + ")");
+        }
+    }
+
+    private static int[] makeQuad(int seed) {
+        int[] arr = new int[32];
+        for (int i = 0; i < 32; i++) {
+            arr[i] = seed * 31 + i;
+        }
+        return arr;
+    }
+
+    private static Path locateSpecBlood() {
+        String explicit = System.getProperty("marrow.spec.blood");
+        if (explicit != null && !explicit.isEmpty()) {
+            return Paths.get(explicit);
+        }
+        String root = System.getProperty("marrow.repo.root");
+        if (root != null && !root.isEmpty()) {
+            return Paths.get(root, "packages", "core", "patch", "spec.blood");
+        }
+        Path cur = Paths.get(System.getProperty("user.dir", ".")).toAbsolutePath();
+        for (int i = 0; i < 10 && cur != null; i++) {
+            Path candidate = cur.resolve("packages").resolve("core").resolve("patch").resolve("spec.blood");
+            if (Files.isRegularFile(candidate)) {
+                return candidate;
+            }
+            cur = cur.getParent();
+        }
+        return null;
+    }
+
+    private static String extractFunctionBody(String src, String signature) {
+        int start = src.indexOf(signature);
+        if (start < 0) {
+            return null;
+        }
+        int open = src.indexOf('{', start);
+        if (open < 0) {
+            return null;
+        }
+        int depth = 0;
+        boolean inString = false;
+        boolean escaped = false;
+        for (int i = open; i < src.length(); i++) {
+            char c = src.charAt(i);
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    inString = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                inString = true;
+            } else if (c == '{') {
+                depth++;
+            } else if (c == '}') {
+                depth--;
+                if (depth == 0) {
+                    return src.substring(open + 1, i);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static List<Map<String, String>> extractPatchTargets(String fnBody) {
+        List<Map<String, String>> out = new ArrayList<Map<String, String>>();
+        int pos = 0;
+        while (true) {
+            int idx = fnBody.indexOf("PatchTarget", pos);
+            if (idx < 0) {
+                break;
+            }
+            int open = fnBody.indexOf('{', idx);
+            if (open < 0) {
+                break;
+            }
+            String before = fnBody.substring(idx + "PatchTarget".length(), open).trim();
+            if (!before.isEmpty()) {
+                pos = idx + "PatchTarget".length();
+                continue;
+            }
+            int close = fnBody.indexOf('}', open);
+            if (close < 0) {
+                break;
+            }
+            String block = fnBody.substring(open + 1, close);
+            Map<String, String> map = new HashMap<String, String>();
+            Matcher m = FIELD_STR.matcher(block);
+            while (m.find()) {
+                map.put(m.group(1), m.group(2));
+            }
+            if (map.containsKey("helper_class")) {
+                out.add(map);
+            }
+            pos = close + 1;
+        }
+        return out;
+    }
+
+    private static Set<String> collectPublicStaticDescriptors(Class<?> cls) {
+        Set<String> out = new HashSet<String>();
+        Method[] methods = cls.getDeclaredMethods();
+        for (int i = 0; i < methods.length; i++) {
+            Method m = methods[i];
+            int mods = m.getModifiers();
+            if (Modifier.isPublic(mods) && Modifier.isStatic(mods)) {
+                out.add(m.getName() + methodDescriptor(m));
+            }
+        }
+        return out;
+    }
+
+    private static String methodDescriptor(Method m) {
+        StringBuilder sb = new StringBuilder();
+        sb.append('(');
+        Class<?>[] params = m.getParameterTypes();
+        for (int i = 0; i < params.length; i++) {
+            sb.append(typeDescriptor(params[i]));
+        }
+        sb.append(')');
+        sb.append(typeDescriptor(m.getReturnType()));
+        return sb.toString();
+    }
+
+    private static String typeDescriptor(Class<?> type) {
+        if (type == void.class) {
+            return "V";
+        }
+        if (type == boolean.class) {
+            return "Z";
+        }
+        if (type == byte.class) {
+            return "B";
+        }
+        if (type == char.class) {
+            return "C";
+        }
+        if (type == short.class) {
+            return "S";
+        }
+        if (type == int.class) {
+            return "I";
+        }
+        if (type == long.class) {
+            return "J";
+        }
+        if (type == float.class) {
+            return "F";
+        }
+        if (type == double.class) {
+            return "D";
+        }
+        if (type.isArray()) {
+            return type.getName().replace('.', '/');
+        }
+        return "L" + type.getName().replace('.', '/') + ";";
+    }
+
+    private static byte[] readClassBytes(Class<?> cls) throws IOException {
+        String res = "/" + cls.getName().replace('.', '/') + ".class";
+        InputStream in = cls.getResourceAsStream(res);
+        if (in == null) {
+            return null;
+        }
+        try {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                bos.write(buf, 0, n);
+            }
+            return bos.toByteArray();
+        } finally {
+            in.close();
+        }
+    }
+
+    private static List<String> readConstantPoolUtf8(byte[] classBytes) throws IOException {
+        List<String> out = new ArrayList<String>();
+        DataInputStream dis = new DataInputStream(new java.io.ByteArrayInputStream(classBytes));
+        dis.readInt(); // magic
+        dis.readUnsignedShort(); // minor
+        dis.readUnsignedShort(); // major
+        int cpCount = dis.readUnsignedShort();
+        for (int i = 1; i < cpCount; i++) {
+            int tag = dis.readUnsignedByte();
+            switch (tag) {
+                case 1:
+                    out.add(dis.readUTF());
+                    break;
+                case 3:
+                case 4:
+                case 9:
+                case 10:
+                case 11:
+                case 12:
+                case 18:
+                    dis.skipBytes(4);
+                    break;
+                case 5:
+                case 6:
+                    dis.skipBytes(8);
+                    i++;
+                    break;
+                case 7:
+                case 8:
+                case 16:
+                    dis.skipBytes(2);
+                    break;
+                case 15:
+                    dis.skipBytes(3);
+                    break;
+                default:
+                    throw new IOException("Unexpected constant pool tag " + tag);
+            }
+        }
+        return out;
+    }
+
+    private static final class FakeState {
+        final String name;
+        SharedStateMatrix matrix;
+        int stateIdx = -1;
+
+        FakeState(String name) {
+            this.name = name;
+        }
+
+        @Override
+        public String toString() {
+            return name;
+        }
+    }
+
+    private static final class FakeType {
+        final String name;
+        Object marrow$cachedRenderer;
+        int marrow$rendererEpoch;
+
+        FakeType(String name) {
+            this.name = name;
+        }
+
+        @Override
+        public String toString() {
+            return name;
+        }
+    }
+
+    private static class FakeShape {
+        final int id;
+
+        FakeShape(int id) {
+            this.id = id;
+        }
+
+        @Override
+        public int hashCode() {
+            return id * 31 + 17;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return (o instanceof FakeShape) && ((FakeShape) o).id == this.id;
+        }
+    }
+
+    private static final class FakeShapeSub extends FakeShape {
+        FakeShapeSub(int id) {
+            super(id);
+        }
+    }
+
+    private static final class IdentityQuad {
+        final int id;
+
+        IdentityQuad(int id) {
+            this.id = id;
+        }
+    }
+
+    private static final class ValueKey {
+        final int value;
+
+        ValueKey(int value) {
+            this.value = value;
+        }
+
+        @Override
+        public int hashCode() {
+            return value;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return (o instanceof ValueKey) && ((ValueKey) o).value == this.value;
+        }
+    }
+
+    private static final class CountingMap extends HashMap<Object, Object> {
+        private static final long serialVersionUID = 1L;
+        int gets;
+
+        @Override
+        public Object get(Object key) {
+            gets++;
+            return super.get(key);
+        }
+    }
+
+    private interface Action {
+        void run() throws Exception;
+    }
+
+    private static void expectThrows(Class<? extends Throwable> expected, String label, Action action) {
+        try {
+            action.run();
+            fail(label + ": expected " + expected.getSimpleName() + ", got success");
+        } catch (Throwable t) {
+            if (expected.isInstance(t)) {
+                passed++;
+            } else {
+                fail(label + ": expected " + expected.getSimpleName() + ", got " + t);
+            }
+        }
+    }
+
+    private static void check(boolean cond, String label) {
+        if (cond) {
+            passed++;
+        } else {
+            fail(label);
+        }
+    }
+
+    private static void checkEq(Object expected, Object actual, String label) {
+        if (Objects.equals(expected, actual)) {
+            passed++;
+        } else {
+            fail(label + ": expected=" + expected + " actual=" + actual);
+        }
+    }
+
+    private static void fail(String msg) {
+        failed++;
+        System.err.println("[FAIL] " + msg);
+    }
+}
