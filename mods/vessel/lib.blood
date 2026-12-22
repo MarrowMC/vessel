@@ -1,0 +1,566 @@
+namespace vessel
+
+// Unified Vessel performance-suite umbrella package for Marrow (`mods/vessel`).
+//
+// Coordinates configuration profiles, `.bcfg` persistence, module provenance
+// metadata, and unified telemetry reporting across all 10 Vessel modules
+// (4 verified MIT ports + 6 original clean-room Marrow modules) without
+// introducing same-tier Blood `Dep` edges between Tier-5 `mods/*` packages.
+
+/// Canonical Marrow pack identifier for Vessel.
+pub const VESSEL_MOD_ID: str = "vessel"
+
+/// Semantic version string for Vessel.
+pub const VESSEL_VERSION: str = "0.1.0"
+
+/// Total number of bundled performance modules declared by Vessel.
+pub const VESSEL_MODULE_COUNT: u64 = 10u64
+
+/// Minimum supported `hudcache` refresh rate in Hertz.
+pub const MIN_HUDCACHE_HZ: u32 = 1u32
+
+/// Maximum supported `hudcache` refresh rate in Hertz.
+pub const MAX_HUDCACHE_HZ: u32 = 240u32
+
+/// Default `hudcache` refresh rate in Hertz (20 Hz, matching vanilla tick cadence).
+pub const DEFAULT_HUDCACHE_HZ: u32 = 20u32
+
+/// Maximum explicit `c2me` worker thread count (`0` selects automatic CPU sizing).
+pub const MAX_C2ME_THREADS: u32 = 32767u32
+
+/// Default unfocused frame-rate cap in FPS (matches Dynamic FPS default).
+pub const DEFAULT_DYNAMIC_FPS_UNFOCUSED: u32 = 1u32
+
+/// Unfocused frame-rate cap treated as unlimited FPS (matches Minecraft/Dynamic FPS).
+pub const MAX_DYNAMIC_FPS_UNFOCUSED: u32 = 260u32
+
+/// Header comment written at the top of encoded `vessel.bcfg` files.
+pub const CONFIG_HEADER: str = "Vessel unified performance suite configuration (marrow/mods/vessel)"
+
+/// High-level tuning preset controlling module toggles and numeric defaults.
+@derive(Copy, Eq)
+pub enum VesselProfile {
+    /// All 10 modules enabled with responsive unfocused FPS (15) and 20 Hz HUD caching.
+    Balanced
+    /// All 10 modules enabled tuned for maximum frame rate (10 Hz HUD caching, 1 FPS unfocused).
+    MaxFps
+    /// Minimizes RAM by keeping memory-saving modules active and disabling FBO HUD cache and C2ME workers.
+    LowMemory
+    /// Disables all 10 optimization modules as a clean vanilla-parity A/B baseline.
+    VanillaParity
+    /// User-customized configuration starting from `Balanced` defaults.
+    Custom
+}
+
+/// Returns the canonical lowercase `.bcfg` name for `p`.
+pub fn VesselProfile.name(p: VesselProfile) -> str {
+    match p {
+        .Balanced => "balanced",
+        .MaxFps => "max_fps",
+        .LowMemory => "low_memory",
+        .VanillaParity => "vanilla_parity",
+        .Custom => "custom",
+    }
+}
+
+/// Parses a canonical `.bcfg` profile name into a `VesselProfile`, or `.None`.
+pub fn VesselProfile.from_name(raw: str) -> Option<VesselProfile> {
+    if raw == "balanced" {
+        .Some(.Balanced)
+    } else if raw == "max_fps" {
+        .Some(.MaxFps)
+    } else if raw == "low_memory" {
+        .Some(.LowMemory)
+    } else if raw == "vanilla_parity" {
+        .Some(.VanillaParity)
+    } else if raw == "custom" {
+        .Some(.Custom)
+    } else {
+        .None
+    }
+}
+
+/// Active window/battery power state mirrored 1:1 from `dynamicfps.PowerState`.
+@derive(Copy, Eq)
+pub enum VesselPowerState {
+    /// Window is focused and active (index 0).
+    Focused
+    /// Pointer is positioned over an unfocused window (index 1).
+    Hovered
+    /// Another application holds focus while the window stays visible (index 2).
+    Unfocused
+    /// Window is focused, but the user has sent no input past the idle timeout (index 3).
+    Abandoned
+    /// Window is minimized, occluded, or otherwise hidden (index 4).
+    Invisible
+    /// Window is focused and the device is discharging on battery power (index 5).
+    OnBattery
+}
+
+/// Returns the dense index (`0..6`) matching `dynamicfps.PowerState.index`.
+pub fn VesselPowerState.index(state: VesselPowerState) -> u64 {
+    match state {
+        .Focused => 0u64,
+        .Hovered => 1u64,
+        .Unfocused => 2u64,
+        .Abandoned => 3u64,
+        .Invisible => 4u64,
+        .OnBattery => 5u64,
+    }
+}
+
+/// Converts a dense index (`0..6`) into a `VesselPowerState`, or `.None`.
+pub fn VesselPowerState.from_index(idx: u64) -> Option<VesselPowerState> {
+    if idx == 0u64 {
+        .Some(.Focused)
+    } else if idx == 1u64 {
+        .Some(.Hovered)
+    } else if idx == 2u64 {
+        .Some(.Unfocused)
+    } else if idx == 3u64 {
+        .Some(.Abandoned)
+    } else if idx == 4u64 {
+        .Some(.Invisible)
+    } else if idx == 5u64 {
+        .Some(.OnBattery)
+    } else {
+        .None
+    }
+}
+
+/// Returns the canonical lowercase label for `state`.
+pub fn VesselPowerState.name(state: VesselPowerState) -> str {
+    match state {
+        .Focused => "focused",
+        .Hovered => "hovered",
+        .Unfocused => "unfocused",
+        .Abandoned => "abandoned",
+        .Invisible => "invisible",
+        .OnBattery => "on_battery",
+    }
+}
+
+/// Unified configuration for the 10 Vessel performance modules and shared tuning knobs.
+@derive(Copy, Eq)
+pub struct VesselConfig {
+    /// Active profile preset identifier.
+    pub profile: VesselProfile = .Balanced
+    /// Enables `perf_terrain` frustum/graph occlusion and indirect terrain batching.
+    pub enable_terrain: bool = true
+    /// Enables `perf_batch` draw-call batching and GL state-diff elision.
+    pub enable_batch: bool = true
+    /// Enables `hudcache` offscreen 2D HUD compositing.
+    pub enable_hudcache: bool = true
+    /// Enables `entitycull` 3D DDA entity and block-entity occlusion culling.
+    pub enable_entitycull: bool = true
+    /// Enables `ferrite` block-state and voxel-shape memory deduplication.
+    pub enable_ferrite: bool = true
+    /// Enables `perf_startup` interning, dynamic model caching, and lazy asset indexing.
+    pub enable_startup: bool = true
+    /// Enables `perf_sim` collision, POI spatial hash, and tick timing wheel fast paths.
+    pub enable_sim: bool = true
+    /// Enables `dynamicfps` power-state frame-rate and audio throttling.
+    pub enable_dynamicfps: bool = true
+    /// Enables `badopt` lightmap, sky-color, and renderer-lookup caching.
+    pub enable_badopt: bool = true
+    /// Enables `c2me` concurrent chunk-generation scheduling and striped locking.
+    pub enable_c2me: bool = true
+    /// Periodic offscreen HUD refresh rate in Hertz (`1..=240`).
+    pub hudcache_hz: u32 = DEFAULT_HUDCACHE_HZ
+    /// Worker thread count for `c2me` (`0` = auto-size from CPU count, or `1..=32767`).
+    pub c2me_threads: u32 = 0u32
+    /// Target frame-rate cap in FPS while unfocused (`0..=260`, where `260` is unlimited).
+    pub dynamic_fps_unfocused: u32 = 15u32
+}
+
+/// Returns the default `VesselConfig` (`VesselProfile.Balanced`).
+pub fn VesselConfig.default() -> VesselConfig {
+    VesselConfig.for_profile(.Balanced)
+}
+
+/// Builds the canonical `VesselConfig` for preset `p`.
+pub fn VesselConfig.for_profile(p: VesselProfile) -> VesselConfig {
+    match p {
+        .Balanced => VesselConfig {
+            profile: .Balanced,
+            enable_terrain: true,
+            enable_batch: true,
+            enable_hudcache: true,
+            enable_entitycull: true,
+            enable_ferrite: true,
+            enable_startup: true,
+            enable_sim: true,
+            enable_dynamicfps: true,
+            enable_badopt: true,
+            enable_c2me: true,
+            hudcache_hz: 20u32,
+            c2me_threads: 0u32,
+            dynamic_fps_unfocused: 15u32,
+        },
+        .MaxFps => VesselConfig {
+            profile: .MaxFps,
+            enable_terrain: true,
+            enable_batch: true,
+            enable_hudcache: true,
+            enable_entitycull: true,
+            enable_ferrite: true,
+            enable_startup: true,
+            enable_sim: true,
+            enable_dynamicfps: true,
+            enable_badopt: true,
+            enable_c2me: true,
+            hudcache_hz: 10u32,
+            c2me_threads: 0u32,
+            dynamic_fps_unfocused: 1u32,
+        },
+        .LowMemory => VesselConfig {
+            profile: .LowMemory,
+            enable_terrain: true,
+            enable_batch: true,
+            enable_hudcache: false,
+            enable_entitycull: true,
+            enable_ferrite: true,
+            enable_startup: true,
+            enable_sim: true,
+            enable_dynamicfps: true,
+            enable_badopt: true,
+            enable_c2me: false,
+            hudcache_hz: 20u32,
+            c2me_threads: 1u32,
+            dynamic_fps_unfocused: 1u32,
+        },
+        .VanillaParity => VesselConfig {
+            profile: .VanillaParity,
+            enable_terrain: false,
+            enable_batch: false,
+            enable_hudcache: false,
+            enable_entitycull: false,
+            enable_ferrite: false,
+            enable_startup: false,
+            enable_sim: false,
+            enable_dynamicfps: false,
+            enable_badopt: false,
+            enable_c2me: false,
+            hudcache_hz: 20u32,
+            c2me_threads: 1u32,
+            dynamic_fps_unfocused: MAX_DYNAMIC_FPS_UNFOCUSED,
+        },
+        .Custom => VesselConfig {
+            profile: .Custom,
+            enable_terrain: true,
+            enable_batch: true,
+            enable_hudcache: true,
+            enable_entitycull: true,
+            enable_ferrite: true,
+            enable_startup: true,
+            enable_sim: true,
+            enable_dynamicfps: true,
+            enable_badopt: true,
+            enable_c2me: true,
+            hudcache_hz: 20u32,
+            c2me_threads: 0u32,
+            dynamic_fps_unfocused: 15u32,
+        },
+    }
+}
+
+/// Free-function wrapper returning `VesselConfig.for_profile(p)`.
+pub fn for_profile(p: VesselProfile) -> VesselConfig {
+    VesselConfig.for_profile(p)
+}
+
+/// Returns the number of enabled Vessel modules in `cfg` (`0..=10`).
+pub fn VesselConfig.enabled_count(cfg: VesselConfig) -> u32 {
+    let n: u32 = 0u32
+    if cfg.enable_terrain { n += 1u32 }
+    if cfg.enable_batch { n += 1u32 }
+    if cfg.enable_hudcache { n += 1u32 }
+    if cfg.enable_entitycull { n += 1u32 }
+    if cfg.enable_ferrite { n += 1u32 }
+    if cfg.enable_startup { n += 1u32 }
+    if cfg.enable_sim { n += 1u32 }
+    if cfg.enable_dynamicfps { n += 1u32 }
+    if cfg.enable_badopt { n += 1u32 }
+    if cfg.enable_c2me { n += 1u32 }
+    n
+}
+
+/// Returns a copy of `cfg` with all numeric tuning fields clamped to valid bounds.
+pub fn VesselConfig.normalized(cfg: VesselConfig) -> VesselConfig {
+    let out: VesselConfig = cfg
+    if out.hudcache_hz < MIN_HUDCACHE_HZ {
+        out.hudcache_hz = MIN_HUDCACHE_HZ
+    } else if out.hudcache_hz > MAX_HUDCACHE_HZ {
+        out.hudcache_hz = MAX_HUDCACHE_HZ
+    }
+    if out.c2me_threads > MAX_C2ME_THREADS {
+        out.c2me_threads = MAX_C2ME_THREADS
+    }
+    if out.dynamic_fps_unfocused > MAX_DYNAMIC_FPS_UNFOCUSED {
+        out.dynamic_fps_unfocused = MAX_DYNAMIC_FPS_UNFOCUSED
+    }
+    out
+}
+
+/// Encodes `cfg` (after clamping) into a flat `bcfg.BcfgDoc` with canonical key order.
+pub fn encode_config_doc(cfg: VesselConfig) -> bcfg.BcfgDoc {
+    let c: VesselConfig = cfg.normalized()
+    let doc: bcfg.BcfgDoc = bcfg.BcfgDoc.new()
+    doc.set_header(CONFIG_HEADER)
+    doc.set("profile", c.profile.name())
+    doc.set_bool("enable_terrain", c.enable_terrain)
+    doc.set_bool("enable_batch", c.enable_batch)
+    doc.set_bool("enable_hudcache", c.enable_hudcache)
+    doc.set_bool("enable_entitycull", c.enable_entitycull)
+    doc.set_bool("enable_ferrite", c.enable_ferrite)
+    doc.set_bool("enable_startup", c.enable_startup)
+    doc.set_bool("enable_sim", c.enable_sim)
+    doc.set_bool("enable_dynamicfps", c.enable_dynamicfps)
+    doc.set_bool("enable_badopt", c.enable_badopt)
+    doc.set_bool("enable_c2me", c.enable_c2me)
+    doc.set_i64("hudcache_hz", c.hudcache_hz.to_i64())
+    doc.set_i64("c2me_threads", c.c2me_threads.to_i64())
+    doc.set_i64("dynamic_fps_unfocused", c.dynamic_fps_unfocused.to_i64())
+    doc
+}
+
+/// Encodes `cfg` into canonical flat `key = value` `.bcfg` text.
+pub fn encode_config(cfg: VesselConfig) -> str {
+    bcfg.encode_with(encode_config_doc(cfg), false, .Insertion)
+}
+
+/// Decodes a `VesselConfig` leniently from `doc`, using the declared `profile`
+/// (defaulting to `Balanced`) as the base for any omitted or invalid keys.
+pub fn decode_config_doc(doc: bcfg.BcfgDoc) -> VesselConfig {
+    let prof: VesselProfile = match doc.get("profile") {
+        .Some(raw) => match VesselProfile.from_name(raw) {
+            .Some(p) => p,
+            .None => .Balanced,
+        },
+        .None => .Balanced,
+    }
+    let base: VesselConfig = VesselConfig.for_profile(prof)
+    VesselConfig {
+        profile: prof,
+        enable_terrain: doc.get_bool_or("enable_terrain", base.enable_terrain),
+        enable_batch: doc.get_bool_or("enable_batch", base.enable_batch),
+        enable_hudcache: doc.get_bool_or("enable_hudcache", base.enable_hudcache),
+        enable_entitycull: doc.get_bool_or("enable_entitycull", base.enable_entitycull),
+        enable_ferrite: doc.get_bool_or("enable_ferrite", base.enable_ferrite),
+        enable_startup: doc.get_bool_or("enable_startup", base.enable_startup),
+        enable_sim: doc.get_bool_or("enable_sim", base.enable_sim),
+        enable_dynamicfps: doc.get_bool_or("enable_dynamicfps", base.enable_dynamicfps),
+        enable_badopt: doc.get_bool_or("enable_badopt", base.enable_badopt),
+        enable_c2me: doc.get_bool_or("enable_c2me", base.enable_c2me),
+        hudcache_hz: doc.get_i64_clamped(
+            "hudcache_hz",
+            base.hudcache_hz.to_i64(),
+            MIN_HUDCACHE_HZ.to_i64(),
+            MAX_HUDCACHE_HZ.to_i64(),
+        ).to_u32(),
+        c2me_threads: doc.get_i64_clamped(
+            "c2me_threads",
+            base.c2me_threads.to_i64(),
+            0i64,
+            MAX_C2ME_THREADS.to_i64(),
+        ).to_u32(),
+        dynamic_fps_unfocused: doc.get_i64_clamped(
+            "dynamic_fps_unfocused",
+            base.dynamic_fps_unfocused.to_i64(),
+            0i64,
+            MAX_DYNAMIC_FPS_UNFOCUSED.to_i64(),
+        ).to_u32(),
+    }
+}
+
+/// Parses `src` leniently via `bcfg.parse` and decodes a clamped `VesselConfig`.
+pub fn decode_config(src: str) -> VesselConfig {
+    decode_config_doc(bcfg.parse(src))
+}
+
+/// Static provenance and capability descriptor for a single bundled Vessel module.
+@derive(Eq)
+pub struct VesselModuleInfo {
+    /// Canonical Marrow mod identifier (matches `marrow.blood` `id`).
+    pub id: str
+    /// SPDX license identifier for the module.
+    pub license: str
+    /// `true` for original clean-room Marrow modules; `false` for verified MIT upstream ports.
+    pub is_clean_room: bool
+    /// Supported Minecraft versions formatted as a comma-separated list.
+    pub mc_versions: str
+    /// One-line description of what the module optimizes.
+    pub summary: str
+}
+
+/// Metadata table listing all 10 bundled Vessel modules in canonical manifest `deps` order.
+pub const VESSEL_MODULES: [VesselModuleInfo; 10] = [
+    VesselModuleInfo {
+        id: "ferrite",
+        license: "MIT",
+        is_clean_room: false,
+        mc_versions: "1.21.1, 26.1.2",
+        summary: "FerriteCore v7.0.3 port: block-state FastMap, neighbor table, interning, and voxel shape dedup.",
+    },
+    VesselModuleInfo {
+        id: "dynamicfps",
+        license: "MIT",
+        is_clean_room: false,
+        mc_versions: "1.7.10, 1.21.1, 26.1.2",
+        summary: "Dynamic-FPS v3.11.10 port: power-state frame-rate limiting, volume scaling, and idle throttling.",
+    },
+    VesselModuleInfo {
+        id: "badopt",
+        license: "MIT",
+        is_clean_room: false,
+        mc_versions: "1.21.1, 26.1.2",
+        summary: "BadOptimizations v2.2.3 port: lightmap, sky-color, sky-angle, and renderer-lookup caching.",
+    },
+    VesselModuleInfo {
+        id: "c2me",
+        license: "MIT",
+        is_clean_room: false,
+        mc_versions: "1.21.1, 26.1.2",
+        summary: "C2ME 0.4.0+beta.1 + FlowSched port: concurrent chunk-gen scheduler and striped radius locks.",
+    },
+    VesselModuleInfo {
+        id: "perf_terrain",
+        license: "MIT",
+        is_clean_room: true,
+        mc_versions: "1.21.1, 26.1.2",
+        summary: "Terrain frustum/graph occlusion, dirty-section scheduling, and indirect draw batching.",
+    },
+    VesselModuleInfo {
+        id: "perf_batch",
+        license: "MIT",
+        is_clean_room: true,
+        mc_versions: "1.21.1, 26.1.2",
+        summary: "Draw-call batching, streaming ring-buffer allocation, and GL state-diff elision cache.",
+    },
+    VesselModuleInfo {
+        id: "hudcache",
+        license: "MIT",
+        is_clean_room: true,
+        mc_versions: "1.7.10, 1.21.1, 26.1.2",
+        summary: "Offscreen 2D HUD compositor with dirty-state invalidation and configurable refresh cadence.",
+    },
+    VesselModuleInfo {
+        id: "entitycull",
+        license: "MIT",
+        is_clean_room: true,
+        mc_versions: "1.21.1, 26.1.2",
+        summary: "Tick-stamped 3D DDA (Amanatides-Woo) entity and block-entity occlusion culler.",
+    },
+    VesselModuleInfo {
+        id: "perf_startup",
+        license: "MIT",
+        is_clean_room: true,
+        mc_versions: "1.21.1, 26.1.2",
+        summary: "ResourceLocation interning, dynamic model cache, and lazy sorted asset index.",
+    },
+    VesselModuleInfo {
+        id: "perf_sim",
+        license: "MIT",
+        is_clean_room: true,
+        mc_versions: "1.21.1, 26.1.2",
+        summary: "Full-cube AABB voxel sweep collision, chunk-section POI spatial hash, and tick timing wheel.",
+    },
+]
+
+/// Returns the index (`0..10`) of `id` in `VESSEL_MODULES`, or `.None` if absent.
+pub fn find_module_index(id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < VESSEL_MODULE_COUNT {
+        if VESSEL_MODULES[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Unified telemetry snapshot combining counters across all active Vessel modules.
+@derive(Eq)
+pub struct VesselReport {
+    /// Total terrain and batched draw calls issued (`perf_terrain` / `perf_batch`).
+    pub draw_calls_issued: u64 = 0u64
+    /// Terrain quads skipped by facing-bucket backface culling (`perf_terrain`).
+    pub quads_backface_culled: u64 = 0u64
+    /// Redundant OpenGL state calls elided (`perf_batch`).
+    pub gl_calls_saved: u64 = 0u64
+    /// HUD frames served from the cached offscreen framebuffer (`hudcache`).
+    pub hud_frames_cached: u64 = 0u64
+    /// Entities and block entities skipped by 3D DDA occlusion culling (`entitycull`).
+    pub entities_culled: u64 = 0u64
+    /// Estimated heap bytes saved via deduplication and interning (`ferrite` / `perf_startup`).
+    pub memory_bytes_saved: u64 = 0u64
+    /// Dynamic model cache hits during asset lookup (`perf_startup`).
+    pub model_cache_hits: u64 = 0u64
+    /// Redundant lightmap recomputations skipped (`badopt`).
+    pub lightmap_skips: u64 = 0u64
+    /// Current power state evaluated by `dynamicfps`.
+    pub active_power_state: VesselPowerState = .Focused
+    /// Total chunks generated through the `c2me` scheduler.
+    pub chunks_generated: u64 = 0u64
+}
+
+/// Returns a zeroed `VesselReport` with `active_power_state` set to `.Focused`.
+pub fn VesselReport.empty() -> VesselReport {
+    VesselReport {}
+}
+
+priv fn push_scaled_tenth(mut b: std.bytes.Bytes, bytes: u64, unit: u64, suffix: str) {
+    let whole: u64 = bytes / unit
+    let rem: u64 = bytes % unit
+    let tenth: u64 = (rem * 10u64) / unit
+    b.push_u64(whole)
+    b.push_byte('.')
+    b.push_u64(tenth)
+    b.push_str(suffix)
+}
+
+priv fn push_human_bytes(mut b: std.bytes.Bytes, bytes: u64) {
+    let kib: u64 = 1024u64
+    let mib: u64 = 1024u64 * 1024u64
+    let gib: u64 = 1024u64 * 1024u64 * 1024u64
+    if bytes < kib {
+        b.push_u64(bytes)
+        b.push_byte('B')
+    } else if bytes < mib {
+        push_scaled_tenth(mut b, bytes, kib, "KiB")
+    } else if bytes < gib {
+        push_scaled_tenth(mut b, bytes, mib, "MiB")
+    } else {
+        push_scaled_tenth(mut b, bytes, gib, "GiB")
+    }
+}
+
+/// Formats `r` as a single compact line for `Vitals` and `marrow inspect`.
+pub fn vessel_format_summary(r: VesselReport) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("Vessel | pwr=")
+    b.push_str(r.active_power_state.name())
+    b.push_str(" draws=")
+    b.push_u64(r.draw_calls_issued)
+    b.push_str(" culled_q=")
+    b.push_u64(r.quads_backface_culled)
+    b.push_str(" gl_saved=")
+    b.push_u64(r.gl_calls_saved)
+    b.push_str(" hud_cached=")
+    b.push_u64(r.hud_frames_cached)
+    b.push_str(" ent_culled=")
+    b.push_u64(r.entities_culled)
+    b.push_str(" mem_saved=")
+    push_human_bytes(mut b, r.memory_bytes_saved)
+    b.push_str(" model_hits=")
+    b.push_u64(r.model_cache_hits)
+    b.push_str(" lm_skips=")
+    b.push_u64(r.lightmap_skips)
+    b.push_str(" chunks=")
+    b.push_u64(r.chunks_generated)
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "Vessel | invalid",
+    }
+}

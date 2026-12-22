@@ -1,0 +1,26 @@
+// Unified Vessel performance-suite umbrella pack for Marrow.
+// Bundles 4 verified MIT ports and 6 original clean-room Marrow modules.
+Pack {
+    id: "vessel"
+    name: "Vessel"
+    version: "0.1.0"
+    side: .Both
+    mc: ["1.7.10", "1.21.1", "26.1.2"]
+    caps: []
+    hooks: []
+    deps: [
+        "ferrite",
+        "dynamicfps",
+        "badopt",
+        "c2me",
+        "perf_terrain",
+        "perf_batch",
+        "hudcache",
+        "entitycull",
+        "perf_startup",
+        "perf_sim",
+    ]
+    license: "MIT"
+    authors: ["Marrow Contributors"]
+    repo: "https://github.com/Hona/marrow"
+}

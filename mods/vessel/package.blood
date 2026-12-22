@@ -1,0 +1,9 @@
+Package {
+    name: "vessel"
+    caps: []
+    test_caps: [.Fs]
+    unloaded: ["mods/vessel/marrow.blood"]
+    deps: [
+        Dep { name: "bcfg", caps: [] },
+    ]
+}

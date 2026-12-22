@@ -1,0 +1,276 @@
+namespace vessel
+
+// Unit tests and `@budget(max_heap_allocs: 0)` probes for `mods/vessel`.
+
+@budget(max_heap_allocs: 0)
+priv fn budget_for_profile_and_count(p: VesselProfile) -> (VesselConfig, u32) {
+    let cfg: VesselConfig = VesselConfig.for_profile(p)
+    let count: u32 = cfg.enabled_count()
+    (cfg, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_enabled_count(cfg: VesselConfig) -> u32 {
+    cfg.enabled_count()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_free_for_profile(p: VesselProfile) -> VesselConfig {
+    for_profile(p)
+}
+
+test "vessel_all_five_profiles_and_budget" {
+    let (bal, bal_n): (VesselConfig, u32) = budget_for_profile_and_count(.Balanced)
+    assert bal.profile == .Balanced
+    assert bal_n == 10u32
+    assert bal.hudcache_hz == 20u32
+    assert bal.c2me_threads == 0u32
+    assert bal.dynamic_fps_unfocused == 15u32
+    assert VesselConfig.default() == bal
+    assert budget_free_for_profile(.Balanced) == bal
+
+    let (fps, fps_n): (VesselConfig, u32) = budget_for_profile_and_count(.MaxFps)
+    assert fps.profile == .MaxFps
+    assert fps_n == 10u32
+    assert fps.hudcache_hz == 10u32
+    assert fps.c2me_threads == 0u32
+    assert fps.dynamic_fps_unfocused == 1u32
+    assert fps != bal
+
+    let (mem, mem_n): (VesselConfig, u32) = budget_for_profile_and_count(.LowMemory)
+    assert mem.profile == .LowMemory
+    assert mem_n == 8u32
+    assert mem.enable_ferrite
+    assert mem.enable_startup
+    assert mem.enable_terrain
+    assert mem.enable_batch
+    assert mem.enable_entitycull
+    assert mem.enable_sim
+    assert mem.enable_dynamicfps
+    assert mem.enable_badopt
+    assert !mem.enable_hudcache
+    assert !mem.enable_c2me
+    assert mem.hudcache_hz == 20u32
+    assert mem.c2me_threads == 1u32
+    assert mem.dynamic_fps_unfocused == 1u32
+
+    let (van, van_n): (VesselConfig, u32) = budget_for_profile_and_count(.VanillaParity)
+    assert van.profile == .VanillaParity
+    assert van_n == 0u32
+    assert !van.enable_terrain
+    assert !van.enable_batch
+    assert !van.enable_hudcache
+    assert !van.enable_entitycull
+    assert !van.enable_ferrite
+    assert !van.enable_startup
+    assert !van.enable_sim
+    assert !van.enable_dynamicfps
+    assert !van.enable_badopt
+    assert !van.enable_c2me
+    assert van.c2me_threads == 1u32
+    assert van.dynamic_fps_unfocused == 260u32
+
+    let (cust, cust_n): (VesselConfig, u32) = budget_for_profile_and_count(.Custom)
+    assert cust.profile == .Custom
+    assert cust_n == 10u32
+    assert cust.hudcache_hz == 20u32
+    assert cust != bal
+
+    // Partial toggle count check under zero-allocation budget.
+    let edited: VesselConfig = van
+    edited.enable_ferrite = true
+    edited.enable_c2me = true
+    edited.enable_hudcache = true
+    assert budget_enabled_count(edited) == 3u32
+
+    // Profile name round-trip.
+    assert VesselProfile.from_name(VesselProfile.Balanced.name()) == .Some(.Balanced)
+    assert VesselProfile.from_name(VesselProfile.MaxFps.name()) == .Some(.MaxFps)
+    assert VesselProfile.from_name(VesselProfile.LowMemory.name()) == .Some(.LowMemory)
+    assert VesselProfile.from_name(VesselProfile.VanillaParity.name()) == .Some(.VanillaParity)
+    assert VesselProfile.from_name(VesselProfile.Custom.name()) == .Some(.Custom)
+    assert VesselProfile.from_name("unknown").is_none()
+}
+
+test "vessel_bcfg_roundtrip_and_clamping" {
+    let profiles: [VesselProfile; 5] = [
+        .Balanced,
+        .MaxFps,
+        .LowMemory,
+        .VanillaParity,
+        .Custom,
+    ]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let cfg: VesselConfig = VesselConfig.for_profile(profiles[i])
+        let encoded: str = encode_config(cfg)
+        let decoded: VesselConfig = decode_config(encoded)
+        assert decoded == cfg
+        assert encode_config(decoded) == encoded
+        i += 1u64
+    }
+
+    // Custom combination with out-of-range numeric values clamps on encode and decode.
+    let wild: VesselConfig = VesselConfig {
+        profile: .Custom,
+        enable_terrain: true,
+        enable_batch: false,
+        enable_hudcache: true,
+        enable_entitycull: false,
+        enable_ferrite: true,
+        enable_startup: false,
+        enable_sim: true,
+        enable_dynamicfps: false,
+        enable_badopt: true,
+        enable_c2me: false,
+        hudcache_hz: 0u32,
+        c2me_threads: 99999u32,
+        dynamic_fps_unfocused: 500u32,
+    }
+    assert wild.enabled_count() == 5u32
+    let rt: VesselConfig = decode_config(encode_config(wild))
+    assert rt == wild.normalized()
+    assert rt.hudcache_hz == 1u32
+    assert rt.c2me_threads == 32767u32
+    assert rt.dynamic_fps_unfocused == 260u32
+    assert rt.enabled_count() == 5u32
+
+    // Partial config inherits base profile defaults and clamps negatives.
+    let partial: str = "profile = vanilla_parity\nenable_ferrite = true\nhudcache_hz = 999\nc2me_threads = -5\ndynamic_fps_unfocused = -1\n"
+    let p_cfg: VesselConfig = decode_config(partial)
+    assert p_cfg.profile == .VanillaParity
+    assert p_cfg.enable_ferrite
+    assert p_cfg.enabled_count() == 1u32
+    assert p_cfg.hudcache_hz == 240u32
+    assert p_cfg.c2me_threads == 0u32
+    assert p_cfg.dynamic_fps_unfocused == 0u32
+
+    // Unknown profile and empty input fall back cleanly to Balanced.
+    assert decode_config("") == VesselConfig.for_profile(.Balanced)
+    assert decode_config("profile = bogus\n") == VesselConfig.for_profile(.Balanced)
+}
+
+test "vessel_modules_metadata_ten_entries" {
+    assert VESSEL_MODULE_COUNT == 10u64
+
+    let clean_count: u32 = 0u32
+    let port_count: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let info: VesselModuleInfo = VESSEL_MODULES[i]
+        assert info.id.len() > 0u64
+        assert info.license == "MIT"
+        assert info.mc_versions.len() > 0u64
+        assert info.summary.len() > 0u64
+        assert find_module_index(info.id) == .Some(i)
+        if info.is_clean_room {
+            clean_count += 1u32
+        } else {
+            port_count += 1u32
+        }
+        // Verify uniqueness across all 10 IDs.
+        let j: u64 = i + 1u64
+        while j < 10u64 {
+            assert VESSEL_MODULES[j].id != info.id
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    assert port_count == 4u32
+    assert clean_count == 6u32
+
+    assert !VESSEL_MODULES[0u64].is_clean_room && VESSEL_MODULES[0u64].id == "ferrite"
+    assert !VESSEL_MODULES[1u64].is_clean_room && VESSEL_MODULES[1u64].id == "dynamicfps"
+    assert !VESSEL_MODULES[2u64].is_clean_room && VESSEL_MODULES[2u64].id == "badopt"
+    assert !VESSEL_MODULES[3u64].is_clean_room && VESSEL_MODULES[3u64].id == "c2me"
+    assert VESSEL_MODULES[4u64].is_clean_room && VESSEL_MODULES[4u64].id == "perf_terrain"
+    assert VESSEL_MODULES[5u64].is_clean_room && VESSEL_MODULES[5u64].id == "perf_batch"
+    assert VESSEL_MODULES[6u64].is_clean_room && VESSEL_MODULES[6u64].id == "hudcache"
+    assert VESSEL_MODULES[7u64].is_clean_room && VESSEL_MODULES[7u64].id == "entitycull"
+    assert VESSEL_MODULES[8u64].is_clean_room && VESSEL_MODULES[8u64].id == "perf_startup"
+    assert VESSEL_MODULES[9u64].is_clean_room && VESSEL_MODULES[9u64].id == "perf_sim"
+    assert find_module_index("nonexistent").is_none()
+}
+
+test "vessel_manifest_fields_match_pack_and_modules" {
+    let bytes: Vec<u8> = provide { std.sys.SystemFs } {
+        std.sys.Fs.read("mods/vessel/marrow.blood")?
+    }
+    let src: str = std.text.from_utf8_lossy(bytes.view_of())
+
+    // Confirm Pack header and required metadata fields match constants and VESSEL_MODULES.
+    assert src.contains("Pack {")
+    assert src.contains("id: \"vessel\"")
+    assert src.contains("name: \"Vessel\"")
+    assert src.contains("version: \"0.1.0\"")
+    assert src.contains("side: .Both")
+    assert src.contains("mc: [\"1.7.10\", \"1.21.1\", \"26.1.2\"]")
+    assert src.contains("caps: []")
+    assert src.contains("hooks: []")
+    assert src.contains("license: \"MIT\"")
+
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let id: str = VESSEL_MODULES[i].id
+        assert src.contains("\"${id}\"")
+        i += 1u64
+    }
+
+    // No em dash (UTF-8: E2 80 94) in manifest.
+    let k: u64 = 0u64
+    while k + 2u64 < src.len() {
+        let is_em: bool = src.byte(k) == 0xE2u8
+            && src.byte(k + 1u64) == 0x80u8
+            && src.byte(k + 2u64) == 0x94u8
+        assert !is_em
+        k += 1u64
+    }
+}
+
+test "vessel_report_and_format_summary" {
+    let empty: VesselReport = VesselReport.empty()
+    let empty_line: str = vessel_format_summary(empty)
+    assert empty_line == "Vessel | pwr=focused draws=0 culled_q=0 gl_saved=0 hud_cached=0 ent_culled=0 mem_saved=0B model_hits=0 lm_skips=0 chunks=0"
+    assert !empty_line.contains("\n")
+
+    let r: VesselReport = VesselReport {
+        draw_calls_issued: 142u64,
+        quads_backface_culled: 18400u64,
+        gl_calls_saved: 96u64,
+        hud_frames_cached: 12u64,
+        entities_culled: 34u64,
+        memory_bytes_saved: 50331648u64,
+        model_cache_hits: 512u64,
+        lightmap_skips: 60u64,
+        active_power_state: .Unfocused,
+        chunks_generated: 7u64,
+    }
+    let line: str = vessel_format_summary(r)
+    assert line == "Vessel | pwr=unfocused draws=142 culled_q=18400 gl_saved=96 hud_cached=12 ent_culled=34 mem_saved=48.0MiB model_hits=512 lm_skips=60 chunks=7"
+
+    // Check KiB and GiB formatting boundaries.
+    let r_kib: VesselReport = VesselReport.empty()
+    r_kib.memory_bytes_saved = 1536u64
+    assert vessel_format_summary(r_kib).contains("mem_saved=1.5KiB")
+
+    let r_gib: VesselReport = VesselReport.empty()
+    r_gib.memory_bytes_saved = 2147483648u64
+    r_gib.active_power_state = .OnBattery
+    let gib_line: str = vessel_format_summary(r_gib)
+    assert gib_line.contains("pwr=on_battery")
+    assert gib_line.contains("mem_saved=2.0GiB")
+
+    // Power state index round-trip.
+    let idx: u64 = 0u64
+    while idx < 6u64 {
+        let .Some(ps) = VesselPowerState.from_index(idx) else {
+            assert false
+            break
+        }
+        assert ps.index() == idx
+        assert ps.name().len() > 0u64
+        idx += 1u64
+    }
+    assert VesselPowerState.from_index(6u64).is_none()
+}
