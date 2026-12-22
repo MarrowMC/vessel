@@ -70,7 +70,13 @@ public final class VesselRuntime {
     private static final Object[] EMPTY_OBJECTS = new Object[0];
     private static final Object[][] EMPTY_OBJECT_MATRIX = new Object[0][];
     private static final int[] EMPTY_INTS = new int[0];
-    private static final Object NULL_RENDERER = new Object();
+    /**
+     * Sentinel marking a cached {@code null} renderer lookup (for example block entities such as
+     * furnaces and hoppers that have no renderer). Shared by {@link VesselRuntime} fallback caches
+     * and inline {@code MCPT1} bytecode so absent renderers stay cached without leaking out of
+     * {@link #getEntityRendererCached} or {@link #getBlockEntityRendererCached}.
+     */
+    public static final Object NULL_RENDERER_SENTINEL = new Object();
     private static final CompletableFuture<Void> COMPLETED_VOID = CompletableFuture.completedFuture(null);
 
     /**
@@ -270,6 +276,15 @@ public final class VesselRuntime {
     // Bootstrap render-gate delegate for HEAD_VETO hooks (null fast path returns false).
     private static volatile RenderGateAdapter renderGateAdapter;
 
+    /**
+     * Bootstrap hot-loop gate delegate consulted by the {@code <= 35 B} inline-sized static
+     * entrypoints (for example {@link #vetoSectionCompile}, {@link #onHudRenderHead},
+     * {@link #runLightUpdates}, and {@link #shouldSkipBlockEntityRender(Object)}).
+     * {@code null} by default so every entrypoint takes a single volatile-read fail-open fast
+     * path. Cleared automatically by {@link #onShutdown()} and {@link #reset()}.
+     */
+    public static volatile HotLoopGateAdapter hotLoopGate;
+
     // Bounded error telemetry (mirrors MarrowBridge).
     private static final AtomicLong ERROR_COUNT = new AtomicLong();
     private static volatile Throwable lastError;
@@ -373,6 +388,71 @@ public final class VesselRuntime {
 
         /** Returns {@code true} to skip vanilla block-entity rendering for {@code blockEntity}. */
         boolean shouldSkipBlockEntityRender(Object blockEntity, double camX, double camY, double camZ);
+    }
+
+    /**
+     * Bootstrap delegate for hot-loop section compile, immediate batching, HUD cache, light
+     * engine, server tick, and single-arg block-entity cull gates.
+     *
+     * <p>Every method is a Java 8 {@code default} returning a safe fail-open value ({@code false},
+     * no-op, {@code -1}, or {@code null}) so callers can implement only the hooks they enable and
+     * vanilla execution proceeds untouched when absent or disabled.
+     */
+    public interface HotLoopGateAdapter {
+        /** Returns {@code true} to veto scheduling or compiling a chunk section task. */
+        default boolean vetoSectionCompile(Object task) {
+            return false;
+        }
+
+        /** Notification hook fired when an immediate buffer source finishes a batch. */
+        default void onBufferSourceEndBatch(Object source) {}
+
+        /** Returns {@code true} to veto vanilla HUD rendering (for example on a cached HUD hit). */
+        default boolean onHudRenderHead(Object gui, Object arg) {
+            return false;
+        }
+
+        /** Tail notification hook fired after HUD rendering completes. */
+        default void onHudRenderTail(Object gui) {}
+
+        /**
+         * Runs accelerated light updates for {@code engine}. Returns a non-negative update count
+         * when handled, or a negative value (default {@code -1}) to fall through to vanilla.
+         */
+        default int runLightUpdates(Object engine) {
+            return -1;
+        }
+
+        /** Notification hook fired when a block position is queued for light re-evaluation. */
+        default void onCheckLightBlock(Object engine, Object pos) {}
+
+        /** Returns {@code true} to veto vanilla hopper push-items tick execution. */
+        default boolean onHopperPushTick(Object level, Object pos, Object state, Object hopper) {
+            return false;
+        }
+
+        /**
+         * Looks up a cached recipe result. Returns a non-null result (typically an
+         * {@code Optional}) when handled, or {@code null} to fall through to vanilla lookup.
+         */
+        default Object onGetRecipeFor(Object mgr, Object type, Object input, Object level) {
+            return null;
+        }
+
+        /** Returns {@code true} to veto vanilla {@code GoalSelector.tick} execution. */
+        default boolean onGoalSelectorTick(Object selector) {
+            return false;
+        }
+
+        /** Returns {@code true} to veto vanilla entity section manager tick execution. */
+        default boolean onEntitySectionTick(Object manager) {
+            return false;
+        }
+
+        /** Returns {@code true} to skip vanilla block-entity rendering for {@code blockEntity}. */
+        default boolean shouldSkipBlockEntityRender(Object blockEntity) {
+            return false;
+        }
     }
 
     /**
@@ -1368,11 +1448,13 @@ public final class VesselRuntime {
 
     /**
      * Shutdown cleanup hook. Clears all reload-scoped deduplication pools, the weak-identity state
-     * fallback cache, renderer fallback caches (via epoch bump), the bootstrap render-gate adapter,
-     * thread-local assembly builders, and any pending deferred {@code DataFixers} optimize types.
+     * fallback cache, renderer fallback caches (via epoch bump), the bootstrap render-gate and
+     * hot-loop gate adapters, thread-local assembly builders, and any pending deferred
+     * {@code DataFixers} optimize types.
      */
     public static void onShutdown() {
         renderGateAdapter = null;
+        hotLoopGate = null;
         endReload();
         clearInstalledStateFallbackForTest();
         synchronized (DFU_LOCK) {
@@ -2168,7 +2250,8 @@ public final class VesselRuntime {
             RendererFieldBinding binding = RENDERER_BINDINGS.get(type.getClass());
             if (binding.hasFields()) {
                 if (binding.getEpoch(type) == ep) {
-                    return binding.getRenderer(type);
+                    Object cached = binding.getRenderer(type);
+                    return cached == NULL_RENDERER_SENTINEL ? null : cached;
                 }
                 Object resolved = lookupRendererMap(rendererMap, type);
                 if (rendererEpoch == ep) {
@@ -2178,7 +2261,8 @@ public final class VesselRuntime {
             }
         } else if (adapter != null) {
             if (adapter.getEpoch(type) == ep) {
-                return adapter.getRenderer(type);
+                Object cached = adapter.getRenderer(type);
+                return cached == NULL_RENDERER_SENTINEL ? null : cached;
             }
             Object resolved = lookupRendererMap(rendererMap, type);
             if (rendererEpoch == ep) {
@@ -2191,7 +2275,7 @@ public final class VesselRuntime {
             WEAK_KEY_FALLBACKS.incrementAndGet();
             Object cached = cache.entries.get(type);
             if (cached != null) {
-                return cached == NULL_RENDERER ? null : cached;
+                return cached == NULL_RENDERER_SENTINEL ? null : cached;
             }
         }
         Object resolved = lookupRendererMap(rendererMap, type);
@@ -2250,7 +2334,7 @@ public final class VesselRuntime {
                 }
             }
         }
-        cache.entries.put(type, resolved == null ? NULL_RENDERER : resolved);
+        cache.entries.put(type, resolved == null ? NULL_RENDERER_SENTINEL : resolved);
     }
 
     /**
@@ -2460,6 +2544,295 @@ public final class VesselRuntime {
     ) {
         try {
             return adapter.shouldSkipBlockEntityRender(blockEntity, camX, camY, camZ);
+        } catch (Throwable t) {
+            reportError("shouldSkipBlockEntityRender", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            return false;
+        }
+    }
+
+    /**
+     * Registers (or clears when {@code null}) the bootstrap {@link HotLoopGateAdapter} consulted
+     * by the hot-loop gate entrypoints. Cleared automatically by {@link #onShutdown()} and
+     * {@link #reset()}.
+     */
+    public static void setHotLoopGateAdapter(HotLoopGateAdapter adapter) {
+        hotLoopGate = adapter;
+    }
+
+    /**
+     * Bootstrap gate for chunk section compile scheduling. Returns {@code false} when
+     * {@link #hotLoopGate} is {@code null}. Descriptor: {@code (Ljava/lang/Object;)Z}.
+     */
+    public static boolean vetoSectionCompile(Object task) {
+        final HotLoopGateAdapter g = hotLoopGate;
+        if (g == null) {
+            return false;
+        }
+        return vetoSectionCompileSlow(g, task);
+    }
+
+    /**
+     * Bootstrap hook fired on immediate buffer source {@code endBatch}. No-op when
+     * {@link #hotLoopGate} is {@code null}. Descriptor: {@code (Ljava/lang/Object;)V}.
+     */
+    public static void onBufferSourceEndBatch(Object source) {
+        final HotLoopGateAdapter g = hotLoopGate;
+        if (g == null) {
+            return;
+        }
+        onBufferSourceEndBatchSlow(g, source);
+    }
+
+    /**
+     * Bootstrap {@code HEAD_VETO} gate for HUD rendering. Returns {@code false} when
+     * {@link #hotLoopGate} is {@code null}.
+     * Descriptor: {@code (Ljava/lang/Object;Ljava/lang/Object;)Z}.
+     */
+    public static boolean onHudRenderHead(Object gui, Object arg) {
+        final HotLoopGateAdapter g = hotLoopGate;
+        if (g == null) {
+            return false;
+        }
+        return onHudRenderHeadSlow(g, gui, arg);
+    }
+
+    /**
+     * Bootstrap tail hook fired after HUD rendering. No-op when {@link #hotLoopGate} is
+     * {@code null}. Descriptor: {@code (Ljava/lang/Object;)V}.
+     */
+    public static void onHudRenderTail(Object gui) {
+        final HotLoopGateAdapter g = hotLoopGate;
+        if (g == null) {
+            return;
+        }
+        onHudRenderTailSlow(g, gui);
+    }
+
+    /**
+     * Bootstrap gate for {@code LevelLightEngine.runLightUpdates}. Returns {@code -1} (fall
+     * through to vanilla) when {@link #hotLoopGate} is {@code null}.
+     * Descriptor: {@code (Ljava/lang/Object;)I}.
+     */
+    public static int runLightUpdates(Object engine) {
+        final HotLoopGateAdapter g = hotLoopGate;
+        if (g == null) {
+            return -1;
+        }
+        return runLightUpdatesSlow(g, engine);
+    }
+
+    /**
+     * Bootstrap hook fired when a block position is checked for lighting updates. No-op when
+     * {@link #hotLoopGate} is {@code null}.
+     * Descriptor: {@code (Ljava/lang/Object;Ljava/lang/Object;)V}.
+     */
+    public static void onCheckLightBlock(Object engine, Object pos) {
+        final HotLoopGateAdapter g = hotLoopGate;
+        if (g == null) {
+            return;
+        }
+        onCheckLightBlockSlow(g, engine, pos);
+    }
+
+    /**
+     * Bootstrap {@code HEAD_VETO} gate for {@code HopperBlockEntity.pushItemsTick}. Returns
+     * {@code false} when {@link #hotLoopGate} is {@code null}.
+     * Descriptor: {@code (Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z}.
+     */
+    public static boolean onHopperPushTick(Object level, Object pos, Object state, Object hopper) {
+        final HotLoopGateAdapter g = hotLoopGate;
+        if (g == null) {
+            return false;
+        }
+        return onHopperPushTickSlow(g, level, pos, state, hopper);
+    }
+
+    /**
+     * Bootstrap gate for {@code RecipeManager.getRecipeFor}. Returns {@code null} (fall through to
+     * vanilla) when {@link #hotLoopGate} is {@code null}.
+     * Descriptor: {@code (Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;}.
+     */
+    public static Object onGetRecipeFor(Object mgr, Object type, Object input, Object level) {
+        final HotLoopGateAdapter g = hotLoopGate;
+        if (g == null) {
+            return null;
+        }
+        return onGetRecipeForSlow(g, mgr, type, input, level);
+    }
+
+    /**
+     * Bootstrap {@code HEAD_VETO} gate for {@code GoalSelector.tick}. Returns {@code false} when
+     * {@link #hotLoopGate} is {@code null}. Descriptor: {@code (Ljava/lang/Object;)Z}.
+     */
+    public static boolean onGoalSelectorTick(Object selector) {
+        final HotLoopGateAdapter g = hotLoopGate;
+        if (g == null) {
+            return false;
+        }
+        return onGoalSelectorTickSlow(g, selector);
+    }
+
+    /**
+     * Bootstrap {@code HEAD_VETO} gate for entity section manager tick. Returns {@code false} when
+     * {@link #hotLoopGate} is {@code null}. Descriptor: {@code (Ljava/lang/Object;)Z}.
+     */
+    public static boolean onEntitySectionTick(Object manager) {
+        final HotLoopGateAdapter g = hotLoopGate;
+        if (g == null) {
+            return false;
+        }
+        return onEntitySectionTickSlow(g, manager);
+    }
+
+    /**
+     * Single-argument bootstrap {@code HEAD_VETO} gate for block-entity rendering (for example
+     * {@code BlockEntityRenderDispatcher.render} or {@code tryExtractRenderState}). Returns
+     * {@code false} when {@link #hotLoopGate} is {@code null}.
+     * Descriptor: {@code (Ljava/lang/Object;)Z}.
+     */
+    public static boolean shouldSkipBlockEntityRender(Object blockEntity) {
+        final HotLoopGateAdapter g = hotLoopGate;
+        if (g == null) {
+            return false;
+        }
+        return shouldSkipBlockEntityRenderSlow(g, blockEntity);
+    }
+
+    private static boolean vetoSectionCompileSlow(HotLoopGateAdapter adapter, Object task) {
+        try {
+            return adapter.vetoSectionCompile(task);
+        } catch (Throwable t) {
+            reportError("vetoSectionCompile", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            return false;
+        }
+    }
+
+    private static void onBufferSourceEndBatchSlow(HotLoopGateAdapter adapter, Object source) {
+        try {
+            adapter.onBufferSourceEndBatch(source);
+        } catch (Throwable t) {
+            reportError("onBufferSourceEndBatch", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    private static boolean onHudRenderHeadSlow(HotLoopGateAdapter adapter, Object gui, Object arg) {
+        try {
+            return adapter.onHudRenderHead(gui, arg);
+        } catch (Throwable t) {
+            reportError("onHudRenderHead", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            return false;
+        }
+    }
+
+    private static void onHudRenderTailSlow(HotLoopGateAdapter adapter, Object gui) {
+        try {
+            adapter.onHudRenderTail(gui);
+        } catch (Throwable t) {
+            reportError("onHudRenderTail", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    private static int runLightUpdatesSlow(HotLoopGateAdapter adapter, Object engine) {
+        try {
+            return adapter.runLightUpdates(engine);
+        } catch (Throwable t) {
+            reportError("runLightUpdates", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            return -1;
+        }
+    }
+
+    private static void onCheckLightBlockSlow(HotLoopGateAdapter adapter, Object engine, Object pos) {
+        try {
+            adapter.onCheckLightBlock(engine, pos);
+        } catch (Throwable t) {
+            reportError("onCheckLightBlock", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    private static boolean onHopperPushTickSlow(
+        HotLoopGateAdapter adapter,
+        Object level,
+        Object pos,
+        Object state,
+        Object hopper
+    ) {
+        try {
+            return adapter.onHopperPushTick(level, pos, state, hopper);
+        } catch (Throwable t) {
+            reportError("onHopperPushTick", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            return false;
+        }
+    }
+
+    private static Object onGetRecipeForSlow(
+        HotLoopGateAdapter adapter,
+        Object mgr,
+        Object type,
+        Object input,
+        Object level
+    ) {
+        try {
+            return adapter.onGetRecipeFor(mgr, type, input, level);
+        } catch (Throwable t) {
+            reportError("onGetRecipeFor", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            return null;
+        }
+    }
+
+    private static boolean onGoalSelectorTickSlow(HotLoopGateAdapter adapter, Object selector) {
+        try {
+            return adapter.onGoalSelectorTick(selector);
+        } catch (Throwable t) {
+            reportError("onGoalSelectorTick", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            return false;
+        }
+    }
+
+    private static boolean onEntitySectionTickSlow(HotLoopGateAdapter adapter, Object manager) {
+        try {
+            return adapter.onEntitySectionTick(manager);
+        } catch (Throwable t) {
+            reportError("onEntitySectionTick", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            return false;
+        }
+    }
+
+    private static boolean shouldSkipBlockEntityRenderSlow(HotLoopGateAdapter adapter, Object blockEntity) {
+        try {
+            return adapter.shouldSkipBlockEntityRender(blockEntity);
         } catch (Throwable t) {
             reportError("shouldSkipBlockEntityRender", t);
             if (t instanceof VirtualMachineError) {
@@ -3311,7 +3684,8 @@ public final class VesselRuntime {
             }
             RendererFieldBinding binding = RENDERER_BINDINGS.get(type.getClass());
             if (binding.hasFields()) {
-                return binding.getRenderer(type);
+                Object cached = binding.getRenderer(type);
+                return cached == NULL_RENDERER_SENTINEL ? null : cached;
             }
             EpochFallbackCache cache = isEntity ? entityFallbackCache : blockEntityFallbackCache;
             if (cache == null) {
@@ -3319,7 +3693,7 @@ public final class VesselRuntime {
             }
             WEAK_KEY_FALLBACKS.incrementAndGet();
             Object cached = cache.entries.get(type);
-            return cached == NULL_RENDERER ? null : cached;
+            return cached == NULL_RENDERER_SENTINEL ? null : cached;
         }
 
         @Override

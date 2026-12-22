@@ -2,6 +2,7 @@ package com.marrow.hostcore;
 
 import com.marrow.bridge.MarrowBridge;
 import com.marrow.bridge.VesselRuntime;
+import com.marrow.bridge.VesselRuntime.HotLoopGateAdapter;
 import com.marrow.bridge.VesselRuntime.RenderGateAdapter;
 import com.marrow.bridge.VesselRuntime.RendererCacheAdapter;
 import com.marrow.bridge.VesselRuntime.SharedStateMatrix;
@@ -88,6 +89,8 @@ public final class VesselRuntimeTest {
         testStateFallbackCacheGcAndShapeBufferTrim();
         testOnTerrainDrawDelegates();
         testRenderGateAdapterLifecycle();
+        testHotLoopGateAdapterLifecycle();
+        testNullRendererSentinelContract();
         testResetRestoresDefaultsAndClearsState();
 
         System.out.println("[VesselRuntimeTest] passed=" + passed + " failed=" + failed);
@@ -3080,6 +3083,466 @@ public final class VesselRuntimeTest {
         return -1;
     }
 
+    private static void testHotLoopGateAdapterLifecycle() throws Exception {
+        MarrowBridge.ErrorSink prevSink = MarrowBridge.errorSink;
+        VesselRuntime.reset();
+        try {
+            Field gateField = VesselRuntime.class.getDeclaredField("hotLoopGate");
+            int mods = gateField.getModifiers();
+            check(
+                Modifier.isPublic(mods) && Modifier.isStatic(mods) && Modifier.isVolatile(mods)
+                    && gateField.getType() == HotLoopGateAdapter.class,
+                "hotLoopGate is public static volatile HotLoopGateAdapter"
+            );
+            check(VesselRuntime.hotLoopGate == null, "hotLoopGate null after reset");
+
+            Set<String> methods = collectPublicStaticDescriptors(VesselRuntime.class);
+            String[][] specs = new String[][] {
+                { "setHotLoopGateAdapter", "(Lcom/marrow/bridge/VesselRuntime$HotLoopGateAdapter;)V" },
+                { "vetoSectionCompile", "(Ljava/lang/Object;)Z" },
+                { "onBufferSourceEndBatch", "(Ljava/lang/Object;)V" },
+                { "onHudRenderHead", "(Ljava/lang/Object;Ljava/lang/Object;)Z" },
+                { "onHudRenderTail", "(Ljava/lang/Object;)V" },
+                { "runLightUpdates", "(Ljava/lang/Object;)I" },
+                { "onCheckLightBlock", "(Ljava/lang/Object;Ljava/lang/Object;)V" },
+                { "onHopperPushTick", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z" },
+                {
+                    "onGetRecipeFor",
+                    "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
+                },
+                { "onGoalSelectorTick", "(Ljava/lang/Object;)Z" },
+                { "onEntitySectionTick", "(Ljava/lang/Object;)Z" },
+                { "shouldSkipBlockEntityRender", "(Ljava/lang/Object;)Z" }
+            };
+            for (int i = 0; i < specs.length; i++) {
+                check(
+                    methods.contains(specs[i][0] + specs[i][1]),
+                    "VesselRuntime exposes " + specs[i][0] + specs[i][1]
+                );
+            }
+
+            Object task = new Object();
+            Object source = new Object();
+            Object gui = new Object();
+            Object arg = new Object();
+            Object engine = new Object();
+            Object pos = new Object();
+            Object level = new Object();
+            Object state = new Object();
+            Object hopper = new Object();
+            Object mgr = new Object();
+            Object rType = new Object();
+            Object input = new Object();
+            Object selector = new Object();
+            Object manager = new Object();
+            Object be = new Object();
+
+            // Null fast path returns fail-open values for every entrypoint (including null args).
+            check(!VesselRuntime.vetoSectionCompile(task), "null hotLoop vetoSectionCompile false");
+            check(!VesselRuntime.vetoSectionCompile(null), "null hotLoop vetoSectionCompile(null) false");
+            VesselRuntime.onBufferSourceEndBatch(source);
+            VesselRuntime.onBufferSourceEndBatch(null);
+            check(!VesselRuntime.onHudRenderHead(gui, arg), "null hotLoop onHudRenderHead false");
+            check(!VesselRuntime.onHudRenderHead(null, null), "null hotLoop onHudRenderHead(null) false");
+            VesselRuntime.onHudRenderTail(gui);
+            VesselRuntime.onHudRenderTail(null);
+            checkEq(Integer.valueOf(-1), Integer.valueOf(VesselRuntime.runLightUpdates(engine)), "null hotLoop runLightUpdates -1");
+            checkEq(Integer.valueOf(-1), Integer.valueOf(VesselRuntime.runLightUpdates(null)), "null hotLoop runLightUpdates(null) -1");
+            VesselRuntime.onCheckLightBlock(engine, pos);
+            VesselRuntime.onCheckLightBlock(null, null);
+            check(!VesselRuntime.onHopperPushTick(level, pos, state, hopper), "null hotLoop onHopperPushTick false");
+            check(VesselRuntime.onGetRecipeFor(mgr, rType, input, level) == null, "null hotLoop onGetRecipeFor null");
+            check(!VesselRuntime.onGoalSelectorTick(selector), "null hotLoop onGoalSelectorTick false");
+            check(!VesselRuntime.onEntitySectionTick(manager), "null hotLoop onEntitySectionTick false");
+            check(!VesselRuntime.shouldSkipBlockEntityRender(be), "null hotLoop shouldSkipBlockEntityRender(Object) false");
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.errorCount()), "null hotLoop 0 errors");
+
+            // Empty default adapter returns safe fail-open values for all 11 methods.
+            HotLoopGateAdapter defaults = new HotLoopGateAdapter() {};
+            VesselRuntime.setHotLoopGateAdapter(defaults);
+            check(VesselRuntime.hotLoopGate == defaults, "setHotLoopGateAdapter installs adapter");
+            check(!VesselRuntime.vetoSectionCompile(task), "default vetoSectionCompile false");
+            VesselRuntime.onBufferSourceEndBatch(source);
+            check(!VesselRuntime.onHudRenderHead(gui, arg), "default onHudRenderHead false");
+            VesselRuntime.onHudRenderTail(gui);
+            checkEq(Integer.valueOf(-1), Integer.valueOf(VesselRuntime.runLightUpdates(engine)), "default runLightUpdates -1");
+            VesselRuntime.onCheckLightBlock(engine, pos);
+            check(!VesselRuntime.onHopperPushTick(level, pos, state, hopper), "default onHopperPushTick false");
+            check(VesselRuntime.onGetRecipeFor(mgr, rType, input, level) == null, "default onGetRecipeFor null");
+            check(!VesselRuntime.onGoalSelectorTick(selector), "default onGoalSelectorTick false");
+            check(!VesselRuntime.onEntitySectionTick(manager), "default onEntitySectionTick false");
+            check(!VesselRuntime.shouldSkipBlockEntityRender(be), "default shouldSkipBlockEntityRender(Object) false");
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.errorCount()), "default adapter 0 errors");
+
+            // Full delegate dispatch verifies exact arguments and return propagation.
+            final boolean[] flag = new boolean[] { true };
+            final int[] lightRet = new int[] { 0 };
+            final Object recipeResult = new Object();
+            final Object[] recipeRet = new Object[] { recipeResult };
+            final boolean[] shouldThrow = new boolean[] { false };
+            final AtomicInteger calls = new AtomicInteger();
+            final Object[] seen = new Object[19];
+
+            HotLoopGateAdapter adapter = new HotLoopGateAdapter() {
+                @Override
+                public boolean vetoSectionCompile(Object t) {
+                    calls.incrementAndGet();
+                    seen[0] = t;
+                    if (shouldThrow[0]) {
+                        throw new IllegalStateException("vetoSectionCompile boom");
+                    }
+                    return flag[0];
+                }
+
+                @Override
+                public void onBufferSourceEndBatch(Object s) {
+                    calls.incrementAndGet();
+                    seen[1] = s;
+                    if (shouldThrow[0]) {
+                        throw new IllegalStateException("onBufferSourceEndBatch boom");
+                    }
+                }
+
+                @Override
+                public boolean onHudRenderHead(Object g, Object a) {
+                    calls.incrementAndGet();
+                    seen[2] = g;
+                    seen[3] = a;
+                    if (shouldThrow[0]) {
+                        throw new IllegalStateException("onHudRenderHead boom");
+                    }
+                    return flag[0];
+                }
+
+                @Override
+                public void onHudRenderTail(Object g) {
+                    calls.incrementAndGet();
+                    seen[4] = g;
+                    if (shouldThrow[0]) {
+                        throw new IllegalStateException("onHudRenderTail boom");
+                    }
+                }
+
+                @Override
+                public int runLightUpdates(Object e) {
+                    calls.incrementAndGet();
+                    seen[5] = e;
+                    if (shouldThrow[0]) {
+                        throw new IllegalStateException("runLightUpdates boom");
+                    }
+                    return lightRet[0];
+                }
+
+                @Override
+                public void onCheckLightBlock(Object e, Object p) {
+                    calls.incrementAndGet();
+                    seen[6] = e;
+                    seen[7] = p;
+                    if (shouldThrow[0]) {
+                        throw new IllegalStateException("onCheckLightBlock boom");
+                    }
+                }
+
+                @Override
+                public boolean onHopperPushTick(Object l, Object p, Object st, Object h) {
+                    calls.incrementAndGet();
+                    seen[8] = l;
+                    seen[9] = p;
+                    seen[10] = st;
+                    seen[11] = h;
+                    if (shouldThrow[0]) {
+                        throw new IllegalStateException("onHopperPushTick boom");
+                    }
+                    return flag[0];
+                }
+
+                @Override
+                public Object onGetRecipeFor(Object m, Object ty, Object in, Object l) {
+                    calls.incrementAndGet();
+                    seen[12] = m;
+                    seen[13] = ty;
+                    seen[14] = in;
+                    seen[15] = l;
+                    if (shouldThrow[0]) {
+                        throw new IllegalStateException("onGetRecipeFor boom");
+                    }
+                    return recipeRet[0];
+                }
+
+                @Override
+                public boolean onGoalSelectorTick(Object sel) {
+                    calls.incrementAndGet();
+                    seen[16] = sel;
+                    if (shouldThrow[0]) {
+                        throw new IllegalStateException("onGoalSelectorTick boom");
+                    }
+                    return flag[0];
+                }
+
+                @Override
+                public boolean onEntitySectionTick(Object m) {
+                    calls.incrementAndGet();
+                    seen[17] = m;
+                    if (shouldThrow[0]) {
+                        throw new IllegalStateException("onEntitySectionTick boom");
+                    }
+                    return flag[0];
+                }
+
+                @Override
+                public boolean shouldSkipBlockEntityRender(Object b) {
+                    calls.incrementAndGet();
+                    seen[18] = b;
+                    if (shouldThrow[0]) {
+                        throw new IllegalStateException("shouldSkipBlockEntityRender boom");
+                    }
+                    return flag[0];
+                }
+            };
+
+            VesselRuntime.setHotLoopGateAdapter(adapter);
+            check(VesselRuntime.vetoSectionCompile(task), "delegate vetoSectionCompile true");
+            VesselRuntime.onBufferSourceEndBatch(source);
+            check(VesselRuntime.onHudRenderHead(gui, arg), "delegate onHudRenderHead true");
+            VesselRuntime.onHudRenderTail(gui);
+            checkEq(Integer.valueOf(0), Integer.valueOf(VesselRuntime.runLightUpdates(engine)), "delegate runLightUpdates 0 preserved");
+            VesselRuntime.onCheckLightBlock(engine, pos);
+            check(VesselRuntime.onHopperPushTick(level, pos, state, hopper), "delegate onHopperPushTick true");
+            check(VesselRuntime.onGetRecipeFor(mgr, rType, input, level) == recipeResult, "delegate onGetRecipeFor result");
+            check(VesselRuntime.onGoalSelectorTick(selector), "delegate onGoalSelectorTick true");
+            check(VesselRuntime.onEntitySectionTick(manager), "delegate onEntitySectionTick true");
+            check(VesselRuntime.shouldSkipBlockEntityRender(be), "delegate shouldSkipBlockEntityRender(Object) true");
+            checkEq(Integer.valueOf(11), Integer.valueOf(calls.get()), "delegate called 11 times");
+            check(
+                seen[0] == task && seen[1] == source && seen[2] == gui && seen[3] == arg
+                    && seen[4] == gui && seen[5] == engine && seen[6] == engine && seen[7] == pos
+                    && seen[8] == level && seen[9] == pos && seen[10] == state && seen[11] == hopper
+                    && seen[12] == mgr && seen[13] == rType && seen[14] == input && seen[15] == level
+                    && seen[16] == selector && seen[17] == manager && seen[18] == be,
+                "delegate received exact argument references"
+            );
+
+            // Toggle returns and test direct volatile field assignment.
+            flag[0] = false;
+            lightRet[0] = 42;
+            recipeRet[0] = null;
+            VesselRuntime.hotLoopGate = adapter;
+            check(!VesselRuntime.vetoSectionCompile(task), "delegate vetoSectionCompile false");
+            check(!VesselRuntime.onHudRenderHead(gui, arg), "delegate onHudRenderHead false");
+            checkEq(Integer.valueOf(42), Integer.valueOf(VesselRuntime.runLightUpdates(engine)), "delegate runLightUpdates 42");
+            check(!VesselRuntime.onHopperPushTick(level, pos, state, hopper), "delegate onHopperPushTick false");
+            check(VesselRuntime.onGetRecipeFor(mgr, rType, input, level) == null, "delegate onGetRecipeFor null");
+            check(!VesselRuntime.onGoalSelectorTick(selector), "delegate onGoalSelectorTick false");
+            check(!VesselRuntime.onEntitySectionTick(manager), "delegate onEntitySectionTick false");
+            check(!VesselRuntime.shouldSkipBlockEntityRender(be), "delegate shouldSkipBlockEntityRender(Object) false");
+            lightRet[0] = -1;
+            checkEq(Integer.valueOf(-1), Integer.valueOf(VesselRuntime.runLightUpdates(engine)), "delegate runLightUpdates -1");
+
+            // Throwing delegate fails open and reports every hook error (never silent).
+            final List<String> hookErrors = new ArrayList<String>();
+            MarrowBridge.errorSink = new MarrowBridge.ErrorSink() {
+                @Override
+                public void onHookError(String hook, Throwable error) {
+                    hookErrors.add(hook);
+                }
+            };
+            shouldThrow[0] = true;
+            check(!VesselRuntime.vetoSectionCompile(task), "throw vetoSectionCompile fails open");
+            VesselRuntime.onBufferSourceEndBatch(source);
+            check(!VesselRuntime.onHudRenderHead(gui, arg), "throw onHudRenderHead fails open");
+            VesselRuntime.onHudRenderTail(gui);
+            checkEq(Integer.valueOf(-1), Integer.valueOf(VesselRuntime.runLightUpdates(engine)), "throw runLightUpdates fails open");
+            VesselRuntime.onCheckLightBlock(engine, pos);
+            check(!VesselRuntime.onHopperPushTick(level, pos, state, hopper), "throw onHopperPushTick fails open");
+            check(VesselRuntime.onGetRecipeFor(mgr, rType, input, level) == null, "throw onGetRecipeFor fails open");
+            check(!VesselRuntime.onGoalSelectorTick(selector), "throw onGoalSelectorTick fails open");
+            check(!VesselRuntime.onEntitySectionTick(manager), "throw onEntitySectionTick fails open");
+            check(!VesselRuntime.shouldSkipBlockEntityRender(be), "throw shouldSkipBlockEntityRender(Object) fails open");
+            checkEq(Long.valueOf(11L), Long.valueOf(VesselRuntime.errorCount()), "11 hot-loop errors recorded");
+            checkEq(Integer.valueOf(11), Integer.valueOf(hookErrors.size()), "errorSink notified 11 times");
+            for (int i = 1; i < specs.length; i++) {
+                checkEq("VesselRuntime." + specs[i][0], hookErrors.get(i - 1), "error hook name " + specs[i][0]);
+            }
+
+            // VirtualMachineError is reported and rethrown (never swallowed).
+            VesselRuntime.setHotLoopGateAdapter(new HotLoopGateAdapter() {
+                @Override
+                public boolean vetoSectionCompile(Object t) {
+                    throw new InternalError("vm bool");
+                }
+
+                @Override
+                public void onHudRenderTail(Object g) {
+                    throw new InternalError("vm void");
+                }
+
+                @Override
+                public int runLightUpdates(Object e) {
+                    throw new InternalError("vm int");
+                }
+
+                @Override
+                public Object onGetRecipeFor(Object m, Object ty, Object in, Object l) {
+                    throw new InternalError("vm obj");
+                }
+            });
+            expectThrows(InternalError.class, "vetoSectionCompile rethrows VME", new Action() {
+                @Override
+                public void run() {
+                    VesselRuntime.vetoSectionCompile(null);
+                }
+            });
+            expectThrows(InternalError.class, "onHudRenderTail rethrows VME", new Action() {
+                @Override
+                public void run() {
+                    VesselRuntime.onHudRenderTail(null);
+                }
+            });
+            expectThrows(InternalError.class, "runLightUpdates rethrows VME", new Action() {
+                @Override
+                public void run() {
+                    VesselRuntime.runLightUpdates(null);
+                }
+            });
+            expectThrows(InternalError.class, "onGetRecipeFor rethrows VME", new Action() {
+                @Override
+                public void run() {
+                    VesselRuntime.onGetRecipeFor(null, null, null, null);
+                }
+            });
+            checkEq(Long.valueOf(15L), Long.valueOf(VesselRuntime.errorCount()), "4 VME errors recorded before rethrow");
+
+            // Explicit null clears adapter and prevents further dispatch.
+            shouldThrow[0] = false;
+            flag[0] = true;
+            lightRet[0] = 7;
+            recipeRet[0] = recipeResult;
+            VesselRuntime.setHotLoopGateAdapter(adapter);
+            int beforeClear = calls.get();
+            VesselRuntime.setHotLoopGateAdapter(null);
+            check(VesselRuntime.hotLoopGate == null, "setHotLoopGateAdapter(null) clears field");
+            check(!VesselRuntime.vetoSectionCompile(task), "cleared vetoSectionCompile false");
+            checkEq(Integer.valueOf(-1), Integer.valueOf(VesselRuntime.runLightUpdates(engine)), "cleared runLightUpdates -1");
+            check(VesselRuntime.onGetRecipeFor(mgr, rType, input, level) == null, "cleared onGetRecipeFor null");
+            check(!VesselRuntime.shouldSkipBlockEntityRender(be), "cleared shouldSkipBlockEntityRender false");
+            checkEq(Integer.valueOf(beforeClear), Integer.valueOf(calls.get()), "cleared hot-loop adapter not invoked");
+
+            // onShutdown() clears hotLoopGate.
+            VesselRuntime.setHotLoopGateAdapter(adapter);
+            check(VesselRuntime.vetoSectionCompile(task), "re-registered before onShutdown");
+            VesselRuntime.onShutdown();
+            check(VesselRuntime.hotLoopGate == null, "onShutdown clears hotLoopGate");
+            check(!VesselRuntime.vetoSectionCompile(task), "onShutdown restores fail-open");
+
+            // reset() clears hotLoopGate.
+            VesselRuntime.setHotLoopGateAdapter(adapter);
+            check(VesselRuntime.shouldSkipBlockEntityRender(be), "re-registered before reset");
+            VesselRuntime.reset();
+            check(VesselRuntime.hotLoopGate == null, "reset clears hotLoopGate");
+            check(!VesselRuntime.shouldSkipBlockEntityRender(be), "reset restores fail-open");
+
+            // Existing 4-arg RenderGateAdapter overload remains independent of hotLoopGate.
+            VesselRuntime.setHotLoopGateAdapter(adapter);
+            check(!VesselRuntime.shouldSkipBlockEntityRender(be, 0.0, 0.0, 0.0), "4-arg BE gate unaffected by hotLoopGate");
+            check(VesselRuntime.shouldSkipBlockEntityRender(be), "1-arg BE gate reads hotLoopGate");
+
+            // Every hot-loop static entrypoint must stay <= 35 bytes for HotSpot MaxInlineSize.
+            byte[] classBytes = readClassBytes(VesselRuntime.class);
+            for (int i = 1; i < specs.length; i++) {
+                int len = codeLengthOf(classBytes, specs[i][0], specs[i][1]);
+                check(
+                    len > 0 && len <= 35,
+                    specs[i][0] + specs[i][1] + " bytecode length " + len + " <= 35 B"
+                );
+            }
+        } finally {
+            MarrowBridge.errorSink = prevSink;
+            VesselRuntime.reset();
+        }
+    }
+
+    private static void testNullRendererSentinelContract() throws Exception {
+        RendererCacheAdapter prevEntity = VesselRuntime.entityRendererCache;
+        RendererCacheAdapter prevBlock = VesselRuntime.blockEntityRendererCache;
+        VesselRuntime.reset();
+        try {
+            Field sentinelField = VesselRuntime.class.getDeclaredField("NULL_RENDERER_SENTINEL");
+            int mods = sentinelField.getModifiers();
+            check(
+                Modifier.isPublic(mods) && Modifier.isStatic(mods) && Modifier.isFinal(mods)
+                    && sentinelField.getType() == Object.class,
+                "NULL_RENDERER_SENTINEL is public static final Object"
+            );
+            check(VesselRuntime.NULL_RENDERER_SENTINEL != null, "NULL_RENDERER_SENTINEL non-null");
+
+            int ep = VesselRuntime.currentRendererEpoch();
+            FakeType beType = new FakeType("sentinel-be");
+            beType.marrow$cachedRenderer = VesselRuntime.NULL_RENDERER_SENTINEL;
+            beType.marrow$rendererEpoch = ep;
+            CountingMap bMap = new CountingMap();
+            Object realBeRenderer = new Object();
+            bMap.put(beType, realBeRenderer);
+            FakeBlockEntityDispatcher bDisp = new FakeBlockEntityDispatcher(bMap);
+            FakeBlockEntity be = new FakeBlockEntity(beType);
+
+            check(VesselRuntime.getBlockEntityRendererCached(bDisp, be) == null, "sentinel BE wrapper unwraps to null");
+            check(VesselRuntime.resolveBlockEntityRenderer(beType, bMap) == null, "sentinel BE resolve unwraps to null");
+            check(VesselRuntime.DEFAULT_BLOCK_ENTITY_RENDERER_CACHE.getRenderer(beType) == null, "sentinel BE adapter unwraps to null");
+            checkEq(Integer.valueOf(0), Integer.valueOf(bMap.gets), "sentinel BE hit skips map get");
+
+            FakeType eType = new FakeType("sentinel-entity");
+            eType.marrow$cachedRenderer = VesselRuntime.NULL_RENDERER_SENTINEL;
+            eType.marrow$rendererEpoch = ep;
+            CountingMap eMap = new CountingMap();
+            Object realEntityRenderer = new Object();
+            eMap.put(eType, realEntityRenderer);
+            FakeEntityDispatcher eDisp = new FakeEntityDispatcher(eMap);
+            FakeEntity ent = new FakeEntity(eType);
+
+            check(VesselRuntime.getEntityRendererCached(eDisp, ent) == null, "sentinel entity wrapper unwraps to null");
+            check(VesselRuntime.resolveEntityRenderer(eType, eMap) == null, "sentinel entity resolve unwraps to null");
+            check(VesselRuntime.DEFAULT_ENTITY_RENDERER_CACHE.getRenderer(eType) == null, "sentinel entity adapter unwraps to null");
+            checkEq(Integer.valueOf(0), Integer.valueOf(eMap.gets), "sentinel entity hit skips map get");
+
+            // Fallback cache caches null renderer for un-injected BlockEntityType via sentinel without leaking it.
+            Object plainBeType = new Object();
+            bMap.put(plainBeType, null);
+            FakeBlockEntity plainBe = new FakeBlockEntity(plainBeType);
+            check(VesselRuntime.getBlockEntityRendererCached(bDisp, plainBe) == null, "plain BE null miss -> null");
+            check(VesselRuntime.getBlockEntityRendererCached(bDisp, plainBe) == null, "plain BE null hit -> null");
+            checkEq(Integer.valueOf(1), Integer.valueOf(bMap.gets), "plain BE null cached in fallback");
+
+            // Custom adapter returning NULL_RENDERER_SENTINEL also unwraps to null.
+            final int currentEp = ep;
+            VesselRuntime.blockEntityRendererCache = new RendererCacheAdapter() {
+                @Override
+                public int getEpoch(Object type) {
+                    return currentEp;
+                }
+
+                @Override
+                public Object getRenderer(Object type) {
+                    return VesselRuntime.NULL_RENDERER_SENTINEL;
+                }
+
+                @Override
+                public void set(Object type, Object renderer, int epoch) {}
+            };
+            check(VesselRuntime.getBlockEntityRendererCached(bDisp, be) == null, "custom adapter sentinel unwraps to null");
+
+            // Epoch bump invalidates sentinel slot and refreshes from map.
+            VesselRuntime.blockEntityRendererCache = VesselRuntime.DEFAULT_BLOCK_ENTITY_RENDERER_CACHE;
+            VesselRuntime.bumpRendererEpoch();
+            check(VesselRuntime.getBlockEntityRendererCached(bDisp, be) == realBeRenderer, "bump invalidates sentinel BE");
+            check(VesselRuntime.getEntityRendererCached(eDisp, ent) == realEntityRenderer, "bump invalidates sentinel entity");
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.errorCount()), "sentinel contract 0 errors");
+        } finally {
+            VesselRuntime.entityRendererCache = prevEntity;
+            VesselRuntime.blockEntityRendererCache = prevBlock;
+            VesselRuntime.reset();
+        }
+    }
+
     private static void testResetRestoresDefaultsAndClearsState() throws Exception {
         VesselRuntime.stateFieldBinder = null;
         VesselRuntime.quadKeyExtractor = null;
@@ -3087,6 +3550,7 @@ public final class VesselRuntimeTest {
         VesselRuntime.entityRendererCache = null;
         VesselRuntime.blockEntityRendererCache = null;
         VesselRuntime.terrainDrawHandler = null;
+        VesselRuntime.hotLoopGate = new HotLoopGateAdapter() {};
         VesselRuntime.beginReload();
         VesselRuntime.dedupQuad(makeQuad(1));
         VesselRuntime.dedupQuad(makeQuad(1));
@@ -3105,6 +3569,7 @@ public final class VesselRuntimeTest {
         check(VesselRuntime.entityRendererCache == VesselRuntime.DEFAULT_ENTITY_RENDERER_CACHE, "reset restores entity");
         check(VesselRuntime.blockEntityRendererCache == VesselRuntime.DEFAULT_BLOCK_ENTITY_RENDERER_CACHE, "reset restores block");
         check(VesselRuntime.terrainDrawHandler == VesselRuntime.DEFAULT_TERRAIN_DRAW_HANDLER, "reset restores terrain");
+        check(VesselRuntime.hotLoopGate == null, "reset clears hotLoopGate");
         check(!VesselRuntime.isReloadActive(), "reset ends reload");
         checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.retainedEntryCount()), "reset retained == 0");
         checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.internedCount()), "reset interned == 0");
