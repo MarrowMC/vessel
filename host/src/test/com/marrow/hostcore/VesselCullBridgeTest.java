@@ -40,6 +40,7 @@ public final class VesselCullBridgeTest {
             testAsyncOcclusionStaleInFlightAndWorldUnload();
             testAsyncOcclusionLookupExceptionAndEviction();
             testShutdownLeavesZeroDaemonThreads();
+            testEnqueueReloadsTailOnCasFailure();
         } finally {
             VesselPatchHooks.resetForTest();
         }
@@ -976,6 +977,94 @@ public final class VesselCullBridgeTest {
             Integer.valueOf(countLiveCullWorkerThreads()),
             "zero live VesselCull daemon worker threads after shutdown"
         );
+    }
+
+    private static void testEnqueueReloadsTailOnCasFailure() throws Exception {
+        ChunkOpacityLookup open = (bx, by, bz) -> VesselCullBridge.OPACITY_TRANSPARENT;
+        VesselCullBridge bridge = new VesselCullBridge(open);
+        final CountDownLatch aReadyBeforeCas = new CountDownLatch(1);
+        final CountDownLatch bPausedAfterCas = new CountDownLatch(1);
+        final CountDownLatch releaseB = new CountDownLatch(1);
+        final AtomicBoolean aOnce = new AtomicBoolean(false);
+        final AtomicBoolean bOnce = new AtomicBoolean(false);
+        final AtomicBoolean aEnqueued = new AtomicBoolean(false);
+        final AtomicBoolean bEnqueued = new AtomicBoolean(false);
+        final AsyncOcclusionCache cache = bridge.cache();
+        try {
+            bridge.updateCamera(0, 1.5d, 65.0d, 1.5d);
+            // Warm up worker so ensureWorkerStarted() is complete before installing hooks.
+            bridge.isEntityVisibleFast(1, 0, 20.0d, 64.0d, 1.0d, 20.6d, 65.8d, 1.6d, 0, 1L);
+            check(bridge.awaitDrain(3_000L), "warmup drained");
+
+            cache.beforeTailCasForTest = new Runnable() {
+                @Override
+                public void run() {
+                    if ("cull-cas-loser".equals(Thread.currentThread().getName())
+                        && aOnce.compareAndSet(false, true)) {
+                        aReadyBeforeCas.countDown();
+                        try {
+                            bPausedAfterCas.await(5L, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            };
+            cache.afterTailCasForTest = new Runnable() {
+                @Override
+                public void run() {
+                    if ("cull-cas-winner".equals(Thread.currentThread().getName())
+                        && bOnce.compareAndSet(false, true)) {
+                        bPausedAfterCas.countDown();
+                        try {
+                            releaseB.await(5L, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            };
+
+            Thread loser = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    aEnqueued.set(bridge.isEntityVisibleFast(
+                        200, 0, 22.0d, 64.0d, 1.0d, 22.6d, 65.8d, 1.6d, 0, 2L));
+                }
+            }, "cull-cas-loser");
+            Thread winner = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    bEnqueued.set(bridge.isEntityVisibleFast(
+                        100, 0, 24.0d, 64.0d, 1.0d, 24.6d, 65.8d, 1.6d, 0, 2L));
+                }
+            }, "cull-cas-winner");
+
+            loser.start();
+            check(aReadyBeforeCas.await(3L, TimeUnit.SECONDS), "loser loaded pos before CAS");
+            winner.start();
+            check(bPausedAfterCas.await(3L, TimeUnit.SECONDS), "winner won CAS and paused before qSeq publish");
+
+            // Loser must reload qTail after CAS failure and succeed while winner is still paused.
+            loser.join(3_000L);
+            check(!loser.isAlive(), "loser did not stall on paused winner");
+            check(aEnqueued.get(), "loser enqueued into next free slot");
+
+            releaseB.countDown();
+            winner.join(3_000L);
+            check(!winner.isAlive(), "winner finished after release");
+            check(bEnqueued.get(), "winner enqueue returned true");
+
+            cache.beforeTailCasForTest = null;
+            cache.afterTailCasForTest = null;
+            check(bridge.awaitDrain(3_000L), "both enqueued jobs drained");
+        } finally {
+            releaseB.countDown();
+            bPausedAfterCas.countDown();
+            cache.beforeTailCasForTest = null;
+            cache.afterTailCasForTest = null;
+            bridge.shutdown(3_000L);
+        }
     }
 
     private static int countLiveCullWorkerThreads() {

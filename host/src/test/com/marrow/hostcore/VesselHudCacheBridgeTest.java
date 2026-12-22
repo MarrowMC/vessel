@@ -50,6 +50,7 @@ public final class VesselHudCacheBridgeTest {
         testReflectiveLwjgl3HudGl();
         testReflectiveLwjgl3ShaderFailureCleanup();
         testReflectiveLwjgl2HudGlCoreAndExt();
+        testScissorColorMaskClearAndLwjgl2CurrentColor();
         System.out.println("[VesselHudCacheBridgeTest] PASS (" + passed + " checks)");
     }
 
@@ -931,6 +932,105 @@ public final class VesselHudCacheBridgeTest {
                 "L2 without FBO classes returns null");
     }
 
+    private static void testScissorColorMaskClearAndLwjgl2CurrentColor() {
+        // 1. MockHudGl: scissor and disabled color channels neutralized during clear, restored after.
+        MockHudGl gl = new MockHudGl();
+        gl.scissorEnabled = true;
+        gl.colorMask[0] = true;
+        gl.colorMask[1] = false;
+        gl.colorMask[2] = true;
+        gl.colorMask[3] = false;
+        VesselHudCacheBridge bridge = new VesselHudCacheBridge();
+        HudStateKey key = sampleKey();
+        check(bridge.executeHud(key, gl, () -> {}) == Outcome.CACHE_MISS, "mock miss");
+        check(!gl.scissorAtLastClear, "scissor disabled during offscreen clear");
+        check(gl.colorMaskAtLastClear[0] && gl.colorMaskAtLastClear[1]
+                && gl.colorMaskAtLastClear[2] && gl.colorMaskAtLastClear[3],
+                "all 4 color mask channels enabled during offscreen clear");
+        check(gl.scissorEnabled, "scissor restored after executeHud");
+        check(gl.colorMask[0] && !gl.colorMask[1] && gl.colorMask[2] && !gl.colorMask[3],
+                "color mask restored after executeHud");
+
+        // Restored even when glClear throws.
+        key.foodLevel = 7;
+        gl.throwOnClear = true;
+        assertThrows(RuntimeException.class, () -> bridge.executeHud(key, gl, () -> {}), "clear throw propagates");
+        gl.throwOnClear = false;
+        check(gl.scissorEnabled, "scissor restored after clear throw");
+        check(gl.colorMask[0] && !gl.colorMask[1] && gl.colorMask[2] && !gl.colorMask[3],
+                "color mask restored after clear throw");
+
+        // Restored even when drawVanillaHud mutates scissor/colorMask and throws.
+        key.foodLevel = 8;
+        assertThrows(RuntimeException.class, () -> bridge.executeHud(key, gl, () -> {
+            gl.disable(VesselHudCacheBridge.GL_SCISSOR_TEST);
+            gl.colorMask(false, true, false, true);
+            throw new RuntimeException("draw-fail");
+        }), "draw throw propagates");
+        check(gl.scissorEnabled, "scissor restored after draw throw");
+        check(gl.colorMask[0] && !gl.colorMask[1] && gl.colorMask[2] && !gl.colorMask[3],
+                "color mask restored after draw throw");
+
+        // 2. Lwjgl3HudGl: scissor and color mask saved/neutralized/restored around offscreen clear.
+        FakeGlState.reset();
+        FakeGlState.scissorTest = true;
+        FakeGlState.colorMask = new boolean[] { false, true, false, false };
+        HostDiagRing diag = new HostDiagRing();
+        VesselHudCacheBridge.Lwjgl3HudGl gl3 = VesselHudCacheBridge.Lwjgl3HudGl.bindFromClasses(
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class, diag);
+        check(gl3 != null, "Lwjgl3HudGl bound");
+        VesselHudCacheBridge b3 = new VesselHudCacheBridge(diag);
+        check(b3.executeHud(key, gl3, () -> {}) == Outcome.CACHE_MISS, "L3 miss");
+        check(!FakeGlState.scissorAtLastClear, "L3 scissor disabled at clear");
+        check(FakeGlState.colorMaskAtLastClear[0] && FakeGlState.colorMaskAtLastClear[1]
+                && FakeGlState.colorMaskAtLastClear[2] && FakeGlState.colorMaskAtLastClear[3],
+                "L3 color mask TTTT at clear");
+        check(FakeGlState.scissorTest, "L3 scissor restored");
+        check(!FakeGlState.colorMask[0] && FakeGlState.colorMask[1]
+                && !FakeGlState.colorMask[2] && !FakeGlState.colorMask[3],
+                "L3 color mask restored");
+        b3.destroy(gl3);
+
+        // 3. Lwjgl2HudGl: scissor, color mask, and GL_CURRENT_COLOR saved/neutralized/restored.
+        FakeGlState.reset();
+        FakeGlState.scissorTest = true;
+        FakeGlState.colorMask = new boolean[] { true, false, false, true };
+        FakeGlState.currentColor = new float[] { 0.25f, 0.5f, 0.75f, 0.4f };
+        Lwjgl2HudGl gl2 = Lwjgl2HudGl.bindFromClasses(
+                FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class,
+                FakeLwjgl2.class, FakeLwjgl2Gl30.class, null, diag);
+        check(gl2 != null, "Lwjgl2HudGl bound");
+        VesselHudCacheBridge b2 = new VesselHudCacheBridge(diag);
+        check(b2.executeHud(key, gl2, () -> {}) == Outcome.CACHE_MISS, "L2 miss");
+        check(!FakeGlState.scissorAtLastClear, "L2 scissor disabled at clear");
+        check(FakeGlState.colorMaskAtLastClear[0] && FakeGlState.colorMaskAtLastClear[1]
+                && FakeGlState.colorMaskAtLastClear[2] && FakeGlState.colorMaskAtLastClear[3],
+                "L2 color mask TTTT at clear");
+        checkEq(1.0f, FakeGlState.colorAtLastBegin[0], "L2 composite color R=1");
+        checkEq(1.0f, FakeGlState.colorAtLastBegin[1], "L2 composite color G=1");
+        checkEq(1.0f, FakeGlState.colorAtLastBegin[2], "L2 composite color B=1");
+        checkEq(1.0f, FakeGlState.colorAtLastBegin[3], "L2 composite color A=1");
+        check(FakeGlState.scissorTest, "L2 scissor restored");
+        check(FakeGlState.colorMask[0] && !FakeGlState.colorMask[1]
+                && !FakeGlState.colorMask[2] && FakeGlState.colorMask[3],
+                "L2 color mask restored");
+        checkEq(0.25f, FakeGlState.currentColor[0], "L2 currentColor R restored");
+        checkEq(0.5f, FakeGlState.currentColor[1], "L2 currentColor G restored");
+        checkEq(0.75f, FakeGlState.currentColor[2], "L2 currentColor B restored");
+        checkEq(0.4f, FakeGlState.currentColor[3], "L2 currentColor A restored");
+
+        // Also restored when glBegin throws during composite.
+        FakeGlState.throwOnBegin = true;
+        assertThrows(RuntimeException.class, () -> b2.executeHud(key, gl2, () -> {}), "L2 begin throw propagates");
+        FakeGlState.throwOnBegin = false;
+        checkEq(0.25f, FakeGlState.currentColor[0], "L2 currentColor R restored after throw");
+        checkEq(0.5f, FakeGlState.currentColor[1], "L2 currentColor G restored after throw");
+        checkEq(0.75f, FakeGlState.currentColor[2], "L2 currentColor B restored after throw");
+        checkEq(0.4f, FakeGlState.currentColor[3], "L2 currentColor A restored after throw");
+        b2.destroy(gl2);
+    }
+
     // -----------------------------------------------------------------------
     // Helpers & test doubles
     // -----------------------------------------------------------------------
@@ -971,6 +1071,11 @@ public final class VesselHudCacheBridgeTest {
         final int[] viewport = { 0, 0, 1280, 720 };
         final float[] clearColor = { 0.0f, 0.0f, 0.0f, 1.0f };
         boolean blendEnabled;
+        boolean scissorEnabled;
+        final boolean[] colorMask = { true, true, true, true };
+        boolean scissorAtLastClear;
+        final boolean[] colorMaskAtLastClear = new boolean[4];
+        boolean throwOnClear;
         int srcRgb = VesselHudCacheBridge.GL_ONE;
         int dstRgb = VesselHudCacheBridge.GL_ZERO;
         int srcAlpha = VesselHudCacheBridge.GL_ONE;
@@ -1139,19 +1244,47 @@ public final class VesselHudCacheBridgeTest {
         }
 
         @Override
+        public void getBooleanv(int pname, boolean[] out) {
+            if (pname == VesselHudCacheBridge.GL_COLOR_WRITEMASK) {
+                System.arraycopy(colorMask, 0, out, 0, 4);
+            }
+        }
+
+        @Override
+        public void colorMask(boolean r, boolean g, boolean b, boolean a) {
+            colorMask[0] = r;
+            colorMask[1] = g;
+            colorMask[2] = b;
+            colorMask[3] = a;
+        }
+
+        @Override
         public void clear(int mask) {
             clearCalls++;
+            scissorAtLastClear = scissorEnabled;
+            System.arraycopy(colorMask, 0, colorMaskAtLastClear, 0, 4);
+            if (throwOnClear) {
+                throw new IllegalStateException("Injected glClear failure");
+            }
         }
 
         @Override
         public boolean isEnabled(int cap) {
-            return cap == VesselHudCacheBridge.GL_BLEND && blendEnabled;
+            if (cap == VesselHudCacheBridge.GL_BLEND) {
+                return blendEnabled;
+            }
+            if (cap == VesselHudCacheBridge.GL_SCISSOR_TEST) {
+                return scissorEnabled;
+            }
+            return false;
         }
 
         @Override
         public void enable(int cap) {
             if (cap == VesselHudCacheBridge.GL_BLEND) {
                 blendEnabled = true;
+            } else if (cap == VesselHudCacheBridge.GL_SCISSOR_TEST) {
+                scissorEnabled = true;
             }
         }
 
@@ -1159,6 +1292,8 @@ public final class VesselHudCacheBridgeTest {
         public void disable(int cap) {
             if (cap == VesselHudCacheBridge.GL_BLEND) {
                 blendEnabled = false;
+            } else if (cap == VesselHudCacheBridge.GL_SCISSOR_TEST) {
+                scissorEnabled = false;
             }
         }
 
@@ -1220,6 +1355,11 @@ public final class VesselHudCacheBridgeTest {
         static int dstAlpha;
         static int[] viewport;
         static float[] clearColor;
+        static float[] currentColor;
+        static float[] colorAtLastBegin;
+        static boolean scissorAtLastClear;
+        static boolean[] colorMaskAtLastClear;
+        static boolean throwOnBegin;
         static boolean compileSuccess;
         static boolean linkSuccess;
         static int drawArraysCalls;
@@ -1259,6 +1399,11 @@ public final class VesselHudCacheBridgeTest {
             dstAlpha = VesselHudCacheBridge.GL_ZERO;
             viewport = new int[] { 0, 0, 1280, 720 };
             clearColor = new float[] { 0f, 0f, 0f, 1f };
+            currentColor = new float[] { 1f, 1f, 1f, 1f };
+            colorAtLastBegin = new float[] { 0f, 0f, 0f, 0f };
+            scissorAtLastClear = false;
+            colorMaskAtLastClear = new boolean[] { false, false, false, false };
+            throwOnBegin = false;
             compileSuccess = true;
             linkSuccess = true;
             drawArraysCalls = 0;
@@ -1399,6 +1544,8 @@ public final class VesselHudCacheBridgeTest {
         }
 
         public static void glClear(int mask) {
+            FakeGlState.scissorAtLastClear = FakeGlState.scissorTest;
+            System.arraycopy(FakeGlState.colorMask, 0, FakeGlState.colorMaskAtLastClear, 0, 4);
         }
 
         public static boolean glIsEnabled(int cap) {
@@ -1611,6 +1758,10 @@ public final class VesselHudCacheBridgeTest {
                 for (int i = 0; i < 4; i++) {
                     out.put(i, FakeGlState.clearColor[i]);
                 }
+            } else if (pname == VesselHudCacheBridge.GL_CURRENT_COLOR) {
+                for (int i = 0; i < 4; i++) {
+                    out.put(i, FakeGlState.currentColor[i]);
+                }
             }
         }
 
@@ -1631,6 +1782,7 @@ public final class VesselHudCacheBridgeTest {
         }
 
         public static void glClear(int mask) {
+            FakeLwjgl3.glClear(mask);
         }
 
         public static boolean glIsEnabled(int cap) {
@@ -1689,9 +1841,17 @@ public final class VesselHudCacheBridgeTest {
         }
 
         public static void glColor4f(float r, float g, float b, float a) {
+            FakeGlState.currentColor[0] = r;
+            FakeGlState.currentColor[1] = g;
+            FakeGlState.currentColor[2] = b;
+            FakeGlState.currentColor[3] = a;
         }
 
         public static void glBegin(int mode) {
+            System.arraycopy(FakeGlState.currentColor, 0, FakeGlState.colorAtLastBegin, 0, 4);
+            if (FakeGlState.throwOnBegin) {
+                throw new IllegalStateException("Injected glBegin failure");
+            }
             FakeGlState.beginCalls++;
         }
 

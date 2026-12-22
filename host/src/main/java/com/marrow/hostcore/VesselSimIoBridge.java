@@ -1008,6 +1008,7 @@ public final class VesselSimIoBridge {
             final int[] counts;
             final byte[] victims;
             int occupied;
+            long invalidationGen;
 
             Stripe(int setsPerStripe) {
                 this.setMask = setsPerStripe - 1;
@@ -1022,6 +1023,10 @@ public final class VesselSimIoBridge {
             }
 
             synchronized int get(int dim, int sx, int sy, int sz, int setIdx) {
+                return getLocked(dim, sx, sy, sz, setIdx);
+            }
+
+            int getLocked(int dim, int sx, int sy, int sz, int setIdx) {
                 int base = (setIdx & setMask) * WAYS;
                 for (int i = 0; i < WAYS; i++) {
                     int slot = base + i;
@@ -1038,6 +1043,26 @@ public final class VesselSimIoBridge {
             }
 
             synchronized void put(int dim, int sx, int sy, int sz, int setIdx, int count) {
+                invalidationGen++;
+                putLocked(dim, sx, sy, sz, setIdx, count);
+            }
+
+            synchronized boolean putIfGeneration(
+                int dim, int sx, int sy, int sz, int setIdx, int count, long expectedGen
+            ) {
+                if (invalidationGen != expectedGen) {
+                    return false;
+                }
+                invalidationGen++;
+                putLocked(dim, sx, sy, sz, setIdx, count);
+                return true;
+            }
+
+            synchronized void bumpGeneration() {
+                invalidationGen++;
+            }
+
+            private void putLocked(int dim, int sx, int sy, int sz, int setIdx, int count) {
                 int set = setIdx & setMask;
                 int base = set * WAYS;
                 int freeSlot = -1;
@@ -1073,6 +1098,7 @@ public final class VesselSimIoBridge {
             }
 
             synchronized boolean remove(int dim, int sx, int sy, int sz, int setIdx) {
+                invalidationGen++;
                 int base = (setIdx & setMask) * WAYS;
                 for (int i = 0; i < WAYS; i++) {
                     int slot = base + i;
@@ -1090,6 +1116,7 @@ public final class VesselSimIoBridge {
             }
 
             synchronized int removeChunk(int dim, int cx, int cz) {
+                invalidationGen++;
                 if (occupied == 0) {
                     return 0;
                 }
@@ -1108,6 +1135,7 @@ public final class VesselSimIoBridge {
             }
 
             synchronized int removeWorld(int dim) {
+                invalidationGen++;
                 if (occupied == 0) {
                     return 0;
                 }
@@ -1123,6 +1151,7 @@ public final class VesselSimIoBridge {
             }
 
             synchronized void clear() {
+                invalidationGen++;
                 if (occupied == 0) {
                     return;
                 }
@@ -1185,6 +1214,13 @@ public final class VesselSimIoBridge {
         public void clearBindings() {
             this.binding = null;
             this.diag = null;
+            bumpAllGenerations();
+        }
+
+        private void bumpAllGenerations() {
+            for (int i = 0; i < stripes.length; i++) {
+                stripes[i].bumpGeneration();
+            }
         }
 
         /**
@@ -1205,6 +1241,7 @@ public final class VesselSimIoBridge {
             SectionTickBinding resolved =
                 SectionTickBinding.tryBind(symbols, effectiveLoader, lookup, diagRing);
             this.binding = resolved;
+            bumpAllGenerations();
             return resolved != null;
         }
 
@@ -1287,7 +1324,12 @@ public final class VesselSimIoBridge {
             int chunkHash = mixChunk(dim, sx, sz);
             int setHash = mixSection(chunkHash, sy);
             Stripe stripe = stripes[chunkHash & stripeMask];
-            int count = stripe.get(dim, sx, sy, sz, setHash);
+            int count;
+            long probeGen;
+            synchronized (stripe) {
+                count = stripe.getLocked(dim, sx, sy, sz, setHash);
+                probeGen = stripe.invalidationGen;
+            }
             if (count == UNKNOWN_COUNT) {
                 if (chunkSection == null) {
                     return true;
@@ -1296,7 +1338,9 @@ public final class VesselSimIoBridge {
                 if (count == UNKNOWN_COUNT) {
                     return true;
                 }
-                stripe.put(dim, sx, sy, sz, setHash, count);
+                if (!stripe.putIfGeneration(dim, sx, sy, sz, setHash, count, probeGen)) {
+                    return true;
+                }
             }
             return delegateToPatchHooks(count);
         }
@@ -1363,6 +1407,10 @@ public final class VesselSimIoBridge {
         private static int readOptionalCounts(SectionTickBinding ref, Object chunkSection)
             throws Throwable {
             if (ref.tickingBlockCount == null && ref.tickingFluidCount == null) {
+                return UNKNOWN_COUNT;
+            }
+            if (ref.requiresBothCounts
+                && (ref.tickingBlockCount == null || ref.tickingFluidCount == null)) {
                 return UNKNOWN_COUNT;
             }
             int blocks = ref.tickingBlockCount != null
@@ -1969,17 +2017,20 @@ public final class VesselSimIoBridge {
         final MethodHandle isRandomlyTicking;
         final MethodHandle tickingBlockCount;
         final MethodHandle tickingFluidCount;
+        final boolean requiresBothCounts;
 
         SectionTickBinding(
             Class<?> sectionClass,
             MethodHandle isRandomlyTicking,
             MethodHandle tickingBlockCount,
-            MethodHandle tickingFluidCount
+            MethodHandle tickingFluidCount,
+            boolean requiresBothCounts
         ) {
             this.sectionClass = sectionClass;
             this.isRandomlyTicking = isRandomlyTicking;
             this.tickingBlockCount = tickingBlockCount;
             this.tickingFluidCount = tickingFluidCount;
+            this.requiresBothCounts = requiresBothCounts;
         }
 
         static SectionTickBinding tryBind(
@@ -2017,10 +2068,10 @@ public final class VesselSimIoBridge {
             MethodHandle fluids = bindFieldGetterOptional(
                 symbols, loader, lookup, CLS_LEVEL_CHUNK_SECTION,
                 "tickingFluidCount", MT_O_I, diag);
-            if (ticking == null && blocks == null && fluids == null) {
+            if (ticking == null && (blocks == null || fluids == null)) {
                 return null;
             }
-            return new SectionTickBinding(cls, ticking, blocks, fluids);
+            return new SectionTickBinding(cls, ticking, blocks, fluids, true);
         }
 
         private static SectionTickBinding tryBindLegacy(
@@ -2043,7 +2094,7 @@ public final class VesselSimIoBridge {
             if (ticking == null && blocks == null) {
                 return null;
             }
-            return new SectionTickBinding(cls, ticking, blocks, null);
+            return new SectionTickBinding(cls, ticking, blocks, null, false);
         }
     }
 

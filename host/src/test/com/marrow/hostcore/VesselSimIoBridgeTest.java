@@ -130,6 +130,7 @@ public final class VesselSimIoBridgeTest {
         private short fakeTickFluids;
         public final AtomicInteger probeCalls = new AtomicInteger();
         public volatile boolean shouldThrow;
+        public volatile Runnable onProbe;
 
         public FakeLevelChunkSection(short blocks, short fluids) {
             this.fakeTickBlocks = blocks;
@@ -143,6 +144,10 @@ public final class VesselSimIoBridgeTest {
 
         public boolean fakeIsRandomTick() {
             probeCalls.incrementAndGet();
+            Runnable cb = this.onProbe;
+            if (cb != null) {
+                cb.run();
+            }
             if (shouldThrow) {
                 throw new IllegalStateException("section-probe-boom");
             }
@@ -186,6 +191,7 @@ public final class VesselSimIoBridgeTest {
             testPoiLookupAdapterStoreAndReflection();
             testChunkTickSkipperCacheAndPatchHooks();
             testChunkTickSkipperReflection121And17();
+            testChunkTickSkipperIncompleteModernAndProbeInvalidation();
             testChunkTickSkipperConcurrency();
             testFullBindingIdentityAndShutdown();
             testSimIoStatsValueSemantics();
@@ -1002,6 +1008,122 @@ public final class VesselSimIoBridgeTest {
         s17.onSectionDirty(0, 3, 2, 1);
         check(s17.shouldRandomTickSection(0, 3, 2, 1, ebs), "1.7.10 ticking EBS allowed");
         checkEq(19, s17.getCachedTickableCount(0, 3, 2, 1), "1.7.10 tickRefCount cached");
+    }
+
+    private static void testChunkTickSkipperIncompleteModernAndProbeInvalidation() {
+        VesselSimIoBridge.resetForTest();
+        VesselPatchHooks.resetForTest();
+        VesselPatchHooks.setEnabled(true);
+        VesselPatchHooks.setFeatureMask(VesselPatchHooks.MASK_ALL);
+
+        String sec = internalName(FakeLevelChunkSection.class);
+        ClassLoader cl = VesselSimIoBridgeTest.class.getClassLoader();
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+
+        // Modern binding with ONLY tickingBlockCount (no isRandomlyTicking, no tickingFluidCount) must fail open.
+        List<RawEntry> onlyBlocks = new ArrayList<RawEntry>();
+        onlyBlocks.add(cls("net/minecraft/world/level/chunk/LevelChunkSection", sec));
+        onlyBlocks.add(fld("net/minecraft/world/level/chunk/LevelChunkSection", "tickingBlockCount", "fakeTickBlocks", "S"));
+        ChunkTickSkipper sBlocks = new ChunkTickSkipper();
+        check(!sBlocks.bindSymbols(SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, onlyBlocks)), cl, lookup, null),
+            "modern block-only binding without predicate rejected");
+        FakeLevelChunkSection fluidsOnly = new FakeLevelChunkSection((short) 0, (short) 5);
+        check(sBlocks.shouldRandomTickSection(0, 0, 1, 0, fluidsOnly), "modern block-only fails open for ticking fluids");
+        checkEq(ChunkTickSkipper.UNKNOWN_COUNT, sBlocks.getCachedTickableCount(0, 0, 1, 0), "modern block-only not cached as 0");
+
+        // Modern binding with ONLY tickingFluidCount (no isRandomlyTicking, no tickingBlockCount) must fail open.
+        List<RawEntry> onlyFluids = new ArrayList<RawEntry>();
+        onlyFluids.add(cls("net/minecraft/world/level/chunk/LevelChunkSection", sec));
+        onlyFluids.add(fld("net/minecraft/world/level/chunk/LevelChunkSection", "tickingFluidCount", "fakeTickFluids", "S"));
+        ChunkTickSkipper sFluids = new ChunkTickSkipper();
+        check(!sFluids.bindSymbols(SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, onlyFluids)), cl, lookup, null),
+            "modern fluid-only binding without predicate rejected");
+        FakeLevelChunkSection blocksOnly = new FakeLevelChunkSection((short) 5, (short) 0);
+        check(sFluids.shouldRandomTickSection(0, 0, 2, 0, blocksOnly), "modern fluid-only fails open for ticking blocks");
+        checkEq(ChunkTickSkipper.UNKNOWN_COUNT, sFluids.getCachedTickableCount(0, 0, 2, 0), "modern fluid-only not cached as 0");
+
+        // Modern binding with BOTH counts (no predicate) succeeds and sums blocks + fluids.
+        List<RawEntry> bothCounts = new ArrayList<RawEntry>();
+        bothCounts.add(cls("net/minecraft/world/level/chunk/LevelChunkSection", sec));
+        bothCounts.add(fld("net/minecraft/world/level/chunk/LevelChunkSection", "tickingBlockCount", "fakeTickBlocks", "S"));
+        bothCounts.add(fld("net/minecraft/world/level/chunk/LevelChunkSection", "tickingFluidCount", "fakeTickFluids", "S"));
+        ChunkTickSkipper sBoth = new ChunkTickSkipper();
+        check(sBoth.bindSymbols(SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, bothCounts)), cl, lookup, null),
+            "modern both-counts binding without predicate accepted");
+        check(!sBoth.shouldRandomTickSection(0, 0, 3, 0, new FakeLevelChunkSection((short) 0, (short) 0)),
+            "modern both-counts 0+0 skipped");
+        check(sBoth.shouldRandomTickSection(0, 0, 4, 0, new FakeLevelChunkSection((short) 0, (short) 3)),
+            "modern both-counts 0+3 ticks");
+        checkEq(3, sBoth.getCachedTickableCount(0, 0, 4, 0), "modern both-counts cached 3");
+
+        // Modern binding with predicate + only one count skips safely when false, caches 1 (not partial) when true.
+        List<RawEntry> predAndBlocks = new ArrayList<RawEntry>();
+        predAndBlocks.add(cls("net/minecraft/world/level/chunk/LevelChunkSection", sec));
+        predAndBlocks.add(mtd("net/minecraft/world/level/chunk/LevelChunkSection", "isRandomlyTicking", "()Z", "fakeIsRandomTick", "()Z"));
+        predAndBlocks.add(fld("net/minecraft/world/level/chunk/LevelChunkSection", "tickingBlockCount", "fakeTickBlocks", "S"));
+        ChunkTickSkipper sPred = new ChunkTickSkipper();
+        check(sPred.bindSymbols(SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, predAndBlocks)), cl, lookup, null),
+            "modern predicate + one count accepted");
+        check(!sPred.shouldRandomTickSection(0, 0, 5, 0, new FakeLevelChunkSection((short) 0, (short) 0)),
+            "predicate false skipped");
+        check(sPred.shouldRandomTickSection(0, 0, 6, 0, new FakeLevelChunkSection((short) 4, (short) 2)),
+            "predicate true ticks");
+        checkEq(1, sPred.getCachedTickableCount(0, 0, 6, 0), "predicate + partial count caches 1, not partial 4");
+
+        // Legacy 1.7.10 single-counter binding (tickRefCount alone) still works.
+        String ebs = internalName(FakeExtendedBlockStorage.class);
+        List<RawEntry> legacyCountOnly = new ArrayList<RawEntry>();
+        legacyCountOnly.add(cls("net/minecraft/world/chunk/storage/ExtendedBlockStorage", ebs));
+        legacyCountOnly.add(fld("net/minecraft/world/chunk/storage/ExtendedBlockStorage", "tickRefCount", "fakeTickRef", "I"));
+        ChunkTickSkipper s17 = new ChunkTickSkipper();
+        check(s17.bindSymbols(SymbolTable.parse(buildMvmap(SymbolTable.MC_1_7_10, legacyCountOnly)), cl, lookup, null),
+            "1.7.10 tickRefCount-only binding accepted");
+        check(!s17.shouldRandomTickSection(0, 0, 7, 0, new FakeExtendedBlockStorage(0)), "1.7.10 tickRefCount=0 skipped");
+
+        // Invalidation occurring during a reflective probe must prevent caching the stale 0 result.
+        final ChunkTickSkipper skipper = new ChunkTickSkipper();
+        check(skipper.bindSymbols(buildModernFakeSymbolTable(), cl, lookup, null), "full modern bound");
+
+        final FakeLevelChunkSection racing = new FakeLevelChunkSection((short) 0, (short) 0);
+        racing.onProbe = new Runnable() {
+            @Override
+            public void run() {
+                // Dirty the section mid-probe while probe still observes stale false (0).
+                skipper.onSectionDirty(0, 1, 2, 3);
+            }
+        };
+        check(skipper.shouldRandomTickSection(0, 1, 2, 3, racing), "probe invalidated mid-flight fails open");
+        checkEq(ChunkTickSkipper.UNKNOWN_COUNT, skipper.getCachedTickableCount(0, 1, 2, 3),
+            "stale 0 not cached after mid-probe onSectionDirty");
+
+        // Concurrent onChunkUnload mid-probe on empty stripe also prevents stale put.
+        racing.onProbe = new Runnable() {
+            @Override
+            public void run() {
+                skipper.onChunkUnload(0, 1, 3);
+            }
+        };
+        check(skipper.shouldRandomTickSection(0, 1, 2, 3, racing), "probe invalidated by onChunkUnload fails open");
+        checkEq(ChunkTickSkipper.UNKNOWN_COUNT, skipper.getCachedTickableCount(0, 1, 2, 3),
+            "stale 0 not cached after mid-probe onChunkUnload");
+
+        // Concurrent explicit recordSectionTickableCount mid-probe must not be overwritten by stale 0.
+        racing.onProbe = new Runnable() {
+            @Override
+            public void run() {
+                skipper.recordSectionTickableCount(0, 1, 2, 3, 9);
+            }
+        };
+        check(skipper.shouldRandomTickSection(0, 1, 2, 3, racing), "probe racing explicit write fails open");
+        checkEq(9, skipper.getCachedTickableCount(0, 1, 2, 3),
+            "stale 0 did not overwrite explicit mid-probe count 9");
+
+        // Once invalidation stops, next probe caches cleanly.
+        racing.onProbe = null;
+        racing.setCounts((short) 0, (short) 0);
+        skipper.onSectionDirty(0, 1, 2, 3);
+        check(!skipper.shouldRandomTickSection(0, 1, 2, 3, racing), "uncontested probe skips empty section");
+        checkEq(0, skipper.getCachedTickableCount(0, 1, 2, 3), "uncontested probe cached 0");
     }
 
     private static void testChunkTickSkipperConcurrency() throws Exception {

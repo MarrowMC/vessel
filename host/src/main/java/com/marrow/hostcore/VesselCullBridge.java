@@ -1629,6 +1629,8 @@ public final class VesselCullBridge implements AutoCloseable {
         private final AtomicLongArray qSeq;
         private final AtomicLong qTail = new AtomicLong(0L);
         private long qHead;
+        volatile Runnable beforeTailCasForTest;
+        volatile Runnable afterTailCasForTest;
         private final long[] jId;
         private final int[] jDim;
         private final int[] jFlags;
@@ -1984,9 +1986,18 @@ public final class VesselCullBridge implements AutoCloseable {
                 long seq = qSeq.get(idx);
                 long diff = seq - pos;
                 if (diff == 0L) {
+                    Runnable beforeCas = this.beforeTailCasForTest;
+                    if (beforeCas != null) {
+                        beforeCas.run();
+                    }
                     if (qTail.compareAndSet(pos, pos + 1L)) {
+                        Runnable afterCas = this.afterTailCasForTest;
+                        if (afterCas != null) {
+                            afterCas.run();
+                        }
                         break;
                     }
+                    pos = qTail.get();
                 } else if (diff < 0L) {
                     queueDrops.increment();
                     return false;

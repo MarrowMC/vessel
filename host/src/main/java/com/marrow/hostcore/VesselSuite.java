@@ -250,8 +250,15 @@ public final class VesselSuite implements AutoCloseable {
     private final LinkedHashMap<String, LifecycleListener> subsystems =
         new LinkedHashMap<String, LifecycleListener>();
 
+    private static final int STATE_STOPPED = 0;
+    private static final int STATE_RUNNING = 1;
+    private static final int STATE_CLOSING = 2;
+
     private volatile RegisteredSubsystem[] subsystemSnapshot = EMPTY_SUBSYSTEMS;
-    private volatile boolean initialized;
+    private volatile int state = STATE_STOPPED;
+    private Thread closingThread;
+    private long shutdownGeneration;
+    private boolean lastShutdownResult = true;
     private volatile int mcVersion;
     private volatile int lastAppliedSystemProperties;
     private volatile VesselDynamicFramePacer framePacer;
@@ -343,7 +350,28 @@ public final class VesselSuite implements AutoCloseable {
         boolean initialServerAccel = false;
 
         synchronized (lock) {
-            if (initialized) {
+            if (state == STATE_CLOSING) {
+                boolean interrupted = false;
+                try {
+                    while (state == STATE_CLOSING) {
+                        if (Thread.currentThread() == closingThread) {
+                            throw new IllegalStateException(
+                                "Cannot initialize VesselSuite reentrantly while shutdown is in progress"
+                            );
+                        }
+                        try {
+                            lock.wait();
+                        } catch (InterruptedException e) {
+                            interrupted = true;
+                        }
+                    }
+                } finally {
+                    if (interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+            if (state == STATE_RUNNING) {
                 return false;
             }
             StartupPhaseTimer timer = new StartupPhaseTimer(nanoClock);
@@ -396,7 +424,7 @@ public final class VesselSuite implements AutoCloseable {
                 this.hasCullDim = false;
                 this.lastCullDim = 0;
                 this.lastAppliedSystemProperties = applied;
-                this.initialized = true;
+                this.state = STATE_RUNNING;
 
                 if (this.subsystemSnapshot.length > 0) {
                     initialListeners = this.subsystemSnapshot;
@@ -454,7 +482,7 @@ public final class VesselSuite implements AutoCloseable {
 
     /** Returns {@code true} if the suite is currently initialized and has not been shut down. */
     public boolean isInitialized() {
-        return initialized;
+        return state == STATE_RUNNING;
     }
 
     /** Returns the Minecraft version identifier passed to {@link #initialize(int, boolean)}. */
@@ -517,7 +545,7 @@ public final class VesselSuite implements AutoCloseable {
      * suite is not initialized.
      */
     public ChunkTickSkipper chunkTickSkipper() {
-        return initialized ? VesselSimIoBridge.chunkTickSkipper() : null;
+        return state == STATE_RUNNING ? VesselSimIoBridge.chunkTickSkipper() : null;
     }
 
     /**
@@ -525,7 +553,7 @@ public final class VesselSuite implements AutoCloseable {
      * suite is not initialized.
      */
     public PoiLookupAdapter poiAdapter() {
-        return initialized ? VesselSimIoBridge.poiAdapter() : null;
+        return state == STATE_RUNNING ? VesselSimIoBridge.poiAdapter() : null;
     }
 
     /**
@@ -536,11 +564,11 @@ public final class VesselSuite implements AutoCloseable {
      */
     public VesselChunkIoPool ensureChunkIoPool() {
         VesselChunkIoPool existing = this.chunkIoPool;
-        if (existing != null && this.initialized) {
+        if (existing != null && this.state == STATE_RUNNING) {
             return existing;
         }
         synchronized (lock) {
-            if (!initialized) {
+            if (state != STATE_RUNNING) {
                 throw new IllegalStateException("VesselSuite is not initialized");
             }
             if (this.chunkIoPool == null) {
@@ -646,7 +674,7 @@ public final class VesselSuite implements AutoCloseable {
     public void setQuadInterner(VesselPatchHooks.QuadInterner interner) {
         synchronized (lock) {
             this.quadInterner = interner;
-            if (initialized) {
+            if (state == STATE_RUNNING) {
                 VesselPatchHooks.registerQuadInterner(interner);
             }
         }
@@ -713,7 +741,7 @@ public final class VesselSuite implements AutoCloseable {
         float far,
         long frameIndex
     ) {
-        if (!initialized) {
+        if (state != STATE_RUNNING) {
             return;
         }
         RenderFactorCacheAdapter cache = this.renderFactorCacheAdapter;
@@ -777,7 +805,7 @@ public final class VesselSuite implements AutoCloseable {
      * {@link LifecycleListener}s. No-op when not initialized.
      */
     public void onSectionDirty(int dim, int sx, int sy, int sz) {
-        if (!initialized) {
+        if (state != STATE_RUNNING) {
             return;
         }
         VesselPatchHooks.onSectionDirty(dim, sx, sy, sz);
@@ -812,7 +840,7 @@ public final class VesselSuite implements AutoCloseable {
      * not initialized.
      */
     public void onChunkUnload(int dim, int cx, int cz) {
-        if (!initialized) {
+        if (state != STATE_RUNNING) {
             return;
         }
         VesselPatchHooks.onChunkUnload(dim, cx, cz);
@@ -852,7 +880,7 @@ public final class VesselSuite implements AutoCloseable {
      * registered {@link LifecycleListener}s. No-op when not initialized.
      */
     public void onWorldUnload(int dim) {
-        if (!initialized) {
+        if (state != STATE_RUNNING) {
             return;
         }
         RenderFactorCacheAdapter myAdapter = this.renderFactorCacheAdapter;
@@ -914,7 +942,7 @@ public final class VesselSuite implements AutoCloseable {
      * {@link LifecycleListener}s. No-op when not initialized.
      */
     public void onResourceReload() {
-        if (!initialized) {
+        if (state != STATE_RUNNING) {
             return;
         }
         RenderFactorCacheAdapter myAdapter = this.renderFactorCacheAdapter;
@@ -996,10 +1024,49 @@ public final class VesselSuite implements AutoCloseable {
         RegisteredSubsystem[] snapshot;
 
         synchronized (lock) {
-            if (!initialized) {
+            if (state == STATE_STOPPED) {
                 return true;
             }
-            initialized = false;
+            if (state == STATE_CLOSING) {
+                if (Thread.currentThread() == closingThread) {
+                    return true;
+                }
+                long targetGen = this.shutdownGeneration;
+                boolean unbounded = timeoutMs >= (Long.MAX_VALUE / 1_000_000L);
+                long startNs = unbounded ? 0L : System.nanoTime();
+                long limitNs = unbounded ? 0L : timeoutMs * 1_000_000L;
+                boolean interrupted = false;
+                try {
+                    while (state == STATE_CLOSING && shutdownGeneration == targetGen) {
+                        if (unbounded) {
+                            try {
+                                lock.wait();
+                            } catch (InterruptedException e) {
+                                interrupted = true;
+                            }
+                        } else {
+                            long remNs = limitNs - (System.nanoTime() - startNs);
+                            if (remNs <= 0L) {
+                                return false;
+                            }
+                            long remMs = remNs / 1_000_000L;
+                            int remExtraNs = (int) (remNs - remMs * 1_000_000L);
+                            try {
+                                lock.wait(remMs, remExtraNs);
+                            } catch (InterruptedException e) {
+                                interrupted = true;
+                            }
+                        }
+                    }
+                    return shutdownGeneration != targetGen ? this.lastShutdownResult : true;
+                } finally {
+                    if (interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+            state = STATE_CLOSING;
+            closingThread = Thread.currentThread();
             poolToClose = this.chunkIoPool;
             this.chunkIoPool = null;
             cullToClose = this.cullBridge;
@@ -1071,34 +1138,45 @@ public final class VesselSuite implements AutoCloseable {
             primaryError = t;
             throw t;
         } finally {
-            long closeStartNs = System.nanoTime();
             try {
-                simIoStopped = VesselSimIoBridge.shutdown(timeoutMs);
-            } catch (Throwable t) {
-                simIoStopped = false;
-                primaryError = recordOrSuppressShutdownError(primaryError, t);
-            }
-            if (poolToClose != null) {
+                long closeStartNs = System.nanoTime();
                 try {
-                    poolStopped = poolToClose.shutdown(remainingTimeoutMs(closeStartNs, timeoutMs));
+                    simIoStopped = VesselSimIoBridge.shutdown(timeoutMs);
                 } catch (Throwable t) {
-                    poolStopped = false;
+                    simIoStopped = false;
                     primaryError = recordOrSuppressShutdownError(primaryError, t);
                 }
-            }
-            if (cullToClose != null) {
-                try {
-                    cullStopped = cullToClose.shutdown(remainingTimeoutMs(closeStartNs, timeoutMs));
-                } catch (Throwable t) {
-                    cullStopped = false;
-                    primaryError = recordOrSuppressShutdownError(primaryError, t);
+                if (poolToClose != null) {
+                    try {
+                        poolStopped = poolToClose.shutdown(remainingTimeoutMs(closeStartNs, timeoutMs));
+                    } catch (Throwable t) {
+                        poolStopped = false;
+                        primaryError = recordOrSuppressShutdownError(primaryError, t);
+                    }
                 }
-            }
-            if (hudCacheToClose != null) {
-                try {
-                    hudCacheToClose.destroy(hudGlToRelease);
-                } catch (Throwable t) {
-                    primaryError = recordOrSuppressShutdownError(primaryError, t);
+                if (cullToClose != null) {
+                    try {
+                        cullStopped = cullToClose.shutdown(remainingTimeoutMs(closeStartNs, timeoutMs));
+                    } catch (Throwable t) {
+                        cullStopped = false;
+                        primaryError = recordOrSuppressShutdownError(primaryError, t);
+                    }
+                }
+                if (hudCacheToClose != null) {
+                    try {
+                        hudCacheToClose.destroy(hudGlToRelease);
+                    } catch (Throwable t) {
+                        primaryError = recordOrSuppressShutdownError(primaryError, t);
+                    }
+                }
+            } finally {
+                boolean clean = simIoStopped && poolStopped && cullStopped;
+                synchronized (lock) {
+                    this.lastShutdownResult = clean;
+                    this.shutdownGeneration++;
+                    this.closingThread = null;
+                    this.state = STATE_STOPPED;
+                    lock.notifyAll();
                 }
             }
             if (primaryError != null) {
@@ -1132,7 +1210,7 @@ public final class VesselSuite implements AutoCloseable {
         VesselHudCacheBridge hudCache;
         StartupPhaseTimer timer;
         synchronized (lock) {
-            init = this.initialized;
+            init = this.state == STATE_RUNNING;
             ver = this.mcVersion;
             snap = this.subsystemSnapshot;
             pool = this.chunkIoPool;
@@ -1375,7 +1453,7 @@ public final class VesselSuite implements AutoCloseable {
     }
 
     private void syncCullBitsetIfPublished(VesselCullBridge cull, boolean forceSync) {
-        if (!this.initialized || this.cullBridge != cull || cull.isShutdown()) {
+        if (this.state != STATE_RUNNING || this.cullBridge != cull || cull.isShutdown()) {
             return;
         }
         SectionVisBitset vis = cull.sectionVis();
@@ -1384,7 +1462,7 @@ public final class VesselSuite implements AutoCloseable {
                 return;
             }
             synchronized (cullSyncLock) {
-                if (!this.initialized || this.cullBridge != cull || cull.isShutdown()) {
+                if (this.state != STATE_RUNNING || this.cullBridge != cull || cull.isShutdown()) {
                     return;
                 }
                 if (!vis.hasSnapshot() && this.cullSyncedToHooks) {
@@ -1406,7 +1484,7 @@ public final class VesselSuite implements AutoCloseable {
             return;
         }
         synchronized (cullSyncLock) {
-            if (!this.initialized || this.cullBridge != cull || cull.isShutdown()) {
+            if (this.state != STATE_RUNNING || this.cullBridge != cull || cull.isShutdown()) {
                 return;
             }
             if (!vis.hasSnapshot()) {

@@ -19,7 +19,9 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 
 /**
@@ -47,6 +49,7 @@ public final class VesselSuiteTest {
             testSystemPropertiesAndPreInitRegistration();
             testSingletonAndConcurrentInitShutdown();
             testReinitializeAfterShutdown();
+            testClosingStateBlocksConcurrentInitializeUntilDone();
             testVirtualMachineErrorPropagatesAndClosesPool();
             testCullBridgeLifecycleSyncAndShutdown();
             testHudCacheAndSimIoLifecycle();
@@ -774,6 +777,97 @@ public final class VesselSuiteTest {
             checkEq(0, countLiveThreads(prefix), "0 workers alive after close");
             checkEq(0, countLiveThreads(VesselCullBridge.WORKER_THREAD_PREFIX), "0 cull workers after close");
         } finally {
+            suite.resetForTest();
+        }
+    }
+
+    private static void testClosingStateBlocksConcurrentInitializeUntilDone() throws Exception {
+        resetGlobals();
+        final String prefix = TEST_THREAD_PREFIX + "closing-";
+        final VesselSuite suite = new VesselSuite(1, prefix);
+        final CountDownLatch enteredShutdown = new CountDownLatch(1);
+        final CountDownLatch releaseShutdown = new CountDownLatch(1);
+        final AtomicBoolean reentrantInitRejected = new AtomicBoolean(false);
+        final AtomicBoolean reentrantShutReturnedTrue = new AtomicBoolean(false);
+        final AtomicBoolean shutResult = new AtomicBoolean(false);
+        final AtomicBoolean initResult = new AtomicBoolean(false);
+        final AtomicBoolean initFinished = new AtomicBoolean(false);
+        final AtomicReference<Throwable> initError = new AtomicReference<Throwable>();
+        try {
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "initial init ok");
+            final VesselPatchHooks.FramePacer pacer1 = VesselPatchHooks.framePacer();
+            check(pacer1 != null, "pacer1 registered");
+
+            suite.registerSubsystem("gate", new LifecycleListener() {
+                @Override
+                public void onShutdown() {
+                    enteredShutdown.countDown();
+                    // Reentrant initialize on the closing thread must fail fast instead of deadlocking.
+                    try {
+                        suite.initialize(HostAbi.MC_26_1_2, false);
+                    } catch (IllegalStateException expected) {
+                        reentrantInitRejected.set(true);
+                    }
+                    // Reentrant shutdown on the closing thread must return immediately without deadlocking.
+                    reentrantShutReturnedTrue.set(suite.shutdown(TIMEOUT_MS));
+                    try {
+                        releaseShutdown.await(5L, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            });
+
+            Thread shutThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    shutResult.set(suite.shutdown(TIMEOUT_MS));
+                }
+            }, "vessel-suite-closing-shut");
+            shutThread.start();
+            check(enteredShutdown.await(3L, TimeUnit.SECONDS), "shutdown entered onShutdown callback");
+            check(!suite.isInitialized(), "isInitialized is false while closing");
+            check(!suite.shutdown(0L), "concurrent shutdown(0) returns false while closing");
+
+            Thread initThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        initResult.set(suite.initialize(HostAbi.MC_26_1_2, false));
+                    } catch (Throwable t) {
+                        initError.set(t);
+                    } finally {
+                        initFinished.set(true);
+                    }
+                }
+            }, "vessel-suite-closing-init");
+            initThread.start();
+
+            long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2L);
+            while (initThread.getState() != Thread.State.WAITING && System.nanoTime() < waitDeadline) {
+                Thread.yield();
+            }
+            check(initThread.getState() == Thread.State.WAITING, "concurrent initialize waits in CLOSING state");
+            check(!initFinished.get(), "concurrent initialize did not finish during shutdown");
+            check(VesselPatchHooks.framePacer() == pacer1, "concurrent initialize did not register hooks mid-shutdown");
+
+            releaseShutdown.countDown();
+            shutThread.join(3_000L);
+            initThread.join(3_000L);
+            check(!shutThread.isAlive(), "shutdown thread exited");
+            check(!initThread.isAlive(), "initialize thread exited");
+            check(initError.get() == null, "initialize threw no error: " + initError.get());
+            check(reentrantInitRejected.get(), "reentrant initialize threw IllegalStateException");
+            check(reentrantShutReturnedTrue.get(), "reentrant shutdown returned true");
+            check(shutResult.get(), "shutdown returned true");
+            check(initResult.get(), "concurrent initialize returned true after shutdown completed");
+            check(suite.isInitialized(), "suite initialized after concurrent initialize completed");
+            checkEq(HostAbi.MC_26_1_2, suite.mcVersion(), "mcVersion updated to 26.1.2");
+            VesselPatchHooks.FramePacer pacer2 = VesselPatchHooks.framePacer();
+            check(pacer2 != null && pacer2 != pacer1, "fresh framePacer survived old shutdown completion");
+            check(suite.shutdown(TIMEOUT_MS), "final shutdown ok");
+        } finally {
+            releaseShutdown.countDown();
             suite.resetForTest();
         }
     }

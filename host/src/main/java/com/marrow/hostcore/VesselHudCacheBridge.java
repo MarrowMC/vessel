@@ -76,6 +76,8 @@ public final class VesselHudCacheBridge {
     public static final int GL_DEPTH_TEST = 0x0B71;
     /** {@code GL_DEPTH_WRITEMASK}. */
     public static final int GL_DEPTH_WRITEMASK = 0x0B72;
+    /** {@code GL_CURRENT_COLOR}. */
+    public static final int GL_CURRENT_COLOR = 0x0B00;
     /** {@code GL_MATRIX_MODE}. */
     public static final int GL_MATRIX_MODE = 0x0BA0;
     /** {@code GL_VIEWPORT}. */
@@ -988,6 +990,22 @@ public final class VesselHudCacheBridge {
         void getIntegerv(int pname, int[] out);
         /** Queries a float vector state parameter into {@code out}. */
         void getFloatv(int pname, float[] out);
+        /**
+         * Queries a boolean vector state parameter into {@code out}.
+         *
+         * <p>The default fills {@link #GL_COLOR_WRITEMASK} with {@code true} so callers implementing
+         * earlier {@link HudGl} contracts remain compatible.
+         */
+        default void getBooleanv(int pname, boolean[] out) {
+            if (out != null && pname == GL_COLOR_WRITEMASK) {
+                for (int i = 0; i < out.length; i++) {
+                    out[i] = true;
+                }
+            }
+        }
+        /** Sets the per-channel RGBA framebuffer write mask. */
+        default void colorMask(boolean r, boolean g, boolean b, boolean a) {
+        }
         /** Sets the OpenGL viewport rectangle. */
         void viewport(int x, int y, int width, int height);
         /** Sets the RGBA color used by {@link #clear(int)}. */
@@ -1478,6 +1496,12 @@ public final class VesselHudCacheBridge {
         }
 
         @Override
+        public void getBooleanv(int pname, boolean[] out) {
+            Objects.requireNonNull(out, "out");
+            readBooleans(glGetBooleanv, boolScratch, pname, out, diag, "LWJGL3.glGetBooleanv");
+        }
+
+        @Override
         public void viewport(int x, int y, int width, int height) {
             try {
                 glViewport.invokeExact(x, y, width, height);
@@ -1803,7 +1827,8 @@ public final class VesselHudCacheBridge {
             }
         }
 
-        private void colorMask(boolean r, boolean g, boolean b, boolean a) {
+        @Override
+        public void colorMask(boolean r, boolean g, boolean b, boolean a) {
             try {
                 glColorMask.invokeExact(r, g, b, a);
             } catch (Throwable t) {
@@ -1895,6 +1920,7 @@ public final class VesselHudCacheBridge {
         private final ByteBuffer boolScratch;
         private final int[] viewportScratch;
         private final boolean[] colorMaskScratch;
+        private final float[] currentColorScratch;
         private final HostDiagRing diag;
 
         private Lwjgl2HudGl(
@@ -1980,6 +2006,7 @@ public final class VesselHudCacheBridge {
             this.boolScratch = ByteBuffer.allocateDirect(SCRATCH_LANES).order(ByteOrder.nativeOrder());
             this.viewportScratch = new int[4];
             this.colorMaskScratch = new boolean[4];
+            this.currentColorScratch = new float[4];
             this.diag = diag;
         }
 
@@ -2267,6 +2294,12 @@ public final class VesselHudCacheBridge {
         }
 
         @Override
+        public void getBooleanv(int pname, boolean[] out) {
+            Objects.requireNonNull(out, "out");
+            readBooleans(glGetBooleanBuf, boolScratch, pname, out, diag, "LWJGL2.glGetBoolean");
+        }
+
+        @Override
         public void viewport(int x, int y, int width, int height) {
             try {
                 glViewport.invokeExact(x, y, width, height);
@@ -2371,6 +2404,11 @@ public final class VesselHudCacheBridge {
             int vpY = viewportScratch[1];
             int vpW = viewportScratch[2];
             int vpH = viewportScratch[3];
+            getFloatv(GL_CURRENT_COLOR, currentColorScratch);
+            float colR = currentColorScratch[0];
+            float colG = currentColorScratch[1];
+            float colB = currentColorScratch[2];
+            float colA = currentColorScratch[3];
 
             boolean pushedProj = false;
             boolean pushedMv = false;
@@ -2460,6 +2498,11 @@ public final class VesselHudCacheBridge {
                     restoreFailure = recordRestoreFailure(diag, "LWJGL2.composite.tex", primary, restoreFailure, t);
                 }
                 try {
+                    glColor4f.invokeExact(colR, colG, colB, colA);
+                } catch (Throwable t) {
+                    restoreFailure = recordRestoreFailure(diag, "LWJGL2.composite.color", primary, restoreFailure, t);
+                }
+                try {
                     blendFuncSeparate(prevSrcRgb, prevDstRgb, prevSrcAlpha, prevDstAlpha);
                     setEnabled(this, GL_BLEND, prevBlend);
                     setEnabled(this, GL_DEPTH_TEST, prevDepth);
@@ -2495,7 +2538,8 @@ public final class VesselHudCacheBridge {
             }
         }
 
-        private void colorMask(boolean r, boolean g, boolean b, boolean a) {
+        @Override
+        public void colorMask(boolean r, boolean g, boolean b, boolean a) {
             try {
                 glColorMask.invokeExact(r, g, b, a);
             } catch (Throwable t) {
@@ -2553,6 +2597,7 @@ public final class VesselHudCacheBridge {
     private final HudStateKey lastRenderedKey;
     private final int[] savedViewport;
     private final float[] savedClearColor;
+    private final boolean[] savedColorMask;
 
     private volatile boolean enabled = true;
     private int maxFboDim;
@@ -2590,6 +2635,7 @@ public final class VesselHudCacheBridge {
         this.lastRenderedKey = new HudStateKey();
         this.savedViewport = new int[4];
         this.savedClearColor = new float[4];
+        this.savedColorMask = new boolean[4];
     }
 
     // -----------------------------------------------------------------------
@@ -2905,12 +2951,20 @@ public final class VesselHudCacheBridge {
         int prevDstRgb = gl.getInteger(GL_BLEND_DST_RGB);
         int prevSrcAlpha = gl.getInteger(GL_BLEND_SRC_ALPHA);
         int prevDstAlpha = gl.getInteger(GL_BLEND_DST_ALPHA);
+        boolean prevScissor = gl.isEnabled(GL_SCISSOR_TEST);
+        gl.getBooleanv(GL_COLOR_WRITEMASK, savedColorMask);
+        boolean cmR = savedColorMask[0];
+        boolean cmG = savedColorMask[1];
+        boolean cmB = savedColorMask[2];
+        boolean cmA = savedColorMask[3];
 
         Throwable primary = null;
         try {
             gl.bindFramebuffer(GL_FRAMEBUFFER, target.framebuffer());
             gl.viewport(0, 0, width, height);
             gl.clearColor(0.0f, 0.0f, 0.0f, 0.0f);
+            gl.disable(GL_SCISSOR_TEST);
+            gl.colorMask(true, true, true, true);
             gl.clear(GL_COLOR_BUFFER_BIT);
             drawVanillaHud.run();
         } catch (Throwable t) {
@@ -2921,6 +2975,16 @@ public final class VesselHudCacheBridge {
             throw rethrowUnchecked(t);
         } finally {
             Throwable restoreFailure = null;
+            try {
+                gl.colorMask(cmR, cmG, cmB, cmA);
+            } catch (Throwable t) {
+                restoreFailure = recordRestoreFailure(diag, "executeHud.colorMask", primary, restoreFailure, t);
+            }
+            try {
+                setEnabled(gl, GL_SCISSOR_TEST, prevScissor);
+            } catch (Throwable t) {
+                restoreFailure = recordRestoreFailure(diag, "executeHud.scissor", primary, restoreFailure, t);
+            }
             try {
                 gl.clearColor(ccR, ccG, ccB, ccA);
             } catch (Throwable t) {
