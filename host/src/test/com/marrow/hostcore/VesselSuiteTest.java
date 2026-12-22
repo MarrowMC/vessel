@@ -10,7 +10,10 @@ import com.marrow.hostcore.VesselHudCacheBridge.HudStateKey;
 import com.marrow.hostcore.VesselHudCacheBridge.Outcome;
 import com.marrow.hostcore.VesselImmediateBatcher.BatchFlushSink;
 import com.marrow.hostcore.VesselImmediateBatcher.RenderKey;
+import com.marrow.hostcore.VesselLightEngine.LightStats;
+import com.marrow.hostcore.VesselLightEngine.SectionLightStore;
 import com.marrow.hostcore.VesselMmdl2Exporter.BiomeColorEntry;
+import com.marrow.hostcore.VesselServerAccel.ServerAccelStats;
 import com.marrow.hostcore.VesselMmdl2Exporter.ExportResult;
 import com.marrow.hostcore.VesselMmdl2Exporter.ModelExportSource;
 import com.marrow.hostcore.VesselMmdl2Exporter.StateSpec;
@@ -19,6 +22,7 @@ import com.marrow.hostcore.VesselSuite.EntityAabbReader;
 import com.marrow.hostcore.VesselSuite.Lease;
 import com.marrow.hostcore.VesselSuite.LifecycleListener;
 import com.marrow.hostcore.VesselSuite.LightmapKeyProvider;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -37,7 +41,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.IntFunction;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
 /**
  * Pure Java 8 verification suite for {@link VesselSuite}.
@@ -83,6 +89,11 @@ public final class VesselSuiteTest {
             testImmediateBatcherOuterOperationAndExitDrain();
             testStartingStateBlocksConcurrentWaitersRejectsReentrantAndRollsBack();
             testTerrainDriverSnapshotGuardAndWithChunkRenderDriver();
+            testLightEngineAndServerAccelLifecycleAndJson();
+            testLightEngineAndServerAccelStartingRollbackAndToggle();
+            testShutdownDeadlockRejectedInsideWithChunkRenderDriver();
+            testTerrainGlExplicitUploadOwnerGuardAndShutdown();
+            testImmediateBatcherSinkIsolatedAcrossLifecycleRestart();
             testConstructorAndArgumentValidation();
         } finally {
             MarrowBridge.errorSink = savedSink;
@@ -151,6 +162,8 @@ public final class VesselSuiteTest {
             check(suite.chunkRenderDriver() == null, "chunkRenderDriver null initially");
             check(suite.memoryInterner() == null, "memoryInterner null initially");
             check(suite.immediateBatcher() == null, "immediateBatcher null initially");
+            check(suite.lightEngine() == null, "lightEngine null initially");
+            check(suite.serverAccel() == null, "serverAccel null initially");
             check(suite.renderGateAdapter() == null, "renderGateAdapter null initially");
             check(!suite.hasMmdl2Export(), "hasMmdl2Export false initially");
             checkEq(0, suite.lastMmdl2Crc32(), "lastMmdl2Crc32 0 initially");
@@ -172,6 +185,8 @@ public final class VesselSuiteTest {
             check(preJson.containsKey("mmdl2") && preJson.get("mmdl2") == null, "pre-init mmdl2 null");
             check(preJson.containsKey("memory_interner") && preJson.get("memory_interner") == null, "pre-init memory_interner null");
             check(preJson.containsKey("immediate_batcher") && preJson.get("immediate_batcher") == null, "pre-init immediate_batcher null");
+            check(preJson.containsKey("light_engine") && preJson.get("light_engine") == null, "pre-init light_engine null");
+            check(preJson.containsKey("server_accel") && preJson.get("server_accel") == null, "pre-init server_accel null");
             check(preJson.containsKey("startup") && preJson.get("startup") == null, "pre-init startup null");
 
             // No-op lifecycle calls before init must not throw or increment errors.
@@ -180,6 +195,7 @@ public final class VesselSuiteTest {
             suite.onChunkUnload(0, 1, 2);
             suite.onWorldUnload(0);
             suite.onResourceReload();
+            suite.onDatapackReload();
             checkEq(0L, suite.errorCount(), "no errors on pre-init no-ops");
 
             check(suite.initialize(HostAbi.MC_1_21_1, true), "first initialize returns true");
@@ -196,6 +212,8 @@ public final class VesselSuiteTest {
             checkEq(2, countLiveThreads(prefix), "2 chunk IO worker threads started");
 
             check(suite.memoryInterner() != null, "memoryInterner created");
+            check(suite.lightEngine() != null, "lightEngine created");
+            check(suite.serverAccel() == null, "serverAccel null when disabled by default");
             check(suite.renderGateAdapter() != null, "renderGateAdapter created");
             checkEq(0, suite.subsystemCount(), "built-in subsystems do not alter subsystemCount");
             checkEq(Collections.<String>emptyList(), suite.subsystemNames(), "built-in subsystems do not alter subsystemNames");
@@ -205,6 +223,7 @@ public final class VesselSuiteTest {
             VesselChunkIoPool firstPool = suite.chunkIoPool();
             VesselCullBridge firstCull = suite.cullBridge();
             VesselMemoryInterner firstMem = suite.memoryInterner();
+            VesselLightEngine firstLight = suite.lightEngine();
             VesselRuntime.RenderGateAdapter firstGate = suite.renderGateAdapter();
             check(!suite.initialize(HostAbi.MC_1_7_10, true), "second initialize returns false");
             checkEq(HostAbi.MC_1_21_1, suite.mcVersion(), "double-init preserves mcVersion");
@@ -212,6 +231,7 @@ public final class VesselSuiteTest {
             check(suite.chunkIoPool() == firstPool, "double-init preserves chunkIoPool");
             check(suite.cullBridge() == firstCull, "double-init preserves cullBridge");
             check(suite.memoryInterner() == firstMem, "double-init preserves memoryInterner");
+            check(suite.lightEngine() == firstLight, "double-init preserves lightEngine");
             check(suite.renderGateAdapter() == firstGate, "double-init preserves renderGateAdapter");
             checkEq(2, countLiveThreads(prefix), "double-init does not leak threads");
 
@@ -282,9 +302,12 @@ public final class VesselSuiteTest {
             check(suite.chunkRenderDriver() == null, "chunkRenderDriver cleared after shutdown");
             check(suite.memoryInterner() == null, "memoryInterner cleared after shutdown");
             check(suite.immediateBatcher() == null, "immediateBatcher cleared after shutdown");
+            check(suite.lightEngine() == null, "lightEngine cleared after shutdown");
+            check(suite.serverAccel() == null, "serverAccel cleared after shutdown");
             check(suite.renderGateAdapter() == null, "renderGateAdapter cleared after shutdown");
             check(firstCull.isShutdown(), "cullBridge shut down");
             check(firstMem.isShutdown(), "memoryInterner shut down");
+            checkEq(0, firstLight.cachedQueueCapacity(), "lightEngine queues cleared after shutdown");
             check(suite.startupTimer() != null, "startupTimer retained for post-shutdown inspection");
             checkEq(0, countLiveThreads(prefix), "0 leaked chunk IO threads after shutdown");
             checkEq(0, countLiveThreads(VesselCullBridge.WORKER_THREAD_PREFIX), "0 leaked cull worker threads after shutdown");
@@ -294,6 +317,8 @@ public final class VesselSuiteTest {
             check(postJson.containsKey("mmdl2") && postJson.get("mmdl2") == null, "post-shutdown mmdl2 null");
             check(postJson.containsKey("memory_interner") && postJson.get("memory_interner") == null, "post-shutdown memory_interner null");
             check(postJson.containsKey("immediate_batcher") && postJson.get("immediate_batcher") == null, "post-shutdown immediate_batcher null");
+            check(postJson.containsKey("light_engine") && postJson.get("light_engine") == null, "post-shutdown light_engine null");
+            check(postJson.containsKey("server_accel") && postJson.get("server_accel") == null, "post-shutdown server_accel null");
 
             // Double-shutdown is idempotent.
             check(suite.shutdown(TIMEOUT_MS), "double-shutdown returns true");
@@ -670,6 +695,19 @@ public final class VesselSuiteTest {
             checkEq(Boolean.FALSE, simIoJson.get("codec_bridge_attached"), "json.sim_io.codec_bridge_attached");
             checkEq(Long.valueOf(0L), simIoJson.get("errors"), "json.sim_io.errors");
 
+            Map<String, Object> leJson = asObject(root.get("light_engine"));
+            checkEq(Long.valueOf(0L), leJson.get("block_updates"), "json.light_engine.block_updates");
+            checkEq(Long.valueOf(0L), leJson.get("sky_updates"), "json.light_engine.sky_updates");
+            checkEq(Long.valueOf(0L), leJson.get("nodes_visited"), "json.light_engine.nodes_visited");
+            checkEq(Long.valueOf(0L), leJson.get("sections_touched"), "json.light_engine.sections_touched");
+            checkEq(Long.valueOf(0L), leJson.get("skipped_uniform_sections"), "json.light_engine.skipped_uniform_sections");
+
+            Map<String, Object> saJson = asObject(root.get("server_accel"));
+            checkEq(Boolean.TRUE, saJson.get("enabled"), "json.server_accel.enabled");
+            checkEq(Boolean.FALSE, saJson.get("shutdown"), "json.server_accel.shutdown");
+            checkEq(Long.valueOf(0L), saJson.get("hopper_skips"), "json.server_accel.hopper_skips");
+            checkEq(Long.valueOf(0L), saJson.get("evictions"), "json.server_accel.evictions");
+
             Map<String, Object> startup = asObject(root.get("startup"));
             checkEq(Long.valueOf(0L), startup.get("active"), "json.startup.active=0");
             List<Object> phases = asArray(startup.get("phases"));
@@ -727,6 +765,9 @@ public final class VesselSuiteTest {
             check(suite.lastAppliedSystemProperties() >= 3, "applied >= 3 system properties");
             checkEq("balanced", VesselConfigBridge.activeProfile(), "balanced profile applied");
             check(VesselConfigBridge.isServerAccelEnabled(), "server_accel applied");
+            check(suite.serverAccel() != null && suite.serverAccel().isEnabled(), "serverAccel created from sys prop");
+            check(suite.lightEngine() != null && suite.lightEngine().minWorldSectionY() == 0
+                && suite.lightEngine().maxWorldSectionY() == 15, "1.7.10 lightEngine created from init");
             check(VesselConfigBridge.isBenchmarkMode(), "benchmark_mode applied");
             check(suite.framePacer().isBenchmarkMode(), "benchmark_mode applied to pacer");
             check(VesselPatchHooks.quadInterner() == interner, "pre-init quadInterner bound on init");
@@ -2515,38 +2556,53 @@ public final class VesselSuiteTest {
             final AtomicBoolean stop = new AtomicBoolean(false);
             final AtomicReference<Throwable> jsonErr = new AtomicReference<Throwable>();
             final AtomicInteger jsonOk = new AtomicInteger();
+            final CountDownLatch readerStarted = new CountDownLatch(1);
+            final CountDownLatch firstRead = new CountDownLatch(1);
             Thread reader = new Thread(new Runnable() {
                 @Override
                 public void run() {
-                    while (!stop.get()) {
-                        try {
-                            String raw = suite.formatStatusJson();
-                            Map<String, Object> root = asObject(StrictJsonParser.parse(raw));
-                            Map<String, Object> td = asObject(root.get("terrain_driver"));
-                            if (((Long) td.get("active_regions")).longValue() < 0L) {
-                                throw new AssertionError("negative active_regions");
+                    readerStarted.countDown();
+                    try {
+                        while (!stop.get()) {
+                            try {
+                                String raw = suite.formatStatusJson();
+                                Map<String, Object> root = asObject(StrictJsonParser.parse(raw));
+                                Map<String, Object> td = asObject(root.get("terrain_driver"));
+                                if (((Long) td.get("active_regions")).longValue() < 0L) {
+                                    throw new AssertionError("negative active_regions");
+                                }
+                                if (jsonOk.incrementAndGet() == 1) {
+                                    firstRead.countDown();
+                                }
+                            } catch (Throwable t) {
+                                jsonErr.compareAndSet(null, t);
+                                stop.set(true);
                             }
-                            jsonOk.incrementAndGet();
-                        } catch (Throwable t) {
-                            jsonErr.compareAndSet(null, t);
-                            stop.set(true);
                         }
+                    } finally {
+                        firstRead.countDown();
                     }
                 }
             }, "vessel-suite-json-reader");
             reader.start();
             try {
+                check(readerStarted.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), "concurrent reader thread started");
                 for (int d = 1; d < 4 && !stop.get(); d++) {
                     suite.onWorldUnload(d);
                     suite.onResourceReload();
+                    Thread.yield();
                 }
                 for (int i = 0; i < 40 && !stop.get(); i++) {
                     suite.onResourceReload();
                     suite.onChunkUnload(0, i, i);
+                    if ((i & 3) == 0) {
+                        Thread.yield();
+                    }
                 }
+                check(firstRead.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), "concurrent reader completed at least one read");
             } finally {
                 stop.set(true);
-                reader.join(3_000L);
+                reader.join(TIMEOUT_MS);
             }
             check(jsonErr.get() == null, "concurrent formatStatusJson threw no error: " + jsonErr.get());
             check(jsonOk.get() > 0, "concurrent formatStatusJson completed reads");
@@ -2993,6 +3049,10 @@ public final class VesselSuiteTest {
                         Boolean.FALSE.equals(snap.get("initialized"))
                             && Long.valueOf(0L).equals(snap.get("active_leases"))
                             && snap.get("pacer") == null
+                            && snap.containsKey("light_engine") && snap.get("light_engine") == null
+                            && snap.containsKey("server_accel") && snap.get("server_accel") == null
+                            && suite.lightEngine() == null
+                            && suite.serverAccel() == null
                     );
                     try {
                         suite.acquire(HostAbi.MC_1_21_1, false);
@@ -3320,23 +3380,33 @@ public final class VesselSuiteTest {
             final AtomicBoolean stop = new AtomicBoolean(false);
             final AtomicReference<Throwable> stressErr = new AtomicReference<Throwable>();
             final AtomicInteger reads = new AtomicInteger(0);
+            final CountDownLatch stressStarted = new CountDownLatch(1);
+            final CountDownLatch stressFirstRead = new CountDownLatch(1);
             Thread stressReader = new Thread(new Runnable() {
                 @Override
                 public void run() {
-                    while (!stop.get()) {
-                        try {
-                            String raw = suite.formatStatusJson();
-                            asObject(StrictJsonParser.parse(raw));
-                            reads.incrementAndGet();
-                        } catch (Throwable t) {
-                            stressErr.compareAndSet(null, t);
-                            stop.set(true);
+                    stressStarted.countDown();
+                    try {
+                        while (!stop.get()) {
+                            try {
+                                String raw = suite.formatStatusJson();
+                                asObject(StrictJsonParser.parse(raw));
+                                if (reads.incrementAndGet() == 1) {
+                                    stressFirstRead.countDown();
+                                }
+                            } catch (Throwable t) {
+                                stressErr.compareAndSet(null, t);
+                                stop.set(true);
+                            }
                         }
+                    } finally {
+                        stressFirstRead.countDown();
                     }
                 }
             }, "vessel-suite-terrain-stress-rd");
             stressReader.start();
             try {
+                check(stressStarted.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), "stress reader thread started");
                 long gen = 10L;
                 for (int round = 0; round < 20 && !stop.get(); round++) {
                     for (int d = 0; d < 16 && !stop.get(); d++) {
@@ -3345,10 +3415,12 @@ public final class VesselSuiteTest {
                     for (int d = 0; d < 16 && !stop.get(); d++) {
                         driver.onWorldUnload(d, gl);
                     }
+                    Thread.yield();
                 }
+                check(stressFirstRead.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), "stress reader completed at least one read");
             } finally {
                 stop.set(true);
-                stressReader.join(3_000L);
+                stressReader.join(TIMEOUT_MS);
             }
             check(stressErr.get() == null, "concurrent direct uploadSection vs formatStatusJson threw no error: " + stressErr.get());
             check(reads.get() > 0, "stress formatStatusJson completed reads");
@@ -3478,6 +3550,755 @@ public final class VesselSuiteTest {
         }
     }
 
+    private static void uploadSingleQuadSectionWithGl(
+        VesselChunkRenderDriver driver,
+        TerrainGl targetGl,
+        int dim,
+        int sx,
+        int sy,
+        int sz,
+        long gen
+    ) {
+        int[] first = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        int[] count = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        count[VesselChunkRenderDriver.bucketIndex(VesselChunkRenderDriver.PASS_SOLID, 0)] = 4;
+        ByteBuffer verts = ByteBuffer.allocateDirect(4 * VesselChunkRenderDriver.VERTEX_BYTES)
+            .order(ByteOrder.LITTLE_ENDIAN);
+        check(
+            driver.uploadSection(
+                targetGl, dim, sx, sy, sz, gen, verts, first, count, VesselChunkRenderDriver.CAVE_VIS_ALL
+            ),
+            "uploadSingleQuadSectionWithGl(" + dim + "," + sx + "," + sy + "," + sz + ")"
+        );
+    }
+
+    private static final class SimpleLightStore implements SectionLightStore {
+        private final Map<Long, byte[]> arrays = new HashMap<Long, byte[]>();
+        private final Map<Long, Integer> emissions = new HashMap<Long, Integer>();
+
+        private static long secKey(boolean isSky, int sx, int sy, int sz) {
+            return (isSky ? (1L << 63) : 0L)
+                | (((long) (sx & 0xFFFFF)) << 40)
+                | (((long) (sy & 0xFFFFF)) << 20)
+                | ((long) (sz & 0xFFFFF));
+        }
+
+        private static long blkKey(int wx, int wy, int wz) {
+            return (((long) (wx & 0x1FFFFF)) << 42)
+                | (((long) (wy & 0xFFFFF)) << 22)
+                | ((long) (wz & 0x3FFFFF));
+        }
+
+        void setEmission(int wx, int wy, int wz, int level) {
+            emissions.put(Long.valueOf(blkKey(wx, wy, wz)), Integer.valueOf(level));
+        }
+
+        @Override
+        public byte[] getLightArray(boolean isSky, int sx, int sy, int sz) {
+            return arrays.get(Long.valueOf(secKey(isSky, sx, sy, sz)));
+        }
+
+        @Override
+        public byte[] getOrCreateLightArray(boolean isSky, int sx, int sy, int sz, int fillLevel) {
+            Long key = Long.valueOf(secKey(isSky, sx, sy, sz));
+            byte[] existing = arrays.get(key);
+            if (existing != null) {
+                return existing;
+            }
+            byte[] created = new byte[VesselLightEngine.NIBBLE_ARRAY_BYTES];
+            if (fillLevel != 0) {
+                VesselLightEngine.fillNibble(created, fillLevel);
+            }
+            arrays.put(key, created);
+            return created;
+        }
+
+        @Override
+        public int getBlockEmission(int wx, int wy, int wz) {
+            Integer v = emissions.get(Long.valueOf(blkKey(wx, wy, wz)));
+            return v != null ? v.intValue() : 0;
+        }
+
+        @Override
+        public int getBlockOpacity(int wx, int wy, int wz) {
+            return 0;
+        }
+    }
+
+    private static void testLightEngineAndServerAccelLifecycleAndJson() throws Exception {
+        resetGlobals();
+        final VesselSuite suite = newTestSuite(1, "le-sa");
+        try {
+            // Version-aware light engine sizing (1.7.10 vs 1.21.1 vs 26.1.2).
+            check(suite.initialize(HostAbi.MC_1_7_10, false), "init 1.7.10 for light engine sizing");
+            VesselLightEngine le17 = suite.lightEngine();
+            check(le17 != null, "1.7.10 lightEngine non-null");
+            checkEq(0, le17.minWorldSectionY(), "1.7.10 lightEngine minWorldSectionY=0");
+            checkEq(15, le17.maxWorldSectionY(), "1.7.10 lightEngine maxWorldSectionY=15");
+            check(suite.serverAccel() == null, "serverAccel null by default when disabled");
+            checkEq(0, suite.subsystemCount(), "built-in light/server engines do not alter subsystemCount");
+            Map<String, Object> defJson = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            check(defJson.get("light_engine") != null, "light_engine object present when running");
+            check(defJson.containsKey("server_accel") && defJson.get("server_accel") == null,
+                "server_accel null when disabled and never enabled");
+            check(suite.shutdown(TIMEOUT_MS), "shutdown 1.7.10 ok");
+            checkEq(0, le17.cachedQueueCapacity(), "1.7.10 lightEngine queues released on shutdown");
+
+            check(suite.initialize(HostAbi.MC_26_1_2, false), "init 26.1.2 for light engine sizing");
+            VesselLightEngine le26 = suite.lightEngine();
+            check(le26 != null, "26.1.2 lightEngine non-null");
+            checkEq(-4, le26.minWorldSectionY(), "26.1.2 lightEngine minWorldSectionY=-4");
+            checkEq(19, le26.maxWorldSectionY(), "26.1.2 lightEngine maxWorldSectionY=19");
+            check(suite.shutdown(TIMEOUT_MS), "shutdown 26.1.2 ok");
+
+            // Full 1.21.1 lifecycle for VesselLightEngine and VesselServerAccel.
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init 1.21.1 for light/server test");
+            VesselLightEngine light = suite.lightEngine();
+            check(light != null && light != le26, "fresh lightEngine created on re-init");
+            checkEq(-4, light.minWorldSectionY(), "1.21.1 lightEngine minWorldSectionY=-4");
+            checkEq(19, light.maxWorldSectionY(), "1.21.1 lightEngine maxWorldSectionY=19");
+            check(light.cachedQueueCapacity() > 0, "lightEngine queues allocated on init");
+
+            SimpleLightStore store = new SimpleLightStore();
+            store.setEmission(8, 64, 8, 15);
+            light.initSkyLightColumn(store, 2, 3);
+            light.initSkyLightColumn(store, 4, 5);
+            light.updateBlockLight(store, 8, 64, 8);
+            checkEq(2, light.cachedHeightmapCount(), "2 internal heightmaps cached");
+            LightStats ls = light.stats();
+            check(ls.blockUpdates() >= 1L, "lightEngine recorded block update");
+            check(ls.skyUpdates() >= 2L, "lightEngine recorded sky updates");
+            check(ls.nodesVisited() >= 1L, "lightEngine recorded visited nodes");
+
+            // Toggle server_accel on via applyConfig.
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"), "enable server_accel");
+            VesselServerAccel accel = suite.serverAccel();
+            check(accel != null && accel.isEnabled() && !accel.isShutdown(), "serverAccel created and enabled");
+            checkEq(0, suite.subsystemCount(), "enabling serverAccel does not alter subsystemCount");
+
+            // Exercise all five VesselServerAccel subsystems.
+            accel.entitySectionBucket().markSectionTracked(0, 0, 4, 0);
+            accel.entitySectionBucket().addEntity(0, 0, 4, 0, 101);
+            accel.entitySectionBucket().markSectionTracked(0, 2, 4, 2);
+            accel.entitySectionBucket().addEntity(0, 2, 4, 2, 102);
+            accel.entitySectionBucket().markSectionTracked(1, 0, 4, 0);
+            accel.entitySectionBucket().addEntity(1, 0, 4, 0, 201);
+            accel.recordHopperTick(0, 1, 64, 1, 1L, 1L, 0, false, true, 10L);
+            check(accel.canSkipHopperTick(0, 1, 64, 1, 1L, 1L, 0, false, 11L), "hopper skip recorded");
+            accel.recordHopperTick(1, 1, 64, 1, 1L, 1L, 0, false, true, 10L);
+            long[] recipeKey = new long[] {42L, 99L};
+            long recipeHash = VesselServerAccel.RecipeLookupCache.hashIngredients(recipeKey);
+            check(accel.recipeLookupCache().get(1, 2, 1, recipeHash, recipeKey, 2) == null, "recipe miss");
+            check(accel.recipeLookupCache().put(1, 2, 1, recipeHash, recipeKey, 2, "stick"), "recipe put");
+            checkEq("stick", accel.recipeLookupCache().get(1, 2, 1, recipeHash, recipeKey, 2), "recipe hit");
+            check(accel.goalCooldownTable().tryStartGoal(7, 3, 100L, 20L), "goal started");
+            check(!accel.goalCooldownTable().shouldRunGoal(7, 3, 105L), "goal skipped on cooldown");
+            accel.fluidTickTracker().markQuiet(0, 0, 4, 0);
+            check(!accel.fluidTickTracker().hasActiveFluidTicks(0, 0, 4, 0), "fluid section skip recorded");
+            accel.fluidTickTracker().markQuiet(1, 0, 4, 0);
+
+            // Verify formatStatusJson entries for light_engine and server_accel.
+            Map<String, Object> liveRoot = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            Map<String, Object> leJson = asObject(liveRoot.get("light_engine"));
+            checkEq(Long.valueOf(ls.blockUpdates()), leJson.get("block_updates"), "json.light_engine.block_updates");
+            checkEq(Long.valueOf(ls.skyUpdates()), leJson.get("sky_updates"), "json.light_engine.sky_updates");
+            checkEq(Long.valueOf(ls.nodesVisited()), leJson.get("nodes_visited"), "json.light_engine.nodes_visited");
+            checkEq(Long.valueOf(ls.sectionsTouched()), leJson.get("sections_touched"), "json.light_engine.sections_touched");
+            checkEq(Long.valueOf(ls.skippedUniformSections()), leJson.get("skipped_uniform_sections"), "json.light_engine.skipped_uniform_sections");
+
+            ServerAccelStats ss = accel.stats();
+            Map<String, Object> saJson = asObject(liveRoot.get("server_accel"));
+            checkEq(Boolean.TRUE, saJson.get("enabled"), "json.server_accel.enabled=true");
+            checkEq(Boolean.FALSE, saJson.get("shutdown"), "json.server_accel.shutdown=false");
+            checkEq(Long.valueOf(ss.hopperSkips()), saJson.get("hopper_skips"), "json.server_accel.hopper_skips");
+            checkEq(Long.valueOf(ss.hopperRuns()), saJson.get("hopper_runs"), "json.server_accel.hopper_runs");
+            checkEq(Long.valueOf(ss.recipeHits()), saJson.get("recipe_hits"), "json.server_accel.recipe_hits");
+            checkEq(Long.valueOf(ss.recipeMisses()), saJson.get("recipe_misses"), "json.server_accel.recipe_misses");
+            checkEq(Long.valueOf(ss.goalSkips()), saJson.get("goal_skips"), "json.server_accel.goal_skips");
+            checkEq(Long.valueOf(ss.goalRuns()), saJson.get("goal_runs"), "json.server_accel.goal_runs");
+            checkEq(Long.valueOf(ss.fluidSectionSkips()), saJson.get("fluid_section_skips"), "json.server_accel.fluid_section_skips");
+            checkEq(Long.valueOf(ss.evictions()), saJson.get("evictions"), "json.server_accel.evictions");
+
+            // onSectionDirty invalidates fluid tracker on serverAccel.
+            suite.onSectionDirty(0, 0, 4, 0);
+            check(accel.fluidTickTracker().hasActiveFluidTicks(0, 0, 4, 0), "onSectionDirty invalidated dim 0 fluid section");
+            check(!accel.fluidTickTracker().hasActiveFluidTicks(1, 0, 4, 0), "onSectionDirty kept dim 1 fluid section");
+
+            // onChunkUnload evicts light heightmap (2,3) and serverAccel chunk (0,0,0).
+            suite.onChunkUnload(0, 2, 3);
+            checkEq(1, light.cachedHeightmapCount(), "onChunkUnload evicted light heightmap (2,3)");
+            checkEq(Integer.MIN_VALUE, light.getHeightmapValue(null, 2, 3, 0, 0), "evicted column (2,3) absent");
+            check(light.getHeightmapValue(null, 4, 5, 0, 0) != Integer.MIN_VALUE, "neighbor column (4,5) kept");
+            suite.onChunkUnload(0, 0, 0);
+            checkEq(VesselServerAccel.EntitySectionBucket.UNKNOWN_SECTION_COUNT,
+                accel.entitySectionBucket().sectionEntityCount(0, 0, 4, 0),
+                "onChunkUnload evicted serverAccel dim 0 chunk (0,0)");
+            checkEq(1, accel.entitySectionBucket().sectionEntityCount(0, 2, 4, 2),
+                "onChunkUnload kept serverAccel dim 0 chunk (2,2)");
+            checkEq(1, accel.entitySectionBucket().sectionEntityCount(1, 0, 4, 0),
+                "onChunkUnload kept serverAccel dim 1 chunk (0,0)");
+
+            // onWorldUnload(0) clears light heightmaps and dim 0 serverAccel caches, keeping dim 1 and recipes.
+            suite.onWorldUnload(0);
+            checkEq(0, light.cachedHeightmapCount(), "onWorldUnload cleared light heightmaps");
+            check(light.cachedQueueCapacity() > 0, "onWorldUnload retained lightEngine reusable queues");
+            checkEq(VesselServerAccel.EntitySectionBucket.UNKNOWN_SECTION_COUNT,
+                accel.entitySectionBucket().sectionEntityCount(0, 2, 4, 2),
+                "onWorldUnload(0) evicted dim 0 remaining chunk");
+            checkEq(1, accel.entitySectionBucket().sectionEntityCount(1, 0, 4, 0),
+                "onWorldUnload(0) kept dim 1 entity bucket");
+            checkEq(1, accel.recipeLookupCache().size(), "onWorldUnload(0) retained recipe cache");
+
+            // onDatapackReload clears recipe cache, bumps reloadGeneration, and isolates throwing listeners.
+            long genBeforeDp = accel.recipeLookupCache().reloadGeneration();
+            final AtomicInteger dpCalls = new AtomicInteger(0);
+            suite.registerSubsystem("dp-boom", new LifecycleListener() {
+                @Override
+                public void onDatapackReload() {
+                    throw new RuntimeException("synthetic-dp-boom");
+                }
+            });
+            suite.registerSubsystem("dp-ok", new LifecycleListener() {
+                @Override
+                public void onDatapackReload() {
+                    dpCalls.incrementAndGet();
+                }
+            });
+            suite.onDatapackReload();
+            checkEq(0, accel.recipeLookupCache().size(), "onDatapackReload cleared recipe cache");
+            check(accel.recipeLookupCache().reloadGeneration() > genBeforeDp, "onDatapackReload bumped reloadGeneration");
+            checkEq(1, dpCalls.get(), "onDatapackReload notified sibling listener after throw");
+            checkEq("onDatapackReload:dp-boom", suite.lastErrorSource(), "onDatapackReload recorded throwing listener");
+            suite.unregisterSubsystem("dp-boom");
+            suite.unregisterSubsystem("dp-ok");
+            suite.resetErrorsForTest();
+
+            // onResourceReload clears recipe cache and bumps reloadGeneration.
+            check(accel.recipeLookupCache().put(1, 2, 1, recipeHash, recipeKey, 2, "torch"), "re-insert recipe");
+            long genBeforeRes = accel.recipeLookupCache().reloadGeneration();
+            suite.onResourceReload();
+            checkEq(0, accel.recipeLookupCache().size(), "onResourceReload cleared recipe cache");
+            check(accel.recipeLookupCache().reloadGeneration() > genBeforeRes, "onResourceReload bumped reloadGeneration");
+
+            // Toggle server_accel off -> clears caches, getter returns null, JSON reports enabled=false.
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "false"), "disable server_accel");
+            check(suite.serverAccel() == null, "serverAccel() returns null when disabled");
+            check(!accel.isEnabled() && !accel.isShutdown(), "serverAccel disabled without shutdown");
+            checkEq(0, accel.entitySectionBucket().size(), "disabling serverAccel cleared caches");
+            Map<String, Object> offRoot = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            Map<String, Object> offSa = asObject(offRoot.get("server_accel"));
+            checkEq(Boolean.FALSE, offSa.get("enabled"), "json.server_accel.enabled=false after disable");
+            checkEq(Boolean.FALSE, offSa.get("shutdown"), "json.server_accel.shutdown=false after disable");
+            check(((Long) offSa.get("hopper_skips")).longValue() >= 1L, "cumulative stats preserved after disable");
+
+            // Re-enable reuses the same instance; profile=off disables it again.
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"), "re-enable server_accel");
+            check(suite.serverAccel() == accel && accel.isEnabled(), "re-enable reused serverAccel instance");
+            check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_OFF), "profile=off");
+            check(suite.serverAccel() == null && !accel.isEnabled(), "profile=off disabled serverAccel");
+
+            // Concurrent config toggles converge to VesselConfigBridge.isServerAccelEnabled().
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"), "enable before toggle race");
+            final AtomicReference<Throwable> toggleErr = new AtomicReference<Throwable>();
+            final CountDownLatch toggleGo = new CountDownLatch(1);
+            Thread tOn = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        toggleGo.await(3L, TimeUnit.SECONDS);
+                        for (int i = 0; i < 60; i++) {
+                            suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true");
+                        }
+                    } catch (Throwable t) {
+                        toggleErr.compareAndSet(null, t);
+                    }
+                }
+            }, "vessel-suite-sa-on");
+            Thread tOff = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        toggleGo.await(3L, TimeUnit.SECONDS);
+                        for (int i = 0; i < 60; i++) {
+                            suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "false");
+                        }
+                    } catch (Throwable t) {
+                        toggleErr.compareAndSet(null, t);
+                    }
+                }
+            }, "vessel-suite-sa-off");
+            tOn.start();
+            tOff.start();
+            toggleGo.countDown();
+            tOn.join(TIMEOUT_MS);
+            tOff.join(TIMEOUT_MS);
+            check(toggleErr.get() == null, "concurrent server_accel toggles threw no error: " + toggleErr.get());
+            checkEq(Boolean.valueOf(VesselConfigBridge.isServerAccelEnabled()), Boolean.valueOf(accel.isEnabled()),
+                "serverAccel enabled state converged with VesselConfigBridge");
+
+            // Shutdown releases both lightEngine and serverAccel and clears JSON entries to null.
+            check(suite.shutdown(TIMEOUT_MS), "shutdown ok");
+            check(suite.lightEngine() == null, "lightEngine null after shutdown");
+            check(suite.serverAccel() == null, "serverAccel null after shutdown");
+            checkEq(0, light.cachedQueueCapacity(), "lightEngine queues released after shutdown");
+            check(accel.isShutdown() && !accel.isEnabled(), "serverAccel shut down after shutdown");
+            Map<String, Object> postRoot = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            check(postRoot.containsKey("light_engine") && postRoot.get("light_engine") == null, "post light_engine null");
+            check(postRoot.containsKey("server_accel") && postRoot.get("server_accel") == null, "post server_accel null");
+            checkEq(0L, suite.errorCount(), "0 errors in light/server lifecycle");
+        } finally {
+            suite.resetForTest();
+        }
+    }
+
+    private static void testLightEngineAndServerAccelStartingRollbackAndToggle() throws Exception {
+        resetGlobals();
+        final String prefix = TEST_THREAD_PREFIX + "le-sa-rb-";
+        final AtomicBoolean failLight = new AtomicBoolean(false);
+        final AtomicBoolean failServer = new AtomicBoolean(false);
+        final AtomicInteger serverFactoryCalls = new AtomicInteger(0);
+        final List<VesselLightEngine> createdLights = Collections.synchronizedList(new ArrayList<VesselLightEngine>());
+        final List<VesselServerAccel> createdServers = Collections.synchronizedList(new ArrayList<VesselServerAccel>());
+        final AtomicInteger clockCalls = new AtomicInteger(0);
+        final AtomicInteger failClockOn = new AtomicInteger(-1);
+        final VesselSuite suite = new VesselSuite(
+            1,
+            prefix,
+            new LongSupplier() {
+                @Override
+                public long getAsLong() {
+                    int n = clockCalls.incrementAndGet();
+                    if (n == failClockOn.get()) {
+                        throw new IllegalStateException("synthetic-rb-clock-" + n);
+                    }
+                    return n * 1_000L;
+                }
+            },
+            new IntFunction<VesselLightEngine>() {
+                @Override
+                public VesselLightEngine apply(int ver) {
+                    if (failLight.get()) {
+                        throw new IllegalStateException("synthetic-light-ctor-fail");
+                    }
+                    VesselLightEngine le = VesselLightEngine.forVersion(ver);
+                    createdLights.add(le);
+                    return le;
+                }
+            },
+            new Supplier<VesselServerAccel>() {
+                @Override
+                public VesselServerAccel get() {
+                    serverFactoryCalls.incrementAndGet();
+                    if (failServer.get()) {
+                        throw new IllegalStateException("synthetic-server-ctor-fail");
+                    }
+                    VesselServerAccel sa = new VesselServerAccel();
+                    createdServers.add(sa);
+                    return sa;
+                }
+            }
+        );
+        try {
+            // 1. lightEngine factory throws -> full rollback, serverAccel factory never called.
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"), "pre-init server_accel=true");
+            failLight.set(true);
+            expectThrows(IllegalStateException.class, "acquire propagates lightEngine factory failure", new Runnable() {
+                @Override
+                public void run() {
+                    suite.acquire(HostAbi.MC_1_21_1, true);
+                }
+            });
+            check(!suite.isInitialized(), "stopped after lightEngine failure");
+            checkEq(0, suite.activeLeaseCount(), "refCount=0 after lightEngine failure");
+            checkEq(0, serverFactoryCalls.get(), "serverAccel factory skipped when lightEngine failed");
+            check(suite.lightEngine() == null && suite.serverAccel() == null, "getters null after lightEngine failure");
+            checkEq(0, countLiveThreads(prefix), "0 leaked IO workers after lightEngine failure");
+            failLight.set(false);
+
+            // 2. serverAccel factory throws -> created lightEngine shut down and rolled back.
+            failServer.set(true);
+            expectThrows(IllegalStateException.class, "initialize propagates serverAccel factory failure", new Runnable() {
+                @Override
+                public void run() {
+                    suite.initialize(HostAbi.MC_1_21_1, true);
+                }
+            });
+            check(!suite.isInitialized(), "stopped after serverAccel failure");
+            checkEq(0, suite.activeLeaseCount(), "refCount=0 after serverAccel failure");
+            checkEq(1, createdLights.size(), "1 lightEngine created before serverAccel failure");
+            checkEq(0, createdLights.get(0).cachedQueueCapacity(), "rolled-back lightEngine queues released");
+            check(suite.lightEngine() == null && suite.serverAccel() == null, "getters null after serverAccel failure");
+            checkEq(0, countLiveThreads(prefix), "0 leaked IO workers after serverAccel failure");
+            failServer.set(false);
+
+            // 3. initScope.close() throws after BOTH are created -> both rolled back via onShutdown.
+            clockCalls.set(0);
+            failClockOn.set(3);
+            expectThrows(IllegalStateException.class, "initialize propagates initScope.close failure", new Runnable() {
+                @Override
+                public void run() {
+                    suite.initialize(HostAbi.MC_1_21_1, false);
+                }
+            });
+            checkEq(2, createdLights.size(), "2nd lightEngine created before clock failure");
+            checkEq(1, createdServers.size(), "1st serverAccel created before clock failure");
+            checkEq(0, createdLights.get(1).cachedQueueCapacity(), "2nd lightEngine rolled back on clock failure");
+            check(createdServers.get(0).isShutdown(), "1st serverAccel rolled back on clock failure");
+            failClockOn.set(-1);
+
+            // 4. STATE_STARTING hides both engines in getters & JSON, and VME in initial listener rolls both back.
+            final AtomicBoolean hiddenDuringStarting = new AtomicBoolean(false);
+            suite.registerSubsystem("starting-probe", new LifecycleListener() {
+                @Override
+                public void onConfigChanged(String key, String value, boolean bench, boolean mdi, boolean srv) {
+                    Map<String, Object> snap = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+                    hiddenDuringStarting.set(
+                        suite.lightEngine() == null
+                            && suite.serverAccel() == null
+                            && snap.containsKey("light_engine") && snap.get("light_engine") == null
+                            && snap.containsKey("server_accel") && snap.get("server_accel") == null
+                    );
+                    throw new StackOverflowError("synthetic-starting-le-sa-vme");
+                }
+            });
+            expectThrows(StackOverflowError.class, "acquire propagates VME in STATE_STARTING", new Runnable() {
+                @Override
+                public void run() {
+                    suite.acquire(HostAbi.MC_1_21_1, false);
+                }
+            });
+            check(hiddenDuringStarting.get(), "lightEngine and serverAccel hidden in getters & JSON during STATE_STARTING");
+            check(!suite.isInitialized() && suite.activeLeaseCount() == 0, "rolled back after STATE_STARTING VME");
+            checkEq(3, createdLights.size(), "3rd lightEngine created");
+            checkEq(2, createdServers.size(), "2nd serverAccel created");
+            checkEq(0, createdLights.get(2).cachedQueueCapacity(), "3rd lightEngine shut down on STATE_STARTING VME");
+            check(createdServers.get(1).isShutdown(), "2nd serverAccel shut down on STATE_STARTING VME");
+
+            // 5. Initial listener toggling server_accel false -> true during STATE_STARTING takes effect on publish.
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "false"), "set server_accel=false");
+            final AtomicBoolean toggledOnce = new AtomicBoolean(false);
+            suite.registerSubsystem("starting-toggle-on", new LifecycleListener() {
+                @Override
+                public void onConfigChanged(String key, String value, boolean bench, boolean mdi, boolean srv) {
+                    if (toggledOnce.compareAndSet(false, true)) {
+                        suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true");
+                    }
+                }
+            });
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init succeeded with STATE_STARTING toggle-on");
+            check(suite.serverAccel() != null && suite.serverAccel().isEnabled(),
+                "serverAccel created when enabled during STATE_STARTING");
+            check(suite.shutdown(TIMEOUT_MS), "shutdown after toggle-on ok");
+
+            // 6. Initial listener toggling server_accel true -> false during STATE_STARTING retires unused instance.
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"), "set server_accel=true");
+            int serversBeforeToggleOff = createdServers.size();
+            final AtomicBoolean toggledOffOnce = new AtomicBoolean(false);
+            suite.registerSubsystem("starting-toggle-off", new LifecycleListener() {
+                @Override
+                public void onConfigChanged(String key, String value, boolean bench, boolean mdi, boolean srv) {
+                    if (toggledOffOnce.compareAndSet(false, true)) {
+                        suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "false");
+                    }
+                }
+            });
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init succeeded with STATE_STARTING toggle-off");
+            check(suite.serverAccel() == null, "serverAccel null when disabled during STATE_STARTING");
+            check(createdServers.size() == serversBeforeToggleOff + 1, "1 speculatively built serverAccel");
+            check(createdServers.get(serversBeforeToggleOff).isShutdown(),
+                "retired serverAccel shut down after STATE_STARTING toggle-off");
+            check(suite.shutdown(TIMEOUT_MS), "shutdown after toggle-off ok");
+
+            // 7. VME during shutdown still shuts down both lightEngine and serverAccel in finally.
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"), "enable server_accel for VME shutdown");
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for VME shutdown");
+            final VesselLightEngine vmeLight = suite.lightEngine();
+            final VesselServerAccel vmeServer = suite.serverAccel();
+            suite.registerSubsystem("shut-vme-le-sa", new LifecycleListener() {
+                @Override
+                public void onShutdown() {
+                    throw new StackOverflowError("synthetic-shut-le-sa-vme");
+                }
+            });
+            expectThrows(StackOverflowError.class, "shutdown propagates VME", new Runnable() {
+                @Override
+                public void run() {
+                    suite.shutdown(TIMEOUT_MS);
+                }
+            });
+            checkEq(0, vmeLight.cachedQueueCapacity(), "lightEngine shut down in finally despite VME");
+            check(vmeServer.isShutdown(), "serverAccel shut down in finally despite VME");
+            check(suite.lightEngine() == null && suite.serverAccel() == null, "getters null after VME shutdown");
+
+            // 8. Failing serverAccel factory on live applyConfig records failure without throwing or leaking lock.
+            suite.resetErrorsForTest();
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "false"), "disable before live fail");
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init before live fail");
+            failServer.set(true);
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"), "applyConfig accepted despite factory throw");
+            check(suite.serverAccel() == null, "serverAccel stayed null after factory throw");
+            checkEq(1L, suite.errorCount(), "applyConfig recorded serverAccel factory failure");
+            failServer.set(false);
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"), "retry applyConfig succeeded");
+            check(suite.serverAccel() != null && suite.serverAccel().isEnabled(), "serverAccel active after retry");
+            check(suite.shutdown(TIMEOUT_MS), "final rollback test shutdown ok");
+        } finally {
+            suite.resetForTest();
+        }
+    }
+
+    private static void testShutdownDeadlockRejectedInsideWithChunkRenderDriver() throws Exception {
+        resetGlobals();
+        final VesselSuite suite = newTestSuite(1, "td-deadlock");
+        final CountDownLatch inCallback = new CountDownLatch(1);
+        final CountDownLatch enteredClosing = new CountDownLatch(1);
+        final CountDownLatch allowCallbackExit = new CountDownLatch(1);
+        final AtomicBoolean acquireRejected = new AtomicBoolean(false);
+        final AtomicBoolean initRejected = new AtomicBoolean(false);
+        final AtomicBoolean shutWaitRejected = new AtomicBoolean(false);
+        final AtomicBoolean shutZeroFalse = new AtomicBoolean(false);
+        final AtomicReference<Throwable> workerErr = new AtomicReference<Throwable>();
+        final AtomicReference<Throwable> shutErr = new AtomicReference<Throwable>();
+        try {
+            final StubTerrainGl gl = new StubTerrainGl();
+            suite.setTerrainGl(gl);
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for terrainDriverLock deadlock test");
+            VesselChunkRenderDriver driver = suite.chunkRenderDriver();
+            uploadSingleQuadSection(driver, 0, 0, 0, 0, 1L);
+            suite.registerSubsystem("closing-signal", new LifecycleListener() {
+                @Override
+                public void onShutdown() {
+                    enteredClosing.countDown();
+                }
+            });
+
+            Thread worker = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        suite.withChunkRenderDriver(new Consumer<VesselChunkRenderDriver>() {
+                            @Override
+                            public void accept(VesselChunkRenderDriver d) {
+                                inCallback.countDown();
+                                try {
+                                    if (!allowCallbackExit.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                                        throw new AssertionError("timed out waiting for STATE_CLOSING");
+                                    }
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                }
+                                try {
+                                    suite.acquire(HostAbi.MC_1_21_1, false);
+                                } catch (IllegalStateException expected) {
+                                    acquireRejected.set(true);
+                                }
+                                try {
+                                    suite.initialize(HostAbi.MC_1_21_1, false);
+                                } catch (IllegalStateException expected) {
+                                    initRejected.set(true);
+                                }
+                                try {
+                                    suite.shutdown(TIMEOUT_MS);
+                                } catch (IllegalStateException expected) {
+                                    shutWaitRejected.set(true);
+                                }
+                                shutZeroFalse.set(!suite.shutdown(0L));
+                            }
+                        });
+                    } catch (Throwable t) {
+                        workerErr.set(t);
+                    }
+                }
+            }, "vessel-suite-td-cb");
+            worker.start();
+            check(inCallback.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), "worker entered withChunkRenderDriver");
+
+            final AtomicBoolean shutOk = new AtomicBoolean(false);
+            Thread closer = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        shutOk.set(suite.shutdown(TIMEOUT_MS));
+                    } catch (Throwable t) {
+                        shutErr.set(t);
+                    }
+                }
+            }, "vessel-suite-td-close");
+            closer.start();
+            check(enteredClosing.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), "closer entered STATE_CLOSING");
+            allowCallbackExit.countDown();
+
+            worker.join(TIMEOUT_MS);
+            closer.join(TIMEOUT_MS);
+            check(!worker.isAlive(), "worker exited without deadlock");
+            check(!closer.isAlive(), "closer finished without deadlock");
+            check(workerErr.get() == null, "worker threw no unexpected error: " + workerErr.get());
+            check(shutErr.get() == null, "closer threw no error: " + shutErr.get());
+            check(acquireRejected.get(), "acquire rejected while holding terrainDriverLock during STATE_CLOSING");
+            check(initRejected.get(), "initialize rejected while holding terrainDriverLock during STATE_CLOSING");
+            check(shutWaitRejected.get(), "blocking shutdown rejected while holding terrainDriverLock during STATE_CLOSING");
+            check(shutZeroFalse.get(), "non-blocking shutdown(0) returned false while holding terrainDriverLock");
+            check(shutOk.get(), "closer shutdown succeeded cleanly");
+            check(!suite.isInitialized(), "suite stopped after closer finished");
+            check(gl.buffers.isEmpty() && gl.vaos.isEmpty(), "terrain GL handles destroyed cleanly");
+        } finally {
+            allowCallbackExit.countDown();
+            suite.resetForTest();
+        }
+    }
+
+    private static void testTerrainGlExplicitUploadOwnerGuardAndShutdown() {
+        resetGlobals();
+        final VesselSuite suite = newTestSuite(1, "td-explicit-owner");
+        try {
+            final StubTerrainGl glA = new StubTerrainGl();
+            final StubTerrainGl glB = new StubTerrainGl();
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init with no attached TerrainGl");
+            check(suite.terrainGl() == null, "terrainGl starts null");
+            final VesselChunkRenderDriver driver = suite.chunkRenderDriver();
+            check(driver != null && driver.gl() == null, "driver.gl() starts null");
+
+            // Explicit upload on glA while driver.gl() remains null.
+            uploadSingleQuadSectionWithGl(driver, glA, 0, 0, 0, 0, 1L);
+            check(driver.gl() == null, "driver.gl() stays null after explicit upload");
+            check(!glA.buffers.isEmpty() && !glA.vaos.isEmpty(), "glA owns explicitly uploaded handles");
+
+            // Suite must reject binding glB while glA owns live handles, without touching glB.
+            expectThrows(IllegalStateException.class, "setTerrainGl(glB) rejected after explicit upload on glA", new Runnable() {
+                @Override
+                public void run() {
+                    suite.setTerrainGl(glB);
+                }
+            });
+            check(suite.terrainGl() == null && driver.gl() == null, "gl remained null after rejected glB bind");
+            checkEq(0, glB.totalCalls, "glB touched zero times on rejected bind");
+
+            // Binding the actual owner glA is permitted.
+            suite.setTerrainGl(glA);
+            check(suite.terrainGl() == glA && driver.gl() == glA, "binding actual owner glA allowed");
+            suite.setTerrainGl(null);
+
+            // Shutdown while still detached must delete handles on glA, never glB.
+            check(suite.shutdown(TIMEOUT_MS), "shutdown after explicit upload ok");
+            check(glA.buffers.isEmpty() && glA.vaos.isEmpty(), "shutdown freed all glA handles");
+            checkEq(0, glB.totalCalls, "shutdown touched glB zero times");
+
+            // Also verify direct shutdown after explicit upload (never calling setTerrainGl).
+            final StubTerrainGl glC = new StubTerrainGl();
+            final StubTerrainGl glD = new StubTerrainGl();
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "re-init for direct explicit-upload shutdown");
+            VesselChunkRenderDriver driver2 = suite.chunkRenderDriver();
+            uploadSingleQuadSectionWithGl(driver2, glC, 0, 1, 0, 1, 2L);
+            expectThrows(IllegalStateException.class, "setTerrainGl(glD) rejected after explicit upload on glC", new Runnable() {
+                @Override
+                public void run() {
+                    suite.setTerrainGl(glD);
+                }
+            });
+            check(suite.shutdown(TIMEOUT_MS), "direct shutdown after explicit glC upload ok");
+            check(glC.buffers.isEmpty() && glC.vaos.isEmpty(), "direct shutdown freed all glC handles");
+            checkEq(0, glD.totalCalls, "direct shutdown touched glD zero times");
+        } finally {
+            suite.resetForTest();
+        }
+    }
+
+    private static void testImmediateBatcherSinkIsolatedAcrossLifecycleRestart() throws Exception {
+        resetGlobals();
+        final VesselSuite suite = newTestSuite(1, "batch-sink-iso");
+        try {
+            final long key1 = RenderKey.pack(1, 1, 0, false, 0, 0);
+            final long key2 = RenderKey.pack(2, 1, 0, false, 0, 0);
+            final long key3 = RenderKey.pack(3, 1, 0, false, 0, 0);
+            final byte[] quad = new byte[64];
+
+            // 1. Two disjoint buckets: sink1 triggers shutdown(0) + re-init + sink2 during bucket 1.
+            //    Bucket 2 must still go to sink1 (never sink2), and batcher1 drains & clears proxy sink on exit.
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init lifecycle 1");
+            final List<Long> sink1Keys = new ArrayList<Long>();
+            final List<Long> sink2Keys = new ArrayList<Long>();
+            final BatchFlushSink sink2 = new BatchFlushSink() {
+                @Override
+                public void flush(long renderKey, ByteBuffer vertices, int vertexCount, int quadCount) {
+                    sink2Keys.add(Long.valueOf(renderKey));
+                }
+            };
+            final AtomicBoolean restarted = new AtomicBoolean(false);
+            final BatchFlushSink sink1 = new BatchFlushSink() {
+                @Override
+                public void flush(long renderKey, ByteBuffer vertices, int vertexCount, int quadCount) {
+                    sink1Keys.add(Long.valueOf(renderKey));
+                    if (restarted.compareAndSet(false, true)) {
+                        check(!suite.shutdown(0L), "shutdown(0) deferred while flushing bucket 1");
+                        check(suite.initialize(HostAbi.MC_26_1_2, false), "re-init lifecycle 2 inside bucket 1");
+                        suite.setImmediateBatchSink(sink2);
+                    }
+                }
+            };
+            suite.setImmediateBatchSink(sink1);
+            final VesselImmediateBatcher batcher1 = suite.immediateBatcher();
+            batcher1.begin(key1);
+            batcher1.emitQuad(quad, 0, quad.length, 0f, 0f, 5f, 5f);
+            batcher1.end();
+            batcher1.begin(key2);
+            batcher1.emitQuad(quad, 0, quad.length, 20f, 0f, 25f, 5f);
+            batcher1.end();
+
+            checkEq(2, suite.flushImmediateBatcher(), "both buckets flushed cleanly");
+            checkEq(2, sink1Keys.size(), "sink1 received both lifecycle-1 buckets");
+            checkEq(0, sink2Keys.size(), "sink2 received zero lifecycle-1 buckets");
+            check(batcher1.isDestroyed(), "batcher1 destroyed on flushImmediateBatcher exit");
+
+            // Lifecycle 1 proxy released its reference to sink1 once destroyed.
+            Field batcherSinkField = VesselImmediateBatcher.class.getDeclaredField("sink");
+            batcherSinkField.setAccessible(true);
+            Object proxy1 = batcherSinkField.get(batcher1);
+            Field proxySinkField = proxy1.getClass().getDeclaredField("sink");
+            proxySinkField.setAccessible(true);
+            check(proxySinkField.get(proxy1) == null, "destroyed batcher1 proxy cleared sink1 reference");
+
+            // Lifecycle 2 batcher uses a distinct proxy and delivers to sink2.
+            final VesselImmediateBatcher batcher2 = suite.immediateBatcher();
+            check(batcher2 != null && batcher2 != batcher1 && !batcher2.isDestroyed(), "fresh batcher2 alive");
+            Object proxy2 = batcherSinkField.get(batcher2);
+            check(proxy2 != proxy1, "lifecycle 2 uses a separate BatcherSinkProxy");
+            batcher2.begin(key3);
+            batcher2.emitQuad(quad, 0, quad.length, 0f, 0f, 5f, 5f);
+            batcher2.end();
+            checkEq(1, suite.flushImmediateBatcher(), "lifecycle 2 flushed 1 bucket");
+            checkEq(Collections.singletonList(Long.valueOf(key3)), sink2Keys, "sink2 received key3");
+            check(suite.shutdown(TIMEOUT_MS), "shutdown lifecycle 2 ok");
+            check(proxySinkField.get(proxy2) == null, "destroyed batcher2 proxy cleared sink2 reference");
+
+            // 2. Two disjoint buckets WITHOUT restart: bucket 2 still reaches sinkA without IllegalStateException.
+            suite.resetErrorsForTest();
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for no-restart 2-bucket flush");
+            final List<Long> sinkAKeys = new ArrayList<Long>();
+            final AtomicBoolean shutOnce = new AtomicBoolean(false);
+            suite.setImmediateBatchSink(new BatchFlushSink() {
+                @Override
+                public void flush(long renderKey, ByteBuffer vertices, int vertexCount, int quadCount) {
+                    sinkAKeys.add(Long.valueOf(renderKey));
+                    if (shutOnce.compareAndSet(false, true)) {
+                        check(!suite.shutdown(0L), "shutdown(0) deferred without restart");
+                    }
+                }
+            });
+            VesselImmediateBatcher batcher3 = suite.immediateBatcher();
+            batcher3.begin(key1);
+            batcher3.emitQuad(quad, 0, quad.length, 0f, 0f, 5f, 5f);
+            batcher3.end();
+            batcher3.begin(key2);
+            batcher3.emitQuad(quad, 0, quad.length, 20f, 0f, 25f, 5f);
+            batcher3.end();
+            checkEq(2, suite.flushImmediateBatcher(), "both buckets flushed without IllegalStateException");
+            checkEq(2, sinkAKeys.size(), "sinkA received both buckets before shutdown drain");
+            check(batcher3.isDestroyed(), "batcher3 destroyed on outer flush exit");
+            check(!suite.isInitialized(), "suite stayed stopped");
+        } finally {
+            suite.resetForTest();
+        }
+    }
     private static void testConstructorAndArgumentValidation() {
         expectThrows(IllegalArgumentException.class, "0 workers rejected", new Runnable() {
             @Override
