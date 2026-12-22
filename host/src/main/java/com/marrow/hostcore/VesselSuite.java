@@ -891,10 +891,9 @@ public final class VesselSuite implements AutoCloseable {
             if (!VesselConfigBridge.isMdiTerrainEnabled()) {
                 return false;
             }
-            VesselRuntime.HotLoopGateAdapter delegate = sectionCompileDelegate;
-            if (delegate == null) {
-                delegate = hotLoopGateDelegate;
-            }
+            VesselRuntime.HotLoopGateAdapter dedicated = sectionCompileDelegate;
+            boolean useDedicated = dedicated != null;
+            VesselRuntime.HotLoopGateAdapter delegate = useDedicated ? dedicated : hotLoopGateDelegate;
             if (delegate == null) {
                 return false;
             }
@@ -902,10 +901,24 @@ public final class VesselSuite implements AutoCloseable {
             if (pauseHook != null) {
                 pauseHook.run();
             }
-            TerrainGl attached = terrainGl;
             VesselChunkRenderDriver driver = chunkRenderDriver;
-            if (attached == null || driver == null || driver.gl() != attached || !driver.isEnabled()) {
-                return false;
+            if (useDedicated && driver == null) {
+                // Native MDI owns terrain without allocating the Java VesselChunkRenderDriver.
+                // Fail open while a shader pack owns the G-buffer or when a live bridge dispatcher
+                // is mounted without a HOOK_TERRAIN_DRAW subscriber.
+                if (MarrowBridge.gbufferListener != null
+                    || MarrowBridge.gbufferDrawListener != null) {
+                    return false;
+                }
+                if (MarrowBridge.dispatcher != null
+                    && (MarrowBridge.activeHooksMask & HostAbi.HOOK_TERRAIN_DRAW) == 0L) {
+                    return false;
+                }
+            } else {
+                TerrainGl attached = terrainGl;
+                if (attached == null || driver == null || driver.gl() != attached || !driver.isEnabled()) {
+                    return false;
+                }
             }
             if (state != STATE_RUNNING || hotLoopGateAdapter != this) {
                 return false;
@@ -2628,10 +2641,15 @@ public final class VesselSuite implements AutoCloseable {
      * {@link #hotLoopGateDelegate()} or displacing the direct {@link ServerTickBridge} fallback.
      *
      * <p>When non-null, {@code vetoSectionCompile} consults this delegate instead of
-     * {@link #hotLoopGateDelegate()} while keeping all suite, MDI terrain, {@link TerrainGl}, and
-     * enabled {@link VesselChunkRenderDriver} preconditions intact. All other hot-loop callbacks
-     * ignore this slot and continue routing through {@link #hotLoopGateDelegate()} or their direct
-     * bridge fallbacks.
+     * {@link #hotLoopGateDelegate()} while keeping suite running and MDI terrain preconditions
+     * intact without lazily allocating {@link VesselChunkRenderDriver}. When no Java
+     * {@link VesselChunkRenderDriver} has been created, native MDI ownership is permitted without
+     * requiring a Java {@link TerrainGl} backend (failing open while a shader pack owns the
+     * G-buffer or while a live {@link MarrowBridge#dispatcher} lacks
+     * {@link HostAbi#HOOK_TERRAIN_DRAW}). Once a Java {@link VesselChunkRenderDriver} exists, it
+     * must remain enabled and bound to the suite's attached {@link TerrainGl}. All other hot-loop
+     * callbacks ignore this slot and continue routing through {@link #hotLoopGateDelegate()} or
+     * their direct bridge fallbacks.
      *
      * <p>Cleared automatically on shutdown, published startup rollback, and {@link #resetForTest()}
      * without closing the caller-owned delegate. Attaching a non-null delegate while shutdown is in

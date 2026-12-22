@@ -35,18 +35,23 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.AbstractMap;
 import java.util.Collections;
+import java.util.ConcurrentModificationException;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -124,6 +129,7 @@ public final class VesselSuiteTest {
             testAllEngineSettersClearedWithoutClosingCallerBridges();
             testAttachAllIfReadyRejectsClosingAndRestartedSuite();
             testSectionCompileDelegateSlotIsolationAndLifecycle();
+            testNativeMdiSectionCompileDelegateLevelChunkBlockEntities();
             testRetiredHotLoopAdapterCannotVetoWithNextRunDriver();
             testConstructorAndArgumentValidation();
         } finally {
@@ -8098,8 +8104,9 @@ public final class VesselSuiteTest {
     private static void testSectionCompileDelegateSlotIsolationAndLifecycle() throws Exception {
         resetGlobals();
 
-        // 1. Precondition check on uncreated chunkRenderDriver: sectionCompileDelegate is not
-        //    invoked and vetoSectionCompile does not lazily allocate the driver.
+        // 1. Native MDI path without chunkRenderDriver: sectionCompileDelegate succeeds both with
+        //    and without TerrainGl and never lazily allocates chunkRenderDriver, while failing open
+        //    for null task, mdi=false, active shaders, or a live dispatcher lacking HOOK_TERRAIN_DRAW.
         {
             final VesselSuite suite = newTestSuite(1, "scd-nodrv");
             final AtomicInteger vetoCalls = new AtomicInteger();
@@ -8110,21 +8117,56 @@ public final class VesselSuiteTest {
                     return true;
                 }
             };
+            MarrowBridge.GbufferListener savedGb = MarrowBridge.gbufferListener;
+            MarrowBridge.GbufferListener savedGbDraw = MarrowBridge.gbufferDrawListener;
+            MarrowBridge.Dispatcher savedDisp = MarrowBridge.dispatcher;
+            long savedMask = MarrowBridge.activeHooksMask;
             try {
+                MarrowBridge.gbufferListener = null;
+                MarrowBridge.gbufferDrawListener = null;
+                MarrowBridge.dispatcher = null;
+                MarrowBridge.activeHooksMask = 0L;
                 check(suite.initialize(HostAbi.MC_1_21_1, false), "scd-nodrv init");
                 check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_BALANCED),
                     "scd-nodrv balanced profile");
                 check(suite.applyConfig(VesselConfigBridge.KEY_MDI_TERRAIN, "true"), "scd-nodrv mdi=true");
-                suite.setTerrainGl(new StubTerrainGl());
                 suite.setSectionCompileDelegate(scDelegate);
+                check(VesselRuntime.vetoSectionCompile(new Object()),
+                    "scd-nodrv vetoSectionCompile succeeds without driver or TerrainGl");
+                suite.setTerrainGl(new StubTerrainGl());
+                check(VesselRuntime.vetoSectionCompile(new Object()),
+                    "scd-nodrv vetoSectionCompile succeeds with TerrainGl and no driver");
+                checkEq(Integer.valueOf(2), Integer.valueOf(vetoCalls.get()),
+                    "scd-nodrv invoked sectionCompileDelegate twice");
+                check(!VesselRuntime.vetoSectionCompile(null), "scd-nodrv null task fails open");
+                check(suite.applyConfig(VesselConfigBridge.KEY_MDI_TERRAIN, "false"), "scd-nodrv mdi=false");
+                check(!VesselRuntime.vetoSectionCompile(new Object()), "scd-nodrv mdi=false fails open");
+                check(suite.applyConfig(VesselConfigBridge.KEY_MDI_TERRAIN, "true"), "scd-nodrv mdi=true restore");
+                MarrowBridge.gbufferListener = new MarrowBridge.GbufferListener() {};
                 check(!VesselRuntime.vetoSectionCompile(new Object()),
-                    "scd-nodrv vetoSectionCompile returns false before driver allocation");
-                checkEq(Integer.valueOf(0), Integer.valueOf(vetoCalls.get()),
-                    "scd-nodrv skips sectionCompileDelegate before driver allocation");
+                    "scd-nodrv active gbufferListener fails open");
+                MarrowBridge.gbufferListener = null;
+                MarrowBridge.gbufferDrawListener = new MarrowBridge.GbufferListener() {};
+                check(!VesselRuntime.vetoSectionCompile(new Object()),
+                    "scd-nodrv active gbufferDrawListener fails open");
+                MarrowBridge.gbufferDrawListener = null;
+                MarrowBridge.dispatcher = newNoopBridgeDispatcher();
+                MarrowBridge.activeHooksMask = 0L;
+                check(!VesselRuntime.vetoSectionCompile(new Object()),
+                    "scd-nodrv live dispatcher without HOOK_TERRAIN_DRAW fails open");
+                MarrowBridge.activeHooksMask = HostAbi.HOOK_TERRAIN_DRAW;
+                check(VesselRuntime.vetoSectionCompile(new Object()),
+                    "scd-nodrv live dispatcher with HOOK_TERRAIN_DRAW succeeds");
+                checkEq(Integer.valueOf(3), Integer.valueOf(vetoCalls.get()),
+                    "scd-nodrv skipped delegate on all native-MDI precondition failures");
                 Map<String, Object> json = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
                 check(json.get("chunk_render_driver") == null,
                     "scd-nodrv vetoSectionCompile does not lazily allocate chunkRenderDriver");
             } finally {
+                MarrowBridge.gbufferListener = savedGb;
+                MarrowBridge.gbufferDrawListener = savedGbDraw;
+                MarrowBridge.dispatcher = savedDisp;
+                MarrowBridge.activeHooksMask = savedMask;
                 suite.resetForTest();
             }
         }
@@ -8775,6 +8817,545 @@ public final class VesselSuiteTest {
                 suite.afterVetoDelegateReadHookForTest = null;
                 suite.resetForTest();
             }
+        }
+    }
+
+    private static MarrowBridge.Dispatcher newNoopBridgeDispatcher() {
+        return (MarrowBridge.Dispatcher) java.lang.reflect.Proxy.newProxyInstance(
+            MarrowBridge.Dispatcher.class.getClassLoader(),
+            new Class<?>[] { MarrowBridge.Dispatcher.class },
+            new java.lang.reflect.InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, java.lang.reflect.Method method, Object[] args) {
+                    Class<?> rt = method.getReturnType();
+                    if (rt == boolean.class) {
+                        return Boolean.FALSE;
+                    }
+                    if (rt == int.class) {
+                        return Integer.valueOf(0);
+                    }
+                    if (rt == long.class) {
+                        return Long.valueOf(0L);
+                    }
+                    if (rt == float.class) {
+                        return Float.valueOf(0.0f);
+                    }
+                    if (rt == double.class) {
+                        return Double.valueOf(0.0);
+                    }
+                    return null;
+                }
+            }
+        );
+    }
+
+    // Synthetic 1.21.1 and 26.1.2 fakes for LevelChunk block-entity discovery in VesselSectionCompileDelegate.
+    private static final class NmdiBlockPos {
+        private final long packed;
+
+        NmdiBlockPos(int x, int y, int z) {
+            this.packed = (((long) x & 0x3FFFFFFL) << 38)
+                | (((long) z & 0x3FFFFFFL) << 12)
+                | ((long) y & 0xFFFL);
+        }
+
+        @SuppressWarnings("unused")
+        public long p() {
+            return packed;
+        }
+    }
+
+    private interface NmdiLevelAccessor {
+        NmdiChunkSource cs();
+    }
+
+    private static final class NmdiLevelChunk {
+        Map<NmdiBlockPos, Object> blockEntities = new LinkedHashMap<NmdiBlockPos, Object>();
+
+        @SuppressWarnings("unused")
+        public Map<NmdiBlockPos, Object> be() {
+            return blockEntities;
+        }
+    }
+
+    private static final class NmdiChunkSource {
+        final Map<Long, NmdiLevelChunk> chunks = new HashMap<Long, NmdiLevelChunk>();
+
+        void put(int cx, int cz, NmdiLevelChunk chunk) {
+            chunks.put(Long.valueOf((((long) cx) << 32) | (cz & 0xFFFFFFFFL)), chunk);
+        }
+
+        @SuppressWarnings("unused")
+        public NmdiLevelChunk cn(int cx, int cz) {
+            return chunks.get(Long.valueOf((((long) cx) << 32) | (cz & 0xFFFFFFFFL)));
+        }
+    }
+
+    private static final class NmdiClientLevel implements NmdiLevelAccessor {
+        final NmdiChunkSource source = new NmdiChunkSource();
+
+        @Override
+        public NmdiChunkSource cs() {
+            return source;
+        }
+    }
+
+    private static final class NmdiVis {
+        boolean allVisible;
+
+        NmdiVis() {}
+
+        NmdiVis(boolean allVisible) {
+            this.allVisible = allVisible;
+        }
+
+        @SuppressWarnings("unused")
+        public void sa(boolean v) {
+            this.allVisible = v;
+        }
+    }
+
+    private static class Nmdi21Compiled {
+        public static final Nmdi21Compiled U = new Nmdi21Compiled() {};
+        @SuppressWarnings("unused")
+        public static final Nmdi21Compiled E = new Nmdi21Compiled() {};
+        final List<Object> be = new ArrayList<Object>();
+        NmdiVis vs = new NmdiVis(false);
+
+        Nmdi21Compiled() {}
+    }
+
+    private static final class Nmdi21LevelRenderer {
+        final List<Nmdi21RenderSection> recent = new ArrayList<Nmdi21RenderSection>();
+
+        @SuppressWarnings("unused")
+        void arc(Nmdi21RenderSection s) {
+            recent.add(s);
+        }
+    }
+
+    private static final class Nmdi21Minecraft {
+        static volatile Nmdi21Minecraft instance;
+        NmdiClientLevel lvl;
+        Nmdi21LevelRenderer lr;
+
+        @SuppressWarnings("unused")
+        public static Nmdi21Minecraft gi() {
+            return instance;
+        }
+    }
+
+    private static final class Nmdi21Dispatcher {
+        final Nmdi21LevelRenderer lr = new Nmdi21LevelRenderer();
+    }
+
+    private static final class Nmdi21RenderSection {
+        final AtomicReference<Nmdi21Compiled> c = new AtomicReference<Nmdi21Compiled>(Nmdi21Compiled.U);
+        final Nmdi21Dispatcher d;
+        final NmdiBlockPos origin;
+        boolean dirty = true;
+
+        Nmdi21RenderSection(Nmdi21Dispatcher d, int sx, int sy, int sz) {
+            this.d = d;
+            this.origin = new NmdiBlockPos(sx << 4, sy << 4, sz << 4);
+        }
+
+        @SuppressWarnings("unused")
+        public NmdiBlockPos go() {
+            return origin;
+        }
+
+        @SuppressWarnings("unused")
+        public boolean id() {
+            return dirty;
+        }
+    }
+
+    private abstract static class Nmdi21CompileTask {
+        @SuppressWarnings("unused")
+        final AtomicBoolean b = new AtomicBoolean();
+    }
+
+    private static final class Nmdi21RebuildTask extends Nmdi21CompileTask {
+        Object r;
+        @SuppressWarnings("unused")
+        final Nmdi21RenderSection e;
+
+        Nmdi21RebuildTask(Nmdi21RenderSection e, Object r) {
+            this.e = e;
+            this.r = r;
+        }
+    }
+
+    private static final class Nmdi21ResortTask extends Nmdi21CompileTask {}
+
+    private interface Nmdi26Mesh {
+        default List<Object> getRenderableBlockEntities() {
+            return Collections.emptyList();
+        }
+    }
+
+    private static final class Nmdi26Pov {
+        Nmdi26Pov() {}
+    }
+
+    private static final class Nmdi26Results {
+        final List<Object> blockEntities = new ArrayList<Object>();
+        NmdiVis visibilitySet = new NmdiVis(false);
+
+        Nmdi26Results() {}
+    }
+
+    private static final class Nmdi26CompiledMesh implements Nmdi26Mesh {
+        public static final Nmdi26Mesh UNCOMPILED = new Nmdi26Mesh() {};
+        @SuppressWarnings("unused")
+        public static final Nmdi26Mesh EMPTY = new Nmdi26Mesh() {};
+        final List<Object> be;
+        @SuppressWarnings("unused")
+        final NmdiVis visibilitySet;
+
+        Nmdi26CompiledMesh(Nmdi26Pov pov, Nmdi26Results results) {
+            this.be = results.blockEntities;
+            this.visibilitySet = results.visibilitySet;
+        }
+
+        @Override
+        public List<Object> getRenderableBlockEntities() {
+            return be;
+        }
+    }
+
+    private static final class Nmdi26LevelRenderer {
+        final List<Nmdi26RenderSection> recent = new ArrayList<Nmdi26RenderSection>();
+
+        @SuppressWarnings("unused")
+        void addRecentlyCompiledSection(Nmdi26RenderSection s) {
+            recent.add(s);
+        }
+    }
+
+    private static final class Nmdi26Minecraft {
+        static volatile Nmdi26Minecraft instance;
+        NmdiClientLevel level;
+        Nmdi26LevelRenderer levelRenderer;
+
+        @SuppressWarnings("unused")
+        public static Nmdi26Minecraft getInstance() {
+            return instance;
+        }
+    }
+
+    private static final class Nmdi26Dispatcher {
+        final ReentrantLock copyLock = new ReentrantLock();
+        final Nmdi26LevelRenderer renderer = new Nmdi26LevelRenderer();
+    }
+
+    private static final class Nmdi26RenderSection {
+        final AtomicReference<Nmdi26Mesh> sectionMesh =
+            new AtomicReference<Nmdi26Mesh>(Nmdi26CompiledMesh.UNCOMPILED);
+        final Nmdi26Dispatcher this$0;
+        final long sectionNode;
+        boolean dirty = true;
+        final List<Nmdi26Mesh> released = new ArrayList<Nmdi26Mesh>();
+
+        Nmdi26RenderSection(Nmdi26Dispatcher d, int sx, int sy, int sz) {
+            this.this$0 = d;
+            this.sectionNode = VesselSectionCompileDelegate.packSectionNode(sx, sy, sz);
+        }
+
+        @SuppressWarnings("unused")
+        public long getSectionNode() {
+            return sectionNode;
+        }
+
+        @SuppressWarnings("unused")
+        public boolean isDirty() {
+            return dirty;
+        }
+
+        @SuppressWarnings("unused")
+        void releaseSectionMesh(Nmdi26Mesh prev) {
+            released.add(prev);
+        }
+    }
+
+    private abstract static class Nmdi26CompileTask {
+        @SuppressWarnings("unused")
+        final AtomicBoolean isCancelled = new AtomicBoolean();
+        final AtomicBoolean isCompleted = new AtomicBoolean();
+        @SuppressWarnings("unused")
+        final Nmdi26RenderSection this$1;
+
+        Nmdi26CompileTask(Nmdi26RenderSection s) {
+            this.this$1 = s;
+        }
+    }
+
+    private static final class Nmdi26RebuildTask extends Nmdi26CompileTask {
+        Nmdi26RebuildTask(Nmdi26RenderSection s) {
+            super(s);
+        }
+    }
+
+    private static final class Nmdi26ResortTask extends Nmdi26CompileTask {
+        Nmdi26ResortTask(Nmdi26RenderSection s) {
+            super(s);
+        }
+    }
+
+    private static String iname(Class<?> c) {
+        return c.getName().replace('.', '/');
+    }
+
+    private static String idesc(Class<?> c) {
+        return "L" + iname(c) + ";";
+    }
+
+    private static void testNativeMdiSectionCompileDelegateLevelChunkBlockEntities() throws Exception {
+        resetGlobals();
+        final ClassLoader cl = VesselSuiteTest.class.getClassLoader();
+        final VesselSuite suite = newTestSuite(1, "nmdi-v5");
+        final MarrowBridge.GbufferListener savedGb = MarrowBridge.gbufferListener;
+        final MarrowBridge.GbufferListener savedGbDraw = MarrowBridge.gbufferDrawListener;
+        final MarrowBridge.Dispatcher savedDisp = MarrowBridge.dispatcher;
+        final long savedMask = MarrowBridge.activeHooksMask;
+        final String pSrd = "net/minecraft/client/renderer/chunk/SectionRenderDispatcher";
+        final String pCs = pSrd + "$CompiledSection";
+        final String pRs = pSrd + "$RenderSection";
+        final String pCt = pRs + "$CompileTask";
+        final String pRb = pRs + "$RebuildTask";
+        final String pRt = pRs + "$ResortTransparencyTask";
+        final String pVis = "net/minecraft/client/renderer/chunk/VisibilitySet";
+        final String pLr = "net/minecraft/client/renderer/LevelRenderer";
+        final String pBp = "net/minecraft/core/BlockPos";
+        final String pMc = "net/minecraft/client/Minecraft";
+        final String pCl = "net/minecraft/client/multiplayer/ClientLevel";
+        final String pLa = "net/minecraft/world/level/LevelAccessor";
+        final String pChs = "net/minecraft/world/level/chunk/ChunkSource";
+        final String pLc = "net/minecraft/world/level/chunk/LevelChunk";
+        final String pSm = "net/minecraft/client/renderer/chunk/SectionMesh";
+        final String pCsm = "net/minecraft/client/renderer/chunk/CompiledSectionMesh";
+        final String pRes = "net/minecraft/client/renderer/chunk/SectionCompiler$Results";
+        final String pPov = "net/minecraft/client/renderer/chunk/TranslucencyPointOfView";
+        VesselSectionCompileDelegate del21 = null;
+        VesselSectionCompileDelegate del26 = null;
+        try {
+            MarrowBridge.gbufferListener = null;
+            MarrowBridge.gbufferDrawListener = null;
+            MarrowBridge.dispatcher = newNoopBridgeDispatcher();
+            MarrowBridge.activeHooksMask = HostAbi.HOOK_TERRAIN_DRAW;
+
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "nmdi init");
+            Properties perf = new Properties();
+            perf.setProperty(VesselConfigBridge.PROP_PERF_ENABLED, "true");
+            check(VesselConfigBridge.applyProperties(perf, null) >= 1, "nmdi apply perf.enabled=true");
+            check(VesselConfigBridge.isMdiTerrainEnabled(), "nmdi perf.enabled=true turns on mdiTerrain");
+
+            // --- 1.21.1 COMPILED_SECTION with built-in LevelChunk block-entity reader ---
+            SymbolTable sym21 = VesselLightSimTest.buildSyntheticSymbolTable(SymbolTable.MC_1_21_1, new String[][] {
+                { "C\t" + pSrd, iname(Nmdi21Dispatcher.class), "" },
+                { "C\t" + pCs, iname(Nmdi21Compiled.class), "" },
+                { "C\t" + pRs, iname(Nmdi21RenderSection.class), "" },
+                { "C\t" + pCt, iname(Nmdi21CompileTask.class), "" },
+                { "C\t" + pRb, iname(Nmdi21RebuildTask.class), "" },
+                { "C\t" + pRt, iname(Nmdi21ResortTask.class), "" },
+                { "C\t" + pVis, iname(NmdiVis.class), "" },
+                { "C\t" + pLr, iname(Nmdi21LevelRenderer.class), "" },
+                { "C\t" + pBp, iname(NmdiBlockPos.class), "" },
+                { "C\t" + pMc, iname(Nmdi21Minecraft.class), "" },
+                { "C\t" + pCl, iname(NmdiClientLevel.class), "" },
+                { "C\t" + pLa, iname(NmdiLevelAccessor.class), "" },
+                { "C\t" + pChs, iname(NmdiChunkSource.class), "" },
+                { "C\t" + pLc, iname(NmdiLevelChunk.class), "" },
+                { "F\t" + pCt + "\tisCancelled", "b", "Ljava/util/concurrent/atomic/AtomicBoolean;" },
+                { "F\t" + pRb + "\tthis$1", "e", idesc(Nmdi21RenderSection.class) },
+                { "F\t" + pRb + "\tregion", "r", "Ljava/lang/Object;" },
+                { "F\t" + pRs + "\tthis$0", "d", idesc(Nmdi21Dispatcher.class) },
+                { "F\t" + pRs + "\tcompiled", "c", "Ljava/util/concurrent/atomic/AtomicReference;" },
+                { "F\t" + pSrd + "\trenderer", "lr", idesc(Nmdi21LevelRenderer.class) },
+                { "F\t" + pCs + "\tUNCOMPILED", "U", idesc(Nmdi21Compiled.class) },
+                { "F\t" + pCs + "\tEMPTY", "E", idesc(Nmdi21Compiled.class) },
+                { "F\t" + pCs + "\trenderableBlockEntities", "be", "Ljava/util/List;" },
+                { "F\t" + pCs + "\tvisibilitySet", "vs", idesc(NmdiVis.class) },
+                { "F\t" + pMc + "\tlevel", "lvl", idesc(NmdiClientLevel.class) },
+                { "F\t" + pMc + "\tlevelRenderer", "lr", idesc(Nmdi21LevelRenderer.class) },
+                { "M\t" + pRs + "\tgetOrigin\t()L" + pBp + ";", "go", "()" + idesc(NmdiBlockPos.class) },
+                { "M\t" + pRs + "\tisDirty\t()Z", "id", "()Z" },
+                { "M\t" + pBp + "\tasLong\t()J", "p", "()J" },
+                { "M\t" + pVis + "\tsetAll\t(Z)V", "sa", "(Z)V" },
+                { "M\t" + pLr + "\taddRecentlyCompiledSection\t(L" + pRs + ";)V", "arc", "(" + idesc(Nmdi21RenderSection.class) + ")V" },
+                { "M\t" + pMc + "\tgetInstance\t()L" + pMc + ";", "gi", "()" + idesc(Nmdi21Minecraft.class) },
+                { "M\t" + pLa + "\tgetChunkSource\t()L" + pChs + ";", "cs", "()" + idesc(NmdiChunkSource.class) },
+                { "M\t" + pChs + "\tgetChunkNow\t(II)L" + pLc + ";", "cn", "(II)" + idesc(NmdiLevelChunk.class) },
+                { "M\t" + pLc + "\tgetBlockEntities\t()Ljava/util/Map;", "be", "()Ljava/util/Map;" },
+            });
+            del21 = VesselSectionCompileDelegate.bind(
+                sym21, cl, VesselConfigBridge::isMdiTerrainEnabled,
+                (sx, sy, sz) -> !(sx == 9 && sz == 9), null, null);
+            check(del21.isBound(), "nmdi21 bound");
+            check(del21.hasLevelChunkMetadataReader(), "nmdi21 LevelChunk reader bound");
+            suite.setSectionCompileDelegate(del21);
+
+            Nmdi21Dispatcher disp21 = new Nmdi21Dispatcher();
+            NmdiClientLevel lvl21 = new NmdiClientLevel();
+            NmdiLevelChunk chunk21 = new NmdiLevelChunk();
+            chunk21.blockEntities.put(new NmdiBlockPos(18, 65, -15), "chest");
+            chunk21.blockEntities.put(new NmdiBlockPos(19, 70, -1), "sign");
+            chunk21.blockEntities.put(new NmdiBlockPos(18, 80, -15), "upper-beacon");
+            lvl21.source.put(1, -1, chunk21);
+            Nmdi21Minecraft mc21 = new Nmdi21Minecraft();
+            mc21.lvl = lvl21;
+            mc21.lr = disp21.lr;
+            Nmdi21Minecraft.instance = mc21;
+
+            Nmdi21RenderSection sec21 = new Nmdi21RenderSection(disp21, 1, 4, -1);
+            Nmdi21RebuildTask task21 = new Nmdi21RebuildTask(sec21, new Object());
+            check(VesselRuntime.vetoSectionCompile(task21), "nmdi21 vetoes uncompiled section without driver");
+            checkEq(Arrays.asList("chest", "sign"), sec21.c.get().be, "nmdi21 preserves matching section BEs");
+            check(sec21.c.get().vs.allVisible, "nmdi21 installs open VisibilitySet");
+            check(task21.r == null, "nmdi21 clears RebuildTask.region");
+            checkEq(Integer.valueOf(1), Integer.valueOf(disp21.lr.recent.size()), "nmdi21 notified LevelRenderer");
+
+            // Dirty section with stale closed VisibilitySet gets refreshed BEs and open VisibilitySet.
+            Nmdi21Compiled closedPrev = new Nmdi21Compiled();
+            closedPrev.be.add("stale-chest");
+            closedPrev.vs = new NmdiVis(false);
+            sec21.c.set(closedPrev);
+            sec21.dirty = true;
+            chunk21.blockEntities.clear();
+            chunk21.blockEntities.put(new NmdiBlockPos(16, 64, -16), "machine");
+            check(VesselRuntime.vetoSectionCompile(new Nmdi21RebuildTask(sec21, new Object())),
+                "nmdi21 vetoes dirty section with updated BE");
+            checkEq(Collections.singletonList("machine"), sec21.c.get().be, "nmdi21 refreshed dirty BEs");
+            check(sec21.c.get().vs.allVisible, "nmdi21 replaced closed VisibilitySet with open");
+
+            // Empty chunk BE map clears stale BEs.
+            sec21.dirty = true;
+            chunk21.blockEntities.clear();
+            check(VesselRuntime.vetoSectionCompile(new Nmdi21RebuildTask(sec21, new Object())),
+                "nmdi21 vetoes dirty section with empty BE map");
+            check(sec21.c.get().be.isEmpty(), "nmdi21 cleared stale BEs");
+            check(sec21.c.get().vs.allVisible, "nmdi21 empty BE keeps open VisibilitySet");
+
+            // Unloaded chunk, mismatched renderer, CME, ResortTransparencyTask, and non-owned fail open.
+            Nmdi21RenderSection unloaded21 = new Nmdi21RenderSection(disp21, 5, 4, 5);
+            check(!VesselRuntime.vetoSectionCompile(new Nmdi21RebuildTask(unloaded21, new Object())),
+                "nmdi21 unloaded chunk fails open");
+            check(unloaded21.c.get() == Nmdi21Compiled.U, "nmdi21 unloaded chunk untouched");
+
+            mc21.lr = new Nmdi21LevelRenderer();
+            sec21.dirty = true;
+            Nmdi21Compiled beforeMismatch = sec21.c.get();
+            check(!VesselRuntime.vetoSectionCompile(new Nmdi21RebuildTask(sec21, new Object())),
+                "nmdi21 mismatched LevelRenderer fails open");
+            check(sec21.c.get() == beforeMismatch, "nmdi21 mismatched renderer untouched");
+            mc21.lr = disp21.lr;
+
+            chunk21.blockEntities = new AbstractMap<NmdiBlockPos, Object>() {
+                @Override
+                public boolean isEmpty() {
+                    return false;
+                }
+                @Override
+                public Set<Entry<NmdiBlockPos, Object>> entrySet() {
+                    throw new ConcurrentModificationException("concurrent-be");
+                }
+            };
+            sec21.dirty = true;
+            check(!VesselRuntime.vetoSectionCompile(new Nmdi21RebuildTask(sec21, new Object())),
+                "nmdi21 CME during BE read fails open");
+            checkEq(Long.valueOf(0L), Long.valueOf(del21.errorPassThroughCount()), "nmdi21 CME not an error");
+
+            check(!VesselRuntime.vetoSectionCompile(new Nmdi21ResortTask()), "nmdi21 resort fails open");
+            checkEq(Long.valueOf(1L), Long.valueOf(del21.resortPassThroughCount()), "nmdi21 resort counted");
+            Nmdi21RenderSection unowned21 = new Nmdi21RenderSection(disp21, 9, 4, 9);
+            check(!VesselRuntime.vetoSectionCompile(new Nmdi21RebuildTask(unowned21, new Object())),
+                "nmdi21 non-owned section fails open");
+
+            // --- 26.1.2 SECTION_MESH with built-in LevelChunk block-entity reader ---
+            SymbolTable sym26 = VesselLightSimTest.buildSyntheticSymbolTable(SymbolTable.MC_26_1_2, new String[][] {
+                { "C\t" + pSrd, iname(Nmdi26Dispatcher.class), "" },
+                { "C\t" + pRs, iname(Nmdi26RenderSection.class), "" },
+                { "C\t" + pCt, iname(Nmdi26CompileTask.class), "" },
+                { "C\t" + pRb, iname(Nmdi26RebuildTask.class), "" },
+                { "C\t" + pRt, iname(Nmdi26ResortTask.class), "" },
+                { "C\t" + pSm, iname(Nmdi26Mesh.class), "" },
+                { "C\t" + pCsm, iname(Nmdi26CompiledMesh.class), "" },
+                { "C\t" + pRes, iname(Nmdi26Results.class), "" },
+                { "C\t" + pPov, iname(Nmdi26Pov.class), "" },
+                { "C\t" + pVis, iname(NmdiVis.class), "" },
+                { "C\t" + pLr, iname(Nmdi26LevelRenderer.class), "" },
+                { "C\t" + pBp, iname(NmdiBlockPos.class), "" },
+                { "C\t" + pMc, iname(Nmdi26Minecraft.class), "" },
+                { "C\t" + pCl, iname(NmdiClientLevel.class), "" },
+                { "C\t" + pLa, iname(NmdiLevelAccessor.class), "" },
+                { "C\t" + pChs, iname(NmdiChunkSource.class), "" },
+                { "C\t" + pLc, iname(NmdiLevelChunk.class), "" },
+                { "M\t" + pBp + "\tasLong\t()J", "p", "()J" },
+                { "M\t" + pVis + "\tsetAll\t(Z)V", "sa", "(Z)V" },
+                { "M\t" + pLr + "\taddRecentlyCompiledSection\t(L" + pRs + ";)V",
+                    "addRecentlyCompiledSection", "(" + idesc(Nmdi26RenderSection.class) + ")V" },
+                { "M\t" + pRs + "\treleaseSectionMesh\t(L" + pSm + ";)V",
+                    "releaseSectionMesh", "(" + idesc(Nmdi26Mesh.class) + ")V" },
+                { "M\t" + pMc + "\tgetInstance\t()L" + pMc + ";",
+                    "getInstance", "()" + idesc(Nmdi26Minecraft.class) },
+                { "M\t" + pLa + "\tgetChunkSource\t()L" + pChs + ";", "cs", "()" + idesc(NmdiChunkSource.class) },
+                { "M\t" + pChs + "\tgetChunkNow\t(II)L" + pLc + ";", "cn", "(II)" + idesc(NmdiLevelChunk.class) },
+                { "M\t" + pLc + "\tgetBlockEntities\t()Ljava/util/Map;", "be", "()Ljava/util/Map;" },
+            });
+            del26 = VesselSectionCompileDelegate.bind(
+                sym26, cl, VesselConfigBridge::isMdiTerrainEnabled, null, null, null);
+            check(del26.isBound(), "nmdi26 bound");
+            check(del26.hasLevelChunkMetadataReader(), "nmdi26 LevelChunk reader bound");
+            suite.setSectionCompileDelegate(del26);
+
+            Nmdi26Dispatcher disp26 = new Nmdi26Dispatcher();
+            NmdiClientLevel lvl26 = new NmdiClientLevel();
+            NmdiLevelChunk chunk26 = new NmdiLevelChunk();
+            chunk26.blockEntities.put(new NmdiBlockPos(-30, -10, 35), "sign-26");
+            chunk26.blockEntities.put(new NmdiBlockPos(-30, 0, 35), "other-y-26");
+            lvl26.source.put(-2, 2, chunk26);
+            Nmdi26Minecraft mc26 = new Nmdi26Minecraft();
+            mc26.level = lvl26;
+            mc26.levelRenderer = disp26.renderer;
+            Nmdi26Minecraft.instance = mc26;
+
+            Nmdi26RenderSection sec26 = new Nmdi26RenderSection(disp26, -2, -1, 2);
+            Nmdi26RebuildTask task26 = new Nmdi26RebuildTask(sec26);
+            check(VesselRuntime.vetoSectionCompile(task26), "nmdi26 vetoes uncompiled section without driver");
+            check(task26.isCompleted.get(), "nmdi26 marks task completed");
+            checkEq(Collections.singletonList("sign-26"), sec26.sectionMesh.get().getRenderableBlockEntities(),
+                "nmdi26 preserves matching section BE");
+            check(((Nmdi26CompiledMesh) sec26.sectionMesh.get()).visibilitySet.allVisible,
+                "nmdi26 installs open VisibilitySet");
+            Nmdi26Mesh prevMesh26 = sec26.sectionMesh.get();
+            sec26.dirty = true;
+            chunk26.blockEntities.clear();
+            chunk26.blockEntities.put(new NmdiBlockPos(-31, -1, 32), "chest-26");
+            check(VesselRuntime.vetoSectionCompile(new Nmdi26RebuildTask(sec26)),
+                "nmdi26 vetoes dirty section with updated BE");
+            checkEq(Collections.singletonList("chest-26"), sec26.sectionMesh.get().getRenderableBlockEntities(),
+                "nmdi26 refreshed dirty BE");
+            check(sec26.released.contains(prevMesh26), "nmdi26 released displaced mesh");
+            check(!VesselRuntime.vetoSectionCompile(new Nmdi26ResortTask(sec26)), "nmdi26 resort fails open");
+
+            // Confirm chunkRenderDriver was never lazily allocated.
+            Map<String, Object> json = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            check(json.get("chunk_render_driver") == null, "nmdi never allocated chunkRenderDriver");
+        } finally {
+            Nmdi21Minecraft.instance = null;
+            Nmdi26Minecraft.instance = null;
+            if (del21 != null) {
+                del21.close();
+            }
+            if (del26 != null) {
+                del26.close();
+            }
+            MarrowBridge.gbufferListener = savedGb;
+            MarrowBridge.gbufferDrawListener = savedGbDraw;
+            MarrowBridge.dispatcher = savedDisp;
+            MarrowBridge.activeHooksMask = savedMask;
+            suite.resetForTest();
         }
     }
 

@@ -580,11 +580,11 @@ public final class VesselConfigBridgeTest {
         check(!VesselPatchHooks.isFeatureEnabled(VesselPatchHooks.MASK_CAVE_GRAPH), "Arm C caveGraph off");
         check(!VesselPatchHooks.isFeatureEnabled(VesselPatchHooks.MASK_FRAME_PACER), "Arm C framePacer off");
         check(VesselConfigBridge.isServerAccelEnabled(), "Arm C serverAccel on");
-        check(!VesselConfigBridge.isMdiTerrainEnabled(), "Arm C mdiTerrain off");
+        check(VesselConfigBridge.isMdiTerrainEnabled(), "Arm C mdiTerrain on");
         check(VesselConfigBridge.isBenchmarkMode(), "Arm C benchmarkMode on");
         checkStr("custom", VesselConfigBridge.activeProfile(), "Arm C profile custom");
 
-        // marrow.perf.enabled=true alone yields balanced + serverAccel.
+        // marrow.perf.enabled=true alone yields MASK_BALANCED + mdiTerrain + serverAccel.
         reset();
         Properties perfOn = new Properties();
         perfOn.setProperty("marrow.perf.enabled", "true");
@@ -592,9 +592,9 @@ public final class VesselConfigBridgeTest {
         check(VesselPatchHooks.isEnabled(), "perfOn enabled");
         checkEq(VesselConfigBridge.MASK_BALANCED, VesselPatchHooks.featureMask(), "perfOn MASK_BALANCED");
         check(VesselConfigBridge.isServerAccelEnabled(), "perfOn serverAccel on");
-        check(!VesselConfigBridge.isMdiTerrainEnabled(), "perfOn mdiTerrain off");
+        check(VesselConfigBridge.isMdiTerrainEnabled(), "perfOn mdiTerrain on");
         check(!VesselConfigBridge.isBenchmarkMode(), "perfOn benchmarkMode off");
-        checkStr("balanced", VesselConfigBridge.activeProfile(), "perfOn profile balanced");
+        checkStr("custom", VesselConfigBridge.activeProfile(), "perfOn profile custom");
 
         // Arm B (bench-ab): starting from enabled max + serverAccel, disables everything cleanly.
         check(VesselConfigBridge.applyConfig("vessel.profile", "max"), "prime max before Arm B");
@@ -637,6 +637,15 @@ public final class VesselConfigBridgeTest {
         check(!VesselConfigBridge.isServerAccelEnabled(), "vessel.server_accel=false overrides perf.enabled=true");
 
         reset();
+        Properties overrideMdi = new Properties();
+        overrideMdi.setProperty("marrow.perf.enabled", "true");
+        overrideMdi.setProperty("vessel.mdi_terrain", "false");
+        checkEq(2, VesselConfigBridge.applyProperties(overrideMdi, null), "overrideMdi applied=2");
+        check(VesselPatchHooks.isEnabled(), "overrideMdi stays enabled");
+        check(!VesselConfigBridge.isMdiTerrainEnabled(), "vessel.mdi_terrain=false overrides perf.enabled=true");
+        checkStr("balanced", VesselConfigBridge.activeProfile(), "overrideMdi profile balanced");
+
+        reset();
         Properties idleWithProfile = new Properties();
         idleWithProfile.setProperty("vessel.profile", "balanced");
         idleWithProfile.setProperty("marrow.perf.idle", "false");
@@ -673,6 +682,7 @@ public final class VesselConfigBridgeTest {
             check(VesselPatchHooks.isEnabled(), "live perf.enabled=true active");
             check(!VesselPatchHooks.isFeatureEnabled(VesselPatchHooks.MASK_FRAME_PACER), "live perf.idle=false active");
             check(VesselConfigBridge.isServerAccelEnabled(), "live serverAccel active");
+            check(VesselConfigBridge.isMdiTerrainEnabled(), "live mdiTerrain active");
         } finally {
             if (prevEn == null) {
                 System.clearProperty("marrow.perf.enabled");

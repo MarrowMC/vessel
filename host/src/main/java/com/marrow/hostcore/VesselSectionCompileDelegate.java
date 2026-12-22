@@ -12,8 +12,10 @@ import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.ConcurrentModificationException;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Queue;
 import java.util.Set;
@@ -214,6 +216,12 @@ public final class VesselSectionCompileDelegate
     private static final Object OWNER_NONE = new Object();
     private static final String CLS_BLOCK_POS = "net/minecraft/core/BlockPos";
     private static final String CLS_SECTION_POS = "net/minecraft/core/SectionPos";
+    private static final String CLS_VEC3I = "net/minecraft/core/Vec3i";
+    private static final String CLS_MINECRAFT = "net/minecraft/client/Minecraft";
+    private static final String CLS_CLIENT_LEVEL = "net/minecraft/client/multiplayer/ClientLevel";
+    private static final String CLS_LEVEL_ACCESSOR = "net/minecraft/world/level/LevelAccessor";
+    private static final String CLS_CHUNK_SOURCE = "net/minecraft/world/level/chunk/ChunkSource";
+    private static final String CLS_LEVEL_CHUNK = "net/minecraft/world/level/chunk/LevelChunk";
 
     private static final MethodHandles.Lookup CALLER_LOOKUP = MethodHandles.lookup();
     private static final MethodHandles.Lookup PUBLIC_LOOKUP = MethodHandles.publicLookup();
@@ -223,6 +231,8 @@ public final class VesselSectionCompileDelegate
     private static final MethodType MT_O_0 = MethodType.methodType(Object.class);
     private static final MethodType MT_O_OO =
             MethodType.methodType(Object.class, Object.class, Object.class);
+    private static final MethodType MT_O_OII =
+            MethodType.methodType(Object.class, Object.class, int.class, int.class);
     private static final MethodType MT_V_O = MethodType.methodType(void.class, Object.class);
     private static final MethodType MT_V_OO =
             MethodType.methodType(void.class, Object.class, Object.class);
@@ -301,6 +311,201 @@ public final class VesselSectionCompileDelegate
         boolean hasUnverifiedUpload;
     }
 
+    private static final class LevelChunkMetadataReader {
+        private final MethodHandle mcGetInstance;
+        private final MethodHandle mcLevelGetter;
+        private final MethodHandle mcLevelRendererGetter;
+        private final MethodHandle levelGetChunkSource;
+        private final MethodHandle chunkSourceGetChunkNow;
+        private final MethodHandle levelChunkGetBlockEntities;
+        private final MethodHandle blockPosAsLong;
+        private final MethodHandle vec3iGetX;
+        private final MethodHandle vec3iGetY;
+        private final MethodHandle vec3iGetZ;
+
+        LevelChunkMetadataReader(
+                MethodHandle mcGetInstance,
+                MethodHandle mcLevelGetter,
+                MethodHandle mcLevelRendererGetter,
+                MethodHandle levelGetChunkSource,
+                MethodHandle chunkSourceGetChunkNow,
+                MethodHandle levelChunkGetBlockEntities,
+                MethodHandle blockPosAsLong,
+                MethodHandle vec3iGetX,
+                MethodHandle vec3iGetY,
+                MethodHandle vec3iGetZ) {
+            this.mcGetInstance = mcGetInstance;
+            this.mcLevelGetter = mcLevelGetter;
+            this.mcLevelRendererGetter = mcLevelRendererGetter;
+            this.levelGetChunkSource = levelGetChunkSource;
+            this.chunkSourceGetChunkNow = chunkSourceGetChunkNow;
+            this.levelChunkGetBlockEntities = levelChunkGetBlockEntities;
+            this.blockPosAsLong = blockPosAsLong;
+            this.vec3iGetX = vec3iGetX;
+            this.vec3iGetY = vec3iGetY;
+            this.vec3iGetZ = vec3iGetZ;
+        }
+
+        List<?> readSectionBlockEntities(Object renderer, int sx, int sy, int sz) throws Throwable {
+            Object mc = mcGetInstance.invokeExact();
+            if (mc == null) {
+                return null;
+            }
+            Object mcRenderer = mcLevelRendererGetter.invokeExact(mc);
+            if (mcRenderer != renderer) {
+                return null;
+            }
+            Object level = mcLevelGetter.invokeExact(mc);
+            if (level == null) {
+                return null;
+            }
+            Object chunkSource = levelGetChunkSource.invokeExact(level);
+            if (chunkSource == null) {
+                return null;
+            }
+            Object chunk = chunkSourceGetChunkNow.invokeExact(chunkSource, sx, sz);
+            if (chunk == null) {
+                return null;
+            }
+            Object beMapObj = levelChunkGetBlockEntities.invokeExact(chunk);
+            if (!(beMapObj instanceof Map<?, ?>)) {
+                return null;
+            }
+            Map<?, ?> beMap = (Map<?, ?>) beMapObj;
+            if (beMap.isEmpty()) {
+                return Collections.emptyList();
+            }
+            List<Object> out = null;
+            for (Map.Entry<?, ?> entry : beMap.entrySet()) {
+                Object be = entry.getValue();
+                if (be == null) {
+                    continue;
+                }
+                Object pos = entry.getKey();
+                if (pos == null) {
+                    return null;
+                }
+                final int bx;
+                final int by;
+                final int bz;
+                if (blockPosAsLong != null) {
+                    long packed = (long) blockPosAsLong.invokeExact(pos);
+                    bx = (int) (packed >> 38);
+                    by = (int) ((packed << 52) >> 52);
+                    bz = (int) ((packed << 26) >> 38);
+                } else {
+                    bx = (int) vec3iGetX.invokeExact(pos);
+                    by = (int) vec3iGetY.invokeExact(pos);
+                    bz = (int) vec3iGetZ.invokeExact(pos);
+                }
+                if ((bx >> 4) == sx && (by >> 4) == sy && (bz >> 4) == sz) {
+                    if (out == null) {
+                        out = new ArrayList<Object>(4);
+                    }
+                    out.add(be);
+                }
+            }
+            return out != null ? out : Collections.emptyList();
+        }
+    }
+
+    private static LevelChunkMetadataReader bindLevelChunkMetadataReader(
+            SymbolTable symbols,
+            ClassLoader cl,
+            Class<?> levelRendererCls,
+            MethodHandle existingBlockPosAsLong) {
+        Class<?> mcCls = loadClassOpt(symbols, cl, CLS_MINECRAFT, null);
+        Class<?> levelAccessorCls = loadClassOpt(symbols, cl, CLS_LEVEL_ACCESSOR, null);
+        Class<?> chunkSourceCls = loadClassOpt(symbols, cl, CLS_CHUNK_SOURCE, null);
+        Class<?> levelChunkCls = loadClassOpt(symbols, cl, CLS_LEVEL_CHUNK, null);
+        if (mcCls == null || levelAccessorCls == null || chunkSourceCls == null
+                || levelChunkCls == null || levelRendererCls == null) {
+            return null;
+        }
+        Class<?> clientLevelCls = loadClassOpt(symbols, cl, CLS_CLIENT_LEVEL, null);
+        Class<?> expectedLevelCls = (clientLevelCls != null && levelAccessorCls.isAssignableFrom(clientLevelCls))
+                ? clientLevelCls
+                : levelAccessorCls;
+        MethodHandles.Lookup mcPriv = privateLookupFor(mcCls, null);
+        MethodHandles.Lookup laPriv = privateLookupFor(levelAccessorCls, null);
+        MethodHandles.Lookup csPriv = privateLookupFor(chunkSourceCls, null);
+        MethodHandles.Lookup lcPriv = privateLookupFor(levelChunkCls, null);
+
+        MethodHandle mcGetInstance = adaptOpt(
+                bindMethodOpt(
+                        symbols, cl, mcPriv, mcCls, CLS_MINECRAFT,
+                        "getInstance", "()L" + CLS_MINECRAFT + ";", true, null),
+                MT_O_0, null, "Minecraft.getInstance");
+        MethodHandle mcLevelGetter = adaptOpt(
+                bindFieldOpt(
+                        symbols, cl, mcPriv, mcCls, CLS_MINECRAFT,
+                        "level", expectedLevelCls, false, true, null),
+                MT_O_O, null, "Minecraft.level");
+        MethodHandle mcLevelRendererGetter = adaptOpt(
+                bindFieldOpt(
+                        symbols, cl, mcPriv, mcCls, CLS_MINECRAFT,
+                        "levelRenderer", levelRendererCls, false, true, null),
+                MT_O_O, null, "Minecraft.levelRenderer");
+        MethodHandle levelGetChunkSource = adaptOpt(
+                bindMethodOpt(
+                        symbols, cl, laPriv, levelAccessorCls, CLS_LEVEL_ACCESSOR,
+                        "getChunkSource", "()L" + CLS_CHUNK_SOURCE + ";", false, null),
+                MT_O_O, null, "LevelAccessor.getChunkSource");
+        MethodHandle chunkSourceGetChunkNow = adaptOpt(
+                bindMethodOpt(
+                        symbols, cl, csPriv, chunkSourceCls, CLS_CHUNK_SOURCE,
+                        "getChunkNow", "(II)L" + CLS_LEVEL_CHUNK + ";", false, null),
+                MT_O_OII, null, "ChunkSource.getChunkNow");
+        MethodHandle levelChunkGetBlockEntities = adaptOpt(
+                bindMethodOpt(
+                        symbols, cl, lcPriv, levelChunkCls, CLS_LEVEL_CHUNK,
+                        "getBlockEntities", "()Ljava/util/Map;", false, null),
+                MT_O_O, null, "LevelChunk.getBlockEntities");
+        if (mcGetInstance == null || mcLevelGetter == null || mcLevelRendererGetter == null
+                || levelGetChunkSource == null || chunkSourceGetChunkNow == null
+                || levelChunkGetBlockEntities == null) {
+            return null;
+        }
+
+        MethodHandle bpAsLong = existingBlockPosAsLong;
+        if (bpAsLong == null) {
+            Class<?> bpCls = loadClassOpt(symbols, cl, CLS_BLOCK_POS, null);
+            if (bpCls != null) {
+                MethodHandles.Lookup bpPriv = privateLookupFor(bpCls, null);
+                bpAsLong = adaptOpt(
+                        bindMethodOpt(
+                                symbols, cl, bpPriv, bpCls, CLS_BLOCK_POS,
+                                "asLong", "()J", false, null),
+                        MT_J_O, null, "BlockPos.asLong");
+            }
+        }
+        MethodHandle vx = null;
+        MethodHandle vy = null;
+        MethodHandle vz = null;
+        if (bpAsLong == null) {
+            Class<?> vecCls = loadClassOpt(symbols, cl, CLS_VEC3I, null);
+            if (vecCls != null) {
+                MethodHandles.Lookup vecPriv = privateLookupFor(vecCls, null);
+                vx = adaptOpt(
+                        bindMethodOpt(symbols, cl, vecPriv, vecCls, CLS_VEC3I, "getX", "()I", false, null),
+                        MT_I_O, null, "Vec3i.getX");
+                vy = adaptOpt(
+                        bindMethodOpt(symbols, cl, vecPriv, vecCls, CLS_VEC3I, "getY", "()I", false, null),
+                        MT_I_O, null, "Vec3i.getY");
+                vz = adaptOpt(
+                        bindMethodOpt(symbols, cl, vecPriv, vecCls, CLS_VEC3I, "getZ", "()I", false, null),
+                        MT_I_O, null, "Vec3i.getZ");
+            }
+            if (vx == null || vy == null || vz == null) {
+                return null;
+            }
+        }
+        return new LevelChunkMetadataReader(
+                mcGetInstance, mcLevelGetter, mcLevelRendererGetter,
+                levelGetChunkSource, chunkSourceGetChunkNow, levelChunkGetBlockEntities,
+                bpAsLong, vx, vy, vz);
+    }
+
     private static final class CallbackOwnerExtractor {
         static final CallbackOwnerExtractor UNKNOWN = new CallbackOwnerExtractor(false, null);
 
@@ -321,6 +526,7 @@ public final class VesselSectionCompileDelegate
     private final BooleanSupplier owningPredicate;
     private final SectionOwnershipPredicate sectionOwnership;
     private final SectionMetadataProvider metadataProvider;
+    private final LevelChunkMetadataReader levelChunkMetaReader;
     private final Consumer<Object> completionHandler;
 
     private final Class<?> rebuildTaskClass;
@@ -481,7 +687,8 @@ public final class VesselSectionCompileDelegate
             MethodHandle uberSkippedStagedAllocationsGetter,
             MethodHandle stagedEntryCallbackGetter,
             Object meshUncompiled,
-            Object meshEmpty) {
+            Object meshEmpty,
+            LevelChunkMetadataReader levelChunkMetaReader) {
         this.mcCode = mcCode;
         this.layout = layout;
         this.unbindReason = unbindReason;
@@ -489,6 +696,7 @@ public final class VesselSectionCompileDelegate
         this.owningPredicate = owningPredicate;
         this.sectionOwnership = sectionOwnership;
         this.metadataProvider = metadataProvider;
+        this.levelChunkMetaReader = levelChunkMetaReader;
         this.completionHandler = completionHandler;
         this.rebuildTaskClass = rebuildTaskClass;
         this.resortTaskClass = resortTaskClass;
@@ -588,10 +796,12 @@ public final class VesselSectionCompileDelegate
     }
 
     /**
-     * Binds a delegate using {@code symbols} and a per-section ownership predicate, preserving
-     * existing {@code renderableBlockEntities} and {@code visibilitySet} only on clean, already
-     * compiled sections. Dirty or uncompiled sections (and sections whose dirty state cannot be
-     * inspected) fail open to vanilla unless a {@link SectionMetadataProvider} supplies fresh
+     * Binds a delegate using {@code symbols} and a per-section ownership predicate. Clean, already
+     * compiled sections preserve existing {@code renderableBlockEntities} and
+     * {@code visibilitySet}. Dirty or uncompiled sections read fresh block entities from the loaded
+     * client {@code LevelChunk.getBlockEntities()} (with an open {@code VisibilitySet}) when those
+     * symbols are mapped and match the dispatcher's {@code LevelRenderer}; otherwise they fail open
+     * to vanilla unless a {@link SectionMetadataProvider} supplies fresh
      * {@code renderableBlockEntities}.
      */
     public static VesselSectionCompileDelegate bind(
@@ -849,7 +1059,8 @@ public final class VesselSectionCompileDelegate
                     null, null, null, null, null, null, null,
                     null, null, null, null, null, null, null, null, null, null, null, null, null,
                     null, null, null, null, null, null, null, null, null, null, null, null, null,
-                    null, null, null, null, null, null, null, null, null, null, null, null, null);
+                    null, null, null, null, null, null, null, null, null, null, null, null, null,
+                    null);
         }
 
         Class<?> visCls = loadClassOpt(symbols, cl, CLS_VISIBILITY_SET, diag);
@@ -915,6 +1126,10 @@ public final class VesselSectionCompileDelegate
                 || levelRendererAddRecentlyCompiled == null) {
             return unbound(mc, resortTaskCls, "missing section notification mapping", diag);
         }
+
+        LevelChunkMetadataReader levelChunkMetaReader = (metadataProvider == null)
+                ? bindLevelChunkMetadataReader(symbols, cl, levelRendererCls, blockPosAsLong)
+                : null;
 
         if (sectionMeshMode) {
             Class<?> meshCls = loadClassOpt(symbols, cl, CLS_SECTION_MESH, diag);
@@ -1123,7 +1338,7 @@ public final class VesselSectionCompileDelegate
                     dispatcherUberBuffersGetter, uberVertexBufferGetter, uberIndexBufferGetter,
                     uberRemoveAllocation, uberStagedAllocationsGetter,
                     uberSkippedStagedAllocationsGetter, stagedEntryCallbackGetter,
-                    meshUncompiled, meshEmpty).registerCompletionListener();
+                    meshUncompiled, meshEmpty, levelChunkMetaReader).registerCompletionListener();
         }
 
         Class<?> compiledCls = loadClassOpt(symbols, cl, CLS_COMPILED_SECTION, diag);
@@ -1206,7 +1421,8 @@ public final class VesselSectionCompileDelegate
                 toBatchHighGetter, toBatchLowGetter,
                 regionSetter, compiledUncompiled, compiledEmpty,
                 null, null, null, null, null, null, null, null, null, null, null, null, null,
-                null, null, null, null, null, null, null, null, null, null, null, null, null)
+                null, null, null, null, null, null, null, null, null, null, null, null, null,
+                levelChunkMetaReader)
                 .registerCompletionListener();
     }
 
@@ -1223,7 +1439,8 @@ public final class VesselSectionCompileDelegate
                 null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, null, null, null, null, null, null,
-                null, null, null, null, null, null, null, null, null, null, null, null, null);
+                null, null, null, null, null, null, null, null, null, null, null, null, null,
+                null);
     }
 
     @Override
@@ -1383,7 +1600,7 @@ public final class VesselSectionCompileDelegate
         if (layout == Layout.SECTION_MESH) {
             return commitSectionMesh(
                     compileTask, renderSection, sx, sy, sz,
-                    hasSectionNode, snapshotSectionNode, cancelled, completed);
+                    hasSectionNode, snapshotSectionNode, hasOriginCoords, cancelled, completed);
         }
         return commitCompiledSection(
                 compileTask, renderSection, sx, sy, sz,
@@ -1453,12 +1670,8 @@ public final class VesselSectionCompileDelegate
             existing = compiledRef.get();
             boolean uncompiled = isCompiledUncompiled(existing);
             boolean dirty = isSectionDirty(renderSection);
-            if (metadataProvider == null && (uncompiled || dirty)) {
-                recordPassedThrough(renderSection, compileTask, cancelled, completed);
-                passedThroughCount.incrementAndGet();
-                return false;
-            }
             SectionMetadata meta = null;
+            List<?> chunkBlockEntities = null;
             if (metadataProvider != null) {
                 meta = metadataProvider.collect(compileTask, renderSection, sx, sy, sz, existing);
                 if (meta == null) {
@@ -1471,8 +1684,27 @@ public final class VesselSectionCompileDelegate
                     passedThroughCount.incrementAndGet();
                     return false;
                 }
+            } else if (uncompiled || dirty) {
+                if (!hasOriginCoords || levelChunkMetaReader == null) {
+                    recordPassedThrough(renderSection, compileTask, cancelled, completed);
+                    passedThroughCount.incrementAndGet();
+                    return false;
+                }
+                try {
+                    chunkBlockEntities = levelChunkMetaReader.readSectionBlockEntities(renderer, sx, sy, sz);
+                } catch (ConcurrentModificationException | NoSuchElementException e) {
+                    recordPassedThrough(renderSection, compileTask, cancelled, completed);
+                    passedThroughCount.incrementAndGet();
+                    return false;
+                }
+                if (chunkBlockEntities == null || compiledRef.get() != existing) {
+                    recordPassedThrough(renderSection, compileTask, cancelled, completed);
+                    passedThroughCount.incrementAndGet();
+                    return false;
+                }
             }
-            hasFreshBlockEntities = meta != null && meta.renderableBlockEntities() != null;
+            hasFreshBlockEntities = chunkBlockEntities != null
+                    || (meta != null && meta.renderableBlockEntities() != null);
             if (!hasFreshBlockEntities && (uncompiled || dirty)) {
                 recordPassedThrough(renderSection, compileTask, cancelled, completed);
                 passedThroughCount.incrementAndGet();
@@ -1488,8 +1720,12 @@ public final class VesselSectionCompileDelegate
             } else {
                 globalBeCopy = null;
             }
-            List<?> blockEntities = resolveCompiledBlockEntities(existing, meta);
-            Object visSet = resolveCompiledVisibilitySet(existing, meta);
+            List<?> blockEntities = chunkBlockEntities != null
+                    ? chunkBlockEntities
+                    : resolveCompiledBlockEntities(existing, meta);
+            Object visSet = chunkBlockEntities != null
+                    ? createOpenVisibilitySet()
+                    : resolveCompiledVisibilitySet(existing, meta);
             replacement = compiledSectionCtor.invokeExact();
             Object targetList = compiledBeGetter.invokeExact(replacement);
             if (!copyIntoList(targetList, blockEntities)) {
@@ -1601,6 +1837,7 @@ public final class VesselSectionCompileDelegate
             int sz,
             boolean hasSectionNode,
             long snapshotSectionNode,
+            boolean hasOriginCoords,
             AtomicBoolean cancelled,
             AtomicBoolean completed) {
         final AtomicReference<?> meshRef;
@@ -1642,12 +1879,8 @@ public final class VesselSectionCompileDelegate
             existing = meshRef.get();
             boolean uncompiled = isMeshUncompiled(existing);
             boolean dirty = isSectionDirty(renderSection);
-            if (metadataProvider == null && (uncompiled || dirty)) {
-                recordPassedThrough(renderSection, compileTask, cancelled, completed);
-                passedThroughCount.incrementAndGet();
-                return false;
-            }
             SectionMetadata meta = null;
+            List<?> chunkBlockEntities = null;
             if (metadataProvider != null) {
                 meta = metadataProvider.collect(compileTask, renderSection, sx, sy, sz, existing);
                 if (meta == null) {
@@ -1660,15 +1893,38 @@ public final class VesselSectionCompileDelegate
                     passedThroughCount.incrementAndGet();
                     return false;
                 }
+            } else if (uncompiled || dirty) {
+                if ((!hasSectionNode && !hasOriginCoords) || levelChunkMetaReader == null) {
+                    recordPassedThrough(renderSection, compileTask, cancelled, completed);
+                    passedThroughCount.incrementAndGet();
+                    return false;
+                }
+                try {
+                    chunkBlockEntities = levelChunkMetaReader.readSectionBlockEntities(renderer, sx, sy, sz);
+                } catch (ConcurrentModificationException | NoSuchElementException e) {
+                    recordPassedThrough(renderSection, compileTask, cancelled, completed);
+                    passedThroughCount.incrementAndGet();
+                    return false;
+                }
+                if (chunkBlockEntities == null || meshRef.get() != existing) {
+                    recordPassedThrough(renderSection, compileTask, cancelled, completed);
+                    passedThroughCount.incrementAndGet();
+                    return false;
+                }
             }
-            hasFreshBlockEntities = meta != null && meta.renderableBlockEntities() != null;
+            hasFreshBlockEntities = chunkBlockEntities != null
+                    || (meta != null && meta.renderableBlockEntities() != null);
             if (!hasFreshBlockEntities && (uncompiled || dirty)) {
                 recordPassedThrough(renderSection, compileTask, cancelled, completed);
                 passedThroughCount.incrementAndGet();
                 return false;
             }
-            List<?> blockEntities = resolveMeshBlockEntities(existing, meta);
-            Object visSet = resolveMeshVisibilitySet(existing, meta);
+            List<?> blockEntities = chunkBlockEntities != null
+                    ? chunkBlockEntities
+                    : resolveMeshBlockEntities(existing, meta);
+            Object visSet = chunkBlockEntities != null
+                    ? createOpenVisibilitySet()
+                    : resolveMeshVisibilitySet(existing, meta);
 
             Object results = compilerResultsCtor.invokeExact();
             Object targetList = resultsBeGetter.invokeExact(results);
@@ -2594,6 +2850,11 @@ public final class VesselSectionCompileDelegate
     /** Returns {@code true} when all required reflection handles bound cleanly. */
     public boolean isBound() {
         return layout != Layout.UNBOUND;
+    }
+
+    /** Returns {@code true} when built-in {@code LevelChunk} block-entity discovery is bound. */
+    boolean hasLevelChunkMetadataReader() {
+        return levelChunkMetaReader != null;
     }
 
     /** Returns the resolved binding {@link Layout}. */

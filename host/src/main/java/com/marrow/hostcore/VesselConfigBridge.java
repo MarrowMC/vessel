@@ -34,8 +34,9 @@ public final class VesselConfigBridge {
 
     /**
      * JVM system property controlling the baseline Vessel optimization suite (used by
-     * {@code bench-ab}). Truthy applies {@link #PROFILE_BALANCED} with server acceleration
-     * enabled; falsy applies {@link #PROFILE_OFF} (all optimizations disabled).
+     * {@code bench-ab}). Truthy applies {@link #MASK_BALANCED} with MDI terrain and server
+     * acceleration enabled (overridable by explicit {@code vessel.*} properties); falsy applies
+     * {@link #PROFILE_OFF} (all optimizations disabled).
      */
     public static final String PROP_PERF_ENABLED = "marrow.perf.enabled";
 
@@ -543,7 +544,7 @@ public final class VesselConfigBridge {
         if (parsed == BOOL_TRUE) {
             draft.enabled = true;
             draft.featureMask = MASK_BALANCED;
-            draft.mdiTerrain = false;
+            draft.mdiTerrain = true;
             draft.serverAccel = true;
             draft.serverAccelDirty = true;
             draft.gateDirty = true;
