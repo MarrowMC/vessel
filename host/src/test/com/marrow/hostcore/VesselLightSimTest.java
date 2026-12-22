@@ -289,6 +289,7 @@ public final class VesselLightSimTest {
         testBlockLightDirectionalSlabOcclusion();
         testBlockLightCrossSectionAndCrossChunk();
         testDataLayerAdapterBinding();
+        testLevelLightEngineBridgeModernAndLegacy();
         testSkyLightOpenSkyUniformSkip();
         testSkyLightRoofPenumbraHoleAndPlug();
         testSkyLightLeavesSlabAndCrossChunk();
@@ -1997,11 +1998,300 @@ public final class VesselLightSimTest {
         passed++;
     }
 
+    /** Fake {@code LightLayer} enum for {@link VesselLightEngine.LevelLightEngineBridge} tests. */
+    public enum FakeLightLayer {
+        SKY,
+        BLOCK
+    }
+
+    /** Fake {@code BlockPos} for {@link VesselLightEngine.LevelLightEngineBridge} tests. */
+    public static final class FakeBlockPos {
+        private final int x;
+        private final int y;
+        private final int z;
+
+        public FakeBlockPos(int x, int y, int z) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+        }
+
+        public int gx() { return x; }
+        public int gy() { return y; }
+        public int gz() { return z; }
+        public long packed() { return WorldEventGate.packBlockPos(x, y, z); }
+    }
+
+    /** Fake {@code SectionPos} for {@link VesselLightEngine.LevelLightEngineBridge} tests. */
+    public static final class FakeSectionPos {
+        final long key;
+
+        private FakeSectionPos(int sx, int sy, int sz) {
+            this.key = VesselSimAccel.packSectionKey(sx, sy, sz);
+        }
+
+        public static FakeSectionPos make(int sx, int sy, int sz) {
+            return new FakeSectionPos(sx, sy, sz);
+        }
+    }
+
+    /** Fake {@code LayerLightEventListener} returning {@link FakeDataLayer} per section. */
+    public static final class FakeLayerListener {
+        final Map<Long, FakeDataLayer> layers = new HashMap<Long, FakeDataLayer>();
+
+        public FakeDataLayer layerFor(FakeSectionPos pos) {
+            return layers.get(Long.valueOf(pos.key));
+        }
+    }
+
+    /** Fake {@code LevelLightEngine} with synthetic renamed methods. */
+    public static final class FakeLevelLightEngine {
+        final FakeLayerListener sky = new FakeLayerListener();
+        final FakeLayerListener block = new FakeLayerListener();
+        int vanillaRunCalls;
+        int vanillaCheckCalls;
+        int vanillaRunReturn = 7;
+
+        public int runUpdates() {
+            vanillaRunCalls++;
+            return vanillaRunReturn;
+        }
+
+        public void markBlock(FakeBlockPos pos) {
+            if (pos != null) {
+                vanillaCheckCalls++;
+            }
+        }
+
+        public FakeLayerListener listenerFor(FakeLightLayer layer) {
+            return layer == FakeLightLayer.SKY ? sky : block;
+        }
+    }
+
+    private static void testLevelLightEngineBridgeModernAndLegacy() {
+        ClassLoader cl = VesselLightSimTest.class.getClassLoader();
+        HostDiagRing diag = new HostDiagRing();
+        FakeLevelLightEngine fakeLle = new FakeLevelLightEngine();
+        FakeBlockPos pos = new FakeBlockPos(8, 64, 8);
+        VesselLightEngine engine = VesselLightEngine.forVersion(SymbolTable.MC_1_21_1);
+
+        // 1. Identity table on 26.1.2 without Minecraft classes fails open strictly.
+        VesselLightEngine.LevelLightEngineBridge unbound =
+            VesselLightEngine.LevelLightEngineBridge.bind(
+                SymbolTable.identity(SymbolTable.MC_26_1_2), cl, diag);
+        check(!unbound.isBound(), "unbound bridge reports isBound=false");
+        check(!unbound.isBlockPosBound(), "unbound bridge reports isBlockPosBound=false");
+        check(!unbound.isLayerLookupBound(), "unbound bridge reports isLayerLookupBound=false");
+        check(!unbound.checkBlock(fakeLle, pos), "unbound checkBlock(Object) fails open");
+        check(!unbound.checkBlock(fakeLle, 8, 64, 8), "unbound checkBlock(int) fails open");
+        checkEq(-1, unbound.runLightUpdates(fakeLle), "unbound runLightUpdates returns -1");
+        checkEq(-1, unbound.readNibble(fakeLle, false, 8, 64, 8), "unbound readNibble returns -1");
+        check(!unbound.writeNibble(fakeLle, false, 8, 64, 8, 12), "unbound writeNibble fails open");
+        checkEq(-1, unbound.invokeVanillaRunLightUpdates(fakeLle), "unbound invokeVanillaRun returns -1");
+        check(!unbound.invokeVanillaCheckBlock(fakeLle, pos), "unbound invokeVanillaCheck returns false");
+
+        // 2. Partial mapping (missing checkBlock) stays unbound and fails open.
+        String nLle = FakeLevelLightEngine.class.getName().replace('.', '/');
+        String nLst = FakeLayerListener.class.getName().replace('.', '/');
+        String nLl = FakeLightLayer.class.getName().replace('.', '/');
+        String nBp = FakeBlockPos.class.getName().replace('.', '/');
+        String nSp = FakeSectionPos.class.getName().replace('.', '/');
+        String nDl = FakeDataLayer.class.getName().replace('.', '/');
+        String cLle = VesselLightEngine.LevelLightEngineBridge.CLS_LEVEL_LIGHT_ENGINE;
+        String cLst = VesselLightEngine.LevelLightEngineBridge.CLS_LAYER_LIGHT_EVENT_LISTENER;
+        String cLl = VesselLightEngine.LevelLightEngineBridge.CLS_LIGHT_LAYER;
+        String cBp = VesselLightEngine.LevelLightEngineBridge.CLS_BLOCK_POS;
+        String cSp = VesselLightEngine.LevelLightEngineBridge.CLS_SECTION_POS;
+        String cDl = DataLayerAdapter.CLS_DATA_LAYER;
+
+        SymbolTable partialSym = buildSyntheticSymbolTable(SymbolTable.MC_1_21_1, new String[][]{
+            {"C\t" + cLle, nLle, ""},
+            {"M\t" + cLle + "\trunLightUpdates\t()I", "runUpdates", "()I"},
+            {"C\t" + cDl, nDl, ""},
+            {"F\t" + cDl + "\tdata", "data", "[B"},
+        });
+        VesselLightEngine.LevelLightEngineBridge partial =
+            VesselLightEngine.LevelLightEngineBridge.bind(partialSym, cl, diag);
+        check(!partial.isBound(), "partial bridge without checkBlock is unbound");
+        checkEq(-1, partial.runLightUpdates(fakeLle), "partial bridge runLightUpdates returns -1");
+
+        // 3. Full synthetic 1.21.1 mapping via SymbolTable (renamed methods).
+        SymbolTable fullSym = buildSyntheticSymbolTable(SymbolTable.MC_1_21_1, new String[][]{
+            {"C\t" + cLle, nLle, ""},
+            {"C\t" + cLst, nLst, ""},
+            {"C\t" + cLl, nLl, ""},
+            {"C\t" + cBp, nBp, ""},
+            {"C\t" + cSp, nSp, ""},
+            {"C\t" + cDl, nDl, ""},
+            {"M\t" + cLle + "\trunLightUpdates\t()I", "runUpdates", "()I"},
+            {"M\t" + cLle + "\tcheckBlock\t(L" + cBp + ";)V", "markBlock", "(L" + nBp + ";)V"},
+            {"M\t" + cLle + "\tgetLayerListener\t(L" + cLl + ";)L" + cLst + ";",
+                "listenerFor", "(L" + nLl + ";)L" + nLst + ";"},
+            {"M\t" + cLst + "\tgetDataLayerData\t(L" + cSp + ";)L" + cDl + ";",
+                "layerFor", "(L" + nSp + ";)L" + nDl + ";"},
+            {"M\t" + cSp + "\tof\t(III)L" + cSp + ";", "make", "(III)L" + nSp + ";"},
+            {"M\t" + cBp + "\t<init>\t(III)V", "<init>", "(III)V"},
+            {"M\t" + cBp + "\tgetX\t()I", "gx", "()I"},
+            {"M\t" + cBp + "\tgetY\t()I", "gy", "()I"},
+            {"M\t" + cBp + "\tgetZ\t()I", "gz", "()I"},
+            {"M\t" + cBp + "\tasLong\t()J", "packed", "()J"},
+            {"F\t" + cDl + "\tdata", "data", "[B"},
+            {"F\t" + cDl + "\tdefaultValue", "defaultValue", "I"},
+            {"M\t" + cDl + "\tgetData\t()[B", "getData", "()[B"},
+            {"M\t" + cDl + "\tisEmpty\t()Z", "isEmpty", "()Z"},
+            {"M\t" + cDl + "\tisDefinitelyHomogenous\t()Z", "isDefinitelyHomogenous", "()Z"},
+            {"M\t" + cDl + "\tfill\t(I)V", "fill", "(I)V"},
+            {"M\t" + cDl + "\tget\t(III)I", "get", "(III)I"},
+            {"M\t" + cDl + "\tset\t(IIII)V", "set", "(IIII)V"},
+        });
+
+        VesselLightEngine.LevelLightEngineBridge bridge =
+            VesselLightEngine.LevelLightEngineBridge.bind(fullSym, cl, 4, diag);
+        check(bridge.isBound(), "full 1.21.1 bridge bound");
+        check(bridge.isModern(), "full 1.21.1 bridge isModern");
+        check(bridge.isBlockPosBound(), "full 1.21.1 bridge BlockPos bound");
+        check(bridge.isLayerLookupBound(), "full 1.21.1 bridge layer lookup bound");
+
+        // Missing engine or section store fails open.
+        checkEq(-1, bridge.runLightUpdates(fakeLle), "runLightUpdates without engine/store returns -1");
+        check(!bridge.checkBlock(fakeLle, pos), "checkBlock without engine/store fails open");
+        bridge.setEngine(engine);
+        checkEq(-1, bridge.runLightUpdates(fakeLle), "runLightUpdates without store returns -1");
+        check(!bridge.checkBlock(fakeLle, pos), "checkBlock without store fails open");
+
+        // Populate section (0, 4, 0) block & sky layers as homogenous DataLayers.
+        long secKey = VesselSimAccel.packSectionKey(0, 4, 0);
+        FakeDataLayer blkLayer = new FakeDataLayer(0);
+        FakeDataLayer skyLayer = new FakeDataLayer(15);
+        fakeLle.block.layers.put(Long.valueOf(secKey), blkLayer);
+        fakeLle.sky.layers.put(Long.valueOf(secKey), skyLayer);
+
+        final int[] torchEmission = {14};
+        final AtomicInteger dirtyCalls = new AtomicInteger();
+        final boolean[] throwOnRead = {false};
+        SectionLightStore liveStore = bridge.createDataLayerStore(fakeLle, new VesselLightEngine.BlockLightOracle() {
+            @Override
+            public int getBlockEmission(int wx, int wy, int wz) {
+                if (throwOnRead[0]) {
+                    throw new IllegalStateException("injected store error");
+                }
+                return (wx == 8 && wy == 64 && wz == 8) ? torchEmission[0] : 0;
+            }
+
+            @Override
+            public int getBlockOpacity(int wx, int wy, int wz) {
+                return 0;
+            }
+
+            @Override
+            public void markSectionDirty(boolean isSky, int sx, int sy, int sz) {
+                dirtyCalls.incrementAndGet();
+            }
+        });
+        check(liveStore != null, "createDataLayerStore succeeds when layer lookup bound");
+        bridge.setSectionStore(liveStore);
+
+        // Queue torch via checkBlock(BlockPos) and drain via runLightUpdates.
+        check(bridge.checkBlock(fakeLle, pos), "checkBlock queues BlockPos");
+        checkEq(1, bridge.pendingCount(), "pendingCount is 1");
+        checkEq(1, bridge.runLightUpdates(fakeLle), "runLightUpdates processes 1 update");
+        checkEq(0, bridge.pendingCount(), "pendingCount drained to 0");
+        checkEq(1L, bridge.handledUpdates(), "handledUpdates is 1");
+        check(dirtyCalls.get() > 0, "markSectionDirty notified");
+        check(blkLayer.data != null, "torch propagation materialized DataLayer");
+        checkEq(14, blkLayer.get(8, 0, 8), "torch center nibble is 14");
+        checkEq(13, blkLayer.get(9, 0, 8), "torch +X nibble is 13");
+        checkEq(13, blkLayer.get(7, 0, 8), "torch -X nibble is 13");
+        checkEq(13, blkLayer.get(8, 0, 9), "torch +Z nibble is 13");
+        checkEq(13, blkLayer.get(8, 1, 8), "torch +Y nibble is 13");
+        checkEq(14, bridge.readNibble(fakeLle, false, 8, 64, 8), "readNibble matches 14");
+        checkEq(15, bridge.readNibble(fakeLle, true, 8, 64, 8), "sky readNibble matches 15");
+        checkEq(0, bridge.runLightUpdates(fakeLle), "empty queue runLightUpdates returns 0");
+
+        // Bit-exact nibble write on adjacent even/odd x sharing one byte (x=2 low, x=3 high).
+        check(bridge.writeNibble(fakeLle, false, 2, 65, 4, 5), "write even nibble 5");
+        check(bridge.writeNibble(fakeLle, false, 3, 65, 4, 11), "write odd nibble 11");
+        checkEq(5, blkLayer.get(2, 1, 4), "even nibble stayed 5");
+        checkEq(11, blkLayer.get(3, 1, 4), "odd nibble is 11");
+        int byteIdx = VesselLightEngine.nibbleIndex(2, 1, 4) >>> 1;
+        checkEq((11 << 4) | 5, blkLayer.data[byteIdx] & 0xFF, "packed nibble byte is bit-exact");
+        // Clamping checks.
+        check(bridge.writeNibble(fakeLle, false, 2, 65, 4, 99), "write clamps >15");
+        checkEq(15, bridge.readNibble(fakeLle, false, 2, 65, 4), "clamped to 15");
+        check(bridge.writeNibble(fakeLle, false, 2, 65, 4, -5), "write clamps <0");
+        checkEq(0, bridge.readNibble(fakeLle, false, 2, 65, 4), "clamped to 0");
+        checkEq(11, bridge.readNibble(fakeLle, false, 3, 65, 4), "sibling nibble unaffected by clamp");
+
+        // Pending capacity bound (maxPending=4) and budget draining.
+        check(bridge.checkBlock(fakeLle, 1, 64, 1), "queue 1/4");
+        check(bridge.checkBlock(fakeLle, 2, 64, 1), "queue 2/4");
+        check(bridge.checkBlock(fakeLle, 3, 64, 1), "queue 3/4");
+        check(bridge.checkBlock(fakeLle, 4, 64, 1), "queue 4/4");
+        check(!bridge.checkBlock(fakeLle, 5, 64, 1), "queue 5/4 fails open when full");
+        checkEq(4, bridge.pendingCount(), "pendingCount capped at 4");
+        checkEq(2, bridge.runLightUpdates(fakeLle, 2), "budget 2 drains 2");
+        checkEq(2, bridge.pendingCount(), "pendingCount 2 remaining");
+        checkEq(2, bridge.runLightUpdates(fakeLle, 10), "remaining 2 drained");
+
+        // Mismatched instance fails open.
+        check(!bridge.checkBlock("not-a-light-engine", pos), "wrong lle class checkBlock fails open");
+        check(!bridge.checkBlock(fakeLle, "not-a-block-pos"), "wrong pos class checkBlock fails open");
+        checkEq(-1, bridge.runLightUpdates("not-a-light-engine"), "wrong lle class runLightUpdates fails open");
+
+        // Direct vanilla handle invocations.
+        checkEq(7, bridge.invokeVanillaRunLightUpdates(fakeLle), "invokeVanillaRunLightUpdates delegates");
+        checkEq(1, fakeLle.vanillaRunCalls, "vanilla run called once");
+        check(bridge.invokeVanillaCheckBlock(fakeLle, pos), "invokeVanillaCheckBlock(Object) delegates");
+        check(bridge.invokeVanillaCheckBlock(fakeLle, 1, 2, 3), "invokeVanillaCheckBlock(int) delegates");
+        checkEq(2, fakeLle.vanillaCheckCalls, "vanilla check called twice");
+
+        // Throwing store records error and returns -1 fail-open.
+        throwOnRead[0] = true;
+        check(bridge.checkBlock(fakeLle, 8, 64, 8), "queue before throwing store");
+        checkEq(-1, bridge.runLightUpdates(fakeLle), "throwing store fails open with -1");
+        check(bridge.errorCount() >= 1L && bridge.lastError() != null, "store error recorded");
+        throwOnRead[0] = false;
+
+        // Disable clears pending and fails open.
+        check(bridge.checkBlock(fakeLle, 8, 64, 8), "queue before disable");
+        bridge.setEnabled(false);
+        checkEq(0, bridge.pendingCount(), "disable clears pending");
+        check(!bridge.checkBlock(fakeLle, 8, 64, 8), "disabled checkBlock fails open");
+        checkEq(-1, bridge.runLightUpdates(fakeLle), "disabled runLightUpdates returns -1");
+        bridge.setEnabled(true);
+
+        // Close disables permanently.
+        bridge.close();
+        check(!bridge.isEnabled(), "closed bridge is not enabled");
+        bridge.setEnabled(true);
+        check(!bridge.isEnabled(), "closed bridge cannot be re-enabled");
+        checkEq(-1, bridge.runLightUpdates(fakeLle), "closed runLightUpdates returns -1");
+
+        // 4. Legacy 1.7.10 bridge binds DataLayerAdapter.bind17 and fails open on LevelLightEngine.
+        String nNib = FakeNibbleArray.class.getName().replace('.', '/');
+        SymbolTable sym17 = buildSyntheticSymbolTable(SymbolTable.MC_1_7_10, new String[][]{
+            {"C\t" + DataLayerAdapter.CLS_NIBBLE_ARRAY, nNib, ""},
+            {"F\t" + DataLayerAdapter.CLS_NIBBLE_ARRAY + "\tdata", "data", "[B"},
+        });
+        VesselLightEngine.LevelLightEngineBridge b17 =
+            VesselLightEngine.LevelLightEngineBridge.bind(sym17, cl, diag);
+        check(!b17.isModern(), "1.7.10 bridge isModern=false");
+        check(!b17.isBound(), "1.7.10 bridge LevelLightEngine unbound");
+        check(b17.isDataLayerBound(), "1.7.10 bridge NibbleArray bound via bind17");
+        checkEq(-1, b17.runLightUpdates(fakeLle), "1.7.10 runLightUpdates fails open");
+        FakeNibbleArray nib = new FakeNibbleArray();
+        check(b17.writeLayerNibble(nib, 4, 5, 6, 12), "1.7.10 writeLayerNibble succeeds");
+        check(b17.writeLayerNibble(nib, 5, 5, 6, 3), "1.7.10 writeLayerNibble odd nibble succeeds");
+        checkEq(12, b17.readLayerNibble(nib, 4, 5, 6), "1.7.10 readLayerNibble even=12");
+        checkEq(3, b17.readLayerNibble(nib, 5, 5, 6), "1.7.10 readLayerNibble odd=3");
+        b17.close();
+    }
+
     // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
 
-    private static SymbolTable buildSyntheticSymbolTable(int mcCode, String[][] rawEntries) {
+    static SymbolTable buildSyntheticSymbolTable(int mcCode, String[][] rawEntries) {
         final class EntrySpec {
             final long hash;
             final byte[] key;

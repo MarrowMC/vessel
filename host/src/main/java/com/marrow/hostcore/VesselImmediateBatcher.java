@@ -1,5 +1,8 @@
 package com.marrow.hostcore;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
@@ -255,6 +258,756 @@ public final class VesselImmediateBatcher {
          * returning.
          */
         void flush(long renderKey, ByteBuffer vertices, int vertexCount, int quadCount);
+    }
+
+    /**
+     * LWJGL 3 {@link MethodHandle}-bound (zero compile-time {@code org.lwjgl.*} dependency)
+     * {@link BatchFlushSink} backed by an orphaned streaming ring VBO ({@code GL_STREAM_DRAW}) for
+     * stall-free immediate-mode uploads.
+     *
+     * <p>Use {@link #bindAuto(ClassLoader)} to bind live LWJGL 3 entry points (returning
+     * {@code null} cleanly when LWJGL 3 is absent), or construct with a custom {@link GlOps} for
+     * headless testing. VAO/VBO handles are allocated lazily on the first non-empty flush, previous
+     * VAO and {@code GL_ARRAY_BUFFER} bindings are restored after every flush, and {@link #close()}
+     * idempotently deletes both objects.
+     */
+    public static final class StreamingVboFlushSink implements BatchFlushSink, AutoCloseable {
+        /** {@code GL_TRIANGLES}. */
+        public static final int GL_TRIANGLES = 0x0004;
+        /** {@code GL_QUADS}. */
+        public static final int GL_QUADS = 0x0007;
+        /** {@code GL_VERTEX_ARRAY_BINDING}. */
+        public static final int GL_VERTEX_ARRAY_BINDING = 0x85B5;
+        /** {@code GL_ARRAY_BUFFER}. */
+        public static final int GL_ARRAY_BUFFER = 0x8892;
+        /** {@code GL_ARRAY_BUFFER_BINDING}. */
+        public static final int GL_ARRAY_BUFFER_BINDING = 0x8894;
+        /** {@code GL_STREAM_DRAW}. */
+        public static final int GL_STREAM_DRAW = 0x88E0;
+
+        /** Default initial streaming ring VBO capacity in bytes (1 MiB). */
+        public static final int DEFAULT_RING_CAPACITY_BYTES = 1024 * 1024;
+        /** Minimum streaming ring VBO capacity in bytes (4 KiB). */
+        public static final int MIN_RING_CAPACITY_BYTES = 4096;
+        /** Hard upper bound on initial streaming ring VBO capacity (64 MiB). */
+        public static final int MAX_RING_CAPACITY_BYTES = 64 * 1024 * 1024;
+
+        /**
+         * Minimal OpenGL subset required by {@link StreamingVboFlushSink}. Implemented via
+         * {@link MethodHandle} against LWJGL 3 or mocked in headless tests.
+         */
+        public interface GlOps {
+            /** Allocates and returns a vertex array object name ({@code glGenVertexArrays}). */
+            int genVertexArrays();
+
+            /** Deletes a vertex array object name ({@code glDeleteVertexArrays}). */
+            void deleteVertexArrays(int vao);
+
+            /** Binds {@code vao} ({@code glBindVertexArray}). */
+            void bindVertexArray(int vao);
+
+            /** Allocates and returns a buffer object name ({@code glGenBuffers}). */
+            int genBuffers();
+
+            /** Deletes a buffer object name ({@code glDeleteBuffers}). */
+            void deleteBuffers(int buffer);
+
+            /** Binds {@code buffer} to {@code target} ({@code glBindBuffer}). */
+            void bindBuffer(int target, int buffer);
+
+            /** Allocates/orphans uninitialized storage ({@code glBufferData(target, size, usage)}). */
+            void bufferData(int target, long sizeBytes, int usage);
+
+            /** Uploads {@code data} into a sub-range ({@code glBufferSubData}). */
+            void bufferSubData(int target, long offsetBytes, ByteBuffer data);
+
+            /** Issues a non-indexed draw call ({@code glDrawArrays}). */
+            void drawArrays(int mode, int first, int count);
+
+            /** Queries a single integer OpenGL state parameter ({@code glGetInteger}). */
+            int getInteger(int pname);
+        }
+
+        /**
+         * Optional callback invoked after vertex bytes are uploaded and immediately before
+         * {@link GlOps#drawArrays(int, int, int)} so the host can bind shader/texture/blend state
+         * and configure vertex attribute pointers for {@code renderKey}.
+         */
+        @FunctionalInterface
+        public interface RenderStateBinder {
+            /** Prepares pipeline and vertex-attribute state for the upcoming draw call. */
+            void bind(long renderKey, int vao, int vbo, int strideBytes, int vertexCount, int quadCount);
+        }
+
+        private static final class Lwjgl3GlOps implements GlOps {
+            private final MethodHandle glGenVertexArrays;
+            private final MethodHandle glDeleteVertexArrays;
+            private final MethodHandle glBindVertexArray;
+            private final MethodHandle glGenBuffers;
+            private final MethodHandle glDeleteBuffers;
+            private final MethodHandle glBindBuffer;
+            private final MethodHandle glBufferDataSize;
+            private final MethodHandle glBufferSubData;
+            private final MethodHandle glDrawArrays;
+            private final MethodHandle glGetInteger;
+            private final HostDiagRing diag;
+
+            Lwjgl3GlOps(
+                MethodHandle glGenVertexArrays,
+                MethodHandle glDeleteVertexArrays,
+                MethodHandle glBindVertexArray,
+                MethodHandle glGenBuffers,
+                MethodHandle glDeleteBuffers,
+                MethodHandle glBindBuffer,
+                MethodHandle glBufferDataSize,
+                MethodHandle glBufferSubData,
+                MethodHandle glDrawArrays,
+                MethodHandle glGetInteger,
+                HostDiagRing diag
+            ) {
+                this.glGenVertexArrays = glGenVertexArrays;
+                this.glDeleteVertexArrays = glDeleteVertexArrays;
+                this.glBindVertexArray = glBindVertexArray;
+                this.glGenBuffers = glGenBuffers;
+                this.glDeleteBuffers = glDeleteBuffers;
+                this.glBindBuffer = glBindBuffer;
+                this.glBufferDataSize = glBufferDataSize;
+                this.glBufferSubData = glBufferSubData;
+                this.glDrawArrays = glDrawArrays;
+                this.glGetInteger = glGetInteger;
+                this.diag = diag;
+            }
+
+            @Override
+            public int genVertexArrays() {
+                try {
+                    return (int) glGenVertexArrays.invokeExact();
+                } catch (Throwable t) {
+                    throw wrapGlFailure(diag, "glGenVertexArrays", t);
+                }
+            }
+
+            @Override
+            public void deleteVertexArrays(int vao) {
+                try {
+                    glDeleteVertexArrays.invokeExact(vao);
+                } catch (Throwable t) {
+                    throw wrapGlFailure(diag, "glDeleteVertexArrays", t);
+                }
+            }
+
+            @Override
+            public void bindVertexArray(int vao) {
+                try {
+                    glBindVertexArray.invokeExact(vao);
+                } catch (Throwable t) {
+                    throw wrapGlFailure(diag, "glBindVertexArray", t);
+                }
+            }
+
+            @Override
+            public int genBuffers() {
+                try {
+                    return (int) glGenBuffers.invokeExact();
+                } catch (Throwable t) {
+                    throw wrapGlFailure(diag, "glGenBuffers", t);
+                }
+            }
+
+            @Override
+            public void deleteBuffers(int buffer) {
+                try {
+                    glDeleteBuffers.invokeExact(buffer);
+                } catch (Throwable t) {
+                    throw wrapGlFailure(diag, "glDeleteBuffers", t);
+                }
+            }
+
+            @Override
+            public void bindBuffer(int target, int buffer) {
+                try {
+                    glBindBuffer.invokeExact(target, buffer);
+                } catch (Throwable t) {
+                    throw wrapGlFailure(diag, "glBindBuffer", t);
+                }
+            }
+
+            @Override
+            public void bufferData(int target, long sizeBytes, int usage) {
+                try {
+                    glBufferDataSize.invokeExact(target, sizeBytes, usage);
+                } catch (Throwable t) {
+                    throw wrapGlFailure(diag, "glBufferData", t);
+                }
+            }
+
+            @Override
+            public void bufferSubData(int target, long offsetBytes, ByteBuffer data) {
+                try {
+                    glBufferSubData.invokeExact(target, offsetBytes, data);
+                } catch (Throwable t) {
+                    throw wrapGlFailure(diag, "glBufferSubData", t);
+                }
+            }
+
+            @Override
+            public void drawArrays(int mode, int first, int count) {
+                try {
+                    glDrawArrays.invokeExact(mode, first, count);
+                } catch (Throwable t) {
+                    throw wrapGlFailure(diag, "glDrawArrays", t);
+                }
+            }
+
+            @Override
+            public int getInteger(int pname) {
+                try {
+                    return (int) glGetInteger.invokeExact(pname);
+                } catch (Throwable t) {
+                    throw wrapGlFailure(diag, "glGetInteger", t);
+                }
+            }
+        }
+
+        private final GlOps gl;
+        private final int drawMode;
+        private final RenderStateBinder stateBinder;
+        private final HostDiagRing diag;
+
+        private int vaoId;
+        private int vboId;
+        private int capacityBytes;
+        private int writeOffsetBytes;
+        private boolean bufferAllocated;
+        private boolean forceOrphan;
+        private boolean closed;
+        private ByteBuffer uploadScratch;
+
+        private long flushCount;
+        private long drawCount;
+        private long totalVertexCount;
+        private long totalBytesUploaded;
+        private long bufferAllocations;
+        private long orphanCount;
+        private long lastRenderKey;
+
+        /** Creates a sink backed by {@code gl} with default 1 MiB ring capacity and {@link #GL_TRIANGLES}. */
+        public StreamingVboFlushSink(GlOps gl) {
+            this(gl, DEFAULT_RING_CAPACITY_BYTES, GL_TRIANGLES, null, null);
+        }
+
+        /** Creates a sink backed by {@code gl} with {@code initialCapacityBytes} and {@link #GL_TRIANGLES}. */
+        public StreamingVboFlushSink(GlOps gl, int initialCapacityBytes) {
+            this(gl, initialCapacityBytes, GL_TRIANGLES, null, null);
+        }
+
+        /**
+         * Creates a sink backed by {@code gl} with explicit ring capacity, OpenGL draw mode,
+         * optional {@link RenderStateBinder}, and optional {@link HostDiagRing}.
+         */
+        public StreamingVboFlushSink(
+            GlOps gl,
+            int initialCapacityBytes,
+            int drawMode,
+            RenderStateBinder stateBinder,
+            HostDiagRing diag
+        ) {
+            this.gl = Objects.requireNonNull(gl, "gl");
+            if (initialCapacityBytes < MIN_RING_CAPACITY_BYTES
+                || initialCapacityBytes > MAX_RING_CAPACITY_BYTES) {
+                throw new IllegalArgumentException(
+                    "initialCapacityBytes must be in [" + MIN_RING_CAPACITY_BYTES
+                        + ", " + MAX_RING_CAPACITY_BYTES + "], got " + initialCapacityBytes);
+            }
+            this.capacityBytes = initialCapacityBytes;
+            this.drawMode = drawMode;
+            this.stateBinder = stateBinder;
+            this.diag = diag;
+        }
+
+        /**
+         * Binds LWJGL 3 entry points from {@code loader} with default 1 MiB capacity, returning
+         * {@code null} cleanly when LWJGL 3 is absent.
+         */
+        public static StreamingVboFlushSink bindAuto(ClassLoader loader) {
+            return bindAuto(loader, DEFAULT_RING_CAPACITY_BYTES, GL_TRIANGLES, null, null);
+        }
+
+        /**
+         * Binds LWJGL 3 entry points from {@code loader}, returning {@code null} cleanly when
+         * LWJGL 3 is absent or any required OpenGL entry point is missing.
+         */
+        public static StreamingVboFlushSink bindAuto(
+            ClassLoader loader,
+            int initialCapacityBytes,
+            int drawMode,
+            RenderStateBinder stateBinder,
+            HostDiagRing diag
+        ) {
+            GlOps bound = bindLwjgl3(loader, diag);
+            if (bound == null) {
+                return null;
+            }
+            return new StreamingVboFlushSink(bound, initialCapacityBytes, drawMode, stateBinder, diag);
+        }
+
+        /**
+         * Binds LWJGL 3 static methods from {@code loader} via {@link MethodHandle}, returning
+         * {@code null} cleanly if LWJGL 3 classes or methods are unavailable.
+         */
+        public static GlOps bindLwjgl3(ClassLoader loader, HostDiagRing diag) {
+            ClassLoader cl = loader != null ? loader : StreamingVboFlushSink.class.getClassLoader();
+            Class<?> gl11 = loadClassOptional("org.lwjgl.opengl.GL11", cl);
+            Class<?> gl15 = loadClassOptional("org.lwjgl.opengl.GL15", cl);
+            Class<?> gl30 = loadClassOptional("org.lwjgl.opengl.GL30", cl);
+            Class<?> arbVao = loadClassOptional("org.lwjgl.opengl.ARBVertexArrayObject", cl);
+            if (gl11 == null || gl15 == null || (gl30 == null && arbVao == null)) {
+                if (diag != null) {
+                    diag.info("VESSEL_BATCHER_LWJGL3_UNAVAILABLE", "LWJGL 3 OpenGL classes unavailable");
+                }
+                return null;
+            }
+            return bindGlFromClasses(gl11, gl15, gl30, arbVao, diag);
+        }
+
+        static StreamingVboFlushSink bindFromClasses(
+            Class<?> gl11,
+            Class<?> gl15,
+            Class<?> gl30,
+            Class<?> arbVao,
+            int initialCapacityBytes,
+            int drawMode,
+            RenderStateBinder stateBinder,
+            HostDiagRing diag
+        ) {
+            GlOps bound = bindGlFromClasses(gl11, gl15, gl30, arbVao, diag);
+            if (bound == null) {
+                return null;
+            }
+            return new StreamingVboFlushSink(bound, initialCapacityBytes, drawMode, stateBinder, diag);
+        }
+
+        private static GlOps bindGlFromClasses(
+            Class<?> gl11,
+            Class<?> gl15,
+            Class<?> gl30,
+            Class<?> arbVao,
+            HostDiagRing diag
+        ) {
+            if (gl11 == null || gl15 == null) {
+                return null;
+            }
+            MethodHandles.Lookup pub = MethodHandles.publicLookup();
+            MethodHandle genVao = findStaticPair(
+                pub, gl30, "glGenVertexArrays", arbVao, "glGenVertexArrays",
+                MethodType.methodType(int.class));
+            MethodHandle delVao = findStaticPair(
+                pub, gl30, "glDeleteVertexArrays", arbVao, "glDeleteVertexArrays",
+                MethodType.methodType(void.class, int.class));
+            MethodHandle bindVao = findStaticPair(
+                pub, gl30, "glBindVertexArray", arbVao, "glBindVertexArray",
+                MethodType.methodType(void.class, int.class));
+            MethodHandle genBuf = findStaticOptional(
+                pub, gl15, "glGenBuffers", MethodType.methodType(int.class));
+            MethodHandle delBuf = findStaticOptional(
+                pub, gl15, "glDeleteBuffers", MethodType.methodType(void.class, int.class));
+            MethodHandle bindBuf = findStaticOptional(
+                pub, gl15, "glBindBuffer", MethodType.methodType(void.class, int.class, int.class));
+            MethodHandle bufDataSize = findStaticOptional(
+                pub, gl15, "glBufferData", MethodType.methodType(void.class, int.class, long.class, int.class));
+            MethodHandle bufSub = findStaticOptional(
+                pub, gl15, "glBufferSubData",
+                MethodType.methodType(void.class, int.class, long.class, ByteBuffer.class));
+            MethodHandle drawArrays = findStaticOptional(
+                pub, gl11, "glDrawArrays", MethodType.methodType(void.class, int.class, int.class, int.class));
+            MethodHandle getInt = findStaticOptional(
+                pub, gl11, "glGetInteger", MethodType.methodType(int.class, int.class));
+
+            if (genVao == null || delVao == null || bindVao == null
+                || genBuf == null || delBuf == null || bindBuf == null
+                || bufDataSize == null || bufSub == null
+                || drawArrays == null || getInt == null) {
+                if (diag != null) {
+                    diag.info("VESSEL_BATCHER_LWJGL3_BIND_FAILED", "Required LWJGL 3 batcher GL methods missing");
+                }
+                return null;
+            }
+            return new Lwjgl3GlOps(
+                genVao, delVao, bindVao, genBuf, delBuf, bindBuf,
+                bufDataSize, bufSub, drawArrays, getInt, diag);
+        }
+
+        /**
+         * Requests that the next non-empty {@link #flush} orphan the ring VBO (for example at the
+         * start of a new frame) without requiring a current OpenGL context immediately.
+         */
+        public void orphan() {
+            if (bufferAllocated && !closed) {
+                forceOrphan = true;
+            }
+        }
+
+        @Override
+        public void flush(long renderKey, ByteBuffer vertices, int vertexCount, int quadCount) {
+            if (closed) {
+                throw new IllegalStateException("StreamingVboFlushSink is closed");
+            }
+            if (vertices == null) {
+                throw new IllegalArgumentException("vertices must not be null");
+            }
+            int byteLen = vertices.remaining();
+            if (byteLen == 0 || vertexCount <= 0) {
+                return;
+            }
+            int strideBytes = (byteLen % vertexCount == 0) ? (byteLen / vertexCount) : 0;
+            ensureObjectsAllocated();
+
+            int savedPos = vertices.position();
+            int savedLim = vertices.limit();
+            int prevVao = gl.getInteger(GL_VERTEX_ARRAY_BINDING);
+            int prevArrayBuf = gl.getInteger(GL_ARRAY_BUFFER_BINDING);
+            Throwable primary = null;
+            Throwable restoreErr = null;
+            try {
+                if (prevVao != vaoId) {
+                    gl.bindVertexArray(vaoId);
+                }
+                if (prevArrayBuf != vboId) {
+                    gl.bindBuffer(GL_ARRAY_BUFFER, vboId);
+                }
+
+                int alignedOffset;
+                boolean needOrphan = !bufferAllocated || forceOrphan;
+                if (needOrphan) {
+                    alignedOffset = 0;
+                } else if (strideBytes > 0) {
+                    int rem = writeOffsetBytes % strideBytes;
+                    int pad = rem == 0 ? 0 : (strideBytes - rem);
+                    long candidate = (long) writeOffsetBytes + pad;
+                    if (candidate > capacityBytes || byteLen > capacityBytes - (int) candidate) {
+                        needOrphan = true;
+                        alignedOffset = 0;
+                    } else {
+                        alignedOffset = (int) candidate;
+                    }
+                } else {
+                    if (writeOffsetBytes != 0 || byteLen > capacityBytes) {
+                        needOrphan = true;
+                    }
+                    alignedOffset = 0;
+                }
+
+                if (byteLen > capacityBytes) {
+                    capacityBytes = growCapacity(capacityBytes, byteLen);
+                    needOrphan = true;
+                    alignedOffset = 0;
+                }
+
+                if (needOrphan) {
+                    boolean wasAllocated = bufferAllocated;
+                    gl.bufferData(GL_ARRAY_BUFFER, (long) capacityBytes, GL_STREAM_DRAW);
+                    bufferAllocated = true;
+                    forceOrphan = false;
+                    writeOffsetBytes = 0;
+                    bufferAllocations++;
+                    if (wasAllocated) {
+                        orphanCount++;
+                    }
+                }
+
+                ByteBuffer uploadBuf = vertices;
+                if (!vertices.isDirect()) {
+                    if (uploadScratch == null || uploadScratch.capacity() < byteLen) {
+                        uploadScratch = ByteBuffer.allocateDirect(growCapacity(4096, byteLen))
+                            .order(ByteOrder.nativeOrder());
+                    }
+                    uploadScratch.clear();
+                    uploadScratch.put(vertices);
+                    uploadScratch.flip();
+                    uploadBuf = uploadScratch;
+                }
+
+                gl.bufferSubData(GL_ARRAY_BUFFER, (long) alignedOffset, uploadBuf);
+                writeOffsetBytes = alignedOffset + byteLen;
+                int firstVertex = strideBytes > 0 ? (alignedOffset / strideBytes) : 0;
+
+                if (stateBinder != null) {
+                    stateBinder.bind(renderKey, vaoId, vboId, strideBytes, vertexCount, quadCount);
+                }
+                gl.drawArrays(drawMode, firstVertex, vertexCount);
+
+                flushCount++;
+                drawCount++;
+                totalVertexCount += vertexCount;
+                totalBytesUploaded += byteLen;
+                lastRenderKey = renderKey;
+            } catch (Throwable t) {
+                primary = t;
+                throw rethrowUnchecked(t);
+            } finally {
+                vertices.limit(savedLim);
+                vertices.position(savedPos);
+                if (prevArrayBuf != vboId) {
+                    try {
+                        gl.bindBuffer(GL_ARRAY_BUFFER, prevArrayBuf);
+                    } catch (Throwable t) {
+                        restoreErr = combineRestoreFailure(diag, "bindBuffer(restore)", primary, restoreErr, t);
+                    }
+                }
+                if (prevVao != vaoId) {
+                    try {
+                        gl.bindVertexArray(prevVao);
+                    } catch (Throwable t) {
+                        restoreErr = combineRestoreFailure(diag, "bindVertexArray(restore)", primary, restoreErr, t);
+                    }
+                }
+                if (primary == null && restoreErr != null) {
+                    throw rethrowUnchecked(restoreErr);
+                }
+            }
+        }
+
+        /** Idempotently releases the allocated VBO and VAO and marks this sink closed. */
+        @Override
+        public void close() {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            int vbo = this.vboId;
+            int vao = this.vaoId;
+            this.vboId = 0;
+            this.vaoId = 0;
+            this.bufferAllocated = false;
+            this.forceOrphan = false;
+            this.writeOffsetBytes = 0;
+            this.uploadScratch = null;
+            Throwable firstErr = null;
+            if (vbo != 0) {
+                try {
+                    gl.deleteBuffers(vbo);
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    firstErr = t;
+                }
+            }
+            if (vao != 0) {
+                try {
+                    gl.deleteVertexArrays(vao);
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    if (firstErr != null) {
+                        firstErr.addSuppressed(t);
+                    } else {
+                        firstErr = t;
+                    }
+                }
+            }
+            if (firstErr != null) {
+                throw rethrowUnchecked(firstErr);
+            }
+        }
+
+        /** Returns the allocated VAO name, or {@code 0} before the first flush or after {@link #close()}. */
+        public int vaoId() {
+            return vaoId;
+        }
+
+        /** Returns the allocated VBO name, or {@code 0} before the first flush or after {@link #close()}. */
+        public int vboId() {
+            return vboId;
+        }
+
+        /** Returns the current streaming ring VBO capacity in bytes. */
+        public int ringCapacityBytes() {
+            return capacityBytes;
+        }
+
+        /** Returns the current write cursor offset inside the streaming ring VBO in bytes. */
+        public int writeOffsetBytes() {
+            return writeOffsetBytes;
+        }
+
+        /** Returns the configured OpenGL primitive draw mode. */
+        public int drawMode() {
+            return drawMode;
+        }
+
+        /** Returns {@code true} after {@link #close()} has been called. */
+        public boolean isClosed() {
+            return closed;
+        }
+
+        /** Returns total non-empty {@link #flush} calls completed. */
+        public long flushCount() {
+            return flushCount;
+        }
+
+        /** Returns total {@link GlOps#drawArrays} calls issued. */
+        public long drawCount() {
+            return drawCount;
+        }
+
+        /** Returns cumulative vertices uploaded and drawn. */
+        public long totalVertexCount() {
+            return totalVertexCount;
+        }
+
+        /** Returns cumulative vertex bytes uploaded via {@link GlOps#bufferSubData}. */
+        public long totalBytesUploaded() {
+            return totalBytesUploaded;
+        }
+
+        /** Returns total {@link GlOps#bufferData} allocations (initial plus orphans). */
+        public long bufferAllocations() {
+            return bufferAllocations;
+        }
+
+        /** Returns total ring-buffer orphan reallocations after the initial allocation. */
+        public long orphanCount() {
+            return orphanCount;
+        }
+
+        /** Returns the most recently flushed {@link RenderKey}. */
+        public long lastRenderKey() {
+            return lastRenderKey;
+        }
+
+        /** Resets cumulative upload/draw counters without releasing GPU buffers. */
+        public void resetStats() {
+            flushCount = 0L;
+            drawCount = 0L;
+            totalVertexCount = 0L;
+            totalBytesUploaded = 0L;
+            bufferAllocations = 0L;
+            orphanCount = 0L;
+        }
+
+        private void ensureObjectsAllocated() {
+            if (vaoId != 0 && vboId != 0) {
+                return;
+            }
+            int newVao = gl.genVertexArrays();
+            if (newVao == 0) {
+                throw new IllegalStateException("glGenVertexArrays returned 0");
+            }
+            int newVbo = 0;
+            try {
+                newVbo = gl.genBuffers();
+                if (newVbo == 0) {
+                    throw new IllegalStateException("glGenBuffers returned 0");
+                }
+            } catch (Throwable t) {
+                try {
+                    gl.deleteVertexArrays(newVao);
+                } catch (Throwable delErr) {
+                    if (delErr instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) delErr;
+                    }
+                    t.addSuppressed(delErr);
+                }
+                throw rethrowUnchecked(t);
+            }
+            this.vaoId = newVao;
+            this.vboId = newVbo;
+        }
+
+        private static int growCapacity(int current, int required) {
+            int cap = current > 0 ? current : MIN_RING_CAPACITY_BYTES;
+            while (cap < required) {
+                if (cap >= (1 << 30)) {
+                    return required;
+                }
+                cap <<= 1;
+            }
+            return cap;
+        }
+
+        private static Class<?> loadClassOptional(String name, ClassLoader loader) {
+            try {
+                return Class.forName(name, false, loader);
+            } catch (ClassNotFoundException | LinkageError e) {
+                return null;
+            }
+        }
+
+        private static MethodHandle findStaticPair(
+            MethodHandles.Lookup lookup,
+            Class<?> primary,
+            String primaryName,
+            Class<?> fallback,
+            String fallbackName,
+            MethodType type
+        ) {
+            MethodHandle mh = findStaticOptional(lookup, primary, primaryName, type);
+            if (mh != null) {
+                return mh;
+            }
+            return findStaticOptional(lookup, fallback, fallbackName, type);
+        }
+
+        private static MethodHandle findStaticOptional(
+            MethodHandles.Lookup lookup,
+            Class<?> owner,
+            String name,
+            MethodType type
+        ) {
+            if (owner == null) {
+                return null;
+            }
+            try {
+                return lookup.findStatic(owner, name, type);
+            } catch (NoSuchMethodException | IllegalAccessException | LinkageError e) {
+                return null;
+            }
+        }
+
+        private static RuntimeException wrapGlFailure(HostDiagRing diag, String callName, Throwable t) {
+            if (t instanceof Error) {
+                throw (Error) t;
+            }
+            if (diag != null) {
+                diag.warn("VESSEL_BATCHER_GL_FAILED", callName + " failed: " + t);
+            }
+            if (t instanceof RuntimeException) {
+                return (RuntimeException) t;
+            }
+            return new IllegalStateException(callName + " failed", t);
+        }
+
+        private static Throwable combineRestoreFailure(
+            HostDiagRing diag, String site, Throwable primary, Throwable firstRestore, Throwable t
+        ) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            if (diag != null) {
+                diag.warn("VESSEL_BATCHER_GL_RESTORE_FAILED", site + " failed: " + t);
+            }
+            if (primary != null) {
+                primary.addSuppressed(t);
+                return firstRestore;
+            }
+            if (firstRestore != null) {
+                firstRestore.addSuppressed(t);
+                return firstRestore;
+            }
+            return t;
+        }
+
+        private static RuntimeException rethrowUnchecked(Throwable t) {
+            if (t instanceof Error) {
+                throw (Error) t;
+            }
+            if (t instanceof RuntimeException) {
+                return (RuntimeException) t;
+            }
+            return new IllegalStateException("Unexpected StreamingVboFlushSink failure", t);
+        }
     }
 
     /** Immutable snapshot of batcher throughput and flush counters. */

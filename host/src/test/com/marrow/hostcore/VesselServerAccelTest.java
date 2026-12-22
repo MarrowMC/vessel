@@ -6,6 +6,8 @@ import com.marrow.hostcore.VesselServerAccel.GoalCooldownTable;
 import com.marrow.hostcore.VesselServerAccel.HopperSleepCache;
 import com.marrow.hostcore.VesselServerAccel.RecipeLookupCache;
 import com.marrow.hostcore.VesselServerAccel.ServerAccelStats;
+import com.marrow.hostcore.VesselServerAccel.ServerTickBridge;
+import java.util.Optional;
 import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -45,6 +47,7 @@ public final class VesselServerAccelTest {
         testFacadeDisableReenableAndShutdown();
         testConstructorValidation();
         testConcurrentSmoke();
+        testServerTickBridgeBindingAndFailOpen();
 
         System.out.println("[VesselServerAccelTest] passed=" + passed + " failed=" + failed);
         if (failed != 0) {
@@ -963,6 +966,323 @@ public final class VesselServerAccelTest {
             err.printStackTrace(System.err);
         }
         check(err == null, "concurrent smoke zero errors");
+        accel.onShutdown();
+    }
+
+    /** Synthetic host stubs for {@link ServerTickBridge} {@link SymbolTable} tests. */
+    public static final class FakeLevel {}
+
+    public static final class FakeBlockState {}
+
+    public static final class FakeBlockPos {
+        final int x;
+        final int y;
+        final int z;
+
+        public FakeBlockPos(int x, int y, int z) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+        }
+
+        public int x() { return x; }
+        public int y() { return y; }
+        public int z() { return z; }
+        public long toLong() { return WorldEventGate.packBlockPos(x, y, z); }
+    }
+
+    public static final class FakeHopper {
+        int calls;
+        boolean shouldThrow;
+
+        public static void push(FakeLevel lvl, FakeBlockPos pos, FakeBlockState st, FakeHopper h) {
+            h.calls++;
+            if (h.shouldThrow) {
+                throw new IllegalStateException("hopper boom");
+            }
+        }
+    }
+
+    public static final class FakeRecipeType {}
+
+    public static final class FakeRecipeInput {}
+
+    public static final class FakeRecipeManager {
+        int calls;
+        Object nextReturn = Optional.empty();
+        Runnable onInvoke;
+        boolean shouldThrow;
+
+        public Optional<?> lookup(FakeRecipeType t, FakeRecipeInput in, FakeLevel lvl) {
+            calls++;
+            if (onInvoke != null) {
+                onInvoke.run();
+            }
+            if (shouldThrow) {
+                throw new IllegalStateException("recipe boom");
+            }
+            return (Optional<?>) nextReturn;
+        }
+    }
+
+    public static final class FakeGoalSelector {
+        int calls;
+        boolean shouldThrow;
+
+        public void step() {
+            calls++;
+            if (shouldThrow) {
+                throw new IllegalStateException("goal boom");
+            }
+        }
+    }
+
+    public static final class FakeEntitySectionManager {
+        int calls;
+        boolean shouldThrow;
+
+        public void step() {
+            calls++;
+            if (shouldThrow) {
+                throw new IllegalStateException("pesm boom");
+            }
+        }
+    }
+
+    private static void testServerTickBridgeBindingAndFailOpen() {
+        ClassLoader cl = VesselServerAccelTest.class.getClassLoader();
+        HostDiagRing diag = new HostDiagRing();
+        VesselServerAccel accel = new VesselServerAccel();
+        FakeLevel lvl = new FakeLevel();
+        FakeBlockState st = new FakeBlockState();
+        FakeBlockPos pos = new FakeBlockPos(10, 64, -20);
+        FakeHopper hopper = new FakeHopper();
+        FakeRecipeType rType = new FakeRecipeType();
+        FakeRecipeInput rIn = new FakeRecipeInput();
+        FakeRecipeManager rm = new FakeRecipeManager();
+        FakeGoalSelector gs = new FakeGoalSelector();
+        FakeEntitySectionManager pesm = new FakeEntitySectionManager();
+
+        long[] key = new long[] { 101L, 202L, 303L };
+        long keyHash = RecipeLookupCache.hashIngredients(key);
+
+        // 1. Unbound identity table fails open everywhere.
+        ServerTickBridge unbound = ServerTickBridge.bind(
+            accel, SymbolTable.identity(SymbolTable.MC_26_1_2), cl, diag);
+        check(!unbound.isAnyBound(), "unbound bridge isAnyBound=false");
+        check(!unbound.isAllBound(), "unbound bridge isAllBound=false");
+        check(!unbound.canSkipHopperPushItemsTick(0, 10, 64, -20, 1L, 2L, 3L, 5, false, 1L),
+            "unbound hopper canSkip fails open");
+        checkEq(ServerTickBridge.RESULT_FAIL_OPEN,
+            unbound.runHopperPushItemsTick(lvl, pos, st, hopper, 0, 1L, 2L, 3L, 5, false, 1L),
+            "unbound hopper run fails open");
+        check(unbound.getRecipeFor(rm, rType, rIn, lvl, 1, 2, 2, keyHash, key, key.length) == null,
+            "unbound recipe fails open");
+        check(unbound.shouldRunGoalTick(7, 1, 1L), "unbound goal shouldRun fails open");
+        checkEq(ServerTickBridge.RESULT_FAIL_OPEN,
+            unbound.tickGoalSelector(gs, 7, 1, 1L, 5L), "unbound goal tick fails open");
+        check(unbound.shouldTickEntitySection(0, 0, 0, 0), "unbound entity section fails open");
+        checkEq(ServerTickBridge.RESULT_FAIL_OPEN,
+            unbound.tickEntitySectionIfNonEmpty(pesm, 0, 0, 0, 0), "unbound pesm tick fails open");
+        unbound.close();
+
+        // 2. Legacy 1.7.10 stays unbound cleanly.
+        ServerTickBridge b17 = ServerTickBridge.bind(
+            accel, VesselLightSimTest.buildSyntheticSymbolTable(SymbolTable.MC_1_7_10, new String[0][]), cl);
+        check(!b17.isAnyBound(), "1.7.10 bridge stays unbound");
+        b17.close();
+
+        // 3. Full synthetic 1.21.1 SymbolTable binding.
+        String nLvl = FakeLevel.class.getName().replace('.', '/');
+        String nSt = FakeBlockState.class.getName().replace('.', '/');
+        String nBp = FakeBlockPos.class.getName().replace('.', '/');
+        String nHop = FakeHopper.class.getName().replace('.', '/');
+        String nRt = FakeRecipeType.class.getName().replace('.', '/');
+        String nRi = FakeRecipeInput.class.getName().replace('.', '/');
+        String nRm = FakeRecipeManager.class.getName().replace('.', '/');
+        String nGs = FakeGoalSelector.class.getName().replace('.', '/');
+        String nPesm = FakeEntitySectionManager.class.getName().replace('.', '/');
+
+        SymbolTable sym = VesselLightSimTest.buildSyntheticSymbolTable(SymbolTable.MC_1_21_1, new String[][]{
+            {"C\t" + ServerTickBridge.CLS_HOPPER_BLOCK_ENTITY, nHop, ""},
+            {"M\t" + ServerTickBridge.CLS_HOPPER_BLOCK_ENTITY + "\tpushItemsTick\t"
+                + ServerTickBridge.DESC_HOPPER_PUSH_ITEMS_TICK,
+                "push", "(L" + nLvl + ";L" + nBp + ";L" + nSt + ";L" + nHop + ";)V"},
+            {"C\t" + ServerTickBridge.CLS_BLOCK_POS, nBp, ""},
+            {"M\t" + ServerTickBridge.CLS_BLOCK_POS + "\tgetX\t()I", "x", "()I"},
+            {"M\t" + ServerTickBridge.CLS_BLOCK_POS + "\tgetY\t()I", "y", "()I"},
+            {"M\t" + ServerTickBridge.CLS_BLOCK_POS + "\tgetZ\t()I", "z", "()I"},
+            {"M\t" + ServerTickBridge.CLS_BLOCK_POS + "\tasLong\t()J", "toLong", "()J"},
+            {"C\t" + ServerTickBridge.CLS_RECIPE_MANAGER, nRm, ""},
+            {"M\t" + ServerTickBridge.CLS_RECIPE_MANAGER + "\tgetRecipeFor\t"
+                + ServerTickBridge.DESC_RECIPE_GET_RECIPE_FOR,
+                "lookup", "(L" + nRt + ";L" + nRi + ";L" + nLvl + ";)Ljava/util/Optional;"},
+            {"C\t" + ServerTickBridge.CLS_GOAL_SELECTOR, nGs, ""},
+            {"M\t" + ServerTickBridge.CLS_GOAL_SELECTOR + "\ttick\t()V", "step", "()V"},
+            {"C\t" + ServerTickBridge.CLS_PERSISTENT_ENTITY_SECTION_MANAGER, nPesm, ""},
+            {"M\t" + ServerTickBridge.CLS_PERSISTENT_ENTITY_SECTION_MANAGER + "\ttick\t()V", "step", "()V"},
+        });
+
+        ServerTickBridge bridge = ServerTickBridge.bind(accel, sym, cl, diag);
+        check(bridge.isAllBound(), "full bridge isAllBound=true");
+        check(bridge.isBlockPosBound(), "full bridge isBlockPosBound=true");
+
+        // 3a. HopperBlockEntity.pushItemsTick via HopperSleepCache.
+        checkEq(ServerTickBridge.RESULT_EXECUTED,
+            bridge.runHopperPushItemsTick(lvl, pos, st, hopper, 0, 1L, 2L, 3L, 5, false, 10L),
+            "hopper initial run executes");
+        checkEq(1, hopper.calls, "hopper vanilla called once");
+        bridge.recordHopperPushItemsTick(0, 10, 64, -20, 1L, 2L, 3L, 5, false, true, 10L);
+        checkEq(ServerTickBridge.RESULT_SKIPPED,
+            bridge.runHopperPushItemsTick(lvl, pos, st, hopper, 0, 1L, 2L, 3L, 5, false, 11L),
+            "sleeping hopper skipped");
+        checkEq(1, hopper.calls, "hopper vanilla not called on skip");
+        checkEq(ServerTickBridge.RESULT_EXECUTED,
+            bridge.runHopperPushItemsTick(lvl, pos, st, hopper, 0, 9L, 2L, 3L, 5, false, 12L),
+            "changed sourceRev wakes hopper");
+        checkEq(2, hopper.calls, "hopper vanilla called on wake");
+
+        // Epoch-less hopper overload respects EntitySectionBucket tracking.
+        check(!bridge.canSkipHopperPushItemsTick(0, 1, 64, 1, 1L, 1L, 5, false, 20L),
+            "untracked pickup section fails open");
+        accel.entitySectionBucket().markSectionTracked(0, 0, 4, 0);
+        accel.entitySectionBucket().markSectionTracked(0, 0, 3, 0);
+        accel.entitySectionBucket().markSectionTracked(0, 0, 5, 0);
+        bridge.recordHopperPushItemsTick(0, 1, 64, 1, 1L, 1L, 5, false, true, 20L);
+        check(bridge.canSkipHopperPushItemsTick(0, 1, 64, 1, 1L, 1L, 5, false, 21L),
+            "tracked pickup section allows skip");
+
+        // Throwing hopper fails open and records error.
+        hopper.shouldThrow = true;
+        checkEq(ServerTickBridge.RESULT_FAIL_OPEN,
+            bridge.runHopperPushItemsTick(lvl, pos, st, hopper, 0, 100L, 2L, 3L, 5, false, 30L),
+            "throwing hopper fails open");
+        check(bridge.errorCount() >= 1L, "hopper error recorded");
+        hopper.shouldThrow = false;
+
+        // 3b. RecipeManager.getRecipeFor: 1-slot thread-local + RecipeLookupCache + reloadGeneration.
+        rm.nextReturn = Optional.of("iron_pickaxe");
+        Optional<?> r1 = bridge.getRecipeFor(rm, rType, rIn, lvl, 1, 2, 2, keyHash, key, key.length);
+        check(r1 != null && r1.isPresent() && "iron_pickaxe".equals(r1.get()), "first recipe lookup matches");
+        checkEq(1, rm.calls, "recipe vanilla called once");
+        checkEq(0L, bridge.recipeThreadLocalHits(), "no TL hit on first call");
+        checkEq(0L, accel.recipeLookupCache().hits(), "no shared hit on first call");
+
+        // Mutate caller scratch array and check separate array hits TL while mutated misses.
+        long[] sameKey = new long[] { 101L, 202L, 303L };
+        key[0] = 9999L;
+        Optional<?> r2 = bridge.getRecipeFor(rm, rType, rIn, lvl, 1, 2, 2, keyHash, sameKey, sameKey.length);
+        check(r2 != null && "iron_pickaxe".equals(r2.get()), "TL hit matches despite mutated caller scratch");
+        checkEq(1, rm.calls, "recipe vanilla skipped on TL hit");
+        checkEq(1L, bridge.recipeThreadLocalHits(), "TL hit counter incremented");
+        checkEq(0L, accel.recipeLookupCache().hits(), "shared cache bypassed on TL hit");
+
+        // Hash collision with different exact key rejects TL hit.
+        rm.nextReturn = Optional.of("diamond_pickaxe");
+        Optional<?> rCol = bridge.getRecipeFor(rm, rType, rIn, lvl, 1, 2, 2, keyHash, key, key.length);
+        check(rCol != null && "diamond_pickaxe".equals(rCol.get()), "collision key invokes vanilla");
+        checkEq(2, rm.calls, "recipe vanilla called for collision key");
+
+        // Clearing thread-local falls back to RecipeLookupCache without calling vanilla.
+        bridge.clearCurrentThreadRecipeCache();
+        Optional<?> r3 = bridge.getRecipeFor(rm, rType, rIn, lvl, 1, 2, 2, keyHash, sameKey, sameKey.length);
+        check(r3 != null && "iron_pickaxe".equals(r3.get()), "shared cache hit after TL clear");
+        checkEq(2, rm.calls, "vanilla not called on shared cache hit");
+        checkEq(1L, accel.recipeLookupCache().hits(), "shared cache hit counter incremented");
+
+        // Negative match (Optional.empty()) cached in both TL and shared cache.
+        long[] missKey = new long[] { 7L, 8L };
+        long missHash = RecipeLookupCache.hashIngredients(missKey);
+        rm.nextReturn = Optional.empty();
+        Optional<?> m1 = bridge.getRecipeFor(rm, rType, rIn, lvl, 2, 1, 2, missHash, missKey, missKey.length);
+        check(m1 != null && !m1.isPresent(), "negative match returns Optional.empty");
+        checkEq(3, rm.calls, "vanilla called for miss");
+        Optional<?> m2 = bridge.getRecipeFor(rm, rType, rIn, lvl, 2, 1, 2, missHash, missKey, missKey.length);
+        check(m2 != null && !m2.isPresent(), "cached negative match returns Optional.empty");
+        checkEq(3, rm.calls, "vanilla skipped for cached negative match");
+
+        // Post-cache datapack reload invalidates 1-slot TL immediately.
+        accel.onDatapackReload();
+        rm.nextReturn = Optional.of("netherite_pickaxe");
+        Optional<?> rReload = bridge.getRecipeFor(rm, rType, rIn, lvl, 1, 2, 2, keyHash, sameKey, sameKey.length);
+        check(rReload != null && "netherite_pickaxe".equals(rReload.get()),
+            "datapack reload invalidated TL and shared cache");
+        checkEq(4, rm.calls, "vanilla called after reload");
+
+        // Mid-lookup datapack reload prevents stale insert into both shared cache and TL.
+        accel.onDatapackReload();
+        rm.nextReturn = Optional.of("stale_recipe");
+        rm.onInvoke = new Runnable() {
+            @Override
+            public void run() {
+                rm.onInvoke = null;
+                accel.onDatapackReload();
+            }
+        };
+        Optional<?> rStale = bridge.getRecipeFor(rm, rType, rIn, lvl, 1, 2, 2, keyHash, sameKey, sameKey.length);
+        check(rStale != null && "stale_recipe".equals(rStale.get()), "in-flight call returns its vanilla result");
+        checkEq(0, accel.recipeLookupCache().size(), "stale result rejected from shared cache via reloadGeneration");
+        rm.nextReturn = Optional.of("fresh_recipe");
+        Optional<?> rFresh = bridge.getRecipeFor(rm, rType, rIn, lvl, 1, 2, 2, keyHash, sameKey, sameKey.length);
+        check(rFresh != null && "fresh_recipe".equals(rFresh.get()), "stale result did not poison TL");
+        checkEq(6, rm.calls, "vanilla called again for fresh recipe");
+
+        // Invalid key slice and throwing RecipeManager fail open.
+        check(bridge.getRecipeFor(rm, rType, rIn, lvl, 1, -1, 1, keyHash, sameKey, 3) == null,
+            "negative width fails open");
+        check(bridge.getRecipeFor("wrong", rType, rIn, lvl, 1, 1, 1, keyHash, sameKey, 3) == null,
+            "wrong RecipeManager class fails open");
+        bridge.clearCurrentThreadRecipeCache();
+        accel.onDatapackReload();
+        rm.shouldThrow = true;
+        check(bridge.getRecipeFor(rm, rType, rIn, lvl, 1, 1, 1, keyHash, sameKey, 3) == null,
+            "throwing RecipeManager fails open");
+        rm.shouldThrow = false;
+
+        // 3c. GoalSelector.tick via GoalCooldownTable.
+        checkEq(ServerTickBridge.RESULT_EXECUTED,
+            bridge.tickGoalSelector(gs, 42, 3, 100L, 5L), "goal initial tick executes");
+        checkEq(1, gs.calls, "goal vanilla called once");
+        checkEq(ServerTickBridge.RESULT_SKIPPED,
+            bridge.tickGoalSelector(gs, 42, 3, 104L, 5L), "goal skipped during cooldown");
+        checkEq(1, gs.calls, "goal vanilla not called on skip");
+        checkEq(ServerTickBridge.RESULT_EXECUTED,
+            bridge.tickGoalSelector(gs, 42, 3, 105L, 5L), "goal executes after cooldown expires");
+        gs.shouldThrow = true;
+        checkEq(ServerTickBridge.RESULT_FAIL_OPEN,
+            bridge.tickGoalSelector(gs, 42, 9, 200L, 10L), "throwing goal fails open");
+        gs.shouldThrow = false;
+        checkEq(ServerTickBridge.RESULT_EXECUTED,
+            bridge.tickGoalSelector(gs, 42, 9, 201L, 10L), "failed goal did not arm cooldown");
+
+        // 3d. PersistentEntitySectionManager.tick via EntitySectionBucket.
+        check(bridge.shouldTickEntitySection(0, 5, 2, -3), "untracked section fails open to tick");
+        checkEq(ServerTickBridge.RESULT_EXECUTED,
+            bridge.tickEntitySectionIfNonEmpty(pesm, 0, 5, 2, -3), "untracked section executes");
+        accel.entitySectionBucket().markSectionTracked(0, 5, 2, -3);
+        check(!bridge.shouldTickEntitySection(0, 5, 2, -3), "tracked empty section skips");
+        checkEq(ServerTickBridge.RESULT_SKIPPED,
+            bridge.tickEntitySectionIfNonEmpty(pesm, 0, 5, 2, -3), "empty section skips tick");
+        accel.entitySectionBucket().addEntity(0, 5, 2, -3, 777);
+        checkEq(ServerTickBridge.RESULT_EXECUTED,
+            bridge.tickEntitySectionIfNonEmpty(pesm, 0, 5, 2, -3), "populated section executes");
+        accel.entitySectionBucket().removeEntity(0, 5, 2, -3, 777);
+        checkEq(ServerTickBridge.RESULT_SKIPPED,
+            bridge.tickEntitySectionIfNonEmpty(pesm, 0, 5, 2, -3), "emptied section skips again");
+        check(bridge.entitySectionSkips() >= 3L, "entitySectionSkips incremented");
+
+        // Bridge disable & accel disable fail open; bridge.close() does not shut down accel.
+        bridge.setEnabled(false);
+        check(!bridge.isEnabled(), "disabled bridge isEnabled=false");
+        checkEq(ServerTickBridge.RESULT_FAIL_OPEN,
+            bridge.tickGoalSelector(gs, 42, 3, 106L, 5L), "disabled bridge fails open");
+        bridge.setEnabled(true);
+        accel.setEnabled(false);
+        check(!bridge.isEnabled(), "bridge disabled when accel disabled");
+        accel.setEnabled(true);
+        bridge.close();
+        check(bridge.isClosed() && !bridge.isEnabled(), "closed bridge stays closed");
+        check(!accel.isShutdown(), "closing bridge does not shut down accel");
         accel.onShutdown();
     }
 

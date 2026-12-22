@@ -22,6 +22,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 import java.util.zip.DataFormatException;
@@ -409,7 +410,9 @@ public final class VesselSimIoBridge {
 
     /** Registers (or clears when {@code null}) the pluggable {@link PoiStore}. */
     public static void setPoiStore(PoiStore store) {
-        SHARED_POI_ADAPTER.setStore(store);
+        synchronized (SHARED_LOCK) {
+            SHARED_POI_ADAPTER.setStore(store);
+        }
     }
 
     /** Returns the currently registered {@link PoiStore}, or {@code null} when unset. */
@@ -467,6 +470,47 @@ public final class VesselSimIoBridge {
         return sharedCodecBridge;
     }
 
+    /**
+     * Returns the shared {@link ChunkCodecBridge} if set and open, or lazily creates and installs
+     * a new {@link ChunkCodecBridge} owning a lazy {@link VesselChunkIoPool} (zero worker threads
+     * spawned until the first asynchronous submission).
+     */
+    public static ChunkCodecBridge ensureChunkCodecBridge() {
+        ChunkCodecBridge existing = sharedCodecBridge;
+        if (existing != null && !existing.isClosed()) {
+            return existing;
+        }
+        synchronized (SHARED_LOCK) {
+            existing = sharedCodecBridge;
+            if (existing != null && !existing.isClosed()) {
+                return existing;
+            }
+            ChunkCodecBridge created = new ChunkCodecBridge();
+            sharedCodecBridge = created;
+            return created;
+        }
+    }
+
+    /**
+     * Returns the installed {@link SectionPoiIndex} if one is already registered, installs and
+     * returns a new {@link SectionPoiIndex} when no {@link PoiStore} is registered, or returns
+     * {@code null} if a custom non-{@link SectionPoiIndex} {@link PoiStore} is installed.
+     */
+    public static SectionPoiIndex ensureSectionPoiIndex() {
+        synchronized (SHARED_LOCK) {
+            PoiStore existing = SHARED_POI_ADAPTER.store();
+            if (existing instanceof SectionPoiIndex) {
+                return (SectionPoiIndex) existing;
+            }
+            if (existing != null) {
+                return null;
+            }
+            SectionPoiIndex created = new SectionPoiIndex();
+            SHARED_POI_ADAPTER.setStore(created);
+            return created;
+        }
+    }
+
     /** Returns an immutable snapshot of cumulative {@link VesselSimIoBridge} counters. */
     public static SimIoStats stats() {
         return new SimIoStats(
@@ -510,6 +554,10 @@ public final class VesselSimIoBridge {
      */
     public static void onChunkUnload(int dim, int cx, int cz) {
         SHARED_TICK_SKIPPER.onChunkUnload(dim, cx, cz);
+        PoiStore store = SHARED_POI_ADAPTER.store();
+        if (store instanceof SectionPoiIndex) {
+            ((SectionPoiIndex) store).removeColumn(dim, cx, cz);
+        }
         ChunkCodecBridge codec = sharedCodecBridge;
         if (codec != null) {
             codec.cancel(dim, cx, cz);
@@ -517,11 +565,16 @@ public final class VesselSimIoBridge {
     }
 
     /**
-     * Evicts cached random-tick entries for dimension {@code dim} and cancels in-flight I/O loads
-     * for {@code dim} on the shared {@link ChunkCodecBridge}.
+     * Evicts cached random-tick entries for dimension {@code dim}, evicts {@code dim} from the
+     * installed {@link SectionPoiIndex} (if any), and cancels in-flight I/O loads for {@code dim}
+     * on the shared {@link ChunkCodecBridge}.
      */
     public static void onWorldUnload(int dim) {
         SHARED_TICK_SKIPPER.onWorldUnload(dim);
+        PoiStore store = SHARED_POI_ADAPTER.store();
+        if (store instanceof SectionPoiIndex) {
+            ((SectionPoiIndex) store).removeDimension(dim);
+        }
         ChunkCodecBridge codec = sharedCodecBridge;
         if (codec != null) {
             codec.onWorldUnload(dim);
@@ -790,6 +843,721 @@ public final class VesselSimIoBridge {
     // -------------------------------------------------------------------------
     // 2. PoiManager zero-Stream delegation
     // -------------------------------------------------------------------------
+
+    /**
+     * Built-in, zero-dependency, thread-safe {@link PoiStore} backed by a primitive
+     * {@code long}-keyed open-addressed section map with backward-shift deletion (no tombstones).
+     *
+     * <p>Section keys pack {@code (sx, sy, sz)} using Minecraft's canonical 22-22-20
+     * {@code SectionPos} layout alongside an exact 32-bit dimension ID to prevent cross-dimension
+     * aliasing. Each occupied section stores compact primitive parallel arrays of packed 64-bit
+     * block positions ({@link WorldEventGate#packBlockPos(int, int, int)}), {@code typeId}, and
+     * {@code freeTickets}. Nearest-POI queries probe only intersecting sections for small radii
+     * (O(1) per section) and fall back to scanning occupied slots for very large radii so extreme
+     * queries remain bounded by table size.
+     */
+    public static final class SectionPoiIndex implements PoiStore {
+        /** Default initial power-of-two capacity of the open-addressed section table. */
+        public static final int DEFAULT_INITIAL_CAPACITY = 64;
+        /** Hard upper bound on initial capacity accepted by the constructor. */
+        public static final int MAX_INITIAL_CAPACITY = 1 << 24;
+
+        private static final int MIN_BLOCK_XZ = -(1 << 25);
+        private static final int MAX_BLOCK_XZ = (1 << 25) - 1;
+        private static final int MIN_BLOCK_Y = -(1 << 11);
+        private static final int MAX_BLOCK_Y = (1 << 11) - 1;
+        private static final int MIN_SECTION_XZ = MIN_BLOCK_XZ >> 4;
+        private static final int MAX_SECTION_XZ = MAX_BLOCK_XZ >> 4;
+        private static final int INITIAL_SECTION_ENTRIES = 4;
+
+        private static final class PoiSection {
+            long[] packedPos;
+            int[] typeIds;
+            int[] freeTickets;
+            int count;
+
+            PoiSection() {
+                this.packedPos = new long[INITIAL_SECTION_ENTRIES];
+                this.typeIds = new int[INITIAL_SECTION_ENTRIES];
+                this.freeTickets = new int[INITIAL_SECTION_ENTRIES];
+            }
+
+            boolean put(long packed, int typeId, int free) {
+                for (int i = 0; i < count; i++) {
+                    if (packedPos[i] == packed) {
+                        typeIds[i] = typeId;
+                        freeTickets[i] = free;
+                        return false;
+                    }
+                }
+                if (count == packedPos.length) {
+                    int next = packedPos.length << 1;
+                    packedPos = Arrays.copyOf(packedPos, next);
+                    typeIds = Arrays.copyOf(typeIds, next);
+                    freeTickets = Arrays.copyOf(freeTickets, next);
+                }
+                packedPos[count] = packed;
+                typeIds[count] = typeId;
+                freeTickets[count] = free;
+                count++;
+                return true;
+            }
+
+            int indexOf(long packed) {
+                for (int i = 0; i < count; i++) {
+                    if (packedPos[i] == packed) {
+                        return i;
+                    }
+                }
+                return -1;
+            }
+
+            boolean remove(long packed) {
+                int idx = indexOf(packed);
+                if (idx < 0) {
+                    return false;
+                }
+                int last = --count;
+                if (idx != last) {
+                    packedPos[idx] = packedPos[last];
+                    typeIds[idx] = typeIds[last];
+                    freeTickets[idx] = freeTickets[last];
+                }
+                if (count > 0 && count * 4 <= packedPos.length && packedPos.length > 8) {
+                    int next = packedPos.length >>> 1;
+                    packedPos = Arrays.copyOf(packedPos, next);
+                    typeIds = Arrays.copyOf(typeIds, next);
+                    freeTickets = Arrays.copyOf(freeTickets, next);
+                }
+                return true;
+            }
+        }
+
+        private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+        private final int initialCapacity;
+        private long[] keys;
+        private int[] dims;
+        private boolean[] occupied;
+        private PoiSection[] values;
+        private int sectionCount;
+        private int poiCount;
+
+        /** Creates an empty index with {@link #DEFAULT_INITIAL_CAPACITY} section slots. */
+        public SectionPoiIndex() {
+            this(DEFAULT_INITIAL_CAPACITY);
+        }
+
+        /**
+         * Creates an empty index sized to hold at least {@code initialCapacity} sections without
+         * immediate rehashing (rounded up to a power of two).
+         */
+        public SectionPoiIndex(int initialCapacity) {
+            if (initialCapacity < 1 || initialCapacity > MAX_INITIAL_CAPACITY) {
+                throw new IllegalArgumentException(
+                    "initialCapacity must be in 1.." + MAX_INITIAL_CAPACITY + ", got " + initialCapacity);
+            }
+            int cap = nextPowerOfTwo(Math.max(4, initialCapacity));
+            this.initialCapacity = cap;
+            allocateTableLocked(cap);
+        }
+
+        /** Packs section coordinates {@code (sx, sy, sz)} using the 22-22-20 {@code SectionPos} layout. */
+        public static long packSectionKey(int sx, int sy, int sz) {
+            return (((long) sx & 0x3FFFFFL) << 42)
+                | (((long) sz & 0x3FFFFFL) << 20)
+                | ((long) sy & 0xFFFFFL);
+        }
+
+        /** Unpacks signed section X from a 22-22-20 packed section key. */
+        public static int unpackSectionX(long sectionKey) {
+            return (int) (sectionKey >> 42);
+        }
+
+        /** Unpacks signed section Y from a 22-22-20 packed section key. */
+        public static int unpackSectionY(long sectionKey) {
+            return (int) ((sectionKey << 44) >> 44);
+        }
+
+        /** Unpacks signed section Z from a 22-22-20 packed section key. */
+        public static int unpackSectionZ(long sectionKey) {
+            return (int) ((sectionKey << 22) >> 42);
+        }
+
+        /**
+         * Inserts or updates a POI in {@code dim} at block {@code (x, y, z)}.
+         *
+         * @return {@code true} if a new entry was inserted, {@code false} if an existing entry at
+         *         the same coordinate was updated
+         */
+        public boolean put(int dim, int x, int y, int z, int typeId, int freeTickets) {
+            if (typeId < 0) {
+                throw new IllegalArgumentException("typeId must be >= 0, got " + typeId);
+            }
+            if (freeTickets < 0) {
+                throw new IllegalArgumentException("freeTickets must be >= 0, got " + freeTickets);
+            }
+            long packed = validateAndPackBlockPos(x, y, z);
+            long secKey = packSectionKey(x >> 4, y >> 4, z >> 4);
+            lock.writeLock().lock();
+            try {
+                PoiSection sec = getOrCreateSectionLocked(dim, secKey);
+                boolean added = sec.put(packed, typeId, freeTickets);
+                if (added) {
+                    poiCount++;
+                }
+                return added;
+            } finally {
+                lock.writeLock().unlock();
+            }
+        }
+
+        /** Inserts or updates a POI in {@code dim} with {@code 1} or {@code 0} free tickets. */
+        public boolean put(int dim, int x, int y, int z, int typeId, boolean hasFreeTicket) {
+            return put(dim, x, y, z, typeId, hasFreeTicket ? 1 : 0);
+        }
+
+        /** Inserts or updates a POI in dimension {@code 0} with {@code freeTickets}. */
+        public boolean put(int x, int y, int z, int typeId, int freeTickets) {
+            return put(0, x, y, z, typeId, freeTickets);
+        }
+
+        /** Inserts or updates a POI in dimension {@code 0} with {@code 1} or {@code 0} free tickets. */
+        public boolean put(int x, int y, int z, int typeId, boolean hasFreeTicket) {
+            return put(0, x, y, z, typeId, hasFreeTicket ? 1 : 0);
+        }
+
+        /**
+         * Updates {@code freeTickets} for an existing POI at {@code (dim, x, y, z)}. Returns
+         * {@code true} if the entry existed and was updated.
+         */
+        public boolean setFreeTickets(int dim, int x, int y, int z, int freeTickets) {
+            if (freeTickets < 0) {
+                throw new IllegalArgumentException("freeTickets must be >= 0, got " + freeTickets);
+            }
+            if (!isInBlockBounds(x, y, z)) {
+                return false;
+            }
+            long packed = WorldEventGate.packBlockPos(x, y, z);
+            if (packed == NO_POI) {
+                return false;
+            }
+            long secKey = packSectionKey(x >> 4, y >> 4, z >> 4);
+            lock.writeLock().lock();
+            try {
+                int slot = findSlotLocked(dim, secKey);
+                if (slot < 0) {
+                    return false;
+                }
+                PoiSection sec = values[slot];
+                int idx = sec.indexOf(packed);
+                if (idx < 0) {
+                    return false;
+                }
+                sec.freeTickets[idx] = freeTickets;
+                return true;
+            } finally {
+                lock.writeLock().unlock();
+            }
+        }
+
+        /**
+         * Removes the POI at {@code (dim, x, y, z)}, removing its section via backward-shift
+         * deletion if it becomes empty.
+         */
+        public boolean remove(int dim, int x, int y, int z) {
+            if (!isInBlockBounds(x, y, z)) {
+                return false;
+            }
+            long packed = WorldEventGate.packBlockPos(x, y, z);
+            if (packed == NO_POI) {
+                return false;
+            }
+            long secKey = packSectionKey(x >> 4, y >> 4, z >> 4);
+            lock.writeLock().lock();
+            try {
+                int slot = findSlotLocked(dim, secKey);
+                if (slot < 0) {
+                    return false;
+                }
+                PoiSection sec = values[slot];
+                if (!sec.remove(packed)) {
+                    return false;
+                }
+                poiCount--;
+                if (sec.count == 0) {
+                    removeSlotLocked(slot);
+                }
+                return true;
+            } finally {
+                lock.writeLock().unlock();
+            }
+        }
+
+        /** Removes the POI at {@code (x, y, z)} in dimension {@code 0}. */
+        public boolean remove(int x, int y, int z) {
+            return remove(0, x, y, z);
+        }
+
+        /** Returns {@code true} if a POI is stored at {@code (dim, x, y, z)}. */
+        public boolean contains(int dim, int x, int y, int z) {
+            return getTypeId(dim, x, y, z) >= 0;
+        }
+
+        /** Returns the stored {@code typeId} at {@code (dim, x, y, z)}, or {@code -1} if absent. */
+        public int getTypeId(int dim, int x, int y, int z) {
+            if (!isInBlockBounds(x, y, z)) {
+                return -1;
+            }
+            long packed = WorldEventGate.packBlockPos(x, y, z);
+            if (packed == NO_POI) {
+                return -1;
+            }
+            long secKey = packSectionKey(x >> 4, y >> 4, z >> 4);
+            lock.readLock().lock();
+            try {
+                int slot = findSlotLocked(dim, secKey);
+                if (slot < 0) {
+                    return -1;
+                }
+                PoiSection sec = values[slot];
+                int idx = sec.indexOf(packed);
+                return idx < 0 ? -1 : sec.typeIds[idx];
+            } finally {
+                lock.readLock().unlock();
+            }
+        }
+
+        /** Returns the stored {@code freeTickets} at {@code (dim, x, y, z)}, or {@code -1} if absent. */
+        public int getFreeTickets(int dim, int x, int y, int z) {
+            if (!isInBlockBounds(x, y, z)) {
+                return -1;
+            }
+            long packed = WorldEventGate.packBlockPos(x, y, z);
+            if (packed == NO_POI) {
+                return -1;
+            }
+            long secKey = packSectionKey(x >> 4, y >> 4, z >> 4);
+            lock.readLock().lock();
+            try {
+                int slot = findSlotLocked(dim, secKey);
+                if (slot < 0) {
+                    return -1;
+                }
+                PoiSection sec = values[slot];
+                int idx = sec.indexOf(packed);
+                return idx < 0 ? -1 : sec.freeTickets[idx];
+            } finally {
+                lock.readLock().unlock();
+            }
+        }
+
+        /** Returns the number of POIs stored in section {@code (dim, sx, sy, sz)} in O(1). */
+        public int sectionPoiCount(int dim, int sx, int sy, int sz) {
+            long secKey = packSectionKey(sx, sy, sz);
+            lock.readLock().lock();
+            try {
+                int slot = findSlotLocked(dim, secKey);
+                return slot < 0 ? 0 : values[slot].count;
+            } finally {
+                lock.readLock().unlock();
+            }
+        }
+
+        /** Removes an entire section via backward-shift deletion, returning POIs removed. */
+        public int removeSection(int dim, int sx, int sy, int sz) {
+            long secKey = packSectionKey(sx, sy, sz);
+            lock.writeLock().lock();
+            try {
+                int slot = findSlotLocked(dim, secKey);
+                if (slot < 0) {
+                    return 0;
+                }
+                int removed = values[slot].count;
+                poiCount -= removed;
+                removeSlotLocked(slot);
+                return removed;
+            } finally {
+                lock.writeLock().unlock();
+            }
+        }
+
+        /**
+         * Removes all sections in {@code dim} belonging to chunk column {@code (cx, cz)} using
+         * backward-shift deletion, returning the number of POIs removed.
+         */
+        public int removeColumn(int dim, int cx, int cz) {
+            if (cx < MIN_SECTION_XZ || cx > MAX_SECTION_XZ || cz < MIN_SECTION_XZ || cz > MAX_SECTION_XZ) {
+                return 0;
+            }
+            lock.writeLock().lock();
+            try {
+                if (sectionCount == 0) {
+                    return 0;
+                }
+                int removedPois = 0;
+                int i = 0;
+                while (i < occupied.length) {
+                    if (occupied[i] && dims[i] == dim) {
+                        long k = keys[i];
+                        if (unpackSectionX(k) == cx && unpackSectionZ(k) == cz) {
+                            removedPois += values[i].count;
+                            poiCount -= values[i].count;
+                            removeSlotLocked(i);
+                            continue;
+                        }
+                    }
+                    i++;
+                }
+                return removedPois;
+            } finally {
+                lock.writeLock().unlock();
+            }
+        }
+
+        /** Removes all sections in dimension {@code 0} belonging to chunk column {@code (cx, cz)}. */
+        public int removeColumn(int cx, int cz) {
+            return removeColumn(0, cx, cz);
+        }
+
+        /**
+         * Removes all sections belonging to {@code dim} using backward-shift deletion, returning
+         * the number of POIs removed.
+         */
+        public int removeDimension(int dim) {
+            lock.writeLock().lock();
+            try {
+                if (sectionCount == 0) {
+                    return 0;
+                }
+                int removedPois = 0;
+                int i = 0;
+                while (i < occupied.length) {
+                    if (occupied[i] && dims[i] == dim) {
+                        removedPois += values[i].count;
+                        poiCount -= values[i].count;
+                        removeSlotLocked(i);
+                        continue;
+                    }
+                    i++;
+                }
+                return removedPois;
+            } finally {
+                lock.writeLock().unlock();
+            }
+        }
+
+        /** Removes all entries and resets the backing table to its initial capacity. */
+        public void clear() {
+            lock.writeLock().lock();
+            try {
+                allocateTableLocked(initialCapacity);
+                sectionCount = 0;
+                poiCount = 0;
+            } finally {
+                lock.writeLock().unlock();
+            }
+        }
+
+        /** Returns the number of currently occupied non-empty sections. */
+        public int sectionCount() {
+            lock.readLock().lock();
+            try {
+                return sectionCount;
+            } finally {
+                lock.readLock().unlock();
+            }
+        }
+
+        /** Returns the total number of stored POIs across all dimensions and sections. */
+        public int size() {
+            lock.readLock().lock();
+            try {
+                return poiCount;
+            } finally {
+                lock.readLock().unlock();
+            }
+        }
+
+        /** Returns {@code true} when no POIs are stored. */
+        public boolean isEmpty() {
+            return size() == 0;
+        }
+
+        @Override
+        public long findNearestPacked(
+            int dim,
+            int x,
+            int y,
+            int z,
+            int radius,
+            int typeId,
+            boolean requireFreeTicket
+        ) {
+            if (radius < 0) {
+                return NO_POI;
+            }
+            long minX = Math.max((long) x - radius, MIN_BLOCK_XZ);
+            long maxX = Math.min((long) x + radius, MAX_BLOCK_XZ);
+            long minY = Math.max((long) y - radius, MIN_BLOCK_Y);
+            long maxY = Math.min((long) y + radius, MAX_BLOCK_Y);
+            long minZ = Math.max((long) z - radius, MIN_BLOCK_XZ);
+            long maxZ = Math.min((long) z + radius, MAX_BLOCK_XZ);
+            if (minX > maxX || minY > maxY || minZ > maxZ) {
+                return NO_POI;
+            }
+            int loSx = (int) (minX >> 4);
+            int hiSx = (int) (maxX >> 4);
+            int loSy = (int) (minY >> 4);
+            int hiSy = (int) (maxY >> 4);
+            int loSz = (int) (minZ >> 4);
+            int hiSz = (int) (maxZ >> 4);
+            long maxDistSq = (long) radius * (long) radius;
+
+            long bestPacked = NO_POI;
+            long bestDistSq = Long.MAX_VALUE;
+
+            lock.readLock().lock();
+            try {
+                if (sectionCount == 0) {
+                    return NO_POI;
+                }
+                long volX = (long) hiSx - loSx + 1L;
+                long volY = (long) hiSy - loSy + 1L;
+                long volZ = (long) hiSz - loSz + 1L;
+                int probeThreshold = Math.max(8, keys.length >>> 1);
+                boolean probeDirect = volX <= probeThreshold
+                    && volY <= probeThreshold
+                    && volZ <= probeThreshold
+                    && volX * volY <= probeThreshold
+                    && volX * volY * volZ <= probeThreshold;
+
+                if (probeDirect) {
+                    for (int sy = loSy; sy <= hiSy; sy++) {
+                        for (int sz = loSz; sz <= hiSz; sz++) {
+                            for (int sx = loSx; sx <= hiSx; sx++) {
+                                int slot = findSlotLocked(dim, packSectionKey(sx, sy, sz));
+                                if (slot < 0) {
+                                    continue;
+                                }
+                                PoiSection sec = values[slot];
+                                for (int i = 0; i < sec.count; i++) {
+                                    if (typeId >= 0 && sec.typeIds[i] != typeId) {
+                                        continue;
+                                    }
+                                    if (requireFreeTicket && sec.freeTickets[i] <= 0) {
+                                        continue;
+                                    }
+                                    long packed = sec.packedPos[i];
+                                    long distSq = boundedDistSq(packed, x, y, z, radius, maxDistSq);
+                                    if (distSq < 0L) {
+                                        continue;
+                                    }
+                                    if (bestPacked == NO_POI
+                                        || distSq < bestDistSq
+                                        || (distSq == bestDistSq
+                                            && Long.compareUnsigned(packed, bestPacked) < 0)) {
+                                        bestDistSq = distSq;
+                                        bestPacked = packed;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (int s = 0; s < occupied.length; s++) {
+                        if (!occupied[s] || dims[s] != dim) {
+                            continue;
+                        }
+                        long k = keys[s];
+                        int sx = unpackSectionX(k);
+                        if (sx < loSx || sx > hiSx) {
+                            continue;
+                        }
+                        int sz = unpackSectionZ(k);
+                        if (sz < loSz || sz > hiSz) {
+                            continue;
+                        }
+                        int sy = unpackSectionY(k);
+                        if (sy < loSy || sy > hiSy) {
+                            continue;
+                        }
+                        PoiSection sec = values[s];
+                        for (int i = 0; i < sec.count; i++) {
+                            if (typeId >= 0 && sec.typeIds[i] != typeId) {
+                                continue;
+                            }
+                            if (requireFreeTicket && sec.freeTickets[i] <= 0) {
+                                continue;
+                            }
+                            long packed = sec.packedPos[i];
+                            long distSq = boundedDistSq(packed, x, y, z, radius, maxDistSq);
+                            if (distSq < 0L) {
+                                continue;
+                            }
+                            if (bestPacked == NO_POI
+                                || distSq < bestDistSq
+                                || (distSq == bestDistSq
+                                    && Long.compareUnsigned(packed, bestPacked) < 0)) {
+                                bestDistSq = distSq;
+                                bestPacked = packed;
+                            }
+                        }
+                    }
+                }
+                return bestPacked;
+            } finally {
+                lock.readLock().unlock();
+            }
+        }
+
+        private static long boundedDistSq(long packed, int x, int y, int z, int radius, long maxDistSq) {
+            long adx = Math.abs((long) WorldEventGate.unpackX(packed) - x);
+            if (adx > radius) {
+                return -1L;
+            }
+            long ady = Math.abs((long) WorldEventGate.unpackY(packed) - y);
+            if (ady > radius) {
+                return -1L;
+            }
+            long adz = Math.abs((long) WorldEventGate.unpackZ(packed) - z);
+            if (adz > radius) {
+                return -1L;
+            }
+            long dx2 = adx * adx;
+            long rem = maxDistSq - dx2;
+            if (rem < 0L) {
+                return -1L;
+            }
+            long dy2 = ady * ady;
+            if (dy2 > rem) {
+                return -1L;
+            }
+            rem -= dy2;
+            long dz2 = adz * adz;
+            if (dz2 > rem) {
+                return -1L;
+            }
+            return dx2 + dy2 + dz2;
+        }
+
+        private static boolean isInBlockBounds(int x, int y, int z) {
+            return x >= MIN_BLOCK_XZ && x <= MAX_BLOCK_XZ
+                && y >= MIN_BLOCK_Y && y <= MAX_BLOCK_Y
+                && z >= MIN_BLOCK_XZ && z <= MAX_BLOCK_XZ;
+        }
+
+        private static long validateAndPackBlockPos(int x, int y, int z) {
+            if (!isInBlockBounds(x, y, z)) {
+                throw new IllegalArgumentException(
+                    "BlockPos out of 26-26-12 packed range: (" + x + ", " + y + ", " + z + ")");
+            }
+            long packed = WorldEventGate.packBlockPos(x, y, z);
+            if (packed == NO_POI) {
+                throw new IllegalArgumentException(
+                    "BlockPos collides with NO_POI sentinel: (" + x + ", " + y + ", " + z + ")");
+            }
+            return packed;
+        }
+
+        private void allocateTableLocked(int cap) {
+            this.keys = new long[cap];
+            this.dims = new int[cap];
+            this.occupied = new boolean[cap];
+            this.values = new PoiSection[cap];
+        }
+
+        private int findSlotLocked(int dim, long secKey) {
+            int mask = keys.length - 1;
+            int slot = mixSectionDim(dim, secKey) & mask;
+            while (occupied[slot]) {
+                if (keys[slot] == secKey && dims[slot] == dim) {
+                    return slot;
+                }
+                slot = (slot + 1) & mask;
+            }
+            return -1;
+        }
+
+        private PoiSection getOrCreateSectionLocked(int dim, long secKey) {
+            int existing = findSlotLocked(dim, secKey);
+            if (existing >= 0) {
+                return values[existing];
+            }
+            if ((sectionCount + 1) * 8 > keys.length * 5) {
+                rehashLocked(keys.length << 1);
+            }
+            int mask = keys.length - 1;
+            int slot = mixSectionDim(dim, secKey) & mask;
+            while (occupied[slot]) {
+                slot = (slot + 1) & mask;
+            }
+            PoiSection created = new PoiSection();
+            occupied[slot] = true;
+            keys[slot] = secKey;
+            dims[slot] = dim;
+            values[slot] = created;
+            sectionCount++;
+            return created;
+        }
+
+        private void removeSlotLocked(int slot) {
+            int mask = keys.length - 1;
+            int hole = slot;
+            int cur = (hole + 1) & mask;
+            while (occupied[cur]) {
+                int home = mixSectionDim(dims[cur], keys[cur]) & mask;
+                if (((cur - hole) & mask) <= ((cur - home) & mask)) {
+                    keys[hole] = keys[cur];
+                    dims[hole] = dims[cur];
+                    values[hole] = values[cur];
+                    hole = cur;
+                }
+                cur = (cur + 1) & mask;
+            }
+            occupied[hole] = false;
+            values[hole] = null;
+            sectionCount--;
+        }
+
+        private void rehashLocked(int newCap) {
+            long[] oldKeys = this.keys;
+            int[] oldDims = this.dims;
+            boolean[] oldOcc = this.occupied;
+            PoiSection[] oldVals = this.values;
+            allocateTableLocked(newCap);
+            int mask = newCap - 1;
+            for (int i = 0; i < oldOcc.length; i++) {
+                if (oldOcc[i]) {
+                    int slot = mixSectionDim(oldDims[i], oldKeys[i]) & mask;
+                    while (occupied[slot]) {
+                        slot = (slot + 1) & mask;
+                    }
+                    occupied[slot] = true;
+                    keys[slot] = oldKeys[i];
+                    dims[slot] = oldDims[i];
+                    values[slot] = oldVals[i];
+                }
+            }
+        }
+
+        private static int mixSectionDim(int dim, long secKey) {
+            long h = secKey ^ (((long) dim) * 0x9E3779B97F4A7C15L);
+            h = (h ^ (h >>> 30)) * 0xBF58476D1CE4E5B9L;
+            h = (h ^ (h >>> 27)) * 0x94D049BB133111EBL;
+            h ^= (h >>> 31);
+            return (int) (h ^ (h >>> 32));
+        }
+
+        private static int nextPowerOfTwo(int value) {
+            int v = value - 1;
+            v |= v >>> 1;
+            v |= v >>> 2;
+            v |= v >>> 4;
+            v |= v >>> 8;
+            v |= v >>> 16;
+            return v + 1;
+        }
+    }
 
     /**
      * Zero-{@code Stream} POI lookup adapter supporting a pluggable {@link PoiStore} fast path
@@ -1768,6 +2536,20 @@ public final class VesselSimIoBridge {
                 }
             });
             return tracked;
+        }
+
+        /**
+         * Submits an asynchronous read-and-decode task for a framed Anvil sector at
+         * {@link VesselChunkIoPool#PRIORITY_NORMAL}.
+         */
+        public CompletableFuture<byte[]> submitReadAndDecodeSector(
+            int dim,
+            int cx,
+            int cz,
+            Callable<byte[]> sectorLoader
+        ) {
+            return submitReadAndDecodeSector(
+                dim, cx, cz, VesselChunkIoPool.PRIORITY_NORMAL, sectorLoader);
         }
 
         /**

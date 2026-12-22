@@ -62,6 +62,7 @@ public final class VesselPerfBenchTest {
         testBatcherCancelPendingFlushesKeepsStorageUntilDestroy();
         testBatcherReentrantDestroyInsideSink();
         testBatcherConcurrentFlushAndDestroyBarrierRace();
+        testStreamingVboFlushSinkMockGlAndBindAuto();
 
         System.out.println("[VesselPerfBenchTest] passed=" + passed + " failed=" + failed);
         if (failed != 0) {
@@ -2179,6 +2180,357 @@ public final class VesselPerfBenchTest {
     @FunctionalInterface
     private interface ThrowingRunnable {
         void run() throws Throwable;
+    }
+
+    /** Mock {@link VesselImmediateBatcher.StreamingVboFlushSink.GlOps} for headless testing. */
+    private static final class MockStreamingGl implements VesselImmediateBatcher.StreamingVboFlushSink.GlOps {
+        int nextVao = 10;
+        int nextVbo = 100;
+        int boundVao = 77;
+        int boundArrayBuf = 88;
+        int genVaoCalls;
+        int genBufCalls;
+        int delVaoCalls;
+        int delBufCalls;
+        int lastDeletedVao;
+        int lastDeletedBuf;
+        boolean failGenBufZero;
+        boolean failSubData;
+        boolean failDeleteBuf;
+        boolean failDeleteVao;
+        boolean lastUploadWasDirect;
+        long lastBufferDataSize;
+        int lastBufferDataUsage;
+        int bufferDataCalls;
+        int subDataCalls;
+        long lastSubDataOffset;
+        byte[] lastUploadedBytes = new byte[0];
+        int drawCalls;
+        int lastDrawMode;
+        int lastDrawFirst;
+        int lastDrawCount;
+        final List<String> ops = new ArrayList<String>();
+
+        @Override
+        public int genVertexArrays() {
+            genVaoCalls++;
+            int id = nextVao++;
+            ops.add("genVao:" + id);
+            return id;
+        }
+
+        @Override
+        public void deleteVertexArrays(int vao) {
+            delVaoCalls++;
+            lastDeletedVao = vao;
+            ops.add("delVao:" + vao);
+            if (failDeleteVao) {
+                throw new IllegalStateException("delVao boom");
+            }
+        }
+
+        @Override
+        public void bindVertexArray(int vao) {
+            boundVao = vao;
+            ops.add("bindVao:" + vao);
+        }
+
+        @Override
+        public int genBuffers() {
+            genBufCalls++;
+            if (failGenBufZero) {
+                return 0;
+            }
+            int id = nextVbo++;
+            ops.add("genBuf:" + id);
+            return id;
+        }
+
+        @Override
+        public void deleteBuffers(int buffer) {
+            delBufCalls++;
+            lastDeletedBuf = buffer;
+            ops.add("delBuf:" + buffer);
+            if (failDeleteBuf) {
+                throw new IllegalStateException("delBuf boom");
+            }
+        }
+
+        @Override
+        public void bindBuffer(int target, int buffer) {
+            if (target == VesselImmediateBatcher.StreamingVboFlushSink.GL_ARRAY_BUFFER) {
+                boundArrayBuf = buffer;
+            }
+            ops.add("bindBuf:" + target + ":" + buffer);
+        }
+
+        @Override
+        public void bufferData(int target, long sizeBytes, int usage) {
+            bufferDataCalls++;
+            lastBufferDataSize = sizeBytes;
+            lastBufferDataUsage = usage;
+            ops.add("bufData:" + sizeBytes + ":" + usage);
+        }
+
+        @Override
+        public void bufferSubData(int target, long offsetBytes, ByteBuffer data) {
+            subDataCalls++;
+            lastSubDataOffset = offsetBytes;
+            lastUploadWasDirect = data.isDirect();
+            if (failSubData) {
+                throw new IllegalStateException("subData boom");
+            }
+            byte[] copy = new byte[data.remaining()];
+            data.duplicate().get(copy);
+            lastUploadedBytes = copy;
+            ops.add("subData:" + offsetBytes + ":" + copy.length);
+        }
+
+        @Override
+        public void drawArrays(int mode, int first, int count) {
+            drawCalls++;
+            lastDrawMode = mode;
+            lastDrawFirst = first;
+            lastDrawCount = count;
+            ops.add("draw:" + mode + ":" + first + ":" + count);
+        }
+
+        @Override
+        public int getInteger(int pname) {
+            if (pname == VesselImmediateBatcher.StreamingVboFlushSink.GL_VERTEX_ARRAY_BINDING) {
+                return boundVao;
+            }
+            if (pname == VesselImmediateBatcher.StreamingVboFlushSink.GL_ARRAY_BUFFER_BINDING) {
+                return boundArrayBuf;
+            }
+            return 0;
+        }
+    }
+
+    private static final MockStreamingGl FAKE_LWJGL_GL = new MockStreamingGl();
+
+    /** Fake LWJGL 3 static GL11 surface for {@code bindFromClasses} MethodHandle testing. */
+    public static final class FakeLwjglGl11 {
+        public static void glDrawArrays(int mode, int first, int count) {
+            FAKE_LWJGL_GL.drawArrays(mode, first, count);
+        }
+        public static int glGetInteger(int pname) {
+            return FAKE_LWJGL_GL.getInteger(pname);
+        }
+    }
+
+    /** Fake LWJGL 3 static GL15 surface. */
+    public static final class FakeLwjglGl15 {
+        public static int glGenBuffers() { return FAKE_LWJGL_GL.genBuffers(); }
+        public static void glDeleteBuffers(int b) { FAKE_LWJGL_GL.deleteBuffers(b); }
+        public static void glBindBuffer(int t, int b) { FAKE_LWJGL_GL.bindBuffer(t, b); }
+        public static void glBufferData(int t, long s, int u) { FAKE_LWJGL_GL.bufferData(t, s, u); }
+        public static void glBufferSubData(int t, long o, ByteBuffer d) { FAKE_LWJGL_GL.bufferSubData(t, o, d); }
+    }
+
+    /** Fake LWJGL 3 static ARBVertexArrayObject surface. */
+    public static final class FakeLwjglArbVao {
+        public static int glGenVertexArrays() { return FAKE_LWJGL_GL.genVertexArrays(); }
+        public static void glDeleteVertexArrays(int v) { FAKE_LWJGL_GL.deleteVertexArrays(v); }
+        public static void glBindVertexArray(int v) { FAKE_LWJGL_GL.bindVertexArray(v); }
+    }
+
+    private static void testStreamingVboFlushSinkMockGlAndBindAuto() {
+        ClassLoader cl = VesselPerfBenchTest.class.getClassLoader();
+        // 1. bindAuto returns null cleanly when LWJGL 3 is absent.
+        check(VesselImmediateBatcher.StreamingVboFlushSink.bindAuto(cl) == null,
+            "bindAuto returns null when LWJGL 3 absent");
+        check(VesselImmediateBatcher.StreamingVboFlushSink.bindLwjgl3(cl, null) == null,
+            "bindLwjgl3 returns null when LWJGL 3 absent");
+
+        // Constructor validation.
+        final MockStreamingGl dummy = new MockStreamingGl();
+        expectThrows(NullPointerException.class, "null gl", new ThrowingRunnable() {
+            @Override public void run() { new VesselImmediateBatcher.StreamingVboFlushSink(null); }
+        });
+        expectThrows(IllegalArgumentException.class, "capacity too small", new ThrowingRunnable() {
+            @Override public void run() { new VesselImmediateBatcher.StreamingVboFlushSink(dummy, 1024); }
+        });
+
+        // 2. MethodHandle bindFromClasses (with ARB VAO fallback when gl30=null) and missing class.
+        check(VesselImmediateBatcher.StreamingVboFlushSink.bindFromClasses(
+            FakeLwjglGl11.class, FakeLwjglGl15.class, null, null, 4096,
+            VesselImmediateBatcher.StreamingVboFlushSink.GL_TRIANGLES, null, null) == null,
+            "bindFromClasses returns null when both GL30 and ARB VAO absent");
+        VesselImmediateBatcher.StreamingVboFlushSink mhSink =
+            VesselImmediateBatcher.StreamingVboFlushSink.bindFromClasses(
+                FakeLwjglGl11.class, FakeLwjglGl15.class, null, FakeLwjglArbVao.class, 4096,
+                VesselImmediateBatcher.StreamingVboFlushSink.GL_TRIANGLES, null, null);
+        check(mhSink != null, "bindFromClasses binds via ARB VAO fallback");
+        ByteBuffer mhBuf = ByteBuffer.allocateDirect(64).order(ByteOrder.nativeOrder());
+        mhBuf.putInt(0, 0x12345678);
+        mhSink.flush(42L, mhBuf, 4, 1);
+        checkEq(1L, mhSink.drawCount(), "MethodHandle sink issued 1 draw");
+        checkEq(42L, mhSink.lastRenderKey(), "MethodHandle sink recorded renderKey");
+        mhSink.close();
+        check(mhSink.isClosed() && mhSink.vboId() == 0 && mhSink.vaoId() == 0,
+            "MethodHandle sink closed cleanly");
+
+        // 3. Detailed orphan / alignment / grow / heap-copy / restore / close checks on MockStreamingGl.
+        final MockStreamingGl gl = new MockStreamingGl();
+        final long[] boundState = new long[3]; // key, stride, quadCount
+        VesselImmediateBatcher.StreamingVboFlushSink sink =
+            new VesselImmediateBatcher.StreamingVboFlushSink(
+                gl, 4096, VesselImmediateBatcher.StreamingVboFlushSink.GL_TRIANGLES,
+                new VesselImmediateBatcher.StreamingVboFlushSink.RenderStateBinder() {
+                    @Override
+                    public void bind(long rk, int vao, int vbo, int stride, int vc, int qc) {
+                        boundState[0] = rk;
+                        boundState[1] = stride;
+                        boundState[2] = qc;
+                    }
+                },
+                null);
+
+        // Lazy allocation & empty flush no-op.
+        checkEq(0, sink.vaoId(), "vao lazy before first flush");
+        checkEq(0, sink.vboId(), "vbo lazy before first flush");
+        sink.flush(1L, ByteBuffer.allocateDirect(0), 0, 0);
+        checkEq(0, gl.genVaoCalls, "empty flush does not allocate VAO");
+        checkEq(0, gl.drawCalls, "empty flush does not draw");
+
+        // Flush 1: 1280 bytes (40 verts * 32B) -> initial GL_STREAM_DRAW alloc, offset 0.
+        ByteBuffer b1 = ByteBuffer.allocateDirect(1288).order(ByteOrder.nativeOrder());
+        for (int i = 0; i < 1288; i++) {
+            b1.put(i, (byte) (i * 31));
+        }
+        b1.position(4).limit(1284);
+        long rk1 = RenderKey.pack(1, 2, RenderKey.BLEND_NONE, RenderKey.DEPTH_LEQUAL, 0, 0);
+        sink.flush(rk1, b1, 40, 10);
+        checkEq(4, b1.position(), "caller buffer position preserved");
+        checkEq(1284, b1.limit(), "caller buffer limit preserved");
+        checkEq(77, gl.boundVao, "previous VAO restored");
+        checkEq(88, gl.boundArrayBuf, "previous ARRAY_BUFFER restored");
+        checkEq(1, gl.bufferDataCalls, "initial bufferData called once");
+        checkEq(4096L, gl.lastBufferDataSize, "initial bufferData size=4096");
+        checkEq(VesselImmediateBatcher.StreamingVboFlushSink.GL_STREAM_DRAW,
+            gl.lastBufferDataUsage, "initial bufferData uses GL_STREAM_DRAW");
+        checkEq(0L, sink.orphanCount(), "initial alloc does not increment orphanCount");
+        checkEq(1L, sink.bufferAllocations(), "bufferAllocations=1");
+        checkEq(0L, gl.lastSubDataOffset, "flush 1 offset=0");
+        checkEq(0, gl.lastDrawFirst, "flush 1 firstVertex=0");
+        checkEq(40, gl.lastDrawCount, "flush 1 count=40");
+        checkEq(rk1, boundState[0], "stateBinder got rk1");
+        checkEq(32L, boundState[1], "stateBinder got stride 32");
+        checkEq(10L, boundState[2], "stateBinder got quadCount 10");
+        checkEq(b1.get(4) & 0xFF, gl.lastUploadedBytes[0] & 0xFF, "uploaded first byte matches");
+        checkEq(b1.get(1283) & 0xFF, gl.lastUploadedBytes[1279] & 0xFF, "uploaded last byte matches");
+
+        // Flush 2: 1280 bytes (40 verts * 32B) -> offset 1280, firstVertex 40, no orphan.
+        sink.flush(rk1, b1, 40, 10);
+        checkEq(1, gl.bufferDataCalls, "flush 2 did not orphan");
+        checkEq(1280L, gl.lastSubDataOffset, "flush 2 offset=1280");
+        checkEq(40, gl.lastDrawFirst, "flush 2 firstVertex=40");
+
+        // Flush 3: stride 60 (10 verts = 600B) -> 2560 aligns up to 2580 (43 * 60).
+        ByteBuffer b3 = ByteBuffer.allocateDirect(600);
+        sink.flush(rk1, b3, 10, 0);
+        checkEq(2580L, gl.lastSubDataOffset, "flush 3 aligned offset=2580");
+        checkEq(43, gl.lastDrawFirst, "flush 3 firstVertex=43");
+        checkEq(0L, sink.orphanCount(), "still 0 orphans");
+
+        // Flush 4: 1280B -> 3180 + 1280 > 4096 -> orphan wrap!
+        sink.flush(rk1, b1, 40, 10);
+        checkEq(2, gl.bufferDataCalls, "flush 4 orphaned ring VBO");
+        checkEq(1L, sink.orphanCount(), "orphanCount=1");
+        checkEq(0L, gl.lastSubDataOffset, "flush 4 reset offset=0");
+        checkEq(0, gl.lastDrawFirst, "flush 4 firstVertex=0");
+
+        // Explicit orphan() forces orphan on next flush even with room left.
+        sink.orphan();
+        sink.flush(rk1, b3, 10, 0);
+        checkEq(3, gl.bufferDataCalls, "explicit orphan triggered bufferData");
+        checkEq(2L, sink.orphanCount(), "orphanCount=2");
+        checkEq(0L, gl.lastSubDataOffset, "explicit orphan offset=0");
+
+        // Oversized flush (6400B > 4096B) grows ring to 8192 and orphans.
+        ByteBuffer big = ByteBuffer.allocateDirect(6400);
+        sink.flush(rk1, big, 200, 50);
+        checkEq(8192, sink.ringCapacityBytes(), "ring grew to 8192");
+        checkEq(3L, sink.orphanCount(), "grow increments orphanCount");
+        checkEq(0L, gl.lastSubDataOffset, "oversized flush at offset 0");
+
+        // Heap ByteBuffer is staged into a direct buffer before glBufferSubData.
+        byte[] heapArr = new byte[128];
+        heapArr[0] = 0x5A;
+        heapArr[127] = (byte) 0xA5;
+        sink.flush(rk1, ByteBuffer.wrap(heapArr), 4, 1);
+        check(gl.lastUploadWasDirect, "heap ByteBuffer copied to direct buffer for GL");
+        checkEq(0x5A, gl.lastUploadedBytes[0] & 0xFF, "heap copy first byte matches");
+        checkEq(0xA5, gl.lastUploadedBytes[127] & 0xFF, "heap copy last byte matches");
+
+        // Integration with VesselImmediateBatcher.
+        VesselImmediateBatcher batcher = new VesselImmediateBatcher(sink);
+        batcher.begin(rk1);
+        batcher.emitQuad(new byte[64], 64);
+        batcher.emitQuad(new byte[64], 64);
+        batcher.end();
+        long beforeDraws = sink.drawCount();
+        checkEq(1, batcher.flushAll(), "batcher coalesced 2 quads into 1 draw");
+        checkEq(beforeDraws + 1L, sink.drawCount(), "sink received coalesced draw");
+        checkEq(128, gl.lastUploadedBytes.length, "sink uploaded 128 coalesced bytes");
+        batcher.destroy();
+
+        // Failure inside bufferSubData restores GL bindings and caller buffer position/limit.
+        gl.failSubData = true;
+        expectThrows(IllegalStateException.class, "subData failure propagates", new ThrowingRunnable() {
+            @Override public void run() { sink.flush(rk1, b1, 40, 10); }
+        });
+        checkEq(77, gl.boundVao, "VAO restored on failure");
+        checkEq(88, gl.boundArrayBuf, "ARRAY_BUFFER restored on failure");
+        checkEq(4, b1.position(), "caller pos restored on failure");
+        gl.failSubData = false;
+
+        // Close deletes VBO/VAO once, is idempotent, and rejects further flushes.
+        int expectedVao = sink.vaoId();
+        int expectedVbo = sink.vboId();
+        sink.close();
+        check(sink.isClosed(), "sink isClosed=true");
+        checkEq(0, sink.vaoId(), "vaoId cleared");
+        checkEq(0, sink.vboId(), "vboId cleared");
+        checkEq(1, gl.delBufCalls, "deleteBuffers called once");
+        checkEq(1, gl.delVaoCalls, "deleteVertexArrays called once");
+        checkEq(expectedVbo, gl.lastDeletedBuf, "deleted matching VBO");
+        checkEq(expectedVao, gl.lastDeletedVao, "deleted matching VAO");
+        sink.close();
+        checkEq(1, gl.delBufCalls, "close is idempotent for VBO");
+        checkEq(1, gl.delVaoCalls, "close is idempotent for VAO");
+        expectThrows(IllegalStateException.class, "flush after close throws", new ThrowingRunnable() {
+            @Override public void run() { sink.flush(rk1, b1, 40, 10); }
+        });
+
+        // Partial allocation leak guard: genBuffers returning 0 deletes newly created VAO.
+        MockStreamingGl leakGl = new MockStreamingGl();
+        leakGl.failGenBufZero = true;
+        final VesselImmediateBatcher.StreamingVboFlushSink leakSink =
+            new VesselImmediateBatcher.StreamingVboFlushSink(leakGl, 4096);
+        expectThrows(IllegalStateException.class, "genBuffers=0 throws", new ThrowingRunnable() {
+            @Override public void run() { leakSink.flush(rk1, b3, 10, 0); }
+        });
+        checkEq(1, leakGl.genVaoCalls, "VAO generated");
+        checkEq(1, leakGl.delVaoCalls, "VAO cleaned up when genBuffers returned 0");
+        leakSink.close();
+        checkEq(1, leakGl.delVaoCalls, "close after failed alloc does not double-delete VAO");
+
+        // Close deletes VAO even if deleteBuffers throws (suppressing secondary error).
+        MockStreamingGl closeErrGl = new MockStreamingGl();
+        VesselImmediateBatcher.StreamingVboFlushSink closeErrSink =
+            new VesselImmediateBatcher.StreamingVboFlushSink(closeErrGl, 4096);
+        closeErrSink.flush(rk1, b3, 10, 0);
+        closeErrGl.failDeleteBuf = true;
+        closeErrGl.failDeleteVao = true;
+        try {
+            closeErrSink.close();
+            fail("close should propagate deleteBuffers error");
+        } catch (IllegalStateException ex) {
+            checkEq(1, closeErrGl.delVaoCalls, "deleteVertexArrays still ran after deleteBuffers threw");
+            checkEq(1, ex.getSuppressed().length, "deleteVertexArrays error attached as suppressed");
+        }
     }
 
     private static void pass(String label) {

@@ -818,6 +818,1090 @@ public final class VesselLightEngine {
         }
     }
 
+    /**
+     * Block-light property oracle supplied by a host world when wrapping live vanilla
+     * {@code DataLayer} / {@code NibbleArray} instances through
+     * {@link LevelLightEngineBridge#createDataLayerStore(Object, BlockLightOracle)}.
+     */
+    public interface BlockLightOracle {
+        /** Returns emitted block light {@code 0..15} at world block coordinates {@code (wx, wy, wz)}. */
+        int getBlockEmission(int wx, int wy, int wz);
+
+        /** Returns light opacity {@code 0..15} at world block coordinates {@code (wx, wy, wz)}. */
+        int getBlockOpacity(int wx, int wy, int wz);
+
+        /**
+         * Returns the 6-bit directional face occlusion mask ({@link #OCCLUDE_DOWN} through
+         * {@link #OCCLUDE_EAST}) for partial-occlusion blocks, or {@link #OCCLUDE_NONE}.
+         */
+        default int getOcclusionMask(int wx, int wy, int wz) {
+            return OCCLUDE_NONE;
+        }
+
+        /** Returns {@code true} when chunk section {@code (sx, sy, sz)} is known to contain only air. */
+        default boolean isSectionEmpty(int sx, int sy, int sz) {
+            return false;
+        }
+
+        /** Called once per modified section after a light update flushes its window. */
+        default void markSectionDirty(boolean isSky, int sx, int sy, int sz) {}
+    }
+
+    /**
+     * {@link SymbolTable}-bound live adapter bridging vanilla Minecraft 1.21.1 and 26.1.2
+     * {@code LevelLightEngine} ({@code runLightUpdates()I}, {@code checkBlock(BlockPos)V}) onto
+     * {@link VesselLightEngine} while reading and writing section nibbles through
+     * {@link DataLayerAdapter} ({@link DataLayerAdapter#bindModern} on 1.14+,
+     * {@link DataLayerAdapter#bind17} on 1.7.10).
+     *
+     * <p>Strictly fails open whenever disabled, closed, missing any required handle, missing an
+     * attached {@link VesselLightEngine} or {@link SectionLightStore}, or given a mismatched host
+     * instance: {@link #runLightUpdates} returns {@code -1} and {@link #checkBlock} returns
+     * {@code false} so the caller falls through cleanly to vanilla.
+     */
+    public static final class LevelLightEngineBridge implements AutoCloseable {
+        /** Canonical internal name for {@code LevelLightEngine} (1.14+). */
+        public static final String CLS_LEVEL_LIGHT_ENGINE =
+            "net/minecraft/world/level/lighting/LevelLightEngine";
+        /** Canonical internal name for {@code LayerLightEventListener} (1.14+). */
+        public static final String CLS_LAYER_LIGHT_EVENT_LISTENER =
+            "net/minecraft/world/level/lighting/LayerLightEventListener";
+        /** Canonical internal name for {@code LightLayer} (1.14+). */
+        public static final String CLS_LIGHT_LAYER = "net/minecraft/world/level/LightLayer";
+        /** Canonical internal name for {@code BlockPos}. */
+        public static final String CLS_BLOCK_POS = "net/minecraft/core/BlockPos";
+        /** Canonical internal name for {@code SectionPos}. */
+        public static final String CLS_SECTION_POS = "net/minecraft/core/SectionPos";
+
+        /** Return value from {@link #runLightUpdates} signaling fail-open fallthrough to vanilla. */
+        public static final int FAIL_OPEN = -1;
+        /** Default maximum number of queued {@link #checkBlock} coordinates before failing open. */
+        public static final int DEFAULT_MAX_PENDING = 65_536;
+        private static final int INITIAL_PENDING_CAP = 64;
+        private static final int MAX_RETAINED_PENDING_CAP = 4096;
+
+        private static final String DESC_CHECK_BLOCK = "(L" + CLS_BLOCK_POS + ";)V";
+        private static final String DESC_GET_LAYER_LISTENER =
+            "(L" + CLS_LIGHT_LAYER + ";)L" + CLS_LAYER_LIGHT_EVENT_LISTENER + ";";
+        private static final String DESC_GET_DATA_LAYER =
+            "(L" + CLS_SECTION_POS + ";)L" + DataLayerAdapter.CLS_DATA_LAYER + ";";
+        private static final String DESC_SECTION_POS_OF = "(III)L" + CLS_SECTION_POS + ";";
+
+        private static final MethodType MT_I_O = MethodType.methodType(int.class, Object.class);
+        private static final MethodType MT_J_O = MethodType.methodType(long.class, Object.class);
+        private static final MethodType MT_V_OO = MethodType.methodType(void.class, Object.class, Object.class);
+        private static final MethodType MT_O_OO = MethodType.methodType(Object.class, Object.class, Object.class);
+        private static final MethodType MT_O_III =
+            MethodType.methodType(Object.class, int.class, int.class, int.class);
+
+        private final int mcCode;
+        private final boolean modern;
+        private final DataLayerAdapter dataLayerAdapter;
+        private final Class<?> levelLightEngineClass;
+        private final MethodHandle runLightUpdatesHandle;
+        private final MethodHandle checkBlockHandle;
+        private final MethodHandle getLayerListenerHandle;
+        private final MethodHandle getDataLayerDataHandle;
+        private final MethodHandle sectionPosOfHandle;
+        private final Object lightLayerSky;
+        private final Object lightLayerBlock;
+        private final Class<?> blockPosClass;
+        private final MethodHandle blockPosCtorHandle;
+        private final MethodHandle blockPosAsLongHandle;
+        private final MethodHandle blockPosGetXHandle;
+        private final MethodHandle blockPosGetYHandle;
+        private final MethodHandle blockPosGetZHandle;
+        private final int maxPending;
+        private final HostDiagRing diag;
+
+        private final Object pendingLock = new Object();
+        private int[] pendingX;
+        private int[] pendingY;
+        private int[] pendingZ;
+        private int pendingHead;
+        private int pendingTail;
+        private int pendingCount;
+
+        private volatile VesselLightEngine engine;
+        private volatile SectionLightStore sectionStore;
+        private volatile boolean enabled = true;
+        private volatile boolean skyLightEnabled = true;
+        private volatile boolean closed;
+
+        private final AtomicLong handledUpdates = new AtomicLong();
+        private final AtomicLong failOpenCount = new AtomicLong();
+        private final AtomicLong errorCount = new AtomicLong();
+        private final AtomicReference<String> lastError = new AtomicReference<String>();
+
+        private LevelLightEngineBridge(
+            int mcCode,
+            boolean modern,
+            DataLayerAdapter dataLayerAdapter,
+            Class<?> levelLightEngineClass,
+            MethodHandle runLightUpdatesHandle,
+            MethodHandle checkBlockHandle,
+            MethodHandle getLayerListenerHandle,
+            MethodHandle getDataLayerDataHandle,
+            MethodHandle sectionPosOfHandle,
+            Object lightLayerSky,
+            Object lightLayerBlock,
+            Class<?> blockPosClass,
+            MethodHandle blockPosCtorHandle,
+            MethodHandle blockPosAsLongHandle,
+            MethodHandle blockPosGetXHandle,
+            MethodHandle blockPosGetYHandle,
+            MethodHandle blockPosGetZHandle,
+            int maxPending,
+            HostDiagRing diag
+        ) {
+            this.mcCode = mcCode;
+            this.modern = modern;
+            this.dataLayerAdapter = dataLayerAdapter;
+            this.levelLightEngineClass = levelLightEngineClass;
+            this.runLightUpdatesHandle = runLightUpdatesHandle;
+            this.checkBlockHandle = checkBlockHandle;
+            this.getLayerListenerHandle = getLayerListenerHandle;
+            this.getDataLayerDataHandle = getDataLayerDataHandle;
+            this.sectionPosOfHandle = sectionPosOfHandle;
+            this.lightLayerSky = lightLayerSky;
+            this.lightLayerBlock = lightLayerBlock;
+            this.blockPosClass = blockPosClass;
+            this.blockPosCtorHandle = blockPosCtorHandle;
+            this.blockPosAsLongHandle = blockPosAsLongHandle;
+            this.blockPosGetXHandle = blockPosGetXHandle;
+            this.blockPosGetYHandle = blockPosGetYHandle;
+            this.blockPosGetZHandle = blockPosGetZHandle;
+            this.maxPending = maxPending;
+            this.diag = diag;
+        }
+
+        /** Binds {@code LevelLightEngine} and {@link DataLayerAdapter} handles using {@code symbols}. */
+        public static LevelLightEngineBridge bind(SymbolTable symbols, ClassLoader loader) {
+            return bind(symbols, loader, DEFAULT_MAX_PENDING, null);
+        }
+
+        /** Binds {@code LevelLightEngine} and {@link DataLayerAdapter} handles with optional diagnostics. */
+        public static LevelLightEngineBridge bind(SymbolTable symbols, ClassLoader loader, HostDiagRing diag) {
+            return bind(symbols, loader, DEFAULT_MAX_PENDING, diag);
+        }
+
+        /**
+         * Binds {@code LevelLightEngine} and {@link DataLayerAdapter} handles with an explicit
+         * pending-queue bound ({@code maxPending >= 1}).
+         */
+        public static LevelLightEngineBridge bind(
+            SymbolTable symbols,
+            ClassLoader loader,
+            int maxPending,
+            HostDiagRing diag
+        ) {
+            Objects.requireNonNull(symbols, "symbols");
+            if (maxPending < 1) {
+                throw new IllegalArgumentException("maxPending must be >= 1, got " + maxPending);
+            }
+            ClassLoader cl = loader != null ? loader : LevelLightEngineBridge.class.getClassLoader();
+            int mc = symbols.mcCode();
+            boolean isModern = !(mc > 0 && mc < MC_1_14_DATA_LAYER);
+            DataLayerAdapter adapter = isModern
+                ? DataLayerAdapter.bindModern(symbols, cl, diag)
+                : DataLayerAdapter.bind17(symbols, cl, diag);
+            if (!isModern) {
+                return new LevelLightEngineBridge(
+                    mc, false, adapter,
+                    null, null, null, null, null, null, null, null,
+                    null, null, null, null, null, null,
+                    maxPending, diag
+                );
+            }
+
+            Class<?> lleCls = DataLayerAdapter.loadClassOpt(symbols, cl, CLS_LEVEL_LIGHT_ENGINE, diag);
+            MethodHandle mRun = null;
+            MethodHandle mCheck = null;
+            MethodHandle mGetListener = null;
+            if (lleCls != null) {
+                MethodHandles.Lookup llePriv = DataLayerAdapter.privateLookupFor(lleCls, diag);
+                mRun = adaptOpt(
+                    DataLayerAdapter.bindMethodOpt(
+                        symbols, cl, llePriv, lleCls, CLS_LEVEL_LIGHT_ENGINE,
+                        "runLightUpdates", "()I", diag),
+                    MT_I_O, diag, "LevelLightEngine.runLightUpdates");
+                mCheck = adaptOpt(
+                    DataLayerAdapter.bindMethodOpt(
+                        symbols, cl, llePriv, lleCls, CLS_LEVEL_LIGHT_ENGINE,
+                        "checkBlock", DESC_CHECK_BLOCK, diag),
+                    MT_V_OO, diag, "LevelLightEngine.checkBlock");
+                mGetListener = adaptOpt(
+                    DataLayerAdapter.bindMethodOpt(
+                        symbols, cl, llePriv, lleCls, CLS_LEVEL_LIGHT_ENGINE,
+                        "getLayerListener", DESC_GET_LAYER_LISTENER, diag),
+                    MT_O_OO, diag, "LevelLightEngine.getLayerListener");
+            }
+
+            Class<?> listenerCls = DataLayerAdapter.loadClassOpt(
+                symbols, cl, CLS_LAYER_LIGHT_EVENT_LISTENER, diag);
+            MethodHandle mGetDataLayer = null;
+            if (listenerCls != null) {
+                MethodHandles.Lookup listenerPriv = DataLayerAdapter.privateLookupFor(listenerCls, diag);
+                mGetDataLayer = adaptOpt(
+                    DataLayerAdapter.bindMethodOpt(
+                        symbols, cl, listenerPriv, listenerCls, CLS_LAYER_LIGHT_EVENT_LISTENER,
+                        "getDataLayerData", DESC_GET_DATA_LAYER, diag),
+                    MT_O_OO, diag, "LayerLightEventListener.getDataLayerData");
+            }
+
+            Class<?> sectionPosCls = DataLayerAdapter.loadClassOpt(symbols, cl, CLS_SECTION_POS, diag);
+            MethodHandle mSectionPosOf = null;
+            if (sectionPosCls != null) {
+                mSectionPosOf = bindStaticMethodOpt(
+                    symbols, cl, sectionPosCls, CLS_SECTION_POS, "of", DESC_SECTION_POS_OF, MT_O_III, diag);
+            }
+
+            Object skyLayer = null;
+            Object blockLayer = null;
+            Class<?> lightLayerCls = resolveInitializedClassOpt(symbols, cl, CLS_LIGHT_LAYER, diag);
+            if (lightLayerCls != null) {
+                skyLayer = readLightLayerConstant(symbols, cl, lightLayerCls, "SKY", 0, diag);
+                blockLayer = readLightLayerConstant(symbols, cl, lightLayerCls, "BLOCK", 1, diag);
+            }
+
+            Class<?> blockPosCls = DataLayerAdapter.loadClassOpt(symbols, cl, CLS_BLOCK_POS, diag);
+            MethodHandle mBpCtor = null;
+            MethodHandle mBpAsLong = null;
+            MethodHandle mBpGetX = null;
+            MethodHandle mBpGetY = null;
+            MethodHandle mBpGetZ = null;
+            if (blockPosCls != null) {
+                MethodHandles.Lookup bpPriv = DataLayerAdapter.privateLookupFor(blockPosCls, diag);
+                mBpCtor = bindCtorOpt(symbols, cl, blockPosCls, CLS_BLOCK_POS, "(III)V", MT_O_III, diag);
+                mBpAsLong = adaptOpt(
+                    DataLayerAdapter.bindMethodOpt(
+                        symbols, cl, bpPriv, blockPosCls, CLS_BLOCK_POS, "asLong", "()J", diag),
+                    MT_J_O, diag, "BlockPos.asLong");
+                mBpGetX = adaptOpt(
+                    DataLayerAdapter.bindMethodOpt(
+                        symbols, cl, bpPriv, blockPosCls, CLS_BLOCK_POS, "getX", "()I", diag),
+                    MT_I_O, diag, "BlockPos.getX");
+                mBpGetY = adaptOpt(
+                    DataLayerAdapter.bindMethodOpt(
+                        symbols, cl, bpPriv, blockPosCls, CLS_BLOCK_POS, "getY", "()I", diag),
+                    MT_I_O, diag, "BlockPos.getY");
+                mBpGetZ = adaptOpt(
+                    DataLayerAdapter.bindMethodOpt(
+                        symbols, cl, bpPriv, blockPosCls, CLS_BLOCK_POS, "getZ", "()I", diag),
+                    MT_I_O, diag, "BlockPos.getZ");
+            }
+
+            return new LevelLightEngineBridge(
+                mc, true, adapter,
+                lleCls, mRun, mCheck, mGetListener, mGetDataLayer, mSectionPosOf, skyLayer, blockLayer,
+                blockPosCls, mBpCtor, mBpAsLong, mBpGetX, mBpGetY, mBpGetZ,
+                maxPending, diag
+            );
+        }
+
+        /** Returns the packed {@code mcCode} from the {@link SymbolTable} used to bind this bridge. */
+        public int mcCode() {
+            return mcCode;
+        }
+
+        /** Returns {@code true} when bound for Minecraft 1.14+ ({@code LevelLightEngine} / {@code DataLayer}). */
+        public boolean isModern() {
+            return modern;
+        }
+
+        /** Returns the underlying {@link DataLayerAdapter} ({@code bindModern} or {@code bind17}). */
+        public DataLayerAdapter dataLayerAdapter() {
+            return dataLayerAdapter;
+        }
+
+        /** Returns the resolved {@code LevelLightEngine} class, or {@code null} when unbound. */
+        public Class<?> levelLightEngineClass() {
+            return levelLightEngineClass;
+        }
+
+        /** Returns {@code true} when the underlying {@link DataLayerAdapter} is bound. */
+        public boolean isDataLayerBound() {
+            return dataLayerAdapter.isBound();
+        }
+
+        /**
+         * Returns {@code true} when {@code LevelLightEngine}, {@code runLightUpdates()I},
+         * {@code checkBlock(BlockPos)V}, and {@link DataLayerAdapter} are all bound.
+         */
+        public boolean isBound() {
+            return levelLightEngineClass != null
+                && runLightUpdatesHandle != null
+                && checkBlockHandle != null
+                && dataLayerAdapter.isBound();
+        }
+
+        /** Returns {@code true} when {@code BlockPos} coordinate extraction handles are bound. */
+        public boolean isBlockPosBound() {
+            return blockPosClass != null
+                && ((blockPosGetXHandle != null && blockPosGetYHandle != null && blockPosGetZHandle != null)
+                    || blockPosAsLongHandle != null);
+        }
+
+        /**
+         * Returns {@code true} when {@code getLayerListener}, {@code getDataLayerData},
+         * {@code SectionPos.of}, {@code LightLayer.SKY}/{@code BLOCK}, and {@link DataLayerAdapter}
+         * are all bound.
+         */
+        public boolean isLayerLookupBound() {
+            return levelLightEngineClass != null
+                && getLayerListenerHandle != null
+                && getDataLayerDataHandle != null
+                && sectionPosOfHandle != null
+                && lightLayerSky != null
+                && lightLayerBlock != null
+                && dataLayerAdapter.isBound();
+        }
+
+        /** Returns {@code true} when enabled and not closed. */
+        public boolean isEnabled() {
+            return enabled && !closed;
+        }
+
+        /** Enables or disables interception. Disabling drops queued pending coordinates. */
+        public void setEnabled(boolean value) {
+            if (closed) {
+                return;
+            }
+            this.enabled = value;
+            if (!value) {
+                clearPending();
+            }
+        }
+
+        /** Returns {@code true} when {@link #runLightUpdates} also propagates sky light. */
+        public boolean isSkyLightEnabled() {
+            return skyLightEnabled;
+        }
+
+        /** Controls whether {@link #runLightUpdates} runs sky-light updates alongside block light. */
+        public void setSkyLightEnabled(boolean value) {
+            this.skyLightEnabled = value;
+        }
+
+        /** Returns the attached {@link VesselLightEngine}, or {@code null} when unset. */
+        public VesselLightEngine engine() {
+            return engine;
+        }
+
+        /** Attaches (or clears when {@code null}) the {@link VesselLightEngine} used by this bridge. */
+        public void setEngine(VesselLightEngine engine) {
+            if (closed) {
+                return;
+            }
+            this.engine = engine;
+            if (engine == null) {
+                clearPending();
+            }
+        }
+
+        /** Returns the attached {@link SectionLightStore}, or {@code null} when unset. */
+        public SectionLightStore sectionStore() {
+            return sectionStore;
+        }
+
+        /** Attaches (or clears when {@code null}) the {@link SectionLightStore} used by this bridge. */
+        public void setSectionStore(SectionLightStore store) {
+            if (closed) {
+                return;
+            }
+            this.sectionStore = store;
+            if (store == null) {
+                clearPending();
+            }
+        }
+
+        /** Convenience attaching both {@code engine} and {@code store}. */
+        public void attach(VesselLightEngine engine, SectionLightStore store) {
+            if (closed) {
+                return;
+            }
+            this.engine = engine;
+            this.sectionStore = store;
+            if (engine == null || store == null) {
+                clearPending();
+            }
+        }
+
+        /** Returns the current number of queued block positions awaiting {@link #runLightUpdates}. */
+        public int pendingCount() {
+            synchronized (pendingLock) {
+                return pendingCount;
+            }
+        }
+
+        /** Returns the configured upper bound on queued block positions. */
+        public int maxPending() {
+            return maxPending;
+        }
+
+        /** Clears all queued block positions and releases oversized ring backing arrays. */
+        public void clearPending() {
+            synchronized (pendingLock) {
+                pendingHead = 0;
+                pendingTail = 0;
+                pendingCount = 0;
+                if (pendingX != null && pendingX.length > MAX_RETAINED_PENDING_CAP) {
+                    pendingX = null;
+                    pendingY = null;
+                    pendingZ = null;
+                }
+            }
+        }
+
+        /** Clears queued updates on world unload. */
+        public void onWorldUnload() {
+            clearPending();
+        }
+
+        /** Disables the bridge, detaches engine and section store, and clears queued updates. */
+        @Override
+        public void close() {
+            closed = true;
+            enabled = false;
+            engine = null;
+            sectionStore = null;
+            synchronized (pendingLock) {
+                pendingHead = 0;
+                pendingTail = 0;
+                pendingCount = 0;
+                pendingX = null;
+                pendingY = null;
+                pendingZ = null;
+            }
+        }
+
+        /** Returns cumulative block updates executed by {@link #runLightUpdates}. */
+        public long handledUpdates() {
+            return handledUpdates.get();
+        }
+
+        /** Returns cumulative fail-open fallbacks returned to vanilla. */
+        public long failOpenCount() {
+            return failOpenCount.get();
+        }
+
+        /** Returns cumulative reflective or store error count recorded by this bridge. */
+        public long errorCount() {
+            return errorCount.get();
+        }
+
+        /** Returns the most recent error message, or {@code null} if none occurred. */
+        public String lastError() {
+            return lastError.get();
+        }
+
+        /**
+         * Intercepts {@code LevelLightEngine.checkBlock(BlockPos)V}. Returns {@code true} if the
+         * position was accepted and queued for {@link #runLightUpdates}, or {@code false} to fail
+         * open to vanilla whenever disabled, unbound, missing a store/engine, mismatched, or full.
+         */
+        public boolean checkBlock(Object levelLightEngine, Object blockPos) {
+            if (!canHandle(levelLightEngine, this.engine, this.sectionStore)
+                || !isBlockPosBound()
+                || blockPos == null
+                || !blockPosClass.isInstance(blockPos)) {
+                failOpenCount.incrementAndGet();
+                return false;
+            }
+            int wx;
+            int wy;
+            int wz;
+            try {
+                if (blockPosGetXHandle != null && blockPosGetYHandle != null && blockPosGetZHandle != null) {
+                    wx = (int) blockPosGetXHandle.invokeExact(blockPos);
+                    wy = (int) blockPosGetYHandle.invokeExact(blockPos);
+                    wz = (int) blockPosGetZHandle.invokeExact(blockPos);
+                } else {
+                    long packed = (long) blockPosAsLongHandle.invokeExact(blockPos);
+                    wx = WorldEventGate.unpackX(packed);
+                    wy = WorldEventGate.unpackY(packed);
+                    wz = WorldEventGate.unpackZ(packed);
+                }
+            } catch (Throwable t) {
+                recordFailure("checkBlock.unpackPos", t);
+                failOpenCount.incrementAndGet();
+                return false;
+            }
+            if (!enqueuePending(wx, wy, wz)) {
+                failOpenCount.incrementAndGet();
+                return false;
+            }
+            return true;
+        }
+
+        /**
+         * Primitive-coordinate {@code checkBlock} entry point. Returns {@code true} if queued, or
+         * {@code false} to fail open to vanilla.
+         */
+        public boolean checkBlock(Object levelLightEngine, int wx, int wy, int wz) {
+            if (!canHandle(levelLightEngine, this.engine, this.sectionStore)) {
+                failOpenCount.incrementAndGet();
+                return false;
+            }
+            if (!enqueuePending(wx, wy, wz)) {
+                failOpenCount.incrementAndGet();
+                return false;
+            }
+            return true;
+        }
+
+        /**
+         * Drains all queued {@link #checkBlock} positions through the attached
+         * {@link VesselLightEngine} and {@link SectionLightStore}. Returns the number of processed
+         * updates ({@code >= 0}), or {@link #FAIL_OPEN} ({@code -1}) when any required handle,
+         * engine, or section store is missing, disabled, or fails.
+         */
+        public int runLightUpdates(Object levelLightEngine) {
+            return runLightUpdates(levelLightEngine, this.engine, this.sectionStore, Integer.MAX_VALUE);
+        }
+
+        /**
+         * Drains up to {@code maxUpdates} queued positions (non-positive values drain all) through
+         * the attached engine and store, returning {@code >= 0} on success or {@link #FAIL_OPEN}.
+         */
+        public int runLightUpdates(Object levelLightEngine, int maxUpdates) {
+            return runLightUpdates(levelLightEngine, this.engine, this.sectionStore, maxUpdates);
+        }
+
+        /**
+         * Drains up to {@code maxUpdates} queued positions (non-positive values drain all) through
+         * the supplied {@code targetEngine} and {@code targetStore}, returning {@code >= 0} on
+         * success or {@link #FAIL_OPEN} ({@code -1}) to fall through to vanilla.
+         */
+        public int runLightUpdates(
+            Object levelLightEngine,
+            VesselLightEngine targetEngine,
+            SectionLightStore targetStore,
+            int maxUpdates
+        ) {
+            if (!canHandle(levelLightEngine, targetEngine, targetStore)) {
+                failOpenCount.incrementAndGet();
+                return FAIL_OPEN;
+            }
+            int budget = maxUpdates > 0 ? maxUpdates : Integer.MAX_VALUE;
+            boolean doSky = this.skyLightEnabled;
+            int processed = 0;
+            while (processed < budget) {
+                int wx;
+                int wy;
+                int wz;
+                synchronized (pendingLock) {
+                    if (pendingCount == 0) {
+                        break;
+                    }
+                    int idx = pendingHead;
+                    wx = pendingX[idx];
+                    wy = pendingY[idx];
+                    wz = pendingZ[idx];
+                    pendingHead = (idx + 1) & (pendingX.length - 1);
+                    pendingCount--;
+                }
+                try {
+                    targetEngine.updateBlockLight(targetStore, wx, wy, wz);
+                    if (doSky) {
+                        targetEngine.updateSkyLight(targetStore, wx, wy, wz);
+                    }
+                    processed++;
+                } catch (RuntimeException e) {
+                    recordFailure("runLightUpdates", e);
+                    if (processed > 0) {
+                        handledUpdates.addAndGet(processed);
+                    }
+                    failOpenCount.incrementAndGet();
+                    return FAIL_OPEN;
+                }
+            }
+            if (processed > 0) {
+                handledUpdates.addAndGet(processed);
+            }
+            return processed;
+        }
+
+        /**
+         * Invokes the bound vanilla {@code LevelLightEngine.runLightUpdates()I} handle directly.
+         * Returns {@link #FAIL_OPEN} ({@code -1}) when unbound, mismatched, or if invocation fails.
+         */
+        public int invokeVanillaRunLightUpdates(Object levelLightEngine) {
+            if (runLightUpdatesHandle == null
+                || levelLightEngineClass == null
+                || levelLightEngine == null
+                || !levelLightEngineClass.isInstance(levelLightEngine)) {
+                return FAIL_OPEN;
+            }
+            try {
+                return (int) runLightUpdatesHandle.invokeExact(levelLightEngine);
+            } catch (Throwable t) {
+                recordFailure("invokeVanillaRunLightUpdates", t);
+                return FAIL_OPEN;
+            }
+        }
+
+        /**
+         * Invokes the bound vanilla {@code LevelLightEngine.checkBlock(BlockPos)V} handle directly.
+         * Returns {@code false} when unbound, mismatched, or if invocation fails.
+         */
+        public boolean invokeVanillaCheckBlock(Object levelLightEngine, Object blockPos) {
+            if (checkBlockHandle == null
+                || levelLightEngineClass == null
+                || levelLightEngine == null
+                || !levelLightEngineClass.isInstance(levelLightEngine)
+                || blockPos == null
+                || (blockPosClass != null && !blockPosClass.isInstance(blockPos))) {
+                return false;
+            }
+            try {
+                checkBlockHandle.invokeExact(levelLightEngine, blockPos);
+                return true;
+            } catch (Throwable t) {
+                recordFailure("invokeVanillaCheckBlock", t);
+                return false;
+            }
+        }
+
+        /**
+         * Invokes the bound vanilla {@code LevelLightEngine.checkBlock(BlockPos)V} for primitive
+         * world coordinates using the bound {@code BlockPos(int, int, int)} constructor.
+         */
+        public boolean invokeVanillaCheckBlock(Object levelLightEngine, int wx, int wy, int wz) {
+            if (blockPosCtorHandle == null || checkBlockHandle == null) {
+                return false;
+            }
+            try {
+                Object pos = blockPosCtorHandle.invokeExact(wx, wy, wz);
+                return invokeVanillaCheckBlock(levelLightEngine, pos);
+            } catch (Throwable t) {
+                recordFailure("invokeVanillaCheckBlock.ctor", t);
+                return false;
+            }
+        }
+
+        /**
+         * Fetches the live vanilla {@code DataLayer} for section {@code (sx, sy, sz)}, or returns
+         * {@code null} when layer-lookup handles are unbound, the section is absent, or invocation
+         * fails.
+         */
+        public Object getDataLayer(Object levelLightEngine, boolean isSky, int sx, int sy, int sz) {
+            if (!isLayerLookupBound()
+                || levelLightEngine == null
+                || !levelLightEngineClass.isInstance(levelLightEngine)) {
+                return null;
+            }
+            Object layerEnum = isSky ? lightLayerSky : lightLayerBlock;
+            try {
+                Object listener = getLayerListenerHandle.invokeExact(levelLightEngine, layerEnum);
+                if (listener == null) {
+                    return null;
+                }
+                Object secPos = sectionPosOfHandle.invokeExact(sx, sy, sz);
+                if (secPos == null) {
+                    return null;
+                }
+                return getDataLayerDataHandle.invokeExact(listener, secPos);
+            } catch (Throwable t) {
+                recordFailure("getDataLayer", t);
+                return null;
+            }
+        }
+
+        /**
+         * Reads the 4-bit light nibble at world block coordinates {@code (wx, wy, wz)} from
+         * {@code levelLightEngine} via {@link DataLayerAdapter}, or returns {@link #FAIL_OPEN}
+         * ({@code -1}) when unbound or the section layer is absent.
+         */
+        public int readNibble(Object levelLightEngine, boolean isSky, int wx, int wy, int wz) {
+            Object layer = getDataLayer(
+                levelLightEngine, isSky, wx >> SECTION_SHIFT, wy >> SECTION_SHIFT, wz >> SECTION_SHIFT);
+            if (layer == null) {
+                return FAIL_OPEN;
+            }
+            return readLayerNibble(layer, wx & SECTION_MASK, wy & SECTION_MASK, wz & SECTION_MASK);
+        }
+
+        /**
+         * Writes a bit-exact 4-bit light nibble {@code level} ({@code 0..15}) at world block
+         * coordinates {@code (wx, wy, wz)} into {@code levelLightEngine} via
+         * {@link DataLayerAdapter}. Returns {@code false} when unbound or absent.
+         */
+        public boolean writeNibble(
+            Object levelLightEngine,
+            boolean isSky,
+            int wx,
+            int wy,
+            int wz,
+            int level
+        ) {
+            Object layer = getDataLayer(
+                levelLightEngine, isSky, wx >> SECTION_SHIFT, wy >> SECTION_SHIFT, wz >> SECTION_SHIFT);
+            if (layer == null) {
+                return false;
+            }
+            return writeLayerNibble(layer, wx & SECTION_MASK, wy & SECTION_MASK, wz & SECTION_MASK, level);
+        }
+
+        /**
+         * Reads a 4-bit light nibble at section-local {@code (lx, ly, lz)} directly from a
+         * {@code DataLayer} (1.14+) or {@code NibbleArray} (1.7.10), or returns {@link #FAIL_OPEN}.
+         */
+        public int readLayerNibble(Object layer, int lx, int ly, int lz) {
+            Class<?> cls = dataLayerAdapter.layerClass();
+            if (!dataLayerAdapter.isBound() || layer == null || cls == null || !cls.isInstance(layer)) {
+                return FAIL_OPEN;
+            }
+            return dataLayerAdapter.get(layer, lx & SECTION_MASK, ly & SECTION_MASK, lz & SECTION_MASK);
+        }
+
+        /**
+         * Writes a bit-exact 4-bit light nibble {@code level} ({@code 0..15}) at section-local
+         * {@code (lx, ly, lz)} directly into a {@code DataLayer} (1.14+) or {@code NibbleArray}
+         * (1.7.10) via {@link DataLayerAdapter}.
+         */
+        public boolean writeLayerNibble(Object layer, int lx, int ly, int lz, int level) {
+            Class<?> cls = dataLayerAdapter.layerClass();
+            if (!dataLayerAdapter.isBound() || layer == null || cls == null || !cls.isInstance(layer)) {
+                return false;
+            }
+            return dataLayerAdapter.set(
+                layer, lx & SECTION_MASK, ly & SECTION_MASK, lz & SECTION_MASK, clampLight(level));
+        }
+
+        /**
+         * Creates a {@link SectionLightStore} view backed directly by {@code levelLightEngine}'s
+         * live {@code DataLayer} instances and {@link #dataLayerAdapter()}, or returns {@code null}
+         * when {@link #isLayerLookupBound()} is {@code false} or {@code levelLightEngine} is null /
+         * mismatched.
+         */
+        public SectionLightStore createDataLayerStore(
+            final Object levelLightEngine,
+            final BlockLightOracle oracle
+        ) {
+            Objects.requireNonNull(oracle, "oracle");
+            if (!isLayerLookupBound()
+                || levelLightEngine == null
+                || !levelLightEngineClass.isInstance(levelLightEngine)) {
+                return null;
+            }
+            return new SectionLightStore() {
+                @Override
+                public byte[] getLightArray(boolean isSky, int sx, int sy, int sz) {
+                    Object layer = getDataLayer(levelLightEngine, isSky, sx, sy, sz);
+                    return layer == null ? null : dataLayerAdapter.peekData(layer);
+                }
+
+                @Override
+                public int getUniformLight(boolean isSky, int sx, int sy, int sz) {
+                    Object layer = getDataLayer(levelLightEngine, isSky, sx, sy, sz);
+                    if (layer == null) {
+                        return -1;
+                    }
+                    return dataLayerAdapter.getUniformLevel(layer);
+                }
+
+                @Override
+                public byte[] getOrCreateLightArray(boolean isSky, int sx, int sy, int sz, int fillLevel) {
+                    Object layer = getDataLayer(levelLightEngine, isSky, sx, sy, sz);
+                    if (layer == null) {
+                        return null;
+                    }
+                    return dataLayerAdapter.getOrCreateData(layer);
+                }
+
+                @Override
+                public void setUniformLight(boolean isSky, int sx, int sy, int sz, int level) {
+                    Object layer = getDataLayer(levelLightEngine, isSky, sx, sy, sz);
+                    if (layer != null) {
+                        dataLayerAdapter.fillUniform(layer, clampLight(level));
+                    }
+                }
+
+                @Override
+                public boolean isSectionEmpty(int sx, int sy, int sz) {
+                    return oracle.isSectionEmpty(sx, sy, sz);
+                }
+
+                @Override
+                public int getBlockEmission(int wx, int wy, int wz) {
+                    return oracle.getBlockEmission(wx, wy, wz);
+                }
+
+                @Override
+                public int getBlockOpacity(int wx, int wy, int wz) {
+                    return oracle.getBlockOpacity(wx, wy, wz);
+                }
+
+                @Override
+                public int getOcclusionMask(int wx, int wy, int wz) {
+                    return oracle.getOcclusionMask(wx, wy, wz);
+                }
+
+                @Override
+                public void markSectionDirty(boolean isSky, int sx, int sy, int sz) {
+                    oracle.markSectionDirty(isSky, sx, sy, sz);
+                }
+            };
+        }
+
+        private boolean canHandle(
+            Object levelLightEngine,
+            VesselLightEngine targetEngine,
+            SectionLightStore targetStore
+        ) {
+            return enabled
+                && !closed
+                && isBound()
+                && targetEngine != null
+                && targetStore != null
+                && levelLightEngine != null
+                && levelLightEngineClass.isInstance(levelLightEngine);
+        }
+
+        private boolean enqueuePending(int wx, int wy, int wz) {
+            synchronized (pendingLock) {
+                if (closed || !enabled || pendingCount >= maxPending) {
+                    return false;
+                }
+                if (pendingX == null) {
+                    int cap = Math.min(nextPow2(Math.min(INITIAL_PENDING_CAP, maxPending)), nextPow2(maxPending));
+                    pendingX = new int[cap];
+                    pendingY = new int[cap];
+                    pendingZ = new int[cap];
+                    pendingHead = 0;
+                    pendingTail = 0;
+                } else if (pendingCount == pendingX.length) {
+                    int oldCap = pendingX.length;
+                    if (oldCap >= (1 << 30)) {
+                        return false;
+                    }
+                    int newCap = oldCap << 1;
+                    int[] nx = new int[newCap];
+                    int[] ny = new int[newCap];
+                    int[] nz = new int[newCap];
+                    int first = oldCap - pendingHead;
+                    if (first >= pendingCount) {
+                        System.arraycopy(pendingX, pendingHead, nx, 0, pendingCount);
+                        System.arraycopy(pendingY, pendingHead, ny, 0, pendingCount);
+                        System.arraycopy(pendingZ, pendingHead, nz, 0, pendingCount);
+                    } else {
+                        System.arraycopy(pendingX, pendingHead, nx, 0, first);
+                        System.arraycopy(pendingY, pendingHead, ny, 0, first);
+                        System.arraycopy(pendingZ, pendingHead, nz, 0, first);
+                        int rest = pendingCount - first;
+                        System.arraycopy(pendingX, 0, nx, first, rest);
+                        System.arraycopy(pendingY, 0, ny, first, rest);
+                        System.arraycopy(pendingZ, 0, nz, first, rest);
+                    }
+                    pendingX = nx;
+                    pendingY = ny;
+                    pendingZ = nz;
+                    pendingHead = 0;
+                    pendingTail = pendingCount;
+                }
+                pendingX[pendingTail] = wx;
+                pendingY[pendingTail] = wy;
+                pendingZ[pendingTail] = wz;
+                pendingTail = (pendingTail + 1) & (pendingX.length - 1);
+                pendingCount++;
+                return true;
+            }
+        }
+
+        private void recordFailure(String op, Throwable t) {
+            if (t instanceof Error) {
+                throw (Error) t;
+            }
+            errorCount.incrementAndGet();
+            String msg = "LevelLightEngineBridge." + op + " failed: " + t;
+            lastError.set(msg);
+            if (diag != null) {
+                diag.warn("VESSEL_LIGHT_BRIDGE_ERR", msg);
+            }
+        }
+
+        private static MethodHandle adaptOpt(
+            MethodHandle raw, MethodType target, HostDiagRing diag, String label
+        ) {
+            if (raw == null) {
+                return null;
+            }
+            try {
+                return raw.asType(target);
+            } catch (RuntimeException e) {
+                if (diag != null) {
+                    diag.info("VESSEL_LIGHT_ADAPT_FAIL", "Cannot adapt " + label + ": " + e);
+                }
+                return null;
+            }
+        }
+
+        private static int nextPow2(int value) {
+            if (value <= 1) {
+                return 1;
+            }
+            int v = value - 1;
+            v |= v >>> 1;
+            v |= v >>> 2;
+            v |= v >>> 4;
+            v |= v >>> 8;
+            v |= v >>> 16;
+            return v >= (1 << 30) ? (1 << 30) : (v + 1);
+        }
+
+        private static Class<?> resolveInitializedClassOpt(
+            SymbolTable symbols, ClassLoader loader, String mojangInternal, HostDiagRing diag
+        ) {
+            String mapped = symbols.findClass(mojangInternal);
+            if (mapped == null) {
+                return null;
+            }
+            try {
+                return Class.forName(mapped.replace('/', '.'), true, loader);
+            } catch (ClassNotFoundException | LinkageError e) {
+                if (diag != null) {
+                    diag.info("VESSEL_LIGHT_CLASS_MISS", "Class absent: " + mapped + " (" + e + ")");
+                }
+                return null;
+            } catch (RuntimeException e) {
+                if (diag != null) {
+                    diag.warn("VESSEL_LIGHT_CLASS_ERR", "Class init failed: " + mapped + " (" + e + ")");
+                }
+                return null;
+            }
+        }
+
+        private static Object readLightLayerConstant(
+            SymbolTable symbols,
+            ClassLoader loader,
+            Class<?> lightLayerCls,
+            String canonicalName,
+            int fallbackOrdinal,
+            HostDiagRing diag
+        ) {
+            try {
+                MethodHandle getter = symbols.bindFieldGetter(
+                    loader, MethodHandles.publicLookup(), CLS_LIGHT_LAYER, canonicalName, true);
+                return getter.asType(MethodType.methodType(Object.class)).invokeExact();
+            } catch (IllegalStateException miss) {
+                // Fall through to enum-constant inspection below when field entry is omitted.
+                if (diag != null) {
+                    diag.info("VESSEL_LIGHT_ENUM_FALLBACK",
+                        "LightLayer." + canonicalName + " field unbound: " + miss.getMessage());
+                }
+            } catch (Throwable t) {
+                if (t instanceof Error) {
+                    throw (Error) t;
+                }
+                if (diag != null) {
+                    diag.warn("VESSEL_LIGHT_ENUM_ERR", "LightLayer." + canonicalName + " read failed: " + t);
+                }
+            }
+            Object[] constants = lightLayerCls.getEnumConstants();
+            if (constants == null || constants.length <= fallbackOrdinal) {
+                return null;
+            }
+            for (int i = 0; i < constants.length; i++) {
+                Object c = constants[i];
+                if (c instanceof Enum<?> && canonicalName.equals(((Enum<?>) c).name())) {
+                    return c;
+                }
+            }
+            return constants[fallbackOrdinal];
+        }
+
+        private static MethodHandle bindStaticMethodOpt(
+            SymbolTable symbols,
+            ClassLoader loader,
+            Class<?> ownerClass,
+            String ownerInternal,
+            String methodName,
+            String desc,
+            MethodType adapted,
+            HostDiagRing diag
+        ) {
+            SymbolTable.Entry entry = symbols.findMethod(ownerInternal, methodName, desc);
+            if (entry == null) {
+                return null;
+            }
+            MethodHandles.Lookup priv = DataLayerAdapter.privateLookupFor(ownerClass, diag);
+            try {
+                return symbols.bindMethod(loader, priv, ownerInternal, methodName, desc, true).asType(adapted);
+            } catch (IllegalStateException firstErr) {
+                String obfDesc = entry.desc().isEmpty() ? desc : entry.desc();
+                try {
+                    Class<?>[] params = MethodType.fromMethodDescriptorString(obfDesc, loader).parameterArray();
+                    Method m = DataLayerAdapter.findDeclaredMethodHierarchy(ownerClass, entry.name(), params);
+                    if (m == null || !java.lang.reflect.Modifier.isStatic(m.getModifiers())) {
+                        if (diag != null) {
+                            diag.info("VESSEL_LIGHT_METHOD_MISS",
+                                "Static method absent: " + ownerInternal + "." + methodName + desc
+                                    + " (" + firstErr.getMessage() + ")");
+                        }
+                        return null;
+                    }
+                    m.setAccessible(true);
+                    return MethodHandles.lookup().unreflect(m).asType(adapted);
+                } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+                    if (diag != null) {
+                        diag.info("VESSEL_LIGHT_METHOD_FAIL",
+                            "Cannot bind static " + ownerInternal + "." + methodName + desc + ": " + e);
+                    }
+                    return null;
+                }
+            } catch (RuntimeException e) {
+                if (diag != null) {
+                    diag.info("VESSEL_LIGHT_METHOD_FAIL",
+                        "Cannot adapt static " + ownerInternal + "." + methodName + desc + ": " + e);
+                }
+                return null;
+            }
+        }
+
+        private static MethodHandle bindCtorOpt(
+            SymbolTable symbols,
+            ClassLoader loader,
+            Class<?> ownerClass,
+            String ownerInternal,
+            String desc,
+            MethodType adapted,
+            HostDiagRing diag
+        ) {
+            SymbolTable.Entry entry = symbols.findMethod(ownerInternal, "<init>", desc);
+            MethodHandles.Lookup priv = DataLayerAdapter.privateLookupFor(ownerClass, diag);
+            if (entry != null) {
+                try {
+                    return symbols.bindMethod(loader, priv, ownerInternal, "<init>", desc, false)
+                        .asType(adapted);
+                } catch (RuntimeException ignored) {
+                    // Fall through to descriptor-based constructor lookup below.
+                    if (diag != null) {
+                        diag.info("VESSEL_LIGHT_CTOR_FALLBACK",
+                            "Ctor bind fallback for " + ownerInternal + desc + ": " + ignored.getMessage());
+                    }
+                }
+            }
+            try {
+                MethodType mt = MethodType.fromMethodDescriptorString(desc, loader);
+                try {
+                    return priv.findConstructor(ownerClass, mt).asType(adapted);
+                } catch (IllegalAccessException access) {
+                    java.lang.reflect.Constructor<?> ctor =
+                        ownerClass.getDeclaredConstructor(mt.parameterArray());
+                    ctor.setAccessible(true);
+                    return MethodHandles.lookup().unreflectConstructor(ctor).asType(adapted);
+                }
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+                if (diag != null) {
+                    diag.info("VESSEL_LIGHT_CTOR_MISS",
+                        "Ctor absent: " + ownerInternal + desc + ": " + e);
+                }
+                return null;
+            }
+        }
+    }
+
     private final int minWorldSectionY;
     private final int maxWorldSectionY;
     private final int minLightSectionY;

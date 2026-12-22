@@ -1,6 +1,16 @@
 package com.marrow.hostcore;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.invoke.WrongMethodTypeException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.Arrays;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Standalone, pure Java 8, Lithium-class server-tick acceleration engine for Marrow hostcore.
@@ -2786,6 +2796,1130 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
             }
             lruPrev[entry] = EMPTY;
             lruNext[entry] = EMPTY;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. ServerTickBridge (SymbolTable-bound live hook adapters)
+    // -------------------------------------------------------------------------
+
+    /**
+     * {@link SymbolTable}-bound, fail-open {@link MethodHandle} hook adapter wiring vanilla
+     * Minecraft server-tick hot paths onto a caller-owned {@link VesselServerAccel}:
+     * <ul>
+     *   <li>{@code HopperBlockEntity.pushItemsTick} via {@link HopperSleepCache} (and
+     *       {@link EntitySectionBucket} pickup epoch when using the epoch-less overload).</li>
+     *   <li>{@code RecipeManager.getRecipeFor} via a generation-guarded 1-slot thread-local cache
+     *       layered over {@link RecipeLookupCache} ({@link RecipeLookupCache#reloadGeneration()}
+     *       and {@link RecipeLookupCache#putIfGeneration}).</li>
+     *   <li>{@code GoalSelector.tick} via {@link GoalCooldownTable}.</li>
+     *   <li>{@code PersistentEntitySectionManager.tick} via {@link EntitySectionBucket}.</li>
+     * </ul>
+     *
+     * <p>All classes and methods are resolved strictly through {@link SymbolTable} using canonical
+     * Mojang internal names with zero hardcoded obfuscated literals. Missing handles, disabled
+     * state, closed state, mismatched host instances, invalid keys, or reflective exceptions all
+     * fail open cleanly without poisoning caches.
+     */
+    public static final class ServerTickBridge implements AutoCloseable {
+        /** Canonical internal name for {@code HopperBlockEntity}. */
+        public static final String CLS_HOPPER_BLOCK_ENTITY =
+            "net/minecraft/world/level/block/entity/HopperBlockEntity";
+        /** Canonical internal name for {@code RecipeManager}. */
+        public static final String CLS_RECIPE_MANAGER =
+            "net/minecraft/world/item/crafting/RecipeManager";
+        /** Canonical internal name for {@code RecipeType}. */
+        public static final String CLS_RECIPE_TYPE =
+            "net/minecraft/world/item/crafting/RecipeType";
+        /** Canonical internal name for {@code RecipeInput}. */
+        public static final String CLS_RECIPE_INPUT =
+            "net/minecraft/world/item/crafting/RecipeInput";
+        /** Canonical internal name for {@code GoalSelector}. */
+        public static final String CLS_GOAL_SELECTOR =
+            "net/minecraft/world/entity/ai/goal/GoalSelector";
+        /** Canonical internal name for {@code PersistentEntitySectionManager}. */
+        public static final String CLS_PERSISTENT_ENTITY_SECTION_MANAGER =
+            "net/minecraft/world/level/entity/PersistentEntitySectionManager";
+        /** Canonical internal name for {@code Level}. */
+        public static final String CLS_LEVEL = "net/minecraft/world/level/Level";
+        /** Canonical internal name for {@code BlockPos}. */
+        public static final String CLS_BLOCK_POS = "net/minecraft/core/BlockPos";
+        /** Canonical internal name for {@code BlockState}. */
+        public static final String CLS_BLOCK_STATE = "net/minecraft/world/level/block/state/BlockState";
+
+        /** Canonical descriptor for {@code HopperBlockEntity.pushItemsTick}. */
+        public static final String DESC_HOPPER_PUSH_ITEMS_TICK =
+            "(L" + CLS_LEVEL + ";L" + CLS_BLOCK_POS + ";L" + CLS_BLOCK_STATE
+                + ";L" + CLS_HOPPER_BLOCK_ENTITY + ";)V";
+        /** Canonical descriptor for {@code RecipeManager.getRecipeFor(RecipeType, RecipeInput, Level)}. */
+        public static final String DESC_RECIPE_GET_RECIPE_FOR =
+            "(L" + CLS_RECIPE_TYPE + ";L" + CLS_RECIPE_INPUT + ";L" + CLS_LEVEL
+                + ";)Ljava/util/Optional;";
+
+        /** Return code indicating fail-open fallthrough (disabled, unbound, mismatched, or error). */
+        public static final int RESULT_FAIL_OPEN = -1;
+        /** Return code indicating the bound vanilla tick handle executed. */
+        public static final int RESULT_EXECUTED = 0;
+        /** Return code indicating the tick was safely skipped via Vessel cache state. */
+        public static final int RESULT_SKIPPED = 1;
+
+        private static final int MC_FLATTENING_CODE = 11300;
+        private static final int MAX_RETAINED_SLOT_KEY_LEN = 64;
+
+        private static final MethodType MT_V_O = MethodType.methodType(void.class, Object.class);
+        private static final MethodType MT_I_O = MethodType.methodType(int.class, Object.class);
+        private static final MethodType MT_J_O = MethodType.methodType(long.class, Object.class);
+        private static final MethodType MT_V_OOOO = MethodType.methodType(
+            void.class, Object.class, Object.class, Object.class, Object.class);
+        private static final MethodType MT_O_OOOO = MethodType.methodType(
+            Object.class, Object.class, Object.class, Object.class, Object.class);
+
+        private static final class RecipeThreadSlot {
+            long generation = -1L;
+            long bridgeEpoch = -1L;
+            int recipeTypeId;
+            int width;
+            int height;
+            long ingredientHash;
+            long[] exactKey = EMPTY_LONGS;
+            int exactKeyLen;
+            Object value;
+            Optional<?> optional;
+
+            boolean matches(
+                int recipeTypeId,
+                int width,
+                int height,
+                long ingredientHash,
+                long[] key,
+                int offset,
+                int len
+            ) {
+                if (this.recipeTypeId != recipeTypeId
+                    || this.width != width
+                    || this.height != height
+                    || this.ingredientHash != ingredientHash
+                    || this.exactKeyLen != len) {
+                    return false;
+                }
+                for (int i = 0; i < len; i++) {
+                    if (this.exactKey[i] != key[offset + i]) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            void store(
+                long generation,
+                long bridgeEpoch,
+                int recipeTypeId,
+                int width,
+                int height,
+                long ingredientHash,
+                long[] key,
+                int offset,
+                int len,
+                Object value,
+                Optional<?> optional
+            ) {
+                this.generation = generation;
+                this.bridgeEpoch = bridgeEpoch;
+                this.recipeTypeId = recipeTypeId;
+                this.width = width;
+                this.height = height;
+                this.ingredientHash = ingredientHash;
+                this.exactKeyLen = len;
+                if (len == 0) {
+                    if (this.exactKey.length > MAX_RETAINED_SLOT_KEY_LEN) {
+                        this.exactKey = EMPTY_LONGS;
+                    }
+                } else {
+                    if (this.exactKey.length < len) {
+                        this.exactKey = new long[len];
+                    }
+                    System.arraycopy(key, offset, this.exactKey, 0, len);
+                }
+                this.value = value;
+                this.optional = optional;
+            }
+
+            void clear() {
+                this.generation = -1L;
+                this.bridgeEpoch = -1L;
+                this.exactKeyLen = 0;
+                if (this.exactKey.length > MAX_RETAINED_SLOT_KEY_LEN) {
+                    this.exactKey = EMPTY_LONGS;
+                }
+                this.value = null;
+                this.optional = null;
+            }
+        }
+
+        private final VesselServerAccel accel;
+        private final int mcCode;
+        private final Class<?> hopperClass;
+        private final MethodHandle hopperPushItemsTick;
+        private final Class<?> blockPosClass;
+        private final MethodHandle blockPosAsLong;
+        private final MethodHandle blockPosGetX;
+        private final MethodHandle blockPosGetY;
+        private final MethodHandle blockPosGetZ;
+        private final Class<?> recipeManagerClass;
+        private final MethodHandle recipeGetRecipeFor;
+        private final Class<?> goalSelectorClass;
+        private final MethodHandle goalSelectorTick;
+        private final Class<?> entitySectionManagerClass;
+        private final MethodHandle entitySectionManagerTick;
+        private final HostDiagRing diag;
+
+        private final ThreadLocal<RecipeThreadSlot> recipeThreadSlot = new ThreadLocal<RecipeThreadSlot>();
+        private final AtomicLong bridgeEpoch = new AtomicLong();
+        private final AtomicLong recipeThreadLocalHits = new AtomicLong();
+        private final AtomicLong entitySectionSkips = new AtomicLong();
+        private final AtomicLong failOpenCount = new AtomicLong();
+        private final AtomicLong errorCount = new AtomicLong();
+        private final AtomicReference<String> lastError = new AtomicReference<String>();
+
+        private volatile boolean enabled = true;
+        private volatile boolean closed;
+
+        private ServerTickBridge(
+            VesselServerAccel accel,
+            int mcCode,
+            Class<?> hopperClass,
+            MethodHandle hopperPushItemsTick,
+            Class<?> blockPosClass,
+            MethodHandle blockPosAsLong,
+            MethodHandle blockPosGetX,
+            MethodHandle blockPosGetY,
+            MethodHandle blockPosGetZ,
+            Class<?> recipeManagerClass,
+            MethodHandle recipeGetRecipeFor,
+            Class<?> goalSelectorClass,
+            MethodHandle goalSelectorTick,
+            Class<?> entitySectionManagerClass,
+            MethodHandle entitySectionManagerTick,
+            HostDiagRing diag
+        ) {
+            this.accel = accel;
+            this.mcCode = mcCode;
+            this.hopperClass = hopperClass;
+            this.hopperPushItemsTick = hopperPushItemsTick;
+            this.blockPosClass = blockPosClass;
+            this.blockPosAsLong = blockPosAsLong;
+            this.blockPosGetX = blockPosGetX;
+            this.blockPosGetY = blockPosGetY;
+            this.blockPosGetZ = blockPosGetZ;
+            this.recipeManagerClass = recipeManagerClass;
+            this.recipeGetRecipeFor = recipeGetRecipeFor;
+            this.goalSelectorClass = goalSelectorClass;
+            this.goalSelectorTick = goalSelectorTick;
+            this.entitySectionManagerClass = entitySectionManagerClass;
+            this.entitySectionManagerTick = entitySectionManagerTick;
+            this.diag = diag;
+        }
+
+        /** Binds optional server-tick handles using {@link MethodHandles#publicLookup()}. */
+        public static ServerTickBridge bind(
+            VesselServerAccel accel,
+            SymbolTable symbols,
+            ClassLoader loader
+        ) {
+            return bind(accel, symbols, loader, MethodHandles.publicLookup(), null);
+        }
+
+        /** Binds optional server-tick handles with optional diagnostics. */
+        public static ServerTickBridge bind(
+            VesselServerAccel accel,
+            SymbolTable symbols,
+            ClassLoader loader,
+            HostDiagRing diag
+        ) {
+            return bind(accel, symbols, loader, MethodHandles.publicLookup(), diag);
+        }
+
+        /**
+         * Resolves optional {@link MethodHandle}s for {@code HopperBlockEntity.pushItemsTick},
+         * {@code RecipeManager.getRecipeFor}, {@code GoalSelector.tick}, and
+         * {@code PersistentEntitySectionManager.tick} from {@code symbols}. Missing symbols leave
+         * the corresponding hook unbound and fail open cleanly without throwing.
+         */
+        public static ServerTickBridge bind(
+            VesselServerAccel accel,
+            SymbolTable symbols,
+            ClassLoader loader,
+            MethodHandles.Lookup lookup,
+            HostDiagRing diag
+        ) {
+            Objects.requireNonNull(accel, "accel");
+            Objects.requireNonNull(symbols, "symbols");
+            Objects.requireNonNull(lookup, "lookup");
+            int mc = symbols.mcCode();
+            if (mc > 0 && mc < MC_FLATTENING_CODE) {
+                return new ServerTickBridge(
+                    accel, mc,
+                    null, null, null, null, null, null, null,
+                    null, null, null, null, null, null, diag
+                );
+            }
+            ClassLoader cl = loader != null ? loader : ServerTickBridge.class.getClassLoader();
+
+            Class<?> hopperCls = resolveClassOpt(symbols, cl, CLS_HOPPER_BLOCK_ENTITY, diag);
+            MethodHandle mHopper = hopperCls == null ? null : bindMethodOpt(
+                symbols, cl, lookup, hopperCls, CLS_HOPPER_BLOCK_ENTITY,
+                "pushItemsTick", DESC_HOPPER_PUSH_ITEMS_TICK, true, MT_V_OOOO, diag);
+            if (mHopper == null) {
+                hopperCls = null;
+            }
+
+            Class<?> bpCls = resolveClassOpt(symbols, cl, CLS_BLOCK_POS, diag);
+            MethodHandle mBpAsLong = null;
+            MethodHandle mBpGetX = null;
+            MethodHandle mBpGetY = null;
+            MethodHandle mBpGetZ = null;
+            if (bpCls != null) {
+                mBpAsLong = bindMethodOpt(
+                    symbols, cl, lookup, bpCls, CLS_BLOCK_POS, "asLong", "()J", false, MT_J_O, diag);
+                mBpGetX = bindMethodOpt(
+                    symbols, cl, lookup, bpCls, CLS_BLOCK_POS, "getX", "()I", false, MT_I_O, diag);
+                mBpGetY = bindMethodOpt(
+                    symbols, cl, lookup, bpCls, CLS_BLOCK_POS, "getY", "()I", false, MT_I_O, diag);
+                mBpGetZ = bindMethodOpt(
+                    symbols, cl, lookup, bpCls, CLS_BLOCK_POS, "getZ", "()I", false, MT_I_O, diag);
+            }
+
+            Class<?> rmCls = resolveClassOpt(symbols, cl, CLS_RECIPE_MANAGER, diag);
+            MethodHandle mRecipe = rmCls == null ? null : bindMethodOpt(
+                symbols, cl, lookup, rmCls, CLS_RECIPE_MANAGER,
+                "getRecipeFor", DESC_RECIPE_GET_RECIPE_FOR, false, MT_O_OOOO, diag);
+            if (mRecipe == null) {
+                rmCls = null;
+            }
+
+            Class<?> gsCls = resolveClassOpt(symbols, cl, CLS_GOAL_SELECTOR, diag);
+            MethodHandle mGoal = gsCls == null ? null : bindMethodOpt(
+                symbols, cl, lookup, gsCls, CLS_GOAL_SELECTOR, "tick", "()V", false, MT_V_O, diag);
+            if (mGoal == null) {
+                gsCls = null;
+            }
+
+            Class<?> pesmCls = resolveClassOpt(symbols, cl, CLS_PERSISTENT_ENTITY_SECTION_MANAGER, diag);
+            MethodHandle mPesm = pesmCls == null ? null : bindMethodOpt(
+                symbols, cl, lookup, pesmCls, CLS_PERSISTENT_ENTITY_SECTION_MANAGER,
+                "tick", "()V", false, MT_V_O, diag);
+            if (mPesm == null) {
+                pesmCls = null;
+            }
+
+            return new ServerTickBridge(
+                accel, mc,
+                hopperCls, mHopper,
+                bpCls, mBpAsLong, mBpGetX, mBpGetY, mBpGetZ,
+                rmCls, mRecipe,
+                gsCls, mGoal,
+                pesmCls, mPesm,
+                diag
+            );
+        }
+
+        /** Returns the backing {@link VesselServerAccel} engine. */
+        public VesselServerAccel accel() {
+            return accel;
+        }
+
+        /** Returns the packed {@code mcCode} from the {@link SymbolTable} used to bind this bridge. */
+        public int mcCode() {
+            return mcCode;
+        }
+
+        /** Returns {@code true} when this bridge is enabled, not closed, and {@link #accel()} is enabled. */
+        public boolean isEnabled() {
+            return enabled && !closed && accel.isEnabled();
+        }
+
+        /** Enables or disables this bridge. Disabling invalidates the 1-slot thread-local recipe cache. */
+        public void setEnabled(boolean value) {
+            if (closed) {
+                return;
+            }
+            this.enabled = value;
+            if (!value) {
+                bridgeEpoch.incrementAndGet();
+                clearCurrentThreadRecipeCache();
+            }
+        }
+
+        /** Returns {@code true} after {@link #close()} has been called. */
+        public boolean isClosed() {
+            return closed;
+        }
+
+        /** Returns {@code true} when {@code HopperBlockEntity.pushItemsTick} is bound. */
+        public boolean isHopperBound() {
+            return hopperClass != null && hopperPushItemsTick != null;
+        }
+
+        /** Returns {@code true} when {@code BlockPos} coordinate extraction is bound. */
+        public boolean isBlockPosBound() {
+            return blockPosClass != null
+                && ((blockPosGetX != null && blockPosGetY != null && blockPosGetZ != null)
+                    || blockPosAsLong != null);
+        }
+
+        /** Returns {@code true} when {@code RecipeManager.getRecipeFor} is bound. */
+        public boolean isRecipeBound() {
+            return recipeManagerClass != null && recipeGetRecipeFor != null;
+        }
+
+        /** Returns {@code true} when {@code GoalSelector.tick} is bound. */
+        public boolean isGoalSelectorBound() {
+            return goalSelectorClass != null && goalSelectorTick != null;
+        }
+
+        /** Returns {@code true} when {@code PersistentEntitySectionManager.tick} is bound. */
+        public boolean isEntitySectionManagerBound() {
+            return entitySectionManagerClass != null && entitySectionManagerTick != null;
+        }
+
+        /** Returns {@code true} when at least one of the four server-tick hooks is bound. */
+        public boolean isAnyBound() {
+            return isHopperBound() || isRecipeBound() || isGoalSelectorBound() || isEntitySectionManagerBound();
+        }
+
+        /** Returns {@code true} when all four server-tick hooks are bound. */
+        public boolean isAllBound() {
+            return isHopperBound() && isRecipeBound() && isGoalSelectorBound() && isEntitySectionManagerBound();
+        }
+
+        /** Removes the calling thread's 1-slot recipe cache entry. */
+        public void clearCurrentThreadRecipeCache() {
+            recipeThreadSlot.remove();
+        }
+
+        /**
+         * Disables this bridge, bumps its epoch to invalidate all thread-local recipe slots, and
+         * removes the calling thread's slot. Does not shut down the caller-owned {@link #accel()}.
+         */
+        @Override
+        public void close() {
+            closed = true;
+            enabled = false;
+            bridgeEpoch.incrementAndGet();
+            recipeThreadSlot.remove();
+        }
+
+        /** Returns cumulative hits served directly from the 1-slot thread-local recipe cache. */
+        public long recipeThreadLocalHits() {
+            return recipeThreadLocalHits.get();
+        }
+
+        /** Returns cumulative empty-section skips returned for tracked entity sections. */
+        public long entitySectionSkips() {
+            return entitySectionSkips.get();
+        }
+
+        /** Returns cumulative fail-open fallbacks returned by this bridge. */
+        public long failOpenCount() {
+            return failOpenCount.get();
+        }
+
+        /** Returns cumulative reflective invocation errors recorded by this bridge. */
+        public long errorCount() {
+            return errorCount.get();
+        }
+
+        /** Returns the most recent reflective error message, or {@code null} if none occurred. */
+        public String lastError() {
+            return lastError.get();
+        }
+
+        /** Resets bridge-local counters without modifying the underlying {@link VesselServerAccel}. */
+        public void resetStats() {
+            recipeThreadLocalHits.set(0L);
+            entitySectionSkips.set(0L);
+            failOpenCount.set(0L);
+            errorCount.set(0L);
+            lastError.set(null);
+        }
+
+        // -- HopperBlockEntity.pushItemsTick ----------------------------------
+
+        /**
+         * Returns {@code true} if the hopper at {@code (dim, x, y, z)} may skip its tick, sourcing
+         * the pickup entity epoch from {@link VesselServerAccel#entitySectionBucket()}. Fails open
+         * ({@code false}) when disabled, unbound, or untracked.
+         */
+        public boolean canSkipHopperPushItemsTick(
+            int dim,
+            int x,
+            int y,
+            int z,
+            long sourceRev,
+            long destRev,
+            int blockState,
+            boolean redstoneLocked,
+            long currentTick
+        ) {
+            if (!isEnabled() || !isHopperBound()) {
+                failOpenCount.incrementAndGet();
+                return false;
+            }
+            return accel.canSkipHopperTick(
+                dim, x, y, z, sourceRev, destRev, blockState, redstoneLocked, currentTick);
+        }
+
+        /**
+         * Returns {@code true} if the hopper at {@code (dim, x, y, z)} may skip its tick using an
+         * explicit {@code entityEpoch}. Fails open ({@code false}) when disabled or unbound.
+         */
+        public boolean canSkipHopperPushItemsTick(
+            int dim,
+            int x,
+            int y,
+            int z,
+            long sourceRev,
+            long destRev,
+            long entityEpoch,
+            int blockState,
+            boolean redstoneLocked,
+            long currentTick
+        ) {
+            if (!isEnabled() || !isHopperBound()) {
+                failOpenCount.incrementAndGet();
+                return false;
+            }
+            return accel.hopperSleepCache().canSkipHopperTick(
+                dim, x, y, z, sourceRev, destRev, entityEpoch, blockState, redstoneLocked, currentTick);
+        }
+
+        /** Records a completed hopper tick into {@link HopperSleepCache} when enabled and bound. */
+        public void recordHopperPushItemsTick(
+            int dim,
+            int x,
+            int y,
+            int z,
+            long sourceRev,
+            long destRev,
+            long entityEpoch,
+            int blockState,
+            boolean redstoneLocked,
+            boolean fullNoOp,
+            long currentTick
+        ) {
+            if (!isEnabled() || !isHopperBound()) {
+                return;
+            }
+            accel.hopperSleepCache().recordHopperTick(
+                dim, x, y, z, sourceRev, destRev, entityEpoch, blockState, redstoneLocked, fullNoOp, currentTick);
+        }
+
+        /**
+         * Records a completed hopper tick using {@link VesselServerAccel#entitySectionBucket()} for
+         * the pickup epoch when enabled and bound.
+         */
+        public void recordHopperPushItemsTick(
+            int dim,
+            int x,
+            int y,
+            int z,
+            long sourceRev,
+            long destRev,
+            int blockState,
+            boolean redstoneLocked,
+            boolean fullNoOp,
+            long currentTick
+        ) {
+            if (!isEnabled() || !isHopperBound()) {
+                return;
+            }
+            accel.recordHopperTick(
+                dim, x, y, z, sourceRev, destRev, blockState, redstoneLocked, fullNoOp, currentTick);
+        }
+
+        /**
+         * Executes the hopper tick adapter: checks {@link HopperSleepCache} first (unpacking
+         * {@code blockPos} via the bound handle), returning {@link #RESULT_SKIPPED} on hit,
+         * {@link #RESULT_EXECUTED} after invoking vanilla {@code pushItemsTick} on miss, or
+         * {@link #RESULT_FAIL_OPEN} when disabled, unbound, mismatched, or if invocation throws.
+         */
+        public int runHopperPushItemsTick(
+            Object level,
+            Object blockPos,
+            Object blockState,
+            Object hopper,
+            int dim,
+            long sourceRev,
+            long destRev,
+            long entityEpoch,
+            int blockStateHash,
+            boolean redstoneLocked,
+            long currentTick
+        ) {
+            if (!isEnabled()
+                || !isHopperBound()
+                || !isBlockPosBound()
+                || level == null
+                || blockPos == null
+                || blockState == null
+                || hopper == null
+                || !blockPosClass.isInstance(blockPos)
+                || !hopperClass.isInstance(hopper)) {
+                failOpenCount.incrementAndGet();
+                return RESULT_FAIL_OPEN;
+            }
+            int x;
+            int y;
+            int z;
+            try {
+                if (blockPosGetX != null && blockPosGetY != null && blockPosGetZ != null) {
+                    x = (int) blockPosGetX.invokeExact(blockPos);
+                    y = (int) blockPosGetY.invokeExact(blockPos);
+                    z = (int) blockPosGetZ.invokeExact(blockPos);
+                } else {
+                    long packed = (long) blockPosAsLong.invokeExact(blockPos);
+                    x = WorldEventGate.unpackX(packed);
+                    y = WorldEventGate.unpackY(packed);
+                    z = WorldEventGate.unpackZ(packed);
+                }
+            } catch (Throwable t) {
+                recordFailure("BlockPos.unpack", t);
+                failOpenCount.incrementAndGet();
+                return RESULT_FAIL_OPEN;
+            }
+            return runHopperPushItemsTick(
+                level, blockPos, blockState, hopper,
+                dim, x, y, z,
+                sourceRev, destRev, entityEpoch, blockStateHash, redstoneLocked, currentTick);
+        }
+
+        /**
+         * Primitive-coordinate hopper tick adapter returning {@link #RESULT_SKIPPED},
+         * {@link #RESULT_EXECUTED}, or {@link #RESULT_FAIL_OPEN}.
+         */
+        public int runHopperPushItemsTick(
+            Object level,
+            Object blockPos,
+            Object blockState,
+            Object hopper,
+            int dim,
+            int x,
+            int y,
+            int z,
+            long sourceRev,
+            long destRev,
+            long entityEpoch,
+            int blockStateHash,
+            boolean redstoneLocked,
+            long currentTick
+        ) {
+            if (!isEnabled()
+                || !isHopperBound()
+                || level == null
+                || blockPos == null
+                || blockState == null
+                || hopper == null
+                || !hopperClass.isInstance(hopper)) {
+                failOpenCount.incrementAndGet();
+                return RESULT_FAIL_OPEN;
+            }
+            if (accel.hopperSleepCache().canSkipHopperTick(
+                dim, x, y, z, sourceRev, destRev, entityEpoch, blockStateHash, redstoneLocked, currentTick)) {
+                return RESULT_SKIPPED;
+            }
+            if (!invokeVanillaHopperPushItemsTick(level, blockPos, blockState, hopper)) {
+                failOpenCount.incrementAndGet();
+                return RESULT_FAIL_OPEN;
+            }
+            return RESULT_EXECUTED;
+        }
+
+        /** Invokes the bound vanilla {@code HopperBlockEntity.pushItemsTick} handle directly. */
+        public boolean invokeVanillaHopperPushItemsTick(
+            Object level,
+            Object blockPos,
+            Object blockState,
+            Object hopper
+        ) {
+            if (!isHopperBound()
+                || level == null
+                || blockPos == null
+                || blockState == null
+                || hopper == null
+                || !hopperClass.isInstance(hopper)) {
+                return false;
+            }
+            try {
+                hopperPushItemsTick.invokeExact(level, blockPos, blockState, hopper);
+                return true;
+            } catch (Throwable t) {
+                recordFailure("HopperBlockEntity.pushItemsTick", t);
+                return false;
+            }
+        }
+
+        // -- RecipeManager.getRecipeFor ---------------------------------------
+
+        /**
+         * Resolves a recipe using the 1-slot thread-local cache, {@link RecipeLookupCache}, and on
+         * miss the bound {@code RecipeManager.getRecipeFor} handle guarded by
+         * {@link RecipeLookupCache#reloadGeneration()}.
+         *
+         * @return a non-null {@link Optional} (present match or {@link Optional#empty()} for
+         *         no match), or {@code null} to fail open to vanilla when disabled, unbound, given
+         *         invalid arguments, or if the bound handle throws
+         */
+        public Optional<?> getRecipeFor(
+            Object recipeManager,
+            Object recipeType,
+            Object recipeInput,
+            Object level,
+            int recipeTypeId,
+            int width,
+            int height,
+            long ingredientKeyHash,
+            long[] exactKey,
+            int exactKeyLen
+        ) {
+            return getRecipeFor(
+                recipeManager, recipeType, recipeInput, level,
+                recipeTypeId, width, height, ingredientKeyHash, exactKey, 0, exactKeyLen);
+        }
+
+        /**
+         * Slice-based overload of {@link #getRecipeFor}. Returns {@code null} to fail open to
+         * vanilla. Concurrent datapack/resource reloads are detected via
+         * {@link RecipeLookupCache#reloadGeneration()} and {@link RecipeLookupCache#putIfGeneration}
+         * so stale lookups never populate either the shared cache or the 1-slot thread-local cache.
+         */
+        public Optional<?> getRecipeFor(
+            Object recipeManager,
+            Object recipeType,
+            Object recipeInput,
+            Object level,
+            int recipeTypeId,
+            int width,
+            int height,
+            long ingredientKeyHash,
+            long[] exactKey,
+            int exactKeyOffset,
+            int exactKeyLen
+        ) {
+            if (!isEnabled()
+                || !isRecipeBound()
+                || recipeManager == null
+                || !recipeManagerClass.isInstance(recipeManager)
+                || !RecipeLookupCache.isValidKey(width, height, exactKey, exactKeyOffset, exactKeyLen)) {
+                failOpenCount.incrementAndGet();
+                return null;
+            }
+            RecipeLookupCache cache = accel.recipeLookupCache();
+            long epoch = bridgeEpoch.get();
+            long gen = cache.reloadGeneration();
+
+            RecipeThreadSlot slot = recipeThreadSlot.get();
+            if (slot != null && slot.value != null) {
+                if (slot.generation == gen
+                    && slot.bridgeEpoch == epoch
+                    && slot.matches(
+                        recipeTypeId, width, height, ingredientKeyHash, exactKey, exactKeyOffset, exactKeyLen)) {
+                    recipeThreadLocalHits.incrementAndGet();
+                    return slot.optional;
+                }
+                if (slot.generation != gen || slot.bridgeEpoch != epoch) {
+                    slot.clear();
+                }
+            }
+
+            Object cached = cache.get(
+                recipeTypeId, width, height, ingredientKeyHash, exactKey, exactKeyOffset, exactKeyLen);
+            if (cached != null) {
+                Optional<?> opt = cached == RecipeLookupCache.NO_MATCH
+                    ? Optional.empty()
+                    : Optional.of(cached);
+                if (cache.reloadGeneration() == gen && bridgeEpoch.get() == epoch && isEnabled()) {
+                    slot = storeThreadSlot(
+                        slot, gen, epoch, recipeTypeId, width, height, ingredientKeyHash,
+                        exactKey, exactKeyOffset, exactKeyLen, cached, opt);
+                }
+                return opt;
+            }
+
+            long lookupEpoch = bridgeEpoch.get();
+            long lookupGen = cache.reloadGeneration();
+            Object raw;
+            try {
+                raw = recipeGetRecipeFor.invokeExact(recipeManager, recipeType, recipeInput, level);
+            } catch (Throwable t) {
+                recordFailure("RecipeManager.getRecipeFor", t);
+                failOpenCount.incrementAndGet();
+                return null;
+            }
+            if (!(raw instanceof Optional<?>)) {
+                recordFailure("RecipeManager.getRecipeFor",
+                    new IllegalStateException("Unexpected non-Optional return: " + raw));
+                failOpenCount.incrementAndGet();
+                return null;
+            }
+            Optional<?> opt = (Optional<?>) raw;
+            Object recipeOrNull = opt.isPresent() ? opt.get() : null;
+            Object storedVal = recipeOrNull == null ? RecipeLookupCache.NO_MATCH : recipeOrNull;
+            Optional<?> canonicalOpt = recipeOrNull == null ? Optional.empty() : opt;
+
+            boolean inserted = cache.putIfGeneration(
+                recipeTypeId, width, height, ingredientKeyHash, exactKey, exactKeyOffset, exactKeyLen,
+                recipeOrNull, lookupGen);
+            if (inserted
+                && cache.reloadGeneration() == lookupGen
+                && bridgeEpoch.get() == lookupEpoch
+                && isEnabled()) {
+                storeThreadSlot(
+                    slot, lookupGen, lookupEpoch, recipeTypeId, width, height, ingredientKeyHash,
+                    exactKey, exactKeyOffset, exactKeyLen, storedVal, canonicalOpt);
+            } else if (slot != null && (slot.generation != cache.reloadGeneration()
+                || slot.bridgeEpoch != bridgeEpoch.get())) {
+                slot.clear();
+            }
+            return canonicalOpt;
+        }
+
+        /**
+         * Queries the generation-guarded 1-slot thread-local cache and {@link RecipeLookupCache}
+         * without invoking vanilla {@code RecipeManager.getRecipeFor}. Returns {@code null} on
+         * miss/disabled/unbound/invalid key, {@link RecipeLookupCache#NO_MATCH} on cached negative
+         * hit, or the cached recipe reference.
+         */
+        public Object lookupCachedRecipe(
+            int recipeTypeId,
+            int width,
+            int height,
+            long ingredientKeyHash,
+            long[] exactKey,
+            int exactKeyOffset,
+            int exactKeyLen
+        ) {
+            if (!isEnabled()
+                || !isRecipeBound()
+                || !RecipeLookupCache.isValidKey(width, height, exactKey, exactKeyOffset, exactKeyLen)) {
+                return null;
+            }
+            RecipeLookupCache cache = accel.recipeLookupCache();
+            long epoch = bridgeEpoch.get();
+            long gen = cache.reloadGeneration();
+            RecipeThreadSlot slot = recipeThreadSlot.get();
+            if (slot != null && slot.value != null) {
+                if (slot.generation == gen
+                    && slot.bridgeEpoch == epoch
+                    && slot.matches(
+                        recipeTypeId, width, height, ingredientKeyHash, exactKey, exactKeyOffset, exactKeyLen)) {
+                    recipeThreadLocalHits.incrementAndGet();
+                    return slot.value;
+                }
+                if (slot.generation != gen || slot.bridgeEpoch != epoch) {
+                    slot.clear();
+                }
+            }
+            Object cached = cache.get(
+                recipeTypeId, width, height, ingredientKeyHash, exactKey, exactKeyOffset, exactKeyLen);
+            if (cached != null
+                && cache.reloadGeneration() == gen
+                && bridgeEpoch.get() == epoch
+                && isEnabled()) {
+                Optional<?> opt = cached == RecipeLookupCache.NO_MATCH
+                    ? Optional.empty()
+                    : Optional.of(cached);
+                storeThreadSlot(
+                    slot, gen, epoch, recipeTypeId, width, height, ingredientKeyHash,
+                    exactKey, exactKeyOffset, exactKeyLen, cached, opt);
+            }
+            return cached;
+        }
+
+        // -- GoalSelector.tick ------------------------------------------------
+
+        /**
+         * Returns {@code true} if the goal selector may run at {@code currentTick}, failing open
+         * ({@code true}) when disabled, unbound, absent, or expired.
+         */
+        public boolean shouldRunGoalTick(int entityId, int goalOrSelectorId, long currentTick) {
+            if (!isEnabled() || !isGoalSelectorBound()) {
+                failOpenCount.incrementAndGet();
+                return true;
+            }
+            return accel.goalCooldownTable().shouldRunGoal(entityId, goalOrSelectorId, currentTick);
+        }
+
+        /**
+         * Atomically checks and arms a cooldown when eligible, failing open ({@code true}) when
+         * disabled or unbound.
+         */
+        public boolean tryStartGoalTick(
+            int entityId,
+            int goalOrSelectorId,
+            long currentTick,
+            long cooldownTicks
+        ) {
+            if (!isEnabled() || !isGoalSelectorBound()) {
+                failOpenCount.incrementAndGet();
+                return true;
+            }
+            return accel.goalCooldownTable().tryStartGoal(
+                entityId, goalOrSelectorId, currentTick, cooldownTicks);
+        }
+
+        /**
+         * Executes {@code GoalSelector.tick()} when eligible according to {@link GoalCooldownTable},
+         * arming {@code cooldownTicks} only after the tick succeeds. Returns {@link #RESULT_SKIPPED},
+         * {@link #RESULT_EXECUTED}, or {@link #RESULT_FAIL_OPEN}.
+         */
+        public int tickGoalSelector(
+            Object goalSelector,
+            int entityId,
+            int goalOrSelectorId,
+            long currentTick,
+            long cooldownTicks
+        ) {
+            if (!isEnabled()
+                || !isGoalSelectorBound()
+                || goalSelector == null
+                || !goalSelectorClass.isInstance(goalSelector)) {
+                failOpenCount.incrementAndGet();
+                return RESULT_FAIL_OPEN;
+            }
+            GoalCooldownTable table = accel.goalCooldownTable();
+            if (!table.shouldRunGoal(entityId, goalOrSelectorId, currentTick)) {
+                return RESULT_SKIPPED;
+            }
+            if (!invokeVanillaGoalSelectorTick(goalSelector)) {
+                failOpenCount.incrementAndGet();
+                return RESULT_FAIL_OPEN;
+            }
+            if (cooldownTicks > 0L) {
+                table.setCooldown(entityId, goalOrSelectorId, currentTick, cooldownTicks);
+            }
+            return RESULT_EXECUTED;
+        }
+
+        /** Invokes the bound vanilla {@code GoalSelector.tick()V} handle directly. */
+        public boolean invokeVanillaGoalSelectorTick(Object goalSelector) {
+            if (!isGoalSelectorBound()
+                || goalSelector == null
+                || !goalSelectorClass.isInstance(goalSelector)) {
+                return false;
+            }
+            try {
+                goalSelectorTick.invokeExact(goalSelector);
+                return true;
+            } catch (Throwable t) {
+                recordFailure("GoalSelector.tick", t);
+                return false;
+            }
+        }
+
+        // -- PersistentEntitySectionManager.tick ------------------------------
+
+        /**
+         * Returns {@code true} if entity section {@code (dim, sx, sy, sz)} should be ticked,
+         * failing open ({@code true}) when disabled, unbound, untracked, or non-empty. Returns
+         * {@code false} only when tracked in {@link EntitySectionBucket} with count {@code 0}.
+         */
+        public boolean shouldTickEntitySection(int dim, int sx, int sy, int sz) {
+            if (!isEnabled() || !isEntitySectionManagerBound()) {
+                failOpenCount.incrementAndGet();
+                return true;
+            }
+            int count = accel.entitySectionBucket().sectionEntityCount(dim, sx, sy, sz);
+            if (count == 0) {
+                entitySectionSkips.incrementAndGet();
+                return false;
+            }
+            return true;
+        }
+
+        /**
+         * Invokes the bound {@code PersistentEntitySectionManager.tick()V} when enabled and bound,
+         * returning {@link #RESULT_EXECUTED} or {@link #RESULT_FAIL_OPEN}.
+         */
+        public int tickEntitySectionManager(Object manager) {
+            if (!isEnabled()
+                || !isEntitySectionManagerBound()
+                || manager == null
+                || !entitySectionManagerClass.isInstance(manager)) {
+                failOpenCount.incrementAndGet();
+                return RESULT_FAIL_OPEN;
+            }
+            if (!invokeVanillaEntitySectionManagerTick(manager)) {
+                failOpenCount.incrementAndGet();
+                return RESULT_FAIL_OPEN;
+            }
+            return RESULT_EXECUTED;
+        }
+
+        /**
+         * Skips ticking when section {@code (dim, sx, sy, sz)} is explicitly tracked as empty in
+         * {@link EntitySectionBucket} (returning {@link #RESULT_SKIPPED}); otherwise invokes the
+         * bound {@code PersistentEntitySectionManager.tick()V} (returning {@link #RESULT_EXECUTED}
+         * or {@link #RESULT_FAIL_OPEN}).
+         */
+        public int tickEntitySectionIfNonEmpty(Object manager, int dim, int sx, int sy, int sz) {
+            if (!isEnabled()
+                || !isEntitySectionManagerBound()
+                || manager == null
+                || !entitySectionManagerClass.isInstance(manager)) {
+                failOpenCount.incrementAndGet();
+                return RESULT_FAIL_OPEN;
+            }
+            int count = accel.entitySectionBucket().sectionEntityCount(dim, sx, sy, sz);
+            if (count == 0) {
+                entitySectionSkips.incrementAndGet();
+                return RESULT_SKIPPED;
+            }
+            if (!invokeVanillaEntitySectionManagerTick(manager)) {
+                failOpenCount.incrementAndGet();
+                return RESULT_FAIL_OPEN;
+            }
+            return RESULT_EXECUTED;
+        }
+
+        /** Invokes the bound vanilla {@code PersistentEntitySectionManager.tick()V} handle directly. */
+        public boolean invokeVanillaEntitySectionManagerTick(Object manager) {
+            if (!isEntitySectionManagerBound()
+                || manager == null
+                || !entitySectionManagerClass.isInstance(manager)) {
+                return false;
+            }
+            try {
+                entitySectionManagerTick.invokeExact(manager);
+                return true;
+            } catch (Throwable t) {
+                recordFailure("PersistentEntitySectionManager.tick", t);
+                return false;
+            }
+        }
+
+        // -- Internal helpers -------------------------------------------------
+
+        private RecipeThreadSlot storeThreadSlot(
+            RecipeThreadSlot existing,
+            long gen,
+            long epoch,
+            int recipeTypeId,
+            int width,
+            int height,
+            long ingredientKeyHash,
+            long[] exactKey,
+            int exactKeyOffset,
+            int exactKeyLen,
+            Object value,
+            Optional<?> optional
+        ) {
+            RecipeThreadSlot target = existing;
+            if (target == null) {
+                target = new RecipeThreadSlot();
+                recipeThreadSlot.set(target);
+            }
+            target.store(
+                gen, epoch, recipeTypeId, width, height, ingredientKeyHash,
+                exactKey, exactKeyOffset, exactKeyLen, value, optional);
+            return target;
+        }
+
+        private void recordFailure(String op, Throwable t) {
+            if (t instanceof Error) {
+                throw (Error) t;
+            }
+            errorCount.incrementAndGet();
+            String msg = "ServerTickBridge." + op + " failed: " + t;
+            lastError.set(msg);
+            if (diag != null) {
+                diag.warn("VESSEL_SERVER_BRIDGE_ERR", msg);
+            }
+        }
+
+        private static Class<?> resolveClassOpt(
+            SymbolTable symbols, ClassLoader loader, String mojangInternal, HostDiagRing diag
+        ) {
+            String obf = symbols.findClass(mojangInternal);
+            if (obf == null) {
+                return null;
+            }
+            try {
+                return Class.forName(obf.replace('/', '.'), false, loader);
+            } catch (ClassNotFoundException | LinkageError e) {
+                if (diag != null) {
+                    diag.info("VESSEL_SERVER_CLASS_MISS", "Class absent: " + mojangInternal + " (" + e + ")");
+                }
+                return null;
+            }
+        }
+
+        private static MethodHandle bindMethodOpt(
+            SymbolTable symbols,
+            ClassLoader loader,
+            MethodHandles.Lookup lookup,
+            Class<?> ownerClass,
+            String ownerInternal,
+            String name,
+            String mojangDesc,
+            boolean isStatic,
+            MethodType adapted,
+            HostDiagRing diag
+        ) {
+            SymbolTable.Entry entry = symbols.findMethod(ownerInternal, name, mojangDesc);
+            if (entry == null) {
+                return null;
+            }
+            try {
+                return symbols.bindMethod(loader, lookup, ownerInternal, name, mojangDesc, isStatic)
+                    .asType(adapted);
+            } catch (IllegalStateException ex) {
+                if (!(ex.getCause() instanceof IllegalAccessException)) {
+                    if (diag != null) {
+                        diag.info("VESSEL_SERVER_METHOD_MISS", ex.getMessage());
+                    }
+                    return null;
+                }
+                String obfDesc = entry.desc().isEmpty() ? mojangDesc : entry.desc();
+                try {
+                    Class<?>[] params = MethodType.fromMethodDescriptorString(obfDesc, loader).parameterArray();
+                    Method m = findDeclaredMethod(ownerClass, entry.name(), params, isStatic);
+                    if (m == null) {
+                        return null;
+                    }
+                    m.setAccessible(true);
+                    return MethodHandles.lookup().unreflect(m).asType(adapted);
+                } catch (ReflectiveOperationException | WrongMethodTypeException
+                    | TypeNotPresentException | IllegalArgumentException | SecurityException
+                    | LinkageError e) {
+                    if (diag != null) {
+                        diag.info("VESSEL_SERVER_METHOD_FAIL",
+                            "Cannot bind " + ownerInternal + "." + name + mojangDesc + ": " + e);
+                    }
+                    return null;
+                }
+            } catch (RuntimeException e) {
+                if (diag != null) {
+                    diag.info("VESSEL_SERVER_METHOD_FAIL",
+                        "Cannot adapt " + ownerInternal + "." + name + mojangDesc + ": " + e);
+                }
+                return null;
+            }
+        }
+
+        private static Method findDeclaredMethod(
+            Class<?> start, String name, Class<?>[] params, boolean isStatic
+        ) {
+            for (Class<?> cur = start; cur != null; cur = cur.getSuperclass()) {
+                try {
+                    Method m = cur.getDeclaredMethod(name, params);
+                    if (Modifier.isStatic(m.getModifiers()) == isStatic) {
+                        return m;
+                    }
+                } catch (NoSuchMethodException ignored) {
+                    // Walk superclass chain for inherited declarations.
+                }
+            }
+            return null;
         }
     }
 

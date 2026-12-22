@@ -7,6 +7,7 @@ import com.marrow.hostcore.VesselSimIoBridge.ChunkCodecBridge;
 import com.marrow.hostcore.VesselSimIoBridge.ChunkTickSkipper;
 import com.marrow.hostcore.VesselSimIoBridge.PoiLookupAdapter;
 import com.marrow.hostcore.VesselSimIoBridge.PoiStore;
+import com.marrow.hostcore.VesselSimIoBridge.SectionPoiIndex;
 import com.marrow.hostcore.VesselSimIoBridge.SimIoStats;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -195,6 +196,7 @@ public final class VesselSimIoBridgeTest {
             testChunkTickSkipperConcurrency();
             testFullBindingIdentityAndShutdown();
             testSimIoStatsValueSemantics();
+            testSectionPoiIndexAndChunkCodecHelpers();
         } finally {
             VesselSimIoBridge.resetForTest();
             VesselPatchHooks.resetForTest();
@@ -219,6 +221,7 @@ public final class VesselSimIoBridgeTest {
             SimIoStats.class,
             BindingReport.class,
             PoiStore.class,
+            SectionPoiIndex.class,
             PoiLookupAdapter.class,
             ChunkTickSkipper.class,
             ChunkCodecBridge.class
@@ -1458,6 +1461,214 @@ public final class VesselSimIoBridgeTest {
         byte[] digest = Blake3.hash(out, 0, bodyLen);
         System.arraycopy(digest, 0, out, bodyLen, SymbolTable.CHECKSUM_BYTES);
         return out;
+    }
+
+    private static void testSectionPoiIndexAndChunkCodecHelpers() throws Exception {
+        // Pack/unpack section keys including negatives.
+        int[][] secCoords = { {0, 0, 0}, {-1, -1, -1}, {1234, -56, -7890}, {-2097152, -128, 2097151} };
+        for (int i = 0; i < secCoords.length; i++) {
+            int sx = secCoords[i][0];
+            int sy = secCoords[i][1];
+            int sz = secCoords[i][2];
+            long k = SectionPoiIndex.packSectionKey(sx, sy, sz);
+            checkEq(sx, SectionPoiIndex.unpackSectionX(k), "unpackSectionX " + i);
+            checkEq(sy, SectionPoiIndex.unpackSectionY(k), "unpackSectionY " + i);
+            checkEq(sz, SectionPoiIndex.unpackSectionZ(k), "unpackSectionZ " + i);
+        }
+
+        // Validation guards.
+        checkThrows(IllegalArgumentException.class, "initialCapacity=0", new Action() {
+            @Override public void run() { new SectionPoiIndex(0); }
+        });
+        final SectionPoiIndex idx = new SectionPoiIndex(4);
+        checkThrows(IllegalArgumentException.class, "negative typeId", new Action() {
+            @Override public void run() { idx.put(0, 0, 0, 0, -1, 1); }
+        });
+        checkThrows(IllegalArgumentException.class, "negative freeTickets", new Action() {
+            @Override public void run() { idx.put(0, 0, 0, 0, 1, -1); }
+        });
+        checkThrows(IllegalArgumentException.class, "Y out of range", new Action() {
+            @Override public void run() { idx.put(0, 0, 2048, 0, 1, 1); }
+        });
+        checkThrows(IllegalArgumentException.class, "NO_POI sentinel coord", new Action() {
+            @Override public void run() { idx.put(0, -(1 << 25), 0, 0, 1, 1); }
+        });
+
+        // Basic CRUD, ticket/type filtering, dimension isolation, and radius math.
+        check(idx.isEmpty(), "new index is empty");
+        check(idx.put(0, 3, 64, 4, 10, 0), "insert occupied POI");
+        check(!idx.put(0, 3, 64, 4, 10, 1), "update existing POI returns false");
+        checkEq(1, idx.size(), "size=1 after update");
+        checkEq(1, idx.sectionCount(), "sectionCount=1");
+        checkEq(10, idx.getTypeId(0, 3, 64, 4), "getTypeId=10");
+        checkEq(1, idx.getFreeTickets(0, 3, 64, 4), "getFreeTickets=1");
+        check(idx.setFreeTickets(0, 3, 64, 4, 0), "setFreeTickets=0");
+        checkEq(0, idx.getFreeTickets(0, 3, 64, 4), "freeTickets updated to 0");
+
+        check(idx.put(0, 6, 64, 8, 10, 2), "insert free POI at dist 10");
+        check(idx.put(0, 1, 64, 0, 20, 1), "insert closer other-type POI");
+        check(idx.put(-1, 0, 64, 0, 10, 5), "insert nether POI at origin");
+
+        checkEq(WorldEventGate.packBlockPos(1, 64, 0),
+            idx.findNearestPacked(0, 0, 64, 0, 20, -1, false), "wildcard finds closest");
+        checkEq(WorldEventGate.packBlockPos(3, 64, 4),
+            idx.findNearestPacked(0, 0, 64, 0, 5, 10, false), "exact 3-4-5 radius match");
+        checkEq(VesselSimIoBridge.NO_POI,
+            idx.findNearestPacked(0, 0, 64, 0, 4, 10, false), "radius 4 excludes dist 5");
+        checkEq(WorldEventGate.packBlockPos(6, 64, 8),
+            idx.findNearestPacked(0, 0, 64, 0, 20, 10, true), "requireFreeTicket skips 0-ticket POI");
+        checkEq(WorldEventGate.packBlockPos(0, 64, 0),
+            idx.findNearestPacked(-1, 0, 64, 0, 0, 10, true), "dimension -1 isolated from dim 0");
+        checkEq(VesselSimIoBridge.NO_POI,
+            idx.findNearestPacked(0, 0, 64, 0, -1, -1, false), "negative radius returns NO_POI");
+
+        // Huge radius and extreme query origin must not overflow or stall.
+        checkEq(WorldEventGate.packBlockPos(1, 64, 0),
+            idx.findNearestPacked(0, 0, 64, 0, Integer.MAX_VALUE, -1, false),
+            "Integer.MAX_VALUE radius linear scan matches");
+        checkEq(VesselSimIoBridge.NO_POI,
+            idx.findNearestPacked(0, Integer.MIN_VALUE, 0, 0, 10, -1, false),
+            "Integer.MIN_VALUE origin safe");
+        checkEq(VesselSimIoBridge.NO_POI,
+            idx.findNearestPacked(0, Integer.MAX_VALUE, 0, 0, 10, -1, false),
+            "Integer.MAX_VALUE origin safe");
+
+        // Deterministic tie-breaking at equal distance.
+        idx.clear();
+        check(idx.isEmpty() && idx.sectionCount() == 0, "clear resets counts");
+        idx.put(0, 2, 0, 0, 1, 1);
+        idx.put(0, -2, 0, 0, 1, 1);
+        long expectedTie = Long.compareUnsigned(
+            WorldEventGate.packBlockPos(2, 0, 0), WorldEventGate.packBlockPos(-2, 0, 0)) < 0
+            ? WorldEventGate.packBlockPos(2, 0, 0) : WorldEventGate.packBlockPos(-2, 0, 0);
+        checkEq(expectedTie, idx.findNearestPacked(0, 0, 0, 0, 5, 1, true), "tie-break deterministic");
+
+        // Backward-shift deletion stress across 200 distinct sections with small initial cap.
+        SectionPoiIndex bs = new SectionPoiIndex(4);
+        int total = 200;
+        for (int i = 0; i < total; i++) {
+            int x = (i - 100) * 16 + (i & 7);
+            int y = ((i % 9) - 4) * 16 + 3;
+            int z = ((i * 7) % 31 - 15) * 16 + 2;
+            bs.put(0, x, y, z, i % 5, 1);
+        }
+        checkEq(total, bs.size(), "200 POIs inserted");
+        for (int i = 0; i < total; i += 2) {
+            int x = (i - 100) * 16 + (i & 7);
+            int y = ((i % 9) - 4) * 16 + 3;
+            int z = ((i * 7) % 31 - 15) * 16 + 2;
+            check(bs.remove(0, x, y, z), "remove even POI " + i);
+        }
+        checkEq(total / 2, bs.size(), "100 POIs remain after even deletion");
+        for (int i = 0; i < total; i++) {
+            int x = (i - 100) * 16 + (i & 7);
+            int y = ((i % 9) - 4) * 16 + 3;
+            int z = ((i * 7) % 31 - 15) * 16 + 2;
+            boolean want = (i % 2) != 0;
+            check(bs.contains(0, x, y, z) == want, "backward-shift integrity for " + i);
+        }
+
+        // removeColumn (dim-scoped and default dim 0) and removeDimension.
+        SectionPoiIndex colIdx = new SectionPoiIndex(4);
+        for (int sy = -2; sy <= 3; sy++) {
+            colIdx.put(0, 16 + 1, sy * 16 + 2, -16 + 3, 1, 1); // col (1, -1) dim 0
+            colIdx.put(0, 32 + 1, sy * 16 + 2, -16 + 3, 1, 1); // col (2, -1) dim 0
+            colIdx.put(1, 16 + 1, sy * 16 + 2, -16 + 3, 1, 1); // col (1, -1) dim 1
+        }
+        checkEq(18, colIdx.size(), "18 POIs across 3 columns");
+        checkEq(6, colIdx.removeColumn(1, -1), "removeColumn(1, -1) removes 6 in dim 0");
+        checkEq(12, colIdx.size(), "12 POIs remain");
+        check(!colIdx.contains(0, 17, 2, -13), "dim 0 col (1,-1) removed");
+        check(colIdx.contains(0, 33, 2, -13), "dim 0 col (2,-1) retained");
+        check(colIdx.contains(1, 17, 2, -13), "dim 1 col (1,-1) retained");
+        checkEq(6, colIdx.removeDimension(1), "removeDimension(1) removes 6");
+        checkEq(6, colIdx.size(), "6 POIs remain in dim 0");
+        checkEq(0, colIdx.removeColumn(1, -1), "repeat removeColumn returns 0");
+
+        // VesselSimIoBridge ensureSectionPoiIndex + lifecycle unload eviction.
+        VesselSimIoBridge.resetForTest();
+        PoiStore custom = new PoiStore() {
+            @Override
+            public long findNearestPacked(int d, int x, int y, int z, int r, int t, boolean f) {
+                return VesselSimIoBridge.NO_POI;
+            }
+        };
+        VesselSimIoBridge.setPoiStore(custom);
+        check(VesselSimIoBridge.ensureSectionPoiIndex() == null,
+            "ensureSectionPoiIndex preserves custom PoiStore");
+        VesselSimIoBridge.setPoiStore(null);
+        SectionPoiIndex shared = VesselSimIoBridge.ensureSectionPoiIndex();
+        check(shared != null && VesselSimIoBridge.ensureSectionPoiIndex() == shared,
+            "ensureSectionPoiIndex installs and reuses SectionPoiIndex");
+        shared.put(0, 5, 64, 5, 3, 1);
+        shared.put(2, 5, 64, 5, 3, 1);
+        checkEq(WorldEventGate.packBlockPos(5, 64, 5),
+            VesselSimIoBridge.findNearestPoiPacked(0, 4, 64, 4, 8, 3, true),
+            "bridge delegates to shared SectionPoiIndex");
+        VesselSimIoBridge.onChunkUnload(0, 0, 0);
+        checkEq(VesselSimIoBridge.NO_POI,
+            VesselSimIoBridge.findNearestPoiPacked(0, 4, 64, 4, 8, 3, true),
+            "onChunkUnload evicts shared SectionPoiIndex column");
+        check(shared.contains(2, 5, 64, 5), "other dim unaffected by onChunkUnload");
+        VesselSimIoBridge.onWorldUnload(2);
+        check(shared.isEmpty(), "onWorldUnload evicts shared SectionPoiIndex dimension");
+
+        // ensureChunkCodecBridge + default-priority submitReadAndDecodeSector.
+        ChunkCodecBridge c1 = VesselSimIoBridge.ensureChunkCodecBridge();
+        ChunkCodecBridge c2 = VesselSimIoBridge.ensureChunkCodecBridge();
+        check(c1 != null && c1 == c2, "ensureChunkCodecBridge returns same open instance");
+        final byte[] rawChunk = "section-poi-codec-roundtrip".getBytes(StandardCharsets.UTF_8);
+        final byte[] framed = ChunkCodecBridge.encodeSector(ChunkCodecBridge.TYPE_ZLIB, rawChunk);
+        byte[] decoded = c1.submitReadAndDecodeSector(0, 3, 4, new Callable<byte[]>() {
+            @Override
+            public byte[] call() {
+                return framed;
+            }
+        }).get(5L, TimeUnit.SECONDS);
+        check(Arrays.equals(rawChunk, decoded), "submitReadAndDecodeSector default-priority round-trips");
+        c1.close();
+        ChunkCodecBridge c3 = VesselSimIoBridge.ensureChunkCodecBridge();
+        check(c3 != null && c3 != c1, "ensureChunkCodecBridge replaces closed instance");
+        VesselSimIoBridge.shutdown(5000L);
+
+        // Concurrent reader/writer smoke test (latches only, zero Thread.sleep).
+        final SectionPoiIndex conc = new SectionPoiIndex(16);
+        final CountDownLatch start = new CountDownLatch(1);
+        final CountDownLatch done = new CountDownLatch(4);
+        final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+        for (int t = 0; t < 4; t++) {
+            final int tid = t;
+            Thread th = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        start.await();
+                        for (int i = 0; i < 400; i++) {
+                            if ((tid & 1) == 0) {
+                                int x = tid * 16 + (i & 15);
+                                int z = (i % 8) * 16;
+                                conc.put(0, x, 64, z, i % 3, 1);
+                                if ((i % 5) == 0) {
+                                    conc.removeColumn(tid, i % 8);
+                                }
+                            } else {
+                                conc.findNearestPacked(0, 16, 64, 16, 64, -1, true);
+                                conc.size();
+                            }
+                        }
+                    } catch (Throwable ex) {
+                        err.compareAndSet(null, ex);
+                    } finally {
+                        done.countDown();
+                    }
+                }
+            });
+            th.setDaemon(true);
+            th.start();
+        }
+        start.countDown();
+        check(done.await(10L, TimeUnit.SECONDS), "SectionPoiIndex concurrent smoke finished");
+        check(err.get() == null, "SectionPoiIndex concurrent smoke zero errors");
     }
 
     private static int readClassMajorVersion(Class<?> cls) throws IOException {
