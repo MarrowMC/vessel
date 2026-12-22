@@ -23,7 +23,6 @@ import com.marrow.hostcore.VesselSimIoBridge.ChunkTickSkipper;
 import com.marrow.hostcore.VesselSimIoBridge.PoiLookupAdapter;
 import com.marrow.hostcore.VesselSimIoBridge.SimIoStats;
 import com.marrow.hostcore.VesselStartupAccel.StartupPhaseTimer;
-import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -159,48 +158,6 @@ public final class VesselSuite implements AutoCloseable {
             return new GateScratch();
         }
     };
-
-    private static final Field DRIVER_OWNING_GL_FIELD = findDriverField("owningGl");
-    private static final Field DRIVER_INDIRECT_BUFFER_ID_FIELD = findDriverField("indirectBufferId");
-
-    private static Field findDriverField(String name) {
-        try {
-            Field field = VesselChunkRenderDriver.class.getDeclaredField(name);
-            field.setAccessible(true);
-            return field;
-        } catch (ReflectiveOperationException | SecurityException ex) {
-            System.err.println(
-                "[Marrow] VesselSuite failed to bind VesselChunkRenderDriver." + name + ": " + ex
-            );
-            return null;
-        }
-    }
-
-    private static TerrainGl readDriverOwningGl(VesselChunkRenderDriver driver) {
-        Field field = DRIVER_OWNING_GL_FIELD;
-        if (field == null || driver == null) {
-            return null;
-        }
-        try {
-            return (TerrainGl) field.get(driver);
-        } catch (IllegalAccessException ex) {
-            throw new IllegalStateException("Cannot read VesselChunkRenderDriver.owningGl", ex);
-        }
-    }
-
-    private static int readDriverIndirectBufferId(VesselChunkRenderDriver driver) {
-        Field field = DRIVER_INDIRECT_BUFFER_ID_FIELD;
-        if (field == null || driver == null) {
-            return 0;
-        }
-        try {
-            return field.getInt(driver);
-        } catch (IllegalAccessException ex) {
-            throw new IllegalStateException(
-                "Cannot read VesselChunkRenderDriver.indirectBufferId", ex
-            );
-        }
-    }
 
     private static final VesselSuite INSTANCE = new VesselSuite();
 
@@ -1328,34 +1285,29 @@ public final class VesselSuite implements AutoCloseable {
             synchronized (lock) {
                 VesselChunkRenderDriver driver = this.chunkRenderDriver;
                 boolean liveHandles = driver != null && hasLiveTerrainGlHandles(driver);
-                TerrainGl currentOwner = this.owningTerrainGl;
-                TerrainGl driverOwner = (driver != null && liveHandles)
-                    ? readDriverOwningGl(driver)
-                    : null;
-                boolean mixedOwners = false;
+                TerrainGl driverOwner = driver != null ? driver.owningGl() : null;
+                TerrainGl currentOwner;
                 if (driver == null || !liveHandles) {
                     currentOwner = null;
                     this.owningTerrainGl = null;
-                } else if (currentOwner != null
-                    && driverOwner != null
-                    && currentOwner != driverOwner) {
-                    mixedOwners = true;
-                } else if (currentOwner == null) {
-                    currentOwner = driverOwner != null
-                        ? driverOwner
-                        : (this.terrainGl != null ? this.terrainGl : driver.gl());
+                } else if (driverOwner != null) {
+                    currentOwner = driverOwner;
+                } else if (this.owningTerrainGl != null) {
+                    currentOwner = this.owningTerrainGl;
+                } else {
+                    currentOwner = this.terrainGl != null ? this.terrainGl : driver.gl();
                 }
                 if (liveHandles
                     && terrainGl != null
-                    && (mixedOwners || currentOwner == null || currentOwner != terrainGl)) {
+                    && (currentOwner == null || currentOwner != terrainGl)) {
                     throw new IllegalStateException(
                         "Cannot replace active TerrainGl while VesselChunkRenderDriver holds live"
                             + " GL handles; destroy the driver on its owning context first"
                     );
                 }
-                if (liveHandles && !mixedOwners && currentOwner != null) {
+                if (liveHandles && currentOwner != null) {
                     this.owningTerrainGl = currentOwner;
-                } else if (!liveHandles) {
+                } else {
                     this.owningTerrainGl = null;
                 }
                 this.terrainGl = terrainGl;
@@ -1367,10 +1319,10 @@ public final class VesselSuite implements AutoCloseable {
     }
 
     private static boolean hasLiveTerrainGlHandles(VesselChunkRenderDriver driver) {
-        return driver.activeRegionCount() > 0
+        return driver.owningGl() != null
+            || driver.activeRegionCount() > 0
             || driver.activeSectionCount() > 0
             || driver.sharedEboId() != 0
-            || readDriverIndirectBufferId(driver) != 0
             || driver.builtInProgramId() != 0
             || driver.vramBytesCapacity() > 0L;
     }
@@ -2623,20 +2575,12 @@ public final class VesselSuite implements AutoCloseable {
                     try {
                         synchronized (terrainDriverLock) {
                             try {
-                                TerrainGl driverOwner = readDriverOwningGl(driverToClose);
-                                TerrainGl effectiveGl;
-                                if (savedOwningTerrainGl != null
-                                    && driverOwner != null
-                                    && savedOwningTerrainGl != driverOwner) {
-                                    // Mixed owners: pass null so destroy resolves each region's own GL.
-                                    effectiveGl = null;
-                                } else if (driverOwner != null) {
-                                    effectiveGl = driverOwner;
-                                } else if (savedOwningTerrainGl != null) {
-                                    effectiveGl = savedOwningTerrainGl;
-                                } else {
-                                    effectiveGl = savedTerrainGl;
-                                }
+                                TerrainGl driverOwner = driverToClose.owningGl();
+                                TerrainGl effectiveGl = driverOwner != null
+                                    ? driverOwner
+                                    : (savedOwningTerrainGl != null
+                                        ? savedOwningTerrainGl
+                                        : savedTerrainGl);
                                 driverToClose.destroy(effectiveGl);
                             } finally {
                                 this.lastTerrainDriverSnapshot = null;
