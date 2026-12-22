@@ -1207,6 +1207,19 @@ priv fn prk_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
     }
 }
 
+priv fn prk_is_profile_off() -> bool needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str("vessel.profile", "")
+    let trimmed: str = raw.trim()
+    prk_eq_ascii_lower(trimmed, "off") || prk_eq_ascii_lower(trimmed, "vanilla_parity")
+}
+
+priv fn prk_is_master_enabled() -> bool needs { marrow.Core } {
+    match prk_cfg_opt_bool("vessel.enabled") {
+        .Some(v) => v,
+        .None => !prk_is_profile_off(),
+    }
+}
+
 priv fn prk_build_default_mesher() -> chunk.BakedModelChunkMesher {
     let tbl: chunk.BakedModelTable = chunk.baked_model_table_new(2u32)
     let quads: [chunk.BakedModelQuad; 6] = [
@@ -1451,6 +1464,9 @@ priv fn prk_acquire_live_box(load_cfg: bool) -> PerfTerrainLiveClaim needs { mar
         .Busy => return .Busy,
         .Missing => {},
     }
+    if !prk_is_master_enabled() {
+        return .Missing
+    }
     let initial: PerfTerrainLiveBox = prk_fresh_box(1u64)
     if load_cfg {
         initial.enabled = prk_apply_cfg(mut initial.state)
@@ -1625,14 +1641,23 @@ pub fn live_copy_pass_batch(pass: RenderPass, mut out: chunk.MultiDrawBatch) -> 
 
 priv fn prk_apply_cfg(mut st: PerfTerrainV2State) -> bool needs { marrow.Core } {
     let _ = st.last_tick
-    if !prk_cfg_bool("vessel.enabled", true) {
+    let master_opt: Option<bool> = prk_cfg_opt_bool("vessel.enabled")
+    if master_opt is .Some(false) {
+        return false
+    }
+    let profile_off: bool = prk_is_profile_off()
+    let master_on: bool = match master_opt {
+        .Some(v) => v,
+        .None => !profile_off,
+    }
+    if !master_on {
         return false
     }
     match prk_cfg_opt_bool("perf_terrain.enabled") {
         .Some(v) => v,
         .None => match prk_cfg_opt_bool("vessel.terrain_region_arena") {
             .Some(v) => v,
-            .None => prk_cfg_bool("vessel.mdi_terrain", true),
+            .None => prk_cfg_bool("vessel.mdi_terrain", !profile_off),
         },
     }
 }
@@ -2256,25 +2281,48 @@ priv fn prk_rebuild_live_box(mut box_val: PerfTerrainLiveBox) -> u32 needs { mar
 
 /// Standalone 0-argument init entrypoint anchoring resident `PerfTerrainV2State` in `std.hot`.
 pub fn on_init() -> bool needs { marrow.Core } {
+    if !prk_is_master_enabled() {
+        return match prk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let box_val: PerfTerrainLiveBox = move slot
+                box_val.generation = prk_next_gen(box_val.generation)
+                box_val.enabled = false
+                box_val.mdi_enabled = false
+                prk_reset_live_world(mut box_val)
+                box_val.has_world_seed = false
+                box_val.world_seed = 0u64
+                box_val.terrain_rebuilds_seen = 0u64
+                box_val.terrain_draws_seen = 0u64
+                box_val.terrain_sections_committed = 0u64
+                box_val.terrain_sections_removed = 0u64
+                box_val.terrain_sections_stale = 0u64
+                prk_release_live_box(handle, persisted, move box_val)
+                true
+            }
+            .Busy => false,
+            .Missing => true,
+        }
+    }
     match prk_acquire_live_box(false) {
         .Ready { handle, persisted, fresh, slot } => {
             let box_val: PerfTerrainLiveBox = move slot
             if !fresh {
                 box_val.generation = prk_next_gen(box_val.generation)
+                box_val.state = PerfTerrainV2State.new()
+                box_val.mesher = prk_build_default_mesher()
+                box_val.staged_tasks.clear()
+                prk_clear_digests(mut box_val)
+                prk_clear_draw_batches(mut box_val)
+                box_val.has_world_seed = false
+                box_val.world_seed = 0u64
+                box_val.has_center_probe = false
+                box_val.center_loaded = false
+                box_val.terrain_rebuilds_seen = 0u64
+                box_val.terrain_draws_seen = 0u64
+                box_val.terrain_sections_committed = 0u64
+                box_val.terrain_sections_removed = 0u64
+                box_val.terrain_sections_stale = 0u64
             }
-            box_val.state = PerfTerrainV2State.new()
-            box_val.mesher = prk_build_default_mesher()
-            box_val.staged_tasks.clear()
-            prk_clear_digests(mut box_val)
-            prk_clear_draw_batches(mut box_val)
-            box_val.has_world_seed = false
-            box_val.world_seed = 0u64
-            box_val.has_center_probe = false
-            box_val.terrain_rebuilds_seen = 0u64
-            box_val.terrain_draws_seen = 0u64
-            box_val.terrain_sections_committed = 0u64
-            box_val.terrain_sections_removed = 0u64
-            box_val.terrain_sections_stale = 0u64
             box_val.enabled = prk_apply_cfg(mut box_val.state)
             box_val.mdi_enabled = prk_cfg_mdi_enabled(box_val.enabled)
             prk_release_live_box(handle, persisted, move box_val)
@@ -2377,6 +2425,26 @@ pub fn on_block_break() -> u32 needs { marrow.Core, marrow.WorldRead } {
 
 /// Standalone 0-argument config-reload entrypoint updating resident `PerfTerrainV2State` toggles.
 pub fn on_config_reload() -> bool needs { marrow.Core } {
+    if !prk_is_master_enabled() {
+        return match prk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let box_val: PerfTerrainLiveBox = move slot
+                box_val.generation = prk_next_gen(box_val.generation)
+                let prev_mdi_active: bool = box_val.enabled && box_val.mdi_enabled
+                box_val.enabled = false
+                box_val.mdi_enabled = false
+                if prev_mdi_active {
+                    box_val.staged_tasks.clear()
+                    prk_clear_draw_batches(mut box_val)
+                }
+                box_val.has_center_probe = false
+                prk_release_live_box(handle, persisted, move box_val)
+                false
+            }
+            .Busy => false,
+            .Missing => false,
+        }
+    }
     match prk_acquire_live_box(false) {
         .Ready { handle, persisted, fresh, slot } => {
             let box_val: PerfTerrainLiveBox = move slot
@@ -2546,15 +2614,21 @@ pub fn on_vessel_terrain_rebuild() -> u32 needs { marrow.Core, marrow.WorldRead 
     }
 }
 
-priv fn prk_dispatch_terrain_host_pass(pass_id: u8) -> u32 needs { marrow.Core, marrow.GpuV2 } {
+priv fn prk_dispatch_terrain_host_pass(pass_id: u8) -> u32 needs { marrow.GpuV2 } {
     if pass_id > marrow.GPU_TERRAIN_MAX_PASS_ID {
         return 0u32
     }
-    let drawn: u32 = marrow.GpuV2.terrain_host_pass(pass_id)
-    if drawn > 0u32 {
-        marrow.Core.cancel_event()
-    }
-    drawn
+    // `terrain_host_pass` only queues a request (`1` = accepted, `0` = inactive/rejected)
+    // and does not report rendered draw counts. Never call `Core.cancel_event()` here; the
+    // runtime must veto vanilla rendering only after issuing positive draws for the pass.
+    marrow.GpuV2.terrain_host_pass(pass_id)
+}
+
+priv fn prk_selected_terrain_host_pass() -> Option<u8> {
+    // `.VesselTerrainDraw` does not yet receive an identified layer/group selector from the
+    // host adapters or runtime. Leave the host pass unrequested so non-Solid layers (such as
+    // `Cutout`, `Translucent`, or `Tripwire`) never trigger a `Solid` draw or hide vanilla.
+    .None
 }
 
 /// Standalone 0-argument `.VesselTerrainDraw` (hook bit 41) entrypoint for fused `.bmod` dispatch.
@@ -2564,12 +2638,11 @@ priv fn prk_dispatch_terrain_host_pass(pass_id: u8) -> u32 needs { marrow.Core, 
 /// `vessel.terrain_region_arena`) is off, without calling `marrow.GpuV2.terrain_host_pass` or
 /// `marrow.Core.cancel_event`. Emits each of the four render passes (`Solid`, `Cutout`,
 /// `Translucent`, `Tripwire`) into its own retained pre-reserved `MultiDrawBatch` so later
-/// passes never clear earlier ones before inspection or submission, then requests the host's
-/// canonical `VesselTerrainPipeline` pass via `marrow.GpuV2.terrain_host_pass` (pass `0` /
-/// `Solid`, guarded by `marrow.GPU_TERRAIN_MAX_PASS_ID`, while `.VesselTerrainDraw` carries
-/// no per-pass selector on `marrow.Core`). Calls `marrow.Core.cancel_event()` and returns the
-/// host-pass draw count only when `terrain_host_pass` returns `> 0`; when it returns `0`,
-/// leaves the event uncancelled so vanilla terrain rendering continues intact.
+/// passes never clear earlier ones before inspection or submission, and returns the total
+/// emitted draw count. Because `.VesselTerrainDraw` does not yet carry a layer selector and
+/// `terrain_host_pass` only signals request acceptance (not rendered draw count), the hook
+/// leaves the host pass unrequested and never calls `marrow.Core.cancel_event()`, keeping
+/// vanilla terrain rendering intact until host/runtime layer dispatch and post-draw veto land.
 pub fn on_vessel_terrain_draw() -> u32 needs { marrow.Core, marrow.GpuV2 } {
     match prk_try_claim_existing() {
         .Ready { handle, persisted, fresh: _, slot } => {
@@ -2597,9 +2670,8 @@ pub fn on_vessel_terrain_draw() -> u32 needs { marrow.Core, marrow.GpuV2 } {
             }
             prk_release_live_box(handle, persisted, move box_val)
             if run_host_pass {
-                let drawn: u32 = prk_dispatch_terrain_host_pass(RenderPass.Solid.to_u8())
-                if drawn > 0u32 {
-                    return drawn
+                if prk_selected_terrain_host_pass() is .Some(pass_id) {
+                    let _accepted: u32 = prk_dispatch_terrain_host_pass(pass_id)
                 }
             }
             out

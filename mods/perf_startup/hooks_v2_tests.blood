@@ -80,6 +80,16 @@ test "perf_startup_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
         let h_before: u64 = marrow.Core.state_handle_get()
         assert on_config_reload() == 3u64
         assert !live_enabled()
+        match std.hot.try_box_claim<PerfStartupLiveBox>(h_before) {
+            .Claimed { value } => {
+                assert value.state.state.mcpt == McptToggleConfig.all_disabled()
+                assert value.state.state.mcpt.effective_mask_64() == 0u64
+                assert !value.state.state.assets.is_built()
+                let _: Option<PerfStartupLiveBox> = std.hot.try_box_put<PerfStartupLiveBox>(h_before, move value)
+            }
+            .Busy => assert false,
+            .Invalid => assert false,
+        }
         assert on_shutdown()
         assert marrow.Core.state_handle_get() == 0u64
         assert !std.hot.try_box_drop<PerfStartupLiveBox>(h_before)
@@ -108,4 +118,176 @@ test "perf_startup_hooks_v2_cross_version_and_budget" {
         assert st.apply_shutdown(i + 2u64)
         i += 1u64
     }
+}
+
+priv layer PtkDenyAssets: marrow.Assets {
+    fn read_asset(_path_hash: u64, mut _out: [u8]) -> i64 {
+        assert false
+        -1i64
+    }
+    fn localize(_key_hash: u64, mut _out: [u8]) -> u32 {
+        assert false
+        0u32
+    }
+    fn asset_exists(_path_hash: u64) -> bool {
+        assert false
+        false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ptk_budget_dormant_cycle() -> (bool, u64, bool) needs { marrow.Core, marrow.Assets, marrow.DataV2 } {
+    let init_ok: bool = on_init()
+    let reloads: u64 = on_config_reload()
+    let shut_ok: bool = on_shutdown()
+    (init_ok, reloads, shut_ok)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ptk_budget_dormant_anchored() -> (u64, bool) needs { marrow.Core, marrow.Assets, marrow.DataV2 } {
+    let reloads: u64 = on_config_reload()
+    let init_ok: bool = on_init()
+    (reloads, init_ok)
+}
+
+test "perf_startup_hooks_v2_disabled_skips_probes_and_clears_mcpt" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let hash: u64 = std.hash.xxh64("perf_startup:manifest.json", 0u64)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.recipe_count = 42u32
+        s.assets.insert(hash, [123u8, 125u8])
+        s.config.insert("vessel.enabled", "false")
+        s.config.insert("perf_startup.enabled", "true")
+    })
+
+    let holder: PerfStartupV2Holder = PerfStartupV2Holder.new()
+    defer holder.release()
+
+    provide { marrow.SimHostV2(sim) } {
+        provide { marrow.Assets = PtkDenyAssets } {
+            let (i0, r0, s0): (bool, u64, bool) = ptk_budget_dormant_cycle()
+            assert i0 && r0 == 0u64 && s0
+            assert marrow.Core.state_handle_get() == 0u64
+            assert live_generation() == 0u64
+            assert live_snapshot().is_none()
+            assert !live_enabled()
+
+            assert holder.on_init()
+            let hsnap: PerfStartupV2Snapshot = holder.snapshot()
+            assert !hsnap.initialized
+            assert hsnap.recipe_count == 0u32
+            assert !hsnap.manifest_present
+            assert !hsnap.manifest_interned
+            assert holder.on_config_reload() == 1u64
+            std.sync.Shared.with_mutex<PerfStartupV2State, ()>(holder.inner, |mut st: PerfStartupV2State| {
+                assert st.state.mcpt == McptToggleConfig.all_disabled()
+                assert st.state.mcpt.effective_mask_64() == 0u64
+                assert !st.state.assets.is_built()
+            })
+
+            // Profile off / vanilla_parity with unset vessel.enabled stays dormant and empty.
+            marrow.Save.cfg_set("vessel.enabled", "")
+            marrow.Save.cfg_set("vessel.profile", "  OFF\t")
+            let (i1, r1, s1): (bool, u64, bool) = ptk_budget_dormant_cycle()
+            assert i1 && r1 == 0u64 && s1
+            assert marrow.Core.state_handle_get() == 0u64
+
+            marrow.Save.cfg_set("vessel.profile", "Vanilla_Parity")
+            let (i2, r2, s2): (bool, u64, bool) = ptk_budget_dormant_cycle()
+            assert i2 && r2 == 0u64 && s2
+            assert marrow.Core.state_handle_get() == 0u64
+
+            // Explicit perf_startup.enabled=false with vessel.enabled=true also skips cold allocation.
+            marrow.Save.cfg_set("vessel.enabled", "true")
+            marrow.Save.cfg_set("vessel.profile", "")
+            marrow.Save.cfg_set("perf_startup.enabled", "false")
+            let (i3, r3, s3): (bool, u64, bool) = ptk_budget_dormant_cycle()
+            assert i3 && r3 == 0u64 && s3
+            assert marrow.Core.state_handle_get() == 0u64
+
+            // Single-feature bisect: vessel.enabled=true + vessel.profile=off defaults perf_startup off.
+            marrow.Save.cfg_set("vessel.profile", "off")
+            marrow.Save.cfg_set("perf_startup.enabled", "")
+            let (i4, r4, s4): (bool, u64, bool) = ptk_budget_dormant_cycle()
+            assert i4 && r4 == 0u64 && s4
+            assert marrow.Core.state_handle_get() == 0u64
+        }
+    }
+    let logs_off: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_off == 0u64
+
+    // Enabling initializes once, probes manifest, and sets all 34 MCPT1 bits; disabling clears them in place.
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.profile", "")
+        marrow.Save.cfg_set("perf_startup.enabled", "true")
+        assert on_init()
+        let h: u64 = marrow.Core.state_handle_get()
+        assert h != 0u64
+        assert live_enabled()
+        if live_snapshot() is .Some(snap_on) {
+            assert snap_on.initialized
+            assert snap_on.recipe_count == 42u32
+            assert snap_on.manifest_present
+            assert snap_on.manifest_interned
+        } else {
+            assert false
+        }
+        match std.hot.try_box_claim<PerfStartupLiveBox>(h) {
+            .Claimed { value } => {
+                assert value.state.state.mcpt.effective_mask_64() == VESSEL_MCPT1_ALL_MASK_64
+                let _: Option<PerfStartupLiveBox> = std.hot.try_box_put<PerfStartupLiveBox>(h, move value)
+            }
+            .Busy => assert false,
+            .Invalid => assert false,
+        }
+
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        provide { marrow.Assets = PtkDenyAssets } {
+            let (rel_off, init_off): (u64, bool) = ptk_budget_dormant_anchored()
+            assert rel_off == 1u64
+            assert init_off
+            assert !live_enabled()
+            assert live_generation() == 3u64
+            match std.hot.try_box_claim<PerfStartupLiveBox>(h) {
+                .Claimed { value } => {
+                    assert value.state.state.mcpt == McptToggleConfig.all_disabled()
+                    assert value.state.state.mcpt.effective_mask_64() == 0u64
+                    assert value.state.state.mcpt.enabled_count() == 0u32
+                    assert !value.state.state.dynamic_resources
+                    assert !value.state.state.intern_locations
+                    assert !value.state.state.compact_quads
+                    assert !value.state.state.initialized
+                    assert !value.state.state.assets.is_built()
+                    assert value.state.recipe_count == 0u32
+                    assert !value.state.manifest_present
+                    assert !value.state.manifest_interned
+                    assert value.state.state.reload_count == 0u64
+                    assert value.state.state.interner.stats().locations == 0u32
+                    let _: Option<PerfStartupLiveBox> = std.hot.try_box_put<PerfStartupLiveBox>(h, move value)
+                }
+                .Busy => assert false,
+                .Invalid => assert false,
+            }
+        }
+
+        // Re-enabling via config reload restores enabled state and default MCPT1 toggles.
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert on_config_reload() == 1u64
+        assert live_enabled()
+        match std.hot.try_box_claim<PerfStartupLiveBox>(h) {
+            .Claimed { value } => {
+                assert value.state.state.mcpt.effective_mask_64() == VESSEL_MCPT1_ALL_MASK_64
+                let _: Option<PerfStartupLiveBox> = std.hot.try_box_put<PerfStartupLiveBox>(h, move value)
+            }
+            .Busy => assert false,
+            .Invalid => assert false,
+        }
+        assert on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+    let logs_on: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_on == 1u64
 }

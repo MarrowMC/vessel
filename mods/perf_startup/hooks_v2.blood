@@ -58,15 +58,13 @@ pub fn PerfStartupV2State.new() -> PerfStartupV2State {
     }
 }
 
-/// Runs `StartupState.on_init` and interns the manifest location when present.
-pub fn PerfStartupV2State.apply_init(
+priv fn ptk_init_state(
     mut st: PerfStartupV2State,
     mc_code: u32,
     tick: u64,
     recipe_count: u32,
     manifest_present: bool,
 ) -> bool {
-    st.state = StartupState.new()
     st.state.on_init()
     st.mc_code = mc_code
     st.last_tick = tick
@@ -78,6 +76,18 @@ pub fn PerfStartupV2State.apply_init(
         false
     }
     st.state.initialized
+}
+
+/// Runs `StartupState.on_init` and interns the manifest location when present.
+pub fn PerfStartupV2State.apply_init(
+    mut st: PerfStartupV2State,
+    mc_code: u32,
+    tick: u64,
+    recipe_count: u32,
+    manifest_present: bool,
+) -> bool {
+    st.state = StartupState.new()
+    ptk_init_state(mut st, mc_code, tick, recipe_count, manifest_present)
 }
 
 /// Runs `StartupState.on_shutdown` and clears initialization state.
@@ -148,6 +158,16 @@ pub fn PerfStartupV2Holder.on_init(h: PerfStartupV2Holder) -> bool needs {
     marrow.Assets,
     marrow.DataV2,
 } {
+    if !ptk_is_enabled() {
+        let mc_off: u32 = marrow.Core.mc_code()
+        let tick_off: u64 = marrow.Core.tick()
+        return std.sync.Shared.with_mutex(h.inner) { mut st =>
+            st.mc_code = mc_off
+            st.last_tick = tick_off
+            ptk_disable_in_place(mut st, true)
+            true
+        }
+    }
     let mc: u32 = marrow.Core.mc_code()
     let tick: u64 = marrow.Core.tick()
     let recipes: u32 = marrow.DataV2.recipe_count()
@@ -173,6 +193,14 @@ pub fn PerfStartupV2Holder.on_config_reload(h: PerfStartupV2Holder) -> u64 needs
     marrow.Core,
     marrow.Assets,
 } {
+    if !ptk_is_enabled() {
+        let tick_off: u64 = marrow.Core.tick()
+        return std.sync.Shared.with_mutex(h.inner) { mut st =>
+            st.last_tick = tick_off
+            ptk_disable_in_place(mut st, false)
+            st.state.reload_count
+        }
+    }
     let tick: u64 = marrow.Core.tick()
     let hash: u64 = std.hash.xxh64(V2_MANIFEST_ASSET_PATH, 0u64)
     let present: bool = marrow.Assets.asset_exists(hash)
@@ -253,6 +281,45 @@ priv fn ptk_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
     }
 }
 
+priv fn ptk_is_profile_off() -> bool needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str("vessel.profile", "")
+    let trimmed: str = raw.trim()
+    ptk_eq_ascii_lower(trimmed, "off") || ptk_eq_ascii_lower(trimmed, "vanilla_parity")
+}
+
+priv fn ptk_is_enabled() -> bool needs { marrow.Core } {
+    let master_opt: Option<bool> = ptk_cfg_opt_bool("vessel.enabled")
+    if master_opt is .Some(false) {
+        return false
+    }
+    let profile_off: bool = ptk_is_profile_off()
+    let master_on: bool = match master_opt {
+        .Some(v) => v,
+        .None => !profile_off,
+    }
+    master_on && ptk_cfg_bool("perf_startup.enabled", !profile_off)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ptk_disable_in_place(mut st: PerfStartupV2State, reset_state: bool) {
+    st.state.dynamic_resources = false
+    st.state.intern_locations = false
+    st.state.compact_quads = false
+    st.state.mcpt = McptToggleConfig.all_disabled()
+    st.state.models.invalidate_all()
+    st.state.assets.invalidate()
+    if reset_state {
+        st.state.interner.clear()
+        st.state.initialized = false
+        st.state.reload_count = 0u64
+        st.recipe_count = 0u32
+        st.manifest_present = false
+        st.manifest_interned = false
+    } else {
+        st.state.reload_count = std.u64.saturating_add(st.state.reload_count, 1u64)
+    }
+}
+
 priv fn ptk_fresh_box(gen: u64) -> PerfStartupLiveBox {
     PerfStartupLiveBox {
         tag: PERF_STARTUP_LIVE_BOX_TAG,
@@ -293,6 +360,9 @@ priv fn ptk_acquire_live_box(load_cfg: bool) -> PerfStartupLiveClaim needs { mar
         }
         .Busy => return .Busy,
         .Missing => {},
+    }
+    if !ptk_is_enabled() {
+        return .Missing
     }
     let initial: PerfStartupLiveBox = ptk_fresh_box(1u64)
     if load_cfg {
@@ -372,25 +442,43 @@ pub fn live_enabled() -> bool needs { marrow.Core } {
 }
 
 priv fn ptk_apply_cfg(mut st: PerfStartupV2State) -> bool needs { marrow.Core } {
-    let master_on: bool = ptk_cfg_bool("vessel.enabled", true)
-    let mod_on: bool = ptk_cfg_bool("perf_startup.enabled", true)
-    let enabled: bool = master_on && mod_on
-    let cfg: StartupConfig = StartupConfig.default()
-    if enabled {
-        cfg.dynamic_resources = ptk_cfg_bool("perf_startup.dynamic_resources", cfg.dynamic_resources)
-        cfg.intern_locations = ptk_cfg_bool("perf_startup.intern_locations", cfg.intern_locations)
-        cfg.compact_quads = ptk_cfg_bool("perf_startup.compact_quads", cfg.compact_quads)
-    } else {
-        cfg.dynamic_resources = false
-        cfg.intern_locations = false
-        cfg.compact_quads = false
+    if !ptk_is_enabled() {
+        st.state.dynamic_resources = false
+        st.state.intern_locations = false
+        st.state.compact_quads = false
+        st.state.mcpt = McptToggleConfig.all_disabled()
+        st.state.models.invalidate_all()
+        st.state.assets.invalidate()
+        return false
     }
+    let cfg: StartupConfig = StartupConfig.default()
+    cfg.dynamic_resources = ptk_cfg_bool("perf_startup.dynamic_resources", cfg.dynamic_resources)
+    cfg.intern_locations = ptk_cfg_bool("perf_startup.intern_locations", cfg.intern_locations)
+    cfg.compact_quads = ptk_cfg_bool("perf_startup.compact_quads", cfg.compact_quads)
     st.state.apply_config(cfg)
-    enabled
+    true
 }
 
 /// Standalone 0-argument `.Init` entrypoint for fused `.bmod` dispatch.
 pub fn on_init() -> bool needs { marrow.Core, marrow.Assets, marrow.DataV2 } {
+    if !ptk_is_enabled() {
+        return match ptk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let mc_off: u32 = marrow.Core.mc_code()
+                let tick_off: u64 = marrow.Core.tick()
+                let box_val: PerfStartupLiveBox = move slot
+                box_val.generation = ptk_next_gen(box_val.generation)
+                box_val.enabled = false
+                box_val.state.mc_code = mc_off
+                box_val.state.last_tick = tick_off
+                ptk_disable_in_place(mut box_val.state, true)
+                ptk_release_live_box(handle, persisted, move box_val)
+                true
+            }
+            .Busy => false,
+            .Missing => true,
+        }
+    }
     let mc: u32 = marrow.Core.mc_code()
     let tick: u64 = marrow.Core.tick()
     let recipes: u32 = marrow.DataV2.recipe_count()
@@ -401,11 +489,22 @@ pub fn on_init() -> bool needs { marrow.Core, marrow.Assets, marrow.DataV2 } {
             let box_val: PerfStartupLiveBox = move slot
             if !fresh {
                 box_val.generation = ptk_next_gen(box_val.generation)
+                box_val.state = PerfStartupV2State.new()
             }
-            let ok: bool = box_val.state.apply_init(mc, tick, recipes, present)
             box_val.enabled = ptk_apply_cfg(mut box_val.state)
+            let ok: bool = if box_val.enabled {
+                ptk_init_state(mut box_val.state, mc, tick, recipes, present)
+            } else {
+                box_val.state.mc_code = mc
+                box_val.state.last_tick = tick
+                ptk_disable_in_place(mut box_val.state, true)
+                true
+            }
+            let log_init: bool = box_val.enabled
             ptk_release_live_box(handle, persisted, move box_val)
-            marrow.Core.log(marrow.LogLevel.Info, "perf_startup: initialized startup caches")
+            if log_init {
+                marrow.Core.log(marrow.LogLevel.Info, "perf_startup: initialized startup caches")
+            }
             ok
         }
         .Busy => false,
@@ -415,9 +514,9 @@ pub fn on_init() -> bool needs { marrow.Core, marrow.Assets, marrow.DataV2 } {
 
 /// Standalone 0-argument `.Shutdown` entrypoint for fused `.bmod` dispatch.
 pub fn on_shutdown() -> bool needs { marrow.Core } {
-    let tick: u64 = marrow.Core.tick()
     match ptk_try_claim_existing() {
         .Ready { handle, persisted, fresh: _, slot } => {
+            let tick: u64 = marrow.Core.tick()
             let box_val: PerfStartupLiveBox = move slot
             let ok: bool = box_val.state.apply_shutdown(tick)
             ptk_drop_claimed_box(handle, persisted, move box_val)
@@ -430,6 +529,23 @@ pub fn on_shutdown() -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument `.ConfigReload` entrypoint for fused `.bmod` dispatch.
 pub fn on_config_reload() -> u64 needs { marrow.Core, marrow.Assets } {
+    if !ptk_is_enabled() {
+        return match ptk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let tick_off: u64 = marrow.Core.tick()
+                let box_val: PerfStartupLiveBox = move slot
+                box_val.generation = ptk_next_gen(box_val.generation)
+                box_val.enabled = false
+                box_val.state.last_tick = tick_off
+                ptk_disable_in_place(mut box_val.state, false)
+                let reloads: u64 = box_val.state.state.reload_count
+                ptk_release_live_box(handle, persisted, move box_val)
+                reloads
+            }
+            .Busy => 0u64,
+            .Missing => 0u64,
+        }
+    }
     let tick: u64 = marrow.Core.tick()
     let hash: u64 = std.hash.xxh64(V2_MANIFEST_ASSET_PATH, 0u64)
     let present: bool = marrow.Assets.asset_exists(hash)
@@ -440,7 +556,13 @@ pub fn on_config_reload() -> u64 needs { marrow.Core, marrow.Assets } {
                 box_val.generation = ptk_next_gen(box_val.generation)
             }
             box_val.enabled = ptk_apply_cfg(mut box_val.state)
-            let reloads: u64 = box_val.state.apply_config_reload(tick, present)
+            let reloads: u64 = if box_val.enabled {
+                box_val.state.apply_config_reload(tick, present)
+            } else {
+                box_val.state.last_tick = tick
+                ptk_disable_in_place(mut box_val.state, false)
+                box_val.state.state.reload_count
+            }
             ptk_release_live_box(handle, persisted, move box_val)
             reloads
         }
