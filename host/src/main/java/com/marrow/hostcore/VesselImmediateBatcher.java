@@ -5,6 +5,7 @@ import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -624,11 +625,13 @@ public final class VesselImmediateBatcher {
     private boolean currentKeyOpaqueDepth;
     private boolean currentDrawEmitted;
     private final ReentrantLock lifecycleLock = new ReentrantLock();
-    private volatile int lifecycleState;
-    private boolean opActive;
-    private boolean flushing;
+    private final AtomicInteger lifecycleState = new AtomicInteger(STATE_OPEN);
+    private volatile boolean flushCancelled;
+    private volatile boolean opActive;
+    private volatile boolean flushing;
     private Thread flushingThread;
     volatile Runnable afterSinkHookForTest;
+    volatile Runnable inReleaseHookForTest;
 
     private int totalPendingQuads;
     private int totalPendingBytes;
@@ -724,7 +727,7 @@ public final class VesselImmediateBatcher {
         Arrays.fill(this.slotTable, SLOT_EMPTY);
 
         this.scissorStack = new int[INITIAL_SCISSOR_CAPACITY * 4];
-        this.lifecycleState = STATE_OPEN;
+        this.lifecycleState.set(STATE_OPEN);
     }
 
     private static int pickAutoChunkBytes(int initialArenaBytes) {
@@ -741,6 +744,7 @@ public final class VesselImmediateBatcher {
 
     /** Begins an immediate-mode draw group sharing {@code renderKey}. */
     public void begin(long renderKey) {
+        checkOpenFast();
         lifecycleLock.lock();
         try {
             checkUsableLocked();
@@ -752,12 +756,13 @@ public final class VesselImmediateBatcher {
             currentKeyOpaqueDepth = RenderKey.isOpaqueDepthOrdered(renderKey);
             currentDrawEmitted = false;
         } finally {
-            lifecycleLock.unlock();
+            unlockLifecycleLocked();
         }
     }
 
     /** Ends the active {@link #begin(long)} draw group. */
     public void end() {
+        checkOpenFast();
         lifecycleLock.lock();
         try {
             checkUsableLocked();
@@ -767,7 +772,7 @@ public final class VesselImmediateBatcher {
             inDraw = false;
             currentDrawEmitted = false;
         } finally {
-            lifecycleLock.unlock();
+            unlockLifecycleLocked();
         }
     }
 
@@ -931,8 +936,8 @@ public final class VesselImmediateBatcher {
             if (changed && activeCount > 0) {
                 flushAllInternal();
                 scissorFlushes++;
-                if (lifecycleState != STATE_OPEN) {
-                    throw destroyedException();
+                if (isFlushStopped()) {
+                    throw stoppedException();
                 }
             }
             int needed = (scissorDepth + 1) * 4;
@@ -975,8 +980,8 @@ public final class VesselImmediateBatcher {
             if (changed && activeCount > 0) {
                 flushAllInternal();
                 scissorFlushes++;
-                if (lifecycleState != STATE_OPEN) {
-                    throw destroyedException();
+                if (isFlushStopped()) {
+                    throw stoppedException();
                 }
             }
             scissorDepth--;
@@ -999,7 +1004,7 @@ public final class VesselImmediateBatcher {
         try {
             return scissorDepth;
         } finally {
-            lifecycleLock.unlock();
+            unlockLifecycleLocked();
         }
     }
 
@@ -1009,7 +1014,7 @@ public final class VesselImmediateBatcher {
         try {
             return scissorDepth > 0;
         } finally {
-            lifecycleLock.unlock();
+            unlockLifecycleLocked();
         }
     }
 
@@ -1019,7 +1024,7 @@ public final class VesselImmediateBatcher {
         try {
             return currentScissorHash;
         } finally {
-            lifecycleLock.unlock();
+            unlockLifecycleLocked();
         }
     }
 
@@ -1048,7 +1053,7 @@ public final class VesselImmediateBatcher {
         try {
             return scissorDepth == 0 ? 0 : scissorStack[(scissorDepth - 1) * 4 + offset];
         } finally {
-            lifecycleLock.unlock();
+            unlockLifecycleLocked();
         }
     }
 
@@ -1075,12 +1080,14 @@ public final class VesselImmediateBatcher {
     public boolean flushForKey(long renderKey) {
         beginOperationLocked();
         try {
+            if (isFlushStopped()) {
+                return false;
+            }
             int bucketIdx = findBucketIndex(renderKey);
             if (bucketIdx < 0) {
                 return false;
             }
-            flushBucket(bucketIdx);
-            return true;
+            return flushBucket(bucketIdx);
         } finally {
             finishOperationLocked();
         }
@@ -1090,9 +1097,9 @@ public final class VesselImmediateBatcher {
     public int pendingDrawCount() {
         lifecycleLock.lock();
         try {
-            return lifecycleState == STATE_DESTROYED ? 0 : activeCount;
+            return lifecycleState.get() == STATE_DESTROYED ? 0 : activeCount;
         } finally {
-            lifecycleLock.unlock();
+            unlockLifecycleLocked();
         }
     }
 
@@ -1100,9 +1107,9 @@ public final class VesselImmediateBatcher {
     public int pendingQuadCount() {
         lifecycleLock.lock();
         try {
-            return lifecycleState == STATE_DESTROYED ? 0 : totalPendingQuads;
+            return lifecycleState.get() == STATE_DESTROYED ? 0 : totalPendingQuads;
         } finally {
-            lifecycleLock.unlock();
+            unlockLifecycleLocked();
         }
     }
 
@@ -1110,9 +1117,9 @@ public final class VesselImmediateBatcher {
     public int pendingByteCount() {
         lifecycleLock.lock();
         try {
-            return lifecycleState == STATE_DESTROYED ? 0 : totalPendingBytes;
+            return lifecycleState.get() == STATE_DESTROYED ? 0 : totalPendingBytes;
         } finally {
-            lifecycleLock.unlock();
+            unlockLifecycleLocked();
         }
     }
 
@@ -1122,7 +1129,7 @@ public final class VesselImmediateBatcher {
         try {
             return arena == null ? 0 : arena.capacity();
         } finally {
-            lifecycleLock.unlock();
+            unlockLifecycleLocked();
         }
     }
 
@@ -1147,7 +1154,7 @@ public final class VesselImmediateBatcher {
      * an active flush operation to finish.
      */
     public boolean isDestroyed() {
-        return lifecycleState == STATE_DESTROYED;
+        return lifecycleState.get() == STATE_DESTROYED;
     }
 
     /**
@@ -1156,6 +1163,7 @@ public final class VesselImmediateBatcher {
      * buffers and bucket pools for zero-allocation reuse on subsequent frames.
      */
     public void reset() {
+        checkOpenFast();
         lifecycleLock.lock();
         try {
             checkUsableLocked();
@@ -1179,17 +1187,19 @@ public final class VesselImmediateBatcher {
             resetStatsLocked();
             maxArenaBytes = (long) arena.capacity();
         } finally {
-            lifecycleLock.unlock();
+            unlockLifecycleLocked();
         }
     }
 
     /** Resets cumulative statistics without discarding pending staged batches. */
     public void resetStats() {
+        checkOpenFast();
         lifecycleLock.lock();
         try {
+            checkUsableLocked();
             resetStatsLocked();
         } finally {
-            lifecycleLock.unlock();
+            unlockLifecycleLocked();
         }
     }
 
@@ -1204,6 +1214,23 @@ public final class VesselImmediateBatcher {
     }
 
     /**
+     * Signals active and subsequent flushes to stop dispatching remaining queued batches
+     * without releasing backing storage or forcing teardown on inner flush exit.
+     *
+     * <p>Lock-free so callers such as {@link VesselSuite} can cancel remaining dispatches
+     * before clearing the attached sink while keeping final {@link #destroy()} at the
+     * outermost operation exit.
+     */
+    void cancelPendingFlushes() {
+        flushCancelled = true;
+    }
+
+    /** Returns {@code true} once {@link #cancelPendingFlushes()} or {@link #destroy()} has been requested. */
+    boolean isFlushCancelled() {
+        return flushCancelled || lifecycleState.get() != STATE_OPEN;
+    }
+
+    /**
      * Releases all references to direct vertex buffers, scratch buffers, and bucket arrays.
      * Idempotent once destroyed. Any subsequent mutating call throws {@link IllegalStateException}.
      *
@@ -1214,27 +1241,44 @@ public final class VesselImmediateBatcher {
      * when it exits, even if {@code destroy()} is never called again.
      */
     public void destroy() {
-        lifecycleLock.lock();
-        try {
-            if (lifecycleState == STATE_DESTROYED) {
+        // Publish the close request atomically before contending on lifecycleLock so an active
+        // flush holding the lock inside releaseBucket stops before dispatching the next bucket.
+        while (true) {
+            int state = lifecycleState.get();
+            if (state == STATE_DESTROYED) {
+                return;
+            }
+            if (state == STATE_DESTROY_PENDING || lifecycleState.compareAndSet(STATE_OPEN, STATE_DESTROY_PENDING)) {
+                break;
+            }
+        }
+        while (true) {
+            if (lifecycleState.get() == STATE_DESTROYED) {
                 return;
             }
             if (opActive) {
-                lifecycleState = STATE_DESTROY_PENDING;
-                throw new IllegalStateException(
-                    flushing
-                        ? "Cannot destroy VesselImmediateBatcher during flush"
-                        : "Cannot destroy VesselImmediateBatcher while an operation is active"
-                );
+                throw activeDestroyException();
             }
-            completeDestroyLocked();
-        } finally {
-            lifecycleLock.unlock();
+            if (lifecycleLock.tryLock()) {
+                try {
+                    if (lifecycleState.get() == STATE_DESTROYED) {
+                        return;
+                    }
+                    if (opActive) {
+                        throw activeDestroyException();
+                    }
+                    completeDestroyLocked();
+                    return;
+                } finally {
+                    lifecycleLock.unlock();
+                }
+            }
+            Thread.yield();
         }
     }
 
     private void completeDestroyLocked() {
-        if (lifecycleState == STATE_DESTROYED) {
+        if (lifecycleState.get() == STATE_DESTROYED) {
             return;
         }
         if (buckets != null) {
@@ -1272,7 +1316,8 @@ public final class VesselImmediateBatcher {
         currentDrawEmitted = false;
         totalPendingQuads = 0;
         totalPendingBytes = 0;
-        lifecycleState = STATE_DESTROYED;
+        flushCancelled = true;
+        lifecycleState.set(STATE_DESTROYED);
     }
 
     /** Returns an immutable snapshot of current batcher statistics. */
@@ -1290,7 +1335,7 @@ public final class VesselImmediateBatcher {
                 capacityFlushes
             );
         } finally {
-            lifecycleLock.unlock();
+            unlockLifecycleLocked();
         }
     }
 
@@ -1451,10 +1496,16 @@ public final class VesselImmediateBatcher {
                     }
                 }
                 for (int i = 0; i < flushCount; i++) {
+                    if (isFlushStopped()) {
+                        if (i > 0) {
+                            overlapFlushes++;
+                        }
+                        throw stoppedException();
+                    }
                     flushBucket(flushOrderScratch[i]);
-                    if (lifecycleState != STATE_OPEN) {
+                    if (isFlushStopped()) {
                         overlapFlushes++;
-                        throw destroyedException();
+                        throw stoppedException();
                     }
                 }
                 overlapFlushes++;
@@ -1475,11 +1526,20 @@ public final class VesselImmediateBatcher {
                         "Insufficient arena capacity (" + maxArenaCap + ") for " + byteLen + " bytes"
                     );
                 }
-                flushBucket(activeList[0]);
-                didCapacityFlush = true;
-                if (lifecycleState != STATE_OPEN) {
-                    capacityFlushes++;
-                    throw destroyedException();
+                if (isFlushStopped()) {
+                    if (didCapacityFlush) {
+                        capacityFlushes++;
+                    }
+                    throw stoppedException();
+                }
+                if (flushBucket(activeList[0])) {
+                    didCapacityFlush = true;
+                }
+                if (isFlushStopped()) {
+                    if (didCapacityFlush) {
+                        capacityFlushes++;
+                    }
+                    throw stoppedException();
                 }
                 targetIdx = findBucketIndex(currentKey);
                 neededChunks = computeNeededChunks(targetIdx, byteLen);
@@ -1556,22 +1616,28 @@ public final class VesselImmediateBatcher {
         System.arraycopy(activeList, 0, flushOrderScratch, 0, count);
         int flushed = 0;
         for (int i = 0; i < count; i++) {
-            if (lifecycleState != STATE_OPEN) {
+            if (isFlushStopped()) {
                 break;
             }
-            flushBucket(flushOrderScratch[i]);
-            flushed++;
+            if (flushBucket(flushOrderScratch[i])) {
+                flushed++;
+            } else if (isFlushStopped()) {
+                break;
+            }
         }
         return flushed;
     }
 
-    private void flushBucket(int bucketIdx) {
+    private boolean flushBucket(int bucketIdx) {
+        if (isFlushStopped()) {
+            return false;
+        }
         Bucket b = buckets[bucketIdx];
         if (!b.active || b.byteCount == 0) {
             if (b.active) {
                 releaseBucket(bucketIdx);
             }
-            return;
+            return false;
         }
         ByteBuffer view;
         if (b.contiguous) {
@@ -1601,12 +1667,18 @@ public final class VesselImmediateBatcher {
         long key = b.renderKey;
         int vCount = b.vertexCount;
         int qCount = b.quadCount;
-        flushedDraws++;
-        flushing = true;
         flushingThread = Thread.currentThread();
+        flushing = true;
+        if (isFlushStopped()) {
+            flushing = false;
+            flushingThread = null;
+            return false;
+        }
+        flushedDraws++;
         lifecycleLock.unlock();
         try {
             sink.flush(key, view, vCount, qCount);
+            return true;
         } finally {
             try {
                 Runnable afterSink = this.afterSinkHookForTest;
@@ -1623,38 +1695,45 @@ public final class VesselImmediateBatcher {
     }
 
     private void releaseBucket(int bucketIdx) {
-        Bucket b = buckets[bucketIdx];
-        removeKey(b.renderKey);
-        int chunk = b.firstChunk;
-        while (chunk != NO_CHUNK) {
-            int next = chunkNext[chunk];
-            chunkNext[chunk] = NO_CHUNK;
-            freeChunks[freeTop++] = chunk;
-            chunk = next;
-        }
-        totalPendingQuads -= b.quadCount;
-        totalPendingBytes -= b.byteCount;
-        b.deactivate();
-        freeBuckets[freeBucketTop++] = bucketIdx;
-
-        // Compact activeList preserving ascending first-submission order.
-        for (int i = 0; i < activeCount; i++) {
-            if (activeList[i] == bucketIdx) {
-                int tail = activeCount - 1 - i;
-                if (tail > 0) {
-                    System.arraycopy(activeList, i + 1, activeList, i, tail);
-                }
-                activeCount--;
-                break;
+        try {
+            Runnable inRelease = this.inReleaseHookForTest;
+            if (inRelease != null) {
+                inRelease.run();
             }
-        }
-        if (activeCount == 0) {
-            nextFreshChunk = 0;
-            freeTop = 0;
-            if (mapTombstones > 0) {
-                Arrays.fill(slotTable, SLOT_EMPTY);
-                mapUsed = 0;
-                mapTombstones = 0;
+        } finally {
+            Bucket b = buckets[bucketIdx];
+            removeKey(b.renderKey);
+            int chunk = b.firstChunk;
+            while (chunk != NO_CHUNK) {
+                int next = chunkNext[chunk];
+                chunkNext[chunk] = NO_CHUNK;
+                freeChunks[freeTop++] = chunk;
+                chunk = next;
+            }
+            totalPendingQuads -= b.quadCount;
+            totalPendingBytes -= b.byteCount;
+            b.deactivate();
+            freeBuckets[freeBucketTop++] = bucketIdx;
+
+            // Compact activeList preserving ascending first-submission order.
+            for (int i = 0; i < activeCount; i++) {
+                if (activeList[i] == bucketIdx) {
+                    int tail = activeCount - 1 - i;
+                    if (tail > 0) {
+                        System.arraycopy(activeList, i + 1, activeList, i, tail);
+                    }
+                    activeCount--;
+                    break;
+                }
+            }
+            if (activeCount == 0) {
+                nextFreshChunk = 0;
+                freeTop = 0;
+                if (mapTombstones > 0) {
+                    Arrays.fill(slotTable, SLOT_EMPTY);
+                    mapUsed = 0;
+                    mapTombstones = 0;
+                }
             }
         }
     }
@@ -1911,6 +1990,7 @@ public final class VesselImmediateBatcher {
     }
 
     private void beginOperationLocked() {
+        checkOpenFast();
         lifecycleLock.lock();
         boolean entered = false;
         try {
@@ -1919,7 +1999,7 @@ public final class VesselImmediateBatcher {
             entered = true;
         } finally {
             if (!entered) {
-                lifecycleLock.unlock();
+                unlockLifecycleLocked();
             }
         }
     }
@@ -1928,18 +2008,56 @@ public final class VesselImmediateBatcher {
         if (!lifecycleLock.isHeldByCurrentThread()) {
             return;
         }
-        try {
-            opActive = false;
-            if (lifecycleState == STATE_DESTROY_PENDING) {
-                completeDestroyLocked();
+        opActive = false;
+        unlockLifecycleLocked();
+    }
+
+    private void unlockLifecycleLocked() {
+        while (true) {
+            try {
+                if (!opActive && lifecycleState.get() == STATE_DESTROY_PENDING) {
+                    completeDestroyLocked();
+                }
+            } finally {
+                lifecycleLock.unlock();
             }
-        } finally {
-            lifecycleLock.unlock();
+            if (lifecycleState.get() != STATE_DESTROY_PENDING || !lifecycleLock.tryLock()) {
+                return;
+            }
+            if (opActive) {
+                lifecycleLock.unlock();
+                return;
+            }
         }
     }
 
+    private void checkOpenFast() {
+        if (lifecycleState.get() != STATE_OPEN) {
+            throw destroyedException();
+        }
+    }
+
+    private boolean isFlushStopped() {
+        return flushCancelled || lifecycleState.get() != STATE_OPEN;
+    }
+
+    private IllegalStateException stoppedException() {
+        if (lifecycleState.get() != STATE_OPEN) {
+            return destroyedException();
+        }
+        return new IllegalStateException("VesselImmediateBatcher flush was cancelled");
+    }
+
+    private IllegalStateException activeDestroyException() {
+        return new IllegalStateException(
+            flushing
+                ? "Cannot destroy VesselImmediateBatcher during flush"
+                : "Cannot destroy VesselImmediateBatcher while an operation is active"
+        );
+    }
+
     private void checkUsableLocked() {
-        if (lifecycleState != STATE_OPEN) {
+        if (lifecycleState.get() != STATE_OPEN) {
             throw destroyedException();
         }
         if (opActive) {
@@ -1958,7 +2076,7 @@ public final class VesselImmediateBatcher {
     }
 
     boolean isDestroyPendingForTest() {
-        return lifecycleState == STATE_DESTROY_PENDING;
+        return lifecycleState.get() == STATE_DESTROY_PENDING;
     }
 
     boolean hasBackingStorageForTest() {
@@ -1979,7 +2097,7 @@ public final class VesselImmediateBatcher {
                 || slotTable != null
                 || scissorStack != null;
         } finally {
-            lifecycleLock.unlock();
+            unlockLifecycleLocked();
         }
     }
 }

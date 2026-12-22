@@ -58,6 +58,8 @@ public final class VesselPerfBenchTest {
         testBatcherUnboundedFlushForKeyAndGuards();
         testBatcherResetAndDestroyLifecycle();
         testBatcherConcurrentDestroyBetweenSinkAndRelease();
+        testBatcherConcurrentDestroyInsideReleaseBucket();
+        testBatcherCancelPendingFlushesKeepsStorageUntilDestroy();
         testBatcherReentrantDestroyInsideSink();
         testBatcherConcurrentFlushAndDestroyBarrierRace();
 
@@ -1312,6 +1314,10 @@ public final class VesselPerfBenchTest {
         batcher.flushAll();
         checkEq(1, sink.draws.size(), "reusable after reset");
 
+        BatchStats statsBeforeDestroy = batcher.stats();
+        checkEq(1L, statsBeforeDestroy.submittedQuads(), "submittedQuads non-zero before destroy");
+        checkEq(1L, statsBeforeDestroy.flushedDraws(), "flushedDraws non-zero before destroy");
+
         batcher.destroy();
         batcher.destroy(); // idempotent
         check(batcher.isDestroyed(), "isDestroyed true");
@@ -1320,6 +1326,8 @@ public final class VesselPerfBenchTest {
         expectThrows(IllegalStateException.class, "begin after destroy", () -> batcher.begin(key));
         expectThrows(IllegalStateException.class, "flushAll after destroy", batcher::flushAll);
         expectThrows(IllegalStateException.class, "reset after destroy", batcher::reset);
+        expectThrows(IllegalStateException.class, "resetStats after destroy", batcher::resetStats);
+        check(statsBeforeDestroy.equals(batcher.stats()), "stats preserved after rejected resetStats");
     }
 
     private static void testBatcherConcurrentDestroyBetweenSinkAndRelease() throws Exception {
@@ -1441,6 +1449,11 @@ public final class VesselPerfBenchTest {
                             rejectedOps.incrementAndGet();
                         }
                         try {
+                            batcher.resetStats();
+                        } catch (IllegalStateException expected) {
+                            rejectedOps.incrementAndGet();
+                        }
+                        try {
                             batcher.pushScissor(0, 0, 8, 8);
                         } catch (IllegalStateException expected) {
                             rejectedOps.incrementAndGet();
@@ -1455,7 +1468,7 @@ public final class VesselPerfBenchTest {
             probe.join(5_000L);
             check(!probe.isAlive(), "probe did not block while destroy pending");
             check(probeError.get() == null, "probe threw no unexpected error: " + probeError.get());
-            checkEq(5, rejectedOps.get(), "all 5 mutating calls rejected immediately while destroy pending");
+            checkEq(6, rejectedOps.get(), "all 6 mutating calls rejected immediately while destroy pending");
         } finally {
             allowRelease.countDown();
             flusher.join(5_000L);
@@ -1482,6 +1495,274 @@ public final class VesselPerfBenchTest {
             () -> batcher.flushForKey(k2));
     }
 
+    private static void testBatcherConcurrentDestroyInsideReleaseBucket() throws Exception {
+        final long k1 = RenderKey.pack(1, 21, 0, false, 0, 0);
+        final long k2 = RenderKey.pack(1, 22, 0, false, 0, 0);
+        final byte[] q1 = makeVertexBytes(111, 64);
+        final byte[] q2 = makeVertexBytes(222, 64);
+
+        final AtomicInteger sinkCalls = new AtomicInteger(0);
+        final CountDownLatch inRelease = new CountDownLatch(1);
+        final CountDownLatch allowRelease = new CountDownLatch(1);
+        final AtomicReference<Throwable> hookError = new AtomicReference<Throwable>();
+        final AtomicReference<Throwable> flusherError = new AtomicReference<Throwable>();
+
+        final VesselImmediateBatcher batcher = new VesselImmediateBatcher(new BatchFlushSink() {
+            @Override
+            public void flush(long renderKey, ByteBuffer vertices, int vertexCount, int quadCount) {
+                sinkCalls.incrementAndGet();
+                if (renderKey != k1) {
+                    flusherError.compareAndSet(null, new AssertionError("unexpected dispatch for key=" + renderKey));
+                }
+            }
+        }, 4096, 65536);
+
+        // Pause strictly inside releaseBucket after lifecycleLock reacquisition.
+        batcher.inReleaseHookForTest = new Runnable() {
+            @Override
+            public void run() {
+                inRelease.countDown();
+                try {
+                    if (!allowRelease.await(5L, TimeUnit.SECONDS)) {
+                        hookError.compareAndSet(null, new AssertionError("allowRelease timed out in releaseBucket"));
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    hookError.compareAndSet(null, e);
+                }
+            }
+        };
+
+        batcher.begin(k1);
+        batcher.emitQuad(q1, q1.length, 0f, 0f, 10f, 10f);
+        batcher.end();
+        batcher.begin(k2);
+        batcher.emitQuad(q2, q2.length, 100f, 0f, 110f, 10f);
+        batcher.end();
+
+        final AtomicInteger flushedCount = new AtomicInteger(-1);
+        Thread flusher = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    flushedCount.set(batcher.flushAll());
+                } catch (Throwable t) {
+                    flusherError.compareAndSet(null, t);
+                }
+            }
+        }, "batcher-in-release-flusher");
+        flusher.setDaemon(true);
+        flusher.start();
+
+        try {
+            check(inRelease.await(5L, TimeUnit.SECONDS), "flusher paused inside releaseBucket holding lifecycleLock");
+            checkEq(1, sinkCalls.get(), "sink invoked once before releaseBucket pause");
+            check(!batcher.isDestroyed(), "not destroyed before concurrent destroy in releaseBucket");
+            check(!batcher.isDestroyPendingForTest(), "not pending before concurrent destroy in releaseBucket");
+
+            final AtomicBoolean destroyRejected = new AtomicBoolean(false);
+            final AtomicReference<Throwable> closerError = new AtomicReference<Throwable>();
+            Thread closer = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        batcher.destroy();
+                    } catch (IllegalStateException expected) {
+                        destroyRejected.set(true);
+                    } catch (Throwable t) {
+                        closerError.compareAndSet(null, t);
+                    }
+                }
+            }, "batcher-in-release-closer");
+            closer.setDaemon(true);
+            closer.start();
+            closer.join(5_000L);
+            check(!closer.isAlive(), "destroy did not block on lifecycleLock held inside releaseBucket");
+            check(closerError.get() == null, "closer threw no unexpected error: " + closerError.get());
+            check(destroyRejected.get(), "destroy threw IllegalStateException immediately");
+            check(batcher.isDestroyPendingForTest(), "destroy pending published atomically during releaseBucket");
+            check(!batcher.isDestroyed(), "not destroyed while releaseBucket still holds lock");
+
+            final AtomicInteger rejectedOps = new AtomicInteger(0);
+            final AtomicReference<Throwable> probeError = new AtomicReference<Throwable>();
+            Thread probe = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        try {
+                            batcher.begin(k1);
+                        } catch (IllegalStateException expected) {
+                            rejectedOps.incrementAndGet();
+                        }
+                        try {
+                            batcher.flushAll();
+                        } catch (IllegalStateException expected) {
+                            rejectedOps.incrementAndGet();
+                        }
+                        try {
+                            batcher.flushForKey(k2);
+                        } catch (IllegalStateException expected) {
+                            rejectedOps.incrementAndGet();
+                        }
+                        try {
+                            batcher.reset();
+                        } catch (IllegalStateException expected) {
+                            rejectedOps.incrementAndGet();
+                        }
+                        try {
+                            batcher.resetStats();
+                        } catch (IllegalStateException expected) {
+                            rejectedOps.incrementAndGet();
+                        }
+                        try {
+                            batcher.pushScissor(0, 0, 8, 8);
+                        } catch (IllegalStateException expected) {
+                            rejectedOps.incrementAndGet();
+                        }
+                    } catch (Throwable t) {
+                        probeError.compareAndSet(null, t);
+                    }
+                }
+            }, "batcher-in-release-probe");
+            probe.setDaemon(true);
+            probe.start();
+            probe.join(5_000L);
+            check(!probe.isAlive(), "mutating calls rejected immediately without blocking on releaseBucket");
+            check(probeError.get() == null, "probe threw no unexpected error: " + probeError.get());
+            checkEq(6, rejectedOps.get(), "all 6 mutating calls rejected during locked releaseBucket");
+        } finally {
+            allowRelease.countDown();
+            flusher.join(5_000L);
+            batcher.inReleaseHookForTest = null;
+        }
+
+        check(!flusher.isAlive(), "flusher exited after releaseBucket unblocked");
+        check(hookError.get() == null, "inRelease hook completed cleanly: " + hookError.get());
+        check(flusherError.get() == null, "flusher completed cleanly: " + flusherError.get());
+        checkEq(1, flushedCount.get(), "flushAll stopped before dispatching k2 after in-release destroy");
+        checkEq(1, sinkCalls.get(), "sink not called for k2 after in-release destroy");
+        check(batcher.isDestroyed(), "batcher destroyed automatically on outer flush exit");
+        check(!batcher.isDestroyPendingForTest(), "pending cleared after automatic destroy");
+        check(!batcher.hasBackingStorageForTest(), "backing storage freed after automatic destroy");
+        checkEq(1L, batcher.stats().flushedDraws(), "flushedDraws preserved after rejected resetStats");
+        checkEq(2L, batcher.stats().submittedQuads(), "submittedQuads preserved after rejected resetStats");
+    }
+
+    private static void testBatcherCancelPendingFlushesKeepsStorageUntilDestroy() throws Exception {
+        final long k1 = RenderKey.pack(1, 25, 0, false, 0, 0);
+        final long k2 = RenderKey.pack(1, 26, 0, false, 0, 0);
+        final byte[] q = makeVertexBytes(55, 64);
+
+        // 1. Reentrant cancelPendingFlushes before detaching the sink skips k2 without destroying storage.
+        final AtomicReference<VesselImmediateBatcher> ref = new AtomicReference<VesselImmediateBatcher>();
+        final AtomicBoolean sinkAttached = new AtomicBoolean(true);
+        final AtomicInteger calls = new AtomicInteger(0);
+        VesselImmediateBatcher batcher = new VesselImmediateBatcher(new BatchFlushSink() {
+            @Override
+            public void flush(long renderKey, ByteBuffer vertices, int vertexCount, int quadCount) {
+                if (!sinkAttached.get()) {
+                    throw new IllegalStateException("No BatchFlushSink attached");
+                }
+                calls.incrementAndGet();
+                ref.get().cancelPendingFlushes();
+                sinkAttached.set(false);
+            }
+        }, 4096, 65536);
+        ref.set(batcher);
+        batcher.begin(k1);
+        batcher.emitQuad(q, q.length, 0f, 0f, 10f, 10f);
+        batcher.end();
+        batcher.begin(k2);
+        batcher.emitQuad(q, q.length, 100f, 0f, 110f, 10f);
+        batcher.end();
+
+        checkEq(1, batcher.flushAll(), "cancelled flushAll returns 1 without touching detached sink");
+        checkEq(1, calls.get(), "sink called once before cancellation");
+        check(batcher.isFlushCancelled(), "isFlushCancelled true after cancelPendingFlushes");
+        check(!batcher.isDestroyed(), "cancelPendingFlushes defers destroy to outermost exit");
+        check(!batcher.isDestroyPendingForTest(), "cancelPendingFlushes does not auto-destroy on inner exit");
+        check(batcher.hasBackingStorageForTest(), "backing storage retained until explicit destroy");
+        checkEq(1, batcher.pendingDrawCount(), "unflushed k2 remains pending until destroy");
+        checkEq(0, batcher.flushAll(), "subsequent flushAll after cancel returns 0");
+        check(!batcher.flushForKey(k2), "subsequent flushForKey after cancel returns false");
+        checkEq(1, calls.get(), "detached sink still never invoked again");
+        batcher.destroy();
+        check(batcher.isDestroyed(), "explicit destroy completes teardown");
+        check(!batcher.hasBackingStorageForTest(), "explicit destroy releases backing storage");
+        checkEq(0, batcher.pendingDrawCount(), "pendingDrawCount 0 after destroy");
+
+        // 2. Concurrent cancelPendingFlushes during locked releaseBucket is lock-free and skips k2.
+        final AtomicInteger calls2 = new AtomicInteger(0);
+        final CountDownLatch inRelease = new CountDownLatch(1);
+        final CountDownLatch allowRelease = new CountDownLatch(1);
+        final AtomicReference<Throwable> err2 = new AtomicReference<Throwable>();
+        final VesselImmediateBatcher batcher2 = new VesselImmediateBatcher(new BatchFlushSink() {
+            @Override
+            public void flush(long renderKey, ByteBuffer vertices, int vertexCount, int quadCount) {
+                calls2.incrementAndGet();
+            }
+        }, 4096, 65536);
+        batcher2.inReleaseHookForTest = new Runnable() {
+            @Override
+            public void run() {
+                inRelease.countDown();
+                try {
+                    if (!allowRelease.await(5L, TimeUnit.SECONDS)) {
+                        err2.compareAndSet(null, new AssertionError("allowRelease timed out"));
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    err2.compareAndSet(null, e);
+                }
+            }
+        };
+        batcher2.begin(k1);
+        batcher2.emitQuad(q, q.length, 0f, 0f, 10f, 10f);
+        batcher2.end();
+        batcher2.begin(k2);
+        batcher2.emitQuad(q, q.length, 100f, 0f, 110f, 10f);
+        batcher2.end();
+
+        final AtomicInteger flushed2 = new AtomicInteger(-1);
+        Thread flusher2 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    flushed2.set(batcher2.flushAll());
+                } catch (Throwable t) {
+                    err2.compareAndSet(null, t);
+                }
+            }
+        }, "batcher-cancel-flusher");
+        flusher2.setDaemon(true);
+        flusher2.start();
+        try {
+            check(inRelease.await(5L, TimeUnit.SECONDS), "flusher2 paused in releaseBucket");
+            Thread canceller = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    batcher2.cancelPendingFlushes();
+                }
+            }, "batcher-canceller");
+            canceller.setDaemon(true);
+            canceller.start();
+            canceller.join(5_000L);
+            check(!canceller.isAlive(), "cancelPendingFlushes returned without blocking on lifecycleLock");
+            check(batcher2.isFlushCancelled(), "isFlushCancelled visible across threads");
+            check(!batcher2.isDestroyed(), "batcher2 stays alive until outer destroy");
+        } finally {
+            allowRelease.countDown();
+            flusher2.join(5_000L);
+            batcher2.inReleaseHookForTest = null;
+        }
+        check(err2.get() == null, "concurrent cancel had no error: " + err2.get());
+        checkEq(1, flushed2.get(), "concurrent cancel stopped flushAll after k1");
+        checkEq(1, calls2.get(), "k2 not dispatched after concurrent cancel");
+        check(!batcher2.isDestroyed(), "batcher2 not destroyed until explicit destroy");
+        batcher2.destroy();
+        check(batcher2.isDestroyed(), "batcher2 destroyed on outer exit");
+    }
+
     private static void testBatcherReentrantDestroyInsideSink() {
         final long k1 = RenderKey.pack(1, 31, 0, false, 0, 0);
         final long k2 = RenderKey.pack(1, 32, 0, false, 0, 0);
@@ -1494,11 +1775,18 @@ public final class VesselPerfBenchTest {
         final AtomicBoolean midPending = new AtomicBoolean(false);
         final AtomicBoolean midHasStorage = new AtomicBoolean(false);
         final AtomicInteger midRejected = new AtomicInteger(0);
+        final AtomicReference<BatchStats> statsDuringSink = new AtomicReference<BatchStats>();
         final VesselImmediateBatcher batcher = new VesselImmediateBatcher(new BatchFlushSink() {
             @Override
             public void flush(long renderKey, ByteBuffer vertices, int vertexCount, int quadCount) {
                 calls.incrementAndGet();
                 VesselImmediateBatcher b = ref.get();
+                // Reentrant resetStats before destroy is also rejected without clearing counters.
+                try {
+                    b.resetStats();
+                } catch (IllegalStateException expected) {
+                    midRejected.incrementAndGet();
+                }
                 try {
                     b.destroy();
                 } catch (IllegalStateException expected) {
@@ -1507,7 +1795,7 @@ public final class VesselPerfBenchTest {
                 midDestroyed.set(b.isDestroyed());
                 midPending.set(b.isDestroyPendingForTest());
                 midHasStorage.set(b.hasBackingStorageForTest());
-                // Second reentrant destroy and mutating calls are also rejected cleanly.
+                // Second reentrant destroy and mutating calls (including resetStats) are also rejected cleanly.
                 try {
                     b.destroy();
                 } catch (IllegalStateException expected) {
@@ -1528,6 +1816,12 @@ public final class VesselPerfBenchTest {
                 } catch (IllegalStateException expected) {
                     midRejected.incrementAndGet();
                 }
+                try {
+                    b.resetStats();
+                } catch (IllegalStateException expected) {
+                    midRejected.incrementAndGet();
+                }
+                statsDuringSink.set(b.stats());
                 // Buffer view remains readable until sink.flush returns.
                 byte[] seen = new byte[vertices.remaining()];
                 vertices.get(seen);
@@ -1552,7 +1846,9 @@ public final class VesselPerfBenchTest {
         check(!midDestroyed.get(), "not destroyed mid-sink on reentrant destroy");
         check(midPending.get(), "destroyPending true mid-sink on reentrant destroy");
         check(midHasStorage.get(), "backing storage retained mid-sink");
-        checkEq(5, midRejected.get(), "all 5 reentrant calls rejected mid-sink");
+        checkEq(7, midRejected.get(), "all 7 reentrant calls rejected mid-sink");
+        checkEq(3L, statsDuringSink.get().submittedQuads(), "resetStats inside sink did not clear submittedQuads");
+        checkEq(1L, statsDuringSink.get().flushedDraws(), "resetStats inside sink did not clear flushedDraws");
         // No subsequent destroy() call: outer flush must have drained everything on exit.
         check(batcher.isDestroyed(), "reentrant destroy completed on outer flush exit");
         check(!batcher.hasBackingStorageForTest(), "reentrant destroy freed scratch, arena, and buckets");
