@@ -170,6 +170,7 @@ public final class VesselConfigBridge {
         boolean serverAccel;
         long directGateVersion;
         boolean gateDirty;
+        boolean serverAccelDirty;
         boolean invalidateAll;
         boolean resetCounters;
 
@@ -189,6 +190,7 @@ public final class VesselConfigBridge {
 
     private static final AtomicLong APPLIED_CONFIGS = new AtomicLong();
     private static final AtomicLong REJECTED_CONFIGS = new AtomicLong();
+    private static final AtomicLong SERVER_ACCEL_DISABLE_GEN = new AtomicLong();
 
     private static SettingsSnapshot initialSettings() {
         VesselPatchHooks.GateState gate = VesselPatchHooks.readGateState();
@@ -339,6 +341,16 @@ public final class VesselConfigBridge {
         return settings.serverAccel;
     }
 
+    /**
+     * Returns a monotonic counter incremented inside each committed update that transitions
+     * {@code vessel.server_accel} to {@code false} or explicitly commits {@code false} (for
+     * example {@code vessel.server_accel=false}, {@code vessel.profile=off}, or
+     * {@code marrow.perf.enabled=false}). Resets to {@code 0} on {@link #resetForTest()}.
+     */
+    public static long serverAccelDisableGeneration() {
+        return SERVER_ACCEL_DISABLE_GEN.get();
+    }
+
     /** Returns the canonical profile name matching the currently active Vessel state. */
     public static String activeProfile() {
         return readSettingsSnapshot().profile;
@@ -384,6 +396,9 @@ public final class VesselConfigBridge {
         }
         if (draft.resetCounters) {
             VesselPatchHooks.resetCounters();
+        }
+        if (!draft.serverAccel && (settings.serverAccel || draft.serverAccelDirty)) {
+            SERVER_ACCEL_DISABLE_GEN.incrementAndGet();
         }
         settings = new SettingsSnapshot(
             draft.enabled,
@@ -471,6 +486,7 @@ public final class VesselConfigBridge {
         synchronized (LOCK) {
             APPLIED_CONFIGS.set(0L);
             REJECTED_CONFIGS.set(0L);
+            SERVER_ACCEL_DISABLE_GEN.set(0L);
             VesselPatchHooks.resetForTest();
             settings = initialSettings();
         }
@@ -510,12 +526,14 @@ public final class VesselConfigBridge {
             draft.featureMask = MASK_BALANCED;
             draft.mdiTerrain = false;
             draft.serverAccel = true;
+            draft.serverAccelDirty = true;
             draft.gateDirty = true;
         } else {
             draft.enabled = false;
             draft.featureMask = MASK_OFF;
             draft.mdiTerrain = false;
             draft.serverAccel = false;
+            draft.serverAccelDirty = true;
             draft.gateDirty = true;
         }
         return accept();
@@ -594,6 +612,7 @@ public final class VesselConfigBridge {
                     return reject();
                 }
                 draft.serverAccel = parsed == BOOL_TRUE;
+                draft.serverAccelDirty = true;
                 return accept();
             }
             case KEY_RESET_COUNTERS: {
@@ -629,6 +648,7 @@ public final class VesselConfigBridge {
                 draft.featureMask = MASK_OFF;
                 draft.mdiTerrain = false;
                 draft.serverAccel = false;
+                draft.serverAccelDirty = true;
                 draft.gateDirty = true;
                 return accept();
             case PROFILE_SAFE:

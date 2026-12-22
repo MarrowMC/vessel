@@ -3,6 +3,9 @@ package com.marrow.hostcore;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Arrays;
@@ -132,6 +135,7 @@ public final class VesselLightEngine {
 
     private static final long[] EMPTY_LONGS = new long[0];
     private static final int INITIAL_HM_CAP = 16;
+    private static final int INITIAL_HM_STORE_BUCKETS = 4;
 
     private static final int MC_1_14_DATA_LAYER = 11400;
     private static final int MC_1_18_WORLD_HEIGHT = 11800;
@@ -201,7 +205,8 @@ public final class VesselLightEngine {
         /**
          * Optional 256-entry heightmap indexed by {@code (z << 4) | x} holding the highest
          * skylight-blocking world Y in chunk column {@code (cx, cz)}, or {@code null} to let
-         * {@link VesselLightEngine} retain an internal primitive-keyed heightmap cache.
+         * {@link VesselLightEngine} retain an internal store-identity-keyed heightmap cache
+         * backed by weak references so unloaded stores are never retained.
          */
         default int[] getHeightmap(int cx, int cz) {
             return null;
@@ -879,6 +884,9 @@ public final class VesselLightEngine {
         public static final int DEFAULT_MAX_PENDING = 65_536;
         private static final int INITIAL_PENDING_CAP = 64;
         private static final int MAX_RETAINED_PENDING_CAP = 4096;
+        private static final int ENQUEUE_OK = 0;
+        private static final int ENQUEUE_OVERFLOW = 1;
+        private static final int ENQUEUE_FAIL_OPEN = 2;
 
         private static final String DESC_CHECK_BLOCK = "(L" + CLS_BLOCK_POS + ";)V";
         private static final String DESC_GET_LAYER_LISTENER =
@@ -914,13 +922,17 @@ public final class VesselLightEngine {
         private final int maxPending;
         private final HostDiagRing diag;
 
+        private final Object drainLock = new Object();
         private final Object pendingLock = new Object();
+        private volatile boolean inDrain;
         private int[] pendingX;
         private int[] pendingY;
         private int[] pendingZ;
         private int pendingHead;
         private int pendingTail;
         private int pendingCount;
+        private long pendingEpoch;
+        private boolean vanillaPending;
 
         private volatile VesselLightEngine engine;
         private volatile SectionLightStore sectionStore;
@@ -1242,20 +1254,15 @@ public final class VesselLightEngine {
         /** Clears all queued block positions and releases oversized ring backing arrays. */
         public void clearPending() {
             synchronized (pendingLock) {
-                pendingHead = 0;
-                pendingTail = 0;
-                pendingCount = 0;
-                if (pendingX != null && pendingX.length > MAX_RETAINED_PENDING_CAP) {
-                    pendingX = null;
-                    pendingY = null;
-                    pendingZ = null;
-                }
+                clearPendingLocked(false, false);
             }
         }
 
-        /** Clears queued updates on world unload. */
+        /** Clears queued updates and pending vanilla-fallback state on world unload. */
         public void onWorldUnload() {
-            clearPending();
+            synchronized (pendingLock) {
+                clearPendingLocked(true, false);
+            }
         }
 
         /** Disables the bridge, detaches engine and section store, and clears queued updates. */
@@ -1266,9 +1273,19 @@ public final class VesselLightEngine {
             engine = null;
             sectionStore = null;
             synchronized (pendingLock) {
-                pendingHead = 0;
-                pendingTail = 0;
-                pendingCount = 0;
+                clearPendingLocked(true, true);
+            }
+        }
+
+        private void clearPendingLocked(boolean clearVanilla, boolean releaseAll) {
+            pendingHead = 0;
+            pendingTail = 0;
+            pendingCount = 0;
+            pendingEpoch++;
+            if (clearVanilla) {
+                vanillaPending = false;
+            }
+            if (releaseAll || (pendingX != null && pendingX.length > MAX_RETAINED_PENDING_CAP)) {
                 pendingX = null;
                 pendingY = null;
                 pendingZ = null;
@@ -1301,10 +1318,16 @@ public final class VesselLightEngine {
          * open to vanilla whenever disabled, unbound, missing a store/engine, mismatched, or full.
          */
         public boolean checkBlock(Object levelLightEngine, Object blockPos) {
+            boolean validLle = isValidLightEngineInstance(levelLightEngine);
+            boolean maybeValidPos = blockPos != null
+                && (blockPosClass == null || blockPosClass.isInstance(blockPos));
             if (!canHandle(levelLightEngine, this.engine, this.sectionStore)
                 || !isBlockPosBound()
                 || blockPos == null
                 || !blockPosClass.isInstance(blockPos)) {
+                if (validLle && maybeValidPos) {
+                    markVanillaPending();
+                }
                 failOpenCount.incrementAndGet();
                 return false;
             }
@@ -1324,14 +1347,11 @@ public final class VesselLightEngine {
                 }
             } catch (Throwable t) {
                 recordFailure("checkBlock.unpackPos", t);
+                handoffOverflowToVanilla(levelLightEngine);
                 failOpenCount.incrementAndGet();
                 return false;
             }
-            if (!enqueuePending(wx, wy, wz)) {
-                failOpenCount.incrementAndGet();
-                return false;
-            }
-            return true;
+            return enqueueOrHandoff(levelLightEngine, wx, wy, wz);
         }
 
         /**
@@ -1340,21 +1360,21 @@ public final class VesselLightEngine {
          */
         public boolean checkBlock(Object levelLightEngine, int wx, int wy, int wz) {
             if (!canHandle(levelLightEngine, this.engine, this.sectionStore)) {
+                if (isValidLightEngineInstance(levelLightEngine)) {
+                    markVanillaPending();
+                }
                 failOpenCount.incrementAndGet();
                 return false;
             }
-            if (!enqueuePending(wx, wy, wz)) {
-                failOpenCount.incrementAndGet();
-                return false;
-            }
-            return true;
+            return enqueueOrHandoff(levelLightEngine, wx, wy, wz);
         }
 
         /**
          * Drains all queued {@link #checkBlock} positions through the attached
          * {@link VesselLightEngine} and {@link SectionLightStore}. Returns the number of processed
          * updates ({@code >= 0}), or {@link #FAIL_OPEN} ({@code -1}) when any required handle,
-         * engine, or section store is missing, disabled, or fails.
+         * engine, or section store is missing, disabled, fails, or when vanilla has pending
+         * fail-open work to drain.
          */
         public int runLightUpdates(Object levelLightEngine) {
             return runLightUpdates(levelLightEngine, this.engine, this.sectionStore, Integer.MAX_VALUE);
@@ -1372,6 +1392,12 @@ public final class VesselLightEngine {
          * Drains up to {@code maxUpdates} queued positions (non-positive values drain all) through
          * the supplied {@code targetEngine} and {@code targetStore}, returning {@code >= 0} on
          * success or {@link #FAIL_OPEN} ({@code -1}) to fall through to vanilla.
+         *
+         * <p>Each coordinate stays queued until its update succeeds or is handed off to vanilla.
+         * If the store throws, queued coordinates are forwarded to vanilla when possible (or
+         * retained for retry otherwise) before returning {@link #FAIL_OPEN}. Once the bridge queue
+         * is empty, {@link #FAIL_OPEN} is also returned whenever earlier {@link #checkBlock} calls
+         * failed open to vanilla so the caller drains them.
          */
         public int runLightUpdates(
             Object levelLightEngine,
@@ -1380,46 +1406,87 @@ public final class VesselLightEngine {
             int maxUpdates
         ) {
             if (!canHandle(levelLightEngine, targetEngine, targetStore)) {
+                if (isValidLightEngineInstance(levelLightEngine)) {
+                    synchronized (pendingLock) {
+                        if (!inDrain) {
+                            vanillaPending = false;
+                        }
+                    }
+                }
                 failOpenCount.incrementAndGet();
                 return FAIL_OPEN;
             }
             int budget = maxUpdates > 0 ? maxUpdates : Integer.MAX_VALUE;
             boolean doSky = this.skyLightEnabled;
-            int processed = 0;
-            while (processed < budget) {
-                int wx;
-                int wy;
-                int wz;
-                synchronized (pendingLock) {
-                    if (pendingCount == 0) {
-                        break;
-                    }
-                    int idx = pendingHead;
-                    wx = pendingX[idx];
-                    wy = pendingY[idx];
-                    wz = pendingZ[idx];
-                    pendingHead = (idx + 1) & (pendingX.length - 1);
-                    pendingCount--;
-                }
-                try {
-                    targetEngine.updateBlockLight(targetStore, wx, wy, wz);
-                    if (doSky) {
-                        targetEngine.updateSkyLight(targetStore, wx, wy, wz);
-                    }
-                    processed++;
-                } catch (RuntimeException e) {
-                    recordFailure("runLightUpdates", e);
-                    if (processed > 0) {
-                        handledUpdates.addAndGet(processed);
-                    }
+            synchronized (drainLock) {
+                if (inDrain) {
                     failOpenCount.incrementAndGet();
                     return FAIL_OPEN;
                 }
+                inDrain = true;
+                int processed = 0;
+                try {
+                    while (processed < budget) {
+                        int wx;
+                        int wy;
+                        int wz;
+                        long epoch;
+                        synchronized (pendingLock) {
+                            if (pendingCount == 0) {
+                                break;
+                            }
+                            int idx = pendingHead;
+                            wx = pendingX[idx];
+                            wy = pendingY[idx];
+                            wz = pendingZ[idx];
+                            epoch = pendingEpoch;
+                        }
+                        try {
+                            targetEngine.updateBlockLight(targetStore, wx, wy, wz);
+                            if (doSky) {
+                                targetEngine.updateSkyLight(targetStore, wx, wy, wz);
+                            }
+                        } catch (RuntimeException e) {
+                            recordFailure("runLightUpdates", e);
+                            if (processed > 0) {
+                                handledUpdates.addAndGet(processed);
+                            }
+                            handoffPendingToVanillaLocked(levelLightEngine);
+                            synchronized (pendingLock) {
+                                vanillaPending = false;
+                            }
+                            failOpenCount.incrementAndGet();
+                            return FAIL_OPEN;
+                        }
+                        synchronized (pendingLock) {
+                            if (pendingEpoch == epoch && pendingCount > 0) {
+                                pendingHead = (pendingHead + 1) & (pendingX.length - 1);
+                                pendingCount--;
+                            }
+                        }
+                        processed++;
+                    }
+                } finally {
+                    inDrain = false;
+                }
+                if (processed > 0) {
+                    handledUpdates.addAndGet(processed);
+                }
+                boolean delegateVanilla;
+                synchronized (pendingLock) {
+                    if (pendingCount == 0 && vanillaPending) {
+                        vanillaPending = false;
+                        delegateVanilla = true;
+                    } else {
+                        delegateVanilla = false;
+                    }
+                }
+                if (delegateVanilla) {
+                    failOpenCount.incrementAndGet();
+                    return FAIL_OPEN;
+                }
+                return processed;
             }
-            if (processed > 0) {
-                handledUpdates.addAndGet(processed);
-            }
-            return processed;
         }
 
         /**
@@ -1434,7 +1501,13 @@ public final class VesselLightEngine {
                 return FAIL_OPEN;
             }
             try {
-                return (int) runLightUpdatesHandle.invokeExact(levelLightEngine);
+                int result = (int) runLightUpdatesHandle.invokeExact(levelLightEngine);
+                synchronized (pendingLock) {
+                    if (!inDrain) {
+                        vanillaPending = false;
+                    }
+                }
+                return result;
             } catch (Throwable t) {
                 recordFailure("invokeVanillaRunLightUpdates", t);
                 return FAIL_OPEN;
@@ -1645,6 +1718,94 @@ public final class VesselLightEngine {
             };
         }
 
+        private boolean isValidLightEngineInstance(Object levelLightEngine) {
+            return levelLightEngine != null
+                && levelLightEngineClass != null
+                && levelLightEngineClass.isInstance(levelLightEngine);
+        }
+
+        private void markVanillaPending() {
+            synchronized (pendingLock) {
+                if (!closed) {
+                    vanillaPending = true;
+                }
+            }
+        }
+
+        private boolean enqueueOrHandoff(Object levelLightEngine, int wx, int wy, int wz) {
+            int status = enqueuePending(wx, wy, wz);
+            if (status == ENQUEUE_OK) {
+                return true;
+            }
+            if (status == ENQUEUE_OVERFLOW) {
+                handoffOverflowToVanilla(levelLightEngine);
+            }
+            failOpenCount.incrementAndGet();
+            return false;
+        }
+
+        private void handoffOverflowToVanilla(Object levelLightEngine) {
+            long startEpoch;
+            synchronized (pendingLock) {
+                if (closed) {
+                    return;
+                }
+                startEpoch = pendingEpoch;
+                vanillaPending = true;
+            }
+            synchronized (drainLock) {
+                if (!inDrain) {
+                    inDrain = true;
+                    try {
+                        handoffPendingToVanillaLocked(levelLightEngine);
+                    } finally {
+                        inDrain = false;
+                    }
+                }
+                synchronized (pendingLock) {
+                    if (!closed && pendingEpoch == startEpoch) {
+                        vanillaPending = true;
+                    }
+                }
+            }
+        }
+
+        private boolean handoffPendingToVanillaLocked(Object levelLightEngine) {
+            if (blockPosCtorHandle == null || checkBlockHandle == null
+                || !isValidLightEngineInstance(levelLightEngine)) {
+                return false;
+            }
+            while (true) {
+                int wx;
+                int wy;
+                int wz;
+                long epoch;
+                synchronized (pendingLock) {
+                    if (pendingCount == 0) {
+                        return true;
+                    }
+                    int idx = pendingHead;
+                    wx = pendingX[idx];
+                    wy = pendingY[idx];
+                    wz = pendingZ[idx];
+                    epoch = pendingEpoch;
+                }
+                if (!invokeVanillaCheckBlock(levelLightEngine, wx, wy, wz)) {
+                    // Retain failed and remaining coordinates until processed or handed off.
+                    return false;
+                }
+                synchronized (pendingLock) {
+                    if (pendingEpoch != epoch) {
+                        return true;
+                    }
+                    if (pendingCount > 0) {
+                        pendingHead = (pendingHead + 1) & (pendingX.length - 1);
+                        pendingCount--;
+                    }
+                }
+            }
+        }
+
         private boolean canHandle(
             Object levelLightEngine,
             VesselLightEngine targetEngine,
@@ -1655,14 +1816,23 @@ public final class VesselLightEngine {
                 && isBound()
                 && targetEngine != null
                 && targetStore != null
-                && levelLightEngine != null
-                && levelLightEngineClass.isInstance(levelLightEngine);
+                && isValidLightEngineInstance(levelLightEngine);
         }
 
-        private boolean enqueuePending(int wx, int wy, int wz) {
+        private int enqueuePending(int wx, int wy, int wz) {
             synchronized (pendingLock) {
-                if (closed || !enabled || pendingCount >= maxPending) {
-                    return false;
+                if (closed || !enabled) {
+                    if (!closed) {
+                        vanillaPending = true;
+                    }
+                    return ENQUEUE_FAIL_OPEN;
+                }
+                if (vanillaPending) {
+                    return ENQUEUE_FAIL_OPEN;
+                }
+                if (pendingCount >= maxPending) {
+                    vanillaPending = true;
+                    return ENQUEUE_OVERFLOW;
                 }
                 if (pendingX == null) {
                     int cap = Math.min(nextPow2(Math.min(INITIAL_PENDING_CAP, maxPending)), nextPow2(maxPending));
@@ -1674,7 +1844,8 @@ public final class VesselLightEngine {
                 } else if (pendingCount == pendingX.length) {
                     int oldCap = pendingX.length;
                     if (oldCap >= (1 << 30)) {
-                        return false;
+                        vanillaPending = true;
+                        return ENQUEUE_OVERFLOW;
                     }
                     int newCap = oldCap << 1;
                     int[] nx = new int[newCap];
@@ -1705,7 +1876,7 @@ public final class VesselLightEngine {
                 pendingZ[pendingTail] = wz;
                 pendingTail = (pendingTail + 1) & (pendingX.length - 1);
                 pendingCount++;
-                return true;
+                return ENQUEUE_OK;
             }
         }
 
@@ -1939,10 +2110,11 @@ public final class VesselLightEngine {
     private int decHead;
     private int decTail;
 
-    // Internal primitive-keyed column heightmap cache used when store.getHeightmap returns null.
-    private long[] hmKeys;
-    private boolean[] hmOccupied;
-    private int[][] hmValues;
+    // Internal store-identity-keyed column heightmap cache used when store.getHeightmap returns null.
+    // Entries hold WeakReference<SectionLightStore> so unloaded stores are never retained.
+    private final ReferenceQueue<SectionLightStore> hmRefQueue = new ReferenceQueue<SectionLightStore>();
+    private StoreHeightmapEntry[] hmBuckets;
+    private int hmStoreCount;
     private int hmSize;
 
     // Cumulative stats counters.
@@ -1987,9 +2159,6 @@ public final class VesselLightEngine {
 
         this.incQueue = new long[DEFAULT_QUEUE_CAPACITY];
         this.decQueue = new long[DEFAULT_QUEUE_CAPACITY];
-        this.hmKeys = new long[INITIAL_HM_CAP];
-        this.hmOccupied = new boolean[INITIAL_HM_CAP];
-        this.hmValues = new int[INITIAL_HM_CAP][];
     }
 
     /**
@@ -2154,8 +2323,9 @@ public final class VesselLightEngine {
         return incQueue.length + decQueue.length;
     }
 
-    /** Returns the number of internally cached column heightmaps. */
+    /** Returns the number of internally cached column heightmaps across live stores. */
     public synchronized int cachedHeightmapCount() {
+        pruneClearedStores();
         return hmSize;
     }
 
@@ -2180,13 +2350,25 @@ public final class VesselLightEngine {
 
     /**
      * Reads the cached heightmap value for {@code (cx, cz, localX, localZ)} (from {@code store}
-     * if provided, otherwise from the internal heightmap cache), or returns
-     * {@link Integer#MIN_VALUE} when no heightmap has been computed yet.
+     * if it provides one, otherwise from {@code store}'s own identity-keyed internal heightmap
+     * cache), or returns {@link Integer#MIN_VALUE} when no heightmap has been computed yet.
+     *
+     * <p>When {@code store} is {@code null}, returns the value only if exactly one live store in
+     * the internal cache holds column {@code (cx, cz)}, or {@link Integer#MIN_VALUE} otherwise.
      */
     public synchronized int getHeightmapValue(SectionLightStore store, int cx, int cz, int localX, int localZ) {
         int[] hm = store != null ? store.getHeightmap(cx, cz) : null;
         if (hm == null || hm.length < COLUMN_AREA) {
-            hm = getInternalHeightmap(packChunkKey(cx, cz));
+            long key = packChunkKey(cx, cz);
+            if (store != null) {
+                StoreHeightmapEntry entry = findStoreEntry(store);
+                hm = entry != null ? entry.get(key) : null;
+                if (hmStoreCount == 0) {
+                    hmBuckets = null;
+                }
+            } else {
+                hm = getUniqueInternalHeightmap(key);
+            }
         }
         if (hm == null) {
             return Integer.MIN_VALUE;
@@ -2198,14 +2380,25 @@ public final class VesselLightEngine {
     // Lifecycle hooks
     // -------------------------------------------------------------------------
 
-    /** Evicts any internally cached heightmap for chunk column {@code (cx, cz)}. */
+    /** Evicts any internally cached heightmap for chunk column {@code (cx, cz)} across all stores. */
     public synchronized void onChunkUnload(int cx, int cz) {
-        removeInternalHeightmap(packChunkKey(cx, cz));
+        removeInternalHeightmapAll(packChunkKey(cx, cz));
     }
 
     /**
-     * Clears cached heightmaps, drops any transient section references, resets queue cursors, and
-     * shrinks oversized BFS queues back to {@link #DEFAULT_QUEUE_CAPACITY}.
+     * Evicts any internally cached heightmap for chunk column {@code (cx, cz)} belonging to
+     * {@code store} (matched by object identity). No-op when {@code store} is {@code null}.
+     */
+    public synchronized void onChunkUnload(SectionLightStore store, int cx, int cz) {
+        if (store == null) {
+            return;
+        }
+        removeInternalHeightmap(store, packChunkKey(cx, cz));
+    }
+
+    /**
+     * Clears cached heightmaps for all stores, drops any transient section references, resets queue
+     * cursors, and shrinks oversized BFS queues back to {@link #DEFAULT_QUEUE_CAPACITY}.
      */
     public synchronized void onWorldUnload() {
         clearWindowOnly();
@@ -2219,7 +2412,25 @@ public final class VesselLightEngine {
         if (decQueue.length > MAX_RETAINED_QUEUE_CAPACITY) {
             decQueue = new long[DEFAULT_QUEUE_CAPACITY];
         }
-        resetInternalHeightmaps(INITIAL_HM_CAP);
+        resetInternalHeightmaps();
+    }
+
+    /**
+     * Clears all internally cached heightmaps belonging to {@code store} (matched by object
+     * identity) without affecting other stores or BFS queue buffers. No-op when {@code store} is
+     * {@code null}.
+     */
+    public synchronized void onWorldUnload(SectionLightStore store) {
+        if (store == null) {
+            return;
+        }
+        StoreHeightmapEntry entry = findStoreEntry(store);
+        if (entry != null) {
+            unlinkStoreEntry(entry);
+        }
+        if (hmStoreCount == 0) {
+            hmBuckets = null;
+        }
     }
 
     /**
@@ -2234,7 +2445,7 @@ public final class VesselLightEngine {
         decTail = 0;
         incQueue = EMPTY_LONGS;
         decQueue = EMPTY_LONGS;
-        resetInternalHeightmaps(0);
+        resetInternalHeightmaps();
     }
 
     // -------------------------------------------------------------------------
@@ -3296,8 +3507,128 @@ public final class VesselLightEngine {
     }
 
     // -------------------------------------------------------------------------
-    // Primitive-keyed internal heightmap cache
+    // Store-identity-keyed internal heightmap cache (weak store references)
     // -------------------------------------------------------------------------
+
+    private static final class StoreHeightmapEntry extends WeakReference<SectionLightStore> {
+        final int identityHash;
+        long[] keys;
+        boolean[] occupied;
+        int[][] values;
+        int size;
+        boolean unlinked;
+        StoreHeightmapEntry next;
+
+        StoreHeightmapEntry(
+            SectionLightStore store,
+            int identityHash,
+            ReferenceQueue<SectionLightStore> queue,
+            StoreHeightmapEntry next
+        ) {
+            super(store, queue);
+            this.identityHash = identityHash;
+            this.keys = new long[INITIAL_HM_CAP];
+            this.occupied = new boolean[INITIAL_HM_CAP];
+            this.values = new int[INITIAL_HM_CAP][];
+            this.next = next;
+        }
+
+        int[] get(long key) {
+            if (size == 0 || keys == null || keys.length == 0) {
+                return null;
+            }
+            int mask = keys.length - 1;
+            int slot = mixChunkKey(key) & mask;
+            while (occupied[slot]) {
+                if (keys[slot] == key) {
+                    return values[slot];
+                }
+                slot = (slot + 1) & mask;
+            }
+            return null;
+        }
+
+        boolean put(long key, int[] val) {
+            if (keys == null || keys.length == 0) {
+                keys = new long[INITIAL_HM_CAP];
+                occupied = new boolean[INITIAL_HM_CAP];
+                values = new int[INITIAL_HM_CAP][];
+            } else if ((size + 1) * 8 > keys.length * 5) {
+                rehash(keys.length << 1);
+            }
+            int mask = keys.length - 1;
+            int slot = mixChunkKey(key) & mask;
+            while (occupied[slot]) {
+                if (keys[slot] == key) {
+                    values[slot] = val;
+                    return false;
+                }
+                slot = (slot + 1) & mask;
+            }
+            occupied[slot] = true;
+            keys[slot] = key;
+            values[slot] = val;
+            size++;
+            return true;
+        }
+
+        boolean remove(long key) {
+            if (size == 0 || keys == null || keys.length == 0) {
+                return false;
+            }
+            int mask = keys.length - 1;
+            int slot = mixChunkKey(key) & mask;
+            while (occupied[slot]) {
+                if (keys[slot] == key) {
+                    int hole = slot;
+                    int cur = (hole + 1) & mask;
+                    while (occupied[cur]) {
+                        int home = mixChunkKey(keys[cur]) & mask;
+                        if (((cur - hole) & mask) <= ((cur - home) & mask)) {
+                            keys[hole] = keys[cur];
+                            values[hole] = values[cur];
+                            hole = cur;
+                        }
+                        cur = (cur + 1) & mask;
+                    }
+                    occupied[hole] = false;
+                    values[hole] = null;
+                    size--;
+                    return true;
+                }
+                slot = (slot + 1) & mask;
+            }
+            return false;
+        }
+
+        private void rehash(int newCap) {
+            long[] oldKeys = keys;
+            boolean[] oldOcc = occupied;
+            int[][] oldVals = values;
+            keys = new long[newCap];
+            occupied = new boolean[newCap];
+            values = new int[newCap][];
+            int mask = newCap - 1;
+            for (int i = 0; i < oldKeys.length; i++) {
+                if (oldOcc[i]) {
+                    int slot = mixChunkKey(oldKeys[i]) & mask;
+                    while (occupied[slot]) {
+                        slot = (slot + 1) & mask;
+                    }
+                    occupied[slot] = true;
+                    keys[slot] = oldKeys[i];
+                    values[slot] = oldVals[i];
+                }
+            }
+        }
+
+        void releaseArrays() {
+            keys = null;
+            occupied = null;
+            values = null;
+            size = 0;
+        }
+    }
 
     private static long packChunkKey(int cx, int cz) {
         return (((long) cx) << 32) | ((long) cz & 0xFFFFFFFFL);
@@ -3310,116 +3641,261 @@ public final class VesselLightEngine {
         return (int) k;
     }
 
+    private static int mixIdentityHash(int h) {
+        h ^= h >>> 16;
+        h *= 0x7FEB352D;
+        h ^= h >>> 15;
+        return h;
+    }
+
     private int[] obtainHeightmap(SectionLightStore store, int cx, int cz, boolean create) {
         int[] ext = store.getHeightmap(cx, cz);
         if (ext != null && ext.length >= COLUMN_AREA) {
             return ext;
         }
         long key = packChunkKey(cx, cz);
-        int[] existing = getInternalHeightmap(key);
+        StoreHeightmapEntry entry = findStoreEntry(store);
+        int[] existing = entry != null ? entry.get(key) : null;
         if (existing != null || !create) {
+            if (hmStoreCount == 0) {
+                hmBuckets = null;
+            }
             return existing;
         }
+        if (entry == null) {
+            entry = createStoreEntry(store);
+        }
         int[] fresh = new int[COLUMN_AREA];
-        putInternalHeightmap(key, fresh);
+        if (entry.put(key, fresh)) {
+            hmSize++;
+        }
         return fresh;
     }
 
-    private int[] getInternalHeightmap(long key) {
-        if (hmSize == 0 || hmKeys.length == 0) {
+    private void expungeStaleStores() {
+        Reference<? extends SectionLightStore> ref;
+        while ((ref = hmRefQueue.poll()) != null) {
+            StoreHeightmapEntry stale = (StoreHeightmapEntry) ref;
+            if (!stale.unlinked) {
+                unlinkStoreEntry(stale);
+            }
+        }
+    }
+
+    private void pruneClearedStores() {
+        expungeStaleStores();
+        StoreHeightmapEntry[] buckets = hmBuckets;
+        if (buckets == null || hmStoreCount == 0) {
+            return;
+        }
+        for (int i = 0; i < buckets.length; i++) {
+            StoreHeightmapEntry prev = null;
+            StoreHeightmapEntry cur = buckets[i];
+            while (cur != null) {
+                StoreHeightmapEntry next = cur.next;
+                if (cur.get() == null) {
+                    retireStoreEntry(i, prev, cur);
+                } else {
+                    prev = cur;
+                }
+                cur = next;
+            }
+        }
+        if (hmStoreCount == 0) {
+            hmBuckets = null;
+        }
+    }
+
+    private StoreHeightmapEntry findStoreEntry(SectionLightStore store) {
+        expungeStaleStores();
+        StoreHeightmapEntry[] buckets = hmBuckets;
+        if (buckets == null || hmStoreCount == 0) {
             return null;
         }
-        int mask = hmKeys.length - 1;
-        int slot = mixChunkKey(key) & mask;
-        while (hmOccupied[slot]) {
-            if (hmKeys[slot] == key) {
-                return hmValues[slot];
+        int hash = mixIdentityHash(System.identityHashCode(store));
+        int bucket = hash & (buckets.length - 1);
+        StoreHeightmapEntry prev = null;
+        StoreHeightmapEntry cur = buckets[bucket];
+        while (cur != null) {
+            StoreHeightmapEntry next = cur.next;
+            SectionLightStore ref = cur.get();
+            if (ref == null) {
+                retireStoreEntry(bucket, prev, cur);
+            } else if (cur.identityHash == hash && ref == store) {
+                return cur;
+            } else {
+                prev = cur;
             }
-            slot = (slot + 1) & mask;
+            cur = next;
         }
         return null;
     }
 
-    private void putInternalHeightmap(long key, int[] val) {
-        if (hmKeys.length == 0) {
-            resetInternalHeightmaps(INITIAL_HM_CAP);
-        } else if ((hmSize + 1) * 8 > hmKeys.length * 5) {
-            rehashInternalHeightmaps(hmKeys.length << 1);
+    private StoreHeightmapEntry createStoreEntry(SectionLightStore store) {
+        if (hmBuckets == null) {
+            hmBuckets = new StoreHeightmapEntry[INITIAL_HM_STORE_BUCKETS];
+        } else if (hmBuckets.length < (1 << 30) && hmStoreCount * 4L >= hmBuckets.length * 3L) {
+            rehashStoreBuckets(hmBuckets.length << 1);
         }
-        int mask = hmKeys.length - 1;
-        int slot = mixChunkKey(key) & mask;
-        while (hmOccupied[slot]) {
-            if (hmKeys[slot] == key) {
-                hmValues[slot] = val;
-                return;
-            }
-            slot = (slot + 1) & mask;
-        }
-        hmOccupied[slot] = true;
-        hmKeys[slot] = key;
-        hmValues[slot] = val;
-        hmSize++;
+        int hash = mixIdentityHash(System.identityHashCode(store));
+        int bucket = hash & (hmBuckets.length - 1);
+        StoreHeightmapEntry created = new StoreHeightmapEntry(store, hash, hmRefQueue, hmBuckets[bucket]);
+        hmBuckets[bucket] = created;
+        hmStoreCount++;
+        return created;
     }
 
-    private void removeInternalHeightmap(long key) {
-        if (hmSize == 0 || hmKeys.length == 0) {
+    private int[] getUniqueInternalHeightmap(long key) {
+        pruneClearedStores();
+        StoreHeightmapEntry[] buckets = hmBuckets;
+        if (buckets == null || hmStoreCount == 0) {
+            return null;
+        }
+        int[] match = null;
+        for (int i = 0; i < buckets.length; i++) {
+            StoreHeightmapEntry cur = buckets[i];
+            while (cur != null) {
+                int[] hm = cur.get(key);
+                if (hm != null) {
+                    if (match != null) {
+                        return null;
+                    }
+                    match = hm;
+                }
+                cur = cur.next;
+            }
+        }
+        return match;
+    }
+
+    private void removeInternalHeightmap(SectionLightStore store, long key) {
+        StoreHeightmapEntry entry = findStoreEntry(store);
+        if (entry != null && entry.remove(key)) {
+            hmSize--;
+            if (entry.size == 0) {
+                unlinkStoreEntry(entry);
+            }
+        }
+        if (hmStoreCount == 0) {
+            hmBuckets = null;
+        }
+    }
+
+    private void removeInternalHeightmapAll(long key) {
+        expungeStaleStores();
+        StoreHeightmapEntry[] buckets = hmBuckets;
+        if (buckets == null || hmStoreCount == 0) {
             return;
         }
-        int mask = hmKeys.length - 1;
-        int slot = mixChunkKey(key) & mask;
-        while (hmOccupied[slot]) {
-            if (hmKeys[slot] == key) {
-                int hole = slot;
-                int cur = (hole + 1) & mask;
-                while (hmOccupied[cur]) {
-                    int home = mixChunkKey(hmKeys[cur]) & mask;
-                    if (((cur - hole) & mask) <= ((cur - home) & mask)) {
-                        hmKeys[hole] = hmKeys[cur];
-                        hmValues[hole] = hmValues[cur];
-                        hole = cur;
+        for (int i = 0; i < buckets.length; i++) {
+            StoreHeightmapEntry prev = null;
+            StoreHeightmapEntry cur = buckets[i];
+            while (cur != null) {
+                StoreHeightmapEntry next = cur.next;
+                if (cur.get() == null) {
+                    retireStoreEntry(i, prev, cur);
+                } else if (cur.remove(key)) {
+                    hmSize--;
+                    if (cur.size == 0) {
+                        retireStoreEntry(i, prev, cur);
+                    } else {
+                        prev = cur;
                     }
-                    cur = (cur + 1) & mask;
+                } else {
+                    prev = cur;
                 }
-                hmOccupied[hole] = false;
-                hmValues[hole] = null;
-                hmSize--;
-                return;
+                cur = next;
             }
-            slot = (slot + 1) & mask;
+        }
+        if (hmStoreCount == 0) {
+            hmBuckets = null;
         }
     }
 
-    private void rehashInternalHeightmaps(int newCap) {
-        long[] oldKeys = hmKeys;
-        boolean[] oldOcc = hmOccupied;
-        int[][] oldVals = hmValues;
-        hmKeys = new long[newCap];
-        hmOccupied = new boolean[newCap];
-        hmValues = new int[newCap][];
-        int mask = newCap - 1;
-        for (int i = 0; i < oldKeys.length; i++) {
-            if (oldOcc[i]) {
-                int slot = mixChunkKey(oldKeys[i]) & mask;
-                while (hmOccupied[slot]) {
-                    slot = (slot + 1) & mask;
+    private void unlinkStoreEntry(StoreHeightmapEntry target) {
+        if (target.unlinked) {
+            return;
+        }
+        StoreHeightmapEntry[] buckets = hmBuckets;
+        if (buckets != null) {
+            int bucket = target.identityHash & (buckets.length - 1);
+            StoreHeightmapEntry prev = null;
+            StoreHeightmapEntry cur = buckets[bucket];
+            while (cur != null) {
+                if (cur == target) {
+                    retireStoreEntry(bucket, prev, cur);
+                    return;
                 }
-                hmOccupied[slot] = true;
-                hmKeys[slot] = oldKeys[i];
-                hmValues[slot] = oldVals[i];
+                prev = cur;
+                cur = cur.next;
             }
         }
+        target.unlinked = true;
+        target.releaseArrays();
+        target.clear();
     }
 
-    private void resetInternalHeightmaps(int cap) {
-        if (cap == 0) {
-            hmKeys = EMPTY_LONGS;
-            hmOccupied = new boolean[0];
-            hmValues = new int[0][];
+    private void retireStoreEntry(int bucket, StoreHeightmapEntry prev, StoreHeightmapEntry cur) {
+        if (prev == null) {
+            hmBuckets[bucket] = cur.next;
         } else {
-            hmKeys = new long[cap];
-            hmOccupied = new boolean[cap];
-            hmValues = new int[cap][];
+            prev.next = cur.next;
         }
+        cur.next = null;
+        cur.unlinked = true;
+        hmSize -= cur.size;
+        hmStoreCount--;
+        cur.releaseArrays();
+        cur.clear();
+    }
+
+    private void rehashStoreBuckets(int newCap) {
+        StoreHeightmapEntry[] oldBuckets = hmBuckets;
+        StoreHeightmapEntry[] nextBuckets = new StoreHeightmapEntry[newCap];
+        int mask = newCap - 1;
+        for (int i = 0; i < oldBuckets.length; i++) {
+            StoreHeightmapEntry cur = oldBuckets[i];
+            while (cur != null) {
+                StoreHeightmapEntry next = cur.next;
+                if (cur.get() == null) {
+                    cur.next = null;
+                    cur.unlinked = true;
+                    hmSize -= cur.size;
+                    hmStoreCount--;
+                    cur.releaseArrays();
+                    cur.clear();
+                } else {
+                    int bucket = cur.identityHash & mask;
+                    cur.next = nextBuckets[bucket];
+                    nextBuckets[bucket] = cur;
+                }
+                cur = next;
+            }
+        }
+        hmBuckets = nextBuckets;
+    }
+
+    private void resetInternalHeightmaps() {
+        StoreHeightmapEntry[] buckets = hmBuckets;
+        if (buckets != null) {
+            for (int i = 0; i < buckets.length; i++) {
+                StoreHeightmapEntry cur = buckets[i];
+                while (cur != null) {
+                    StoreHeightmapEntry next = cur.next;
+                    cur.next = null;
+                    cur.unlinked = true;
+                    cur.releaseArrays();
+                    cur.clear();
+                    cur = next;
+                }
+                buckets[i] = null;
+            }
+            hmBuckets = null;
+        }
+        hmStoreCount = 0;
         hmSize = 0;
+        while (hmRefQueue.poll() != null) {
+            // Drain enqueued stale references.
+        }
     }
 }

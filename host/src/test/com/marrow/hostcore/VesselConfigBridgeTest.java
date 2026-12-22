@@ -52,6 +52,7 @@ public final class VesselConfigBridgeTest {
             testExactTelemetryJsonAndRfc8259();
             testAtomicSettingsSnapshotAndUnlockedCallbacks();
             testConcurrentConfigAndTelemetrySafety();
+            testServerAccelDisableGeneration();
         } finally {
             VesselConfigBridge.resetForTest();
             VesselPatchHooks.resetForTest();
@@ -1035,6 +1036,129 @@ public final class VesselConfigBridgeTest {
             boolean validInt = rawVal.matches("0|[1-9][0-9]*");
             check(validBool || validStr || validInt, "valid RFC 8259 scalar value: " + rawVal);
         }
+    }
+
+    private static void testServerAccelDisableGeneration() throws Exception {
+        reset();
+        checkEq(0L, VesselConfigBridge.serverAccelDisableGeneration(), "disable gen starts at 0");
+        check(!VesselConfigBridge.isServerAccelEnabled(), "server_accel starts false");
+
+        // Non-vessel and rejected updates never bump disable generation.
+        check(!VesselConfigBridge.applyConfig("other.server_accel", "false"), "non-vessel ignored");
+        check(!VesselConfigBridge.applyConfig(null, "false"), "null key ignored");
+        check(!VesselConfigBridge.applyConfig("vessel.server_accel", "bogus"), "invalid server_accel rejected");
+        check(!VesselConfigBridge.applyConfig("vessel.profile", "bogus"), "invalid profile rejected");
+        check(!VesselConfigBridge.applyConfig("vessel.unknown_key", "false"), "unknown vessel key rejected");
+        checkEq(0L, VesselConfigBridge.serverAccelDisableGeneration(), "rejected keys keep disable gen 0");
+
+        // Unrelated accepted keys do not bump while server_accel is false or true.
+        check(VesselConfigBridge.applyConfig("vessel.benchmark_mode", "true"), "benchmark on");
+        check(VesselConfigBridge.applyConfig("vessel.entity_cull", "true"), "entity_cull on");
+        check(VesselConfigBridge.applyConfig("vessel.profile", "safe"), "profile safe");
+        check(VesselConfigBridge.applyConfig("vessel.reset_counters", "true"), "reset counters");
+        checkEq(0L, VesselConfigBridge.serverAccelDisableGeneration(), "unrelated keys while false keep gen 0");
+
+        check(VesselConfigBridge.applyConfig("vessel.server_accel", "true"), "enable server_accel");
+        check(VesselConfigBridge.applyConfig("vessel.benchmark_mode", "false"), "benchmark off while enabled");
+        checkEq(0L, VesselConfigBridge.serverAccelDisableGeneration(), "enabling does not bump gen");
+
+        // Direct disable-then-reenable advances generation monotonically so callers cannot miss invalidation.
+        check(VesselConfigBridge.applyConfig("vessel.server_accel", "false"), "disable server_accel");
+        checkEq(1L, VesselConfigBridge.serverAccelDisableGeneration(), "true->false bumps gen to 1");
+        check(VesselConfigBridge.applyConfig("vessel.server_accel", "true"), "re-enable server_accel");
+        check(VesselConfigBridge.isServerAccelEnabled(), "server_accel re-enabled");
+        checkEq(1L, VesselConfigBridge.serverAccelDisableGeneration(), "re-enable preserves bumped gen 1");
+
+        // Explicit false commits while already false also increment generation.
+        check(VesselConfigBridge.applyConfig("vessel.server_accel", "false"), "disable again");
+        checkEq(2L, VesselConfigBridge.serverAccelDisableGeneration(), "second disable bumps gen to 2");
+        check(VesselConfigBridge.applyConfig("vessel.server_accel", "false"), "redundant explicit false");
+        checkEq(3L, VesselConfigBridge.serverAccelDisableGeneration(), "explicit false while false bumps gen to 3");
+
+        // profile=off disables server_accel and bumps generation both from true and false.
+        check(VesselConfigBridge.applyConfig("vessel.server_accel", "true"), "enable before profile off");
+        check(VesselConfigBridge.applyConfig("vessel.profile", "off"), "profile off from true");
+        checkEq(4L, VesselConfigBridge.serverAccelDisableGeneration(), "profile=off from true bumps gen to 4");
+        check(VesselConfigBridge.applyConfig("vessel.profile", "off"), "profile off from false");
+        checkEq(5L, VesselConfigBridge.serverAccelDisableGeneration(), "profile=off from false bumps gen to 5");
+
+        // System-property batches respect final committed server_accel state.
+        Properties perfOff = new Properties();
+        perfOff.setProperty("marrow.perf.enabled", "false");
+        check(VesselConfigBridge.applyProperties(perfOff, null) == 1, "perf.enabled=false applied");
+        checkEq(6L, VesselConfigBridge.serverAccelDisableGeneration(), "perf.enabled=false bumps gen to 6");
+
+        Properties overrideFalse = new Properties();
+        overrideFalse.setProperty("marrow.perf.enabled", "true");
+        overrideFalse.setProperty("vessel.server_accel", "false");
+        check(VesselConfigBridge.applyProperties(overrideFalse, null) == 2, "perf=true + server_accel=false applied");
+        check(!VesselConfigBridge.isServerAccelEnabled(), "override commits false");
+        checkEq(7L, VesselConfigBridge.serverAccelDisableGeneration(), "batch committing false bumps gen to 7");
+
+        Properties overrideTrue = new Properties();
+        overrideTrue.setProperty("vessel.profile", "off");
+        overrideTrue.setProperty("vessel.server_accel", "true");
+        check(VesselConfigBridge.applyProperties(overrideTrue, null) == 2, "profile=off + server_accel=true applied");
+        check(VesselConfigBridge.isServerAccelEnabled(), "override commits true");
+        checkEq(7L, VesselConfigBridge.serverAccelDisableGeneration(), "batch committing true keeps gen 7");
+
+        // resetForTest resets generation back to 0.
+        reset();
+        checkEq(0L, VesselConfigBridge.serverAccelDisableGeneration(), "resetForTest clears disable gen");
+
+        // Concurrent disable/enable writers yield exact monotonic generation count.
+        final int iterations = 250;
+        final CountDownLatch start = new CountDownLatch(1);
+        final AtomicInteger nonMonotonic = new AtomicInteger();
+        final AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
+        Thread[] threads = new Thread[5];
+        for (int t = 0; t < 4; t++) {
+            final boolean enable = (t & 1) == 0;
+            threads[t] = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        start.await();
+                        String val = enable ? "true" : "false";
+                        for (int i = 0; i < iterations; i++) {
+                            VesselConfigBridge.applyConfig("vessel.server_accel", val);
+                        }
+                    } catch (Throwable ex) {
+                        failure.compareAndSet(null, ex);
+                    }
+                }
+            }, "vcb-gen-writer-" + t);
+        }
+        threads[4] = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    start.await();
+                    long prev = 0L;
+                    for (int i = 0; i < iterations * 10; i++) {
+                        long cur = VesselConfigBridge.serverAccelDisableGeneration();
+                        if (cur < prev) {
+                            nonMonotonic.incrementAndGet();
+                        }
+                        prev = cur;
+                    }
+                } catch (Throwable ex) {
+                    failure.compareAndSet(null, ex);
+                }
+            }
+        }, "vcb-gen-reader");
+        for (int t = 0; t < threads.length; t++) {
+            threads[t].start();
+        }
+        start.countDown();
+        for (int t = 0; t < threads.length; t++) {
+            threads[t].join(10_000L);
+            check(!threads[t].isAlive(), "thread joined: " + threads[t].getName());
+        }
+        check(failure.get() == null, "no thread failure: " + failure.get());
+        checkEq(0, nonMonotonic.get(), "disable gen strictly monotonic across concurrent readers");
+        checkEq(2L * iterations, VesselConfigBridge.serverAccelDisableGeneration(),
+            "exact count of concurrent false commits recorded");
     }
 
     private static void check(boolean cond, String msg) {

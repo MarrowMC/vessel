@@ -10,6 +10,7 @@ import com.marrow.hostcore.VesselSimAccel.PropertyPairCache;
 import com.marrow.hostcore.VesselSimAccel.SectionTickFilter;
 import com.marrow.hostcore.VesselSimAccel.TickEntry;
 import java.io.ByteArrayOutputStream;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -290,10 +291,12 @@ public final class VesselLightSimTest {
         testBlockLightCrossSectionAndCrossChunk();
         testDataLayerAdapterBinding();
         testLevelLightEngineBridgeModernAndLegacy();
+        testLevelLightEngineBridgeFallbackAndRetention();
         testSkyLightOpenSkyUniformSkip();
         testSkyLightRoofPenumbraHoleAndPlug();
         testSkyLightLeavesSlabAndCrossChunk();
         testSkyLightExternalHeightmapAndLazyInference();
+        testSkyLightStoreIdentityHeightmapIsolation();
         testSkyLightDeferredUniformFillMaterialization();
         testLightThroughputSanity();
         testCollideAxisCubeAndBroadphase();
@@ -1021,6 +1024,169 @@ public final class VesselLightSimTest {
         checkEq(0, s2.getSkyLight(8, 10, 8), "lazy inference clears placed stone to 0");
         checkEq(14, s2.getSkyLight(8, 9, 8), "below single floating stone receives 14 from surrounding open sky");
         checkEq(15, s2.getSkyLight(8, 11, 8), "above single floating stone stays 15");
+    }
+
+    private static volatile Object gcKeepAlive;
+
+    private static WeakReference<TestLightStore> initEphemeralStore(VesselLightEngine engine) {
+        TestLightStore ephemeral = new TestLightStore(-1, 1, false);
+        ephemeral.loadChunk(0, 0);
+        ephemeral.setBlock(3, 9, 3, 0, 15, 0);
+        engine.initSkyLightColumn(ephemeral, 0, 0);
+        return new WeakReference<TestLightStore>(ephemeral);
+    }
+
+    private static boolean awaitCleared(WeakReference<?> ref) {
+        for (int i = 0; i < 60; i++) {
+            if (ref.get() == null) {
+                return true;
+            }
+            byte[] pressure = new byte[64 * 1024];
+            gcKeepAlive = pressure;
+            gcKeepAlive = null;
+            System.gc();
+            try {
+                Thread.sleep(15L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        return ref.get() == null;
+    }
+
+    private static void testSkyLightStoreIdentityHeightmapIsolation() {
+        VesselLightEngine engine = new VesselLightEngine(0, 0);
+
+        // Two distinct stores with null getHeightmap: roof at y=12 vs open sky at the same (0, 0).
+        TestLightStore roofStore = new TestLightStore(-1, 1, false);
+        roofStore.loadChunk(0, 0);
+        for (int x = 0; x < 16; x++) {
+            for (int z = 0; z < 16; z++) {
+                roofStore.setBlock(x, 12, z, 0, 15, 0);
+            }
+        }
+        TestLightStore openStore = new TestLightStore(-1, 1, false);
+        openStore.loadChunk(0, 0);
+
+        engine.initSkyLightColumn(roofStore, 0, 0);
+        checkEq(1, engine.cachedHeightmapCount(), "roof store caches 1 heightmap");
+        checkEq(12, engine.getHeightmapValue(roofStore, 0, 0, 8, 8), "roof store heightmap is 12");
+        checkEq(Integer.MIN_VALUE, engine.getHeightmapValue(openStore, 0, 0, 8, 8),
+            "uninitialized second store does not read first store heightmap");
+        checkEq(12, engine.getHeightmapValue(null, 0, 0, 8, 8),
+            "null store lookup returns unique live store heightmap");
+
+        engine.initSkyLightColumn(openStore, 0, 0);
+        checkEq(2, engine.cachedHeightmapCount(), "two distinct stores cache 2 isolated heightmaps");
+        checkEq(12, engine.getHeightmapValue(roofStore, 0, 0, 8, 8), "roof store heightmap stays 12");
+        checkEq(-1, engine.getHeightmapValue(openStore, 0, 0, 8, 8), "open store heightmap is open sentinel -1");
+        checkEq(0, roofStore.getSkyLight(8, 5, 8), "roof store stays dark under roof");
+        checkEq(15, openStore.getSkyLight(8, 5, 8), "open store stays full sky light");
+        checkEq(Integer.MIN_VALUE, engine.getHeightmapValue(null, 0, 0, 8, 8),
+            "null store lookup returns MIN_VALUE when ambiguous across stores");
+
+        // Lazy updateSkyLight on a third store at (0, 0) infers its own heightmap independently.
+        TestLightStore lazyStore = new TestLightStore(-1, 1, false);
+        lazyStore.loadChunk(0, 0);
+        lazyStore.setUniformLight(true, 0, -1, 0, 15);
+        lazyStore.setUniformLight(true, 0, 0, 0, 15);
+        lazyStore.setUniformLight(true, 0, 1, 0, 15);
+        lazyStore.setBlock(8, 6, 8, 0, 15, 0);
+        engine.updateSkyLight(lazyStore, 8, 6, 8);
+        checkEq(3, engine.cachedHeightmapCount(), "lazy third store caches its own heightmap");
+        checkEq(6, engine.getHeightmapValue(lazyStore, 0, 0, 8, 8), "lazy store inferred heightmap 6");
+        checkEq(12, engine.getHeightmapValue(roofStore, 0, 0, 8, 8), "roof store untouched by lazy third store");
+        checkEq(-1, engine.getHeightmapValue(openStore, 0, 0, 8, 8), "open store untouched by lazy third store");
+
+        // Store-scoped onChunkUnload evicts only the target store; null store is a no-op.
+        engine.onChunkUnload(null, 0, 0);
+        checkEq(3, engine.cachedHeightmapCount(), "onChunkUnload(null, cx, cz) is a no-op");
+        engine.onChunkUnload(lazyStore, 0, 0);
+        checkEq(2, engine.cachedHeightmapCount(), "onChunkUnload(lazyStore, 0, 0) evicted only lazy store");
+        checkEq(Integer.MIN_VALUE, engine.getHeightmapValue(lazyStore, 0, 0, 8, 8), "lazy store evicted");
+        checkEq(12, engine.getHeightmapValue(roofStore, 0, 0, 8, 8), "roof store preserved");
+        checkEq(-1, engine.getHeightmapValue(openStore, 0, 0, 8, 8), "open store preserved");
+
+        // Store-scoped onWorldUnload evicts all columns of one store while preserving siblings and queues.
+        openStore.loadChunk(1, 0);
+        engine.initSkyLightColumn(openStore, 1, 0);
+        checkEq(3, engine.cachedHeightmapCount(), "open store has 2 cached columns, roof store has 1");
+        engine.onWorldUnload(null);
+        checkEq(3, engine.cachedHeightmapCount(), "onWorldUnload(null) is a no-op");
+        engine.onWorldUnload(openStore);
+        checkEq(1, engine.cachedHeightmapCount(), "onWorldUnload(openStore) evicted all open store columns");
+        checkEq(Integer.MIN_VALUE, engine.getHeightmapValue(openStore, 0, 0, 8, 8), "open store (0,0) cleared");
+        checkEq(Integer.MIN_VALUE, engine.getHeightmapValue(openStore, 1, 0, 8, 8), "open store (1,0) cleared");
+        checkEq(12, engine.getHeightmapValue(roofStore, 0, 0, 8, 8), "roof store preserved after openStore world unload");
+
+        // Legacy 2-arg onChunkUnload evicts (0, 0) across all tracked stores.
+        engine.initSkyLightColumn(openStore, 0, 0);
+        checkEq(2, engine.cachedHeightmapCount(), "both stores cached at (0,0)");
+        engine.onChunkUnload(0, 0);
+        checkEq(0, engine.cachedHeightmapCount(), "2-arg onChunkUnload evicts (0,0) from all stores");
+
+        // Strict object identity: two stores returning equals()==true and hashCode()==0 never collide.
+        final class CollidingStore implements SectionLightStore {
+            private final TestLightStore delegate;
+            CollidingStore(TestLightStore delegate) { this.delegate = delegate; }
+            @Override public boolean equals(Object o) { return o instanceof CollidingStore; }
+            @Override public int hashCode() { return 0; }
+            @Override public byte[] getLightArray(boolean isSky, int sx, int sy, int sz) {
+                return delegate.getLightArray(isSky, sx, sy, sz);
+            }
+            @Override public int getUniformLight(boolean isSky, int sx, int sy, int sz) {
+                return delegate.getUniformLight(isSky, sx, sy, sz);
+            }
+            @Override public byte[] getOrCreateLightArray(boolean isSky, int sx, int sy, int sz, int fillLevel) {
+                return delegate.getOrCreateLightArray(isSky, sx, sy, sz, fillLevel);
+            }
+            @Override public void setUniformLight(boolean isSky, int sx, int sy, int sz, int level) {
+                delegate.setUniformLight(isSky, sx, sy, sz, level);
+            }
+            @Override public boolean isSectionEmpty(int sx, int sy, int sz) {
+                return delegate.isSectionEmpty(sx, sy, sz);
+            }
+            @Override public int getBlockEmission(int wx, int wy, int wz) {
+                return delegate.getBlockEmission(wx, wy, wz);
+            }
+            @Override public int getBlockOpacity(int wx, int wy, int wz) {
+                return delegate.getBlockOpacity(wx, wy, wz);
+            }
+        }
+        CollidingStore eqRoof = new CollidingStore(roofStore);
+        CollidingStore eqOpen = new CollidingStore(openStore);
+        check(eqRoof.equals(eqOpen) && eqRoof.hashCode() == eqOpen.hashCode(), "colliding stores are equal");
+        engine.initSkyLightColumn(eqRoof, 0, 0);
+        engine.initSkyLightColumn(eqOpen, 0, 0);
+        checkEq(12, engine.getHeightmapValue(eqRoof, 0, 0, 8, 8), "colliding roof store isolated by identity");
+        checkEq(-1, engine.getHeightmapValue(eqOpen, 0, 0, 8, 8), "colliding open store isolated by identity");
+        engine.onWorldUnload();
+        checkEq(0, engine.cachedHeightmapCount(), "0-arg onWorldUnload clears all stores");
+
+        // Rehash across many stores (> initial bucket count) preserves every store's heightmap.
+        TestLightStore[] many = new TestLightStore[16];
+        for (int i = 0; i < many.length; i++) {
+            many[i] = new TestLightStore(-1, 1, false);
+            many[i].loadChunk(0, 0);
+            many[i].setBlock(4, i, 4, 0, 15, 0);
+            engine.initSkyLightColumn(many[i], 0, 0);
+        }
+        checkEq(16, engine.cachedHeightmapCount(), "16 distinct stores cached after bucket rehash");
+        for (int i = 0; i < many.length; i++) {
+            checkEq(i, engine.getHeightmapValue(many[i], 0, 0, 4, 4), "store " + i + " kept height " + i);
+        }
+        engine.onShutdown();
+        checkEq(0, engine.cachedHeightmapCount(), "onShutdown clears all stores");
+
+        // WeakReference retention check: unreachable stores are collected and expunged.
+        WeakReference<TestLightStore> ephemeralRef = initEphemeralStore(engine);
+        checkEq(1, engine.cachedHeightmapCount(), "ephemeral store initially cached");
+        boolean cleared = awaitCleared(ephemeralRef);
+        check(cleared, "unreachable SectionLightStore is not retained by heightmap cache");
+        if (cleared) {
+            checkEq(0, engine.cachedHeightmapCount(), "GC'd store heightmap expunged from count");
+        }
     }
 
     private static void testSkyLightDeferredUniformFillMaterialization() {
@@ -2048,9 +2214,11 @@ public final class VesselLightSimTest {
     public static final class FakeLevelLightEngine {
         final FakeLayerListener sky = new FakeLayerListener();
         final FakeLayerListener block = new FakeLayerListener();
+        final List<String> checkedCoords = new ArrayList<String>();
         int vanillaRunCalls;
         int vanillaCheckCalls;
         int vanillaRunReturn = 7;
+        int failCheckAfter = -1;
 
         public int runUpdates() {
             vanillaRunCalls++;
@@ -2059,7 +2227,11 @@ public final class VesselLightSimTest {
 
         public void markBlock(FakeBlockPos pos) {
             if (pos != null) {
+                if (failCheckAfter >= 0 && vanillaCheckCalls >= failCheckAfter) {
+                    throw new IllegalStateException("injected vanilla check error");
+                }
                 vanillaCheckCalls++;
+                checkedCoords.add(pos.gx() + "," + pos.gy() + "," + pos.gz());
             }
         }
 
@@ -2158,6 +2330,7 @@ public final class VesselLightSimTest {
         bridge.setEngine(engine);
         checkEq(-1, bridge.runLightUpdates(fakeLle), "runLightUpdates without store returns -1");
         check(!bridge.checkBlock(fakeLle, pos), "checkBlock without store fails open");
+        checkEq(-1, bridge.runLightUpdates(fakeLle), "runLightUpdates drains pre-attach vanilla fallback");
 
         // Populate section (0, 4, 0) block & sky layers as homogenous DataLayers.
         long secKey = VesselSimAccel.packSectionKey(0, 4, 0);
@@ -2222,16 +2395,27 @@ public final class VesselLightSimTest {
         checkEq(0, bridge.readNibble(fakeLle, false, 2, 65, 4), "clamped to 0");
         checkEq(11, bridge.readNibble(fakeLle, false, 3, 65, 4), "sibling nibble unaffected by clamp");
 
-        // Pending capacity bound (maxPending=4) and budget draining.
+        // Budget draining up to pending capacity bound (maxPending=4).
         check(bridge.checkBlock(fakeLle, 1, 64, 1), "queue 1/4");
         check(bridge.checkBlock(fakeLle, 2, 64, 1), "queue 2/4");
         check(bridge.checkBlock(fakeLle, 3, 64, 1), "queue 3/4");
         check(bridge.checkBlock(fakeLle, 4, 64, 1), "queue 4/4");
-        check(!bridge.checkBlock(fakeLle, 5, 64, 1), "queue 5/4 fails open when full");
-        checkEq(4, bridge.pendingCount(), "pendingCount capped at 4");
+        checkEq(4, bridge.pendingCount(), "pendingCount at capacity 4");
         checkEq(2, bridge.runLightUpdates(fakeLle, 2), "budget 2 drains 2");
         checkEq(2, bridge.pendingCount(), "pendingCount 2 remaining");
         checkEq(2, bridge.runLightUpdates(fakeLle, 10), "remaining 2 drained");
+
+        // Overflow hands off queued batch to vanilla and signals -1 so vanilla drains all items.
+        int checksBeforeOverflow = fakeLle.vanillaCheckCalls;
+        check(bridge.checkBlock(fakeLle, 1, 64, 1), "overflow queue 1/4");
+        check(bridge.checkBlock(fakeLle, 2, 64, 1), "overflow queue 2/4");
+        check(bridge.checkBlock(fakeLle, 3, 64, 1), "overflow queue 3/4");
+        check(bridge.checkBlock(fakeLle, 4, 64, 1), "overflow queue 4/4");
+        check(!bridge.checkBlock(fakeLle, 5, 64, 1), "queue 5/4 fails open when full");
+        checkEq(0, bridge.pendingCount(), "overflow handed off queued batch to vanilla");
+        checkEq(checksBeforeOverflow + 4, fakeLle.vanillaCheckCalls, "all 4 queued positions forwarded");
+        checkEq(-1, bridge.runLightUpdates(fakeLle, 10), "runLightUpdates signals -1 after overflow");
+        checkEq(0, bridge.runLightUpdates(fakeLle, 10), "subsequent empty runLightUpdates returns 0");
 
         // Mismatched instance fails open.
         check(!bridge.checkBlock("not-a-light-engine", pos), "wrong lle class checkBlock fails open");
@@ -2241,14 +2425,18 @@ public final class VesselLightSimTest {
         // Direct vanilla handle invocations.
         checkEq(7, bridge.invokeVanillaRunLightUpdates(fakeLle), "invokeVanillaRunLightUpdates delegates");
         checkEq(1, fakeLle.vanillaRunCalls, "vanilla run called once");
+        int checksBeforeDirect = fakeLle.vanillaCheckCalls;
         check(bridge.invokeVanillaCheckBlock(fakeLle, pos), "invokeVanillaCheckBlock(Object) delegates");
         check(bridge.invokeVanillaCheckBlock(fakeLle, 1, 2, 3), "invokeVanillaCheckBlock(int) delegates");
-        checkEq(2, fakeLle.vanillaCheckCalls, "vanilla check called twice");
+        checkEq(checksBeforeDirect + 2, fakeLle.vanillaCheckCalls, "vanilla check called twice");
 
-        // Throwing store records error and returns -1 fail-open.
+        // Throwing store records error, hands off failed coordinate to vanilla, and returns -1.
+        int checksBeforeThrow = fakeLle.vanillaCheckCalls;
         throwOnRead[0] = true;
         check(bridge.checkBlock(fakeLle, 8, 64, 8), "queue before throwing store");
         checkEq(-1, bridge.runLightUpdates(fakeLle), "throwing store fails open with -1");
+        checkEq(0, bridge.pendingCount(), "failed coordinate handed off to vanilla");
+        checkEq(checksBeforeThrow + 1, fakeLle.vanillaCheckCalls, "failed coordinate forwarded once");
         check(bridge.errorCount() >= 1L && bridge.lastError() != null, "store error recorded");
         throwOnRead[0] = false;
 
@@ -2285,6 +2473,181 @@ public final class VesselLightSimTest {
         checkEq(12, b17.readLayerNibble(nib, 4, 5, 6), "1.7.10 readLayerNibble even=12");
         checkEq(3, b17.readLayerNibble(nib, 5, 5, 6), "1.7.10 readLayerNibble odd=3");
         b17.close();
+    }
+
+    private static void testLevelLightEngineBridgeFallbackAndRetention() {
+        ClassLoader cl = VesselLightSimTest.class.getClassLoader();
+        String nLle = FakeLevelLightEngine.class.getName().replace('.', '/');
+        String nBp = FakeBlockPos.class.getName().replace('.', '/');
+        String nDl = FakeDataLayer.class.getName().replace('.', '/');
+        String cLle = VesselLightEngine.LevelLightEngineBridge.CLS_LEVEL_LIGHT_ENGINE;
+        String cBp = VesselLightEngine.LevelLightEngineBridge.CLS_BLOCK_POS;
+        String cDl = DataLayerAdapter.CLS_DATA_LAYER;
+
+        SymbolTable withCtor = buildSyntheticSymbolTable(SymbolTable.MC_1_21_1, new String[][]{
+            {"C\t" + cLle, nLle, ""},
+            {"C\t" + cBp, nBp, ""},
+            {"C\t" + cDl, nDl, ""},
+            {"M\t" + cLle + "\trunLightUpdates\t()I", "runUpdates", "()I"},
+            {"M\t" + cLle + "\tcheckBlock\t(L" + cBp + ";)V", "markBlock", "(L" + nBp + ";)V"},
+            {"M\t" + cBp + "\t<init>\t(III)V", "<init>", "(III)V"},
+            {"M\t" + cBp + "\tgetX\t()I", "gx", "()I"},
+            {"M\t" + cBp + "\tgetY\t()I", "gy", "()I"},
+            {"M\t" + cBp + "\tgetZ\t()I", "gz", "()I"},
+            {"F\t" + cDl + "\tdata", "data", "[B"},
+        });
+        SymbolTable withoutCtor = buildSyntheticSymbolTable(SymbolTable.MC_1_21_1, new String[][]{
+            {"C\t" + cLle, nLle, ""},
+            {"C\t" + cDl, nDl, ""},
+            {"M\t" + cLle + "\trunLightUpdates\t()I", "runUpdates", "()I"},
+            {"M\t" + cLle + "\tcheckBlock\t(L" + cBp + ";)V", "markBlock", "(L" + nBp + ";)V"},
+            {"F\t" + cDl + "\tdata", "data", "[B"},
+        });
+
+        final class ToggleStore implements SectionLightStore {
+            final TestLightStore delegate = new TestLightStore(-1, 5, false);
+            int failAtX = Integer.MIN_VALUE;
+            boolean failAll;
+            ToggleStore() { delegate.loadChunk(0, 0); }
+            @Override public byte[] getLightArray(boolean isSky, int sx, int sy, int sz) {
+                return delegate.getLightArray(isSky, sx, sy, sz);
+            }
+            @Override public int getUniformLight(boolean isSky, int sx, int sy, int sz) {
+                return delegate.getUniformLight(isSky, sx, sy, sz);
+            }
+            @Override public byte[] getOrCreateLightArray(boolean isSky, int sx, int sy, int sz, int fillLevel) {
+                return delegate.getOrCreateLightArray(isSky, sx, sy, sz, fillLevel);
+            }
+            @Override public void setUniformLight(boolean isSky, int sx, int sy, int sz, int level) {
+                delegate.setUniformLight(isSky, sx, sy, sz, level);
+            }
+            @Override public boolean isSectionEmpty(int sx, int sy, int sz) {
+                return delegate.isSectionEmpty(sx, sy, sz);
+            }
+            @Override public int getBlockEmission(int wx, int wy, int wz) {
+                if (failAll || wx == failAtX) {
+                    throw new IllegalStateException("injected failure at x=" + wx);
+                }
+                return delegate.getBlockEmission(wx, wy, wz);
+            }
+            @Override public int getBlockOpacity(int wx, int wy, int wz) {
+                return delegate.getBlockOpacity(wx, wy, wz);
+            }
+        }
+
+        // 1. maxPending=1 overflow hands off A to vanilla, keeps C in fallback order, and signals -1.
+        VesselLightEngine engine = new VesselLightEngine(0, 4);
+        ToggleStore store = new ToggleStore();
+        FakeLevelLightEngine lle = new FakeLevelLightEngine();
+        VesselLightEngine.LevelLightEngineBridge b1 =
+            VesselLightEngine.LevelLightEngineBridge.bind(withCtor, cl, 1, null);
+        b1.setSkyLightEnabled(false);
+        b1.attach(engine, store);
+        check(b1.checkBlock(lle, 1, 64, 1), "maxPending=1 accepts A");
+        check(!b1.checkBlock(lle, 2, 64, 1), "maxPending=1 fails open on B");
+        lle.markBlock(new FakeBlockPos(2, 64, 1));
+        check(!b1.checkBlock(lle, 3, 64, 1), "C stays in vanilla fallback until drain");
+        lle.markBlock(new FakeBlockPos(3, 64, 1));
+        checkEq(0, b1.pendingCount(), "A was handed off to vanilla on overflow");
+        checkEq(3, lle.checkedCoords.size(), "vanilla received A, B, C");
+        check("1,64,1".equals(lle.checkedCoords.get(0))
+            && "2,64,1".equals(lle.checkedCoords.get(1))
+            && "3,64,1".equals(lle.checkedCoords.get(2)),
+            "vanilla received A, B, C in FIFO order: " + lle.checkedCoords);
+        checkEq(-1, b1.runLightUpdates(lle), "runLightUpdates returns -1 so vanilla drains A, B, C");
+        lle.runUpdates();
+        checkEq(0, b1.runLightUpdates(lle), "next runLightUpdates returns 0 once vanilla drained");
+        check(b1.checkBlock(lle, 4, 64, 1), "bridge accepts D again after vanilla drain");
+        checkEq(1, b1.runLightUpdates(lle), "bridge drains D cleanly");
+
+        // 2. Overflow when BlockPos ctor is missing retains A, drains A, then still returns -1 for B.
+        FakeLevelLightEngine lleNoCtor = new FakeLevelLightEngine();
+        VesselLightEngine.LevelLightEngineBridge bNoCtor =
+            VesselLightEngine.LevelLightEngineBridge.bind(withoutCtor, cl, 1, null);
+        bNoCtor.setSkyLightEnabled(false);
+        bNoCtor.attach(engine, store);
+        check(bNoCtor.checkBlock(lleNoCtor, 1, 64, 1), "no-ctor accepts A");
+        check(!bNoCtor.checkBlock(lleNoCtor, 2, 64, 1), "no-ctor fails open on B");
+        lleNoCtor.markBlock(new FakeBlockPos(2, 64, 1));
+        checkEq(1, bNoCtor.pendingCount(), "A retained in bridge when BlockPos ctor absent");
+        long handledBefore = bNoCtor.handledUpdates();
+        checkEq(-1, bNoCtor.runLightUpdates(lleNoCtor), "drains A then returns -1 so vanilla drains B");
+        checkEq(handledBefore + 1L, bNoCtor.handledUpdates(), "A was processed by bridge before -1");
+        checkEq(0, bNoCtor.pendingCount(), "A removed after processing");
+        checkEq(0, bNoCtor.runLightUpdates(lleNoCtor), "subsequent drain returns 0");
+
+        // 3. Throwing store on A forwards both A and B to vanilla without losing either.
+        FakeLevelLightEngine lleThrow = new FakeLevelLightEngine();
+        VesselLightEngine.LevelLightEngineBridge bThrow =
+            VesselLightEngine.LevelLightEngineBridge.bind(withCtor, cl, 4, null);
+        bThrow.setSkyLightEnabled(false);
+        bThrow.attach(engine, store);
+        store.failAll = true;
+        check(bThrow.checkBlock(lleThrow, 1, 64, 1), "queue A before throw");
+        check(bThrow.checkBlock(lleThrow, 2, 64, 1), "queue B before throw");
+        checkEq(-1, bThrow.runLightUpdates(lleThrow), "throw on A returns -1");
+        checkEq(0, bThrow.pendingCount(), "both A and B handed off to vanilla");
+        checkEq(2, lleThrow.checkedCoords.size(), "vanilla received both A and B");
+        check("1,64,1".equals(lleThrow.checkedCoords.get(0))
+            && "2,64,1".equals(lleThrow.checkedCoords.get(1)),
+            "vanilla received A then B on store throw");
+        store.failAll = false;
+
+        // 4. Throwing store on B after A succeeds commits A and forwards only B.
+        lleThrow.checkedCoords.clear();
+        lleThrow.vanillaCheckCalls = 0;
+        store.failAtX = 10;
+        long beforePartial = bThrow.handledUpdates();
+        check(bThrow.checkBlock(lleThrow, 1, 64, 1), "queue A (succeeds)");
+        check(bThrow.checkBlock(lleThrow, 10, 64, 1), "queue B (throws)");
+        checkEq(-1, bThrow.runLightUpdates(lleThrow), "throw on B returns -1");
+        checkEq(beforePartial + 1L, bThrow.handledUpdates(), "A counted as handled");
+        checkEq(0, bThrow.pendingCount(), "B handed off to vanilla");
+        checkEq(1, lleThrow.checkedCoords.size(), "only B forwarded to vanilla");
+        check("10,64,1".equals(lleThrow.checkedCoords.get(0)), "forwarded coordinate is B");
+        store.failAtX = Integer.MIN_VALUE;
+
+        // 5. Throwing store when vanilla handoff cannot construct BlockPos retains A and B for retry.
+        VesselLightEngine.LevelLightEngineBridge bRetain =
+            VesselLightEngine.LevelLightEngineBridge.bind(withoutCtor, cl, 4, null);
+        bRetain.setSkyLightEnabled(false);
+        bRetain.attach(engine, store);
+        store.failAll = true;
+        check(bRetain.checkBlock(lleNoCtor, 1, 64, 1), "retain queue A");
+        check(bRetain.checkBlock(lleNoCtor, 2, 64, 1), "retain queue B");
+        checkEq(-1, bRetain.runLightUpdates(lleNoCtor), "throw returns -1");
+        checkEq(2, bRetain.pendingCount(), "A and B retained when handoff unavailable");
+        store.failAll = false;
+        checkEq(2, bRetain.runLightUpdates(lleNoCtor), "retained A and B processed after recovery");
+        checkEq(0, bRetain.pendingCount(), "queue empty after retry");
+
+        // 6. Partial vanilla handoff failure hands off A and retains B for retry.
+        FakeLevelLightEngine llePartialFail = new FakeLevelLightEngine();
+        llePartialFail.failCheckAfter = 1;
+        store.failAll = true;
+        check(bThrow.checkBlock(llePartialFail, 1, 64, 1), "partial-handoff queue A");
+        check(bThrow.checkBlock(llePartialFail, 2, 64, 1), "partial-handoff queue B");
+        checkEq(-1, bThrow.runLightUpdates(llePartialFail), "partial-handoff returns -1");
+        checkEq(1, llePartialFail.checkedCoords.size(), "A handed off before vanilla threw");
+        check("1,64,1".equals(llePartialFail.checkedCoords.get(0)), "first handed-off coord is A");
+        checkEq(1, bThrow.pendingCount(), "B retained after vanilla checkBlock failed");
+        store.failAll = false;
+        llePartialFail.failCheckAfter = -1;
+        checkEq(1, bThrow.runLightUpdates(llePartialFail), "retained B drained after recovery");
+        checkEq(0, bThrow.pendingCount(), "queue empty after B drained");
+
+        // 7. Fail-open while disabled is not stranded after re-enable.
+        bThrow.setEnabled(false);
+        check(!bThrow.checkBlock(lleThrow, 5, 64, 5), "disabled checkBlock fails open");
+        lleThrow.markBlock(new FakeBlockPos(5, 64, 5));
+        bThrow.setEnabled(true);
+        checkEq(-1, bThrow.runLightUpdates(lleThrow), "re-enabled runLightUpdates returns -1 for disabled check");
+        checkEq(0, bThrow.runLightUpdates(lleThrow), "next runLightUpdates returns 0");
+
+        b1.close();
+        bNoCtor.close();
+        bThrow.close();
+        bRetain.close();
     }
 
     // -------------------------------------------------------------------------
