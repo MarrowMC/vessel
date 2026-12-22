@@ -122,8 +122,8 @@ priv fn budget_all_micro_checks(mut st: BadOptState, cfg: BadOptConfig) -> u32 {
 
 @budget(max_heap_allocs: 0)
 priv fn budget_sdk_hooks(mut st: BadOptState, cfg: BadOptConfig) needs { marrow.Host, marrow.World } {
-    on_client_tick(mut st)
-    on_frame_begin(mut st, cfg)
+    on_client_tick_v1(mut st)
+    on_frame_begin_v1(mut st, cfg)
 }
 
 // ---------------------------------------------------------------------------
@@ -251,7 +251,7 @@ test "badopt_mod_incompatibilities" {
     assert kept.enable_lightmap_caching && kept.enable_sky_color_caching
     assert kept.enable_entity_renderer_caching && kept.enable_remove_redundant_fov_calculations
 
-    let reloaded: BadOptConfig = on_config_reload("enable_toast_optimizations = false", mods_a)
+    let reloaded: BadOptConfig = on_config_reload_bcfg("enable_toast_optimizations = false", mods_a)
     assert !reloaded.enable_toast_optimizations && !reloaded.enable_lightmap_caching
 }
 
@@ -579,7 +579,7 @@ test "badopt_zero_alloc_hot_paths_and_simhost" {
     })
     provide { marrow.SimHost(sim) } {
         budget_sdk_hooks(mut st_sim, cfg)
-        on_frame_begin(mut st_sim, cfg)
+        on_frame_begin_v1(mut st_sim, cfg)
     }
     assert st_sim.client_tick == 1i64
     assert st_sim.sky_angle.initialized && st_sim.sky_angle.last_day_time == 6000i64

@@ -1,0 +1,45 @@
+namespace perf_startup
+
+test "perf_startup_hooks_v2_zero_arg_under_sim_host_v2" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let (init_ok, reloads, shut_ok): (bool, u64, bool) = provide { marrow.SimHostV2(sim) } {
+        (on_init(), on_config_reload(), on_shutdown())
+    }
+    assert init_ok
+    assert reloads == 1u64
+    assert shut_ok
+}
+
+test "perf_startup_hooks_v2_holder_persists_state_and_probes_assets" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let hash: u64 = std.hash.xxh64("perf_startup:manifest.json", 0u64)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.assets.insert(hash, [123u8, 125u8])
+    })
+
+    let h: PerfStartupV2Holder = PerfStartupV2Holder.new()
+    let peer: PerfStartupV2Holder = h.share()
+    defer peer.release()
+    defer h.release()
+
+    provide { marrow.SimHostV2(sim) } {
+        assert h.on_init()
+        assert peer.on_config_reload() == 1u64
+        assert h.on_config_reload() == 2u64
+    }
+
+    let snap: PerfStartupV2Snapshot = peer.snapshot()
+    assert snap.initialized
+    assert snap.mc_code == 12101u32
+    assert snap.manifest_present
+    assert snap.manifest_interned
+    assert snap.reload_count == 2u64
+
+    assert provide { marrow.SimHostV2(sim) } { h.on_shutdown() }
+    assert !h.snapshot().initialized
+}

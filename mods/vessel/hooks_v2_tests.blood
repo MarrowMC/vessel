@@ -1,0 +1,62 @@
+namespace vessel
+
+test "vessel_hooks_v2_zero_arg_under_sim_host_v2" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let (init_ok, enabled, shut_ok): (bool, u32, bool) = provide { marrow.SimHostV2(sim) } {
+        (on_init(), on_config_reload(), on_shutdown())
+    }
+    assert init_ok
+    assert enabled == VesselConfig.default().enabled_count()
+    assert shut_ok
+}
+
+test "vessel_hooks_v2_holder_persists_state_across_calls" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.frame = 8u64
+        s.mods.push(marrow.ModInfo {
+            slot: 0u32,
+            caps_mask: 1u64,
+            hooks_mask: 1u64,
+            traps: 0u32,
+            enabled: true,
+            last_us: 10u32,
+        })
+        s.mods.push(marrow.ModInfo {
+            slot: 1u32,
+            caps_mask: 0u64,
+            hooks_mask: 1u64,
+            traps: 0u32,
+            enabled: true,
+            last_us: 5u32,
+        })
+    })
+
+    let h: VesselV2Holder = VesselV2Holder.new()
+    let peer: VesselV2Holder = h.share()
+    defer peer.release()
+    defer h.release()
+
+    provide { marrow.SimHostV2(sim) } {
+        assert h.on_init()
+        let enabled: u32 = peer.on_config_reload()
+        assert enabled == VesselConfig.default().enabled_count()
+    }
+
+    let snap: VesselV2Snapshot = h.snapshot()
+    assert snap.initialized
+    assert snap.mc_code == 12101u32
+    assert snap.loaded_mod_count == 2u32
+    assert snap.reload_count == 1u64
+    assert snap.active_modules_mask != 0u64
+
+    assert provide { marrow.SimHostV2(sim) } { h.on_shutdown() }
+    let end: VesselV2Snapshot = peer.snapshot()
+    assert !end.initialized
+    assert end.active_modules_mask == 0u64
+}

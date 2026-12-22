@@ -1,0 +1,73 @@
+namespace dynamicfps
+
+test "dynamicfps_hooks_v2_zero_arg_under_sim_host_v2" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.time_ns = 1_000_000u64
+    })
+
+    let (init_ok, fps, render, idle_in, reload_fps, shut_ok): (bool, u32, bool, bool, u32, bool) = provide { marrow.SimHostV2(sim) } {
+        let a: bool = on_init()
+        let b: u32 = on_client_tick()
+        let c: bool = on_frame_begin()
+        let d: bool = on_input()
+        let e: u32 = on_config_reload()
+        let f: bool = on_shutdown()
+        (a, b, c, d, e, f)
+    }
+    assert init_ok
+    assert fps == NO_FRAME_RATE_LIMIT
+    assert render
+    assert !idle_in
+    assert reload_fps == NO_FRAME_RATE_LIMIT
+    assert shut_ok
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mouse_buttons = 1u32
+    })
+    let active_in: bool = provide { marrow.SimHostV2(sim) } { on_input() }
+    assert active_in
+}
+
+test "dynamicfps_hooks_v2_holder_persists_state_across_calls" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let h: DynamicFpsV2Holder = DynamicFpsV2Holder.new()
+    let peer: DynamicFpsV2Holder = h.share()
+    defer peer.release()
+    defer h.release()
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.time_ns = 5_000_000u64
+        s.pointer_x = 10.0f32
+        s.pointer_y = 20.0f32
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert h.on_init()
+        assert h.on_frame_begin()
+        assert !h.on_input()
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.pointer_x = 42.0f32
+        s.time_ns = 10_000_000u64
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert peer.on_input()
+        let _ = peer.on_client_tick()
+        let _ = h.on_config_reload()
+    }
+
+    let snap: DynamicFpsV2Snapshot = h.snapshot()
+    assert snap.initialized
+    assert snap.frames_rendered == 1u64
+    assert snap.activity_events == 1u64
+    assert snap.reloads == 1u64
+
+    assert provide { marrow.SimHostV2(sim) } { h.on_shutdown() }
+    assert !peer.snapshot().initialized
+}

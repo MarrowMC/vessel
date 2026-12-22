@@ -1,0 +1,224 @@
+namespace vessel
+
+// SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `vessel`.
+//
+// `mods/vessel/marrow.blood` is an umbrella `Pack` declaring `caps: []` and
+// `hooks: []` across its 10 sibling modules. This file provides `VesselState`,
+// `VesselV2Holder`, and 0-arg `on_init()` / `on_shutdown()` / `on_config_reload()`
+// entrypoints scoped strictly to `marrow.Core`.
+//
+// Blood 0.0.12 has no module-scoped mutable globals (`static`, top-level `let`,
+// and `OnceLock` do not exist). `VesselV2Holder` persists `VesselState` across
+// calls for host drivers and `marrow.SimHostV2` tests.
+
+priv const V2_MAX_MOD_SLOTS_SCAN: u32 = 64u32
+
+priv fn count_enabled_mods() -> u32 needs { marrow.Core } {
+    let count: u32 = 0u32
+    let slot: u32 = 0u32
+    while slot < V2_MAX_MOD_SLOTS_SCAN {
+        let info: marrow.ModInfo = marrow.Core.mod_meta(slot)
+        if info.enabled {
+            count += 1u32
+        }
+        slot += 1u32
+    }
+    count
+}
+
+/// Owned runtime state for the Vessel umbrella performance suite.
+pub struct VesselState {
+    /// Active normalized high-level Vessel configuration.
+    pub config: VesselConfig
+    /// Active normalized control and feature-flag configuration.
+    pub control: VesselControlConfig
+    /// Aggregated summary report across Vessel modules.
+    pub report: VesselReport
+    /// Fixed-size 128-byte telemetry snapshot.
+    pub telemetry: VesselTelemetry
+    /// Whether initialization completed without a subsequent shutdown.
+    pub initialized: bool
+    /// Packed Minecraft version code reported by `marrow.Core.mc_code`.
+    pub mc_code: u32
+    /// Most recent tick observed by any hook.
+    pub last_tick: u64
+    /// Number of enabled mod slots reported by `marrow.Core.mod_meta`.
+    pub loaded_mod_count: u32
+    /// Cumulative number of configuration reloads processed.
+    pub reload_count: u64
+}
+
+/// Constructs an uninitialized `VesselState` with default normalized configs.
+pub fn VesselState.new() -> VesselState {
+    VesselState {
+        config: VesselConfig.default().normalized(),
+        control: VesselControlConfig.default().normalized(),
+        report: VesselReport.empty(),
+        telemetry: VesselTelemetry.empty(),
+        initialized: false,
+        mc_code: 0u32,
+        last_tick: 0u64,
+        loaded_mod_count: 0u32,
+        reload_count: 0u64,
+    }
+}
+
+/// Snapshot of runtime counters exported from `VesselV2Holder`.
+@derive(Copy, Eq)
+pub struct VesselV2Snapshot {
+    /// Whether `VesselState` is currently initialized.
+    pub initialized: bool
+    /// Packed Minecraft version code recorded from `marrow.Core`.
+    pub mc_code: u32
+    /// Most recent tick observed by any hook.
+    pub last_tick: u64
+    /// Number of enabled mods scanned from `marrow.Core.mod_meta`.
+    pub loaded_mod_count: u32
+    /// Number of Vessel modules enabled in `VesselControlConfig`.
+    pub enabled_modules: u32
+    /// Bitmask of active Vessel modules stored in `telemetry.active_modules_mask`.
+    pub active_modules_mask: u64
+    /// Cumulative number of configuration reloads processed.
+    pub reload_count: u64
+}
+
+/// Initializes `VesselState` with normalized default configs and active module bitmask.
+pub fn VesselState.apply_init(
+    mut st: VesselState,
+    mc_code: u32,
+    tick: u64,
+    loaded_mod_count: u32,
+) -> bool {
+    st.config = VesselConfig.default().normalized()
+    st.control = VesselControlConfig.from_vessel_config(st.config).normalized()
+    st.report = VesselReport.empty()
+    st.telemetry = VesselTelemetry.empty()
+    st.telemetry.active_modules_mask = st.control.active_modules_mask()
+    st.initialized = true
+    st.mc_code = mc_code
+    st.last_tick = tick
+    st.loaded_mod_count = loaded_mod_count
+    st.reload_count = 0u64
+    st.initialized
+}
+
+/// Resets telemetry and marks `VesselState` shut down.
+pub fn VesselState.apply_shutdown(mut st: VesselState, tick: u64) -> bool {
+    st.telemetry.reset()
+    st.report = VesselReport.empty()
+    st.last_tick = tick
+    st.initialized = false
+    !st.initialized
+}
+
+/// Reloads default normalized configs, refreshes the active module mask, and returns enabled count.
+pub fn VesselState.apply_config_reload(
+    mut st: VesselState,
+    mc_code: u32,
+    tick: u64,
+    loaded_mod_count: u32,
+) -> u32 {
+    st.mc_code = mc_code
+    st.last_tick = tick
+    st.loaded_mod_count = loaded_mod_count
+    st.config = VesselConfig.default().normalized()
+    st.control = VesselControlConfig.from_vessel_config(st.config).normalized()
+    st.telemetry.active_modules_mask = st.control.active_modules_mask()
+    st.reload_count = std.u64.saturating_add(st.reload_count, 1u64)
+    st.control.enabled_count()
+}
+
+/// Captures a copyable counter snapshot of `st`.
+pub fn VesselState.snapshot(st: VesselState) -> VesselV2Snapshot {
+    VesselV2Snapshot {
+        initialized: st.initialized,
+        mc_code: st.mc_code,
+        last_tick: st.last_tick,
+        loaded_mod_count: st.loaded_mod_count,
+        enabled_modules: st.control.enabled_count(),
+        active_modules_mask: st.telemetry.active_modules_mask,
+        reload_count: st.reload_count,
+    }
+}
+
+/// Thread-safe `std.sync` state holder for `VesselState`.
+pub linear struct VesselV2Holder {
+    /// Reference-counted mutex guarding the Vessel umbrella runtime state.
+    priv inner: std.sync.Shared<std.sync.Mutex<VesselState>>
+}
+
+/// Creates a new `VesselV2Holder` wrapping a fresh `VesselState`.
+pub fn VesselV2Holder.new() -> VesselV2Holder {
+    VesselV2Holder {
+        inner: std.sync.Shared.new_mutex<VesselState>(VesselState.new()),
+    }
+}
+
+/// Clones the underlying `std.sync.Shared` handle.
+pub fn VesselV2Holder.share(h: VesselV2Holder) -> VesselV2Holder {
+    VesselV2Holder { inner: std.sync.Shared.share(h.inner) }
+}
+
+/// Releases one handle reference, freeing the inner mutex on the last release.
+pub fn VesselV2Holder.release(move h: VesselV2Holder) {
+    let VesselV2Holder { inner } = move h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Returns a copyable snapshot of the held `VesselState`.
+pub fn VesselV2Holder.snapshot(h: VesselV2Holder) -> VesselV2Snapshot {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.snapshot()
+    }
+}
+
+/// Runs the stateful init hook against `h` using `marrow.Core`.
+pub fn VesselV2Holder.on_init(h: VesselV2Holder) -> bool needs { marrow.Core } {
+    let mc: u32 = marrow.Core.mc_code()
+    let tick: u64 = marrow.Core.tick()
+    let loaded: u32 = count_enabled_mods()
+    let ok: bool = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_init(mc, tick, loaded)
+    }
+    marrow.Core.log(marrow.LogLevel.Info, "vessel: initialized umbrella suite")
+    ok
+}
+
+/// Runs the stateful shutdown hook against `h` using `marrow.Core`.
+pub fn VesselV2Holder.on_shutdown(h: VesselV2Holder) -> bool needs { marrow.Core } {
+    let tick: u64 = marrow.Core.tick()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_shutdown(tick)
+    }
+}
+
+/// Runs the stateful config-reload hook against `h` using `marrow.Core`.
+pub fn VesselV2Holder.on_config_reload(h: VesselV2Holder) -> u32 needs { marrow.Core } {
+    let mc: u32 = marrow.Core.mc_code()
+    let tick: u64 = marrow.Core.tick()
+    let loaded: u32 = count_enabled_mods()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_config_reload(mc, tick, loaded)
+    }
+}
+
+/// Standalone 0-argument init entrypoint backed by `marrow.Core`.
+pub fn on_init() -> bool needs { marrow.Core } {
+    let h: VesselV2Holder = VesselV2Holder.new()
+    defer h.release()
+    h.on_init()
+}
+
+/// Standalone 0-argument shutdown entrypoint backed by `marrow.Core`.
+pub fn on_shutdown() -> bool needs { marrow.Core } {
+    let h: VesselV2Holder = VesselV2Holder.new()
+    defer h.release()
+    h.on_shutdown()
+}
+
+/// Standalone 0-argument config-reload entrypoint backed by `marrow.Core`.
+pub fn on_config_reload() -> u32 needs { marrow.Core } {
+    let h: VesselV2Holder = VesselV2Holder.new()
+    defer h.release()
+    h.on_config_reload()
+}

@@ -1,0 +1,48 @@
+namespace ferrite
+
+test "ferrite_hooks_v2_zero_arg_under_sim_host_v2" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.frame = 3u64
+    })
+
+    let (init_ok, reload_ok, shut_ok): (bool, bool, bool) = provide { marrow.SimHostV2(sim) } {
+        (on_init(), on_config_reload(), on_shutdown())
+    }
+    assert init_ok
+    assert reload_ok
+    assert shut_ok
+}
+
+test "ferrite_hooks_v2_holder_persists_state_across_calls" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 260102u32
+        s.frame = 11u64
+    })
+
+    let h: FerriteV2Holder = FerriteV2Holder.new()
+    let peer: FerriteV2Holder = h.share()
+    defer peer.release()
+    defer h.release()
+
+    provide { marrow.SimHostV2(sim) } {
+        assert h.on_init()
+        assert peer.on_config_reload()
+        assert h.on_config_reload()
+    }
+
+    let mid: FerriteV2Snapshot = peer.snapshot()
+    assert mid.initialized
+    assert mid.mc_code == 260102u32
+    assert mid.reload_count == 2u64
+    assert mid.config_valid
+
+    assert provide { marrow.SimHostV2(sim) } { h.on_shutdown() }
+    assert !h.snapshot().initialized
+}

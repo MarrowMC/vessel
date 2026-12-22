@@ -1,0 +1,55 @@
+namespace badopt
+
+test "badopt_hooks_v2_zero_arg_under_sim_host_v2" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 6000u64
+        s.mc_version = 12101u32
+    })
+
+    let (tick_rc, recomputed, reload_ok): (i64, bool, bool) = provide { marrow.SimHostV2(sim) } {
+        let a: i64 = on_client_tick()
+        let b: bool = on_frame_begin()
+        let c: bool = on_config_reload()
+        (a, b, c)
+    }
+    assert tick_rc == 1i64
+    assert recomputed
+    assert reload_ok
+}
+
+test "badopt_hooks_v2_holder_persists_state_across_calls" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 6000u64
+    })
+
+    let h: BadOptV2Holder = BadOptV2Holder.new()
+    let peer: BadOptV2Holder = h.share()
+    defer peer.release()
+    defer h.release()
+
+    let (t1, f1, f2, t2): (i64, bool, bool, i64) = provide { marrow.SimHostV2(sim) } {
+        let a: i64 = h.on_client_tick()
+        let b: bool = h.on_frame_begin()
+        let c: bool = peer.on_frame_begin()
+        let d: i64 = peer.on_client_tick()
+        (a, b, c, d)
+    }
+    assert t1 == 1i64 && t2 == 2i64
+    assert f1 && !f2
+
+    let mid: BadOptV2Snapshot = h.snapshot()
+    assert mid.sky_angle_initialized
+    assert mid.sky_angle_misses == 1u64
+    assert mid.sky_angle_hits == 1u64
+
+    assert provide { marrow.SimHostV2(sim) } { h.on_config_reload() }
+    let end: BadOptV2Snapshot = peer.snapshot()
+    assert !end.sky_angle_initialized
+    assert end.reloads == 1u64
+}

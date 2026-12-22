@@ -1,0 +1,278 @@
+namespace c2me
+
+// SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `c2me`.
+//
+// Declared manifest capabilities: `[.Gen]` (grants `marrow.Core`, `marrow.DataV2`).
+// Declared manifest hooks: `[.Init, .Shutdown, .ServerTick, .ChunkGen]`.
+//
+// Blood 0.0.12 forbids module-scoped mutable globals (`static`, top-level `let`,
+// and interior-mutable `const`) and `manifest.emit_fused_bmod_shim` provides no
+// per-mod state slot across 0-arg calls. `C2meV2Holder` persists state across
+// calls for host drivers and `marrow.SimHostV2` tests, while the 0-arg `on_*()`
+// entrypoints execute the same scheduling logic against live v2 services.
+
+priv const V2_DEFAULT_CPU_CORES: u32 = 4u32
+priv const V2_OVERWORLD_ID: u32 = 0u32
+
+/// Snapshot of runtime counters exported from `C2meV2Holder`.
+@derive(Copy, Eq)
+pub struct C2meV2Snapshot {
+    /// Whether `init` has run and `shutdown` has not yet cleared the runtime.
+    pub initialized: bool
+    /// Packed Minecraft version code reported by `marrow.Core.mc_code`.
+    pub mc_code: u32
+    /// Most recent simulation tick observed by a hook.
+    pub last_tick: u64
+    /// Total `server_tick` steps processed by this runtime state.
+    pub ticks_run: u64
+    /// Total chunk generation tickets progressed by `chunk_gen`.
+    pub chunks_processed: u64
+    /// Number of queued tickets canceled during the latest `shutdown`.
+    pub shutdown_canceled: u32
+    /// Recipe count reported by `marrow.DataV2.recipe_count`.
+    pub recipe_count: u32
+    /// Number of tickets currently queued in `ChunkGenScheduler`.
+    pub pending_count: u32
+}
+
+/// Owned SDK v2 runtime state for `c2me`.
+pub struct C2meV2State {
+    /// Active normalized C2ME configuration.
+    pub config: C2meConfig
+    /// Priority-bucketed chunk generation scheduler.
+    pub scheduler: ChunkGenScheduler
+    /// Whether initialization completed without a subsequent shutdown.
+    pub initialized: bool
+    /// Packed Minecraft version code recorded at init.
+    pub mc_code: u32
+    /// Deterministic world seed recorded at init.
+    pub rng_seed: u64
+    /// Most recent simulation tick observed by any hook.
+    pub last_tick: u64
+    /// Total server ticks executed against this state.
+    pub ticks_run: u64
+    /// Total chunk tickets enqueued and completed through `step_chunk_gen`.
+    pub chunks_processed: u64
+    /// Tickets canceled on the latest shutdown call.
+    pub shutdown_canceled: u32
+    /// Latest recipe count observed from `marrow.DataV2`.
+    pub recipe_count: u32
+}
+
+/// Constructs an uninitialized `C2meV2State` with default 4-core scheduler sizing.
+pub fn C2meV2State.new() -> C2meV2State {
+    let cfg: C2meConfig = C2meConfig.default(V2_DEFAULT_CPU_CORES)
+    C2meV2State {
+        config: cfg,
+        scheduler: ChunkGenScheduler.new(cfg),
+        initialized: false,
+        mc_code: 0u32,
+        rng_seed: 0u64,
+        last_tick: 0u64,
+        ticks_run: 0u64,
+        chunks_processed: 0u64,
+        shutdown_canceled: 0u32,
+        recipe_count: 0u32,
+    }
+}
+
+/// Applies initialization inputs and builds a fresh `ChunkGenScheduler`.
+pub fn C2meV2State.apply_init(
+    mut st: C2meV2State,
+    mc_code: u32,
+    rng_seed: u64,
+    tick: u64,
+    recipe_count: u32,
+) -> bool {
+    let cfg: C2meConfig = C2meConfig.for_env(HostEnv {
+        cpu_cores: V2_DEFAULT_CPU_CORES,
+        mem_gb: 4.0f64,
+        is_windows: false,
+        is_client: false,
+    })
+    st.config = cfg
+    st.scheduler = ChunkGenScheduler.new(cfg)
+    st.initialized = true
+    st.mc_code = mc_code
+    st.rng_seed = rng_seed
+    st.last_tick = tick
+    st.recipe_count = recipe_count
+    st.shutdown_canceled = 0u32
+    st.initialized && st.config.max_in_flight() > 0u32
+}
+
+/// Cancels all pending scheduler tickets and marks `st` shut down.
+pub fn C2meV2State.apply_shutdown(mut st: C2meV2State, tick: u64) -> u32 {
+    let canceled: u32 = st.scheduler.cancel_all()
+    st.last_tick = tick
+    st.shutdown_canceled = canceled
+    st.initialized = false
+    canceled
+}
+
+/// Updates scheduler focus for `tick`, pops up to one ready ticket, and completes it.
+pub fn C2meV2State.apply_server_tick(mut st: C2meV2State, tick: u64) -> u32 {
+    st.last_tick = tick
+    let focus_x: i32 = (tick % 16u64).to_i32() - 8i32
+    st.scheduler.set_focus(focus_x, 0i32)
+    if st.scheduler.try_pop_ready(0u32) is .Some(ticket) {
+        let _ = st.scheduler.complete_ticket(ticket, true)
+    }
+    st.ticks_run = std.u64.saturating_add(st.ticks_run, 1u64)
+    st.scheduler.pending_count()
+}
+
+/// Enqueues and advances one deterministic chunk-gen ticket for `tick` and `rng_seed`.
+pub fn C2meV2State.apply_chunk_gen(
+    mut st: C2meV2State,
+    tick: u64,
+    rng_seed: u64,
+    recipe_count: u32,
+) -> bool {
+    st.last_tick = tick
+    st.rng_seed = rng_seed
+    st.recipe_count = recipe_count
+    let cx: i32 = (tick % 64u64).to_i32() - 32i32
+    let cz: i32 = ((rng_seed ^ tick) % 64u64).to_i32() - 32i32
+    st.scheduler.set_enforce_dependencies(false)
+    let _ = st.scheduler.set_chunk_status(V2_OVERWORLD_ID, cx, cz, ChunkStatus.Empty)
+    if st.scheduler.enqueue(
+        V2_OVERWORLD_ID,
+        cx,
+        cz,
+        ChunkStatus.StructureStarts,
+        FULL_CHUNK_LEVEL,
+    ) is .Some(_) {
+        if st.scheduler.try_pop_any_worker() is .Some(ticket) {
+            let _ = st.scheduler.complete_ticket(ticket, true)
+        }
+        st.chunks_processed = std.u64.saturating_add(st.chunks_processed, 1u64)
+        true
+    } else {
+        false
+    }
+}
+
+/// Captures a copyable counter snapshot of `st`.
+pub fn C2meV2State.snapshot(st: C2meV2State) -> C2meV2Snapshot {
+    C2meV2Snapshot {
+        initialized: st.initialized,
+        mc_code: st.mc_code,
+        last_tick: st.last_tick,
+        ticks_run: st.ticks_run,
+        chunks_processed: st.chunks_processed,
+        shutdown_canceled: st.shutdown_canceled,
+        recipe_count: st.recipe_count,
+        pending_count: st.scheduler.pending_count(),
+    }
+}
+
+/// Thread-safe `std.sync` state holder for `C2meV2State`.
+pub linear struct C2meV2Holder {
+    /// Reference-counted mutex guarding the runtime scheduler state.
+    priv inner: std.sync.Shared<std.sync.Mutex<C2meV2State>>
+}
+
+/// Creates a new `C2meV2Holder` wrapping a fresh `C2meV2State`.
+pub fn C2meV2Holder.new() -> C2meV2Holder {
+    C2meV2Holder {
+        inner: std.sync.Shared.new_mutex<C2meV2State>(C2meV2State.new()),
+    }
+}
+
+/// Clones the underlying `std.sync.Shared` handle.
+pub fn C2meV2Holder.share(h: C2meV2Holder) -> C2meV2Holder {
+    C2meV2Holder { inner: std.sync.Shared.share(h.inner) }
+}
+
+/// Releases one handle reference, freeing the inner mutex on the last release.
+pub fn C2meV2Holder.release(move h: C2meV2Holder) {
+    let C2meV2Holder { inner } = move h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Returns a copyable snapshot of the held `C2meV2State`.
+pub fn C2meV2Holder.snapshot(h: C2meV2Holder) -> C2meV2Snapshot {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.snapshot()
+    }
+}
+
+/// Runs the stateful `.Init` hook against `h` using `marrow.Core` and `marrow.DataV2`.
+pub fn C2meV2Holder.on_init(h: C2meV2Holder) -> bool needs { marrow.Core, marrow.DataV2 } {
+    let mc: u32 = marrow.Core.mc_code()
+    let seed: u64 = marrow.Core.rng_seed()
+    let tick: u64 = marrow.Core.tick()
+    let recipes: u32 = marrow.DataV2.recipe_count()
+    let ok: bool = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_init(mc, seed, tick, recipes)
+    }
+    marrow.Core.log(marrow.LogLevel.Info, "c2me: initialized scheduler")
+    ok
+}
+
+/// Runs the stateful `.Shutdown` hook against `h` using `marrow.Core`.
+pub fn C2meV2Holder.on_shutdown(h: C2meV2Holder) -> u32 needs { marrow.Core } {
+    let tick: u64 = marrow.Core.tick()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_shutdown(tick)
+    }
+}
+
+/// Runs the stateful `.ServerTick` hook against `h` using `marrow.Core`.
+pub fn C2meV2Holder.on_server_tick(h: C2meV2Holder) -> u32 needs { marrow.Core } {
+    let tick: u64 = marrow.Core.tick()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_server_tick(tick)
+    }
+}
+
+/// Runs the stateful `.ChunkGen` hook against `h` using `marrow.Core` and `marrow.DataV2`.
+pub fn C2meV2Holder.on_chunk_gen(h: C2meV2Holder) -> bool needs { marrow.Core, marrow.DataV2 } {
+    let tick: u64 = marrow.Core.tick()
+    let seed: u64 = marrow.Core.rng_seed()
+    let recipes: u32 = marrow.DataV2.recipe_count()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_chunk_gen(tick, seed, recipes)
+    }
+}
+
+/// Enqueues a chunk ticket directly onto the held scheduler.
+pub fn C2meV2Holder.enqueue(
+    h: C2meV2Holder,
+    cx: i32,
+    cz: i32,
+    target: ChunkStatus,
+) -> Option<u64> {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.scheduler.enqueue(V2_OVERWORLD_ID, cx, cz, target, FULL_CHUNK_LEVEL)
+    }
+}
+
+/// Standalone 0-argument `.Init` entrypoint for fused `.bmod` dispatch.
+pub fn on_init() -> bool needs { marrow.Core, marrow.DataV2 } {
+    let h: C2meV2Holder = C2meV2Holder.new()
+    defer h.release()
+    h.on_init()
+}
+
+/// Standalone 0-argument `.Shutdown` entrypoint for fused `.bmod` dispatch.
+pub fn on_shutdown() -> u32 needs { marrow.Core } {
+    let h: C2meV2Holder = C2meV2Holder.new()
+    defer h.release()
+    h.on_shutdown()
+}
+
+/// Standalone 0-argument `.ServerTick` entrypoint for fused `.bmod` dispatch.
+pub fn on_server_tick() -> u32 needs { marrow.Core } {
+    let h: C2meV2Holder = C2meV2Holder.new()
+    defer h.release()
+    h.on_server_tick()
+}
+
+/// Standalone 0-argument `.ChunkGen` entrypoint for fused `.bmod` dispatch.
+pub fn on_chunk_gen() -> bool needs { marrow.Core, marrow.DataV2 } {
+    let h: C2meV2Holder = C2meV2Holder.new()
+    defer h.release()
+    h.on_chunk_gen()
+}

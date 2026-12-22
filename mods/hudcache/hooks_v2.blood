@@ -1,0 +1,269 @@
+namespace hudcache
+
+// SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `hudcache`.
+//
+// Declared manifest capabilities: `[.Render, .Hud]` (grants `marrow.Core`, `marrow.UiV2`, `marrow.GpuV2`).
+// Declared manifest hooks: `[.Init, .Shutdown, .Resize, .Hud2d]`.
+//
+// Blood 0.0.12 forbids module-scoped mutable globals (`static`, top-level `let`,
+// and interior-mutable `const`) and `manifest.emit_fused_bmod_shim` provides no
+// per-mod state slot across 0-arg calls. `HudCacheV2Holder` persists state across
+// calls for host drivers and `marrow.SimHostV2` tests, while the 0-arg `on_*()`
+// entrypoints execute `HudCacheCompositor` cache evaluation against live v2 services.
+
+/// Return code from `on_hud_2d` matching `HudCacheAction.RedrawIntoFbo`.
+pub const HUD_ACTION_REDRAW: u8 = 1u8
+/// Return code from `on_hud_2d` matching `HudCacheAction.BlitCachedFbo`.
+pub const HUD_ACTION_BLIT: u8 = 2u8
+/// Return code from `on_hud_2d` matching `HudCacheAction.BypassDirect`.
+pub const HUD_ACTION_BYPASS: u8 = 3u8
+
+priv fn clamp_viewport_dim(v: f32) -> u32 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 {
+        0u32
+    } else if v >= 16384.0f32 {
+        16384u32
+    } else {
+        std.f32.floor(v).to_u32()
+    }
+}
+
+priv fn action_code(act: HudCacheAction) -> u8 {
+    match act {
+        .RedrawIntoFbo => HUD_ACTION_REDRAW,
+        .BlitCachedFbo => HUD_ACTION_BLIT,
+        .BypassDirect => HUD_ACTION_BYPASS,
+    }
+}
+
+/// Snapshot of runtime counters exported from `HudCacheV2Holder`.
+@derive(Copy, Eq)
+pub struct HudCacheV2Snapshot {
+    /// Whether `init` has run and `shutdown` has not yet cleared the runtime.
+    pub initialized: bool
+    /// Most recently observed framebuffer width in pixels.
+    pub last_w: u32
+    /// Most recently observed framebuffer height in pixels.
+    pub last_h: u32
+    /// Most recent action code (`HUD_ACTION_*`, or `0` before the first frame).
+    pub last_action: u8
+    /// Total HUD frames evaluated by `on_hud_2d`.
+    pub frames_evaluated: u64
+    /// Total cache hits recorded by `HudCacheCompositor`.
+    pub cache_hits: u64
+    /// Total cache misses recorded by `HudCacheCompositor`.
+    pub cache_misses: u64
+}
+
+/// Owned SDK v2 runtime state for `hudcache`.
+pub struct HudCacheV2State {
+    /// Offscreen HUD compositor and dirty-state tracker.
+    pub compositor: HudCacheCompositor
+    /// Whether initialization completed without a subsequent shutdown.
+    pub initialized: bool
+    /// Latest observed framebuffer width.
+    pub last_w: u32
+    /// Latest observed framebuffer height.
+    pub last_h: u32
+    /// Latest action code emitted by `apply_hud_2d`.
+    pub last_action: u8
+    /// Most recent virtual-clock timestamp in nanoseconds.
+    pub last_time_ns: u64
+    /// Total number of evaluated HUD frames.
+    pub frames_evaluated: u64
+}
+
+/// Constructs an uninitialized `HudCacheV2State`.
+pub fn HudCacheV2State.new() -> HudCacheV2State {
+    HudCacheV2State {
+        compositor: HudCacheCompositor.new(),
+        initialized: false,
+        last_w: 0u32,
+        last_h: 0u32,
+        last_action: 0u8,
+        last_time_ns: 0u64,
+        frames_evaluated: 0u64,
+    }
+}
+
+/// Initializes `compositor` and records the initial viewport size.
+pub fn HudCacheV2State.apply_init(
+    mut st: HudCacheV2State,
+    now_ns: u64,
+    fb_w: u32,
+    fb_h: u32,
+) -> bool {
+    st.compositor = HudCacheCompositor.new()
+    st.initialized = true
+    st.last_time_ns = now_ns
+    st.last_w = fb_w
+    st.last_h = fb_h
+    st.last_action = 0u8
+    if fb_w > 0u32 && fb_h > 0u32 {
+        st.compositor.on_resize(fb_w, fb_h)
+    }
+    st.initialized
+}
+
+/// Marks the offscreen compositor framebuffer lost and invalidates cached regions.
+pub fn HudCacheV2State.apply_shutdown(mut st: HudCacheV2State, now_ns: u64) -> bool {
+    st.compositor.on_fbo_lost()
+    st.compositor.invalidate()
+    st.last_time_ns = now_ns
+    st.initialized = false
+    !st.initialized
+}
+
+/// Propagates a framebuffer resize to `compositor` and returns pixel area.
+pub fn HudCacheV2State.apply_resize(
+    mut st: HudCacheV2State,
+    now_ns: u64,
+    fb_w: u32,
+    fb_h: u32,
+) -> u64 {
+    st.last_time_ns = now_ns
+    st.last_w = fb_w
+    st.last_h = fb_h
+    st.compositor.on_resize(fb_w, fb_h)
+    fb_w.to_u64() * fb_h.to_u64()
+}
+
+/// Evaluates whether the current HUD frame should redraw, blit cached, or bypass direct.
+pub fn HudCacheV2State.apply_hud_2d(
+    mut st: HudCacheV2State,
+    now_ns: u64,
+    fb_w: u32,
+    fb_h: u32,
+    tick: u64,
+) -> u8 {
+    st.last_time_ns = now_ns
+    st.last_w = fb_w
+    st.last_h = fb_h
+    let snap: HudSnapshot = HudSnapshot.empty()
+    snap.fb_w = fb_w
+    snap.fb_h = fb_h
+    snap.gui_scale = if fb_w > 0u32 && fb_h > 0u32 { 1u32 } else { 0u32 }
+    snap.time_of_day = (tick % 24000u64).to_i64()
+    let act: HudCacheAction = st.compositor.state.evaluate_frame(now_ns, snap)
+    let code: u8 = action_code(act)
+    st.last_action = code
+    st.frames_evaluated = std.u64.saturating_add(st.frames_evaluated, 1u64)
+    code
+}
+
+/// Captures a copyable counter snapshot of `st`.
+pub fn HudCacheV2State.snapshot(st: HudCacheV2State) -> HudCacheV2Snapshot {
+    let tel: HudCacheTelemetry = st.compositor.telemetry()
+    HudCacheV2Snapshot {
+        initialized: st.initialized,
+        last_w: st.last_w,
+        last_h: st.last_h,
+        last_action: st.last_action,
+        frames_evaluated: st.frames_evaluated,
+        cache_hits: tel.hud_cache_hits,
+        cache_misses: tel.hud_cache_misses,
+    }
+}
+
+/// Thread-safe `std.sync` state holder for `HudCacheV2State`.
+pub linear struct HudCacheV2Holder {
+    /// Reference-counted mutex guarding the HUD cache compositor state.
+    priv inner: std.sync.Shared<std.sync.Mutex<HudCacheV2State>>
+}
+
+/// Creates a new `HudCacheV2Holder` wrapping a fresh `HudCacheV2State`.
+pub fn HudCacheV2Holder.new() -> HudCacheV2Holder {
+    HudCacheV2Holder {
+        inner: std.sync.Shared.new_mutex<HudCacheV2State>(HudCacheV2State.new()),
+    }
+}
+
+/// Clones the underlying `std.sync.Shared` handle.
+pub fn HudCacheV2Holder.share(h: HudCacheV2Holder) -> HudCacheV2Holder {
+    HudCacheV2Holder { inner: std.sync.Shared.share(h.inner) }
+}
+
+/// Releases one handle reference, freeing the inner mutex on the last release.
+pub fn HudCacheV2Holder.release(move h: HudCacheV2Holder) {
+    let HudCacheV2Holder { inner } = move h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Returns a copyable snapshot of the held `HudCacheV2State`.
+pub fn HudCacheV2Holder.snapshot(h: HudCacheV2Holder) -> HudCacheV2Snapshot {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.snapshot()
+    }
+}
+
+/// Runs the stateful `.Init` hook against `h` using `marrow.Core` and `marrow.UiV2`.
+pub fn HudCacheV2Holder.on_init(h: HudCacheV2Holder) -> bool needs { marrow.Core, marrow.UiV2 } {
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+    let w: u32 = clamp_viewport_dim(vw)
+    let hh: u32 = clamp_viewport_dim(vh)
+    let ok: bool = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_init(now_ns, w, hh)
+    }
+    marrow.Core.log(marrow.LogLevel.Info, "hudcache: initialized compositor")
+    ok
+}
+
+/// Runs the stateful `.Shutdown` hook against `h` using `marrow.Core`.
+pub fn HudCacheV2Holder.on_shutdown(h: HudCacheV2Holder) -> bool needs { marrow.Core } {
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_shutdown(now_ns)
+    }
+}
+
+/// Runs the stateful `.Resize` hook against `h` using `marrow.Core` and `marrow.UiV2`.
+pub fn HudCacheV2Holder.on_resize(h: HudCacheV2Holder) -> u64 needs { marrow.Core, marrow.UiV2 } {
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+    let w: u32 = clamp_viewport_dim(vw)
+    let hh: u32 = clamp_viewport_dim(vh)
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_resize(now_ns, w, hh)
+    }
+}
+
+/// Runs the stateful `.Hud2d` hook against `h` using `marrow.Core` and `marrow.UiV2`.
+pub fn HudCacheV2Holder.on_hud_2d(h: HudCacheV2Holder) -> u8 needs { marrow.Core, marrow.UiV2 } {
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    let tick: u64 = marrow.Core.tick()
+    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+    let w: u32 = clamp_viewport_dim(vw)
+    let hh: u32 = clamp_viewport_dim(vh)
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_hud_2d(now_ns, w, hh, tick)
+    }
+}
+
+/// Standalone 0-argument `.Init` entrypoint for fused `.bmod` dispatch.
+pub fn on_init() -> bool needs { marrow.Core, marrow.UiV2 } {
+    let h: HudCacheV2Holder = HudCacheV2Holder.new()
+    defer h.release()
+    h.on_init()
+}
+
+/// Standalone 0-argument `.Shutdown` entrypoint for fused `.bmod` dispatch.
+pub fn on_shutdown() -> bool needs { marrow.Core } {
+    let h: HudCacheV2Holder = HudCacheV2Holder.new()
+    defer h.release()
+    h.on_shutdown()
+}
+
+/// Standalone 0-argument `.Resize` entrypoint for fused `.bmod` dispatch.
+pub fn on_resize() -> u64 needs { marrow.Core, marrow.UiV2 } {
+    let h: HudCacheV2Holder = HudCacheV2Holder.new()
+    defer h.release()
+    h.on_resize()
+}
+
+/// Standalone 0-argument `.Hud2d` entrypoint for fused `.bmod` dispatch.
+pub fn on_hud_2d() -> u8 needs { marrow.Core, marrow.UiV2 } {
+    let h: HudCacheV2Holder = HudCacheV2Holder.new()
+    defer h.release()
+    h.on_hud_2d()
+}

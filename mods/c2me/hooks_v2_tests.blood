@@ -1,0 +1,64 @@
+namespace c2me
+
+test "c2me_hooks_v2_zero_arg_under_sim_host_v2" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.frame = 7u64
+        s.rng_seed = 42u64
+    })
+
+    let (init_ok, pending, gen_ok, canceled): (bool, u32, bool, u32) = provide { marrow.SimHostV2(sim) } {
+        let a: bool = on_init()
+        let b: u32 = on_server_tick()
+        let c: bool = on_chunk_gen()
+        let d: u32 = on_shutdown()
+        (a, b, c, d)
+    }
+    assert init_ok
+    assert pending == 0u32
+    assert gen_ok
+    assert canceled == 0u32
+
+    let logged: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool { s.logs.len() >= 1u64 })
+    assert logged
+}
+
+test "c2me_hooks_v2_holder_persists_state_across_calls" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.frame = 10u64
+        s.rng_seed = 99u64
+    })
+
+    let h: C2meV2Holder = C2meV2Holder.new()
+    let peer: C2meV2Holder = h.share()
+    defer peer.release()
+    defer h.release()
+
+    provide { marrow.SimHostV2(sim) } {
+        assert h.on_init()
+        assert h.enqueue(1i32, 2i32, ChunkStatus.StructureStarts).is_some()
+        assert h.enqueue(3i32, 4i32, ChunkStatus.Noise).is_some()
+        let after_tick: u32 = peer.on_server_tick()
+        assert after_tick <= 2u32
+        assert h.on_chunk_gen()
+    }
+
+    let mid: C2meV2Snapshot = peer.snapshot()
+    assert mid.initialized
+    assert mid.mc_code == 12101u32
+    assert mid.ticks_run == 1u64
+    assert mid.chunks_processed == 1u64
+
+    let canceled: u32 = provide { marrow.SimHostV2(sim) } { h.on_shutdown() }
+    let end: C2meV2Snapshot = h.snapshot()
+    assert !end.initialized
+    assert end.shutdown_canceled == canceled
+    assert end.pending_count == 0u32
+}

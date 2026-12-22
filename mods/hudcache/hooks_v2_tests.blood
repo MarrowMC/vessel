@@ -1,0 +1,78 @@
+namespace hudcache
+
+test "hudcache_hooks_v2_zero_arg_under_sim_host_v2" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.time_ns = 1_000_000u64
+        s.frame = 5u64
+    })
+
+    let (init_ok, area, act, shut_ok): (bool, u64, u8, bool) = provide { marrow.SimHostV2(sim) } {
+        let a: bool = on_init()
+        let b: u64 = on_resize()
+        let c: u8 = on_hud_2d()
+        let d: bool = on_shutdown()
+        (a, b, c, d)
+    }
+    assert init_ok
+    assert area == 1280u64 * 720u64
+    assert act == HUD_ACTION_REDRAW
+    assert shut_ok
+
+    // Zero viewport bypasses direct cleanly.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 0i32
+        s.viewport_h = 0i32
+    })
+    let bypass: u8 = provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    assert bypass == HUD_ACTION_BYPASS
+}
+
+test "hudcache_hooks_v2_holder_persists_state_across_calls" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 800i32
+        s.viewport_h = 600i32
+        s.time_ns = 10_000_000u64
+        s.frame = 100u64
+    })
+
+    let h: HudCacheV2Holder = HudCacheV2Holder.new()
+    let peer: HudCacheV2Holder = h.share()
+    defer peer.release()
+    defer h.release()
+
+    let (a1, a2): (u8, u8) = provide { marrow.SimHostV2(sim) } {
+        assert h.on_init()
+        let first: u8 = h.on_hud_2d()
+        let second: u8 = peer.on_hud_2d()
+        (first, second)
+    }
+    assert a1 == HUD_ACTION_REDRAW
+    assert a2 == HUD_ACTION_BLIT
+
+    let snap: HudCacheV2Snapshot = h.snapshot()
+    assert snap.initialized
+    assert snap.frames_evaluated == 2u64
+    assert snap.cache_misses == 1u64
+    assert snap.cache_hits == 1u64
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1920i32
+        s.viewport_h = 1080i32
+    })
+    let a3: u8 = provide { marrow.SimHostV2(sim) } {
+        assert h.on_resize() == 1920u64 * 1080u64
+        h.on_hud_2d()
+    }
+    assert a3 == HUD_ACTION_REDRAW
+
+    assert provide { marrow.SimHostV2(sim) } { h.on_shutdown() }
+    assert !peer.snapshot().initialized
+}

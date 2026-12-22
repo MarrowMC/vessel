@@ -849,6 +849,39 @@ public final class VesselRuntime {
     }
 
     /**
+     * Looks up a neighbor state for a 1.21.1 {@code StateHolder} instance from the fallback
+     * weak-identity cache populated by {@link #installCompactNeighbours(Object, Map)} when
+     * {@link #stateFieldBinder} is {@code null}.
+     *
+     * <p>Returns {@code null} if {@code self} is unbound or does not own {@code prop} (so the
+     * caller can fall through to vanilla {@code setValue}/{@code trySetValue} handling). Throws
+     * {@link IllegalArgumentException} if {@code prop} belongs to {@code self}'s matrix but
+     * {@code val} is absent or {@code null}, matching vanilla {@code StateHolder} semantics
+     * without touching an unpopulated legacy {@code Table} field. Descriptor:
+     * {@code (Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;}.
+     */
+    public static Object lookupNeighbour(Object self, Object prop, Object val) {
+        if (self == null || prop == null) {
+            return null;
+        }
+        StateSlot slot = getFallbackStateSlot(self);
+        if (slot == null) {
+            return null;
+        }
+        SharedStateMatrix matrix = slot.matrix;
+        Object neighbor = matrix.getNeighborByProperty(slot.stateIndex, prop, val);
+        if (neighbor != null) {
+            return neighbor;
+        }
+        if (matrix.propertyIndex(prop) >= 0) {
+            throw new IllegalArgumentException(
+                "Cannot set property " + prop + " to " + val + " on " + self
+            );
+        }
+        return null;
+    }
+
+    /**
      * Looks up a neighbor state by integer property and value indices (26.1.2
      * {@code setValueInternal}). Descriptor: {@code (Ljava/lang/Object;III)Ljava/lang/Object;}.
      */
@@ -1169,8 +1202,18 @@ public final class VesselRuntime {
     }
 
     /**
+     * Returns {@code true} if a lazy {@code DataFixers} supplier is currently registered via
+     * {@link #registerDataFixerSupplier(Supplier)} (cleared once initialization succeeds).
+     */
+    public static boolean hasDataFixerSupplier() {
+        return lazyDfuSupplier != null;
+    }
+
+    /**
      * Returns the lazily built 1.21.1 {@code DataFixers.createFixerUpper()} result using the
-     * supplier registered via {@link #registerDataFixerSupplier(Supplier)}. Exact
+     * supplier registered via {@link #registerDataFixerSupplier(Supplier)}, or {@code null} when
+     * no supplier has been registered and no value is initialized yet (allowing patched callers
+     * to fall through safely to Minecraft's original {@code DataFixers} path). Exact
      * {@code spec.blood} descriptor: {@code ()Ljava/lang/Object;}.
      */
     public static Object lazyDataFixer() {
@@ -1187,9 +1230,7 @@ public final class VesselRuntime {
                 }
                 supplier = lazyDfuSupplier;
                 if (supplier == null) {
-                    throw new IllegalStateException(
-                        "DataFixer supplier not registered; call VesselRuntime.registerDataFixerSupplier first"
-                    );
+                    return null;
                 }
             }
         }
@@ -1197,8 +1238,23 @@ public final class VesselRuntime {
     }
 
     /**
-     * Returns the lazily built 26.1.2 {@code DataFixers.DATA_FIXER} result. Exact
-     * {@code spec.blood} descriptor: {@code ()Ljava/lang/Object;}.
+     * Returns the lazily built {@code DataFixers} result, throwing {@link IllegalStateException}
+     * when no supplier has been registered and no value is initialized yet.
+     */
+    public static Object lazyDataFixerOrThrow() {
+        Object result = lazyDataFixer();
+        if (result == null) {
+            throw new IllegalStateException(
+                "DataFixer supplier not registered; call VesselRuntime.registerDataFixerSupplier first"
+            );
+        }
+        return result;
+    }
+
+    /**
+     * Returns the lazily built 26.1.2 {@code DataFixers.DATA_FIXER} result, or {@code null} when
+     * no supplier has been registered and no value is initialized yet. Exact {@code spec.blood}
+     * descriptor: {@code ()Ljava/lang/Object;}.
      */
     public static Object lazyDataFixerResult() {
         return lazyDataFixer();
@@ -1213,13 +1269,26 @@ public final class VesselRuntime {
      * {@code (Ljava/util/Set;)Ljava/util/concurrent/CompletableFuture;}.
      */
     public static CompletableFuture<Void> deferDataFixerOptimize(Set<?> types) {
-        if (types != null && !types.isEmpty()) {
-            pendingOptimizeTypes = Collections.unmodifiableSet(new LinkedHashSet<Object>(types));
-        } else {
-            pendingOptimizeTypes = Collections.emptySet();
+        Set<Object> snapshot = (types != null && !types.isEmpty())
+            ? Collections.unmodifiableSet(new LinkedHashSet<Object>(types))
+            : Collections.emptySet();
+        synchronized (DFU_LOCK) {
+            pendingOptimizeTypes = snapshot;
         }
         DEFERRED_OPTIMIZE_COUNT.incrementAndGet();
         return COMPLETED_VOID;
+    }
+
+    /**
+     * Three-argument overload matching {@code DataFixerBuilder$Result.optimize(Set, Executor)}
+     * invoke redirects; delegates directly to {@link #deferDataFixerOptimize(Set)}.
+     */
+    public static CompletableFuture<Void> deferDataFixerOptimize(
+        Object builder,
+        Set<?> types,
+        Object executor
+    ) {
+        return deferDataFixerOptimize(types);
     }
 
     /** Returns an unmodifiable snapshot of the most recently deferred optimize type set. */

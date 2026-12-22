@@ -6,5 +6,6 @@ Package {
     deps: [
         Dep { name: "bcfg", caps: [] },
         Dep { name: "prim", caps: [] },
+        Dep { name: "marrow", caps: [] },
     ]
 }

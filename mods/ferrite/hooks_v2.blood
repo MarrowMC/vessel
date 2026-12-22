@@ -1,0 +1,173 @@
+namespace ferrite
+
+// SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `ferrite`.
+//
+// Declared manifest capabilities: `[]` (grants `marrow.Core`).
+// Declared manifest hooks: `[.Init, .Shutdown, .ConfigReload]`.
+//
+// Blood 0.0.12 forbids module-scoped mutable globals (`static`, top-level `let`,
+// and interior-mutable `const`) and `manifest.emit_fused_bmod_shim` provides no
+// per-mod state slot across 0-arg calls. `FerriteV2Holder` persists state across
+// calls for host drivers and `marrow.SimHostV2` tests, while the 0-arg `on_*()`
+// entrypoints execute `FerriteState` against `marrow.Core`. Existing legacy
+// `FerriteState.on_init` / `FerriteState.on_config_reload` methods remain intact.
+
+/// Snapshot of runtime counters exported from `FerriteV2Holder`.
+@derive(Copy, Eq)
+pub struct FerriteV2Snapshot {
+    /// Whether `state` is currently initialized.
+    pub initialized: bool
+    /// Packed Minecraft version code reported at init or reload.
+    pub mc_code: u32
+    /// Most recent tick observed by a hook.
+    pub last_tick: u64
+    /// Cumulative number of configuration reloads processed.
+    pub reload_count: u64
+    /// Number of recorded shared state matrices in `FerriteState`.
+    pub state_matrices: u32
+    /// Whether the active normalized `FerriteConfig` passes validation.
+    pub config_valid: bool
+}
+
+/// Owned SDK v2 runtime state for `ferrite`.
+pub struct FerriteV2State {
+    /// Core FerriteCore state and telemetry accumulator.
+    pub state: FerriteState
+    /// Packed Minecraft version code recorded from `marrow.Core`.
+    pub mc_code: u32
+    /// Most recent simulation tick observed.
+    pub last_tick: u64
+    /// Cumulative number of config reloads processed.
+    pub reload_count: u64
+}
+
+/// Constructs an uninitialized `FerriteV2State`.
+pub fn FerriteV2State.new() -> FerriteV2State {
+    FerriteV2State {
+        state: FerriteState.new(),
+        mc_code: 0u32,
+        last_tick: 0u64,
+        reload_count: 0u64,
+    }
+}
+
+/// Initializes `FerriteState` with normalized defaults for `mc_code`.
+pub fn FerriteV2State.apply_init(mut st: FerriteV2State, mc_code: u32, tick: u64) -> bool {
+    let cfg: FerriteConfig = FerriteConfig.default().normalized()
+    st.state = FerriteState.with_config(cfg)
+    st.state.initialized = true
+    st.mc_code = mc_code
+    st.last_tick = tick
+    st.reload_count = 0u64
+    st.state.initialized
+}
+
+/// Calls `FerriteState.on_shutdown` and clears initialization state.
+pub fn FerriteV2State.apply_shutdown(mut st: FerriteV2State, tick: u64) -> bool {
+    st.state.on_shutdown()
+    st.last_tick = tick
+    !st.state.initialized
+}
+
+/// Re-normalizes configuration and cycles the deduplicator reload window.
+pub fn FerriteV2State.apply_config_reload(mut st: FerriteV2State, mc_code: u32, tick: u64) -> bool {
+    st.mc_code = mc_code
+    st.last_tick = tick
+    st.state.config = FerriteConfig.default().normalized()
+    st.state.on_reload_begin()
+    st.state.on_resource_reload()
+    st.reload_count = std.u64.saturating_add(st.reload_count, 1u64)
+    st.state.config.is_valid()
+}
+
+/// Captures a copyable counter snapshot of `st`.
+pub fn FerriteV2State.snapshot(st: FerriteV2State) -> FerriteV2Snapshot {
+    FerriteV2Snapshot {
+        initialized: st.state.initialized,
+        mc_code: st.mc_code,
+        last_tick: st.last_tick,
+        reload_count: st.reload_count,
+        state_matrices: st.state.state_matrices,
+        config_valid: st.state.config.is_valid(),
+    }
+}
+
+/// Thread-safe `std.sync` state holder for `FerriteV2State`.
+pub linear struct FerriteV2Holder {
+    /// Reference-counted mutex guarding the FerriteCore runtime state.
+    priv inner: std.sync.Shared<std.sync.Mutex<FerriteV2State>>
+}
+
+/// Creates a new `FerriteV2Holder` wrapping a fresh `FerriteV2State`.
+pub fn FerriteV2Holder.new() -> FerriteV2Holder {
+    FerriteV2Holder {
+        inner: std.sync.Shared.new_mutex<FerriteV2State>(FerriteV2State.new()),
+    }
+}
+
+/// Clones the underlying `std.sync.Shared` handle.
+pub fn FerriteV2Holder.share(h: FerriteV2Holder) -> FerriteV2Holder {
+    FerriteV2Holder { inner: std.sync.Shared.share(h.inner) }
+}
+
+/// Releases one handle reference, freeing the inner mutex on the last release.
+pub fn FerriteV2Holder.release(move h: FerriteV2Holder) {
+    let FerriteV2Holder { inner } = move h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Returns a copyable snapshot of the held `FerriteV2State`.
+pub fn FerriteV2Holder.snapshot(h: FerriteV2Holder) -> FerriteV2Snapshot {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.snapshot()
+    }
+}
+
+/// Runs the stateful `.Init` hook against `h` using `marrow.Core`.
+pub fn FerriteV2Holder.on_init(h: FerriteV2Holder) -> bool needs { marrow.Core } {
+    let mc: u32 = marrow.Core.mc_code()
+    let tick: u64 = marrow.Core.tick()
+    let ok: bool = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_init(mc, tick)
+    }
+    marrow.Core.log(marrow.LogLevel.Info, "ferrite: initialized state contract")
+    ok
+}
+
+/// Runs the stateful `.Shutdown` hook against `h` using `marrow.Core`.
+pub fn FerriteV2Holder.on_shutdown(h: FerriteV2Holder) -> bool needs { marrow.Core } {
+    let tick: u64 = marrow.Core.tick()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_shutdown(tick)
+    }
+}
+
+/// Runs the stateful `.ConfigReload` hook against `h` using `marrow.Core`.
+pub fn FerriteV2Holder.on_config_reload(h: FerriteV2Holder) -> bool needs { marrow.Core } {
+    let mc: u32 = marrow.Core.mc_code()
+    let tick: u64 = marrow.Core.tick()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_config_reload(mc, tick)
+    }
+}
+
+/// Standalone 0-argument `.Init` entrypoint for fused `.bmod` dispatch.
+pub fn on_init() -> bool needs { marrow.Core } {
+    let h: FerriteV2Holder = FerriteV2Holder.new()
+    defer h.release()
+    h.on_init()
+}
+
+/// Standalone 0-argument `.Shutdown` entrypoint for fused `.bmod` dispatch.
+pub fn on_shutdown() -> bool needs { marrow.Core } {
+    let h: FerriteV2Holder = FerriteV2Holder.new()
+    defer h.release()
+    h.on_shutdown()
+}
+
+/// Standalone 0-argument `.ConfigReload` entrypoint for fused `.bmod` dispatch.
+pub fn on_config_reload() -> bool needs { marrow.Core } {
+    let h: FerriteV2Holder = FerriteV2Holder.new()
+    defer h.release()
+    h.on_config_reload()
+}

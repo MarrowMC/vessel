@@ -5,8 +5,10 @@ Mod {
     name: "Entity Cull"
     version: "0.1.0"
     side: .Client
-    mc: ["1.7.10", "1.21.1", "26.1.2"]
-    caps: [.Render, .WorldRead]
+    mc: ["1.21.1", "26.1.2"]
+    // .WorldWrite is required by manifest.hook_required_caps for vetoable .BlockPlace/.BlockBreak;
+    // hooks_v2 only requests marrow.Core and marrow.WorldRead to update OpacityGrid.
+    caps: [.Render, .WorldRead, .WorldWrite]
     hooks: [.FrameBegin, .ChunkLoad, .ChunkUnload, .BlockPlace, .BlockBreak]
     deps: []
     license: "MIT"

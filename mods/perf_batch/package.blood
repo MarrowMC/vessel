@@ -3,6 +3,6 @@ Package {
     caps: []
     unloaded: ["mods/perf_batch/marrow.blood"]
     deps: [
-        Dep { name: "prim", caps: [] },
+        Dep { name: "marrow", caps: [] },
     ]
 }

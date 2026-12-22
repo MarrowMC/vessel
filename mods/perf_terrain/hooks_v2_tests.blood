@@ -1,0 +1,54 @@
+namespace perf_terrain
+
+test "perf_terrain_hooks_v2_zero_arg_under_sim_host_v2" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let (empty_loaded, empty_drained): (u32, u32) = provide { marrow.SimHostV2(sim) } {
+        (on_client_tick(), on_frame_begin())
+    }
+    assert empty_loaded == 0u32
+    assert empty_drained == 0u32
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, true)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.frame = 12u64 })
+
+    let (loaded, drained): (u32, u32) = provide { marrow.SimHostV2(sim) } {
+        (on_client_tick(), on_frame_begin())
+    }
+    assert loaded == 2u32
+    assert drained == 1u32
+}
+
+test "perf_terrain_hooks_v2_holder_persists_state_across_calls" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, -1i32, 1i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 7u32)
+    }
+
+    let h: PerfTerrainV2Holder = PerfTerrainV2Holder.new()
+    let peer: PerfTerrainV2Holder = h.share()
+    defer peer.release()
+    defer h.release()
+
+    let (loaded, drained1, drained2): (u32, u32, u32) = provide { marrow.SimHostV2(sim) } {
+        let l: u32 = h.on_client_tick()
+        let d1: u32 = peer.on_frame_begin()
+        let d2: u32 = h.on_frame_begin()
+        (l, d1, d2)
+    }
+    assert loaded == 2u32
+    assert drained1 == 2u32
+    assert drained2 == 0u32
+
+    let snap: PerfTerrainV2Snapshot = h.snapshot()
+    assert snap.frames_seen == 2u64
+    assert snap.drained_total == 2u64
+    assert snap.pending_count == 0u32
+    assert snap.last_origin_block == 7u32
+}

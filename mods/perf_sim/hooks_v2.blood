@@ -1,0 +1,133 @@
+namespace perf_sim
+
+// SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `perf_sim`.
+//
+// Declared manifest capabilities: `[]` (grants `marrow.Core`).
+// Declared manifest hooks: `[.ServerTick]`.
+//
+// Blood 0.0.12 has no module-scoped mutable globals (`static`, top-level `let`,
+// and `OnceLock` do not exist). `PerfSimV2Holder` persists `PerfSimState` and
+// `ChunkTickThrottler` across calls for host drivers and `marrow.SimHostV2`
+// tests, while the 0-arg `on_server_tick()` entrypoint runs both directly
+// against `marrow.Core`.
+
+/// Snapshot of runtime counters exported from `PerfSimV2Holder`.
+@derive(Copy, Eq)
+pub struct PerfSimV2Snapshot {
+    /// Most recent tick observed from `marrow.Core.tick`.
+    pub last_tick: u64
+    /// Cumulative server ticks processed by `step_server_tick`.
+    pub ticks_processed: u64
+    /// Cumulative scheduled ticks drained from `TickWheel`.
+    pub scheduled_drained: u64
+    /// Scheduled ticks drained on the most recent `on_server_tick` call.
+    pub last_drained: u64
+    /// Whether the origin chunk was permitted to tick on the latest call.
+    pub last_origin_allowed: bool
+}
+
+/// Owned SDK v2 runtime state for `perf_sim`.
+pub struct PerfSimV2State {
+    /// POI spatial index and hashed 64-slot tick timing wheel.
+    pub sim: PerfSimState
+    /// Distance-staggered chunk tick budget throttler.
+    pub throttler: ChunkTickThrottler
+    /// Most recent host tick observed.
+    pub last_tick: u64
+    /// Count of scheduled ticks drained on the latest call.
+    pub last_drained: u64
+    /// Whether the origin chunk passed throttle evaluation on the latest call.
+    pub last_origin_allowed: bool
+}
+
+/// Constructs a fresh `PerfSimV2State` with default throttle settings.
+pub fn PerfSimV2State.new() -> PerfSimV2State {
+    PerfSimV2State {
+        sim: PerfSimState.new(),
+        throttler: ChunkTickThrottler.new(ChunkTickThrottleConfig.default()),
+        last_tick: 0u64,
+        last_drained: 0u64,
+        last_origin_allowed: false,
+    }
+}
+
+/// Begins the throttler window for `tick`, evaluates the origin chunk, and steps `PerfSimState`.
+pub fn PerfSimV2State.apply_server_tick(mut st: PerfSimV2State, tick: u64) -> u64 {
+    st.last_tick = tick
+    st.throttler.begin_tick(tick)
+    let anchors: [ChunkAnchor; 1] = [ChunkAnchor { cx: 0i32, cz: 0i32 }]
+    st.last_origin_allowed = st.throttler.should_tick_chunk(0i32, 0i32, anchors)
+    st.last_drained = step_server_tick(mut st.sim)
+    st.sim.ticks_processed
+}
+
+/// Captures a copyable counter snapshot of `st`.
+pub fn PerfSimV2State.snapshot(st: PerfSimV2State) -> PerfSimV2Snapshot {
+    PerfSimV2Snapshot {
+        last_tick: st.last_tick,
+        ticks_processed: st.sim.ticks_processed,
+        scheduled_drained: st.sim.scheduled_drained,
+        last_drained: st.last_drained,
+        last_origin_allowed: st.last_origin_allowed,
+    }
+}
+
+/// Thread-safe `std.sync` state holder for `PerfSimV2State`.
+pub linear struct PerfSimV2Holder {
+    /// Reference-counted mutex guarding the simulation and throttle state.
+    priv inner: std.sync.Shared<std.sync.Mutex<PerfSimV2State>>
+}
+
+/// Creates a new `PerfSimV2Holder` wrapping a fresh `PerfSimV2State`.
+pub fn PerfSimV2Holder.new() -> PerfSimV2Holder {
+    PerfSimV2Holder {
+        inner: std.sync.Shared.new_mutex<PerfSimV2State>(PerfSimV2State.new()),
+    }
+}
+
+/// Clones the underlying `std.sync.Shared` handle.
+pub fn PerfSimV2Holder.share(h: PerfSimV2Holder) -> PerfSimV2Holder {
+    PerfSimV2Holder { inner: std.sync.Shared.share(h.inner) }
+}
+
+/// Releases one handle reference, freeing the inner mutex on the last release.
+pub fn PerfSimV2Holder.release(move h: PerfSimV2Holder) {
+    let PerfSimV2Holder { inner } = move h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Schedules a tick in the held `TickWheel` at `trigger_tick`.
+pub fn PerfSimV2Holder.schedule_tick(
+    h: PerfSimV2Holder,
+    trigger_tick: u64,
+    x: i32,
+    y: i32,
+    z: i32,
+    target_id: u32,
+) -> ScheduledTick {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.sim.ticks.schedule(trigger_tick, 0i8, x, y, z, target_id)
+    }
+}
+
+/// Returns a copyable snapshot of the held `PerfSimV2State`.
+pub fn PerfSimV2Holder.snapshot(h: PerfSimV2Holder) -> PerfSimV2Snapshot {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.snapshot()
+    }
+}
+
+/// Runs the stateful `.ServerTick` hook against `h` using `marrow.Core`.
+pub fn PerfSimV2Holder.on_server_tick(h: PerfSimV2Holder) -> u64 needs { marrow.Core } {
+    let tick: u64 = marrow.Core.tick()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_server_tick(tick)
+    }
+}
+
+/// Standalone 0-argument `.ServerTick` entrypoint for fused `.bmod` dispatch.
+pub fn on_server_tick() -> u64 needs { marrow.Core } {
+    let h: PerfSimV2Holder = PerfSimV2Holder.new()
+    defer h.release()
+    h.on_server_tick()
+}

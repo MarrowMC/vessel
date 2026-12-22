@@ -1,0 +1,305 @@
+namespace dynamicfps
+
+// SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `dynamicfps`.
+//
+// Declared manifest capabilities: `[.Render, .Input, .Hud]` (grants `marrow.Core`,
+// `marrow.Input`, `marrow.UiV2`, `marrow.GpuV2`).
+// Declared manifest hooks: `[.Init, .Shutdown, .ClientTick, .FrameBegin, .Input, .ConfigReload]`.
+//
+// Blood 0.0.12 forbids module-scoped mutable globals (`static`, top-level `let`,
+// and interior-mutable `const`) and `manifest.emit_fused_bmod_shim` provides no
+// per-mod state slot across 0-arg calls. `DynamicFpsV2Holder` persists state across
+// calls for host drivers and `marrow.SimHostV2` tests, while the 0-arg `on_*()`
+// entrypoints execute `DynamicFpsState` directly against live v2 services.
+
+/// Snapshot of runtime counters exported from `DynamicFpsV2Holder`.
+@derive(Copy, Eq)
+pub struct DynamicFpsV2Snapshot {
+    /// Whether `init` has run and `shutdown` has not yet cleared the runtime.
+    pub initialized: bool
+    /// Active power state index (`PowerState.index`).
+    pub power_state_index: u64
+    /// Current target FPS from `DynamicFpsState.target_fps`.
+    pub target_fps: u32
+    /// Total power-state transitions observed.
+    pub transitions: u64
+    /// Total input events that triggered `DynamicFpsState.on_activity`.
+    pub activity_events: u64
+    /// Total frames approved by `should_render_frame`.
+    pub frames_rendered: u64
+    /// Total frames skipped by `should_render_frame`.
+    pub frames_skipped: u64
+    /// Total configuration reloads processed.
+    pub reloads: u64
+}
+
+/// Owned SDK v2 runtime state for `dynamicfps`.
+pub struct DynamicFpsV2State {
+    /// Active Dynamic FPS configuration.
+    pub config: DynamicFpsConfig
+    /// Core Dynamic FPS power-state machine.
+    pub state: DynamicFpsState
+    /// Whether initialization completed without a subsequent shutdown.
+    pub initialized: bool
+    /// Whether a baseline pointer coordinate has been recorded.
+    pub has_pointer: bool
+    /// Last sampled logical pointer X coordinate.
+    pub prev_pointer_x: f32
+    /// Last sampled logical pointer Y coordinate.
+    pub prev_pointer_y: f32
+    /// Most recent virtual-clock timestamp in nanoseconds.
+    pub last_time_ns: u64
+    /// Cumulative number of power-state transitions.
+    pub transitions: u64
+    /// Cumulative number of activity-bearing input hooks.
+    pub activity_events: u64
+    /// Cumulative frames allowed to render.
+    pub frames_rendered: u64
+    /// Cumulative frames skipped by throttling.
+    pub frames_skipped: u64
+    /// Cumulative config reload notifications.
+    pub reloads: u64
+}
+
+/// Constructs an uninitialized `DynamicFpsV2State` at timestamp `0`.
+pub fn DynamicFpsV2State.new() -> DynamicFpsV2State {
+    DynamicFpsV2State {
+        config: DynamicFpsConfig.default(),
+        state: DynamicFpsState.new(0u64),
+        initialized: false,
+        has_pointer: false,
+        prev_pointer_x: 0.0f32,
+        prev_pointer_y: 0.0f32,
+        last_time_ns: 0u64,
+        transitions: 0u64,
+        activity_events: 0u64,
+        frames_rendered: 0u64,
+        frames_skipped: 0u64,
+        reloads: 0u64,
+    }
+}
+
+/// Initializes the Dynamic FPS state machine at `now_ns`.
+pub fn DynamicFpsV2State.apply_init(mut st: DynamicFpsV2State, now_ns: u64) -> bool {
+    st.config = DynamicFpsConfig.default()
+    st.state = DynamicFpsState.new(now_ns)
+    st.initialized = true
+    st.has_pointer = false
+    st.last_time_ns = now_ns
+    st.transitions = 0u64
+    st.activity_events = 0u64
+    st.frames_rendered = 0u64
+    st.frames_skipped = 0u64
+    st.reloads = 0u64
+    st.initialized
+}
+
+/// Restores focused state on shutdown and marks `st` uninitialized.
+pub fn DynamicFpsV2State.apply_shutdown(mut st: DynamicFpsV2State, now_ns: u64) -> bool {
+    let _ = st.state.on_window_event(st.config, WindowEvent.FocusGained, now_ns)
+    st.last_time_ns = now_ns
+    st.initialized = false
+    !st.initialized
+}
+
+/// Advances idle/volume transition logic on a client tick and returns target FPS.
+pub fn DynamicFpsV2State.apply_client_tick(mut st: DynamicFpsV2State, now_ns: u64) -> u32 {
+    st.last_time_ns = now_ns
+    if st.state.on_client_tick(st.config, now_ns).is_some() {
+        st.transitions = std.u64.saturating_add(st.transitions, 1u64)
+    }
+    st.state.target_fps()
+}
+
+/// Evaluates frame-rate pacing for `now_ns` and records whether the frame renders.
+pub fn DynamicFpsV2State.apply_frame_begin(mut st: DynamicFpsV2State, now_ns: u64) -> bool {
+    st.last_time_ns = now_ns
+    let render: bool = st.state.should_render_frame(now_ns)
+    if render {
+        st.frames_rendered = std.u64.saturating_add(st.frames_rendered, 1u64)
+    } else {
+        st.frames_skipped = std.u64.saturating_add(st.frames_skipped, 1u64)
+    }
+    render
+}
+
+/// Evaluates sampled input fields and fires `DynamicFpsState.on_activity` when active.
+pub fn DynamicFpsV2State.apply_input(
+    mut st: DynamicFpsV2State,
+    now_ns: u64,
+    px: f32,
+    py: f32,
+    buttons: u32,
+    scroll: f32,
+    mods: u8,
+    typed_count: u32,
+) -> bool {
+    st.last_time_ns = now_ns
+    let moved: bool = st.has_pointer && (px != st.prev_pointer_x || py != st.prev_pointer_y)
+    st.prev_pointer_x = px
+    st.prev_pointer_y = py
+    st.has_pointer = true
+    let scrolled: bool = std.f32.is_finite(scroll) && scroll != 0.0f32
+    let active: bool = moved || buttons != 0u32 || scrolled || mods != 0u8 || typed_count != 0u32
+    if active {
+        if st.state.on_activity(st.config, now_ns).is_some() {
+            st.transitions = std.u64.saturating_add(st.transitions, 1u64)
+        }
+        st.activity_events = std.u64.saturating_add(st.activity_events, 1u64)
+    }
+    active
+}
+
+/// Reloads default normalized configuration and returns the resulting target FPS.
+pub fn DynamicFpsV2State.apply_config_reload(mut st: DynamicFpsV2State, now_ns: u64) -> u32 {
+    st.last_time_ns = now_ns
+    st.config = DynamicFpsConfig.default()
+    if st.state.on_config_changed(st.config, now_ns).is_some() {
+        st.transitions = std.u64.saturating_add(st.transitions, 1u64)
+    }
+    st.reloads = std.u64.saturating_add(st.reloads, 1u64)
+    st.state.target_fps()
+}
+
+/// Captures a copyable counter snapshot of `st`.
+pub fn DynamicFpsV2State.snapshot(st: DynamicFpsV2State) -> DynamicFpsV2Snapshot {
+    DynamicFpsV2Snapshot {
+        initialized: st.initialized,
+        power_state_index: st.state.power_state.index(),
+        target_fps: st.state.target_fps(),
+        transitions: st.transitions,
+        activity_events: st.activity_events,
+        frames_rendered: st.frames_rendered,
+        frames_skipped: st.frames_skipped,
+        reloads: st.reloads,
+    }
+}
+
+/// Thread-safe `std.sync` state holder for `DynamicFpsV2State`.
+pub linear struct DynamicFpsV2Holder {
+    /// Reference-counted mutex guarding the Dynamic FPS runtime state.
+    priv inner: std.sync.Shared<std.sync.Mutex<DynamicFpsV2State>>
+}
+
+/// Creates a new `DynamicFpsV2Holder` wrapping a fresh `DynamicFpsV2State`.
+pub fn DynamicFpsV2Holder.new() -> DynamicFpsV2Holder {
+    DynamicFpsV2Holder {
+        inner: std.sync.Shared.new_mutex<DynamicFpsV2State>(DynamicFpsV2State.new()),
+    }
+}
+
+/// Clones the underlying `std.sync.Shared` handle.
+pub fn DynamicFpsV2Holder.share(h: DynamicFpsV2Holder) -> DynamicFpsV2Holder {
+    DynamicFpsV2Holder { inner: std.sync.Shared.share(h.inner) }
+}
+
+/// Releases one handle reference, freeing the inner mutex on the last release.
+pub fn DynamicFpsV2Holder.release(move h: DynamicFpsV2Holder) {
+    let DynamicFpsV2Holder { inner } = move h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Returns a copyable snapshot of the held `DynamicFpsV2State`.
+pub fn DynamicFpsV2Holder.snapshot(h: DynamicFpsV2Holder) -> DynamicFpsV2Snapshot {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.snapshot()
+    }
+}
+
+/// Runs the stateful `.Init` hook against `h` using `marrow.Core`.
+pub fn DynamicFpsV2Holder.on_init(h: DynamicFpsV2Holder) -> bool needs { marrow.Core } {
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    let ok: bool = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_init(now_ns)
+    }
+    marrow.Core.log(marrow.LogLevel.Info, "dynamicfps: initialized power state")
+    ok
+}
+
+/// Runs the stateful `.Shutdown` hook against `h` using `marrow.Core`.
+pub fn DynamicFpsV2Holder.on_shutdown(h: DynamicFpsV2Holder) -> bool needs { marrow.Core } {
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_shutdown(now_ns)
+    }
+}
+
+/// Runs the stateful `.ClientTick` hook against `h` using `marrow.Core`.
+pub fn DynamicFpsV2Holder.on_client_tick(h: DynamicFpsV2Holder) -> u32 needs { marrow.Core } {
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_client_tick(now_ns)
+    }
+}
+
+/// Runs the stateful `.FrameBegin` hook against `h` using `marrow.Core`.
+pub fn DynamicFpsV2Holder.on_frame_begin(h: DynamicFpsV2Holder) -> bool needs { marrow.Core } {
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_frame_begin(now_ns)
+    }
+}
+
+/// Runs the stateful `.Input` hook against `h` using `marrow.Core` and `marrow.Input`.
+pub fn DynamicFpsV2Holder.on_input(h: DynamicFpsV2Holder) -> bool needs { marrow.Core, marrow.Input } {
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    let (px, py): (f32, f32) = marrow.Input.mouse_pos()
+    let buttons: u32 = marrow.Input.mouse_buttons()
+    let scroll: f32 = marrow.Input.scroll_delta()
+    let mods: u8 = marrow.Input.mods_mask()
+    let chars: [u32; 8] = [0u32; 8]
+    let typed: u32 = marrow.Input.typed_chars(mut chars)
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_input(now_ns, px, py, buttons, scroll, mods, typed)
+    }
+}
+
+/// Runs the stateful `.ConfigReload` hook against `h` using `marrow.Core`.
+pub fn DynamicFpsV2Holder.on_config_reload(h: DynamicFpsV2Holder) -> u32 needs { marrow.Core } {
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_config_reload(now_ns)
+    }
+}
+
+/// Standalone 0-argument `.Init` entrypoint for fused `.bmod` dispatch.
+pub fn on_init() -> bool needs { marrow.Core } {
+    let h: DynamicFpsV2Holder = DynamicFpsV2Holder.new()
+    defer h.release()
+    h.on_init()
+}
+
+/// Standalone 0-argument `.Shutdown` entrypoint for fused `.bmod` dispatch.
+pub fn on_shutdown() -> bool needs { marrow.Core } {
+    let h: DynamicFpsV2Holder = DynamicFpsV2Holder.new()
+    defer h.release()
+    h.on_shutdown()
+}
+
+/// Standalone 0-argument `.ClientTick` entrypoint for fused `.bmod` dispatch.
+pub fn on_client_tick() -> u32 needs { marrow.Core } {
+    let h: DynamicFpsV2Holder = DynamicFpsV2Holder.new()
+    defer h.release()
+    h.on_client_tick()
+}
+
+/// Standalone 0-argument `.FrameBegin` entrypoint for fused `.bmod` dispatch.
+pub fn on_frame_begin() -> bool needs { marrow.Core } {
+    let h: DynamicFpsV2Holder = DynamicFpsV2Holder.new()
+    defer h.release()
+    h.on_frame_begin()
+}
+
+/// Standalone 0-argument `.Input` entrypoint for fused `.bmod` dispatch.
+pub fn on_input() -> bool needs { marrow.Core, marrow.Input } {
+    let h: DynamicFpsV2Holder = DynamicFpsV2Holder.new()
+    defer h.release()
+    h.on_input()
+}
+
+/// Standalone 0-argument `.ConfigReload` entrypoint for fused `.bmod` dispatch.
+pub fn on_config_reload() -> u32 needs { marrow.Core } {
+    let h: DynamicFpsV2Holder = DynamicFpsV2Holder.new()
+    defer h.release()
+    h.on_config_reload()
+}

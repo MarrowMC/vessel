@@ -4,5 +4,6 @@ Package {
     unloaded: ["mods/c2me/marrow.blood"]
     deps: [
         Dep { name: "bcfg", caps: [] },
+        Dep { name: "marrow", caps: [] },
     ]
 }

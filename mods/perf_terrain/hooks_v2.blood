@@ -1,0 +1,253 @@
+namespace perf_terrain
+
+// SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `perf_terrain`.
+//
+// Declared manifest capabilities: `[.Render, .WorldRead]` (grants `marrow.Core`,
+// `marrow.GpuV2`, `marrow.WorldRead`, `marrow.DataV2`).
+// Declared manifest hooks: `[.FrameBegin, .ClientTick]`.
+//
+// Blood 0.0.12 forbids module-scoped mutable globals (`static`, top-level `let`,
+// and interior-mutable `const`) and `manifest.emit_fused_bmod_shim` provides no
+// per-mod state slot across 0-arg calls. `PerfTerrainV2Holder` persists state across
+// calls for host drivers and `marrow.SimHostV2` tests, while the 0-arg `on_*()`
+// entrypoints execute `SectionBuildQueue` and `section_visible_face_mask` logic
+// against live v2 services.
+
+priv const V2_QUEUE_CAP: u32 = 64u32
+priv const V2_DRAIN_SLOTS: u64 = 12u64
+priv const V2_OVERWORLD_DIM: i32 = 0i32
+priv const V2_DEFAULT_CAM_SY: i32 = 4i32
+
+/// Snapshot of runtime counters exported from `PerfTerrainV2Holder`.
+@derive(Copy, Eq)
+pub struct PerfTerrainV2Snapshot {
+    /// Most recent tick observed by `on_frame_begin` or `on_client_tick`.
+    pub last_tick: u64
+    /// Total `on_frame_begin` calls executed.
+    pub frames_seen: u64
+    /// Total section build tasks drained across frames.
+    pub drained_total: u64
+    /// Number of sections currently queued for remeshing.
+    pub pending_count: u32
+    /// Number of loaded chunks observed in the 3x3 ring on the latest tick.
+    pub loaded_chunks_seen: u32
+    /// Visible facing-bucket bitmask computed for the origin section.
+    pub last_face_mask: u8
+    /// Last sampled block state ID at `(0, 64, 0)`.
+    pub last_origin_block: u32
+}
+
+/// Owned SDK v2 runtime state for `perf_terrain`.
+pub struct PerfTerrainV2State {
+    /// Generation-tracked baked section build queue.
+    pub queue: SectionBuildQueue
+    /// Visibility graph section grid covering the origin 3x8x3 region.
+    pub grid: SectionGrid
+    /// Baked region origin table for MDI terrain batches.
+    pub origin_table: chunk.RegionOriginTable
+    /// Indirect draw batch builder.
+    pub batcher: MdiBatchBuilder
+    /// Most recent simulation tick observed.
+    pub last_tick: u64
+    /// Total frames drained by `apply_frame_begin`.
+    pub frames_seen: u64
+    /// Cumulative section tasks drained across frames.
+    pub drained_total: u64
+    /// Loaded chunk count observed in the 3x3 origin ring.
+    pub loaded_chunks_seen: u32
+    /// Visible face mask of the origin section `(0, 4, 0)`.
+    pub last_face_mask: u8
+    /// Latest sampled origin block state ID.
+    pub last_origin_block: u32
+}
+
+/// Constructs a compact `PerfTerrainV2State` backed by `SectionBuildQueue` and `SectionGrid`.
+pub fn PerfTerrainV2State.new() -> PerfTerrainV2State {
+    PerfTerrainV2State {
+        queue: SectionBuildQueue.new(V2_QUEUE_CAP),
+        grid: SectionGrid.new(-1i32, 0i32, -1i32, 3u32, 8u32, 3u32),
+        origin_table: chunk.region_origin_table_new(64u32, 96u32),
+        batcher: MdiBatchBuilder.new(64u32),
+        last_tick: 0u64,
+        frames_seen: 0u64,
+        drained_total: 0u64,
+        loaded_chunks_seen: 0u32,
+        last_face_mask: 0u8,
+        last_origin_block: 0u32,
+    }
+}
+
+/// Enqueues any newly loaded chunk in the 3x3 origin ring and drains up to 12 tasks.
+pub fn PerfTerrainV2State.apply_frame_begin(
+    mut st: PerfTerrainV2State,
+    tick: u64,
+    origin_loaded: bool,
+) -> u32 {
+    st.last_tick = tick
+    st.last_face_mask = section_visible_face_mask(
+        0i32,
+        V2_DEFAULT_CAM_SY,
+        0i32,
+        0.0f64,
+        64.0f64,
+        0.0f64,
+    )
+    if origin_loaded && st.queue.current_generation(0i32, V2_DEFAULT_CAM_SY, 0i32) == BUILD_GEN_NONE {
+        let _ = st.queue.enqueue(
+            0i32,
+            V2_DEFAULT_CAM_SY,
+            0i32,
+            DIRTY_FLAG_NEIGHBOR_BORDER,
+            0i32,
+            V2_DEFAULT_CAM_SY,
+            0i32,
+        )
+    }
+    let out: [SectionBuildTask; 12] = [SectionBuildTask.empty(); 12]
+    let budget: RebuildBudget = RebuildBudget { max_immediate: 4u32, max_async: 8u32 }
+    let stats: DrainStats = st.queue.drain_frame(
+        0i32,
+        V2_DEFAULT_CAM_SY,
+        0i32,
+        budget,
+        mut out[0u64..V2_DRAIN_SLOTS],
+    )
+    let drained: u32 = stats.immediate_popped + stats.near_popped + stats.far_popped
+    st.drained_total = std.u64.saturating_add(st.drained_total, drained.to_u64())
+    st.frames_seen = std.u64.saturating_add(st.frames_seen, 1u64)
+    drained
+}
+
+/// Updates queue priorities and enqueues loaded sections in the 3x3 origin bitmask.
+pub fn PerfTerrainV2State.apply_client_tick(
+    mut st: PerfTerrainV2State,
+    tick: u64,
+    ring_loaded_mask: u32,
+    origin_block: u32,
+) -> u32 {
+    st.last_tick = tick
+    st.last_origin_block = origin_block
+    let loaded: u32 = 0u32
+    let idx: u32 = 0u32
+    let dz: i32 = -1i32
+    while dz <= 1i32 {
+        let dx: i32 = -1i32
+        while dx <= 1i32 {
+            if (ring_loaded_mask & (1u32 << idx)) != 0u32 {
+                loaded += 1u32
+                if st.queue.current_generation(dx, V2_DEFAULT_CAM_SY, dz) == BUILD_GEN_NONE {
+                    let _ = st.queue.enqueue(
+                        dx,
+                        V2_DEFAULT_CAM_SY,
+                        dz,
+                        DIRTY_FLAG_NEIGHBOR_BORDER,
+                        0i32,
+                        V2_DEFAULT_CAM_SY,
+                        0i32,
+                    )
+                }
+            }
+            idx += 1u32
+            dx += 1i32
+        }
+        dz += 1i32
+    }
+    st.queue.reprioritize(0i32, V2_DEFAULT_CAM_SY, 0i32)
+    st.loaded_chunks_seen = loaded
+    loaded
+}
+
+/// Captures a copyable counter snapshot of `st`.
+pub fn PerfTerrainV2State.snapshot(st: PerfTerrainV2State) -> PerfTerrainV2Snapshot {
+    PerfTerrainV2Snapshot {
+        last_tick: st.last_tick,
+        frames_seen: st.frames_seen,
+        drained_total: st.drained_total,
+        pending_count: st.queue.pending_count(),
+        loaded_chunks_seen: st.loaded_chunks_seen,
+        last_face_mask: st.last_face_mask,
+        last_origin_block: st.last_origin_block,
+    }
+}
+
+priv fn probe_origin_ring_mask() -> u32 needs { marrow.WorldRead } {
+    let mask: u32 = 0u32
+    let idx: u32 = 0u32
+    let dz: i32 = -1i32
+    while dz <= 1i32 {
+        let dx: i32 = -1i32
+        while dx <= 1i32 {
+            if marrow.WorldRead.is_loaded(V2_OVERWORLD_DIM, dx, dz) {
+                mask = mask | (1u32 << idx)
+            }
+            idx += 1u32
+            dx += 1i32
+        }
+        dz += 1i32
+    }
+    mask
+}
+
+/// Thread-safe `std.sync` state holder for `PerfTerrainV2State`.
+pub linear struct PerfTerrainV2Holder {
+    /// Reference-counted mutex guarding the terrain build queue and grid.
+    priv inner: std.sync.Shared<std.sync.Mutex<PerfTerrainV2State>>
+}
+
+/// Creates a new `PerfTerrainV2Holder` wrapping a fresh `PerfTerrainV2State`.
+pub fn PerfTerrainV2Holder.new() -> PerfTerrainV2Holder {
+    PerfTerrainV2Holder {
+        inner: std.sync.Shared.new_mutex<PerfTerrainV2State>(PerfTerrainV2State.new()),
+    }
+}
+
+/// Clones the underlying `std.sync.Shared` handle.
+pub fn PerfTerrainV2Holder.share(h: PerfTerrainV2Holder) -> PerfTerrainV2Holder {
+    PerfTerrainV2Holder { inner: std.sync.Shared.share(h.inner) }
+}
+
+/// Releases one handle reference, freeing the inner mutex on the last release.
+pub fn PerfTerrainV2Holder.release(move h: PerfTerrainV2Holder) {
+    let PerfTerrainV2Holder { inner } = move h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Returns a copyable snapshot of the held `PerfTerrainV2State`.
+pub fn PerfTerrainV2Holder.snapshot(h: PerfTerrainV2Holder) -> PerfTerrainV2Snapshot {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.snapshot()
+    }
+}
+
+/// Runs the stateful `.FrameBegin` hook against `h` using `marrow.Core` and `marrow.WorldRead`.
+pub fn PerfTerrainV2Holder.on_frame_begin(h: PerfTerrainV2Holder) -> u32 needs { marrow.Core, marrow.WorldRead } {
+    let tick: u64 = marrow.Core.tick()
+    let loaded: bool = marrow.WorldRead.is_loaded(V2_OVERWORLD_DIM, 0i32, 0i32)
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_frame_begin(tick, loaded)
+    }
+}
+
+/// Runs the stateful `.ClientTick` hook against `h` using `marrow.Core` and `marrow.WorldRead`.
+pub fn PerfTerrainV2Holder.on_client_tick(h: PerfTerrainV2Holder) -> u32 needs { marrow.Core, marrow.WorldRead } {
+    let tick: u64 = marrow.Core.tick()
+    let mask: u32 = probe_origin_ring_mask()
+    let blk: u32 = marrow.WorldRead.get_block(V2_OVERWORLD_DIM, 0i32, 64i32, 0i32)
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_client_tick(tick, mask, blk)
+    }
+}
+
+/// Standalone 0-argument `.FrameBegin` entrypoint for fused `.bmod` dispatch.
+pub fn on_frame_begin() -> u32 needs { marrow.Core, marrow.WorldRead } {
+    let h: PerfTerrainV2Holder = PerfTerrainV2Holder.new()
+    defer h.release()
+    h.on_frame_begin()
+}
+
+/// Standalone 0-argument `.ClientTick` entrypoint for fused `.bmod` dispatch.
+pub fn on_client_tick() -> u32 needs { marrow.Core, marrow.WorldRead } {
+    let h: PerfTerrainV2Holder = PerfTerrainV2Holder.new()
+    defer h.release()
+    h.on_client_tick()
+}

@@ -1,0 +1,204 @@
+namespace perf_startup
+
+// SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `perf_startup`.
+//
+// Declared manifest capabilities: `[.Assets]` (grants `marrow.Core`,
+// `marrow.Assets`, `marrow.DataV2`).
+// Declared manifest hooks: `[.Init, .Shutdown, .ConfigReload]`.
+//
+// Blood 0.0.12 has no module-scoped mutable globals (`static`, top-level `let`,
+// and `OnceLock` do not exist). `PerfStartupV2Holder` persists `StartupState`
+// across calls (mirroring `SharedAssetIndex`), while the 0-arg `on_*()`
+// entrypoints run `StartupState.on_init`, `on_reload`, and `on_shutdown`
+// against live `marrow.Core`, `marrow.Assets`, and `marrow.DataV2`.
+
+priv const V2_MANIFEST_ASSET_PATH: str = "perf_startup:manifest.json"
+
+/// Snapshot of runtime counters exported from `PerfStartupV2Holder`.
+@derive(Copy, Eq)
+pub struct PerfStartupV2Snapshot {
+    /// Whether `StartupState` is currently initialized.
+    pub initialized: bool
+    /// Packed Minecraft version code recorded from `marrow.Core`.
+    pub mc_code: u32
+    /// Latest recipe count observed from `marrow.DataV2`.
+    pub recipe_count: u32
+    /// Whether the optional `perf_startup:manifest.json` asset existed on last probe.
+    pub manifest_present: bool
+    /// Cumulative resource reload count stored in `StartupState`.
+    pub reload_count: u64
+    /// Whether the `perf_startup:manifest.json` location was interned during init.
+    pub manifest_interned: bool
+}
+
+/// Owned SDK v2 runtime state for `perf_startup`.
+pub struct PerfStartupV2State {
+    /// Core startup interner, model cache, and lazy asset index state.
+    pub state: StartupState
+    /// Packed Minecraft version code recorded at init.
+    pub mc_code: u32
+    /// Recipe count observed from `marrow.DataV2` at init.
+    pub recipe_count: u32
+    /// Whether `perf_startup:manifest.json` existed in `marrow.Assets`.
+    pub manifest_present: bool
+    /// Whether `manifest.json` was successfully interned.
+    pub manifest_interned: bool
+    /// Most recent tick observed by any hook.
+    pub last_tick: u64
+}
+
+/// Constructs an uninitialized `PerfStartupV2State`.
+pub fn PerfStartupV2State.new() -> PerfStartupV2State {
+    PerfStartupV2State {
+        state: StartupState.new(),
+        mc_code: 0u32,
+        recipe_count: 0u32,
+        manifest_present: false,
+        manifest_interned: false,
+        last_tick: 0u64,
+    }
+}
+
+/// Runs `StartupState.on_init` and interns the manifest location when present.
+pub fn PerfStartupV2State.apply_init(
+    mut st: PerfStartupV2State,
+    mc_code: u32,
+    tick: u64,
+    recipe_count: u32,
+    manifest_present: bool,
+) -> bool {
+    st.state = StartupState.new()
+    st.state.on_init()
+    st.mc_code = mc_code
+    st.last_tick = tick
+    st.recipe_count = recipe_count
+    st.manifest_present = manifest_present
+    st.manifest_interned = if manifest_present {
+        st.state.intern_location("perf_startup", "manifest.json").is_some()
+    } else {
+        false
+    }
+    st.state.initialized
+}
+
+/// Runs `StartupState.on_shutdown` and clears initialization state.
+pub fn PerfStartupV2State.apply_shutdown(mut st: PerfStartupV2State, tick: u64) -> bool {
+    st.last_tick = tick
+    st.state.on_shutdown()
+    !st.state.initialized
+}
+
+/// Runs `StartupState.on_reload` and returns the updated cumulative reload count.
+pub fn PerfStartupV2State.apply_config_reload(
+    mut st: PerfStartupV2State,
+    tick: u64,
+    manifest_present: bool,
+) -> u64 {
+    st.last_tick = tick
+    st.manifest_present = manifest_present
+    st.state.on_reload()
+    st.state.reload_count
+}
+
+/// Captures a copyable counter snapshot of `st`.
+pub fn PerfStartupV2State.snapshot(st: PerfStartupV2State) -> PerfStartupV2Snapshot {
+    PerfStartupV2Snapshot {
+        initialized: st.state.initialized,
+        mc_code: st.mc_code,
+        recipe_count: st.recipe_count,
+        manifest_present: st.manifest_present,
+        reload_count: st.state.reload_count,
+        manifest_interned: st.manifest_interned,
+    }
+}
+
+/// Thread-safe `std.sync` state holder for `PerfStartupV2State`.
+pub linear struct PerfStartupV2Holder {
+    /// Reference-counted mutex guarding the startup runtime state.
+    priv inner: std.sync.Shared<std.sync.Mutex<PerfStartupV2State>>
+}
+
+/// Creates a new `PerfStartupV2Holder` wrapping a fresh `PerfStartupV2State`.
+pub fn PerfStartupV2Holder.new() -> PerfStartupV2Holder {
+    PerfStartupV2Holder {
+        inner: std.sync.Shared.new_mutex<PerfStartupV2State>(PerfStartupV2State.new()),
+    }
+}
+
+/// Clones the underlying `std.sync.Shared` handle.
+pub fn PerfStartupV2Holder.share(h: PerfStartupV2Holder) -> PerfStartupV2Holder {
+    PerfStartupV2Holder { inner: std.sync.Shared.share(h.inner) }
+}
+
+/// Releases one handle reference, freeing the inner mutex on the last release.
+pub fn PerfStartupV2Holder.release(move h: PerfStartupV2Holder) {
+    let PerfStartupV2Holder { inner } = move h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Returns a copyable snapshot of the held `PerfStartupV2State`.
+pub fn PerfStartupV2Holder.snapshot(h: PerfStartupV2Holder) -> PerfStartupV2Snapshot {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.snapshot()
+    }
+}
+
+/// Runs the stateful `.Init` hook against `h`.
+pub fn PerfStartupV2Holder.on_init(h: PerfStartupV2Holder) -> bool needs {
+    marrow.Core,
+    marrow.Assets,
+    marrow.DataV2,
+} {
+    let mc: u32 = marrow.Core.mc_code()
+    let tick: u64 = marrow.Core.tick()
+    let recipes: u32 = marrow.DataV2.recipe_count()
+    let hash: u64 = std.hash.xxh64(V2_MANIFEST_ASSET_PATH, 0u64)
+    let present: bool = marrow.Assets.asset_exists(hash)
+    let ok: bool = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_init(mc, tick, recipes, present)
+    }
+    marrow.Core.log(marrow.LogLevel.Info, "perf_startup: initialized startup caches")
+    ok
+}
+
+/// Runs the stateful `.Shutdown` hook against `h`.
+pub fn PerfStartupV2Holder.on_shutdown(h: PerfStartupV2Holder) -> bool needs { marrow.Core } {
+    let tick: u64 = marrow.Core.tick()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_shutdown(tick)
+    }
+}
+
+/// Runs the stateful `.ConfigReload` hook against `h`.
+pub fn PerfStartupV2Holder.on_config_reload(h: PerfStartupV2Holder) -> u64 needs {
+    marrow.Core,
+    marrow.Assets,
+} {
+    let tick: u64 = marrow.Core.tick()
+    let hash: u64 = std.hash.xxh64(V2_MANIFEST_ASSET_PATH, 0u64)
+    let present: bool = marrow.Assets.asset_exists(hash)
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_config_reload(tick, present)
+    }
+}
+
+/// Standalone 0-argument `.Init` entrypoint for fused `.bmod` dispatch.
+pub fn on_init() -> bool needs { marrow.Core, marrow.Assets, marrow.DataV2 } {
+    let h: PerfStartupV2Holder = PerfStartupV2Holder.new()
+    defer h.release()
+    h.on_init()
+}
+
+/// Standalone 0-argument `.Shutdown` entrypoint for fused `.bmod` dispatch.
+pub fn on_shutdown() -> bool needs { marrow.Core } {
+    let h: PerfStartupV2Holder = PerfStartupV2Holder.new()
+    defer h.release()
+    h.on_shutdown()
+}
+
+/// Standalone 0-argument `.ConfigReload` entrypoint for fused `.bmod` dispatch.
+pub fn on_config_reload() -> u64 needs { marrow.Core, marrow.Assets } {
+    let h: PerfStartupV2Holder = PerfStartupV2Holder.new()
+    defer h.release()
+    h.on_config_reload()
+}

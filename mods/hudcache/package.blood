@@ -5,5 +5,6 @@ Package {
     deps: [
         Dep { name: "gl_api", caps: [] },
         Dep { name: "gpu", caps: [] },
+        Dep { name: "marrow", caps: [] },
     ]
 }

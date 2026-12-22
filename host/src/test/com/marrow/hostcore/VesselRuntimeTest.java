@@ -574,6 +574,38 @@ public final class VesselRuntimeTest {
                 "1.21.1 lookupNeighbour age=2"
             );
 
+            // 1.21.1 3-arg lookupNeighbour(self, prop, val) via WeakIdentityCache when stateFieldBinder == null.
+            StateFieldBinder savedBinder = VesselRuntime.stateFieldBinder;
+            VesselRuntime.stateFieldBinder = null;
+            try {
+                for (int i = 0; i < list.size(); i++) {
+                    VesselRuntime.installCompactNeighbours(list.get(i), full);
+                }
+                final FakeState s0 = list.get(0);
+                check(VesselRuntime.lookupNeighbour(s0, "age", "2") == list.get(4),
+                    "3-arg lookupNeighbour age=2");
+                check(VesselRuntime.lookupNeighbour(s0, "age", "0") == s0,
+                    "3-arg lookupNeighbour self value");
+                check(VesselRuntime.lookupNeighbour(s0, "unknown_prop", "x") == null,
+                    "3-arg lookupNeighbour unknown prop returns null");
+                check(VesselRuntime.lookupNeighbour(new FakeState("unbound"), "age", "1") == null,
+                    "3-arg lookupNeighbour unbound returns null");
+                expectThrows(IllegalArgumentException.class, "3-arg lookupNeighbour invalid value", new Action() {
+                    @Override
+                    public void run() {
+                        VesselRuntime.lookupNeighbour(s0, "age", "99");
+                    }
+                });
+                expectThrows(IllegalArgumentException.class, "3-arg lookupNeighbour null value", new Action() {
+                    @Override
+                    public void run() {
+                        VesselRuntime.lookupNeighbour(s0, "age", null);
+                    }
+                });
+            } finally {
+                VesselRuntime.stateFieldBinder = savedBinder;
+            }
+
             // Missing self in fullMap throws IllegalArgumentException.
             expectThrows(IllegalArgumentException.class, "missing self rejected", new Action() {
                 @Override
@@ -999,17 +1031,22 @@ public final class VesselRuntimeTest {
             CompletableFuture<Void> fNull = VesselRuntime.deferDataFixerOptimize(null);
             check(fNull != null && fNull.isDone() && fNull.join() == null, "null set returns completed future");
 
-            // Unregistered lazyDataFixer throws IllegalStateException.
-            expectThrows(IllegalStateException.class, "unregistered lazyDataFixer", new Action() {
+            // 3-arg deferDataFixerOptimize delegates to the 1-arg method.
+            CompletableFuture<Void> f3 = VesselRuntime.deferDataFixerOptimize(
+                new Object(), Collections.singleton("world_gen"), new Object());
+            check(f3 != null && f3.isDone() && f3.join() == null, "3-arg defer returns completed future");
+            checkEq(Collections.singleton("world_gen"), VesselRuntime.consumePendingOptimizeTypes(),
+                "3-arg defer stores pending snapshot");
+
+            // Unregistered lazyDataFixer / lazyDataFixerResult return null for safe fallthrough;
+            // lazyDataFixerOrThrow preserves IllegalStateException.
+            check(!VesselRuntime.hasDataFixerSupplier(), "hasDataFixerSupplier initially false");
+            check(VesselRuntime.lazyDataFixer() == null, "unregistered lazyDataFixer returns null");
+            check(VesselRuntime.lazyDataFixerResult() == null, "unregistered lazyDataFixerResult returns null");
+            expectThrows(IllegalStateException.class, "unregistered lazyDataFixerOrThrow", new Action() {
                 @Override
                 public void run() {
-                    VesselRuntime.lazyDataFixer();
-                }
-            });
-            expectThrows(IllegalStateException.class, "unregistered lazyDataFixerResult", new Action() {
-                @Override
-                public void run() {
-                    VesselRuntime.lazyDataFixerResult();
+                    VesselRuntime.lazyDataFixerOrThrow();
                 }
             });
 
@@ -1113,8 +1150,11 @@ public final class VesselRuntimeTest {
                     return registered;
                 }
             });
+            check(VesselRuntime.hasDataFixerSupplier(), "hasDataFixerSupplier true after register");
             checkEq(Integer.valueOf(0), Integer.valueOf(regCalls.get()), "registerDataFixerSupplier is lazy");
             check(VesselRuntime.lazyDataFixerResult() == registered, "lazyDataFixerResult builds registered");
+            check(!VesselRuntime.hasDataFixerSupplier(), "hasDataFixerSupplier false after init releases supplier");
+            check(VesselRuntime.lazyDataFixerOrThrow() == registered, "lazyDataFixerOrThrow returns initialized");
             check(VesselRuntime.lazyDataFixer() == registered, "lazyDataFixer reuses registered");
             checkEq(Integer.valueOf(1), Integer.valueOf(regCalls.get()), "registered supplier called once");
             VesselRuntime.registerDataFixerSupplier(new Supplier<Object>() {

@@ -1,0 +1,220 @@
+namespace badopt
+
+// SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `badopt`.
+//
+// Declared manifest capabilities: `[.Render, .WorldRead]` (grants `marrow.Core`,
+// `marrow.GpuV2`, `marrow.WorldRead`, `marrow.DataV2`).
+// Declared manifest hooks: `[.ClientTick, .FrameBegin, .ConfigReload]`.
+//
+// Blood 0.0.12 forbids module-scoped mutable globals (`static`, top-level `let`,
+// and interior-mutable `const`) and `manifest.emit_fused_bmod_shim` provides no
+// per-mod state slot across 0-arg calls. `BadOptV2Holder` persists state across
+// calls for host drivers and `marrow.SimHostV2` tests, while the 0-arg `on_*()`
+// entrypoints execute `BadOptState` directly against `marrow.Core` and
+// `marrow.WorldRead` (replacing the legacy v1 `marrow.Host`/`marrow.World` hooks,
+// which remain available as `on_client_tick_v1`, `on_frame_begin_v1`, and
+// `on_config_reload_bcfg`).
+
+priv const V2_OVERWORLD_DIM: i32 = 0i32
+priv const V2_DAY_TICKS: u64 = 24000u64
+priv const V2_DAY_TICKS_F32: f32 = 24000.0f32
+
+/// Snapshot of runtime counters exported from `BadOptV2Holder`.
+@derive(Copy, Eq)
+pub struct BadOptV2Snapshot {
+    /// Monotonic client tick count stored in `BadOptState`.
+    pub client_tick: i64
+    /// Most recent host frame index stored in `BadOptState`.
+    pub last_frame: u64
+    /// Whether the sky-angle cache has been populated.
+    pub sky_angle_initialized: bool
+    /// Total sky-angle cache hits recorded by `BadOptState`.
+    pub sky_angle_hits: u64
+    /// Total sky-angle cache misses recorded by `BadOptState`.
+    pub sky_angle_misses: u64
+    /// Total configuration reloads processed.
+    pub reloads: u64
+    /// Latest biome ID sampled from `marrow.WorldRead`.
+    pub last_biome: u32
+    /// Latest sky light level sampled from `marrow.WorldRead`.
+    pub last_sky_light: u8
+}
+
+/// Owned SDK v2 runtime state for `badopt`.
+pub struct BadOptV2State {
+    /// Core BadOptimizations cache and counter state.
+    pub state: BadOptState
+    /// Active normalized configuration.
+    pub config: BadOptConfig
+    /// Whether a baseline world-light/biome sample has been taken.
+    pub has_sample: bool
+    /// Latest sampled biome identifier at `(0, 64, 0)`.
+    pub last_biome: u32
+    /// Latest sampled sky light level at `(0, 64, 0)`.
+    pub last_sky_light: u8
+    /// Latest sampled `sees_sky` flag at `(0, 64, 0)`.
+    pub last_sees_sky: bool
+    /// Cumulative configuration reload count.
+    pub reloads: u64
+}
+
+/// Constructs a fresh `BadOptV2State` with default normalized configuration.
+pub fn BadOptV2State.new() -> BadOptV2State {
+    BadOptV2State {
+        state: BadOptState.new(),
+        config: BadOptConfig.new(),
+        has_sample: false,
+        last_biome: 0u32,
+        last_sky_light: 0u8,
+        last_sees_sky: false,
+        reloads: 0u64,
+    }
+}
+
+/// Advances `state.client_tick` and updates shared color factors from `WorldRead` samples.
+///
+/// `marrow.WorldRead` does not expose precipitation gradients, so weather factors
+/// stay `0.0` while `biome_at`, `light_at`, and `sees_sky` deltas set `common_hook_dirty`.
+pub fn BadOptV2State.apply_client_tick(
+    mut st: BadOptV2State,
+    biome: u32,
+    sky_light: u8,
+    sees_sky: bool,
+) -> i64 {
+    st.state.client_tick += 1i64
+    let dirty: bool = st.has_sample
+        && (biome != st.last_biome || sky_light != st.last_sky_light || sees_sky != st.last_sees_sky)
+    st.has_sample = true
+    st.last_biome = biome
+    st.last_sky_light = sky_light
+    st.last_sees_sky = sees_sky
+    tick_common_color_factors(mut st.state.common, st.state.client_tick, 0.0f32, 0.0f32, 0i32, dirty)
+    st.state.client_tick
+}
+
+/// Records `tick` and refreshes the cached sky angle when the wrapped day tick changed.
+pub fn BadOptV2State.apply_frame_begin(mut st: BadOptV2State, tick: u64) -> bool {
+    st.state.last_frame = tick
+    let day_time: i64 = (tick % V2_DAY_TICKS).to_i64()
+    if should_recompute_sky_angle(mut st.state, st.config, day_time) {
+        let angle_01: f32 = (tick % V2_DAY_TICKS).to_f32() / V2_DAY_TICKS_F32
+        store_sky_angle(mut st.state, angle_01)
+        true
+    } else {
+        false
+    }
+}
+
+/// Reloads configuration from `raw_bcfg` and `loaded_mods`, then invalidates all caches.
+pub fn BadOptV2State.apply_config_reload(
+    mut st: BadOptV2State,
+    raw_bcfg: str,
+    loaded_mods: [str],
+) -> bool {
+    st.config = if raw_bcfg.len() == 0u64 {
+        apply_incompatibilities(BadOptConfig.new(), loaded_mods)
+    } else {
+        on_config_reload_bcfg(raw_bcfg, loaded_mods)
+    }
+    invalidate_all(mut st.state)
+    st.has_sample = false
+    st.reloads = std.u64.saturating_add(st.reloads, 1u64)
+    st.config.enable_sky_angle_caching_in_worldrenderer
+}
+
+/// Captures a copyable counter snapshot of `st`.
+pub fn BadOptV2State.snapshot(st: BadOptV2State) -> BadOptV2Snapshot {
+    BadOptV2Snapshot {
+        client_tick: st.state.client_tick,
+        last_frame: st.state.last_frame,
+        sky_angle_initialized: st.state.sky_angle.initialized,
+        sky_angle_hits: st.state.stats.sky_angle_hits,
+        sky_angle_misses: st.state.stats.sky_angle_misses,
+        reloads: st.reloads,
+        last_biome: st.last_biome,
+        last_sky_light: st.last_sky_light,
+    }
+}
+
+/// Thread-safe `std.sync` state holder for `BadOptV2State`.
+pub linear struct BadOptV2Holder {
+    /// Reference-counted mutex guarding the BadOptimizations runtime state.
+    priv inner: std.sync.Shared<std.sync.Mutex<BadOptV2State>>
+}
+
+/// Creates a new `BadOptV2Holder` wrapping a fresh `BadOptV2State`.
+pub fn BadOptV2Holder.new() -> BadOptV2Holder {
+    BadOptV2Holder {
+        inner: std.sync.Shared.new_mutex<BadOptV2State>(BadOptV2State.new()),
+    }
+}
+
+/// Clones the underlying `std.sync.Shared` handle.
+pub fn BadOptV2Holder.share(h: BadOptV2Holder) -> BadOptV2Holder {
+    BadOptV2Holder { inner: std.sync.Shared.share(h.inner) }
+}
+
+/// Releases one handle reference, freeing the inner mutex on the last release.
+pub fn BadOptV2Holder.release(move h: BadOptV2Holder) {
+    let BadOptV2Holder { inner } = move h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Returns a copyable snapshot of the held `BadOptV2State`.
+pub fn BadOptV2Holder.snapshot(h: BadOptV2Holder) -> BadOptV2Snapshot {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.snapshot()
+    }
+}
+
+/// Runs the stateful `.ClientTick` hook against `h` using `marrow.Core` and `marrow.WorldRead`.
+pub fn BadOptV2Holder.on_client_tick(h: BadOptV2Holder) -> i64 needs { marrow.Core, marrow.WorldRead } {
+    let _tick: u64 = marrow.Core.tick()
+    let biome: u32 = marrow.WorldRead.biome_at(V2_OVERWORLD_DIM, 0i32, 64i32, 0i32)
+    let (_blk_light, sky_light): (u8, u8) = marrow.WorldRead.light_at(V2_OVERWORLD_DIM, 0i32, 64i32, 0i32)
+    let sees_sky: bool = marrow.WorldRead.sees_sky(V2_OVERWORLD_DIM, 0i32, 64i32, 0i32)
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_client_tick(biome, sky_light, sees_sky)
+    }
+}
+
+/// Runs the stateful `.FrameBegin` hook against `h` using `marrow.Core` and `marrow.WorldRead`.
+pub fn BadOptV2Holder.on_frame_begin(h: BadOptV2Holder) -> bool needs { marrow.Core, marrow.WorldRead } {
+    let tick: u64 = marrow.Core.tick()
+    let _loaded: bool = marrow.WorldRead.is_loaded(V2_OVERWORLD_DIM, 0i32, 0i32)
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_frame_begin(tick)
+    }
+}
+
+/// Runs the stateful `.ConfigReload` hook against `h` using `marrow.Core`.
+pub fn BadOptV2Holder.on_config_reload(h: BadOptV2Holder) -> bool needs { marrow.Core } {
+    let _mc: u32 = marrow.Core.mc_code()
+    let empty_mods: Vec<str> = Vec.new<str>()
+    let ok: bool = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_config_reload("", empty_mods.view_of())
+    }
+    marrow.Core.log(marrow.LogLevel.Info, "badopt: reloaded config and invalidated caches")
+    ok
+}
+
+/// Standalone 0-argument `.ClientTick` entrypoint for fused `.bmod` dispatch.
+pub fn on_client_tick() -> i64 needs { marrow.Core, marrow.WorldRead } {
+    let h: BadOptV2Holder = BadOptV2Holder.new()
+    defer h.release()
+    h.on_client_tick()
+}
+
+/// Standalone 0-argument `.FrameBegin` entrypoint for fused `.bmod` dispatch.
+pub fn on_frame_begin() -> bool needs { marrow.Core, marrow.WorldRead } {
+    let h: BadOptV2Holder = BadOptV2Holder.new()
+    defer h.release()
+    h.on_frame_begin()
+}
+
+/// Standalone 0-argument `.ConfigReload` entrypoint for fused `.bmod` dispatch.
+pub fn on_config_reload() -> bool needs { marrow.Core } {
+    let h: BadOptV2Holder = BadOptV2Holder.new()
+    defer h.release()
+    h.on_config_reload()
+}

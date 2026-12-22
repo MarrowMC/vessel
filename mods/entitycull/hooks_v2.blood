@@ -1,0 +1,363 @@
+namespace entitycull
+
+// SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `entitycull`.
+//
+// Declared manifest capabilities: `[.Render, .WorldRead, .WorldWrite]` (grants
+// `marrow.Core`, `marrow.GpuV2`, `marrow.WorldRead`, `marrow.WorldWrite`,
+// `marrow.Save`, `marrow.DataV2`).
+// Declared manifest hooks: `[.FrameBegin, .ChunkLoad, .ChunkUnload, .BlockPlace, .BlockBreak]`.
+//
+// Blood 0.0.12 has no module-scoped mutable globals (`static`, top-level `let`,
+// and `OnceLock` do not exist). `EntityCullV2Holder` persists full `OpacityGrid`,
+// `CullCache`, and `AdaptiveCullCache` state across calls for host drivers and
+// `marrow.SimHostV2` tests, while the 0-arg `on_*()` entrypoints also persist
+// the monotonic `world_edit_gen` counter through `marrow.Save` (and never call
+// `marrow.WorldWrite`).
+
+priv const V2_OVERWORLD_DIM: i32 = 0i32
+priv const V2_ORIGIN_SY: i32 = 4i32
+priv const V2_DEFAULT_SLOTS: u64 = 64u64
+priv const V2_SAVE_KEY_EDIT_GEN: u64 = 0x4543_554C_4C5F_4745u64
+priv const V2_MAX_PLAYERS_SAMPLED: u64 = 8u64
+
+priv fn load_saved_edit_gen() -> u64 needs { marrow.Save } {
+    let buf: [u8; 8] = [0u8; 8]
+    let got: i64 = marrow.Save.load_blob(V2_SAVE_KEY_EDIT_GEN, mut buf)
+    if got >= 8i64 {
+        std.bytes.load_u64_le(buf, 0u64)
+    } else {
+        0u64
+    }
+}
+
+priv fn store_saved_edit_gen(gen: u64) needs { marrow.Save } {
+    let buf: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut buf, 0u64, gen)
+    let _ = marrow.Save.save_blob(V2_SAVE_KEY_EDIT_GEN, buf)
+}
+
+/// Snapshot of runtime counters exported from `EntityCullV2Holder`.
+@derive(Copy, Eq)
+pub struct EntityCullV2Snapshot {
+    /// Number of chunk sections currently loaded in `OpacityGrid`.
+    pub section_count: u64
+    /// Monotonic world-edit generation bumped on block place and break hooks.
+    pub world_edit_gen: u64
+    /// Most recent tick observed by any hook.
+    pub last_tick: u64
+    /// Visible count from the latest `cull_batch` pass.
+    pub last_visible: u64
+    /// Culled count from the latest `cull_batch` pass.
+    pub last_culled: u64
+    /// Skipped count from the latest `cull_batch` pass.
+    pub last_skipped: u64
+    /// Whether the sampled origin block `(0, 64, 0)` is currently marked opaque.
+    pub origin_opaque: bool
+}
+
+/// Owned SDK v2 runtime state for `entitycull`.
+pub struct EntityCullV2State {
+    /// Packed 64-word-per-section voxel opacity grid.
+    pub grid: OpacityGrid
+    /// Fixed-TTL ray-cull result cache.
+    pub cache: CullCache
+    /// Distance-adaptive occlusion cache invalidated on `world_edit_gen` bumps.
+    pub adaptive: AdaptiveCullCache
+    /// Active DDA occlusion culling configuration.
+    pub config: CullConfig
+    /// Monotonic world-edit generation counter.
+    pub world_edit_gen: u64
+    /// Most recent simulation tick observed.
+    pub last_tick: u64
+    /// Latest visible count reported by `cull_batch`.
+    pub last_visible: u64
+    /// Latest culled count reported by `cull_batch`.
+    pub last_culled: u64
+    /// Latest skipped count reported by `cull_batch`.
+    pub last_skipped: u64
+}
+
+/// Constructs a compact `EntityCullV2State` with `64` section and cache slots.
+pub fn EntityCullV2State.new() -> EntityCullV2State {
+    EntityCullV2State.with_capacity(V2_DEFAULT_SLOTS)
+}
+
+/// Constructs an `EntityCullV2State` with at least `min_slots` section and cache slots.
+pub fn EntityCullV2State.with_capacity(min_slots: u64) -> EntityCullV2State {
+    EntityCullV2State {
+        grid: OpacityGrid.with_capacity(min_slots),
+        cache: CullCache.with_capacity(min_slots),
+        adaptive: AdaptiveCullCache.with_capacity(min_slots),
+        config: CullConfig.new(),
+        world_edit_gen: 0u64,
+        last_tick: 0u64,
+        last_visible: 0u64,
+        last_culled: 0u64,
+        last_skipped: 0u64,
+    }
+}
+
+/// Synchronizes `AdaptiveCullCache` and runs `cull_batch` for `player_ids`.
+pub fn EntityCullV2State.apply_frame_begin(
+    mut st: EntityCullV2State,
+    tick: u64,
+    edit_gen: u64,
+    player_ids: [u32],
+) -> u64 {
+    st.last_tick = tick
+    if edit_gen > st.world_edit_gen {
+        st.world_edit_gen = edit_gen
+        st.cache.clear()
+    }
+    let cam_sec: SectionPos = section_pos(0i32, V2_ORIGIN_SY, 0i32)
+    let _ = st.adaptive.sync_context(cam_sec, st.world_edit_gen)
+    let empty_target: CullTarget = CullTarget {
+        id: 0u64,
+        min_p: vec3d(0.0f64, 0.0f64, 0.0f64),
+        max_p: vec3d(0.0f64, 0.0f64, 0.0f64),
+    }
+    let targets: [CullTarget; 8] = [empty_target; 8]
+    let out_vis: [bool; 8] = [false; 8]
+    let n: u64 = if player_ids.len() > V2_MAX_PLAYERS_SAMPLED {
+        V2_MAX_PLAYERS_SAMPLED
+    } else {
+        player_ids.len()
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let off: f64 = (i + 1u64).to_f64() * 4.0f64
+        targets[i] = CullTarget {
+            id: player_ids[i].to_u64(),
+            min_p: vec3d(off - 0.3f64, 64.0f64, -0.3f64),
+            max_p: vec3d(off + 0.3f64, 65.8f64, 0.3f64),
+        }
+        i += 1u64
+    }
+    let stats: CullStats = cull_batch(
+        st.grid,
+        mut st.cache,
+        vec3d(0.0f64, 65.0f64, 0.0f64),
+        tick,
+        st.config,
+        targets[0u64..n],
+        mut out_vis[0u64..n],
+    )
+    st.last_visible = stats.visible_count
+    st.last_culled = stats.culled_count
+    st.last_skipped = stats.skipped_count
+    stats.visible_count + stats.culled_count + stats.skipped_count
+}
+
+/// Loads the origin section `(0, 4, 0)` into `OpacityGrid` when `loaded` is `true`.
+pub fn EntityCullV2State.apply_chunk_load(
+    mut st: EntityCullV2State,
+    tick: u64,
+    loaded: bool,
+    origin_block: u32,
+) -> u64 {
+    st.last_tick = tick
+    if loaded {
+        let bits: [u64; 64] = [0u64; 64]
+        if origin_block != 0u32 {
+            let bit: u32 = voxel_bit_index(0u32, 0u32, 0u32)
+            let word: u64 = voxel_word_index(bit)
+            bits[word] = bits[word] | (1u64 << (bit % 64u32).to_u64())
+        }
+        let _ = st.grid.load_section(0i32, V2_ORIGIN_SY, 0i32, bits)
+    }
+    st.grid.section_count()
+}
+
+/// Unloads the origin section `(0, 4, 0)` from `OpacityGrid` when `still_loaded` is `false`.
+pub fn EntityCullV2State.apply_chunk_unload(
+    mut st: EntityCullV2State,
+    tick: u64,
+    still_loaded: bool,
+) -> bool {
+    st.last_tick = tick
+    if !still_loaded {
+        st.cache.clear()
+        st.grid.unload_section(0i32, V2_ORIGIN_SY, 0i32)
+    } else {
+        false
+    }
+}
+
+/// Updates the origin voxel opacity and increments `world_edit_gen`.
+pub fn EntityCullV2State.apply_block_change(
+    mut st: EntityCullV2State,
+    tick: u64,
+    base_gen: u64,
+    block_state: u32,
+) -> u64 {
+    st.last_tick = tick
+    st.grid.set_opaque(0i32, 64i32, 0i32, block_state != 0u32)
+    let cur: u64 = if base_gen > st.world_edit_gen { base_gen } else { st.world_edit_gen }
+    st.world_edit_gen = std.u64.saturating_add(cur, 1u64)
+    st.cache.clear()
+    let _ = st.adaptive.sync_context(section_pos(0i32, V2_ORIGIN_SY, 0i32), st.world_edit_gen)
+    st.world_edit_gen
+}
+
+/// Captures a copyable counter snapshot of `st`.
+pub fn EntityCullV2State.snapshot(st: EntityCullV2State) -> EntityCullV2Snapshot {
+    EntityCullV2Snapshot {
+        section_count: st.grid.section_count(),
+        world_edit_gen: st.world_edit_gen,
+        last_tick: st.last_tick,
+        last_visible: st.last_visible,
+        last_culled: st.last_culled,
+        last_skipped: st.last_skipped,
+        origin_opaque: st.grid.is_opaque(0i32, 64i32, 0i32),
+    }
+}
+
+/// Thread-safe `std.sync` state holder for `EntityCullV2State`.
+pub linear struct EntityCullV2Holder {
+    /// Reference-counted mutex guarding the occlusion grid and caches.
+    priv inner: std.sync.Shared<std.sync.Mutex<EntityCullV2State>>
+}
+
+/// Creates a new `EntityCullV2Holder` with default compact capacity.
+pub fn EntityCullV2Holder.new() -> EntityCullV2Holder {
+    EntityCullV2Holder {
+        inner: std.sync.Shared.new_mutex<EntityCullV2State>(EntityCullV2State.new()),
+    }
+}
+
+/// Creates a new `EntityCullV2Holder` with at least `min_slots` section and cache slots.
+pub fn EntityCullV2Holder.with_capacity(min_slots: u64) -> EntityCullV2Holder {
+    EntityCullV2Holder {
+        inner: std.sync.Shared.new_mutex<EntityCullV2State>(EntityCullV2State.with_capacity(min_slots)),
+    }
+}
+
+/// Clones the underlying `std.sync.Shared` handle.
+pub fn EntityCullV2Holder.share(h: EntityCullV2Holder) -> EntityCullV2Holder {
+    EntityCullV2Holder { inner: std.sync.Shared.share(h.inner) }
+}
+
+/// Releases one handle reference, freeing the inner mutex on the last release.
+pub fn EntityCullV2Holder.release(move h: EntityCullV2Holder) {
+    let EntityCullV2Holder { inner } = move h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Returns a copyable snapshot of the held `EntityCullV2State`.
+pub fn EntityCullV2Holder.snapshot(h: EntityCullV2Holder) -> EntityCullV2Snapshot {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.snapshot()
+    }
+}
+
+/// Runs the stateful `.FrameBegin` hook against `h`.
+pub fn EntityCullV2Holder.on_frame_begin(h: EntityCullV2Holder) -> u64 needs {
+    marrow.Core,
+    marrow.WorldRead,
+    marrow.Save,
+} {
+    let tick: u64 = marrow.Core.tick()
+    let saved_gen: u64 = load_saved_edit_gen()
+    let players: [u32; 8] = [0u32; 8]
+    let count: u64 = marrow.WorldRead.player_list(mut players).to_u64()
+    let n: u64 = if count > V2_MAX_PLAYERS_SAMPLED { V2_MAX_PLAYERS_SAMPLED } else { count }
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_frame_begin(tick, saved_gen, players[0u64..n])
+    }
+}
+
+/// Runs the stateful `.ChunkLoad` hook against `h`.
+pub fn EntityCullV2Holder.on_chunk_load(h: EntityCullV2Holder) -> u64 needs {
+    marrow.Core,
+    marrow.WorldRead,
+} {
+    let tick: u64 = marrow.Core.tick()
+    let loaded: bool = marrow.WorldRead.is_loaded(V2_OVERWORLD_DIM, 0i32, 0i32)
+    let blk: u32 = if loaded {
+        marrow.WorldRead.get_block(V2_OVERWORLD_DIM, 0i32, 64i32, 0i32)
+    } else {
+        0u32
+    }
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_chunk_load(tick, loaded, blk)
+    }
+}
+
+/// Runs the stateful `.ChunkUnload` hook against `h`.
+pub fn EntityCullV2Holder.on_chunk_unload(h: EntityCullV2Holder) -> bool needs {
+    marrow.Core,
+    marrow.WorldRead,
+} {
+    let tick: u64 = marrow.Core.tick()
+    let still_loaded: bool = marrow.WorldRead.is_loaded(V2_OVERWORLD_DIM, 0i32, 0i32)
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_chunk_unload(tick, still_loaded)
+    }
+}
+
+/// Runs the stateful `.BlockPlace` observation hook against `h`.
+pub fn EntityCullV2Holder.on_block_place(h: EntityCullV2Holder) -> u64 needs {
+    marrow.Core,
+    marrow.WorldRead,
+    marrow.Save,
+} {
+    let tick: u64 = marrow.Core.tick()
+    let saved_gen: u64 = load_saved_edit_gen()
+    let blk: u32 = marrow.WorldRead.get_block(V2_OVERWORLD_DIM, 0i32, 64i32, 0i32)
+    let next_gen: u64 = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_block_change(tick, saved_gen, blk)
+    }
+    store_saved_edit_gen(next_gen)
+    next_gen
+}
+
+/// Runs the stateful `.BlockBreak` observation hook against `h`.
+pub fn EntityCullV2Holder.on_block_break(h: EntityCullV2Holder) -> u64 needs {
+    marrow.Core,
+    marrow.WorldRead,
+    marrow.Save,
+} {
+    let tick: u64 = marrow.Core.tick()
+    let saved_gen: u64 = load_saved_edit_gen()
+    let blk: u32 = marrow.WorldRead.get_block(V2_OVERWORLD_DIM, 0i32, 64i32, 0i32)
+    let next_gen: u64 = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_block_change(tick, saved_gen, blk)
+    }
+    store_saved_edit_gen(next_gen)
+    next_gen
+}
+
+/// Standalone 0-argument `.FrameBegin` entrypoint for fused `.bmod` dispatch.
+pub fn on_frame_begin() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+    let h: EntityCullV2Holder = EntityCullV2Holder.new()
+    defer h.release()
+    h.on_frame_begin()
+}
+
+/// Standalone 0-argument `.ChunkLoad` entrypoint for fused `.bmod` dispatch.
+pub fn on_chunk_load() -> u64 needs { marrow.Core, marrow.WorldRead } {
+    let h: EntityCullV2Holder = EntityCullV2Holder.new()
+    defer h.release()
+    h.on_chunk_load()
+}
+
+/// Standalone 0-argument `.ChunkUnload` entrypoint for fused `.bmod` dispatch.
+pub fn on_chunk_unload() -> bool needs { marrow.Core, marrow.WorldRead } {
+    let h: EntityCullV2Holder = EntityCullV2Holder.new()
+    defer h.release()
+    h.on_chunk_unload()
+}
+
+/// Standalone 0-argument `.BlockPlace` entrypoint for fused `.bmod` dispatch.
+pub fn on_block_place() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+    let h: EntityCullV2Holder = EntityCullV2Holder.new()
+    defer h.release()
+    h.on_block_place()
+}
+
+/// Standalone 0-argument `.BlockBreak` entrypoint for fused `.bmod` dispatch.
+pub fn on_block_break() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+    let h: EntityCullV2Holder = EntityCullV2Holder.new()
+    defer h.release()
+    h.on_block_break()
+}
