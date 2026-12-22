@@ -65,6 +65,8 @@ public final class VesselMmdl2ExporterTest {
         testNestedWeightedMultiPartWeightNormalization();
         testReflectiveModernErrorReporting();
         testReflectiveLegacy1710();
+        testExportIntoOffHeapIfReady1211AndReloadGenDedup();
+        testExportIntoOffHeapIfReady2612AndLegacy17();
         testStaticHygiene();
 
         System.out.println("[VesselMmdl2ExporterTest] passed=" + passed + " failed=" + failed);
@@ -988,6 +990,10 @@ public final class VesselMmdl2ExporterTest {
     }
 
     private static SymbolTable buildModernSymbolTable(int mcCode) throws IOException {
+        return newModernSymbolGen(mcCode).build();
+    }
+
+    private static MvmapGen newModernSymbolGen(int mcCode) {
         MvmapGen g = new MvmapGen(mcCode);
         String dDir = desc(SynDir.class);
         String dRng = desc(SynRandom.class);
@@ -1087,7 +1093,7 @@ public final class VesselMmdl2ExporterTest {
         g.m("net/minecraft/world/level/biome/Biome", "getFoliageColor", "()I", "synFoliage", "()I", false);
         g.m("net/minecraft/world/level/biome/Biome", "getWaterColor", "()I", "synWater", "()I", false);
 
-        return g.build();
+        return g;
     }
 
     private static void testReflectiveModern1211() throws IOException {
@@ -1378,6 +1384,10 @@ public final class VesselMmdl2ExporterTest {
     }
 
     private static SymbolTable buildModern2612SymbolTable(boolean includePartGetQuads) throws IOException {
+        return newModern2612SymbolGen(includePartGetQuads).build();
+    }
+
+    private static MvmapGen newModern2612SymbolGen(boolean includePartGetQuads) {
         MvmapGen g = new MvmapGen(SymbolTable.MC_26_1_2);
         String dDir = desc(SynDir.class);
         String dRng = desc(SynRandom.class);
@@ -1457,7 +1467,7 @@ public final class VesselMmdl2ExporterTest {
         g.m("org/joml/Vector3fc", "x", "()F", "x", "()F", false);
         g.m("org/joml/Vector3fc", "y", "()F", "y", "()F", false);
         g.m("org/joml/Vector3fc", "z", "()F", "z", "()F", false);
-        return g.build();
+        return g;
     }
 
     private static void testReflectiveModern2612RecordPipelineAndMissingBindingsWarn() throws IOException {
@@ -1986,6 +1996,415 @@ public final class VesselMmdl2ExporterTest {
     // -------------------------------------------------------------------------
     // 12. Static hygiene check on VesselMmdl2Exporter.java
     // -------------------------------------------------------------------------
+
+    // -------------------------------------------------------------------------
+    // exportIntoOffHeapIfReady (1.21.1, 26.1.2, 1.7.10)
+    // -------------------------------------------------------------------------
+
+    /** Synthetic modern IdMapper backing BLOCK_STATE_REGISTRY. */
+    public static final class SynIdMapper {
+        private final List<Object> items;
+
+        public SynIdMapper(List<?> items) {
+            this.items = new ArrayList<Object>(items);
+        }
+
+        public int synSize() {
+            return items.size();
+        }
+
+        public Object synById(int id) {
+            return (id >= 0 && id < items.size()) ? items.get(id) : null;
+        }
+    }
+
+    /** Synthetic modern Block holder exposing static BLOCK_STATE_REGISTRY. */
+    public static final class SynBlockReg {
+        public static SynIdMapper BLOCK_STATE_REGISTRY;
+    }
+
+    /** Synthetic 1.21.1 ModelManager counting getBlockModelShaper invocations. */
+    public static final class SynModelManager21 {
+        private final SynShaper shaper;
+        int shaperCalls;
+
+        public SynModelManager21(SynShaper shaper) {
+            this.shaper = shaper;
+        }
+
+        public SynShaper synGetShaper() {
+            shaperCalls++;
+            return shaper;
+        }
+    }
+
+    /** Synthetic 26.1.2 ModelManager counting getBlockStateModelSet invocations. */
+    public static final class SynModelManager26 {
+        private final SynModelSet26 modelSet;
+        int setCalls;
+
+        public SynModelManager26(SynModelSet26 modelSet) {
+            this.modelSet = modelSet;
+        }
+
+        public SynModelSet26 getBlockStateModelSet() {
+            setCalls++;
+            return modelSet;
+        }
+    }
+
+    /** Synthetic 1.7.10 ObjectIntIdentityMap. */
+    public static final class SynObjIntMap17 {
+        public final List<SynBlockHolder17> objectList;
+
+        public SynObjIntMap17(List<SynBlockHolder17> objectList) {
+            this.objectList = objectList;
+        }
+    }
+
+    /** Synthetic 1.7.10 RegistryNamespaced. */
+    public static final class SynReg17 {
+        public final SynObjIntMap17 underlyingIntegerMap;
+
+        public SynReg17(SynObjIntMap17 underlyingIntegerMap) {
+            this.underlyingIntegerMap = underlyingIntegerMap;
+        }
+    }
+
+    /** Synthetic 1.7.10 Block subclass carrying static blockRegistry and getBlockById. */
+    public static final class SynBlockHolder17 {
+        public static SynReg17 blockRegistry;
+        public static SynBlock17[] byIdTable;
+
+        private final SynBlock17 delegate;
+
+        public SynBlockHolder17(SynBlock17 delegate) {
+            this.delegate = delegate;
+        }
+
+        public SynIcon17 synIcon(int side, int meta) {
+            return delegate.synIcon(side, meta);
+        }
+
+        public boolean synOpaque() {
+            return delegate.synOpaque();
+        }
+
+        public boolean synNormal() {
+            return delegate.synNormal();
+        }
+
+        public int synPass() {
+            return delegate.synPass();
+        }
+
+        public int synType() {
+            return delegate.synType();
+        }
+
+        public static SynBlockHolder17 synGetBlockById(int id) {
+            if (byIdTable == null || id < 0 || id >= byIdTable.length || byIdTable[id] == null) {
+                return null;
+            }
+            return new SynBlockHolder17(byIdTable[id]);
+        }
+    }
+
+    private static SymbolTable buildModern1211ReadySym(boolean includeManager, boolean includeRegistry)
+        throws IOException {
+        MvmapGen g = newModernSymbolGen(SymbolTable.MC_1_21_1);
+        if (includeManager) {
+            g.cls("net/minecraft/client/resources/model/ModelManager", internal(SynModelManager21.class));
+            g.m("net/minecraft/client/resources/model/ModelManager", "getBlockModelShaper",
+                "()Lnet/minecraft/client/renderer/block/BlockModelShaper;",
+                "synGetShaper", "()" + desc(SynShaper.class), false);
+        }
+        if (includeRegistry) {
+            g.cls("net/minecraft/world/level/block/Block", internal(SynBlockReg.class));
+            g.f("net/minecraft/world/level/block/Block", "BLOCK_STATE_REGISTRY",
+                "BLOCK_STATE_REGISTRY", desc(SynIdMapper.class), true);
+            g.cls("net/minecraft/core/IdMapper", internal(SynIdMapper.class));
+            g.m("net/minecraft/core/IdMapper", "size", "()I", "synSize", "()I", false);
+            g.m("net/minecraft/core/IdMapper", "byId", "(I)Ljava/lang/Object;",
+                "synById", "(I)Ljava/lang/Object;", false);
+        }
+        return g.build();
+    }
+
+    private static void testExportIntoOffHeapIfReady1211AndReloadGenDedup() throws IOException {
+        ClassLoader cl = VesselMmdl2ExporterTest.class.getClassLoader();
+        NativeBackend backend = NativeBackend.create();
+        OffHeapRegion region = backend.allocAligned(64L * 1024L, HostAbi.ALIGNMENT);
+        OffHeapRegion otherRegion = backend.allocAligned(64L * 1024L, HostAbi.ALIGNMENT);
+        OffHeapRegion tinyRegion = backend.allocAligned(16L, HostAbi.ALIGNMENT);
+        region.fillZero(0L, 128L);
+        tinyRegion.fillZero(0L, 16L);
+
+        SynSprite staticSpr = new SynSprite(false);
+        SynState sCube = new SynState("stone", true, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+        SynSimpleModel mCube = new SynSimpleModel();
+        for (int f = 0; f < 6; f++) {
+            mCube.put(SynDir.synFromId(f), Collections.singletonList(
+                new SynQuad(packCubeFaceInts(f, 0f, 0f, 0.25f, 0.25f), -1, true, staticSpr)));
+        }
+        SynState sFlower = new SynState("poppy", false, SynOffsetType.XZ, SynFluid.EMPTY, SynRenderType.CUTOUT);
+        SynSimpleModel mFlower = new SynSimpleModel().put(null, Collections.singletonList(
+            new SynQuad(packCubeFaceInts(2, 0f, 0f, 0.5f, 0.5f), -1, false, staticSpr)));
+        SynShaper shaper = new SynShaper();
+        shaper.put(sCube, mCube);
+        shaper.put(sFlower, mFlower);
+        SynModelManager21 mm = new SynModelManager21(shaper);
+
+        SynIdMapper prevReg = SynBlockReg.BLOCK_STATE_REGISTRY;
+        try {
+            SynBlockReg.BLOCK_STATE_REGISTRY = new SynIdMapper(Arrays.<Object>asList(null, sCube, sFlower));
+            SymbolTable fullSym = buildModern1211ReadySym(true, true);
+            SymbolTable noMgrSym = buildModern1211ReadySym(false, true);
+            SymbolTable noRegSym = buildModern1211ReadySym(true, false);
+            SymbolTable emptySym = new MvmapGen(SymbolTable.MC_1_21_1).build();
+            HostDiagRing diag = new HostDiagRing(64, 0L);
+
+            // Fail-closed null / invalid argument / missing-symbol skips do not advance reloadGen.
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, fullSym, cl, mm, null, 1L, diag), "null region skips");
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, null, cl, mm, region, 1L, diag), "null sym skips");
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                999999, fullSym, cl, mm, region, 1L, diag), "unsupported mcVersion skips");
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, fullSym, cl, null, region, 1L, diag), "null modelManager skips on modern");
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, fullSym, cl, "wrong_type", region, 1L, diag), "wrong modelManager type skips");
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, fullSym, cl, mm, region, -1L, 1L, true, null, diag), "negative offset skips");
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, fullSym, cl, mm, region, region.byteSize() + 1L, 1L, true, null, diag),
+                "past-end offset skips");
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, emptySym, cl, mm, region, 1L, diag), "empty sym skips");
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, noMgrSym, cl, mm, region, 1L, diag), "missing ModelManager skips");
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_26_1_2, fullSym, cl, mm, region, 1L, diag), "1.21.1 sym rejected for 26.1.2");
+            checkEq(0, mm.shaperCalls, "failed skips before shaper bind did not invoke ModelManager");
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, noRegSym, cl, mm, region, 1L, diag), "missing BLOCK_STATE_REGISTRY skips");
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, fullSym, cl, mm, tinyRegion, 1L, diag), "too-small region skips");
+            checkEq(0, tinyRegion.getInt(0L), "too-small region remains untouched");
+            checkEq(0, region.getInt(0L), "region remains untouched after all skips");
+
+            // First valid export at reloadGen = 1 succeeds even though reloadGen = 1 previously skipped.
+            int callsBefore = mm.shaperCalls;
+            int exported = VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, fullSym, cl, mm, region, 1L, diag);
+            checkEq(3, exported, "1.21.1 exportIntoOffHeapIfReady returns 3 states");
+            checkEq(callsBefore + 1, mm.shaperCalls, "ModelManager.getBlockModelShaper invoked once");
+            Header h1 = VesselMmdl2Exporter.decodeHeader(region, 0L);
+            checkEq(VesselMmdl2Exporter.MAGIC, h1.magic(), "1.21.1 off-heap magic");
+            checkEq(3L, h1.stateCount(), "1.21.1 off-heap stateCount");
+            VesselMmdl2Exporter.verify(region, 0L, h1.totalBytes());
+            byte[] raw1 = new byte[(int) h1.totalBytes()];
+            region.getBytes(0L, raw1, 0, raw1.length);
+            Mmdl2Image img1 = VesselMmdl2Exporter.decode(raw1);
+            checkEq(0, img1.state(0).variantCount(), "state 0 null -> empty");
+            checkEq(VesselMmdl2Exporter.STATE_FLAG_OPAQUE_FULL, img1.state(1).flags(), "state 1 opaque full");
+            checkEq(VesselMmdl2Exporter.STATE_FLAG_OFFSET_XZ, img1.state(2).flags(), "state 2 offset XZ");
+
+            // Duplicate and stale reloadGen are deduped without touching region or calling ModelManager.
+            region.putByte(0L, (byte) 0x5A);
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, fullSym, cl, mm, region, 1L, diag), "duplicate reloadGen=1 skipped");
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, fullSym, cl, mm, region, 0L, diag), "stale reloadGen=0 skipped");
+            checkEq(callsBefore + 1, mm.shaperCalls, "dedup skipped ModelManager call");
+            checkEq(0x5A, region.getByte(0L) & 0xFF, "dedup did not overwrite region");
+
+            // Advancing reloadGen to 2 re-exports updated registry.
+            SynBlockReg.BLOCK_STATE_REGISTRY = new SynIdMapper(Arrays.<Object>asList(null, sCube, sFlower, sCube));
+            int exported2 = VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, fullSym, cl, mm, region, 2L, diag);
+            checkEq(4, exported2, "reloadGen=2 re-exports 4 states");
+            checkEq(callsBefore + 2, mm.shaperCalls, "reloadGen=2 invoked ModelManager");
+            Header h2 = VesselMmdl2Exporter.decodeHeader(region, 0L);
+            checkEq(4L, h2.stateCount(), "reloadGen=2 stateCount == 4");
+            VesselMmdl2Exporter.verify(region, 0L, h2.totalBytes());
+
+            // clearReloadGuard allows re-exporting with a lower generation (0).
+            VesselMmdl2Exporter.clearReloadGuard(region);
+            int exportedCleared = VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, fullSym, cl, mm, region, 0L, diag);
+            checkEq(4, exportedCleared, "clearReloadGuard allows reloadGen=0");
+
+            // Distinct OffHeapRegion has an independent guard, accepts BlockModelShaper directly,
+            // supports null loader fallback, and handles non-zero offset + biomes.
+            List<SynBiome> biomes = Collections.singletonList(new SynBiome(0x91BD59, 0x77AB2F, 0x3F76E4));
+            int exportedOther = VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, noMgrSym, null, shaper, otherRegion, 64L, 1L, true, biomes, diag);
+            checkEq(4, exportedOther, "direct BlockModelShaper export at offset 64");
+            Header ho = VesselMmdl2Exporter.decodeHeader(otherRegion, 64L);
+            checkEq(1L, ho.biomeCount(), "biome count preserved");
+            VesselMmdl2Exporter.verify(otherRegion, 64L, ho.totalBytes());
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, noMgrSym, null, shaper, otherRegion, 64L, 1L, true, biomes, diag),
+                "otherRegion reloadGen=1 deduped");
+        } finally {
+            SynBlockReg.BLOCK_STATE_REGISTRY = prevReg;
+            VesselMmdl2Exporter.clearReloadGuard(region);
+            VesselMmdl2Exporter.clearReloadGuard(otherRegion);
+        }
+    }
+
+    private static void testExportIntoOffHeapIfReady2612AndLegacy17() throws IOException {
+        ClassLoader cl = VesselMmdl2ExporterTest.class.getClassLoader();
+        NativeBackend backend = NativeBackend.create();
+        OffHeapRegion reg26 = backend.allocAligned(64L * 1024L, HostAbi.ALIGNMENT);
+        OffHeapRegion reg17 = backend.allocAligned(64L * 1024L, HostAbi.ALIGNMENT);
+
+        SynIdMapper prevReg = SynBlockReg.BLOCK_STATE_REGISTRY;
+        SynReg17 prevReg17 = SynBlockHolder17.blockRegistry;
+        SynBlock17[] prevById17 = SynBlockHolder17.byIdTable;
+        try {
+            // --- 26.1.2 ---
+            MvmapGen g26 = newModern2612SymbolGen(true);
+            g26.cls("net/minecraft/client/resources/model/ModelManager", internal(SynModelManager26.class));
+            g26.m("net/minecraft/client/resources/model/ModelManager", "getBlockStateModelSet",
+                "()Lnet/minecraft/client/renderer/block/BlockStateModelSet;",
+                "getBlockStateModelSet", "()" + desc(SynModelSet26.class), false);
+            g26.cls("net/minecraft/world/level/block/Block", internal(SynBlockReg.class));
+            g26.f("net/minecraft/world/level/block/Block", "BLOCK_STATE_REGISTRY",
+                "BLOCK_STATE_REGISTRY", desc(SynIdMapper.class), true);
+            g26.cls("net/minecraft/core/IdMapper", internal(SynIdMapper.class));
+            g26.m("net/minecraft/core/IdMapper", "size", "()I", "synSize", "()I", false);
+            g26.m("net/minecraft/core/IdMapper", "byId", "(I)Ljava/lang/Object;",
+                "synById", "(I)Ljava/lang/Object;", false);
+            SymbolTable sym26 = g26.build();
+
+            MvmapGen g26Broken = newModern2612SymbolGen(false);
+            g26Broken.cls("net/minecraft/client/resources/model/ModelManager", internal(SynModelManager26.class));
+            g26Broken.m("net/minecraft/client/resources/model/ModelManager", "getBlockStateModelSet",
+                "()Lnet/minecraft/client/renderer/block/BlockStateModelSet;",
+                "getBlockStateModelSet", "()" + desc(SynModelSet26.class), false);
+            g26Broken.cls("net/minecraft/world/level/block/Block", internal(SynBlockReg.class));
+            g26Broken.f("net/minecraft/world/level/block/Block", "BLOCK_STATE_REGISTRY",
+                "BLOCK_STATE_REGISTRY", desc(SynIdMapper.class), true);
+            g26Broken.cls("net/minecraft/core/IdMapper", internal(SynIdMapper.class));
+            g26Broken.m("net/minecraft/core/IdMapper", "size", "()I", "synSize", "()I", false);
+            g26Broken.m("net/minecraft/core/IdMapper", "byId", "(I)Ljava/lang/Object;",
+                "synById", "(I)Ljava/lang/Object;", false);
+            SymbolTable sym26Broken = g26Broken.build();
+
+            SynModelSet26 set26 = new SynModelSet26();
+            SynState st26 = new SynState("oak_26", true, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+            SynMatInfo26 mat26 = new SynMatInfo26(null, SynLayer26.SOLID, -1, true, 0);
+            SynPart26 part26 = new SynPart26();
+            for (int f = 0; f < 6; f++) {
+                part26.put(SynDir.synFromId(f), Collections.singletonList(
+                    makeRecordCubeFace(f, 0f, 0f, 0.5f, 0.5f, mat26)));
+            }
+            set26.put(st26, new SynSingle26(part26));
+            SynModelManager26 mm26 = new SynModelManager26(set26);
+            SynBlockReg.BLOCK_STATE_REGISTRY = new SynIdMapper(Arrays.<Object>asList(null, st26));
+
+            HostDiagRing diag26 = new HostDiagRing(64, 0L);
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_26_1_2, SymbolTable.identity(SymbolTable.MC_26_1_2), cl, mm26, reg26, 1L, diag26),
+                "26.1.2 empty identity table skips cleanly");
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_26_1_2, sym26Broken, cl, mm26, reg26, 1L, diag26),
+                "26.1.2 missing BlockStateModelPart.getQuads skips cleanly");
+            boolean sawMissing26 = false;
+            for (HostDiagRing.Entry e : diag26.snapshot()) {
+                if ("MMDL2_MISSING_BINDINGS".equals(e.code())) {
+                    sawMissing26 = true;
+                    break;
+                }
+            }
+            check(sawMissing26, "26.1.2 missing binding logged WARN");
+
+            int c26Before = mm26.setCalls;
+            checkEq(2, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_26_1_2, sym26, cl, mm26, reg26, 1L, diag26),
+                "26.1.2 exportIntoOffHeapIfReady exports 2 states");
+            checkEq(c26Before + 1, mm26.setCalls, "26.1.2 ModelManager called once");
+            Header h26 = VesselMmdl2Exporter.decodeHeader(reg26, 0L);
+            VesselMmdl2Exporter.verify(reg26, 0L, h26.totalBytes());
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_26_1_2, sym26, cl, mm26, reg26, 1L, diag26),
+                "26.1.2 reloadGen=1 deduped");
+            checkEq(2, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_26_1_2, sym26, cl, mm26, reg26, 2L, diag26),
+                "26.1.2 reloadGen=2 re-exports");
+
+            // --- 1.7.10 ---
+            SynIcon17[] woolIcons = new SynIcon17[6];
+            for (int s = 0; s < 6; s++) {
+                woolIcons[s] = new SynIconImpl17(0f, 0.25f, 0f, 0.25f);
+            }
+            SynBlock17 air17 = new SynBlock17(false, false, 0, -1, null);
+            SynBlock17 wool17 = new SynBlock17(true, true, 0, 0, new SynIcon17[][] {woolIcons});
+            SynBlockHolder17.blockRegistry = new SynReg17(new SynObjIntMap17(
+                Arrays.asList(new SynBlockHolder17(air17), new SynBlockHolder17(wool17))));
+            SynBlockHolder17.byIdTable = new SynBlock17[] {air17, wool17};
+
+            MvmapGen g17Missing = new MvmapGen(SymbolTable.MC_1_7_10);
+            g17Missing.cls("net/minecraft/block/Block", internal(SynBlock17.class));
+            g17Missing.cls("net/minecraft/util/IIcon", internal(SynIcon17.class));
+            HostDiagRing diag17 = new HostDiagRing(64, 0L);
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_7_10, g17Missing.build(), cl, null, reg17, 1L, diag17),
+                "1.7.10 missing getIcon skips gracefully");
+
+            MvmapGen g17 = new MvmapGen(SymbolTable.MC_1_7_10);
+            g17.cls("net/minecraft/block/Block", internal(SynBlockHolder17.class));
+            g17.cls("net/minecraft/util/IIcon", internal(SynIcon17.class));
+            g17.m("net/minecraft/block/Block", "getIcon", "(II)Lnet/minecraft/util/IIcon;",
+                "synIcon", "(II)" + desc(SynIcon17.class), false);
+            g17.m("net/minecraft/block/Block", "isOpaqueCube", "()Z", "synOpaque", "()Z", false);
+            g17.m("net/minecraft/block/Block", "renderAsNormalBlock", "()Z", "synNormal", "()Z", false);
+            g17.m("net/minecraft/block/Block", "getRenderBlockPass", "()I", "synPass", "()I", false);
+            g17.m("net/minecraft/block/Block", "getRenderType", "()I", "synType", "()I", false);
+            g17.m("net/minecraft/block/Block", "getBlockById", "(I)Lnet/minecraft/block/Block;",
+                "synGetBlockById", "(I)" + desc(SynBlockHolder17.class), true);
+            g17.m("net/minecraft/util/IIcon", "getMinU", "()F", "synU0", "()F", false);
+            g17.m("net/minecraft/util/IIcon", "getMaxU", "()F", "synU1", "()F", false);
+            g17.m("net/minecraft/util/IIcon", "getMinV", "()F", "synV0", "()F", false);
+            g17.m("net/minecraft/util/IIcon", "getMaxV", "()F", "synV1", "()F", false);
+
+            int exported17 = VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_7_10, g17.build(), cl, null, reg17, 1L, diag17);
+            checkEq(32, exported17, "1.7.10 exports (maxId + 1) * 16 = 32 state slots with null modelManager");
+            Header h17 = VesselMmdl2Exporter.decodeHeader(reg17, 0L);
+            VesselMmdl2Exporter.verify(reg17, 0L, h17.totalBytes());
+            byte[] raw17 = new byte[(int) h17.totalBytes()];
+            reg17.getBytes(0L, raw17, 0, raw17.length);
+            Mmdl2Image img17 = VesselMmdl2Exporter.decode(raw17);
+            checkEq(0, img17.state(0).variantCount(), "1.7.10 air (id=0, meta=0) empty");
+            checkEq(VesselMmdl2Exporter.STATE_FLAG_OPAQUE_FULL, img17.state(16).flags(),
+                "1.7.10 wool (id=1, meta=0 -> slot 16) opaque full");
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_7_10, g17.build(), cl, null, reg17, 1L, diag17),
+                "1.7.10 reloadGen=1 deduped");
+
+            // Also verify 1.7.10 Block.blockRegistry -> underlyingIntegerMap -> objectList path.
+            g17.cls("net/minecraft/util/RegistryNamespaced", internal(SynReg17.class));
+            g17.cls("net/minecraft/util/ObjectIntIdentityMap", internal(SynObjIntMap17.class));
+            g17.f("net/minecraft/block/Block", "blockRegistry", "blockRegistry", desc(SynReg17.class), true);
+            g17.f("net/minecraft/util/RegistryNamespaced", "underlyingIntegerMap",
+                "underlyingIntegerMap", desc(SynObjIntMap17.class), false);
+            g17.f("net/minecraft/util/ObjectIntIdentityMap", "objectList",
+                "objectList", "Ljava/util/List;", false);
+            checkEq(32, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_7_10, g17.build(), cl, null, reg17, 2L, diag17),
+                "1.7.10 blockRegistry.objectList path exports 32 slots at reloadGen=2");
+        } finally {
+            SynBlockReg.BLOCK_STATE_REGISTRY = prevReg;
+            SynBlockHolder17.blockRegistry = prevReg17;
+            SynBlockHolder17.byIdTable = prevById17;
+            VesselMmdl2Exporter.clearReloadGuard(reg26);
+            VesselMmdl2Exporter.clearReloadGuard(reg17);
+        }
+    }
 
     private static void testStaticHygiene() throws IOException {
         Path p = Paths.get("host/src/main/java/com/marrow/hostcore/VesselMmdl2Exporter.java");

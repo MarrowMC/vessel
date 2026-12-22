@@ -1,6 +1,7 @@
 package com.marrow.hostcore;
 
 import com.marrow.hostcore.VesselCullBridge.AsyncOcclusionCache;
+import com.marrow.hostcore.VesselCullBridge.ChunkIngestOpacityLookup;
 import com.marrow.hostcore.VesselCullBridge.ChunkOpacityLookup;
 import com.marrow.hostcore.VesselCullBridge.CullBridgeStats;
 import com.marrow.hostcore.VesselCullBridge.DdaRaycaster;
@@ -43,6 +44,8 @@ public final class VesselCullBridgeTest {
             testEnqueueReloadsTailOnCasFailure();
             testAwaitDrainOverflowDeadWorkerAndConcurrentEnqueue();
             testAwaitDrainWaitsForLaterPublishedSlotBehindPausedProducer();
+            testChunkIngestOpacityLookupAndFailOpen();
+            testChunkIngestOpacityLookupEndToEndWithBridge();
         } finally {
             VesselPatchHooks.resetForTest();
         }
@@ -244,6 +247,7 @@ public final class VesselCullBridgeTest {
             "com/marrow/hostcore/VesselCullBridge.class",
             "com/marrow/hostcore/VesselCullBridge$SectionVisBitset.class",
             "com/marrow/hostcore/VesselCullBridge$ChunkOpacityLookup.class",
+            "com/marrow/hostcore/VesselCullBridge$ChunkIngestOpacityLookup.class",
             "com/marrow/hostcore/VesselCullBridge$DdaRaycaster.class",
             "com/marrow/hostcore/VesselCullBridge$AsyncOcclusionCache.class",
             "com/marrow/hostcore/VesselCullBridge$CullBridgeStats.class"
@@ -1408,6 +1412,306 @@ public final class VesselCullBridgeTest {
     }
 
     /** Minimal direct little-endian {@link OffHeapRegion} used to verify off-heap bitset reads. */
+    private static void testChunkIngestOpacityLookupAndFailOpen() throws Exception {
+        // Invalid capacities fail fast with IllegalArgumentException.
+        int[] badCaps = new int[] {-16, 0, 8, 17, 24, (1 << 20) + 1};
+        for (int i = 0; i < badCaps.length; i++) {
+            boolean threw = false;
+            try {
+                new ChunkIngestOpacityLookup(badCaps[i]);
+            } catch (IllegalArgumentException e) {
+                threw = true;
+            }
+            check(threw, "invalid opacity lookup capacity rejected: " + badCaps[i]);
+        }
+
+        ChunkIngestOpacityLookup lookup = new ChunkIngestOpacityLookup(1024);
+        checkEq(Integer.valueOf(1024), Integer.valueOf(lookup.capacity()), "capacity");
+        checkEq(Integer.valueOf(0), Integer.valueOf(lookup.loadedSectionCount()), "initially empty");
+
+        // Unloaded section returns OPACITY_UNKNOWN (-1, fail-open) and isVoxelOpaque == false.
+        checkEq(
+            Integer.valueOf(VesselCullBridge.OPACITY_UNKNOWN),
+            Integer.valueOf(lookup.isOpaque(0, 5, 64, 5)),
+            "unloaded voxel is OPACITY_UNKNOWN"
+        );
+        check(!lookup.isVoxelOpaque(0, 5, 64, 5), "unloaded isVoxelOpaque is false");
+        checkEq(
+            Integer.valueOf(VesselCullBridge.OPACITY_UNKNOWN),
+            Integer.valueOf(lookup.isOpaque(5, 64, 5)),
+            "3-arg unloaded voxel is OPACITY_UNKNOWN"
+        );
+
+        // Build a real ChunkIngestBridge ring and replay all 6 op modes.
+        boolean[] opaqueByState = new boolean[4096];
+        opaqueByState[1] = true; // stone
+        opaqueByState[500] = true; // high direct-global ID
+        opaqueByState[(1 << 4) | 3] = true; // 1.7.10 block 1, meta 3
+
+        boolean[] opaqueByState17 = new boolean[65536];
+        opaqueByState17[(1 << 4) | 3] = true;
+        opaqueByState17[(1 << 12) | (2 << 4) | 7] = true;
+
+        long ringCap = 64L * 1024L;
+        OffHeapRegion ring = ChunkIngestBridge.initRing(
+            new ByteBufferOffHeapRegion((int) ChunkIngestBridge.totalBytesForCapacity(ringCap)),
+            ringCap
+        );
+        ChunkIngestBridge.SectionRecord rec = ChunkIngestBridge.SectionRecord.preallocated();
+
+        // 1. OP_UNIFORM (opaque, transparent, out-of-range state ID).
+        check(ChunkIngestBridge.writeUniform(ring, 0, 1, 0, 0, 1, false, 1, 0, 0, null, null, null),
+            "write uniform opaque");
+        check(ChunkIngestBridge.writeUniform(ring, 0, 2, 0, 0, 2, false, 0, 0, 0, null, null, null),
+            "write uniform transparent");
+        check(ChunkIngestBridge.writeUniform(ring, 0, 3, 0, 0, 3, false, 9999, 0, 0, null, null, null),
+            "write uniform out-of-range");
+        for (int i = 0; i < 3; i++) {
+            check(ChunkIngestBridge.readSection(ring, rec), "read uniform " + i);
+            check(lookup.recordSection(rec, opaqueByState), "record uniform " + i);
+        }
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_OPAQUE),
+            Integer.valueOf(lookup.isOpaque(0, 16, 0, 0)), "uniform opaque");
+        check(lookup.isVoxelOpaque(0, 31, 15, 15), "uniform opaque far corner");
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_TRANSPARENT),
+            Integer.valueOf(lookup.isOpaque(0, 32, 0, 0)), "uniform transparent");
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_TRANSPARENT),
+            Integer.valueOf(lookup.isOpaque(0, 48, 0, 0)), "uniform out-of-range fails open to transparent");
+
+        // 2. OP_INDIRECT_PALETTED (bpe = 4) at negative section (-2, -1, -1).
+        short[] pal = new short[] {0, 1};
+        long[] longs4 = new long[ChunkIngestBridge.requiredLongCount(4)];
+        int negIdx = ChunkIngestBridge.voxelIndex(15, 15, 0); // world (-17, -1, -16)
+        int epl4 = 64 / 4;
+        longs4[negIdx / epl4] |= 1L << ((negIdx % epl4) * 4);
+        check(ChunkIngestBridge.writeSection(
+            ring, ChunkIngestBridge.OP_INDIRECT_PALETTED, 4, 0, 0, -2, -1, -1, 4,
+            pal, 2, longs4, longs4.length, null, null, null), "write indirect paletted");
+        check(ChunkIngestBridge.readSection(ring, rec), "read indirect paletted");
+        check(lookup.recordSection(rec, opaqueByState), "record indirect paletted");
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_OPAQUE),
+            Integer.valueOf(lookup.isOpaque(0, -17, -1, -16)), "negative coord opaque voxel");
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_TRANSPARENT),
+            Integer.valueOf(lookup.isOpaque(0, -18, -1, -16)), "negative coord neighbor transparent");
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_UNKNOWN),
+            Integer.valueOf(lookup.isOpaque(0, -16, -1, -16)), "adjacent unloaded negative section");
+
+        // 3. OP_DIRECT_GLOBAL (bpe = 15) via zero-record direct overload.
+        long[] longs15 = new long[ChunkIngestBridge.requiredLongCount(15)];
+        int dirIdx = ChunkIngestBridge.voxelIndex(3, 7, 11);
+        int epl15 = 64 / 15;
+        longs15[dirIdx / epl15] |= 500L << ((dirIdx % epl15) * 15);
+        check(lookup.recordSection(
+            -1, 0, 2, 0, ChunkIngestBridge.OP_DIRECT_GLOBAL, 15, null, 0, longs15, longs15.length, opaqueByState),
+            "record direct global in dim -1");
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_OPAQUE),
+            Integer.valueOf(lookup.isOpaque(-1, 3, 39, 11)), "direct global opaque in dim -1");
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_UNKNOWN),
+            Integer.valueOf(lookup.isOpaque(0, 3, 39, 11)), "dim 0 unaffected by dim -1");
+        lookup.setActiveDim(-1);
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_OPAQUE),
+            Integer.valueOf(lookup.isOpaque(3, 39, 11)), "setActiveDim(-1) routes 3-arg query");
+        ChunkOpacityLookup dim0View = lookup.forDimension(0);
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_UNKNOWN),
+            Integer.valueOf(dim0View.isOpaque(3, 39, 11)), "forDimension(0) stays isolated");
+        lookup.setActiveDim(0);
+
+        // 4. OP_LEGACY_1710_SPLIT with MSB nibble.
+        byte[] lsb = new byte[ChunkIngestBridge.LEGACY_LSB_BYTES];
+        byte[] msb = new byte[ChunkIngestBridge.LEGACY_MSB_BYTES];
+        byte[] meta = new byte[ChunkIngestBridge.LEGACY_META_BYTES];
+        int iLow = ChunkIngestBridge.voxelIndex(0, 0, 0); // even index: id=1, meta=3
+        lsb[iLow] = 1;
+        meta[iLow >>> 1] = 3;
+        int iHigh = ChunkIngestBridge.voxelIndex(1, 0, 0); // odd index: msb=1, lsb=2, meta=7
+        lsb[iHigh] = 2;
+        msb[iHigh >>> 1] = (byte) (1 << 4);
+        meta[iHigh >>> 1] |= (byte) (7 << 4);
+        check(ChunkIngestBridge.writeLegacy1710Section(
+            ring, 0, 4, 0, 0, 5, false, lsb, msb, meta, 0, 0, null, null, null), "write legacy 1.7.10");
+        check(ChunkIngestBridge.readSection(ring, rec), "read legacy 1.7.10");
+        check(lookup.recordSection(rec, opaqueByState17), "record legacy 1.7.10");
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_OPAQUE),
+            Integer.valueOf(lookup.isOpaque(0, 64, 0, 0)), "legacy even voxel opaque");
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_OPAQUE),
+            Integer.valueOf(lookup.isOpaque(0, 65, 0, 0)), "legacy odd MSB voxel opaque");
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_TRANSPARENT),
+            Integer.valueOf(lookup.isOpaque(0, 66, 0, 0)), "legacy air voxel transparent");
+        check(lookup.recordLegacy1710Section(0, 4, 1, 0, lsb, null, meta, opaqueByState17),
+            "direct legacy overload without MSB");
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_OPAQUE),
+            Integer.valueOf(lookup.isOpaque(0, 64, 16, 0)), "legacy without MSB even voxel opaque");
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_TRANSPARENT),
+            Integer.valueOf(lookup.isOpaque(0, 65, 16, 0)), "legacy without MSB odd voxel lacks MSB -> transparent");
+
+        // 5. null opaqueByState and malformed records fail open by unloading stale opacity.
+        check(!lookup.recordUniform(0, 1, 0, 0, 1, null), "null opaqueByState returns false");
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_UNKNOWN),
+            Integer.valueOf(lookup.isOpaque(0, 16, 0, 0)), "stale section cleared on null table");
+        lookup.putUniform(0, 1, 0, 0, true);
+        rec.opMode = 99;
+        rec.dim = 0;
+        rec.sx = 1;
+        rec.sy = 0;
+        rec.sz = 0;
+        check(!lookup.recordSection(rec, opaqueByState), "malformed opMode returns false");
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_UNKNOWN),
+            Integer.valueOf(lookup.isOpaque(0, 16, 0, 0)), "stale section cleared on malformed record");
+
+        // 6. putOpaqueBits (mixed, uniform, null unload, short array throws).
+        short[] states4096 = new short[ChunkIngestBridge.SECTION_VOLUME];
+        long[] bits64 = new long[ChunkIngestBridge.OPAQUE_WORDS];
+        states4096[ChunkIngestBridge.voxelIndex(2, 3, 4)] = 1;
+        ChunkIngestBridge.buildOpaqueBits(states4096, opaqueByState, bits64);
+        lookup.putOpaqueBits(0, 5, 0, 0, bits64);
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_OPAQUE),
+            Integer.valueOf(lookup.isOpaque(0, 82, 3, 4)), "putOpaqueBits opaque voxel");
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_TRANSPARENT),
+            Integer.valueOf(lookup.isOpaque(0, 80, 0, 0)), "putOpaqueBits transparent voxel");
+        lookup.putOpaqueBits(0, 5, 0, 0, null);
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_UNKNOWN),
+            Integer.valueOf(lookup.isOpaque(0, 82, 3, 4)), "putOpaqueBits null unloads");
+        boolean threwShort = false;
+        try {
+            lookup.putOpaqueBits(0, 5, 0, 0, new long[63]);
+        } catch (IllegalArgumentException e) {
+            threwShort = true;
+        }
+        check(threwShort, "putOpaqueBits rejects short array");
+
+        // 7. OP_UNLOAD_SECTION, OP_UNLOAD_COLUMN, unloadWorld, clear.
+        check(ChunkIngestBridge.writeUnloadSection(ring, 0, 2, 0, 0, 6), "write unload section");
+        check(ChunkIngestBridge.readSection(ring, rec), "read unload section");
+        check(lookup.recordSection(rec, null), "unload section succeeds even with null opaqueByState");
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_UNKNOWN),
+            Integer.valueOf(lookup.isOpaque(0, 32, 0, 0)), "unloaded section is UNKNOWN");
+
+        check(ChunkIngestBridge.writeUnloadColumn(ring, 0, 4, 0, 7), "write unload column");
+        check(ChunkIngestBridge.readSection(ring, rec), "read unload column");
+        check(lookup.recordSection(rec, null), "unload column succeeds");
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_UNKNOWN),
+            Integer.valueOf(lookup.isOpaque(0, 64, 0, 0)), "column section y=0 unloaded");
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_UNKNOWN),
+            Integer.valueOf(lookup.isOpaque(0, 64, 16, 0)), "column section y=1 unloaded");
+
+        check(lookup.unloadWorld(-1) >= 1, "unloadWorld(-1) removes dim -1");
+        checkEq(Integer.valueOf(VesselCullBridge.OPACITY_UNKNOWN),
+            Integer.valueOf(lookup.isOpaque(-1, 3, 39, 11)), "dim -1 cleared");
+        lookup.clear();
+        checkEq(Integer.valueOf(0), Integer.valueOf(lookup.loadedSectionCount()), "clear empties table");
+
+        // 8. Eviction under small capacity fails open (never false opaque).
+        ChunkIngestOpacityLookup small = new ChunkIngestOpacityLookup(16);
+        for (int i = 0; i < 64; i++) {
+            small.putUniform(0, i, 0, 0, true);
+        }
+        check(small.evictionCount() > 0L, "small table records evictions");
+        check(small.loadedSectionCount() <= 16, "small table stays within capacity");
+        int unknownCount = 0;
+        for (int i = 0; i < 64; i++) {
+            int v = small.isOpaque(0, i * 16 + 1, 1, 1);
+            check(v == VesselCullBridge.OPACITY_OPAQUE || v == VesselCullBridge.OPACITY_UNKNOWN,
+                "evicted-or-present value valid");
+            if (v == VesselCullBridge.OPACITY_UNKNOWN) {
+                unknownCount++;
+            }
+        }
+        check(unknownCount >= 48, "evicted sections return OPACITY_UNKNOWN (fail-open)");
+    }
+
+    private static void testChunkIngestOpacityLookupEndToEndWithBridge() throws Exception {
+        final ChunkIngestOpacityLookup lookup = new ChunkIngestOpacityLookup(1024);
+        boolean[] opaque = new boolean[] {false, true};
+        // Load transparent camera section (0,0,0), opaque wall (1,0,0), transparent target section (2,0,0).
+        lookup.recordUniform(0, 0, 0, 0, 0, opaque);
+        lookup.recordUniform(0, 1, 0, 0, 1, opaque);
+        lookup.recordUniform(0, 2, 0, 0, 0, opaque);
+
+        VesselCullBridge bridge = new VesselCullBridge(lookup);
+        try {
+            bridge.updateCamera(0, 8.0d, 8.0d, 8.0d);
+            // Miss fails open, schedules async DDA.
+            check(bridge.isEntityVisibleFast(1, 0, 39.5d, 7.5d, 7.5d, 40.5d, 8.5d, 8.5d, 0, 1L),
+                "initial query fails open");
+            check(bridge.awaitDrain(5_000L), "drain initial opaque wall");
+            check(!bridge.isEntityVisibleFast(1, 0, 39.5d, 7.5d, 7.5d, 40.5d, 8.5d, 8.5d, 0, 1L),
+                "entity behind opaque section culled");
+
+            // Switching to dim 1 where wall section is unloaded must NOT falsely cull.
+            bridge.updateCamera(1, 8.0d, 8.0d, 8.0d);
+            check(bridge.isEntityVisibleFast(1, 1, 39.5d, 7.5d, 7.5d, 40.5d, 8.5d, 8.5d, 0, 2L),
+                "dim 1 miss visible");
+            check(bridge.awaitDrain(5_000L), "drain dim 1");
+            check(bridge.isEntityVisibleFast(1, 1, 39.5d, 7.5d, 7.5d, 40.5d, 8.5d, 8.5d, 0, 2L),
+                "dim 1 unloaded wall stays visible (zero false cull)");
+
+            // Unloading wall in dim 0 restores visibility after invalidation.
+            bridge.updateCamera(0, 8.0d, 8.0d, 8.0d);
+            lookup.unloadSection(0, 1, 0, 0);
+            bridge.onSectionDirty(0, 1, 0, 0);
+            check(bridge.isEntityVisibleFast(1, 0, 39.5d, 7.5d, 7.5d, 40.5d, 8.5d, 8.5d, 0, 3L),
+                "post-unload miss visible");
+            check(bridge.awaitDrain(5_000L), "drain post-unload");
+            check(bridge.isEntityVisibleFast(1, 0, 39.5d, 7.5d, 7.5d, 40.5d, 8.5d, 8.5d, 0, 3L),
+                "unloaded wall section fails open (visible)");
+
+            // Unloaded gap (1,0,0) in front of an opaque section (2,0,0) still fails open on OPACITY_UNKNOWN.
+            lookup.recordUniform(0, 2, 0, 0, 1, opaque);
+            lookup.recordUniform(0, 3, 0, 0, 0, opaque);
+            bridge.onSectionDirty(0, 2, 0, 0);
+            check(bridge.isEntityVisibleFast(2, 0, 55.5d, 7.5d, 7.5d, 56.5d, 8.5d, 8.5d, 0, 4L),
+                "gap-before-wall miss visible");
+            check(bridge.awaitDrain(5_000L), "drain gap-before-wall");
+            check(bridge.isEntityVisibleFast(2, 0, 55.5d, 7.5d, 7.5d, 56.5d, 8.5d, 8.5d, 0, 4L),
+                "unloaded gap before opaque wall stays visible");
+
+            // Loading transparent air in (1,0,0) now lets ray traverse to opaque wall (2,0,0) and cull.
+            lookup.recordUniform(0, 1, 0, 0, 0, opaque);
+            bridge.onSectionDirty(0, 1, 0, 0);
+            check(bridge.isEntityVisibleFast(2, 0, 55.5d, 7.5d, 7.5d, 56.5d, 8.5d, 8.5d, 0, 5L),
+                "filled-air miss visible");
+            check(bridge.awaitDrain(5_000L), "drain filled-air");
+            check(!bridge.isEntityVisibleFast(2, 0, 55.5d, 7.5d, 7.5d, 56.5d, 8.5d, 8.5d, 0, 5L),
+                "loaded air + opaque wall culls entity");
+
+            // Concurrent writer toggling opacity while reader queries strictly yields {-1, 0, 1}.
+            final AtomicBoolean stop = new AtomicBoolean(false);
+            final AtomicInteger badValues = new AtomicInteger(0);
+            Thread writer = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    int iter = 0;
+                    while (!stop.get()) {
+                        if ((iter & 1) == 0) {
+                            lookup.putUniform(0, 9, 0, 0, true);
+                        } else {
+                            lookup.unloadSection(0, 9, 0, 0);
+                        }
+                        iter++;
+                    }
+                }
+            });
+            writer.start();
+            try {
+                for (int i = 0; i < 20_000; i++) {
+                    int v = lookup.isOpaque(0, 9 * 16 + 2, 3, 4);
+                    if (v != VesselCullBridge.OPACITY_UNKNOWN
+                        && v != VesselCullBridge.OPACITY_TRANSPARENT
+                        && v != VesselCullBridge.OPACITY_OPAQUE) {
+                        badValues.incrementAndGet();
+                    }
+                }
+            } finally {
+                stop.set(true);
+                writer.join(5_000L);
+            }
+            checkEq(Integer.valueOf(0), Integer.valueOf(badValues.get()),
+                "concurrent seqlock reader observes only valid opacity codes");
+        } finally {
+            bridge.shutdown();
+        }
+    }
+
     private static final class ByteBufferOffHeapRegion implements OffHeapRegion {
         private final ByteBuffer buf;
         private final Object orderLock = new Object();

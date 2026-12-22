@@ -7,6 +7,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.LockSupport;
 
@@ -136,6 +137,13 @@ public final class VesselCullBridge implements AutoCloseable {
     public static final int DEFAULT_QUEUE_CAPACITY = 4_096;
     /** Default shutdown join timeout in milliseconds ({@code 5,000}). */
     public static final long DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000L;
+
+    /** Minimum allowed power-of-two capacity for {@link ChunkIngestOpacityLookup}. */
+    public static final int MIN_SECTION_OPACITY_CAPACITY = 16;
+    /** Default power-of-two capacity for {@link ChunkIngestOpacityLookup} ({@code 16,384} sections). */
+    public static final int DEFAULT_SECTION_OPACITY_CAPACITY = 16_384;
+    /** Maximum allowed power-of-two capacity for {@link ChunkIngestOpacityLookup} ({@code 1,048,576} sections). */
+    public static final int MAX_SECTION_OPACITY_CAPACITY = 1 << 20;
 
     /** Minimum supported finite world coordinate accepted by culling math. */
     public static final double MIN_WORLD_COORD = -1_000_000_000.0d;
@@ -661,6 +669,637 @@ public final class VesselCullBridge implements AutoCloseable {
          * {@link #OPACITY_OPAQUE} ({@code 1}) for opaque full cubes.
          */
         int isOpaque(int bx, int by, int bz);
+    }
+
+    /**
+     * Lock-free-read, zero-allocation-on-query {@link ChunkOpacityLookup} backed by chunk section
+     * opacity bitsets ingested through {@link ChunkIngestBridge} (supporting {@code OP_UNIFORM},
+     * {@code OP_INDIRECT_PALETTED}, {@code OP_DIRECT_GLOBAL}, {@code OP_LEGACY_1710_SPLIT},
+     * {@code OP_UNLOAD_SECTION}, and {@code OP_UNLOAD_COLUMN}).
+     *
+     * <p>Every unloaded, evicted, missing, malformed, or concurrently contended section fails open
+     * to {@link #OPACITY_UNKNOWN} ({@code -1}) so {@link DdaRaycaster} never falsely culls a
+     * visible entity or block entity across unknown geometry. Uniform all-air and all-opaque
+     * sections occupy zero bitset words; mixed sections lazily allocate and reuse a single 64-word
+     * {@link AtomicLongArray} per occupied table slot guarded by a per-slot sequence counter.
+     *
+     * <p>When installed on {@link VesselCullBridge#setOpacityLookup(ChunkOpacityLookup)}, the
+     * async DDA worker automatically queries {@link #isOpaque(int, int, int, int)} using each
+     * job's exact dimension with zero heap allocations.
+     */
+    public static final class ChunkIngestOpacityLookup implements ChunkOpacityLookup {
+        private static final int PROBE_WINDOW = 8;
+        private static final int READ_RETRY_LIMIT = 4;
+        private static final int SLOT_RETRY_MISS = 2;
+
+        private static final int SLOT_EMPTY = 0;
+        private static final int SLOT_UNIFORM_TRANSPARENT = 1;
+        private static final int SLOT_UNIFORM_OPAQUE = 2;
+        private static final int SLOT_BITSET = 3;
+
+        private final int capacity;
+        private final int mask;
+        private final int probeWindow;
+        private final AtomicIntegerArray slotSeq;
+        private final AtomicIntegerArray slotDim;
+        private final AtomicIntegerArray slotSx;
+        private final AtomicIntegerArray slotSy;
+        private final AtomicIntegerArray slotSz;
+        private final AtomicIntegerArray slotState;
+        private final AtomicReferenceArray<AtomicLongArray> slotBits;
+
+        private final Object writeLock = new Object();
+        private final long[] slotWriteStamp;
+        private long writeClock;
+        private int activeCount;
+        private long evictions;
+        private short[] scratchStates;
+        private long[] scratchBits;
+        private ChunkIngestBridge.SectionRecord scratchRecord;
+
+        private volatile int activeSections;
+        private volatile long evictionCount;
+        private volatile int activeDim;
+
+        /** Creates an opacity lookup table with {@link #DEFAULT_SECTION_OPACITY_CAPACITY} slots. */
+        public ChunkIngestOpacityLookup() {
+            this(DEFAULT_SECTION_OPACITY_CAPACITY);
+        }
+
+        /**
+         * Creates an opacity lookup table with the given power-of-two slot capacity in
+         * {@code [MIN_SECTION_OPACITY_CAPACITY, MAX_SECTION_OPACITY_CAPACITY]}.
+         */
+        public ChunkIngestOpacityLookup(int capacity) {
+            if (capacity < MIN_SECTION_OPACITY_CAPACITY
+                || capacity > MAX_SECTION_OPACITY_CAPACITY
+                || (capacity & (capacity - 1)) != 0) {
+                throw new IllegalArgumentException(
+                    "capacity must be a power of two in ["
+                        + MIN_SECTION_OPACITY_CAPACITY + ", " + MAX_SECTION_OPACITY_CAPACITY
+                        + "]: " + capacity
+                );
+            }
+            this.capacity = capacity;
+            this.mask = capacity - 1;
+            this.probeWindow = Math.min(PROBE_WINDOW, capacity);
+            this.slotSeq = new AtomicIntegerArray(capacity);
+            this.slotDim = new AtomicIntegerArray(capacity);
+            this.slotSx = new AtomicIntegerArray(capacity);
+            this.slotSy = new AtomicIntegerArray(capacity);
+            this.slotSz = new AtomicIntegerArray(capacity);
+            this.slotState = new AtomicIntegerArray(capacity);
+            this.slotBits = new AtomicReferenceArray<AtomicLongArray>(capacity);
+            this.slotWriteStamp = new long[capacity];
+        }
+
+        /** Returns the fixed power-of-two section slot capacity. */
+        public int capacity() {
+            return capacity;
+        }
+
+        /** Returns the number of currently stored non-empty section entries. */
+        public int loadedSectionCount() {
+            return activeSections;
+        }
+
+        /** Returns the total number of section entries evicted due to probe-window saturation. */
+        public long evictionCount() {
+            return evictionCount;
+        }
+
+        /** Returns the default dimension used by {@link #isOpaque(int, int, int)}. */
+        public int activeDim() {
+            return activeDim;
+        }
+
+        /** Sets the default dimension used by {@link #isOpaque(int, int, int)}. */
+        public void setActiveDim(int dim) {
+            this.activeDim = dim;
+        }
+
+        /**
+         * Returns a lightweight zero-allocation-on-query {@link ChunkOpacityLookup} bound strictly
+         * to {@code dim}.
+         */
+        public ChunkOpacityLookup forDimension(final int dim) {
+            final ChunkIngestOpacityLookup self = this;
+            return new ChunkOpacityLookup() {
+                @Override
+                public int isOpaque(int bx, int by, int bz) {
+                    return self.isOpaque(dim, bx, by, bz);
+                }
+            };
+        }
+
+        @Override
+        public int isOpaque(int bx, int by, int bz) {
+            return isOpaque(activeDim, bx, by, bz);
+        }
+
+        /**
+         * Returns {@code true} only when the voxel at {@code (dim, bx, by, bz)} resides in a
+         * loaded section and is marked opaque full-cube; returns {@code false} for transparent,
+         * unloaded, evicted, or contended voxels. Zero allocations.
+         */
+        public boolean isVoxelOpaque(int dim, int bx, int by, int bz) {
+            return isOpaque(dim, bx, by, bz) == OPACITY_OPAQUE;
+        }
+
+        /**
+         * Lock-free, zero-allocation voxel opacity query for world block {@code (dim, bx, by, bz)}.
+         *
+         * @return {@link #OPACITY_OPAQUE} ({@code 1}), {@link #OPACITY_TRANSPARENT} ({@code 0}),
+         *     or {@link #OPACITY_UNKNOWN} ({@code -1}) when unloaded or contended (fail-open)
+         */
+        public int isOpaque(int dim, int bx, int by, int bz) {
+            int sx = bx >> 4;
+            int sy = by >> 4;
+            int sz = bz >> 4;
+            int voxelIdx = ((by & 15) << 8) | ((bz & 15) << 4) | (bx & 15);
+            int wordIdx = voxelIdx >>> 6;
+            long bitMask = 1L << (voxelIdx & 63);
+            int base = sectionBucket(dim, sx, sy, sz, mask);
+            for (int p = 0; p < probeWindow; p++) {
+                int idx = (base + p) & mask;
+                int s1 = slotSeq.get(idx);
+                if ((s1 & 1) != 0) {
+                    int retry = readSlotWithRetry(idx, dim, sx, sy, sz, wordIdx, bitMask);
+                    if (retry != SLOT_RETRY_MISS) {
+                        return retry;
+                    }
+                    continue;
+                }
+                int st = slotState.get(idx);
+                if (st == SLOT_EMPTY) {
+                    if (slotSeq.get(idx) == s1) {
+                        continue;
+                    }
+                    int retry = readSlotWithRetry(idx, dim, sx, sy, sz, wordIdx, bitMask);
+                    if (retry != SLOT_RETRY_MISS) {
+                        return retry;
+                    }
+                    continue;
+                }
+                if (slotDim.get(idx) == dim
+                    && slotSx.get(idx) == sx
+                    && slotSy.get(idx) == sy
+                    && slotSz.get(idx) == sz) {
+                    int val = decodeSlotState(idx, st, wordIdx, bitMask);
+                    if (slotSeq.get(idx) == s1) {
+                        return val;
+                    }
+                    int retry = readSlotWithRetry(idx, dim, sx, sy, sz, wordIdx, bitMask);
+                    if (retry != SLOT_RETRY_MISS) {
+                        return retry;
+                    }
+                    continue;
+                }
+                if (slotSeq.get(idx) != s1) {
+                    int retry = readSlotWithRetry(idx, dim, sx, sy, sz, wordIdx, bitMask);
+                    if (retry != SLOT_RETRY_MISS) {
+                        return retry;
+                    }
+                }
+            }
+            return OPACITY_UNKNOWN;
+        }
+
+        /** Stores a uniform section whose 4,096 voxels are all opaque or all transparent. */
+        public void putUniform(int dim, int sx, int sy, int sz, boolean opaque) {
+            int newState = opaque ? SLOT_UNIFORM_OPAQUE : SLOT_UNIFORM_TRANSPARENT;
+            synchronized (writeLock) {
+                writeSlotLocked(dim, sx, sy, sz, newState, null);
+            }
+        }
+
+        /**
+         * Stores a uniform section resolved against {@code opaqueByState}. Out-of-range state IDs
+         * are treated as transparent (fail-open). If {@code opaqueByState} is {@code null}, any
+         * previously cached opacity for {@code (dim, sx, sy, sz)} is removed and {@code false} is
+         * returned.
+         */
+        public boolean recordUniform(int dim, int sx, int sy, int sz, int stateIdU16, boolean[] opaqueByState) {
+            if (opaqueByState == null) {
+                unloadSection(dim, sx, sy, sz);
+                return false;
+            }
+            boolean opaque = stateIdU16 >= 0 && stateIdU16 < opaqueByState.length && opaqueByState[stateIdU16];
+            putUniform(dim, sx, sy, sz, opaque);
+            return true;
+        }
+
+        /**
+         * Stores a precomputed 64-word {@code YZX} opaque bitset (as produced by
+         * {@link ChunkIngestBridge#buildOpaqueBits}). Passing {@code null} unloads the section so
+         * stale opacity is never retained.
+         */
+        public void putOpaqueBits(int dim, int sx, int sy, int sz, long[] opaqueBits64) {
+            if (opaqueBits64 == null) {
+                unloadSection(dim, sx, sy, sz);
+                return;
+            }
+            if (opaqueBits64.length < ChunkIngestBridge.OPAQUE_WORDS) {
+                throw new IllegalArgumentException(
+                    "opaqueBits64 must have length >= " + ChunkIngestBridge.OPAQUE_WORDS
+                );
+            }
+            long anyOne = 0L;
+            long allOne = -1L;
+            for (int w = 0; w < ChunkIngestBridge.OPAQUE_WORDS; w++) {
+                long v = opaqueBits64[w];
+                anyOne |= v;
+                allOne &= v;
+            }
+            int newState;
+            if (anyOne == 0L) {
+                newState = SLOT_UNIFORM_TRANSPARENT;
+            } else if (allOne == -1L) {
+                newState = SLOT_UNIFORM_OPAQUE;
+            } else {
+                newState = SLOT_BITSET;
+            }
+            synchronized (writeLock) {
+                writeSlotLocked(dim, sx, sy, sz, newState, opaqueBits64);
+            }
+        }
+
+        /**
+         * Applies a decoded {@link ChunkIngestBridge.SectionRecord} without steady-state heap
+         * allocations. Unload records remove matching sections or columns; malformed records or a
+         * {@code null} {@code opaqueByState} remove any stale entry for the target section and
+         * return {@code false} (fail-open).
+         */
+        public boolean recordSection(ChunkIngestBridge.SectionRecord rec, boolean[] opaqueByState) {
+            if (rec == null) {
+                return false;
+            }
+            synchronized (writeLock) {
+                return recordSectionLocked(rec, opaqueByState);
+            }
+        }
+
+        /**
+         * Applies a modern paletted, direct-global, uniform, or unload section using the same
+         * parameters passed to {@link ChunkIngestBridge#writeSection}, without allocating a
+         * {@link ChunkIngestBridge.SectionRecord}.
+         */
+        public boolean recordSection(
+            int dim,
+            int sx,
+            int sy,
+            int sz,
+            int opMode,
+            int bpe,
+            short[] palette,
+            int paletteLen,
+            long[] longs,
+            int longCount,
+            boolean[] opaqueByState
+        ) {
+            synchronized (writeLock) {
+                ChunkIngestBridge.SectionRecord rec = ensureScratchRecordLocked();
+                rec.opMode = opMode;
+                rec.bpe = bpe;
+                rec.flags = 0;
+                rec.dim = dim;
+                rec.sx = sx;
+                rec.sy = sy;
+                rec.sz = sz;
+                rec.paletteLen = paletteLen;
+                rec.longCount = longCount;
+                rec.palette = palette;
+                rec.longs = longs;
+                rec.legacyLsb = null;
+                rec.legacyMsb = null;
+                rec.legacyMeta = null;
+                try {
+                    return recordSectionLocked(rec, opaqueByState);
+                } finally {
+                    rec.palette = null;
+                    rec.longs = null;
+                }
+            }
+        }
+
+        /**
+         * Applies a legacy 1.7.10 split section using the same arrays passed to
+         * {@link ChunkIngestBridge#writeLegacy1710Section}.
+         */
+        public boolean recordLegacy1710Section(
+            int dim,
+            int sx,
+            int sy,
+            int sz,
+            byte[] lsb4096,
+            byte[] msb2048,
+            byte[] meta2048,
+            boolean[] opaqueByState
+        ) {
+            synchronized (writeLock) {
+                ChunkIngestBridge.SectionRecord rec = ensureScratchRecordLocked();
+                rec.opMode = ChunkIngestBridge.OP_LEGACY_1710_SPLIT;
+                rec.bpe = 0;
+                rec.flags = msb2048 != null ? ChunkIngestBridge.FLAG_LEGACY_HAS_MSB : 0;
+                rec.dim = dim;
+                rec.sx = sx;
+                rec.sy = sy;
+                rec.sz = sz;
+                rec.paletteLen = 0;
+                rec.longCount = 0;
+                rec.palette = null;
+                rec.longs = null;
+                rec.legacyLsb = lsb4096;
+                rec.legacyMsb = msb2048;
+                rec.legacyMeta = meta2048;
+                try {
+                    return recordSectionLocked(rec, opaqueByState);
+                } finally {
+                    rec.legacyLsb = null;
+                    rec.legacyMsb = null;
+                    rec.legacyMeta = null;
+                }
+            }
+        }
+
+        /** Removes the section at {@code (dim, sx, sy, sz)}; returns {@code true} if present. */
+        public boolean unloadSection(int dim, int sx, int sy, int sz) {
+            synchronized (writeLock) {
+                return unloadSectionLocked(dim, sx, sy, sz);
+            }
+        }
+
+        /** Removes every loaded section in chunk column {@code (dim, cx, cz)}; returns count removed. */
+        public int unloadColumn(int dim, int cx, int cz) {
+            synchronized (writeLock) {
+                return unloadColumnLocked(dim, cx, cz);
+            }
+        }
+
+        /** Removes every loaded section belonging to {@code dim}; returns count removed. */
+        public int unloadWorld(int dim) {
+            synchronized (writeLock) {
+                if (activeCount == 0) {
+                    return 0;
+                }
+                int removed = 0;
+                for (int i = 0; i < capacity; i++) {
+                    if (slotState.get(i) != SLOT_EMPTY && slotDim.get(i) == dim) {
+                        clearSlotLocked(i);
+                        removed++;
+                    }
+                }
+                return removed;
+            }
+        }
+
+        /** Removes all loaded sections from this lookup table. */
+        public void clear() {
+            synchronized (writeLock) {
+                if (activeCount == 0) {
+                    return;
+                }
+                for (int i = 0; i < capacity; i++) {
+                    if (slotState.get(i) != SLOT_EMPTY) {
+                        clearSlotLocked(i);
+                    }
+                }
+            }
+        }
+
+        private boolean recordSectionLocked(ChunkIngestBridge.SectionRecord rec, boolean[] opaqueByState) {
+            switch (rec.opMode) {
+                case ChunkIngestBridge.OP_UNLOAD_SECTION:
+                    unloadSectionLocked(rec.dim, rec.sx, rec.sy, rec.sz);
+                    return true;
+                case ChunkIngestBridge.OP_UNLOAD_COLUMN:
+                    unloadColumnLocked(rec.dim, rec.sx, rec.sz);
+                    return true;
+                case ChunkIngestBridge.OP_UNIFORM: {
+                    if (opaqueByState == null
+                        || rec.bpe != 0
+                        || rec.paletteLen != 1
+                        || rec.longCount != 0
+                        || (rec.flags & ~ChunkIngestBridge.VALID_FLAGS_MASK) != 0
+                        || (rec.flags & ChunkIngestBridge.FLAG_LEGACY_HAS_MSB) != 0
+                        || rec.palette == null
+                        || rec.palette.length < 1) {
+                        unloadSectionLocked(rec.dim, rec.sx, rec.sy, rec.sz);
+                        return false;
+                    }
+                    int st = rec.palette[0] & 0xFFFF;
+                    boolean opaque = st < opaqueByState.length && opaqueByState[st];
+                    writeSlotLocked(
+                        rec.dim, rec.sx, rec.sy, rec.sz,
+                        opaque ? SLOT_UNIFORM_OPAQUE : SLOT_UNIFORM_TRANSPARENT,
+                        null
+                    );
+                    return true;
+                }
+                case ChunkIngestBridge.OP_INDIRECT_PALETTED:
+                case ChunkIngestBridge.OP_DIRECT_GLOBAL:
+                case ChunkIngestBridge.OP_LEGACY_1710_SPLIT: {
+                    if (opaqueByState == null) {
+                        unloadSectionLocked(rec.dim, rec.sx, rec.sy, rec.sz);
+                        return false;
+                    }
+                    if (scratchStates == null) {
+                        scratchStates = new short[ChunkIngestBridge.SECTION_VOLUME];
+                        scratchBits = new long[ChunkIngestBridge.OPAQUE_WORDS];
+                    }
+                    try {
+                        ChunkIngestBridge.unpackStates(rec, scratchStates);
+                    } catch (IllegalArgumentException e) {
+                        unloadSectionLocked(rec.dim, rec.sx, rec.sy, rec.sz);
+                        return false;
+                    }
+                    int opaqueCount = ChunkIngestBridge.buildOpaqueBits(scratchStates, opaqueByState, scratchBits);
+                    int newState;
+                    if (opaqueCount == 0) {
+                        newState = SLOT_UNIFORM_TRANSPARENT;
+                    } else if (opaqueCount == ChunkIngestBridge.SECTION_VOLUME) {
+                        newState = SLOT_UNIFORM_OPAQUE;
+                    } else {
+                        newState = SLOT_BITSET;
+                    }
+                    writeSlotLocked(rec.dim, rec.sx, rec.sy, rec.sz, newState, scratchBits);
+                    return true;
+                }
+                default:
+                    unloadSectionLocked(rec.dim, rec.sx, rec.sy, rec.sz);
+                    return false;
+            }
+        }
+
+        private ChunkIngestBridge.SectionRecord ensureScratchRecordLocked() {
+            if (scratchRecord == null) {
+                scratchRecord = new ChunkIngestBridge.SectionRecord();
+            }
+            return scratchRecord;
+        }
+
+        private boolean unloadSectionLocked(int dim, int sx, int sy, int sz) {
+            if (activeCount == 0) {
+                return false;
+            }
+            int base = sectionBucket(dim, sx, sy, sz, mask);
+            for (int p = 0; p < probeWindow; p++) {
+                int idx = (base + p) & mask;
+                if (slotState.get(idx) != SLOT_EMPTY
+                    && slotDim.get(idx) == dim
+                    && slotSx.get(idx) == sx
+                    && slotSy.get(idx) == sy
+                    && slotSz.get(idx) == sz) {
+                    clearSlotLocked(idx);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private int unloadColumnLocked(int dim, int cx, int cz) {
+            if (activeCount == 0) {
+                return 0;
+            }
+            int removed = 0;
+            for (int i = 0; i < capacity; i++) {
+                if (slotState.get(i) != SLOT_EMPTY
+                    && slotDim.get(i) == dim
+                    && slotSx.get(i) == cx
+                    && slotSz.get(i) == cz) {
+                    clearSlotLocked(i);
+                    removed++;
+                }
+            }
+            return removed;
+        }
+
+        private void clearSlotLocked(int idx) {
+            int seq = slotSeq.get(idx);
+            slotSeq.set(idx, seq + 1);
+            slotState.set(idx, SLOT_EMPTY);
+            slotWriteStamp[idx] = 0L;
+            slotSeq.set(idx, seq + 2);
+            activeSections = --activeCount;
+        }
+
+        private void writeSlotLocked(int dim, int sx, int sy, int sz, int newState, long[] bits64) {
+            int base = sectionBucket(dim, sx, sy, sz, mask);
+            int emptyIdx = -1;
+            int victimIdx = base;
+            long victimStamp = Long.MAX_VALUE;
+            int targetIdx = -1;
+            for (int p = 0; p < probeWindow; p++) {
+                int idx = (base + p) & mask;
+                int st = slotState.get(idx);
+                if (st == SLOT_EMPTY) {
+                    if (emptyIdx < 0) {
+                        emptyIdx = idx;
+                    }
+                } else if (slotDim.get(idx) == dim
+                    && slotSx.get(idx) == sx
+                    && slotSy.get(idx) == sy
+                    && slotSz.get(idx) == sz) {
+                    targetIdx = idx;
+                    break;
+                } else {
+                    long stamp = slotWriteStamp[idx];
+                    if (stamp < victimStamp) {
+                        victimStamp = stamp;
+                        victimIdx = idx;
+                    }
+                }
+            }
+            boolean isNew = false;
+            boolean evicted = false;
+            if (targetIdx < 0) {
+                if (emptyIdx >= 0) {
+                    targetIdx = emptyIdx;
+                    isNew = true;
+                } else {
+                    targetIdx = victimIdx;
+                    evicted = true;
+                }
+            }
+            int seq = slotSeq.get(targetIdx);
+            slotSeq.set(targetIdx, seq + 1);
+            if (newState == SLOT_BITSET) {
+                AtomicLongArray bits = slotBits.get(targetIdx);
+                if (bits == null) {
+                    bits = new AtomicLongArray(ChunkIngestBridge.OPAQUE_WORDS);
+                    slotBits.set(targetIdx, bits);
+                }
+                for (int w = 0; w < ChunkIngestBridge.OPAQUE_WORDS; w++) {
+                    bits.lazySet(w, bits64[w]);
+                }
+            }
+            slotDim.set(targetIdx, dim);
+            slotSx.set(targetIdx, sx);
+            slotSy.set(targetIdx, sy);
+            slotSz.set(targetIdx, sz);
+            slotState.set(targetIdx, newState);
+            slotWriteStamp[targetIdx] = ++writeClock;
+            slotSeq.set(targetIdx, seq + 2);
+            if (isNew) {
+                activeSections = ++activeCount;
+            } else if (evicted) {
+                evictionCount = ++evictions;
+            }
+        }
+
+        private int readSlotWithRetry(int idx, int dim, int sx, int sy, int sz, int wordIdx, long bitMask) {
+            for (int attempt = 0; attempt < READ_RETRY_LIMIT; attempt++) {
+                int s1 = slotSeq.get(idx);
+                if ((s1 & 1) != 0) {
+                    continue;
+                }
+                int st = slotState.get(idx);
+                if (st == SLOT_EMPTY) {
+                    if (slotSeq.get(idx) == s1) {
+                        return SLOT_RETRY_MISS;
+                    }
+                    continue;
+                }
+                if (slotDim.get(idx) == dim
+                    && slotSx.get(idx) == sx
+                    && slotSy.get(idx) == sy
+                    && slotSz.get(idx) == sz) {
+                    int val = decodeSlotState(idx, st, wordIdx, bitMask);
+                    if (slotSeq.get(idx) == s1) {
+                        return val;
+                    }
+                    continue;
+                }
+                if (slotSeq.get(idx) == s1) {
+                    return SLOT_RETRY_MISS;
+                }
+            }
+            return OPACITY_UNKNOWN;
+        }
+
+        private int decodeSlotState(int idx, int st, int wordIdx, long bitMask) {
+            if (st == SLOT_UNIFORM_OPAQUE) {
+                return OPACITY_OPAQUE;
+            }
+            if (st == SLOT_UNIFORM_TRANSPARENT) {
+                return OPACITY_TRANSPARENT;
+            }
+            if (st == SLOT_BITSET) {
+                AtomicLongArray bits = slotBits.get(idx);
+                if (bits == null) {
+                    return OPACITY_UNKNOWN;
+                }
+                return (bits.get(wordIdx) & bitMask) != 0L ? OPACITY_OPAQUE : OPACITY_TRANSPARENT;
+            }
+            return OPACITY_UNKNOWN;
+        }
+
+        private static int sectionBucket(int dim, int sx, int sy, int sz, int mask) {
+            long h = mix64(((long) dim * 0x9E3779B97F4A7C15L) ^ sx);
+            h = mix64(h ^ ((long) sy * 0xBF58476D1CE4E5B9L));
+            h = mix64(h ^ ((long) sz * 0x94D049BB133111EBL));
+            return ((int) h) & mask;
+        }
     }
 
     /** Immutable snapshot of {@link VesselCullBridge} telemetry counters. */
@@ -1661,6 +2300,8 @@ public final class VesselCullBridge implements AutoCloseable {
         private final AtomicLong dirtySeq = new AtomicLong(1L);
         private volatile CameraState camera = CameraState.INVALID;
         private volatile ChunkOpacityLookup opacityLookup;
+        // Worker-thread-only reusable adapter binding ChunkIngestOpacityLookup to each job's dim.
+        private final WorkerDimLookup workerDimLookup = new WorkerDimLookup();
 
         // Worker lifecycle and drain barrier.
         private final Object workerLifecycleLock = new Object();
@@ -2387,15 +3028,27 @@ public final class VesselCullBridge implements AutoCloseable {
                 if (lookup == null) {
                     return true;
                 }
+                ChunkOpacityLookup traceLookup = lookup;
+                boolean boundDim = false;
+                if (lookup instanceof ChunkIngestOpacityLookup) {
+                    workerDimLookup.target = (ChunkIngestOpacityLookup) lookup;
+                    workerDimLookup.dim = dim;
+                    traceLookup = workerDimLookup;
+                    boundDim = true;
+                }
                 int packed;
                 try {
                     packed = DdaRaycaster.traceAabbPacked(
-                        lookup, camX, camY, camZ, minX, minY, minZ, maxX, maxY, maxZ,
+                        traceLookup, camX, camY, camZ, minX, minY, minZ, maxX, maxY, maxZ,
                         aabbPad, maxSteps
                     );
                 } catch (RuntimeException e) {
                     recordError(e);
                     packed = 0;
+                } finally {
+                    if (boundDim) {
+                        workerDimLookup.target = null;
+                    }
                 }
                 int rays = DdaRaycaster.raysCastFromResult(packed);
                 asyncJobsRun.increment();
@@ -2557,6 +3210,16 @@ public final class VesselCullBridge implements AutoCloseable {
     // -------------------------------------------------------------------------
     // Internal helpers
     // -------------------------------------------------------------------------
+
+    private static final class WorkerDimLookup implements ChunkOpacityLookup {
+        ChunkIngestOpacityLookup target;
+        int dim;
+
+        @Override
+        public int isOpaque(int bx, int by, int bz) {
+            return target.isOpaque(dim, bx, by, bz);
+        }
+    }
 
     private static final class CameraState {
         static final CameraState INVALID = new CameraState(

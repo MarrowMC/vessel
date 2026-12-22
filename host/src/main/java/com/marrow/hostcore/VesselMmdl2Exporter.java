@@ -5,11 +5,15 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Modifier;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -247,8 +251,15 @@ public final class VesselMmdl2Exporter {
     private static final long LCG_ADD = 11L;
     private static final long LCG_MASK = 0xFFFFFFFFFFFFL;
     private static final int MAX_MODEL_DEPTH = 8;
+    private static final int MAX_AUTO_EXPORT_STATES = 1_048_576;
+    private static final int LEGACY_MAX_BLOCK_IDS = 4096;
+    private static final int LEGACY_META_COUNT = 16;
     private static final int LEGACY_RENDER_INVISIBLE = -1;
     private static final int LEGACY_RENDER_FLUID = 4;
+
+    private static final Object EXPORT_GUARD_LOCK = new Object();
+    private static final ReferenceQueue<OffHeapRegion> EXPORT_GUARD_QUEUE = new ReferenceQueue<OffHeapRegion>();
+    private static final Map<WeakRegionKey, ReloadGuardSlot> EXPORT_GUARDS = new HashMap<WeakRegionKey, ReloadGuardSlot>();
     private static final String[] DIRECTION_FIELD_NAMES = {
         "DOWN", "UP", "NORTH", "SOUTH", "WEST", "EAST"
     };
@@ -1403,6 +1414,173 @@ public final class VesselMmdl2Exporter {
     // -------------------------------------------------------------------------
     // Top-level export, verification, and decode entry points
     // -------------------------------------------------------------------------
+
+    /**
+     * Reflectively exports baked block-state models into {@code targetRegion} at offset {@code 0}
+     * with deduplication enabled, executing at most once per {@code reloadGen} per target region.
+     *
+     * <p>Fail-closed and idempotent: returns {@code 0} without modifying {@code targetRegion} or
+     * advancing the reload guard if {@code targetRegion} or {@code sym} is {@code null},
+     * {@code mcVersion} is unsupported, {@code modelManager} is {@code null} on modern versions,
+     * {@code reloadGen} is less than or equal to the last completed generation for this region,
+     * any required {@link SymbolTable} binding is missing, the state registry is empty, or
+     * {@code targetRegion} is smaller than the encoded {@code MMD2} image.
+     *
+     * @param mcVersion packed Minecraft version ({@link HostAbi#MC_1_7_10}, {@link HostAbi#MC_1_21_1}, or {@link HostAbi#MC_26_1_2})
+     * @param sym verified symbol table for {@code mcVersion}
+     * @param loader class loader holding Minecraft classes (falls back to {@code modelManager}'s loader when {@code null})
+     * @param modelManager {@code ModelManager}, {@code BlockModelShaper}, or {@code BlockStateModelSet} on modern versions (ignored on 1.7.10)
+     * @param targetRegion destination off-heap region receiving the {@code MMD2} v1 image
+     * @param reloadGen monotonic resource-reload generation guard
+     * @param diag optional diagnostic ring for skip and error notices
+     * @return exported block-state count ({@code header.stateCount()}), or {@code 0} on graceful skip
+     */
+    public static int exportIntoOffHeapIfReady(
+        int mcVersion,
+        SymbolTable sym,
+        ClassLoader loader,
+        Object modelManager,
+        OffHeapRegion targetRegion,
+        long reloadGen,
+        HostDiagRing diag
+    ) {
+        return exportIntoOffHeapIfReady(
+            mcVersion, sym, loader, modelManager, targetRegion, 0L, reloadGen, true, null, diag
+        );
+    }
+
+    /**
+     * Reflectively exports baked block-state models into {@code targetRegion} starting at
+     * {@code targetOffset}, executing at most once per {@code reloadGen} per {@code (targetRegion, targetOffset)}.
+     *
+     * <p>Fail-closed: never throws for missing symbols, missing registry data, incompatible
+     * {@code modelManager}, or insufficient region capacity; returns {@code 0} without modifying
+     * {@code targetRegion} or recording {@code reloadGen}.
+     *
+     * @param mcVersion packed Minecraft version ({@link HostAbi#MC_1_7_10}, {@link HostAbi#MC_1_21_1}, or {@link HostAbi#MC_26_1_2})
+     * @param sym verified symbol table for {@code mcVersion}
+     * @param loader class loader holding Minecraft classes (falls back to {@code modelManager}'s loader when {@code null})
+     * @param modelManager {@code ModelManager}, {@code BlockModelShaper}, or {@code BlockStateModelSet} on modern versions (ignored on 1.7.10)
+     * @param targetRegion destination off-heap region receiving the {@code MMD2} v1 image
+     * @param targetOffset non-negative byte offset inside {@code targetRegion}
+     * @param reloadGen monotonic resource-reload generation guard
+     * @param deduplicate whether to deduplicate identical quad runs and variant spans
+     * @param biomes optional biome list to include in the pack (may be {@code null})
+     * @param diag optional diagnostic ring for skip and error notices
+     * @return exported block-state count ({@code header.stateCount()}), or {@code 0} on graceful skip
+     */
+    public static int exportIntoOffHeapIfReady(
+        int mcVersion,
+        SymbolTable sym,
+        ClassLoader loader,
+        Object modelManager,
+        OffHeapRegion targetRegion,
+        long targetOffset,
+        long reloadGen,
+        boolean deduplicate,
+        List<?> biomes,
+        HostDiagRing diag
+    ) {
+        if (targetRegion == null) {
+            logExportInfo(diag, "MMDL2_EXPORT_SKIP", "Skipping MMD2 export: targetRegion is null");
+            return 0;
+        }
+        long regionCap;
+        try {
+            regionCap = targetRegion.byteSize();
+        } catch (RuntimeException e) {
+            logExportWarn(diag, "MMDL2_EXPORT_REGION_ERR", "Failed to read targetRegion byteSize: " + e);
+            return 0;
+        }
+        if (targetOffset < 0L || targetOffset > regionCap) {
+            logExportWarn(diag, "MMDL2_EXPORT_BAD_OFFSET",
+                "Skipping MMD2 export: targetOffset=" + targetOffset + " out of [0, " + regionCap + "]");
+            return 0;
+        }
+        if (sym == null) {
+            logExportInfo(diag, "MMDL2_EXPORT_SKIP", "Skipping MMD2 export: symbol table is null");
+            return 0;
+        }
+        if (mcVersion != HostAbi.MC_1_7_10
+            && mcVersion != HostAbi.MC_1_21_1
+            && mcVersion != HostAbi.MC_26_1_2) {
+            logExportWarn(diag, "MMDL2_EXPORT_UNSUPPORTED_MC",
+                "Skipping MMD2 export: unsupported mcVersion=" + mcVersion);
+            return 0;
+        }
+        if (mcVersion != HostAbi.MC_1_7_10 && modelManager == null) {
+            logExportInfo(diag, "MMDL2_EXPORT_SKIP",
+                "Skipping MMD2 export: modelManager is null for mcVersion=" + mcVersion);
+            return 0;
+        }
+        ClassLoader effLoader = (loader != null || modelManager == null)
+            ? loader
+            : modelManager.getClass().getClassLoader();
+        List<?> effBiomes = biomes != null ? biomes : Collections.emptyList();
+
+        ReloadGuardSlot slot = acquireReloadGuardSlot(targetRegion);
+        synchronized (slot) {
+            if (slot.hasExported && slot.lastOffset == targetOffset && reloadGen <= slot.lastReloadGen) {
+                return 0;
+            }
+            ReflectiveModelExportSource source = ReflectiveModelExportSource.createIfReady(
+                mcVersion, sym, effLoader, modelManager, effBiomes, diag
+            );
+            if (source == null || !source.hasRequiredBindings() || source.stateCount() <= 0) {
+                return 0;
+            }
+            ExportResult result;
+            try {
+                result = export(source, deduplicate);
+            } catch (RuntimeException e) {
+                logExportWarn(diag, "MMDL2_EXPORT_FAIL", "MMD2 export failed: " + e);
+                return 0;
+            }
+            int stateCount = result.stats().stateCount();
+            if (stateCount <= 0) {
+                return 0;
+            }
+            long avail = regionCap - targetOffset;
+            if (result.byteLength() > avail) {
+                logExportWarn(diag, "MMDL2_EXPORT_TOO_SMALL",
+                    "Target OffHeapRegion too small for MMD2 export: need=" + result.byteLength()
+                        + ", avail=" + avail + ", states=" + stateCount);
+                return 0;
+            }
+            try {
+                result.writeTo(targetRegion, targetOffset);
+            } catch (RuntimeException e) {
+                logExportWarn(diag, "MMDL2_EXPORT_WRITE_FAIL", "Failed writing MMD2 image to OffHeapRegion: " + e);
+                return 0;
+            }
+            slot.hasExported = true;
+            slot.lastOffset = targetOffset;
+            slot.lastReloadGen = reloadGen;
+            return stateCount;
+        }
+    }
+
+    /**
+     * Clears the recorded reload-generation guard for {@code targetRegion} so a subsequent call to
+     * {@link #exportIntoOffHeapIfReady} may re-export into the same region with any generation.
+     */
+    public static void clearReloadGuard(OffHeapRegion targetRegion) {
+        if (targetRegion == null) {
+            return;
+        }
+        ReloadGuardSlot slot;
+        synchronized (EXPORT_GUARD_LOCK) {
+            expungeStaleReloadGuardsLocked();
+            slot = EXPORT_GUARDS.remove(new WeakRegionKey(targetRegion, null));
+        }
+        if (slot != null) {
+            synchronized (slot) {
+                slot.hasExported = false;
+                slot.lastOffset = 0L;
+                slot.lastReloadGen = 0L;
+            }
+        }
+    }
 
     /** Exports all states and biomes from {@code source} with deduplication enabled. */
     public static ExportResult export(ModelExportSource source) {
@@ -2772,10 +2950,16 @@ public final class VesselMmdl2Exporter {
          */
         public static final int MAX_MULTIPART_WEIGHTED_COMBINATIONS = 256;
 
+        // Canonical Mojang internal names used by exportIntoOffHeapIfReady.
+        private static final String CLS_MODEL_MANAGER = "net/minecraft/client/resources/model/ModelManager";
+        private static final String CLS_ID_MAPPER = "net/minecraft/core/IdMapper";
+
         // Canonical MCP internal names (1.7.10).
         private static final String CLS_LEGACY_BLOCK = "net/minecraft/block/Block";
         private static final String CLS_LEGACY_ICON = "net/minecraft/util/IIcon";
         private static final String CLS_LEGACY_BIOME = "net/minecraft/world/biome/BiomeGenBase";
+        private static final String CLS_REGISTRY_NAMESPACED = "net/minecraft/util/RegistryNamespaced";
+        private static final String CLS_OBJECT_INT_MAP = "net/minecraft/util/ObjectIntIdentityMap";
 
         private final boolean legacy17;
         private final boolean useModelSet26;
@@ -2916,6 +3100,240 @@ public final class VesselMmdl2Exporter {
                 null,
                 handles
             );
+        }
+
+        static ReflectiveModelExportSource createIfReady(
+            int mcVersion,
+            SymbolTable symbols,
+            ClassLoader loader,
+            Object modelManager,
+            List<?> biomes,
+            HostDiagRing diag
+        ) {
+            Binder binder = new Binder(symbols, loader, MethodHandles.publicLookup(), diag);
+            if (mcVersion == HostAbi.MC_1_7_10) {
+                LegacyHandles handles = LegacyHandles.bind(binder);
+                List<String> missing = computeMissingLegacyBindings(handles);
+                if (!missing.isEmpty()) {
+                    logExportWarn(diag, "MMDL2_MISSING_BINDINGS",
+                        "Skipping 1.7.10 MMD2 export; missing required bindings: " + joinComma(missing));
+                    return null;
+                }
+                List<LegacyBlockEntry> entries = readLegacy17BlockEntries(binder, diag);
+                if (entries == null || entries.isEmpty()) {
+                    logExportInfo(diag, "MMDL2_EXPORT_SKIP",
+                        "Skipping 1.7.10 MMD2 export: block registry unavailable or empty");
+                    return null;
+                }
+                return new ReflectiveModelExportSource(
+                    true,
+                    diag,
+                    null,
+                    entries,
+                    new ArrayList<Object>(biomes),
+                    null,
+                    TintChannelResolver.DEFAULT,
+                    null,
+                    null,
+                    handles
+                );
+            }
+
+            boolean is26 = mcVersion == HostAbi.MC_26_1_2;
+            Object shaper = resolveModernModelShaper(binder, modelManager, is26, diag);
+            if (shaper == null) {
+                return null;
+            }
+            ModernHandles handles = ModernHandles.bind(binder);
+            boolean hasPrimary = is26 ? handles.mStateModelSetGet != null : handles.mGetBlockModel != null;
+            List<String> missing = computeMissingModernBindings(handles, is26);
+            if (!hasPrimary || !missing.isEmpty()) {
+                String detail = !missing.isEmpty()
+                    ? joinComma(missing)
+                    : (is26 ? "BlockStateModelSet.get" : "BlockModelShaper.getBlockModel");
+                logExportWarn(diag, "MMDL2_MISSING_BINDINGS",
+                    "Skipping MMD2 export for mcVersion=" + mcVersion
+                        + "; missing required bindings: " + detail);
+                return null;
+            }
+            List<Object> states = readModernBlockStates(binder, diag);
+            if (states == null || states.isEmpty()) {
+                return null;
+            }
+            return new ReflectiveModelExportSource(
+                false,
+                diag,
+                states,
+                null,
+                new ArrayList<Object>(biomes),
+                shaper,
+                TintChannelResolver.DEFAULT,
+                null,
+                handles,
+                null
+            );
+        }
+
+        private static Object resolveModernModelShaper(
+            Binder binder,
+            Object modelManager,
+            boolean is26,
+            HostDiagRing diag
+        ) {
+            String shaperName = is26 ? CLS_STATE_MODEL_SET_26 : CLS_MODEL_SHAPER;
+            Class<?> clsShaper = binder.loadMappedClass(shaperName);
+            if (clsShaper == null) {
+                logExportInfo(diag, "MMDL2_EXPORT_SKIP",
+                    "Skipping MMD2 export: class unavailable: " + shaperName);
+                return null;
+            }
+            Object shaper;
+            if (clsShaper.isInstance(modelManager)) {
+                shaper = modelManager;
+            } else {
+                Class<?> clsModelManager = binder.loadMappedClass(CLS_MODEL_MANAGER);
+                if (clsModelManager == null || !clsModelManager.isInstance(modelManager)) {
+                    logExportInfo(diag, "MMDL2_EXPORT_SKIP",
+                        "Skipping MMD2 export: ModelManager mapping or instance unavailable");
+                    return null;
+                }
+                String getter = is26 ? "getBlockStateModelSet" : "getBlockModelShaper";
+                MethodHandle mhGet = binder.bindMethod(
+                    CLS_MODEL_MANAGER, getter, "()L" + shaperName + ";", false
+                );
+                if (mhGet == null) {
+                    logExportInfo(diag, "MMDL2_EXPORT_SKIP",
+                        "Skipping MMD2 export: ModelManager." + getter + " missing");
+                    return null;
+                }
+                shaper = binder.invokeSafe("ModelManager." + getter, mhGet, modelManager);
+            }
+            if (shaper == null || !clsShaper.isInstance(shaper)) {
+                logExportInfo(diag, "MMDL2_EXPORT_SKIP",
+                    "Skipping MMD2 export: resolved " + shaperName + " is null or incompatible");
+                return null;
+            }
+            return shaper;
+        }
+
+        private static List<Object> readModernBlockStates(Binder binder, HostDiagRing diag) {
+            MethodHandle gReg = binder.bindFieldGetter(CLS_BLOCK, "BLOCK_STATE_REGISTRY", true);
+            if (gReg == null) {
+                logExportInfo(diag, "MMDL2_EXPORT_SKIP",
+                    "Skipping MMD2 export: Block.BLOCK_STATE_REGISTRY missing");
+                return null;
+            }
+            Object reg = binder.evalStatic("Block.BLOCK_STATE_REGISTRY", gReg);
+            Class<?> clsIdMapper = binder.loadMappedClass(CLS_ID_MAPPER);
+            if (reg == null || clsIdMapper == null || !clsIdMapper.isInstance(reg)) {
+                logExportInfo(diag, "MMDL2_EXPORT_SKIP",
+                    "Skipping MMD2 export: BLOCK_STATE_REGISTRY is null or IdMapper mismatch");
+                return null;
+            }
+            MethodHandle mSize = binder.bindMethod(CLS_ID_MAPPER, "size", "()I", false);
+            MethodHandle mById = binder.bindMethod(CLS_ID_MAPPER, "byId", "(I)Ljava/lang/Object;", false);
+            if (mSize == null || mById == null) {
+                logExportInfo(diag, "MMDL2_EXPORT_SKIP",
+                    "Skipping MMD2 export: IdMapper.size/byId missing");
+                return null;
+            }
+            Object sizeObj = binder.invokeSafe("IdMapper.size", mSize, reg);
+            if (!(sizeObj instanceof Number)) {
+                return null;
+            }
+            int size = ((Number) sizeObj).intValue();
+            if (size <= 0 || size > MAX_AUTO_EXPORT_STATES) {
+                logExportWarn(diag, "MMDL2_EXPORT_BAD_SIZE",
+                    "Skipping MMD2 export: block state registry size out of range: " + size);
+                return null;
+            }
+            List<Object> states = new ArrayList<Object>(size);
+            for (int i = 0; i < size; i++) {
+                states.add(binder.invokeSafe("IdMapper.byId", mById, reg, Integer.valueOf(i)));
+            }
+            return states;
+        }
+
+        private static List<LegacyBlockEntry> readLegacy17BlockEntries(Binder binder, HostDiagRing diag) {
+            MethodHandle gReg = binder.bindFieldGetter(CLS_LEGACY_BLOCK, "blockRegistry", true);
+            Object reg = gReg != null ? binder.evalStatic("Block.blockRegistry", gReg) : null;
+            Object[] blocksById = new Object[LEGACY_MAX_BLOCK_IDS];
+            int maxId = -1;
+            boolean resolved = false;
+            Class<?> clsReg = binder.loadMappedClass(CLS_REGISTRY_NAMESPACED);
+            if (reg != null && clsReg != null && clsReg.isInstance(reg)) {
+                MethodHandle gMap = binder.bindFieldGetter(CLS_REGISTRY_NAMESPACED, "underlyingIntegerMap", false);
+                Object intMap = gMap != null
+                    ? binder.invokeSafe("RegistryNamespaced.underlyingIntegerMap", gMap, reg)
+                    : null;
+                Class<?> clsIntMap = binder.loadMappedClass(CLS_OBJECT_INT_MAP);
+                if (intMap != null && clsIntMap != null && clsIntMap.isInstance(intMap)) {
+                    MethodHandle gList = binder.bindFieldGetter(CLS_OBJECT_INT_MAP, "objectList", false);
+                    Object rawList = gList != null
+                        ? binder.invokeSafe("ObjectIntIdentityMap.objectList", gList, intMap)
+                        : null;
+                    if (rawList instanceof List<?>) {
+                        List<?> list = (List<?>) rawList;
+                        resolved = true;
+                        int limit = Math.min(list.size(), LEGACY_MAX_BLOCK_IDS);
+                        for (int i = 0; i < limit; i++) {
+                            Object blk = list.get(i);
+                            if (blk != null) {
+                                blocksById[i] = blk;
+                                maxId = i;
+                            }
+                        }
+                    }
+                }
+                if (!resolved) {
+                    MethodHandle mById = binder.bindMethod(
+                        CLS_REGISTRY_NAMESPACED, "getObjectById", "(I)Ljava/lang/Object;", false
+                    );
+                    if (mById != null) {
+                        resolved = true;
+                        for (int i = 0; i < LEGACY_MAX_BLOCK_IDS; i++) {
+                            Object blk = binder.invokeSafe(
+                                "RegistryNamespaced.getObjectById", mById, reg, Integer.valueOf(i)
+                            );
+                            if (blk != null) {
+                                blocksById[i] = blk;
+                                maxId = i;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!resolved) {
+                MethodHandle mGetBlockById = binder.bindMethod(
+                    CLS_LEGACY_BLOCK, "getBlockById", "(I)L" + CLS_LEGACY_BLOCK + ";", true
+                );
+                if (mGetBlockById != null) {
+                    resolved = true;
+                    for (int i = 0; i < LEGACY_MAX_BLOCK_IDS; i++) {
+                        Object blk = binder.invokeSafe(
+                            "Block.getBlockById", mGetBlockById, Integer.valueOf(i)
+                        );
+                        if (blk != null) {
+                            blocksById[i] = blk;
+                            maxId = i;
+                        }
+                    }
+                }
+            }
+            if (!resolved || maxId < 0) {
+                if (diag != null && !resolved) {
+                    diag.info("MMDL2_EXPORT_SKIP", "No 1.7.10 block registry lookup bound");
+                }
+                return null;
+            }
+            List<LegacyBlockEntry> entries = new ArrayList<LegacyBlockEntry>((maxId + 1) * LEGACY_META_COUNT);
+            for (int id = 0; id <= maxId; id++) {
+                Object blk = blocksById[id];
+                for (int meta = 0; meta < LEGACY_META_COUNT; meta++) {
+                    entries.add(new LegacyBlockEntry(blk, meta));
+                }
+            }
+            return entries;
         }
 
         /** Returns the number of non-fatal reflective invocation errors encountered so far. */
@@ -4439,6 +4857,24 @@ public final class VesselMmdl2Exporter {
                 }
             }
 
+            Object invokeSafe(String tag, MethodHandle mh, Object... args) {
+                if (mh == null) {
+                    return null;
+                }
+                try {
+                    return mh.invokeWithArguments(args);
+                } catch (Error e) {
+                    if (e instanceof LinkageError) {
+                        logInfo("MMDL2_LINK_ERR", tag + ": " + e);
+                        return null;
+                    }
+                    throw e;
+                } catch (Throwable t) {
+                    logInfo("MMDL2_INVOKE_ERR", tag + ": " + t);
+                    return null;
+                }
+            }
+
             private static MethodHandle unreflectMethod(MethodHandles.Lookup l, Method m)
                 throws IllegalAccessException {
                 try {
@@ -4871,6 +5307,74 @@ public final class VesselMmdl2Exporter {
             }
         }
         return true;
+    }
+
+    private static ReloadGuardSlot acquireReloadGuardSlot(OffHeapRegion region) {
+        synchronized (EXPORT_GUARD_LOCK) {
+            expungeStaleReloadGuardsLocked();
+            WeakRegionKey probe = new WeakRegionKey(region, null);
+            ReloadGuardSlot slot = EXPORT_GUARDS.get(probe);
+            if (slot == null) {
+                slot = new ReloadGuardSlot();
+                EXPORT_GUARDS.put(new WeakRegionKey(region, EXPORT_GUARD_QUEUE), slot);
+            }
+            return slot;
+        }
+    }
+
+    private static void expungeStaleReloadGuardsLocked() {
+        for (;;) {
+            Reference<? extends OffHeapRegion> ref = EXPORT_GUARD_QUEUE.poll();
+            if (ref == null) {
+                return;
+            }
+            EXPORT_GUARDS.remove(ref);
+        }
+    }
+
+    private static void logExportInfo(HostDiagRing diag, String code, String message) {
+        if (diag != null) {
+            diag.info(code, message);
+        }
+    }
+
+    private static void logExportWarn(HostDiagRing diag, String code, String message) {
+        if (diag != null) {
+            diag.warn(code, message);
+        }
+    }
+
+    private static final class ReloadGuardSlot {
+        boolean hasExported;
+        long lastOffset;
+        long lastReloadGen;
+    }
+
+    private static final class WeakRegionKey extends WeakReference<OffHeapRegion> {
+        private final int identityHash;
+
+        WeakRegionKey(OffHeapRegion referent, ReferenceQueue<OffHeapRegion> queue) {
+            super(referent, queue);
+            this.identityHash = System.identityHashCode(referent);
+        }
+
+        @Override
+        public int hashCode() {
+            return identityHash;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof WeakRegionKey)) {
+                return false;
+            }
+            OffHeapRegion a = get();
+            OffHeapRegion b = ((WeakRegionKey) obj).get();
+            return a != null && a == b;
+        }
     }
 
     private static int nextPow2(int n) {
