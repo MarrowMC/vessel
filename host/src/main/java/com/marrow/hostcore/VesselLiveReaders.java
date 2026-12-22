@@ -627,10 +627,11 @@ public final class VesselLiveReaders {
      * diagnostics, invoking {@link VesselSuite#setEntityAabbReader},
      * {@link VesselSuite#setBlockEntityPosReader},
      * {@link VesselSuite#setLightmapRenderStateKeyProvider} (on {@code 26.1.2}), and
-     * {@link VesselSuite#setServerTickKeyReader} whenever the bound reader is non-null and the
-     * corresponding suite slot is still {@code null} (binding outside the suite lock and installing
-     * atomically under the suite setter lock). Returns the count of newly attached readers
-     * ({@code 0..4}).
+     * {@link VesselSuite#setServerTickKeyReader} whenever the bound reader is non-null, the
+     * corresponding suite slot is still {@code null}, and the suite has not started closing or
+     * advanced its shutdown generation since binding began (binding outside the suite lock and
+     * installing atomically under the suite setter lock). Returns the count of newly attached
+     * readers ({@code 0..4}).
      */
     public static int attachAllIfReady(
         int mcVersion,
@@ -649,12 +650,13 @@ public final class VesselLiveReaders {
             && mcVersion != HostAbi.MC_26_1_2) {
             return 0;
         }
+        long expectedGen = suite.shutdownGeneration();
         int attached = 0;
         if (suite.entityAabbReader() == null) {
             VesselSuite.EntityAabbReader er = bindEntityAabbReader(mcVersion, sym, loader, diag);
             if (er != null) {
                 runBeforeAttachSlotHookForTest(0);
-                if (suite.setEntityAabbReaderIfAbsent(er)) {
+                if (suite.setEntityAabbReaderIfAbsent(er, expectedGen)) {
                     attached++;
                 }
             }
@@ -664,7 +666,7 @@ public final class VesselLiveReaders {
                 bindBlockEntityPosReader(mcVersion, sym, loader, diag);
             if (ber != null) {
                 runBeforeAttachSlotHookForTest(1);
-                if (suite.setBlockEntityPosReaderIfAbsent(ber)) {
+                if (suite.setBlockEntityPosReaderIfAbsent(ber, expectedGen)) {
                     attached++;
                 }
             }
@@ -674,7 +676,7 @@ public final class VesselLiveReaders {
                 bindLightmapRenderStateKeyProvider26(sym, loader, envKeySupplier, diag);
             if (lmp != null) {
                 runBeforeAttachSlotHookForTest(2);
-                if (suite.setLightmapRenderStateKeyProviderIfAbsent(lmp)) {
+                if (suite.setLightmapRenderStateKeyProviderIfAbsent(lmp, expectedGen)) {
                     attached++;
                 }
             }
@@ -684,7 +686,7 @@ public final class VesselLiveReaders {
                 bindServerTickKeyReader(mcVersion, sym, loader, tickSupplier, diag);
             if (str != null) {
                 runBeforeAttachSlotHookForTest(3);
-                if (suite.setServerTickKeyReaderIfAbsent(str)) {
+                if (suite.setServerTickKeyReaderIfAbsent(str, expectedGen)) {
                     attached++;
                 }
             }

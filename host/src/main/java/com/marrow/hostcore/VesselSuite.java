@@ -2689,6 +2689,12 @@ public final class VesselSuite implements AutoCloseable {
         return serverTickBridge;
     }
 
+    long shutdownGeneration() {
+        synchronized (lock) {
+            return this.shutdownGeneration;
+        }
+    }
+
     /**
      * Attaches (or clears when {@code null}) the {@link ServerTickKeyReader} used by the direct,
      * non-reentrant {@link ServerTickBridge} fallback for {@code onHopperPushTick}
@@ -2712,7 +2718,22 @@ public final class VesselSuite implements AutoCloseable {
             return false;
         }
         synchronized (lock) {
-            if (this.serverTickKeyReader != null) {
+            if (this.state == STATE_CLOSING || this.serverTickKeyReader != null) {
+                return false;
+            }
+            this.serverTickKeyReader = reader;
+            return true;
+        }
+    }
+
+    boolean setServerTickKeyReaderIfAbsent(ServerTickKeyReader reader, long expectedGeneration) {
+        if (reader == null) {
+            return false;
+        }
+        synchronized (lock) {
+            if (this.state == STATE_CLOSING
+                || this.shutdownGeneration != expectedGeneration
+                || this.serverTickKeyReader != null) {
                 return false;
             }
             this.serverTickKeyReader = reader;
@@ -2741,7 +2762,22 @@ public final class VesselSuite implements AutoCloseable {
             return false;
         }
         synchronized (lock) {
-            if (this.entityAabbReader != null) {
+            if (this.state == STATE_CLOSING || this.entityAabbReader != null) {
+                return false;
+            }
+            this.entityAabbReader = reader;
+            return true;
+        }
+    }
+
+    boolean setEntityAabbReaderIfAbsent(EntityAabbReader reader, long expectedGeneration) {
+        if (reader == null) {
+            return false;
+        }
+        synchronized (lock) {
+            if (this.state == STATE_CLOSING
+                || this.shutdownGeneration != expectedGeneration
+                || this.entityAabbReader != null) {
                 return false;
             }
             this.entityAabbReader = reader;
@@ -2770,7 +2806,22 @@ public final class VesselSuite implements AutoCloseable {
             return false;
         }
         synchronized (lock) {
-            if (this.blockEntityPosReader != null) {
+            if (this.state == STATE_CLOSING || this.blockEntityPosReader != null) {
+                return false;
+            }
+            this.blockEntityPosReader = reader;
+            return true;
+        }
+    }
+
+    boolean setBlockEntityPosReaderIfAbsent(BlockEntityPosReader reader, long expectedGeneration) {
+        if (reader == null) {
+            return false;
+        }
+        synchronized (lock) {
+            if (this.state == STATE_CLOSING
+                || this.shutdownGeneration != expectedGeneration
+                || this.blockEntityPosReader != null) {
                 return false;
             }
             this.blockEntityPosReader = reader;
@@ -2821,7 +2872,25 @@ public final class VesselSuite implements AutoCloseable {
             return false;
         }
         synchronized (lock) {
-            if (this.lightmapRenderStateKeyProvider != null) {
+            if (this.state == STATE_CLOSING || this.lightmapRenderStateKeyProvider != null) {
+                return false;
+            }
+            this.lightmapRenderStateKeyProvider = provider;
+            return true;
+        }
+    }
+
+    boolean setLightmapRenderStateKeyProviderIfAbsent(
+        ToLongFunction<Object> provider,
+        long expectedGeneration
+    ) {
+        if (provider == null) {
+            return false;
+        }
+        synchronized (lock) {
+            if (this.state == STATE_CLOSING
+                || this.shutdownGeneration != expectedGeneration
+                || this.lightmapRenderStateKeyProvider != null) {
                 return false;
             }
             this.lightmapRenderStateKeyProvider = provider;

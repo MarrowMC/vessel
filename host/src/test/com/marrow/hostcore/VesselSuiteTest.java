@@ -52,6 +52,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 import java.util.function.IntFunction;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -121,6 +122,7 @@ public final class VesselSuiteTest {
             testDirectConfigToggleClearsServerAccelCachesAndVetoes();
             testDirectDisablePublishesSettingsBeforeGeneration();
             testAllEngineSettersClearedWithoutClosingCallerBridges();
+            testAttachAllIfReadyRejectsClosingAndRestartedSuite();
             testConstructorAndArgumentValidation();
         } finally {
             MarrowBridge.errorSink = savedSink;
@@ -7645,6 +7647,440 @@ public final class VesselSuiteTest {
             batchSink.close();
             callerAccel.onShutdown();
             suite.resetForTest();
+        }
+    }
+
+    public static final class VlrStubAabb {
+        public double minX;
+        public double minY;
+        public double minZ;
+        public double maxX;
+        public double maxY;
+        public double maxZ;
+    }
+
+    public static final class VlrStubEntity {
+        public final VlrStubAabb box = new VlrStubAabb();
+
+        public VlrStubAabb readBox() {
+            return box;
+        }
+    }
+
+    public static final class VlrStubBlockPos {
+        public long packed;
+
+        public long packedLong() {
+            return packed;
+        }
+    }
+
+    public static final class VlrStubBlockEntity {
+        public final VlrStubBlockPos pos = new VlrStubBlockPos();
+
+        public VlrStubBlockPos readPos() {
+            return pos;
+        }
+    }
+
+    public static final class VlrStubLightmapState {
+        public float blockFactor;
+    }
+
+    public static final class VlrStubGoalSelector {
+        public void runTick() {
+        }
+    }
+
+    private static SymbolTable buildVlr26SymbolTable() {
+        String cAabb = VesselLiveReaders.CLS_AABB;
+        String cEnt = VesselLiveReaders.CLS_ENTITY;
+        String cPos = VesselLiveReaders.CLS_BLOCK_POS;
+        String cBe = VesselLiveReaders.CLS_BLOCK_ENTITY;
+        String cLm = VesselLiveReaders.CLS_LIGHTMAP_RENDER_STATE;
+        String cGoal = VesselLiveReaders.CLS_GOAL_SELECTOR;
+
+        String nAabb = VlrStubAabb.class.getName().replace('.', '/');
+        String nEnt = VlrStubEntity.class.getName().replace('.', '/');
+        String nPos = VlrStubBlockPos.class.getName().replace('.', '/');
+        String nBe = VlrStubBlockEntity.class.getName().replace('.', '/');
+        String nLm = VlrStubLightmapState.class.getName().replace('.', '/');
+        String nGoal = VlrStubGoalSelector.class.getName().replace('.', '/');
+
+        return VesselLightSimTest.buildSyntheticSymbolTable(SymbolTable.MC_26_1_2, new String[][] {
+            {"C\t" + cAabb, nAabb, ""},
+            {"F\t" + cAabb + "\tminX", "minX", "D"},
+            {"F\t" + cAabb + "\tminY", "minY", "D"},
+            {"F\t" + cAabb + "\tminZ", "minZ", "D"},
+            {"F\t" + cAabb + "\tmaxX", "maxX", "D"},
+            {"F\t" + cAabb + "\tmaxY", "maxY", "D"},
+            {"F\t" + cAabb + "\tmaxZ", "maxZ", "D"},
+            {"C\t" + cEnt, nEnt, ""},
+            {"M\t" + cEnt + "\tgetBoundingBox\t()L" + cAabb + ";", "readBox", "()L" + nAabb + ";"},
+            {"C\t" + cPos, nPos, ""},
+            {"M\t" + cPos + "\tasLong\t()J", "packedLong", "()J"},
+            {"C\t" + cBe, nBe, ""},
+            {"M\t" + cBe + "\tgetBlockPos\t()L" + cPos + ";", "readPos", "()L" + nPos + ";"},
+            {"C\t" + cLm, nLm, ""},
+            {"C\t" + cGoal, nGoal, ""},
+            {"M\t" + cGoal + "\ttick\t()V", "runTick", "()V"},
+        });
+    }
+
+    private static void testAttachAllIfReadyRejectsClosingAndRestartedSuite() throws Exception {
+        resetGlobals();
+        final ClassLoader cl = VesselSuiteTest.class.getClassLoader();
+        final SymbolTable sym26 = buildVlr26SymbolTable();
+        final LongSupplier envZero = new LongSupplier() {
+            @Override
+            public long getAsLong() {
+                return 0L;
+            }
+        };
+        final EntityAabbReader dummyEr = new EntityAabbReader() {
+            @Override
+            public boolean readEntityAabb(Object entity, double[] out6) {
+                return false;
+            }
+        };
+        final BlockEntityPosReader dummyBer = new BlockEntityPosReader() {
+            @Override
+            public boolean readBlockEntityPos(Object blockEntity, int[] outXyz3) {
+                return false;
+            }
+        };
+        final ToLongFunction<Object> dummyLmp = new ToLongFunction<Object>() {
+            @Override
+            public long applyAsLong(Object value) {
+                return 7L;
+            }
+        };
+        final ServerTickKeyReader dummyStr = new ServerTickKeyReader() {};
+
+        // 1. Direct generation-checked set*IfAbsent validation across null, stale gen, match, occupied.
+        {
+            VesselSuite suite = newTestSuite(1, "vlr-gen-direct");
+            try {
+                long gen0 = suite.shutdownGeneration();
+                check(!suite.setEntityAabbReaderIfAbsent(null, gen0), "gen entity null rejected");
+                check(!suite.setBlockEntityPosReaderIfAbsent(null, gen0), "gen block entity null rejected");
+                check(!suite.setLightmapRenderStateKeyProviderIfAbsent(null, gen0), "gen lightmap null rejected");
+                check(!suite.setServerTickKeyReaderIfAbsent(null, gen0), "gen server tick null rejected");
+
+                check(!suite.setEntityAabbReaderIfAbsent(dummyEr, gen0 - 1L), "gen entity stale rejected");
+                check(!suite.setBlockEntityPosReaderIfAbsent(dummyBer, gen0 - 1L), "gen block entity stale rejected");
+                check(!suite.setLightmapRenderStateKeyProviderIfAbsent(dummyLmp, gen0 - 1L),
+                    "gen lightmap stale rejected");
+                check(!suite.setServerTickKeyReaderIfAbsent(dummyStr, gen0 - 1L), "gen server tick stale rejected");
+                check(!suite.setServerTickKeyReaderIfAbsent(dummyStr, gen0 + 1L), "gen server tick future rejected");
+                checkAllSettersNull(suite, "gen-direct stale");
+
+                check(suite.setEntityAabbReaderIfAbsent(dummyEr, gen0), "gen entity match installs");
+                check(suite.setBlockEntityPosReaderIfAbsent(dummyBer, gen0), "gen block entity match installs");
+                check(suite.setLightmapRenderStateKeyProviderIfAbsent(dummyLmp, gen0), "gen lightmap match installs");
+                check(suite.setServerTickKeyReaderIfAbsent(dummyStr, gen0), "gen server tick match installs");
+
+                check(!suite.setEntityAabbReaderIfAbsent(dummyEr, gen0), "gen entity occupied rejected");
+                check(!suite.setBlockEntityPosReaderIfAbsent(dummyBer, gen0), "gen block entity occupied rejected");
+                check(!suite.setLightmapRenderStateKeyProviderIfAbsent(dummyLmp, gen0),
+                    "gen lightmap occupied rejected");
+                check(!suite.setServerTickKeyReaderIfAbsent(dummyStr, gen0), "gen server tick occupied rejected");
+
+                check(suite.initialize(HostAbi.MC_26_1_2, false), "gen-direct init");
+                check(suite.shutdown(TIMEOUT_MS), "gen-direct shutdown");
+                checkEq(Long.valueOf(gen0 + 1L), Long.valueOf(suite.shutdownGeneration()),
+                    "shutdownGeneration incremented after shutdown");
+                check(!suite.setServerTickKeyReaderIfAbsent(dummyStr, gen0),
+                    "old generation rejected after shutdown");
+            } finally {
+                suite.resetForTest();
+            }
+        }
+
+        // 2. Paused attachAllIfReady resumes while suite is in STATE_CLOSING (before generation bump):
+        //    all four slots must be rejected, and 1-arg set*IfAbsent must also reject during closing.
+        {
+            final VesselSuite suite = newTestSuite(1, "vlr-gen-closing");
+            final CountDownLatch pausedSlot0 = new CountDownLatch(1);
+            final CountDownLatch resumeSlot0 = new CountDownLatch(1);
+            final CountDownLatch enteredClosing = new CountDownLatch(1);
+            final CountDownLatch releaseClosing = new CountDownLatch(1);
+            final AtomicInteger attached = new AtomicInteger(-1);
+            final AtomicBoolean shutdownOk = new AtomicBoolean(false);
+            final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+            try {
+                check(suite.initialize(HostAbi.MC_26_1_2, false), "closing-race init");
+                final long genBefore = suite.shutdownGeneration();
+                suite.registerSubsystem("closing-gate", new LifecycleListener() {
+                    @Override
+                    public void onShutdown() {
+                        enteredClosing.countDown();
+                        try {
+                            if (!releaseClosing.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                                err.set(new AssertionError("timed out releasing closing gate"));
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            err.set(e);
+                        }
+                    }
+                });
+                VesselLiveReaders.beforeAttachSlotHookForTest = new IntConsumer() {
+                    @Override
+                    public void accept(int slot) {
+                        if (slot == 0) {
+                            pausedSlot0.countDown();
+                            try {
+                                if (!resumeSlot0.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                                    err.set(new AssertionError("timed out resuming closing-race slot 0"));
+                                }
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                err.set(e);
+                            }
+                        }
+                    }
+                };
+                Thread attachWorker = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            attached.set(VesselLiveReaders.attachAllIfReady(
+                                HostAbi.MC_26_1_2, sym26, cl, suite, envZero, envZero));
+                        } catch (Throwable t) {
+                            err.set(t);
+                            if (t instanceof VirtualMachineError) {
+                                throw (VirtualMachineError) t;
+                            }
+                        } finally {
+                            pausedSlot0.countDown();
+                        }
+                    }
+                }, "vst-vlr-closing-attach");
+                Thread shutdownWorker = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            shutdownOk.set(suite.shutdown(TIMEOUT_MS));
+                        } catch (Throwable t) {
+                            err.set(t);
+                            if (t instanceof VirtualMachineError) {
+                                throw (VirtualMachineError) t;
+                            }
+                        } finally {
+                            enteredClosing.countDown();
+                        }
+                    }
+                }, "vst-vlr-closing-shutdown");
+                attachWorker.start();
+                try {
+                    check(pausedSlot0.await(TIMEOUT_MS, TimeUnit.MILLISECONDS),
+                        "closing-race attach paused before slot 0");
+                    shutdownWorker.start();
+                    check(enteredClosing.await(TIMEOUT_MS, TimeUnit.MILLISECONDS),
+                        "closing-race shutdown entered STATE_CLOSING");
+                    check(!suite.setEntityAabbReaderIfAbsent(dummyEr),
+                        "1-arg setEntityAabbReaderIfAbsent rejected while closing");
+                    check(!suite.setBlockEntityPosReaderIfAbsent(dummyBer),
+                        "1-arg setBlockEntityPosReaderIfAbsent rejected while closing");
+                    check(!suite.setLightmapRenderStateKeyProviderIfAbsent(dummyLmp),
+                        "1-arg setLightmapRenderStateKeyProviderIfAbsent rejected while closing");
+                    check(!suite.setServerTickKeyReaderIfAbsent(dummyStr),
+                        "1-arg setServerTickKeyReaderIfAbsent rejected while closing");
+                    resumeSlot0.countDown();
+                    attachWorker.join(TIMEOUT_MS);
+                    check(!attachWorker.isAlive(), "closing-race attach worker exited while closing");
+                    checkEq(Integer.valueOf(0), Integer.valueOf(attached.get()),
+                        "closing-race attachAllIfReady rejected all 4 slots while closing");
+                    checkAllSettersNull(suite, "closing-race");
+                } finally {
+                    resumeSlot0.countDown();
+                    releaseClosing.countDown();
+                }
+                shutdownWorker.join(TIMEOUT_MS);
+                check(!shutdownWorker.isAlive() && shutdownOk.get(), "closing-race shutdown completed cleanly");
+                checkEq(Long.valueOf(genBefore + 1L), Long.valueOf(suite.shutdownGeneration()),
+                    "closing-race generation bumped after shutdown");
+                check(err.get() == null, "closing-race worker error: " + err.get());
+            } finally {
+                VesselLiveReaders.beforeAttachSlotHookForTest = null;
+                suite.resetForTest();
+            }
+        }
+
+        // 3. Paused before slot 0 across full shutdown + restart: all 4 stale readers rejected,
+        //    and a fresh attachAllIfReady on the restarted suite installs the new tick supplier.
+        {
+            final VesselSuite suite = newTestSuite(1, "vlr-gen-restart-0");
+            final CountDownLatch paused = new CountDownLatch(1);
+            final CountDownLatch resume = new CountDownLatch(1);
+            final AtomicInteger attached = new AtomicInteger(-1);
+            final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+            final LongSupplier oldTick = new LongSupplier() {
+                @Override
+                public long getAsLong() {
+                    return 111L;
+                }
+            };
+            final LongSupplier newTick = new LongSupplier() {
+                @Override
+                public long getAsLong() {
+                    return 222L;
+                }
+            };
+            try {
+                check(suite.initialize(HostAbi.MC_26_1_2, false), "restart-0 init 1");
+                VesselLiveReaders.beforeAttachSlotHookForTest = new IntConsumer() {
+                    @Override
+                    public void accept(int slot) {
+                        if (slot == 0) {
+                            paused.countDown();
+                            try {
+                                if (!resume.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                                    err.set(new AssertionError("timed out resuming restart-0 slot 0"));
+                                }
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                err.set(e);
+                            }
+                        }
+                    }
+                };
+                Thread worker = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            attached.set(VesselLiveReaders.attachAllIfReady(
+                                HostAbi.MC_26_1_2, sym26, cl, suite, envZero, oldTick));
+                        } catch (Throwable t) {
+                            err.set(t);
+                            if (t instanceof VirtualMachineError) {
+                                throw (VirtualMachineError) t;
+                            }
+                        } finally {
+                            paused.countDown();
+                        }
+                    }
+                }, "vst-vlr-restart-0");
+                worker.start();
+                try {
+                    check(paused.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), "restart-0 worker paused at slot 0");
+                    check(suite.shutdown(TIMEOUT_MS), "restart-0 shutdown");
+                    check(suite.initialize(HostAbi.MC_26_1_2, false), "restart-0 init 2");
+                } finally {
+                    resume.countDown();
+                }
+                worker.join(TIMEOUT_MS);
+                VesselLiveReaders.beforeAttachSlotHookForTest = null;
+                check(!worker.isAlive() && err.get() == null, "restart-0 worker exited cleanly");
+                checkEq(Integer.valueOf(0), Integer.valueOf(attached.get()),
+                    "restart-0 stale attachAllIfReady installed 0 readers");
+                checkAllSettersNull(suite, "restart-0 after stale resume");
+
+                checkEq(Integer.valueOf(4),
+                    Integer.valueOf(VesselLiveReaders.attachAllIfReady(
+                        HostAbi.MC_26_1_2, sym26, cl, suite, envZero, newTick)),
+                    "restart-0 fresh attachAllIfReady installs all 4 readers");
+                GoalTickKey key = new GoalTickKey();
+                check(suite.serverTickKeyReader().readGoalTick(new VlrStubGoalSelector(), key),
+                    "restart-0 fresh tick reader reads goal tick");
+                checkEq(Long.valueOf(222L), Long.valueOf(key.currentTick),
+                    "restart-0 restarted suite uses new tick supplier");
+            } finally {
+                VesselLiveReaders.beforeAttachSlotHookForTest = null;
+                suite.resetForTest();
+            }
+        }
+
+        // 4. Paused right before slot 3 (server tick reader) across shutdown + restart:
+        //    slots 0..2 were installed before shutdown and cleared; stale tick reader is rejected
+        //    and cannot block the restarted suite from installing its own clock.
+        {
+            final VesselSuite suite = newTestSuite(1, "vlr-gen-restart-3");
+            final CountDownLatch paused = new CountDownLatch(1);
+            final CountDownLatch resume = new CountDownLatch(1);
+            final AtomicInteger attached = new AtomicInteger(-1);
+            final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+            final LongSupplier oldTick = new LongSupplier() {
+                @Override
+                public long getAsLong() {
+                    return 333L;
+                }
+            };
+            final LongSupplier newTick = new LongSupplier() {
+                @Override
+                public long getAsLong() {
+                    return 444L;
+                }
+            };
+            try {
+                check(suite.initialize(HostAbi.MC_26_1_2, false), "restart-3 init 1");
+                VesselLiveReaders.beforeAttachSlotHookForTest = new IntConsumer() {
+                    @Override
+                    public void accept(int slot) {
+                        if (slot == 3) {
+                            paused.countDown();
+                            try {
+                                if (!resume.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                                    err.set(new AssertionError("timed out resuming restart-3 slot 3"));
+                                }
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                err.set(e);
+                            }
+                        }
+                    }
+                };
+                Thread worker = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            attached.set(VesselLiveReaders.attachAllIfReady(
+                                HostAbi.MC_26_1_2, sym26, cl, suite, envZero, oldTick));
+                        } catch (Throwable t) {
+                            err.set(t);
+                            if (t instanceof VirtualMachineError) {
+                                throw (VirtualMachineError) t;
+                            }
+                        } finally {
+                            paused.countDown();
+                        }
+                    }
+                }, "vst-vlr-restart-3");
+                worker.start();
+                try {
+                    check(paused.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), "restart-3 worker paused at slot 3");
+                    check(suite.entityAabbReader() != null
+                        && suite.blockEntityPosReader() != null
+                        && suite.lightmapRenderStateKeyProvider() != null
+                        && suite.serverTickKeyReader() == null,
+                        "restart-3 first 3 slots attached before slot 3 pause");
+                    check(suite.shutdown(TIMEOUT_MS), "restart-3 shutdown");
+                    check(suite.initialize(HostAbi.MC_26_1_2, false), "restart-3 init 2");
+                    checkAllSettersNull(suite, "restart-3 after restart before resume");
+                } finally {
+                    resume.countDown();
+                }
+                worker.join(TIMEOUT_MS);
+                VesselLiveReaders.beforeAttachSlotHookForTest = null;
+                check(!worker.isAlive() && err.get() == null, "restart-3 worker exited cleanly");
+                checkEq(Integer.valueOf(3), Integer.valueOf(attached.get()),
+                    "restart-3 counts only the 3 slots attached before shutdown");
+                checkAllSettersNull(suite, "restart-3 stale tick reader rejected");
+
+                checkEq(Integer.valueOf(4),
+                    Integer.valueOf(VesselLiveReaders.attachAllIfReady(
+                        HostAbi.MC_26_1_2, sym26, cl, suite, envZero, newTick)),
+                    "restart-3 fresh attachAllIfReady installs all 4 readers");
+                GoalTickKey key = new GoalTickKey();
+                check(suite.serverTickKeyReader().readGoalTick(new VlrStubGoalSelector(), key),
+                    "restart-3 fresh tick reader reads goal tick");
+                checkEq(Long.valueOf(444L), Long.valueOf(key.currentTick),
+                    "restart-3 restarted suite uses new tick supplier");
+            } finally {
+                VesselLiveReaders.beforeAttachSlotHookForTest = null;
+                suite.resetForTest();
+            }
         }
     }
 
