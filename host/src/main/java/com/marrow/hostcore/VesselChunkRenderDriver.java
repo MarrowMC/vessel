@@ -593,11 +593,12 @@ public final class VesselChunkRenderDriver {
     private final CachedProgram[] programCache = new CachedProgram[PROGRAM_CACHE_SIZE];
     private int programCacheCursor;
 
+    private static final DimensionState[] EMPTY_DIMENSIONS = new DimensionState[0];
+
     // Primitive-keyed dimension table (typically 1..3 entries; zero boxing on renderPass).
-    // Volatile release/acquire publishing lets concurrent telemetry readers snapshot
-    // dimensionCount before indexing dimensions without observing an unfilled slot.
-    private volatile DimensionState[] dimensions = new DimensionState[4];
-    private volatile int dimensionCount;
+    // Copy-on-write volatile snapshots ensure concurrent readers never observe an unfilled
+    // slot or a swap-removed surviving dimension shifting past their scan index.
+    private volatile DimensionState[] dimensions = EMPTY_DIMENSIONS;
     // Monotonic per-dimension load epochs (retained across onWorldUnload so retired jobs are rejected).
     private final LongLongMap dimensionLoadEpochs = new LongLongMap(8);
 
@@ -676,14 +677,22 @@ public final class VesselChunkRenderDriver {
         this.shaderCompileFailed = false;
     }
 
+    private void ensureOwningBackend(TerrainGl targetGl, String operation) {
+        TerrainGl owner = this.owningGl;
+        if (owner != null && targetGl != owner && hasLiveGlHandles()) {
+            throw new IllegalStateException(
+                    "Cannot " + operation + " on a different TerrainGl while live GL handles are"
+                            + " owned by another backend; destroy the driver on its owning backend"
+                            + " first");
+        }
+    }
+
     private boolean hasLiveGlHandles() {
         if (sharedEboId > 0 || indirectBufferId > 0 || builtInProgramId > 0) {
             return true;
         }
-        int count = dimensionCount;
         DimensionState[] arr = dimensions;
-        int limit = Math.min(count, arr.length);
-        for (int i = 0; i < limit; i++) {
+        for (int i = 0; i < arr.length; i++) {
             DimensionState state = arr[i];
             if (state == null) {
                 continue;
@@ -773,9 +782,13 @@ public final class VesselChunkRenderDriver {
     public void setMaxUnloadTombstones(int maxUnloadTombstones) {
         int clamped = Math.max(0, maxUnloadTombstones);
         this.maxUnloadTombstones = clamped;
-        for (int i = 0; i < dimensionCount; i++) {
-            dimensions[i].unloadedSectionGenerations.setMaxEntries(clamped);
-            dimensions[i].unloadedColumnGenerations.setMaxEntries(clamped);
+        DimensionState[] arr = dimensions;
+        for (int i = 0; i < arr.length; i++) {
+            DimensionState state = arr[i];
+            if (state != null) {
+                state.unloadedSectionGenerations.setMaxEntries(clamped);
+                state.unloadedColumnGenerations.setMaxEntries(clamped);
+            }
         }
     }
 
@@ -900,11 +913,9 @@ public final class VesselChunkRenderDriver {
 
     /** Returns the total number of active {@link GpuRegion} arenas across all dimensions. */
     public int activeRegionCount() {
-        int count = dimensionCount;
         DimensionState[] arr = dimensions;
-        int limit = Math.min(count, arr.length);
         int total = 0;
-        for (int i = 0; i < limit; i++) {
+        for (int i = 0; i < arr.length; i++) {
             DimensionState state = arr[i];
             if (state != null) {
                 total += state.activeRegionCount;
@@ -915,11 +926,9 @@ public final class VesselChunkRenderDriver {
 
     /** Returns the total number of active geometry-bearing sections across all dimensions. */
     public int activeSectionCount() {
-        int count = dimensionCount;
         DimensionState[] arr = dimensions;
-        int limit = Math.min(count, arr.length);
         int total = 0;
-        for (int i = 0; i < limit; i++) {
+        for (int i = 0; i < arr.length; i++) {
             DimensionState state = arr[i];
             if (state != null) {
                 total += state.activeSectionCount;
@@ -930,11 +939,9 @@ public final class VesselChunkRenderDriver {
 
     /** Returns total live vertex bytes allocated inside active region VBOs across all dimensions. */
     public long vramBytesUsed() {
-        int count = dimensionCount;
         DimensionState[] arr = dimensions;
-        int limit = Math.min(count, arr.length);
         long total = 0L;
-        for (int i = 0; i < limit; i++) {
+        for (int i = 0; i < arr.length; i++) {
             DimensionState state = arr[i];
             if (state == null) {
                 continue;
@@ -953,11 +960,9 @@ public final class VesselChunkRenderDriver {
 
     /** Returns total region VBO capacity bytes across all dimensions. */
     public long vramBytesCapacity() {
-        int count = dimensionCount;
         DimensionState[] arr = dimensions;
-        int limit = Math.min(count, arr.length);
         long total = 0L;
-        for (int i = 0; i < limit; i++) {
+        for (int i = 0; i < arr.length; i++) {
             DimensionState state = arr[i];
             if (state == null) {
                 continue;
@@ -1172,12 +1177,7 @@ public final class VesselChunkRenderDriver {
         if (targetGl == null) {
             return false;
         }
-        TerrainGl liveOwner = owningGl();
-        if (liveOwner != null && targetGl != liveOwner) {
-            throw new IllegalStateException(
-                    "Cannot upload on a different TerrainGl while live GL handles are owned by"
-                            + " another backend; destroy the driver on its owning backend first");
-        }
+        ensureOwningBackend(targetGl, "upload");
         if (totalVertices > MAX_REGION_VERTICES) {
             logWarn(diag, "VESSEL_SECTION_TOO_LARGE",
                     "Section (" + sx + "," + sy + "," + sz + ") has " + totalVertices
@@ -1370,14 +1370,12 @@ public final class VesselChunkRenderDriver {
         } finally {
             packedVertices20B.limit(savedLimit);
             packedVertices20B.position(savedPos);
-            int elemToRestore = (savedVao != 0
-                    && savedSharedEbo > 0
-                    && savedElemBuf == savedSharedEbo
-                    && sharedEboId != savedSharedEbo)
-                    ? sharedEboId
+            int arrayToRestore = remapReplacedBuffer(savedArrayBuf, savedSharedEbo, sharedEboId);
+            int elemToRestore = savedVao != 0
+                    ? remapReplacedBuffer(savedElemBuf, savedSharedEbo, sharedEboId)
                     : savedElemBuf;
             restoreFailure = restoreBufferAndVaoState(
-                    targetGl, savedVao, savedArrayBuf, elemToRestore, primaryFailure, restoreFailure);
+                    targetGl, savedVao, arrayToRestore, elemToRestore, primaryFailure, restoreFailure);
         }
         if (primaryFailure == null && restoreFailure != null) {
             throw rethrowUnchecked(restoreFailure);
@@ -1536,6 +1534,7 @@ public final class VesselChunkRenderDriver {
         if (targetGl == null) {
             return false;
         }
+        ensureOwningBackend(targetGl, "compact region");
         DimensionState state = findDimension(dim);
         if (state == null) {
             return false;
@@ -1573,6 +1572,7 @@ public final class VesselChunkRenderDriver {
         if (effectiveGl == null) {
             return 0;
         }
+        ensureOwningBackend(effectiveGl, "compact fragmented regions");
         DimensionState state = findDimension(dim);
         if (state == null || state.activeRegionCount == 0) {
             return 0;
@@ -1622,16 +1622,22 @@ public final class VesselChunkRenderDriver {
      */
     public void onWorldUnload(int dim, TerrainGl targetGl) {
         advanceLoadEpoch(dim);
-        int idx = findDimensionIndex(dim);
+        DimensionState[] arr = dimensions;
+        int idx = findDimensionIndex(arr, dim);
         if (idx < 0) {
             return;
         }
-        DimensionState[] arr = dimensions;
         DimensionState state = arr[idx];
-        int last = dimensionCount - 1;
-        arr[idx] = arr[last];
-        dimensionCount = last;
-        arr[last] = null;
+        int last = arr.length - 1;
+        DimensionState[] next;
+        if (last == 0) {
+            next = EMPTY_DIMENSIONS;
+        } else {
+            next = new DimensionState[last];
+            System.arraycopy(arr, 0, next, 0, idx);
+            System.arraycopy(arr, idx + 1, next, idx, last - idx);
+        }
+        dimensions = next;
 
         Throwable failure = null;
         for (int i = 0; i < state.activeRegionCount; i++) {
@@ -1660,17 +1666,13 @@ public final class VesselChunkRenderDriver {
      */
     public void destroy(TerrainGl targetGl) {
         if (targetGl != null) {
-            TerrainGl liveOwner = owningGl();
-            if (liveOwner != null && targetGl != liveOwner) {
-                throw new IllegalStateException(
-                        "Cannot destroy live GL handles on a different TerrainGl backend than"
-                                + " their recorded owner");
-            }
+            ensureOwningBackend(targetGl, "destroy");
         }
         TerrainGl effectiveGl = resolveCleanupGl(targetGl, null);
         Throwable failure = null;
-        while (dimensionCount > 0) {
-            int dim = dimensions[dimensionCount - 1].dim;
+        while (dimensions.length > 0) {
+            DimensionState[] cur = dimensions;
+            int dim = cur[cur.length - 1].dim;
             try {
                 onWorldUnload(dim, targetGl);
             } catch (Throwable t) {
@@ -1798,8 +1800,15 @@ public final class VesselChunkRenderDriver {
         if (!enabled
                 || targetGl == null
                 || pass < 0
-                || pass >= PASS_COUNT
-                || state == null
+                || pass >= PASS_COUNT) {
+            populateResidentStats(stats, state);
+            if (outStats != null && outStats != stats) {
+                outStats.copyFrom(stats);
+            }
+            return false;
+        }
+        ensureOwningBackend(targetGl, "render");
+        if (state == null
                 || state.activeRegionCount == 0
                 || state.activeSectionCount == 0) {
             populateResidentStats(stats, state);
@@ -2686,8 +2695,9 @@ public final class VesselChunkRenderDriver {
             // Rebind every live region VAO (strictly > 0, never VAO 0) from oldEbo to newEbo
             // before publishing newEbo and retiring oldEbo.
             if (oldEbo > 0) {
-                for (int d = 0; d < dimensionCount; d++) {
-                    DimensionState state = dimensions[d];
+                DimensionState[] arr = dimensions;
+                for (int d = 0; d < arr.length; d++) {
+                    DimensionState state = arr[d];
                     for (int i = 0; i < state.activeRegionCount; i++) {
                         int vao = state.activeRegions[i].vaoId;
                         if (vao > 0) {
@@ -2725,8 +2735,9 @@ public final class VesselChunkRenderDriver {
             }
             throw rethrowUnchecked(t);
         } finally {
+            int arrayToRestore = remapReplacedBuffer(savedArrayBuf, oldEbo, sharedEboId);
             try {
-                targetGl.bindBuffer(GL_ARRAY_BUFFER, savedArrayBuf);
+                targetGl.bindBuffer(GL_ARRAY_BUFFER, arrayToRestore);
             } catch (Throwable t) {
                 restore = recordRestoreFailure(diag, "sharedEbo.arrayBuffer", primary, restore, t);
             }
@@ -2747,8 +2758,9 @@ public final class VesselChunkRenderDriver {
             }
         }
         int remaining = reboundCount;
-        for (int d = 0; d < dimensionCount && remaining > 0; d++) {
-            DimensionState state = dimensions[d];
+        DimensionState[] arr = dimensions;
+        for (int d = 0; d < arr.length && remaining > 0; d++) {
+            DimensionState state = arr[d];
             for (int i = 0; i < state.activeRegionCount && remaining > 0; i++) {
                 int vao = state.activeRegions[i].vaoId;
                 if (vao > 0) {
@@ -3256,11 +3268,14 @@ public final class VesselChunkRenderDriver {
         }
     }
 
-    private int findDimensionIndex(int dim) {
-        int count = dimensionCount;
-        DimensionState[] arr = dimensions;
-        int limit = Math.min(count, arr.length);
-        for (int i = 0; i < limit; i++) {
+    private static int remapReplacedBuffer(int savedBuf, int previousSharedEbo, int currentSharedEbo) {
+        return (previousSharedEbo > 0 && savedBuf == previousSharedEbo && currentSharedEbo != previousSharedEbo)
+                ? currentSharedEbo
+                : savedBuf;
+    }
+
+    private static int findDimensionIndex(DimensionState[] arr, int dim) {
+        for (int i = 0; i < arr.length; i++) {
             DimensionState state = arr[i];
             if (state != null && state.dim == dim) {
                 return i;
@@ -3270,10 +3285,8 @@ public final class VesselChunkRenderDriver {
     }
 
     private DimensionState findDimension(int dim) {
-        int count = dimensionCount;
         DimensionState[] arr = dimensions;
-        int limit = Math.min(count, arr.length);
-        for (int i = 0; i < limit; i++) {
+        for (int i = 0; i < arr.length; i++) {
             DimensionState state = arr[i];
             if (state != null && state.dim == dim) {
                 return state;
@@ -3283,19 +3296,15 @@ public final class VesselChunkRenderDriver {
     }
 
     private DimensionState getOrCreateDimension(int dim) {
-        int idx = findDimensionIndex(dim);
-        if (idx >= 0) {
-            return dimensions[idx];
-        }
-        int count = dimensionCount;
         DimensionState[] arr = dimensions;
-        if (count == arr.length) {
-            arr = Arrays.copyOf(arr, arr.length * 2);
-            dimensions = arr;
+        int idx = findDimensionIndex(arr, dim);
+        if (idx >= 0) {
+            return arr[idx];
         }
         DimensionState created = new DimensionState(dim, maxUnloadTombstones);
-        arr[count] = created;
-        dimensionCount = count + 1;
+        DimensionState[] next = Arrays.copyOf(arr, arr.length + 1);
+        next[arr.length] = created;
+        dimensions = next;
         return created;
     }
 

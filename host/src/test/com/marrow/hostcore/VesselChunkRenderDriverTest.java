@@ -62,6 +62,9 @@ public final class VesselChunkRenderDriverTest {
         testSharedEboGrowthDoesNotRebindRetiredEboToBoundRegionVao();
         testPerDimensionTelemetrySnapshotAndConcurrentUnload();
         testOwningGlExposedAndRejectsCrossBackendUploadOrDestroy();
+        testCrossBackendRenderAndCompactionRejectedBeforeGlCalls();
+        testSharedEboGrowthRemapsSavedArrayBufferBinding();
+        testConcurrentUnloadDoesNotHideSurvivingDimension();
 
         System.out.println(
                 "[VesselChunkRenderDriverTest] passed=" + passed + " failed=" + failed);
@@ -1612,6 +1615,309 @@ public final class VesselChunkRenderDriverTest {
         assertZeroGlLeaks(glB, "testOwningGlExposedAndRejectsCrossBackendUploadOrDestroy-glB");
     }
 
+    private static void testCrossBackendRenderAndCompactionRejectedBeforeGlCalls() {
+        FakeTerrainGl glA = new FakeTerrainGl(true, true);
+        FakeTerrainGl glB = new FakeTerrainGl(true, true);
+        VesselChunkRenderDriver driver = new VesselChunkRenderDriver(glA);
+        driver.setInitialRegionVertices(64);
+        driver.setAutoCompact(false);
+
+        int[] first = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        int[] count = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        count[0] = 8;
+        for (int i = 0; i < 8; i++) {
+            check(driver.uploadSection(0, i, 0, 0, 1L, makePackedVertices(8, (byte) (0x40 + i), i),
+                    first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "upload sec " + i + " on glA");
+        }
+        // Create 4 holes so the region is fragmented (fragmentation > 0).
+        for (int i = 0; i < 8; i += 2) {
+            driver.removeSection(0, i, 0, 0, glA);
+        }
+        GpuRegion region = driver.region(0, 0, 0, 0);
+        check(region != null && region.fragmentationRatio() > 0.0f, "region fragmented on glA");
+        int origVbo = region.vboId();
+        int origVao = region.vaoId();
+
+        // Explicit compaction on foreign backend glB while default gl is still glA must fail before any GL call.
+        boolean explicitCompactRegionRejected = false;
+        try {
+            driver.compactRegion(glB, 0, 0, 0, 0, 0.0f);
+        } catch (IllegalStateException expected) {
+            explicitCompactRegionRejected = true;
+        }
+        check(explicitCompactRegionRejected, "explicit compactRegion(glB) rejected while glA owns handles");
+        checkEq(0, glB.totalCalls, "explicit compactRegion(glB) made zero GL calls");
+
+        boolean explicitCompactAllRejected = false;
+        try {
+            driver.compactFragmentedRegions(glB, 0, 0.0f);
+        } catch (IllegalStateException expected) {
+            explicitCompactAllRejected = true;
+        }
+        check(explicitCompactAllRejected, "explicit compactFragmentedRegions(glB) rejected while glA owns handles");
+        checkEq(0, glB.totalCalls, "explicit compactFragmentedRegions(glB) made zero GL calls");
+
+        // Switch default backend to glB while glA still owns live handles.
+        driver.setGl(glB);
+        check(driver.owningGl() == glA, "owningGl() remains glA after setGl(glB)");
+
+        float[] id = identity4x4();
+        float[] openPlanes = new float[24];
+        for (int i = 0; i < 6; i++) {
+            openPlanes[i * 4 + 3] = 1000000.0f;
+        }
+        boolean renderRejected = false;
+        try {
+            driver.renderPass(0, VesselChunkRenderDriver.PASS_SOLID, 8.0d, 8.0d, 8.0d, id, id, openPlanes);
+        } catch (IllegalStateException expected) {
+            renderRejected = true;
+        }
+        check(renderRejected, "renderPass on glB rejected while glA owns live handles");
+        checkEq(0, glB.totalCalls, "rejected renderPass made zero GL calls on glB");
+        checkEq(0, driver.builtInProgramId(), "rejected renderPass did not compile built-in program on glB");
+        check(driver.owningGl() == glA, "owningGl() unchanged after rejected renderPass");
+
+        boolean defaultCompactRegionRejected = false;
+        try {
+            driver.compactRegion(0, 0, 0, 0, 0.0f);
+        } catch (IllegalStateException expected) {
+            defaultCompactRegionRejected = true;
+        }
+        check(defaultCompactRegionRejected, "default compactRegion via setGl(glB) rejected");
+        checkEq(0, glB.totalCalls, "default compactRegion via setGl(glB) made zero GL calls");
+
+        boolean defaultCompactAllRejected = false;
+        try {
+            driver.compactFragmentedRegions(null, 0, 0.0f);
+        } catch (IllegalStateException expected) {
+            defaultCompactAllRejected = true;
+        }
+        check(defaultCompactAllRejected, "compactFragmentedRegions(null) via setGl(glB) rejected");
+        checkEq(0, glB.totalCalls, "compactFragmentedRegions(null) via setGl(glB) made zero GL calls");
+
+        // Also reject explicit compaction on glB when default gl is null.
+        driver.setGl(null);
+        boolean nullDefaultExplicitRejected = false;
+        try {
+            driver.compactRegion(glB, 0, 0, 0, 0, 0.0f);
+        } catch (IllegalStateException expected) {
+            nullDefaultExplicitRejected = true;
+        }
+        check(nullDefaultExplicitRejected, "explicit compactRegion(glB) rejected with null default gl");
+        checkEq(0, glB.totalCalls, "explicit compactRegion(glB) with null default gl made zero GL calls");
+
+        // Empty-dimension renderPass with foreign glB is also rejected when enabled.
+        driver.setGl(glB);
+        boolean emptyDimRenderRejected = false;
+        try {
+            driver.renderPass(99, VesselChunkRenderDriver.PASS_SOLID, 0.0d, 0.0d, 0.0d, id, id, openPlanes);
+        } catch (IllegalStateException expected) {
+            emptyDimRenderRejected = true;
+        }
+        check(emptyDimRenderRejected, "empty-dimension renderPass on glB rejected while glA owns live handles");
+        checkEq(0, glB.totalCalls, "empty-dimension renderPass on glB made zero GL calls");
+
+        // glA handles remain untouched and destroy(null) cleans them up strictly on glA.
+        checkEq(origVbo, region.vboId(), "glA region VBO preserved");
+        checkEq(origVao, region.vaoId(), "glA region VAO preserved");
+        check(glA.buffers.containsKey(Integer.valueOf(origVbo)), "glA VBO still live");
+        driver.destroy(null);
+        checkEq(0, glB.totalCalls, "destroy(null) touched glB zero times");
+        assertZeroGlLeaks(glA, "testCrossBackendRenderAndCompactionRejectedBeforeGlCalls-glA");
+    }
+
+    private static void testSharedEboGrowthRemapsSavedArrayBufferBinding() {
+        FakeTerrainGl gl = new FakeTerrainGl(true, true);
+        gl.forbidEboBindWithVaoZero = true;
+        gl.forbidDeletedElementBufferBind = true;
+        gl.forbidDeletedArrayBufferBind = true;
+        VesselChunkRenderDriver driver = new VesselChunkRenderDriver(gl);
+
+        int[] first = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        int[] smallCount = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        smallCount[0] = 4;
+        ByteBuffer smallBuf = makePackedVertices(4, (byte) 0x15, 0);
+
+        // (a) Initial creation while GL_ARRAY_BUFFER is 0 preserves 0.
+        gl.bindBuffer(VesselChunkRenderDriver.GL_ARRAY_BUFFER, 0);
+        check(driver.uploadSection(0, 0, 0, 0, 1L, smallBuf, first, smallCount,
+                VesselChunkRenderDriver.CAVE_VIS_ALL), "initial upload with array buffer 0");
+        checkEq(0, gl.getInteger(VesselChunkRenderDriver.GL_ARRAY_BUFFER_BINDING),
+                "GL_ARRAY_BUFFER stays 0 after initial EBO creation");
+        GpuRegion r0 = driver.region(0, 0, 0, 0);
+        int oldEbo = driver.sharedEboId();
+        check(oldEbo > 0, "initial shared EBO created");
+
+        // (b) Failed growth while sharedEboId is bound to GL_ARRAY_BUFFER preserves oldEbo.
+        int[] growCount = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        growCount[0] = 2049 * 4;
+        ByteBuffer growBuf = ByteBuffer.allocateDirect(growCount[0] * 20).order(ByteOrder.LITTLE_ENDIAN);
+        gl.bindVertexArray(r0.vaoId());
+        gl.bindBuffer(VesselChunkRenderDriver.GL_ARRAY_BUFFER, oldEbo);
+        gl.throwOnNextBufferSubData = true;
+        boolean failedGrowth = false;
+        try {
+            driver.uploadSection(0, 8, 0, 0, 1L, growBuf, first, growCount, VesselChunkRenderDriver.CAVE_VIS_ALL);
+        } catch (RuntimeException expected) {
+            failedGrowth = true;
+        }
+        check(failedGrowth, "simulated EBO growth failure propagated");
+        checkEq(oldEbo, driver.sharedEboId(), "oldEbo stays live on failed growth");
+        checkEq(oldEbo, gl.getInteger(VesselChunkRenderDriver.GL_ARRAY_BUFFER_BINDING),
+                "GL_ARRAY_BUFFER stays oldEbo on failed growth");
+        checkEq(oldEbo, gl.getInteger(VesselChunkRenderDriver.GL_ELEMENT_ARRAY_BUFFER_BINDING),
+                "GL_ELEMENT_ARRAY_BUFFER stays oldEbo on failed growth");
+
+        // (c) Successful 2049-quad growth while sharedEboId is bound to both EBO and GL_ARRAY_BUFFER.
+        gl.bindVertexArray(r0.vaoId());
+        gl.bindBuffer(VesselChunkRenderDriver.GL_ARRAY_BUFFER, oldEbo);
+        check(driver.uploadSection(0, 8, 0, 0, 1L, growBuf, first, growCount,
+                VesselChunkRenderDriver.CAVE_VIS_ALL), "2049-quad growth succeeds");
+        int newEbo = driver.sharedEboId();
+        check(newEbo > 0 && newEbo != oldEbo, "shared EBO replaced with newEbo");
+        checkEq(newEbo, gl.getInteger(VesselChunkRenderDriver.GL_ARRAY_BUFFER_BINDING),
+                "GL_ARRAY_BUFFER remapped to newEbo across both finally blocks");
+        checkEq(newEbo, gl.getInteger(VesselChunkRenderDriver.GL_ELEMENT_ARRAY_BUFFER_BINDING),
+                "GL_ELEMENT_ARRAY_BUFFER remapped to newEbo");
+        checkEq(0, gl.deletedArrayBufferBindCount, "zero deleted GL_ARRAY_BUFFER binds on growth");
+        checkEq(0, gl.deletedElementBufferBindCount, "zero deleted GL_ELEMENT_ARRAY_BUFFER binds on growth");
+
+        // (d) Unrelated GL_ARRAY_BUFFER name is preserved across growth.
+        int[] growCount2 = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        growCount2[0] = 4097 * 4;
+        ByteBuffer growBuf2 = ByteBuffer.allocateDirect(growCount2[0] * 20).order(ByteOrder.LITTLE_ENDIAN);
+        gl.bindVertexArray(0);
+        gl.bindBuffer(VesselChunkRenderDriver.GL_ARRAY_BUFFER, 888);
+        check(driver.uploadSection(0, 16, 0, 0, 1L, growBuf2, first, growCount2,
+                VesselChunkRenderDriver.CAVE_VIS_ALL), "4097-quad growth with unrelated array buffer");
+        int ebo3 = driver.sharedEboId();
+        check(ebo3 != newEbo, "shared EBO replaced on second growth");
+        checkEq(888, gl.getInteger(VesselChunkRenderDriver.GL_ARRAY_BUFFER_BINDING),
+                "unrelated GL_ARRAY_BUFFER 888 preserved across growth");
+
+        // (e) Growth succeeds with VAO 0 and GL_ARRAY_BUFFER == ebo3, then region VBO upload throws:
+        //     GL_ARRAY_BUFFER still remaps to ebo4 with zero deleted-buffer binds.
+        int[] growCount3 = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        growCount3[0] = 8193 * 4;
+        ByteBuffer growBuf3 = ByteBuffer.allocateDirect(growCount3[0] * 20).order(ByteOrder.LITTLE_ENDIAN);
+        driver.setInitialRegionVertices(64);
+        gl.bindVertexArray(0);
+        gl.bindBuffer(VesselChunkRenderDriver.GL_ARRAY_BUFFER, ebo3);
+        gl.throwOnBufferDataSizeBytes = 65536L * 20L;
+        boolean postGrowthThrew = false;
+        try {
+            driver.uploadSection(0, 24, 0, 0, 1L, growBuf3, first, growCount3,
+                    VesselChunkRenderDriver.CAVE_VIS_ALL);
+        } catch (RuntimeException expected) {
+            postGrowthThrew = true;
+        }
+        gl.throwOnBufferDataSizeBytes = 0L;
+        check(postGrowthThrew, "post-growth region VBO failure propagated");
+        int ebo4 = driver.sharedEboId();
+        check(ebo4 != ebo3, "shared EBO replaced before region VBO failure");
+        checkEq(ebo4, gl.getInteger(VesselChunkRenderDriver.GL_ARRAY_BUFFER_BINDING),
+                "GL_ARRAY_BUFFER remapped to ebo4 after post-growth throw");
+        checkEq(0, gl.deletedArrayBufferBindCount, "zero deleted GL_ARRAY_BUFFER binds overall");
+        checkEq(0, gl.deletedElementBufferBindCount, "zero deleted GL_ELEMENT_ARRAY_BUFFER binds overall");
+
+        // (f) Zero GL_ARRAY_BUFFER stays zero on growth too.
+        int[] growCount4 = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        growCount4[0] = 16385 * 4;
+        ByteBuffer growBuf4 = ByteBuffer.allocateDirect(growCount4[0] * 20).order(ByteOrder.LITTLE_ENDIAN);
+        gl.bindBuffer(VesselChunkRenderDriver.GL_ARRAY_BUFFER, 0);
+        check(driver.uploadSection(0, 32, 0, 0, 1L, growBuf4, first, growCount4,
+                VesselChunkRenderDriver.CAVE_VIS_ALL), "16385-quad growth with zero array buffer");
+        checkEq(0, gl.getInteger(VesselChunkRenderDriver.GL_ARRAY_BUFFER_BINDING),
+                "zero GL_ARRAY_BUFFER stays zero after growth");
+
+        driver.destroy(gl);
+        assertZeroGlLeaks(gl, "testSharedEboGrowthRemapsSavedArrayBufferBinding");
+    }
+
+    private static void testConcurrentUnloadDoesNotHideSurvivingDimension() {
+        FakeTerrainGl gl = new FakeTerrainGl(true, true);
+        final VesselChunkRenderDriver driver = new VesselChunkRenderDriver(gl);
+        driver.setMaxUnloadTombstones(0);
+
+        // (a) Deterministic snapshot immutability: unloading A leaves prior [A, B] snapshot intact.
+        driver.removeSection(10, 0, 0, 0, gl, 111L);
+        driver.removeSection(20, 0, 0, 0, gl, 222L);
+        try {
+            Field dimsField = VesselChunkRenderDriver.class.getDeclaredField("dimensions");
+            dimsField.setAccessible(true);
+            Object[] snapBefore = (Object[]) dimsField.get(driver);
+            checkEq(2, snapBefore.length, "snapshot contains [10, 20]");
+            Object refA = snapBefore[0];
+            Object refB = snapBefore[1];
+            check(refA != null && refB != null, "both snapshot slots populated");
+
+            driver.onWorldUnload(10, gl);
+            Object[] snapAfterUnload = (Object[]) dimsField.get(driver);
+            check(snapAfterUnload != snapBefore, "onWorldUnload publishes a new dimension array");
+            check(snapBefore[0] == refA && snapBefore[1] == refB,
+                    "prior [A, B] snapshot is not mutated or cleared in place by unload");
+            checkEq(1, snapAfterUnload.length, "new snapshot contains only surviving B");
+            check(snapAfterUnload[0] == refB, "new snapshot retains B instance");
+            checkEq(Long.MIN_VALUE, driver.evictedWatermarkFloor(10), "unloaded dim 10 floor cleared");
+            checkEq(222L, driver.evictedWatermarkFloor(20), "surviving dim 20 floor remains 222");
+
+            driver.removeSection(30, 0, 0, 0, gl, 333L);
+            Object[] snapAfterAdd = (Object[]) dimsField.get(driver);
+            check(snapAfterAdd != snapAfterUnload, "getOrCreateDimension publishes a new dimension array");
+            checkEq(1, snapAfterUnload.length, "post-unload snapshot length stays 1 after adding dim 30");
+            check(snapAfterUnload[0] == refB, "post-unload snapshot slot 0 untouched after adding dim 30");
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError("reflection access to dimensions failed", e);
+        }
+        driver.destroy(gl);
+
+        // (b) Concurrent stress: surviving dim 1 floor must never transiently read as Long.MIN_VALUE
+        //     while sibling dimensions 0, 2, 3, 4 are repeatedly added and unloaded.
+        final VesselChunkRenderDriver stress = new VesselChunkRenderDriver(gl);
+        stress.setMaxUnloadTombstones(0);
+        stress.removeSection(1, 0, 0, 0, gl, 9999L);
+        final AtomicBoolean running = new AtomicBoolean(true);
+        final AtomicReference<Throwable> readerErr = new AtomicReference<Throwable>();
+        Thread reader = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    while (running.get()) {
+                        long floor = stress.evictedWatermarkFloor(1);
+                        if (floor != 9999L) {
+                            throw new AssertionError(
+                                    "surviving dim 1 floor vanished: observed " + floor + " expected 9999");
+                        }
+                    }
+                } catch (Throwable t) {
+                    readerErr.set(t);
+                }
+            }
+        });
+        reader.setDaemon(true);
+        reader.start();
+        try {
+            int[] siblings = new int[] { 0, 2, 3, 4 };
+            for (int round = 0; round < 512; round++) {
+                for (int i = 0; i < siblings.length; i++) {
+                    stress.removeSection(siblings[i], 0, 0, 0, gl, 100L + siblings[i]);
+                }
+                for (int i = 0; i < siblings.length; i++) {
+                    stress.onWorldUnload(siblings[i], gl);
+                }
+            }
+        } finally {
+            running.set(false);
+            try {
+                reader.join(2000L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        check(readerErr.get() == null, "surviving dim concurrent lookup failed: " + readerErr.get());
+        stress.destroy(gl);
+        assertZeroGlLeaks(gl, "testConcurrentUnloadDoesNotHideSurvivingDimension");
+    }
+
     private static void testFailedReplacementUploadPreservesExistingMesh() {
         FakeTerrainGl gl = new FakeTerrainGl(true, true);
         VesselChunkRenderDriver driver = new VesselChunkRenderDriver(gl);
@@ -2008,6 +2314,8 @@ public final class VesselChunkRenderDriverTest {
         int eboBindWithVaoZeroCount;
         boolean forbidDeletedElementBufferBind;
         int deletedElementBufferBindCount;
+        boolean forbidDeletedArrayBufferBind;
+        int deletedArrayBufferBindCount;
         final Set<Integer> deletedBuffers = new HashSet<Integer>();
         boolean rejectAllShaders;
         String rejectShaderVersion;
@@ -2104,6 +2412,13 @@ public final class VesselChunkRenderDriverTest {
             totalCalls++;
             switch (target) {
                 case VesselChunkRenderDriver.GL_ARRAY_BUFFER:
+                    if (buffer > 0 && deletedBuffers.contains(Integer.valueOf(buffer))) {
+                        deletedArrayBufferBindCount++;
+                        if (forbidDeletedArrayBufferBind) {
+                            throw new IllegalStateException(
+                                    "GL_INVALID_OPERATION: GL_ARRAY_BUFFER bind to deleted buffer " + buffer);
+                        }
+                    }
                     if (throwOnRestoreArrayBuffer && buffer == 503) {
                         throw new RuntimeException("simulated restore failure");
                     }
