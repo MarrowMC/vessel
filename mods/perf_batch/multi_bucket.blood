@@ -1,0 +1,920 @@
+namespace perf_batch
+
+// Clean-room multi-bucket texture/pipeline reordering draw batcher
+// (`MultiBucketBatcher`) and triple-buffered 12 MiB persistent-mapped ring
+// bump sub-allocator (`SharedRingAllocator`) for `mods/perf_batch` (VS-12).
+//
+// Opaque and cutout draws (`is_translucent == false`) with mergeable list
+// topologies route into up to 64 active state buckets regardless of submission
+// order, coalescing interleaved `A, B, A, B, A, B` submissions into 2 batches.
+// Translucent draws (`is_translucent == true`) flush all open buckets first
+// and emit immediately in strict submission painter's order. Explicit barriers
+// flush all open buckets in deterministic state-sorted order before continuing,
+// and a full 64-bucket table evicts and flushes the largest bucket cleanly.
+
+/// Maximum number of simultaneously active reordering buckets.
+pub const MULTI_BUCKET_CAP: u32 = 64u32
+
+/// Default pre-allocated output command capacity for `MultiBucketBatcher.new`.
+pub const DEFAULT_MULTI_EMITTED_CAP: u32 = 256u32
+
+/// Number of frame slots in `SharedRingAllocator` (triple buffering).
+pub const SHARED_RING_SLOTS: u32 = 3u32
+
+/// Per-frame byte budget for `SharedRingAllocator.new` (`4 MiB`).
+pub const SHARED_RING_SLOT_BYTES: u32 = 4_194_304u32
+
+/// Total byte capacity for `SharedRingAllocator.new` (`12 MiB`).
+pub const SHARED_RING_TOTAL_BYTES: u32 = 12_582_912u32
+
+/// Maximum supported power-of-two alignment in bytes for `SharedRingAllocator`.
+pub const SHARED_RING_MAX_ALIGN: u32 = 4096u32
+
+/// Topology code for `Primitive.Triangles` (mergeable).
+pub const TOPO_TRIANGLES: u8 = 0u8
+
+/// Topology code for `Primitive.Quads` (mergeable).
+pub const TOPO_QUADS: u8 = 1u8
+
+/// Topology code for `Primitive.Lines` (mergeable).
+pub const TOPO_LINES: u8 = 2u8
+
+/// Topology code for `Primitive.Points` (mergeable).
+pub const TOPO_POINTS: u8 = 3u8
+
+/// Topology code for `Primitive.TriangleStrip` (non-mergeable).
+pub const TOPO_TRIANGLE_STRIP: u8 = 4u8
+
+/// Topology code for `Primitive.LineStrip` (non-mergeable).
+pub const TOPO_LINE_STRIP: u8 = 5u8
+
+/// Topology code for `Primitive.TriangleFan` (non-mergeable).
+pub const TOPO_TRIANGLE_FAN: u8 = 6u8
+
+priv const MB_U32_MAX: u32 = 0xFFFF_FFFFu32
+priv const MB_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const MB_BPS_SCALE: u64 = 10000u64
+
+// ---------------------------------------------------------------------------
+// Topology and key helpers
+// ---------------------------------------------------------------------------
+
+/// Converts a `Primitive` enum into its compact `u8` topology code (`0..6`).
+pub fn primitive_code(prim: Primitive) -> u8 {
+    match prim {
+        Primitive.Triangles => TOPO_TRIANGLES,
+        Primitive.Quads => TOPO_QUADS,
+        Primitive.Lines => TOPO_LINES,
+        Primitive.Points => TOPO_POINTS,
+        Primitive.TriangleStrip => TOPO_TRIANGLE_STRIP,
+        Primitive.LineStrip => TOPO_LINE_STRIP,
+        Primitive.TriangleFan => TOPO_TRIANGLE_FAN,
+    }
+}
+
+/// Returns `true` when `topology` is an independent list topology that merges safely.
+pub fn topology_is_mergeable(topology: u8) -> bool {
+    topology == TOPO_TRIANGLES
+        || topology == TOPO_QUADS
+        || topology == TOPO_LINES
+        || topology == TOPO_POINTS
+}
+
+/// Routing key identifying compatible draws that can share one active bucket.
+@derive(Copy, Eq)
+pub struct BucketKey {
+    /// Hash of the shader program, vertex layout, and fixed-function pipeline state.
+    pub pipeline_hash: u64
+    /// Primary `GL_TEXTURE_2D` handle sampled by this draw.
+    pub tex_id: u32
+    /// Compact primitive topology code (`TOPO_*`).
+    pub topology: u8
+    /// Compact `BlendMode` numeric code (`0..5`).
+    pub blend_mode: u8
+    /// Whether depth buffer writes (`glDepthMask`) are enabled.
+    pub depth_write: bool
+}
+
+/// Constructs a `BucketKey` from explicit pipeline, texture, topology, blend, and depth fields.
+pub fn BucketKey.new(
+    pipeline_hash: u64,
+    tex_id: u32,
+    topology: u8,
+    blend_mode: u8,
+    depth_write: bool,
+) -> BucketKey {
+    BucketKey {
+        pipeline_hash: pipeline_hash
+        tex_id: tex_id
+        topology: topology
+        blend_mode: blend_mode
+        depth_write: depth_write
+    }
+}
+
+/// Builds a `BucketKey` from an existing `BatchKey` and `Primitive`.
+pub fn BucketKey.from_batch_key(key: BatchKey, topology: Primitive) -> BucketKey {
+    BucketKey {
+        pipeline_hash: key.pipeline_hash
+        tex_id: key.tex_id
+        topology: primitive_code(topology)
+        blend_mode: key.blend_mode.code()
+        depth_write: key.depth_write
+    }
+}
+
+/// Returns `true` when `key.blend_mode` enables blending or is an unrecognized code.
+pub fn BucketKey.is_translucent(key: BucketKey) -> bool {
+    match blend_mode_from_code(key.blend_mode) {
+        .Some(mode) => mode.is_translucent(),
+        .None => true,
+    }
+}
+
+/// Single draw submission routed into `MultiBucketBatcher`.
+@derive(Copy, Eq)
+pub struct BucketDraw {
+    /// Pipeline, texture, topology, blend mode, and depth-write routing key.
+    pub key: BucketKey
+    /// Byte offset inside the shared persistent ring buffer for this draw's vertices.
+    pub ring_offset: u32
+    /// Byte length of this draw's vertex payload inside the ring buffer.
+    pub byte_len: u32
+    /// Number of vertices in this draw.
+    pub vertex_count: u32
+    /// Number of indices in this draw (`0` for non-indexed draws).
+    pub index_count: u32
+    /// Whether the draw must preserve strict submission painter's order.
+    pub is_translucent: bool
+}
+
+/// Constructs a `BucketDraw` with `is_translucent` derived from `key.is_translucent()`.
+pub fn BucketDraw.new(
+    key: BucketKey,
+    ring_offset: u32,
+    byte_len: u32,
+    vertex_count: u32,
+    index_count: u32,
+) -> BucketDraw {
+    BucketDraw {
+        key: key
+        ring_offset: ring_offset
+        byte_len: byte_len
+        vertex_count: vertex_count
+        index_count: index_count
+        is_translucent: key.is_translucent()
+    }
+}
+
+/// Constructs a `BucketDraw` with `is_translucent` explicitly forced to `true`.
+pub fn BucketDraw.translucent(
+    key: BucketKey,
+    ring_offset: u32,
+    byte_len: u32,
+    vertex_count: u32,
+    index_count: u32,
+) -> BucketDraw {
+    BucketDraw {
+        key: key
+        ring_offset: ring_offset
+        byte_len: byte_len
+        vertex_count: vertex_count
+        index_count: index_count
+        is_translucent: true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Triple-buffered 12 MiB persistent ring bump sub-allocator
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when `align` is a non-zero power of two within `SHARED_RING_MAX_ALIGN`.
+pub fn is_valid_shared_align(align: u32) -> bool {
+    align != 0u32 && align <= SHARED_RING_MAX_ALIGN && (align & (align - 1u32)) == 0u32
+}
+
+/// Triple-buffered `12 MiB` (`4 MiB` per frame slot) aligned bump sub-allocator
+/// matching `glMapBufferRange` persistent-mapped streaming rings.
+///
+/// Each frame slot occupies a disjoint `[slot * slot_bytes, (slot + 1) * slot_bytes)`
+/// region so up to three frames remain in flight without overlapping writes.
+/// Performs zero heap allocations on construction, `begin_frame`, and `alloc`.
+@derive(Copy, Eq)
+pub struct SharedRingAllocator {
+    /// Active triple-buffer frame slot index (`0..2`).
+    pub active_slot: u32
+    /// Bytes consumed so far in the active frame slot (`0..=slot_bytes`).
+    pub used_bytes: u32
+    /// High-water mark of `used_bytes` observed across all frames.
+    pub peak_bytes: u32
+    /// Cumulative count of `alloc` calls rejected because the active slot lacked space.
+    pub overflow_count: u64
+    /// Capacity of each frame slot in bytes (`SHARED_RING_SLOT_BYTES` by default).
+    pub slot_bytes: u32
+    /// Cumulative count of successful `alloc` calls.
+    pub alloc_count: u64
+    /// Cumulative alignment padding bytes skipped before allocations.
+    pub padding_bytes: u64
+}
+
+/// Creates a `SharedRingAllocator` with `12 MiB` total capacity (`4 MiB` per frame slot).
+pub fn SharedRingAllocator.new() -> SharedRingAllocator {
+    SharedRingAllocator.with_slot_bytes(SHARED_RING_SLOT_BYTES)
+}
+
+/// Creates a `SharedRingAllocator` with `slot_bytes` per frame slot (clamped so `3 * slot_bytes <= std.u32.MAX`).
+pub fn SharedRingAllocator.with_slot_bytes(slot_bytes: u32) -> SharedRingAllocator {
+    let max_slot: u32 = MB_U32_MAX / SHARED_RING_SLOTS
+    let clamped: u32 = if slot_bytes > max_slot { max_slot } else { slot_bytes }
+    SharedRingAllocator {
+        active_slot: 0u32
+        used_bytes: 0u32
+        peak_bytes: 0u32
+        overflow_count: 0u64
+        slot_bytes: clamped
+        alloc_count: 0u64
+        padding_bytes: 0u64
+    }
+}
+
+/// Returns total backing capacity across all three frame slots in bytes.
+pub fn SharedRingAllocator.total_bytes(r: SharedRingAllocator) -> u32 {
+    r.slot_bytes * SHARED_RING_SLOTS
+}
+
+/// Returns the starting byte offset of `slot % SHARED_RING_SLOTS` inside the ring.
+pub fn SharedRingAllocator.slot_base(r: SharedRingAllocator, slot: u32) -> u32 {
+    (slot % SHARED_RING_SLOTS) * r.slot_bytes
+}
+
+/// Returns unallocated bytes remaining inside the active frame slot.
+pub fn SharedRingAllocator.remaining_bytes(r: SharedRingAllocator) -> u32 {
+    r.slot_bytes - r.used_bytes
+}
+
+/// Resets the bump cursor to begin recording into frame slot `slot % SHARED_RING_SLOTS`.
+///
+/// Preserves `peak_bytes`, `overflow_count`, `alloc_count`, and `padding_bytes`.
+pub fn SharedRingAllocator.begin_frame(mut r: SharedRingAllocator, slot: u32) {
+    r.active_slot = slot % SHARED_RING_SLOTS
+    r.used_bytes = 0u32
+}
+
+/// Sub-allocates `bytes` aligned to `align` from the active frame slot.
+///
+/// Returns `.Some(offset)` with `offset % align == 0` inside the active slot's
+/// disjoint `[slot_base, slot_base + slot_bytes]` range. Returns `.None` without
+/// incrementing `overflow_count` when `align` is invalid, or returns `.None` and
+/// increments `overflow_count` when the active slot lacks room.
+pub fn SharedRingAllocator.alloc(mut r: SharedRingAllocator, bytes: u32, align: u32) -> Option<u32> {
+    if !is_valid_shared_align(align) {
+        return .None
+    }
+    let base: u32 = r.active_slot * r.slot_bytes
+    let abs_cur: u32 = base + r.used_bytes
+    let rem: u32 = abs_cur & (align - 1u32)
+    let pad: u32 = if rem == 0u32 { 0u32 } else { align - rem }
+    let remain: u32 = r.slot_bytes - r.used_bytes
+    if pad > remain || bytes > remain - pad {
+        r.overflow_count += 1u64
+        return .None
+    }
+    let out_off: u32 = abs_cur + pad
+    if bytes > 0u32 {
+        let next_used: u32 = r.used_bytes + pad + bytes
+        r.used_bytes = next_used
+        if next_used > r.peak_bytes {
+            r.peak_bytes = next_used
+        }
+        r.padding_bytes += pad.to_u64()
+    }
+    r.alloc_count += 1u64
+    .Some(out_off)
+}
+
+/// Resets cumulative statistics while preserving the active slot and `used_bytes`.
+pub fn SharedRingAllocator.reset_stats(mut r: SharedRingAllocator) {
+    r.peak_bytes = r.used_bytes
+    r.overflow_count = 0u64
+    r.alloc_count = 0u64
+    r.padding_bytes = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Multi-bucket reordering draw batcher
+// ---------------------------------------------------------------------------
+
+/// Reason a batch was flushed into `MultiBucketBatcher.emitted`.
+@derive(Copy, Eq)
+pub enum FlushReason {
+    /// Flushed by an explicit `MultiBucketBatcher.flush` call.
+    Explicit
+    /// Flushed by an explicit `MultiBucketBatcher.barrier` call.
+    Barrier
+    /// Evicted and flushed because all 64 active bucket slots were occupied.
+    Eviction
+    /// Emitted directly or pre-flushed to preserve translucent painter's order.
+    Translucent
+    /// Flushed because merging another draw would overflow `u32` counters.
+    Overflow
+    /// Emitted directly because the primitive topology cannot be merged.
+    NonMergeable
+}
+
+/// Outcome returned by `MultiBucketBatcher.submit`.
+@derive(Copy, Eq)
+pub enum BucketSubmit {
+    /// Merged into the open bucket at `bucket_index`; `reordered` is true when non-adjacent.
+    Merged { bucket_index: u32, reordered: bool }
+    /// Opened a new bucket at `bucket_index` (or replaced a bucket flushed on counter overflow).
+    Opened { bucket_index: u32 }
+    /// Evicted the largest open bucket `evicted_key` and opened the draw at `bucket_index`.
+    EvictedAndOpened { bucket_index: u32, evicted_key: BucketKey }
+    /// Emitted directly at `emitted_index` (translucent or non-mergeable topology).
+    EmittedDirect { emitted_index: u32 }
+    /// Ignored because both `vertex_count` and `index_count` were zero.
+    SkippedEmpty
+    /// Rejected because `ring_offset + byte_len` would overflow `u32`.
+    Invalid
+}
+
+/// Single open draw-accumulation bucket stored in `MultiBucketBatcher`.
+@derive(Copy, Eq)
+pub struct DrawBucket {
+    /// Shared pipeline, texture, topology, blend mode, and depth-write key.
+    pub key: BucketKey
+    /// Ring buffer byte offset of the first draw placed in this bucket.
+    pub first_ring_offset: u32
+    /// End byte offset (`ring_offset + byte_len`) of the latest draw merged.
+    pub last_ring_end: u32
+    /// Cumulative payload bytes across all merged draws in this bucket.
+    pub byte_len: u32
+    /// Cumulative vertex count across all merged draws in this bucket.
+    pub vertex_count: u32
+    /// Cumulative index count across all merged draws (`0` for non-indexed).
+    pub index_count: u32
+    /// Number of original `BucketDraw` items merged (`>= 1` when active).
+    pub merged_count: u32
+    /// Number of disjoint contiguous ring spans (`1` when fully contiguous).
+    pub span_count: u32
+    /// Monotonic submission sequence number of the first draw in this bucket.
+    pub first_seq: u64
+    /// Monotonic submission sequence number of the latest draw in this bucket.
+    pub last_seq: u64
+}
+
+/// Flushed draw batch emitted by `MultiBucketBatcher`.
+@derive(Copy, Eq)
+pub struct EmittedBatch {
+    /// Shared pipeline, texture, topology, blend mode, and depth-write key.
+    pub key: BucketKey
+    /// Ring buffer byte offset of the first draw included in this batch.
+    pub first_ring_offset: u32
+    /// Cumulative payload bytes covered by this batch.
+    pub byte_len: u32
+    /// Cumulative vertex count covered by this batch.
+    pub vertex_count: u32
+    /// Cumulative index count covered by this batch (`0` for non-indexed).
+    pub index_count: u32
+    /// Number of original `BucketDraw` items coalesced (`>= 1`).
+    pub merged_count: u32
+    /// Number of disjoint contiguous ring spans (`1` when fully contiguous).
+    pub span_count: u32
+    /// Submission sequence number of the first draw included in this batch.
+    pub first_seq: u64
+    /// Submission sequence number of the latest draw included in this batch.
+    pub last_seq: u64
+    /// True when this batch is a translucent draw emitted in strict painter's order.
+    pub is_translucent: bool
+    /// True when all merged draws were byte-contiguous inside the ring buffer.
+    pub is_contiguous: bool
+    /// Reason this batch was flushed.
+    pub reason: FlushReason
+}
+
+/// Telemetry snapshot returned by `MultiBucketBatcher.stats`.
+@derive(Copy, Eq)
+pub struct BatchElisionStats {
+    /// Total valid non-empty draw submissions accepted.
+    pub submitted: u64
+    /// Total batches flushed into the emitted stream.
+    pub emitted: u64
+    /// Total draws merged into an earlier non-adjacent open bucket via reordering.
+    pub reordered_merges: u64
+    /// Total non-empty flushes triggered by explicit `barrier` calls.
+    pub barrier_flushes: u64
+    /// Total translucent draws emitted immediately in strict submission painter's order.
+    pub translucent_preserved: u64
+    /// Draw-call reduction rate in basis points (`0..10000`), or `0` when none submitted.
+    pub elision_bps: u32
+}
+
+/// 64-bucket state-reordering draw-call batcher with strict translucent ordering.
+///
+/// Pre-allocates `emitted` in `with_capacity` (or `new`) so steady-state `submit`,
+/// `barrier`, `flush`, and `clear_emitted` perform zero heap allocations while
+/// remaining within the pre-allocated output capacity.
+pub struct MultiBucketBatcher {
+    /// Fixed 64-slot table of active opaque/cutout accumulation buckets.
+    pub buckets: [DrawBucket; 64]
+    /// Bitmask of occupied bucket slots (`(active_mask >> i) & 1 == 1`).
+    pub active_mask: u64
+    /// Number of currently occupied bucket slots (`0..=64`).
+    pub active_count: u32
+    /// Output command backing store; valid flushed batches occupy `0..emitted_count`.
+    pub emitted: Vec<EmittedBatch>
+    /// Number of unread flushed batches currently queued in `emitted`.
+    pub emitted_count: u32
+    /// Monotonic sequence number assigned to the next accepted draw.
+    pub next_seq: u64
+    /// Cumulative valid non-empty draw submissions accepted.
+    pub submitted: u64
+    /// Cumulative flushed batches emitted across all `clear_emitted` calls.
+    pub emitted_total: u64
+    /// Cumulative draws absorbed into an existing open bucket (adjacent and reordered).
+    pub total_merges: u64
+    /// Cumulative draws absorbed into a non-adjacent open bucket via reordering.
+    pub reordered_merges: u64
+    /// Cumulative non-empty flushes triggered by `barrier`.
+    pub barrier_flushes: u64
+    /// Cumulative translucent draws flushed immediately in painter's order.
+    pub translucent_preserved: u64
+    /// Cumulative largest-bucket evictions when all 64 slots were full.
+    pub evictions: u64
+    /// Cumulative empty draws ignored (`vertex_count == 0 && index_count == 0`).
+    pub empty_skipped: u64
+    /// Cumulative invalid draws rejected (`ring_offset + byte_len` overflow).
+    pub invalid_skipped: u64
+}
+
+priv fn empty_bucket_key() -> BucketKey {
+    BucketKey {
+        pipeline_hash: 0u64
+        tex_id: 0u32
+        topology: TOPO_TRIANGLES
+        blend_mode: 0u8
+        depth_write: true
+    }
+}
+
+/// Returns a zero-initialized sentinel `DrawBucket` used for table initialization.
+pub fn DrawBucket.empty() -> DrawBucket {
+    DrawBucket {
+        key: empty_bucket_key()
+        first_ring_offset: 0u32
+        last_ring_end: 0u32
+        byte_len: 0u32
+        vertex_count: 0u32
+        index_count: 0u32
+        merged_count: 0u32
+        span_count: 0u32
+        first_seq: 0u64
+        last_seq: 0u64
+    }
+}
+
+/// Returns a zero-initialized sentinel `EmittedBatch` used to pre-fill output storage.
+pub fn EmittedBatch.empty() -> EmittedBatch {
+    EmittedBatch {
+        key: empty_bucket_key()
+        first_ring_offset: 0u32
+        byte_len: 0u32
+        vertex_count: 0u32
+        index_count: 0u32
+        merged_count: 0u32
+        span_count: 0u32
+        first_seq: 0u64
+        last_seq: 0u64
+        is_translucent: false
+        is_contiguous: true
+        reason: FlushReason.Explicit
+    }
+}
+
+/// Creates a `MultiBucketBatcher` with `DEFAULT_MULTI_EMITTED_CAP` pre-allocated output slots.
+pub fn MultiBucketBatcher.new() -> MultiBucketBatcher {
+    MultiBucketBatcher.with_capacity(DEFAULT_MULTI_EMITTED_CAP)
+}
+
+/// Creates a `MultiBucketBatcher` with `emitted_cap` pre-allocated output slots.
+pub fn MultiBucketBatcher.with_capacity(emitted_cap: u32) -> MultiBucketBatcher {
+    MultiBucketBatcher {
+        buckets: [DrawBucket.empty(); 64]
+        active_mask: 0u64
+        active_count: 0u32
+        emitted: Vec.filled<EmittedBatch>(emitted_cap.to_u64(), EmittedBatch.empty())
+        emitted_count: 0u32
+        next_seq: 0u64
+        submitted: 0u64
+        emitted_total: 0u64
+        total_merges: 0u64
+        reordered_merges: 0u64
+        barrier_flushes: 0u64
+        translucent_preserved: 0u64
+        evictions: 0u64
+        empty_skipped: 0u64
+        invalid_skipped: 0u64
+    }
+}
+
+priv fn ctz64(x: u64) -> u32 {
+    if x == 0u64 {
+        return 64u32
+    }
+    let n: u32 = 0u32
+    let v: u64 = x
+    if (v & 0x0000_0000_FFFF_FFFFu64) == 0u64 {
+        n += 32u32
+        v = v >> 32u64
+    }
+    if (v & 0x0000_0000_0000_FFFFu64) == 0u64 {
+        n += 16u32
+        v = v >> 16u64
+    }
+    if (v & 0x0000_0000_0000_00FFu64) == 0u64 {
+        n += 8u32
+        v = v >> 8u64
+    }
+    if (v & 0x0000_0000_0000_000Fu64) == 0u64 {
+        n += 4u32
+        v = v >> 4u64
+    }
+    if (v & 0x0000_0000_0000_0003u64) == 0u64 {
+        n += 2u32
+        v = v >> 2u64
+    }
+    if (v & 0x0000_0000_0000_0001u64) == 0u64 {
+        n += 1u32
+    }
+    n
+}
+
+priv fn bucket_from_draw(draw: BucketDraw, seq: u64) -> DrawBucket {
+    DrawBucket {
+        key: draw.key
+        first_ring_offset: draw.ring_offset
+        last_ring_end: draw.ring_offset + draw.byte_len
+        byte_len: draw.byte_len
+        vertex_count: draw.vertex_count
+        index_count: draw.index_count
+        merged_count: 1u32
+        span_count: 1u32
+        first_seq: seq
+        last_seq: seq
+    }
+}
+
+priv fn batch_from_bucket(bucket: DrawBucket, reason: FlushReason) -> EmittedBatch {
+    EmittedBatch {
+        key: bucket.key
+        first_ring_offset: bucket.first_ring_offset
+        byte_len: bucket.byte_len
+        vertex_count: bucket.vertex_count
+        index_count: bucket.index_count
+        merged_count: bucket.merged_count
+        span_count: bucket.span_count
+        first_seq: bucket.first_seq
+        last_seq: bucket.last_seq
+        is_translucent: false
+        is_contiguous: bucket.span_count == 1u32
+        reason: reason
+    }
+}
+
+priv fn batch_from_direct(
+    draw: BucketDraw,
+    seq: u64,
+    is_translucent: bool,
+    reason: FlushReason,
+) -> EmittedBatch {
+    EmittedBatch {
+        key: draw.key
+        first_ring_offset: draw.ring_offset
+        byte_len: draw.byte_len
+        vertex_count: draw.vertex_count
+        index_count: draw.index_count
+        merged_count: 1u32
+        span_count: 1u32
+        first_seq: seq
+        last_seq: seq
+        is_translucent: is_translucent
+        is_contiguous: true
+        reason: reason
+    }
+}
+
+priv fn push_emitted(mut b: MultiBucketBatcher, batch: EmittedBatch) -> u32 {
+    let idx: u32 = b.emitted_count
+    if idx.to_u64() < b.emitted.len() {
+        b.emitted[idx.to_u64()] = batch
+    } else {
+        b.emitted.push(batch)
+    }
+    b.emitted_count = idx + 1u32
+    b.emitted_total += 1u64
+    idx
+}
+
+// Strict deterministic state-sort order minimizing GL pipeline and texture switches:
+// `(pipeline_hash asc, tex_id asc, topology asc, blend_mode asc, depth_write true first,
+// non-indexed first, first_seq asc)`.
+priv fn bucket_comes_before(a: DrawBucket, b: DrawBucket) -> bool {
+    if a.key.pipeline_hash != b.key.pipeline_hash {
+        return a.key.pipeline_hash < b.key.pipeline_hash
+    }
+    if a.key.tex_id != b.key.tex_id {
+        return a.key.tex_id < b.key.tex_id
+    }
+    if a.key.topology != b.key.topology {
+        return a.key.topology < b.key.topology
+    }
+    if a.key.blend_mode != b.key.blend_mode {
+        return a.key.blend_mode < b.key.blend_mode
+    }
+    if a.key.depth_write != b.key.depth_write {
+        return a.key.depth_write
+    }
+    let a_idx: bool = a.index_count > 0u32
+    let b_idx: bool = b.index_count > 0u32
+    if a_idx != b_idx {
+        return !a_idx
+    }
+    a.first_seq < b.first_seq
+}
+
+// Strict deterministic eviction comparator choosing the largest active bucket:
+// `(byte_len desc, vertex_count desc, index_count desc, merged_count desc, first_seq asc)`.
+priv fn bucket_is_larger(cand: DrawBucket, best: DrawBucket) -> bool {
+    if cand.byte_len != best.byte_len {
+        return cand.byte_len > best.byte_len
+    }
+    if cand.vertex_count != best.vertex_count {
+        return cand.vertex_count > best.vertex_count
+    }
+    if cand.index_count != best.index_count {
+        return cand.index_count > best.index_count
+    }
+    if cand.merged_count != best.merged_count {
+        return cand.merged_count > best.merged_count
+    }
+    cand.first_seq < best.first_seq
+}
+
+priv fn can_merge_counts(bucket: DrawBucket, draw: BucketDraw) -> bool {
+    if draw.byte_len > MB_U32_MAX - bucket.byte_len {
+        return false
+    }
+    if draw.vertex_count > MB_U32_MAX - bucket.vertex_count {
+        return false
+    }
+    if draw.index_count > MB_U32_MAX - bucket.index_count {
+        return false
+    }
+    bucket.merged_count < MB_U32_MAX
+}
+
+priv fn find_matching_bucket(b: MultiBucketBatcher, key: BucketKey, is_indexed: bool) -> Option<u32> {
+    let mask: u64 = b.active_mask
+    while mask != 0u64 {
+        let slot: u32 = ctz64(mask)
+        mask = mask ^ (1u64 << slot.to_u64())
+        let cand: DrawBucket = b.buckets[slot.to_u64()]
+        if cand.key == key && (cand.index_count > 0u32) == is_indexed {
+            return .Some(slot)
+        }
+    }
+    .None
+}
+
+priv fn pick_eviction_victim(b: MultiBucketBatcher) -> u32 {
+    let best_slot: u32 = 0u32
+    let best: DrawBucket = b.buckets[0u64]
+    let i: u32 = 1u32
+    while i < MULTI_BUCKET_CAP {
+        let cand: DrawBucket = b.buckets[i.to_u64()]
+        if bucket_is_larger(cand, best) {
+            best_slot = i
+            best = cand
+        }
+        i += 1u32
+    }
+    best_slot
+}
+
+priv fn flush_open_buckets(mut b: MultiBucketBatcher, reason: FlushReason) -> u32 {
+    if b.active_count == 0u32 {
+        return 0u32
+    }
+    let order: [u32; 64] = [0u32; 64]
+    let count: u32 = 0u32
+    let mask: u64 = b.active_mask
+    while mask != 0u64 {
+        let slot: u32 = ctz64(mask)
+        mask = mask ^ (1u64 << slot.to_u64())
+        let pos: u32 = count
+        while pos > 0u32 {
+            let prev: u32 = order[(pos - 1u32).to_u64()]
+            if bucket_comes_before(b.buckets[slot.to_u64()], b.buckets[prev.to_u64()]) {
+                order[pos.to_u64()] = prev
+                pos -= 1u32
+            } else {
+                break
+            }
+        }
+        order[pos.to_u64()] = slot
+        count += 1u32
+    }
+    let i: u32 = 0u32
+    while i < count {
+        let slot: u32 = order[i.to_u64()]
+        let batch: EmittedBatch = batch_from_bucket(b.buckets[slot.to_u64()], reason)
+        let _ = push_emitted(mut b, batch)
+        i += 1u32
+    }
+    b.active_mask = 0u64
+    b.active_count = 0u32
+    count
+}
+
+/// Returns the number of currently active open buckets (`0..=64`).
+pub fn MultiBucketBatcher.open_count(b: MultiBucketBatcher) -> u32 {
+    b.active_count
+}
+
+/// Returns the number of unread flushed batches queued in `emitted`.
+pub fn MultiBucketBatcher.pending_emitted(b: MultiBucketBatcher) -> u32 {
+    b.emitted_count
+}
+
+/// Returns `true` when the bucket table holds all 64 active buckets.
+pub fn MultiBucketBatcher.is_full(b: MultiBucketBatcher) -> bool {
+    b.active_count >= MULTI_BUCKET_CAP
+}
+
+/// Returns the flushed batch at `index`, or `.None` when out of bounds.
+pub fn MultiBucketBatcher.get_emitted(b: MultiBucketBatcher, index: u32) -> Option<EmittedBatch> {
+    if index >= b.emitted_count {
+        return .None
+    }
+    .Some(b.emitted[index.to_u64()])
+}
+
+/// Submits `draw` for multi-bucket reordering or immediate painter's-order emission.
+///
+/// Treats a draw as translucent whenever `draw.is_translucent` or
+/// `draw.key.is_translucent()` is `true`. Translucent draws flush all open
+/// buckets in deterministic state-sorted order before emitting immediately.
+/// Opaque/cutout mergeable draws merge into any matching open bucket (even when
+/// interleaved with other keys) or evict the largest bucket when all 64 slots
+/// are occupied. Performs zero heap allocations while `emitted` stays within
+/// its pre-allocated capacity.
+pub fn MultiBucketBatcher.submit(mut b: MultiBucketBatcher, draw: BucketDraw) -> BucketSubmit {
+    if draw.vertex_count == 0u32 && draw.index_count == 0u32 {
+        b.empty_skipped += 1u64
+        return BucketSubmit.SkippedEmpty
+    }
+    if draw.byte_len > MB_U32_MAX - draw.ring_offset {
+        b.invalid_skipped += 1u64
+        return BucketSubmit.Invalid
+    }
+
+    let seq: u64 = b.next_seq
+    b.next_seq += 1u64
+    b.submitted += 1u64
+
+    let translucent: bool = draw.is_translucent || draw.key.is_translucent()
+    if translucent {
+        let _ = flush_open_buckets(mut b, FlushReason.Translucent)
+        let out_idx: u32 = push_emitted(mut b, batch_from_direct(draw, seq, true, FlushReason.Translucent))
+        b.translucent_preserved += 1u64
+        return BucketSubmit.EmittedDirect { emitted_index: out_idx }
+    }
+
+    if !topology_is_mergeable(draw.key.topology) {
+        let out_idx: u32 = push_emitted(mut b, batch_from_direct(draw, seq, false, FlushReason.NonMergeable))
+        return BucketSubmit.EmittedDirect { emitted_index: out_idx }
+    }
+
+    let is_indexed: bool = draw.index_count > 0u32
+    match find_matching_bucket(b, draw.key, is_indexed) {
+        .Some(slot) => {
+            let cur: DrawBucket = b.buckets[slot.to_u64()]
+            if !can_merge_counts(cur, draw) {
+                let _ = push_emitted(mut b, batch_from_bucket(cur, FlushReason.Overflow))
+                b.buckets[slot.to_u64()] = bucket_from_draw(draw, seq)
+                return BucketSubmit.Opened { bucket_index: slot }
+            }
+            let contiguous: bool = cur.last_ring_end == draw.ring_offset
+            let next_spans: u32 = if contiguous { cur.span_count } else { cur.span_count + 1u32 }
+            let reordered: bool = cur.last_seq + 1u64 != seq
+            b.buckets[slot.to_u64()] = DrawBucket {
+                key: cur.key
+                first_ring_offset: cur.first_ring_offset
+                last_ring_end: draw.ring_offset + draw.byte_len
+                byte_len: cur.byte_len + draw.byte_len
+                vertex_count: cur.vertex_count + draw.vertex_count
+                index_count: cur.index_count + draw.index_count
+                merged_count: cur.merged_count + 1u32
+                span_count: next_spans
+                first_seq: cur.first_seq
+                last_seq: seq
+            }
+            b.total_merges += 1u64
+            if reordered {
+                b.reordered_merges += 1u64
+            }
+            BucketSubmit.Merged { bucket_index: slot, reordered: reordered }
+        },
+        .None => {
+            if b.active_count >= MULTI_BUCKET_CAP {
+                let victim: u32 = pick_eviction_victim(b)
+                let victim_bucket: DrawBucket = b.buckets[victim.to_u64()]
+                let evicted_key: BucketKey = victim_bucket.key
+                let _ = push_emitted(mut b, batch_from_bucket(victim_bucket, FlushReason.Eviction))
+                b.evictions += 1u64
+                b.buckets[victim.to_u64()] = bucket_from_draw(draw, seq)
+                return BucketSubmit.EvictedAndOpened { bucket_index: victim, evicted_key: evicted_key }
+            }
+            let free_mask: u64 = MB_U64_MAX ^ b.active_mask
+            let slot: u32 = ctz64(free_mask)
+            b.buckets[slot.to_u64()] = bucket_from_draw(draw, seq)
+            b.active_mask = b.active_mask | (1u64 << slot.to_u64())
+            b.active_count += 1u32
+            BucketSubmit.Opened { bucket_index: slot }
+        },
+    }
+}
+
+/// Inserts an explicit ordering barrier, flushing all open buckets in deterministic
+/// state-sorted order before returning.
+///
+/// Increments `barrier_flushes` only when at least one open bucket was flushed.
+/// Returns the number of buckets flushed.
+pub fn MultiBucketBatcher.barrier(mut b: MultiBucketBatcher) -> u32 {
+    let flushed: u32 = flush_open_buckets(mut b, FlushReason.Barrier)
+    if flushed > 0u32 {
+        b.barrier_flushes += 1u64
+    }
+    flushed
+}
+
+/// Flushes all currently open buckets into `emitted` in deterministic state-sorted order.
+///
+/// Returns the number of buckets flushed.
+pub fn MultiBucketBatcher.flush(mut b: MultiBucketBatcher) -> u32 {
+    flush_open_buckets(mut b, FlushReason.Explicit)
+}
+
+/// Clears unread entries from `emitted` while preserving its backing allocation.
+///
+/// Returns the number of cleared entries.
+pub fn MultiBucketBatcher.clear_emitted(mut b: MultiBucketBatcher) -> u32 {
+    let n: u32 = b.emitted_count
+    b.emitted_count = 0u32
+    n
+}
+
+/// Resets cumulative telemetry counters without dropping open buckets or queued batches.
+pub fn MultiBucketBatcher.reset_stats(mut b: MultiBucketBatcher) {
+    b.submitted = 0u64
+    b.emitted_total = 0u64
+    b.total_merges = 0u64
+    b.reordered_merges = 0u64
+    b.barrier_flushes = 0u64
+    b.translucent_preserved = 0u64
+    b.evictions = 0u64
+    b.empty_skipped = 0u64
+    b.invalid_skipped = 0u64
+}
+
+/// Clears open buckets, queued emitted batches, sequence counter, and telemetry
+/// while retaining the backing `emitted` capacity.
+pub fn MultiBucketBatcher.reset(mut b: MultiBucketBatcher) {
+    b.active_mask = 0u64
+    b.active_count = 0u32
+    b.emitted_count = 0u32
+    b.next_seq = 0u64
+    b.reset_stats()
+}
+
+/// Returns the current `BatchElisionStats` telemetry snapshot.
+///
+/// Computes `elision_bps` from `total_merges / submitted` in basis points
+/// (`0..10000`) so the ratio stays stable before and after `flush`.
+pub fn MultiBucketBatcher.stats(b: MultiBucketBatcher) -> BatchElisionStats {
+    let bps: u32 = if b.submitted == 0u64 {
+        0u32
+    } else if b.total_merges <= MB_U64_MAX / MB_BPS_SCALE {
+        ((b.total_merges * MB_BPS_SCALE) / b.submitted).to_u32()
+    } else {
+        (b.total_merges / (b.submitted / MB_BPS_SCALE)).to_u32()
+    }
+    BatchElisionStats {
+        submitted: b.submitted
+        emitted: b.emitted_total
+        reordered_merges: b.reordered_merges
+        barrier_flushes: b.barrier_flushes
+        translucent_preserved: b.translucent_preserved
+        elision_bps: bps
+    }
+}

@@ -1,0 +1,508 @@
+namespace entitycull
+
+// Unit tests and `@budget(max_heap_allocs: 0)` probes for `mods/entitycull/bfs_cull.blood` (VS-08).
+
+test "section_vis_bitset_layout_and_packing" {
+    // (2*rd+1) x height x (2*rd+1) with rd = 2 -> 5 x 4 x 5 = 100 sections -> 2 u64 words.
+    let vis: SectionVisBitset = SectionVisBitset.new(-2i32, -4i32, 10i32, 2u32, 4u32)
+    assert vis.origin() == section_pos(-2i32, -4i32, 10i32)
+    assert vis.size_x() == 5u32
+    assert vis.size_y() == 4u32
+    assert vis.size_z() == 5u32
+    assert vis.section_count() == 100u64
+    assert vis.word_count() == 2u64
+    assert !vis.is_empty()
+    assert vis.visible_count() == 0u64
+
+    // Exact perf_terrain.SectionGrid stride: (ly * size_z + lz) * size_x + lx.
+    // Section (1, -2, 13) -> local (3, 2, 3) -> slot (2 * 5 + 3) * 5 + 3 = 68 (word 1, bit 4).
+    assert vis.slot_of(1i32, -2i32, 13i32) == .Some(68u64)
+    assert vis.contains(1i32, -2i32, 13i32)
+    assert !vis.contains(3i32, -2i32, 13i32)
+    assert vis.slot_of(-3i32, -4i32, 10i32) is .None
+
+    assert vis.set_visible(1i32, -2i32, 13i32, true)
+    assert !vis.set_visible(3i32, -2i32, 13i32, true)
+    assert vis.is_visible(1i32, -2i32, 13i32)
+    assert vis.is_slot_visible(68u32)
+    assert !vis.is_visible(3i32, -2i32, 13i32)
+    assert vis.word_at(0u64) == 0u64
+    assert vis.word_at(1u64) == (1u64 << 4u32)
+    assert vis.word_at(2u64) == 0u64
+    assert vis.visible_count() == 1u64
+
+    // Clearing bit works without affecting other words.
+    assert vis.set_slot_visible(68u32, false)
+    assert !vis.is_visible(1i32, -2i32, 13i32)
+    assert !vis.set_slot_visible(100u32, true)
+    assert vis.visible_count() == 0u64
+
+    // Bulk mark_visible_slots ignores out-of-range indices.
+    let slots: Vec<u32> = [0u32, 63u32, 64u32, 99u32, 100u32, 999u32]
+    vis.mark_visible_slots(slots)
+    assert vis.visible_count() == 4u64
+    assert vis.is_slot_visible(0u32)
+    assert vis.is_slot_visible(63u32)
+    assert vis.is_slot_visible(64u32)
+    assert vis.is_slot_visible(99u32)
+    assert !vis.is_slot_visible(100u32)
+
+    // load_words rejects wrong length without mutating; accepts exact length and masks trailing bits.
+    let short_words: Vec<u64> = [1u64]
+    assert !vis.load_words(short_words)
+    assert vis.visible_count() == 4u64
+
+    let all_ones: Vec<u64> = [std.u64.MAX, std.u64.MAX]
+    assert vis.load_words(all_ones)
+    assert vis.visible_count() == 100u64
+    assert vis.word_at(1u64) == ((1u64 << 36u32) - 1u64)
+
+    // recenter shifts origin and zeroes all bits.
+    vis.recenter(10i32, 0i32, -10i32)
+    assert vis.origin() == section_pos(10i32, 0i32, -10i32)
+    assert vis.visible_count() == 0u64
+
+    // set_all fills exact section_count bits (also verify multiple-of-64 volume).
+    let vis64: SectionVisBitset = SectionVisBitset.with_dims(0i32, 0i32, 0i32, 4u32, 4u32, 4u32)
+    assert vis64.section_count() == 64u64
+    assert vis64.word_count() == 1u64
+    vis64.set_all()
+    assert vis64.word_at(0u64) == std.u64.MAX
+    assert vis64.visible_count() == 64u64
+
+    // centered helper computes origin = center - rd.
+    let cen: SectionVisBitset = SectionVisBitset.centered(0i32, -4i32, 0i32, 3u32, 8u32)
+    assert cen.origin() == section_pos(-3i32, -4i32, -3i32)
+    assert cen.size_x() == 7u32 && cen.size_y() == 8u32 && cen.size_z() == 7u32
+
+    // Zero dims, oversized volume, and centered i32 underflow yield empty bitsets.
+    assert SectionVisBitset.new(0i32, 0i32, 0i32, 2u32, 0u32).is_empty()
+    assert SectionVisBitset.new(0i32, 0i32, 0i32, 1000u32, 24u32).is_empty()
+    assert SectionVisBitset.with_dims(0i32, 0i32, 0i32, 0u32, 4u32, 4u32).is_empty()
+    assert SectionVisBitset.centered(-2147483648i32, 0i32, 0i32, 1u32, 4u32).is_empty()
+}
+
+test "bfs_cull_hidden_and_visible_single_section" {
+    let vis: SectionVisBitset = SectionVisBitset.with_dims(0i32, 0i32, 0i32, 4u32, 4u32, 4u32)
+    assert vis.set_visible(1i32, 2i32, 1i32, true)
+
+    // Entity wholly inside hidden section (0, 0, 0) -> culled immediately (false).
+    assert !bfs_cull_entity_aabb(vis, 2.0f64, 3.0f64, 4.0f64, 2.8f64, 4.8f64, 4.8f64)
+
+    // Entity wholly inside visible section (1, 2, 1) -> visible (true).
+    assert bfs_cull_entity_aabb(vis, 20.0f64, 33.0f64, 18.0f64, 20.6f64, 34.8f64, 18.6f64)
+
+    // Entity flush on the upper boundary of hidden section (15.0..15.999) stays culled.
+    assert !bfs_cull_entity_aabb(vis, 15.0f64, 33.0f64, 18.0f64, 15.999f64, 34.0f64, 18.5f64)
+
+    // Entity touching exact 16.0 enters visible section (1, 2, 1) via floor(16/16) == 1.
+    assert bfs_cull_entity_aabb(vis, 15.0f64, 33.0f64, 18.0f64, 16.0f64, 34.0f64, 18.5f64)
+}
+
+test "bfs_cull_cross_section_straddling_and_corner_8" {
+    let vis: SectionVisBitset = SectionVisBitset.with_dims(0i32, 0i32, 0i32, 4u32, 4u32, 4u32)
+    assert vis.set_visible(2i32, 2i32, 2i32, true)
+
+    // Straddling along X: (1, 2, 2) hidden + (2, 2, 2) visible -> visible.
+    assert bfs_cull_entity_aabb(vis, 31.5f64, 34.0f64, 34.0f64, 32.5f64, 35.0f64, 35.0f64)
+    // Straddling along Y: (2, 1, 2) hidden + (2, 2, 2) visible -> visible.
+    assert bfs_cull_entity_aabb(vis, 34.0f64, 31.5f64, 34.0f64, 35.0f64, 32.5f64, 35.0f64)
+    // Straddling along Z: (2, 2, 1) hidden + (2, 2, 2) visible -> visible.
+    assert bfs_cull_entity_aabb(vis, 34.0f64, 34.0f64, 31.5f64, 35.0f64, 35.0f64, 32.5f64)
+
+    // Straddling two hidden sections (0, 0, 0) and (1, 0, 0) -> culled.
+    assert !bfs_cull_entity_aabb(vis, 15.5f64, 2.0f64, 2.0f64, 16.5f64, 3.0f64, 3.0f64)
+
+    // Exact 2x2x2 = 8-section corner around (32, 32, 32) includes (2, 2, 2) -> visible.
+    assert bfs_cull_entity_aabb(vis, 31.5f64, 31.5f64, 31.5f64, 32.5f64, 32.5f64, 32.5f64)
+
+    // Clear (2, 2, 2): all 8 touched sections are hidden -> culled (8 <= MAX_BFS_AABB_SECTIONS).
+    assert vis.set_visible(2i32, 2i32, 2i32, false)
+    assert !bfs_cull_entity_aabb(vis, 31.5f64, 31.5f64, 31.5f64, 32.5f64, 32.5f64, 32.5f64)
+}
+
+test "bfs_cull_negative_coordinates" {
+    let vis: SectionVisBitset = SectionVisBitset.centered(0i32, -4i32, 0i32, 3u32, 8u32)
+    // Mark only (-1, -1, -2) visible.
+    assert vis.set_visible(-1i32, -1i32, -2i32, true)
+
+    // [-16.0, -0.001] -> section -1; [-32.0, -16.001] -> section -2.
+    assert bfs_cull_entity_aabb(vis, -16.0f64, -1.0f64, -16.1f64, -0.1f64, -0.1f64, -16.05f64)
+
+    // (-2, -1, -2) is hidden: -16.001 maps to section -2 via floor.
+    assert !bfs_cull_entity_aabb(vis, -17.0f64, -1.0f64, -17.0f64, -16.001f64, -0.5f64, -16.5f64)
+
+    // (-1, -1, -1) is hidden: -16.0 maps to section -1.
+    assert !bfs_cull_entity_aabb(vis, -1.0f64, -1.0f64, -16.0f64, -0.5f64, -0.5f64, -15.5f64)
+
+    // Straddling 0.0 across (-1, -1, -2) visible and (0, -1, -2) hidden -> visible.
+    assert bfs_cull_entity_aabb(vis, -0.5f64, -1.0f64, -20.0f64, 0.5f64, -0.5f64, -19.5f64)
+}
+
+test "bfs_cull_fail_open_invalid_oob_and_oversized" {
+    let vis: SectionVisBitset = SectionVisBitset.with_dims(0i32, 0i32, 0i32, 16u32, 16u32, 16u32)
+    let nan: f64 = 0.0f64 / 0.0f64
+    let inf: f64 = std.f64.INFINITY
+
+    // NaN, +Inf, -Inf, out-of-range, and inverted bounds fail open (true).
+    assert bfs_cull_entity_aabb(vis, nan, 1.0f64, 1.0f64, 2.0f64, 2.0f64, 2.0f64)
+    assert bfs_cull_entity_aabb(vis, 1.0f64, 1.0f64, 1.0f64, 2.0f64, nan, 2.0f64)
+    assert bfs_cull_entity_aabb(vis, -inf, 1.0f64, 1.0f64, 2.0f64, 2.0f64, 2.0f64)
+    assert bfs_cull_entity_aabb(vis, 1.0f64, 1.0f64, 1.0f64, inf, 2.0f64, 2.0f64)
+    assert bfs_cull_entity_aabb(vis, 1.0f64, 1.0f64, 1.0f64, 2_000_000_000.0f64, 2.0f64, 2.0f64)
+    assert bfs_cull_entity_aabb(vis, 5.0f64, 1.0f64, 1.0f64, 4.0f64, 2.0f64, 2.0f64)
+    assert bfs_cull_entity_aabb(vis, 1.0f64, 5.0f64, 1.0f64, 2.0f64, 4.0f64, 2.0f64)
+    assert bfs_cull_entity_aabb(vis, 1.0f64, 1.0f64, 5.0f64, 2.0f64, 2.0f64, 4.0f64)
+
+    // Empty bitset fails open.
+    let empty: SectionVisBitset = SectionVisBitset.with_dims(0i32, 0i32, 0i32, 0u32, 0u32, 0u32)
+    assert bfs_cull_entity_aabb(empty, 1.0f64, 1.0f64, 1.0f64, 2.0f64, 2.0f64, 2.0f64)
+
+    // Wholly outside volume on negative and positive ends fails open.
+    assert bfs_cull_entity_aabb(vis, -20.0f64, 1.0f64, 1.0f64, -18.0f64, 2.0f64, 2.0f64)
+    assert bfs_cull_entity_aabb(vis, 260.0f64, 1.0f64, 1.0f64, 262.0f64, 2.0f64, 2.0f64)
+
+    // Partially outside volume fails open even though the inside section is hidden.
+    assert bfs_cull_entity_aabb(vis, -0.5f64, 1.0f64, 1.0f64, 0.5f64, 2.0f64, 2.0f64)
+    assert bfs_cull_entity_aabb(vis, 1.0f64, -0.5f64, 1.0f64, 2.0f64, 0.5f64, 2.0f64)
+    assert bfs_cull_entity_aabb(vis, 1.0f64, 1.0f64, -0.5f64, 2.0f64, 2.0f64, 0.5f64)
+    assert bfs_cull_entity_aabb(vis, 255.5f64, 1.0f64, 1.0f64, 256.5f64, 2.0f64, 2.0f64)
+    assert bfs_cull_entity_aabb(vis, 1.0f64, 255.5f64, 1.0f64, 2.0f64, 256.5f64, 2.0f64)
+    assert bfs_cull_entity_aabb(vis, 1.0f64, 1.0f64, 255.5f64, 2.0f64, 2.0f64, 256.5f64)
+
+    // Oversized AABBs spanning > 8 sections fail open (even when wholly inside hidden volume).
+    // 9x1x1 = 9 > 8 (sections 0..=8 -> blocks 0..129).
+    assert bfs_cull_entity_aabb(vis, 1.0f64, 1.0f64, 1.0f64, 129.0f64, 2.0f64, 2.0f64)
+    // 8x1x1 = 8 <= 8 -> still culled.
+    assert !bfs_cull_entity_aabb(vis, 1.0f64, 1.0f64, 1.0f64, 113.0f64, 2.0f64, 2.0f64)
+    // 3x3x1 = 9 > 8 -> fail open.
+    assert bfs_cull_entity_aabb(vis, 1.0f64, 1.0f64, 1.0f64, 33.0f64, 33.0f64, 2.0f64)
+    // 2x2x3 = 12 > 8 -> fail open.
+    assert bfs_cull_entity_aabb(vis, 1.0f64, 1.0f64, 1.0f64, 17.0f64, 17.0f64, 33.0f64)
+}
+
+test "adaptive_cull_cache_ttl_tiers_and_invalidation" {
+    let nan: f64 = 0.0f64 / 0.0f64
+    assert adaptive_ttl_for_dist_sq(0.0f64) == 2u64
+    assert adaptive_ttl_for_dist_sq(256.0f64) == 2u64
+    assert adaptive_ttl_for_dist_sq(256.1f64) == 6u64
+    assert adaptive_ttl_for_dist_sq(2304.0f64) == 6u64
+    assert adaptive_ttl_for_dist_sq(2304.1f64) == 12u64
+    assert adaptive_ttl_for_dist_sq(9216.0f64) == 12u64
+    assert adaptive_ttl_for_dist_sq(9216.1f64) == 20u64
+    assert adaptive_ttl_for_dist_sq(-1.0f64) == 0u64
+    assert adaptive_ttl_for_dist_sq(nan) == 0u64
+    assert adaptive_ttl_for_dist_sq(std.f64.INFINITY) == 0u64
+
+    let cache: AdaptiveCullCache = AdaptiveCullCache.with_capacity(64u64)
+    assert cache.capacity() == 64u64
+    let cam: Vec3d = vec3d(0.0f64, 64.0f64, 0.0f64)
+    let sec0: SectionPos = section_pos(0i32, 4i32, 0i32)
+
+    let p_near: Vec3d = vec3d(16.0f64, 64.0f64, 0.0f64)
+    let p_mid: Vec3d = vec3d(48.0f64, 64.0f64, 0.0f64)
+    let p_far: Vec3d = vec3d(96.0f64, 64.0f64, 0.0f64)
+    let p_vfar: Vec3d = vec3d(120.0f64, 64.0f64, 0.0f64)
+
+    cache.store(1u64, p_near, sec0, 100u64, 7u64, CullResult.Culled)
+    cache.store(2u64, p_mid, sec0, 100u64, 7u64, CullResult.Culled)
+    cache.store(3u64, p_far, sec0, 100u64, 7u64, CullResult.Visible)
+    cache.store(4u64, p_vfar, sec0, 100u64, 7u64, CullResult.Culled)
+
+    // Near tier (<= 16 m): 2 ticks (100, 101 hit; 102 miss).
+    assert cache.query(1u64, p_near, cam, 100u64, 7u64) == .Some(.Culled)
+    assert cache.query(1u64, p_near, cam, 101u64, 7u64) == .Some(.Culled)
+    assert cache.query(1u64, p_near, cam, 102u64, 7u64) is .None
+    // Tick rollback misses.
+    assert cache.query(1u64, p_near, cam, 99u64, 7u64) is .None
+
+    // Mid tier (16..48 m): 6 ticks (105 hit; 106 miss).
+    assert cache.query(2u64, p_mid, cam, 105u64, 7u64) == .Some(.Culled)
+    assert cache.query(2u64, p_mid, cam, 106u64, 7u64) is .None
+
+    // Far tier (48..96 m): 12 ticks (111 hit; 112 miss).
+    assert cache.query(3u64, p_far, cam, 111u64, 7u64) == .Some(.Visible)
+    assert cache.query(3u64, p_far, cam, 112u64, 7u64) is .None
+
+    // Very far tier (> 96 m): 20 ticks (119 hit; 120 miss).
+    assert cache.query(4u64, p_vfar, cam, 119u64, 7u64) == .Some(.Culled)
+    assert cache.query(4u64, p_vfar, cam, 120u64, 7u64) is .None
+
+    // Movement threshold: <= 0.5 stays valid; > 0.5 invalidates immediately.
+    assert cache.query(2u64, vec3d(48.5f64, 64.0f64, 0.0f64), cam, 100u64, 7u64) == .Some(.Culled)
+    assert cache.query(2u64, vec3d(48.25f64, 64.375f64, 0.0f64), cam, 100u64, 7u64) == .Some(.Culled)
+    assert cache.query(2u64, vec3d(48.51f64, 64.0f64, 0.0f64), cam, 100u64, 7u64) is .None
+    assert cache.query(2u64, vec3d(48.4f64, 64.4f64, 0.0f64), cam, 100u64, 7u64) is .None
+    assert cache.query(2u64, vec3d(nan, 64.0f64, 0.0f64), cam, 100u64, 7u64) is .None
+
+    // Camera moving closer within the same section tightens TTL from 6 to 2 immediately.
+    let p_edge: Vec3d = vec3d(17.0f64, 64.0f64, 0.0f64)
+    cache.store(5u64, p_edge, sec0, 100u64, 7u64, CullResult.Culled)
+    assert cache.query(5u64, p_edge, vec3d(0.0f64, 64.0f64, 0.0f64), 103u64, 7u64) == .Some(.Culled)
+    assert cache.query(5u64, p_edge, vec3d(2.0f64, 64.0f64, 0.0f64), 103u64, 7u64) is .None
+
+    // Tiny camera step crossing chunk section 0 -> 1 invalidates immediately (even without sync_context).
+    assert cache.query(2u64, p_mid, vec3d(15.9f64, 64.0f64, 0.0f64), 100u64, 7u64) == .Some(.Culled)
+    assert cache.query(2u64, p_mid, vec3d(16.1f64, 64.0f64, 0.0f64), 100u64, 7u64) is .None
+
+    // world_edit_gen increment invalidates immediately (even without sync_context).
+    assert cache.query(2u64, p_mid, cam, 100u64, 8u64) is .None
+
+    // Per-entity invalidate.
+    assert cache.invalidate(1u64)
+    assert !cache.invalidate(1u64)
+    assert cache.query(1u64, p_near, cam, 100u64, 7u64) is .None
+
+    // sync_context: first call initializes without invalidating; change bumps epoch in O(1).
+    assert !cache.sync_context(sec0, 7u64)
+    assert cache.invalidations() == 0u64
+    assert cache.camera_section() == sec0
+    assert cache.world_edit_gen() == 7u64
+    assert !cache.sync_context(sec0, 7u64)
+    assert cache.query(2u64, p_mid, cam, 100u64, 7u64) == .Some(.Culled)
+
+    assert cache.sync_context(sec0, 8u64)
+    assert cache.invalidations() == 1u64
+    // Even querying with old gen 7 now misses because epoch advanced.
+    assert cache.query(2u64, p_mid, cam, 100u64, 7u64) is .None
+
+    cache.store(2u64, p_mid, sec0, 100u64, 8u64, CullResult.Culled)
+    assert cache.sync_context(section_pos(1i32, 4i32, 0i32), 8u64)
+    assert cache.invalidations() == 2u64
+    assert cache.query(2u64, p_mid, cam, 100u64, 8u64) is .None
+}
+
+test "async_dda_batch_collection_execution_and_staleness" {
+    // Verify flat @repr(C) worker-pool ABI sizes.
+    assert std.mem.size_of<AsyncDdaJob>() == 64u64
+    assert std.mem.size_of<AsyncDdaResult>() == 16u64
+    assert std.mem.size_of<AsyncDdaBatchHeader>() == 80u64
+
+    let vis: SectionVisBitset = SectionVisBitset.with_dims(0i32, 0i32, 0i32, 4u32, 4u32, 4u32)
+    // Only section (1, 0, 0) is BFS-visible; (2, 0, 0) is BFS-hidden.
+    assert vis.set_visible(1i32, 0i32, 0i32, true)
+
+    let grid: OpacityGrid = OpacityGrid.with_capacity(64u64)
+    // Solid wall at x = 10 blocking entity 4 (at x = 20, y = 2, z = 2), leaving entity 5 (y = 12) clear.
+    grid.fill_box(10i32, 0i32, 0i32, 10i32, 5i32, 5i32, true)
+
+    let cache: AdaptiveCullCache = AdaptiveCullCache.with_capacity(64u64)
+    let cam: Vec3d = vec3d(1.0f64, 2.5f64, 2.5f64)
+    let cam_sec: SectionPos = section_pos(0i32, 0i32, 0i32)
+
+    // Pre-cache entity 3 as culled and entity 2 as visible (even though entity 2 is BFS-hidden!).
+    cache.store(3u64, vec3d(20.5f64, 12.5f64, 2.5f64), cam_sec, 10u64, 1u64, CullResult.Culled)
+    cache.store(2u64, vec3d(36.5f64, 2.5f64, 2.5f64), cam_sec, 10u64, 1u64, CullResult.Visible)
+
+    let targets: Vec<CullTarget> = [
+        // 0: within skip_dist (2.0) -> skipped (visible, not queued).
+        CullTarget { id: 1u64, min_p: vec3d(1.2f64, 2.0f64, 2.0f64), max_p: vec3d(1.8f64, 3.0f64, 3.0f64) },
+        // 1: inside hidden section (2, 0, 0) -> BFS-culled immediately (false, not queued).
+        CullTarget { id: 2u64, min_p: vec3d(36.2f64, 2.0f64, 2.0f64), max_p: vec3d(36.8f64, 3.0f64, 3.0f64) },
+        // 2: inside visible section (1, 0, 0), cached culled -> cache hit (false, not queued).
+        CullTarget { id: 3u64, min_p: vec3d(20.2f64, 12.0f64, 2.0f64), max_p: vec3d(20.8f64, 13.0f64, 3.0f64) },
+        // 3: inside visible section (1, 0, 0), uncached, behind wall -> queued, fail-open true.
+        CullTarget { id: 4u64, min_p: vec3d(20.2f64, 2.2f64, 2.2f64), max_p: vec3d(20.8f64, 2.8f64, 2.8f64) },
+        // 4: inside visible section (1, 0, 0), uncached, open air -> queued, fail-open true.
+        CullTarget { id: 5u64, min_p: vec3d(20.2f64, 12.2f64, 2.2f64), max_p: vec3d(20.8f64, 12.8f64, 2.8f64) },
+    ]
+    let out: Vec<bool> = Vec.filled<bool>(5u64, false)
+    let batch: AsyncDdaJobBatch = AsyncDdaJobBatch.with_capacity(16u64)
+    let cfg: CullConfig = CullConfig.new()
+
+    let s1: BfsCullStats = cull_batch_bfs_async(vis, mut cache, cam, 10u64, 1u64, cfg, targets, mut out, mut batch)
+    assert s1.skipped_count == 1u64
+    assert s1.bfs_culled == 1u64
+    assert s1.cache_hits == 1u64
+    assert s1.cache_culled == 1u64
+    assert s1.cache_visible == 0u64
+    assert s1.queued_async == 2u64
+    assert s1.dropped_async == 0u64
+    assert out[0u64]
+    assert !out[1u64]
+    assert !out[2u64]
+    assert out[3u64]
+    assert out[4u64]
+
+    // Batch holds ONLY entities 4 and 5, still pending.
+    assert batch.len() == 2u64
+    assert !batch.is_completed()
+    let .Some(j0) = batch.job_at(0u64) else {
+        assert false
+        return
+    }
+    let .Some(j1) = batch.job_at(1u64) else {
+        assert false
+        return
+    }
+    assert j0.entity_id == 4u64 && j0.target_index == 3u32
+    assert j1.entity_id == 5u64 && j1.target_index == 4u32
+    assert batch.job_at(2u64) is .None
+
+    // Uncompleted batch applies zero results.
+    assert batch.apply_results(mut cache, cam_sec, 1u64) == 0u64
+
+    // Simulate sharded worker-pool execution across 2 threads.
+    batch.execute_range(grid, 0u64, 1u64)
+    batch.execute_range(grid, 1u64, 2u64)
+    batch.mark_completed()
+    assert batch.is_completed()
+    let .Some(r0) = batch.result_at(0u64) else {
+        assert false
+        return
+    }
+    let .Some(r1) = batch.result_at(1u64) else {
+        assert false
+        return
+    }
+    assert r0.outcome == DDA_OUTCOME_CULLED
+    assert r1.outcome == DDA_OUTCOME_VISIBLE
+
+    // Stale camera section or world_edit_gen rejects the completed batch.
+    assert batch.apply_results(mut cache, section_pos(1i32, 0i32, 0i32), 1u64) == 0u64
+    assert batch.apply_results(mut cache, cam_sec, 2u64) == 0u64
+
+    // Matching context folds both worker results into the adaptive cache.
+    assert batch.apply_results(mut cache, cam_sec, 1u64) == 2u64
+
+    // Next tick (tick 11): entities 4 and 5 hit cache -> 0 jobs queued!
+    let s2: BfsCullStats = cull_batch_bfs_async(vis, mut cache, cam, 11u64, 1u64, cfg, targets, mut out, mut batch)
+    assert s2.skipped_count == 1u64
+    assert s2.bfs_culled == 1u64
+    assert s2.cache_hits == 3u64
+    assert s2.cache_culled == 2u64
+    assert s2.cache_visible == 1u64
+    assert s2.queued_async == 0u64
+    assert batch.is_empty()
+    assert !out[3u64]
+    assert out[4u64]
+
+    // World edit invalidates cache immediately -> all 3 BFS-visible targets re-queued.
+    let s3: BfsCullStats = cull_batch_bfs_async(vis, mut cache, cam, 12u64, 2u64, cfg, targets, mut out, mut batch)
+    assert s3.cache_hits == 0u64
+    assert s3.queued_async == 3u64
+    assert out[2u64] && out[3u64] && out[4u64]
+
+    // Fixed capacity saturation drops cleanly and fails open; short output slice never traps.
+    let tiny: AsyncDdaJobBatch = AsyncDdaJobBatch.with_capacity(1u64)
+    let short_out: Vec<bool> = Vec.filled<bool>(1u64, false)
+    let s4: BfsCullStats = cull_batch_bfs_async(vis, mut cache, cam, 12u64, 2u64, cfg, targets, mut short_out, mut tiny)
+    assert s4.queued_async == 1u64
+    assert s4.dropped_async == 2u64
+    assert tiny.is_full()
+    assert tiny.dropped() == 2u64
+    assert short_out[0u64]
+
+    // Zero-capacity batch drops everything safely.
+    let zero_batch: AsyncDdaJobBatch = AsyncDdaJobBatch.with_capacity(0u64)
+    let s5: BfsCullStats = cull_batch_bfs_async(vis, mut cache, cam, 12u64, 2u64, cfg, targets, mut out, mut zero_batch)
+    assert s5.queued_async == 0u64
+    assert s5.dropped_async == 3u64
+
+    // Non-finite camera fails open for all targets and leaves batch empty.
+    let nan: f64 = 0.0f64 / 0.0f64
+    let s6: BfsCullStats = cull_batch_bfs_async(vis, mut cache, vec3d(nan, 2.0f64, 2.0f64), 12u64, 2u64, cfg, targets, mut out, mut batch)
+    assert s6.skipped_count == 5u64
+    assert batch.is_empty()
+    assert out[0u64] && out[1u64] && out[2u64] && out[3u64] && out[4u64]
+}
+
+test "adaptive_cache_eviction_and_batch_manual_results" {
+    // 8-slot cache: all entries compete in the single 8-slot probe window; oldest tick is evicted.
+    let small: AdaptiveCullCache = AdaptiveCullCache.with_capacity(1u64)
+    assert small.capacity() == CACHE_PROBE_WINDOW
+    let cam: Vec3d = vec3d(0.0f64, 0.0f64, 0.0f64)
+    let sec: SectionPos = section_pos(0i32, 0i32, 0i32)
+    let pos: Vec3d = vec3d(100.0f64, 0.0f64, 0.0f64)
+    let id: u64 = 1u64
+    while id <= 8u64 {
+        small.store(id, pos, sec, 10u64 + id, 1u64, CullResult.Culled)
+        id += 1u64
+    }
+    // Entity 1 has oldest tick (11); inserting entity 9 evicts entity 1.
+    small.store(9u64, pos, sec, 20u64, 1u64, CullResult.Visible)
+    assert small.query(1u64, pos, cam, 20u64, 1u64) is .None
+    assert small.query(9u64, pos, cam, 20u64, 1u64) == .Some(.Visible)
+    // Non-finite position is ignored by store.
+    let nan: f64 = 0.0f64 / 0.0f64
+    small.store(10u64, vec3d(nan, 0.0f64, 0.0f64), sec, 20u64, 1u64, CullResult.Culled)
+    assert small.query(10u64, pos, cam, 20u64, 1u64) is .None
+
+    // Manual set_result, header generation increment, pending entry skip, and capacity clamping.
+    let capped: AsyncDdaJobBatch = AsyncDdaJobBatch.with_capacity(999_999u64)
+    assert capped.capacity() == MAX_ASYNC_BATCH_CAPACITY
+    let b: AsyncDdaJobBatch = AsyncDdaJobBatch.with_capacity(4u64)
+    b.reset(cam, sec, 20u64, 1u64, 64u32)
+    let h1: AsyncDdaBatchHeader = b.header()
+    assert h1.generation == 1u64 && h1.max_steps == 64u32 && h1.capacity == 4u32
+    assert b.push(CullTarget { id: 40u64, min_p: vec3d(99.5f64, -0.5f64, -0.5f64), max_p: vec3d(100.5f64, 0.5f64, 0.5f64) }, 0u32)
+    assert b.push(CullTarget { id: 41u64, min_p: vec3d(99.5f64, -0.5f64, -0.5f64), max_p: vec3d(100.5f64, 0.5f64, 0.5f64) }, 1u32)
+    assert b.set_result(0u64, DDA_OUTCOME_CULLED)
+    assert !b.set_result(2u64, DDA_OUTCOME_VISIBLE)
+    b.mark_completed()
+    // Only job 0 is resolved; job 1 stays DDA_OUTCOME_PENDING and is skipped.
+    let cache: AdaptiveCullCache = AdaptiveCullCache.with_capacity(16u64)
+    assert b.apply_results(mut cache, sec, 1u64) == 1u64
+    assert cache.query(40u64, pos, cam, 20u64, 1u64) == .Some(.Culled)
+    assert cache.query(41u64, pos, cam, 20u64, 1u64) is .None
+    b.reset(cam, sec, 21u64, 1u64, 64u32)
+    assert b.header().generation == 2u64 && b.is_empty()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_bfs_hot_path(
+    mut vis: SectionVisBitset,
+    mut cache: AdaptiveCullCache,
+    grid: OpacityGrid,
+    mut batch: AsyncDdaJobBatch,
+    words: [u64],
+    slots: [u32],
+    targets: [CullTarget],
+    mut out: [bool],
+) -> u64 {
+    vis.recenter(0i32, 0i32, 0i32)
+    let _lw: bool = vis.load_words(words)
+    vis.mark_visible_slots(slots)
+    let _sv: bool = vis.set_visible(1i32, 0i32, 0i32, true)
+    let vc: u64 = vis.visible_count()
+
+    let _b1: bool = bfs_cull_entity_aabb(vis, 20.0f64, 2.0f64, 2.0f64, 20.5f64, 3.0f64, 2.5f64)
+    let _b2: bool = bfs_cull_entity_aabb(vis, 36.0f64, 2.0f64, 2.0f64, 36.5f64, 3.0f64, 2.5f64)
+    let _b3: bool = bfs_cull_entity_aabb(vis, 15.5f64, 2.0f64, 2.0f64, 16.5f64, 3.0f64, 2.5f64)
+
+    let cam: Vec3d = vec3d(1.0f64, 2.5f64, 2.5f64)
+    let sec: SectionPos = section_pos(0i32, 0i32, 0i32)
+    let _sync: bool = cache.sync_context(sec, 1u64)
+    cache.store(99u64, vec3d(20.5f64, 2.5f64, 2.5f64), sec, 10u64, 1u64, CullResult.Visible)
+    let _q1: Option<CullResult> = cache.query(99u64, vec3d(20.5f64, 2.5f64, 2.5f64), cam, 11u64, 1u64)
+    let _q2: Option<CullResult> = cache.query(99u64, vec3d(25.0f64, 2.5f64, 2.5f64), cam, 11u64, 1u64)
+    let _inv: bool = cache.invalidate(99u64)
+
+    let cfg: CullConfig = CullConfig.new()
+    let s1: BfsCullStats = cull_batch_bfs_async(vis, mut cache, cam, 10u64, 1u64, cfg, targets, mut out, mut batch)
+    batch.execute_all(grid)
+    let applied: u64 = batch.apply_results(mut cache, sec, 1u64)
+    let s2: BfsCullStats = cull_batch_bfs_async(vis, mut cache, cam, 11u64, 1u64, cfg, targets, mut out, mut batch)
+
+    cache.clear()
+    vis.set_all()
+    vis.clear()
+    vc + s1.queued_async + applied + s2.cache_hits
+}
+
+test "zero_heap_alloc_bfs_and_adaptive_cache" {
+    let vis: SectionVisBitset = SectionVisBitset.with_dims(0i32, 0i32, 0i32, 4u32, 4u32, 4u32)
+    let cache: AdaptiveCullCache = AdaptiveCullCache.with_capacity(64u64)
+    let grid: OpacityGrid = OpacityGrid.with_capacity(64u64)
+    let batch: AsyncDdaJobBatch = AsyncDdaJobBatch.with_capacity(16u64)
+    let words: Vec<u64> = Vec.filled<u64>(1u64, 0u64)
+    let slots: Vec<u32> = [0u32]
+    let targets: Vec<CullTarget> = [
+        CullTarget { id: 10u64, min_p: vec3d(20.2f64, 2.2f64, 2.2f64), max_p: vec3d(20.8f64, 2.8f64, 2.8f64) },
+        CullTarget { id: 11u64, min_p: vec3d(36.2f64, 2.2f64, 2.2f64), max_p: vec3d(36.8f64, 2.8f64, 2.8f64) },
+    ]
+    let out: Vec<bool> = Vec.filled<bool>(2u64, false)
+    let acc: u64 = zero_alloc_bfs_hot_path(mut vis, mut cache, grid, mut batch, words, slots, targets, mut out)
+    // vc = 2 (slots 0 and 1), queued_async = 1, applied = 1, cache_hits = 1 -> 5.
+    assert acc == 5u64
+}
