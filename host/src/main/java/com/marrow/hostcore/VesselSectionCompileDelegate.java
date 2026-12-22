@@ -12,8 +12,10 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
@@ -35,13 +37,20 @@ import java.util.function.Consumer;
  *   <li>Returns {@code false} immediately for {@code null} tasks, closed delegates, unbound
  *       symbol handles, {@code ResortTransparencyTask} instances, unrecognized task types,
  *       already-cancelled or already-completed tasks, and sections not owned by Marrow.</li>
+ *   <li>Requires explicit fresh {@code renderableBlockEntities} metadata for dirty or uncompiled
+ *       sections (and when dirty state cannot be inspected), returning {@code false} when fresh
+ *       metadata is unavailable so vanilla block-entity discovery runs normally.</li>
  *   <li>Builds the replacement metadata-only {@code CompiledSection} or
- *       {@code CompiledSectionMesh} (preserving {@code renderableBlockEntities} and
- *       {@code visibilitySet}, with zero vanilla terrain layers) before mutating any vanilla
+ *       {@code CompiledSectionMesh} (with zero vanilla terrain layers) before mutating any vanilla
  *       section or task state.</li>
- *   <li>Installs the replacement metadata on the target {@code RenderSection} before marking
- *       {@code isCompleted} {@code true} (and rolls back the section reference via CAS if
- *       installation throws before completion), so an exception never strands a task.</li>
+ *   <li>Publishes the replacement with an expected-reference CAS followed by vanilla notifications
+ *       ({@code LevelRenderer.addRecentlyCompiledSection}, plus {@code uploadedTime} on 26.1.2+ or
+ *       {@code initialCompilationCancelCount} reset on 1.21.x). Declines on snapshot mismatch and
+ *       rolls back only to the exact displaced reference if a notification throws before release.</li>
+ *   <li>On 26.1.2+, treats a swapped and notified mesh as committed. Releases the displaced mesh
+ *       under {@code copyLock} and retains any failed cleanup (per allocation when
+ *       {@code chunkUberBuffers} bindings are present) for safe retry without restoring a partially
+ *       closed mesh.</li>
  * </ul>
  *
  * <p>Counter invariant: {@code acceptedCount() + passedThroughCount()} equals the total number
@@ -99,8 +108,9 @@ public final class VesselSectionCompileDelegate
 
         /**
          * Returns a metadata descriptor instructing the delegate to preserve the section's
-         * existing block entities and visibility set (falling back to an open visibility set when
-         * the section is uncompiled or empty).
+         * existing block entities and visibility set on clean, already compiled sections. When a
+         * section is dirty or uncompiled (or its dirty state cannot be inspected), the delegate
+         * declines the veto and lets vanilla compile the section.
          */
         public static SectionMetadata preserveExisting() {
             return PRESERVE_EXISTING;
@@ -184,6 +194,13 @@ public final class VesselSectionCompileDelegate
             "net/minecraft/client/renderer/chunk/TranslucencyPointOfView";
     private static final String CLS_VISIBILITY_SET =
             "net/minecraft/client/renderer/chunk/VisibilitySet";
+    private static final String CLS_LEVEL_RENDERER =
+            "net/minecraft/client/renderer/LevelRenderer";
+    private static final String CLS_SECTION_UBER_BUFFERS =
+            "net/minecraft/client/renderer/chunk/SectionRenderDispatcher$SectionUberBuffers";
+    private static final String CLS_UBER_GPU_BUFFER =
+            "com/mojang/blaze3d/vertex/UberGpuBuffer";
+    private static final String CLS_UTIL = "net/minecraft/util/Util";
     private static final String CLS_BLOCK_POS = "net/minecraft/core/BlockPos";
     private static final String CLS_SECTION_POS = "net/minecraft/core/SectionPos";
 
@@ -195,19 +212,56 @@ public final class VesselSectionCompileDelegate
     private static final MethodType MT_O_0 = MethodType.methodType(Object.class);
     private static final MethodType MT_O_OO =
             MethodType.methodType(Object.class, Object.class, Object.class);
+    private static final MethodType MT_V_O = MethodType.methodType(void.class, Object.class);
     private static final MethodType MT_V_OO =
             MethodType.methodType(void.class, Object.class, Object.class);
+    private static final MethodType MT_V_OJ =
+            MethodType.methodType(void.class, Object.class, long.class);
     private static final MethodType MT_V_OZ =
             MethodType.methodType(void.class, Object.class, boolean.class);
+    private static final MethodType MT_J_0 = MethodType.methodType(long.class);
     private static final MethodType MT_J_O = MethodType.methodType(long.class, Object.class);
+    private static final MethodType MT_Z_O = MethodType.methodType(boolean.class, Object.class);
     private static final MethodType MT_I_O = MethodType.methodType(int.class, Object.class);
     private static final MethodType MT_AB_O =
             MethodType.methodType(AtomicBoolean.class, Object.class);
+    private static final MethodType MT_AI_O =
+            MethodType.methodType(AtomicInteger.class, Object.class);
     private static final MethodType MT_AR_O =
             MethodType.methodType(AtomicReference.class, Object.class);
 
     private static final long COORD_MASK_22 = 0x3FFFFFL;
     private static final long COORD_MASK_20 = 0xFFFFFL;
+
+    private static final class PendingRelease {
+        final Lock copyLock;
+        final Object renderSection;
+        final Object mesh;
+        final boolean wholeRelease;
+        boolean closePending;
+        final List<Object> remainingBuffers;
+        boolean inFlight;
+
+        PendingRelease(
+                Lock copyLock,
+                Object renderSection,
+                Object mesh,
+                boolean wholeRelease,
+                boolean closePending,
+                List<Object> remainingBuffers) {
+            this.copyLock = copyLock;
+            this.renderSection = renderSection;
+            this.mesh = mesh;
+            this.wholeRelease = wholeRelease;
+            this.closePending = closePending;
+            this.remainingBuffers = remainingBuffers;
+        }
+
+        boolean isComplete() {
+            return !wholeRelease && !closePending
+                    && (remainingBuffers == null || remainingBuffers.isEmpty());
+        }
+    }
 
     private final int mcCode;
     private final Layout layout;
@@ -234,10 +288,14 @@ public final class VesselSectionCompileDelegate
     private final MethodHandle sectionPosY;
     private final MethodHandle sectionPosZ;
 
-    // Shared visibility-set handles.
+    // Shared section state, visibility-set, and vanilla notification handles.
     private final Class<?> visibilitySetClass;
     private final MethodHandle visibilitySetCtor;
     private final MethodHandle visibilitySetSetAll;
+    private final MethodHandle renderSectionIsDirtyGetter;
+    private final MethodHandle renderSectionDispatcherGetter;
+    private final MethodHandle dispatcherRendererGetter;
+    private final MethodHandle levelRendererAddRecentlyCompiled;
 
     // 1.21.x CompiledSection handles.
     private final Class<?> compiledSectionClass;
@@ -246,7 +304,7 @@ public final class VesselSectionCompileDelegate
     private final MethodHandle compiledVisGetter;
     private final MethodHandle compiledVisSetter;
     private final MethodHandle renderSectionCompiledGetter;
-    private final MethodHandle renderSectionSetCompiled;
+    private final MethodHandle renderSectionCancelCountGetter;
     private final MethodHandle renderSectionUpdateGlobalBe;
     private final MethodHandle rebuildRegionSetter;
     private final Object compiledUncompiled;
@@ -255,6 +313,7 @@ public final class VesselSectionCompileDelegate
     // 26.1.2+ SectionMesh / CompiledSectionMesh handles.
     private final Class<?> compiledSectionMeshClass;
     private final MethodHandle sectionMeshGetBe;
+    private final MethodHandle sectionMeshClose;
     private final MethodHandle compiledMeshVisGetter;
     private final MethodHandle compiledMeshCtor;
     private final MethodHandle compilerResultsCtor;
@@ -262,14 +321,24 @@ public final class VesselSectionCompileDelegate
     private final MethodHandle resultsVisSetter;
     private final MethodHandle translucencyPovCtor;
     private final MethodHandle renderSectionMeshGetter;
-    private final MethodHandle renderSectionSetMesh;
     private final MethodHandle renderSectionReleaseMesh;
-    private final MethodHandle renderSectionDispatcherGetter;
+    private final MethodHandle renderSectionUploadedTimeGetter;
+    private final MethodHandle renderSectionUploadedTimeSetter;
+    private final MethodHandle utilGetMillis;
     private final MethodHandle dispatcherCopyLockGetter;
+    private final MethodHandle dispatcherUberBuffersGetter;
+    private final MethodHandle uberVertexBufferGetter;
+    private final MethodHandle uberIndexBufferGetter;
+    private final MethodHandle uberRemoveAllocation;
     private final Object meshUncompiled;
     private final Object meshEmpty;
 
     private final Object commitLock = new Object();
+    private final Object pendingReleaseLock = new Object();
+    private final List<PendingRelease> pendingReleases = new ArrayList<PendingRelease>();
+    private final AtomicInteger pendingReleaseCount = new AtomicInteger();
+    private long pendingGeneration;
+
     private volatile boolean closed;
     private volatile String lastError;
 
@@ -277,6 +346,7 @@ public final class VesselSectionCompileDelegate
     private final AtomicLong passedThroughCount = new AtomicLong();
     private final AtomicLong resortPassThroughCount = new AtomicLong();
     private final AtomicLong errorPassThroughCount = new AtomicLong();
+    private final AtomicLong releaseFailureCount = new AtomicLong();
 
     private VesselSectionCompileDelegate(
             int mcCode,
@@ -302,19 +372,24 @@ public final class VesselSectionCompileDelegate
             Class<?> visibilitySetClass,
             MethodHandle visibilitySetCtor,
             MethodHandle visibilitySetSetAll,
+            MethodHandle renderSectionIsDirtyGetter,
+            MethodHandle renderSectionDispatcherGetter,
+            MethodHandle dispatcherRendererGetter,
+            MethodHandle levelRendererAddRecentlyCompiled,
             Class<?> compiledSectionClass,
             MethodHandle compiledSectionCtor,
             MethodHandle compiledBeGetter,
             MethodHandle compiledVisGetter,
             MethodHandle compiledVisSetter,
             MethodHandle renderSectionCompiledGetter,
-            MethodHandle renderSectionSetCompiled,
+            MethodHandle renderSectionCancelCountGetter,
             MethodHandle renderSectionUpdateGlobalBe,
             MethodHandle rebuildRegionSetter,
             Object compiledUncompiled,
             Object compiledEmpty,
             Class<?> compiledSectionMeshClass,
             MethodHandle sectionMeshGetBe,
+            MethodHandle sectionMeshClose,
             MethodHandle compiledMeshVisGetter,
             MethodHandle compiledMeshCtor,
             MethodHandle compilerResultsCtor,
@@ -322,10 +397,15 @@ public final class VesselSectionCompileDelegate
             MethodHandle resultsVisSetter,
             MethodHandle translucencyPovCtor,
             MethodHandle renderSectionMeshGetter,
-            MethodHandle renderSectionSetMesh,
             MethodHandle renderSectionReleaseMesh,
-            MethodHandle renderSectionDispatcherGetter,
+            MethodHandle renderSectionUploadedTimeGetter,
+            MethodHandle renderSectionUploadedTimeSetter,
+            MethodHandle utilGetMillis,
             MethodHandle dispatcherCopyLockGetter,
+            MethodHandle dispatcherUberBuffersGetter,
+            MethodHandle uberVertexBufferGetter,
+            MethodHandle uberIndexBufferGetter,
+            MethodHandle uberRemoveAllocation,
             Object meshUncompiled,
             Object meshEmpty) {
         this.mcCode = mcCode;
@@ -351,19 +431,24 @@ public final class VesselSectionCompileDelegate
         this.visibilitySetClass = visibilitySetClass;
         this.visibilitySetCtor = visibilitySetCtor;
         this.visibilitySetSetAll = visibilitySetSetAll;
+        this.renderSectionIsDirtyGetter = renderSectionIsDirtyGetter;
+        this.renderSectionDispatcherGetter = renderSectionDispatcherGetter;
+        this.dispatcherRendererGetter = dispatcherRendererGetter;
+        this.levelRendererAddRecentlyCompiled = levelRendererAddRecentlyCompiled;
         this.compiledSectionClass = compiledSectionClass;
         this.compiledSectionCtor = compiledSectionCtor;
         this.compiledBeGetter = compiledBeGetter;
         this.compiledVisGetter = compiledVisGetter;
         this.compiledVisSetter = compiledVisSetter;
         this.renderSectionCompiledGetter = renderSectionCompiledGetter;
-        this.renderSectionSetCompiled = renderSectionSetCompiled;
+        this.renderSectionCancelCountGetter = renderSectionCancelCountGetter;
         this.renderSectionUpdateGlobalBe = renderSectionUpdateGlobalBe;
         this.rebuildRegionSetter = rebuildRegionSetter;
         this.compiledUncompiled = compiledUncompiled;
         this.compiledEmpty = compiledEmpty;
         this.compiledSectionMeshClass = compiledSectionMeshClass;
         this.sectionMeshGetBe = sectionMeshGetBe;
+        this.sectionMeshClose = sectionMeshClose;
         this.compiledMeshVisGetter = compiledMeshVisGetter;
         this.compiledMeshCtor = compiledMeshCtor;
         this.compilerResultsCtor = compilerResultsCtor;
@@ -371,17 +456,25 @@ public final class VesselSectionCompileDelegate
         this.resultsVisSetter = resultsVisSetter;
         this.translucencyPovCtor = translucencyPovCtor;
         this.renderSectionMeshGetter = renderSectionMeshGetter;
-        this.renderSectionSetMesh = renderSectionSetMesh;
         this.renderSectionReleaseMesh = renderSectionReleaseMesh;
-        this.renderSectionDispatcherGetter = renderSectionDispatcherGetter;
+        this.renderSectionUploadedTimeGetter = renderSectionUploadedTimeGetter;
+        this.renderSectionUploadedTimeSetter = renderSectionUploadedTimeSetter;
+        this.utilGetMillis = utilGetMillis;
         this.dispatcherCopyLockGetter = dispatcherCopyLockGetter;
+        this.dispatcherUberBuffersGetter = dispatcherUberBuffersGetter;
+        this.uberVertexBufferGetter = uberVertexBufferGetter;
+        this.uberIndexBufferGetter = uberIndexBufferGetter;
+        this.uberRemoveAllocation = uberRemoveAllocation;
         this.meshUncompiled = meshUncompiled;
         this.meshEmpty = meshEmpty;
     }
 
     /**
      * Binds a delegate using {@code symbols} and a per-section ownership predicate, preserving
-     * existing {@code renderableBlockEntities} and {@code visibilitySet} when vetoing rebuilds.
+     * existing {@code renderableBlockEntities} and {@code visibilitySet} only on clean, already
+     * compiled sections. Dirty or uncompiled sections (and sections whose dirty state cannot be
+     * inspected) fail open to vanilla unless a {@link SectionMetadataProvider} supplies fresh
+     * {@code renderableBlockEntities}.
      */
     public static VesselSectionCompileDelegate bind(
             SymbolTable symbols,
@@ -627,10 +720,10 @@ public final class VesselSectionCompileDelegate
                     rebuildTaskCls, resortTaskCls, isCancelled, isCompleted, renderSectionGetter,
                     sectionNodeGetter, renderOriginGetter, blockPosAsLong,
                     sectionPosOfBlockPos, sectionPosX, sectionPosY, sectionPosZ,
-                    null, null, null,
+                    null, null, null, null, null, null, null,
                     null, null, null, null, null, null, null, null, null, null, null,
                     null, null, null, null, null, null, null, null, null, null, null, null, null,
-                    null, null);
+                    null, null, null, null, null, null, null, null);
         }
 
         Class<?> visCls = loadClassOpt(symbols, cl, CLS_VISIBILITY_SET, diag);
@@ -651,13 +744,58 @@ public final class VesselSectionCompileDelegate
         }
 
         MethodHandles.Lookup rsPriv = privateLookupFor(renderSectionCls, diag);
+        MethodHandle renderSectionIsDirty = adaptOpt(
+                bindMethodOpt(
+                        symbols, cl, rsPriv, renderSectionCls, CLS_RENDER_SECTION,
+                        "isDirty", "()Z", false, diag),
+                MT_Z_O, diag, "RenderSection.isDirty");
+        if (renderSectionIsDirty == null) {
+            renderSectionIsDirty = adaptOpt(
+                    bindFieldOpt(
+                            symbols, cl, rsPriv, renderSectionCls, CLS_RENDER_SECTION,
+                            "dirty", boolean.class, false, true, diag),
+                    MT_Z_O, diag, "RenderSection.dirty");
+        }
+
+        Class<?> dispatcherCls = loadClassOpt(symbols, cl, CLS_DISPATCHER, diag);
+        Class<?> levelRendererCls = loadClassOpt(symbols, cl, CLS_LEVEL_RENDERER, diag);
+        if (dispatcherCls == null || levelRendererCls == null) {
+            return unbound(
+                    mc,
+                    resortTaskCls,
+                    "missing class " + (dispatcherCls == null ? CLS_DISPATCHER : CLS_LEVEL_RENDERER),
+                    diag);
+        }
+        MethodHandles.Lookup dispPriv = privateLookupFor(dispatcherCls, diag);
+        MethodHandles.Lookup lrPriv = privateLookupFor(levelRendererCls, diag);
+        MethodHandle renderSectionDispatcherGetter = adaptOpt(
+                bindFieldOpt(
+                        symbols, cl, rsPriv, renderSectionCls, CLS_RENDER_SECTION,
+                        "this$0", dispatcherCls, false, true, diag),
+                MT_O_O, diag, "RenderSection.this$0");
+        MethodHandle dispatcherRendererGetter = adaptOpt(
+                bindFieldOpt(
+                        symbols, cl, dispPriv, dispatcherCls, CLS_DISPATCHER,
+                        "renderer", levelRendererCls, false, true, diag),
+                MT_O_O, diag, "SectionRenderDispatcher.renderer");
+        MethodHandle levelRendererAddRecentlyCompiled = adaptOpt(
+                bindMethodOpt(
+                        symbols, cl, lrPriv, levelRendererCls, CLS_LEVEL_RENDERER,
+                        "addRecentlyCompiledSection",
+                        "(L" + CLS_RENDER_SECTION + ";)V", false, diag),
+                MT_V_OO, diag, "LevelRenderer.addRecentlyCompiledSection");
+        if (renderSectionDispatcherGetter == null
+                || dispatcherRendererGetter == null
+                || levelRendererAddRecentlyCompiled == null) {
+            return unbound(mc, resortTaskCls, "missing section notification mapping", diag);
+        }
+
         if (sectionMeshMode) {
-            Class<?> dispatcherCls = loadClassOpt(symbols, cl, CLS_DISPATCHER, diag);
             Class<?> meshCls = loadClassOpt(symbols, cl, CLS_SECTION_MESH, diag);
             Class<?> compiledMeshCls = loadClassOpt(symbols, cl, CLS_COMPILED_SECTION_MESH, diag);
             Class<?> resultsCls = loadClassOpt(symbols, cl, CLS_COMPILER_RESULTS, diag);
             Class<?> povCls = loadClassOpt(symbols, cl, CLS_TRANSLUCENCY_POV, diag);
-            if (dispatcherCls == null || meshCls == null || compiledMeshCls == null
+            if (meshCls == null || compiledMeshCls == null
                     || resultsCls == null || povCls == null) {
                 return unbound(mc, resortTaskCls, "missing 26.1.2+ SectionMesh class mapping", diag);
             }
@@ -665,7 +803,6 @@ public final class VesselSectionCompileDelegate
             MethodHandles.Lookup cmPriv = privateLookupFor(compiledMeshCls, diag);
             MethodHandles.Lookup resPriv = privateLookupFor(resultsCls, diag);
             MethodHandles.Lookup povPriv = privateLookupFor(povCls, diag);
-            MethodHandles.Lookup dispPriv = privateLookupFor(dispatcherCls, diag);
 
             MethodHandle sectionMeshGetBe = adaptOpt(
                     bindMethodOpt(
@@ -702,24 +839,12 @@ public final class VesselSectionCompileDelegate
                             symbols, cl, rsPriv, renderSectionCls, CLS_RENDER_SECTION,
                             "sectionMesh", AtomicReference.class, false, true, diag),
                     MT_AR_O, diag, "RenderSection.sectionMesh");
-            MethodHandle renderSectionSetMesh = adaptOpt(
-                    bindMethodOpt(
-                            symbols, cl, rsPriv, renderSectionCls, CLS_RENDER_SECTION,
-                            "setSectionMesh",
-                            "(L" + CLS_SECTION_MESH + ";)L" + CLS_SECTION_MESH + ";",
-                            false, diag),
-                    MT_O_OO, diag, "RenderSection.setSectionMesh");
             MethodHandle renderSectionReleaseMesh = adaptOpt(
                     bindMethodOpt(
                             symbols, cl, rsPriv, renderSectionCls, CLS_RENDER_SECTION,
                             "releaseSectionMesh",
                             "(L" + CLS_SECTION_MESH + ";)V", false, diag),
                     MT_V_OO, diag, "RenderSection.releaseSectionMesh");
-            MethodHandle renderSectionDispatcherGetter = adaptOpt(
-                    bindFieldOpt(
-                            symbols, cl, rsPriv, renderSectionCls, CLS_RENDER_SECTION,
-                            "this$0", dispatcherCls, false, true, diag),
-                    MT_O_O, diag, "RenderSection.this$0");
             MethodHandle dispatcherCopyLockGetter = adaptOpt(
                     bindFieldOpt(
                             symbols, cl, dispPriv, dispatcherCls, CLS_DISPATCHER,
@@ -730,10 +855,80 @@ public final class VesselSectionCompileDelegate
                     || compiledMeshCtor == null || compilerResultsCtor == null
                     || resultsBeGetter == null || resultsVisSetter == null
                     || translucencyPovCtor == null || renderSectionMeshGetter == null
-                    || renderSectionSetMesh == null || renderSectionReleaseMesh == null
-                    || renderSectionDispatcherGetter == null || dispatcherCopyLockGetter == null) {
+                    || renderSectionReleaseMesh == null || dispatcherCopyLockGetter == null) {
                 return unbound(
                         mc, resortTaskCls, "missing 26.1.2+ SectionMesh member mapping", diag);
+            }
+
+            if (sectionNodeGetter == null) {
+                sectionNodeGetter = adaptOpt(
+                        bindMethodOpt(
+                                symbols, cl, rsPriv, renderSectionCls, CLS_RENDER_SECTION,
+                                "getSectionNode", "()J", false, diag),
+                        MT_J_O, diag, "RenderSection.getSectionNode");
+                if (sectionNodeGetter == null) {
+                    sectionNodeGetter = adaptOpt(
+                            bindFieldOpt(
+                                    symbols, cl, rsPriv, renderSectionCls, CLS_RENDER_SECTION,
+                                    "sectionNode", long.class, false, true, diag),
+                            MT_J_O, diag, "RenderSection.sectionNode");
+                }
+            }
+
+            MethodHandle uploadedTimeGetter = adaptOpt(
+                    bindFieldOpt(
+                            symbols, cl, rsPriv, renderSectionCls, CLS_RENDER_SECTION,
+                            "uploadedTime", long.class, false, true, diag),
+                    MT_J_O, diag, "RenderSection.uploadedTime");
+            MethodHandle uploadedTimeSetter = adaptOpt(
+                    bindFieldOpt(
+                            symbols, cl, rsPriv, renderSectionCls, CLS_RENDER_SECTION,
+                            "uploadedTime", long.class, false, false, diag),
+                    MT_V_OJ, diag, "RenderSection.uploadedTime");
+            MethodHandle utilGetMillis = null;
+            Class<?> utilCls = loadClassOpt(symbols, cl, CLS_UTIL, diag);
+            if (utilCls != null) {
+                MethodHandles.Lookup utilPriv = privateLookupFor(utilCls, diag);
+                utilGetMillis = adaptOpt(
+                        bindMethodOpt(
+                                symbols, cl, utilPriv, utilCls, CLS_UTIL,
+                                "getMillis", "()J", true, diag),
+                        MT_J_0, diag, "Util.getMillis");
+            }
+
+            MethodHandle sectionMeshClose = adaptOpt(
+                    bindMethodOpt(
+                            symbols, cl, meshPriv, meshCls, CLS_SECTION_MESH,
+                            "close", "()V", false, diag),
+                    MT_V_O, diag, "SectionMesh.close");
+            MethodHandle dispatcherUberBuffersGetter = adaptOpt(
+                    bindFieldOpt(
+                            symbols, cl, dispPriv, dispatcherCls, CLS_DISPATCHER,
+                            "chunkUberBuffers", Map.class, false, true, diag),
+                    MT_O_O, diag, "SectionRenderDispatcher.chunkUberBuffers");
+            MethodHandle uberVertexBufferGetter = null;
+            MethodHandle uberIndexBufferGetter = null;
+            MethodHandle uberRemoveAllocation = null;
+            Class<?> uberGroupCls = loadClassOpt(symbols, cl, CLS_SECTION_UBER_BUFFERS, diag);
+            Class<?> uberBufCls = loadClassOpt(symbols, cl, CLS_UBER_GPU_BUFFER, diag);
+            if (uberGroupCls != null && uberBufCls != null) {
+                MethodHandles.Lookup ugPriv = privateLookupFor(uberGroupCls, diag);
+                MethodHandles.Lookup ubPriv = privateLookupFor(uberBufCls, diag);
+                uberVertexBufferGetter = adaptOpt(
+                        bindFieldOpt(
+                                symbols, cl, ugPriv, uberGroupCls, CLS_SECTION_UBER_BUFFERS,
+                                "vertexBuffer", uberBufCls, false, true, diag),
+                        MT_O_O, diag, "SectionUberBuffers.vertexBuffer");
+                uberIndexBufferGetter = adaptOpt(
+                        bindFieldOpt(
+                                symbols, cl, ugPriv, uberGroupCls, CLS_SECTION_UBER_BUFFERS,
+                                "indexBuffer", uberBufCls, false, true, diag),
+                        MT_O_O, diag, "SectionUberBuffers.indexBuffer");
+                uberRemoveAllocation = adaptOpt(
+                        bindMethodOpt(
+                                symbols, cl, ubPriv, uberBufCls, CLS_UBER_GPU_BUFFER,
+                                "removeAllocation", "(Ljava/lang/Object;)V", false, diag),
+                        MT_V_OO, diag, "UberGpuBuffer.removeAllocation");
             }
 
             Object meshUncompiled = readStaticFieldOpt(
@@ -749,12 +944,16 @@ public final class VesselSectionCompileDelegate
                     rebuildTaskCls, resortTaskCls, isCancelled, isCompleted, renderSectionGetter,
                     sectionNodeGetter, renderOriginGetter, blockPosAsLong,
                     sectionPosOfBlockPos, sectionPosX, sectionPosY, sectionPosZ,
-                    visCls, visCtor, visSetAll,
+                    visCls, visCtor, visSetAll, renderSectionIsDirty,
+                    renderSectionDispatcherGetter, dispatcherRendererGetter,
+                    levelRendererAddRecentlyCompiled,
                     null, null, null, null, null, null, null, null, null, null, null,
-                    compiledMeshCls, sectionMeshGetBe, compiledMeshVisGetter, compiledMeshCtor,
-                    compilerResultsCtor, resultsBeGetter, resultsVisSetter, translucencyPovCtor,
-                    renderSectionMeshGetter, renderSectionSetMesh, renderSectionReleaseMesh,
-                    renderSectionDispatcherGetter, dispatcherCopyLockGetter,
+                    compiledMeshCls, sectionMeshGetBe, sectionMeshClose, compiledMeshVisGetter,
+                    compiledMeshCtor, compilerResultsCtor, resultsBeGetter, resultsVisSetter,
+                    translucencyPovCtor, renderSectionMeshGetter, renderSectionReleaseMesh,
+                    uploadedTimeGetter, uploadedTimeSetter, utilGetMillis,
+                    dispatcherCopyLockGetter, dispatcherUberBuffersGetter,
+                    uberVertexBufferGetter, uberIndexBufferGetter, uberRemoveAllocation,
                     meshUncompiled, meshEmpty);
         }
 
@@ -786,18 +985,17 @@ public final class VesselSectionCompileDelegate
                         symbols, cl, rsPriv, renderSectionCls, CLS_RENDER_SECTION,
                         "compiled", AtomicReference.class, false, true, diag),
                 MT_AR_O, diag, "RenderSection.compiled");
-        MethodHandle renderSectionSetCompiled = adaptOpt(
-                bindMethodOpt(
-                        symbols, cl, rsPriv, renderSectionCls, CLS_RENDER_SECTION,
-                        "setCompiled", "(L" + CLS_COMPILED_SECTION + ";)V", false, diag),
-                MT_V_OO, diag, "RenderSection.setCompiled");
 
         if (compiledCtor == null || compiledBeGetter == null || compiledVisGetter == null
-                || compiledVisSetter == null || renderSectionCompiledGetter == null
-                || renderSectionSetCompiled == null) {
+                || compiledVisSetter == null || renderSectionCompiledGetter == null) {
             return unbound(mc, resortTaskCls, "missing 1.21.x CompiledSection member mapping", diag);
         }
 
+        MethodHandle cancelCountGetter = adaptOpt(
+                bindFieldOpt(
+                        symbols, cl, rsPriv, renderSectionCls, CLS_RENDER_SECTION,
+                        "initialCompilationCancelCount", AtomicInteger.class, false, true, diag),
+                MT_AI_O, diag, "RenderSection.initialCompilationCancelCount");
         MethodHandle updateGlobalBe = adaptOpt(
                 bindMethodOpt(
                         symbols, cl, rsPriv, renderSectionCls, CLS_RENDER_SECTION,
@@ -821,12 +1019,14 @@ public final class VesselSectionCompileDelegate
                 rebuildTaskCls, resortTaskCls, isCancelled, isCompleted, renderSectionGetter,
                 sectionNodeGetter, renderOriginGetter, blockPosAsLong,
                 sectionPosOfBlockPos, sectionPosX, sectionPosY, sectionPosZ,
-                visCls, visCtor, visSetAll,
+                visCls, visCtor, visSetAll, renderSectionIsDirty,
+                renderSectionDispatcherGetter, dispatcherRendererGetter,
+                levelRendererAddRecentlyCompiled,
                 compiledCls, compiledCtor, compiledBeGetter, compiledVisGetter, compiledVisSetter,
-                renderSectionCompiledGetter, renderSectionSetCompiled, updateGlobalBe,
+                renderSectionCompiledGetter, cancelCountGetter, updateGlobalBe,
                 regionSetter, compiledUncompiled, compiledEmpty,
                 null, null, null, null, null, null, null, null, null, null, null, null, null,
-                null, null);
+                null, null, null, null, null, null, null, null);
     }
 
     private static VesselSectionCompileDelegate unbound(
@@ -839,10 +1039,10 @@ public final class VesselSectionCompileDelegate
                 null, null, null, null,
                 null, resortTaskCls, null, null, null,
                 null, null, null, null, null, null, null,
-                null, null, null,
+                null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, null, null, null, null, null, null,
-                null, null);
+                null, null, null, null, null, null, null, null);
     }
 
     @Override
@@ -914,6 +1114,8 @@ public final class VesselSectionCompileDelegate
         int sx = 0;
         int sy = 0;
         int sz = 0;
+        boolean hasSectionNode = false;
+        long snapshotSectionNode = 0L;
         if (renderSectionGetter != null) {
             try {
                 renderSection = renderSectionGetter.invokeExact(compileTask);
@@ -925,14 +1127,16 @@ public final class VesselSectionCompileDelegate
                 passedThroughCount.incrementAndGet();
                 return false;
             }
-            if (sectionOwnership != null || metadataProvider != null) {
+            if (sectionOwnership != null || metadataProvider != null
+                    || (completionHandler == null && sectionNodeGetter != null)) {
                 try {
                     if (sectionNodeGetter != null) {
-                        long node = (long) sectionNodeGetter.invokeExact(renderSection);
-                        sx = unpackSectionX(node);
-                        sy = unpackSectionY(node);
-                        sz = unpackSectionZ(node);
-                    } else {
+                        snapshotSectionNode = (long) sectionNodeGetter.invokeExact(renderSection);
+                        hasSectionNode = true;
+                        sx = unpackSectionX(snapshotSectionNode);
+                        sy = unpackSectionY(snapshotSectionNode);
+                        sz = unpackSectionZ(snapshotSectionNode);
+                    } else if (sectionOwnership != null || metadataProvider != null) {
                         Object origin = renderOriginGetter.invokeExact(renderSection);
                         if (origin == null) {
                             passedThroughCount.incrementAndGet();
@@ -982,7 +1186,9 @@ public final class VesselSectionCompileDelegate
         }
 
         if (layout == Layout.SECTION_MESH) {
-            return commitSectionMesh(compileTask, renderSection, sx, sy, sz, cancelled, completed);
+            return commitSectionMesh(
+                    compileTask, renderSection, sx, sy, sz,
+                    hasSectionNode, snapshotSectionNode, cancelled, completed);
         }
         return commitCompiledSection(compileTask, renderSection, sx, sy, sz, cancelled, completed);
     }
@@ -1017,7 +1223,10 @@ public final class VesselSectionCompileDelegate
             AtomicBoolean cancelled,
             AtomicBoolean completed) {
         final AtomicReference<?> compiledRef;
+        final Object renderer;
+        final AtomicInteger cancelCounter;
         final Object existing;
+        final boolean hasFreshBlockEntities;
         final Object replacement;
         final List<Object> globalBeCopy;
         try {
@@ -1027,7 +1236,25 @@ public final class VesselSectionCompileDelegate
                         "RenderSection.compiled", new IllegalStateException("null AtomicReference"));
                 return false;
             }
+            Object dispatcher = renderSectionDispatcherGetter.invokeExact(renderSection);
+            renderer = dispatcher != null ? dispatcherRendererGetter.invokeExact(dispatcher) : null;
+            if (renderer == null) {
+                recordErrorPassThrough(
+                        "SectionRenderDispatcher.renderer",
+                        new IllegalStateException("missing renderer on dispatcher"));
+                return false;
+            }
+            cancelCounter = renderSectionCancelCountGetter != null
+                    ? (AtomicInteger) renderSectionCancelCountGetter.invokeExact(renderSection)
+                    : null;
+
             existing = compiledRef.get();
+            boolean uncompiled = isCompiledUncompiled(existing);
+            boolean dirty = isSectionDirty(renderSection);
+            if (metadataProvider == null && (uncompiled || dirty)) {
+                passedThroughCount.incrementAndGet();
+                return false;
+            }
             SectionMetadata meta = null;
             if (metadataProvider != null) {
                 meta = metadataProvider.collect(compileTask, renderSection, sx, sy, sz, existing);
@@ -1035,6 +1262,15 @@ public final class VesselSectionCompileDelegate
                     passedThroughCount.incrementAndGet();
                     return false;
                 }
+                if (compiledRef.get() != existing) {
+                    passedThroughCount.incrementAndGet();
+                    return false;
+                }
+            }
+            hasFreshBlockEntities = meta != null && meta.renderableBlockEntities() != null;
+            if (!hasFreshBlockEntities && (uncompiled || dirty)) {
+                passedThroughCount.incrementAndGet();
+                return false;
             }
             List<?> blockEntities = resolveCompiledBlockEntities(existing, meta);
             Object visSet = resolveCompiledVisibilitySet(existing, meta);
@@ -1061,18 +1297,52 @@ public final class VesselSectionCompileDelegate
                 passedThroughCount.incrementAndGet();
                 return false;
             }
+            if (!hasFreshBlockEntities) {
+                final boolean dirtyNow;
+                try {
+                    dirtyNow = isSectionDirty(renderSection);
+                } catch (Throwable t) {
+                    recordErrorPassThrough("isDirty", t);
+                    return false;
+                }
+                if (dirtyNow) {
+                    passedThroughCount.incrementAndGet();
+                    return false;
+                }
+            }
+            if (!casSwap(compiledRef, existing, replacement)) {
+                passedThroughCount.incrementAndGet();
+                return false;
+            }
+            if (cancelled.get()) {
+                casSwap(compiledRef, replacement, existing);
+                passedThroughCount.incrementAndGet();
+                return false;
+            }
+            int prevCancelCount = 0;
+            boolean resetCancelCount = false;
+            if (cancelCounter != null) {
+                prevCancelCount = cancelCounter.getAndSet(0);
+                resetCancelCount = true;
+            }
             try {
-                renderSectionSetCompiled.invokeExact(renderSection, replacement);
+                levelRendererAddRecentlyCompiled.invokeExact(renderer, renderSection);
             } catch (Throwable t) {
-                casRestore(compiledRef, replacement, existing);
-                recordErrorPassThrough("setCompiled", t);
+                rethrowFatal(t);
+                if (casSwap(compiledRef, replacement, existing) && resetCancelCount) {
+                    cancelCounter.compareAndSet(0, prevCancelCount);
+                }
+                recordErrorPassThrough("addRecentlyCompiledSection", t);
                 return false;
             }
             if (globalBeCopy != null) {
                 try {
                     renderSectionUpdateGlobalBe.invokeExact(renderSection, (Object) globalBeCopy);
                 } catch (Throwable t) {
-                    casRestore(compiledRef, replacement, existing);
+                    rethrowFatal(t);
+                    if (casSwap(compiledRef, replacement, existing) && resetCancelCount) {
+                        cancelCounter.compareAndSet(0, prevCancelCount);
+                    }
                     recordErrorPassThrough("updateGlobalBlockEntities", t);
                     return false;
                 }
@@ -1093,10 +1363,15 @@ public final class VesselSectionCompileDelegate
             int sx,
             int sy,
             int sz,
+            boolean hasSectionNode,
+            long snapshotSectionNode,
             AtomicBoolean cancelled,
             AtomicBoolean completed) {
         final AtomicReference<?> meshRef;
+        final Object dispatcher;
+        final Object renderer;
         final Object existing;
+        final boolean hasFreshBlockEntities;
         final Object replacement;
         final Lock copyLock;
         try {
@@ -1106,7 +1381,7 @@ public final class VesselSectionCompileDelegate
                         "RenderSection.sectionMesh", new IllegalStateException("null AtomicReference"));
                 return false;
             }
-            Object dispatcher = renderSectionDispatcherGetter.invokeExact(renderSection);
+            dispatcher = renderSectionDispatcherGetter.invokeExact(renderSection);
             Object lockObj = dispatcher != null
                     ? dispatcherCopyLockGetter.invokeExact(dispatcher)
                     : null;
@@ -1117,8 +1392,21 @@ public final class VesselSectionCompileDelegate
                 return false;
             }
             copyLock = (Lock) lockObj;
+            renderer = dispatcherRendererGetter.invokeExact(dispatcher);
+            if (renderer == null) {
+                recordErrorPassThrough(
+                        "SectionRenderDispatcher.renderer",
+                        new IllegalStateException("missing renderer on dispatcher"));
+                return false;
+            }
 
             existing = meshRef.get();
+            boolean uncompiled = isMeshUncompiled(existing);
+            boolean dirty = isSectionDirty(renderSection);
+            if (metadataProvider == null && (uncompiled || dirty)) {
+                passedThroughCount.incrementAndGet();
+                return false;
+            }
             SectionMetadata meta = null;
             if (metadataProvider != null) {
                 meta = metadataProvider.collect(compileTask, renderSection, sx, sy, sz, existing);
@@ -1126,6 +1414,15 @@ public final class VesselSectionCompileDelegate
                     passedThroughCount.incrementAndGet();
                     return false;
                 }
+                if (meshRef.get() != existing) {
+                    passedThroughCount.incrementAndGet();
+                    return false;
+                }
+            }
+            hasFreshBlockEntities = meta != null && meta.renderableBlockEntities() != null;
+            if (!hasFreshBlockEntities && (uncompiled || dirty)) {
+                passedThroughCount.incrementAndGet();
+                return false;
             }
             List<?> blockEntities = resolveMeshBlockEntities(existing, meta);
             Object visSet = resolveMeshVisibilitySet(existing, meta);
@@ -1151,33 +1448,330 @@ public final class VesselSectionCompileDelegate
                 passedThroughCount.incrementAndGet();
                 return false;
             }
-            final Object previous;
             try {
-                previous = renderSectionSetMesh.invokeExact(renderSection, replacement);
+                copyLock.lock();
             } catch (Throwable t) {
-                casRestore(meshRef, replacement, existing);
-                recordErrorPassThrough("setSectionMesh", t);
+                recordErrorPassThrough("copyLock.lock", t);
                 return false;
             }
-            if (previous != null && previous != replacement) {
-                try {
-                    copyLock.lock();
-                    try {
-                        renderSectionReleaseMesh.invokeExact(renderSection, previous);
-                    } finally {
-                        copyLock.unlock();
-                    }
-                } catch (Throwable t) {
-                    recordErrorPassThrough("releaseSectionMesh", t);
+            try {
+                if (cancelled.get()
+                        || hasSectionNodeChanged(renderSection, hasSectionNode, snapshotSectionNode)) {
+                    passedThroughCount.incrementAndGet();
                     return false;
                 }
+                if (!hasFreshBlockEntities) {
+                    final boolean dirtyNow;
+                    try {
+                        dirtyNow = isSectionDirty(renderSection);
+                    } catch (Throwable t) {
+                        recordErrorPassThrough("isDirty", t);
+                        return false;
+                    }
+                    if (dirtyNow) {
+                        passedThroughCount.incrementAndGet();
+                        return false;
+                    }
+                }
+                if (!casSwap(meshRef, existing, replacement)) {
+                    passedThroughCount.incrementAndGet();
+                    return false;
+                }
+                if (cancelled.get()
+                        || hasSectionNodeChanged(renderSection, hasSectionNode, snapshotSectionNode)) {
+                    if (!casSwap(meshRef, replacement, existing)
+                            && existing != null && existing != replacement) {
+                        releaseOrEnqueueLocked(dispatcher, copyLock, renderSection, existing);
+                    }
+                    passedThroughCount.incrementAndGet();
+                    return false;
+                }
+                boolean updatedUploadedTime = false;
+                try {
+                    levelRendererAddRecentlyCompiled.invokeExact(renderer, renderSection);
+                    if (renderSectionUploadedTimeGetter != null
+                            && renderSectionUploadedTimeSetter != null) {
+                        long prevUploaded =
+                                (long) renderSectionUploadedTimeGetter.invokeExact(renderSection);
+                        if (prevUploaded == 0L) {
+                            long nowMillis = readMillis();
+                            renderSectionUploadedTimeSetter.invokeExact(renderSection, nowMillis);
+                            updatedUploadedTime = true;
+                        }
+                    }
+                } catch (Throwable t) {
+                    rethrowFatal(t);
+                    if (updatedUploadedTime) {
+                        try {
+                            renderSectionUploadedTimeSetter.invokeExact(renderSection, 0L);
+                        } catch (Throwable restoreErr) {
+                            recordReleaseFailure("restoreUploadedTime", restoreErr);
+                        }
+                    }
+                    if (!casSwap(meshRef, replacement, existing)
+                            && existing != null && existing != replacement) {
+                        releaseOrEnqueueLocked(dispatcher, copyLock, renderSection, existing);
+                    }
+                    recordErrorPassThrough("addRecentlyCompiledSection", t);
+                    return false;
+                }
+                if (completed != null) {
+                    completed.set(true);
+                }
+                acceptedCount.incrementAndGet();
+                drainPendingForLocked(copyLock);
+                if (existing != null && existing != replacement) {
+                    releaseOrEnqueueLocked(dispatcher, copyLock, renderSection, existing);
+                }
+            } finally {
+                copyLock.unlock();
             }
-            if (completed != null) {
-                completed.set(true);
-            }
-            acceptedCount.incrementAndGet();
             return true;
         }
+    }
+
+    private boolean isSectionDirty(Object renderSection) throws Throwable {
+        if (renderSectionIsDirtyGetter == null) {
+            return true;
+        }
+        return (boolean) renderSectionIsDirtyGetter.invokeExact(renderSection);
+    }
+
+    private boolean isCompiledUncompiled(Object existing) {
+        if (existing == null || compiledUncompiled == null || existing == compiledUncompiled) {
+            return true;
+        }
+        if (compiledEmpty != null && existing == compiledEmpty) {
+            return false;
+        }
+        return existing.getClass() != compiledSectionClass;
+    }
+
+    private boolean isMeshUncompiled(Object existing) {
+        if (existing == null || meshUncompiled == null || existing == meshUncompiled) {
+            return true;
+        }
+        if (meshEmpty != null && existing == meshEmpty) {
+            return false;
+        }
+        return !compiledSectionMeshClass.isInstance(existing);
+    }
+
+    private boolean hasSectionNodeChanged(
+            Object renderSection, boolean hasSectionNode, long snapshotSectionNode) {
+        if (!hasSectionNode || sectionNodeGetter == null) {
+            return false;
+        }
+        try {
+            return (long) sectionNodeGetter.invokeExact(renderSection) != snapshotSectionNode;
+        } catch (Throwable t) {
+            rethrowFatal(t);
+            String msg = "VesselSectionCompileDelegate.getSectionNode failed: " + t;
+            lastError = msg;
+            if (diag != null) {
+                diag.warn("VESSEL_SECTION_COMPILE_ERR", msg);
+            }
+            return true;
+        }
+    }
+
+    private long readMillis() {
+        if (utilGetMillis != null) {
+            try {
+                return (long) utilGetMillis.invokeExact();
+            } catch (Throwable t) {
+                rethrowFatal(t);
+                if (diag != null) {
+                    diag.warn("VESSEL_SECTION_COMPILE_CLOCK", "Util.getMillis failed: " + t);
+                }
+            }
+        }
+        return System.nanoTime() / 1_000_000L;
+    }
+
+    private boolean hasPerAllocationReleaseHandles() {
+        return sectionMeshClose != null
+                && dispatcherUberBuffersGetter != null
+                && uberVertexBufferGetter != null
+                && uberIndexBufferGetter != null
+                && uberRemoveAllocation != null;
+    }
+
+    private void releaseOrEnqueueLocked(
+            Object dispatcher, Lock copyLock, Object renderSection, Object mesh) {
+        if (hasPerAllocationReleaseHandles()) {
+            Object mapObj = null;
+            boolean readMapOk = false;
+            try {
+                mapObj = dispatcherUberBuffersGetter.invokeExact(dispatcher);
+                readMapOk = mapObj instanceof Map<?, ?>;
+                if (!readMapOk) {
+                    recordReleaseFailure(
+                            "chunkUberBuffers",
+                            new IllegalStateException("expected non-null Map"));
+                }
+            } catch (Throwable t) {
+                recordReleaseFailure("chunkUberBuffers", t);
+            }
+            if (readMapOk) {
+                boolean closePending = false;
+                try {
+                    sectionMeshClose.invokeExact(mesh);
+                } catch (Throwable t) {
+                    recordReleaseFailure("sectionMeshClose", t);
+                    closePending = true;
+                }
+                List<Object> failedBuffers = null;
+                boolean scanOk = true;
+                try {
+                    for (Object group : ((Map<?, ?>) mapObj).values()) {
+                        if (group == null) {
+                            continue;
+                        }
+                        Object vb = uberVertexBufferGetter.invokeExact(group);
+                        if (vb != null && !tryRemoveAllocation(vb, mesh)) {
+                            failedBuffers = addIdentityUnique(failedBuffers, vb);
+                        }
+                        Object ib = uberIndexBufferGetter.invokeExact(group);
+                        if (ib != null && !tryRemoveAllocation(ib, mesh)) {
+                            failedBuffers = addIdentityUnique(failedBuffers, ib);
+                        }
+                    }
+                } catch (Throwable t) {
+                    recordReleaseFailure("readSectionUberBuffers", t);
+                    scanOk = false;
+                }
+                if (!scanOk) {
+                    enqueuePendingRelease(new PendingRelease(
+                            copyLock, renderSection, mesh, true, false, null));
+                    return;
+                }
+                if (closePending || (failedBuffers != null && !failedBuffers.isEmpty())) {
+                    enqueuePendingRelease(new PendingRelease(
+                            copyLock, renderSection, mesh, false, closePending, failedBuffers));
+                }
+                return;
+            }
+        }
+        try {
+            renderSectionReleaseMesh.invokeExact(renderSection, mesh);
+        } catch (Throwable t) {
+            recordReleaseFailure("releaseSectionMesh", t);
+            enqueuePendingRelease(new PendingRelease(
+                    copyLock, renderSection, mesh, true, false, null));
+        }
+    }
+
+    private boolean tryRemoveAllocation(Object buffer, Object mesh) {
+        try {
+            uberRemoveAllocation.invokeExact(buffer, mesh);
+            return true;
+        } catch (Throwable t) {
+            recordReleaseFailure("removeAllocation", t);
+            return false;
+        }
+    }
+
+    private boolean retryPendingEntryLocked(PendingRelease entry) {
+        if (entry.wholeRelease) {
+            try {
+                renderSectionReleaseMesh.invokeExact(entry.renderSection, entry.mesh);
+                return true;
+            } catch (Throwable t) {
+                recordReleaseFailure("retryReleaseSectionMesh", t);
+                return false;
+            }
+        }
+        if (entry.closePending) {
+            try {
+                sectionMeshClose.invokeExact(entry.mesh);
+                entry.closePending = false;
+            } catch (Throwable t) {
+                recordReleaseFailure("retrySectionMeshClose", t);
+            }
+        }
+        if (entry.remainingBuffers != null && !entry.remainingBuffers.isEmpty()) {
+            int i = 0;
+            while (i < entry.remainingBuffers.size()) {
+                Object buf = entry.remainingBuffers.get(i);
+                try {
+                    uberRemoveAllocation.invokeExact(buf, entry.mesh);
+                    entry.remainingBuffers.remove(i);
+                } catch (Throwable t) {
+                    recordReleaseFailure("retryRemoveAllocation", t);
+                    i++;
+                }
+            }
+        }
+        return entry.isComplete();
+    }
+
+    private void enqueuePendingRelease(PendingRelease entry) {
+        synchronized (pendingReleaseLock) {
+            pendingReleases.add(entry);
+            pendingReleaseCount.set(pendingReleases.size());
+        }
+    }
+
+    private void drainPendingForLocked(Lock heldLock) {
+        if (pendingReleaseCount.get() == 0) {
+            return;
+        }
+        final List<PendingRelease> batch;
+        final long gen;
+        synchronized (pendingReleaseLock) {
+            if (pendingReleases.isEmpty()) {
+                return;
+            }
+            gen = pendingGeneration;
+            batch = new ArrayList<PendingRelease>();
+            for (int i = 0, n = pendingReleases.size(); i < n; i++) {
+                PendingRelease entry = pendingReleases.get(i);
+                if (!entry.inFlight && entry.copyLock == heldLock) {
+                    entry.inFlight = true;
+                    batch.add(entry);
+                }
+            }
+        }
+        for (int i = 0, n = batch.size(); i < n; i++) {
+            PendingRelease entry = batch.get(i);
+            boolean complete = false;
+            try {
+                complete = retryPendingEntryLocked(entry);
+            } finally {
+                finishPendingEntry(entry, gen, complete);
+            }
+        }
+    }
+
+    private void finishPendingEntry(PendingRelease entry, long gen, boolean complete) {
+        synchronized (pendingReleaseLock) {
+            entry.inFlight = false;
+            if (gen == pendingGeneration && complete) {
+                for (int i = 0, n = pendingReleases.size(); i < n; i++) {
+                    if (pendingReleases.get(i) == entry) {
+                        pendingReleases.remove(i);
+                        break;
+                    }
+                }
+                pendingReleaseCount.set(pendingReleases.size());
+            }
+        }
+    }
+
+    private static List<Object> addIdentityUnique(List<Object> list, Object item) {
+        if (list == null) {
+            List<Object> created = new ArrayList<Object>(4);
+            created.add(item);
+            return created;
+        }
+        for (int i = 0, n = list.size(); i < n; i++) {
+            if (list.get(i) == item) {
+                return list;
+            }
+        }
+        list.add(item);
+        return list;
     }
 
     private List<?> resolveCompiledBlockEntities(Object existing, SectionMetadata meta)
@@ -1191,7 +1785,7 @@ public final class VesselSectionCompileDelegate
                 return (List<?>) listObj;
             }
         }
-        return Collections.emptyList();
+        throw new IllegalStateException("expected non-null renderableBlockEntities List");
     }
 
     private Object resolveCompiledVisibilitySet(Object existing, SectionMetadata meta)
@@ -1225,7 +1819,7 @@ public final class VesselSectionCompileDelegate
                 return (List<?>) listObj;
             }
         }
-        return Collections.emptyList();
+        throw new IllegalStateException("expected non-null renderableBlockEntities List");
     }
 
     private Object resolveMeshVisibilitySet(Object existing, SectionMetadata meta)
@@ -1339,12 +1933,80 @@ public final class VesselSectionCompileDelegate
         return errorPassThroughCount.get();
     }
 
+    /**
+     * Returns the number of non-fatal mesh cleanup failures recorded after a committed 26.1.2+
+     * swap. This counter is distinct from {@link #errorPassThroughCount()}.
+     */
+    public long releaseFailureCount() {
+        return releaseFailureCount.get();
+    }
+
+    /**
+     * Returns the number of displaced 26.1.2+ {@code SectionMesh} instances still awaiting cleanup
+     * retry after a prior release failure.
+     */
+    public int pendingReleaseCount() {
+        return pendingReleaseCount.get();
+    }
+
+    /**
+     * Attempts one cleanup pass under each entry's {@code copyLock} for every pending displaced
+     * 26.1.2+ mesh, returning the number of entries still pending afterward.
+     */
+    public int drainPendingReleases() {
+        if (pendingReleaseCount.get() == 0) {
+            return 0;
+        }
+        final List<PendingRelease> batch;
+        final long gen;
+        synchronized (pendingReleaseLock) {
+            if (pendingReleases.isEmpty()) {
+                return 0;
+            }
+            gen = pendingGeneration;
+            batch = new ArrayList<PendingRelease>(pendingReleases.size());
+            for (int i = 0, n = pendingReleases.size(); i < n; i++) {
+                PendingRelease entry = pendingReleases.get(i);
+                if (!entry.inFlight) {
+                    entry.inFlight = true;
+                    batch.add(entry);
+                }
+            }
+        }
+        for (int i = 0, n = batch.size(); i < n; i++) {
+            PendingRelease entry = batch.get(i);
+            boolean locked = false;
+            boolean complete = false;
+            try {
+                try {
+                    entry.copyLock.lock();
+                    locked = true;
+                } catch (Throwable t) {
+                    recordReleaseFailure("retryCopyLock.lock", t);
+                }
+                if (locked) {
+                    try {
+                        complete = retryPendingEntryLocked(entry);
+                    } finally {
+                        entry.copyLock.unlock();
+                    }
+                }
+            } finally {
+                finishPendingEntry(entry, gen, complete);
+            }
+        }
+        return pendingReleaseCount.get();
+    }
+
     /** Returns the most recent error summary recorded by this delegate, or {@code null}. */
     public String lastError() {
         return lastError;
     }
 
-    /** Resets counters, closed state, and {@link #lastError()} for isolated unit tests. */
+    /**
+     * Resets counters, closed state, pending release queue, and {@link #lastError()} for isolated
+     * unit tests.
+     */
     public void resetForTest() {
         synchronized (commitLock) {
             closed = false;
@@ -1353,15 +2015,25 @@ public final class VesselSectionCompileDelegate
             passedThroughCount.set(0L);
             resortPassThroughCount.set(0L);
             errorPassThroughCount.set(0L);
+            releaseFailureCount.set(0L);
+            synchronized (pendingReleaseLock) {
+                pendingGeneration++;
+                pendingReleases.clear();
+                pendingReleaseCount.set(0);
+            }
         }
     }
 
-    /** Marks this delegate closed so subsequent {@link #vetoSectionCompile} calls fail open. */
+    /**
+     * Marks this delegate closed so subsequent {@link #vetoSectionCompile} calls fail open, and
+     * performs a best-effort cleanup pass for any pending displaced meshes.
+     */
     @Override
     public void close() {
         synchronized (commitLock) {
             closed = true;
         }
+        drainPendingReleases();
     }
 
     private void recordErrorPassThrough(String op, Throwable t) {
@@ -1375,6 +2047,16 @@ public final class VesselSectionCompileDelegate
         }
     }
 
+    private void recordReleaseFailure(String op, Throwable t) {
+        rethrowFatal(t);
+        releaseFailureCount.incrementAndGet();
+        String msg = "VesselSectionCompileDelegate." + op + " failed: " + t;
+        lastError = msg;
+        if (diag != null) {
+            diag.warn("VESSEL_SECTION_COMPILE_RELEASE_ERR", msg);
+        }
+    }
+
     private static void rethrowFatal(Throwable t) {
         if (t instanceof VirtualMachineError) {
             throw (VirtualMachineError) t;
@@ -1385,8 +2067,8 @@ public final class VesselSectionCompileDelegate
     }
 
     @SuppressWarnings("unchecked")
-    private static void casRestore(AtomicReference<?> ref, Object expected, Object replacement) {
-        ((AtomicReference<Object>) ref).compareAndSet(expected, replacement);
+    private static boolean casSwap(AtomicReference<?> ref, Object expected, Object replacement) {
+        return ((AtomicReference<Object>) ref).compareAndSet(expected, replacement);
     }
 
     @SuppressWarnings("unchecked")
