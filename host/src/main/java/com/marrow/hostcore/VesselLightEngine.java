@@ -1208,9 +1208,12 @@ public final class VesselLightEngine {
                 if (closed) {
                     return;
                 }
+                boolean changed = this.engine != engine;
                 this.engine = engine;
                 if (engine == null) {
                     clearPendingLocked(false, false);
+                } else if (changed) {
+                    pendingEpoch++;
                 }
             }
         }
@@ -1226,9 +1229,12 @@ public final class VesselLightEngine {
                 if (closed) {
                     return;
                 }
+                boolean changed = this.sectionStore != store;
                 this.sectionStore = store;
                 if (store == null) {
                     clearPendingLocked(false, false);
+                } else if (changed) {
+                    pendingEpoch++;
                 }
             }
         }
@@ -1239,10 +1245,13 @@ public final class VesselLightEngine {
                 if (closed) {
                     return;
                 }
+                boolean changed = this.engine != engine || this.sectionStore != store;
                 this.engine = engine;
                 this.sectionStore = store;
                 if (engine == null || store == null) {
                     clearPendingLocked(false, false);
+                } else if (changed) {
+                    pendingEpoch++;
                 }
             }
         }
@@ -1270,6 +1279,15 @@ public final class VesselLightEngine {
         public void onWorldUnload() {
             synchronized (pendingLock) {
                 clearPendingLocked(true, false);
+            }
+        }
+
+        /** Clears queued updates and pending vanilla-fallback state when {@code expected} is still attached. */
+        void onWorldUnloadIfEngine(VesselLightEngine expected) {
+            synchronized (pendingLock) {
+                if (expected != null && this.engine == expected) {
+                    clearPendingLocked(true, false);
+                }
             }
         }
 

@@ -2973,6 +2973,250 @@ public final class VesselLightSimTest {
             check(storeB.saw(15), "epoch-4 store B processed B");
             bridge.close();
         }
+
+        // 5. Second drain started between onWorldUnload() and attach(B) must not consume world B's update.
+        {
+            final VesselLightEngine engineA = new VesselLightEngine(0, 4);
+            final VesselLightEngine engineB = new VesselLightEngine(0, 4);
+            final GatedStore storeA = new GatedStore(5, false);
+            final GatedStore storeB = new GatedStore(Integer.MIN_VALUE, false);
+            final FakeLevelLightEngine lleA = new FakeLevelLightEngine();
+            final FakeLevelLightEngine lleB = new FakeLevelLightEngine();
+            final VesselLightEngine.LevelLightEngineBridge bridge =
+                VesselLightEngine.LevelLightEngineBridge.bind(sym, cl, 8, null);
+            bridge.setSkyLightEnabled(false);
+            bridge.attach(engineA, storeA);
+            check(bridge.checkBlock(lleA, 5, 64, 5), "epoch-5 enqueue A");
+
+            final AtomicReference<Throwable> errA = new AtomicReference<Throwable>();
+            final AtomicReference<Throwable> errB = new AtomicReference<Throwable>();
+            final AtomicInteger resB = new AtomicInteger(Integer.MIN_VALUE);
+            Thread tDrainA = new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        bridge.runLightUpdates(lleA);
+                    } catch (Throwable t) {
+                        errA.set(t);
+                    }
+                }
+            }, "vle-epoch-5-drain-a");
+            final CountDownLatch drainBStarted = new CountDownLatch(1);
+            Thread tDrainB = new Thread(new Runnable() {
+                @Override public void run() {
+                    drainBStarted.countDown();
+                    try {
+                        resB.set(bridge.runLightUpdates(lleA));
+                    } catch (Throwable t) {
+                        errB.set(t);
+                    }
+                }
+            }, "vle-epoch-5-drain-b");
+            tDrainA.start();
+            try {
+                check(storeA.entered.await(5L, TimeUnit.SECONDS), "epoch-5 drain A entered store A");
+                bridge.onWorldUnload();
+                tDrainB.start();
+                check(drainBStarted.await(5L, TimeUnit.SECONDS), "epoch-5 drain B started");
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                while (tDrainB.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                    Thread.yield();
+                }
+                check(tDrainB.getState() == Thread.State.BLOCKED, "epoch-5 drain B blocked on drainLock");
+                bridge.attach(engineB, storeB);
+                check(bridge.checkBlock(lleB, 16, 64, 16), "epoch-5 enqueue B");
+                storeA.release.countDown();
+                tDrainA.join(5000L);
+                tDrainB.join(5000L);
+            } finally {
+                storeA.release.countDown();
+                tDrainA.join(5000L);
+                if (tDrainB.isAlive()) {
+                    tDrainB.join(5000L);
+                }
+            }
+            check(!tDrainA.isAlive() && !tDrainB.isAlive(), "epoch-5 threads finished");
+            check(errA.get() == null, "epoch-5 drain A did not throw: " + errA.get());
+            check(errB.get() == null, "epoch-5 drain B did not throw: " + errB.get());
+            check(!storeA.latchFailed, "epoch-5 latch did not time out");
+            checkEq(0, resB.get(), "epoch-5 stale drain B stopped on epoch change");
+            check(storeA.saw(5), "epoch-5 store A processed A");
+            check(!storeA.saw(16), "epoch-5 store A never touched B's coordinate");
+            checkEq(0, lleA.checkedCoords.size(), "epoch-5 lleA received no handoff");
+            checkEq(1, bridge.pendingCount(), "epoch-5 B remained queued");
+            checkEq(1L, bridge.handledUpdates(), "epoch-5 handledUpdates stayed 1");
+            checkEq(1, bridge.runLightUpdates(lleB), "epoch-5 drain B processed B");
+            check(storeB.saw(16), "epoch-5 store B processed B");
+            checkEq(0, bridge.pendingCount(), "epoch-5 queue empty after drain B");
+            bridge.close();
+        }
+
+        // 6. setSectionStore and setEngine identity changes between unload and resume isolate queued drains.
+        {
+            final VesselLightEngine engineA = new VesselLightEngine(0, 4);
+            final VesselLightEngine engineB = new VesselLightEngine(0, 4);
+            final GatedStore storeA = new GatedStore(6, false);
+            final GatedStore storeB = new GatedStore(Integer.MIN_VALUE, false);
+            final FakeLevelLightEngine lleA = new FakeLevelLightEngine();
+            final FakeLevelLightEngine lleB = new FakeLevelLightEngine();
+            final VesselLightEngine.LevelLightEngineBridge bridge =
+                VesselLightEngine.LevelLightEngineBridge.bind(sym, cl, 8, null);
+            bridge.setSkyLightEnabled(false);
+            bridge.attach(engineA, storeA);
+            check(bridge.checkBlock(lleA, 6, 64, 6), "epoch-6a enqueue A");
+
+            Thread tDrainA = new Thread(new Runnable() {
+                @Override public void run() {
+                    bridge.runLightUpdates(lleA);
+                }
+            }, "vle-epoch-6a-drain-a");
+            final CountDownLatch drainBStarted = new CountDownLatch(1);
+            Thread tDrainB = new Thread(new Runnable() {
+                @Override public void run() {
+                    drainBStarted.countDown();
+                    bridge.runLightUpdates(lleA);
+                }
+            }, "vle-epoch-6a-drain-b");
+            tDrainA.start();
+            try {
+                check(storeA.entered.await(5L, TimeUnit.SECONDS), "epoch-6a drain A entered store A");
+                bridge.onWorldUnload();
+                tDrainB.start();
+                check(drainBStarted.await(5L, TimeUnit.SECONDS), "epoch-6a drain B started");
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                while (tDrainB.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                    Thread.yield();
+                }
+                check(tDrainB.getState() == Thread.State.BLOCKED, "epoch-6a drain B blocked on drainLock");
+                bridge.setSectionStore(storeB);
+                check(bridge.checkBlock(lleB, 17, 64, 17), "epoch-6a enqueue B");
+                storeA.release.countDown();
+                tDrainA.join(5000L);
+                tDrainB.join(5000L);
+            } finally {
+                storeA.release.countDown();
+                tDrainA.join(5000L);
+                if (tDrainB.isAlive()) {
+                    tDrainB.join(5000L);
+                }
+            }
+            check(!tDrainA.isAlive() && !tDrainB.isAlive(), "epoch-6a threads finished");
+            check(!storeA.saw(17), "epoch-6a store A never touched B after setSectionStore");
+            checkEq(1, bridge.pendingCount(), "epoch-6a B remained queued");
+            checkEq(1, bridge.runLightUpdates(lleB), "epoch-6a B drained cleanly");
+            check(storeB.saw(17), "epoch-6a store B processed B");
+
+            // 6b: setEngine identity change with the same store instance also advances pendingEpoch.
+            final GatedStore sharedStore = new GatedStore(7, false);
+            bridge.attach(engineA, sharedStore);
+            check(bridge.checkBlock(lleA, 7, 64, 7), "epoch-6b enqueue A");
+            Thread tDrainC = new Thread(new Runnable() {
+                @Override public void run() {
+                    bridge.runLightUpdates(lleA);
+                }
+            }, "vle-epoch-6b-drain-c");
+            final CountDownLatch drainDStarted = new CountDownLatch(1);
+            Thread tDrainD = new Thread(new Runnable() {
+                @Override public void run() {
+                    drainDStarted.countDown();
+                    bridge.runLightUpdates(lleA);
+                }
+            }, "vle-epoch-6b-drain-d");
+            tDrainC.start();
+            try {
+                check(sharedStore.entered.await(5L, TimeUnit.SECONDS), "epoch-6b drain C entered store");
+                bridge.onWorldUnload();
+                tDrainD.start();
+                check(drainDStarted.await(5L, TimeUnit.SECONDS), "epoch-6b drain D started");
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                while (tDrainD.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                    Thread.yield();
+                }
+                check(tDrainD.getState() == Thread.State.BLOCKED, "epoch-6b drain D blocked on drainLock");
+                bridge.setEngine(engineB);
+                check(bridge.checkBlock(lleB, 18, 64, 18), "epoch-6b enqueue B");
+                sharedStore.release.countDown();
+                tDrainC.join(5000L);
+                tDrainD.join(5000L);
+            } finally {
+                sharedStore.release.countDown();
+                tDrainC.join(5000L);
+                if (tDrainD.isAlive()) {
+                    tDrainD.join(5000L);
+                }
+            }
+            check(!tDrainC.isAlive() && !tDrainD.isAlive(), "epoch-6b threads finished");
+            check(!sharedStore.saw(18), "epoch-6b stale drain D did not run B after setEngine");
+            checkEq(1, bridge.pendingCount(), "epoch-6b B remained queued");
+            // Same-identity attach/setEngine/setSectionStore preserve queued items.
+            bridge.attach(engineB, sharedStore);
+            bridge.setEngine(engineB);
+            bridge.setSectionStore(sharedStore);
+            checkEq(1, bridge.pendingCount(), "epoch-6b same-identity attach keeps queued B");
+            checkEq(1, bridge.runLightUpdates(lleB), "epoch-6b B drained after setEngine");
+            check(sharedStore.saw(18), "epoch-6b store processed B under engineB");
+            bridge.close();
+        }
+
+        // 7. onWorldUnloadIfEngine clears queue, vanillaPending, and epoch only on exact engine identity match.
+        {
+            final VesselLightEngine engineA = new VesselLightEngine(0, 4);
+            final VesselLightEngine engineB = new VesselLightEngine(0, 4);
+            final GatedStore storeA = new GatedStore(23, false);
+            final GatedStore storeB = new GatedStore(Integer.MIN_VALUE, false);
+            final FakeLevelLightEngine lleA = new FakeLevelLightEngine();
+            final FakeLevelLightEngine lleB = new FakeLevelLightEngine();
+            final VesselLightEngine.LevelLightEngineBridge bridge =
+                VesselLightEngine.LevelLightEngineBridge.bind(sym, cl, 8, null);
+            bridge.setSkyLightEnabled(false);
+            bridge.attach(engineA, storeA);
+            check(bridge.checkBlock(lleA, 19, 64, 19), "epoch-7 enqueue A");
+            bridge.onWorldUnloadIfEngine(null);
+            checkEq(1, bridge.pendingCount(), "epoch-7 null engine leaves queue intact");
+            bridge.onWorldUnloadIfEngine(engineB);
+            checkEq(1, bridge.pendingCount(), "epoch-7 mismatched engine leaves queue intact");
+            bridge.onWorldUnloadIfEngine(engineA);
+            checkEq(0, bridge.pendingCount(), "epoch-7 matching engine clears queue");
+
+            // vanillaPending stays intact on mismatch and clears on match.
+            bridge.setEnabled(false);
+            check(!bridge.checkBlock(lleA, 20, 64, 20), "epoch-7 disabled check sets vanillaPending");
+            bridge.setEnabled(true);
+            bridge.onWorldUnloadIfEngine(null);
+            bridge.onWorldUnloadIfEngine(engineB);
+            checkEq(-1, bridge.runLightUpdates(lleA), "epoch-7 mismatch preserves vanillaPending");
+            bridge.setEnabled(false);
+            check(!bridge.checkBlock(lleA, 21, 64, 21), "epoch-7 re-set vanillaPending");
+            bridge.setEnabled(true);
+            bridge.onWorldUnloadIfEngine(engineA);
+            checkEq(0, bridge.runLightUpdates(lleA), "epoch-7 match clears vanillaPending");
+
+            // Concurrent paused drain is isolated on match, and a late mismatched unload keeps world B queued.
+            check(bridge.checkBlock(lleA, 23, 64, 23), "epoch-7 enqueue paused A");
+            Thread tDrainA = new Thread(new Runnable() {
+                @Override public void run() {
+                    bridge.runLightUpdates(lleA);
+                }
+            }, "vle-epoch-7-drain");
+            tDrainA.start();
+            try {
+                check(storeA.entered.await(5L, TimeUnit.SECONDS), "epoch-7 drain A entered store A");
+                bridge.onWorldUnloadIfEngine(engineA);
+                bridge.attach(engineB, storeB);
+                check(bridge.checkBlock(lleB, 24, 64, 24), "epoch-7 enqueue B");
+                bridge.onWorldUnloadIfEngine(engineA);
+                storeA.release.countDown();
+                tDrainA.join(5000L);
+            } finally {
+                storeA.release.countDown();
+                tDrainA.join(5000L);
+            }
+            check(!tDrainA.isAlive(), "epoch-7 drain A finished");
+            check(!storeA.saw(24), "epoch-7 store A never touched B");
+            checkEq(1, bridge.pendingCount(), "epoch-7 late mismatched unload kept B queued");
+            checkEq(1, bridge.runLightUpdates(lleB), "epoch-7 B drained cleanly");
+            check(storeB.saw(24), "epoch-7 store B processed B");
+            bridge.close();
+        }
     }
 
     // -------------------------------------------------------------------------
