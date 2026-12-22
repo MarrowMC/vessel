@@ -586,12 +586,12 @@ pub struct StartupConfig {
     pub compact_quads: bool
     /// Fixed slot capacity for `DynamicModelCache`.
     pub cache_cap: u32
-    /// Group-level and per-target toggles for the 20 built-in `MCPT1` AOT patch targets.
+    /// Group-level and per-target toggles for the 34 built-in `MCPT1` AOT patch targets.
     pub mcpt: McptToggleConfig = McptToggleConfig {}
 }
 
 /// Returns the default `StartupConfig` (`dynamic_resources`, `intern_locations`,
-/// `compact_quads` enabled; `cache_cap = DEFAULT_CACHE_CAP`; all 20 `MCPT1` targets on).
+/// `compact_quads` enabled; `cache_cap = DEFAULT_CACHE_CAP`; all 34 `MCPT1` targets on).
 pub fn StartupConfig.default() -> StartupConfig {
     StartupConfig {
         dynamic_resources: true,
@@ -655,10 +655,12 @@ pub struct StartupReport {
     pub asset_misses: u64
     /// Cumulative resource-reload invalidations processed.
     pub reload_count: u64
-    /// Number of enabled `MCPT1` AOT targets (`0..=20`).
+    /// Number of enabled `MCPT1` AOT targets (`0..=34`).
     pub mcpt_enabled_targets: u32
-    /// Effective 20-bit mask of enabled `MCPT1` AOT targets.
+    /// Effective low 32-bit mask of enabled `MCPT1` AOT targets (bits `0..=31`).
     pub mcpt_enabled_mask: u32
+    /// Effective high 32-bit mask of enabled `MCPT1` AOT targets (bits `32..=33`, shifted down by 32).
+    pub mcpt_enabled_mask_hi: u32 = 0u32
 }
 
 /// Computes `hits / (hits + misses)` in integer basis points (`0..10_000`).
@@ -691,6 +693,11 @@ pub fn StartupReport.intern_hit_ratio_bps(rep: StartupReport) -> u32 {
     ratio_bps(rep.intern_hits, rep.intern_misses)
 }
 
+/// Returns the full 64-bit effective mask of enabled `MCPT1` AOT targets (bits `0..=33`).
+pub fn StartupReport.mcpt_enabled_mask_64(rep: StartupReport) -> u64 {
+    (rep.mcpt_enabled_mask_hi.to_u64() << 32u64) | rep.mcpt_enabled_mask.to_u64()
+}
+
 /// Top-level runtime state for the `perf_startup` mod.
 pub struct StartupState {
     /// Toggle: enables lazy dynamic resource indexing and on-demand model caching.
@@ -715,7 +722,7 @@ pub struct StartupState {
     pub asset_misses: u64
     /// Whether `on_init` has been executed and not yet shut down.
     pub initialized: bool
-    /// Active 20-target `MCPT1` AOT patch toggle configuration.
+    /// Active 34-target `MCPT1` AOT patch toggle configuration.
     pub mcpt: McptToggleConfig
 }
 
@@ -842,6 +849,7 @@ pub fn StartupState.resolve_asset(mut st: StartupState, ns: [u8], path: [u8]) ->
 pub fn StartupState.report(st: StartupState) -> StartupReport {
     let ist: InternStats = st.interner.stats()
     let mst: ModelCacheStats = st.models.stats()
+    let mcpt_mask_64: u64 = st.mcpt.effective_mask_64()
     StartupReport {
         dynamic_resources: st.dynamic_resources,
         intern_locations: st.intern_locations,
@@ -869,7 +877,8 @@ pub fn StartupState.report(st: StartupState) -> StartupReport {
         asset_misses: st.asset_misses,
         reload_count: st.reload_count,
         mcpt_enabled_targets: st.mcpt.enabled_count(),
-        mcpt_enabled_mask: st.mcpt.effective_mask(),
+        mcpt_enabled_mask: (mcpt_mask_64 & 0xFFFF_FFFFu64).to_u32(),
+        mcpt_enabled_mask_hi: ((mcpt_mask_64 >> 32u64) & 0xFFFF_FFFFu64).to_u32(),
     }
 }
 

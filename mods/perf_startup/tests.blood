@@ -1199,3 +1199,80 @@ test "perf_startup_mcpt_superset_accepts_extra_and_rejects_mutated_gate" {
     st.models.miss_count = std.u64.MAX
     assert st.report().cache_hit_ratio_bps() == 5000u32
 }
+
+test "perf_startup_report_mcpt_enabled_mask_64_high_bits" {
+    let st: StartupState = StartupState.new()
+    let rep_all: StartupReport = st.report()
+    assert rep_all.mcpt_enabled_targets == 34u32
+    assert rep_all.mcpt_enabled_mask == 0xFFFF_FFFFu32
+    assert rep_all.mcpt_enabled_mask_hi == VESSEL_MCPT1_ALL_MASK_HI
+    assert rep_all.mcpt_enabled_mask_64() == 0x3_FFFF_FFFFu64
+    assert StartupReport.mcpt_enabled_mask_64(rep_all) == VESSEL_MCPT1_ALL_MASK_64
+
+    // Disable bit 32 (Gui.render head veto on 1.21.1); low 32 bits remain unchanged.
+    st.mcpt.set_target_enabled_64(PATCH_BIT_HUD_RENDER_HEAD_1211, false)
+    let rep_no_head: StartupReport = st.report()
+    assert rep_no_head.mcpt_enabled_targets == 33u32
+    assert rep_no_head.mcpt_enabled_mask == 0xFFFF_FFFFu32
+    assert rep_no_head.mcpt_enabled_mask_hi == 0x2u32
+    assert rep_no_head.mcpt_enabled_mask_64() == 0x2_FFFF_FFFFu64
+    assert rep_no_head != rep_all
+
+    // Disable bit 33 (Gui.render tail hook on 1.21.1); both high bits cleared.
+    st.mcpt.set_target_enabled_64(PATCH_BIT_HUD_RENDER_TAIL_1211, false)
+    let rep_no_hi: StartupReport = st.report()
+    assert rep_no_hi.mcpt_enabled_targets == 32u32
+    assert rep_no_hi.mcpt_enabled_mask == 0xFFFF_FFFFu32
+    assert rep_no_hi.mcpt_enabled_mask_hi == 0u32
+    assert rep_no_hi.mcpt_enabled_mask_64() == 0x0_FFFF_FFFFu64
+    assert rep_no_hi != rep_no_head
+
+    // Re-enable bit 32 while keeping bit 33 disabled.
+    st.mcpt.set_target_enabled_64(PATCH_BIT_HUD_RENDER_HEAD_1211, true)
+    let rep_head_only: StartupReport = st.report()
+    assert rep_head_only.mcpt_enabled_targets == 33u32
+    assert rep_head_only.mcpt_enabled_mask == 0xFFFF_FFFFu32
+    assert rep_head_only.mcpt_enabled_mask_hi == 0x1u32
+    assert rep_head_only.mcpt_enabled_mask_64() == 0x1_FFFF_FFFFu64
+
+    // Re-enable bit 33; full 34-bit report matches the initial snapshot.
+    st.mcpt.set_target_enabled_64(PATCH_BIT_HUD_RENDER_TAIL_1211, true)
+    assert st.report() == rep_all
+
+    // Only high bits enabled (low 32 bits clear).
+    let cfg_hi: StartupConfig = StartupConfig.default()
+    cfg_hi.mcpt = McptToggleConfig.from_group_mask_64(
+        PATCH_BIT_HUD_RENDER_HEAD_1211 | PATCH_BIT_HUD_RENDER_TAIL_1211,
+    )
+    st.apply_config(cfg_hi)
+    let rep_only_hi: StartupReport = st.report()
+    assert rep_only_hi.mcpt_enabled_targets == 2u32
+    assert rep_only_hi.mcpt_enabled_mask == 0u32
+    assert rep_only_hi.mcpt_enabled_mask_hi == 0x3u32
+    assert rep_only_hi.mcpt_enabled_mask_64() == 0x3_0000_0000u64
+
+    // Out-of-range bits above 33 in target_mask_hi do not leak into report().
+    st.mcpt.target_mask_hi = 0xFFFF_FFFFu32
+    let rep_clamped: StartupReport = st.report()
+    assert rep_clamped.mcpt_enabled_targets == 2u32
+    assert rep_clamped.mcpt_enabled_mask_hi == VESSEL_MCPT1_ALL_MASK_HI
+    assert rep_clamped.mcpt_enabled_mask_64() == 0x3_0000_0000u64
+
+    // Disabling the hot_loop_gate group clears bits 32..=33 in the report mask.
+    st.mcpt.hot_loop_gate = false
+    let rep_group_off: StartupReport = st.report()
+    assert rep_group_off.mcpt_enabled_targets == 0u32
+    assert rep_group_off.mcpt_enabled_mask == 0u32
+    assert rep_group_off.mcpt_enabled_mask_hi == 0u32
+    assert rep_group_off.mcpt_enabled_mask_64() == 0u64
+
+    // All disabled yields zero across targets, low/high words, and 64-bit mask.
+    let cfg_off: StartupConfig = StartupConfig.default()
+    cfg_off.mcpt = McptToggleConfig.all_disabled()
+    st.apply_config(cfg_off)
+    let rep_off: StartupReport = st.report()
+    assert rep_off.mcpt_enabled_targets == 0u32
+    assert rep_off.mcpt_enabled_mask == 0u32
+    assert rep_off.mcpt_enabled_mask_hi == 0u32
+    assert rep_off.mcpt_enabled_mask_64() == 0u64
+}
