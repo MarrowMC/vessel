@@ -93,7 +93,7 @@ pub fn VesselState.apply_init(
     st.control = VesselControlConfig.from_vessel_config(st.config).normalized()
     st.report = VesselReport.empty()
     st.telemetry = VesselTelemetry.empty()
-    st.telemetry.active_modules_mask = st.control.active_modules_mask()
+    st.telemetry.active_modules_mask = st.control.active_modules_mask().to_u16()
     st.initialized = true
     st.mc_code = mc_code
     st.last_tick = tick
@@ -123,7 +123,7 @@ pub fn VesselState.apply_config_reload(
     st.loaded_mod_count = loaded_mod_count
     st.config = VesselConfig.default().normalized()
     st.control = VesselControlConfig.from_vessel_config(st.config).normalized()
-    st.telemetry.active_modules_mask = st.control.active_modules_mask()
+    st.telemetry.active_modules_mask = st.control.active_modules_mask().to_u16()
     st.reload_count = std.u64.saturating_add(st.reload_count, 1u64)
     st.control.enabled_count()
 }
@@ -136,7 +136,7 @@ pub fn VesselState.snapshot(st: VesselState) -> VesselV2Snapshot {
         last_tick: st.last_tick,
         loaded_mod_count: st.loaded_mod_count,
         enabled_modules: st.control.enabled_count(),
-        active_modules_mask: st.telemetry.active_modules_mask,
+        active_modules_mask: st.telemetry.active_modules_mask.to_u64(),
         reload_count: st.reload_count,
     }
 }
