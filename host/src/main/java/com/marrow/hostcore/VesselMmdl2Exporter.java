@@ -125,6 +125,8 @@ public final class VesselMmdl2Exporter {
     /** Exact quantized {@code u16} value representing {@code 1.0} ({@code 20480}). */
     public static final int QUANT_ONE = POS_BIAS + POS_SCALE;
 
+    /** Default vanilla plains water tint in ABGR8 byte order (fallback before biome export). */
+    private static final int DEFAULT_WATER_COLOR_ABGR8 = rgbToAbgr8(0x3F76E4);
     /** Default opaque white constant state tint in ABGR8 byte order. */
     public static final int DEFAULT_CONSTANT_TINT_ABGR8 = 0xFFFFFFFF;
 
@@ -2101,6 +2103,43 @@ public final class VesselMmdl2Exporter {
         return QuadEntry.of(verts, face, tintChannel, shade, spriteFlags);
     }
 
+    private static List<QuadEntry> buildFluidCubeQuads(
+        float[] uv,
+        float yTop,
+        int tintChannel,
+        boolean shade,
+        int spriteFlags
+    ) {
+        List<QuadEntry> out = new ArrayList<QuadEntry>(FACE_COUNT);
+        float u0 = uv[0];
+        float v0 = uv[1];
+        float u1 = uv[2];
+        float v1 = uv[3];
+        for (int face = 0; face < FACE_COUNT; face++) {
+            byte[] n = CUBE_FACE_NORMALS[face];
+            float[][] corners = CUBE_FACE_POS[face];
+            int[][] uvSel = CUBE_FACE_UV_SEL[face];
+            QuadVertex[] verts = new QuadVertex[VERTS_PER_QUAD];
+            for (int i = 0; i < VERTS_PER_QUAD; i++) {
+                float py = corners[i][1] > 0.5f ? yTop : 0.0f;
+                float u = uvSel[i][0] == 0 ? u0 : u1;
+                float v = uvSel[i][1] == 0 ? v0 : v1;
+                verts[i] = QuadVertex.ofQuantized(
+                    quantizePos(corners[i][0]),
+                    quantizePos(py),
+                    quantizePos(corners[i][2]),
+                    quantizeUv(u),
+                    quantizeUv(v),
+                    n[0],
+                    n[1],
+                    n[2]
+                );
+            }
+            out.add(QuadEntry.of(verts, face, tintChannel, shade, spriteFlags));
+        }
+        return out;
+    }
+
     /**
      * Computes the 6-bit mask of cardinal faces carrying cullable quads
      * ({@code 1 << q.cullFace()} for {@code q.cullFace() < 6}), matching
@@ -2996,6 +3035,9 @@ public final class VesselMmdl2Exporter {
         private final Object modelShaper;
         private final TintChannelResolver tintResolver;
         private final FastCubeResolver fastCubeResolver;
+        private final Object blockColors;
+        private final float[] waterStillUv;
+        private final float[] lavaStillUv;
         private final ModernHandles modern;
         private final LegacyHandles legacy;
         private final List<String> missingBindings;
@@ -3014,6 +3056,25 @@ public final class VesselMmdl2Exporter {
             ModernHandles modern,
             LegacyHandles legacy
         ) {
+            this(legacy17, diag, modernStates, legacyEntries, biomes, modelShaper,
+                tintResolver, fastCubeResolver, null, null, null, modern, legacy);
+        }
+
+        private ReflectiveModelExportSource(
+            boolean legacy17,
+            HostDiagRing diag,
+            List<?> modernStates,
+            List<LegacyBlockEntry> legacyEntries,
+            List<?> biomes,
+            Object modelShaper,
+            TintChannelResolver tintResolver,
+            FastCubeResolver fastCubeResolver,
+            Object blockColors,
+            float[] waterStillUv,
+            float[] lavaStillUv,
+            ModernHandles modern,
+            LegacyHandles legacy
+        ) {
             this.legacy17 = legacy17;
             this.diag = diag;
             this.modernStates = modernStates;
@@ -3022,6 +3083,9 @@ public final class VesselMmdl2Exporter {
             this.modelShaper = modelShaper;
             this.tintResolver = tintResolver != null ? tintResolver : TintChannelResolver.DEFAULT;
             this.fastCubeResolver = fastCubeResolver;
+            this.blockColors = blockColors;
+            this.waterStillUv = waterStillUv;
+            this.lavaStillUv = lavaStillUv;
             this.modern = modern;
             this.legacy = legacy;
             this.useModelSet26 = !legacy17
@@ -3136,6 +3200,18 @@ public final class VesselMmdl2Exporter {
             List<?> biomes,
             HostDiagRing diag
         ) {
+            return createIfReady(mcVersion, symbols, loader, modelManager, null, biomes, diag);
+        }
+
+        static ReflectiveModelExportSource createIfReady(
+            int mcVersion,
+            SymbolTable symbols,
+            ClassLoader loader,
+            Object modelManager,
+            Object blockColors,
+            List<?> biomes,
+            HostDiagRing diag
+        ) {
             Binder binder = new Binder(symbols, loader, MethodHandles.publicLookup(), diag);
             if (mcVersion == HostAbi.MC_1_7_10) {
                 LegacyHandles handles = LegacyHandles.bind(binder);
@@ -3186,18 +3262,140 @@ public final class VesselMmdl2Exporter {
             if (states == null || states.isEmpty()) {
                 return null;
             }
+            List<Object> biomeCopy = new ArrayList<Object>(biomes);
+            final boolean hasBiomes = !biomeCopy.isEmpty();
+            TintChannelResolver resolver = (handles.gRegBlock != null && handles.mRegGetKey != null
+                && handles.mStateGetBlock != null && (blockColors != null || hasBiomes))
+                ? buildModernTintResolver(binder, handles, hasBiomes)
+                : TintChannelResolver.DEFAULT;
+            float[] waterUv = resolveBlockAtlasSpriteUv(binder, handles, modelManager, "minecraft:block/water_still");
+            float[] lavaUv = resolveBlockAtlasSpriteUv(binder, handles, modelManager, "minecraft:block/lava_still");
             return new ReflectiveModelExportSource(
                 false,
                 diag,
                 states,
                 null,
-                new ArrayList<Object>(biomes),
+                biomeCopy,
                 shaper,
-                TintChannelResolver.DEFAULT,
+                resolver,
                 null,
+                blockColors,
+                waterUv,
+                lavaUv,
                 handles,
                 null
             );
+        }
+
+        private static String lookupBlockPath(Binder b, ModernHandles h, Object state) {
+            if (state == null || h.mStateGetBlock == null || h.gRegBlock == null || h.mRegGetKey == null) {
+                return null;
+            }
+            Object block = b.invokeSafe("BlockState.getBlock", h.mStateGetBlock, state);
+            if (block == null) {
+                return null;
+            }
+            Object reg = b.evalStatic("BuiltInRegistries.BLOCK", h.gRegBlock);
+            if (reg == null) {
+                return null;
+            }
+            Object key = b.invokeSafe("Registry.getKey", h.mRegGetKey, reg, block);
+            if (key == null) {
+                return null;
+            }
+            if (h.mRlGetPath != null) {
+                Object p = b.invokeSafe("ResourceLocation.getPath", h.mRlGetPath, key);
+                if (p instanceof String) {
+                    return (String) p;
+                }
+            }
+            String s = key.toString();
+            int colon = s.indexOf(':');
+            return colon >= 0 ? s.substring(colon + 1) : s;
+        }
+
+        private static TintChannelResolver buildModernTintResolver(
+            final Binder b,
+            final ModernHandles h,
+            final boolean hasBiomes
+        ) {
+            return new TintChannelResolver() {
+                @Override
+                public int resolve(int stateId, Object blockState, int tintIndex, boolean isFluid) {
+                    if (tintIndex < 0) {
+                        return TINT_NONE;
+                    }
+                    if (isFluid) {
+                        return hasBiomes ? TINT_WATER : TINT_CONSTANT;
+                    }
+                    String path = lookupBlockPath(b, h, blockState);
+                    if (path != null) {
+                        if ("grass_block".equals(path) || "short_grass".equals(path)
+                            || "tall_grass".equals(path) || "fern".equals(path)
+                            || "large_fern".equals(path) || "potted_fern".equals(path)
+                            || "sugar_cane".equals(path) || "pink_petals".equals(path)
+                            || "bush".equals(path) || "short_dry_grass".equals(path)
+                            || "tall_dry_grass".equals(path) || "leaf_litter".equals(path)
+                            || "wildflowers".equals(path)) {
+                            return hasBiomes ? TINT_GRASS : TINT_CONSTANT;
+                        }
+                        if ("oak_leaves".equals(path) || "jungle_leaves".equals(path)
+                            || "acacia_leaves".equals(path) || "dark_oak_leaves".equals(path)
+                            || "mangrove_leaves".equals(path) || "vine".equals(path)) {
+                            return hasBiomes ? TINT_FOLIAGE : TINT_CONSTANT;
+                        }
+                        if ("water".equals(path) || "flowing_water".equals(path)
+                            || "bubble_column".equals(path) || "water_cauldron".equals(path)) {
+                            return hasBiomes ? TINT_WATER : TINT_CONSTANT;
+                        }
+                    }
+                    return TINT_CONSTANT;
+                }
+            };
+        }
+
+        private static float[] resolveBlockAtlasSpriteUv(
+            Binder b,
+            ModernHandles h,
+            Object modelManager,
+            String spriteRl
+        ) {
+            if (modelManager == null || h.mModelManagerGetAtlas == null || h.gAtlasLocationBlocks == null
+                || h.mAtlasGetSprite == null || h.mRlTryParse == null
+                || h.mSpriteGetU0 == null || h.mSpriteGetV0 == null
+                || h.mSpriteGetU1 == null || h.mSpriteGetV1 == null) {
+                return null;
+            }
+            Object atlasLoc = b.evalStatic("TextureAtlas.LOCATION_BLOCKS", h.gAtlasLocationBlocks);
+            Object spLoc = b.invokeSafe("ResourceLocation.tryParse", h.mRlTryParse, spriteRl);
+            if (atlasLoc == null || spLoc == null) {
+                return null;
+            }
+            Object atlas = b.invokeSafe("ModelManager.getAtlas", h.mModelManagerGetAtlas, modelManager, atlasLoc);
+            if (atlas == null) {
+                return null;
+            }
+            Object sprite = b.invokeSafe("TextureAtlas.getSprite", h.mAtlasGetSprite, atlas, spLoc);
+            if (sprite == null) {
+                return null;
+            }
+            Object u0 = b.invokeSafe("TextureAtlasSprite.getU0", h.mSpriteGetU0, sprite);
+            Object v0 = b.invokeSafe("TextureAtlasSprite.getV0", h.mSpriteGetV0, sprite);
+            Object u1 = b.invokeSafe("TextureAtlasSprite.getU1", h.mSpriteGetU1, sprite);
+            Object v1 = b.invokeSafe("TextureAtlasSprite.getV1", h.mSpriteGetV1, sprite);
+            if (!(u0 instanceof Number) || !(v0 instanceof Number)
+                || !(u1 instanceof Number) || !(v1 instanceof Number)) {
+                return null;
+            }
+            float fu0 = ((Number) u0).floatValue();
+            float fv0 = ((Number) v0).floatValue();
+            float fu1 = ((Number) u1).floatValue();
+            float fv1 = ((Number) v1).floatValue();
+            if (!Float.isFinite(fu0) || !Float.isFinite(fv0) || !Float.isFinite(fu1) || !Float.isFinite(fv1)
+                || (fu0 == fu1 && fv0 == fv1)) {
+                return null;
+            }
+            return new float[] { fu0, fv0, fu1, fv1 };
         }
 
         private static Object resolveModernModelShaper(
@@ -3471,6 +3669,21 @@ public final class VesselMmdl2Exporter {
                 flags |= STATE_FLAG_RANDOM_VARIANT;
             }
             if (variants.isEmpty()) {
+                if (isFluid && (waterStillUv != null || lavaStillUv != null)) {
+                    String fpath = resolveStateBlockPath(state);
+                    if ("water".equals(fpath) && waterStillUv != null) {
+                        int wt = !biomes.isEmpty() ? TINT_WATER : TINT_CONSTANT;
+                        List<QuadEntry> fq = buildFluidCubeQuads(waterStillUv, 0.875f, wt, true, SPRITE_FLAG_ANIMATED);
+                        return StateSpec.of(PASS_TRANSLUCENT, flags, NO_FAST_CUBE, DEFAULT_WATER_COLOR_ABGR8,
+                            Collections.singletonList(VariantSpec.of(1, CULL_MASK_ALL, fq)));
+                    }
+                    if ("lava".equals(fpath) && lavaStillUv != null) {
+                        List<QuadEntry> fq = buildFluidCubeQuads(lavaStillUv, 0.875f, TINT_NONE, false,
+                            SPRITE_FLAG_EMISSIVE | SPRITE_FLAG_ANIMATED);
+                        return StateSpec.of(PASS_SOLID, flags, NO_FAST_CUBE, DEFAULT_CONSTANT_TINT_ABGR8,
+                            Collections.singletonList(VariantSpec.of(1, CULL_MASK_ALL, fq)));
+                    }
+                }
                 return StateSpec.of(renderPass, flags, NO_FAST_CUBE, Collections.<VariantSpec>emptyList());
             }
             if (canOcclude && renderPass == PASS_SOLID && !isFluid) {
@@ -3498,7 +3711,57 @@ public final class VesselMmdl2Exporter {
             int fastCubeId = fastCubeResolver != null
                 ? fastCubeResolver.resolve(stateId, state, renderPass, flags, variants)
                 : NO_FAST_CUBE;
-            return StateSpec.of(renderPass, flags, fastCubeId, variants);
+            int constantTint = DEFAULT_CONSTANT_TINT_ABGR8;
+            if (blockColors != null && modern.mBlockColorsGetColor != null && hasAnyTintedQuad(variants)) {
+                Object cr = invoke("BlockColors.getColor", modern.mBlockColorsGetColor,
+                    blockColors, state, null, null, Integer.valueOf(0));
+                if (cr instanceof Number) {
+                    int rgb = ((Number) cr).intValue();
+                    if (rgb != -1) {
+                        constantTint = rgbToAbgr8(rgb);
+                    }
+                }
+            }
+            return StateSpec.of(renderPass, flags, fastCubeId, constantTint, variants);
+        }
+
+        private String resolveStateBlockPath(Object state) {
+            if (state == null || modern.mStateGetBlock == null || modern.gRegBlock == null || modern.mRegGetKey == null) {
+                return null;
+            }
+            Object block = invoke("BlockState.getBlock", modern.mStateGetBlock, state);
+            if (block == null) {
+                return null;
+            }
+            Object reg = modern.cachedBlockRegistry;
+            if (reg == null) {
+                return null;
+            }
+            Object key = invoke("Registry.getKey", modern.mRegGetKey, reg, block);
+            if (key == null) {
+                return null;
+            }
+            if (modern.mRlGetPath != null) {
+                Object p = invoke("ResourceLocation.getPath", modern.mRlGetPath, key);
+                if (p instanceof String) {
+                    return (String) p;
+                }
+            }
+            String s = key.toString();
+            int colon = s.indexOf(':');
+            return colon >= 0 ? s.substring(colon + 1) : s;
+        }
+
+        private static boolean hasAnyTintedQuad(List<VariantSpec> variants) {
+            for (int i = 0; i < variants.size(); i++) {
+                List<QuadEntry> qs = variants.get(i).quads();
+                for (int j = 0; j < qs.size(); j++) {
+                    if (qs.get(j).tintChannel() != TINT_NONE) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         private List<VariantSpec> collectModernVariants(
@@ -5086,6 +5349,19 @@ public final class VesselMmdl2Exporter {
             final MethodHandle mBiomeWaterColor;
             final MethodHandle mBiomeSpecialEffects;
             final MethodHandle mEffectsWaterColor;
+            final MethodHandle mBlockColorsGetColor;
+            final MethodHandle gRegBlock;
+            final Object cachedBlockRegistry;
+            final MethodHandle mRegGetKey;
+            final MethodHandle mRlGetPath;
+            final MethodHandle mRlTryParse;
+            final MethodHandle gAtlasLocationBlocks;
+            final MethodHandle mModelManagerGetAtlas;
+            final MethodHandle mAtlasGetSprite;
+            final MethodHandle mSpriteGetU0;
+            final MethodHandle mSpriteGetV0;
+            final MethodHandle mSpriteGetU1;
+            final MethodHandle mSpriteGetV1;
 
             private ModernHandles(Binder b) {
                 MethodHandle mFrom3d = b.bindMethod(CLS_DIRECTION, "from3DDataValue",
@@ -5256,6 +5532,24 @@ public final class VesselMmdl2Exporter {
                 this.mBiomeSpecialEffects = b.bindMethod(CLS_BIOME, "getSpecialEffects",
                     "()L" + CLS_BIOME_EFFECTS + ";", false);
                 this.mEffectsWaterColor = b.bindMethod(CLS_BIOME_EFFECTS, "getWaterColor", "()I", false);
+                this.mBlockColorsGetColor = b.bindMethod("net/minecraft/client/color/block/BlockColors", "getColor",
+                    "(L" + CLS_BLOCK_STATE + ";Lnet/minecraft/world/level/BlockAndTintGetter;Lnet/minecraft/core/BlockPos;I)I", false);
+                this.gRegBlock = b.bindFieldGetter("net/minecraft/core/registries/BuiltInRegistries", "BLOCK", true);
+                this.cachedBlockRegistry = b.evalStatic("BuiltInRegistries.BLOCK", this.gRegBlock);
+                this.mRegGetKey = b.bindMethod("net/minecraft/core/Registry", "getKey",
+                    "(Ljava/lang/Object;)Lnet/minecraft/resources/ResourceLocation;", false);
+                this.mRlGetPath = b.bindMethod("net/minecraft/resources/ResourceLocation", "getPath", "()Ljava/lang/String;", false);
+                this.mRlTryParse = b.bindMethod("net/minecraft/resources/ResourceLocation", "tryParse",
+                    "(Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", true);
+                this.gAtlasLocationBlocks = b.bindFieldGetter("net/minecraft/client/renderer/texture/TextureAtlas", "LOCATION_BLOCKS", true);
+                this.mModelManagerGetAtlas = b.bindMethod(CLS_MODEL_MANAGER, "getAtlas",
+                    "(Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/client/renderer/texture/TextureAtlas;", false);
+                this.mAtlasGetSprite = b.bindMethod("net/minecraft/client/renderer/texture/TextureAtlas", "getSprite",
+                    "(Lnet/minecraft/resources/ResourceLocation;)L" + CLS_SPRITE + ";", false);
+                this.mSpriteGetU0 = b.bindMethod(CLS_SPRITE, "getU0", "()F", false);
+                this.mSpriteGetV0 = b.bindMethod(CLS_SPRITE, "getV0", "()F", false);
+                this.mSpriteGetU1 = b.bindMethod(CLS_SPRITE, "getU1", "()F", false);
+                this.mSpriteGetV1 = b.bindMethod(CLS_SPRITE, "getV1", "()F", false);
             }
 
             boolean hasRecordQuadBindings26() {

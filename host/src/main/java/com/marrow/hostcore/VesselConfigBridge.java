@@ -110,6 +110,8 @@ public final class VesselConfigBridge {
     public static final String KEY_BENCHMARK_MODE = "vessel.benchmark_mode";
     /** Multi-draw-indirect terrain engine toggle key. */
     public static final String KEY_MDI_TERRAIN = "vessel.mdi_terrain";
+    /** Shaded MDI terrain toggle key (when active shader packs use TV20 geometry). */
+    public static final String KEY_SHADED_MDI = "vessel.shaded_mdi";
     /** Server-side acceleration engine toggle key. */
     public static final String KEY_SERVER_ACCEL = "vessel.server_accel";
     /** One-shot action key calling {@link VesselPatchHooks#resetCounters()} when truthy. */
@@ -128,6 +130,7 @@ public final class VesselConfigBridge {
         private final int featureMask;
         private final boolean benchmarkMode;
         private final boolean mdiTerrain;
+        private final boolean shadedMdi;
         private final boolean serverAccel;
         private final String profile;
         final long directGateVersion;
@@ -137,6 +140,7 @@ public final class VesselConfigBridge {
             int featureMask,
             boolean benchmarkMode,
             boolean mdiTerrain,
+            boolean shadedMdi,
             boolean serverAccel,
             long directGateVersion
         ) {
@@ -144,6 +148,7 @@ public final class VesselConfigBridge {
             this.featureMask = featureMask & VesselPatchHooks.MASK_ALL;
             this.benchmarkMode = benchmarkMode;
             this.mdiTerrain = mdiTerrain;
+            this.shadedMdi = shadedMdi;
             this.serverAccel = serverAccel;
             this.profile = resolveProfile(enabled, this.featureMask, mdiTerrain);
             this.directGateVersion = directGateVersion;
@@ -157,6 +162,8 @@ public final class VesselConfigBridge {
         public boolean benchmarkMode() { return benchmarkMode; }
         /** Returns {@code true} when MDI terrain is enabled. */
         public boolean mdiTerrain() { return mdiTerrain; }
+        /** Returns {@code true} when shaded MDI terrain is enabled (defaults to {@code true}). */
+        public boolean shadedMdi() { return shadedMdi; }
         /** Returns {@code true} when server-side acceleration is enabled. */
         public boolean serverAccel() { return serverAccel; }
         /** Returns the canonical profile name matching this snapshot. */
@@ -168,6 +175,7 @@ public final class VesselConfigBridge {
         int featureMask;
         boolean benchmarkMode;
         boolean mdiTerrain;
+        boolean shadedMdi;
         boolean serverAccel;
         long directGateVersion;
         boolean gateDirty;
@@ -180,6 +188,7 @@ public final class VesselConfigBridge {
             this.featureMask = base.featureMask;
             this.benchmarkMode = base.benchmarkMode;
             this.mdiTerrain = base.mdiTerrain;
+            this.shadedMdi = base.shadedMdi;
             this.serverAccel = base.serverAccel;
             this.directGateVersion = base.directGateVersion;
         }
@@ -205,6 +214,7 @@ public final class VesselConfigBridge {
             gate.featureMask,
             false,
             false,
+            true,
             false,
             gate.directGateVersion
         );
@@ -342,6 +352,11 @@ public final class VesselConfigBridge {
         return settings.mdiTerrain;
     }
 
+    /** Returns {@code true} when shaded MDI terrain rendering is enabled. */
+    public static boolean isShadedMdiEnabled() {
+        return settings.shadedMdi;
+    }
+
     /** Returns {@code true} when the server-side acceleration engine flag is enabled. */
     public static boolean isServerAccelEnabled() {
         return settings.serverAccel;
@@ -380,6 +395,7 @@ public final class VesselConfigBridge {
                 gate.featureMask,
                 locked.benchmarkMode,
                 locked.mdiTerrain,
+                locked.shadedMdi,
                 locked.serverAccel,
                 gate.directGateVersion
             );
@@ -416,6 +432,7 @@ public final class VesselConfigBridge {
             draft.featureMask,
             draft.benchmarkMode,
             draft.mdiTerrain,
+            draft.shadedMdi,
             draft.serverAccel,
             directVer
         );
@@ -626,6 +643,14 @@ public final class VesselConfigBridge {
                 draft.mdiTerrain = parsed == BOOL_TRUE;
                 return accept();
             }
+            case KEY_SHADED_MDI: {
+                int parsed = parseBoolean(trimmed);
+                if (parsed == BOOL_INVALID) {
+                    return reject();
+                }
+                draft.shadedMdi = parsed == BOOL_TRUE;
+                return accept();
+            }
             case KEY_SERVER_ACCEL: {
                 int parsed = parseBoolean(trimmed);
                 if (parsed == BOOL_INVALID) {
@@ -811,6 +836,7 @@ public final class VesselConfigBridge {
             case KEY_FRAME_PACER:
             case KEY_BENCHMARK_MODE:
             case KEY_MDI_TERRAIN:
+            case KEY_SHADED_MDI:
             case KEY_SERVER_ACCEL:
                 return 2;
             case KEY_ENABLED:
