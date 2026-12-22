@@ -1,0 +1,1586 @@
+package com.marrow.hostcore;
+
+import com.marrow.hostcore.VesselLightEngine.DataLayerAdapter;
+import com.marrow.hostcore.VesselLightEngine.LightStats;
+import com.marrow.hostcore.VesselLightEngine.SectionLightStore;
+import com.marrow.hostcore.VesselSimAccel.CompactSineLUT;
+import com.marrow.hostcore.VesselSimAccel.EntitySectionMap;
+import com.marrow.hostcore.VesselSimAccel.FastTickQueue;
+import com.marrow.hostcore.VesselSimAccel.PropertyPairCache;
+import com.marrow.hostcore.VesselSimAccel.SectionTickFilter;
+import com.marrow.hostcore.VesselSimAccel.TickEntry;
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.PriorityQueue;
+import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Pure Java 8 verification suite for {@link VesselLightEngine} and {@link VesselSimAccel}.
+ */
+public final class VesselLightSimTest {
+    private static int passed;
+    private static int failed;
+
+    private VesselLightSimTest() {}
+
+    /** Fake Minecraft 1.7.10 {@code NibbleArray} used to test {@link DataLayerAdapter} binding. */
+    public static final class FakeNibbleArray {
+        public final byte[] data;
+
+        public FakeNibbleArray() {
+            this.data = new byte[VesselLightEngine.NIBBLE_ARRAY_BYTES];
+        }
+    }
+
+    /** Fake Minecraft 1.14+ {@code DataLayer} used to test {@link DataLayerAdapter} binding. */
+    public static final class FakeDataLayer {
+        protected byte[] data;
+        private int defaultValue;
+
+        public FakeDataLayer(int defaultValue) {
+            this.defaultValue = defaultValue & 0xF;
+            this.data = null;
+        }
+
+        public boolean isEmpty() {
+            return data == null && defaultValue == 0;
+        }
+
+        public boolean isDefinitelyHomogenous() {
+            return data == null;
+        }
+
+        public byte[] getData() {
+            if (data == null) {
+                data = new byte[VesselLightEngine.NIBBLE_ARRAY_BYTES];
+                if (defaultValue != 0) {
+                    VesselLightEngine.fillNibble(data, defaultValue);
+                }
+            }
+            return data;
+        }
+
+        public void fill(int level) {
+            this.defaultValue = level & 0xF;
+            this.data = null;
+        }
+
+        public int get(int x, int y, int z) {
+            if (data == null) {
+                return defaultValue;
+            }
+            return VesselLightEngine.getNibble(data, x, y, z);
+        }
+
+        public void set(int x, int y, int z, int level) {
+            VesselLightEngine.setNibble(getData(), x, y, z, level);
+        }
+    }
+
+    /** Compact in-memory {@link SectionLightStore} supporting arbitrary loaded chunks and uniform layers. */
+    private static final class TestLightStore implements SectionLightStore {
+        private final Set<Long> loadedChunks = new HashSet<Long>();
+        private final Map<Long, byte[]> blockArrays = new HashMap<Long, byte[]>();
+        private final Map<Long, Integer> blockUniform = new HashMap<Long, Integer>();
+        private final Map<Long, byte[]> skyArrays = new HashMap<Long, byte[]>();
+        private final Map<Long, Integer> skyUniform = new HashMap<Long, Integer>();
+        private final Map<Long, Integer> emissions = new HashMap<Long, Integer>();
+        private final Map<Long, Integer> opacities = new HashMap<Long, Integer>();
+        private final Map<Long, Integer> occlusions = new HashMap<Long, Integer>();
+        private final Map<Long, Integer> nonEmptyCounts = new HashMap<Long, Integer>();
+        private final int minSecY;
+        private final int maxSecY;
+        private final boolean provideHeightmaps;
+        private final Map<Long, int[]> heightmaps = new HashMap<Long, int[]>();
+        int dirtyCallbacks;
+        int skyAllocations;
+        int blockAllocations;
+
+        TestLightStore(int minSecY, int maxSecY) {
+            this(minSecY, maxSecY, false);
+        }
+
+        TestLightStore(int minSecY, int maxSecY, boolean provideHeightmaps) {
+            this.minSecY = minSecY;
+            this.maxSecY = maxSecY;
+            this.provideHeightmaps = provideHeightmaps;
+        }
+
+        void loadChunk(int cx, int cz) {
+            loadedChunks.add(chunkKey(cx, cz));
+        }
+
+        boolean isLoaded(int sx, int sy, int sz) {
+            return sy >= minSecY && sy <= maxSecY && loadedChunks.contains(chunkKey(sx, sz));
+        }
+
+        void setBlock(int x, int y, int z, int emission, int opacity, int occlusion) {
+            long bk = VesselSimAccel.packBlockPos(x, y, z);
+            boolean wasNonEmpty = emissions.containsKey(bk) || opacities.containsKey(bk) || occlusions.containsKey(bk);
+            if (emission > 0) {
+                emissions.put(bk, Integer.valueOf(emission));
+            } else {
+                emissions.remove(bk);
+            }
+            if (opacity > 0) {
+                opacities.put(bk, Integer.valueOf(opacity));
+            } else {
+                opacities.remove(bk);
+            }
+            if (occlusion != 0) {
+                occlusions.put(bk, Integer.valueOf(occlusion));
+            } else {
+                occlusions.remove(bk);
+            }
+            boolean isNonEmpty = emission > 0 || opacity > 0 || occlusion != 0;
+            if (wasNonEmpty != isNonEmpty) {
+                long sk = VesselSimAccel.packSectionKey(x >> 4, y >> 4, z >> 4);
+                int cur = nonEmptyCounts.getOrDefault(sk, Integer.valueOf(0)).intValue();
+                int next = isNonEmpty ? cur + 1 : cur - 1;
+                if (next <= 0) {
+                    nonEmptyCounts.remove(sk);
+                } else {
+                    nonEmptyCounts.put(sk, Integer.valueOf(next));
+                }
+            }
+        }
+
+        int getBlockLight(int x, int y, int z) {
+            return readLight(false, x, y, z);
+        }
+
+        int getSkyLight(int x, int y, int z) {
+            return readLight(true, x, y, z);
+        }
+
+        private int readLight(boolean isSky, int x, int y, int z) {
+            long sk = VesselSimAccel.packSectionKey(x >> 4, y >> 4, z >> 4);
+            Map<Long, byte[]> arrays = isSky ? skyArrays : blockArrays;
+            byte[] arr = arrays.get(sk);
+            if (arr != null) {
+                return VesselLightEngine.getNibble(arr, x & 15, y & 15, z & 15);
+            }
+            Map<Long, Integer> uni = isSky ? skyUniform : blockUniform;
+            Integer u = uni.get(sk);
+            return u != null ? u.intValue() : 0;
+        }
+
+        @Override
+        public byte[] getLightArray(boolean isSky, int sx, int sy, int sz) {
+            if (!isLoaded(sx, sy, sz)) {
+                return null;
+            }
+            return (isSky ? skyArrays : blockArrays).get(VesselSimAccel.packSectionKey(sx, sy, sz));
+        }
+
+        @Override
+        public int getUniformLight(boolean isSky, int sx, int sy, int sz) {
+            if (!isLoaded(sx, sy, sz)) {
+                return -1;
+            }
+            Integer u = (isSky ? skyUniform : blockUniform).get(VesselSimAccel.packSectionKey(sx, sy, sz));
+            return u != null ? u.intValue() : 0;
+        }
+
+        @Override
+        public byte[] getOrCreateLightArray(boolean isSky, int sx, int sy, int sz, int fillLevel) {
+            if (!isLoaded(sx, sy, sz)) {
+                return null;
+            }
+            long sk = VesselSimAccel.packSectionKey(sx, sy, sz);
+            Map<Long, byte[]> arrays = isSky ? skyArrays : blockArrays;
+            byte[] existing = arrays.get(sk);
+            if (existing != null) {
+                return existing;
+            }
+            byte[] fresh = new byte[VesselLightEngine.NIBBLE_ARRAY_BYTES];
+            if (fillLevel != 0) {
+                VesselLightEngine.fillNibble(fresh, fillLevel);
+            }
+            arrays.put(sk, fresh);
+            (isSky ? skyUniform : blockUniform).remove(sk);
+            if (isSky) {
+                skyAllocations++;
+            } else {
+                blockAllocations++;
+            }
+            return fresh;
+        }
+
+        @Override
+        public void setUniformLight(boolean isSky, int sx, int sy, int sz, int level) {
+            if (!isLoaded(sx, sy, sz)) {
+                return;
+            }
+            long sk = VesselSimAccel.packSectionKey(sx, sy, sz);
+            (isSky ? skyArrays : blockArrays).remove(sk);
+            (isSky ? skyUniform : blockUniform).put(sk, Integer.valueOf(level & 0xF));
+        }
+
+        @Override
+        public boolean isSectionEmpty(int sx, int sy, int sz) {
+            return !nonEmptyCounts.containsKey(VesselSimAccel.packSectionKey(sx, sy, sz));
+        }
+
+        @Override
+        public int getBlockEmission(int wx, int wy, int wz) {
+            Integer v = emissions.get(VesselSimAccel.packBlockPos(wx, wy, wz));
+            return v != null ? v.intValue() : 0;
+        }
+
+        @Override
+        public int getBlockOpacity(int wx, int wy, int wz) {
+            Integer v = opacities.get(VesselSimAccel.packBlockPos(wx, wy, wz));
+            return v != null ? v.intValue() : 0;
+        }
+
+        @Override
+        public int getOcclusionMask(int wx, int wy, int wz) {
+            Integer v = occlusions.get(VesselSimAccel.packBlockPos(wx, wy, wz));
+            return v != null ? v.intValue() : VesselLightEngine.OCCLUDE_NONE;
+        }
+
+        @Override
+        public int[] getHeightmap(int cx, int cz) {
+            if (!provideHeightmaps) {
+                return null;
+            }
+            long ck = chunkKey(cx, cz);
+            int[] hm = heightmaps.get(ck);
+            if (hm == null) {
+                hm = new int[VesselLightEngine.COLUMN_AREA];
+                heightmaps.put(ck, hm);
+            }
+            return hm;
+        }
+
+        @Override
+        public void markSectionDirty(boolean isSky, int sx, int sy, int sz) {
+            dirtyCallbacks++;
+        }
+
+        private static long chunkKey(int cx, int cz) {
+            return (((long) cx) << 32) | ((long) cz & 0xFFFFFFFFL);
+        }
+    }
+
+    /** Entry point; exits 0 when all checks pass, 1 otherwise. */
+    public static void main(String[] args) throws Exception {
+        testNibbleAndQueuePacking();
+        testVersionBoundsAndLifecycle();
+        testBlockLightSingleTorchAndBreak();
+        testBlockLightOverlappingTorchesAndDimEmitter();
+        testBlockLightGlowstoneAndDowngrade();
+        testBlockLightOpaqueWallAndOpacity();
+        testBlockLightDirectionalSlabOcclusion();
+        testBlockLightCrossSectionAndCrossChunk();
+        testDataLayerAdapterBinding();
+        testSkyLightOpenSkyUniformSkip();
+        testSkyLightRoofPenumbraHoleAndPlug();
+        testSkyLightLeavesSlabAndCrossChunk();
+        testSkyLightExternalHeightmapAndLazyInference();
+        testLightThroughputSanity();
+        testCollideAxisCubeAndBroadphase();
+        testFastTickQueueOrderDedupAndStress();
+        testCompactSineLutParity();
+        testSectionTickFilter();
+        testPropertyPairCacheAndConcurrency();
+        testEntitySectionMapAndConcurrency();
+
+        System.out.println("[VesselLightSimTest] passed=" + passed + " failed=" + failed);
+        if (failed > 0) {
+            System.exit(1);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Block light & adapter tests
+    // -------------------------------------------------------------------------
+
+    private static void testNibbleAndQueuePacking() {
+        byte[] arr = new byte[VesselLightEngine.NIBBLE_ARRAY_BYTES];
+        int mismatches = 0;
+        for (int y = 0; y < 16; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    int idx = (y << 8) | (z << 4) | x;
+                    if (VesselLightEngine.nibbleIndex(x, y, z) != idx) {
+                        mismatches++;
+                    }
+                    int val = (x * 3 + y * 5 + z * 7) & 0xF;
+                    VesselLightEngine.setNibble(arr, x, y, z, val);
+                }
+            }
+        }
+        checkEq(0, mismatches, "nibbleIndex matches vanilla (y<<8)|(z<<4)|x");
+        for (int y = 0; y < 16; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    int idx = (y << 8) | (z << 4) | x;
+                    int expected = (x * 3 + y * 5 + z * 7) & 0xF;
+                    int raw = arr[idx >>> 1] & 0xFF;
+                    int vanilla = (idx & 1) == 0 ? (raw & 0x0F) : (raw >>> 4);
+                    if (VesselLightEngine.getNibble(arr, x, y, z) != expected || vanilla != expected) {
+                        mismatches++;
+                    }
+                }
+            }
+        }
+        checkEq(0, mismatches, "nibble 4096 round-trip matches vanilla packing");
+
+        VesselLightEngine.fillNibble(arr, 11);
+        checkEq(11, VesselLightEngine.uniformValue(arr), "uniformValue detects all-11");
+        VesselLightEngine.setNibble(arr, 2049, 4);
+        checkEq(-1, VesselLightEngine.uniformValue(arr), "uniformValue detects mixed");
+
+        int localIdx = VesselLightEngine.packLocalIndex(47, 415, 33);
+        long packed = VesselLightEngine.packQueueEntry(localIdx, 14, 13, 0x2B);
+        checkEq(localIdx, VesselLightEngine.unpackLocalIndex(packed), "queue unpackLocalIndex");
+        checkEq(14, VesselLightEngine.unpackOldLevel(packed), "queue unpackOldLevel");
+        checkEq(13, VesselLightEngine.unpackPropagatedLevel(packed), "queue unpackPropagatedLevel");
+        checkEq(0x2B, VesselLightEngine.unpackDirectionMask(packed), "queue unpackDirectionMask");
+        checkEq(VesselLightEngine.DIR_UP, VesselLightEngine.oppositeDirection(VesselLightEngine.DIR_DOWN), "opp down");
+        checkEq(VesselLightEngine.DIR_WEST, VesselLightEngine.oppositeDirection(VesselLightEngine.DIR_EAST), "opp east");
+    }
+
+    private static void testVersionBoundsAndLifecycle() {
+        VesselLightEngine e17 = VesselLightEngine.forVersion(VesselLightEngine.MC_1_7_10);
+        checkEq(0, e17.minWorldSectionY(), "1.7.10 minWorldSectionY");
+        checkEq(15, e17.maxWorldSectionY(), "1.7.10 maxWorldSectionY");
+        checkEq(-1, e17.minLightSectionY(), "1.7.10 minLightSectionY");
+        checkEq(16, e17.maxLightSectionY(), "1.7.10 maxLightSectionY");
+        checkEq(18, e17.totalLightSections(), "1.7.10 totalLightSections");
+
+        VesselLightEngine e21 = VesselLightEngine.forVersion(VesselLightEngine.MC_1_21_1);
+        checkEq(-4, e21.minWorldSectionY(), "1.21.1 minWorldSectionY");
+        checkEq(19, e21.maxWorldSectionY(), "1.21.1 maxWorldSectionY");
+        checkEq(-5, e21.minLightSectionY(), "1.21.1 minLightSectionY");
+        checkEq(20, e21.maxLightSectionY(), "1.21.1 maxLightSectionY");
+        checkEq(26, e21.totalLightSections(), "1.21.1 totalLightSections");
+
+        VesselLightEngine e26 = VesselLightEngine.forVersion(VesselLightEngine.MC_26_1_2);
+        checkEq(-4, e26.minWorldSectionY(), "26.1.2 minWorldSectionY");
+        checkEq(19, e26.maxWorldSectionY(), "26.1.2 maxWorldSectionY");
+
+        TestLightStore store = new TestLightStore(-1, 16);
+        store.loadChunk(0, 0);
+        e17.initSkyLightColumn(store, 0, 0);
+        checkEq(1, e17.cachedHeightmapCount(), "heightmap cached after initSkyLightColumn");
+        e17.onChunkUnload(0, 0);
+        checkEq(0, e17.cachedHeightmapCount(), "heightmap evicted on onChunkUnload");
+
+        e17.initSkyLightColumn(store, 0, 0);
+        e17.onWorldUnload();
+        checkEq(0, e17.cachedHeightmapCount(), "heightmaps cleared on onWorldUnload");
+        check(
+            e17.cachedQueueCapacity() <= VesselLightEngine.MAX_RETAINED_QUEUE_CAPACITY * 2,
+            "queues bounded after onWorldUnload");
+
+        e17.onShutdown();
+        checkEq(0, e17.cachedQueueCapacity(), "queues released to 0 on onShutdown");
+        checkEq(0, e17.cachedHeightmapCount(), "heightmaps released on onShutdown");
+
+        // Reusable after onShutdown.
+        store.setBlock(8, 8, 8, 14, 0, 0);
+        e17.updateBlockLight(store, 8, 8, 8);
+        checkEq(14, store.getBlockLight(8, 8, 8), "engine reusable after onShutdown");
+        checkEq(13, store.getBlockLight(9, 8, 8), "engine propagates after onShutdown");
+    }
+
+    private static void testBlockLightSingleTorchAndBreak() {
+        VesselLightEngine engine = new VesselLightEngine(0, 0);
+        TestLightStore store = new TestLightStore(0, 0);
+        store.loadChunk(0, 0);
+
+        store.setBlock(8, 8, 8, 14, 0, 0);
+        engine.updateBlockLight(store, 8, 8, 8);
+
+        int bad = 0;
+        for (int y = 0; y < 16; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    int dist = Math.abs(x - 8) + Math.abs(y - 8) + Math.abs(z - 8);
+                    int expected = Math.max(0, 14 - dist);
+                    int actual = store.getBlockLight(x, y, z);
+                    if (actual != expected) {
+                        bad++;
+                    }
+                }
+            }
+        }
+        checkEq(0, bad, "single torch (8,8,8)=14 matches exact Manhattan field across all 4096 voxels");
+
+        // Break torch -> all 4096 voxels return to 0.
+        store.setBlock(8, 8, 8, 0, 0, 0);
+        engine.updateBlockLight(store, 8, 8, 8);
+        int nonZero = 0;
+        for (int y = 0; y < 16; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    if (store.getBlockLight(x, y, z) != 0) {
+                        nonZero++;
+                    }
+                }
+            }
+        }
+        checkEq(0, nonZero, "breaking torch returns all 4096 voxels to 0");
+
+        LightStats stats = engine.stats();
+        checkEq(2L, stats.blockUpdates(), "2 block updates counted");
+        checkEq(0L, stats.skyUpdates(), "0 sky updates counted");
+        check(stats.nodesVisited() > 0L, "nodesVisited > 0");
+        checkEq(2L, stats.sectionsTouched(), "2 sectionsTouched (place + break)");
+    }
+
+    private static void testBlockLightOverlappingTorchesAndDimEmitter() {
+        VesselLightEngine engine = new VesselLightEngine(0, 0);
+        TestLightStore store = new TestLightStore(0, 0);
+        store.loadChunk(0, 0);
+
+        store.setBlock(6, 8, 8, 14, 0, 0);
+        engine.updateBlockLight(store, 6, 8, 8);
+        store.setBlock(10, 8, 8, 14, 0, 0);
+        engine.updateBlockLight(store, 10, 8, 8);
+
+        // Verify combined field first.
+        int badCombined = 0;
+        for (int y = 0; y < 16; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    int d1 = Math.abs(x - 6) + Math.abs(y - 8) + Math.abs(z - 8);
+                    int d2 = Math.abs(x - 10) + Math.abs(y - 8) + Math.abs(z - 8);
+                    int expected = Math.max(0, Math.max(14 - d1, 14 - d2));
+                    if (store.getBlockLight(x, y, z) != expected) {
+                        badCombined++;
+                    }
+                }
+            }
+        }
+        checkEq(0, badCombined, "two overlapping torches combine cleanly across all 4096 voxels");
+
+        // Break first torch -> second's exact light field restored with 0 dark spots.
+        store.setBlock(6, 8, 8, 0, 0, 0);
+        engine.updateBlockLight(store, 6, 8, 8);
+        int badAfter = 0;
+        for (int y = 0; y < 16; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    int d2 = Math.abs(x - 10) + Math.abs(y - 8) + Math.abs(z - 8);
+                    int expected = Math.max(0, 14 - d2);
+                    if (store.getBlockLight(x, y, z) != expected) {
+                        badAfter++;
+                    }
+                }
+            }
+        }
+        checkEq(0, badAfter, "breaking first overlapping torch leaves 0 dark spots across all 4096 voxels");
+
+        // Test dim emitter (emission=5) submerged in bright torch's field (14 - 4 = 10 at (10,8,8)).
+        store.setBlock(10, 8, 8, 5, 0, 0);
+        engine.updateBlockLight(store, 10, 8, 8);
+        store.setBlock(6, 8, 8, 14, 0, 0);
+        engine.updateBlockLight(store, 6, 8, 8);
+        checkEq(10, store.getBlockLight(10, 8, 8), "bright torch overrides dim emitter to 10");
+        store.setBlock(6, 8, 8, 0, 0, 0);
+        engine.updateBlockLight(store, 6, 8, 8);
+        int badDim = 0;
+        for (int y = 0; y < 16; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    int d = Math.abs(x - 10) + Math.abs(y - 8) + Math.abs(z - 8);
+                    int expected = Math.max(0, 5 - d);
+                    if (store.getBlockLight(x, y, z) != expected) {
+                        badDim++;
+                    }
+                }
+            }
+        }
+        checkEq(0, badDim, "submerged dim emitter restores cleanly after breaking brighter torch");
+
+        // Edge case: two torches where only level-1 boundary overlaps.
+        TestLightStore s2 = new TestLightStore(0, 0);
+        s2.loadChunk(0, 0);
+        s2.setBlock(0, 0, 0, 5, 0, 0);
+        engine.updateBlockLight(s2, 0, 0, 0);
+        s2.setBlock(8, 0, 0, 5, 0, 0);
+        engine.updateBlockLight(s2, 8, 0, 0);
+        checkEq(1, s2.getBlockLight(4, 0, 0), "shared level-1 overlap before break");
+        s2.setBlock(0, 0, 0, 0, 0, 0);
+        engine.updateBlockLight(s2, 0, 0, 0);
+        checkEq(1, s2.getBlockLight(4, 0, 0), "shared level-1 overlap survives after breaking first torch");
+        checkEq(0, s2.getBlockLight(3, 0, 0), "beyond second torch returns to 0");
+    }
+
+    private static void testBlockLightGlowstoneAndDowngrade() {
+        VesselLightEngine engine = new VesselLightEngine(0, 0);
+        TestLightStore store = new TestLightStore(0, 0);
+        store.loadChunk(0, 0);
+
+        // Glowstone is solid opaque (opacity=15, emission=15, full-cube occ=NONE).
+        store.setBlock(8, 8, 8, 15, 15, 0);
+        engine.updateBlockLight(store, 8, 8, 8);
+        checkEq(15, store.getBlockLight(8, 8, 8), "glowstone self level 15");
+        checkEq(14, store.getBlockLight(9, 8, 8), "glowstone neighbor level 14");
+
+        // Downgrade glowstone (15) to redstone torch (7).
+        store.setBlock(8, 8, 8, 7, 0, 0);
+        engine.updateBlockLight(store, 8, 8, 8);
+        checkEq(7, store.getBlockLight(8, 8, 8), "downgraded self level 7");
+        checkEq(6, store.getBlockLight(9, 8, 8), "downgraded neighbor level 6");
+        checkEq(0, store.getBlockLight(15, 8, 8), "far voxel cleared after downgrade");
+    }
+
+    private static void testBlockLightOpaqueWallAndOpacity() {
+        VesselLightEngine engine = new VesselLightEngine(0, 0);
+        TestLightStore store = new TestLightStore(0, 0);
+        store.loadChunk(0, 0);
+
+        // Build full solid stone wall at x = 8 (blocks entire section in half).
+        for (int y = 0; y < 16; y++) {
+            for (int z = 0; z < 16; z++) {
+                store.setBlock(8, y, z, 0, 15, 0);
+            }
+        }
+        store.setBlock(6, 8, 8, 14, 0, 0);
+        engine.updateBlockLight(store, 6, 8, 8);
+
+        checkEq(13, store.getBlockLight(7, 8, 8), "air in front of wall gets 13");
+        checkEq(0, store.getBlockLight(8, 8, 8), "stone wall interior is 0");
+        checkEq(0, store.getBlockLight(9, 8, 8), "behind opaque wall is 0");
+        checkEq(0, store.getBlockLight(12, 4, 12), "far behind wall is 0");
+
+        // Punch 1x1 hole at (8, 8, 8).
+        store.setBlock(8, 8, 8, 0, 0, 0);
+        engine.updateBlockLight(store, 8, 8, 8);
+        checkEq(12, store.getBlockLight(8, 8, 8), "hole receives 12");
+        checkEq(11, store.getBlockLight(9, 8, 8), "behind hole receives 11");
+        checkEq(10, store.getBlockLight(10, 8, 8), "two blocks behind hole receives 10");
+
+        // Replace hole with water/tinted block (opacity = 4) -> 13 - 4 = 9 in hole, 8 behind.
+        store.setBlock(8, 8, 8, 0, 4, 0);
+        engine.updateBlockLight(store, 8, 8, 8);
+        checkEq(9, store.getBlockLight(8, 8, 8), "opacity=4 attenuates 13 -> 9");
+        checkEq(8, store.getBlockLight(9, 8, 8), "behind opacity=4 receives 8");
+
+        // Plug hole back with stone -> behind wall returns to 0.
+        store.setBlock(8, 8, 8, 0, 15, 0);
+        engine.updateBlockLight(store, 8, 8, 8);
+        checkEq(0, store.getBlockLight(8, 8, 8), "plugged hole is 0");
+        checkEq(0, store.getBlockLight(9, 8, 8), "behind plugged hole returns to 0");
+        checkEq(13, store.getBlockLight(7, 8, 8), "front of plugged hole stays 13");
+    }
+
+    private static void testBlockLightDirectionalSlabOcclusion() {
+        VesselLightEngine engine = new VesselLightEngine(0, 0);
+        TestLightStore store = new TestLightStore(0, 0);
+        store.loadChunk(0, 0);
+
+        // Build solid horizontal floor at y = 8, with a bottom slab at (8, 8, 8).
+        for (int z = 0; z < 16; z++) {
+            for (int x = 0; x < 16; x++) {
+                store.setBlock(x, 8, z, 0, 15, 0);
+            }
+        }
+        // Bottom slab: solid DOWN face, open UP face, opacity 1.
+        store.setBlock(8, 8, 8, 0, 1, VesselLightEngine.OCCLUDE_DOWN);
+
+        // Torch above at (8, 10, 8) = 14: enters slab from above (13 at y=9, 12 inside slab), blocked exiting DOWN.
+        store.setBlock(8, 10, 8, 14, 0, 0);
+        engine.updateBlockLight(store, 8, 10, 8);
+        checkEq(13, store.getBlockLight(8, 9, 8), "above bottom slab is 13");
+        checkEq(12, store.getBlockLight(8, 8, 8), "light enters bottom slab from above (12)");
+        checkEq(0, store.getBlockLight(8, 7, 8), "bottom slab blocks light exiting downward");
+
+        // Break top torch, place torch below at (8, 6, 8) = 14: blocked entering bottom slab from below.
+        store.setBlock(8, 10, 8, 0, 0, 0);
+        engine.updateBlockLight(store, 8, 10, 8);
+        checkEq(0, store.getBlockLight(8, 8, 8), "slab cleared after breaking upper torch");
+
+        store.setBlock(8, 6, 8, 14, 0, 0);
+        engine.updateBlockLight(store, 8, 6, 8);
+        checkEq(13, store.getBlockLight(8, 7, 8), "below bottom slab is 13");
+        checkEq(0, store.getBlockLight(8, 8, 8), "bottom slab blocks light entering from below");
+        checkEq(0, store.getBlockLight(8, 9, 8), "above bottom slab stays 0");
+
+        // Flip to top slab (OCCLUDE_UP): now light enters from below (12), blocked exiting upward.
+        store.setBlock(8, 8, 8, 0, 1, VesselLightEngine.OCCLUDE_UP);
+        engine.updateBlockLight(store, 8, 8, 8);
+        checkEq(12, store.getBlockLight(8, 8, 8), "top slab admits light from below (12)");
+        checkEq(0, store.getBlockLight(8, 9, 8), "top slab blocks light exiting upward");
+
+        // Remove slab -> light floods upward.
+        store.setBlock(8, 8, 8, 0, 0, 0);
+        engine.updateBlockLight(store, 8, 8, 8);
+        checkEq(11, store.getBlockLight(8, 9, 8), "removing slab opens upward path (11)");
+
+        // Re-place bottom slab in lit air -> clears slab and everything above it.
+        store.setBlock(8, 8, 8, 0, 1, VesselLightEngine.OCCLUDE_DOWN);
+        engine.updateBlockLight(store, 8, 8, 8);
+        checkEq(0, store.getBlockLight(8, 8, 8), "re-placing bottom slab clears slab");
+        checkEq(0, store.getBlockLight(8, 9, 8), "re-placing bottom slab clears above");
+        checkEq(13, store.getBlockLight(8, 7, 8), "below stays 13");
+    }
+
+    private static void testBlockLightCrossSectionAndCrossChunk() {
+        VesselLightEngine engine = VesselLightEngine.forVersion(VesselLightEngine.MC_1_21_1);
+        TestLightStore store = new TestLightStore(-5, 20);
+        store.loadChunk(0, 0);
+        store.loadChunk(1, 0);
+        store.loadChunk(-1, 0);
+
+        // Place torch at east edge (15, 8, 8) -> crosses into neighbor chunk (1, 0) at x = 16 (local 0).
+        store.setBlock(15, 8, 8, 14, 0, 0);
+        engine.updateBlockLight(store, 15, 8, 8);
+        checkEq(14, store.getBlockLight(15, 8, 8), "torch at chunk edge (15,8,8)");
+        checkEq(13, store.getBlockLight(16, 8, 8), "neighbor chunk local (0,8,8) gets 13");
+        checkEq(1, store.getBlockLight(28, 8, 8), "neighbor chunk local (12,8,8) gets 1");
+        checkEq(0, store.getBlockLight(29, 8, 8), "neighbor chunk local (13,8,8) gets 0");
+        checkEq(6, store.getBlockLight(15, 16, 8), "crosses vertical section boundary y=16");
+        checkEq(5, store.getBlockLight(15, -1, 8), "crosses negative section boundary y=-1");
+
+        // Break torch -> clears both chunks and negative/positive vertical sections.
+        store.setBlock(15, 8, 8, 0, 0, 0);
+        engine.updateBlockLight(store, 15, 8, 8);
+        checkEq(0, store.getBlockLight(16, 8, 8), "neighbor chunk cleared after break");
+        checkEq(0, store.getBlockLight(15, 16, 8), "upper section cleared after break");
+        checkEq(0, store.getBlockLight(15, -1, 8), "negative section cleared after break");
+
+        // Cross negative X chunk boundary (0 -> -1).
+        store.setBlock(0, -16, 4, 10, 0, 0);
+        engine.updateBlockLight(store, 0, -16, 4);
+        checkEq(9, store.getBlockLight(-1, -16, 4), "crosses into chunk (-1,0) at negative Y");
+        checkEq(9, store.getBlockLight(0, -17, 4), "crosses into section sy=-2");
+    }
+
+    private static void testDataLayerAdapterBinding() {
+        ClassLoader cl = VesselLightSimTest.class.getClassLoader();
+        HostDiagRing diag = new HostDiagRing();
+
+        String fake17Name = FakeNibbleArray.class.getName().replace('.', '/');
+        SymbolTable sym17 = buildSyntheticSymbolTable(
+            SymbolTable.MC_1_7_10,
+            new String[][]{
+                {"C\t" + DataLayerAdapter.CLS_NIBBLE_ARRAY, fake17Name, ""},
+                {"F\t" + DataLayerAdapter.CLS_NIBBLE_ARRAY + "\tdata", "data", "[B"},
+            });
+        DataLayerAdapter ad17 = DataLayerAdapter.bind(sym17, cl, diag);
+        check(ad17.isBound(), "1.7.10 DataLayerAdapter bound");
+        check(!ad17.isModern(), "1.7.10 adapter reports non-modern");
+        FakeNibbleArray nib = new FakeNibbleArray();
+        check(ad17.peekData(nib) == nib.data, "1.7.10 peekData returns backing array");
+        check(ad17.set(nib, 3, 7, 11, 13), "1.7.10 set succeeds");
+        checkEq(13, ad17.get(nib, 3, 7, 11), "1.7.10 get reads back 13");
+        checkEq(0L, ad17.errorCount(), "1.7.10 adapter 0 errors");
+
+        String fake21Name = FakeDataLayer.class.getName().replace('.', '/');
+        SymbolTable sym21 = buildSyntheticSymbolTable(
+            SymbolTable.MC_1_21_1,
+            new String[][]{
+                {"C\t" + DataLayerAdapter.CLS_DATA_LAYER, fake21Name, ""},
+                {"F\t" + DataLayerAdapter.CLS_DATA_LAYER + "\tdata", "data", "[B"},
+                {"F\t" + DataLayerAdapter.CLS_DATA_LAYER + "\tdefaultValue", "defaultValue", "I"},
+                {"M\t" + DataLayerAdapter.CLS_DATA_LAYER + "\tgetData\t()[B", "getData", "()[B"},
+                {"M\t" + DataLayerAdapter.CLS_DATA_LAYER + "\tisEmpty\t()Z", "isEmpty", "()Z"},
+                {"M\t" + DataLayerAdapter.CLS_DATA_LAYER + "\tisDefinitelyHomogenous\t()Z", "isDefinitelyHomogenous", "()Z"},
+                {"M\t" + DataLayerAdapter.CLS_DATA_LAYER + "\tfill\t(I)V", "fill", "(I)V"},
+                {"M\t" + DataLayerAdapter.CLS_DATA_LAYER + "\tget\t(III)I", "get", "(III)I"},
+                {"M\t" + DataLayerAdapter.CLS_DATA_LAYER + "\tset\t(IIII)V", "set", "(IIII)V"},
+            });
+        DataLayerAdapter ad21 = DataLayerAdapter.bind(sym21, cl, diag);
+        check(ad21.isBound(), "1.21.1 DataLayerAdapter bound");
+        check(ad21.isModern(), "1.21.1 adapter reports modern");
+        FakeDataLayer dl = new FakeDataLayer(15);
+        check(ad21.peekData(dl) == null, "1.21.1 peekData does not materialize homogenous layer");
+        checkEq(15, ad21.getUniformLevel(dl), "1.21.1 getUniformLevel reads 15");
+        checkEq(15, ad21.get(dl, 2, 3, 4), "1.21.1 get returns 15 without materializing");
+        check(dl.data == null, "1.21.1 FakeDataLayer remains homogenous after get");
+        check(ad21.set(dl, 2, 3, 4, 9), "1.21.1 set materializes and writes 9");
+        check(dl.data != null, "1.21.1 FakeDataLayer materialized on write");
+        checkEq(9, dl.get(2, 3, 4), "1.21.1 written nibble is 9");
+        checkEq(15, dl.get(0, 0, 0), "1.21.1 untouched nibble stayed 15");
+        check(ad21.fillUniform(dl, 0), "1.21.1 fillUniform resets to homogenous 0");
+        check(dl.data == null && dl.isEmpty(), "1.21.1 fillUniform dropped backing array");
+        checkEq(0, ad21.getUniformLevel(dl), "1.21.1 getUniformLevel is 0");
+        checkEq(0L, ad21.errorCount(), "1.21.1 adapter 0 errors");
+
+        // Identity table on 26.1.2 without Minecraft classes gracefully stays unbound.
+        SymbolTable sym26 = SymbolTable.identity(SymbolTable.MC_26_1_2);
+        DataLayerAdapter ad26 = DataLayerAdapter.bind(sym26, cl, diag);
+        check(!ad26.isBound(), "26.1.2 unbound when DataLayer class is absent");
+    }
+
+    // -------------------------------------------------------------------------
+    // Sky light tests
+    // -------------------------------------------------------------------------
+
+    private static void testSkyLightOpenSkyUniformSkip() {
+        VesselLightEngine engine = new VesselLightEngine(0, 3);
+        TestLightStore store = new TestLightStore(-1, 4);
+        store.loadChunk(0, 0);
+
+        engine.initSkyLightColumn(store, 0, 0);
+
+        int bad = 0;
+        for (int y = -16; y < 80; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    if (store.getSkyLight(x, y, z) != 15) {
+                        bad++;
+                    }
+                }
+            }
+        }
+        checkEq(0, bad, "open sky is 15 everywhere across world and border sections");
+        checkEq(0, store.skyAllocations, "open sky allocates 0 dense 2048-byte arrays");
+        LightStats stats = engine.stats();
+        checkEq(0L, stats.nodesVisited(), "open sky runs 0 BFS nodes");
+        checkEq(6L, stats.skippedUniformSections(), "all 6 light sections counted as uniform-skipped");
+    }
+
+    private static void testSkyLightRoofPenumbraHoleAndPlug() {
+        VesselLightEngine engine = new VesselLightEngine(0, 1);
+        TestLightStore store = new TestLightStore(-1, 2);
+        store.loadChunk(0, 0);
+
+        // Open sky slit at x = 0; solid stone roof at y = 12 for x = 1..15, z = 0..15; floor at y = 0.
+        for (int z = 0; z < 16; z++) {
+            for (int x = 0; x < 16; x++) {
+                store.setBlock(x, 0, z, 0, 15, 0);
+                if (x >= 1) {
+                    store.setBlock(x, 12, z, 0, 15, 0);
+                }
+            }
+        }
+
+        engine.initSkyLightColumn(store, 0, 0);
+
+        checkEq(0, engine.getHeightmapValue(store, 0, 0, 0, 8), "heightmap at open slit is floor y=0");
+        checkEq(12, engine.getHeightmapValue(store, 0, 0, 8, 8), "heightmap under roof is y=12");
+
+        // Snapshot exact baseline sky field.
+        int[][][] baseline = new int[16][32][16];
+        int badPenumbra = 0;
+        for (int y = 0; y < 32; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    int got = store.getSkyLight(x, y, z);
+                    baseline[x][y][z] = got;
+                    int expected;
+                    if (y == 0 || (y == 12 && x >= 1)) {
+                        expected = 0;
+                    } else if (y >= 13 || x == 0) {
+                        expected = 15;
+                    } else {
+                        expected = Math.max(0, 15 - x);
+                    }
+                    if (got != expected) {
+                        badPenumbra++;
+                    }
+                }
+            }
+        }
+        checkEq(0, badPenumbra, "solid roof casts exact penumbra 14,13,...,1,0 across all y=1..11");
+
+        // Punch 1x1 skylight hole at (10, 12, 8).
+        store.setBlock(10, 12, 8, 0, 0, 0);
+        engine.updateSkyLight(store, 10, 12, 8);
+        checkEq(0, engine.getHeightmapValue(store, 0, 0, 10, 8), "heightmap drops to 0 at skylight hole");
+
+        int badHole = 0;
+        for (int y = 1; y <= 11; y++) {
+            if (store.getSkyLight(10, y, 8) != 15) {
+                badHole++;
+            }
+        }
+        checkEq(0, badHole, "1x1 skylight hole floods 15 straight down with 0 attenuation");
+        checkEq(15, store.getSkyLight(10, 12, 8), "hole block itself is 15");
+        checkEq(14, store.getSkyLight(11, 5, 8), "shaft spreads 14 horizontally");
+        checkEq(13, store.getSkyLight(12, 5, 8), "shaft spreads 13 horizontally");
+        checkEq(15, store.getSkyLight(0, 5, 8), "neighboring open sky slit unaffected");
+
+        // Place glass (opacity=0) inside the shaft at (10, 7, 8) -> shaft stays 15 straight down.
+        store.setBlock(10, 7, 8, 0, 0, 0);
+        engine.updateSkyLight(store, 10, 7, 8);
+        checkEq(15, store.getSkyLight(10, 1, 8), "transparent glass passes 15 straight down");
+
+        // Plug the 1x1 skylight hole back with stone -> exact baseline restored!
+        store.setBlock(10, 12, 8, 0, 15, 0);
+        engine.updateSkyLight(store, 10, 12, 8);
+        checkEq(12, engine.getHeightmapValue(store, 0, 0, 10, 8), "heightmap returns to 12 when plugged");
+
+        int badRestored = 0;
+        for (int y = 0; y < 32; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    if (store.getSkyLight(x, y, z) != baseline[x][y][z]) {
+                        badRestored++;
+                    }
+                }
+            }
+        }
+        checkEq(0, badRestored, "plugging 1x1 skylight hole restores exact pre-hole sky light field");
+        checkEq(15, store.getSkyLight(0, 5, 8), "open sky slit remains 15 after plugging hole");
+    }
+
+    private static void testSkyLightLeavesSlabAndCrossChunk() {
+        VesselLightEngine engine = new VesselLightEngine(0, 0);
+        TestLightStore store = new TestLightStore(-1, 1);
+        store.loadChunk(0, 0);
+
+        // Full stone roof at y = 12.
+        for (int z = 0; z < 16; z++) {
+            for (int x = 0; x < 16; x++) {
+                store.setBlock(x, 12, z, 0, 15, 0);
+            }
+        }
+        engine.initSkyLightColumn(store, 0, 0);
+        checkEq(0, store.getSkyLight(8, 11, 8), "dark under full closed roof");
+        checkEq(0, store.getSkyLight(8, -1, 8), "bottom border section dark under closed roof");
+
+        // Replace (8, 12, 8) with leaves (opacity=1): sky drops 15 -> 14 -> 13 -> ...
+        store.setBlock(8, 12, 8, 0, 1, 0);
+        engine.updateSkyLight(store, 8, 12, 8);
+        checkEq(14, store.getSkyLight(8, 12, 8), "leaves attenuate 15 -> 14");
+        checkEq(13, store.getSkyLight(8, 11, 8), "below leaves attenuates 14 -> 13");
+        checkEq(12, store.getSkyLight(8, 10, 8), "two below leaves is 12");
+
+        // Replace leaves with bottom slab (opacity=1, OCCLUDE_DOWN): 14 inside slab, 0 below.
+        store.setBlock(8, 12, 8, 0, 1, VesselLightEngine.OCCLUDE_DOWN);
+        engine.updateSkyLight(store, 8, 12, 8);
+        checkEq(14, store.getSkyLight(8, 12, 8), "bottom slab holds 14 under sky");
+        checkEq(0, store.getSkyLight(8, 11, 8), "bottom slab blocks sky below");
+
+        // Replace bottom slab with top slab (opacity=1, OCCLUDE_UP): 0 inside and below.
+        store.setBlock(8, 12, 8, 0, 1, VesselLightEngine.OCCLUDE_UP);
+        engine.updateSkyLight(store, 8, 12, 8);
+        checkEq(0, store.getSkyLight(8, 12, 8), "top slab blocks sky entering from above");
+
+        // Cross-chunk sky light exchange: order 1 (roof chunk first, then open-sky neighbor).
+        TestLightStore sA = new TestLightStore(-1, 1);
+        sA.loadChunk(0, 0);
+        sA.loadChunk(1, 0);
+        for (int z = 0; z < 16; z++) {
+            for (int x = 0; x < 16; x++) {
+                sA.setBlock(x, 12, z, 0, 15, 0);
+            }
+        }
+        engine.onWorldUnload();
+        engine.initSkyLightColumn(sA, 0, 0);
+        engine.initSkyLightColumn(sA, 1, 0);
+        checkEq(14, sA.getSkyLight(15, 10, 8), "order A: neighbor open sky spills 14 into shaded chunk");
+        checkEq(13, sA.getSkyLight(14, 10, 8), "order A: neighbor open sky spills 13 into shaded chunk");
+
+        // Order 2 (open-sky neighbor first, then roof chunk).
+        TestLightStore sB = new TestLightStore(-1, 1);
+        sB.loadChunk(0, 0);
+        sB.loadChunk(1, 0);
+        for (int z = 0; z < 16; z++) {
+            for (int x = 0; x < 16; x++) {
+                sB.setBlock(x, 12, z, 0, 15, 0);
+            }
+        }
+        engine.onWorldUnload();
+        engine.initSkyLightColumn(sB, 1, 0);
+        engine.initSkyLightColumn(sB, 0, 0);
+        int orderDiff = 0;
+        for (int y = 0; y < 16; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 32; x++) {
+                    if (sA.getSkyLight(x, y, z) != sB.getSkyLight(x, y, z)) {
+                        orderDiff++;
+                    }
+                }
+            }
+        }
+        checkEq(0, orderDiff, "initSkyLightColumn is order-independent across chunk borders");
+    }
+
+    private static void testSkyLightExternalHeightmapAndLazyInference() {
+        VesselLightEngine engine = new VesselLightEngine(0, 0);
+        TestLightStore store = new TestLightStore(-1, 1, true);
+        store.loadChunk(0, 0);
+        engine.initSkyLightColumn(store, 0, 0);
+        checkEq(0, engine.cachedHeightmapCount(), "external heightmap bypasses internal cache");
+        checkEq(-1, store.getHeightmap(0, 0)[0], "external heightmap populated with open sentinel -1");
+
+        // Lazy heightmap inference on updateSkyLight without prior initSkyLightColumn.
+        VesselLightEngine fresh = new VesselLightEngine(0, 0);
+        TestLightStore s2 = new TestLightStore(-1, 1, false);
+        s2.loadChunk(0, 0);
+        s2.setUniformLight(true, 0, -1, 0, 15);
+        s2.setUniformLight(true, 0, 0, 0, 15);
+        s2.setUniformLight(true, 0, 1, 0, 15);
+        s2.setBlock(8, 10, 8, 0, 15, 0);
+        fresh.updateSkyLight(s2, 8, 10, 8);
+        checkEq(10, fresh.getHeightmapValue(s2, 0, 0, 8, 8), "lazy inference sets heightmap to 10");
+        checkEq(0, s2.getSkyLight(8, 10, 8), "lazy inference clears placed stone to 0");
+        checkEq(14, s2.getSkyLight(8, 9, 8), "below single floating stone receives 14 from surrounding open sky");
+        checkEq(15, s2.getSkyLight(8, 11, 8), "above single floating stone stays 15");
+    }
+
+    private static void testLightThroughputSanity() {
+        VesselLightEngine engine = new VesselLightEngine(0, 2);
+        TestLightStore store = new TestLightStore(0, 2);
+        for (int cz = -1; cz <= 1; cz++) {
+            for (int cx = -1; cx <= 1; cx++) {
+                store.loadChunk(cx, cz);
+            }
+        }
+        engine.resetStats();
+
+        Random rng = new Random(0x5EED1234L);
+        long startNs = System.nanoTime();
+        for (int i = 0; i < 1000; i++) {
+            int x = rng.nextInt(16);
+            int y = 16 + rng.nextInt(16); // Center section (0,1,0) inside 3x3x3 neighborhood.
+            int z = rng.nextInt(16);
+            store.setBlock(x, y, z, 14, 0, 0);
+            engine.updateBlockLight(store, x, y, z);
+            store.setBlock(x, y, z, 0, 0, 0);
+            engine.updateBlockLight(store, x, y, z);
+        }
+        long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+
+        // Verify entire 3x3x3 block light field is clean 0.
+        int residual = 0;
+        for (int y = 0; y < 48; y++) {
+            for (int z = -16; z < 32; z++) {
+                for (int x = -16; x < 32; x++) {
+                    if (store.getBlockLight(x, y, z) != 0) {
+                        residual++;
+                    }
+                }
+            }
+        }
+        LightStats stats = engine.stats();
+        checkEq(0, residual, "1000 place+break torch relights across 3x3x3 leave 0 residual light");
+        checkEq(2000L, stats.blockUpdates(), "throughput stats blockUpdates == 2000");
+        checkEq(0L, stats.skyUpdates(), "throughput stats skyUpdates == 0");
+        check(stats.nodesVisited() > 100_000L, "throughput stats nodesVisited populated");
+        check(stats.sectionsTouched() >= 2000L, "throughput stats sectionsTouched populated");
+        check(elapsedMs < 15_000L, "1000 place+break relights finished cleanly (" + elapsedMs + " ms)");
+        System.out.println(
+            "[VesselLightSimTest] 1000 place+break 3x3x3 torch relights in " + elapsedMs + " ms (" + stats + ")");
+    }
+
+    // -------------------------------------------------------------------------
+    // Simulation accelerator tests
+    // -------------------------------------------------------------------------
+
+    private static void testCollideAxisCubeAndBroadphase() {
+        double eps = VesselSimAccel.COLLISION_EPSILON;
+
+        // Positive X sweep hitting [2,0,0]..[3,1,1].
+        checkNear(1.0d, VesselSimAccel.collideAxisCube(
+            VesselSimAccel.AXIS_X, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 0.0, 0.0, 3.0, 1.0, 1.0, 5.0),
+            1e-12, "collide +X stops at gap 1.0");
+        // Negative X sweep hitting [0,0,0]..[1,1,1].
+        checkNear(-1.5d, VesselSimAccel.collideAxisCube(
+            VesselSimAccel.AXIS_X, 2.5, 0.0, 0.0, 3.5, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, -4.0),
+            1e-12, "collide -X stops at gap -1.5");
+        // Positive Y and negative Z.
+        checkNear(0.25d, VesselSimAccel.collideAxisUnitCube(
+            VesselSimAccel.AXIS_Y, 0.1, 0.0, 0.1, 0.9, 0.75, 0.9, 0, 1, 0, 2.0),
+            1e-12, "collide +Y unit cube stops at 0.25");
+        checkNear(-0.5d, VesselSimAccel.collideAxisUnitCube(
+            VesselSimAccel.AXIS_Z, 0.1, 0.1, 2.5, 0.9, 0.9, 3.5, 0, 0, 1, -1.0),
+            1e-12, "collide -Z unit cube stops at -0.5");
+
+        // Zero-overlap on perpendicular axis (standing flush on top y=1.0).
+        checkNear(5.0d, VesselSimAccel.collideAxisUnitCube(
+            VesselSimAccel.AXIS_X, 0.0, 1.0, 0.0, 0.5, 2.0, 0.5, 1, 0, 0, 5.0),
+            1e-12, "flush top does not collide horizontally");
+        // Barely touching perpendicular axis inside epsilon (0.5 * eps overlap).
+        checkNear(5.0d, VesselSimAccel.collideAxisUnitCube(
+            VesselSimAccel.AXIS_X, 0.0, 1.0 - 0.5 * eps, 0.0, 0.5, 2.0, 0.5, 1, 0, 0, 5.0),
+            1e-12, "sub-epsilon perpendicular overlap ignored");
+        // Just beyond epsilon perpendicular overlap -> collides.
+        checkNear(0.5d, VesselSimAccel.collideAxisUnitCube(
+            VesselSimAccel.AXIS_X, 0.0, 1.0 - 2.0 * eps, 0.0, 0.5, 2.0, 0.5, 1, 0, 0, 5.0),
+            1e-12, "above-epsilon perpendicular overlap collides");
+
+        // Sub-epsilon maxDist clamps to 0.0.
+        checkEq(0.0d, VesselSimAccel.collideAxisUnitCube(
+            VesselSimAccel.AXIS_X, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 10, 0, 0, 0.5 * eps),
+            "sub-epsilon maxDist returns 0.0");
+        // Already deeply embedded -> does not snap backwards.
+        checkNear(1.0d, VesselSimAccel.collideAxisUnitCube(
+            VesselSimAccel.AXIS_X, 0.5, 0.0, 0.0, 1.5, 1.0, 1.0, 1, 0, 0, 1.0),
+            1e-12, "embedded mover passes through without snap-back");
+        // NaN maxDist returns 0.0.
+        checkEq(0.0d, VesselSimAccel.collideAxisUnitCube(
+            VesselSimAccel.AXIS_X, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1, 0, 0, Double.NaN),
+            "NaN maxDist returns 0.0");
+        // Grazing flush contact at mMax == sMin returns 0.0.
+        checkEq(0.0d, VesselSimAccel.collideAxisUnitCube(
+            VesselSimAccel.AXIS_X, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1, 0, 0, 0.5),
+            "flush mMax==sMin returns 0.0");
+        // Barely inside face by 0.5 * eps returns -0.5 * eps (matches vanilla Shapes.collide).
+        double grazing = VesselSimAccel.collideAxisUnitCube(
+            VesselSimAccel.AXIS_X, 0.0, 0.0, 0.0, 1.0 + 0.5 * eps, 1.0, 1.0, 1, 0, 0, 0.5);
+        checkEq(1.0d - (1.0d + 0.5d * eps), grazing, "grazing inside face by 0.5*eps matches vanilla IEEE-754");
+
+        // Flat multi-box sweep picks closest blocker.
+        double[] boxes = {
+            5.0, 0.0, 0.0, 6.0, 1.0, 1.0,
+            2.0, 5.0, 0.0, 3.0, 6.0, 1.0, // misses in Y
+            3.0, 0.0, 0.0, 4.0, 1.0, 1.0, // closest hit: gap 2.0
+            1.5, 0.0, 0.0, 1.5, 1.0, 1.0, // degenerate empty box
+        };
+        double[] mover = {0.0, 0.0, 0.0, 1.0, 1.0, 1.0};
+        checkNear(2.0d, VesselSimAccel.collideAxisCube(VesselSimAccel.AXIS_X, mover, 0, boxes, 0, 4, 10.0),
+            1e-12, "multi-box flat sweep selects closest blocker (2.0)");
+
+        // collectIntersectingBoxes & collectIntersectingBoxIndices.
+        double[] out = new double[12];
+        int[] outIdx = new int[4];
+        int hitBoxes = VesselSimAccel.collectIntersectingBoxes(2.5, 0.0, 0.0, 5.5, 1.0, 1.0, boxes, 4, out);
+        int hitIdx = VesselSimAccel.collectIntersectingBoxIndices(2.5, 0.0, 0.0, 5.5, 1.0, 1.0, boxes, 4, outIdx);
+        checkEq(2, hitBoxes, "collectIntersectingBoxes finds 2 boxes");
+        checkEq(2, hitIdx, "collectIntersectingBoxIndices finds 2 indices");
+        checkEq(0, outIdx[0], "first hit index 0");
+        checkEq(2, outIdx[1], "second hit index 2");
+        checkNear(5.0d, out[0], 1e-12, "first copied box minX");
+        checkNear(3.0d, out[6], 1e-12, "second copied box minX");
+
+        // computeSweptBounds.
+        double[] swept = new double[6];
+        VesselSimAccel.computeSweptBounds(1.0, 2.0, 3.0, 2.0, 3.0, 4.0, -0.5, 1.5, -2.0, swept);
+        checkNear(0.5d, swept[0], 1e-12, "swept minX");
+        checkNear(2.0d, swept[1], 1e-12, "swept minY");
+        checkNear(1.0d, swept[2], 1e-12, "swept minZ");
+        checkNear(2.0d, swept[3], 1e-12, "swept maxX");
+        checkNear(4.5d, swept[4], 1e-12, "swept maxY");
+        checkNear(4.0d, swept[5], 1e-12, "swept maxZ");
+
+        // Invalid axis rejected.
+        expectThrows(IllegalArgumentException.class, "invalid axis 3", () ->
+            VesselSimAccel.collideAxisUnitCube(3, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1.0));
+    }
+
+    private static void testFastTickQueueOrderDedupAndStress() {
+        FastTickQueue q = new FastTickQueue(8);
+        check(q.isEmpty(), "queue starts empty");
+        expectThrows(NoSuchElementException.class, "peekTick empty", q::peekTick);
+
+        long p1 = VesselSimAccel.packBlockPos(1, 64, 2);
+        long p2 = VesselSimAccel.packBlockPos(3, 64, 4);
+        long p3 = VesselSimAccel.packBlockPos(-5, -32, 10);
+
+        check(q.schedule(100L, 0, 2L, p1, 7), "schedule (100,0,2)");
+        check(!q.schedule(100L, -3, 0L, p1, 7), "deduplicate identical (pos, payload, tick)");
+        check(q.schedule(101L, 0, 0L, p1, 7), "allow same (pos, payload) on different tick");
+        check(q.schedule(100L, 0, 1L, p2, 7), "allow different pos on same tick");
+        check(q.schedule(100L, -1, 9L, p3, 8), "allow higher priority (smaller int) on same tick");
+        check(q.schedule(50L, 3, 5L, p1, 9), "earlier tick wins regardless of priority");
+        checkEq(5, q.size(), "queue size is 5 after dedup");
+        check(q.contains(p1, 7, 100L), "contains returns true for queued entry");
+        check(!q.contains(p1, 7, 999L), "contains returns false for absent tick");
+
+        TickEntry e = new TickEntry();
+        check(q.poll(e) && e.triggerTick == 50L, "poll 1: tick 50");
+        check(q.poll(e) && e.triggerTick == 100L && e.priority == -1, "poll 2: tick 100 prio -1");
+        check(q.poll(e) && e.triggerTick == 100L && e.priority == 0 && e.subTickOrder == 1L, "poll 3: subOrder 1");
+        check(q.poll(e) && e.triggerTick == 100L && e.priority == 0 && e.subTickOrder == 2L, "poll 4: subOrder 2");
+        check(!q.contains(p1, 7, 100L), "polled entry removed from dedup set");
+        check(q.schedule(100L, 0, 3L, p1, 7), "re-scheduling after poll succeeds");
+
+        List<Long> drained = new ArrayList<Long>();
+        int count = q.drainDue(100L, (t, pr, sub, pos, pay) -> drained.add(Long.valueOf(t)));
+        checkEq(1, count, "drainDue(100) drains 1 entry");
+        checkEq(1, q.size(), "tick 101 remains queued");
+        check(!q.pollIfDue(100L, e), "pollIfDue(100) returns false for tick 101");
+        check(q.pollIfDue(101L, e) && e.triggerTick == 101L, "pollIfDue(101) returns tick 101");
+        check(q.isEmpty(), "queue empty after draining");
+
+        // Randomized stress test against PriorityQueue + HashSet oracle (exercises rehash & backward-shift).
+        FastTickQueue fq = new FastTickQueue(8);
+        PriorityQueue<long[]> refPq = new PriorityQueue<long[]>(new Comparator<long[]>() {
+            @Override
+            public int compare(long[] a, long[] b) {
+                int c = Long.compare(a[0], b[0]);
+                if (c != 0) {
+                    return c;
+                }
+                c = Long.compare(a[1], b[1]);
+                return c != 0 ? c : Long.compare(a[2], b[2]);
+            }
+        });
+        Set<String> refSet = new HashSet<String>();
+        Random rng = new Random(0xC0FFEE42L);
+        long subSeq = 0L;
+        int oracleMismatches = 0;
+        for (int step = 0; step < 5000; step++) {
+            if (rng.nextInt(10) < 6) {
+                long tick = rng.nextInt(80) - 20;
+                int prio = rng.nextInt(7) - 3;
+                long pos = VesselSimAccel.packBlockPos(rng.nextInt(8), rng.nextInt(8), rng.nextInt(8));
+                int pay = rng.nextInt(6);
+                long sub = subSeq++;
+                String key = pos + ":" + pay + ":" + tick;
+                boolean expectedIns = refSet.add(key);
+                if (expectedIns) {
+                    refPq.add(new long[]{tick, prio, sub, pos, pay});
+                }
+                boolean actualIns = fq.schedule(tick, prio, sub, pos, pay);
+                if (actualIns != expectedIns || fq.size() != refPq.size()) {
+                    oracleMismatches++;
+                    break;
+                }
+            } else {
+                long[] exp = refPq.poll();
+                boolean got = fq.poll(e);
+                if ((exp == null) != !got) {
+                    oracleMismatches++;
+                    break;
+                }
+                if (exp != null) {
+                    refSet.remove(exp[3] + ":" + exp[4] + ":" + exp[0]);
+                    if (e.triggerTick != exp[0] || e.priority != (int) exp[1] || e.subTickOrder != exp[2]
+                        || e.packedBlockPos != exp[3] || e.payloadId != (int) exp[4]
+                        || fq.size() != refPq.size()) {
+                        oracleMismatches++;
+                        break;
+                    }
+                }
+            }
+        }
+        checkEq(0, oracleMismatches, "FastTickQueue matches PriorityQueue+HashSet oracle over 5000 steps");
+
+        fq.clearAndTrim();
+        checkEq(0, fq.size(), "clearAndTrim empties queue");
+        checkEq(8, fq.capacity(), "clearAndTrim shrinks back to initialCapacity");
+        fq.onUnload();
+        checkEq(0, fq.capacity(), "onUnload releases backing arrays");
+        check(fq.schedule(10L, 0, p1, 1), "reusable after onUnload");
+    }
+
+    private static void testCompactSineLutParity() {
+        checkEq(16385, CompactSineLUT.tableLength(), "CompactSineLUT has exact 16385 entries");
+
+        float[] vanilla = new float[65536];
+        for (int i = 0; i < 65536; i++) {
+            vanilla[i] = (float) Math.sin((double) i * Math.PI * 2.0d / 65536.0d);
+        }
+
+        float maxErr = 0.0f;
+        int overOneUlp = 0;
+        int q0BitMismatch = 0;
+        for (int i = 0; i < 65536; i++) {
+            float got = CompactSineLUT.lookup(i);
+            float exp = vanilla[i];
+            float err = Math.abs(got - exp);
+            if (err > maxErr) {
+                maxErr = err;
+            }
+            if (i <= 16384 && Float.floatToRawIntBits(got) != Float.floatToRawIntBits(exp)) {
+                q0BitMismatch++;
+            }
+            if (i != 0 && i != 32768 && err > Math.ulp(exp)) {
+                overOneUlp++;
+            }
+        }
+        checkEq(0, q0BitMismatch, "CompactSineLUT quadrant 0 is bit-exact");
+        check(maxErr <= 1e-6f, "CompactSineLUT maxErr=" + maxErr + " <= 1e-6f across all 65536 indices");
+        checkEq(0, overOneUlp, "CompactSineLUT <= 1 ULP for all non-zero-crossing indices");
+
+        // Negative and wrapped indices + sin/cos parity against vanilla Mth.
+        int wrapBad = 0;
+        for (int i = -100000; i <= 100000; i += 97) {
+            float got = CompactSineLUT.lookup(i);
+            float exp = CompactSineLUT.lookup(i & 0xFFFF);
+            if (Float.floatToRawIntBits(got) != Float.floatToRawIntBits(exp)) {
+                wrapBad++;
+            }
+        }
+        checkEq(0, wrapBad, "CompactSineLUT matches wrapped index across negative/large ints");
+
+        float maxTrigErr = 0.0f;
+        for (int i = -5000; i <= 5000; i++) {
+            float rad = i * 0.0137f;
+            float vSin = vanilla[(int) (rad * 10430.378f) & 0xFFFF];
+            float vCos = vanilla[(int) (rad * 10430.378f + 16384.0f) & 0xFFFF];
+            maxTrigErr = Math.max(maxTrigErr, Math.abs(CompactSineLUT.sin(rad) - vSin));
+            maxTrigErr = Math.max(maxTrigErr, Math.abs(CompactSineLUT.cos(rad) - vCos));
+        }
+        check(maxTrigErr <= 1e-6f, "CompactSineLUT sin/cos maxErr=" + maxTrigErr + " <= 1e-6f");
+    }
+
+    private static void testSectionTickFilter() {
+        SectionTickFilter f17 = SectionTickFilter.forVersion(VesselSimAccel.MC_1_7_10);
+        checkEq(16, f17.sectionCount(), "1.7.10 SectionTickFilter count 16");
+        checkEq(0, f17.minSectionY(), "1.7.10 minSectionY 0");
+
+        SectionTickFilter f = SectionTickFilter.forVersion(VesselSimAccel.MC_1_21_1);
+        checkEq(24, f.sectionCount(), "1.21.1 SectionTickFilter count 24");
+        checkEq(-4, f.minSectionY(), "1.21.1 minSectionY -4");
+        checkEq(0, f.retainedLength(), "lazy-empty filter allocates 0 slots initially");
+        check(!f.hasActiveSections(), "no active sections initially");
+        check(!f.shouldTick(0), "empty section skipped in O(1)");
+
+        // Setting 0 on an empty section keeps retainedLength at 0.
+        f.setTickableCount(5, 0);
+        checkEq(0, f.retainedLength(), "setting 0 does not allocate backing arrays");
+
+        f.setTickableCount(2, 10);
+        f.increment(7);
+        f.setTickableCount(19, 4096);
+        checkEq(3, f.activeSectionCount(), "3 active sections");
+        checkEq(4107L, f.totalTickableBlocks(), "totalTickableBlocks == 4107");
+        check(f.shouldTick(2) && f.shouldTick(7) && f.shouldTick(19), "active sections shouldTick");
+        check(!f.shouldTick(0) && !f.shouldTick(3), "pure-air/stone sections skipped");
+
+        // Decrementing 7 to 0 swap-removes cleanly.
+        checkEq(0, f.decrement(7), "decrement 7 -> 0");
+        checkEq(0, f.decrement(7), "decrement clamps at 0");
+        checkEq(2, f.activeSectionCount(), "2 active sections after swap-remove");
+        check(!f.shouldTick(7), "section 7 now skipped");
+
+        short[] outU16 = new short[4];
+        int copied = f.copyActiveIndices(outU16);
+        checkEq(2, copied, "copyActiveIndices returns 2");
+        Set<Integer> seen = new HashSet<Integer>();
+        f.forEachActive(idx -> seen.add(Integer.valueOf(idx)));
+        check(seen.size() == 2 && seen.contains(Integer.valueOf(2)) && seen.contains(Integer.valueOf(19)),
+            "active indices are exactly {2, 19}");
+
+        // Clear and unload shrink backing arrays back to 0.
+        f.clear();
+        checkEq(0, f.activeSectionCount(), "clear resets activeSectionCount");
+        checkEq(0L, f.totalTickableBlocks(), "clear resets totalTickableBlocks");
+        checkEq(0, f.retainedLength(), "clear shrinks backing arrays to 0");
+
+        f.increment(10);
+        f.onUnload();
+        checkEq(0, f.retainedLength(), "onUnload shrinks backing arrays to 0");
+
+        // Unsigned 16-bit index > 32767.
+        SectionTickFilter big = new SectionTickFilter(SectionTickFilter.MAX_SECTIONS);
+        big.setTickableCount(65534, 3);
+        checkEq(65534, big.activeSectionAt(0), "u16 index 65534 preserved without sign extension");
+        short[] bigOut = new short[1];
+        big.copyActiveIndices(bigOut);
+        checkEq(65534, bigOut[0] & 0xFFFF, "copyActiveIndices preserves unsigned 65534");
+        big.onUnload();
+        checkEq(0, big.retainedLength(), "big filter shrinks to 0 on unload");
+    }
+
+    private static void testPropertyPairCacheAndConcurrency() throws Exception {
+        PropertyPairCache<String> cache = new PropertyPairCache<String>(16, 128);
+        String s1 = new String("state");
+        String s2 = new String("state"); // distinct identity, equal content
+        Object prop = new Object();
+
+        check(cache.get(s1, prop) == null, "miss returns null");
+        check(cache.put(s1, prop, "v1") == null, "put returns null on insert");
+        check("v1".equals(cache.get(s1, prop)), "hit by identity");
+        check(cache.get(s2, prop) == null, "distinct instance does not alias");
+        check("v1".equals(cache.putIfAbsent(s1, prop, "v2")), "putIfAbsent preserves existing");
+        AtomicInteger calls = new AtomicInteger();
+        check("v3".equals(cache.computeIfAbsent(s2, prop, () -> {
+            calls.incrementAndGet();
+            return "v3";
+        })), "computeIfAbsent populates miss");
+        check("v3".equals(cache.computeIfAbsent(s2, prop, () -> {
+            calls.incrementAndGet();
+            return "v4";
+        })), "computeIfAbsent returns cached value");
+        checkEq(1, calls.get(), "supplier invoked once");
+
+        // Bounded maxCapacity reset stays within cap without throwing.
+        for (int i = 0; i < 400; i++) {
+            cache.put(new Object(), prop, "x" + i);
+        }
+        check(cache.capacity() <= 128, "PropertyPairCache capacity bounded by maxCapacity");
+
+        // Concurrent reader/writer stress test.
+        final PropertyPairCache<Integer> conc = new PropertyPairCache<Integer>(16, 4096);
+        final Object[] states = new Object[200];
+        final Object[] props = new Object[8];
+        for (int i = 0; i < states.length; i++) {
+            states[i] = new Object();
+        }
+        for (int i = 0; i < props.length; i++) {
+            props[i] = new Object();
+        }
+        final int threads = 8;
+        final CountDownLatch start = new CountDownLatch(1);
+        final CountDownLatch done = new CountDownLatch(threads);
+        final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+        for (int t = 0; t < threads; t++) {
+            final int tid = t;
+            new Thread(() -> {
+                try {
+                    start.await();
+                    for (int r = 0; r < 500; r++) {
+                        int si = (r * 7 + tid * 13) % states.length;
+                        int pi = (r + tid) % props.length;
+                        Integer expected = Integer.valueOf(si * 31 + pi);
+                        Integer got = conc.computeIfAbsent(states[si], props[pi], () -> expected);
+                        if (!expected.equals(got)) {
+                            throw new AssertionError("mismatch: expected=" + expected + " got=" + got);
+                        }
+                        Integer read = conc.get(states[si], props[pi]);
+                        if (read != null && !expected.equals(read)) {
+                            throw new AssertionError("read mismatch: expected=" + expected + " got=" + read);
+                        }
+                    }
+                } catch (Throwable ex) {
+                    err.compareAndSet(null, ex);
+                } finally {
+                    done.countDown();
+                }
+            }).start();
+        }
+        start.countDown();
+        check(done.await(10L, TimeUnit.SECONDS), "PropertyPairCache concurrent test finished");
+        check(err.get() == null, "PropertyPairCache concurrent test had 0 errors: " + err.get());
+
+        conc.onUnload();
+        checkEq(0, conc.size(), "PropertyPairCache cleared on unload");
+    }
+
+    private static void testEntitySectionMapAndConcurrency() throws Exception {
+        // Coordinate pack/unpack round-trips (including negative extremes).
+        long bp = VesselSimAccel.packBlockPos(-1234567, -64, 7654321);
+        checkEq(-1234567, VesselSimAccel.unpackBlockX(bp), "unpackBlockX");
+        checkEq(-64, VesselSimAccel.unpackBlockY(bp), "unpackBlockY");
+        checkEq(7654321, VesselSimAccel.unpackBlockZ(bp), "unpackBlockZ");
+
+        long sp = VesselSimAccel.packSectionKey(-200000, -4, 300000);
+        checkEq(-200000, VesselSimAccel.unpackSectionX(sp), "unpackSectionX");
+        checkEq(-4, VesselSimAccel.unpackSectionY(sp), "unpackSectionY");
+        checkEq(300000, VesselSimAccel.unpackSectionZ(sp), "unpackSectionZ");
+
+        EntitySectionMap<String> map = new EntitySectionMap<String>(4);
+        map.put(0, -1, 0, "a");
+        map.put(0, 0, 0, "b");
+        map.put(1, 0, 0, "c");
+        map.put(0, 5, 0, "d");
+        checkEq(4, map.size(), "EntitySectionMap size 4");
+        check("b".equals(map.get(0, 0, 0)), "get(0,0,0)");
+        check("a".equals(map.get(0, -1, 0)), "get(0,-1,0)");
+
+        // Small query box -> direct hash probe path.
+        Set<String> small = new HashSet<String>();
+        int visitedSmall = map.forEachInBox(0.5, -1.0, 0.5, 17.0, 10.0, 2.0, small::add);
+        checkEq(3, visitedSmall, "forEachInBox finds 3 sections");
+        check(small.contains("a") && small.contains("b") && small.contains("c"), "forEachInBox exact set");
+
+        // Expanded box query crossing horizontal section boundary only.
+        Set<String> expanded = new HashSet<String>();
+        map.forEachInBox(15.0, 5.0, 5.0, 15.5, 6.0, 6.0, 2.0, expanded::add);
+        check(expanded.contains("b") && expanded.contains("c") && expanded.size() == 2,
+            "expanded box catches horizontal neighbor section");
+        // Expanded box crossing both X and Y section boundaries catches (0,-1,0) too.
+        Set<String> expandedXY = new HashSet<String>();
+        map.forEachInBox(15.0, 1.0, 5.0, 15.5, 2.0, 6.0, 2.0, expandedXY::add);
+        check(expandedXY.contains("a") && expandedXY.contains("b") && expandedXY.contains("c") && expandedXY.size() == 3,
+            "expanded box catches both horizontal and vertical neighbor sections");
+
+        // Huge query box -> linear scan fallback without hanging.
+        Set<String> huge = new HashSet<String>();
+        int visitedHuge = map.forEachInSectionRange(-100000, -100000, -100000, 100000, 100000, 100000, huge::add);
+        checkEq(4, visitedHuge, "huge range scan finds all 4 sections quickly");
+
+        // removeColumn removes all sections in (0, *, 0).
+        checkEq(3, map.removeColumn(0, 0), "removeColumn(0,0) removes 3 sections");
+        checkEq(1, map.size(), "1 section remains");
+        check("c".equals(map.get(1, 0, 0)), "(1,0,0) survived removeColumn(0,0)");
+
+        // Backward-shift deletion stress test against HashMap oracle.
+        EntitySectionMap<Integer> em = new EntitySectionMap<Integer>(4);
+        Map<Long, Integer> ref = new HashMap<Long, Integer>();
+        Random rng = new Random(0xBEEF99L);
+        int bad = 0;
+        for (int i = 0; i < 4000; i++) {
+            long k = VesselSimAccel.packSectionKey(rng.nextInt(12) - 6, rng.nextInt(6) - 3, rng.nextInt(12) - 6);
+            int op = rng.nextInt(3);
+            if (op == 0) {
+                Integer v = Integer.valueOf(i);
+                if (!java.util.Objects.equals(ref.put(Long.valueOf(k), v), em.put(k, v))) {
+                    bad++;
+                }
+            } else if (op == 1) {
+                if (!java.util.Objects.equals(ref.remove(Long.valueOf(k)), em.remove(k))) {
+                    bad++;
+                }
+            } else {
+                if (!java.util.Objects.equals(ref.get(Long.valueOf(k)), em.get(k))) {
+                    bad++;
+                }
+            }
+            if (ref.size() != em.size()) {
+                bad++;
+            }
+        }
+        checkEq(0, bad, "EntitySectionMap matches HashMap oracle over 4000 ops");
+
+        em.onUnload();
+        check(em.isEmpty(), "EntitySectionMap empty after onUnload");
+    }
+
+    // -------------------------------------------------------------------------
+    // Helpers
+    // -------------------------------------------------------------------------
+
+    private static SymbolTable buildSyntheticSymbolTable(int mcCode, String[][] rawEntries) {
+        final class EntrySpec {
+            final long hash;
+            final byte[] key;
+            final byte[] name;
+            final byte[] desc;
+            final int flags;
+
+            EntrySpec(String keyStr, String nameStr, String descStr) {
+                this.key = keyStr.getBytes(StandardCharsets.UTF_8);
+                this.name = nameStr.getBytes(StandardCharsets.UTF_8);
+                this.desc = descStr.getBytes(StandardCharsets.UTF_8);
+                this.hash = Xxh64.hash(this.key, 0, this.key.length, 0L);
+                char tag = keyStr.charAt(0);
+                this.flags = tag == 'C' ? SymbolTable.KIND_CLASS
+                    : (tag == 'F' ? SymbolTable.KIND_FIELD : SymbolTable.KIND_METHOD);
+            }
+        }
+        EntrySpec[] specs = new EntrySpec[rawEntries.length];
+        int cc = 0;
+        int fc = 0;
+        int mc = 0;
+        for (int i = 0; i < rawEntries.length; i++) {
+            specs[i] = new EntrySpec(rawEntries[i][0], rawEntries[i][1], rawEntries[i][2]);
+            int kind = specs[i].flags & SymbolTable.KIND_MASK;
+            if (kind == SymbolTable.KIND_CLASS) {
+                cc++;
+            } else if (kind == SymbolTable.KIND_FIELD) {
+                fc++;
+            } else {
+                mc++;
+            }
+        }
+        Arrays.sort(specs, new Comparator<EntrySpec>() {
+            @Override
+            public int compare(EntrySpec a, EntrySpec b) {
+                return Long.compareUnsigned(a.hash, b.hash);
+            }
+        });
+
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] ko = new int[specs.length];
+        int[] no = new int[specs.length];
+        int[] doff = new int[specs.length];
+        for (int i = 0; i < specs.length; i++) {
+            ko[i] = pool.size();
+            pool.write(specs[i].key, 0, specs[i].key.length);
+            no[i] = pool.size();
+            pool.write(specs[i].name, 0, specs[i].name.length);
+            doff[i] = specs[i].desc.length == 0 ? 0 : pool.size();
+            if (specs[i].desc.length > 0) {
+                pool.write(specs[i].desc, 0, specs[i].desc.length);
+            }
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int bodyLen = SymbolTable.HEADER_BYTES + specs.length * SymbolTable.ENTRY_BYTES + poolBytes.length;
+        byte[] img = new byte[bodyLen + SymbolTable.CHECKSUM_BYTES];
+        byte[] magic = {'M', 'V', 'M', 'A', 'P', 0, 0, 1};
+        System.arraycopy(magic, 0, img, 0, magic.length);
+        Xxh64.putLe32(img, 8, mcCode);
+        Xxh64.putLe32(img, 12, cc);
+        Xxh64.putLe32(img, 16, fc);
+        Xxh64.putLe32(img, 20, mc);
+        Xxh64.putLe32(img, 24, poolBytes.length);
+        Xxh64.putLe32(img, 28, 0);
+        for (int i = 0; i < specs.length; i++) {
+            int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
+            Xxh64.putLe32(img, off, (int) specs[i].hash);
+            Xxh64.putLe32(img, off + 4, (int) (specs[i].hash >>> 32));
+            Xxh64.putLe32(img, off + 8, ko[i]);
+            Xxh64.putLe32(img, off + 12, specs[i].key.length);
+            Xxh64.putLe32(img, off + 16, no[i]);
+            Xxh64.putLe32(img, off + 20, specs[i].name.length);
+            Xxh64.putLe32(img, off + 24, doff[i]);
+            Xxh64.putLe32(img, off + 28, specs[i].desc.length);
+            Xxh64.putLe32(img, off + 32, specs[i].flags);
+        }
+        System.arraycopy(poolBytes, 0, img, SymbolTable.HEADER_BYTES + specs.length * SymbolTable.ENTRY_BYTES, poolBytes.length);
+        byte[] digest = Blake3.hash(img, 0, bodyLen);
+        System.arraycopy(digest, 0, img, bodyLen, SymbolTable.CHECKSUM_BYTES);
+        return SymbolTable.parse(img);
+    }
+
+    private static void check(boolean cond, String label) {
+        if (cond) {
+            passed++;
+        } else {
+            failed++;
+            System.err.println("FAIL: " + label);
+        }
+    }
+
+    private static void checkEq(int expected, int actual, String label) {
+        if (expected == actual) {
+            passed++;
+        } else {
+            failed++;
+            System.err.println("FAIL: " + label + " (expected=" + expected + ", actual=" + actual + ")");
+        }
+    }
+
+    private static void checkEq(long expected, long actual, String label) {
+        if (expected == actual) {
+            passed++;
+        } else {
+            failed++;
+            System.err.println("FAIL: " + label + " (expected=" + expected + ", actual=" + actual + ")");
+        }
+    }
+
+    private static void checkEq(double expected, double actual, String label) {
+        if (Double.compare(expected, actual) == 0) {
+            passed++;
+        } else {
+            failed++;
+            System.err.println("FAIL: " + label + " (expected=" + expected + ", actual=" + actual + ")");
+        }
+    }
+
+    private static void checkNear(double expected, double actual, double tol, String label) {
+        if (Math.abs(expected - actual) <= tol) {
+            passed++;
+        } else {
+            failed++;
+            System.err.println("FAIL: " + label + " (expected=" + expected + ", actual=" + actual + ", tol=" + tol + ")");
+        }
+    }
+
+    private static void expectThrows(Class<? extends Throwable> type, String label, Runnable action) {
+        try {
+            action.run();
+        } catch (Throwable t) {
+            if (type.isInstance(t)) {
+                passed++;
+                return;
+            }
+            if (t instanceof Error) {
+                throw (Error) t;
+            }
+            failed++;
+            System.err.println("FAIL: " + label + " (expected " + type.getSimpleName() + ", got " + t + ")");
+            return;
+        }
+        failed++;
+        System.err.println("FAIL: " + label + " (expected " + type.getSimpleName() + ", nothing thrown)");
+    }
+}
