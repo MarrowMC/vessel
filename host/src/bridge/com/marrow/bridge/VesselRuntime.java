@@ -22,6 +22,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -294,6 +295,13 @@ public final class VesselRuntime {
     private static final int SECTION_TASK_EVENT_COMPLETED = 0;
     private static final int SECTION_TASK_EVENT_STARTED = 1;
     private static final int SECTION_TASK_EVENT_CANCELLED = 2;
+    private static final Function<Object, Object> SECTION_TASK_IDENTITY =
+        new Function<Object, Object>() {
+            @Override
+            public Object apply(Object value) {
+                return value;
+            }
+        };
 
     // Bounded error telemetry (mirrors MarrowBridge).
     private static final AtomicLong ERROR_COUNT = new AtomicLong();
@@ -331,8 +339,11 @@ public final class VesselRuntime {
         Object getRenderer(Object type);
 
         /**
-         * Stores {@code renderer} (may be {@code null}) and {@code epoch} on {@code type}.
+         * Stores {@code renderer} (may be {@code null}, wrapped in {@link RendererCacheEntry} by
+         * {@link VesselRuntime} to bind map identity and epoch) and {@code epoch} on {@code type}.
          * Implementations should write the renderer reference before updating the epoch field.
+         * Values returned by {@link #getRenderer} that are not a {@link RendererCacheEntry}
+         * matching the current epoch and map identity are treated as cache misses.
          */
         void set(Object type, Object renderer, int epoch);
     }
@@ -2324,11 +2335,16 @@ public final class VesselRuntime {
         } else if (adapter != null) {
             if (adapter.getEpoch(type) == ep) {
                 Object cached = adapter.getRenderer(type);
-                return cached == NULL_RENDERER_SENTINEL ? null : cached;
+                if (cached instanceof RendererCacheEntry) {
+                    RendererCacheEntry entry = (RendererCacheEntry) cached;
+                    if (rendererMap instanceof Map<?, ?> && entry.epoch == ep && entry.map == rendererMap) {
+                        return entry.renderer;
+                    }
+                }
             }
             Object resolved = lookupRendererMap(rendererMap, type);
-            if (rendererEpoch == ep) {
-                adapter.set(type, resolved, ep);
+            if (rendererEpoch == ep && rendererMap instanceof Map<?, ?>) {
+                adapter.set(type, new RendererCacheEntry(rendererMap, ep, resolved), ep);
             }
             return resolved;
         }
@@ -2367,7 +2383,7 @@ public final class VesselRuntime {
                 storeFallbackRenderer(type, rendererMap, resolved, epoch, isEntity);
             }
         } else if (adapter != null) {
-            adapter.set(type, resolved, epoch);
+            adapter.set(type, new RendererCacheEntry(rendererMap, epoch, resolved), epoch);
         } else {
             storeFallbackRenderer(type, rendererMap, resolved, epoch, isEntity);
         }
@@ -2762,6 +2778,8 @@ public final class VesselRuntime {
      * Bootstrap hook invoked immediately before each {@code areturn} of {@code RebuildTask.doTask}.
      * Notifies listeners immediately when {@code future} is {@code null} or already done, or when
      * {@code future} completes (normally or exceptionally) after pending upload callbacks finish.
+     * Keeps the observation stage private so cancelling or completing the returned future cannot
+     * suppress notification.
      * Descriptor: {@code (Ljava/util/concurrent/CompletableFuture;Ljava/lang/Object;)Ljava/util/concurrent/CompletableFuture;}.
      */
     public static CompletableFuture<?> onSectionTaskReturn(CompletableFuture<?> future, Object task) {
@@ -2923,12 +2941,13 @@ public final class VesselRuntime {
         if (!hasLiveSectionTaskListener(ls)) {
             return future;
         }
-        return future.whenComplete(new BiConsumer<Object, Throwable>() {
+        CompletableFuture<?> observed = future.whenComplete(new BiConsumer<Object, Throwable>() {
             @Override
             public void accept(Object result, Throwable err) {
                 notifySectionTaskCompleted(task);
             }
         });
+        return observed.thenApply(SECTION_TASK_IDENTITY);
     }
 
     private static boolean hasLiveSectionTaskListener(WeakReference<?>[] ls) {

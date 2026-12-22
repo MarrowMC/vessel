@@ -43,6 +43,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
@@ -94,6 +95,7 @@ public final class VesselRuntimeTest {
         testRenderGateAdapterLifecycle();
         testHotLoopGateAdapterLifecycle();
         testSectionTaskCompletionListenerLifecycle();
+        testSectionTaskReturnCancellationIsolation();
         testNullRendererSentinelContract();
         testRendererCacheMapIdentityAndStaleWriterRace();
         testLazyDataFixerStaleSupplierAcrossReset();
@@ -1278,15 +1280,49 @@ public final class VesselRuntimeTest {
             // Stale epoch cache fill must not overwrite current epoch slot.
             entityMap.put(zombie, zombieRenderer1);
             VesselRuntime.cacheEntityRenderer(zombie, entityMap, ep1);
-            check(zombie.marrow$cachedRenderer == zombieRenderer2, "stale cacheEntityRenderer ignored");
+            check(
+                zombie.marrow$cachedRenderer instanceof RendererCacheEntry
+                    && ((RendererCacheEntry) zombie.marrow$cachedRenderer).renderer == zombieRenderer2
+                    && ((RendererCacheEntry) zombie.marrow$cachedRenderer).map == entityMap
+                    && ((RendererCacheEntry) zombie.marrow$cachedRenderer).epoch == ep2,
+                "stale cacheEntityRenderer ignored"
+            );
             checkEq(Integer.valueOf(ep2), Integer.valueOf(zombie.marrow$rendererEpoch), "epoch unchanged");
 
-            // Matching epoch cacheBlockEntityRenderer updates slot.
+            // Different map in the same epoch must miss the custom adapter cache and return map B's renderer.
+            int entityGetsBeforeSwitch = entityMap.gets;
+            CountingMap entityMapB = new CountingMap();
+            Object zombieRendererB = new Object();
+            entityMapB.put(zombie, zombieRendererB);
+            check(
+                VesselRuntime.resolveEntityRenderer(zombie, entityMapB) == zombieRendererB,
+                "custom adapter resolves renderer from map B in same epoch"
+            );
+            checkEq(Integer.valueOf(1), Integer.valueOf(entityMapB.gets), "entityMapB queried once on miss");
+            check(
+                VesselRuntime.resolveEntityRenderer(zombie, entityMapB) == zombieRendererB,
+                "custom adapter caches map B hit in same epoch"
+            );
+            checkEq(Integer.valueOf(1), Integer.valueOf(entityMapB.gets), "entityMapB still 1 get on hit");
+            check(
+                VesselRuntime.resolveEntityRenderer(zombie, entityMap) == zombieRenderer1,
+                "custom adapter switching back to entityMap misses map B entry"
+            );
+            checkEq(Integer.valueOf(entityGetsBeforeSwitch + 1), Integer.valueOf(entityMap.gets), "entityMap queried on switch back");
+
+            // Matching epoch cacheBlockEntityRenderer updates slot with map-bound RendererCacheEntry.
             FakeType chest = new FakeType("chest");
             Object chestRenderer = new Object();
             blockMap.put(chest, chestRenderer);
             check(VesselRuntime.cacheBlockEntityRenderer(chest, blockMap, ep2) == chestRenderer, "cacheBlockEntityRenderer");
-            check(chest.marrow$cachedRenderer == chestRenderer && chest.marrow$rendererEpoch == ep2, "chest slot filled");
+            check(
+                chest.marrow$cachedRenderer instanceof RendererCacheEntry
+                    && ((RendererCacheEntry) chest.marrow$cachedRenderer).renderer == chestRenderer
+                    && ((RendererCacheEntry) chest.marrow$cachedRenderer).map == blockMap
+                    && ((RendererCacheEntry) chest.marrow$cachedRenderer).epoch == ep2
+                    && chest.marrow$rendererEpoch == ep2,
+                "chest slot filled"
+            );
 
             // Null type returns null safely.
             check(VesselRuntime.resolveEntityRenderer(null, entityMap) == null, "null entity type");
@@ -3741,6 +3777,89 @@ public final class VesselRuntimeTest {
         }
     }
 
+    private static void testSectionTaskReturnCancellationIsolation() throws Exception {
+        VesselRuntime.reset();
+        try {
+            final Object task = new Object();
+            final AtomicInteger doneCount = new AtomicInteger();
+            final List<String> order = new ArrayList<String>();
+            SectionTaskCompletionListener listener = new SectionTaskCompletionListener() {
+                @Override
+                public void onSectionTaskCompleted(Object t) {
+                    if (t == task) {
+                        doneCount.incrementAndGet();
+                        order.add("listener");
+                    }
+                }
+            };
+            VesselRuntime.registerSectionTaskCompletionListener(listener);
+
+            // 1. Cancelling the returned future while upstream is pending must not suppress
+            //    notification when upstream completes normally.
+            CompletableFuture<String> upstreamOk = new CompletableFuture<String>();
+            CompletableFuture<?> returnedOk = VesselRuntime.onSectionTaskReturn(upstreamOk, task);
+            check(returnedOk.cancel(false), "cancel(false) succeeds on pending returned stage");
+            check(!upstreamOk.isDone(), "cancelling returned stage leaves upstream pending");
+            checkEq(Integer.valueOf(0), Integer.valueOf(doneCount.get()), "cancel does not notify before upstream completes");
+            upstreamOk.complete("uploaded");
+            checkEq(Integer.valueOf(1), Integer.valueOf(doneCount.get()), "upstream normal completion still notifies after cancel");
+            check(returnedOk.isCancelled(), "returned stage stays cancelled");
+
+            // 2. Cancelling the returned future must not suppress notification when upstream fails.
+            CompletableFuture<String> upstreamFail = new CompletableFuture<String>();
+            CompletableFuture<?> returnedFail = VesselRuntime.onSectionTaskReturn(upstreamFail, task);
+            check(returnedFail.cancel(true), "cancel(true) succeeds on pending returned stage");
+            checkEq(Integer.valueOf(1), Integer.valueOf(doneCount.get()), "cancel(true) does not notify early");
+            upstreamFail.completeExceptionally(new IllegalStateException("upload-failed"));
+            checkEq(Integer.valueOf(2), Integer.valueOf(doneCount.get()), "upstream failure still notifies after cancel");
+
+            // 3. Completing the returned future externally must not suppress upstream notification.
+            CompletableFuture<String> upstreamSpoof = new CompletableFuture<String>();
+            @SuppressWarnings("unchecked")
+            CompletableFuture<Object> returnedSpoof =
+                (CompletableFuture<Object>) VesselRuntime.onSectionTaskReturn(upstreamSpoof, task);
+            check(returnedSpoof.complete("spoof"), "external complete succeeds on returned stage");
+            checkEq(Integer.valueOf(2), Integer.valueOf(doneCount.get()), "external complete does not notify early");
+            upstreamSpoof.complete("real");
+            checkEq(Integer.valueOf(3), Integer.valueOf(doneCount.get()), "upstream completion notifies after external complete");
+
+            // 4. Cancelling upstream directly notifies listeners and fails returned stage.
+            CompletableFuture<String> upstreamCancel = new CompletableFuture<String>();
+            CompletableFuture<?> returnedUpstreamCancel = VesselRuntime.onSectionTaskReturn(upstreamCancel, task);
+            check(upstreamCancel.cancel(false), "upstream cancel succeeds");
+            checkEq(Integer.valueOf(4), Integer.valueOf(doneCount.get()), "upstream cancel notifies listener");
+            check(returnedUpstreamCancel.isCompletedExceptionally(), "returned stage fails on upstream cancel");
+
+            // 5. Normal completion invokes listeners strictly before downstream caller callbacks.
+            order.clear();
+            CompletableFuture<String> upstreamOrder = new CompletableFuture<String>();
+            CompletableFuture<?> returnedOrder = VesselRuntime.onSectionTaskReturn(upstreamOrder, task);
+            returnedOrder.whenComplete(new BiConsumer<Object, Throwable>() {
+                @Override
+                public void accept(Object value, Throwable err) {
+                    order.add("caller:" + value + ":" + (err == null));
+                }
+            });
+            upstreamOrder.complete("done");
+            checkEq(
+                Arrays.asList("listener", "caller:done:true"),
+                order,
+                "listener runs before downstream caller callback on returned stage"
+            );
+            checkEq(Integer.valueOf(5), Integer.valueOf(doneCount.get()), "listener notified once for ordered completion");
+
+            // 6. Null upstream result relays cleanly to returned stage.
+            CompletableFuture<String> upstreamNull = new CompletableFuture<String>();
+            CompletableFuture<?> returnedNull = VesselRuntime.onSectionTaskReturn(upstreamNull, task);
+            upstreamNull.complete(null);
+            check(returnedNull.isDone() && !returnedNull.isCompletedExceptionally(), "null result completes normally");
+            check(returnedNull.join() == null, "null result preserved on returned stage");
+            checkEq(Integer.valueOf(6), Integer.valueOf(doneCount.get()), "null result notifies listener");
+        } finally {
+            VesselRuntime.reset();
+        }
+    }
+
     private static void testNullRendererSentinelContract() throws Exception {
         RendererCacheAdapter prevEntity = VesselRuntime.entityRendererCache;
         RendererCacheAdapter prevBlock = VesselRuntime.blockEntityRendererCache;
@@ -3805,8 +3924,12 @@ public final class VesselRuntimeTest {
             check(VesselRuntime.getBlockEntityRendererCached(bDisp, plainBe) == null, "plain BE null hit -> null");
             checkEq(Integer.valueOf(2), Integer.valueOf(bMap.gets), "plain BE null cached in fallback");
 
-            // Custom adapter returning NULL_RENDERER_SENTINEL also unwraps to null.
+            // Custom adapter returning map-bound NULL_RENDERER_SENTINEL hits and unwraps to null;
+            // raw unwrapped sentinel or wrong-map entry misses and reads bMap directly.
             final int currentEp = ep;
+            final AtomicReference<Object> customCached = new AtomicReference<Object>(
+                new RendererCacheEntry(bMap, currentEp, VesselRuntime.NULL_RENDERER_SENTINEL)
+            );
             VesselRuntime.blockEntityRendererCache = new RendererCacheAdapter() {
                 @Override
                 public int getEpoch(Object type) {
@@ -3815,13 +3938,20 @@ public final class VesselRuntimeTest {
 
                 @Override
                 public Object getRenderer(Object type) {
-                    return VesselRuntime.NULL_RENDERER_SENTINEL;
+                    return customCached.get();
                 }
 
                 @Override
                 public void set(Object type, Object renderer, int epoch) {}
             };
-            check(VesselRuntime.getBlockEntityRendererCached(bDisp, be) == null, "custom adapter sentinel unwraps to null");
+            check(VesselRuntime.getBlockEntityRendererCached(bDisp, be) == null, "custom adapter map-bound sentinel unwraps to null");
+            checkEq(Integer.valueOf(2), Integer.valueOf(bMap.gets), "custom adapter map-bound sentinel skips map get");
+            customCached.set(VesselRuntime.NULL_RENDERER_SENTINEL);
+            check(VesselRuntime.getBlockEntityRendererCached(bDisp, be) == realBeRenderer, "custom adapter raw sentinel without map identity misses");
+            checkEq(Integer.valueOf(3), Integer.valueOf(bMap.gets), "custom adapter raw sentinel queries map directly");
+            customCached.set(new RendererCacheEntry(new CountingMap(), currentEp, VesselRuntime.NULL_RENDERER_SENTINEL));
+            check(VesselRuntime.getBlockEntityRendererCached(bDisp, be) == realBeRenderer, "custom adapter wrong-map entry misses");
+            checkEq(Integer.valueOf(4), Integer.valueOf(bMap.gets), "custom adapter wrong-map entry queries map directly");
 
             // Epoch bump invalidates sentinel slot and refreshes from map.
             VesselRuntime.blockEntityRendererCache = VesselRuntime.DEFAULT_BLOCK_ENTITY_RENDERER_CACHE;
