@@ -586,12 +586,12 @@ pub struct StartupConfig {
     pub compact_quads: bool
     /// Fixed slot capacity for `DynamicModelCache`.
     pub cache_cap: u32
-    /// Group-level and per-target toggles for the 15 built-in `MCPT1` AOT patch targets.
+    /// Group-level and per-target toggles for the 20 built-in `MCPT1` AOT patch targets.
     pub mcpt: McptToggleConfig = McptToggleConfig {}
 }
 
 /// Returns the default `StartupConfig` (`dynamic_resources`, `intern_locations`,
-/// `compact_quads` enabled; `cache_cap = DEFAULT_CACHE_CAP`; all 15 `MCPT1` targets on).
+/// `compact_quads` enabled; `cache_cap = DEFAULT_CACHE_CAP`; all 20 `MCPT1` targets on).
 pub fn StartupConfig.default() -> StartupConfig {
     StartupConfig {
         dynamic_resources: true,
@@ -655,9 +655,9 @@ pub struct StartupReport {
     pub asset_misses: u64
     /// Cumulative resource-reload invalidations processed.
     pub reload_count: u64
-    /// Number of enabled `MCPT1` AOT targets (`0..=15`).
+    /// Number of enabled `MCPT1` AOT targets (`0..=20`).
     pub mcpt_enabled_targets: u32
-    /// Effective 15-bit mask of enabled `MCPT1` AOT targets.
+    /// Effective 20-bit mask of enabled `MCPT1` AOT targets.
     pub mcpt_enabled_mask: u32
 }
 
@@ -715,7 +715,7 @@ pub struct StartupState {
     pub asset_misses: u64
     /// Whether `on_init` has been executed and not yet shut down.
     pub initialized: bool
-    /// Active 15-target `MCPT1` AOT patch toggle configuration.
+    /// Active 20-target `MCPT1` AOT patch toggle configuration.
     pub mcpt: McptToggleConfig
 }
 
