@@ -1,13 +1,13 @@
 namespace perf_startup
 
-// Declarative 20-target `MCPT1` configuration toggles and selector matching
-// `packages/core/patch.vessel_aot_patch_set()` (6 groups across 1.21.1 and 26.1.2).
+// Declarative 29-target `MCPT1` configuration toggles and selector matching
+// `packages/core/patch.vessel_aot_patch_set()` (7 groups across 1.21.1 and 26.1.2).
 
 /// Exact count of built-in Vessel AOT `MCPT1` patch targets in `patch.vessel_aot_patch_set()`.
-pub const VESSEL_MCPT1_TARGET_COUNT: u32 = 20u32
+pub const VESSEL_MCPT1_TARGET_COUNT: u32 = 29u32
 
-/// Bitmask covering all 20 built-in Vessel `MCPT1` patch targets (`0..=19`).
-pub const VESSEL_MCPT1_ALL_MASK: u32 = (1u32 << 20u32) - 1u32
+/// Bitmask covering all 29 built-in Vessel `MCPT1` patch targets (`0..=28`).
+pub const VESSEL_MCPT1_ALL_MASK: u32 = (1u32 << 29u32) - 1u32
 
 /// Target bit `0`: `StateHolder.populateNeighbours` (`1.21.1`, `ReplaceFieldTable`).
 pub const PATCH_BIT_STATE_NEIGHBOURS_1211: u32 = 1u32 << 0u32
@@ -76,6 +76,33 @@ pub const PATCH_BIT_BLOCK_ENTITY_RENDERER_GET: u32 = 1u32 << 18u32
 /// Target bit `19`: `EntityRenderDispatcher.shouldRender` (`1.21.1..=26.1.2`, `HeadVeto`).
 pub const PATCH_BIT_ENTITY_SHOULD_RENDER: u32 = 1u32 << 19u32
 
+/// Target bit `20`: `SectionRenderDispatcher.schedule` (`1.21.1..=26.1.2`, `HeadVeto`).
+pub const PATCH_BIT_SECTION_SCHEDULE: u32 = 1u32 << 20u32
+
+/// Target bit `21`: `MultiBufferSource$BufferSource.endBatch` (`1.21.1..=26.1.2`, `TailHook`).
+pub const PATCH_BIT_BUFFER_END_BATCH: u32 = 1u32 << 21u32
+
+/// Target bit `22`: `GuiRenderer.render` head veto (`26.1.2`, `HeadVeto`).
+pub const PATCH_BIT_HUD_RENDER_HEAD_2612: u32 = 1u32 << 22u32
+
+/// Target bit `23`: `GuiRenderer.render` tail hook (`26.1.2`, `TailHook`).
+pub const PATCH_BIT_HUD_RENDER_TAIL_2612: u32 = 1u32 << 23u32
+
+/// Target bit `24`: `LevelLightEngine.checkBlock` (`1.21.1..=26.1.2`, `HeadHook`).
+pub const PATCH_BIT_LIGHT_CHECK_BLOCK: u32 = 1u32 << 24u32
+
+/// Target bit `25`: `HopperBlockEntity.pushItemsTick` (`1.21.1..=26.1.2`, `HeadVeto`).
+pub const PATCH_BIT_HOPPER_PUSH_TICK: u32 = 1u32 << 25u32
+
+/// Target bit `26`: `RecipeManager.getRecipeFor` (`1.21.1..=26.1.2`, `ReplaceFieldTable`).
+pub const PATCH_BIT_RECIPE_GET_FOR: u32 = 1u32 << 26u32
+
+/// Target bit `27`: `GoalSelector.tick` (`1.21.1..=26.1.2`, `HeadVeto`).
+pub const PATCH_BIT_GOAL_SELECTOR_TICK: u32 = 1u32 << 27u32
+
+/// Target bit `28`: `PersistentEntitySectionManager.tick` (`1.21.1..=26.1.2`, `HeadVeto`).
+pub const PATCH_BIT_ENTITY_SECTION_TICK: u32 = 1u32 << 28u32
+
 /// Group mask: compact `StateHolder` neighbor tables (`2` targets, bits `0..=1`).
 pub const PATCH_GROUP_STATE_TABLE: u32 = PATCH_BIT_STATE_NEIGHBOURS_1211 | PATCH_BIT_STATE_MATRIX_2612
 
@@ -106,7 +133,18 @@ pub const PATCH_GROUP_RENDER_GATE: u32 = PATCH_BIT_LIGHTMAP_UPDATE_1211
     | PATCH_BIT_LIGHTMAP_RENDER_2612
     | PATCH_BIT_ENTITY_SHOULD_RENDER
 
-/// Six functional optimization groups inside `patch.vessel_aot_patch_set()`.
+/// Group mask: hot-loop gates into `VesselRuntime` (`9` targets, bits `20..=28`).
+pub const PATCH_GROUP_HOT_LOOP_GATE: u32 = PATCH_BIT_SECTION_SCHEDULE
+    | PATCH_BIT_BUFFER_END_BATCH
+    | PATCH_BIT_HUD_RENDER_HEAD_2612
+    | PATCH_BIT_HUD_RENDER_TAIL_2612
+    | PATCH_BIT_LIGHT_CHECK_BLOCK
+    | PATCH_BIT_HOPPER_PUSH_TICK
+    | PATCH_BIT_RECIPE_GET_FOR
+    | PATCH_BIT_GOAL_SELECTOR_TICK
+    | PATCH_BIT_ENTITY_SECTION_TICK
+
+/// Seven functional optimization groups inside `patch.vessel_aot_patch_set()`.
 @derive(Copy, Eq)
 pub enum McptPatchGroup {
     /// Compact shared `StateHolder` neighbor tables (`ferrite`, 2 targets).
@@ -121,6 +159,8 @@ pub enum McptPatchGroup {
     TerrainVeto
     /// Lightmap update/render and entity-cull head-vetoes into `VesselRuntime` (`badopt`/`entitycull`, 3 targets).
     RenderGate
+    /// Hot-loop section compile, batch flush, HUD, light, and server-tick gates (`vessel`, 9 targets).
+    HotLoopGate
 }
 
 /// Returns the canonical lowercase config key for `group`.
@@ -132,6 +172,7 @@ pub fn McptPatchGroup.name(group: McptPatchGroup) -> str {
         .RendererCache => "aot_renderer_cache",
         .TerrainVeto => "terrain_region_arena",
         .RenderGate => "render_gate",
+        .HotLoopGate => "hot_loop_gate",
     }
 }
 
@@ -144,6 +185,7 @@ pub fn McptPatchGroup.mask(group: McptPatchGroup) -> u32 {
         .RendererCache => PATCH_GROUP_RENDERER_CACHE,
         .TerrainVeto => PATCH_GROUP_TERRAIN_VETO,
         .RenderGate => PATCH_GROUP_RENDER_GATE,
+        .HotLoopGate => PATCH_GROUP_HOT_LOOP_GATE,
     }
 }
 
@@ -241,14 +283,60 @@ pub fn classify_mcpt_target(t: patch.PatchTarget) -> Option<u32> {
         && t.desc_mojang == "(Lnet/minecraft/world/level/block/entity/BlockEntity;)Lnet/minecraft/client/renderer/blockentity/BlockEntityRenderer;"
     {
         return .Some(PATCH_BIT_BLOCK_ENTITY_RENDERER_GET)
+    } else if t.owner_mojang == "net/minecraft/client/renderer/chunk/SectionRenderDispatcher"
+        && t.member_mojang == "schedule"
+        && t.desc_mojang == r"(Lnet/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection$CompileTask;)V"
+    {
+        return .Some(PATCH_BIT_SECTION_SCHEDULE)
+    } else if t.owner_mojang == r"net/minecraft/client/renderer/MultiBufferSource$BufferSource"
+        && t.member_mojang == "endBatch"
+        && t.desc_mojang == "()V"
+    {
+        return .Some(PATCH_BIT_BUFFER_END_BATCH)
+    } else if t.owner_mojang == "net/minecraft/client/gui/render/GuiRenderer"
+        && t.member_mojang == "render"
+        && t.desc_mojang == "(Lcom/mojang/blaze3d/buffers/GpuBufferSlice;)V"
+        && t.mc_min == wire.MC_26_1_2
+    {
+        if t.kind == patch.PatchKind.HeadVeto {
+            return .Some(PATCH_BIT_HUD_RENDER_HEAD_2612)
+        }
+        if t.kind == patch.PatchKind.TailHook {
+            return .Some(PATCH_BIT_HUD_RENDER_TAIL_2612)
+        }
+    } else if t.owner_mojang == "net/minecraft/world/level/lighting/LevelLightEngine"
+        && t.member_mojang == "checkBlock"
+        && t.desc_mojang == "(Lnet/minecraft/core/BlockPos;)V"
+    {
+        return .Some(PATCH_BIT_LIGHT_CHECK_BLOCK)
+    } else if t.owner_mojang == "net/minecraft/world/level/block/entity/HopperBlockEntity"
+        && t.member_mojang == "pushItemsTick"
+        && t.desc_mojang == "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/entity/HopperBlockEntity;)V"
+    {
+        return .Some(PATCH_BIT_HOPPER_PUSH_TICK)
+    } else if t.owner_mojang == "net/minecraft/world/item/crafting/RecipeManager"
+        && t.member_mojang == "getRecipeFor"
+        && t.desc_mojang == "(Lnet/minecraft/world/item/crafting/RecipeType;Lnet/minecraft/world/item/crafting/RecipeInput;Lnet/minecraft/world/level/Level;)Ljava/util/Optional;"
+    {
+        return .Some(PATCH_BIT_RECIPE_GET_FOR)
+    } else if t.owner_mojang == "net/minecraft/world/entity/ai/goal/GoalSelector"
+        && t.member_mojang == "tick"
+        && t.desc_mojang == "()V"
+    {
+        return .Some(PATCH_BIT_GOAL_SELECTOR_TICK)
+    } else if t.owner_mojang == "net/minecraft/world/level/entity/PersistentEntitySectionManager"
+        && t.member_mojang == "tick"
+        && t.desc_mojang == "()V"
+    {
+        return .Some(PATCH_BIT_ENTITY_SECTION_TICK)
     }
     .None
 }
 
-/// Group-level and per-target toggles for all 20 `MCPT1` AOT JVM patch targets.
+/// Group-level and per-target toggles for all 29 `MCPT1` AOT JVM patch targets.
 ///
 /// Group booleans mirror `mods/vessel/config_io.blood` (`VesselControlConfig`), while
-/// `target_mask` provides optional fine-grained per-target disabling (`0..=19`).
+/// `target_mask` provides optional fine-grained per-target disabling (`0..=28`).
 @derive(Copy, Eq)
 pub struct McptToggleConfig {
     /// Enables compact `StateHolder` neighbor tables (bits `0..=1`).
@@ -263,16 +351,18 @@ pub struct McptToggleConfig {
     pub terrain_draw_veto: bool = true
     /// Enables lightmap update/render and entity-cull head-vetoes into `VesselRuntime` (bits `15..=16`, `19`).
     pub render_gate: bool = true
-    /// Fine-grained 20-bit per-target enable mask intersected with the group toggles.
+    /// Enables hot-loop gates into `VesselRuntime` (bits `20..=28`).
+    pub hot_loop_gate: bool = true
+    /// Fine-grained 29-bit per-target enable mask intersected with the group toggles.
     pub target_mask: u32 = VESSEL_MCPT1_ALL_MASK
 }
 
-/// Returns `McptToggleConfig` with all 6 groups and all 20 targets enabled.
+/// Returns `McptToggleConfig` with all 7 groups and all 29 targets enabled.
 pub fn McptToggleConfig.default() -> McptToggleConfig {
     McptToggleConfig {}
 }
 
-/// Returns `McptToggleConfig` with all 6 groups and all 20 targets disabled.
+/// Returns `McptToggleConfig` with all 7 groups and all 29 targets disabled.
 pub fn McptToggleConfig.all_disabled() -> McptToggleConfig {
     McptToggleConfig {
         aot_state_table: false,
@@ -281,6 +371,7 @@ pub fn McptToggleConfig.all_disabled() -> McptToggleConfig {
         aot_renderer_cache: false,
         terrain_draw_veto: false,
         render_gate: false,
+        hot_loop_gate: false,
         target_mask: 0u32,
     }
 }
@@ -295,11 +386,12 @@ pub fn McptToggleConfig.from_group_mask(mask: u32) -> McptToggleConfig {
         aot_renderer_cache: (clean & PATCH_GROUP_RENDERER_CACHE) != 0u32,
         terrain_draw_veto: (clean & PATCH_GROUP_TERRAIN_VETO) != 0u32,
         render_gate: (clean & PATCH_GROUP_RENDER_GATE) != 0u32,
+        hot_loop_gate: (clean & PATCH_GROUP_HOT_LOOP_GATE) != 0u32,
         target_mask: clean,
     }
 }
 
-/// Returns the effective 20-bit mask of enabled `MCPT1` targets (group booleans
+/// Returns the effective 29-bit mask of enabled `MCPT1` targets (group booleans
 /// intersected with `cfg.target_mask & VESSEL_MCPT1_ALL_MASK`).
 pub fn McptToggleConfig.effective_mask(cfg: McptToggleConfig) -> u32 {
     let g: u32 = 0u32
@@ -309,6 +401,7 @@ pub fn McptToggleConfig.effective_mask(cfg: McptToggleConfig) -> u32 {
     if cfg.aot_renderer_cache { g = g | PATCH_GROUP_RENDERER_CACHE }
     if cfg.terrain_draw_veto { g = g | PATCH_GROUP_TERRAIN_VETO }
     if cfg.render_gate { g = g | PATCH_GROUP_RENDER_GATE }
+    if cfg.hot_loop_gate { g = g | PATCH_GROUP_HOT_LOOP_GATE }
     g & (cfg.target_mask & VESSEL_MCPT1_ALL_MASK)
 }
 
@@ -318,7 +411,7 @@ pub fn McptToggleConfig.is_target_enabled(cfg: McptToggleConfig, bit: u32) -> bo
     bit != 0u32 && (eff & bit) == bit
 }
 
-/// Enables or disables specific bit(s) inside `cfg.target_mask` (masked to the 20 targets).
+/// Enables or disables specific bit(s) inside `cfg.target_mask` (masked to the 29 targets).
 pub fn McptToggleConfig.set_target_enabled(mut cfg: McptToggleConfig, bit: u32, enabled: bool) {
     let clean: u32 = bit & VESSEL_MCPT1_ALL_MASK
     if enabled {
@@ -328,7 +421,7 @@ pub fn McptToggleConfig.set_target_enabled(mut cfg: McptToggleConfig, bit: u32, 
     }
 }
 
-/// Returns the number of individually enabled `MCPT1` targets (`0..=20`).
+/// Returns the number of individually enabled `MCPT1` targets (`0..=29`).
 pub fn McptToggleConfig.enabled_count(cfg: McptToggleConfig) -> u32 {
     let m: u32 = cfg.effective_mask()
     let c: u32 = 0u32
@@ -345,7 +438,7 @@ pub fn McptToggleConfig.enabled_count(cfg: McptToggleConfig) -> u32 {
 /// Returns the filtered subset of `patch.vessel_aot_patch_set()` enabled by `cfg` and
 /// applicable to `mc_code` (pass `0` to include all version ranges for a multi-version `.clot`).
 ///
-/// For `wire.MC_1_7_10`, returns an empty vector because the 20 built-in targets apply to
+/// For `wire.MC_1_7_10`, returns an empty vector because the 29 built-in targets apply to
 /// `1.21.1` and `26.1.2`.
 pub fn select_mcpt_targets(cfg: McptToggleConfig, mc_code: u32) -> Vec<patch.PatchTarget> {
     let mask: u32 = cfg.effective_mask()
@@ -377,7 +470,7 @@ pub fn build_mcpt_table(cfg: McptToggleConfig, mc_code: u32) -> Vec<u8> fails { 
     patch.PatchSetBuilder.finish(move pb)?
 }
 
-/// Verifies at runtime that `patch.vessel_aot_patch_set()` contains exactly `20` targets
+/// Verifies at runtime that `patch.vessel_aot_patch_set()` contains exactly `29` targets
 /// in a 1:1 bijection with `VESSEL_MCPT1_ALL_MASK`.
 pub fn verify_vessel_mcpt_contract() -> bool {
     let all: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
@@ -423,8 +516,8 @@ priv fn mcpt_entry_matches_target(raw: [u8], e: patch.PatchEntry, t: patch.Patch
         && mcpt_span_eq(raw, e.helper_desc, t.helper_desc)
 }
 
-/// Verifies that an encoded `MCPT1` table `raw` is valid, holds at least `20` entries,
-/// and preserves all `20` baseline targets in `VESSEL_MCPT1_ALL_MASK` verbatim
+/// Verifies that an encoded `MCPT1` table `raw` is valid, holds at least `29` entries,
+/// and preserves all `29` baseline targets in `VESSEL_MCPT1_ALL_MASK` verbatim
 /// (including the `26.1.2` `StateHolder.initializeNeighbors` bit `1`, ungated from
 /// `0x003D` to `0x0031` in `c9e8044`).
 ///
