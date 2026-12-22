@@ -65,6 +65,7 @@ public final class VesselPerfBenchTest {
         testStreamingVboFlushSinkMockGlAndBindAuto();
         testStreamingVboFlushSinkQuadExpansionAndTopology();
         testBatcherMixedQuadAndExplicitTriangleTopology();
+        testBatcherCancelledOverlapDoesNotIncrementOverlapFlushes();
 
         System.out.println("[VesselPerfBenchTest] passed=" + passed + " failed=" + failed);
         if (failed != 0) {
@@ -2834,6 +2835,140 @@ public final class VesselPerfBenchTest {
         wrapped.destroy();
         batcher.destroy();
         sink.close();
+    }
+
+    private static void testBatcherCancelledOverlapDoesNotIncrementOverlapFlushes()
+            throws Exception {
+        final int stride = 16;
+        final int chunkBytes = 64;
+        final long rkA = RenderKey.pack(9, 1, RenderKey.BLEND_NONE, RenderKey.DEPTH_DISABLED, 0, 0);
+        final long rkB = RenderKey.pack(10, 2, RenderKey.BLEND_NONE, RenderKey.DEPTH_DISABLED, 0, 0);
+        final byte[] quad = makeTaggedVertices(4, stride, 1);
+        final byte[] tri3 = makeTaggedVertices(3, stride, 20);
+
+        // 1. Cancel pending flushes while B's noncontiguous bytes finish gathering, after old A
+        // flushed for a topology switch. Only A reached the sink, so overlapFlushes stays 0.
+        final List<Long> flushedKeys = new ArrayList<Long>();
+        final VesselImmediateBatcher batcher = new VesselImmediateBatcher(new BatchFlushSink() {
+            @Override
+            public void flush(long renderKey, ByteBuffer vertices, int vertexCount, int quadCount) {
+                synchronized (flushedKeys) {
+                    flushedKeys.add(Long.valueOf(renderKey));
+                }
+            }
+        }, 512, 4096, chunkBytes);
+        final AtomicInteger gatherCount = new AtomicInteger();
+        final CountDownLatch bGathered = new CountDownLatch(1);
+        final CountDownLatch allowBProceed = new CountDownLatch(1);
+        final AtomicBoolean timedOut = new AtomicBoolean();
+        batcher.beforeFlushSinkHookForTest = new Runnable() {
+            @Override
+            public void run() {
+                if (gatherCount.incrementAndGet() == 2) {
+                    bGathered.countDown();
+                    try {
+                        if (!allowBProceed.await(5L, TimeUnit.SECONDS)) {
+                            timedOut.set(true);
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        timedOut.set(true);
+                    }
+                }
+            }
+        };
+
+        // Interleave 64-byte quads across A and B so both buckets span noncontiguous chunks while
+        // keeping their XY bounds strictly disjoint.
+        batcher.begin(rkA);
+        batcher.emitQuad(quad, quad.length, 0f, 0f, 10f, 10f);
+        batcher.end();
+        batcher.begin(rkB);
+        batcher.emitQuad(quad, quad.length, 20f, 0f, 30f, 10f);
+        batcher.end();
+        batcher.begin(rkA);
+        batcher.emitQuad(quad, quad.length, 11f, 0f, 15f, 10f);
+        batcher.end();
+        batcher.begin(rkB);
+        batcher.emitQuad(quad, quad.length, 31f, 0f, 35f, 10f);
+        batcher.end();
+
+        final AtomicReference<Throwable> caught = new AtomicReference<Throwable>();
+        Thread worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    batcher.begin(rkA);
+                    batcher.emitQuad(tri3, 0, tri3.length, 3, 25f, 0f, 0f, 35f, 10f, 0f);
+                } catch (Throwable t) {
+                    caught.set(t);
+                }
+            }
+        }, "batcher-cancel-overlap-gather");
+        worker.setDaemon(true);
+        worker.start();
+        try {
+            check(bGathered.await(5L, TimeUnit.SECONDS), "B finished noncontiguous gather");
+            synchronized (flushedKeys) {
+                checkEq(1, flushedKeys.size(), "only old A reached sink before B cancel");
+                checkEq(rkA, flushedKeys.get(0).longValue(), "first sink draw was A");
+            }
+            Thread canceller = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    batcher.cancelPendingFlushes();
+                }
+            }, "batcher-cancel-overlap-trigger");
+            canceller.setDaemon(true);
+            canceller.start();
+            canceller.join(5000L);
+            check(!canceller.isAlive(), "cancelPendingFlushes returned without blocking");
+        } finally {
+            allowBProceed.countDown();
+            worker.join(5000L);
+            batcher.beforeFlushSinkHookForTest = null;
+        }
+        check(!worker.isAlive() && !timedOut.get(), "worker thread exited cleanly");
+        check(caught.get() instanceof IllegalStateException,
+            "cancelled overlap emit threw IllegalStateException");
+        synchronized (flushedKeys) {
+            checkEq(1, flushedKeys.size(), "cancelled B never reached sink");
+        }
+        checkEq(0L, batcher.stats().overlapFlushes(),
+            "cancelled other-key flush does not increment overlapFlushes");
+        batcher.destroy();
+
+        // 2. If B actually reaches the sink before cancelPendingFlushes, overlapFlushes IS counted.
+        final List<Long> flushedKeys2 = new ArrayList<Long>();
+        final AtomicReference<VesselImmediateBatcher> ref2 = new AtomicReference<VesselImmediateBatcher>();
+        VesselImmediateBatcher batcher2 = new VesselImmediateBatcher(new BatchFlushSink() {
+            @Override
+            public void flush(long renderKey, ByteBuffer vertices, int vertexCount, int quadCount) {
+                flushedKeys2.add(Long.valueOf(renderKey));
+                if (renderKey == rkB) {
+                    ref2.get().cancelPendingFlushes();
+                }
+            }
+        }, 512, 4096, chunkBytes);
+        ref2.set(batcher2);
+        batcher2.begin(rkA);
+        batcher2.emitQuad(quad, quad.length, 0f, 0f, 10f, 10f);
+        batcher2.end();
+        batcher2.begin(rkB);
+        batcher2.emitQuad(quad, quad.length, 20f, 0f, 30f, 10f);
+        batcher2.end();
+        boolean stopped2 = false;
+        try {
+            batcher2.begin(rkA);
+            batcher2.emitQuad(tri3, 0, tri3.length, 3, 25f, 0f, 0f, 35f, 10f, 0f);
+        } catch (IllegalStateException expected) {
+            stopped2 = true;
+        }
+        check(stopped2, "cancel inside B sink threw IllegalStateException");
+        checkEq(2, flushedKeys2.size(), "both A and B reached sink");
+        checkEq(1L, batcher2.stats().overlapFlushes(),
+            "delivered other-key flush still increments overlapFlushes on cancel");
+        batcher2.destroy();
     }
 
     private static void pass(String label) {

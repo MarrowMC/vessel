@@ -1467,6 +1467,7 @@ public final class VesselImmediateBatcher {
     private volatile boolean opActive;
     private volatile boolean flushing;
     private Thread flushingThread;
+    volatile Runnable beforeFlushSinkHookForTest;
     volatile Runnable afterSinkHookForTest;
     volatile Runnable inReleaseHookForTest;
 
@@ -2351,8 +2352,7 @@ public final class VesselImmediateBatcher {
                     }
                     int idx = flushOrderScratch[i];
                     boolean isOtherKey = buckets[idx].renderKey != currentKey;
-                    flushBucket(idx);
-                    if (isOtherKey) {
+                    if (flushBucket(idx) && isOtherKey) {
                         flushedOtherKeyOverlap = true;
                     }
                     if (isFlushStopped()) {
@@ -2519,6 +2519,10 @@ public final class VesselImmediateBatcher {
             scratchFlushView.limit(b.byteCount);
             scratchFlushView.position(0);
             view = scratchFlushView;
+        }
+        Runnable beforeFlushSink = this.beforeFlushSinkHookForTest;
+        if (beforeFlushSink != null) {
+            beforeFlushSink.run();
         }
         long key = b.renderKey;
         int vCount = b.vertexCount;

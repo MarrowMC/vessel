@@ -53,6 +53,7 @@ public final class VesselServerAccelTest {
         testServerTickBridgeRecipeCloseAndManagerInvalidation();
         testServerTickBridgeEntitySectionManagerTicking();
         testServerTickBridgeEntitySectionManagerConcurrentReservation();
+        testServerTickBridgeDisableKeepsLiveReservationAndOrdersCompletions();
 
         System.out.println("[VesselServerAccelTest] passed=" + passed + " failed=" + failed);
         if (failed != 0) {
@@ -1758,6 +1759,279 @@ public final class VesselServerAccelTest {
                 reentrantResult.get(),
                 "inner re-entrant tick skips while outer is in flight");
             pesm1.onStep = null;
+        } finally {
+            pesm1.onStep = null;
+            pesm1.shouldThrow = false;
+            bridge.close();
+            accel.onShutdown();
+        }
+    }
+
+    private static void testServerTickBridgeDisableKeepsLiveReservationAndOrdersCompletions()
+            throws Exception {
+        ClassLoader cl = VesselServerAccelTest.class.getClassLoader();
+        SymbolTable sym = buildSyntheticServerTickSymbols();
+        VesselServerAccel accel = new VesselServerAccel();
+        final ServerTickBridge bridge = ServerTickBridge.bind(accel, sym, cl);
+        final FakeEntitySectionManager pesm1 = new FakeEntitySectionManager();
+        final FakeEntitySectionManager pesm2 = new FakeEntitySectionManager();
+
+        try {
+            // 1. Disabling and re-enabling keeps a live in-flight reservation so the same
+            // (manager, tick) cannot execute concurrently, while letting a fresh tick run once
+            // the original call exits.
+            final CountDownLatch entered = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+            final AtomicInteger activeInside = new AtomicInteger();
+            final AtomicInteger maxConcurrent = new AtomicInteger();
+            final AtomicBoolean timedOut = new AtomicBoolean();
+            pesm1.onStep = new Runnable() {
+                @Override
+                public void run() {
+                    int now = activeInside.incrementAndGet();
+                    while (true) {
+                        int prev = maxConcurrent.get();
+                        if (now <= prev || maxConcurrent.compareAndSet(prev, now)) {
+                            break;
+                        }
+                    }
+                    try {
+                        entered.countDown();
+                        if (!release.await(5L, TimeUnit.SECONDS)) {
+                            timedOut.set(true);
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        timedOut.set(true);
+                    } finally {
+                        activeInside.decrementAndGet();
+                    }
+                }
+            };
+            final AtomicInteger firstResult = new AtomicInteger(-99);
+            final AtomicReference<Throwable> firstErr = new AtomicReference<Throwable>();
+            Thread t1 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        firstResult.set(bridge.tickEntitySectionManager(pesm1, 10L));
+                    } catch (Throwable t) {
+                        firstErr.set(t);
+                    }
+                }
+            }, "pesm-disable-reenable-1");
+            t1.setDaemon(true);
+            t1.start();
+            try {
+                check(entered.await(5L, TimeUnit.SECONDS), "first tick 10 entered vanilla hook");
+
+                bridge.setEnabled(false);
+                checkEq(ServerTickBridge.RESULT_FAIL_OPEN,
+                    bridge.tickEntitySectionManager(pesm1, 10L),
+                    "disabled bridge fails open while tick 10 is in flight");
+                bridge.setEnabled(true);
+
+                checkEq(ServerTickBridge.RESULT_SKIPPED,
+                    bridge.tickEntitySectionManager(pesm1, 10L),
+                    "re-enabled bridge skips duplicate tick 10 while original call is still running");
+                checkEq(1, pesm1.concurrentCalls.get(), "only the original tick 10 entered vanilla");
+                checkEq(1, maxConcurrent.get(), "no concurrent entry into manager.tick()");
+
+                checkEq(ServerTickBridge.RESULT_EXECUTED,
+                    bridge.tickEntitySectionManager(pesm2, 10L),
+                    "distinct manager still runs on tick 10 after disable/re-enable");
+            } finally {
+                release.countDown();
+                t1.join(5000L);
+            }
+            check(!t1.isAlive() && firstErr.get() == null && !timedOut.get(),
+                "original tick 10 thread exited cleanly");
+            checkEq(ServerTickBridge.RESULT_EXECUTED, firstResult.get(),
+                "original tick 10 returned RESULT_EXECUTED");
+            checkEq(1, maxConcurrent.get(), "max concurrency stayed 1 across disable/re-enable");
+
+            // The stale generation completion was discarded, so a fresh tick 10 runs after exit.
+            pesm1.onStep = null;
+            checkEq(ServerTickBridge.RESULT_EXECUTED,
+                bridge.tickEntitySectionManager(pesm1, 10L),
+                "fresh tick 10 executes after original call exits post disable/re-enable");
+            checkEq(2, pesm1.concurrentCalls.get(), "fresh tick 10 ran once");
+            checkEq(ServerTickBridge.RESULT_SKIPPED,
+                bridge.tickEntitySectionManager(pesm1, 10L),
+                "subsequent tick 10 in new generation is deduplicated");
+
+            // 2. Overlapping ticks do not let an older completion overwrite a newer completion
+            // (re-entrant case).
+            final AtomicInteger innerResult = new AtomicInteger(-99);
+            final AtomicBoolean firedInner = new AtomicBoolean();
+            pesm1.onStep = new Runnable() {
+                @Override
+                public void run() {
+                    if (firedInner.compareAndSet(false, true)) {
+                        innerResult.set(bridge.tickEntitySectionManager(pesm1, 21L));
+                    }
+                }
+            };
+            checkEq(ServerTickBridge.RESULT_EXECUTED,
+                bridge.tickEntitySectionManager(pesm1, 20L),
+                "outer tick 20 executes");
+            checkEq(ServerTickBridge.RESULT_EXECUTED,
+                innerResult.get(),
+                "nested tick 21 executes");
+            pesm1.onStep = null;
+            checkEq(ServerTickBridge.RESULT_SKIPPED,
+                bridge.tickEntitySectionManager(pesm1, 21L),
+                "tick 21 remains skipped after older tick 20 finishes");
+
+            // 3. Overlapping ticks across threads: older completion ignored, newer stays recorded.
+            final CountDownLatch entered30 = new CountDownLatch(1);
+            final CountDownLatch release30 = new CountDownLatch(1);
+            final AtomicBoolean block30 = new AtomicBoolean(true);
+            pesm1.onStep = new Runnable() {
+                @Override
+                public void run() {
+                    if (block30.compareAndSet(true, false)) {
+                        entered30.countDown();
+                        try {
+                            if (!release30.await(5L, TimeUnit.SECONDS)) {
+                                timedOut.set(true);
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            timedOut.set(true);
+                        }
+                    }
+                }
+            };
+            final AtomicInteger res30 = new AtomicInteger(-99);
+            final AtomicReference<Throwable> err30 = new AtomicReference<Throwable>();
+            Thread t30 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        res30.set(bridge.tickEntitySectionManager(pesm1, 30L));
+                    } catch (Throwable t) {
+                        err30.set(t);
+                    }
+                }
+            }, "pesm-overlap-30");
+            t30.setDaemon(true);
+            t30.start();
+            try {
+                check(entered30.await(5L, TimeUnit.SECONDS), "tick 30 entered hook");
+                checkEq(ServerTickBridge.RESULT_EXECUTED,
+                    bridge.tickEntitySectionManager(pesm1, 31L),
+                    "newer tick 31 finishes while tick 30 is in flight");
+            } finally {
+                release30.countDown();
+                t30.join(5000L);
+            }
+            check(!t30.isAlive() && err30.get() == null && !timedOut.get(),
+                "tick 30 exited cleanly");
+            checkEq(ServerTickBridge.RESULT_EXECUTED, res30.get(), "tick 30 returned RESULT_EXECUTED");
+            pesm1.onStep = null;
+            checkEq(ServerTickBridge.RESULT_SKIPPED,
+                bridge.tickEntitySectionManager(pesm1, 31L),
+                "concurrently overlapping older tick 30 does not undo tick 31 completion");
+
+            // 4. Intentional clock rollback still executes and records when reserved later.
+            checkEq(ServerTickBridge.RESULT_EXECUTED,
+                bridge.tickEntitySectionManager(pesm1, 5L),
+                "intentional clock rollback to tick 5 executes");
+            checkEq(ServerTickBridge.RESULT_SKIPPED,
+                bridge.tickEntitySectionManager(pesm1, 5L),
+                "rollback tick 5 is deduplicated after completion");
+
+            // 5. Overlapping rollback: a later-reserved rollback survives an earlier tick finishing.
+            final CountDownLatch entered40 = new CountDownLatch(1);
+            final CountDownLatch release40 = new CountDownLatch(1);
+            final AtomicBoolean block40 = new AtomicBoolean(true);
+            pesm1.onStep = new Runnable() {
+                @Override
+                public void run() {
+                    if (block40.compareAndSet(true, false)) {
+                        entered40.countDown();
+                        try {
+                            if (!release40.await(5L, TimeUnit.SECONDS)) {
+                                timedOut.set(true);
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            timedOut.set(true);
+                        }
+                    }
+                }
+            };
+            Thread t40 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    bridge.tickEntitySectionManager(pesm1, 40L);
+                }
+            }, "pesm-overlap-rollback-40");
+            t40.setDaemon(true);
+            t40.start();
+            try {
+                check(entered40.await(5L, TimeUnit.SECONDS), "tick 40 entered hook");
+                checkEq(ServerTickBridge.RESULT_EXECUTED,
+                    bridge.tickEntitySectionManager(pesm1, 12L),
+                    "later-reserved rollback tick 12 executes");
+            } finally {
+                release40.countDown();
+                t40.join(5000L);
+            }
+            pesm1.onStep = null;
+            check(!t40.isAlive() && !timedOut.get(), "tick 40 exited cleanly");
+            checkEq(ServerTickBridge.RESULT_SKIPPED,
+                bridge.tickEntitySectionManager(pesm1, 12L),
+                "older tick 40 completion does not overwrite later-reserved rollback tick 12");
+
+            // 6. A failed newer reservation does not prevent an older completion from recording.
+            final CountDownLatch entered50 = new CountDownLatch(1);
+            final CountDownLatch release50 = new CountDownLatch(1);
+            final AtomicBoolean block50 = new AtomicBoolean(true);
+            pesm1.onStep = new Runnable() {
+                @Override
+                public void run() {
+                    if (block50.compareAndSet(true, false)) {
+                        entered50.countDown();
+                        try {
+                            if (!release50.await(5L, TimeUnit.SECONDS)) {
+                                timedOut.set(true);
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            timedOut.set(true);
+                        }
+                    } else {
+                        throw new IllegalStateException("newer tick failed");
+                    }
+                }
+            };
+            Thread t50 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    bridge.tickEntitySectionManager(pesm1, 50L);
+                }
+            }, "pesm-overlap-fail-50");
+            t50.setDaemon(true);
+            t50.start();
+            try {
+                check(entered50.await(5L, TimeUnit.SECONDS), "tick 50 entered hook");
+                checkEq(ServerTickBridge.RESULT_FAIL_OPEN,
+                    bridge.tickEntitySectionManager(pesm1, 51L),
+                    "failing newer tick 51 fails open");
+            } finally {
+                release50.countDown();
+                t50.join(5000L);
+            }
+            pesm1.onStep = null;
+            check(!t50.isAlive() && !timedOut.get(), "tick 50 exited cleanly");
+            checkEq(ServerTickBridge.RESULT_SKIPPED,
+                bridge.tickEntitySectionManager(pesm1, 50L),
+                "tick 50 still records after newer tick 51 failed");
+            checkEq(ServerTickBridge.RESULT_EXECUTED,
+                bridge.tickEntitySectionManager(pesm1, 51L),
+                "failed tick 51 can retry cleanly");
         } finally {
             pesm1.onStep = null;
             pesm1.shouldThrow = false;
