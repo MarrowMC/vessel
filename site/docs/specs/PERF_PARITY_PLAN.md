@@ -193,7 +193,7 @@ For **non-cubic models** (stairs, slabs, fences, torches, foliage, modded `Baked
 
 Pure vanilla `1.7.10` parity is tracked under **`BLK-009`** in `site/docs/ledgers/BLOCKERS.md`:
 
-- **Why `1.7.10` is currently gated:** Marrow dropped its earlier Forge + `LWJGL3ify` shim because Marrow is 100% standalone (zero Forge, zero Mixin, zero `LWJGL3ify`). `host/bridge` already compiles with `--release 8`, `packages/engine/sys/c/jni_bridge.c` (`277` LOC) already exists, and `minecraft-1.7.10-client.jar` (`5,256,245 B`) is present locally. Closing `BLK-009` requires our own clean-room launcher shim (either a minimal clean-room Java 25 LWJGL2-to-3 surface adapter for unmodified vanilla `1.7.10`, or a Java 8 JNI `marrow-agent-j8.jar` path using `marrow-bridge.jar` and `jni_bridge.c`).
+- **Why `1.7.10` is currently gated:** Marrow dropped its earlier Forge + `LWJGL3ify` shim because Marrow is 100% standalone (zero Forge, zero Mixin, zero `LWJGL3ify`). `host/bridge` already compiles with `--release 8`, `packages/engine/sys/c/jni_bridge.c` (`277` LOC) already exists, and `minecraft-1.7.10-client.jar` (`5,256,245 B`) is present locally. Closing `BLK-009` requires our own clean-room launcher shim (either a minimal clean-room Java 25 LWJGL2-to-3 surface adapter for unmodified vanilla `1.7.10`, or a Java 8 JNI `marrow-agent-j8.jar` path using `marrow-bridge-core.jar` and `jni_bridge.c`).
 - **Rendering differences vs `1.21.1` / `26.1.2`:** Vanilla `1.7.10` targets the OpenGL 1.1-2.1 compatibility profile with immediate-mode `Tessellator` (`bmh`), per-chunk GL display lists inside `WorldRenderer` (`blo`) / `RenderGlobal` (`bma`), heavy fixed-function pipeline (FFP) state churn through `GL11`, no `BakedModel` JSON system (uses `RenderBlocks` + numeric block IDs `0..4095` + 4-bit metadata, world height `y=0..255`), and no HUD batching in `GuiIngame` (`bbv`). Because of this, `perf_terrain` + `perf_batch` yield an even **larger** relative speedup on `1.7.10` than on `1.21.1`.
 
 ---
@@ -420,7 +420,7 @@ Verified directly via `javap -p` against unmodified `minecraft-1.7.10-client.jar
 | `packages/engine/sys/c/pool.c` (Phase 2) | Minimal C11 worker thread pool (`pthread` on POSIX, `CreateThread` on Windows) + SPSC/MPMC ring + `msys_process_rss_bytes()` (`GetProcessMemoryInfo` / `mach_task_basic_info` / `/proc/self/statm`). | ~220 |
 | `packages/core/diag/profiler.blood` + `packages/agent/agent/lib.blood` | Add an opt-in flat `Vec<u64>` per-frame `ns` capture buffer (capacity `4,096` frames) controlled by `/bench/start` and `/bench/stop` returning raw `ns` samples, `p1`, `p5`, `p50`, `p95`, `p99`, `avg_fps`, `median_fps`, `p1_low_fps`, `rss_bytes`, `native_active`, and `draw_calls`. | ~240 |
 | `cli/cmd_diff_docs.blood` | Add `--crop x,y,w,h` (and bounds validation) to `marrow diff-png` for Section 5 GUI/HUD region checks. | ~90 |
-| `host/legacy17/` (`BLK-009`) | Clean-room standalone `1.7.10` launcher (zero Forge, zero `LWJGL3ify`): either Java 25 LWJGL2-to-3 surface adapter or Java 8 JNI launcher reusing `marrow-bridge.jar` (`--release 8`) + `jni_bridge.c` (`277` LOC), plus `GLStateManager` shadow cache & FFP-to-GL3.3 shim. | ~1,400 |
+| `host/legacy17/` (`BLK-009`) | Clean-room standalone `1.7.10` launcher (zero Forge, zero `LWJGL3ify`): either Java 25 LWJGL2-to-3 surface adapter or Java 8 JNI launcher reusing `marrow-bridge-core.jar` (`--release 8`) + `jni_bridge.c` (`277` LOC), plus `GLStateManager` shadow cache & FFP-to-GL3.3 shim. | ~1,400 |
 
 ---
 
@@ -555,7 +555,7 @@ Whenever any threshold fails, `marrow diff-png --out-diff <name>_diff5x.png --al
 
 ### 5.2 Deterministic Capture Environment (Mandatory for Both Sides)
 
-- Fixed resolution `1280x720`, `guiScale:3` (integer scale, zero fractional DPI), `fov:70.0`, `enableVsync:false`, `renderDistance:8`, `mipmapLevels:0` for strict `0.000` 2D/UI comparisons (plus a separate `mipmapLevels:4` 3D pass), `ao:true`, `smoothLighting:true`, `clouds:"false"`, `graphicsMode:1` (Fancy), `particles:2` (Minimal), `bobView:false`, `entityShadows:false`.
+- Fixed resolution `1280x720`, `guiScale:3` (integer scale, zero fractional DPI), `fov:70.0`, `enableVsync:false`, `renderDistance:8`, `mipmapLevels:0` for strict `0.000` 2D/UI comparisons (plus a separate `mipmapLevels:4` 3D pass), `ao:true`, `smoothLighting:true`, `renderClouds:"false"` (`clouds:false` on `1.7.10`), `graphicsMode:1` (Fancy), `particles:2` (Minimal), `bobView:false`, `entityShadows:false`.
 - Identical deterministic superflat showcase arena (`marrow arena-init`, seed `0x6D6172726F77`), daylight locked at `time=6000` (noon), clear weather, `doMobSpawning=false`, `randomTickSpeed=0`.
 - Exact same camera pose `(x, y, z, yaw, pitch)` and cursor coordinates `(mx, my)` (for hover-tooltip shots) with cursor hidden or pinned at `(0, 0)` for non-hover shots.
 - Fixed animation tick (`frame_index` or frozen world tick `t=100`) so animated textures (lava, furnace flames, glowing energy bars, rotating JEI items) sample the exact same sprite frame on both instances.
@@ -633,7 +633,7 @@ guiScale:2
 fov:0.0
 graphicsMode:1
 ao:true
-clouds:"true"
+renderClouds:"false"
 particles:0
 mipmapLevels:4
 biomeBlendRadius:2
@@ -644,13 +644,13 @@ tutorialStep:none
 narrator:0
 ```
 
-*(For `3440x1440` on Windows, pass `fullscreen:true` or borderless window flag and verify actual `gl_width == 3440 && gl_height == 1440`. For `26.1.2` Arms G-H, write `26.1.2`'s matching `version` data version and set `--gc zgc`.)*
+*(Clouds default to off: `renderClouds:"false"` on `1.21.1`/`26.1.2`, `clouds:false` on `1.7.10`; pass `--allow-clouds` to enable. Resume an interrupted partial checkpoint with `marrow bench-ab --run ... --resume <partial.json>`. For `3440x1440` on Windows, pass `fullscreen:true` or borderless window flag and verify actual `gl_width == 3440 && gl_height == 1440`. For `26.1.2` Arms G-H, write `26.1.2`'s matching `version` data version and set `--gc zgc`.)*
 
 ### 6.3 Pure-Blood Execution Flow (`cli/cmd_bench_ab.blood`)
 
 1. **Pre-flight & hardware probe:**
    - Capture OS, CPU, logical core count, GPU vendor/renderer/driver (via GL info or `nvidia-smi` / `system_profiler`), Java version (`java -version`), `blood` version, git HEAD SHA, and dirty status.
-   - Verify read-only inputs exist: `--world` directory, PrismLauncher vanilla JAR & assets, `marrow.dll`/`libmarrow.dylib`, `marrow-agent.jar`, `pack.clot`, and (for Arms D/F/H) exact SHA-256 of every staged competitor JAR against Section 1's table.
+   - Verify read-only inputs exist: `--world` directory, PrismLauncher vanilla JAR & assets, `marrow.dll`/`libmarrow.dylib`, `marrow-agent-core.jar`, `pack.clot`, and (for Arms D/F/H) exact SHA-256 of every staged competitor JAR against Section 1's table.
    - Reject if any competitor JAR hash does not match or if `--out` would overwrite without `--force`.
 2. **Build interleaved trial schedule:**
    - For `trial` in `0..runs`, for each `(res, arm, pack)` in `(resolutions x arms x shader_packs)`: enqueue one independent cold-process `TrialSpec`.
@@ -666,8 +666,8 @@ narrator:0
    - Write canonical `options.txt` and `servers.dat` (empty).
    - Stage only the exact JARs/configs belonging to `arm`:
      - **Arm A:** vanilla classpath + `-javaagent:bench-probe.jar` (no Marrow, no NeoForge, no perf mods).
-     - **Arm B:** vanilla classpath + `-javaagent:marrow-agent.jar -Dmarrow.perf.enabled=false -Dmarrow.agent=true`.
-     - **Arm C:** vanilla classpath + `-javaagent:marrow-agent.jar -Dmarrow.perf.enabled=true -Dmarrow.perf.idle=false -Dmarrow.agent=true`.
+     - **Arm B:** vanilla classpath + `-javaagent:marrow-agent-core.jar -Dmarrow.perf.enabled=false -Dmarrow.agent=true`.
+     - **Arm C:** vanilla classpath + `-javaagent:marrow-agent-core.jar -Dmarrow.perf.enabled=true -Dmarrow.perf.idle=false -Dmarrow.agent=true`.
      - **Arm D:** NeoForge `21.1.250` + 4 perf JARs + `bench-probe.jar` (explicitly assert `bloodstream*.jar` and `iris*.jar` are **absent**).
      - **Arm E:** Arm C + `mods/bloodstream` enabled with selected preset.
      - **Arm F:** Arm D + `iris-neoforge-1.8.12+mc1.21.1.jar` + selected shader `.zip` in `shaderpacks/` (explicitly assert `bloodstream*.jar` is **absent**).
