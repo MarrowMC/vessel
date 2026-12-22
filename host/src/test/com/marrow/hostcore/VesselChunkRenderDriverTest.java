@@ -65,6 +65,7 @@ public final class VesselChunkRenderDriverTest {
         testCrossBackendRenderAndCompactionRejectedBeforeGlCalls();
         testSharedEboGrowthRemapsSavedArrayBufferBinding();
         testConcurrentUnloadDoesNotHideSurvivingDimension();
+        testExplicitUploadRejectsMismatchedAttachedBackend();
 
         System.out.println(
                 "[VesselChunkRenderDriverTest] passed=" + passed + " failed=" + failed);
@@ -1916,6 +1917,123 @@ public final class VesselChunkRenderDriverTest {
         check(readerErr.get() == null, "surviving dim concurrent lookup failed: " + readerErr.get());
         stress.destroy(gl);
         assertZeroGlLeaks(gl, "testConcurrentUnloadDoesNotHideSurvivingDimension");
+    }
+
+    private static void testExplicitUploadRejectsMismatchedAttachedBackend() {
+        final String expectedMsg = "Cannot upload on a different TerrainGl than the attached backend";
+        FakeTerrainGl glA = new FakeTerrainGl(true, true);
+        FakeTerrainGl glB = new FakeTerrainGl(true, true);
+        VesselChunkRenderDriver driver = new VesselChunkRenderDriver(glB);
+
+        int[] first = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        int[] count = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        count[0] = 4;
+        ByteBuffer buf = makePackedVertices(4, (byte) 0x77, 0);
+        long epoch = driver.loadEpoch(0);
+
+        String uploadMsg = null;
+        try {
+            driver.uploadSection(glA, 0, 0, 0, 0, 1L, buf, first, count,
+                    VesselChunkRenderDriver.CAVE_VIS_ALL);
+        } catch (IllegalStateException expected) {
+            uploadMsg = expected.getMessage();
+        }
+        checkEq(expectedMsg, uploadMsg, "uploadSection rejects mismatched attached backend");
+        checkEq(0, glA.totalCalls, "rejected uploadSection made zero GL calls on glA");
+        checkEq(0, glB.totalCalls, "rejected uploadSection made zero GL calls on glB");
+        check(glA.buffers.isEmpty() && glA.vaos.isEmpty(), "rejected uploadSection allocated nothing on glA");
+        check(glB.buffers.isEmpty() && glB.vaos.isEmpty(), "rejected uploadSection allocated nothing on glB");
+        check(driver.gl() == glB && driver.owningGl() == null, "glB stays attached with no owningGl");
+        checkEq(0, driver.activeRegionCount(), "no region allocated after rejected uploadSection");
+        checkEq(0, driver.sharedEboId(), "no shared EBO allocated after rejected uploadSection");
+
+        String epochMsg = null;
+        try {
+            driver.uploadSectionWithEpoch(glA, 0, 0, 0, 0, 1L, buf, first, count,
+                    VesselChunkRenderDriver.CAVE_VIS_ALL, epoch);
+        } catch (IllegalStateException expected) {
+            epochMsg = expected.getMessage();
+        }
+        checkEq(expectedMsg, epochMsg, "uploadSectionWithEpoch rejects mismatched attached backend");
+        checkEq(0, glA.totalCalls, "rejected uploadSectionWithEpoch made zero GL calls on glA");
+        checkEq(0, glB.totalCalls, "rejected uploadSectionWithEpoch made zero GL calls on glB");
+
+        String staleEpochMsg = null;
+        try {
+            driver.uploadSectionWithEpoch(glA, 0, 0, 0, 0, 1L, buf, first, count,
+                    VesselChunkRenderDriver.CAVE_VIS_ALL, epoch + 99L);
+        } catch (IllegalStateException expected) {
+            staleEpochMsg = expected.getMessage();
+        }
+        checkEq(expectedMsg, staleEpochMsg, "uploadSectionWithEpoch rejects mismatch before epoch check");
+        checkEq(0L, driver.staleUploadsRejected(), "staleUploadsRejected unchanged on backend mismatch");
+        checkEq(0, glA.totalCalls, "stale-epoch rejected upload made zero GL calls on glA");
+        checkEq(0, glB.totalCalls, "stale-epoch rejected upload made zero GL calls on glB");
+
+        String emptyMsg = null;
+        try {
+            driver.uploadSection(glA, 0, 0, 0, 0, 1L, ByteBuffer.allocateDirect(0),
+                    new int[VesselChunkRenderDriver.BUCKET_COUNT],
+                    new int[VesselChunkRenderDriver.BUCKET_COUNT],
+                    VesselChunkRenderDriver.CAVE_VIS_NONE);
+        } catch (IllegalStateException expected) {
+            emptyMsg = expected.getMessage();
+        }
+        checkEq(expectedMsg, emptyMsg, "empty uploadSection rejects mismatched attached backend");
+        checkEq(0, glA.totalCalls, "empty rejected upload made zero GL calls on glA");
+        checkEq(0, glB.totalCalls, "empty rejected upload made zero GL calls on glB");
+
+        check(!driver.uploadSection(null, 0, 0, 0, 0, 1L, buf, first, count,
+                VesselChunkRenderDriver.CAVE_VIS_ALL), "explicit null targetGl still returns false");
+        check(!driver.uploadSectionWithEpoch(null, 0, 0, 0, 0, 1L, buf, first, count,
+                VesselChunkRenderDriver.CAVE_VIS_ALL, epoch),
+                "explicit null targetGl with epoch still returns false");
+        checkEq(0, glB.totalCalls, "explicit null targetGl made zero GL calls on glB");
+
+        // Matching attached backend succeeds for both overloads.
+        check(driver.uploadSection(glB, 0, 0, 0, 0, 1L, buf, first, count,
+                VesselChunkRenderDriver.CAVE_VIS_ALL), "uploadSection succeeds on matching glB");
+        check(driver.uploadSectionWithEpoch(glB, 0, 1, 0, 0, 1L, buf, first, count,
+                VesselChunkRenderDriver.CAVE_VIS_ALL, epoch),
+                "uploadSectionWithEpoch succeeds on matching glB");
+        check(driver.owningGl() == glB, "owningGl is glB after matching uploads");
+        checkEq(2, driver.activeSectionCount(), "two sections active on glB");
+        checkEq(0, glA.totalCalls, "glA untouched after matching glB uploads");
+
+        int glBCallsBeforeMismatch = glB.totalCalls;
+        String liveMismatchMsg = null;
+        try {
+            driver.uploadSection(glA, 0, 2, 0, 0, 1L, buf, first, count,
+                    VesselChunkRenderDriver.CAVE_VIS_ALL);
+        } catch (IllegalStateException expected) {
+            liveMismatchMsg = expected.getMessage();
+        }
+        checkEq(expectedMsg, liveMismatchMsg, "uploadSection rejects glA while glB is attached and live");
+        checkEq(0, glA.totalCalls, "glA untouched after mismatch with live glB");
+        checkEq(glBCallsBeforeMismatch, glB.totalCalls, "glB untouched after mismatch with live glB");
+
+        driver.destroy(glB);
+        assertZeroGlLeaks(glB, "testExplicitUploadRejectsMismatchedAttachedBackend-glB");
+
+        // After detaching glB via setGl(null), explicit uploads on glA succeed without touching glB.
+        FakeTerrainGl glA2 = new FakeTerrainGl(true, true);
+        FakeTerrainGl glB2 = new FakeTerrainGl(true, true);
+        VesselChunkRenderDriver driver2 = new VesselChunkRenderDriver();
+        driver2.setGl(glB2);
+        driver2.setGl(null);
+        check(driver2.gl() == null && driver2.owningGl() == null, "driver2 detached with no owner");
+        check(driver2.uploadSection(glA2, 0, 0, 0, 0, 1L, buf, first, count,
+                VesselChunkRenderDriver.CAVE_VIS_ALL), "uploadSection on glA2 succeeds after setGl(null)");
+        check(driver2.uploadSectionWithEpoch(glA2, 0, 1, 0, 0, 1L, buf, first, count,
+                VesselChunkRenderDriver.CAVE_VIS_ALL, driver2.loadEpoch(0)),
+                "uploadSectionWithEpoch on glA2 succeeds after setGl(null)");
+        check(driver2.gl() == null, "driver2.gl() remains null after detached explicit uploads");
+        check(driver2.owningGl() == glA2, "driver2.owningGl() is glA2");
+        checkEq(2, driver2.activeSectionCount(), "two sections active on glA2");
+        checkEq(0, glB2.totalCalls, "glB2 untouched after detach and glA2 upload");
+        driver2.destroy(null);
+        assertZeroGlLeaks(glA2, "testExplicitUploadRejectsMismatchedAttachedBackend-glA2");
+        checkEq(0, glB2.totalCalls, "glB2 untouched across glA2 destroy");
     }
 
     private static void testFailedReplacementUploadPreservesExistingMesh() {

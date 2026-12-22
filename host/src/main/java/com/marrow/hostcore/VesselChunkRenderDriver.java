@@ -564,7 +564,7 @@ public final class VesselChunkRenderDriver {
     // -----------------------------------------------------------------------
 
     private final HostDiagRing diag;
-    private TerrainGl gl;
+    private volatile TerrainGl gl;
     private volatile TerrainGl owningGl;
     private boolean enabled = true;
     private boolean caveCullingEnabled = true;
@@ -1020,6 +1020,7 @@ public final class VesselChunkRenderDriver {
      * Uploads or replaces one packed {@code 16x16x16} chunk section using an explicit {@link TerrainGl}.
      *
      * @return {@code true} when accepted and applied, or {@code false} when rejected or {@code targetGl == null}.
+     * @throws IllegalStateException if a different non-null {@link TerrainGl} is attached or owns live GL handles.
      */
     public boolean uploadSection(
             TerrainGl targetGl,
@@ -1086,6 +1087,7 @@ public final class VesselChunkRenderDriver {
      * {@link TerrainGl}, rejecting uploads whose {@code epoch != loadEpoch(dim)}.
      *
      * @return {@code true} when accepted and applied, or {@code false} when rejected or {@code targetGl == null}.
+     * @throws IllegalStateException if a different non-null {@link TerrainGl} is attached or owns live GL handles.
      */
     public boolean uploadSectionWithEpoch(
             TerrainGl targetGl,
@@ -1176,6 +1178,11 @@ public final class VesselChunkRenderDriver {
         }
         if (targetGl == null) {
             return false;
+        }
+        TerrainGl attached = this.gl;
+        if (attached != null && targetGl != attached) {
+            throw new IllegalStateException(
+                    "Cannot upload on a different TerrainGl than the attached backend");
         }
         ensureOwningBackend(targetGl, "upload");
         if (totalVertices > MAX_REGION_VERTICES) {

@@ -4672,7 +4672,7 @@ public final class VesselSuiteTest {
         };
         try {
             // 1. Attach B before creating driver; explicit upload on A via withChunkRenderDriver throws
-            //    and detaches B so rendering and shutdown never touch B.
+            //    before touching either backend, and succeeds once B is detached via setTerrainGl(null).
             final StubTerrainGl glA = new StubTerrainGl();
             final StubTerrainGl glB = new StubTerrainGl();
             suite.setTerrainGl(glB);
@@ -4689,46 +4689,76 @@ public final class VesselSuiteTest {
                 }
             });
             VesselChunkRenderDriver driver = suite.chunkRenderDriver();
-            check(suite.terrainGl() == null && driver.gl() == null, "mismatched glB detached after withChunkRenderDriver");
+            checkEq(0, glA.totalCalls, "rejected explicit upload touched glA zero times");
+            checkEq(0, glB.totalCalls, "rejected explicit upload touched glB zero times");
+            check(suite.terrainGl() == glB && driver.gl() == glB && driver.owningGl() == null,
+                "glB stays attached with no live owner after rejected explicit upload");
+            suite.setTerrainGl(null);
+            check(suite.terrainGl() == null && driver.gl() == null, "setTerrainGl(null) detached glB");
+            check(suite.withChunkRenderDriver(new Consumer<VesselChunkRenderDriver>() {
+                @Override
+                public void accept(VesselChunkRenderDriver d) {
+                    uploadSingleQuadSectionWithGl(d, glA, 0, 0, 0, 0, 1L);
+                }
+            }), "explicit upload on glA succeeds once glB is detached");
             check(!driver.renderPass(0, VesselChunkRenderDriver.PASS_SOLID, 0.0d, 0.0d, 0.0d, identity, identity, allVisiblePlanes),
-                "renderPass returns false once mismatched glB is detached");
+                "renderPass returns false while glB is detached");
             expectThrows(IllegalStateException.class, "setTerrainGl(glB) still rejected while glA owns handles", new Runnable() {
                 @Override
                 public void run() {
                     suite.setTerrainGl(glB);
                 }
             });
-            check(suite.shutdown(TIMEOUT_MS), "shutdown after mismatched upload succeeded");
+            check(suite.shutdown(TIMEOUT_MS), "shutdown after detached explicit upload succeeded");
             check(glA.buffers.isEmpty() && glA.vaos.isEmpty(), "shutdown freed all glA handles");
             checkEq(0, glB.totalCalls, "glB touched zero times across upload, render, rebind, and shutdown");
 
-            // 2. Direct explicit upload bypassing withChunkRenderDriver: subsequent suite entry detaches B
-            //    and routes unloads and shutdown to A.
+            // 2. Direct explicit upload bypassing withChunkRenderDriver is also rejected while B is attached;
+            //    after setTerrainGl(null) it succeeds, blocks rebinding B, and routes unloads and shutdown to A.
             final StubTerrainGl glA2 = new StubTerrainGl();
             final StubTerrainGl glB2 = new StubTerrainGl();
             suite.setTerrainGl(glB2);
             check(suite.initialize(HostAbi.MC_1_21_1, false), "re-init with glB2 attached");
             final VesselChunkRenderDriver driver2 = suite.chunkRenderDriver();
+            expectThrows(IllegalStateException.class, "direct explicit upload rejects mismatched attached glB2", new Runnable() {
+                @Override
+                public void run() {
+                    uploadSingleQuadSectionWithGl(driver2, glA2, 0, 0, 0, 0, 1L);
+                }
+            });
+            checkEq(0, glA2.totalCalls, "rejected direct explicit upload touched glA2 zero times");
+            checkEq(0, glB2.totalCalls, "rejected direct explicit upload touched glB2 zero times");
+            check(suite.terrainGl() == glB2 && driver2.gl() == glB2, "glB2 stays attached after rejected direct upload");
+            suite.setTerrainGl(null);
             uploadSingleQuadSectionWithGl(driver2, glA2, 0, 0, 0, 0, 1L);
-            expectThrows(IllegalStateException.class, "setTerrainGl(glB2) rejects and detaches mismatched glB2", new Runnable() {
+            expectThrows(IllegalStateException.class, "setTerrainGl(glB2) rejected while glA2 owns handles", new Runnable() {
                 @Override
                 public void run() {
                     suite.setTerrainGl(glB2);
                 }
             });
-            check(suite.terrainGl() == null && driver2.gl() == null, "setTerrainGl detached stale glB2");
+            check(suite.terrainGl() == null && driver2.gl() == null, "setTerrainGl kept glB2 detached");
             suite.onChunkUnload(0, 0, 0);
             check(suite.shutdown(TIMEOUT_MS), "shutdown after direct explicit upload succeeded");
             check(glA2.buffers.isEmpty() && glA2.vaos.isEmpty(), "all glA2 handles freed");
             checkEq(0, glB2.totalCalls, "glB2 touched zero times");
 
-            // 3. Direct explicit upload followed by withChunkRenderDriver entry detaches B before action runs.
+            // 3. Direct driver.setGl(B) after detached explicit upload on A is detached on withChunkRenderDriver
+            //    entry before the action runs, and unloads/shutdown free A without touching B.
             final StubTerrainGl glA3 = new StubTerrainGl();
             final StubTerrainGl glB3 = new StubTerrainGl();
             suite.setTerrainGl(glB3);
             check(suite.initialize(HostAbi.MC_1_21_1, false), "re-init with glB3 attached");
-            VesselChunkRenderDriver driver3 = suite.chunkRenderDriver();
+            final VesselChunkRenderDriver driver3 = suite.chunkRenderDriver();
+            expectThrows(IllegalStateException.class, "direct explicit upload rejects mismatched attached glB3", new Runnable() {
+                @Override
+                public void run() {
+                    uploadSingleQuadSectionWithGl(driver3, glA3, 0, 0, 0, 0, 1L);
+                }
+            });
+            suite.setTerrainGl(null);
             uploadSingleQuadSectionWithGl(driver3, glA3, 0, 0, 0, 0, 1L);
+            driver3.setGl(glB3);
             final AtomicBoolean drewOnB3 = new AtomicBoolean(true);
             check(suite.withChunkRenderDriver(new Consumer<VesselChunkRenderDriver>() {
                 @Override
@@ -4736,6 +4766,7 @@ public final class VesselSuiteTest {
                     drewOnB3.set(d.renderPass(0, VesselChunkRenderDriver.PASS_SOLID, 0.0d, 0.0d, 0.0d, identity, identity, allVisiblePlanes));
                 }
             }), "withChunkRenderDriver executed after detaching glB3");
+            check(suite.terrainGl() == null && driver3.gl() == null, "withChunkRenderDriver detached bypassed glB3");
             check(!drewOnB3.get(), "renderPass did not draw on detached glB3");
             suite.onWorldUnload(0);
             check(suite.shutdown(TIMEOUT_MS), "shutdown after glB3 entry detach succeeded");
