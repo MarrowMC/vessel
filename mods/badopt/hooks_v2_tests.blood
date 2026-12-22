@@ -412,3 +412,58 @@ test "badopt_hooks_v2_holder_respects_disabled_gate" {
     assert cfg_c == 2u32
     assert other_c == 0u32
 }
+
+test "badopt_hooks_v2_safe_profile_defaults_and_override" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.config.insert("vessel.profile", "safe")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let (i0, r0, t0, f0, s0): (bool, bool, i64, bool, bool) = bd_budget_dormant_cycle()
+        assert i0 && !r0 && t0 == 0i64 && f0 && s0
+        assert marrow.Core.state_handle_get() == 0u64
+        assert !live_enabled()
+
+        marrow.Save.cfg_set("vessel.profile", "  SAFE_MODE\t")
+        let (i1, r1, t1, f1, s1): (bool, bool, i64, bool, bool) = bd_budget_dormant_cycle()
+        assert i1 && !r1 && t1 == 0i64 && f1 && s1
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // Low-memory preset keeps badopt enabled by default.
+        marrow.Save.cfg_set("vessel.profile", "low_memory")
+        assert on_init()
+        assert marrow.Core.state_handle_get() != 0u64
+        assert live_enabled()
+
+        // Reloading an anchored box into safe profile disables it without an override.
+        marrow.Save.cfg_set("vessel.profile", "safe")
+        assert !on_config_reload()
+        assert !live_enabled()
+
+        // Explicit vessel and mod-local overrides activate badopt under safe without vessel.enabled.
+        marrow.Save.cfg_set("vessel.badopt", "true")
+        assert on_config_reload()
+        assert live_enabled()
+
+        marrow.Save.cfg_set("vessel.badopt", "")
+        marrow.Save.cfg_set("badopt.enabled", "true")
+        assert on_config_reload()
+        assert live_enabled()
+        assert on_shutdown()
+    }
+
+    let h: BadOptV2Holder = BadOptV2Holder.new()
+    defer h.release()
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("badopt.enabled", "")
+        marrow.Save.cfg_set("vessel.badopt", "")
+        marrow.Save.cfg_set("vessel.profile", "safe_mode")
+        let before: BadOptV2Snapshot = h.snapshot()
+        assert h.on_client_tick() == 0i64
+        assert h.on_frame_begin()
+        assert h.snapshot() == before
+    }
+}

@@ -1092,3 +1092,58 @@ test "vessel_hooks_v2_vanilla_parity_explicit_master_cold_and_sync_noop" {
         assert sync_effective_config() == 0u32
     }
 }
+
+test "vessel_hooks_v2_sync_after_profile_off_keeps_reload_reversible" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.config.insert("vessel.profile", "balanced")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert marrow.Core.state_handle_get() != 0u64
+        if snapshot() is .Some(s0) {
+            assert s0.enabled_modules == 12u32
+        } else {
+            assert false
+        }
+
+        // Syncing while anchored under profile=off without an explicit master key must not write vessel.enabled=false.
+        marrow.Save.cfg_set("vessel.profile", "off")
+        assert on_config_reload() == 0u32
+        assert sync_effective_config() == 0u32
+        assert marrow.Save.cfg_get("vessel.enabled", "") == ""
+
+        marrow.Save.cfg_set("vessel.profile", "balanced")
+        assert on_config_reload() == 12u32
+
+        // Same for vanilla_parity without a master key.
+        marrow.Save.cfg_set("vessel.profile", "vanilla_parity")
+        assert on_config_reload() == 0u32
+        assert sync_effective_config() == 0u32
+        assert marrow.Save.cfg_get("vessel.enabled", "") == ""
+
+        marrow.Save.cfg_set("vessel.profile", "balanced")
+        assert on_config_reload() == 12u32
+
+        // Same when vessel.enabled is explicitly true and profile switches to vanilla_parity.
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set("vessel.profile", "vanilla_parity")
+        assert on_config_reload() == 0u32
+        assert sync_effective_config() == 0u32
+        assert marrow.Save.cfg_get("vessel.enabled", "") == "true"
+
+        marrow.Save.cfg_set("vessel.profile", "balanced")
+        assert on_config_reload() == 12u32
+
+        // Explicit false master key still publishes and canonicalizes vessel.enabled to "false".
+        marrow.Save.cfg_set("vessel.enabled", "0")
+        assert on_config_reload() == 0u32
+        assert sync_effective_config() == 1u32
+        assert marrow.Save.cfg_get("vessel.enabled", "") == "false"
+        assert sync_effective_config() == 0u32
+        assert on_shutdown()
+    }
+}

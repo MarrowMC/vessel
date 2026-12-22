@@ -423,23 +423,42 @@ pub fn EntityCullV2State.snapshot(st: EntityCullV2State) -> EntityCullV2Snapshot
     }
 }
 
+priv struct EntityCullHolderState {
+    pub state: EntityCullV2State
+    pub world_dirty: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn eck_flush_if_dirty(mut slot: EntityCullHolderState) {
+    if slot.world_dirty {
+        slot.state.apply_world_unload()
+        slot.world_dirty = false
+    }
+}
+
 /// Thread-safe `std.sync` state holder for `EntityCullV2State`.
 pub linear struct EntityCullV2Holder {
     /// Reference-counted mutex guarding the occlusion grid and caches.
-    priv inner: std.sync.Shared<std.sync.Mutex<EntityCullV2State>>
+    priv inner: std.sync.Shared<std.sync.Mutex<EntityCullHolderState>>
 }
 
 /// Creates a new `EntityCullV2Holder` with default compact capacity.
 pub fn EntityCullV2Holder.new() -> EntityCullV2Holder {
     EntityCullV2Holder {
-        inner: std.sync.Shared.new_mutex<EntityCullV2State>(EntityCullV2State.new()),
+        inner: std.sync.Shared.new_mutex<EntityCullHolderState>(EntityCullHolderState {
+            state: EntityCullV2State.new(),
+            world_dirty: false,
+        }),
     }
 }
 
 /// Creates a new `EntityCullV2Holder` with at least `min_slots` section and cache slots.
 pub fn EntityCullV2Holder.with_capacity(min_slots: u64) -> EntityCullV2Holder {
     EntityCullV2Holder {
-        inner: std.sync.Shared.new_mutex<EntityCullV2State>(EntityCullV2State.with_capacity(min_slots)),
+        inner: std.sync.Shared.new_mutex<EntityCullHolderState>(EntityCullHolderState {
+            state: EntityCullV2State.with_capacity(min_slots),
+            world_dirty: false,
+        }),
     }
 }
 
@@ -454,10 +473,16 @@ pub fn EntityCullV2Holder.release(move h: EntityCullV2Holder) {
     std.sync.Shared.release_mutex(move inner)
 }
 
+priv fn EntityCullV2Holder.mark_world_dirty(h: EntityCullV2Holder) {
+    std.sync.Shared.with_mutex(h.inner) { mut slot =>
+        slot.world_dirty = true
+    }
+}
+
 /// Returns a copyable snapshot of the held `EntityCullV2State`.
 pub fn EntityCullV2Holder.snapshot(h: EntityCullV2Holder) -> EntityCullV2Snapshot {
-    std.sync.Shared.with_mutex(h.inner) { mut st =>
-        st.snapshot()
+    std.sync.Shared.with_mutex(h.inner) { mut slot =>
+        slot.state.snapshot()
     }
 }
 
@@ -476,8 +501,9 @@ pub fn EntityCullV2Holder.on_frame_begin(h: EntityCullV2Holder) -> u64 needs {
     let players: [u32; 8] = [0u32; 8]
     let count: u64 = marrow.WorldRead.player_list(mut players).to_u64()
     let n: u64 = if count > V2_MAX_PLAYERS_SAMPLED { V2_MAX_PLAYERS_SAMPLED } else { count }
-    std.sync.Shared.with_mutex(h.inner) { mut st =>
-        st.apply_frame_begin_at(tick, saved_gen, dim, cx, cy, cz, yaw, pitch, players[0u64..n])
+    std.sync.Shared.with_mutex(h.inner) { mut slot =>
+        eck_flush_if_dirty(mut slot)
+        slot.state.apply_frame_begin_at(tick, saved_gen, dim, cx, cy, cz, yaw, pitch, players[0u64..n])
     }
 }
 
@@ -487,6 +513,7 @@ pub fn EntityCullV2Holder.on_chunk_load(h: EntityCullV2Holder) -> u64 needs {
     marrow.WorldRead,
 } {
     if !eck_is_enabled() {
+        h.mark_world_dirty()
         return 0u64
     }
     let tick: u64 = marrow.Core.tick()
@@ -500,8 +527,9 @@ pub fn EntityCullV2Holder.on_chunk_load(h: EntityCullV2Holder) -> u64 needs {
     } else {
         0u32
     }
-    std.sync.Shared.with_mutex(h.inner) { mut st =>
-        st.apply_chunk_load_at(tick, dim, cx, sy, cz, loaded, blk)
+    std.sync.Shared.with_mutex(h.inner) { mut slot =>
+        eck_flush_if_dirty(mut slot)
+        slot.state.apply_chunk_load_at(tick, dim, cx, sy, cz, loaded, blk)
     }
 }
 
@@ -511,14 +539,16 @@ pub fn EntityCullV2Holder.on_chunk_unload(h: EntityCullV2Holder) -> bool needs {
     marrow.WorldRead,
 } {
     if !eck_is_enabled() {
+        h.mark_world_dirty()
         return false
     }
     let tick: u64 = marrow.Core.tick()
     let (min_sy, max_sy): (i32, i32) = eck_section_y_bounds(marrow.Core.mc_code())
     let (dim, cx, sy, cz): (i32, i32, i32, i32) = eck_resolve_chunk_event(V2_OVERWORLD_DIM, V2_ORIGIN_SY)
     let still_loaded: bool = marrow.WorldRead.is_loaded(dim, cx, cz)
-    std.sync.Shared.with_mutex(h.inner) { mut st =>
-        st.apply_chunk_unload_at(tick, dim, cx, sy, cz, still_loaded, min_sy, max_sy)
+    std.sync.Shared.with_mutex(h.inner) { mut slot =>
+        eck_flush_if_dirty(mut slot)
+        slot.state.apply_chunk_unload_at(tick, dim, cx, sy, cz, still_loaded, min_sy, max_sy)
     }
 }
 
@@ -529,14 +559,16 @@ pub fn EntityCullV2Holder.on_block_place(h: EntityCullV2Holder) -> u64 needs {
     marrow.Save,
 } {
     if !eck_is_enabled() {
+        h.mark_world_dirty()
         return 0u64
     }
     let tick: u64 = marrow.Core.tick()
     let saved_gen: u64 = load_saved_edit_gen()
     let (dim, x, y, z): (i32, i32, i32, i32) = eck_resolve_block_event(V2_OVERWORLD_DIM)
     let blk: u32 = marrow.WorldRead.get_block(dim, x, y, z)
-    let next_gen: u64 = std.sync.Shared.with_mutex(h.inner) { mut st =>
-        st.apply_block_change_at(tick, saved_gen, dim, x, y, z, blk)
+    let next_gen: u64 = std.sync.Shared.with_mutex(h.inner) { mut slot =>
+        eck_flush_if_dirty(mut slot)
+        slot.state.apply_block_change_at(tick, saved_gen, dim, x, y, z, blk)
     }
     store_saved_edit_gen(next_gen)
     next_gen
@@ -549,14 +581,16 @@ pub fn EntityCullV2Holder.on_block_break(h: EntityCullV2Holder) -> u64 needs {
     marrow.Save,
 } {
     if !eck_is_enabled() {
+        h.mark_world_dirty()
         return 0u64
     }
     let tick: u64 = marrow.Core.tick()
     let saved_gen: u64 = load_saved_edit_gen()
     let (dim, x, y, z): (i32, i32, i32, i32) = eck_resolve_block_event(V2_OVERWORLD_DIM)
     let blk: u32 = marrow.WorldRead.get_block(dim, x, y, z)
-    let next_gen: u64 = std.sync.Shared.with_mutex(h.inner) { mut st =>
-        st.apply_block_change_at(tick, saved_gen, dim, x, y, z, blk)
+    let next_gen: u64 = std.sync.Shared.with_mutex(h.inner) { mut slot =>
+        eck_flush_if_dirty(mut slot)
+        slot.state.apply_block_change_at(tick, saved_gen, dim, x, y, z, blk)
     }
     store_saved_edit_gen(next_gen)
     next_gen
@@ -640,10 +674,15 @@ priv fn eck_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
     }
 }
 
-priv fn eck_is_profile_off() -> bool needs { marrow.Core } {
+priv fn eck_profile_flags() -> (bool, bool) needs { marrow.Core } {
     let raw: str = marrow.Core.cfg_get_str("vessel.profile", "")
     let trimmed: str = raw.trim()
-    eck_eq_ascii_lower(trimmed, "off") || eck_eq_ascii_lower(trimmed, "vanilla_parity")
+    let profile_off: bool = eck_eq_ascii_lower(trimmed, "off")
+        || eck_eq_ascii_lower(trimmed, "vanilla_parity")
+    let preset_on: bool = !profile_off
+        && !eck_eq_ascii_lower(trimmed, "safe")
+        && !eck_eq_ascii_lower(trimmed, "safe_mode")
+    (profile_off, preset_on)
 }
 
 priv fn eck_resolve_gate() -> (bool, bool) needs { marrow.Core } {
@@ -651,7 +690,7 @@ priv fn eck_resolve_gate() -> (bool, bool) needs { marrow.Core } {
     if master_opt is .Some(false) {
         return (false, true)
     }
-    let profile_off: bool = eck_is_profile_off()
+    let (profile_off, preset_on): (bool, bool) = eck_profile_flags()
     if master_opt is .None && profile_off {
         return (false, true)
     }
@@ -661,11 +700,11 @@ priv fn eck_resolve_gate() -> (bool, bool) needs { marrow.Core } {
             .Some(v) => v,
             .None => match eck_cfg_opt_bool("vessel.entity_cull") {
                 .Some(v) => v,
-                .None => eck_cfg_bool("vessel.bfs_entity_cull", !profile_off),
+                .None => eck_cfg_bool("vessel.bfs_entity_cull", preset_on),
             },
         },
     }
-    (mod_on, profile_off && !mod_on)
+    (mod_on, !preset_on && !mod_on)
 }
 
 priv fn eck_is_enabled() -> bool needs { marrow.Core } {

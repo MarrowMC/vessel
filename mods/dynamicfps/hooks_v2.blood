@@ -352,6 +352,8 @@ pub fn DynamicFpsV2Holder.on_config_reload(h: DynamicFpsV2Holder) -> u32 needs {
     std.sync.Shared.with_mutex(h.inner) { mut st =>
         if !st.initialized {
             let _ = st.apply_init(now_ns)
+        } else if !st.config.enabled {
+            dfk_reset_activity_baseline(mut st, now_ns)
         }
         st.apply_config_reload(now_ns)
     }
@@ -580,6 +582,12 @@ pub fn live_enabled() -> bool needs { marrow.Core } {
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn dfk_reset_activity_baseline(mut st: DynamicFpsV2State, now_ns: u64) {
+    st.state.last_activity_ns = now_ns
+    st.state.was_idle = false
+}
+
 priv fn dfk_apply_cfg(mut st: DynamicFpsV2State) -> bool needs { marrow.Core } {
     let enabled: bool = dfk_is_enabled()
     st.config.enabled = enabled
@@ -753,6 +761,8 @@ pub fn on_config_reload() -> u32 needs { marrow.Core } {
             }
             if fresh || !box_val.state.initialized {
                 let _ = box_val.state.apply_init(now_ns)
+            } else if !box_val.enabled || !box_val.state.config.enabled {
+                dfk_reset_activity_baseline(mut box_val.state, now_ns)
             }
             let _ = box_val.state.apply_config_reload(now_ns)
             box_val.enabled = dfk_apply_cfg(mut box_val.state)

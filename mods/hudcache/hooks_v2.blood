@@ -379,10 +379,16 @@ priv fn hck_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
     }
 }
 
-priv fn hck_is_profile_off() -> bool needs { marrow.Core } {
+priv fn hck_profile_flags() -> (bool, bool) needs { marrow.Core } {
     let raw: str = marrow.Core.cfg_get_str("vessel.profile", "")
     let trimmed: str = raw.trim()
-    hck_eq_ascii_lower(trimmed, "off") || hck_eq_ascii_lower(trimmed, "vanilla_parity")
+    let profile_off: bool = hck_eq_ascii_lower(trimmed, "off")
+        || hck_eq_ascii_lower(trimmed, "vanilla_parity")
+    let preset_on: bool = !profile_off
+        && !hck_eq_ascii_lower(trimmed, "safe")
+        && !hck_eq_ascii_lower(trimmed, "safe_mode")
+        && !hck_eq_ascii_lower(trimmed, "low_memory")
+    (profile_off, preset_on)
 }
 
 priv fn hck_is_enabled() -> bool needs { marrow.Core } {
@@ -390,7 +396,7 @@ priv fn hck_is_enabled() -> bool needs { marrow.Core } {
     if master_opt is .Some(false) {
         return false
     }
-    let profile_off: bool = hck_is_profile_off()
+    let (profile_off, preset_on): (bool, bool) = hck_profile_flags()
     if master_opt is .None && profile_off {
         return false
     }
@@ -398,7 +404,7 @@ priv fn hck_is_enabled() -> bool needs { marrow.Core } {
         .Some(v) => v,
         .None => match hck_cfg_opt_bool("vessel.hud_cache") {
             .Some(v) => v,
-            .None => hck_cfg_bool("vessel.hud_fbo_cache", !profile_off),
+            .None => hck_cfg_bool("vessel.hud_fbo_cache", preset_on),
         },
     }
 }

@@ -505,3 +505,64 @@ test "perf_batch_hooks_v2_vanilla_parity_cold_and_holder_gate" {
     assert cfg_c == 3u32
     assert other_c == 0u32
 }
+
+test "perf_batch_hooks_v2_safe_profile_defaults_and_override" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.config.insert("vessel.profile", "safe")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let (i0, r0, a0, sl0, b0, f0, s0): (bool, bool, u64, u32, u64, u64, bool) = pb_budget_dormant_cycle()
+        assert i0 && !r0 && a0 == 0u64 && sl0 == 0u32 && b0 == 0u64 && f0 == 0u64 && s0
+        assert marrow.Core.state_handle_get() == 0u64
+        assert !live_enabled()
+
+        marrow.Save.cfg_set("vessel.profile", "  SAFE_MODE ")
+        let (i1, r1, a1, sl1, b1, f1, s1): (bool, bool, u64, u32, u64, u64, bool) = pb_budget_dormant_cycle()
+        assert i1 && !r1 && a1 == 0u64 && sl1 == 0u32 && b1 == 0u64 && f1 == 0u64 && s1
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // Low-memory preset keeps perf_batch enabled by default.
+        marrow.Save.cfg_set("vessel.profile", "low_memory")
+        assert on_init()
+        assert marrow.Core.state_handle_get() != 0u64
+        assert live_enabled()
+
+        // Reloading an anchored box into safe disables it without an explicit override.
+        marrow.Save.cfg_set("vessel.profile", "safe")
+        assert !on_config_reload()
+        assert !live_enabled()
+
+        // Explicit overrides re-enable perf_batch under safe without vessel.enabled.
+        marrow.Save.cfg_set("vessel.perf_batch", "true")
+        assert on_config_reload()
+        assert live_enabled()
+
+        marrow.Save.cfg_set("vessel.perf_batch", "")
+        marrow.Save.cfg_set("vessel.immediate_batch", "true")
+        assert on_config_reload()
+        assert live_enabled()
+
+        marrow.Save.cfg_set("vessel.immediate_batch", "")
+        marrow.Save.cfg_set("perf_batch.enabled", "true")
+        assert on_config_reload()
+        assert live_enabled()
+        assert on_shutdown()
+    }
+
+    let h: PerfBatchV2Holder = PerfBatchV2Holder.new()
+    defer h.release()
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("perf_batch.enabled", "")
+        marrow.Save.cfg_set("vessel.profile", "safe_mode")
+        let before: PerfBatchV2Snapshot = h.snapshot()
+        assert h.on_frame_begin() == 0u32
+        assert h.on_hud_2d() == 0u64
+        assert h.on_frame_end() == 0u64
+        assert h.snapshot() == before
+    }
+}

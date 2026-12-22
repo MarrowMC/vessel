@@ -647,3 +647,151 @@ test "entitycull_hooks_v2_holder_respects_disabled_gate" {
     assert cfg_c == 5u32
     assert other_c == 0u32
 }
+
+test "entitycull_hooks_v2_safe_profile_defaults_dormant_and_override" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert("vessel.profile", "safe")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 1u32)
+        let (life0, rel0, hot0): (bool, bool, bool) = ec_budget_dormant_cycle()
+        assert life0 && rel0 && hot0
+        assert marrow.Core.state_handle_get() == 0u64
+        assert !live_enabled()
+
+        marrow.Save.cfg_set("vessel.profile", "  SAFE_MODE\t")
+        let (life1, rel1, hot1): (bool, bool, bool) = ec_budget_dormant_cycle()
+        assert life1 && rel1 && hot1
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // Low-memory preset keeps entitycull enabled by default.
+        marrow.Save.cfg_set("vessel.profile", "low_memory")
+        assert on_init()
+        assert live_enabled()
+        assert on_chunk_load() == 1u64
+        assert on_block_place() == 1u64
+
+        // Reloading an anchored box into safe marks it dormant and skips world and save ops.
+        marrow.Save.cfg_set("vessel.profile", "safe")
+        assert !on_config_reload()
+        assert !live_enabled()
+        let h_dormant: u64 = marrow.Core.state_handle_get()
+        assert h_dormant != 0u64
+        if live_snapshot() is .Some(snap) {
+            assert snap.section_count == 0u64
+            assert snap.world_edit_gen == 1u64
+        } else {
+            assert false
+        }
+
+        let mst: std.sync.Shared<std.sync.Mutex<EcMockVtableState>> =
+            std.sync.Shared.new_mutex<EcMockVtableState>(EcMockVtableState {
+                handle: h_dormant,
+                cfg_calls: 0u32,
+                handle_calls: 0u32,
+                other_calls: 0u32,
+            })
+        defer std.sync.Shared.release_mutex<EcMockVtableState>(move mst)
+        let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64,
+            host_ctx: 0x2000u64,
+            mod_slot: 0u32,
+            granted_caps: std.u64.MAX,
+        }
+        provide { marrow.VtableInvoker = EcDisabledVtableInvoker(mst) } {
+            provide {
+                marrow.Core = marrow.BmodCoreLayer(ctx),
+                marrow.WorldRead = marrow.BmodWorldReadLayer(ctx),
+                marrow.Save = marrow.BmodSaveLayer(ctx),
+            } {
+                assert on_block_place() == 0u64
+                assert on_block_break() == 0u64
+                assert on_chunk_load() == 0u64
+                assert !on_chunk_unload()
+                assert on_frame_begin() == 0u64
+            }
+        }
+        let other_c: u32 =
+            std.sync.Shared.with_mutex<EcMockVtableState, u32>(mst, |mut s: EcMockVtableState| -> u32 {
+                s.other_calls
+            })
+        assert other_c == 0u32
+        assert load_saved_edit_gen() == 1u64
+
+        // Explicit override re-enables entitycull under safe without vessel.enabled.
+        marrow.Save.cfg_set("vessel.entity_cull", "true")
+        assert on_config_reload()
+        assert live_enabled()
+        assert on_block_place() == 2u64
+        assert on_shutdown()
+    }
+}
+
+test "entitycull_hooks_v2_holder_invalidates_stale_opacity_after_reenable" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    let _ = marrow.sim_add_player(sim, 7u32, 0i32, marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 0.0f64 })
+
+    let h: EntityCullV2Holder = EntityCullV2Holder.new()
+    let peer: EntityCullV2Holder = h.share()
+    defer peer.release()
+    defer h.release()
+
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 1u32)
+        assert h.on_chunk_load() == 1u64
+        assert h.on_frame_begin() == 1u64
+        let loaded_snap: EntityCullV2Snapshot = h.snapshot()
+        assert loaded_snap.section_count == 1u64
+        assert loaded_snap.origin_opaque
+
+        // Skipping only frame_begin while disabled preserves the loaded grid.
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        assert h.on_frame_begin() == 0u64
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert h.on_frame_begin() == 1u64
+        assert h.snapshot().section_count == 1u64
+        assert h.snapshot().origin_opaque
+
+        // Skipping block break and chunk unload while disabled defers invalidation until re-enabled.
+        let before: EntityCullV2Snapshot = h.snapshot()
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 0u32)
+        marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, false)
+        assert h.on_block_break() == 0u64
+        assert !h.on_chunk_unload()
+        assert h.snapshot() == before
+        assert load_saved_edit_gen() == 0u64
+
+        // Re-enabling flushes stale opacity before the next observation on any shared handle.
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert peer.on_frame_begin() == 1u64
+        let after: EntityCullV2Snapshot = h.snapshot()
+        assert after.section_count == 0u64
+        assert !after.origin_opaque
+
+        // Subsequent enabled chunk loads stay active (dirty flag is cleared), and a single skipped
+        // block break alone also invalidates stale opacity without a chunk unload.
+        marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 1u32)
+        assert h.on_chunk_load() == 1u64
+        assert h.on_frame_begin() == 1u64
+        assert h.snapshot().origin_opaque
+
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 0u32)
+        assert h.on_block_break() == 0u64
+        assert h.snapshot().origin_opaque
+
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert h.on_frame_begin() == 1u64
+        assert h.snapshot().section_count == 0u64
+        assert !h.snapshot().origin_opaque
+    }
+}

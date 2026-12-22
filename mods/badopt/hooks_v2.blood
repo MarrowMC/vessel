@@ -414,10 +414,15 @@ priv fn bdk_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
     }
 }
 
-priv fn bdk_is_profile_off() -> bool needs { marrow.Core } {
+priv fn bdk_profile_flags() -> (bool, bool) needs { marrow.Core } {
     let raw: str = marrow.Core.cfg_get_str("vessel.profile", "")
     let trimmed: str = raw.trim()
-    bdk_eq_ascii_lower(trimmed, "off") || bdk_eq_ascii_lower(trimmed, "vanilla_parity")
+    let profile_off: bool = bdk_eq_ascii_lower(trimmed, "off")
+        || bdk_eq_ascii_lower(trimmed, "vanilla_parity")
+    let preset_on: bool = !profile_off
+        && !bdk_eq_ascii_lower(trimmed, "safe")
+        && !bdk_eq_ascii_lower(trimmed, "safe_mode")
+    (profile_off, preset_on)
 }
 
 priv fn bdk_is_enabled() -> bool needs { marrow.Core } {
@@ -425,13 +430,13 @@ priv fn bdk_is_enabled() -> bool needs { marrow.Core } {
     if master_opt is .Some(false) {
         return false
     }
-    let profile_off: bool = bdk_is_profile_off()
+    let (profile_off, preset_on): (bool, bool) = bdk_profile_flags()
     if master_opt is .None && profile_off {
         return false
     }
     match bdk_cfg_opt_bool("badopt.enabled") {
         .Some(v) => v,
-        .None => bdk_cfg_bool("vessel.badopt", !profile_off),
+        .None => bdk_cfg_bool("vessel.badopt", preset_on),
     }
 }
 

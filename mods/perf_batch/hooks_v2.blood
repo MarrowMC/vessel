@@ -299,10 +299,15 @@ priv fn pbk_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
     }
 }
 
-priv fn pbk_is_profile_off() -> bool needs { marrow.Core } {
+priv fn pbk_profile_flags() -> (bool, bool) needs { marrow.Core } {
     let raw: str = marrow.Core.cfg_get_str("vessel.profile", "")
     let trimmed: str = raw.trim()
-    pbk_eq_ascii_lower(trimmed, "off") || pbk_eq_ascii_lower(trimmed, "vanilla_parity")
+    let profile_off: bool = pbk_eq_ascii_lower(trimmed, "off")
+        || pbk_eq_ascii_lower(trimmed, "vanilla_parity")
+    let preset_on: bool = !profile_off
+        && !pbk_eq_ascii_lower(trimmed, "safe")
+        && !pbk_eq_ascii_lower(trimmed, "safe_mode")
+    (profile_off, preset_on)
 }
 
 priv fn pbk_is_enabled() -> bool needs { marrow.Core } {
@@ -310,7 +315,7 @@ priv fn pbk_is_enabled() -> bool needs { marrow.Core } {
     if master_opt is .Some(false) {
         return false
     }
-    let profile_off: bool = pbk_is_profile_off()
+    let (profile_off, preset_on): (bool, bool) = pbk_profile_flags()
     if master_opt is .None && profile_off {
         return false
     }
@@ -320,7 +325,7 @@ priv fn pbk_is_enabled() -> bool needs { marrow.Core } {
             .Some(v) => v,
             .None => match pbk_cfg_opt_bool("vessel.immediate_batch") {
                 .Some(v) => v,
-                .None => pbk_cfg_bool("vessel.multi_bucket_batch", !profile_off),
+                .None => pbk_cfg_bool("vessel.multi_bucket_batch", preset_on),
             },
         },
     }

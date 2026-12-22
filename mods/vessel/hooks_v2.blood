@@ -882,9 +882,9 @@ pub fn publish_effective_config(cfg: VesselControlConfig) -> u32 needs { marrow.
 
 /// Publishes the anchored holder's effective `VesselBridgeConfig` via `marrow.Save.cfg_set`.
 ///
-/// Returns `0` when no holder is anchored and `vessel.enabled` is not explicitly false, or while
-/// the holder is busy. When uninitialized and `vessel.enabled` is false, ensures `vessel.enabled`
-/// is `"false"` without allocating a holder box.
+/// Returns `0` while the holder is busy, or when the effective snapshot is disabled (or no holder
+/// is anchored) and `vessel.enabled` is not explicitly false. When `vessel.enabled` is explicitly
+/// false, ensures `vessel.enabled` is `"false"` without allocating a holder box.
 pub fn sync_effective_config() -> u32 needs { marrow.Core, marrow.Save } {
     let h: u64 = marrow.Core.state_handle_get()
     if h != 0u64 {
@@ -892,6 +892,9 @@ pub fn sync_effective_config() -> u32 needs { marrow.Core, marrow.Save } {
             .Claimed { value } => {
                 let b: VesselBridgeConfig = value.bridge_snapshot()
                 v2_release_hot_slot(h, true, move value)
+                if !b.enabled && !v2_is_master_explicitly_false() {
+                    return 0u32
+                }
                 return publish_bridge_config(b)
             }
             .Busy => return 0u32,

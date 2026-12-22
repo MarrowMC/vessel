@@ -520,3 +520,107 @@ test "dynamicfps_hooks_v2_holder_respects_disabled_gate" {
     assert cfg_c == 3u32
     assert other_c == 0u32
 }
+
+test "dynamicfps_hooks_v2_reenable_resets_activity_baseline" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // Holder initialized while disabled at t=0 stays Focused when enabled and reloaded at 301s.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.time_ns = 0u64
+        s.config.insert("vessel.enabled", "false")
+    })
+    let h: DynamicFpsV2Holder = DynamicFpsV2Holder.new()
+    defer h.release()
+    provide { marrow.SimHostV2(sim) } {
+        assert h.on_init()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.time_ns = 301u64 * NS_PER_SEC
+        })
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert h.on_config_reload() == NO_FRAME_RATE_LIMIT
+        let s1: DynamicFpsV2Snapshot = h.snapshot()
+        assert s1.initialized
+        assert s1.power_state_index == PowerState.Focused.index()
+        assert s1.target_fps == NO_FRAME_RATE_LIMIT
+        assert s1.transitions == 0u64
+        assert s1.reloads == 1u64
+
+        // Idle timeout counts from the 301s re-enable baseline.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.time_ns = 600u64 * NS_PER_SEC
+        })
+        assert h.on_client_tick() == NO_FRAME_RATE_LIMIT
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.time_ns = 601u64 * NS_PER_SEC
+        })
+        assert h.on_client_tick() == 10u32
+        assert h.snapshot().power_state_index == PowerState.Abandoned.index()
+
+        // Disabling an already-idle holder and re-enabling after another 400s resets back to Focused.
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        assert h.on_config_reload() == NO_FRAME_RATE_LIMIT
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.time_ns = 1001u64 * NS_PER_SEC
+        })
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert h.on_config_reload() == NO_FRAME_RATE_LIMIT
+        assert h.snapshot().power_state_index == PowerState.Focused.index()
+    }
+
+    // Anchored 0-arg live box resets its activity baseline across disable and re-enable.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.time_ns = 0u64
+        s.config.insert("vessel.enabled", "true")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert live_enabled()
+
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        assert on_config_reload() == NO_FRAME_RATE_LIMIT
+        assert !live_enabled()
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.time_ns = 400u64 * NS_PER_SEC
+        })
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert on_config_reload() == NO_FRAME_RATE_LIMIT
+        assert live_enabled()
+        if live_snapshot() is .Some(snap_on) {
+            assert snap_on.power_state_index == PowerState.Focused.index()
+            assert snap_on.target_fps == NO_FRAME_RATE_LIMIT
+        } else {
+            assert false
+        }
+
+        // Reloading while already enabled does not reset the activity baseline.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.time_ns = 701u64 * NS_PER_SEC
+        })
+        assert on_config_reload() == 10u32
+        if live_snapshot() is .Some(snap_idle) {
+            assert snap_idle.power_state_index == PowerState.Abandoned.index()
+        } else {
+            assert false
+        }
+
+        // Disabled on_init on an anchored box also resets baseline on subsequent enabled reload.
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        assert on_init()
+        assert !live_enabled()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.time_ns = 1200u64 * NS_PER_SEC
+        })
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert on_config_reload() == NO_FRAME_RATE_LIMIT
+        if live_snapshot() is .Some(snap_re) {
+            assert snap_re.power_state_index == PowerState.Focused.index()
+            assert snap_re.target_fps == NO_FRAME_RATE_LIMIT
+        } else {
+            assert false
+        }
+        assert on_shutdown()
+    }
+}
