@@ -443,6 +443,7 @@ Verified directly via `javap -p` against unmodified `minecraft-1.7.10-client.jar
    - `air` (macOS 27, Apple M4, fanless): **`1920x1080`** (and optional native `2560x1664` noted separately). Enforce a **cool-idle gate** (`>= 180 s` cooldown between runs and macOS thermal pressure `Nominal`) because `air` is fanless.
 4. **Idle-machine pre-flight gate:**
    - Abort or wait before each run if host CPU utilization `> 10%` (5 s average), GPU utilization `> 5%` (on `adais`), or another `java`/`blood`/`minecraft` process is running.
+   - Optional idle-process filtering (`--ignore-zero-cpu-daemons` for `bun`/`node`/`deno`, or repeatable case-insensitive `--ignore-idle-process <name>`) is strictly opt-in; default `--strict` behavior is unchanged when neither flag is set. Matching processes are skipped only when verified per-process CPU is `<= 0.5%` (fail-closed on unknown, non-finite, or malformed readings). Compilers, linkers, build tools, JVMs, `minecraft`, `blood`, and `marrow` are hard-blocked and can never be ignored. Every skipped process is recorded in `ignored_processes`.
    - Disable `perf_idle` / `Dynamic FPS` (`-Dmarrow.perf.idle=false`) and set `pauseOnLostFocus:false`.
 5. **Exact JVM/flag alignment with `bench/launch_win.ps1` and `bench/bench_adais.ps1`:**
 
@@ -463,7 +464,7 @@ Verified directly via `javap -p` against unmodified `minecraft-1.7.10-client.jar
 6. **Required metrics recorded per trial (and median across 3 trials):**
    - `avg_fps`, `median_fps` (`1e9 / p50_ns`)
    - `p1_low_fps` (`1e9 / p99_ns`, i.e. worst 1% frame time), `p5_low_fps` (`1e9 / p95_ns`), `p95_low_fps` (`1e9 / p5_ns`)
-   - `p1_ms`, `p5_ms`, `p50_ms`, `p95_ms`, `p99_ms` (raw frame-time distribution, exact nearest-rank on sorted `300` frame deltas)
+   - `min_ms`, `p1_ms`, `p5_ms`, `p50_ms`, `p95_ms`, `p99_ms` (raw frame-time distribution, exact nearest-rank on sorted `300` frame deltas; `min_ms` is derived from `frame_deltas_ns` rounded to 4 decimals, emitting a warning and keeping the computed value if a probe-reported `min_ms` differs, while receipt validation rejects negative finite values and accepts absent or `null`)
    - `rss_mb_peak` and `rss_mb_steady` (OS working set / resident set size at end of timed window)
    - `cold_startup_ms` (process spawn `t0` to `splash_done` / title screen first rendered frame)
    - `world_join_ms` (world-open trigger to first world frame with `chunk_settle == true`)
@@ -600,22 +601,32 @@ Per the repository's **Blood-first & single CLI** rule (and `BLK-006`), the A/B 
 
 ```text
 marrow bench-ab \
+  --run \
   --arms A,B,C,D,E,F,G,H,I,J,K \
   --res 1920x1080,3440x1440 \
   --rd 12 \
   --runs 3 \
   --warmup 120 \
   --frames 300 \
+  --clot-arm-b dist/bare.clot \
+  --hide-hud \
+  --hide-hand \
+  --ignore-zero-cpu-daemons \
+  --ignore-idle-process ffmpeg \
   --world bench/mc-run/saves/blood_bench \
-  --camera 16.5,84.0,-95.5,-88.0,5.0 \
-  --time 4500 \
   --heap-mb 4096 \
-  --gc g1 \
   --interleave \
-  --check-idle \
   --out tests/bench/receipts/ab_1_21_1_adais.json \
   --json
 ```
+
+Key flags implemented in `cli/cmd_bench_ab.blood` (also accepted on `--dry-run` / `--check-idle` as noted):
+
+- `--clot-arm-b <path>` (`--run`, `--dry-run`): optional bare `.clot` pack override applied only to Arm B (for example, a pack built with `marrow fuse --no-vessel-patches`). Relative paths passed to `--clot` and `--clot-arm-b` are resolved to absolute paths once before pre-flight and Java launch. Marrow arms record their active `.clot` SHA-256 digest under `mods_sha256["marrow.clot"]`.
+- `--hide-hud` and `--hide-hand` (`--run`, `--dry-run`): opt-in flags (default `false` on CLI parse; `--init-receipt` seeds them to `true`) that pass `-Dbench.probe.hideHud=true` and `-Dbench.probe.hideHand=true` to `bench-probe.jar` and record `protocol.hide_hud` and `protocol.hide_hand` in the receipt.
+- `--ignore-zero-cpu-daemons` (`--check-idle`, `--run`): opt-in shortcut that ignores only `bun`, `node`, and `deno` when their verified per-process CPU is `<= 0.5%`.
+- `--ignore-idle-process <name>` (`--check-idle`, `--run`): repeatable, case-insensitive process-name filter (for example, `ffmpeg`) that ignores a matching process only when its verified per-process CPU is `<= 0.5%`. Fails closed on unknown (`< 0%`), non-finite, or malformed CPU values (queried via `ps -eo pid=,pcpu=,comm=` on POSIX and a bounded two-sample `Get-Process` CPU delta on Windows only when filtering is opted in). Hard-blocks compilers, linkers, build tools, JVMs (`java`, `javaw`, `javac`), `minecraft`, `blood`, and `marrow` in both CLI parsing and the conflict partitioner. Default `--strict` behavior is unchanged when neither flag is set. Ignored processes are recorded transparently in `ignored_processes` (idle-check JSON, human output, and `protocol.ignored_processes` in receipts).
+- `--resume <partial.json>` (`--run`): resumes an interrupted partial checkpoint after checking receipt schema, machine, `--runs`, `--rd`, `--display-scale`, `--allow-clouds`, `protocol.hide_hud`, `protocol.hide_hand`, scheduled arms/cells, and (whenever Arm B has retained `ok` trials) the Arm B `.clot` SHA-256 digest under `mods_sha256["marrow.clot"]`. Also carries forward `protocol.ignored_processes`.
 
 ### 6.2 Canonical `options.txt` (Written Fresh to Every Isolated `--gameDir`)
 
@@ -644,13 +655,13 @@ tutorialStep:none
 narrator:0
 ```
 
-*(Clouds default to off: `renderClouds:"false"` on `1.21.1`/`26.1.2`, `clouds:false` on `1.7.10`; pass `--allow-clouds` to enable. Resume an interrupted partial checkpoint with `marrow bench-ab --run ... --resume <partial.json>`. For `3440x1440` on Windows, pass `fullscreen:true` or borderless window flag and verify actual `gl_width == 3440 && gl_height == 1440`. For `26.1.2` Arms G-H, write `26.1.2`'s matching `version` data version and set `--gc zgc`.)*
+*(Clouds default to off: `renderClouds:"false"` on `1.21.1`/`26.1.2`, `clouds:false` on `1.7.10`; pass `--allow-clouds` to enable. Resume an interrupted partial checkpoint with `marrow bench-ab --run ... --resume <partial.json>`, which verifies matching `hide_hud`, `hide_hand`, and Arm B's `mods_sha256["marrow.clot"]` SHA-256 digest before reusing retained trials. For `3440x1440` on Windows, pass `fullscreen:true` or borderless window flag and verify actual `gl_width == 3440 && gl_height == 1440`. For `26.1.2` Arms G-H, write `26.1.2`'s matching `version` data version and set `--gc zgc`.)*
 
 ### 6.3 Pure-Blood Execution Flow (`cli/cmd_bench_ab.blood`)
 
 1. **Pre-flight & hardware probe:**
    - Capture OS, CPU, logical core count, GPU vendor/renderer/driver (via GL info or `nvidia-smi` / `system_profiler`), Java version (`java -version`), `blood` version, git HEAD SHA, and dirty status.
-   - Verify read-only inputs exist: `--world` directory, PrismLauncher vanilla JAR & assets, `marrow.dll`/`libmarrow.dylib`, `marrow-agent-core.jar`, `pack.clot`, and (for Arms D/F/H) exact SHA-256 of every staged competitor JAR against Section 1's table.
+   - Resolve any relative `--clot` and `--clot-arm-b` paths to absolute paths once, then verify read-only inputs exist: `--world` directory, PrismLauncher vanilla JAR & assets, `marrow.dll`/`libmarrow.dylib`, `marrow-agent-core.jar`, `pack.clot` (plus any `--clot-arm-b` override), and (for Arms D/F/H) exact SHA-256 of every staged competitor JAR against Section 1's table.
    - Reject if any competitor JAR hash does not match or if `--out` would overwrite without `--force`.
 2. **Build interleaved trial schedule:**
    - For `trial` in `0..runs`, for each `(res, arm, pack)` in `(resolutions x arms x shader_packs)`: enqueue one independent cold-process `TrialSpec`.
@@ -658,15 +669,15 @@ narrator:0
 3. **Idle-machine check (before every trial):**
    - Sample CPU busy % over `5 s` (abort/retry if `> 10%`).
    - On Windows with NVIDIA GPU, sample `nvidia-smi --query-gpu=utilization.gpu,temperature.gpu,clocks.gr` (wait if `util > 5%`).
-   - On macOS (`air`), check thermal pressure is `Nominal` and enforce `180 s` cooldown since previous trial ended.
-   - Confirm zero stale `java` / `javaw` Minecraft processes are running.
+   - On macOS (`air`), parse `pmset -g therm` line-by-line (so a `"no thermal warning level has been recorded"` note does not mask later warnings or `CPU_Speed_Limit` lines), confirm thermal pressure is `Nominal`, and enforce `180 s` cooldown since previous trial ended.
+   - Confirm zero conflicting processes are running (unless explicitly exempted via `--ignore-zero-cpu-daemons` or `--ignore-idle-process <name>` with verified CPU `<= 0.5%`; hard-blocked compilers, linkers, build tools, JVMs, `minecraft`, `blood`, and `marrow` are never ignored, and skipped processes are recorded in `ignored_processes`).
 4. **Stage isolated temp `--gameDir`:**
    - Create `<temp>/marrow-ab/<run_id>/<trial_tag>/`.
    - Copy `--world` into `saves/blood_bench/` (read-only source never touched).
    - Write canonical `options.txt` and `servers.dat` (empty).
    - Stage only the exact JARs/configs belonging to `arm`:
      - **Arm A:** vanilla classpath + `-javaagent:bench-probe.jar` (no Marrow, no NeoForge, no perf mods).
-     - **Arm B:** vanilla classpath + `-javaagent:marrow-agent-core.jar -Dmarrow.perf.enabled=false -Dmarrow.agent=true`.
+     - **Arm B:** vanilla classpath + `-javaagent:marrow-agent-core.jar -Dmarrow.perf.enabled=false -Dmarrow.agent=true` (pass `--clot-arm-b <path>` to supply a separate bare `.clot` pack; its SHA-256 is stored in `mods_sha256["marrow.clot"]`).
      - **Arm C:** vanilla classpath + `-javaagent:marrow-agent-core.jar -Dmarrow.perf.enabled=true -Dmarrow.perf.idle=false -Dmarrow.agent=true`.
      - **Arm D:** NeoForge `21.1.250` + 4 perf JARs + `bench-probe.jar` (explicitly assert `bloodstream*.jar` and `iris*.jar` are **absent**).
      - **Arm E:** Arm C + `mods/bloodstream` enabled with selected preset.
@@ -686,7 +697,7 @@ narrator:0
    - Request clean quit (`/act quit` or `bench-probe` quit); wait for exit code `0` (kill tree on timeout `240 s`).
    - Delete temp `saves/` copy after archiving `verify.png`, `run.log`, and raw `frame_ns` JSON.
 6. **Aggregate & emit `marrow.ab_receipt/1`:**
-   - Compute exact nearest-rank percentiles on each trial's `300` sorted `frame_ns` values, then select the median trial (by `median_fps`) plus per-metric `min`/`median`/`max` across all 3 trials.
+   - Compute exact nearest-rank percentiles plus `min_ms` (derived from `frame_deltas_ns` rounded to 4 decimals, warning if a probe-reported `min_ms` differs; receipt validation rejects negative finite values while keeping absent and `null` valid) on each trial's `300` sorted `frame_ns` values, then select the median trial (by `median_fps`) plus per-metric `min`/`median`/`max` across all 3 trials.
    - Emit both JSON (`--out`) and a deterministic Markdown summary table.
 
 ### 6.4 Receipt Schema (`marrow.ab_receipt/1`)
@@ -735,6 +746,7 @@ narrator:0
         "p1_low_fps": null,
         "p5_low_fps": null,
         "p95_low_fps": null,
+        "min_ms": null,
         "p1_ms": null,
         "p5_ms": null,
         "p50_ms": null,
@@ -752,6 +764,8 @@ narrator:0
   ]
 }
 ```
+
+*(When opt-in idle-process filtering skips at least one process, `protocol.ignored_processes` lists each skipped non-empty process label and is omitted when empty. Marrow arms store their active `.clot` SHA-256 under `mods_sha256["marrow.clot"]`. Each trial record and `median` object includes `min_ms` rounded to 4 decimals, or `null` when pending.)*
 
 ### 6.5 Note on `bench-probe.jar` (Minimal Competitor-Arm Timer)
 
