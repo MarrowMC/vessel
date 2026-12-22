@@ -25,6 +25,7 @@ import com.marrow.hostcore.VesselSimIoBridge.ChunkTickSkipper;
 import com.marrow.hostcore.VesselSimIoBridge.PoiLookupAdapter;
 import com.marrow.hostcore.VesselSimIoBridge.SimIoStats;
 import com.marrow.hostcore.VesselStartupAccel.StartupPhaseTimer;
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -106,7 +107,11 @@ import java.util.function.ToLongFunction;
  * via {@link #VesselSuite()} or {@link #VesselSuite(int, String)}.
  *
  * <p>Lock hierarchy (strictly acyclic):
- * {@code this.terrainDriverLock -> this.lock -> VesselConfigBridge.LOCK -> VesselPatchHooks.CONFIG_LOCK}.
+ * {@code this.terrainDriverLock -> this.lock -> VesselConfigBridge.LOCK -> VesselPatchHooks.CONFIG_LOCK}
+ * and {@code this.lock -> LevelLightEngineBridge.pendingLock} (via
+ * {@link LevelLightEngineBridge#onWorldUnload()}, which is a leaf queue-clear with no callbacks or
+ * nested locks). {@link VesselLightEngine#onWorldUnload()} and
+ * {@link VesselLightEngine#onShutdown()} always execute outside {@code this.lock}.
  * {@code VesselConfigBridge#applyConfig(String, String)} and
  * {@code VesselConfigBridge#applySystemProperties()} are always invoked outside {@code this.lock}
  * so custom {@link VesselPatchHooks.RenderFactorCache#invalidateAll()} delegates never run under
@@ -513,6 +518,7 @@ public final class VesselSuite implements AutoCloseable {
     private final AtomicInteger inFlightServerAccelDisables = new AtomicInteger();
     volatile Runnable beforeServerAccelSyncHookForTest;
     volatile Runnable beforeLightUnloadHookForTest;
+    volatile Runnable afterLightUnloadMatchHookForTest;
     private final int chunkIoWorkerCount;
     private final String chunkIoThreadPrefix;
     private final LongSupplier nanoClock;
@@ -599,35 +605,18 @@ public final class VesselSuite implements AutoCloseable {
 
         @Override
         public boolean shouldSkipLightmapRender(Object renderState) {
-            if (!VesselPatchHooks.ENABLED || state != STATE_RUNNING) {
+            // Minecraft 26.1.2+ reuses and mutates LightmapRenderState in place (including
+            // tick-driven blockFactor flicker and mutable vector fields) while inheriting
+            // Object.hashCode(). Fail open unless a dedicated render-state key provider is bound.
+            if (!VesselPatchHooks.ENABLED || state != STATE_RUNNING || renderState == null) {
                 return false;
             }
             ToLongFunction<Object> stateProvider = lightmapRenderStateKeyProvider;
-            if (stateProvider != null) {
-                if (renderState == null) {
-                    return false;
-                }
-                try {
-                    long key = stateProvider.applyAsLong(renderState);
-                    return !VesselPatchHooks.shouldRecomputeLightmap(key);
-                } catch (Throwable t) {
-                    recordFailure("shouldSkipLightmapRender", "RenderGateAdapter", t);
-                    return false;
-                }
-            }
-            LightmapKeyProvider provider = lightmapKeyProvider;
-            if (provider == null) {
+            if (stateProvider == null) {
                 return false;
             }
-            if (renderState == null) {
-                return shouldSkipLightmapUpdate(0.0f);
-            }
-            long[] keyOut = GATE_SCRATCH.get().key1;
             try {
-                if (!provider.readLightmapEnvKey(0.0f, keyOut)) {
-                    return false;
-                }
-                long key = mixLightmapRenderStateKey(keyOut[0], renderState);
+                long key = stateProvider.applyAsLong(renderState);
                 return !VesselPatchHooks.shouldRecomputeLightmap(key);
             } catch (Throwable t) {
                 recordFailure("shouldSkipLightmapRender", "RenderGateAdapter", t);
@@ -656,18 +645,27 @@ public final class VesselSuite implements AutoCloseable {
     private final class SuiteHotLoopGateAdapter implements VesselRuntime.HotLoopGateAdapter {
         @Override
         public boolean vetoSectionCompile(Object task) {
-            if (!VesselPatchHooks.ENABLED || state != STATE_RUNNING) {
+            if (!VesselPatchHooks.ENABLED || state != STATE_RUNNING || task == null) {
                 return false;
             }
             if (!VesselConfigBridge.isMdiTerrainEnabled()) {
                 return false;
             }
+            VesselRuntime.HotLoopGateAdapter delegate = hotLoopGateDelegate;
+            if (delegate == null) {
+                return false;
+            }
             TerrainGl attached = terrainGl;
             VesselChunkRenderDriver driver = chunkRenderDriver;
-            if (driver != null) {
-                return driver.gl() != null && driver.isEnabled();
+            if (attached == null || driver == null || driver.gl() != attached || !driver.isEnabled()) {
+                return false;
             }
-            return attached != null;
+            try {
+                return delegate.vetoSectionCompile(task);
+            } catch (Throwable t) {
+                recordFailure("vetoSectionCompile", "HotLoopGateAdapter", t);
+                return false;
+            }
         }
 
         @Override
@@ -746,10 +744,10 @@ public final class VesselSuite implements AutoCloseable {
                     return LevelLightEngineBridge.FAIL_OPEN;
                 }
             }
-            LevelLightEngineBridge bridge = levelLightEngineBridge;
-            if (bridge != null) {
+            LightBridgeBinding binding = lightBridgeBinding;
+            if (binding != null && binding.matchesReceiver(engine)) {
                 try {
-                    return bridge.runLightUpdates(engine);
+                    return binding.bridge.runLightUpdates(engine);
                 } catch (Throwable t) {
                     recordFailure("runLightUpdates", "LevelLightEngineBridge", t);
                     return LevelLightEngineBridge.FAIL_OPEN;
@@ -771,10 +769,10 @@ public final class VesselSuite implements AutoCloseable {
                     recordFailure("onCheckLightBlock", "HotLoopGateAdapter", t);
                 }
             }
-            LevelLightEngineBridge bridge = levelLightEngineBridge;
-            if (bridge != null) {
+            LightBridgeBinding binding = lightBridgeBinding;
+            if (binding != null && binding.matchesReceiver(engine)) {
                 try {
-                    bridge.checkBlock(engine, pos);
+                    binding.bridge.checkBlock(engine, pos);
                 } catch (Throwable t) {
                     recordFailure("onCheckLightBlock", "LevelLightEngineBridge", t);
                 }
@@ -888,14 +886,24 @@ public final class VesselSuite implements AutoCloseable {
         }
     }
 
-    private static long mixLightmapRenderStateKey(long envKey, Object renderState) {
-        long z = envKey ^ 0x9E37_79B9_7F4A_7C15L;
-        z ^= ((long) System.identityHashCode(renderState)) << 32;
-        z ^= (renderState.hashCode() & 0xFFFF_FFFFL);
-        z ^= Long.rotateLeft(System.identityHashCode(renderState.getClass()) & 0xFFFF_FFFFL, 17);
-        z = (z ^ (z >>> 30)) * 0xBF58_476D_1CE4_E5B9L;
-        z = (z ^ (z >>> 27)) * 0x94D0_49BB_1331_11EBL;
-        return z ^ (z >>> 31);
+    private static final class LightBridgeBinding {
+        final LevelLightEngineBridge bridge;
+        private final WeakReference<Object> receiverRef;
+
+        LightBridgeBinding(LevelLightEngineBridge bridge, Object vanillaLightEngine) {
+            this.bridge = bridge;
+            this.receiverRef = vanillaLightEngine != null
+                ? new WeakReference<Object>(vanillaLightEngine)
+                : null;
+        }
+
+        Object receiver() {
+            return receiverRef != null ? receiverRef.get() : null;
+        }
+
+        boolean matchesReceiver(Object engine) {
+            return engine != null && receiverRef != null && receiverRef.get() == engine;
+        }
     }
 
     private volatile VesselHudCacheBridge hudCacheBridge;
@@ -913,7 +921,7 @@ public final class VesselSuite implements AutoCloseable {
     private volatile SuiteRenderGateAdapter renderGateAdapter;
     private volatile SuiteHotLoopGateAdapter hotLoopGateAdapter;
     private volatile VesselRuntime.HotLoopGateAdapter hotLoopGateDelegate;
-    private volatile LevelLightEngineBridge levelLightEngineBridge;
+    private volatile LightBridgeBinding lightBridgeBinding;
     private volatile ServerTickBridge serverTickBridge;
     private volatile EntityAabbReader entityAabbReader;
     private volatile BlockEntityPosReader blockEntityPosReader;
@@ -2100,15 +2108,21 @@ public final class VesselSuite implements AutoCloseable {
 
     /**
      * Attaches (or clears when {@code null}) an optional delegate for hot-loop callbacks
-     * ({@code onBufferSourceEndBatch}, {@code onHudRenderHead}, {@code onHudRenderTail},
-     * {@code runLightUpdates}, {@code onCheckLightBlock}, {@code onHopperPushTick},
-     * {@code onGetRecipeFor}, {@code onGoalSelectorTick}, and {@code onEntitySectionTick}).
+     * ({@code vetoSectionCompile}, {@code onBufferSourceEndBatch}, {@code onHudRenderHead},
+     * {@code onHudRenderTail}, {@code runLightUpdates}, {@code onCheckLightBlock},
+     * {@code onHopperPushTick}, {@code onGetRecipeFor}, {@code onGoalSelectorTick}, and
+     * {@code onEntitySectionTick}).
      *
      * <p>All callbacks fail open when {@link VesselPatchHooks#ENABLED} is {@code false} or this
-     * suite is not running; server-tick callbacks additionally require
+     * suite is not running; {@code vetoSectionCompile} additionally requires a non-null task,
+     * {@link VesselConfigBridge#isMdiTerrainEnabled()}, an attached {@link TerrainGl}, and a
+     * created enabled {@link VesselChunkRenderDriver} bound to that {@link TerrainGl} (without
+     * lazily allocating the driver), returning {@code false} whenever no delegate explicitly
+     * accepts the task. Server-tick callbacks additionally require
      * {@link VesselConfigBridge#isServerAccelEnabled()}. Callers that also attach a
-     * {@link LevelLightEngineBridge} via {@link #setLevelLightEngineBridge} should not call that
-     * same bridge again from {@code onCheckLightBlock}.
+     * {@link LevelLightEngineBridge} via
+     * {@link #setLevelLightEngineBridge(LevelLightEngineBridge, Object)} should not call that same
+     * bridge again from {@code onCheckLightBlock}.
      */
     public void setHotLoopGateDelegate(VesselRuntime.HotLoopGateAdapter delegate) {
         synchronized (lock) {
@@ -2122,24 +2136,65 @@ public final class VesselSuite implements AutoCloseable {
     }
 
     /**
-     * Attaches (or clears when {@code null}) a caller-owned {@link LevelLightEngineBridge} wired
-     * directly into {@link VesselRuntime.HotLoopGateAdapter#runLightUpdates} and
-     * {@link VesselRuntime.HotLoopGateAdapter#onCheckLightBlock}.
+     * Attaches (or clears when {@code null}) a caller-owned {@link LevelLightEngineBridge} without
+     * binding a specific vanilla {@code LevelLightEngine} receiver.
+     *
+     * <p>Without a bound vanilla receiver, {@link VesselRuntime.HotLoopGateAdapter#runLightUpdates}
+     * and {@link VesselRuntime.HotLoopGateAdapter#onCheckLightBlock} fail open so callbacks from
+     * another world or dimension cannot enter or drain this bridge's queue. Use
+     * {@link #setLevelLightEngineBridge(LevelLightEngineBridge, Object)} to bind the exact vanilla
+     * receiver instance by reference identity.
      *
      * <p>Callers remain responsible for attaching a {@link VesselLightEngine} and
      * {@link VesselLightEngine.SectionLightStore} and for closing the bridge after detach or
      * shutdown. When the matching dimension's engine unloads in {@link #onWorldUnload(int)}, the
-     * bridge's pending queue is cleared via {@link LevelLightEngineBridge#onWorldUnload()}.
+     * bridge's pending queue is cleared via {@link LevelLightEngineBridge#onWorldUnload()} while
+     * holding the suite lock, before releasing it to unload or shut down the engine. Detach via
+     * {@code setLevelLightEngineBridge(null)} before reattaching the same bridge instance to a
+     * different engine concurrently with {@link #onWorldUnload(int)}.
      */
     public void setLevelLightEngineBridge(LevelLightEngineBridge bridge) {
+        setLevelLightEngineBridge(bridge, null);
+    }
+
+    /**
+     * Attaches (or clears when {@code bridge} is {@code null}) a caller-owned
+     * {@link LevelLightEngineBridge} bound strictly by reference identity to
+     * {@code vanillaLightEngine}.
+     *
+     * <p>{@link VesselRuntime.HotLoopGateAdapter#runLightUpdates} and
+     * {@link VesselRuntime.HotLoopGateAdapter#onCheckLightBlock} forward to {@code bridge} only
+     * when {@code vanillaLightEngine} is non-null and identical ({@code ==}) to the callback
+     * receiver; all other receivers (including {@code null} or another world's
+     * {@code LevelLightEngine} of the same class) fail open without modifying {@code bridge}. The
+     * receiver is held via a {@link WeakReference} so a retired instance is not pinned if a caller
+     * forgets to detach it.
+     *
+     * <p>Cleared automatically on shutdown, published startup rollback, and {@link #resetForTest()}
+     * without closing the caller-owned bridge.
+     */
+    public void setLevelLightEngineBridge(LevelLightEngineBridge bridge, Object vanillaLightEngine) {
+        LightBridgeBinding binding = bridge != null
+            ? new LightBridgeBinding(bridge, vanillaLightEngine)
+            : null;
         synchronized (lock) {
-            this.levelLightEngineBridge = bridge;
+            this.lightBridgeBinding = binding;
         }
     }
 
     /** Returns the currently attached {@link LevelLightEngineBridge}, or {@code null}. */
     public LevelLightEngineBridge levelLightEngineBridge() {
-        return levelLightEngineBridge;
+        LightBridgeBinding binding = this.lightBridgeBinding;
+        return binding != null ? binding.bridge : null;
+    }
+
+    /**
+     * Returns the vanilla {@code LevelLightEngine} receiver currently bound to
+     * {@link #levelLightEngineBridge()}, or {@code null} when unset, unbound, or collected.
+     */
+    public Object levelLightEngineReceiver() {
+        LightBridgeBinding binding = this.lightBridgeBinding;
+        return binding != null ? binding.receiver() : null;
     }
 
     /**
@@ -2211,13 +2266,13 @@ public final class VesselSuite implements AutoCloseable {
     /**
      * Attaches (or clears when {@code null}) the optional Minecraft 26.1.2+ lightmap render-state
      * key provider used by {@link VesselRuntime.RenderGateAdapter#shouldSkipLightmapRender(Object)}
-     * to compute the 64-bit environment key passed to
-     * {@link VesselPatchHooks#shouldRecomputeLightmap(long)}.
+     * to compute the 64-bit key passed to {@link VesselPatchHooks#shouldRecomputeLightmap(long)}.
      *
-     * <p>When unset, {@code shouldSkipLightmapRender(Object)} hashes a non-null render state's
-     * identity and hash code with {@link #lightmapKeyProvider()} at {@code partialTick = 0.0f},
-     * falling back to {@code shouldSkipLightmapUpdate(0.0f)} when {@code renderState} is
-     * {@code null}.
+     * <p>Callers must key all actual lightmap inputs read from the render state, including fields
+     * mutated in place on a reused instance such as tick-driven {@code blockFactor} and mutable
+     * vector values. When unset (or when {@code renderState} is {@code null}),
+     * {@code shouldSkipLightmapRender(Object)} fails open and returns {@code false} so vanilla
+     * rendering always proceeds.
      */
     public void setLightmapRenderStateKeyProvider(ToLongFunction<Object> provider) {
         synchronized (lock) {
@@ -2777,22 +2832,21 @@ public final class VesselSuite implements AutoCloseable {
         runBeforeLightUnloadHookForTest();
         if (dim == 0) {
             VesselLightEngine light = null;
-            LevelLightEngineBridge lightBridge = null;
+            Throwable bridgeUnloadErr = null;
             synchronized (lock) {
                 if (state == STATE_RUNNING && this.shutdownGeneration == gen) {
                     light = this.lightEngine;
-                    LevelLightEngineBridge candidate = this.levelLightEngineBridge;
-                    if (candidate != null && light != null && candidate.engine() == light) {
-                        lightBridge = candidate;
+                    LightBridgeBinding binding = this.lightBridgeBinding;
+                    if (binding != null && light != null && binding.bridge.engine() == light) {
+                        bridgeUnloadErr = unloadLightBridgeLocked(binding.bridge);
                     }
                 }
             }
-            if (lightBridge != null) {
-                try {
-                    lightBridge.onWorldUnload();
-                } catch (Throwable t) {
-                    recordFailure("onWorldUnload", "LevelLightEngineBridge", t);
-                }
+            if (light != null) {
+                runAfterLightUnloadMatchHookForTest();
+            }
+            if (bridgeUnloadErr != null) {
+                recordFailure("onWorldUnload", "LevelLightEngineBridge", bridgeUnloadErr);
             }
             if (light != null) {
                 try {
@@ -3119,7 +3173,7 @@ public final class VesselSuite implements AutoCloseable {
                 this.renderGateAdapter = null;
                 this.hotLoopGateAdapter = null;
                 this.hotLoopGateDelegate = null;
-                this.levelLightEngineBridge = null;
+                this.lightBridgeBinding = null;
                 this.serverTickBridge = null;
                 this.entityAabbReader = null;
                 this.blockEntityPosReader = null;
@@ -3925,7 +3979,7 @@ public final class VesselSuite implements AutoCloseable {
                 this.renderGateAdapter = null;
                 this.hotLoopGateAdapter = null;
                 this.hotLoopGateDelegate = null;
-                this.levelLightEngineBridge = null;
+                this.lightBridgeBinding = null;
                 this.serverTickBridge = null;
                 this.entityAabbReader = null;
                 this.blockEntityPosReader = null;
@@ -3943,6 +3997,7 @@ public final class VesselSuite implements AutoCloseable {
         }
         this.beforeServerAccelSyncHookForTest = null;
         this.beforeLightUnloadHookForTest = null;
+        this.afterLightUnloadMatchHookForTest = null;
         GATE_SCRATCH.remove();
         VesselRuntime.registerRenderGateAdapter(null);
         VesselRuntime.setHotLoopGateAdapter(null);
@@ -4004,6 +4059,28 @@ public final class VesselSuite implements AutoCloseable {
         }
     }
 
+    private void runAfterLightUnloadMatchHookForTest() {
+        Runnable hook = this.afterLightUnloadMatchHookForTest;
+        if (hook != null) {
+            hook.run();
+        }
+    }
+
+    private static Throwable unloadLightBridgeLocked(LevelLightEngineBridge bridge) {
+        try {
+            bridge.onWorldUnload();
+            return null;
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            if (t instanceof ThreadDeath) {
+                throw (ThreadDeath) t;
+            }
+            return t;
+        }
+    }
+
     private VesselLightEngine findLightEngineForDim(int dim, long expectedGen) {
         if (state != STATE_RUNNING) {
             return null;
@@ -4024,15 +4101,15 @@ public final class VesselSuite implements AutoCloseable {
             return;
         }
         VesselLightEngine removed = null;
-        LevelLightEngineBridge lightBridge = null;
+        Throwable bridgeUnloadErr = null;
         synchronized (lock) {
             if (state == STATE_RUNNING && this.shutdownGeneration == expectedGen) {
                 removed = dimLightEngines.remove(Integer.valueOf(dim));
                 hasExtraDimLightEngines = !dimLightEngines.isEmpty();
                 if (removed != null) {
-                    LevelLightEngineBridge candidate = this.levelLightEngineBridge;
-                    if (candidate != null && candidate.engine() == removed) {
-                        lightBridge = candidate;
+                    LightBridgeBinding binding = this.lightBridgeBinding;
+                    if (binding != null && binding.bridge.engine() == removed) {
+                        bridgeUnloadErr = unloadLightBridgeLocked(binding.bridge);
                     }
                 }
             }
@@ -4040,12 +4117,9 @@ public final class VesselSuite implements AutoCloseable {
         if (removed == null) {
             return;
         }
-        if (lightBridge != null) {
-            try {
-                lightBridge.onWorldUnload();
-            } catch (Throwable t) {
-                recordFailure("onWorldUnload", "LevelLightEngineBridge", t);
-            }
+        runAfterLightUnloadMatchHookForTest();
+        if (bridgeUnloadErr != null) {
+            recordFailure("onWorldUnload", "LevelLightEngineBridge", bridgeUnloadErr);
         }
         try {
             removed.onShutdown();

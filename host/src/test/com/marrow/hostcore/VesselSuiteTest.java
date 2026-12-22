@@ -107,7 +107,9 @@ public final class VesselSuiteTest {
             testHotLoopGateAdapterLifecycleAndRollback();
             testHotLoopGateAdapterDelegationAndFailOpen();
             testLightmapRenderStateGate();
+            testLightBridgeReceiverIdentityIsolation();
             testDelayedUnloadFromPriorLifecycleDoesNotTouchNewLightEngine();
+            testUnloadAfterMatchReleasePreservesReattachedBridgeQueue();
             testConstructorAndArgumentValidation();
         } finally {
             MarrowBridge.errorSink = savedSink;
@@ -5213,11 +5215,13 @@ public final class VesselSuiteTest {
                     return true;
                 }
             };
+            Object preReceiver = new Object();
             suite.setHotLoopGateDelegate(preDelegate);
-            suite.setLevelLightEngineBridge(lightBridge);
+            suite.setLevelLightEngineBridge(lightBridge, preReceiver);
             suite.setServerTickBridge(tickBridge);
             check(suite.hotLoopGateDelegate() == preDelegate, "hotLoopGateDelegate stored pre-init");
             check(suite.levelLightEngineBridge() == lightBridge, "levelLightEngineBridge stored pre-init");
+            check(suite.levelLightEngineReceiver() == preReceiver, "levelLightEngineReceiver stored pre-init");
             check(suite.serverTickBridge() == tickBridge, "serverTickBridge stored pre-init");
             suite.registerSubsystem("hlg-rb-listener", new LifecycleListener() {
                 @Override
@@ -5243,12 +5247,13 @@ public final class VesselSuiteTest {
             check(suite.hotLoopGateAdapter() == null, "hotLoopGateAdapter null after published rollback");
             check(suite.hotLoopGateDelegate() == null, "hotLoopGateDelegate cleared after published rollback");
             check(suite.levelLightEngineBridge() == null, "levelLightEngineBridge cleared after published rollback");
+            check(suite.levelLightEngineReceiver() == null, "levelLightEngineReceiver cleared after published rollback");
             check(suite.serverTickBridge() == null, "serverTickBridge cleared after published rollback");
             check(!lightBridge.isBound() && !tickBridge.isClosed(), "caller-owned bridges detached without closing");
 
             // Normal initialize -> shutdown lifecycle and stale adapter ref fail-open.
             suite.setHotLoopGateDelegate(preDelegate);
-            suite.setLevelLightEngineBridge(lightBridge);
+            suite.setLevelLightEngineBridge(lightBridge, preReceiver);
             suite.setServerTickBridge(tickBridge);
             suite.setTerrainGl(stubGl);
             check(suite.initialize(HostAbi.MC_1_21_1, false), "init registers hotLoopGateAdapter");
@@ -5261,6 +5266,7 @@ public final class VesselSuiteTest {
             check(VesselRuntime.hotLoopGate == null, "VesselRuntime.hotLoopGate null after shutdown");
             check(suite.hotLoopGateDelegate() == null, "hotLoopGateDelegate null after shutdown");
             check(suite.levelLightEngineBridge() == null, "levelLightEngineBridge null after shutdown");
+            check(suite.levelLightEngineReceiver() == null, "levelLightEngineReceiver null after shutdown");
             check(suite.serverTickBridge() == null, "serverTickBridge null after shutdown");
             check(!tickBridge.isClosed(), "shutdown detaches caller-owned ServerTickBridge without closing");
 
@@ -5467,44 +5473,112 @@ public final class VesselSuiteTest {
             beThrow.set(false);
             suite.resetErrorsForTest();
 
-            // vetoSectionCompile requires mdiTerrain && attached TerrainGl (and enabled driver).
-            check(!VesselRuntime.vetoSectionCompile("t"), "mdi=false gl=null -> false");
+            // vetoSectionCompile fails open unless a delegate explicitly owns the task while
+            // mdiTerrain is enabled, TerrainGl is attached, and an enabled driver bound to it exists.
+            final Object ownedTask = new Object();
+            final Object resortTask = new Object();
+            final AtomicInteger vetoDelegateCalls = new AtomicInteger();
+            final AtomicReference<Object> lastVetoTask = new AtomicReference<Object>();
+            final AtomicBoolean vetoDelegateThrow = new AtomicBoolean(false);
+            final AtomicBoolean vetoDelegateThrowVme = new AtomicBoolean(false);
+            final VesselRuntime.HotLoopGateAdapter vetoDelegate = new VesselRuntime.HotLoopGateAdapter() {
+                @Override
+                public boolean vetoSectionCompile(Object task) {
+                    vetoDelegateCalls.incrementAndGet();
+                    lastVetoTask.set(task);
+                    if (vetoDelegateThrowVme.get()) {
+                        throw new InternalError("veto-vme");
+                    }
+                    if (vetoDelegateThrow.get()) {
+                        throw new IllegalStateException("veto-boom");
+                    }
+                    return task == ownedTask;
+                }
+            };
+            check(!VesselRuntime.vetoSectionCompile(ownedTask), "mdi=false gl=null delegate=null -> false");
             check(suite.applyConfig(VesselConfigBridge.KEY_MDI_TERRAIN, "true"), "mdi=true");
-            check(!VesselRuntime.vetoSectionCompile("t"), "mdi=true gl=null -> false");
-            check(suite.applyConfig(VesselConfigBridge.KEY_MDI_TERRAIN, "false"), "mdi=false");
+            check(!VesselRuntime.vetoSectionCompile(ownedTask), "mdi=true gl=null delegate=null -> false");
             suite.setTerrainGl(stubGl);
-            check(!VesselRuntime.vetoSectionCompile("t"), "mdi=false gl!=null -> false");
-            check(suite.applyConfig(VesselConfigBridge.KEY_MDI_TERRAIN, "true"), "mdi=true with gl");
-            check(VesselRuntime.vetoSectionCompile("t"), "mdi=true gl!=null (lazy driver) -> true");
+            check(!VesselRuntime.vetoSectionCompile(ownedTask),
+                "mdi=true gl!=null driver=null delegate=null -> false");
+            suite.setHotLoopGateDelegate(vetoDelegate);
+            check(!VesselRuntime.vetoSectionCompile(ownedTask),
+                "mdi=true gl!=null driver=null (uncreated) -> false");
+            checkEq(0, vetoDelegateCalls.get(), "uncreated driver skips veto delegate");
             Map<String, Object> jsonNoDriver = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
             check(jsonNoDriver.get("chunk_render_driver") == null,
                 "vetoSectionCompile does not lazily allocate chunkRenderDriver");
             suite.setTerrainGl(null);
-            check(!VesselRuntime.vetoSectionCompile("t"), "detaching TerrainGl reverts veto to false");
             VesselChunkRenderDriver driver = suite.chunkRenderDriver();
-            check(!VesselRuntime.vetoSectionCompile("t"), "created driver without gl -> false");
+            check(!VesselRuntime.vetoSectionCompile(ownedTask), "created driver without gl -> false");
             suite.setTerrainGl(stubGl);
-            check(VesselRuntime.vetoSectionCompile("t"), "created driver with gl -> true");
+            check(suite.applyConfig(VesselConfigBridge.KEY_MDI_TERRAIN, "false"), "mdi=false with driver");
+            check(!VesselRuntime.vetoSectionCompile(ownedTask), "mdi=false with driver+delegate -> false");
+            check(suite.applyConfig(VesselConfigBridge.KEY_MDI_TERRAIN, "true"), "mdi=true with driver");
             driver.setEnabled(false);
-            check(!VesselRuntime.vetoSectionCompile("t"), "disabled driver -> false");
+            check(!VesselRuntime.vetoSectionCompile(ownedTask), "disabled driver -> false");
             driver.setEnabled(true);
             driver.setGl(null);
-            check(!VesselRuntime.vetoSectionCompile("t"), "driver.setGl(null) -> false");
+            check(!VesselRuntime.vetoSectionCompile(ownedTask), "driver.setGl(null) -> false");
+            driver.setGl(new StubTerrainGl());
+            check(!VesselRuntime.vetoSectionCompile(ownedTask), "mismatched driver.gl() -> false");
             driver.setGl(stubGl);
-            check(VesselRuntime.vetoSectionCompile("t"), "driver.setGl(gl) -> true");
+            check(!VesselRuntime.vetoSectionCompile(null), "null task -> false");
+            checkEq(0, vetoDelegateCalls.get(), "precondition failures skip veto delegate");
+            suite.setHotLoopGateDelegate(null);
+            check(!VesselRuntime.vetoSectionCompile(ownedTask),
+                "created enabled driver with gl still fails open when delegate is null");
+            suite.setHotLoopGateDelegate(vetoDelegate);
+            check(!VesselRuntime.vetoSectionCompile(resortTask), "delegate-rejected resort task -> false");
+            check(lastVetoTask.get() == resortTask, "delegate received exact resort task");
+            check(VesselRuntime.vetoSectionCompile(ownedTask), "delegate-owned compile task -> true");
+            check(lastVetoTask.get() == ownedTask, "delegate received exact owned task");
+            suite.setTerrainGl(null);
+            check(!VesselRuntime.vetoSectionCompile(ownedTask), "detaching TerrainGl reverts veto to false");
+            driver.setGl(stubGl);
+            check(!VesselRuntime.vetoSectionCompile(ownedTask), "driver.gl alone without suite TerrainGl -> false");
+            driver.setGl(null);
+            suite.setTerrainGl(stubGl);
+            suite.resetErrorsForTest();
+            vetoDelegateThrow.set(true);
+            check(!VesselRuntime.vetoSectionCompile(ownedTask), "throwing veto delegate fails open");
+            checkEq("vetoSectionCompile:HotLoopGateAdapter", suite.lastErrorSource(), "veto throw source");
+            vetoDelegateThrow.set(false);
+            vetoDelegateThrowVme.set(true);
+            expectThrows(InternalError.class, "veto delegate VME propagates", new Runnable() {
+                @Override
+                public void run() {
+                    VesselRuntime.vetoSectionCompile(ownedTask);
+                }
+            });
+            vetoDelegateThrowVme.set(false);
+            suite.setHotLoopGateDelegate(null);
+            suite.resetErrorsForTest();
 
-            // LevelLightEngineBridge direct wiring (unbound fails open, bound queues/drains, unload clears).
+            // LevelLightEngineBridge direct wiring (unbound bridge or missing receiver fails open;
+            // identity-bound receiver queues/drains, unload clears).
             VesselLightSimTest.FakeLevelLightEngine fakeLle = new VesselLightSimTest.FakeLevelLightEngine();
             VesselLightSimTest.FakeBlockPos fakePos = new VesselLightSimTest.FakeBlockPos(8, 64, 8);
             SimpleLightStore lightStore = new SimpleLightStore();
             lightStore.setEmission(8, 64, 8, 14);
-            suite.setLevelLightEngineBridge(unboundLightBridge);
+            suite.setLevelLightEngineBridge(unboundLightBridge, fakeLle);
             VesselRuntime.onCheckLightBlock(fakeLle, fakePos);
             checkEq(Integer.valueOf(-1), Integer.valueOf(VesselRuntime.runLightUpdates(fakeLle)),
                 "unbound LevelLightEngineBridge fails open");
 
             lightBridge.attach(suite.lightEngine(), lightStore);
             suite.setLevelLightEngineBridge(lightBridge);
+            check(suite.levelLightEngineReceiver() == null, "1-arg setLevelLightEngineBridge leaves receiver null");
+            long failOpensBefore = lightBridge.failOpenCount();
+            VesselRuntime.onCheckLightBlock(fakeLle, fakePos);
+            checkEq(0, lightBridge.pendingCount(), "bridge without bound receiver does not enqueue");
+            checkEq(Integer.valueOf(-1), Integer.valueOf(VesselRuntime.runLightUpdates(fakeLle)),
+                "bridge without bound receiver fails open");
+            checkEq(Long.valueOf(failOpensBefore), Long.valueOf(lightBridge.failOpenCount()),
+                "bridge without bound receiver does not mutate bridge counters");
+
+            suite.setLevelLightEngineBridge(lightBridge, fakeLle);
+            check(suite.levelLightEngineReceiver() == fakeLle, "2-arg setLevelLightEngineBridge stores receiver");
             // Partial delegate that only overrides HUD must not block LevelLightEngineBridge.
             final AtomicInteger partialHudCalls = new AtomicInteger();
             suite.setHotLoopGateDelegate(new VesselRuntime.HotLoopGateAdapter() {
@@ -5623,21 +5697,58 @@ public final class VesselSuiteTest {
         }
     }
 
-    private static final class MutableHashState {
-        int value;
+    private static final class InPlaceLightmapRenderState {
+        boolean needsUpdate;
+        float blockFactor;
+        final float[] skyLightColor = new float[] {1.0f, 1.0f, 1.0f};
+    }
 
-        MutableHashState(int value) {
-            this.value = value;
-        }
-
+    private static final class AlwaysEqualReceiver {
         @Override
         public int hashCode() {
-            return value;
+            return 7;
         }
 
         @Override
-        public boolean equals(Object o) {
-            return this == o || (o instanceof MutableHashState && ((MutableHashState) o).value == value);
+        public boolean equals(Object other) {
+            return other instanceof AlwaysEqualReceiver;
+        }
+    }
+
+    private static final class BlockingLightStore implements SectionLightStore {
+        private final SimpleLightStore delegate = new SimpleLightStore();
+        private final CountDownLatch entered = new CountDownLatch(1);
+        private final CountDownLatch release = new CountDownLatch(1);
+        private final AtomicBoolean armed = new AtomicBoolean(true);
+
+        @Override
+        public byte[] getLightArray(boolean isSky, int sx, int sy, int sz) {
+            return delegate.getLightArray(isSky, sx, sy, sz);
+        }
+
+        @Override
+        public byte[] getOrCreateLightArray(boolean isSky, int sx, int sy, int sz, int fillLevel) {
+            return delegate.getOrCreateLightArray(isSky, sx, sy, sz, fillLevel);
+        }
+
+        @Override
+        public int getBlockEmission(int wx, int wy, int wz) {
+            if (armed.compareAndSet(true, false)) {
+                entered.countDown();
+                try {
+                    if (!release.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                        Thread.currentThread().interrupt();
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return delegate.getBlockEmission(wx, wy, wz);
+        }
+
+        @Override
+        public int getBlockOpacity(int wx, int wy, int wz) {
+            return delegate.getBlockOpacity(wx, wy, wz);
         }
     }
 
@@ -5645,107 +5756,208 @@ public final class VesselSuiteTest {
         resetGlobals();
         final VesselSuite suite = newTestSuite(1, "lm-rs");
         try {
-            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for lightmap render-state gate test");
+            check(suite.initialize(HostAbi.MC_26_1_2, false), "init for lightmap render-state gate test");
             final AtomicInteger envCalls = new AtomicInteger();
             final AtomicInteger rsCalls = new AtomicInteger();
-            final AtomicBoolean envAvailable = new AtomicBoolean(true);
-            final AtomicBoolean envThrow = new AtomicBoolean(false);
             final AtomicBoolean rsThrow = new AtomicBoolean(false);
+            final AtomicBoolean rsThrowVme = new AtomicBoolean(false);
             final long[] envKey = new long[] {100L};
-            final long[] rsKey = new long[] {42L};
 
             suite.setLightmapKeyProvider(new LightmapKeyProvider() {
                 @Override
                 public boolean readLightmapEnvKey(float partialTick, long[] outEnvKey1) {
                     envCalls.incrementAndGet();
-                    if (envThrow.get()) {
-                        throw new RuntimeException("env-lm-boom");
-                    }
-                    if (!envAvailable.get()) {
-                        return false;
-                    }
                     outEnvKey1[0] = envKey[0];
                     return true;
                 }
             });
 
+            final InPlaceLightmapRenderState reusedState = new InPlaceLightmapRenderState();
+            reusedState.needsUpdate = true;
+            reusedState.blockFactor = 1.0f;
+
             // Disabled fails open without calling provider.
-            check(!VesselRuntime.shouldSkipLightmapRender(new Object()), "disabled lightmap render fails open");
+            check(!VesselRuntime.shouldSkipLightmapRender(reusedState), "disabled lightmap render fails open");
             checkEq(0, envCalls.get(), "disabled lightmap render skipped provider");
 
             check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_BALANCED), "apply balanced");
 
-            // Fallback without custom 26.1.2 provider: mixes envKey with renderState identity and hash.
-            Object stateA = new Object();
-            Object stateB = new Object();
-            check(!VesselRuntime.shouldSkipLightmapRender(stateA), "first stateA recomputes");
-            check(VesselRuntime.shouldSkipLightmapRender(stateA), "steady stateA skips");
-            check(!VesselRuntime.shouldSkipLightmapRender(stateB), "distinct stateB recomputes");
-            check(VesselRuntime.shouldSkipLightmapRender(stateB), "steady stateB skips");
+            // With only the environment provider bound, shouldSkipLightmapRender always fails open
+            // so a reused in-place-mutated render state with Object.hashCode() never goes stale.
+            int idHashBefore = reusedState.hashCode();
+            check(!VesselRuntime.shouldSkipLightmapRender(reusedState), "no 26.1.2 provider tick 1 renders");
+            reusedState.needsUpdate = true;
+            reusedState.blockFactor = 0.72f;
+            checkEq(idHashBefore, reusedState.hashCode(), "reused state keeps identity hashCode");
+            check(!VesselRuntime.shouldSkipLightmapRender(reusedState),
+                "no 26.1.2 provider tick 2 with changed blockFactor renders");
+            reusedState.needsUpdate = false;
+            check(!VesselRuntime.shouldSkipLightmapRender(reusedState),
+                "no 26.1.2 provider steady state still fails open");
+            check(!VesselRuntime.shouldSkipLightmapRender(null),
+                "no 26.1.2 provider null renderState fails open");
+            checkEq(0, envCalls.get(), "shouldSkipLightmapRender never consults incomplete env provider");
 
-            MutableHashState mut = new MutableHashState(7);
-            check(!VesselRuntime.shouldSkipLightmapRender(mut), "first mut recomputes");
-            check(VesselRuntime.shouldSkipLightmapRender(mut), "steady mut skips");
-            mut.value = 8;
-            check(!VesselRuntime.shouldSkipLightmapRender(mut), "mutated hashCode recomputes");
-            check(VesselRuntime.shouldSkipLightmapRender(mut), "steady mutated mut skips");
-
+            // Legacy float-based shouldSkipLightmapUpdate still uses lightmapKeyProvider normally.
+            check(!VesselRuntime.shouldSkipLightmapUpdate(0.0f), "legacy update first envKey recomputes");
+            check(VesselRuntime.shouldSkipLightmapUpdate(0.0f), "legacy update steady envKey skips");
             envKey[0] = 101L;
-            check(!VesselRuntime.shouldSkipLightmapRender(mut), "changed envKey recomputes");
-            check(VesselRuntime.shouldSkipLightmapRender(mut), "steady changed envKey skips");
+            check(!VesselRuntime.shouldSkipLightmapUpdate(0.0f), "legacy update changed envKey recomputes");
+            check(VesselRuntime.shouldSkipLightmapUpdate(0.0f), "legacy update steady changed envKey skips");
+            int envAfterLegacy = envCalls.get();
+            check(!VesselRuntime.shouldSkipLightmapRender(reusedState),
+                "primed legacy cache still does not veto shouldSkipLightmapRender");
+            check(!VesselRuntime.shouldSkipLightmapRender(null),
+                "primed legacy cache still does not veto null shouldSkipLightmapRender");
+            checkEq(envAfterLegacy, envCalls.get(), "env provider still uncalled after priming");
 
-            // Null renderState falls back to shouldSkipLightmapUpdate(0.0f).
-            check(!VesselRuntime.shouldSkipLightmapRender(null), "null renderState fallback first recomputes");
-            check(VesselRuntime.shouldSkipLightmapRender(null), "null renderState fallback steady skips");
-
-            envAvailable.set(false);
-            check(!VesselRuntime.shouldSkipLightmapRender(stateA), "unavailable envKey fails open");
-            envAvailable.set(true);
-            envThrow.set(true);
-            check(!VesselRuntime.shouldSkipLightmapRender(stateA), "throwing envKey provider fails open");
-            checkEq("shouldSkipLightmapRender:RenderGateAdapter", suite.lastErrorSource(), "envKey throw source");
-            envThrow.set(false);
-
-            // Custom 26.1.2 ToLongFunction<Object> provider takes precedence and skips lightmapKeyProvider.
+            // Custom 26.1.2 provider keying actual fields (including mutable vector elements).
             ToLongFunction<Object> rsProvider = new ToLongFunction<Object>() {
                 @Override
                 public long applyAsLong(Object renderState) {
                     rsCalls.incrementAndGet();
+                    if (rsThrowVme.get()) {
+                        throw new InternalError("rs-lm-vme");
+                    }
                     if (rsThrow.get()) {
                         throw new IllegalStateException("rs-lm-boom");
                     }
-                    return rsKey[0];
+                    InPlaceLightmapRenderState s = (InPlaceLightmapRenderState) renderState;
+                    long k = s.needsUpdate ? 1L : 0L;
+                    k = k * 31L + (Float.floatToIntBits(s.blockFactor) & 0xFFFF_FFFFL);
+                    k = k * 31L + (Float.floatToIntBits(s.skyLightColor[0]) & 0xFFFF_FFFFL);
+                    k = k * 31L + (Float.floatToIntBits(s.skyLightColor[1]) & 0xFFFF_FFFFL);
+                    k = k * 31L + (Float.floatToIntBits(s.skyLightColor[2]) & 0xFFFF_FFFFL);
+                    return k;
                 }
             };
             suite.setLightmapRenderStateKeyProvider(rsProvider);
             check(suite.lightmapRenderStateKeyProvider() == rsProvider, "lightmapRenderStateKeyProvider stored");
-            int envBeforeRs = envCalls.get();
             check(!VesselRuntime.shouldSkipLightmapRender(null), "null renderState fails open with custom provider");
             checkEq(0, rsCalls.get(), "custom provider not invoked for null renderState");
-            check(!VesselRuntime.shouldSkipLightmapRender(stateA), "custom provider first key recomputes");
-            check(VesselRuntime.shouldSkipLightmapRender(stateA), "custom provider steady key skips");
-            rsKey[0] = 43L;
-            check(!VesselRuntime.shouldSkipLightmapRender(stateA), "custom provider changed key recomputes");
-            check(VesselRuntime.shouldSkipLightmapRender(stateA), "custom provider steady changed key skips");
-            checkEq(envBeforeRs, envCalls.get(), "custom provider bypasses legacy lightmapKeyProvider");
+            check(!VesselRuntime.shouldSkipLightmapRender(reusedState), "custom provider first key recomputes");
+            check(VesselRuntime.shouldSkipLightmapRender(reusedState), "custom provider steady key skips");
+            reusedState.blockFactor = 0.45f;
+            check(!VesselRuntime.shouldSkipLightmapRender(reusedState),
+                "custom provider detects in-place blockFactor change");
+            check(VesselRuntime.shouldSkipLightmapRender(reusedState),
+                "custom provider skips after steady blockFactor");
+            reusedState.skyLightColor[2] = 0.5f;
+            check(!VesselRuntime.shouldSkipLightmapRender(reusedState),
+                "custom provider detects in-place mutable vector change");
+            check(VesselRuntime.shouldSkipLightmapRender(reusedState),
+                "custom provider skips after steady vector");
+            reusedState.needsUpdate = true;
+            check(!VesselRuntime.shouldSkipLightmapRender(reusedState),
+                "custom provider detects in-place needsUpdate change");
+            checkEq(envAfterLegacy, envCalls.get(), "custom provider bypasses legacy lightmapKeyProvider");
 
             suite.resetErrorsForTest();
             rsThrow.set(true);
-            check(!VesselRuntime.shouldSkipLightmapRender(stateA), "throwing custom provider fails open");
+            check(!VesselRuntime.shouldSkipLightmapRender(reusedState), "throwing custom provider fails open");
             checkEq("shouldSkipLightmapRender:RenderGateAdapter", suite.lastErrorSource(), "custom throw source");
             rsThrow.set(false);
+            rsThrowVme.set(true);
+            expectThrows(InternalError.class, "custom provider VME propagates", new Runnable() {
+                @Override
+                public void run() {
+                    VesselRuntime.shouldSkipLightmapRender(reusedState);
+                }
+            });
+            rsThrowVme.set(false);
 
-            // Clearing custom provider reverts to lightmapKeyProvider fallback.
+            // Clearing custom provider reverts to fail-open without touching lightmapKeyProvider.
             suite.setLightmapRenderStateKeyProvider(null);
             check(suite.lightmapRenderStateKeyProvider() == null, "custom provider cleared");
-            check(!VesselRuntime.shouldSkipLightmapRender(stateA), "reverted fallback recomputes");
-            check(VesselRuntime.shouldSkipLightmapRender(stateA), "reverted fallback steady skips");
+            check(!VesselRuntime.shouldSkipLightmapRender(reusedState), "cleared provider fails open (1)");
+            check(!VesselRuntime.shouldSkipLightmapRender(reusedState), "cleared provider fails open (2)");
+            checkEq(envAfterLegacy, envCalls.get(), "cleared provider does not fall back to env provider");
 
             // Shutdown clears lightmapRenderStateKeyProvider.
             suite.setLightmapRenderStateKeyProvider(rsProvider);
             check(suite.shutdown(TIMEOUT_MS), "shutdown clears lightmap render-state provider");
             check(suite.lightmapRenderStateKeyProvider() == null, "lightmapRenderStateKeyProvider null after shutdown");
         } finally {
+            suite.resetForTest();
+        }
+    }
+
+    private static void testLightBridgeReceiverIdentityIsolation() {
+        resetGlobals();
+        final VesselSuite suite = newTestSuite(1, "lb-id");
+        final LevelLightEngineBridge bridge = bindSyntheticLightBridge();
+        try {
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for receiver identity isolation test");
+            check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_BALANCED),
+                "apply balanced for receiver identity test");
+            VesselLightSimTest.FakeLevelLightEngine lleA = new VesselLightSimTest.FakeLevelLightEngine();
+            VesselLightSimTest.FakeLevelLightEngine lleB = new VesselLightSimTest.FakeLevelLightEngine();
+            VesselLightSimTest.FakeBlockPos posA = new VesselLightSimTest.FakeBlockPos(8, 64, 8);
+            VesselLightSimTest.FakeBlockPos posB = new VesselLightSimTest.FakeBlockPos(24, 64, 24);
+            SimpleLightStore storeA = new SimpleLightStore();
+            storeA.setEmission(8, 64, 8, 14);
+            storeA.setEmission(24, 64, 24, 15);
+            bridge.attach(suite.lightEngine(), storeA);
+            suite.setLevelLightEngineBridge(bridge, lleA);
+
+            // Second valid LevelLightEngine B called first must fall through without touching A.
+            VesselRuntime.onCheckLightBlock(lleB, posB);
+            checkEq(Integer.valueOf(LevelLightEngineBridge.FAIL_OPEN),
+                Integer.valueOf(VesselRuntime.runLightUpdates(lleB)),
+                "world B runLightUpdates returns FAIL_OPEN");
+            checkEq(0, bridge.pendingCount(), "world B checkBlock did not enter world A queue");
+            checkEq(Long.valueOf(0L), Long.valueOf(bridge.failOpenCount()),
+                "world B did not mutate world A failOpenCount");
+            checkEq(Long.valueOf(0L), Long.valueOf(bridge.handledUpdates()),
+                "world B did not execute updates on world A bridge");
+            check(storeA.getLightArray(false, 1, 4, 1) == null, "world B did not update world A store");
+
+            // World B and null callbacks while world A has pending work leave world A untouched.
+            VesselRuntime.onCheckLightBlock(lleA, posA);
+            checkEq(1, bridge.pendingCount(), "world A checkBlock queued");
+            VesselRuntime.onCheckLightBlock(lleB, posB);
+            VesselRuntime.onCheckLightBlock(null, posB);
+            checkEq(1, bridge.pendingCount(), "foreign and null checkBlock left world A queue intact");
+            checkEq(Integer.valueOf(LevelLightEngineBridge.FAIL_OPEN),
+                Integer.valueOf(VesselRuntime.runLightUpdates(lleB)),
+                "world B runLightUpdates while A queued returns FAIL_OPEN");
+            checkEq(Integer.valueOf(LevelLightEngineBridge.FAIL_OPEN),
+                Integer.valueOf(VesselRuntime.runLightUpdates(null)),
+                "null receiver runLightUpdates returns FAIL_OPEN");
+            checkEq(1, bridge.pendingCount(), "foreign runLightUpdates did not drain world A queue");
+
+            // Draining world A processes only A's coordinate and does not trigger false vanillaPending.
+            checkEq(Integer.valueOf(1), Integer.valueOf(VesselRuntime.runLightUpdates(lleA)),
+                "world A runLightUpdates drained 1 update");
+            checkEq(0, bridge.pendingCount(), "world A queue empty after drain");
+            check(storeA.getLightArray(false, 0, 4, 0) != null, "world A store updated at posA");
+            check(storeA.getLightArray(false, 1, 4, 1) == null, "world A store still untouched at posB");
+            checkEq(Integer.valueOf(0), Integer.valueOf(VesselRuntime.runLightUpdates(lleA)),
+                "world A steady runLightUpdates returns 0 (no stale vanillaPending from B)");
+
+            // Match uses reference identity (==), not equals().
+            AlwaysEqualReceiver eqA = new AlwaysEqualReceiver();
+            AlwaysEqualReceiver eqB = new AlwaysEqualReceiver();
+            check(eqA.equals(eqB) && eqA != eqB, "equal distinct receivers prepared");
+            suite.setLevelLightEngineBridge(bridge, eqA);
+            long beforeEq = bridge.failOpenCount();
+            checkEq(Integer.valueOf(LevelLightEngineBridge.FAIL_OPEN),
+                Integer.valueOf(VesselRuntime.runLightUpdates(eqB)),
+                "equals-only receiver returns FAIL_OPEN");
+            checkEq(Long.valueOf(beforeEq), Long.valueOf(bridge.failOpenCount()),
+                "equals-only receiver rejected before reaching bridge");
+            checkEq(Integer.valueOf(LevelLightEngineBridge.FAIL_OPEN),
+                Integer.valueOf(VesselRuntime.runLightUpdates(eqA)),
+                "identical wrong-class receiver reaches bridge and fails open");
+            checkEq(Long.valueOf(beforeEq + 1L), Long.valueOf(bridge.failOpenCount()),
+                "identical receiver forwarded to bridge");
+
+            // Clearing bridge with null also clears receiver.
+            suite.setLevelLightEngineBridge(null, lleA);
+            check(suite.levelLightEngineBridge() == null, "null bridge clears bridge");
+            check(suite.levelLightEngineReceiver() == null, "null bridge clears receiver");
+        } finally {
+            bridge.close();
             suite.resetForTest();
         }
     }
@@ -5845,7 +6057,7 @@ public final class VesselSuiteTest {
         newEngine.initSkyLightColumn(store, 0, 0);
         checkEq(80, newEngine.getHeightmapValue(store, 0, 0, 0, 0), label + " new gen roof populated");
         bridge.attach(newEngine, store);
-        suite.setLevelLightEngineBridge(bridge);
+        suite.setLevelLightEngineBridge(bridge, fakeLle);
         check(bridge.checkBlock(fakeLle, fakePos), label + " queued pending light update on new gen bridge");
 
         release.countDown();
@@ -5859,6 +6071,243 @@ public final class VesselSuiteTest {
         checkEq(1, bridge.pendingCount(), label + " delayed unload kept new gen light bridge queue");
         bridge.onWorldUnload();
     }
+
+    private static void testUnloadAfterMatchReleasePreservesReattachedBridgeQueue() throws Exception {
+        resetGlobals();
+        final VesselSuite suite = newTestSuite(1, "le-post-match");
+        final LevelLightEngineBridge bridge = bindSyntheticLightBridge();
+        try {
+            runPostMatchRestartUnloadCheck(suite, bridge, 0);
+            runPostMatchRestartUnloadCheck(suite, bridge, 1);
+            runPostMatchSameLifecycleExtraDimCheck(suite, bridge);
+            runEngineUnloadOutsideSuiteLockCheck(suite, bridge, 0);
+            runEngineUnloadOutsideSuiteLockCheck(suite, bridge, 1);
+        } finally {
+            bridge.close();
+            suite.resetForTest();
+        }
+    }
+
+    private static void runPostMatchRestartUnloadCheck(
+        final VesselSuite suite,
+        final LevelLightEngineBridge bridge,
+        final int dim
+    ) throws Exception {
+        final String label = "post-match restart dim " + dim;
+        resetGlobals();
+        check(suite.initialize(HostAbi.MC_1_21_1, false), label + " init old gen");
+        check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_BALANCED),
+            label + " apply balanced old gen");
+        VesselLightSimTest.FakeLevelLightEngine oldLle = new VesselLightSimTest.FakeLevelLightEngine();
+        VesselLightSimTest.FakeBlockPos oldPos = new VesselLightSimTest.FakeBlockPos(4, 64, 4);
+        VesselLightEngine oldEngine = suite.lightEngine(dim);
+        SimpleLightStore oldStore = new SimpleLightStore();
+        bridge.attach(oldEngine, oldStore);
+        suite.setLevelLightEngineBridge(bridge, oldLle);
+        check(bridge.checkBlock(oldLle, oldPos), label + " queued old update");
+        checkEq(1, bridge.pendingCount(), label + " old update pending");
+
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final AtomicReference<Throwable> workerErr = new AtomicReference<Throwable>();
+        suite.afterLightUnloadMatchHookForTest = new Runnable() {
+            @Override
+            public void run() {
+                entered.countDown();
+                try {
+                    if (!release.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                        workerErr.set(new AssertionError(label + " hook timed out"));
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    workerErr.set(e);
+                }
+            }
+        };
+        Thread unloadThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    suite.onWorldUnload(dim);
+                } catch (Throwable t) {
+                    workerErr.set(t);
+                }
+            }
+        }, "vessel-post-match-unload-" + dim);
+        unloadThread.start();
+        check(entered.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), label + " paused after releasing suite lock");
+        suite.afterLightUnloadMatchHookForTest = null;
+        checkEq(0, bridge.pendingCount(), label + " old queue cleared before releasing suite lock");
+
+        // Restart suite and reattach the same caller-owned bridge to a fresh engine and store.
+        check(suite.shutdown(TIMEOUT_MS), label + " shutdown old gen");
+        check(suite.initialize(HostAbi.MC_1_21_1, false), label + " init new gen");
+        check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_BALANCED),
+            label + " apply balanced new gen");
+        VesselLightSimTest.FakeLevelLightEngine newLle = new VesselLightSimTest.FakeLevelLightEngine();
+        VesselLightSimTest.FakeBlockPos newPos = new VesselLightSimTest.FakeBlockPos(8, 64, 8);
+        VesselLightEngine newEngine = suite.lightEngine(dim);
+        SimpleLightStore newStore = new SimpleLightStore();
+        newStore.setEmission(8, 64, 8, 12);
+        newStore.setOpacity(0, 80, 0, 15);
+        newEngine.initSkyLightColumn(newStore, 0, 0);
+        bridge.attach(newEngine, newStore);
+        suite.setLevelLightEngineBridge(bridge, newLle);
+        check(bridge.checkBlock(newLle, newPos), label + " queued new update");
+        checkEq(1, bridge.pendingCount(), label + " new update pending before resume");
+
+        release.countDown();
+        unloadThread.join(TIMEOUT_MS);
+        check(!unloadThread.isAlive(), label + " old unload thread finished");
+        check(workerErr.get() == null, label + " old unload thread error: " + workerErr.get());
+        checkEq(1, bridge.pendingCount(), label + " resumed old unload preserved new queue");
+        check(suite.lightEngine(dim) == newEngine, label + " new engine retained");
+        check(newEngine.cachedQueueCapacity() > 0, label + " new engine still active");
+        checkEq(80, newEngine.getHeightmapValue(newStore, 0, 0, 0, 0), label + " new engine heightmap intact");
+        checkEq(Integer.valueOf(1), Integer.valueOf(VesselRuntime.runLightUpdates(newLle)),
+            label + " new update drained after old unload completed");
+        check(newStore.getLightArray(false, 0, 4, 0) != null, label + " new store updated");
+        checkEq(0, bridge.pendingCount(), label + " new queue empty after drain");
+        check(suite.shutdown(TIMEOUT_MS), label + " shutdown new gen");
+    }
+
+    private static void runPostMatchSameLifecycleExtraDimCheck(
+        final VesselSuite suite,
+        final LevelLightEngineBridge bridge
+    ) throws Exception {
+        final String label = "post-match same-gen dim 1";
+        resetGlobals();
+        check(suite.initialize(HostAbi.MC_1_21_1, false), label + " init");
+        VesselLightSimTest.FakeLevelLightEngine oldLle = new VesselLightSimTest.FakeLevelLightEngine();
+        VesselLightSimTest.FakeLevelLightEngine newLle = new VesselLightSimTest.FakeLevelLightEngine();
+        VesselLightSimTest.FakeBlockPos pos = new VesselLightSimTest.FakeBlockPos(6, 64, 6);
+        VesselLightEngine oldDim1 = suite.lightEngine(1);
+        bridge.attach(oldDim1, new SimpleLightStore());
+        suite.setLevelLightEngineBridge(bridge, oldLle);
+        check(bridge.checkBlock(oldLle, pos), label + " queued old update");
+
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final AtomicReference<Throwable> workerErr = new AtomicReference<Throwable>();
+        suite.afterLightUnloadMatchHookForTest = new Runnable() {
+            @Override
+            public void run() {
+                entered.countDown();
+                try {
+                    if (!release.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                        workerErr.set(new AssertionError(label + " hook timed out"));
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    workerErr.set(e);
+                }
+            }
+        };
+        Thread unloadThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    suite.onWorldUnload(1);
+                } catch (Throwable t) {
+                    workerErr.set(t);
+                }
+            }
+        }, "vessel-post-match-same-gen-1");
+        unloadThread.start();
+        check(entered.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), label + " paused after match");
+        suite.afterLightUnloadMatchHookForTest = null;
+
+        VesselLightEngine newDim1 = suite.lightEngine(1);
+        check(newDim1 != null && newDim1 != oldDim1, label + " fresh dim 1 engine created while paused");
+        bridge.attach(newDim1, new SimpleLightStore());
+        suite.setLevelLightEngineBridge(bridge, newLle);
+        check(bridge.checkBlock(newLle, pos), label + " queued new update");
+
+        release.countDown();
+        unloadThread.join(TIMEOUT_MS);
+        check(!unloadThread.isAlive(), label + " unload finished");
+        check(workerErr.get() == null, label + " unload error: " + workerErr.get());
+        checkEq(1, bridge.pendingCount(), label + " new dim 1 update survived");
+        checkEq(0, oldDim1.cachedQueueCapacity(), label + " old dim 1 shut down");
+        check(suite.lightEngine(1) == newDim1, label + " new dim 1 active");
+        bridge.onWorldUnload();
+        check(suite.shutdown(TIMEOUT_MS), label + " shutdown");
+    }
+
+    private static void runEngineUnloadOutsideSuiteLockCheck(
+        final VesselSuite suite,
+        final LevelLightEngineBridge bridge,
+        final int dim
+    ) throws Exception {
+        final String label = "engine-outside-lock dim " + dim;
+        resetGlobals();
+        check(suite.initialize(HostAbi.MC_1_21_1, false), label + " init");
+        final VesselLightEngine oldEngine = suite.lightEngine(dim);
+        final BlockingLightStore blockingStore = new BlockingLightStore();
+        final VesselLightSimTest.FakeLevelLightEngine oldLle = new VesselLightSimTest.FakeLevelLightEngine();
+        final VesselLightSimTest.FakeLevelLightEngine otherLle = new VesselLightSimTest.FakeLevelLightEngine();
+        final VesselLightSimTest.FakeBlockPos pos = new VesselLightSimTest.FakeBlockPos(8, 64, 8);
+        bridge.attach(oldEngine, blockingStore);
+        suite.setLevelLightEngineBridge(bridge, oldLle);
+        check(bridge.checkBlock(oldLle, pos), label + " queued old update");
+
+        final AtomicReference<Throwable> workerErr = new AtomicReference<Throwable>();
+        Thread holder = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    oldEngine.updateBlockLight(blockingStore, 8, 64, 8);
+                } catch (Throwable t) {
+                    workerErr.set(t);
+                }
+            }
+        }, "vessel-light-holder-" + dim);
+        holder.start();
+        check(blockingStore.entered.await(TIMEOUT_MS, TimeUnit.MILLISECONDS),
+            label + " holder acquired oldEngine monitor");
+
+        final CountDownLatch afterMatch = new CountDownLatch(1);
+        suite.afterLightUnloadMatchHookForTest = new Runnable() {
+            @Override
+            public void run() {
+                afterMatch.countDown();
+            }
+        };
+        Thread unloader = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    suite.onWorldUnload(dim);
+                } catch (Throwable t) {
+                    workerErr.set(t);
+                }
+            }
+        }, "vessel-light-unloader-" + dim);
+        unloader.start();
+        try {
+            check(afterMatch.await(TIMEOUT_MS, TimeUnit.MILLISECONDS),
+                label + " unloader passed suite lock without waiting for oldEngine");
+            suite.afterLightUnloadMatchHookForTest = null;
+            checkEq(0, bridge.pendingCount(), label + " bridge cleared before blocking on oldEngine");
+
+            // Suite-lock operations proceed while unloader waits on oldEngine's monitor.
+            VesselLightEngine sibling = suite.lightEngine(dim + 2);
+            check(sibling != null && sibling != oldEngine, label + " lightEngine(otherDim) not blocked");
+            bridge.attach(sibling, new SimpleLightStore());
+            suite.setLevelLightEngineBridge(bridge, otherLle);
+            check(bridge.checkBlock(otherLle, pos), label + " queued sibling update");
+        } finally {
+            blockingStore.release.countDown();
+        }
+        holder.join(TIMEOUT_MS);
+        unloader.join(TIMEOUT_MS);
+        check(!holder.isAlive() && !unloader.isAlive(), label + " worker threads finished");
+        check(workerErr.get() == null, label + " worker error: " + workerErr.get());
+        checkEq(1, bridge.pendingCount(), label + " sibling update survived oldEngine unload/shutdown");
+        bridge.onWorldUnload();
+        check(suite.shutdown(TIMEOUT_MS), label + " shutdown");
+    }
+
     private static void testConstructorAndArgumentValidation() {
         expectThrows(IllegalArgumentException.class, "0 workers rejected", new Runnable() {
             @Override
