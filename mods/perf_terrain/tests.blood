@@ -677,6 +677,81 @@ test "region_arena_coords_coalesce_rollback_and_compact" {
     verify_arena_invariants(a)
 }
 
+test "region_arena_rejects_tripwire_and_oob_slots_without_aliasing" {
+    assert REGION_SECTION_COUNT == 256u32
+    assert PASS_COUNT == 3u32
+    assert REGION_SUBSLOT_COUNT == REGION_SECTION_COUNT * PASS_COUNT
+
+    let a: RegionArena = RegionArena.new(pack_region_id(0i32, 0i32, 0i32), 256u32)
+
+    // Allocate Solid (pass 0) for slot 1 (sub-slot 3).
+    let s1: ArenaSpan = match a.alloc_pass(1u16, RenderPass.Solid, 24u32) {
+        .Some(sp) => sp,
+        .None => { assert false; ArenaSpan.empty() }
+    }
+    assert s1.offset == 0u32 && s1.len == 24u32
+    assert a.alloc_count == 1u64
+    assert a.failed_allocs == 0u64
+
+    // Tripwire (pass 3) on slot 0 previously aliased 0 * 3 + 3 == 3 (slot 1 Solid).
+    assert a.get_pass(0u16, RenderPass.Tripwire) is .None
+    assert !a.free_pass(0u16, RenderPass.Tripwire)
+    assert a.alloc_pass(0u16, RenderPass.Tripwire, 16u32) is .None
+    assert a.alloc_pass(0u16, RenderPass.Tripwire, 0u32) is .None
+
+    // Slot 1's Solid span and arena counters remain completely intact.
+    assert a.get_pass(1u16, RenderPass.Solid) == .Some(s1)
+    assert a.live_allocs == 1u32
+    assert a.used_units == 24u32
+    assert a.alloc_count == 1u64
+    assert a.free_count == 0u64
+    assert a.failed_allocs == 2u64
+    verify_arena_invariants(a)
+
+    // Valid maximum sub-slot (slot 255, Translucent = index 767) still works.
+    let s255: ArenaSpan = match a.alloc_pass(255u16, RenderPass.Translucent, 12u32) {
+        .Some(sp) => sp,
+        .None => { assert false; ArenaSpan.empty() }
+    }
+    assert a.get_pass(255u16, RenderPass.Translucent) == .Some(s255)
+
+    // Tripwire (pass 3) on slot 255 previously computed 255 * 3 + 3 == 768 (out of bounds).
+    assert a.get_pass(255u16, RenderPass.Tripwire) is .None
+    assert !a.free_pass(255u16, RenderPass.Tripwire)
+    assert a.alloc_pass(255u16, RenderPass.Tripwire, 8u32) is .None
+    assert a.alloc_pass(255u16, RenderPass.Tripwire, 0u32) is .None
+    assert a.get_pass(255u16, RenderPass.Translucent) == .Some(s255)
+
+    // Out-of-range slots (256 and u16 max) are rejected cleanly across all operations.
+    assert a.get_pass(256u16, RenderPass.Solid) is .None
+    assert !a.free_pass(256u16, RenderPass.Solid)
+    assert a.alloc_pass(256u16, RenderPass.Solid, 8u32) is .None
+    assert a.alloc_pass(256u16, RenderPass.Solid, 0u32) is .None
+    assert a.get_pass(65535u16, RenderPass.Tripwire) is .None
+    assert !a.free_pass(65535u16, RenderPass.Tripwire)
+    assert a.alloc_pass(65535u16, RenderPass.Tripwire, 8u32) is .None
+    assert a.get(256u16) is .None
+    assert !a.free(256u16)
+    assert a.alloc(256u16, 4u32) is .None
+
+    // Direct helper check across every valid section slot and boundary indices.
+    let sl: u16 = 0u16
+    while sl < 256u16 {
+        assert subslot_index(sl, RenderPass.Tripwire) is .None
+        sl += 1u16
+    }
+    assert subslot_index(256u16, RenderPass.Solid) is .None
+    assert subslot_index(255u16, RenderPass.Translucent) == .Some(767u64)
+
+    assert a.get_pass(1u16, RenderPass.Solid) == .Some(s1)
+    assert a.get_pass(255u16, RenderPass.Translucent) == .Some(s255)
+    assert a.live_allocs == 2u32
+    assert a.used_units == 36u32
+    assert a.free_count == 0u64
+    assert a.failed_allocs == 8u64
+    verify_arena_invariants(a)
+}
+
 // ---------------------------------------------------------------------------
 // 4. `MdiCommand`, `CompactQuad8`, facing-bucket culling, and `MdiBatchBuilder`
 // ---------------------------------------------------------------------------

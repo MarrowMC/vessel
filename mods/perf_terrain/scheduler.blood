@@ -796,7 +796,7 @@ pub struct CompactStats {
 }
 
 /// Contiguous GPU vertex/quad buffer allocator shared by an `8x4x8 = 256` block of
-/// chunk sections (across all 3 render passes = `768` sub-slots).
+/// chunk sections (across the 3 passes `Solid`, `Cutout`, and `Translucent` = `768` sub-slots).
 ///
 /// Maintains a strictly offset-sorted, fully coalesced free list of up to `769` spans
 /// with best-fit allocation, in-place shrink/grow, rollback on failed reallocation,
@@ -859,11 +859,15 @@ pub fn RegionArena.new(region_id: u64, capacity: u32) -> RegionArena {
     }
 }
 
+/// Maps `(slot, pass)` into `0..REGION_SUBSLOT_COUNT`, rejecting `slot >= 256`
+/// and `pass >= PASS_COUNT` (`3`, such as `RenderPass.Tripwire`, which stays on
+/// `chunk.RegionOriginTable` and `MdiBatchBuilder`).
 priv fn subslot_index(slot: u16, pass: RenderPass) -> Option<u64> {
-    if slot >= REGION_SECTION_COUNT.to_u16() {
+    let pass_u32: u32 = pass.to_u8().to_u32()
+    if slot.to_u32() >= REGION_SECTION_COUNT || pass_u32 >= PASS_COUNT {
         return .None
     }
-    .Some(slot.to_u64() * 3u64 + pass.to_u8().to_u64())
+    .Some(slot.to_u64() * PASS_COUNT.to_u64() + pass_u32.to_u64())
 }
 
 /// Inserts `[offset, offset + len)` into `a.free_list`, keeping it sorted and coalesced.
@@ -981,7 +985,8 @@ priv fn arena_free_take_best_fit(mut a: RegionArena, len: u32) -> Option<u32> {
     .Some(chosen.offset)
 }
 
-/// Returns the current `ArenaSpan` for `(slot, pass)`, or `.None` if invalid or empty.
+/// Returns the current `ArenaSpan` for `(slot, pass)`, or `.None` if empty or invalid
+/// (`slot >= 256` or `pass >= PASS_COUNT`, such as `RenderPass.Tripwire`).
 pub fn RegionArena.get_pass(a: RegionArena, slot: u16, pass: RenderPass) -> Option<ArenaSpan> {
     let sub: u64 = match subslot_index(slot, pass) {
         .Some(i) => i,
@@ -1001,7 +1006,8 @@ pub fn RegionArena.get(a: RegionArena, slot: u16) -> Option<ArenaSpan> {
 }
 
 /// Frees `(slot, pass)` and coalesces its span into the free list.
-/// Returns `true` when an active allocation was freed.
+/// Returns `true` when an active allocation was freed, or `false` if empty or invalid
+/// (`slot >= 256` or `pass >= PASS_COUNT`, such as `RenderPass.Tripwire`).
 pub fn RegionArena.free_pass(mut a: RegionArena, slot: u16, pass: RenderPass) -> bool {
     let sub: u64 = match subslot_index(slot, pass) {
         .Some(i) => i,
@@ -1032,7 +1038,8 @@ pub fn RegionArena.free(mut a: RegionArena, slot: u16) -> bool {
 /// - Shrinking returns the trailing tail directly to the free list.
 /// - Growing extends in place when the right-adjacent free span suffices; otherwise
 ///   relocates using best-fit and rolls back untouched if allocation fails.
-/// - Returns `.None` if `slot >= 256` or the arena lacks a contiguous span of `count`.
+/// - Returns `.None` if `slot >= 256`, `pass >= PASS_COUNT` (such as `RenderPass.Tripwire`),
+///   or the arena lacks a contiguous span of `count`.
 pub fn RegionArena.alloc_pass(mut a: RegionArena, slot: u16, pass: RenderPass, count: u32) -> Option<ArenaSpan> {
     let sub: u64 = match subslot_index(slot, pass) {
         .Some(i) => i,
