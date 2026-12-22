@@ -113,8 +113,11 @@ public final class VesselSimAccel {
         return floorInt(worldCoord) >> 4;
     }
 
-    /** Computes {@code (int) Math.floor(v)} without calling into {@code StrictMath}. */
+    /** Computes {@code (int) Math.floor(v)} without calling into {@code StrictMath}, saturating at {@link Integer#MIN_VALUE}. */
     public static int floorInt(double v) {
+        if (v <= (double) Integer.MIN_VALUE) {
+            return Integer.MIN_VALUE;
+        }
         int i = (int) v;
         return v < (double) i ? i - 1 : i;
     }
@@ -228,8 +231,10 @@ public final class VesselSimAccel {
 
     /**
      * Sweeps a mover box along {@code axis} against {@code boxCount} tightly packed AABBs stored
-     * in {@code boxes} starting at {@code boxesOffset} (stride {@link #BOX_STRIDE}), stopping
-     * early as soon as remaining displacement shrinks below {@link #COLLISION_EPSILON}.
+     * in {@code boxes} starting at {@code boxesOffset} (stride {@link #BOX_STRIDE}), matching
+     * vanilla {@code Shapes.collide} by returning {@code 0.0} before visiting any subsequent box
+     * once remaining displacement shrinks below {@link #COLLISION_EPSILON} (preserving the final
+     * box's sub-epsilon contact correction, consistent with the single-box overload).
      */
     public static double collideAxisCube(
         int axis,
@@ -258,6 +263,9 @@ public final class VesselSimAccel {
         double dist = maxDist;
         int end = boxesOffset + boxCount * BOX_STRIDE;
         for (int i = boxesOffset; i < end; i += BOX_STRIDE) {
+            if (Math.abs(dist) < COLLISION_EPSILON) {
+                return 0.0d;
+            }
             double bx0 = boxes[i];
             double by0 = boxes[i + 1];
             double bz0 = boxes[i + 2];
@@ -285,9 +293,6 @@ public final class VesselSimAccel {
                     moverMinX, moverMaxX, bx0, bx1,
                     moverMinY, moverMaxY, by0, by1,
                     dist);
-            }
-            if (Math.abs(dist) < COLLISION_EPSILON) {
-                return 0.0d;
             }
         }
         return dist;
@@ -1538,6 +1543,10 @@ public final class VesselSimAccel {
         /** Default initial table capacity (slots, power of two). */
         public static final int DEFAULT_INITIAL_CAPACITY = 64;
         private static final int MIN_CAPACITY = 16;
+        private static final int MIN_SECTION_XZ = -(1 << 21);
+        private static final int MAX_SECTION_XZ = (1 << 21) - 1;
+        private static final int MIN_SECTION_Y = -(1 << 19);
+        private static final int MAX_SECTION_Y = (1 << 19) - 1;
 
         private final int initialCapacity;
         private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
@@ -1565,6 +1574,17 @@ public final class VesselSimAccel {
             this.occupied = new boolean[cap];
             this.values = new Object[cap];
             this.size = 0;
+        }
+
+        private void checkNoReadLockHeld() {
+            if (lock.getReadHoldCount() > 0) {
+                throw new IllegalStateException("Cannot mutate EntitySectionMap from inside a read visitor");
+            }
+        }
+
+        private void lockWrite() {
+            checkNoReadLockHeld();
+            lock.writeLock().lock();
         }
 
         /** Returns the section stored at {@code sectionKey}, or {@code null} if absent. */
@@ -1598,7 +1618,7 @@ public final class VesselSimAccel {
         @SuppressWarnings("unchecked")
         public T put(long sectionKey, T section) {
             Objects.requireNonNull(section, "section");
-            lock.writeLock().lock();
+            lockWrite();
             try {
                 return (T) putLocked(sectionKey, section);
             } finally {
@@ -1615,11 +1635,12 @@ public final class VesselSimAccel {
         @SuppressWarnings("unchecked")
         public T computeIfAbsent(long sectionKey, LongFunction<T> mappingFunction) {
             Objects.requireNonNull(mappingFunction, "mappingFunction");
+            checkNoReadLockHeld();
             T existing = get(sectionKey);
             if (existing != null) {
                 return existing;
             }
-            lock.writeLock().lock();
+            lockWrite();
             try {
                 int slot = findSlot(sectionKey);
                 if (slot >= 0) {
@@ -1636,7 +1657,7 @@ public final class VesselSimAccel {
         /** Removes {@code sectionKey} using backward-shift deletion, returning the previous value or {@code null}. */
         @SuppressWarnings("unchecked")
         public T remove(long sectionKey) {
-            lock.writeLock().lock();
+            lockWrite();
             try {
                 int slot = findSlot(sectionKey);
                 if (slot < 0) {
@@ -1660,6 +1681,10 @@ public final class VesselSimAccel {
          * removed.
          */
         public int removeColumn(int cx, int cz) {
+            checkNoReadLockHeld();
+            if (cx < MIN_SECTION_XZ || cx > MAX_SECTION_XZ || cz < MIN_SECTION_XZ || cz > MAX_SECTION_XZ) {
+                return 0;
+            }
             lock.writeLock().lock();
             try {
                 if (size == 0 || occupied.length == 0) {
@@ -1686,10 +1711,18 @@ public final class VesselSimAccel {
 
         /**
          * Visits every stored section inside the inclusive section coordinate range
-         * {@code [minSx..maxSx] x [minSy..maxSy] x [minSz..maxSz]}, returning the count visited.
+         * {@code [minSx..maxSx] x [minSy..maxSy] x [minSz..maxSz]} intersected with the packed
+         * signed 22-bit X/Z ({@code [-2097152..2097151]}) and 20-bit Y ({@code [-524288..524287]})
+         * section bounds, returning the count visited.
          *
          * <p>Automatically picks direct hash probing for small query volumes and a linear scan of
          * occupied slots for huge query boxes so an extreme AABB cannot stall the tick.
+         *
+         * <p>The read lock is held while invoking {@code consumer}. Visitors must be read-only
+         * (nested reads are allowed); calling any mutating method ({@link #put}, {@link #remove},
+         * {@link #computeIfAbsent}, {@link #removeColumn}, {@link #clear}, {@link #onUnload}) from
+         * inside {@code consumer} throws {@link IllegalStateException} instead of deadlocking.
+         * Collect matching sections first if you need to mutate the map.
          */
         @SuppressWarnings("unchecked")
         public int forEachInSectionRange(
@@ -1698,7 +1731,13 @@ public final class VesselSimAccel {
             Consumer<T> consumer
         ) {
             Objects.requireNonNull(consumer, "consumer");
-            if (minSx > maxSx || minSy > maxSy || minSz > maxSz) {
+            int loX = Math.max(minSx, MIN_SECTION_XZ);
+            int hiX = Math.min(maxSx, MAX_SECTION_XZ);
+            int loY = Math.max(minSy, MIN_SECTION_Y);
+            int hiY = Math.min(maxSy, MAX_SECTION_Y);
+            int loZ = Math.max(minSz, MIN_SECTION_XZ);
+            int hiZ = Math.min(maxSz, MAX_SECTION_XZ);
+            if (loX > hiX || loY > hiY || loZ > hiZ) {
                 return 0;
             }
             lock.readLock().lock();
@@ -1706,17 +1745,17 @@ public final class VesselSimAccel {
                 if (size == 0 || occupied.length == 0) {
                     return 0;
                 }
-                long dx = (long) maxSx - (long) minSx + 1L;
-                long dy = (long) maxSy - (long) minSy + 1L;
-                long dz = (long) maxSz - (long) minSz + 1L;
+                long dx = (long) hiX - (long) loX + 1L;
+                long dy = (long) hiY - (long) loY + 1L;
+                long dz = (long) hiZ - (long) loZ + 1L;
                 long threshold = (long) occupied.length;
                 boolean probeDirectly = dx <= threshold && dy <= threshold && dz <= threshold
                     && (dx * dy) <= threshold && (dx * dy * dz) <= threshold;
                 int visited = 0;
                 if (probeDirectly) {
-                    for (int sx = minSx; sx <= maxSx; sx++) {
-                        for (int sz = minSz; sz <= maxSz; sz++) {
-                            for (int sy = minSy; sy <= maxSy; sy++) {
+                    for (int sx = loX; sx <= hiX; sx++) {
+                        for (int sz = loZ; sz <= hiZ; sz++) {
+                            for (int sy = loY; sy <= hiY; sy++) {
                                 int slot = findSlot(packSectionKey(sx, sy, sz));
                                 if (slot >= 0) {
                                     consumer.accept((T) values[slot]);
@@ -1730,11 +1769,11 @@ public final class VesselSimAccel {
                         if (occupied[i]) {
                             long k = keys[i];
                             int sx = unpackSectionX(k);
-                            if (sx >= minSx && sx <= maxSx) {
+                            if (sx >= loX && sx <= hiX) {
                                 int sz = unpackSectionZ(k);
-                                if (sz >= minSz && sz <= maxSz) {
+                                if (sz >= loZ && sz <= hiZ) {
                                     int sy = unpackSectionY(k);
-                                    if (sy >= minSy && sy <= maxSy) {
+                                    if (sy >= loY && sy <= hiY) {
                                         consumer.accept((T) values[i]);
                                         visited++;
                                     }
@@ -1752,7 +1791,11 @@ public final class VesselSimAccel {
         /**
          * Visits every stored section intersecting the world-space AABB
          * {@code [minX, minY, minZ]..[maxX, maxY, maxZ]} (expanded by {@code expand} blocks on each
-         * side, e.g. {@link #DEFAULT_MAX_ENTITY_RADIUS}).
+         * side, e.g. {@link #DEFAULT_MAX_ENTITY_RADIUS}). Returns {@code 0} if any expanded bound is
+         * empty or {@code NaN}, or falls outside the packed 22-22-20 section bounds.
+         *
+         * <p>Visitors must be read-only; mutating this map from inside {@code consumer} throws
+         * {@link IllegalStateException}.
          */
         public int forEachInBox(
             double minX, double minY, double minZ,
@@ -1760,16 +1803,30 @@ public final class VesselSimAccel {
             double expand,
             Consumer<T> consumer
         ) {
-            int minSx = blockToSectionCoord(minX - expand);
-            int minSy = blockToSectionCoord(minY - expand);
-            int minSz = blockToSectionCoord(minZ - expand);
-            int maxSx = blockToSectionCoord(maxX + expand);
-            int maxSy = blockToSectionCoord(maxY + expand);
-            int maxSz = blockToSectionCoord(maxZ + expand);
+            Objects.requireNonNull(consumer, "consumer");
+            double loX = minX - expand;
+            double loY = minY - expand;
+            double loZ = minZ - expand;
+            double hiX = maxX + expand;
+            double hiY = maxY + expand;
+            double hiZ = maxZ + expand;
+            if (!(loX <= hiX && loY <= hiY && loZ <= hiZ)) {
+                return 0;
+            }
+            int minSx = blockToSectionCoord(loX);
+            int minSy = blockToSectionCoord(loY);
+            int minSz = blockToSectionCoord(loZ);
+            int maxSx = blockToSectionCoord(hiX);
+            int maxSy = blockToSectionCoord(hiY);
+            int maxSz = blockToSectionCoord(hiZ);
             return forEachInSectionRange(minSx, minSy, minSz, maxSx, maxSy, maxSz, consumer);
         }
 
-        /** Visits every stored section intersecting the unexpanded world-space AABB. */
+        /**
+         * Visits every stored section intersecting the unexpanded world-space AABB. Visitors must be
+         * read-only; mutating this map from inside {@code consumer} throws
+         * {@link IllegalStateException}.
+         */
         public int forEachInBox(
             double minX, double minY, double minZ,
             double maxX, double maxY, double maxZ,
@@ -1795,7 +1852,7 @@ public final class VesselSimAccel {
 
         /** Clears all stored sections while keeping backing arrays allocated. */
         public void clear() {
-            lock.writeLock().lock();
+            lockWrite();
             try {
                 if (size > 0) {
                     Arrays.fill(occupied, false);
@@ -1809,7 +1866,7 @@ public final class VesselSimAccel {
 
         /** Clears all stored sections and trims backing arrays back to {@code initialCapacity}. */
         public void onUnload() {
-            lock.writeLock().lock();
+            lockWrite();
             try {
                 allocate(initialCapacity);
             } finally {

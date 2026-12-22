@@ -1181,8 +1181,10 @@ public final class VesselLightEngine {
             int newOpacity = queryOpacity(wx, wy, wz);
             int newOcc = queryOcclusion(wx, wy, wz);
 
-            if (newEmission > 0 && newEmission >= oldLevel && newOcc == OCCLUDE_NONE) {
-                // Fast path: pure emission placement or upgrade (e.g. torch or glowstone).
+            int atten = newOpacity > 1 ? newOpacity : 1;
+            if (newEmission > 0 && newEmission >= oldLevel && newOcc == OCCLUDE_NONE
+                && newEmission >= MAX_LIGHT - atten) {
+                // Fast path: emission placement or upgrade where no neighbor can exceed newEmission.
                 if (newEmission != oldLevel) {
                     setLight(lx, ly, lz, newEmission);
                 }
@@ -1195,7 +1197,6 @@ public final class VesselLightEngine {
 
             if (oldLevel == 0 && newEmission == 0) {
                 // Fast path: dark block changed (e.g. stone placed in dark air or stone broken).
-                int atten = newOpacity > 1 ? newOpacity : 1;
                 if (atten < MAX_LIGHT) {
                     int best = 0;
                     for (int d = 0; d < 6; d++) {
@@ -1235,7 +1236,6 @@ public final class VesselLightEngine {
 
             // Re-seed from surviving neighbors into the changed block (stale entries are dropped
             // automatically during increase BFS if a neighbor is cleared by decrease BFS).
-            int atten = newOpacity > 1 ? newOpacity : 1;
             if (atten < MAX_LIGHT) {
                 for (int d = 0; d < 6; d++) {
                     int nx = lx + DIR_DX[d];
@@ -1245,7 +1245,7 @@ public final class VesselLightEngine {
                         continue;
                     }
                     int nLevel = getLight(nx, ny, nz);
-                    if (nLevel - atten <= 0) {
+                    if (nLevel - atten <= newEmission) {
                         continue;
                     }
                     int opp = d ^ 1;
@@ -2068,12 +2068,13 @@ public final class VesselLightEngine {
         if (state == SEC_ABSENT) {
             return;
         }
-        if (state == SEC_UNIFORM && (secUniform[slot] & 0xFF) == level) {
+        int clamped = clampLight(level);
+        if (state == SEC_UNIFORM && (secUniform[slot] & 0xFF) == clamped) {
             return;
         }
         secData[slot] = null;
         secState[slot] = SEC_UNIFORM;
-        secUniform[slot] = (byte) clampLight(level);
+        secUniform[slot] = (byte) clamped;
         markDirty(slot);
     }
 
@@ -2085,16 +2086,24 @@ public final class VesselLightEngine {
         if (state == SEC_ARRAY) {
             return secData[slot];
         }
+        boolean pendingUniform = secDirty[slot];
+        int level = pendingUniform ? (secUniform[slot] & 0xFF) : fillLevel;
         int col = slot / totalLightSections;
         int osy = slot - col * totalLightSections;
         int ocz = col / WINDOW_CHUNKS;
         int ocx = col - ocz * WINDOW_CHUNKS;
         byte[] arr = windowStore.getOrCreateLightArray(
-            windowIsSky, windowOriginCx + ocx, minLightSectionY + osy, windowOriginCz + ocz, fillLevel);
+            windowIsSky, windowOriginCx + ocx, minLightSectionY + osy, windowOriginCz + ocz, level);
         if (arr == null || arr.length < NIBBLE_ARRAY_BYTES) {
             secState[slot] = SEC_ABSENT;
             secData[slot] = null;
             return null;
+        }
+        if (pendingUniform) {
+            // A deferred setSectionUniform changed this slot without flushing to the store yet, so
+            // getOrCreateLightArray may return a stale existing array or one filled with the
+            // store's previous uniform level.
+            fillNibble(arr, level);
         }
         secData[slot] = arr;
         secState[slot] = SEC_ARRAY;
