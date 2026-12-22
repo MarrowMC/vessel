@@ -932,6 +932,7 @@ public final class VesselLightEngine {
         private int pendingTail;
         private int pendingCount;
         private long pendingEpoch;
+        private long worldEpoch;
         private boolean vanillaPending;
 
         private volatile VesselLightEngine engine;
@@ -1309,6 +1310,7 @@ public final class VesselLightEngine {
             pendingCount = 0;
             pendingEpoch++;
             if (clearVanilla) {
+                worldEpoch++;
                 vanillaPending = false;
             }
             if (releaseAll || (pendingX != null && pendingX.length > MAX_RETAINED_PENDING_CAP)) {
@@ -1348,8 +1350,10 @@ public final class VesselLightEngine {
             boolean maybeValidPos = blockPos != null
                 && (blockPosClass == null || blockPosClass.isInstance(blockPos));
             long callEpoch;
+            long callWorldEpoch;
             synchronized (pendingLock) {
                 callEpoch = this.pendingEpoch;
+                callWorldEpoch = this.worldEpoch;
                 if (!canHandle(levelLightEngine, this.engine, this.sectionStore)
                     || !isBlockPosBound()
                     || blockPos == null
@@ -1377,11 +1381,11 @@ public final class VesselLightEngine {
                 }
             } catch (Throwable t) {
                 recordFailure("checkBlock.unpackPos", t);
-                handoffOverflowToVanilla(levelLightEngine, callEpoch);
+                handoffOverflowToVanilla(levelLightEngine, callEpoch, callWorldEpoch);
                 failOpenCount.incrementAndGet();
                 return false;
             }
-            return enqueueOrHandoff(levelLightEngine, wx, wy, wz, callEpoch);
+            return enqueueOrHandoff(levelLightEngine, wx, wy, wz, callEpoch, callWorldEpoch);
         }
 
         /**
@@ -1391,8 +1395,10 @@ public final class VesselLightEngine {
         public boolean checkBlock(Object levelLightEngine, int wx, int wy, int wz) {
             int status;
             long callEpoch;
+            long callWorldEpoch;
             synchronized (pendingLock) {
                 callEpoch = this.pendingEpoch;
+                callWorldEpoch = this.worldEpoch;
                 if (!canHandle(levelLightEngine, this.engine, this.sectionStore)) {
                     if (isValidLightEngineInstance(levelLightEngine) && !closed) {
                         vanillaPending = true;
@@ -1406,7 +1412,7 @@ public final class VesselLightEngine {
                 return true;
             }
             if (status == ENQUEUE_OVERFLOW) {
-                handoffOverflowToVanilla(levelLightEngine, callEpoch);
+                handoffOverflowToVanilla(levelLightEngine, callEpoch, callWorldEpoch);
             }
             failOpenCount.incrementAndGet();
             return false;
@@ -1802,10 +1808,20 @@ public final class VesselLightEngine {
                 && levelLightEngineClass.isInstance(levelLightEngine);
         }
 
-        private boolean enqueueOrHandoff(Object levelLightEngine, int wx, int wy, int wz, long callEpoch) {
+        private boolean enqueueOrHandoff(
+            Object levelLightEngine,
+            int wx,
+            int wy,
+            int wz,
+            long callEpoch,
+            long callWorldEpoch
+        ) {
             int status;
             synchronized (pendingLock) {
                 if (pendingEpoch != callEpoch) {
+                    if (!closed && worldEpoch == callWorldEpoch) {
+                        vanillaPending = true;
+                    }
                     status = ENQUEUE_FAIL_OPEN;
                 } else {
                     status = enqueuePendingLocked(wx, wy, wz);
@@ -1815,15 +1831,22 @@ public final class VesselLightEngine {
                 return true;
             }
             if (status == ENQUEUE_OVERFLOW) {
-                handoffOverflowToVanilla(levelLightEngine, callEpoch);
+                handoffOverflowToVanilla(levelLightEngine, callEpoch, callWorldEpoch);
             }
             failOpenCount.incrementAndGet();
             return false;
         }
 
-        private void handoffOverflowToVanilla(Object levelLightEngine, long startEpoch) {
+        private void handoffOverflowToVanilla(
+            Object levelLightEngine,
+            long startEpoch,
+            long startWorldEpoch
+        ) {
             synchronized (pendingLock) {
                 if (closed || pendingEpoch != startEpoch) {
+                    if (!closed && worldEpoch == startWorldEpoch) {
+                        vanillaPending = true;
+                    }
                     return;
                 }
                 vanillaPending = true;
@@ -1844,7 +1867,7 @@ public final class VesselLightEngine {
                     }
                 }
                 synchronized (pendingLock) {
-                    if (!closed && pendingEpoch == startEpoch) {
+                    if (!closed && worldEpoch == startWorldEpoch) {
                         vanillaPending = true;
                     }
                 }

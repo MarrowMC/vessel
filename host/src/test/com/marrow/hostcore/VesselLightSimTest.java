@@ -2176,6 +2176,7 @@ public final class VesselLightSimTest {
         private final int x;
         private final int y;
         private final int z;
+        volatile Runnable onGetX;
 
         public FakeBlockPos(int x, int y, int z) {
             this.x = x;
@@ -2183,7 +2184,13 @@ public final class VesselLightSimTest {
             this.z = z;
         }
 
-        public int gx() { return x; }
+        public int gx() {
+            Runnable hook = onGetX;
+            if (hook != null) {
+                hook.run();
+            }
+            return x;
+        }
         public int gy() { return y; }
         public int gz() { return z; }
         public long packed() { return WorldEventGate.packBlockPos(x, y, z); }
@@ -3215,6 +3222,424 @@ public final class VesselLightSimTest {
             checkEq(1, bridge.pendingCount(), "epoch-7 late mismatched unload kept B queued");
             checkEq(1, bridge.runLightUpdates(lleB), "epoch-7 B drained cleanly");
             check(storeB.saw(24), "epoch-7 store B processed B");
+            bridge.close();
+        }
+
+        // 8. Same-world target swaps, toggles, and detach/reattach while checkBlock(BlockPos) is paused
+        //    in getX preserve vanillaPending so runLightUpdates returns FAIL_OPEN instead of stranding
+        //    the update in vanilla. Same-identity swaps leave pendingEpoch unchanged and enqueue normally.
+        {
+            final VesselLightEngine.LevelLightEngineBridge bridge =
+                VesselLightEngine.LevelLightEngineBridge.bind(sym, cl, 8, null);
+            bridge.setSkyLightEnabled(false);
+            final VesselLightEngine engineA = new VesselLightEngine(0, 4);
+            final VesselLightEngine engineB = new VesselLightEngine(0, 4);
+            final GatedStore storeA = new GatedStore(Integer.MIN_VALUE, false);
+            final GatedStore storeB = new GatedStore(Integer.MIN_VALUE, false);
+            final GatedStore storeC = new GatedStore(Integer.MIN_VALUE, false);
+            final GatedStore storeD = new GatedStore(Integer.MIN_VALUE, false);
+            final FakeLevelLightEngine lle = new FakeLevelLightEngine();
+            bridge.attach(engineA, storeA);
+
+            final String[] labels = new String[]{
+                "setSectionStore",
+                "setEngine",
+                "attach",
+                "disable-enable",
+                "detach-reattach"
+            };
+            final Runnable[] actions = new Runnable[]{
+                new Runnable() { @Override public void run() { bridge.setSectionStore(storeB); } },
+                new Runnable() { @Override public void run() { bridge.setEngine(engineB); } },
+                new Runnable() { @Override public void run() { bridge.attach(engineA, storeC); } },
+                new Runnable() {
+                    @Override public void run() {
+                        bridge.setEnabled(false);
+                        bridge.setEnabled(true);
+                    }
+                },
+                new Runnable() {
+                    @Override public void run() {
+                        bridge.setSectionStore(null);
+                        bridge.setSectionStore(storeD);
+                    }
+                }
+            };
+            for (int i = 0; i < actions.length; i++) {
+                final String lbl = "epoch-8-" + labels[i];
+                final CountDownLatch entered = new CountDownLatch(1);
+                final CountDownLatch release = new CountDownLatch(1);
+                final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+                final AtomicInteger accepted = new AtomicInteger(-1);
+                final FakeBlockPos pos = new FakeBlockPos(30 + i, 64, 30 + i);
+                pos.onGetX = new Runnable() {
+                    @Override public void run() {
+                        if (entered.getCount() > 0L) {
+                            entered.countDown();
+                            try {
+                                if (!release.await(5L, TimeUnit.SECONDS)) {
+                                    err.set(new AssertionError(lbl + " release timed out"));
+                                }
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                err.set(ie);
+                            }
+                        }
+                    }
+                };
+                Thread tCheck = new Thread(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            accepted.set(bridge.checkBlock(lle, pos) ? 1 : 0);
+                        } catch (Throwable t) {
+                            err.set(t);
+                        }
+                    }
+                }, "vle-" + lbl);
+                tCheck.start();
+                try {
+                    check(entered.await(5L, TimeUnit.SECONDS), lbl + " entered getX");
+                    actions[i].run();
+                    release.countDown();
+                    tCheck.join(5000L);
+                } finally {
+                    release.countDown();
+                    tCheck.join(5000L);
+                }
+                check(!tCheck.isAlive(), lbl + " thread finished");
+                check(err.get() == null, lbl + " no error: " + err.get());
+                checkEq(0, accepted.get(), lbl + " checkBlock failed open on epoch mismatch");
+                pos.onGetX = null;
+                lle.markBlock(pos);
+                checkEq(0, bridge.pendingCount(), lbl + " queue remained empty");
+                checkEq(-1, bridge.runLightUpdates(lle), lbl + " runLightUpdates returned FAIL_OPEN for vanilla");
+                checkEq(0, bridge.runLightUpdates(lle), lbl + " subsequent runLightUpdates returned 0");
+            }
+
+            // Same-identity setSectionStore while paused in getX does not bump pendingEpoch.
+            {
+                final CountDownLatch entered = new CountDownLatch(1);
+                final CountDownLatch release = new CountDownLatch(1);
+                final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+                final AtomicInteger accepted = new AtomicInteger(-1);
+                final FakeBlockPos pos = new FakeBlockPos(40, 64, 40);
+                pos.onGetX = new Runnable() {
+                    @Override public void run() {
+                        if (entered.getCount() > 0L) {
+                            entered.countDown();
+                            try {
+                                if (!release.await(5L, TimeUnit.SECONDS)) {
+                                    err.set(new AssertionError("epoch-8-same release timed out"));
+                                }
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                err.set(ie);
+                            }
+                        }
+                    }
+                };
+                Thread tCheck = new Thread(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            accepted.set(bridge.checkBlock(lle, pos) ? 1 : 0);
+                        } catch (Throwable t) {
+                            err.set(t);
+                        }
+                    }
+                }, "vle-epoch-8-same");
+                tCheck.start();
+                try {
+                    check(entered.await(5L, TimeUnit.SECONDS), "epoch-8-same entered getX");
+                    bridge.setSectionStore(storeD);
+                    release.countDown();
+                    tCheck.join(5000L);
+                } finally {
+                    release.countDown();
+                    tCheck.join(5000L);
+                }
+                check(!tCheck.isAlive(), "epoch-8-same thread finished");
+                check(err.get() == null, "epoch-8-same no error: " + err.get());
+                checkEq(1, accepted.get(), "epoch-8-same accepted without fail-open");
+                checkEq(1, bridge.runLightUpdates(lle), "epoch-8-same drained cleanly");
+                check(storeD.saw(40), "epoch-8-same store D processed update");
+            }
+            bridge.close();
+        }
+
+        // 9. Same-world store swap with a newly queued item, a throwing getX, and overflow waiting on drainLock.
+        {
+            final VesselLightEngine engine = new VesselLightEngine(0, 4);
+            final GatedStore storeA = new GatedStore(Integer.MIN_VALUE, false);
+            final GatedStore storeB = new GatedStore(Integer.MIN_VALUE, false);
+            final FakeLevelLightEngine lle = new FakeLevelLightEngine();
+            final VesselLightEngine.LevelLightEngineBridge bridge =
+                VesselLightEngine.LevelLightEngineBridge.bind(sym, cl, 8, null);
+            bridge.setSkyLightEnabled(false);
+            bridge.attach(engine, storeA);
+
+            // 9a: item queued on storeB drains before FAIL_OPEN delegates the paused checkBlock to vanilla.
+            final CountDownLatch enteredA = new CountDownLatch(1);
+            final CountDownLatch releaseA = new CountDownLatch(1);
+            final AtomicInteger acceptedA = new AtomicInteger(-1);
+            final FakeBlockPos posA = new FakeBlockPos(41, 64, 41);
+            posA.onGetX = new Runnable() {
+                @Override public void run() {
+                    if (enteredA.getCount() > 0L) {
+                        enteredA.countDown();
+                        try {
+                            releaseA.await(5L, TimeUnit.SECONDS);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            };
+            Thread t9a = new Thread(new Runnable() {
+                @Override public void run() {
+                    acceptedA.set(bridge.checkBlock(lle, posA) ? 1 : 0);
+                }
+            }, "vle-epoch-9a");
+            t9a.start();
+            try {
+                check(enteredA.await(5L, TimeUnit.SECONDS), "epoch-9a entered getX");
+                bridge.setSectionStore(storeB);
+                check(bridge.checkBlock(lle, 42, 64, 42), "epoch-9a queued update on store B");
+                releaseA.countDown();
+                t9a.join(5000L);
+            } finally {
+                releaseA.countDown();
+                t9a.join(5000L);
+            }
+            check(!t9a.isAlive(), "epoch-9a thread finished");
+            checkEq(0, acceptedA.get(), "epoch-9a paused checkBlock failed open");
+            posA.onGetX = null;
+            lle.markBlock(posA);
+            check(!bridge.checkBlock(lle, 43, 64, 43), "epoch-9a subsequent check stays in vanilla while vanillaPending");
+            lle.markBlock(new FakeBlockPos(43, 64, 43));
+            long handledBefore = bridge.handledUpdates();
+            checkEq(-1, bridge.runLightUpdates(lle), "epoch-9a drained store B item then returned FAIL_OPEN");
+            checkEq(handledBefore + 1L, bridge.handledUpdates(), "epoch-9a handled store B item before FAIL_OPEN");
+            check(storeB.saw(42), "epoch-9a store B processed queued item");
+            checkEq(0, bridge.pendingCount(), "epoch-9a queue empty after drain");
+            checkEq(0, bridge.runLightUpdates(lle), "epoch-9a subsequent drain returned 0");
+
+            // 9b: getX throwing after a same-world swap still sets vanillaPending.
+            final CountDownLatch enteredB = new CountDownLatch(1);
+            final CountDownLatch releaseB = new CountDownLatch(1);
+            final AtomicInteger acceptedB = new AtomicInteger(-1);
+            final FakeBlockPos posThrow = new FakeBlockPos(44, 64, 44);
+            posThrow.onGetX = new Runnable() {
+                @Override public void run() {
+                    if (enteredB.getCount() > 0L) {
+                        enteredB.countDown();
+                        try {
+                            releaseB.await(5L, TimeUnit.SECONDS);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    throw new IllegalStateException("injected getX failure after swap");
+                }
+            };
+            long errorsBefore = bridge.errorCount();
+            Thread t9b = new Thread(new Runnable() {
+                @Override public void run() {
+                    acceptedB.set(bridge.checkBlock(lle, posThrow) ? 1 : 0);
+                }
+            }, "vle-epoch-9b");
+            t9b.start();
+            try {
+                check(enteredB.await(5L, TimeUnit.SECONDS), "epoch-9b entered getX");
+                bridge.setSectionStore(storeA);
+                releaseB.countDown();
+                t9b.join(5000L);
+            } finally {
+                releaseB.countDown();
+                t9b.join(5000L);
+            }
+            check(!t9b.isAlive(), "epoch-9b thread finished");
+            checkEq(0, acceptedB.get(), "epoch-9b throwing checkBlock failed open");
+            checkEq(errorsBefore + 1L, bridge.errorCount(), "epoch-9b recorded unpack error");
+            checkEq(-1, bridge.runLightUpdates(lle), "epoch-9b runLightUpdates returned FAIL_OPEN after swap+throw");
+            checkEq(0, bridge.runLightUpdates(lle), "epoch-9b subsequent drain returned 0");
+            bridge.close();
+
+            // 9c: overflow waiting on drainLock across a same-world store swap preserves vanillaPending.
+            final GatedStore gatedA = new GatedStore(45, false);
+            final VesselLightEngine.LevelLightEngineBridge bOv =
+                VesselLightEngine.LevelLightEngineBridge.bind(sym, cl, 1, null);
+            bOv.setSkyLightEnabled(false);
+            bOv.attach(engine, gatedA);
+            check(bOv.checkBlock(lle, 45, 64, 45), "epoch-9c enqueue initial");
+            Thread tDrain = new Thread(new Runnable() {
+                @Override public void run() {
+                    bOv.runLightUpdates(lle);
+                }
+            }, "vle-epoch-9c-drain");
+            final CountDownLatch ovStarted = new CountDownLatch(1);
+            final AtomicInteger ovAccepted = new AtomicInteger(-1);
+            Thread tOv = new Thread(new Runnable() {
+                @Override public void run() {
+                    ovStarted.countDown();
+                    ovAccepted.set(bOv.checkBlock(lle, 46, 64, 46) ? 1 : 0);
+                }
+            }, "vle-epoch-9c-ov");
+            tDrain.start();
+            try {
+                check(gatedA.entered.await(5L, TimeUnit.SECONDS), "epoch-9c drain entered store A");
+                tOv.start();
+                check(ovStarted.await(5L, TimeUnit.SECONDS), "epoch-9c overflow thread started");
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                while (tOv.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                    Thread.yield();
+                }
+                check(tOv.getState() == Thread.State.BLOCKED, "epoch-9c overflow blocked on drainLock");
+                bOv.setSectionStore(storeB);
+                gatedA.release.countDown();
+                tDrain.join(5000L);
+                tOv.join(5000L);
+            } finally {
+                gatedA.release.countDown();
+                tDrain.join(5000L);
+                if (tOv.isAlive()) {
+                    tOv.join(5000L);
+                }
+            }
+            check(!tDrain.isAlive() && !tOv.isAlive(), "epoch-9c threads finished");
+            checkEq(0, ovAccepted.get(), "epoch-9c overflow failed open");
+            checkEq(-1, bOv.runLightUpdates(lle), "epoch-9c runLightUpdates returned FAIL_OPEN after same-world swap");
+            checkEq(0, bOv.runLightUpdates(lle), "epoch-9c subsequent drain returned 0");
+            bOv.close();
+        }
+
+        // 10. World unload and close advance worldEpoch so a paused checkBlock(BlockPos) never marks
+        //     the new world's queue, while a mismatched onWorldUnloadIfEngine preserves vanillaPending.
+        {
+            final VesselLightEngine engineA = new VesselLightEngine(0, 4);
+            final VesselLightEngine engineB = new VesselLightEngine(0, 4);
+            final GatedStore storeA = new GatedStore(Integer.MIN_VALUE, false);
+            final GatedStore storeB = new GatedStore(Integer.MIN_VALUE, false);
+            final FakeLevelLightEngine lleA = new FakeLevelLightEngine();
+            final FakeLevelLightEngine lleB = new FakeLevelLightEngine();
+            final VesselLightEngine.LevelLightEngineBridge bridge =
+                VesselLightEngine.LevelLightEngineBridge.bind(sym, cl, 8, null);
+            bridge.setSkyLightEnabled(false);
+
+            // 10a (normal return) and 10b (throwing getX) across onWorldUnload + attach(B).
+            for (int mode = 0; mode < 2; mode++) {
+                final boolean doThrow = mode == 1;
+                final String lbl = doThrow ? "epoch-10b-unload-throw" : "epoch-10a-unload";
+                bridge.attach(engineA, storeA);
+                final CountDownLatch entered = new CountDownLatch(1);
+                final CountDownLatch release = new CountDownLatch(1);
+                final AtomicInteger accepted = new AtomicInteger(-1);
+                final FakeBlockPos pos = new FakeBlockPos(50 + mode, 64, 50 + mode);
+                pos.onGetX = new Runnable() {
+                    @Override public void run() {
+                        if (entered.getCount() > 0L) {
+                            entered.countDown();
+                            try {
+                                release.await(5L, TimeUnit.SECONDS);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                        if (doThrow) {
+                            throw new IllegalStateException("injected unload getX failure");
+                        }
+                    }
+                };
+                Thread t = new Thread(new Runnable() {
+                    @Override public void run() {
+                        accepted.set(bridge.checkBlock(lleA, pos) ? 1 : 0);
+                    }
+                }, "vle-" + lbl);
+                t.start();
+                try {
+                    check(entered.await(5L, TimeUnit.SECONDS), lbl + " entered getX");
+                    bridge.onWorldUnload();
+                    bridge.attach(engineB, storeB);
+                    release.countDown();
+                    t.join(5000L);
+                } finally {
+                    release.countDown();
+                    t.join(5000L);
+                }
+                check(!t.isAlive(), lbl + " thread finished");
+                checkEq(0, accepted.get(), lbl + " stale checkBlock failed open");
+                checkEq(0, bridge.runLightUpdates(lleB), lbl + " world B did not receive stale vanillaPending");
+                check(bridge.checkBlock(lleB, 55 + mode, 64, 55 + mode), lbl + " world B accepts new check");
+                checkEq(1, bridge.runLightUpdates(lleB), lbl + " world B drained cleanly");
+            }
+
+            // 10c: matching onWorldUnloadIfEngine isolates world B; mismatched leaves worldEpoch intact.
+            bridge.attach(engineA, storeA);
+            final CountDownLatch enteredC = new CountDownLatch(1);
+            final CountDownLatch releaseC = new CountDownLatch(1);
+            final FakeBlockPos posC = new FakeBlockPos(58, 64, 58);
+            posC.onGetX = new Runnable() {
+                @Override public void run() {
+                    if (enteredC.getCount() > 0L) {
+                        enteredC.countDown();
+                        try {
+                            releaseC.await(5L, TimeUnit.SECONDS);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            };
+            Thread tC = new Thread(new Runnable() {
+                @Override public void run() {
+                    bridge.checkBlock(lleA, posC);
+                }
+            }, "vle-epoch-10c");
+            tC.start();
+            try {
+                check(enteredC.await(5L, TimeUnit.SECONDS), "epoch-10c entered getX");
+                bridge.onWorldUnloadIfEngine(engineA);
+                bridge.attach(engineB, storeB);
+                releaseC.countDown();
+                tC.join(5000L);
+            } finally {
+                releaseC.countDown();
+                tC.join(5000L);
+            }
+            checkEq(0, bridge.runLightUpdates(lleB), "epoch-10c matching unloadIfEngine kept world B clean");
+
+            final CountDownLatch enteredD = new CountDownLatch(1);
+            final CountDownLatch releaseD = new CountDownLatch(1);
+            final FakeBlockPos posD = new FakeBlockPos(59, 64, 59);
+            posD.onGetX = new Runnable() {
+                @Override public void run() {
+                    if (enteredD.getCount() > 0L) {
+                        enteredD.countDown();
+                        try {
+                            releaseD.await(5L, TimeUnit.SECONDS);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            };
+            Thread tD = new Thread(new Runnable() {
+                @Override public void run() {
+                    bridge.checkBlock(lleB, posD);
+                }
+            }, "vle-epoch-10d");
+            tD.start();
+            try {
+                check(enteredD.await(5L, TimeUnit.SECONDS), "epoch-10d entered getX");
+                bridge.onWorldUnloadIfEngine(engineA);
+                bridge.setSectionStore(storeA);
+                releaseD.countDown();
+                tD.join(5000L);
+            } finally {
+                releaseD.countDown();
+                tD.join(5000L);
+            }
+            checkEq(-1, bridge.runLightUpdates(lleB), "epoch-10d mismatched unloadIfEngine kept vanillaPending");
+            checkEq(0, bridge.runLightUpdates(lleB), "epoch-10d subsequent drain returned 0");
             bridge.close();
         }
     }
