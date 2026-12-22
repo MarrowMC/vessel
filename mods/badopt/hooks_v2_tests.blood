@@ -467,3 +467,110 @@ test "badopt_hooks_v2_safe_profile_defaults_and_override" {
         assert h.snapshot() == before
     }
 }
+
+test "badopt_hooks_v2_skips_reload_when_unrelated_config_changes" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 6000u64
+        s.mc_version = 12101u32
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert on_frame_begin()
+        if live_snapshot() is .Some(s0) {
+            assert s0.sky_angle_initialized && s0.reloads == 0u64
+        } else {
+            assert false
+        }
+
+        // Repeated unrelated config writes must not invalidate caches, bump generation, or log.
+        let i: u64 = 0u64
+        while i < 10u64 {
+            let v: str = if (i & 1u64) == 0u64 { "1" } else { "0" }
+            marrow.Save.cfg_set("ui.mc_pause_screen", v)
+            marrow.Save.cfg_set("ui.mc_container_screen", v)
+            marrow.Save.cfg_set("jei.visible", v)
+            assert on_config_reload()
+            i += 1u64
+        }
+        assert live_generation() == 1u64
+        if live_snapshot() is .Some(s1) {
+            assert s1.sky_angle_initialized && s1.reloads == 0u64
+        } else {
+            assert false
+        }
+    }
+    let logs1: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs1 == 1u64
+
+    provide { marrow.SimHostV2(sim) } {
+        // Real badopt setting change invalidates caches, increments generation/reloads, and logs once.
+        marrow.Save.cfg_set("badopt.enable_fog_caching", "false")
+        assert on_config_reload()
+        assert live_generation() == 2u64
+        if live_snapshot() is .Some(s2) {
+            assert !s2.sky_angle_initialized && s2.reloads == 1u64
+        } else {
+            assert false
+        }
+
+        // Repeating reload with the same badopt value is a quiet no-op.
+        assert on_frame_begin()
+        assert on_config_reload()
+        assert live_generation() == 2u64
+        if live_snapshot() is .Some(s3) {
+            assert s3.sky_angle_initialized && s3.reloads == 1u64
+        } else {
+            assert false
+        }
+
+        // Changing a badopt.bcfg field also triggers exactly one reload.
+        marrow.Save.cfg_set("badopt.bcfg", "show_f3_text: false
+")
+        assert on_config_reload()
+        assert live_generation() == 3u64
+        if live_snapshot() is .Some(s4) {
+            assert !s4.sky_angle_initialized && s4.reloads == 2u64
+        } else {
+            assert false
+        }
+
+        // Disabling once bumps generation; repeated reloads while still disabled stay idle.
+        marrow.Save.cfg_set("badopt.enabled", "false")
+        assert !on_config_reload()
+        assert live_generation() == 4u64
+        marrow.Save.cfg_set("ui.mc_pause_screen", "1")
+        assert !on_config_reload()
+        assert live_generation() == 4u64
+        assert on_shutdown()
+    }
+    let logs2: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs2 == 3u64
+
+    // BadOptV2Holder also skips redundant reloads after the initial load.
+    let sim_h: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim_h)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim_h, |mut s: marrow.SimState| {
+        s.frame = 6000u64
+    })
+    let h: BadOptV2Holder = BadOptV2Holder.new()
+    defer h.release()
+    provide { marrow.SimHostV2(sim_h) } {
+        assert h.on_frame_begin()
+        assert h.on_config_reload()
+        assert h.on_frame_begin()
+        marrow.Save.cfg_set("ui.mc_pause_screen", "1")
+        assert h.on_config_reload()
+        assert h.snapshot().sky_angle_initialized
+        assert h.snapshot().reloads == 1u64
+        marrow.Save.cfg_set("badopt.enable_fog_caching", "false")
+        assert h.on_config_reload()
+        assert !h.snapshot().sky_angle_initialized
+        assert h.snapshot().reloads == 2u64
+    }
+    let h_logs: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim_h, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert h_logs == 2u64
+}

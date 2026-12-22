@@ -106,6 +106,10 @@ pub struct BadOptV2State {
     pub last_yaw: f32 = 0.0f32
     /// Latest sampled camera pitch angle in degrees.
     pub last_pitch: f32 = 0.0f32
+    /// Whether configuration has been loaded from `marrow.Core` at least once.
+    pub cfg_loaded: bool = false
+    /// Effective enabled state applied on the most recent configuration load.
+    pub last_enabled: bool = true
 }
 
 /// Constructs a fresh `BadOptV2State` with default normalized configuration.
@@ -325,20 +329,37 @@ pub fn BadOptV2Holder.on_frame_begin(h: BadOptV2Holder) -> bool needs { marrow.C
 }
 
 /// Runs the stateful `.ConfigReload` hook against `h` using `marrow.Core`.
+/// Skips cache invalidation and logging when effective `badopt` settings did not change.
 pub fn BadOptV2Holder.on_config_reload(h: BadOptV2Holder) -> bool needs { marrow.Core } {
     if !bdk_is_enabled() {
         return std.sync.Shared.with_mutex(h.inner) { mut st =>
-            bdk_disable_in_place(mut st)
-            st.reloads = std.u64.saturating_add(st.reloads, 1u64)
+            if !st.cfg_loaded || st.last_enabled {
+                bdk_disable_in_place(mut st)
+                st.reloads = std.u64.saturating_add(st.reloads, 1u64)
+                st.cfg_loaded = true
+                st.last_enabled = false
+            }
             false
         }
     }
     let _mc: u32 = marrow.Core.mc_code()
-    let empty_mods: Vec<str> = Vec.new<str>()
-    let ok: bool = std.sync.Shared.with_mutex(h.inner) { mut st =>
-        st.apply_config_reload("", empty_mods.view_of())
+    let raw_bcfg: str = marrow.Core.cfg_get_str("badopt.bcfg", "")
+    let next_cfg: BadOptConfig = bdk_load_next_cfg(raw_bcfg, true)
+    let (changed, ok): (bool, bool) = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        let did_change: bool = !st.cfg_loaded || !st.last_enabled || next_cfg != st.config
+        if did_change {
+            st.config = next_cfg
+            invalidate_all(mut st.state)
+            st.has_sample = false
+            st.reloads = std.u64.saturating_add(st.reloads, 1u64)
+            st.cfg_loaded = true
+            st.last_enabled = true
+        }
+        (did_change, st.config.enable_sky_angle_caching_in_worldrenderer)
     }
-    marrow.Core.log(marrow.LogLevel.Info, "badopt: reloaded config and invalidated caches")
+    if changed {
+        marrow.Core.log(marrow.LogLevel.Info, "badopt: reloaded config and invalidated caches")
+    }
     ok
 }
 
@@ -577,9 +598,8 @@ pub fn live_enabled() -> bool needs { marrow.Core } {
     }
 }
 
-priv fn bdk_apply_cfg(mut st: BadOptV2State) -> bool needs { marrow.Core } {
-    let enabled: bool = bdk_is_enabled()
-    let cfg: BadOptConfig = st.config
+priv fn bdk_overlay_cfg_bools(base: BadOptConfig, enabled: bool) -> BadOptConfig needs { marrow.Core } {
+    let cfg: BadOptConfig = base
     cfg.enable_sky_angle_caching_in_worldrenderer = bdk_cfg_bool(
         "badopt.enable_sky_angle_caching_in_worldrenderer",
         cfg.enable_sky_angle_caching_in_worldrenderer,
@@ -607,7 +627,24 @@ priv fn bdk_apply_cfg(mut st: BadOptV2State) -> bool needs { marrow.Core } {
         cfg.enable_fog_caching = false
         cfg.enable_fps_string_caching = false
     }
-    st.config = normalize_config(cfg)
+    normalize_config(cfg)
+}
+
+priv fn bdk_load_next_cfg(raw_bcfg: str, enabled: bool) -> BadOptConfig needs { marrow.Core } {
+    let empty_mods: Vec<str> = Vec.new<str>()
+    let base: BadOptConfig = if raw_bcfg.len() == 0u64 {
+        apply_incompatibilities(BadOptConfig.new(), empty_mods.view_of())
+    } else {
+        on_config_reload_bcfg(raw_bcfg, empty_mods.view_of())
+    }
+    bdk_overlay_cfg_bools(base, enabled)
+}
+
+priv fn bdk_apply_cfg(mut st: BadOptV2State) -> bool needs { marrow.Core } {
+    let enabled: bool = bdk_is_enabled()
+    st.config = bdk_overlay_cfg_bools(st.config, enabled)
+    st.cfg_loaded = true
+    st.last_enabled = enabled
     enabled
 }
 
@@ -621,6 +658,8 @@ pub fn on_init() -> bool needs { marrow.Core } {
                 box_val.enabled = false
                 bdk_disable_in_place(mut box_val.state)
                 box_val.state.reloads = 0u64
+                box_val.state.cfg_loaded = true
+                box_val.state.last_enabled = false
                 bdk_release_live_box(handle, persisted, move box_val)
                 true
             }
@@ -710,15 +749,20 @@ pub fn on_frame_begin() -> bool needs { marrow.Core } {
 }
 
 /// Standalone 0-argument `.ConfigReload` entrypoint for fused `.bmod` dispatch.
+/// Skips cache invalidation and logging when effective `badopt` settings did not change.
 pub fn on_config_reload() -> bool needs { marrow.Core } {
     if !bdk_is_enabled() {
         return match bdk_try_claim_existing() {
             .Ready { handle, persisted, fresh: _, slot } => {
                 let box_val: BadOptLiveBox = move slot
-                box_val.generation = bdk_next_gen(box_val.generation)
-                box_val.enabled = false
-                bdk_disable_in_place(mut box_val.state)
-                box_val.state.reloads = std.u64.saturating_add(box_val.state.reloads, 1u64)
+                if !box_val.state.cfg_loaded || box_val.enabled || box_val.state.last_enabled {
+                    box_val.generation = bdk_next_gen(box_val.generation)
+                    box_val.enabled = false
+                    bdk_disable_in_place(mut box_val.state)
+                    box_val.state.reloads = std.u64.saturating_add(box_val.state.reloads, 1u64)
+                    box_val.state.cfg_loaded = true
+                    box_val.state.last_enabled = false
+                }
                 bdk_release_live_box(handle, persisted, move box_val)
                 false
             }
@@ -728,19 +772,30 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
     }
     let _mc: u32 = marrow.Core.mc_code()
     let raw_bcfg: str = marrow.Core.cfg_get_str("badopt.bcfg", "")
+    let next_cfg: BadOptConfig = bdk_load_next_cfg(raw_bcfg, true)
     match bdk_acquire_live_box(false) {
         .Ready { handle, persisted, fresh, slot } => {
             let box_val: BadOptLiveBox = move slot
-            if !fresh {
-                box_val.generation = bdk_next_gen(box_val.generation)
+            let changed: bool = fresh
+                || !box_val.state.cfg_loaded
+                || !box_val.enabled
+                || !box_val.state.last_enabled
+                || next_cfg != box_val.state.config
+            if changed {
+                if !fresh {
+                    box_val.generation = bdk_next_gen(box_val.generation)
+                }
+                box_val.state.config = next_cfg
+                invalidate_all(mut box_val.state.state)
+                box_val.state.has_sample = false
+                box_val.state.reloads = std.u64.saturating_add(box_val.state.reloads, 1u64)
+                box_val.state.cfg_loaded = true
+                box_val.state.last_enabled = true
+                box_val.enabled = true
             }
-            let empty_mods: Vec<str> = Vec.new<str>()
-            let _ = box_val.state.apply_config_reload(raw_bcfg, empty_mods.view_of())
-            box_val.enabled = bdk_apply_cfg(mut box_val.state)
-            let log_reload: bool = box_val.enabled
             let ok: bool = box_val.enabled && box_val.state.config.enable_sky_angle_caching_in_worldrenderer
             bdk_release_live_box(handle, persisted, move box_val)
-            if log_reload {
+            if changed {
                 marrow.Core.log(marrow.LogLevel.Info, "badopt: reloaded config and invalidated caches")
             }
             ok
