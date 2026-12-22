@@ -3412,6 +3412,50 @@ public final class VesselRuntimeTest {
             });
             checkEq(Long.valueOf(15L), Long.valueOf(VesselRuntime.errorCount()), "4 VME errors recorded before rethrow");
 
+            // Fatal VirtualMachineError from errorSink must propagate; non-fatal sink error stays contained.
+            final IllegalStateException gateFailure = new IllegalStateException("gate boom");
+            final InternalError sinkVme = new InternalError("sink vme");
+            VesselRuntime.setHotLoopGateAdapter(new HotLoopGateAdapter() {
+                @Override
+                public int runLightUpdates(Object e) {
+                    throw gateFailure;
+                }
+
+                @Override
+                public boolean vetoSectionCompile(Object t) {
+                    throw gateFailure;
+                }
+            });
+            MarrowBridge.errorSink = new MarrowBridge.ErrorSink() {
+                @Override
+                public void onHookError(String hook, Throwable error) {
+                    throw sinkVme;
+                }
+            };
+            Throwable caughtSinkVme = null;
+            try {
+                VesselRuntime.runLightUpdates(engine);
+            } catch (Throwable t) {
+                caughtSinkVme = t;
+            }
+            check(caughtSinkVme == sinkVme, "runLightUpdates propagates exact sink VME instance");
+            check(VesselRuntime.lastError() == gateFailure, "lastError recorded original gate failure before sink VME");
+            Throwable caughtVetoSinkVme = null;
+            try {
+                VesselRuntime.vetoSectionCompile(task);
+            } catch (Throwable t) {
+                caughtVetoSinkVme = t;
+            }
+            check(caughtVetoSinkVme == sinkVme, "vetoSectionCompile propagates exact sink VME instance");
+            MarrowBridge.errorSink = new MarrowBridge.ErrorSink() {
+                @Override
+                public void onHookError(String hook, Throwable error) {
+                    throw new RuntimeException("sink non-fatal");
+                }
+            };
+            checkEq(Integer.valueOf(-1), Integer.valueOf(VesselRuntime.runLightUpdates(engine)), "non-fatal sink error still fails open");
+            MarrowBridge.errorSink = null;
+
             // Explicit null clears adapter and prevents further dispatch.
             shouldThrow[0] = false;
             flag[0] = true;

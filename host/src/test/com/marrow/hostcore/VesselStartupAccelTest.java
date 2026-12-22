@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
 
 /**
@@ -52,6 +53,7 @@ public final class VesselStartupAccelTest {
         testStartupPhaseTimerJsonEscapingAndLocale();
         testStartupPhaseTimerErrorsAndRealClock();
         testStartupPhaseTimerScopeClosedAfterReset();
+        testStartupPhaseTimerOpenAndResetSerializeClockSampling();
 
         System.out.println("[VesselStartupAccelTest] passed=" + passed + " failed=" + failed);
         if (failed != 0) {
@@ -1064,6 +1066,149 @@ public final class VesselStartupAccelTest {
         fresh.close();
         checkEq(Long.valueOf(3_000L), Long.valueOf(timer.phaseNanos("after_reset")), "fresh scope records 3000ns");
         check(timer.formatJson().contains("\"active\":0"), "active count returns to 0 after fresh close");
+    }
+
+    private static void testStartupPhaseTimerOpenAndResetSerializeClockSampling() throws Exception {
+        // 1. open() holds lock while sampling clock, so reset() cannot overtake it after a 10 ns sample.
+        final AtomicLong clock = new AtomicLong(0L);
+        final CountDownLatch openInClock = new CountDownLatch(1);
+        final CountDownLatch releaseOpen = new CountDownLatch(1);
+        final CountDownLatch resetDone = new CountDownLatch(1);
+        final AtomicBoolean openPausedOnce = new AtomicBoolean(false);
+        final AtomicReference<PhaseScope> racedScope = new AtomicReference<PhaseScope>();
+        final StartupPhaseTimer timer = new StartupPhaseTimer(new LongSupplier() {
+            @Override
+            public long getAsLong() {
+                long sample = clock.get();
+                if ("startup-timer-open".equals(Thread.currentThread().getName())
+                    && openPausedOnce.compareAndSet(false, true)) {
+                    openInClock.countDown();
+                    try {
+                        releaseOpen.await(5L, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return sample;
+            }
+        });
+        Thread openThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                racedScope.set(timer.open("raced_before_reset"));
+            }
+        }, "startup-timer-open");
+        Thread resetThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    timer.reset();
+                } finally {
+                    resetDone.countDown();
+                }
+            }
+        }, "startup-timer-reset");
+        try {
+            clock.set(10L);
+            openThread.start();
+            check(openInClock.await(3L, TimeUnit.SECONDS), "open entered nanoClock");
+            clock.set(100L);
+            resetThread.start();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3L);
+            while (resetThread.getState() != Thread.State.BLOCKED
+                && resetDone.getCount() > 0L
+                && System.nanoTime() < deadline) {
+                Thread.yield();
+            }
+            check(resetThread.getState() == Thread.State.BLOCKED, "reset blocks while open samples clock");
+            check(resetDone.getCount() == 1L, "reset did not overtake open between clock sample and generation read");
+            releaseOpen.countDown();
+            openThread.join(3_000L);
+            check(resetDone.await(3L, TimeUnit.SECONDS), "reset finished after open released");
+            resetThread.join(3_000L);
+
+            clock.set(110L);
+            PhaseScope scope = racedScope.get();
+            check(scope != null, "open returned scope");
+            scope.close();
+            checkEq(Integer.valueOf(0), Integer.valueOf(timer.phaseCount()), "pre-reset scope discarded after serialized reset");
+            checkEq(Long.valueOf(0L), Long.valueOf(timer.phaseNanos("raced_before_reset")), "pre-reset scope recorded 0 ns");
+            check(timer.formatJson().contains("\"active\":0"), "active count stays 0 after discarding pre-reset scope");
+        } finally {
+            releaseOpen.countDown();
+            openThread.join(3_000L);
+            resetThread.join(3_000L);
+        }
+
+        // 2. reset() holds lock while sampling origin, so open() waits and samples post-reset clock/generation.
+        final AtomicLong clock2 = new AtomicLong(0L);
+        final CountDownLatch resetInClock = new CountDownLatch(1);
+        final CountDownLatch releaseReset = new CountDownLatch(1);
+        final CountDownLatch open2Done = new CountDownLatch(1);
+        final AtomicBoolean resetPausedOnce = new AtomicBoolean(false);
+        final AtomicReference<PhaseScope> postScope = new AtomicReference<PhaseScope>();
+        final StartupPhaseTimer timer2 = new StartupPhaseTimer(new LongSupplier() {
+            @Override
+            public long getAsLong() {
+                long sample = clock2.get();
+                if ("startup-timer-reset-2".equals(Thread.currentThread().getName())
+                    && resetPausedOnce.compareAndSet(false, true)) {
+                    resetInClock.countDown();
+                    try {
+                        releaseReset.await(5L, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return sample;
+            }
+        });
+        Thread resetThread2 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                timer2.reset();
+            }
+        }, "startup-timer-reset-2");
+        Thread openThread2 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    postScope.set(timer2.open("after_serialized_reset"));
+                } finally {
+                    open2Done.countDown();
+                }
+            }
+        }, "startup-timer-open-2");
+        try {
+            clock2.set(100L);
+            resetThread2.start();
+            check(resetInClock.await(3L, TimeUnit.SECONDS), "reset entered nanoClock");
+            clock2.set(105L);
+            openThread2.start();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3L);
+            while (openThread2.getState() != Thread.State.BLOCKED
+                && open2Done.getCount() > 0L
+                && System.nanoTime() < deadline) {
+                Thread.yield();
+            }
+            check(openThread2.getState() == Thread.State.BLOCKED, "open blocks while reset samples origin clock");
+            check(open2Done.getCount() == 1L, "open did not complete before reset finished");
+            releaseReset.countDown();
+            resetThread2.join(3_000L);
+            check(open2Done.await(3L, TimeUnit.SECONDS), "open finished after reset released");
+            openThread2.join(3_000L);
+
+            clock2.set(110L);
+            PhaseScope scope2 = postScope.get();
+            check(scope2 != null, "post-reset open returned scope");
+            scope2.close();
+            checkEq(Long.valueOf(5L), Long.valueOf(timer2.phaseNanos("after_serialized_reset")), "post-reset scope records 5 ns");
+            checkEq(Long.valueOf(10L), Long.valueOf(timer2.wallNanos()), "wall time anchored at 100 ns reset origin");
+        } finally {
+            releaseReset.countDown();
+            resetThread2.join(3_000L);
+            openThread2.join(3_000L);
+        }
     }
 
     private static void check(boolean cond, String msg) {

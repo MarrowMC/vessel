@@ -1048,9 +1048,10 @@ public final class VesselStartupAccel {
          */
         public PhaseScope open(String phase) {
             validatePhase(phase);
-            long now = this.nanoClock.getAsLong();
+            long now;
             long gen;
             synchronized (this.lock) {
+                now = this.nanoClock.getAsLong();
                 advanceElapsedLocked(now);
                 this.activeScopes++;
                 gen = this.generation;
@@ -1112,8 +1113,8 @@ public final class VesselStartupAccel {
 
         /** Clears all recorded phases and resets the origin timestamp to the current clock value. */
         public void reset() {
-            long now = this.nanoClock.getAsLong();
             synchronized (this.lock) {
+                long now = this.nanoClock.getAsLong();
                 this.phases.clear();
                 this.activeNamed.clear();
                 this.originNanos = now;

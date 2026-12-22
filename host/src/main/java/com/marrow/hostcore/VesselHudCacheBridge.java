@@ -2447,6 +2447,7 @@ public final class VesselHudCacheBridge {
 
                 glColor4f.invokeExact(1.0f, 1.0f, 1.0f, 1.0f);
                 glBegin.invokeExact(GL_QUADS);
+                Throwable drawFailure = null;
                 try {
                     glTexCoord2f.invokeExact(0.0f, 0.0f);
                     glVertex2f.invokeExact(-1.0f, -1.0f);
@@ -2456,8 +2457,19 @@ public final class VesselHudCacheBridge {
                     glVertex2f.invokeExact(1.0f, 1.0f);
                     glTexCoord2f.invokeExact(0.0f, 1.0f);
                     glVertex2f.invokeExact(-1.0f, 1.0f);
+                } catch (Throwable t) {
+                    drawFailure = t;
+                    throw t;
                 } finally {
-                    glEnd.invokeExact();
+                    try {
+                        glEnd.invokeExact();
+                    } catch (Throwable endErr) {
+                        if (drawFailure != null) {
+                            recordRestoreFailure(diag, "LWJGL2.composite.glEnd", drawFailure, null, endErr);
+                        } else {
+                            throw endErr;
+                        }
+                    }
                 }
             } catch (Throwable t) {
                 primary = t;

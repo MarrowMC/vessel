@@ -1670,8 +1670,8 @@ public final class VesselCullBridge implements AutoCloseable {
 
         private final Object drainLock = new Object();
         private final AtomicInteger drainWaiters = new AtomicInteger(0);
-        private final AtomicLong jobsEnqueued = new AtomicLong(0L);
-        private final AtomicLong jobsCompleted = new AtomicLong(0L);
+        // Exclusive upper bound (pos + 1) of completed FIFO ring slots; written only by the worker.
+        private final AtomicLong completedSeq = new AtomicLong(0L);
 
         // Worker telemetry and error tracking.
         private final LongAdder ddaCulled = new LongAdder();
@@ -2025,7 +2025,6 @@ public final class VesselCullBridge implements AutoCloseable {
             jMaxY[idx] = maxY;
             jMaxZ[idx] = maxZ;
             inFlightStamps.set(bucket, stamp);
-            jobsEnqueued.incrementAndGet();
             qSeq.set(idx, pos + 1L);
             if (workerParked.get() && workerParked.compareAndSet(true, false)) {
                 Thread t = workerThread;
@@ -2138,15 +2137,15 @@ public final class VesselCullBridge implements AutoCloseable {
             if (timeoutMs < 0L) {
                 throw new IllegalArgumentException("timeoutMs must be >= 0: " + timeoutMs);
             }
-            long target = jobsEnqueued.get();
-            if (jobsCompleted.get() >= target) {
+            long target = qTail.get();
+            if (completedSeq.get() - target >= 0L) {
                 return true;
             }
             long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
             drainWaiters.incrementAndGet();
             try {
                 synchronized (drainLock) {
-                    while (jobsCompleted.get() < target) {
+                    while (completedSeq.get() - target < 0L) {
                         if ((shutdownRequested.get() && !isWorkerAlive())
                             || (workerStarted.get() && workerThread == null)) {
                             return false;
@@ -2434,7 +2433,7 @@ public final class VesselCullBridge implements AutoCloseable {
                 }
             } finally {
                 inFlightStamps.compareAndSet(bucket, stamp, 0L);
-                jobsCompleted.incrementAndGet();
+                completedSeq.set(pos + 1L);
                 if (drainWaiters.get() > 0) {
                     notifyDrainWaiters();
                 }

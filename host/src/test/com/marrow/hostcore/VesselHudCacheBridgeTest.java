@@ -52,6 +52,7 @@ public final class VesselHudCacheBridgeTest {
         testReflectiveLwjgl2HudGlCoreAndExt();
         testScissorColorMaskClearAndLwjgl2CurrentColor();
         testLwjgl2ErrorPreservationAndLwjgl3CleanupVme();
+        testLwjgl2GlEndFailurePreservation();
         System.out.println("[VesselHudCacheBridgeTest] PASS (" + passed + " checks)");
     }
 
@@ -1097,6 +1098,92 @@ public final class VesselHudCacheBridgeTest {
         }
     }
 
+    private static void testLwjgl2GlEndFailurePreservation() {
+        HostDiagRing diag = new HostDiagRing();
+        HudStateKey key = sampleKey();
+
+        // 1. glVertex2f AssertionError preserved when glEnd throws IllegalStateException; glEnd attached as suppressed.
+        FakeGlState.reset();
+        FakeGlState.currentColor = new float[] { 0.2f, 0.3f, 0.5f, 0.8f };
+        Lwjgl2HudGl gl2 = Lwjgl2HudGl.bindFromClasses(
+                FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class,
+                FakeLwjgl2.class, FakeLwjgl2Gl30.class, null, diag);
+        check(gl2 != null, "L2 bound for glEnd preservation");
+        VesselHudCacheBridge b2 = new VesselHudCacheBridge(diag);
+        AssertionError vertexErr = new AssertionError("vertex-draw-fail");
+        IllegalStateException endErr = new IllegalStateException("glEnd-fail");
+        FakeGlState.errorOnVertex2f = vertexErr;
+        FakeGlState.errorOnEnd = endErr;
+        try {
+            Throwable caught = null;
+            try {
+                b2.executeHud(key, gl2, () -> {});
+            } catch (Throwable t) {
+                caught = t;
+            }
+            check(caught == vertexErr, "L2 vertex AssertionError preserved over glEnd failure");
+            checkEq(1, FakeGlState.endCalls, "L2 glEnd still invoked after vertex failure");
+            checkEq(1, caught.getSuppressed().length, "L2 glEnd failure attached as sole suppressed");
+            check(caught.getSuppressed()[0] == endErr, "L2 suppressed matches exact glEnd exception");
+            checkEq(0, FakeGlState.matrixStackDepth, "L2 matrix stack restored after vertex+glEnd failure");
+            checkEq(0.2f, FakeGlState.currentColor[0], "L2 currentColor R restored after vertex+glEnd failure");
+
+            // 2. Outer restore failure is also suppressed behind the original vertex AssertionError.
+            AssertionError vertexErr2 = new AssertionError("vertex-draw-fail-2");
+            IllegalStateException endErr2 = new IllegalStateException("glEnd-fail-2");
+            FakeGlState.errorOnVertex2f = vertexErr2;
+            FakeGlState.errorOnEnd = endErr2;
+            FakeGlState.armColor4fThrowOnVertex = true;
+            Throwable caught2 = null;
+            try {
+                b2.executeHud(key, gl2, () -> {});
+            } catch (Throwable t) {
+                caught2 = t;
+            }
+            check(caught2 == vertexErr2, "L2 vertex AssertionError preserved over glEnd and restore failures");
+            checkEq(2, caught2.getSuppressed().length, "L2 both glEnd and restore failures attached as suppressed");
+            check(caught2.getSuppressed()[0] == endErr2, "L2 first suppressed is glEnd failure");
+            FakeGlState.throwOnColor4f = false;
+            FakeGlState.armColor4fThrowOnVertex = false;
+
+            // 3. Fatal VirtualMachineError from glEnd propagates over draw failure.
+            AssertionError vertexErr3 = new AssertionError("vertex-draw-fail-3");
+            VirtualMachineError endVme = new VirtualMachineError("glEnd-vme") {
+                private static final long serialVersionUID = 1L;
+            };
+            FakeGlState.errorOnVertex2f = vertexErr3;
+            FakeGlState.errorOnEnd = endVme;
+            Throwable caught3 = null;
+            try {
+                b2.executeHud(key, gl2, () -> {});
+            } catch (Throwable t) {
+                caught3 = t;
+            }
+            check(caught3 == endVme, "L2 fatal glEnd VirtualMachineError propagated");
+
+            // 4. Lone glEnd failure (when vertex draw succeeds) propagates unchanged and restores state.
+            FakeGlState.currentColor = new float[] { 0.2f, 0.3f, 0.5f, 0.8f };
+            IllegalStateException loneEndErr = new IllegalStateException("lone-glEnd-fail");
+            FakeGlState.errorOnVertex2f = null;
+            FakeGlState.errorOnEnd = loneEndErr;
+            Throwable caught4 = null;
+            try {
+                b2.executeHud(key, gl2, () -> {});
+            } catch (Throwable t) {
+                caught4 = t;
+            }
+            check(caught4 == loneEndErr, "L2 lone glEnd failure propagated");
+            checkEq(0, FakeGlState.matrixStackDepth, "L2 matrix stack restored after lone glEnd failure");
+            checkEq(0.2f, FakeGlState.currentColor[0], "L2 currentColor R restored after lone glEnd failure");
+        } finally {
+            FakeGlState.errorOnVertex2f = null;
+            FakeGlState.errorOnEnd = null;
+            FakeGlState.armColor4fThrowOnVertex = false;
+            FakeGlState.throwOnColor4f = false;
+            b2.destroy(gl2);
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Helpers & test doubles
     // -----------------------------------------------------------------------
@@ -1427,6 +1514,9 @@ public final class VesselHudCacheBridgeTest {
         static boolean[] colorMaskAtLastClear;
         static boolean throwOnBegin;
         static Error errorOnBegin;
+        static Throwable errorOnVertex2f;
+        static Throwable errorOnEnd;
+        static boolean armColor4fThrowOnVertex;
         static boolean throwOnColor4f;
         static Throwable throwOnDeleteProgram;
         static boolean compileSuccess;
@@ -1474,6 +1564,9 @@ public final class VesselHudCacheBridgeTest {
             colorMaskAtLastClear = new boolean[] { false, false, false, false };
             throwOnBegin = false;
             errorOnBegin = null;
+            errorOnVertex2f = null;
+            errorOnEnd = null;
+            armColor4fThrowOnVertex = false;
             throwOnColor4f = false;
             throwOnDeleteProgram = null;
             compileSuccess = true;
@@ -1943,12 +2036,31 @@ public final class VesselHudCacheBridgeTest {
 
         public static void glEnd() {
             FakeGlState.endCalls++;
+            if (FakeGlState.errorOnEnd != null) {
+                throw rethrowTest(FakeGlState.errorOnEnd);
+            }
         }
 
         public static void glTexCoord2f(float u, float v) {
         }
 
         public static void glVertex2f(float x, float y) {
+            if (FakeGlState.armColor4fThrowOnVertex) {
+                FakeGlState.throwOnColor4f = true;
+            }
+            if (FakeGlState.errorOnVertex2f != null) {
+                throw rethrowTest(FakeGlState.errorOnVertex2f);
+            }
+        }
+
+        private static RuntimeException rethrowTest(Throwable t) {
+            if (t instanceof Error) {
+                throw (Error) t;
+            }
+            if (t instanceof RuntimeException) {
+                throw (RuntimeException) t;
+            }
+            throw new AssertionError("unexpected checked throwable in FakeLwjgl2", t);
         }
     }
 

@@ -42,6 +42,7 @@ public final class VesselCullBridgeTest {
             testShutdownLeavesZeroDaemonThreads();
             testEnqueueReloadsTailOnCasFailure();
             testAwaitDrainOverflowDeadWorkerAndConcurrentEnqueue();
+            testAwaitDrainWaitsForLaterPublishedSlotBehindPausedProducer();
         } finally {
             VesselPatchHooks.resetForTest();
         }
@@ -1246,6 +1247,110 @@ public final class VesselCullBridgeTest {
             releaseB.countDown();
             bPausedAfterCas.countDown();
             cache.beforeTailCasForTest = null;
+            cache.afterTailCasForTest = null;
+            bridge.shutdown(3_000L);
+        }
+    }
+
+    private static void testAwaitDrainWaitsForLaterPublishedSlotBehindPausedProducer() throws Exception {
+        final CountDownLatch aPausedAfterCas = new CountDownLatch(1);
+        final CountDownLatch releaseA = new CountDownLatch(1);
+        final CountDownLatch jobBEntered = new CountDownLatch(1);
+        final CountDownLatch releaseJobB = new CountDownLatch(1);
+        final CountDownLatch waiterDone = new CountDownLatch(1);
+        final AtomicBoolean aOnce = new AtomicBoolean(false);
+        final AtomicBoolean drained = new AtomicBoolean(false);
+        final VesselCullBridge bridge = new VesselCullBridge();
+        final AsyncOcclusionCache cache = bridge.cache();
+        try {
+            bridge.setOpacityLookup(new ChunkOpacityLookup() {
+                @Override
+                public int isOpaque(int x, int y, int z) {
+                    if (z >= 25) {
+                        jobBEntered.countDown();
+                        try {
+                            releaseJobB.await(5L, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    return VesselCullBridge.OPACITY_TRANSPARENT;
+                }
+            });
+            bridge.updateCamera(0, 8.0d, 72.0d, 8.0d);
+            // Warm up worker so ensureWorkerStarted() completes before installing the test hook.
+            bridge.isEntityVisibleFast(1, 0, 36.0d, 72.0d, 8.0d, 37.0d, 73.0d, 9.0d, 0, 1L);
+            check(bridge.awaitDrain(3_000L), "drain fifo warmup drained");
+
+            cache.afterTailCasForTest = new Runnable() {
+                @Override
+                public void run() {
+                    if ("cull-drain-producer-a".equals(Thread.currentThread().getName())
+                        && aOnce.compareAndSet(false, true)) {
+                        aPausedAfterCas.countDown();
+                        try {
+                            releaseA.await(5L, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            };
+
+            Thread producerA = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    bridge.isEntityVisibleFast(200, 0, 40.0d, 72.0d, 8.0d, 41.0d, 73.0d, 9.0d, 0, 2L);
+                }
+            }, "cull-drain-producer-a");
+            producerA.start();
+            check(aPausedAfterCas.await(3L, TimeUnit.SECONDS), "producer A paused after tail CAS");
+
+            // Producer B claims and publishes the next slot (along +Z) and returns while A is paused.
+            bridge.isEntityVisibleFast(201, 0, 8.0d, 72.0d, 40.0d, 9.0d, 73.0d, 41.0d, 0, 2L);
+
+            Thread waiter = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        drained.set(bridge.awaitDrain(5_000L));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        waiterDone.countDown();
+                    }
+                }
+            }, "cull-drain-waiter");
+            waiter.start();
+            long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3L);
+            while (waiter.getState() != Thread.State.TIMED_WAITING
+                && waiter.getState() != Thread.State.WAITING
+                && waiterDone.getCount() > 0L
+                && System.nanoTime() < waitDeadline) {
+                Thread.yield();
+            }
+            check(waiterDone.getCount() == 1L, "waiter remains blocked while producer A is paused");
+
+            // Release A; worker finishes A (slot 1) then enters B (slot 2) and blocks.
+            releaseA.countDown();
+            producerA.join(3_000L);
+            check(!producerA.isAlive(), "producer A exited after release");
+            check(jobBEntered.await(3L, TimeUnit.SECONDS), "worker completed A and entered B");
+            check(cache.asyncJobsRun() == 2L, "warmup and A completed while B is still running");
+            check(
+                !waiterDone.await(50L, TimeUnit.MILLISECONDS),
+                "awaitDrain does not return early when A finishes while B is still executing"
+            );
+            check(!bridge.awaitDrain(0L), "awaitDrain(0) returns false while B is still executing");
+
+            releaseJobB.countDown();
+            check(waiterDone.await(3L, TimeUnit.SECONDS), "awaitDrain returns once B completes");
+            check(drained.get(), "awaitDrain returned true after B completed");
+            waiter.join(3_000L);
+            check(cache.asyncJobsRun() == 3L, "warmup, A, and B all completed");
+        } finally {
+            releaseA.countDown();
+            releaseJobB.countDown();
             cache.afterTailCasForTest = null;
             bridge.shutdown(3_000L);
         }

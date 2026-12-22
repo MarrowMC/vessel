@@ -2866,6 +2866,9 @@ public final class VesselRuntime {
             try {
                 sink.onHookError("VesselRuntime." + hook, t);
             } catch (Throwable sinkErr) {
+                if (sinkErr instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) sinkErr;
+                }
                 System.err.println("[Marrow] errorSink failed in VesselRuntime." + hook + ": " + sinkErr);
             }
         }
