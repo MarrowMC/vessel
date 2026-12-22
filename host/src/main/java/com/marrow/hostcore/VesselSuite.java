@@ -28,6 +28,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
@@ -82,10 +83,15 @@ import java.util.function.LongSupplier;
  * via {@link #VesselSuite()} or {@link #VesselSuite(int, String)}.
  *
  * <p>Lock hierarchy (strictly acyclic):
- * {@code this.lock -> VesselConfigBridge.LOCK -> VesselPatchHooks.CONFIG_LOCK -> RenderFactorCache}.
- * {@code this.cullSyncLock} is strictly disjoint from {@code this.lock} and is only acquired off
- * the steady-state fast path to serialize {@link VesselCullBridge#syncToPatchHooks()} and dimension
- * transitions against lifecycle invalidation and shutdown. Registered {@link LifecycleListener}
+ * {@code this.terrainDriverLock -> this.lock -> VesselConfigBridge.LOCK -> VesselPatchHooks.CONFIG_LOCK -> RenderFactorCache}.
+ * {@code this.cullSyncLock} and {@code this.batcherFlushLock} are strictly disjoint from
+ * {@code this.lock} and {@code this.terrainDriverLock}. {@code this.terrainDriverLock} serializes
+ * suite-mediated {@link VesselChunkRenderDriver} mutations, backend replacement, shutdown, and
+ * {@link #formatStatusJson()} snapshots. {@code this.cullSyncLock} is only acquired off the
+ * steady-state fast path to serialize {@link VesselCullBridge#syncToPatchHooks()} and dimension
+ * transitions against lifecycle invalidation and shutdown. {@code this.batcherFlushLock} tracks
+ * active {@link BatchFlushSink} invocations and deferred {@link VesselImmediateBatcher} destroys
+ * and is never held while invoking a sink callback. Registered {@link LifecycleListener}
  * callbacks, {@link VesselCullBridge#shutdown(long)}, and {@link VesselChunkIoPool#shutdown(long)}
  * are always invoked outside {@code this.lock}. Per-frame listener fan-out reads a copy-on-write
  * array snapshot with zero locking and zero allocations.
@@ -100,6 +106,8 @@ public final class VesselSuite implements AutoCloseable {
     private static final double INV_CHUNK_EXTENT = 1.0d / 16.0d;
     private static final long MAX_LOGGED_ERRORS = 16L;
     private static final RegisteredSubsystem[] EMPTY_SUBSYSTEMS = new RegisteredSubsystem[0];
+    private static final Lease NEWLY_INITIALIZED_SENTINEL = new Lease(null, -1L, true);
+    private static final Lease ALREADY_INITIALIZED_SENTINEL = new Lease(null, -1L, false);
     private static final LongSupplier SYSTEM_NANO_CLOCK = new LongSupplier() {
         @Override
         public long getAsLong() {
@@ -252,6 +260,79 @@ public final class VesselSuite implements AutoCloseable {
         }
     }
 
+    /**
+     * Idempotent reference-counted lifecycle lease returned by {@link #acquire(int, boolean)}.
+     *
+     * <p>Multiple callers (for example sibling {@code HostCoreRuntime} instances sharing
+     * {@link #getInstance()}) may each hold a {@code Lease}. Calling {@link #release(long)} or
+     * {@link #close()} is idempotent per lease instance; the underlying {@link VesselSuite} shuts
+     * down only when the final active lease for its current lifecycle is released. A stale lease
+     * from a lifecycle already ended by {@link #shutdown(long)} or {@link #resetForTest()} never
+     * affects a subsequent lifecycle.
+     */
+    public static final class Lease implements AutoCloseable {
+        private final VesselSuite suite;
+        private final long generation;
+        private final boolean initialized;
+        private final AtomicBoolean released = new AtomicBoolean(false);
+
+        Lease(VesselSuite suite, long generation, boolean initialized) {
+            this.suite = suite;
+            this.generation = generation;
+            this.initialized = initialized;
+        }
+
+        /**
+         * Returns {@code true} if the {@link VesselSuite#acquire(int, boolean)} call that created
+         * this lease transitioned the suite from stopped to running, or {@code false} if it
+         * attached to an already-running suite.
+         */
+        public boolean didInitialize() {
+            return initialized;
+        }
+
+        /** Returns {@code true} if this lease has already been released. */
+        public boolean isReleased() {
+            return released.get();
+        }
+
+        /**
+         * Releases this lease using {@link #DEFAULT_SHUTDOWN_TIMEOUT_MS}.
+         *
+         * @return {@code true} if already released, other leases remain, or shutdown completed
+         *     cleanly
+         */
+        public boolean release() {
+            return release(DEFAULT_SHUTDOWN_TIMEOUT_MS);
+        }
+
+        /**
+         * Releases this lease at most once, shutting down the owning {@link VesselSuite} if and
+         * only if this was the last active lease for its lifecycle.
+         *
+         * @param timeoutMs maximum time in milliseconds to wait for shutdown if this release
+         *     triggers or joins teardown ({@code >= 0})
+         * @return {@code true} if already released, other leases remain, or shutdown completed
+         *     cleanly
+         * @throws IllegalArgumentException if {@code timeoutMs < 0}
+         */
+        public boolean release(long timeoutMs) {
+            if (timeoutMs < 0L) {
+                throw new IllegalArgumentException("timeoutMs must be >= 0, got " + timeoutMs);
+            }
+            if (!released.compareAndSet(false, true)) {
+                return true;
+            }
+            return suite.releaseLease(generation, timeoutMs);
+        }
+
+        /** Calls {@link #release(long)} with {@link #DEFAULT_SHUTDOWN_TIMEOUT_MS}. */
+        @Override
+        public void close() {
+            release(DEFAULT_SHUTDOWN_TIMEOUT_MS);
+        }
+    }
+
     private static final class RegisteredSubsystem {
         final String name;
         final LifecycleListener listener;
@@ -345,6 +426,12 @@ public final class VesselSuite implements AutoCloseable {
 
     private final Object lock = new Object();
     private final Object cullSyncLock = new Object();
+    private final Object terrainDriverLock = new Object();
+    private final Object batcherFlushLock = new Object();
+    private final ArrayList<Thread> activeBatcherFlushThreads = new ArrayList<Thread>();
+    private final ArrayList<VesselImmediateBatcher> deferredBatchers =
+        new ArrayList<VesselImmediateBatcher>();
+    private volatile boolean hasDeferredBatchers;
     private final int chunkIoWorkerCount;
     private final String chunkIoThreadPrefix;
     private final LongSupplier nanoClock;
@@ -357,6 +444,7 @@ public final class VesselSuite implements AutoCloseable {
 
     private volatile RegisteredSubsystem[] subsystemSnapshot = EMPTY_SUBSYSTEMS;
     private volatile int state = STATE_STOPPED;
+    private int refCount = 0;
     private Thread closingThread;
     private long shutdownGeneration;
     private boolean lastShutdownResult = true;
@@ -548,36 +636,61 @@ public final class VesselSuite implements AutoCloseable {
      * @return {@code true} if this call performed initialization; {@code false} if already initialized
      */
     public boolean initialize(int mcVersion, boolean startChunkIoPool) {
+        return initializeInternal(mcVersion, startChunkIoPool, false) == NEWLY_INITIALIZED_SENTINEL;
+    }
+
+    /**
+     * Acquires a reference-counted lifecycle {@link Lease} on this suite, initializing it if it is
+     * currently stopped (thread-safe).
+     *
+     * <p>If another thread is currently shutting down this suite, this call waits until shutdown
+     * finishes before initializing a fresh lifecycle. Calling this method reentrantly from the
+     * thread executing shutdown throws {@link IllegalStateException} without changing the active
+     * lease count. If initialization throws, partially created resources are rolled back and the
+     * active lease count remains {@code 0}.
+     *
+     * @param mcVersion Minecraft version identifier (for example {@link HostAbi#MC_1_21_1})
+     * @param startChunkIoPool {@code true} to start {@link VesselChunkIoPool} immediately when
+     *     this call initializes the suite; {@code false} to leave it unstarted until
+     *     {@link #ensureChunkIoPool()} is called
+     * @return a fresh, idempotent {@link Lease} that must be released via
+     *     {@link Lease#release(long)} or {@link Lease#close()}
+     * @throws IllegalStateException if invoked reentrantly on the thread currently shutting down
+     *     this suite, or if the active lease count would overflow {@link Integer#MAX_VALUE}
+     */
+    public Lease acquire(int mcVersion, boolean startChunkIoPool) {
+        return initializeInternal(mcVersion, startChunkIoPool, true);
+    }
+
+    private Lease initializeInternal(int mcVersion, boolean startChunkIoPool, boolean takeLease) {
+        if (hasDeferredBatchers) {
+            drainDeferredBatchers(0L, 0L);
+        }
         RegisteredSubsystem[] initialListeners = null;
         boolean initialBench = false;
         boolean initialMdi = false;
         boolean initialServerAccel = false;
+        Lease result;
 
         synchronized (lock) {
-            if (state == STATE_CLOSING) {
-                boolean interrupted = false;
-                try {
-                    while (state == STATE_CLOSING) {
-                        if (Thread.currentThread() == closingThread) {
-                            throw new IllegalStateException(
-                                "Cannot initialize VesselSuite reentrantly while shutdown is in progress"
-                            );
-                        }
-                        try {
-                            lock.wait();
-                        } catch (InterruptedException e) {
-                            interrupted = true;
-                        }
-                    }
-                } finally {
-                    if (interrupted) {
-                        Thread.currentThread().interrupt();
-                    }
-                }
-            }
+            awaitNotClosingLocked(takeLease);
             if (state == STATE_RUNNING) {
-                return false;
+                if (takeLease) {
+                    if (this.refCount == Integer.MAX_VALUE) {
+                        throw new IllegalStateException("VesselSuite active lease count overflow");
+                    }
+                    Lease lease = new Lease(this, this.shutdownGeneration, false);
+                    this.refCount++;
+                    return lease;
+                }
+                if (this.refCount < 1) {
+                    this.refCount = 1;
+                }
+                return ALREADY_INITIALIZED_SENTINEL;
             }
+            Lease lease = takeLease
+                ? new Lease(this, this.shutdownGeneration, true)
+                : NEWLY_INITIALIZED_SENTINEL;
             StartupPhaseTimer timer = new StartupPhaseTimer(nanoClock);
             StartupPhaseTimer.PhaseScope initScope = timer.open(PHASE_VESSEL_INIT);
             VesselChunkIoPool pool = null;
@@ -623,6 +736,10 @@ public final class VesselSuite implements AutoCloseable {
                 boolean srv = VesselConfigBridge.isServerAccelEnabled();
                 pacer.setBenchmarkMode(bench);
 
+                // Close initScope before publishing STATE_RUNNING so a failing clock triggers
+                // full rollback and leaves refCount at 0.
+                initScope.close();
+
                 this.mcVersion = mcVersion;
                 this.startupTimer = timer;
                 this.framePacer = pacer;
@@ -642,6 +759,7 @@ public final class VesselSuite implements AutoCloseable {
                 this.hasCullDim = false;
                 this.lastCullDim = 0;
                 this.lastAppliedSystemProperties = applied;
+                this.refCount = 1;
                 this.state = STATE_RUNNING;
 
                 if (this.subsystemSnapshot.length > 0) {
@@ -650,7 +768,9 @@ public final class VesselSuite implements AutoCloseable {
                     initialMdi = mdi;
                     initialServerAccel = srv;
                 }
+                result = lease;
             } catch (Throwable t) {
+                this.refCount = 0;
                 if (pool != null) {
                     try {
                         pool.shutdown(DEFAULT_SHUTDOWN_TIMEOUT_MS);
@@ -694,23 +814,71 @@ public final class VesselSuite implements AutoCloseable {
                         VesselPatchHooks.registerQuadInterner(null);
                     }
                 }
+                try {
+                    initScope.close();
+                } catch (Throwable closeErr) {
+                    t.addSuppressed(closeErr);
+                }
                 throw t;
-            } finally {
-                initScope.close();
             }
         }
 
         if (initialListeners != null) {
-            notifyConfigChanged(
-                initialListeners, null, null, initialBench, initialMdi, initialServerAccel
-            );
+            try {
+                notifyConfigChanged(
+                    initialListeners, null, null, initialBench, initialMdi, initialServerAccel
+                );
+            } catch (Throwable t) {
+                if (takeLease) {
+                    try {
+                        result.release(DEFAULT_SHUTDOWN_TIMEOUT_MS);
+                    } catch (Throwable releaseErr) {
+                        t.addSuppressed(releaseErr);
+                    }
+                }
+                throw t;
+            }
         }
-        return true;
+        return result;
+    }
+
+    private void awaitNotClosingLocked(boolean takeLease) {
+        if (state != STATE_CLOSING) {
+            return;
+        }
+        boolean interrupted = false;
+        try {
+            while (state == STATE_CLOSING) {
+                if (Thread.currentThread() == closingThread) {
+                    throw new IllegalStateException(
+                        takeLease
+                            ? "Cannot acquire VesselSuite lease reentrantly while shutdown is in progress"
+                            : "Cannot initialize VesselSuite reentrantly while shutdown is in progress"
+                    );
+                }
+                try {
+                    lock.wait();
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     /** Returns {@code true} if the suite is currently initialized and has not been shut down. */
     public boolean isInitialized() {
         return state == STATE_RUNNING;
+    }
+
+    /** Returns the number of active lifecycle leases currently holding this suite initialized. */
+    public int activeLeaseCount() {
+        synchronized (lock) {
+            return refCount;
+        }
     }
 
     /** Returns the Minecraft version identifier passed to {@link #initialize(int, boolean)}. */
@@ -774,10 +942,6 @@ public final class VesselSuite implements AutoCloseable {
      * initialized or after shutdown.
      */
     public VesselChunkRenderDriver chunkRenderDriver() {
-        VesselChunkRenderDriver existing = this.chunkRenderDriver;
-        if (existing != null && this.state == STATE_RUNNING) {
-            return existing;
-        }
         synchronized (lock) {
             if (state != STATE_RUNNING) {
                 return null;
@@ -793,15 +957,47 @@ public final class VesselSuite implements AutoCloseable {
      * Attaches (or clears when {@code null}) the {@link TerrainGl} backend passed to the lazily
      * created {@link VesselChunkRenderDriver} and to {@link VesselChunkRenderDriver#destroy(TerrainGl)}
      * on shutdown so GPU terrain handles are released cleanly. Does not invoke any OpenGL method.
+     *
+     * <p>Replacing a non-null backend with a different non-null backend while the live
+     * {@link VesselChunkRenderDriver} holds GPU handles throws {@link IllegalStateException} so a
+     * new context never deletes GL IDs owned by the previous context; destroy the driver on its
+     * owning context or detach with {@code null} first.
+     *
+     * @throws IllegalStateException if swapping to a different non-null backend while live terrain
+     *     GL handles remain allocated
      */
     public void setTerrainGl(TerrainGl terrainGl) {
-        synchronized (lock) {
-            this.terrainGl = terrainGl;
-            VesselChunkRenderDriver driver = this.chunkRenderDriver;
-            if (driver != null) {
-                driver.setGl(terrainGl);
+        synchronized (terrainDriverLock) {
+            synchronized (lock) {
+                VesselChunkRenderDriver driver = this.chunkRenderDriver;
+                TerrainGl activeGl = this.terrainGl != null
+                    ? this.terrainGl
+                    : (driver != null ? driver.gl() : null);
+                if (activeGl != null
+                    && terrainGl != null
+                    && activeGl != terrainGl
+                    && driver != null
+                    && hasLiveTerrainGlHandles(driver)) {
+                    throw new IllegalStateException(
+                        "Cannot replace active TerrainGl while VesselChunkRenderDriver holds live"
+                            + " GL handles; destroy the driver on its owning context or detach to"
+                            + " null first"
+                    );
+                }
+                this.terrainGl = terrainGl;
+                if (driver != null) {
+                    driver.setGl(terrainGl);
+                }
             }
         }
+    }
+
+    private static boolean hasLiveTerrainGlHandles(VesselChunkRenderDriver driver) {
+        return driver.activeRegionCount() > 0
+            || driver.activeSectionCount() > 0
+            || driver.sharedEboId() != 0
+            || driver.builtInProgramId() != 0
+            || driver.vramBytesCapacity() > 0L;
     }
 
     /** Returns the currently attached {@link TerrainGl}, or {@code null}. */
@@ -880,9 +1076,8 @@ public final class VesselSuite implements AutoCloseable {
      * dispatch to the {@link BatchFlushSink} attached via {@link #setImmediateBatchSink(BatchFlushSink)}.
      */
     public VesselImmediateBatcher immediateBatcher() {
-        VesselImmediateBatcher existing = this.immediateBatcher;
-        if (existing != null && this.state == STATE_RUNNING) {
-            return existing;
+        if (hasDeferredBatchers) {
+            drainDeferredBatchers(0L, 0L);
         }
         synchronized (lock) {
             if (state != STATE_RUNNING) {
@@ -1172,6 +1367,9 @@ public final class VesselSuite implements AutoCloseable {
         if (state != STATE_RUNNING) {
             return;
         }
+        if (hasDeferredBatchers) {
+            drainDeferredBatchers(0L, 0L);
+        }
         RenderFactorCacheAdapter cache = this.renderFactorCacheAdapter;
         if (cache != null) {
             cache.setDimension(dim);
@@ -1289,12 +1487,26 @@ public final class VesselSuite implements AutoCloseable {
         } catch (Throwable t) {
             recordFailure("onChunkUnload", "VesselSimIoBridge", t);
         }
-        VesselChunkRenderDriver driver = this.chunkRenderDriver;
-        if (driver != null) {
-            try {
-                driver.onChunkUnload(dim, cx, cz, this.terrainGl);
-            } catch (Throwable t) {
-                recordFailure("onChunkUnload", "VesselChunkRenderDriver", t);
+        if (this.chunkRenderDriver != null) {
+            VesselChunkRenderDriver driver;
+            TerrainGl gl;
+            synchronized (lock) {
+                if (state == STATE_RUNNING) {
+                    driver = this.chunkRenderDriver;
+                    gl = this.terrainGl;
+                } else {
+                    driver = null;
+                    gl = null;
+                }
+            }
+            if (driver != null) {
+                try {
+                    synchronized (terrainDriverLock) {
+                        driver.onChunkUnload(dim, cx, cz, gl);
+                    }
+                } catch (Throwable t) {
+                    recordFailure("onChunkUnload", "VesselChunkRenderDriver", t);
+                }
             }
         }
         RegisteredSubsystem[] snap = this.subsystemSnapshot;
@@ -1354,12 +1566,26 @@ public final class VesselSuite implements AutoCloseable {
         } catch (Throwable t) {
             recordFailure("onWorldUnload", "VesselSimIoBridge", t);
         }
-        VesselChunkRenderDriver driver = this.chunkRenderDriver;
-        if (driver != null) {
-            try {
-                driver.onWorldUnload(dim, this.terrainGl);
-            } catch (Throwable t) {
-                recordFailure("onWorldUnload", "VesselChunkRenderDriver", t);
+        if (this.chunkRenderDriver != null) {
+            VesselChunkRenderDriver driver;
+            TerrainGl gl;
+            synchronized (lock) {
+                if (state == STATE_RUNNING) {
+                    driver = this.chunkRenderDriver;
+                    gl = this.terrainGl;
+                } else {
+                    driver = null;
+                    gl = null;
+                }
+            }
+            if (driver != null) {
+                try {
+                    synchronized (terrainDriverLock) {
+                        driver.onWorldUnload(dim, gl);
+                    }
+                } catch (Throwable t) {
+                    recordFailure("onWorldUnload", "VesselChunkRenderDriver", t);
+                }
             }
         }
         VesselMemoryInterner interner = this.memoryInterner;
@@ -1424,12 +1650,19 @@ public final class VesselSuite implements AutoCloseable {
                 recordFailure("onResourceReload", "VesselHudCacheBridge", t);
             }
         }
-        VesselChunkRenderDriver driver = this.chunkRenderDriver;
-        if (driver != null) {
-            try {
-                driver.invalidateProgramCache();
-            } catch (Throwable t) {
-                recordFailure("onResourceReload", "VesselChunkRenderDriver", t);
+        if (this.chunkRenderDriver != null) {
+            VesselChunkRenderDriver driver;
+            synchronized (lock) {
+                driver = state == STATE_RUNNING ? this.chunkRenderDriver : null;
+            }
+            if (driver != null) {
+                try {
+                    synchronized (terrainDriverLock) {
+                        driver.invalidateProgramCache();
+                    }
+                } catch (Throwable t) {
+                    recordFailure("onResourceReload", "VesselChunkRenderDriver", t);
+                }
             }
         }
         VesselMemoryInterner interner = this.memoryInterner;
@@ -1482,6 +1715,14 @@ public final class VesselSuite implements AutoCloseable {
      * @return {@code true} if no worker threads were running or all terminated cleanly
      */
     public boolean shutdown(long timeoutMs) {
+        return shutdownInternal(timeoutMs, true, 0L);
+    }
+
+    private boolean releaseLease(long leaseGeneration, long timeoutMs) {
+        return shutdownInternal(timeoutMs, false, leaseGeneration);
+    }
+
+    private boolean shutdownInternal(long timeoutMs, boolean force, long expectedGeneration) {
         if (timeoutMs < 0L) {
             throw new IllegalArgumentException("timeoutMs must be >= 0, got " + timeoutMs);
         }
@@ -1497,96 +1738,111 @@ public final class VesselSuite implements AutoCloseable {
         VesselDynamicFramePacer.RenderFactorCache cacheToInvalidate;
         RenderFactorCacheAdapter myCacheAdapter;
         RegisteredSubsystem[] snapshot;
+        boolean alreadyStopped = false;
+        boolean waitedOnClosing = false;
+        boolean waitedResult = true;
 
         synchronized (lock) {
             if (state == STATE_STOPPED) {
+                this.refCount = 0;
+                alreadyStopped = true;
+                poolToClose = null;
+                cullToClose = null;
+                hudCacheToClose = null;
+                hudGlToRelease = null;
+                driverToClose = null;
+                terrainGlToRelease = null;
+                memInternerToClose = null;
+                batcherToClose = null;
+                cacheToInvalidate = null;
+                myCacheAdapter = null;
+                snapshot = EMPTY_SUBSYSTEMS;
+            } else if (!force && this.shutdownGeneration != expectedGeneration) {
                 return true;
-            }
-            if (state == STATE_CLOSING) {
-                if (Thread.currentThread() == closingThread) {
-                    return true;
-                }
-                long targetGen = this.shutdownGeneration;
-                boolean unbounded = timeoutMs >= (Long.MAX_VALUE / 1_000_000L);
-                long startNs = unbounded ? 0L : System.nanoTime();
-                long limitNs = unbounded ? 0L : timeoutMs * 1_000_000L;
-                boolean interrupted = false;
-                try {
-                    while (state == STATE_CLOSING && shutdownGeneration == targetGen) {
-                        if (unbounded) {
-                            try {
-                                lock.wait();
-                            } catch (InterruptedException e) {
-                                interrupted = true;
-                            }
-                        } else {
-                            long remNs = limitNs - (System.nanoTime() - startNs);
-                            if (remNs <= 0L) {
-                                return false;
-                            }
-                            long remMs = remNs / 1_000_000L;
-                            int remExtraNs = (int) (remNs - remMs * 1_000_000L);
-                            try {
-                                lock.wait(remMs, remExtraNs);
-                            } catch (InterruptedException e) {
-                                interrupted = true;
-                            }
-                        }
+            } else if (state == STATE_CLOSING) {
+                waitedOnClosing = true;
+                waitedResult = awaitClosingLocked(timeoutMs);
+                poolToClose = null;
+                cullToClose = null;
+                hudCacheToClose = null;
+                hudGlToRelease = null;
+                driverToClose = null;
+                terrainGlToRelease = null;
+                memInternerToClose = null;
+                batcherToClose = null;
+                cacheToInvalidate = null;
+                myCacheAdapter = null;
+                snapshot = EMPTY_SUBSYSTEMS;
+            } else {
+                if (force) {
+                    this.refCount = 0;
+                } else {
+                    if (this.refCount > 0) {
+                        this.refCount--;
                     }
-                    return shutdownGeneration != targetGen ? this.lastShutdownResult : true;
-                } finally {
-                    if (interrupted) {
-                        Thread.currentThread().interrupt();
+                    if (this.refCount > 0) {
+                        return true;
                     }
                 }
+                state = STATE_CLOSING;
+                closingThread = Thread.currentThread();
+                poolToClose = this.chunkIoPool;
+                this.chunkIoPool = null;
+                cullToClose = this.cullBridge;
+                this.cullBridge = null;
+                hudCacheToClose = this.hudCacheBridge;
+                this.hudCacheBridge = null;
+                hudGlToRelease = this.hudGl;
+                this.hudGl = null;
+                driverToClose = this.chunkRenderDriver;
+                this.chunkRenderDriver = null;
+                terrainGlToRelease = this.terrainGl;
+                this.terrainGl = null;
+                memInternerToClose = this.memoryInterner;
+                this.memoryInterner = null;
+                batcherToClose = this.immediateBatcher;
+                this.immediateBatcher = null;
+                this.immediateBatchSink = null;
+                this.renderGateAdapter = null;
+                this.entityAabbReader = null;
+                this.blockEntityPosReader = null;
+                this.lightmapKeyProvider = null;
+                clearMmdl2ExportLocked();
+                VesselRuntime.registerRenderGateAdapter(null);
+                pacerToWake = this.framePacer;
+                this.framePacer = null;
+                cacheToInvalidate = this.renderFactorCache;
+                this.renderFactorCache = null;
+                this.framePacerAdapter = null;
+                myCacheAdapter = this.renderFactorCacheAdapter;
+                this.renderFactorCacheAdapter = null;
+                this.quadInterner = null;
+                if (this.startupTimer != null) {
+                    this.startupTimer.finish();
+                }
+                snapshot = this.subsystemSnapshot;
+                this.subsystems.clear();
+                this.subsystemSnapshot = EMPTY_SUBSYSTEMS;
+                if (pacerToWake != null) {
+                    pacerToWake.wake();
+                }
             }
-            state = STATE_CLOSING;
-            closingThread = Thread.currentThread();
-            poolToClose = this.chunkIoPool;
-            this.chunkIoPool = null;
-            cullToClose = this.cullBridge;
-            this.cullBridge = null;
-            hudCacheToClose = this.hudCacheBridge;
-            this.hudCacheBridge = null;
-            hudGlToRelease = this.hudGl;
-            this.hudGl = null;
-            driverToClose = this.chunkRenderDriver;
-            this.chunkRenderDriver = null;
-            terrainGlToRelease = this.terrainGl;
-            this.terrainGl = null;
-            memInternerToClose = this.memoryInterner;
-            this.memoryInterner = null;
-            batcherToClose = this.immediateBatcher;
-            this.immediateBatcher = null;
-            this.immediateBatchSink = null;
-            this.renderGateAdapter = null;
-            this.entityAabbReader = null;
-            this.blockEntityPosReader = null;
-            this.lightmapKeyProvider = null;
-            clearMmdl2ExportLocked();
-            VesselRuntime.registerRenderGateAdapter(null);
-            pacerToWake = this.framePacer;
-            this.framePacer = null;
-            cacheToInvalidate = this.renderFactorCache;
-            this.renderFactorCache = null;
-            this.framePacerAdapter = null;
-            myCacheAdapter = this.renderFactorCacheAdapter;
-            this.renderFactorCacheAdapter = null;
-            this.quadInterner = null;
-            if (this.startupTimer != null) {
-                this.startupTimer.finish();
+        }
+
+        if (alreadyStopped) {
+            return hasDeferredBatchers ? drainDeferredBatchers(System.nanoTime(), timeoutMs) : true;
+        }
+        if (waitedOnClosing) {
+            if (waitedResult && hasDeferredBatchers) {
+                return drainDeferredBatchers(0L, 0L);
             }
-            snapshot = this.subsystemSnapshot;
-            this.subsystems.clear();
-            this.subsystemSnapshot = EMPTY_SUBSYSTEMS;
-            if (pacerToWake != null) {
-                pacerToWake.wake();
-            }
+            return waitedResult;
         }
 
         boolean simIoStopped = true;
         boolean poolStopped = true;
         boolean cullStopped = true;
+        boolean batcherStopped = true;
         Throwable primaryError = null;
         try {
             synchronized (cullSyncLock) {
@@ -1604,34 +1860,37 @@ public final class VesselSuite implements AutoCloseable {
                     recordFailure("onShutdown", entry.name, t);
                 }
             }
-            try {
-                boolean cacheDetached = cacheToInvalidate != null
-                    && VesselPatchHooks.renderFactorCache() != myCacheAdapter;
-                VesselPatchHooks.onShutdown();
-                if (cacheDetached) {
-                    cacheToInvalidate.invalidateAll();
-                }
-            } catch (Throwable t) {
-                recordFailure("onShutdown", "VesselPatchHooks", t);
-                try {
-                    VesselAotRuntime.onShutdown();
-                } catch (Throwable aotErr) {
-                    recordFailure("onShutdown", "VesselAotRuntime", aotErr);
-                }
-            }
-            try {
-                VesselRuntime.onShutdown();
-            } catch (Throwable t) {
-                recordFailure("onShutdown", "VesselRuntime", t);
-            }
         } catch (Throwable t) {
             primaryError = t;
-            throw t;
         } finally {
             try {
+                try {
+                    boolean cacheDetached = cacheToInvalidate != null
+                        && VesselPatchHooks.renderFactorCache() != myCacheAdapter;
+                    VesselPatchHooks.onShutdown();
+                    if (cacheDetached) {
+                        cacheToInvalidate.invalidateAll();
+                    }
+                } catch (Throwable t) {
+                    primaryError = recordShutdownFailure("VesselPatchHooks", primaryError, t);
+                    try {
+                        VesselAotRuntime.onShutdown();
+                    } catch (Throwable aotErr) {
+                        primaryError = recordShutdownFailure("VesselAotRuntime", primaryError, aotErr);
+                    }
+                }
+                try {
+                    VesselRuntime.onShutdown();
+                } catch (Throwable t) {
+                    primaryError = recordShutdownFailure("VesselRuntime", primaryError, t);
+                }
                 // Keep the bootstrap render-gate cleared inside STATE_CLOSING strictly before
                 // transitioning back to STATE_STOPPED, even if a shutdown callback threw.
-                VesselRuntime.registerRenderGateAdapter(null);
+                try {
+                    VesselRuntime.registerRenderGateAdapter(null);
+                } catch (Throwable t) {
+                    primaryError = recordOrSuppressShutdownError(primaryError, t);
+                }
                 GATE_SCRATCH.remove();
                 long closeStartNs = System.nanoTime();
                 try {
@@ -1665,9 +1924,11 @@ public final class VesselSuite implements AutoCloseable {
                 }
                 if (driverToClose != null) {
                     try {
-                        driverToClose.destroy(terrainGlToRelease);
+                        synchronized (terrainDriverLock) {
+                            driverToClose.destroy(terrainGlToRelease);
+                        }
                     } catch (Throwable t) {
-                        primaryError = recordOrSuppressShutdownError(primaryError, t);
+                        primaryError = recordShutdownFailure("VesselChunkRenderDriver", primaryError, t);
                     }
                 }
                 if (memInternerToClose != null) {
@@ -1677,19 +1938,33 @@ public final class VesselSuite implements AutoCloseable {
                         primaryError = recordOrSuppressShutdownError(primaryError, t);
                     }
                 }
+                if (hasDeferredBatchers) {
+                    try {
+                        if (!drainDeferredBatchers(closeStartNs, timeoutMs)) {
+                            batcherStopped = false;
+                        }
+                    } catch (Throwable t) {
+                        batcherStopped = false;
+                        primaryError = recordOrSuppressShutdownError(primaryError, t);
+                    }
+                }
                 if (batcherToClose != null) {
                     try {
-                        batcherToClose.destroy();
+                        if (!destroyBatcherOrDefer(batcherToClose, closeStartNs, timeoutMs, true)) {
+                            batcherStopped = false;
+                        }
                     } catch (Throwable t) {
+                        batcherStopped = false;
                         primaryError = recordOrSuppressShutdownError(primaryError, t);
                     }
                 }
             } finally {
-                boolean clean = simIoStopped && poolStopped && cullStopped;
+                boolean clean = simIoStopped && poolStopped && cullStopped && batcherStopped;
                 synchronized (lock) {
                     this.lastShutdownResult = clean;
                     this.shutdownGeneration++;
                     this.closingThread = null;
+                    this.refCount = 0;
                     this.state = STATE_STOPPED;
                     lock.notifyAll();
                 }
@@ -1698,7 +1973,58 @@ public final class VesselSuite implements AutoCloseable {
                 rethrowUnchecked(primaryError);
             }
         }
-        return simIoStopped && poolStopped && cullStopped;
+        return simIoStopped && poolStopped && cullStopped && batcherStopped;
+    }
+
+    private boolean awaitClosingLocked(long timeoutMs) {
+        if (Thread.currentThread() == closingThread) {
+            return true;
+        }
+        long targetGen = this.shutdownGeneration;
+        boolean unbounded = timeoutMs >= (Long.MAX_VALUE / 1_000_000L);
+        long startNs = unbounded ? 0L : System.nanoTime();
+        long limitNs = unbounded ? 0L : timeoutMs * 1_000_000L;
+        boolean interrupted = false;
+        try {
+            while (state == STATE_CLOSING && shutdownGeneration == targetGen) {
+                if (unbounded) {
+                    try {
+                        lock.wait();
+                    } catch (InterruptedException e) {
+                        interrupted = true;
+                    }
+                } else {
+                    long remNs = limitNs - (System.nanoTime() - startNs);
+                    if (remNs <= 0L) {
+                        return false;
+                    }
+                    long remMs = remNs / 1_000_000L;
+                    int remExtraNs = (int) (remNs - remMs * 1_000_000L);
+                    try {
+                        lock.wait(remMs, remExtraNs);
+                    } catch (InterruptedException e) {
+                        interrupted = true;
+                    }
+                }
+            }
+            return shutdownGeneration != targetGen ? this.lastShutdownResult : true;
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private Throwable recordShutdownFailure(String target, Throwable primaryError, Throwable t) {
+        if (t instanceof VirtualMachineError || t instanceof ThreadDeath) {
+            return recordOrSuppressShutdownError(primaryError, t);
+        }
+        try {
+            recordFailure("onShutdown", target, t);
+        } catch (Throwable fatal) {
+            return recordOrSuppressShutdownError(primaryError, fatal);
+        }
+        return primaryError;
     }
 
     /** Calls {@link #shutdown(long)} with {@link #DEFAULT_SHUTDOWN_TIMEOUT_MS}. */
@@ -1720,6 +2046,7 @@ public final class VesselSuite implements AutoCloseable {
      */
     public String formatStatusJson() {
         boolean init;
+        int leases;
         int ver;
         RegisteredSubsystem[] snap;
         VesselChunkIoPool pool;
@@ -1738,6 +2065,7 @@ public final class VesselSuite implements AutoCloseable {
         StartupPhaseTimer timer;
         synchronized (lock) {
             init = this.state == STATE_RUNNING;
+            leases = this.refCount;
             ver = this.mcVersion;
             snap = this.subsystemSnapshot;
             pool = this.chunkIoPool;
@@ -1798,31 +2126,61 @@ public final class VesselSuite implements AutoCloseable {
         boolean simIoCodecAttached = init && VesselSimIoBridge.chunkCodecBridge() != null;
         long simIoErrors = init ? VesselSimIoBridge.errorCount() : 0L;
         boolean drvPresent = driver != null;
-        boolean drvEnabled = drvPresent && driver.isEnabled();
-        boolean drvGlAttached = drvPresent && (terrainGlAttached || driver.gl() != null);
-        int drvActiveRegions = drvPresent ? driver.activeRegionCount() : 0;
-        int drvActiveSections = drvPresent ? driver.activeSectionCount() : 0;
-        long drvVramUsed = drvPresent ? driver.vramBytesUsed() : 0L;
-        long drvVramCap = drvPresent ? driver.vramBytesCapacity() : 0L;
-        long drvStaleUploads = drvPresent ? driver.staleUploadsRejected() : 0L;
-        long drvGrows = drvPresent ? driver.totalGrowCount() : 0L;
-        long drvCompactions = drvPresent ? driver.totalCompactionCount() : 0L;
-        int drvSharedEboId = drvPresent ? driver.sharedEboId() : 0;
-        int drvSharedEboCap = drvPresent ? driver.sharedEboQuadCapacity() : 0;
-        boolean drvSharedEboU32 = drvPresent && driver.isSharedEboU32();
-        int drvProgramId = drvPresent ? driver.builtInProgramId() : 0;
-        int drvGlslVersion = drvPresent ? driver.activeGlslVersion() : 0;
-        RenderStats drvStats = drvPresent ? driver.lastStats() : null;
-        int drvRegionsVis = drvStats != null ? drvStats.regionsVisible : 0;
-        int drvRegionsCulled = drvStats != null ? drvStats.regionsCulled : 0;
-        int drvSectionsVis = drvStats != null ? drvStats.sectionsVisible : 0;
-        int drvSectionsFrustum = drvStats != null ? drvStats.sectionsFrustumCulled : 0;
-        int drvSectionsCave = drvStats != null ? drvStats.sectionsCaveCulled : 0;
-        int drvDrawCalls = drvStats != null ? drvStats.drawCalls : 0;
-        int drvQuadsDrawn = drvStats != null ? drvStats.quadsDrawn : 0;
-        boolean drvUsedMdi = drvStats != null && drvStats.usedMdi;
-        boolean drvUsedMultiBv = drvStats != null && drvStats.usedMultiBaseVertex;
-        boolean drvUsedExtProg = drvStats != null && drvStats.usedExternalProgram;
+        boolean drvEnabled = false;
+        boolean drvGlAttached = false;
+        int drvActiveRegions = 0;
+        int drvActiveSections = 0;
+        long drvVramUsed = 0L;
+        long drvVramCap = 0L;
+        long drvStaleUploads = 0L;
+        long drvGrows = 0L;
+        long drvCompactions = 0L;
+        int drvSharedEboId = 0;
+        int drvSharedEboCap = 0;
+        boolean drvSharedEboU32 = false;
+        int drvProgramId = 0;
+        int drvGlslVersion = 0;
+        int drvRegionsVis = 0;
+        int drvRegionsCulled = 0;
+        int drvSectionsVis = 0;
+        int drvSectionsFrustum = 0;
+        int drvSectionsCave = 0;
+        int drvDrawCalls = 0;
+        int drvQuadsDrawn = 0;
+        boolean drvUsedMdi = false;
+        boolean drvUsedMultiBv = false;
+        boolean drvUsedExtProg = false;
+        if (drvPresent) {
+            synchronized (terrainDriverLock) {
+                drvEnabled = driver.isEnabled();
+                drvGlAttached = terrainGlAttached || driver.gl() != null;
+                drvActiveRegions = driver.activeRegionCount();
+                drvActiveSections = driver.activeSectionCount();
+                drvVramUsed = driver.vramBytesUsed();
+                drvVramCap = driver.vramBytesCapacity();
+                drvStaleUploads = driver.staleUploadsRejected();
+                drvGrows = driver.totalGrowCount();
+                drvCompactions = driver.totalCompactionCount();
+                drvSharedEboId = driver.sharedEboId();
+                drvSharedEboCap = driver.sharedEboQuadCapacity();
+                drvSharedEboU32 = driver.isSharedEboU32();
+                drvProgramId = driver.builtInProgramId();
+                drvGlslVersion = driver.activeGlslVersion();
+                RenderStats drvStats = driver.lastStats();
+                if (drvStats != null) {
+                    drvRegionsVis = drvStats.regionsVisible;
+                    drvRegionsCulled = drvStats.regionsCulled;
+                    drvSectionsVis = drvStats.sectionsVisible;
+                    drvSectionsFrustum = drvStats.sectionsFrustumCulled;
+                    drvSectionsCave = drvStats.sectionsCaveCulled;
+                    drvDrawCalls = drvStats.drawCalls;
+                    drvQuadsDrawn = drvStats.quadsDrawn;
+                    drvUsedMdi = drvStats.usedMdi;
+                    drvUsedMultiBv = drvStats.usedMultiBaseVertex;
+                    drvUsedExtProg = drvStats.usedExternalProgram;
+                }
+            }
+        }
         VesselMemoryInterner.StatsSnapshot memStats = memInterner != null ? memInterner.stats() : null;
         boolean memShutdown = memInterner != null && memInterner.isShutdown();
         int memStripes = memInterner != null ? memInterner.stripeCount() : 0;
@@ -1838,6 +2196,7 @@ public final class VesselSuite implements AutoCloseable {
 
         StringBuilder sb = new StringBuilder(4096);
         sb.append("{\"initialized\":").append(init)
+            .append(",\"active_leases\":").append(leases)
             .append(",\"mc_version\":").append(ver)
             .append(",\"subsystem_count\":").append(snap.length)
             .append(",\"subsystems\":[");
@@ -2066,6 +2425,7 @@ public final class VesselSuite implements AutoCloseable {
     public void resetForTest() {
         shutdown(DEFAULT_SHUTDOWN_TIMEOUT_MS);
         synchronized (lock) {
+            this.refCount = 0;
             this.mcVersion = 0;
             this.lastAppliedSystemProperties = 0;
             this.startupTimer = null;
@@ -2114,7 +2474,143 @@ public final class VesselSuite implements AutoCloseable {
                 "No BatchFlushSink attached to VesselSuite; call setImmediateBatchSink(...) before flushing"
             );
         }
-        sink.flush(renderKey, vertices, vertexCount, quadCount);
+        Thread current = Thread.currentThread();
+        synchronized (batcherFlushLock) {
+            activeBatcherFlushThreads.add(current);
+        }
+        try {
+            sink.flush(renderKey, vertices, vertexCount, quadCount);
+        } finally {
+            synchronized (batcherFlushLock) {
+                for (int i = activeBatcherFlushThreads.size() - 1; i >= 0; i--) {
+                    if (activeBatcherFlushThreads.get(i) == current) {
+                        activeBatcherFlushThreads.remove(i);
+                        break;
+                    }
+                }
+                batcherFlushLock.notifyAll();
+            }
+        }
+    }
+
+    private void enqueueDeferredBatcher(VesselImmediateBatcher batcher) {
+        synchronized (batcherFlushLock) {
+            for (int i = 0; i < deferredBatchers.size(); i++) {
+                if (deferredBatchers.get(i) == batcher) {
+                    hasDeferredBatchers = true;
+                    return;
+                }
+            }
+            deferredBatchers.add(batcher);
+            hasDeferredBatchers = true;
+        }
+    }
+
+    private boolean destroyBatcherOrDefer(
+        VesselImmediateBatcher batcher,
+        long closeStartNs,
+        long timeoutMs,
+        boolean recordBusy
+    ) {
+        if (batcher == null || batcher.isDestroyed()) {
+            return true;
+        }
+        boolean unbounded = timeoutMs >= (Long.MAX_VALUE / 1_000_000L);
+        Thread current = Thread.currentThread();
+        int postFlushRetries = 0;
+        while (true) {
+            try {
+                batcher.destroy();
+                return true;
+            } catch (IllegalStateException busy) {
+                if (timeoutMs <= 0L) {
+                    enqueueDeferredBatcher(batcher);
+                    if (recordBusy) {
+                        recordFailure("onShutdown", "VesselImmediateBatcher", busy);
+                    }
+                    return false;
+                }
+                boolean waited = false;
+                boolean interrupted = false;
+                synchronized (batcherFlushLock) {
+                    boolean selfFlushing = false;
+                    boolean otherFlushing = false;
+                    for (int i = 0; i < activeBatcherFlushThreads.size(); i++) {
+                        if (activeBatcherFlushThreads.get(i) == current) {
+                            selfFlushing = true;
+                        } else {
+                            otherFlushing = true;
+                        }
+                    }
+                    if (!selfFlushing && otherFlushing) {
+                        long rem = unbounded ? 50L : remainingTimeoutMs(closeStartNs, timeoutMs);
+                        if (rem > 0L) {
+                            try {
+                                batcherFlushLock.wait(Math.min(rem, 50L));
+                            } catch (InterruptedException e) {
+                                interrupted = true;
+                            }
+                            waited = true;
+                            postFlushRetries = 0;
+                        }
+                    } else if (!selfFlushing && !otherFlushing && postFlushRetries < 10) {
+                        postFlushRetries++;
+                        long rem = unbounded ? 1L : remainingTimeoutMs(closeStartNs, timeoutMs);
+                        if (rem > 0L) {
+                            try {
+                                batcherFlushLock.wait(1L);
+                            } catch (InterruptedException e) {
+                                interrupted = true;
+                            }
+                            waited = true;
+                        }
+                    }
+                }
+                if (interrupted) {
+                    current.interrupt();
+                }
+                if (!waited) {
+                    enqueueDeferredBatcher(batcher);
+                    if (recordBusy) {
+                        recordFailure("onShutdown", "VesselImmediateBatcher", busy);
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+
+    private boolean drainDeferredBatchers(long closeStartNs, long timeoutMs) {
+        if (!hasDeferredBatchers) {
+            return true;
+        }
+        List<VesselImmediateBatcher> pending;
+        synchronized (batcherFlushLock) {
+            if (deferredBatchers.isEmpty()) {
+                hasDeferredBatchers = false;
+                return true;
+            }
+            pending = new ArrayList<VesselImmediateBatcher>(deferredBatchers);
+            deferredBatchers.clear();
+            hasDeferredBatchers = false;
+        }
+        boolean allDestroyed = true;
+        Throwable fatal = null;
+        for (int i = 0; i < pending.size(); i++) {
+            VesselImmediateBatcher batcher = pending.get(i);
+            try {
+                if (!destroyBatcherOrDefer(batcher, closeStartNs, timeoutMs, false)) {
+                    allDestroyed = false;
+                }
+            } catch (Throwable t) {
+                allDestroyed = false;
+                fatal = recordShutdownFailure("VesselImmediateBatcher", fatal, t);
+            }
+        }
+        if (fatal != null) {
+            rethrowUnchecked(fatal);
+        }
+        return allDestroyed;
     }
 
     private static Throwable recordOrSuppressShutdownError(Throwable primary, Throwable next) {

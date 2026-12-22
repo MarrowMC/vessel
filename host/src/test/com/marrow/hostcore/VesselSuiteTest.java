@@ -16,6 +16,7 @@ import com.marrow.hostcore.VesselMmdl2Exporter.ModelExportSource;
 import com.marrow.hostcore.VesselMmdl2Exporter.StateSpec;
 import com.marrow.hostcore.VesselSuite.BlockEntityPosReader;
 import com.marrow.hostcore.VesselSuite.EntityAabbReader;
+import com.marrow.hostcore.VesselSuite.Lease;
 import com.marrow.hostcore.VesselSuite.LifecycleListener;
 import com.marrow.hostcore.VesselSuite.LightmapKeyProvider;
 import java.nio.ByteBuffer;
@@ -70,6 +71,12 @@ public final class VesselSuiteTest {
             testChunkRenderDriverLifecycleAndFaultIsolation();
             testRenderGateAdapterLifecycleAndDelegation();
             testMmdl2MemoryInternerAndImmediateBatcherLifecycle();
+            testLeaseAcquireReleaseAndDoubleRelease();
+            testLeaseClosingBlocksConcurrentAcquireAndRejectsReentrant();
+            testLeaseFailedInitializeRollsBackRefCountAndResources();
+            testLeaseLegacyInteropStaleGenerationAndConcurrency();
+            testTerrainGlSwapGuardAndConcurrentStatusJson();
+            testShutdownFinallyHooksAndDeferredBatcherDestroy();
             testConstructorAndArgumentValidation();
         } finally {
             MarrowBridge.errorSink = savedSink;
@@ -1390,6 +1397,7 @@ public final class VesselSuiteTest {
         int totalCalls;
         int uniformLocationQueries;
         boolean throwOnDeleteBuffersOnce;
+        volatile Runnable onDeleteBuffers;
         int currentProgram;
         int boundVao;
         int boundArrayBuffer;
@@ -1413,6 +1421,10 @@ public final class VesselSuiteTest {
         @Override
         public void deleteBuffers(int buffer) {
             totalCalls++;
+            Runnable hook = onDeleteBuffers;
+            if (hook != null) {
+                hook.run();
+            }
             if (throwOnDeleteBuffersOnce) {
                 throwOnDeleteBuffersOnce = false;
                 buffers.remove(Integer.valueOf(buffer));
@@ -1950,6 +1962,729 @@ public final class VesselSuiteTest {
             check(!suite.hasMmdl2Export(), "MMD2 export cleared on shutdown");
             checkEq(0L, suite.errorCount(), "0 errors in mmdl2/interner/batcher lifecycle");
             check(quadA[0] == 0x11223344 && quadC[0] == 0x55667788, "strong refs retained during test");
+        } finally {
+            suite.resetForTest();
+        }
+    }
+
+    private static void testLeaseAcquireReleaseAndDoubleRelease() throws Exception {
+        resetGlobals();
+        String prefix = TEST_THREAD_PREFIX + "lease-basic-";
+        final VesselSuite suite = new VesselSuite(1, prefix);
+        final AtomicInteger shutdowns = new AtomicInteger();
+        try {
+            checkEq(0, suite.activeLeaseCount(), "activeLeaseCount starts at 0");
+            Map<String, Object> pre = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            checkEq(Long.valueOf(0L), pre.get("active_leases"), "pre-acquire JSON active_leases=0");
+
+            final Lease leaseA = suite.acquire(HostAbi.MC_1_21_1, true);
+            check(leaseA != null, "leaseA non-null");
+            check(leaseA.didInitialize(), "leaseA initialized suite");
+            check(!leaseA.isReleased(), "leaseA initially unreleased");
+            check(suite.isInitialized(), "suite initialized after leaseA");
+            checkEq(1, suite.activeLeaseCount(), "activeLeaseCount=1 after leaseA");
+            checkEq(1, countLiveThreads(prefix), "1 eager IO worker started for leaseA");
+            check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_BALANCED), "enable hooks for lease test");
+            check(VesselPatchHooks.ENABLED, "VesselPatchHooks enabled after leaseA");
+            VesselPatchHooks.FramePacer pacerA = VesselPatchHooks.framePacer();
+            check(pacerA != null, "VesselPatchHooks framePacer registered");
+            suite.registerSubsystem("lease-probe", new LifecycleListener() {
+                @Override
+                public void onShutdown() {
+                    shutdowns.incrementAndGet();
+                }
+            });
+
+            final Lease leaseB = suite.acquire(HostAbi.MC_26_1_2, false);
+            check(leaseB != null && leaseB != leaseA, "leaseB is a distinct lease");
+            check(!leaseB.didInitialize(), "leaseB attached to already-running suite");
+            check(!leaseB.isReleased(), "leaseB initially unreleased");
+            checkEq(2, suite.activeLeaseCount(), "activeLeaseCount=2 after leaseB");
+            checkEq(HostAbi.MC_1_21_1, suite.mcVersion(), "mcVersion unchanged on second acquire");
+            Map<String, Object> two = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            checkEq(Boolean.TRUE, two.get("initialized"), "JSON initialized=true with 2 leases");
+            checkEq(Long.valueOf(2L), two.get("active_leases"), "JSON active_leases=2");
+
+            expectThrows(IllegalArgumentException.class, "negative lease release timeout rejected", new Runnable() {
+                @Override
+                public void run() {
+                    leaseB.release(-1L);
+                }
+            });
+            check(!leaseB.isReleased(), "negative release timeout did not mark leaseB released");
+            checkEq(2, suite.activeLeaseCount(), "negative release timeout kept activeLeaseCount=2");
+
+            // Releasing B keeps A's suite, hooks, and subsystems alive.
+            check(leaseB.release(TIMEOUT_MS), "release leaseB returned true");
+            check(leaseB.isReleased(), "leaseB marked released");
+            check(!leaseA.isReleased(), "leaseA still unreleased");
+            check(suite.isInitialized(), "suite stays initialized while leaseA is held");
+            checkEq(1, suite.activeLeaseCount(), "activeLeaseCount=1 after releasing leaseB");
+            checkEq(0, shutdowns.get(), "releasing leaseB did not run onShutdown");
+            check(VesselPatchHooks.ENABLED, "VesselPatchHooks stays enabled while leaseA is held");
+            check(VesselPatchHooks.framePacer() == pacerA, "VesselPatchHooks framePacer stays intact");
+            Map<String, Object> one = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            checkEq(Long.valueOf(1L), one.get("active_leases"), "JSON active_leases=1");
+
+            // Double-releasing and closing B are strict no-ops.
+            check(leaseB.release(TIMEOUT_MS), "double-release leaseB returned true");
+            check(leaseB.release(), "no-arg triple-release leaseB returned true");
+            leaseB.close();
+            check(suite.isInitialized(), "suite stays initialized after double-releasing leaseB");
+            checkEq(1, suite.activeLeaseCount(), "activeLeaseCount stays 1 after double-releasing leaseB");
+            checkEq(0, shutdowns.get(), "double-releasing leaseB did not run onShutdown");
+
+            // Releasing A shuts down cleanly.
+            check(leaseA.release(TIMEOUT_MS), "release leaseA returned true");
+            check(leaseA.isReleased(), "leaseA marked released");
+            check(!suite.isInitialized(), "suite stopped after releasing final leaseA");
+            checkEq(0, suite.activeLeaseCount(), "activeLeaseCount=0 after releasing leaseA");
+            checkEq(1, shutdowns.get(), "onShutdown ran once after releasing leaseA");
+            check(!VesselPatchHooks.ENABLED, "VesselPatchHooks disabled after final release");
+            check(VesselPatchHooks.framePacer() == null, "VesselPatchHooks framePacer cleared");
+            checkEq(0, countLiveThreads(prefix), "0 leaked IO workers after final release");
+            Map<String, Object> post = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            checkEq(Boolean.FALSE, post.get("initialized"), "JSON initialized=false after final release");
+            checkEq(Long.valueOf(0L), post.get("active_leases"), "JSON active_leases=0 after final release");
+        } finally {
+            suite.resetForTest();
+        }
+    }
+
+    private static void testLeaseClosingBlocksConcurrentAcquireAndRejectsReentrant() throws Exception {
+        resetGlobals();
+        final VesselSuite suite = newTestSuite(1, "lease-closing");
+        final CountDownLatch enteredShutdown = new CountDownLatch(1);
+        final CountDownLatch releaseShutdown = new CountDownLatch(1);
+        final AtomicBoolean reentrantAcquireRejected = new AtomicBoolean(false);
+        final AtomicInteger reentrantRefCountAfterReject = new AtomicInteger(-1);
+        final AtomicBoolean reentrantReleaseReturnedTrue = new AtomicBoolean(false);
+        final AtomicBoolean releaseAResult = new AtomicBoolean(false);
+        final AtomicReference<Lease> leaseCRef = new AtomicReference<Lease>();
+        final AtomicReference<Throwable> acquireCError = new AtomicReference<Throwable>();
+        final AtomicBoolean acquireCFinished = new AtomicBoolean(false);
+        try {
+            final Lease leaseA = suite.acquire(HostAbi.MC_1_21_1, false);
+            final VesselPatchHooks.FramePacer pacerA = VesselPatchHooks.framePacer();
+            final VesselRuntime.RenderGateAdapter gateA = suite.renderGateAdapter();
+            check(pacerA != null && gateA != null, "leaseA hooks registered");
+
+            suite.registerSubsystem("closing-lease-gate", new LifecycleListener() {
+                @Override
+                public void onShutdown() {
+                    enteredShutdown.countDown();
+                    try {
+                        suite.acquire(HostAbi.MC_26_1_2, false);
+                    } catch (IllegalStateException expected) {
+                        reentrantAcquireRejected.set(true);
+                    }
+                    reentrantRefCountAfterReject.set(suite.activeLeaseCount());
+                    reentrantReleaseReturnedTrue.set(leaseA.release(TIMEOUT_MS));
+                    try {
+                        releaseShutdown.await(5L, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            });
+
+            Thread releaseThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    releaseAResult.set(leaseA.release(TIMEOUT_MS));
+                }
+            }, "vessel-suite-lease-rel-a");
+            releaseThread.start();
+            check(enteredShutdown.await(3L, TimeUnit.SECONDS), "leaseA release entered onShutdown");
+            check(!suite.isInitialized(), "suite not initialized while closing");
+            checkEq(0, suite.activeLeaseCount(), "activeLeaseCount=0 while closing");
+
+            Thread acquireThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        leaseCRef.set(suite.acquire(HostAbi.MC_26_1_2, false));
+                    } catch (Throwable t) {
+                        acquireCError.set(t);
+                    } finally {
+                        acquireCFinished.set(true);
+                    }
+                }
+            }, "vessel-suite-lease-acq-c");
+            acquireThread.start();
+
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2L);
+            while (acquireThread.getState() != Thread.State.WAITING && System.nanoTime() < deadline) {
+                Thread.yield();
+            }
+            check(acquireThread.getState() == Thread.State.WAITING, "concurrent acquire C waits during STATE_CLOSING");
+            check(!acquireCFinished.get(), "concurrent acquire C did not complete while closing");
+            check(VesselPatchHooks.framePacer() == pacerA, "pacerA untouched while C waits");
+
+            releaseShutdown.countDown();
+            releaseThread.join(3_000L);
+            acquireThread.join(3_000L);
+            check(!releaseThread.isAlive(), "release A thread exited");
+            check(!acquireThread.isAlive(), "acquire C thread exited");
+            check(acquireCError.get() == null, "acquire C threw no error: " + acquireCError.get());
+            check(reentrantAcquireRejected.get(), "reentrant acquire on closingThread threw IllegalStateException");
+            checkEq(0, reentrantRefCountAfterReject.get(), "reentrant acquire left activeLeaseCount=0");
+            check(reentrantReleaseReturnedTrue.get(), "reentrant leaseA.release returned true");
+            check(releaseAResult.get(), "leaseA.release returned true");
+
+            Lease leaseC = leaseCRef.get();
+            check(leaseC != null && leaseC.didInitialize() && !leaseC.isReleased(), "leaseC freshly initialized");
+            check(suite.isInitialized(), "suite running with leaseC");
+            checkEq(1, suite.activeLeaseCount(), "activeLeaseCount=1 for leaseC");
+            checkEq(HostAbi.MC_26_1_2, suite.mcVersion(), "mcVersion updated to 26.1.2 for leaseC");
+            check(VesselPatchHooks.framePacer() != null && VesselPatchHooks.framePacer() != pacerA, "fresh framePacer for leaseC");
+            check(suite.renderGateAdapter() != null && suite.renderGateAdapter() != gateA, "fresh renderGateAdapter for leaseC");
+
+            check(leaseC.release(TIMEOUT_MS), "release leaseC returned true");
+            check(!suite.isInitialized(), "suite stopped after leaseC release");
+            checkEq(0, suite.activeLeaseCount(), "activeLeaseCount=0 after leaseC release");
+        } finally {
+            releaseShutdown.countDown();
+            suite.resetForTest();
+        }
+    }
+
+    private static void testLeaseFailedInitializeRollsBackRefCountAndResources() throws Exception {
+        resetGlobals();
+        final String prefix = TEST_THREAD_PREFIX + "lease-fail-";
+        final AtomicInteger failOnCall = new AtomicInteger(1);
+        final AtomicInteger clockCalls = new AtomicInteger(0);
+        LongSupplier flakyClock = new LongSupplier() {
+            @Override
+            public long getAsLong() {
+                int call = clockCalls.incrementAndGet();
+                if (call == failOnCall.get()) {
+                    throw new IllegalStateException("synthetic-clock-fail-" + call);
+                }
+                return call * 1_000L;
+            }
+        };
+        final VesselSuite suite = new VesselSuite(1, prefix, flakyClock);
+        try {
+            // 1. Fail on clock call 1 (before hooks/pool allocation).
+            expectThrows(IllegalStateException.class, "acquire propagates early clock failure", new Runnable() {
+                @Override
+                public void run() {
+                    suite.acquire(HostAbi.MC_1_21_1, true);
+                }
+            });
+            check(!suite.isInitialized(), "suite stopped after early acquire failure");
+            checkEq(0, suite.activeLeaseCount(), "activeLeaseCount=0 after early acquire failure");
+            checkEq(0, countLiveThreads(prefix), "0 leaked IO workers after early acquire failure");
+
+            // 2. Fail on clock call 3 (inside initScope.close(), after pool and hooks were created).
+            clockCalls.set(0);
+            failOnCall.set(3);
+            expectThrows(IllegalStateException.class, "acquire propagates initScope.close clock failure", new Runnable() {
+                @Override
+                public void run() {
+                    suite.acquire(HostAbi.MC_1_21_1, true);
+                }
+            });
+            check(!suite.isInitialized(), "suite stopped after late acquire failure");
+            checkEq(0, suite.activeLeaseCount(), "activeLeaseCount=0 after late acquire failure");
+            check(VesselPatchHooks.framePacer() == null, "framePacer rolled back after late acquire failure");
+            check(VesselPatchHooks.renderFactorCache() == null, "renderFactorCache rolled back after late acquire failure");
+            check(VesselPatchHooks.quadInterner() == null, "quadInterner rolled back after late acquire failure");
+            checkEq(0, countLiveThreads(prefix), "0 leaked IO workers after late acquire failure");
+            Map<String, Object> failJson = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            checkEq(Boolean.FALSE, failJson.get("initialized"), "JSON initialized=false after failed acquire");
+            checkEq(Long.valueOf(0L), failJson.get("active_leases"), "JSON active_leases=0 after failed acquire");
+
+            // 3. Fail with VirtualMachineError in post-lock initial listener notifyConfigChanged.
+            clockCalls.set(0);
+            failOnCall.set(-1);
+            final AtomicBoolean throwVme = new AtomicBoolean(true);
+            suite.registerSubsystem("vme-cfg", new LifecycleListener() {
+                @Override
+                public void onConfigChanged(
+                    String key, String value, boolean benchmarkMode, boolean mdiTerrain, boolean serverAccel
+                ) {
+                    if (throwVme.compareAndSet(true, false)) {
+                        throw new StackOverflowError("synthetic-init-cfg-vme");
+                    }
+                }
+            });
+            expectThrows(StackOverflowError.class, "acquire propagates VME from initial onConfigChanged", new Runnable() {
+                @Override
+                public void run() {
+                    suite.acquire(HostAbi.MC_1_21_1, true);
+                }
+            });
+            check(!suite.isInitialized(), "suite rolled back to stopped after initial onConfigChanged VME");
+            checkEq(0, suite.activeLeaseCount(), "activeLeaseCount=0 after initial onConfigChanged VME");
+            checkEq(0, countLiveThreads(prefix), "0 leaked IO workers after initial onConfigChanged VME");
+
+            // 4. Subsequent acquire succeeds once failures clear.
+            Lease recovered = suite.acquire(HostAbi.MC_1_21_1, true);
+            check(recovered.didInitialize(), "recovered acquire initialized suite");
+            check(suite.isInitialized(), "suite running after recovery");
+            checkEq(1, suite.activeLeaseCount(), "activeLeaseCount=1 after recovery");
+            recovered.close();
+            check(!suite.isInitialized() && suite.activeLeaseCount() == 0, "recovered lease closed cleanly");
+        } finally {
+            suite.resetForTest();
+        }
+    }
+
+    private static void testLeaseLegacyInteropStaleGenerationAndConcurrency() throws Exception {
+        resetGlobals();
+        final String prefix = TEST_THREAD_PREFIX + "lease-interop-";
+        final VesselSuite suite = new VesselSuite(2, prefix);
+        try {
+            // Legacy initialize sets refCount=1; repeated initialize keeps max(refCount, 1).
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "legacy initialize returned true");
+            checkEq(1, suite.activeLeaseCount(), "legacy initialize sets activeLeaseCount=1");
+            check(!suite.initialize(HostAbi.MC_1_21_1, false), "second legacy initialize returned false");
+            checkEq(1, suite.activeLeaseCount(), "second legacy initialize keeps activeLeaseCount=1");
+
+            Lease lease = suite.acquire(HostAbi.MC_1_21_1, false);
+            check(!lease.didInitialize(), "acquire on legacy-initialized suite attached");
+            checkEq(2, suite.activeLeaseCount(), "activeLeaseCount=2 with legacy + lease");
+            check(!suite.initialize(HostAbi.MC_1_21_1, false), "legacy initialize with 2 leases keeps count");
+            checkEq(2, suite.activeLeaseCount(), "activeLeaseCount stays 2");
+
+            // Releasing the lease preserves the legacy holder.
+            check(lease.release(TIMEOUT_MS), "release attached lease returned true");
+            check(suite.isInitialized(), "legacy holder keeps suite alive");
+            checkEq(1, suite.activeLeaseCount(), "activeLeaseCount=1 for legacy holder");
+
+            // Legacy shutdown forces refCount=0 and tears down.
+            check(suite.shutdown(TIMEOUT_MS), "legacy shutdown returned true");
+            check(!suite.isInitialized(), "suite stopped after legacy shutdown");
+            checkEq(0, suite.activeLeaseCount(), "activeLeaseCount=0 after legacy shutdown");
+
+            // Stale lease from generation 0 must not kill generation 1.
+            Lease gen0 = suite.acquire(HostAbi.MC_1_21_1, false);
+            checkEq(1, suite.activeLeaseCount(), "gen0 activeLeaseCount=1");
+            check(suite.shutdown(TIMEOUT_MS), "forced shutdown ended gen0");
+            checkEq(0, suite.activeLeaseCount(), "activeLeaseCount=0 after forced shutdown");
+            Lease gen1 = suite.acquire(HostAbi.MC_26_1_2, false);
+            check(gen1.didInitialize(), "gen1 initialized fresh lifecycle");
+            checkEq(1, suite.activeLeaseCount(), "gen1 activeLeaseCount=1");
+            check(gen0.release(TIMEOUT_MS), "stale gen0 release returned true");
+            check(gen0.isReleased(), "stale gen0 marked released");
+            check(suite.isInitialized(), "stale gen0 release preserved gen1");
+            checkEq(1, suite.activeLeaseCount(), "stale gen0 release kept gen1 activeLeaseCount=1");
+            check(gen1.release(TIMEOUT_MS), "gen1 release returned true");
+            checkEq(0, suite.activeLeaseCount(), "activeLeaseCount=0 after gen1 release");
+
+            // Same-generation lease release waits on in-flight STATE_CLOSING from forced shutdown.
+            final CountDownLatch inClose = new CountDownLatch(1);
+            final CountDownLatch exitClose = new CountDownLatch(1);
+            final Lease gen2 = suite.acquire(HostAbi.MC_1_21_1, false);
+            suite.registerSubsystem("gen2-gate", new LifecycleListener() {
+                @Override
+                public void onShutdown() {
+                    inClose.countDown();
+                    try {
+                        exitClose.await(5L, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            });
+            Thread forcedShut = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    suite.shutdown(TIMEOUT_MS);
+                }
+            }, "vessel-suite-gen2-shut");
+            forcedShut.start();
+            check(inClose.await(3L, TimeUnit.SECONDS), "forced shutdown entered onShutdown");
+            final AtomicBoolean gen2RelDone = new AtomicBoolean(false);
+            final AtomicBoolean gen2RelOk = new AtomicBoolean(false);
+            Thread gen2RelThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    gen2RelOk.set(gen2.release(TIMEOUT_MS));
+                    gen2RelDone.set(true);
+                }
+            }, "vessel-suite-gen2-rel");
+            gen2RelThread.start();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2L);
+            while (gen2RelThread.getState() != Thread.State.TIMED_WAITING && System.nanoTime() < deadline) {
+                Thread.yield();
+            }
+            check(gen2RelThread.getState() == Thread.State.TIMED_WAITING, "same-gen lease release waits while closing");
+            check(!gen2RelDone.get(), "same-gen lease release does not return before shutdown completes");
+            exitClose.countDown();
+            forcedShut.join(3_000L);
+            gen2RelThread.join(3_000L);
+            check(gen2RelDone.get() && gen2RelOk.get(), "same-gen lease release completed with true");
+            checkEq(0, suite.activeLeaseCount(), "activeLeaseCount=0 after gen2 close");
+
+            // 8-thread concurrent acquire and double-release race.
+            int threads = 8;
+            final CountDownLatch ready = new CountDownLatch(threads);
+            final CountDownLatch go = new CountDownLatch(1);
+            final CountDownLatch allAcquired = new CountDownLatch(threads);
+            final CountDownLatch goRelease = new CountDownLatch(1);
+            final CountDownLatch allReleased = new CountDownLatch(threads);
+            final AtomicInteger initCount = new AtomicInteger();
+            final AtomicReference<Throwable> workerErr = new AtomicReference<Throwable>();
+            for (int i = 0; i < threads; i++) {
+                Thread t = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        ready.countDown();
+                        try {
+                            go.await(5L, TimeUnit.SECONDS);
+                            Lease l = suite.acquire(HostAbi.MC_1_21_1, true);
+                            if (l.didInitialize()) {
+                                initCount.incrementAndGet();
+                            }
+                            allAcquired.countDown();
+                            goRelease.await(5L, TimeUnit.SECONDS);
+                            l.release(TIMEOUT_MS);
+                            l.release(TIMEOUT_MS);
+                        } catch (Throwable t1) {
+                            workerErr.compareAndSet(null, t1);
+                        } finally {
+                            allReleased.countDown();
+                        }
+                    }
+                }, "vessel-suite-lease-conc-" + i);
+                t.start();
+            }
+            check(ready.await(5L, TimeUnit.SECONDS), "concurrent lease threads ready");
+            go.countDown();
+            check(allAcquired.await(5L, TimeUnit.SECONDS), "all 8 threads acquired leases");
+            checkEq(1, initCount.get(), "exactly 1 thread initialized suite");
+            checkEq(threads, suite.activeLeaseCount(), "activeLeaseCount=8 while all held");
+            goRelease.countDown();
+            check(allReleased.await(5L, TimeUnit.SECONDS), "all 8 threads released leases");
+            check(workerErr.get() == null, "concurrent lease race threw no error: " + workerErr.get());
+            check(!suite.isInitialized(), "suite stopped after all 8 leases released");
+            checkEq(0, suite.activeLeaseCount(), "activeLeaseCount=0 after all 8 leases released");
+            checkEq(0, countLiveThreads(prefix), "0 leaked IO workers after concurrent lease race");
+        } finally {
+            suite.resetForTest();
+        }
+    }
+
+    private static void testTerrainGlSwapGuardAndConcurrentStatusJson() throws Exception {
+        resetGlobals();
+        final VesselSuite suite = newTestSuite(1, "terrain-guard");
+        try {
+            final StubTerrainGl glA = new StubTerrainGl();
+            final StubTerrainGl glB = new StubTerrainGl();
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for terrain swap guard");
+            VesselChunkRenderDriver driver = suite.chunkRenderDriver();
+            suite.setTerrainGl(glA);
+            // Replacing before any GL handles are allocated is allowed.
+            suite.setTerrainGl(glB);
+            check(suite.terrainGl() == glB && driver.gl() == glB, "swap allowed with 0 live handles");
+            suite.setTerrainGl(glA);
+
+            uploadSingleQuadSection(driver, 0, 0, 0, 0, 1L);
+            check(!glA.buffers.isEmpty() && !glA.vaos.isEmpty(), "glA owns uploaded handles");
+
+            // Re-attaching the exact same instance is allowed.
+            suite.setTerrainGl(glA);
+            check(suite.terrainGl() == glA, "re-attaching same glA succeeded");
+
+            // Replacing A with B while live handles exist must throw without calling B.
+            int bCallsBefore = glB.totalCalls;
+            expectThrows(IllegalStateException.class, "setTerrainGl(B) rejected while glA holds live handles", new Runnable() {
+                @Override
+                public void run() {
+                    suite.setTerrainGl(glB);
+                }
+            });
+            check(suite.terrainGl() == glA && driver.gl() == glA, "glA remained attached after rejected swap");
+            checkEq(bCallsBefore, glB.totalCalls, "glB touched zero times on rejected swap");
+
+            // Even after unloading the dimension, sharedEboId remains live until destroy(A).
+            suite.onWorldUnload(0);
+            check(driver.sharedEboId() != 0, "sharedEboId stays live after onWorldUnload");
+            expectThrows(IllegalStateException.class, "setTerrainGl(B) rejected while sharedEboId is live", new Runnable() {
+                @Override
+                public void run() {
+                    suite.setTerrainGl(glB);
+                }
+            });
+
+            // Destroying on owning context A clears live handles and permits swapping to B.
+            driver.destroy(glA);
+            check(glA.buffers.isEmpty() && glA.vaos.isEmpty(), "glA handles destroyed on owning context");
+            suite.setTerrainGl(glB);
+            check(suite.terrainGl() == glB && driver.gl() == glB, "swap to glB allowed after destroy(glA)");
+
+            // Explicit detach to null permits immediate rebind without throwing.
+            uploadSingleQuadSection(driver, 0, 0, 0, 0, 2L);
+            expectThrows(IllegalStateException.class, "setTerrainGl(A) rejected while glB holds live handles", new Runnable() {
+                @Override
+                public void run() {
+                    suite.setTerrainGl(glA);
+                }
+            });
+            suite.setTerrainGl(null);
+            check(suite.terrainGl() == null && driver.gl() == null, "explicit detach to null cleared gl");
+            suite.setTerrainGl(glA);
+            check(suite.terrainGl() == glA && driver.gl() == glA, "direct rebind to glA allowed after detach to null");
+            // Clean up glB's allocated handles on glB before proceeding.
+            int aCallsBefore = glA.totalCalls;
+            driver.destroy(glB);
+            check(glB.buffers.isEmpty() && glB.vaos.isEmpty(), "glB handles destroyed cleanly");
+            checkEq(aCallsBefore, glA.totalCalls, "destroy(glB) touched glA zero times");
+
+            // Deterministic check: formatStatusJson() blocks behind in-flight onWorldUnload() instead of NPEing.
+            for (int d = 0; d < 4; d++) {
+                uploadSingleQuadSection(driver, d, 0, 0, 0, 10L + d);
+            }
+            final CountDownLatch inUnloadDelete = new CountDownLatch(1);
+            final CountDownLatch exitUnloadDelete = new CountDownLatch(1);
+            glA.onDeleteBuffers = new Runnable() {
+                @Override
+                public void run() {
+                    if (inUnloadDelete.getCount() > 0L) {
+                        inUnloadDelete.countDown();
+                        try {
+                            exitUnloadDelete.await(5L, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            };
+            Thread unloader = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    suite.onWorldUnload(0);
+                }
+            }, "vessel-suite-world-unload");
+            unloader.start();
+            check(inUnloadDelete.await(3L, TimeUnit.SECONDS), "onWorldUnload entered deleteBuffers");
+
+            final AtomicReference<String> blockedJson = new AtomicReference<String>();
+            final AtomicReference<Throwable> blockedJsonErr = new AtomicReference<Throwable>();
+            final AtomicBoolean blockedJsonDone = new AtomicBoolean(false);
+            Thread blockedReader = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        blockedJson.set(suite.formatStatusJson());
+                    } catch (Throwable t) {
+                        blockedJsonErr.set(t);
+                    } finally {
+                        blockedJsonDone.set(true);
+                    }
+                }
+            }, "vessel-suite-json-blocked");
+            blockedReader.start();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2L);
+            while (blockedReader.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                Thread.yield();
+            }
+            check(blockedReader.getState() == Thread.State.BLOCKED, "formatStatusJson waits for in-flight onWorldUnload");
+            check(!blockedJsonDone.get(), "formatStatusJson did not read driver mid-unload");
+            exitUnloadDelete.countDown();
+            unloader.join(3_000L);
+            blockedReader.join(3_000L);
+            glA.onDeleteBuffers = null;
+            check(blockedJsonErr.get() == null, "blocked formatStatusJson threw no error: " + blockedJsonErr.get());
+            Map<String, Object> afterUnload0 = asObject(StrictJsonParser.parse(blockedJson.get()));
+            Map<String, Object> td0 = asObject(afterUnload0.get("terrain_driver"));
+            checkEq(Long.valueOf(3L), td0.get("active_regions"), "formatStatusJson observed consistent 3 active_regions");
+
+            // Concurrent formatStatusJson() vs unloading remaining dimensions and resource reloads.
+            final AtomicBoolean stop = new AtomicBoolean(false);
+            final AtomicReference<Throwable> jsonErr = new AtomicReference<Throwable>();
+            final AtomicInteger jsonOk = new AtomicInteger();
+            Thread reader = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    while (!stop.get()) {
+                        try {
+                            String raw = suite.formatStatusJson();
+                            Map<String, Object> root = asObject(StrictJsonParser.parse(raw));
+                            Map<String, Object> td = asObject(root.get("terrain_driver"));
+                            if (((Long) td.get("active_regions")).longValue() < 0L) {
+                                throw new AssertionError("negative active_regions");
+                            }
+                            jsonOk.incrementAndGet();
+                        } catch (Throwable t) {
+                            jsonErr.compareAndSet(null, t);
+                            stop.set(true);
+                        }
+                    }
+                }
+            }, "vessel-suite-json-reader");
+            reader.start();
+            try {
+                for (int d = 1; d < 4 && !stop.get(); d++) {
+                    suite.onWorldUnload(d);
+                    suite.onResourceReload();
+                }
+                for (int i = 0; i < 40 && !stop.get(); i++) {
+                    suite.onResourceReload();
+                    suite.onChunkUnload(0, i, i);
+                }
+            } finally {
+                stop.set(true);
+                reader.join(3_000L);
+            }
+            check(jsonErr.get() == null, "concurrent formatStatusJson threw no error: " + jsonErr.get());
+            check(jsonOk.get() > 0, "concurrent formatStatusJson completed reads");
+            check(suite.shutdown(TIMEOUT_MS), "shutdown after terrain swap/json test ok");
+
+            // Verify chunkRenderDriver() and immediateBatcher() never return null while running or throw during shutdown/reinit.
+            final AtomicBoolean raceStop = new AtomicBoolean(false);
+            final AtomicReference<Throwable> raceErr = new AtomicReference<Throwable>();
+            Thread getterThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    while (!raceStop.get()) {
+                        try {
+                            suite.chunkRenderDriver();
+                            suite.immediateBatcher();
+                        } catch (Throwable t) {
+                            raceErr.compareAndSet(null, t);
+                            raceStop.set(true);
+                        }
+                    }
+                }
+            }, "vessel-suite-lazy-getter-race");
+            getterThread.start();
+            try {
+                for (int i = 0; i < 30 && !raceStop.get(); i++) {
+                    suite.initialize(HostAbi.MC_1_21_1, false);
+                    suite.chunkRenderDriver();
+                    suite.immediateBatcher();
+                    suite.shutdown(TIMEOUT_MS);
+                }
+            } finally {
+                raceStop.set(true);
+                getterThread.join(3_000L);
+            }
+            check(raceErr.get() == null, "lazy getter shutdown/reinit race threw no error: " + raceErr.get());
+        } finally {
+            suite.resetForTest();
+        }
+    }
+
+    private static void testShutdownFinallyHooksAndDeferredBatcherDestroy() throws Exception {
+        resetGlobals();
+        final VesselSuite suite = newTestSuite(1, "shut-finally");
+        try {
+            // 1. VesselPatchHooks.onShutdown() still runs when a listener throws VirtualMachineError.
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for VME hook test");
+            check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_BALANCED), "enable hooks before VME");
+            check(VesselPatchHooks.ENABLED && VesselPatchHooks.framePacer() != null, "hooks active before VME");
+            suite.registerSubsystem("vme-hook-boom", new LifecycleListener() {
+                @Override
+                public void onShutdown() {
+                    throw new StackOverflowError("synthetic-hook-vme");
+                }
+            });
+            expectThrows(StackOverflowError.class, "shutdown propagates listener VME", new Runnable() {
+                @Override
+                public void run() {
+                    suite.shutdown(TIMEOUT_MS);
+                }
+            });
+            check(!suite.isInitialized(), "suite stopped after listener VME");
+            checkEq(0, suite.activeLeaseCount(), "activeLeaseCount=0 after listener VME");
+            check(!VesselPatchHooks.ENABLED, "VesselPatchHooks disabled in finally despite listener VME");
+            check(VesselPatchHooks.framePacer() == null, "framePacer cleared in finally despite listener VME");
+            check(VesselPatchHooks.renderFactorCache() == null, "renderFactorCache cleared in finally despite listener VME");
+            check(VesselPatchHooks.quadInterner() == null, "quadInterner cleared in finally despite listener VME");
+
+            // 2. Reentrant shutdown inside BatchFlushSink.flush defers batcher.destroy() instead of leaking it.
+            suite.resetErrorsForTest();
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for deferred batcher test");
+            final VesselImmediateBatcher batcher = suite.immediateBatcher();
+            final AtomicBoolean reentrantShutResult = new AtomicBoolean(true);
+            final AtomicBoolean batcherDestroyedMidFlush = new AtomicBoolean(true);
+            suite.setImmediateBatchSink(new BatchFlushSink() {
+                @Override
+                public void flush(long renderKey, ByteBuffer vertices, int vertexCount, int quadCount) {
+                    reentrantShutResult.set(suite.shutdown(TIMEOUT_MS));
+                    batcherDestroyedMidFlush.set(batcher.isDestroyed());
+                }
+            });
+            long key = RenderKey.pack(1, 1, 0, false, 0, 0);
+            byte[] quad = new byte[64];
+            batcher.begin(key);
+            batcher.emitQuad(quad, 0, quad.length);
+            batcher.end();
+            checkEq(1, batcher.flushAll(), "flushAll dispatched 1 batch");
+            check(!reentrantShutResult.get(), "reentrant shutdown returns false while batcher destroy is deferred");
+            check(!batcherDestroyedMidFlush.get(), "batcher cannot be destroyed mid-flush");
+            check(!suite.isInitialized(), "suite stopped despite deferred batcher");
+            check(suite.errorCount() >= 1L, "deferred batcher IllegalStateException recorded");
+            // Next shutdown (or lifecycle boundary) drains and destroys the deferred batcher.
+            check(suite.shutdown(TIMEOUT_MS), "follow-up shutdown drains deferred batcher");
+            check(batcher.isDestroyed(), "deferred batcher destroyed after flush unwound");
+
+            // 3. Cross-thread shutdown waits for active flush and destroys batcher cleanly.
+            suite.resetErrorsForTest();
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for cross-thread batcher test");
+            final VesselImmediateBatcher batcher2 = suite.immediateBatcher();
+            final CountDownLatch inFlush = new CountDownLatch(1);
+            final CountDownLatch exitFlush = new CountDownLatch(1);
+            suite.setImmediateBatchSink(new BatchFlushSink() {
+                @Override
+                public void flush(long renderKey, ByteBuffer vertices, int vertexCount, int quadCount) {
+                    inFlush.countDown();
+                    try {
+                        exitFlush.await(5L, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            });
+            batcher2.begin(key);
+            batcher2.emitQuad(quad, 0, quad.length);
+            batcher2.end();
+            Thread flusher = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    batcher2.flushAll();
+                }
+            }, "vessel-suite-batch-flush");
+            flusher.start();
+            check(inFlush.await(3L, TimeUnit.SECONDS), "flusher entered sink.flush");
+            final AtomicBoolean crossShutOk = new AtomicBoolean(false);
+            Thread closer = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    crossShutOk.set(suite.shutdown(TIMEOUT_MS));
+                }
+            }, "vessel-suite-batch-close");
+            closer.start();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2L);
+            while (closer.getState() != Thread.State.TIMED_WAITING && System.nanoTime() < deadline) {
+                Thread.yield();
+            }
+            check(closer.getState() == Thread.State.TIMED_WAITING, "cross-thread shutdown waits for active flush");
+            exitFlush.countDown();
+            flusher.join(3_000L);
+            closer.join(3_000L);
+            check(crossShutOk.get(), "cross-thread shutdown returned true once flush completed");
+            check(batcher2.isDestroyed(), "batcher2 destroyed cleanly after cross-thread flush");
+
+            // 4. Failing driver.destroy() on shutdown is recorded without blocking batcher/interner cleanup.
+            suite.resetErrorsForTest();
+            StubTerrainGl failingGl = new StubTerrainGl();
+            suite.setTerrainGl(failingGl);
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for failing driver destroy test");
+            VesselChunkRenderDriver driver = suite.chunkRenderDriver();
+            VesselMemoryInterner mem = suite.memoryInterner();
+            VesselImmediateBatcher batcher3 = suite.immediateBatcher();
+            uploadSingleQuadSection(driver, 0, 0, 0, 0, 3L);
+            failingGl.throwOnDeleteBuffersOnce = true;
+            check(suite.shutdown(TIMEOUT_MS), "shutdown completed despite driver.destroy failure");
+            checkEq("onShutdown:VesselChunkRenderDriver", suite.lastErrorSource(), "driver.destroy failure recorded");
+            check(mem.isShutdown(), "memoryInterner still shut down after driver.destroy failure");
+            check(batcher3.isDestroyed(), "batcher3 still destroyed after driver.destroy failure");
+            check(!suite.isInitialized(), "suite stopped after driver.destroy failure");
         } finally {
             suite.resetForTest();
         }
