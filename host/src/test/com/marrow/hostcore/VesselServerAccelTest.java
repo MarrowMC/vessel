@@ -52,6 +52,7 @@ public final class VesselServerAccelTest {
         testServerTickBridgeBindingAndFailOpen();
         testServerTickBridgeRecipeCloseAndManagerInvalidation();
         testServerTickBridgeEntitySectionManagerTicking();
+        testServerTickBridgeEntitySectionManagerConcurrentReservation();
 
         System.out.println("[VesselServerAccelTest] passed=" + passed + " failed=" + failed);
         if (failed != 0) {
@@ -1043,10 +1044,17 @@ public final class VesselServerAccelTest {
 
     public static final class FakeEntitySectionManager {
         int calls;
-        boolean shouldThrow;
+        final AtomicInteger concurrentCalls = new AtomicInteger();
+        volatile boolean shouldThrow;
+        volatile Runnable onStep;
 
         public void step() {
             calls++;
+            concurrentCalls.incrementAndGet();
+            Runnable hook = onStep;
+            if (hook != null) {
+                hook.run();
+            }
             if (shouldThrow) {
                 throw new IllegalStateException("pesm boom");
             }
@@ -1604,6 +1612,158 @@ public final class VesselServerAccelTest {
 
         bridge.close();
         accel.onShutdown();
+    }
+
+    private static void testServerTickBridgeEntitySectionManagerConcurrentReservation() throws Exception {
+        ClassLoader cl = VesselServerAccelTest.class.getClassLoader();
+        SymbolTable sym = buildSyntheticServerTickSymbols();
+        VesselServerAccel accel = new VesselServerAccel();
+        final ServerTickBridge bridge = ServerTickBridge.bind(accel, sym, cl);
+        final FakeEntitySectionManager pesm1 = new FakeEntitySectionManager();
+        final FakeEntitySectionManager pesm2 = new FakeEntitySectionManager();
+
+        try {
+            // 1. Duplicate caller while manager.tick() is in progress skips immediately; only one call runs.
+            final CountDownLatch entered1 = new CountDownLatch(1);
+            final CountDownLatch release1 = new CountDownLatch(1);
+            final AtomicBoolean firstInterrupted = new AtomicBoolean();
+            pesm1.onStep = new Runnable() {
+                @Override
+                public void run() {
+                    entered1.countDown();
+                    try {
+                        if (!release1.await(5L, TimeUnit.SECONDS)) {
+                            firstInterrupted.set(true);
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        firstInterrupted.set(true);
+                    }
+                }
+            };
+            final AtomicInteger firstResult = new AtomicInteger(-99);
+            final AtomicReference<Throwable> firstErr = new AtomicReference<Throwable>();
+            Thread t1 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        firstResult.set(bridge.tickEntitySectionManager(pesm1, 100L));
+                    } catch (Throwable t) {
+                        firstErr.set(t);
+                    }
+                }
+            }, "pesm-tick-1");
+            t1.setDaemon(true);
+            t1.start();
+            check(entered1.await(5L, TimeUnit.SECONDS), "first manager tick entered vanilla hook");
+
+            checkEq(ServerTickBridge.RESULT_SKIPPED,
+                bridge.tickEntitySectionManager(pesm1, 100L),
+                "concurrent duplicate call on same manager and tick is skipped");
+            checkEq(1, pesm1.concurrentCalls.get(), "vanilla tick invoked only once while in progress");
+
+            // Distinct manager on the same tick is not blocked by pesm1's reservation.
+            checkEq(ServerTickBridge.RESULT_EXECUTED,
+                bridge.tickEntitySectionManager(pesm2, 100L),
+                "distinct manager executes concurrently on same tick");
+            checkEq(1, pesm2.concurrentCalls.get(), "distinct manager ticked once");
+
+            release1.countDown();
+            t1.join(5000L);
+            check(!t1.isAlive() && firstErr.get() == null && !firstInterrupted.get(),
+                "first manager tick thread completed cleanly");
+            checkEq(ServerTickBridge.RESULT_EXECUTED, firstResult.get(), "first caller returned RESULT_EXECUTED");
+            checkEq(1, pesm1.concurrentCalls.get(), "manager ticked strictly once for tick 100");
+            checkEq(ServerTickBridge.RESULT_SKIPPED,
+                bridge.tickEntitySectionManager(pesm1, 100L),
+                "post-completion duplicate call on tick 100 is skipped");
+
+            // 2. Failure releases the reservation so a retry can run, while still suppressing in-flight duplicates.
+            final CountDownLatch enteredFail = new CountDownLatch(1);
+            final CountDownLatch releaseFail = new CountDownLatch(1);
+            pesm1.shouldThrow = true;
+            pesm1.onStep = new Runnable() {
+                @Override
+                public void run() {
+                    enteredFail.countDown();
+                    try {
+                        releaseFail.await(5L, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            };
+            final AtomicInteger failResult = new AtomicInteger(-99);
+            Thread tFail = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    failResult.set(bridge.tickEntitySectionManager(pesm1, 101L));
+                }
+            }, "pesm-tick-fail");
+            tFail.setDaemon(true);
+            tFail.start();
+            check(enteredFail.await(5L, TimeUnit.SECONDS), "failing manager tick entered vanilla hook");
+
+            checkEq(ServerTickBridge.RESULT_SKIPPED,
+                bridge.tickEntitySectionManager(pesm1, 101L),
+                "duplicate skipped while failing tick is still in progress");
+            releaseFail.countDown();
+            tFail.join(5000L);
+            check(!tFail.isAlive(), "failing manager tick thread finished");
+            checkEq(ServerTickBridge.RESULT_FAIL_OPEN, failResult.get(), "throwing tick returns RESULT_FAIL_OPEN");
+
+            // Previous completed tick 100 remains recorded; tick 101 reservation is released for retry.
+            pesm1.shouldThrow = false;
+            pesm1.onStep = null;
+            checkEq(ServerTickBridge.RESULT_SKIPPED,
+                bridge.tickEntitySectionManager(pesm1, 100L),
+                "prior completed tick 100 remains skipped after tick 101 failure");
+            checkEq(ServerTickBridge.RESULT_EXECUTED,
+                bridge.tickEntitySectionManager(pesm1, 101L),
+                "retry executes on tick 101 after failure releases reservation");
+            checkEq(3, pesm1.concurrentCalls.get(), "total calls = 100(ok) + 101(fail) + 101(retry)");
+
+            // 3. Error thrown inside manager.tick() propagates and still releases the reservation.
+            final AssertionError boom = new AssertionError("synthetic manager error");
+            pesm1.onStep = new Runnable() {
+                @Override
+                public void run() {
+                    throw boom;
+                }
+            };
+            boolean caughtError = false;
+            try {
+                bridge.tickEntitySectionManager(pesm1, 102L);
+            } catch (AssertionError e) {
+                caughtError = (e == boom);
+            }
+            check(caughtError, "Error propagates out of tickEntitySectionManager");
+            pesm1.onStep = null;
+            checkEq(ServerTickBridge.RESULT_EXECUTED,
+                bridge.tickEntitySectionManager(pesm1, 102L),
+                "retry executes on tick 102 after Error releases reservation");
+
+            // 4. Re-entrant call for the same (manager, tick) skips instead of double-ticking.
+            final AtomicInteger reentrantResult = new AtomicInteger(-99);
+            pesm1.onStep = new Runnable() {
+                @Override
+                public void run() {
+                    reentrantResult.set(bridge.tickEntitySectionManager(pesm1, 103L));
+                }
+            };
+            checkEq(ServerTickBridge.RESULT_EXECUTED,
+                bridge.tickEntitySectionManager(pesm1, 103L),
+                "outer re-entrant tick executes once");
+            checkEq(ServerTickBridge.RESULT_SKIPPED,
+                reentrantResult.get(),
+                "inner re-entrant tick skips while outer is in flight");
+            pesm1.onStep = null;
+        } finally {
+            pesm1.onStep = null;
+            pesm1.shouldThrow = false;
+            bridge.close();
+            accel.onShutdown();
+        }
     }
 
     private static void checkThrowsIae(Runnable action, String label) {

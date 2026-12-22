@@ -255,7 +255,9 @@ public final class VesselImmediateBatcher {
          * <p>The {@code vertices} buffer is positioned at the first byte of the batch with
          * {@code limit} set at the end of the batch. Its backing memory is reused by the
          * batcher after this call returns, so callers must upload or copy the bytes before
-         * returning.
+         * returning. Batches composed exclusively of raw {@link #DEFAULT_QUAD_VERTICES}-vertex
+         * quads report their positive {@code quadCount}; batches containing explicit non-quad
+         * vertex counts (such as triangles) report {@code quadCount == 0}.
          */
         void flush(long renderKey, ByteBuffer vertices, int vertexCount, int quadCount);
     }
@@ -1220,6 +1222,7 @@ public final class VesselImmediateBatcher {
     private static final class Bucket {
         long renderKey;
         boolean opaqueDepthOrdered;
+        boolean rawQuads;
         int quadCount;
         int vertexCount;
         int byteCount;
@@ -1240,9 +1243,10 @@ public final class VesselImmediateBatcher {
         // -1 indicates fine tracking overflowed and overlap falls back to the coarse union AABB.
         int fineAabbCount;
 
-        void activate(long key) {
+        void activate(long key, boolean rawQuads) {
             this.renderKey = key;
             this.opaqueDepthOrdered = RenderKey.isOpaqueDepthOrdered(key);
+            this.rawQuads = rawQuads;
             this.quadCount = 0;
             this.vertexCount = 0;
             this.byteCount = 0;
@@ -1258,6 +1262,7 @@ public final class VesselImmediateBatcher {
 
         void deactivate() {
             this.active = false;
+            this.rawQuads = false;
             this.quadCount = 0;
             this.vertexCount = 0;
             this.byteCount = 0;
@@ -2206,7 +2211,8 @@ public final class VesselImmediateBatcher {
                     "quad byteLen (" + byteLen + ") exceeds maxArenaBytes (" + maxArenaCap + ")"
                 );
             }
-            Bucket target = prepareBucketForQuad(byteLen, unbounded, minX, minY, minZ, maxX, maxY, maxZ);
+            boolean rawQuads = vertexCount == DEFAULT_QUAD_VERTICES;
+            Bucket target = prepareBucketForQuad(byteLen, rawQuads, unbounded, minX, minY, minZ, maxX, maxY, maxZ);
             writeBytes(target, verts, off, byteLen);
             recordQuad(target, byteLen, vertexCount, unbounded, minX, minY, minZ, maxX, maxY, maxZ);
         } finally {
@@ -2255,7 +2261,8 @@ public final class VesselImmediateBatcher {
                     "quad byteLen (" + byteLen + ") exceeds maxArenaBytes (" + maxArenaCap + ")"
                 );
             }
-            Bucket target = prepareBucketForQuad(byteLen, unbounded, minX, minY, minZ, maxX, maxY, maxZ);
+            boolean rawQuads = vertexCount == DEFAULT_QUAD_VERTICES;
+            Bucket target = prepareBucketForQuad(byteLen, rawQuads, unbounded, minX, minY, minZ, maxX, maxY, maxZ);
             writeFloats(target, verts, floatOff, floatCount);
             recordQuad(target, byteLen, vertexCount, unbounded, minX, minY, minZ, maxX, maxY, maxZ);
         } finally {
@@ -2265,6 +2272,7 @@ public final class VesselImmediateBatcher {
 
     private Bucket prepareBucketForQuad(
         int byteLen,
+        boolean rawQuads,
         boolean unbounded,
         float minX,
         float minY,
@@ -2292,7 +2300,13 @@ public final class VesselImmediateBatcher {
                 int idx = activeList[i];
                 Bucket b = buckets[idx];
                 if (b.renderKey == currentKey) {
-                    targetBucketIdx = idx;
+                    if (b.quadCount > 0 && b.rawQuads != rawQuads) {
+                        // Split the bucket when switching between raw 4-vertex quads and explicit
+                        // non-quad vertex counts so mixed submissions preserve their topology.
+                        flushOrderScratch[flushCount++] = idx;
+                    } else {
+                        targetBucketIdx = idx;
+                    }
                     continue;
                 }
                 boolean checkZ = currentKeyOpaqueDepth && b.opaqueDepthOrdered;
@@ -2327,20 +2341,30 @@ public final class VesselImmediateBatcher {
                         flushCount++;
                     }
                 }
+                boolean flushedOtherKeyOverlap = false;
                 for (int i = 0; i < flushCount; i++) {
                     if (isFlushStopped()) {
-                        if (i > 0) {
+                        if (flushedOtherKeyOverlap) {
                             overlapFlushes++;
                         }
                         throw stoppedException();
                     }
-                    flushBucket(flushOrderScratch[i]);
+                    int idx = flushOrderScratch[i];
+                    boolean isOtherKey = buckets[idx].renderKey != currentKey;
+                    flushBucket(idx);
+                    if (isOtherKey) {
+                        flushedOtherKeyOverlap = true;
+                    }
                     if (isFlushStopped()) {
-                        overlapFlushes++;
+                        if (flushedOtherKeyOverlap) {
+                            overlapFlushes++;
+                        }
                         throw stoppedException();
                     }
                 }
-                overlapFlushes++;
+                if (flushedOtherKeyOverlap) {
+                    overlapFlushes++;
+                }
             }
         }
 
@@ -2381,7 +2405,7 @@ public final class VesselImmediateBatcher {
             capacityFlushes++;
         }
         if (targetIdx < 0) {
-            targetIdx = allocateBucket(currentKey);
+            targetIdx = allocateBucket(currentKey, rawQuads);
         }
         return buckets[targetIdx];
     }
@@ -2498,7 +2522,7 @@ public final class VesselImmediateBatcher {
         }
         long key = b.renderKey;
         int vCount = b.vertexCount;
-        int qCount = b.quadCount;
+        int qCount = b.rawQuads ? b.quadCount : 0;
         flushingThread = Thread.currentThread();
         flushing = true;
         if (isFlushStopped()) {
@@ -2694,7 +2718,7 @@ public final class VesselImmediateBatcher {
         scratchFlushView = flushScratch.asReadOnlyBuffer().order(byteOrder);
     }
 
-    private int allocateBucket(long renderKey) {
+    private int allocateBucket(long renderKey, boolean rawQuads) {
         if (freeBucketTop == 0) {
             int oldCap = buckets.length;
             int newCap = oldCap << 1;
@@ -2708,7 +2732,7 @@ public final class VesselImmediateBatcher {
             }
         }
         int idx = freeBuckets[--freeBucketTop];
-        buckets[idx].activate(renderKey);
+        buckets[idx].activate(renderKey, rawQuads);
         activeList[activeCount++] = idx;
         putKey(renderKey, idx);
         return idx;

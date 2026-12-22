@@ -64,6 +64,7 @@ public final class VesselPerfBenchTest {
         testBatcherConcurrentFlushAndDestroyBarrierRace();
         testStreamingVboFlushSinkMockGlAndBindAuto();
         testStreamingVboFlushSinkQuadExpansionAndTopology();
+        testBatcherMixedQuadAndExplicitTriangleTopology();
 
         System.out.println("[VesselPerfBenchTest] passed=" + passed + " failed=" + failed);
         if (failed != 0) {
@@ -2210,6 +2211,8 @@ public final class VesselPerfBenchTest {
         int lastDrawMode;
         int lastDrawFirst;
         int lastDrawCount;
+        final List<Integer> drawCounts = new ArrayList<Integer>();
+        final List<byte[]> uploadedBatches = new ArrayList<byte[]>();
         final List<String> ops = new ArrayList<String>();
 
         @Override
@@ -2284,6 +2287,7 @@ public final class VesselPerfBenchTest {
             byte[] copy = new byte[data.remaining()];
             data.duplicate().get(copy);
             lastUploadedBytes = copy;
+            uploadedBatches.add(copy);
             ops.add("subData:" + offsetBytes + ":" + copy.length);
         }
 
@@ -2293,6 +2297,7 @@ public final class VesselPerfBenchTest {
             lastDrawMode = mode;
             lastDrawFirst = first;
             lastDrawCount = count;
+            drawCounts.add(Integer.valueOf(count));
             ops.add("draw:" + mode + ":" + first + ":" + count);
         }
 
@@ -2693,6 +2698,142 @@ public final class VesselPerfBenchTest {
         checkEq(0, badGl.genVaoCalls, "no VAO allocated on invalid quad byte length");
         checkEq(0, badGl.bufferDataCalls, "no bufferData called on invalid quad byte length");
         badSink.close();
+    }
+
+    private static void testBatcherMixedQuadAndExplicitTriangleTopology() {
+        final int stride = 16;
+        final long rk = RenderKey.pack(7, 2, RenderKey.BLEND_NONE, RenderKey.DEPTH_DISABLED, 0, 0);
+        final int[] quadOrder = new int[] { 0, 1, 2, 0, 2, 3 };
+
+        // 1. Explicit triangle counts 3, 3, 6 (12 verts across 3 submissions) stay 12 verts verbatim.
+        MockStreamingGl gl = new MockStreamingGl();
+        VesselImmediateBatcher.StreamingVboFlushSink sink =
+            new VesselImmediateBatcher.StreamingVboFlushSink(gl);
+        VesselImmediateBatcher batcher = new VesselImmediateBatcher(sink);
+        byte[] tri3a = makeTaggedVertices(3, stride, 1);
+        byte[] tri3b = makeTaggedVertices(3, stride, 10);
+        byte[] tri6 = makeTaggedVertices(6, stride, 20);
+        byte[] expected12 = new byte[12 * stride];
+        System.arraycopy(tri3a, 0, expected12, 0, tri3a.length);
+        System.arraycopy(tri3b, 0, expected12, tri3a.length, tri3b.length);
+        System.arraycopy(tri6, 0, expected12, tri3a.length + tri3b.length, tri6.length);
+
+        batcher.begin(rk);
+        batcher.emitQuad(tri3a, 0, tri3a.length, 3, 0f, 0f, 0f, 1f, 1f, 0f);
+        batcher.emitQuad(tri3b, 0, tri3b.length, 3, 2f, 0f, 0f, 3f, 1f, 0f);
+        batcher.emitQuad(tri6, 0, tri6.length, 6, 4f, 0f, 0f, 5f, 1f, 0f);
+        batcher.end();
+        checkEq(3, batcher.pendingQuadCount(), "pendingQuadCount tracks 3 explicit submissions");
+        checkEq(1, batcher.flushAll(), "3,3,6 explicit triangles flush as 1 draw");
+        checkEq(0, batcher.pendingQuadCount(), "pendingQuadCount cleared after flush");
+        checkEq(1, gl.drawCalls, "1 GL draw for 3,3,6 explicit triangles");
+        checkEq(12, gl.lastDrawCount, "3,3,6 explicit triangles emit 12 vertices, not 18");
+        check(Arrays.equals(expected12, gl.lastUploadedBytes), "3,3,6 explicit triangle bytes uploaded verbatim");
+        checkEq(0L, batcher.stats().overlapFlushes(), "no spurious overlapFlush for 3,3,6");
+
+        // 2. Switching between raw 4-vertex quads and explicit triangle counts splits the bucket in order.
+        gl.drawCounts.clear();
+        gl.uploadedBatches.clear();
+        gl.drawCalls = 0;
+        byte[] q0 = makeTaggedVertices(4, stride, 50);
+        byte[] q1 = makeTaggedVertices(4, stride, 70);
+        batcher.begin(rk);
+        batcher.emitQuad(q0, q0.length, 0f, 0f, 1f, 1f);
+        batcher.emitQuad(tri3a, 0, tri3a.length, 3, 2f, 0f, 0f, 3f, 1f, 0f);
+        batcher.emitQuad(tri3b, 0, tri3b.length, 3, 4f, 0f, 0f, 5f, 1f, 0f);
+        batcher.emitQuad(tri6, 0, tri6.length, 6, 6f, 0f, 0f, 7f, 1f, 0f);
+        batcher.emitQuad(q1, 0, q1.length, 4, 8f, 0f, 0f, 9f, 1f, 0f);
+        batcher.end();
+        checkEq(1, batcher.flushAll(), "trailing raw quad flushed on flushAll");
+        checkEq(3, gl.drawCalls, "mixed 4 -> (3,3,6) -> 4 split into 3 draws");
+        checkEq(6, gl.drawCounts.get(0).intValue(), "draw 0 expands first raw quad to 6 verts");
+        checkEq(12, gl.drawCounts.get(1).intValue(), "draw 1 preserves 3,3,6 explicit triangles as 12 verts");
+        checkEq(6, gl.drawCounts.get(2).intValue(), "draw 2 expands trailing raw quad to 6 verts");
+        for (int i = 0; i < 6; i++) {
+            checkVertexMatches(gl.uploadedBatches.get(0), i, q0, quadOrder[i], stride, "split q0 vert " + i);
+            checkVertexMatches(gl.uploadedBatches.get(2), i, q1, quadOrder[i], stride, "split q1 vert " + i);
+        }
+        check(Arrays.equals(expected12, gl.uploadedBatches.get(1)), "middle 3,3,6 batch bytes preserved verbatim");
+        checkEq(0L, batcher.stats().overlapFlushes(), "topology split alone does not bump overlapFlushes");
+
+        // 3. float[] overload with 3, 3, 6 also preserves 12 vertices verbatim.
+        gl.drawCounts.clear();
+        gl.uploadedBatches.clear();
+        gl.drawCalls = 0;
+        int floatsPerVert = stride / 4;
+        float[] fTri3a = new float[3 * floatsPerVert];
+        float[] fTri3b = new float[3 * floatsPerVert];
+        float[] fTri6 = new float[6 * floatsPerVert];
+        for (int i = 0; i < fTri3a.length; i++) {
+            fTri3a[i] = 100f + i;
+            fTri3b[i] = 200f + i;
+        }
+        for (int i = 0; i < fTri6.length; i++) {
+            fTri6[i] = 300f + i;
+        }
+        batcher.begin(rk);
+        batcher.emitQuad(fTri3a, 0, fTri3a.length * 4, 3, 0f, 0f, 0f, 1f, 1f, 0f);
+        batcher.emitQuad(fTri3b, 0, fTri3b.length * 4, 3, 2f, 0f, 0f, 3f, 1f, 0f);
+        batcher.emitQuad(fTri6, 0, fTri6.length * 4, 6, 4f, 0f, 0f, 5f, 1f, 0f);
+        batcher.end();
+        checkEq(1, batcher.flushAll(), "float[] 3,3,6 flushed in 1 draw");
+        checkEq(12, gl.lastDrawCount, "float[] 3,3,6 emits 12 vertices verbatim");
+        checkEq(12 * stride, gl.lastUploadedBytes.length, "float[] 3,3,6 uploads 12*stride bytes");
+
+        // 4. Verified through BatchFlushSink wrapper: explicit batch reports quadCount=0, raw reports 1.
+        final List<Integer> seenV = new ArrayList<Integer>();
+        final List<Integer> seenQ = new ArrayList<Integer>();
+        BatchFlushSink proxy = new BatchFlushSink() {
+            @Override
+            public void flush(long renderKey, ByteBuffer vertices, int vertexCount, int quadCount) {
+                seenV.add(Integer.valueOf(vertexCount));
+                seenQ.add(Integer.valueOf(quadCount));
+                sink.flush(renderKey, vertices, vertexCount, quadCount);
+            }
+        };
+        VesselImmediateBatcher wrapped = new VesselImmediateBatcher(proxy);
+        wrapped.begin(rk);
+        wrapped.emitQuad(tri3a, 0, tri3a.length, 3, 0f, 0f, 0f, 1f, 1f, 0f);
+        wrapped.emitQuad(tri3b, 0, tri3b.length, 3, 2f, 0f, 0f, 3f, 1f, 0f);
+        wrapped.emitQuad(tri6, 0, tri6.length, 6, 4f, 0f, 0f, 5f, 1f, 0f);
+        wrapped.emitQuad(q0, q0.length, 6f, 0f, 7f, 1f);
+        wrapped.end();
+        wrapped.flushAll();
+        checkEq(2, seenV.size(), "wrapped sink received 2 flushes");
+        checkEq(12, seenV.get(0).intValue(), "wrapped explicit vertexCount=12");
+        checkEq(0, seenQ.get(0).intValue(), "wrapped explicit quadCount=0");
+        checkEq(4, seenV.get(1).intValue(), "wrapped raw quad vertexCount=4");
+        checkEq(1, seenQ.get(1).intValue(), "wrapped raw quad quadCount=1");
+
+        // 5. Splitting a same-key bucket alongside an overlapping other key preserves ascending order.
+        final long rkOther = RenderKey.pack(8, 3, RenderKey.BLEND_NONE, RenderKey.DEPTH_DISABLED, 0, 0);
+        final List<Long> orderKeys = new ArrayList<Long>();
+        VesselImmediateBatcher ordered = new VesselImmediateBatcher(new BatchFlushSink() {
+            @Override
+            public void flush(long renderKey, ByteBuffer vertices, int vertexCount, int quadCount) {
+                orderKeys.add(Long.valueOf(renderKey));
+            }
+        });
+        ordered.begin(rk);
+        ordered.emitQuad(q0, q0.length, 0f, 0f, 10f, 10f);
+        ordered.end();
+        ordered.begin(rkOther);
+        ordered.emitQuad(q0, q0.length, 20f, 0f, 30f, 10f);
+        ordered.end();
+        ordered.begin(rk);
+        ordered.emitQuad(tri3a, 0, tri3a.length, 3, 25f, 0f, 0f, 35f, 10f, 0f);
+        ordered.end();
+        ordered.flushAll();
+        checkEq(3, orderKeys.size(), "3 ordered draws emitted");
+        checkEq(rk, orderKeys.get(0).longValue(), "first draw is earlier rk raw quad");
+        checkEq(rkOther, orderKeys.get(1).longValue(), "second draw is overlapping rkOther");
+        checkEq(rk, orderKeys.get(2).longValue(), "third draw is new rk explicit triangle");
+        checkEq(1L, ordered.stats().overlapFlushes(), "overlapFlush counted when other key overlapped");
+
+        ordered.destroy();
+        wrapped.destroy();
+        batcher.destroy();
+        sink.close();
     }
 
     private static void pass(String label) {

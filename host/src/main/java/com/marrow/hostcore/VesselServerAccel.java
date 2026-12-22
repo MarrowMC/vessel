@@ -3092,6 +3092,12 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
         private final Object entityManagerTickLock = new Object();
         private ManagerTickEntry[] entityManagerTicks = new ManagerTickEntry[4];
         private int entityManagerTickCount;
+        private Object[] inFlightEntityManagers = new Object[4];
+        private long[] inFlightEntityManagerTicks = new long[4];
+        private long[] inFlightEntityManagerTokens = new long[4];
+        private int inFlightEntityManagerTickCount;
+        private long nextEntityManagerTickToken;
+        private long entityManagerTickGeneration;
         volatile Runnable beforeRecipePublishForTest;
         private final ThreadLocal<RecipeThreadSlot> recipeThreadSlot = new ThreadLocal<RecipeThreadSlot>();
         private final AtomicLong bridgeEpoch = new AtomicLong();
@@ -3948,10 +3954,12 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
 
         /**
          * Invokes the bound {@code PersistentEntitySectionManager.tick()V} at most once per
-         * manager instance for {@code currentTick}. Returns {@link #RESULT_EXECUTED} when the
-         * manager ticked, {@link #RESULT_SKIPPED} when the same manager already completed
-         * {@code currentTick}, or {@link #RESULT_FAIL_OPEN} when disabled, unbound, mismatched,
-         * or throwing (in which case {@code currentTick} is not recorded).
+         * manager instance for {@code currentTick}. Reserves {@code (manager, currentTick)} under
+         * {@code entityManagerTickLock} before invoking vanilla, returning {@link #RESULT_EXECUTED}
+         * when the manager ticked, {@link #RESULT_SKIPPED} when the same manager already completed
+         * or is currently executing {@code currentTick}, or {@link #RESULT_FAIL_OPEN} when
+         * disabled, unbound, mismatched, or throwing (in which case the reservation is released so
+         * a retry can run).
          */
         public int tickEntitySectionManager(Object manager, long currentTick) {
             if (!isEnabled()
@@ -3961,19 +3969,33 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
                 failOpenCount.incrementAndGet();
                 return RESULT_FAIL_OPEN;
             }
+            long reservationToken;
+            long reservationGen;
             synchronized (entityManagerTickLock) {
-                if (wasEntityManagerTickedLocked(manager, currentTick)) {
+                if (!isEnabled()) {
+                    reservationToken = -1L;
+                    reservationGen = 0L;
+                } else if (isEntityManagerTickInFlightLocked(manager, currentTick)
+                    || wasEntityManagerTickedLocked(manager, currentTick)) {
                     return RESULT_SKIPPED;
+                } else {
+                    reservationGen = entityManagerTickGeneration;
+                    reservationToken = reserveEntityManagerTickLocked(manager, currentTick);
                 }
             }
-            if (!invokeVanillaEntitySectionManagerTick(manager)) {
+            if (reservationToken < 0L) {
                 failOpenCount.incrementAndGet();
                 return RESULT_FAIL_OPEN;
             }
-            synchronized (entityManagerTickLock) {
-                if (!closed && enabled) {
-                    recordEntityManagerTickLocked(manager, currentTick);
-                }
+            boolean succeeded = false;
+            try {
+                succeeded = invokeVanillaEntitySectionManagerTick(manager);
+            } finally {
+                finishEntityManagerTick(manager, currentTick, reservationToken, reservationGen, succeeded);
+            }
+            if (!succeeded) {
+                failOpenCount.incrementAndGet();
+                return RESULT_FAIL_OPEN;
             }
             return RESULT_EXECUTED;
         }
@@ -4039,6 +4061,56 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
 
         // -- Internal helpers -------------------------------------------------
 
+        private boolean isEntityManagerTickInFlightLocked(Object manager, long currentTick) {
+            for (int i = 0; i < inFlightEntityManagerTickCount; i++) {
+                if (inFlightEntityManagers[i] == manager && inFlightEntityManagerTicks[i] == currentTick) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private long reserveEntityManagerTickLocked(Object manager, long currentTick) {
+            if (inFlightEntityManagerTickCount == inFlightEntityManagers.length) {
+                int nextCap = inFlightEntityManagers.length << 1;
+                inFlightEntityManagers = Arrays.copyOf(inFlightEntityManagers, nextCap);
+                inFlightEntityManagerTicks = Arrays.copyOf(inFlightEntityManagerTicks, nextCap);
+                inFlightEntityManagerTokens = Arrays.copyOf(inFlightEntityManagerTokens, nextCap);
+            }
+            long token = ++nextEntityManagerTickToken;
+            if (token <= 0L) {
+                token = 1L;
+                nextEntityManagerTickToken = 1L;
+            }
+            int idx = inFlightEntityManagerTickCount++;
+            inFlightEntityManagers[idx] = manager;
+            inFlightEntityManagerTicks[idx] = currentTick;
+            inFlightEntityManagerTokens[idx] = token;
+            return token;
+        }
+
+        private void finishEntityManagerTick(
+            Object manager, long currentTick, long token, long generation, boolean succeeded
+        ) {
+            synchronized (entityManagerTickLock) {
+                for (int i = 0; i < inFlightEntityManagerTickCount; i++) {
+                    if (inFlightEntityManagerTokens[i] == token) {
+                        int last = --inFlightEntityManagerTickCount;
+                        if (i != last) {
+                            inFlightEntityManagers[i] = inFlightEntityManagers[last];
+                            inFlightEntityManagerTicks[i] = inFlightEntityManagerTicks[last];
+                            inFlightEntityManagerTokens[i] = inFlightEntityManagerTokens[last];
+                        }
+                        inFlightEntityManagers[last] = null;
+                        break;
+                    }
+                }
+                if (succeeded && isEnabled() && entityManagerTickGeneration == generation) {
+                    recordEntityManagerTickLocked(manager, currentTick);
+                }
+            }
+        }
+
         private boolean wasEntityManagerTickedLocked(Object manager, long currentTick) {
             int write = 0;
             boolean found = false;
@@ -4096,6 +4168,9 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
             synchronized (entityManagerTickLock) {
                 Arrays.fill(entityManagerTicks, 0, entityManagerTickCount, null);
                 entityManagerTickCount = 0;
+                Arrays.fill(inFlightEntityManagers, 0, inFlightEntityManagerTickCount, null);
+                inFlightEntityManagerTickCount = 0;
+                entityManagerTickGeneration++;
             }
         }
 
