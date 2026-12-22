@@ -1,0 +1,875 @@
+package com.marrow.hostcore;
+
+import com.marrow.hostcore.VesselServerAccel.EntitySectionBucket;
+import com.marrow.hostcore.VesselServerAccel.FluidTickTracker;
+import com.marrow.hostcore.VesselServerAccel.GoalCooldownTable;
+import com.marrow.hostcore.VesselServerAccel.HopperSleepCache;
+import com.marrow.hostcore.VesselServerAccel.RecipeLookupCache;
+import com.marrow.hostcore.VesselServerAccel.ServerAccelStats;
+import java.util.Arrays;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Pure Java 8 standalone {@code -ea} verification suite for {@link VesselServerAccel}.
+ */
+public final class VesselServerAccelTest {
+    private static int passed;
+    private static int failed;
+
+    private VesselServerAccelTest() {
+    }
+
+    /** Entry point; exits {@code 0} when all checks pass and {@code 1} otherwise. */
+    public static void main(String[] args) throws Exception {
+        testHopperSleepHitAndFieldWakeups();
+        testHopperRedstoneLockAndUnlock();
+        testHopperInvalidationEventsAndUnloads();
+        testHopperMaxSleepTicksAndClockRollback();
+        testHopperCapacityEvictionAndExtremeCoords();
+        testRecipeCacheHitMissAndNoMatch();
+        testRecipeCacheExactKeyRejectsHashCollision();
+        testRecipeCacheDefensiveCopySlicesAndUpdate();
+        testRecipeCacheCapacityEvictionAndReloads();
+        testRecipeCacheInvalidInputsFailOpen();
+        testGoalCooldownSkipFireAndInvalidInputs();
+        testGoalCooldownSaturatingLongMaxValue();
+        testGoalCooldownRemoveUnloadAndEviction();
+        testEntitySectionBucketCrudAndGeneration();
+        testEntitySectionBucketGrowthShrinkAndCopy();
+        testEntitySectionBucketUnloadsEvictionAndPickupEpoch();
+        testFluidTickTrackerActiveQuietAndFailOpen();
+        testFluidTickTrackerBlockBoundaryUnloadsAndEviction();
+        testFacadeIntegrationLifecycleAndStats();
+        testFacadeDisableReenableAndShutdown();
+        testConstructorValidation();
+        testConcurrentSmoke();
+
+        System.out.println("[VesselServerAccelTest] passed=" + passed + " failed=" + failed);
+        if (failed != 0) {
+            System.exit(1);
+        }
+    }
+
+    private static void testHopperSleepHitAndFieldWakeups() {
+        HopperSleepCache cache = new HopperSleepCache();
+        checkEq(HopperSleepCache.DEFAULT_MAX_SLEEP_TICKS, cache.maxSleepTicks(), "default maxSleepTicks=80");
+        checkEq(80, cache.maxSleepTicks(), "default maxSleepTicks literal 80");
+        checkEq(0, cache.size(), "initial hopper cache empty");
+
+        // Unknown hopper fails open.
+        check(!cache.canSkipHopperTick(0, 10, 64, 10, 1L, 2L, 3L, 5, false, 100L), "unknown hopper fails open");
+
+        // Non-no-op transfer does not arm sleep.
+        cache.recordHopperTick(0, 10, 64, 10, 1L, 2L, 3L, 5, false, false, 100L);
+        checkEq(0, cache.size(), "non-no-op does not insert");
+        check(!cache.canSkipHopperTick(0, 10, 64, 10, 1L, 2L, 3L, 5, false, 101L), "non-no-op fails open");
+
+        // Full no-op arms sleep.
+        cache.recordHopperTick(0, 10, 64, 10, 1L, 2L, 3L, 5, false, true, 100L);
+        checkEq(1, cache.size(), "no-op inserts hopper");
+        check(cache.canSkipHopperTick(0, 10, 64, 10, 1L, 2L, 3L, 5, false, 100L), "same tick skip");
+        check(cache.canSkipHopperTick(0, 10, 64, 10, 1L, 2L, 3L, 5, false, 105L), "later tick skip");
+
+        // Source rev change wakes up and clears entry (no ABA false hit).
+        check(!cache.canSkipHopperTick(0, 10, 64, 10, 2L, 2L, 3L, 5, false, 106L), "src rev change wakes");
+        check(!cache.canSkipHopperTick(0, 10, 64, 10, 1L, 2L, 3L, 5, false, 107L), "src rev ABA rejected");
+
+        // Dest rev change wakes up and clears entry.
+        cache.recordHopperTick(0, 10, 64, 10, 1L, 2L, 3L, 5, false, true, 110L);
+        check(!cache.canSkipHopperTick(0, 10, 64, 10, 1L, 9L, 3L, 5, false, 111L), "dst rev change wakes");
+        check(!cache.canSkipHopperTick(0, 10, 64, 10, 1L, 2L, 3L, 5, false, 112L), "dst rev ABA rejected");
+
+        // Entity epoch change wakes up.
+        cache.recordHopperTick(0, 10, 64, 10, 1L, 2L, 3L, 5, false, true, 120L);
+        check(!cache.canSkipHopperTick(0, 10, 64, 10, 1L, 2L, 4L, 5, false, 121L), "entity epoch change wakes");
+        check(!cache.canSkipHopperTick(0, 10, 64, 10, 1L, 2L, 3L, 5, false, 122L), "entity epoch ABA rejected");
+
+        // Block state change wakes up.
+        cache.recordHopperTick(0, 10, 64, 10, 1L, 2L, 3L, 5, false, true, 130L);
+        check(!cache.canSkipHopperTick(0, 10, 64, 10, 1L, 2L, 3L, 6, false, 131L), "block state change wakes");
+        check(!cache.canSkipHopperTick(0, 10, 64, 10, 1L, 2L, 3L, 5, false, 132L), "block state ABA rejected");
+
+        // Non-no-op transfer clears an already sleeping hopper.
+        cache.recordHopperTick(0, 10, 64, 10, 1L, 2L, 3L, 5, false, true, 140L);
+        cache.recordHopperTick(0, 10, 64, 10, 1L, 2L, 3L, 5, false, false, 141L);
+        checkEq(0, cache.size(), "dirty tick removes sleeping entry");
+        check(!cache.canSkipHopperTick(0, 10, 64, 10, 1L, 2L, 3L, 5, false, 142L), "dirty hopper fails open");
+
+        // Zero entityEpoch is valid when calling HopperSleepCache directly.
+        cache.recordHopperTick(0, 1, 2, 3, 0L, 0L, 0L, 0, false, true, 0L);
+        check(cache.canSkipHopperTick(0, 1, 2, 3, 0L, 0L, 0L, 0, false, 1L), "zero epoch direct skip");
+    }
+
+    private static void testHopperRedstoneLockAndUnlock() {
+        HopperSleepCache cache = new HopperSleepCache();
+        // Locked hopper sleeps while remaining locked.
+        cache.recordHopperTick(0, 5, 60, 5, 10L, 20L, 30L, 1, true, true, 50L);
+        check(cache.canSkipHopperTick(0, 5, 60, 5, 10L, 20L, 30L, 1, true, 55L), "locked hopper sleeps");
+
+        // Unlocking immediately wakes the hopper and removes entry.
+        check(!cache.canSkipHopperTick(0, 5, 60, 5, 10L, 20L, 30L, 1, false, 56L), "redstone unlock wakes");
+        check(!cache.canSkipHopperTick(0, 5, 60, 5, 10L, 20L, 30L, 1, true, 57L), "re-lock after unlock fails open");
+
+        // Transitioning unlocked -> locked also wakes.
+        cache.recordHopperTick(0, 5, 60, 5, 10L, 20L, 30L, 1, false, true, 60L);
+        check(!cache.canSkipHopperTick(0, 5, 60, 5, 10L, 20L, 30L, 1, true, 61L), "unlocked->locked wakes");
+
+        // Explicit redstone change signal invalidates.
+        cache.recordHopperTick(0, 5, 60, 5, 10L, 20L, 30L, 1, true, true, 70L);
+        check(cache.onRedstoneChanged(0, 5, 60, 5), "onRedstoneChanged reports removal");
+        check(!cache.canSkipHopperTick(0, 5, 60, 5, 10L, 20L, 30L, 1, true, 71L), "woken by onRedstoneChanged");
+    }
+
+    private static void testHopperInvalidationEventsAndUnloads() {
+        HopperSleepCache cache = new HopperSleepCache();
+        int[][] cross = {
+            {0, 0, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}
+        };
+        for (int[] d : cross) {
+            cache.recordHopperTick(0, 20, 64, 20, 1L, 1L, 1L, 1, false, true, 10L);
+            cache.recordHopperTick(1, 20, 64, 20, 1L, 1L, 1L, 1, false, true, 10L);
+            checkEq(1, cache.onInventoryChanged(0, 20 + d[0], 64 + d[1], 20 + d[2]), "inv change wakes cardinal");
+            check(!cache.canSkipHopperTick(0, 20, 64, 20, 1L, 1L, 1L, 1, false, 11L), "hopper awake after inv");
+            check(cache.canSkipHopperTick(1, 20, 64, 20, 1L, 1L, 1L, 1, false, 11L), "other dim stays asleep");
+        }
+        for (int[] d : cross) {
+            cache.recordHopperTick(0, 20, 64, 20, 1L, 1L, 1L, 1, false, true, 10L);
+            checkEq(1, cache.onBlockChanged(0, 20 + d[0], 64 + d[1], 20 + d[2]), "block change wakes cardinal");
+            check(!cache.canSkipHopperTick(0, 20, 64, 20, 1L, 1L, 1L, 1, false, 11L), "hopper awake after block");
+        }
+
+        // Diagonal inventory/block change does not wake hopper.
+        cache.recordHopperTick(0, 20, 64, 20, 1L, 1L, 1L, 1, false, true, 10L);
+        checkEq(0, cache.onInventoryChanged(0, 21, 65, 20), "diagonal inv change ignored");
+        checkEq(0, cache.onBlockChanged(0, 19, 64, 21), "diagonal block change ignored");
+        check(cache.canSkipHopperTick(0, 20, 64, 20, 1L, 1L, 1L, 1, false, 11L), "still asleep after diagonal");
+
+        // Item entity movement wakes hopper in pickup box [x-1..x+1, y-2..y, z-1..z+1].
+        checkEq(0, cache.onItemEntityMoved(0, 20, 63, 20), "item below hopper ignored");
+        checkEq(0, cache.onItemEntityMoved(0, 20, 67, 20), "item 3 blocks above ignored");
+        checkEq(0, cache.onItemEntityMoved(0, 22, 65, 20), "item 2 blocks away X ignored");
+        check(cache.canSkipHopperTick(0, 20, 64, 20, 1L, 1L, 1L, 1, false, 12L), "still asleep after far item");
+
+        checkEq(1, cache.onItemEntityMoved(0, 20, 65, 20), "item directly above wakes");
+        cache.recordHopperTick(0, 20, 64, 20, 1L, 1L, 1L, 1, false, true, 10L);
+        checkEq(1, cache.onItemEntityMoved(0, 21, 66, 19), "item corner 2 above wakes");
+        cache.recordHopperTick(0, 20, 64, 20, 1L, 1L, 1L, 1, false, true, 10L);
+        checkEq(1, cache.onItemEntityMoved(0, 20.1, 64.9, 20.9), "double coord item wakes");
+
+        // Test > 27 entries branch of onItemEntityMoved.
+        cache.clear();
+        for (int i = 0; i < 40; i++) {
+            cache.recordHopperTick(0, 100 + i * 5, 64, 100, 1L, 1L, 1L, 1, false, true, 10L);
+        }
+        checkEq(1, cache.onItemEntityMoved(0, 100, 65, 100), "large-table item move wakes target");
+        check(!cache.canSkipHopperTick(0, 100, 64, 100, 1L, 1L, 1L, 1, false, 11L), "target awake");
+        check(cache.canSkipHopperTick(0, 105, 64, 100, 1L, 1L, 1L, 1, false, 11L), "neighbor 5 away asleep");
+
+        // Non-finite double item coord fails open on whole dimension only.
+        cache.recordHopperTick(2, 100, 64, 100, 1L, 1L, 1L, 1, false, true, 10L);
+        check(cache.onItemEntityMoved(0, Double.NaN, 64.0, 100.0) > 0, "NaN invalidates dim 0");
+        check(!cache.canSkipHopperTick(0, 105, 64, 100, 1L, 1L, 1L, 1, false, 12L), "dim 0 cleared on NaN");
+        check(cache.canSkipHopperTick(2, 100, 64, 100, 1L, 1L, 1L, 1, false, 12L), "dim 2 preserved on NaN");
+
+        // Section-based item move across vertical section boundary (y=15 -> sy=0, item in sy=1).
+        cache.clear();
+        cache.recordHopperTick(0, 5, 15, 5, 1L, 1L, 1L, 1, false, true, 10L);
+        cache.recordHopperTick(0, 5, 10, 5, 1L, 1L, 1L, 1, false, true, 10L);
+        checkEq(1, cache.onItemEntityMovedSection(0, 0, 1, 0), "section item move wakes y=15");
+        check(!cache.canSkipHopperTick(0, 5, 15, 5, 1L, 1L, 1L, 1, false, 11L), "y=15 woken");
+        check(cache.canSkipHopperTick(0, 5, 10, 5, 1L, 1L, 1L, 1, false, 11L), "y=10 untouched");
+
+        // Chunk unload wakes inside chunk AND cardinally adjacent border hopper (15, 64, 0) for chunk (1, 0).
+        cache.clear();
+        cache.recordHopperTick(0, 16, 64, 0, 1L, 1L, 1L, 1, false, true, 10L); // in (1, 0)
+        cache.recordHopperTick(0, 31, 64, 15, 1L, 1L, 1L, 1, false, true, 10L); // in (1, 0)
+        cache.recordHopperTick(0, 15, 64, 5, 1L, 1L, 1L, 1, false, true, 10L); // cardinal border in (0, 0)
+        cache.recordHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, true, 10L); // far in (0, 0)
+        cache.recordHopperTick(0, 15, 64, -1, 1L, 1L, 1L, 1, false, true, 10L); // diagonal corner in (0, -1)
+        cache.recordHopperTick(1, 16, 64, 0, 1L, 1L, 1L, 1, false, true, 10L); // other dim
+        checkEq(3, cache.onChunkUnload(0, 1, 0), "chunk unload clears 2 inside + 1 cardinal border");
+        check(!cache.canSkipHopperTick(0, 16, 64, 0, 1L, 1L, 1L, 1, false, 11L), "inside chunk woken");
+        check(!cache.canSkipHopperTick(0, 15, 64, 5, 1L, 1L, 1L, 1, false, 11L), "border hopper woken");
+        check(cache.canSkipHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, 11L), "far hopper stays asleep");
+        check(cache.canSkipHopperTick(0, 15, 64, -1, 1L, 1L, 1L, 1, false, 11L), "diagonal hopper stays asleep");
+        check(cache.canSkipHopperTick(1, 16, 64, 0, 1L, 1L, 1L, 1, false, 11L), "other dim stays asleep");
+
+        // World unload per-dim and all-dims.
+        checkEq(2, cache.onWorldUnload(0), "world unload dim 0 clears 2");
+        check(cache.canSkipHopperTick(1, 16, 64, 0, 1L, 1L, 1L, 1, false, 12L), "dim 1 stays asleep");
+        cache.onWorldUnload();
+        checkEq(0, cache.size(), "world unload all clears remaining");
+        check(!cache.canSkipHopperTick(1, 16, 64, 0, 1L, 1L, 1L, 1, false, 13L), "dim 1 awake after unload all");
+    }
+
+    private static void testHopperMaxSleepTicksAndClockRollback() {
+        HopperSleepCache cache = new HopperSleepCache(16, 80);
+        cache.recordHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, true, 100L);
+        check(cache.canSkipHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, 100L), "elapsed 0 skips");
+        check(cache.canSkipHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, 179L), "elapsed 79 skips");
+        check(!cache.canSkipHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, 180L), "elapsed 80 wakes");
+        checkEq(0, cache.size(), "expired entry removed");
+        check(!cache.canSkipHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, 150L), "removed entry stays awake");
+
+        // Clock rollback fails open and removes entry.
+        cache.recordHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, true, 200L);
+        check(!cache.canSkipHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, 199L), "rollback wakes");
+        checkEq(0, cache.size(), "rollback removed entry");
+
+        // Signed subtraction overflow guard.
+        cache.recordHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, true, Long.MIN_VALUE);
+        check(!cache.canSkipHopperTick(0, 0, 64, 0, 1L, 1L, 1L, 1, false, Long.MAX_VALUE), "tick diff overflow wakes");
+
+        // maxSleepTicks == 0 never sleeps.
+        HopperSleepCache zero = new HopperSleepCache(16, 0);
+        zero.recordHopperTick(0, 0, 0, 0, 1L, 1L, 1L, 1, false, true, 10L);
+        checkEq(0, zero.size(), "maxSleepTicks=0 never inserts");
+        check(!zero.canSkipHopperTick(0, 0, 0, 0, 1L, 1L, 1L, 1, false, 10L), "maxSleepTicks=0 fails open");
+    }
+
+    private static void testHopperCapacityEvictionAndExtremeCoords() {
+        HopperSleepCache cache = new HopperSleepCache(3, 80);
+        cache.recordHopperTick(0, 1, 0, 0, 1L, 1L, 1L, 1, false, true, 10L);
+        cache.recordHopperTick(0, 2, 0, 0, 1L, 1L, 1L, 1, false, true, 10L);
+        cache.recordHopperTick(0, 3, 0, 0, 1L, 1L, 1L, 1, false, true, 10L);
+        // Touch (1, 0, 0) so (2, 0, 0) is LRU.
+        check(cache.canSkipHopperTick(0, 1, 0, 0, 1L, 1L, 1L, 1, false, 11L), "touch A");
+        cache.recordHopperTick(0, 4, 0, 0, 1L, 1L, 1L, 1, false, true, 10L);
+        checkEq(3, cache.size(), "size capped at 3");
+        checkEq(1L, cache.evictions(), "1 eviction recorded");
+        check(!cache.canSkipHopperTick(0, 2, 0, 0, 1L, 1L, 1L, 1, false, 12L), "LRU B evicted (fail open)");
+        check(cache.canSkipHopperTick(0, 1, 0, 0, 1L, 1L, 1L, 1, false, 12L), "A retained");
+        check(cache.canSkipHopperTick(0, 3, 0, 0, 1L, 1L, 1L, 1, false, 12L), "C retained");
+        check(cache.canSkipHopperTick(0, 4, 0, 0, 1L, 1L, 1L, 1, false, 12L), "D retained");
+
+        // Capacity 1 edge case.
+        HopperSleepCache one = new HopperSleepCache(1, 80);
+        one.recordHopperTick(Integer.MIN_VALUE, Integer.MIN_VALUE, -64, Integer.MAX_VALUE, 1L, 2L, 3L, 4, false, true, 0L);
+        checkEq(0, one.onBlockChanged(Integer.MIN_VALUE, Integer.MAX_VALUE, 0, Integer.MIN_VALUE), "extreme block change no overflow");
+        check(one.canSkipHopperTick(Integer.MIN_VALUE, Integer.MIN_VALUE, -64, Integer.MAX_VALUE, 1L, 2L, 3L, 4, false, 1L), "extreme coord skip");
+        checkEq(1, one.onItemEntityMoved(Integer.MIN_VALUE, Integer.MIN_VALUE, -63, Integer.MAX_VALUE), "extreme item move no overflow");
+        checkEq(0, one.size(), "extreme coord removed");
+    }
+
+    private static void testRecipeCacheHitMissAndNoMatch() {
+        RecipeLookupCache cache = new RecipeLookupCache();
+        checkEq(4096, cache.capacity(), "default recipe capacity=4096");
+        long[] sticks = {101L, 101L};
+        long hSticks = RecipeLookupCache.hashIngredients(sticks);
+        Object stickRecipe = new Object();
+
+        check(cache.get(1, 1, 2, hSticks, sticks, 2) == null, "miss returns null");
+        checkEq(1L, cache.misses(), "1 miss");
+        check(cache.put(1, 1, 2, hSticks, sticks, 2, stickRecipe), "put succeeds");
+        check(cache.get(1, 1, 2, hSticks, sticks, 2) == stickRecipe, "hit returns exact ref");
+        checkEq(1L, cache.hits(), "1 hit");
+
+        // NO_MATCH via null and via explicit NO_MATCH sentinel.
+        long[] dirt = {555L, 555L, 555L};
+        long hDirt = RecipeLookupCache.hashIngredients(dirt);
+        check(cache.put(1, 3, 1, hDirt, dirt, 3, null), "put null stores NO_MATCH");
+        check(cache.get(1, 3, 1, hDirt, dirt, 3) == RecipeLookupCache.NO_MATCH, "null maps to NO_MATCH");
+        checkEq(2L, cache.hits(), "NO_MATCH counts as hit");
+
+        long[] sand = {777L};
+        long hSand = RecipeLookupCache.hashIngredients(sand);
+        check(cache.put(2, 1, 1, hSand, sand, 1, RecipeLookupCache.NO_MATCH), "put explicit NO_MATCH");
+        check(cache.get(2, 1, 1, hSand, sand, 1) == RecipeLookupCache.NO_MATCH, "explicit NO_MATCH hit");
+    }
+
+    private static void testRecipeCacheExactKeyRejectsHashCollision() {
+        RecipeLookupCache cache = new RecipeLookupCache(16);
+        long collidedHash = 0xDEADBEEFCAFEBABEL;
+        long[] keyA = {10L, 20L, 30L, 40L};
+        long[] keyB = {10L, 20L, 31L, 40L};
+        long[] keyC = {10L, 20L, 30L, 41L};
+        Object recipeA = new Object();
+        Object recipeB = new Object();
+
+        check(cache.put(1, 2, 2, collidedHash, keyA, 4, recipeA), "put keyA");
+        check(cache.get(1, 2, 2, collidedHash, keyB, 4) == null, "colliding keyB rejected (miss)");
+        check(cache.put(1, 2, 2, collidedHash, keyB, 4, recipeB), "put keyB");
+        checkEq(2, cache.size(), "both colliding keys coexist");
+        check(cache.get(1, 2, 2, collidedHash, keyA, 4) == recipeA, "keyA exact hit");
+        check(cache.get(1, 2, 2, collidedHash, keyB, 4) == recipeB, "keyB exact hit");
+        check(cache.get(1, 2, 2, collidedHash, keyC, 4) == null, "keyC misses");
+
+        // Differing metadata fields with same hash do not collide.
+        check(cache.get(2, 2, 2, collidedHash, keyA, 4) == null, "different recipeTypeId misses");
+        check(cache.get(1, 4, 1, collidedHash, keyA, 4) == null, "different width/height misses");
+        check(cache.get(1, 2, 2, collidedHash, keyA, 3) == null, "different exactKeyLen misses");
+    }
+
+    private static void testRecipeCacheDefensiveCopySlicesAndUpdate() {
+        RecipeLookupCache cache = new RecipeLookupCache(16);
+        long[] scratch = {999L, 11L, 22L, 33L, 888L};
+        long h = RecipeLookupCache.hashIngredients(scratch, 1, 3);
+        Object r1 = new Object();
+        Object r2 = new Object();
+
+        check(cache.put(1, 3, 1, h, scratch, 1, 3, r1), "put slice");
+        // Mutate caller's scratch array in place.
+        scratch[2] = 9999L;
+        check(cache.get(1, 3, 1, h, scratch, 1, 3) == null, "mutated scratch does not match");
+        long[] original = {11L, 22L, 33L};
+        check(cache.get(1, 3, 1, h, original, 0, 3) == r1, "original key still hits after scratch mutation");
+
+        // Update existing entry in place.
+        check(cache.put(1, 3, 1, h, original, 3, r2), "update existing");
+        checkEq(1, cache.size(), "update keeps size=1");
+        checkEq(0L, cache.evictions(), "update causes 0 evictions");
+        check(cache.get(1, 3, 1, h, original, 3) == r2, "updated value returned");
+
+        // Zero-length key with null or empty array.
+        long hEmpty = RecipeLookupCache.hashIngredients(null);
+        Object rEmpty = new Object();
+        check(cache.put(3, 0, 0, hEmpty, null, 0, 0, rEmpty), "put empty key with null array");
+        check(cache.get(3, 0, 0, hEmpty, new long[0], 0, 0) == rEmpty, "get empty key with empty array");
+    }
+
+    private static void testRecipeCacheCapacityEvictionAndReloads() {
+        RecipeLookupCache cache = new RecipeLookupCache(4);
+        Object[] recipes = new Object[5];
+        long[][] keys = new long[5][];
+        for (int i = 0; i < 5; i++) {
+            recipes[i] = new Object();
+            keys[i] = new long[] {i + 1L};
+        }
+        for (int i = 0; i < 4; i++) {
+            cache.put(1, 1, 1, i + 1L, keys[i], 1, recipes[i]);
+        }
+        // Touch 0 so 1 becomes LRU.
+        check(cache.get(1, 1, 1, 1L, keys[0], 1) == recipes[0], "touch 0");
+        cache.put(1, 1, 1, 5L, keys[4], 1, recipes[4]);
+        checkEq(4, cache.size(), "size capped at 4");
+        checkEq(1L, cache.evictions(), "1 eviction");
+        check(cache.get(1, 1, 1, 2L, keys[1], 1) == null, "LRU 1 evicted");
+        check(cache.get(1, 1, 1, 1L, keys[0], 1) == recipes[0], "0 retained");
+        check(cache.get(1, 1, 1, 5L, keys[4], 1) == recipes[4], "4 retained");
+
+        cache.onResourceReload();
+        checkEq(0, cache.size(), "onResourceReload clears");
+        check(cache.get(1, 1, 1, 1L, keys[0], 1) == null, "0 gone after resource reload");
+
+        cache.put(1, 1, 1, 1L, keys[0], 1, recipes[0]);
+        cache.onDatapackReload();
+        checkEq(0, cache.size(), "onDatapackReload clears");
+
+        cache.put(1, 1, 1, 1L, keys[0], 1, recipes[0]);
+        cache.clear();
+        checkEq(0, cache.size(), "clear empties");
+    }
+
+    private static void testRecipeCacheInvalidInputsFailOpen() {
+        RecipeLookupCache cache = new RecipeLookupCache(8);
+        long[] key = {1L, 2L};
+        check(!cache.put(1, -1, 1, 1L, key, 2, new Object()), "negative width rejected");
+        check(!cache.put(1, 1, -1, 1L, key, 2, new Object()), "negative height rejected");
+        check(!cache.put(1, 1, 1, 1L, key, -1, new Object()), "negative len rejected");
+        check(!cache.put(1, 1, 1, 1L, null, 0, 1, new Object()), "null key with len>0 rejected");
+        check(!cache.put(1, 1, 1, 1L, key, -1, 1, new Object()), "negative offset rejected");
+        check(!cache.put(1, 1, 1, 1L, key, 1, 2, new Object()), "oob slice rejected");
+        checkEq(0, cache.size(), "no invalid entry inserted");
+        check(cache.get(1, 1, 1, 1L, key, 1, 2) == null, "oob get fails open to null");
+        check(cache.get(1, 1, 1, 1L, null, 0, 1) == null, "null get fails open to null");
+    }
+
+    private static void testGoalCooldownSkipFireAndInvalidInputs() {
+        GoalCooldownTable table = new GoalCooldownTable();
+        checkEq(16384, table.capacity(), "default goal capacity=16384");
+        check(table.shouldRunGoal(42, 7, 100L), "unknown goal runs");
+
+        check(table.setCooldown(42, 7, 100L, 20L), "setCooldown 20");
+        checkEq(120L, table.nextEligibleTick(42, 7), "nextEligibleTick=120");
+        check(!table.shouldRunGoal(42, 7, 100L), "skip at 100");
+        check(!table.shouldRunGoal(42, 7, 119L), "skip at 119");
+        // Different goal on same entity is independent.
+        check(table.shouldRunGoal(42, 8, 110L), "other goal runs");
+        check(table.shouldRunGoal(42, 7, 120L), "runs at 120");
+        checkEq(0, table.size(), "expired entry removed on run");
+
+        // Negative cooldown rejected and clears any prior entry.
+        check(table.setCooldown(42, 7, 100L, 50L), "arm 50");
+        check(!table.setCooldown(42, 7, 100L, -1L), "negative cooldown rejected");
+        checkEq(GoalCooldownTable.NO_COOLDOWN, table.nextEligibleTick(42, 7), "prior entry cleared on negative");
+        check(table.shouldRunGoal(42, 7, 101L), "runs after negative cooldown rejected");
+
+        // Zero cooldown clears prior entry and returns true.
+        check(table.setCooldown(42, 7, 100L, 50L), "arm 50 again");
+        check(table.setCooldown(42, 7, 100L, 0L), "zero cooldown accepted");
+        check(table.shouldRunGoal(42, 7, 100L), "runs immediately after zero cooldown");
+
+        // tryStartGoal check-and-arm.
+        check(table.tryStartGoal(99, 1, 500L, 10L), "tryStartGoal fires first");
+        check(!table.tryStartGoal(99, 1, 505L, 10L), "tryStartGoal skips during cooldown");
+        check(table.tryStartGoal(99, 1, 510L, 10L), "tryStartGoal fires at expiry");
+        checkEq(520L, table.nextEligibleTick(99, 1), "tryStartGoal re-armed to 520");
+    }
+
+    private static void testGoalCooldownSaturatingLongMaxValue() {
+        checkEq(Long.MAX_VALUE, GoalCooldownTable.saturatingAddTick(Long.MAX_VALUE - 5L, 100L), "saturate add");
+        checkEq(Long.MAX_VALUE, GoalCooldownTable.saturatingAddTick(Long.MAX_VALUE, Long.MAX_VALUE), "saturate max+max");
+        checkEq(Long.MAX_VALUE - 1L, GoalCooldownTable.saturatingAddTick(-1L, Long.MAX_VALUE), "neg + max");
+        boolean threw = false;
+        try {
+            GoalCooldownTable.saturatingAddTick(10L, -5L);
+        } catch (IllegalArgumentException expected) {
+            threw = true;
+        }
+        check(threw, "saturatingAddTick rejects negative delta");
+
+        GoalCooldownTable table = new GoalCooldownTable(16);
+        check(table.setCooldown(1, 2, Long.MAX_VALUE - 5L, 100L), "near-max saturates instead of wrapping");
+        checkEq(Long.MAX_VALUE, table.nextEligibleTick(1, 2), "stored Long.MAX_VALUE");
+        check(!table.shouldRunGoal(1, 2, Long.MAX_VALUE - 1L), "still sleeping before Long.MAX_VALUE");
+        check(table.shouldRunGoal(1, 2, Long.MAX_VALUE), "eligible at Long.MAX_VALUE");
+
+        // At Long.MAX_VALUE itself, arming fails open so the goal never stalls forever.
+        check(!table.setCooldown(1, 2, Long.MAX_VALUE, 10L), "arming at Long.MAX_VALUE rejected");
+        check(table.shouldRunGoal(1, 2, Long.MAX_VALUE), "remains eligible at Long.MAX_VALUE");
+
+        // Extreme negative currentTick + Long.MAX_VALUE cooldown.
+        check(table.setCooldown(1, 3, -100L, Long.MAX_VALUE), "negative tick + max cooldown");
+        checkEq(Long.MAX_VALUE - 100L, table.nextEligibleTick(1, 3), "exact non-overflow sum");
+    }
+
+    private static void testGoalCooldownRemoveUnloadAndEviction() {
+        GoalCooldownTable table = new GoalCooldownTable(3);
+        table.setCooldown(10, 1, 0L, 100L);
+        table.setCooldown(10, 2, 0L, 100L);
+        table.setCooldown(20, 1, 0L, 100L);
+        checkEq(2, table.onEntityRemoved(10), "removed 2 goals for entity 10");
+        check(table.shouldRunGoal(10, 1, 5L), "entity 10 goal 1 runs after removal");
+        check(!table.shouldRunGoal(20, 1, 5L), "entity 20 goal 1 unaffected");
+
+        table.onWorldUnload();
+        checkEq(0, table.size(), "world unload clears table");
+        check(table.shouldRunGoal(20, 1, 6L), "entity 20 runs after unload");
+
+        // LRU eviction fail-open.
+        table.setCooldown(1, 1, 0L, 100L);
+        table.setCooldown(2, 1, 0L, 100L);
+        table.setCooldown(3, 1, 0L, 100L);
+        check(!table.shouldRunGoal(1, 1, 5L), "touch (1,1)");
+        table.setCooldown(4, 1, 0L, 100L);
+        checkEq(3, table.size(), "capped at 3");
+        checkEq(1L, table.evictions(), "1 eviction");
+        check(table.shouldRunGoal(2, 1, 5L), "evicted (2,1) fails open");
+        check(!table.shouldRunGoal(1, 1, 5L), "(1,1) retained");
+        check(!table.shouldRunGoal(3, 1, 5L), "(3,1) retained");
+        check(!table.shouldRunGoal(4, 1, 5L), "(4,1) retained");
+    }
+
+    private static void testEntitySectionBucketCrudAndGeneration() {
+        EntitySectionBucket bucket = new EntitySectionBucket();
+        checkEq(-1, bucket.sectionEntityCount(0, 0, 4, 0), "unknown section count=-1");
+        checkEq(0L, bucket.sectionGeneration(0, 0, 4, 0), "unknown section gen=0");
+        check(bucket.hasAnyEntity(0, 0, 4, 0), "unknown section fails open true");
+
+        check(bucket.addEntity(0, 0, 4, 0, 101), "add 101");
+        long g1 = bucket.sectionGeneration(0, 0, 4, 0);
+        check(g1 != 0L, "gen non-zero after add");
+        checkEq(1, bucket.sectionEntityCount(0, 0, 4, 0), "count=1");
+        check(bucket.hasAnyEntity(0, 0, 4, 0), "hasAnyEntity true");
+
+        // Duplicate add is ignored and does not bump generation.
+        check(!bucket.addEntity(0, 0, 4, 0, 101), "duplicate add ignored");
+        checkEq(1, bucket.sectionEntityCount(0, 0, 4, 0), "count stays 1");
+        checkEq(g1, bucket.sectionGeneration(0, 0, 4, 0), "gen unchanged on duplicate add");
+
+        // Remove leaves tracked empty section (count 0, NOT -1) and bumps generation.
+        check(bucket.removeEntity(0, 0, 4, 0, 101), "remove 101");
+        long g2 = bucket.sectionGeneration(0, 0, 4, 0);
+        check(g2 != g1 && g2 != 0L, "gen bumped on remove");
+        checkEq(0, bucket.sectionEntityCount(0, 0, 4, 0), "tracked empty count=0");
+        check(!bucket.hasAnyEntity(0, 0, 4, 0), "tracked empty hasAnyEntity=false");
+        check(!bucket.removeEntity(0, 0, 4, 0, 101), "double remove returns false");
+
+        // Explicit markSectionTracked.
+        check(bucket.markSectionTracked(0, 1, 2, 3), "mark empty section tracked");
+        check(!bucket.markSectionTracked(0, 1, 2, 3), "re-mark returns false");
+        checkEq(0, bucket.sectionEntityCount(0, 1, 2, 3), "marked empty count=0");
+        check(!bucket.hasAnyEntity(0, 1, 2, 3), "marked empty hasAnyEntity=false");
+
+        // Move within same section bumps generation.
+        bucket.addEntity(0, 0, 4, 0, 202);
+        long g3 = bucket.sectionGeneration(0, 0, 4, 0);
+        check(bucket.moveEntity(0, 0, 4, 0, 0, 4, 0, 202), "same-section move");
+        long g4 = bucket.sectionGeneration(0, 0, 4, 0);
+        check(g4 != g3, "same-section move bumps gen");
+        checkEq(1, bucket.sectionEntityCount(0, 0, 4, 0), "count remains 1");
+
+        // Move across sections updates both and bumps both generations.
+        check(bucket.moveEntity(0, 0, 4, 0, 0, 5, 0, 202), "cross-section move");
+        checkEq(0, bucket.sectionEntityCount(0, 0, 4, 0), "source tracked empty=0");
+        checkEq(1, bucket.sectionEntityCount(0, 0, 5, 0), "dest count=1");
+        check(bucket.sectionGeneration(0, 0, 4, 0) != g4, "source gen bumped");
+        check(bucket.sectionGeneration(0, 0, 5, 0) != 0L, "dest gen non-zero");
+
+        // Cross-dimension move.
+        check(bucket.moveEntity(0, 0, 5, 0, -1, 0, 5, 0, 202), "cross-dim move");
+        checkEq(0, bucket.sectionEntityCount(0, 0, 5, 0), "old dim empty=0");
+        checkEq(1, bucket.sectionEntityCount(-1, 0, 5, 0), "new dim count=1");
+    }
+
+    private static void testEntitySectionBucketGrowthShrinkAndCopy() {
+        EntitySectionBucket bucket = new EntitySectionBucket(16);
+        for (int i = 0; i < 120; i++) {
+            check(bucket.addEntity(0, 0, 0, 0, 1000 + i), "add bulk " + i);
+        }
+        checkEq(120, bucket.sectionEntityCount(0, 0, 0, 0), "bulk count=120");
+        int[] buf = new int[120];
+        checkEq(120, bucket.copyEntities(0, 0, 0, 0, buf), "copyEntities returns 120");
+        Arrays.sort(buf);
+        checkEq(1000, buf[0], "min id 1000");
+        checkEq(1119, buf[119], "max id 1119");
+
+        // Partial copy buffer returns total count without throwing.
+        int[] small = new int[4];
+        checkEq(120, bucket.copyEntities(0, 0, 0, 0, small), "partial copy reports total 120");
+        checkEq(-1, bucket.copyEntities(0, 9, 9, 9, small), "unknown copy returns -1");
+
+        // Remove 115 entities (triggers shrink) and verify remaining 5.
+        for (int i = 0; i < 115; i++) {
+            check(bucket.removeEntity(0, 0, 0, 0, 1000 + i), "remove bulk " + i);
+        }
+        checkEq(5, bucket.sectionEntityCount(0, 0, 0, 0), "5 remain");
+        int[] rem = new int[5];
+        checkEq(5, bucket.copyEntities(0, 0, 0, 0, rem), "copy 5 remaining");
+        Arrays.sort(rem);
+        check(Arrays.equals(new int[] {1115, 1116, 1117, 1118, 1119}, rem), "exact 5 remaining IDs");
+    }
+
+    private static void testEntitySectionBucketUnloadsEvictionAndPickupEpoch() {
+        EntitySectionBucket bucket = new EntitySectionBucket(4);
+        bucket.markSectionTracked(0, 0, 0, 0);
+        // Hopper at y=15 needs both sy=0 and sy=1; sy=1 is untracked -> unknown epoch 0L.
+        checkEq(0L, bucket.pickupEpoch(0, 5, 15, 5), "pickupEpoch fails open when sy above untracked");
+        bucket.markSectionTracked(0, 0, 1, 0);
+        long ep1 = bucket.pickupEpoch(0, 5, 15, 5);
+        check(ep1 != 0L, "pickupEpoch non-zero when both tracked");
+        bucket.addEntity(0, 0, 1, 0, 77);
+        long ep2 = bucket.pickupEpoch(0, 5, 15, 5);
+        check(ep2 != ep1 && ep2 != 0L, "pickupEpoch changes when above section changes");
+
+        // Chunk unload clears both sy=0 and sy=1; re-tracking uses a fresh generation.
+        long oldGen = bucket.sectionGeneration(0, 0, 1, 0);
+        bucket.markSectionTracked(0, 1, 0, 0);
+        bucket.markSectionTracked(1, 0, 0, 0);
+        checkEq(2, bucket.onChunkUnload(0, 0, 0), "chunk unload clears 2 sections");
+        checkEq(-1, bucket.sectionEntityCount(0, 0, 0, 0), "unloaded sy=0 unknown");
+        checkEq(-1, bucket.sectionEntityCount(0, 0, 1, 0), "unloaded sy=1 unknown");
+        checkEq(0, bucket.sectionEntityCount(0, 1, 0, 0), "other chunk intact");
+        checkEq(0, bucket.sectionEntityCount(1, 0, 0, 0), "other dim intact");
+
+        bucket.markSectionTracked(0, 0, 1, 0);
+        check(bucket.sectionGeneration(0, 0, 1, 0) != oldGen, "re-tracked section gets fresh gen");
+
+        // World unload.
+        checkEq(2, bucket.onWorldUnload(0), "world unload dim 0 removes 2");
+        checkEq(0, bucket.sectionEntityCount(1, 0, 0, 0), "dim 1 intact");
+        bucket.onWorldUnload();
+        checkEq(0, bucket.size(), "world unload all empties");
+
+        // Eviction fail-open.
+        EntitySectionBucket cap2 = new EntitySectionBucket(2);
+        cap2.markSectionTracked(0, 0, 0, 0);
+        cap2.markSectionTracked(0, 1, 0, 0);
+        cap2.markSectionTracked(0, 2, 0, 0);
+        checkEq(2, cap2.size(), "capped at 2");
+        checkEq(1L, cap2.evictions(), "1 eviction");
+        checkEq(-1, cap2.sectionEntityCount(0, 0, 0, 0), "evicted section fails open -1");
+        checkEq(0, cap2.sectionEntityCount(0, 1, 0, 0), "section 1 retained");
+    }
+
+    private static void testFluidTickTrackerActiveQuietAndFailOpen() {
+        FluidTickTracker tracker = new FluidTickTracker();
+        // Unknown fails open to true.
+        check(tracker.hasActiveFluidTicks(0, 0, 4, 0), "unknown fluid section returns true");
+        checkEq(0L, tracker.sectionSkips(), "unknown does not increment skips");
+
+        tracker.markQuiet(0, 0, 4, 0);
+        check(!tracker.hasActiveFluidTicks(0, 0, 4, 0), "quiet section returns false");
+        checkEq(1L, tracker.sectionSkips(), "quiet increments skips");
+        checkEq(0, tracker.pendingCount(0, 0, 4, 0), "quiet pendingCount=0");
+
+        // Idempotent markActive / markQuiet.
+        tracker.markActive(0, 0, 4, 0);
+        tracker.markActive(0, 0, 4, 0);
+        check(tracker.hasActiveFluidTicks(0, 0, 4, 0), "active section returns true");
+        checkEq(1L, tracker.sectionSkips(), "active does not increment skips");
+        tracker.markQuiet(0, 0, 4, 0);
+        check(!tracker.hasActiveFluidTicks(0, 0, 4, 0), "single markQuiet clears repeated markActive");
+
+        // setPendingCount.
+        tracker.setPendingCount(0, 0, 4, 0, 12);
+        checkEq(12, tracker.pendingCount(0, 0, 4, 0), "pendingCount=12");
+        check(tracker.hasActiveFluidTicks(0, 0, 4, 0), "pending>0 active");
+        tracker.setPendingCount(0, 0, 4, 0, 0);
+        check(!tracker.hasActiveFluidTicks(0, 0, 4, 0), "pending==0 quiet");
+        tracker.setPendingCount(0, 0, 4, 0, -3);
+        checkEq(-1, tracker.pendingCount(0, 0, 4, 0), "negative pending removes tracking");
+        check(tracker.hasActiveFluidTicks(0, 0, 4, 0), "negative pending fails open true");
+    }
+
+    private static void testFluidTickTrackerBlockBoundaryUnloadsAndEviction() {
+        FluidTickTracker tracker = new FluidTickTracker(3);
+        tracker.markQuiet(0, 0, 0, 0);
+        tracker.markQuiet(0, 1, 0, 0);
+        tracker.markQuiet(0, 0, -1, 0);
+        // Block at (15, 0, 5) touches (0,0,0), (1,0,0), and (0,-1,0) across faces!
+        checkEq(3, tracker.invalidateAroundBlock(0, 15, 0, 5), "face block invalidates 3 sections");
+        checkEq(0, tracker.size(), "all 3 removed without adding untracked entries");
+        check(tracker.hasActiveFluidTicks(0, 0, 0, 0), "0,0,0 fails open");
+        check(tracker.hasActiveFluidTicks(0, 1, 0, 0), "1,0,0 fails open");
+        check(tracker.hasActiveFluidTicks(0, 0, -1, 0), "0,-1,0 fails open");
+
+        // Chunk unload & world unload.
+        tracker.markQuiet(0, 2, 0, 3);
+        tracker.markQuiet(0, 2, 4, 3);
+        tracker.markQuiet(1, 2, 0, 3);
+        checkEq(2, tracker.onChunkUnload(0, 2, 3), "chunk unload clears 2");
+        check(tracker.hasActiveFluidTicks(0, 2, 0, 3), "unloaded fails open");
+        check(!tracker.hasActiveFluidTicks(1, 2, 0, 3), "other dim stays quiet");
+        checkEq(1, tracker.onWorldUnload(1), "world unload dim 1 clears 1");
+        check(tracker.hasActiveFluidTicks(1, 2, 0, 3), "dim 1 fails open after unload");
+
+        // LRU eviction fail-open.
+        tracker.markQuiet(0, 0, 0, 0);
+        tracker.markQuiet(0, 0, 0, 1);
+        tracker.markQuiet(0, 0, 0, 2);
+        tracker.markQuiet(0, 0, 0, 3);
+        checkEq(3, tracker.size(), "capped at 3");
+        checkEq(1L, tracker.evictions(), "1 eviction");
+        check(tracker.hasActiveFluidTicks(0, 0, 0, 0), "evicted section fails open true");
+        check(!tracker.hasActiveFluidTicks(0, 0, 0, 3), "newest section stays quiet");
+    }
+
+    private static void testFacadeIntegrationLifecycleAndStats() {
+        VesselServerAccel accel = new VesselServerAccel(2, 80, 2, 2, 4, 2);
+        check(accel.isEnabled(), "enabled by default");
+        check(!accel.isShutdown(), "not shutdown by default");
+
+        // Hopper backed by EntitySectionBucket across vertical section boundary y=15 -> sy=1.
+        check(!accel.canSkipHopperTick(0, 5, 15, 5, 1L, 1L, 1, false, 10L), "untracked section fails open");
+        accel.entitySectionBucket().markSectionTracked(0, 0, 0, 0);
+        accel.entitySectionBucket().markSectionTracked(0, 0, 1, 0);
+        accel.recordHopperTick(0, 5, 15, 5, 1L, 1L, 1, false, true, 10L);
+        check(accel.canSkipHopperTick(0, 5, 15, 5, 1L, 1L, 1, false, 11L), "tracked hopper skips");
+
+        // Item spawns in sy=1 -> pickupEpoch bumps -> hopper immediately wakes!
+        accel.entitySectionBucket().addEntity(0, 0, 1, 0, 900);
+        check(!accel.canSkipHopperTick(0, 5, 15, 5, 1L, 1L, 1, false, 12L), "entity add in sy=1 wakes hopper");
+
+        // Block change invalidates both hopper and fluid section.
+        accel.recordHopperTick(0, 5, 15, 5, 1L, 1L, 1, false, true, 13L);
+        accel.fluidTickTracker().markQuiet(0, 0, 0, 0);
+        check(!accel.fluidTickTracker().hasActiveFluidTicks(0, 0, 0, 0), "fluid quiet -> skip");
+        accel.onBlockChanged(0, 5, 15, 5);
+        check(!accel.canSkipHopperTick(0, 5, 15, 5, 1L, 1L, 1, false, 14L), "block change woke hopper");
+        check(accel.fluidTickTracker().hasActiveFluidTicks(0, 0, 0, 0), "block change woke fluid");
+
+        // Inventory change invalidates hopper.
+        accel.recordHopperTick(0, 5, 15, 5, 1L, 1L, 1, false, true, 15L);
+        accel.onInventoryChanged(0, 5, 16, 5);
+        check(!accel.canSkipHopperTick(0, 5, 15, 5, 1L, 1L, 1, false, 16L), "inv change above woke hopper");
+
+        // onWorldUnload clears world caches but preserves recipes.
+        long[] rk = {42L};
+        Object rObj = new Object();
+        accel.recipeLookupCache().put(1, 1, 1, 42L, rk, 1, rObj);
+        accel.goalCooldownTable().setCooldown(1, 1, 0L, 100L);
+        check(!accel.goalCooldownTable().shouldRunGoal(1, 1, 1L), "goal skipped");
+        accel.onWorldUnload(0);
+        checkEq(0, accel.goalCooldownTable().size(), "goal table cleared on world unload");
+        checkEq(0, accel.entitySectionBucket().size(), "entity bucket cleared on world unload");
+        check(accel.recipeLookupCache().get(1, 1, 1, 42L, rk, 1) == rObj, "recipe survives world unload");
+        accel.onResourceReload();
+        check(accel.recipeLookupCache().get(1, 1, 1, 42L, rk, 1) == null, "recipe cleared on resource reload");
+
+        // Trigger evictions in recipe cache (cap 2) and goal table (cap 2).
+        accel.recipeLookupCache().put(1, 1, 1, 1L, new long[] {1L}, 1, new Object());
+        accel.recipeLookupCache().put(1, 1, 1, 2L, new long[] {2L}, 1, new Object());
+        accel.recipeLookupCache().put(1, 1, 1, 3L, new long[] {3L}, 1, new Object());
+        accel.goalCooldownTable().setCooldown(1, 1, 0L, 10L);
+        accel.goalCooldownTable().setCooldown(2, 1, 0L, 10L);
+        accel.goalCooldownTable().setCooldown(3, 1, 0L, 10L);
+
+        ServerAccelStats s = accel.stats();
+        checkEq(1L, s.hopperSkips(), "stats hopperSkips=1");
+        checkEq(4L, s.hopperRuns(), "stats hopperRuns=4");
+        checkEq(1L, s.recipeHits(), "stats recipeHits=1");
+        checkEq(1L, s.recipeMisses(), "stats recipeMisses=1");
+        checkEq(1L, s.goalSkips(), "stats goalSkips=1");
+        checkEq(0L, s.goalRuns(), "stats goalRuns=0");
+        checkEq(1L, s.fluidSectionSkips(), "stats fluidSectionSkips=1");
+        checkEq(2L, s.evictions(), "stats total evictions=2");
+        check(s.equals(accel.stats()), "stats equals");
+        checkEq(s.hashCode(), accel.stats().hashCode(), "stats hashCode");
+        check(s.toJson().contains("\"hopper_skips\":1") && s.toJson().contains("\"evictions\":2"), "stats JSON");
+
+        accel.resetStats();
+        ServerAccelStats zero = accel.stats();
+        check(zero.equals(new ServerAccelStats(0, 0, 0, 0, 0, 0, 0, 0)), "resetStats zeros all fields");
+    }
+
+    private static void testFacadeDisableReenableAndShutdown() {
+        VesselServerAccel accel = new VesselServerAccel();
+        accel.entitySectionBucket().markSectionTracked(0, 0, 0, 0);
+        accel.recordHopperTick(0, 1, 1, 1, 1L, 1L, 1, false, true, 10L);
+        accel.recipeLookupCache().put(1, 1, 1, 1L, new long[] {1L}, 1, new Object());
+        accel.goalCooldownTable().setCooldown(1, 1, 0L, 50L);
+        accel.fluidTickTracker().markQuiet(0, 0, 0, 0);
+
+        // Disable via onConfigChanged clears all caches and fails open.
+        accel.onConfigChanged("vessel.server_accel", "false", false, false, false);
+        check(!accel.isEnabled(), "disabled via config");
+        checkEq(0, accel.hopperSleepCache().size(), "hopper cleared on disable");
+        checkEq(0, accel.recipeLookupCache().size(), "recipe cleared on disable");
+        checkEq(0, accel.goalCooldownTable().size(), "goal cleared on disable");
+        checkEq(0, accel.entitySectionBucket().size(), "entity cleared on disable");
+        checkEq(0, accel.fluidTickTracker().size(), "fluid cleared on disable");
+        check(!accel.canSkipHopperTick(0, 1, 1, 1, 1L, 1L, 1, false, 11L), "disabled hopper fails open");
+        check(accel.goalCooldownTable().shouldRunGoal(1, 1, 5L), "disabled goal fails open");
+        check(accel.fluidTickTracker().hasActiveFluidTicks(0, 0, 0, 0), "disabled fluid fails open");
+        checkEq(-1, accel.entitySectionBucket().sectionEntityCount(0, 0, 0, 0), "disabled entity fails open");
+
+        // Re-enable starts cleanly without stale entries.
+        accel.onConfigChanged("vessel.server_accel", "true", false, false, true);
+        check(accel.isEnabled(), "re-enabled");
+        checkEq(0, accel.hopperSleepCache().size(), "still empty on re-enable");
+        accel.recipeLookupCache().put(1, 1, 1, 9L, new long[] {9L}, 1, "ok");
+        check("ok".equals(accel.recipeLookupCache().get(1, 1, 1, 9L, new long[] {9L}, 1)), "works after re-enable");
+
+        // Shutdown clears everything permanently, keeps stats readable.
+        accel.fluidTickTracker().markQuiet(0, 2, 2, 2);
+        accel.goalCooldownTable().setCooldown(7, 7, 0L, 100L);
+        accel.entitySectionBucket().addEntity(0, 2, 2, 2, 7);
+        accel.hopperSleepCache().recordHopperTick(0, 2, 2, 2, 1L, 1L, 1L, 1, false, true, 1L);
+        ServerAccelStats beforeShutdown = accel.stats();
+
+        accel.onShutdown();
+        accel.onShutdown(); // idempotent
+        check(accel.isShutdown(), "isShutdown true");
+        check(!accel.isEnabled(), "disabled after shutdown");
+        accel.setEnabled(true);
+        check(!accel.isEnabled(), "cannot re-enable after shutdown");
+        checkEq(0, accel.hopperSleepCache().size(), "hopper empty after shutdown");
+        checkEq(0, accel.recipeLookupCache().size(), "recipe empty after shutdown");
+        checkEq(0, accel.goalCooldownTable().size(), "goal empty after shutdown");
+        checkEq(0, accel.entitySectionBucket().size(), "entity empty after shutdown");
+        checkEq(0, accel.fluidTickTracker().size(), "fluid empty after shutdown");
+        check(beforeShutdown.equals(accel.stats()), "stats readable after shutdown");
+
+        // Post-shutdown mutations ignored and queries fail open.
+        accel.recipeLookupCache().put(1, 1, 1, 9L, new long[] {9L}, 1, "nope");
+        check(accel.recipeLookupCache().get(1, 1, 1, 9L, new long[] {9L}, 1) == null, "post-shutdown recipe null");
+        check(accel.goalCooldownTable().shouldRunGoal(7, 7, 1L), "post-shutdown goal true");
+        check(accel.fluidTickTracker().hasActiveFluidTicks(0, 2, 2, 2), "post-shutdown fluid true");
+        checkEq(-1, accel.entitySectionBucket().sectionEntityCount(0, 2, 2, 2), "post-shutdown entity -1");
+        accel.close();
+    }
+
+    private static void testConstructorValidation() {
+        checkThrowsIae(() -> new HopperSleepCache(0, 80), "hopper cap 0");
+        checkThrowsIae(() -> new HopperSleepCache(-5, 80), "hopper cap -5");
+        checkThrowsIae(() -> new HopperSleepCache(VesselServerAccel.MAX_TABLE_ENTRIES + 1, 80), "hopper cap > max");
+        checkThrowsIae(() -> new HopperSleepCache(8, -1), "hopper maxSleep -1");
+        checkThrowsIae(() -> new RecipeLookupCache(0), "recipe cap 0");
+        checkThrowsIae(() -> new GoalCooldownTable(0), "goal cap 0");
+        checkThrowsIae(() -> new EntitySectionBucket(0), "entity cap 0");
+        checkThrowsIae(() -> new FluidTickTracker(0), "fluid cap 0");
+    }
+
+    private static void testConcurrentSmoke() throws Exception {
+        final VesselServerAccel accel = new VesselServerAccel(64, 80, 64, 64, 64, 64);
+        final int threads = 4;
+        final CountDownLatch start = new CountDownLatch(1);
+        final CountDownLatch done = new CountDownLatch(threads);
+        final AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
+        final Object dummyRecipe = new Object();
+
+        for (int t = 0; t < threads; t++) {
+            final int tid = t;
+            Thread worker = new Thread(() -> {
+                try {
+                    if (!start.await(5L, TimeUnit.SECONDS)) {
+                        throw new AssertionError("start timeout");
+                    }
+                    long[] key = new long[3];
+                    int[] copyBuf = new int[16];
+                    for (int i = 0; i < 2000; i++) {
+                        int x = (tid * 31 + i) & 127;
+                        accel.entitySectionBucket().addEntity(0, x >> 4, 4, 0, tid * 10000 + i);
+                        accel.entitySectionBucket().copyEntities(0, x >> 4, 4, 0, copyBuf);
+                        accel.hopperSleepCache().recordHopperTick(0, x, 64, 0, i, i, 1L, 1, false, (i & 1) == 0, i);
+                        accel.hopperSleepCache().canSkipHopperTick(0, x, 64, 0, i, i, 1L, 1, false, i + 1L);
+                        key[0] = tid;
+                        key[1] = i & 63;
+                        key[2] = i & 7;
+                        long h = RecipeLookupCache.hashIngredients(key);
+                        accel.recipeLookupCache().put(1, 3, 1, h, key, 3, dummyRecipe);
+                        accel.recipeLookupCache().get(1, 3, 1, h, key, 3);
+                        accel.goalCooldownTable().tryStartGoal(i & 127, tid, i, 5L);
+                        if ((i & 3) == 0) {
+                            accel.fluidTickTracker().markQuiet(0, x >> 4, 4, 0);
+                        } else {
+                            accel.fluidTickTracker().hasActiveFluidTicks(0, x >> 4, 4, 0);
+                        }
+                        if ((i & 63) == 0) {
+                            accel.onBlockChanged(0, x, 64, 0);
+                            accel.stats();
+                        }
+                        if ((i & 255) == 0) {
+                            accel.entitySectionBucket().removeEntity(0, x >> 4, 4, 0, tid * 10000 + i);
+                            accel.goalCooldownTable().onEntityRemoved(i & 127);
+                        }
+                    }
+                } catch (RuntimeException | AssertionError | InterruptedException ex) {
+                    failure.compareAndSet(null, ex);
+                } finally {
+                    done.countDown();
+                }
+            }, "ves-srv-smoke-" + tid);
+            worker.start();
+        }
+        start.countDown();
+        check(done.await(15L, TimeUnit.SECONDS), "concurrent smoke finished within 15s");
+        Throwable err = failure.get();
+        if (err != null) {
+            err.printStackTrace(System.err);
+        }
+        check(err == null, "concurrent smoke zero errors");
+        accel.onShutdown();
+    }
+
+    private static void checkThrowsIae(Runnable action, String label) {
+        try {
+            action.run();
+            failed++;
+            System.err.println("FAIL [" + label + "]: expected IllegalArgumentException");
+        } catch (IllegalArgumentException expected) {
+            passed++;
+        }
+    }
+
+    private static void check(boolean condition, String label) {
+        if (condition) {
+            passed++;
+        } else {
+            failed++;
+            System.err.println("FAIL [" + label + "]");
+        }
+    }
+
+    private static void checkEq(long expected, long actual, String label) {
+        if (expected == actual) {
+            passed++;
+        } else {
+            failed++;
+            System.err.println("FAIL [" + label + "]: expected=" + expected + " actual=" + actual);
+        }
+    }
+}
