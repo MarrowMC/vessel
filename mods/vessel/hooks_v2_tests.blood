@@ -924,3 +924,65 @@ test "vessel_hooks_v2_profile_off_dormant_and_bisect" {
         assert on_shutdown()
     }
 }
+
+test "vessel_hooks_v2_mixed_case_off_profile_with_explicit_master_bisect" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.config.insert("vessel.profile", "  OFF\t")
+        s.config.insert("vessel.enabled", "true")
+        s.config.insert("vessel.entity_cull", "true")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        let .Some(c0) = control_snapshot() else {
+            assert false
+            return
+        }
+        assert c0.profile == .VanillaParity
+        assert c0.enabled_count() == 1u32
+        assert c0.entity_cull_bfs && !c0.terrain_region_arena && !c0.badopt && !c0.hud_cache
+        let .Some(b0) = effective_bridge_config() else {
+            assert false
+            return
+        }
+        assert b0.enabled
+        assert b0.entity_cull && b0.be_cull
+        assert !b0.mdi_terrain && !b0.section_cull && !b0.badopt_caches && !b0.quad_intern
+        assert !b0.immediate_batch && !b0.frame_pacer
+        assert b0.feature_mask == (BRIDGE_MASK_ENTITY_CULL | BRIDGE_MASK_BE_CULL)
+    }
+    let logs0: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs0 == 1u64
+
+    // Mixed-case vanilla_parity with explicit master and no overrides keeps all subsystems off without warnings.
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.profile", "\tVanilla_Parity ")
+        marrow.Save.cfg_set("vessel.entity_cull", "")
+        assert on_config_reload() == 0u32
+        let .Some(c1) = control_snapshot() else {
+            assert false
+            return
+        }
+        assert c1.profile == .VanillaParity && c1.enabled_count() == 0u32
+        let .Some(b1) = effective_bridge_config() else {
+            assert false
+            return
+        }
+        assert !b1.enabled && b1.feature_mask == 0u32
+
+        marrow.Save.cfg_set("vessel.profile", "VANILLA_PARITY")
+        marrow.Save.cfg_set("vessel.entity_cull", "true")
+        assert on_config_reload() == 1u32
+        let .Some(b2) = effective_bridge_config() else {
+            assert false
+            return
+        }
+        assert b2.enabled && b2.entity_cull && !b2.badopt_caches && !b2.mdi_terrain
+        assert on_shutdown()
+    }
+    let logs1: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs1 == 2u64
+}

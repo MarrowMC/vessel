@@ -405,3 +405,44 @@ test "hudcache_hooks_v2_profile_off_dormant_and_bisect" {
         assert on_shutdown()
     }
 }
+
+test "hudcache_hooks_v2_alias_key_and_precedence" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.time_ns = 1_000_000u64
+        s.config.insert("vessel.enabled", "true")
+        s.config.insert("vessel.profile", "off")
+        s.config.insert("vessel.hud_fbo_cache", "true")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert live_enabled()
+        assert on_hud_2d() == HUD_ACTION_REDRAW
+
+        // Canonical key overrides the legacy alias in both directions.
+        marrow.Save.cfg_set("vessel.hud_cache", "false")
+        assert !on_config_reload()
+        assert !live_enabled()
+        assert on_hud_2d() == HUD_ACTION_BYPASS
+
+        marrow.Save.cfg_set("vessel.hud_fbo_cache", "false")
+        marrow.Save.cfg_set("vessel.hud_cache", "true")
+        assert on_config_reload()
+        assert live_enabled()
+
+        // Clearing canonical falls back to the alias; mod-local key retains top priority.
+        marrow.Save.cfg_set("vessel.hud_cache", "")
+        assert !on_config_reload()
+        assert !live_enabled()
+
+        marrow.Save.cfg_set("vessel.hud_cache", "false")
+        marrow.Save.cfg_set("hudcache.enabled", "true")
+        assert on_config_reload()
+        assert live_enabled()
+        assert on_shutdown()
+    }
+}

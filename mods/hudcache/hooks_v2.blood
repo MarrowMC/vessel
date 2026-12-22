@@ -552,7 +552,10 @@ priv fn hck_apply_cfg(mut st: HudCacheV2State) -> bool needs { marrow.Core } {
     }
     let mod_on: bool = match hck_cfg_opt_bool("hudcache.enabled") {
         .Some(v) => v,
-        .None => hck_cfg_bool("vessel.hud_cache", !profile_off),
+        .None => match hck_cfg_opt_bool("vessel.hud_cache") {
+            .Some(v) => v,
+            .None => hck_cfg_bool("vessel.hud_fbo_cache", !profile_off),
+        },
     }
     let enabled: bool = master_on && mod_on
     let hz_opt: Option<u64> = match hck_cfg_opt_u64("hudcache.refresh_hz") {

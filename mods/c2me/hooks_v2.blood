@@ -579,7 +579,10 @@ priv fn cmk_apply_cfg(mut st: C2meV2State) -> bool needs { marrow.Core } {
     }
     let mod_on: bool = match cmk_cfg_opt_bool("c2me.enabled") {
         .Some(v) => v,
-        .None => cmk_cfg_bool("vessel.c2me_workers", !profile_off),
+        .None => match cmk_cfg_opt_bool("vessel.c2me_workers") {
+            .Some(v) => v,
+            .None => cmk_cfg_bool("vessel.worker_pool_chunks", !profile_off),
+        },
     }
     let enabled: bool = master_on && mod_on
     let cfg: C2meConfig = C2meConfig.for_env(HostEnv {

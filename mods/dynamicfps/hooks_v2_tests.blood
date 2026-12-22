@@ -326,3 +326,40 @@ test "dynamicfps_hooks_v2_profile_off_dormant_and_bisect" {
         assert on_shutdown()
     }
 }
+
+test "dynamicfps_hooks_v2_alias_key_and_precedence" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.time_ns = 1_000_000u64
+        s.config.insert("vessel.enabled", "true")
+        s.config.insert("vessel.profile", "off")
+        s.config.insert("vessel.dynamic_fps_idle", "true")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert live_enabled()
+
+        // Bridge alias overrides the legacy alias, matching Vessel control-config order.
+        marrow.Save.cfg_set("vessel.frame_pacer", "false")
+        let _ = on_config_reload()
+        assert !live_enabled()
+
+        // Canonical key overrides both aliases.
+        marrow.Save.cfg_set("vessel.dynamic_fps", "true")
+        let _ = on_config_reload()
+        assert live_enabled()
+
+        marrow.Save.cfg_set("vessel.frame_pacer", "true")
+        marrow.Save.cfg_set("vessel.dynamic_fps", "false")
+        let _ = on_config_reload()
+        assert !live_enabled()
+
+        // Mod-local key retains top priority.
+        marrow.Save.cfg_set("dynamicfps.enabled", "true")
+        let _ = on_config_reload()
+        assert live_enabled()
+        assert on_shutdown()
+    }
+}

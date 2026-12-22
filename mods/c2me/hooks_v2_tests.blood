@@ -341,3 +341,40 @@ test "c2me_hooks_v2_profile_off_dormant_bisect_and_reload_cancel" {
         assert on_shutdown() == 0u32
     }
 }
+
+test "c2me_hooks_v2_alias_key_and_precedence" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.config.insert("vessel.enabled", "true")
+        s.config.insert("vessel.profile", "off")
+        s.config.insert("vessel.worker_pool_chunks", "true")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert live_enabled()
+
+        // Canonical key overrides the legacy alias in both directions.
+        marrow.Save.cfg_set("vessel.c2me_workers", "false")
+        assert !on_config_reload()
+        assert !live_enabled()
+
+        marrow.Save.cfg_set("vessel.worker_pool_chunks", "false")
+        marrow.Save.cfg_set("vessel.c2me_workers", "true")
+        assert on_config_reload()
+        assert live_enabled()
+
+        // Clearing canonical falls back to the alias; mod-local key retains top priority.
+        marrow.Save.cfg_set("vessel.c2me_workers", "")
+        assert !on_config_reload()
+        assert !live_enabled()
+
+        marrow.Save.cfg_set("vessel.c2me_workers", "false")
+        marrow.Save.cfg_set("c2me.enabled", "true")
+        assert on_config_reload()
+        assert live_enabled()
+        assert on_shutdown() == 0u32
+    }
+}

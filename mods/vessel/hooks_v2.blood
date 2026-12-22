@@ -204,10 +204,15 @@ priv fn v2_eq_ascii_lower(a: str, lower_b: str) -> bool {
     true
 }
 
+@budget(max_heap_allocs: 0)
+priv fn v2_is_profile_off_str(trimmed: str) -> bool {
+    v2_eq_ascii_lower(trimmed, "off") || v2_eq_ascii_lower(trimmed, "vanilla_parity")
+}
+
 priv fn v2_is_profile_off() -> bool needs { marrow.Core } {
     let raw: str = marrow.Core.cfg_get_str(V2_CFG_PROFILE_KEY, "")
     let trimmed: str = raw.trim()
-    v2_eq_ascii_lower(trimmed, "off") || v2_eq_ascii_lower(trimmed, "vanilla_parity")
+    v2_is_profile_off_str(trimmed)
 }
 
 priv fn v2_is_master_enabled() -> bool needs { marrow.Core } {
@@ -291,9 +296,25 @@ priv fn v2_apply_core_cfg_key(mut cfg: VesselControlConfig, key: str) needs { ma
     }
 }
 
+priv fn v2_apply_profile_from_core(mut cfg: VesselControlConfig) needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str(V2_CFG_PROFILE_KEY, "")
+    let trimmed: str = raw.trim()
+    if trimmed.len() == 0u64 {
+        return
+    }
+    let rc: i32 = if v2_is_profile_off_str(trimmed) {
+        apply_marrow_set_config(mut cfg, V2_CFG_PROFILE_KEY, "vanilla_parity")
+    } else {
+        apply_marrow_set_config(mut cfg, V2_CFG_PROFILE_KEY, trimmed)
+    }
+    if rc != CONFIG_RC_OK {
+        marrow.Core.log(marrow.LogLevel.Warn, "vessel: ignoring invalid config key ${V2_CFG_PROFILE_KEY}")
+    }
+}
+
 priv fn load_control_config_from_core() -> VesselControlConfig needs { marrow.Core } {
     let cfg: VesselControlConfig = VesselControlConfig.default().normalized()
-    v2_apply_core_cfg_key(mut cfg, V2_CFG_PROFILE_KEY)
+    v2_apply_profile_from_core(mut cfg)
     v2_apply_core_cfg_as(mut cfg, V2_CFG_TERRAIN_MDI_KEY, "vessel.mdi_terrain")
     let ai: u64 = 0u64
     while ai < V2_CFG_ALIAS_KEYS.len() {

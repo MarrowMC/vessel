@@ -552,7 +552,10 @@ priv fn dfk_apply_cfg(mut st: DynamicFpsV2State) -> bool needs { marrow.Core } {
         .Some(v) => v,
         .None => match dfk_cfg_opt_bool("vessel.dynamic_fps") {
             .Some(v) => v,
-            .None => dfk_cfg_bool("vessel.frame_pacer", !profile_off),
+            .None => match dfk_cfg_opt_bool("vessel.frame_pacer") {
+                .Some(v) => v,
+                .None => dfk_cfg_bool("vessel.dynamic_fps_idle", !profile_off),
+            },
         },
     }
     let enabled: bool = master_on && mod_on

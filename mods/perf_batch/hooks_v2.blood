@@ -441,7 +441,10 @@ priv fn pbk_apply_cfg(mut st: PerfBatchV2State) -> bool needs { marrow.Core } {
         .Some(v) => v,
         .None => match pbk_cfg_opt_bool("vessel.perf_batch") {
             .Some(v) => v,
-            .None => pbk_cfg_bool("vessel.immediate_batch", !profile_off),
+            .None => match pbk_cfg_opt_bool("vessel.immediate_batch") {
+                .Some(v) => v,
+                .None => pbk_cfg_bool("vessel.multi_bucket_batch", !profile_off),
+            },
         },
     }
     let enabled: bool = master_on && mod_on

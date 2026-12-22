@@ -406,3 +406,39 @@ test "entitycull_hooks_v2_profile_off_dormant_and_bisect" {
         assert on_shutdown()
     }
 }
+
+test "entitycull_hooks_v2_alias_key_and_precedence" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert("vessel.enabled", "true")
+        s.config.insert("vessel.profile", "off")
+        s.config.insert("vessel.bfs_entity_cull", "true")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert live_enabled()
+
+        // Bridge alias overrides the legacy alias, matching Vessel control-config order.
+        marrow.Save.cfg_set("vessel.entity_cull", "false")
+        assert !on_config_reload()
+        assert !live_enabled()
+
+        // Canonical key overrides both aliases.
+        marrow.Save.cfg_set("vessel.entity_cull_bfs", "true")
+        assert on_config_reload()
+        assert live_enabled()
+
+        marrow.Save.cfg_set("vessel.entity_cull", "true")
+        marrow.Save.cfg_set("vessel.entity_cull_bfs", "false")
+        assert !on_config_reload()
+        assert !live_enabled()
+
+        // Mod-local key retains top priority.
+        marrow.Save.cfg_set("entitycull.enabled", "true")
+        assert on_config_reload()
+        assert live_enabled()
+        assert on_shutdown()
+    }
+}
