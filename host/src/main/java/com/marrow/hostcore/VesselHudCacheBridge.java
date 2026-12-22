@@ -1299,9 +1299,9 @@ public final class VesselHudCacheBridge {
                 return null;
             }
             Object caps = capProbe.tryGetCapabilities();
-            if (caps != null && !capProbe.openGl30(caps)) {
-                logInfo(diag, "HUD_LWJGL3_UNSUPPORTED_FBO",
-                        "Current OpenGL context lacks OpenGL 3.0 framebuffer support");
+            if (caps != null && !capProbe.openGl32(caps)) {
+                logInfo(diag, "HUD_LWJGL3_UNSUPPORTED_GL",
+                        "Current OpenGL context lacks OpenGL 3.2 support required for GLSL 1.50 core compositing");
                 return null;
             }
             try {
@@ -1569,7 +1569,7 @@ public final class VesselHudCacheBridge {
 
         @Override
         public boolean isSupported() {
-            return capProbe.openGl30(capProbe.tryGetCapabilities());
+            return capProbe.openGl32(capProbe.tryGetCapabilities());
         }
 
         @Override
@@ -3468,6 +3468,7 @@ public final class VesselHudCacheBridge {
         private final MethodHandle openGl14;
         private final MethodHandle openGl20;
         private final MethodHandle openGl30;
+        private final MethodHandle openGl32;
         private final MethodHandle openGl33;
         private final MethodHandle arbFbo;
         private final MethodHandle extFbo;
@@ -3480,6 +3481,7 @@ public final class VesselHudCacheBridge {
                 MethodHandle openGl14,
                 MethodHandle openGl20,
                 MethodHandle openGl30,
+                MethodHandle openGl32,
                 MethodHandle openGl33,
                 MethodHandle arbFbo,
                 MethodHandle extFbo,
@@ -3490,6 +3492,7 @@ public final class VesselHudCacheBridge {
             this.openGl14 = openGl14;
             this.openGl20 = openGl20;
             this.openGl30 = openGl30;
+            this.openGl32 = openGl32;
             this.openGl33 = openGl33;
             this.arbFbo = arbFbo;
             this.extFbo = extFbo;
@@ -3523,6 +3526,7 @@ public final class VesselHudCacheBridge {
                     findGetterOptional(pub, capsClass, "OpenGL14"),
                     findGetterOptional(pub, capsClass, "OpenGL20"),
                     findGetterOptional(pub, capsClass, "OpenGL30"),
+                    findGetterOptional(pub, capsClass, "OpenGL32"),
                     findGetterOptional(pub, capsClass, "OpenGL33"),
                     findGetterOptional(pub, capsClass, "GL_ARB_framebuffer_object"),
                     findGetterOptional(pub, capsClass, "GL_EXT_framebuffer_object"),
@@ -3566,6 +3570,10 @@ public final class VesselHudCacheBridge {
 
         boolean openGl30(Object caps) {
             return readFlag(openGl30, caps);
+        }
+
+        boolean openGl32(Object caps) {
+            return readFlag(openGl32, caps);
         }
 
         boolean openGl33(Object caps) {

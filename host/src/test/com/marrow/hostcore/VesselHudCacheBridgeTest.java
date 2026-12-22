@@ -1631,6 +1631,7 @@ public final class VesselHudCacheBridgeTest {
         static boolean openGl14;
         static boolean openGl20;
         static boolean openGl30;
+        static boolean openGl32;
         static boolean openGl33;
         static boolean arbFbo;
         static boolean extFbo;
@@ -1700,6 +1701,7 @@ public final class VesselHudCacheBridgeTest {
             openGl14 = true;
             openGl20 = true;
             openGl30 = true;
+            openGl32 = true;
             openGl33 = true;
             arbFbo = true;
             extFbo = true;
@@ -2319,6 +2321,7 @@ public final class VesselHudCacheBridgeTest {
         public final boolean OpenGL14;
         public final boolean OpenGL20;
         public final boolean OpenGL30;
+        public final boolean OpenGL32;
         public final boolean OpenGL33;
         public final boolean GL_ARB_framebuffer_object;
         public final boolean GL_EXT_framebuffer_object;
@@ -2329,11 +2332,22 @@ public final class VesselHudCacheBridgeTest {
             this.OpenGL14 = FakeGlState.openGl14;
             this.OpenGL20 = FakeGlState.openGl20;
             this.OpenGL30 = FakeGlState.openGl30;
+            this.OpenGL32 = FakeGlState.openGl32;
             this.OpenGL33 = FakeGlState.openGl33;
             this.GL_ARB_framebuffer_object = FakeGlState.arbFbo;
             this.GL_EXT_framebuffer_object = FakeGlState.extFbo;
             this.GL_EXT_framebuffer_blit = FakeGlState.extFboBlit;
             this.GL_ARB_sampler_objects = FakeGlState.arbSampler;
+        }
+    }
+
+    public static final class FakeCapabilitiesNoGl32 {
+        public final boolean OpenGL30 = true;
+    }
+
+    public static final class FakeLwjgl3GlNoGl32 {
+        public static FakeCapabilitiesNoGl32 getCapabilities() {
+            return new FakeCapabilitiesNoGl32();
         }
     }
 
@@ -2523,6 +2537,7 @@ public final class VesselHudCacheBridgeTest {
         // 1. GL 3.2 without sampler objects: skips GL_SAMPLER_BINDING query and glBindSampler.
         FakeGlState.reset();
         FakeGlState.openGl30 = true;
+        FakeGlState.openGl32 = true;
         FakeGlState.openGl33 = false;
         FakeGlState.arbSampler = false;
         FakeGlState.throwOnSamplerQuery = true;
@@ -2542,6 +2557,7 @@ public final class VesselHudCacheBridgeTest {
         // 2. GL 3.2 with GL_ARB_sampler_objects: uses ARBSamplerObjects, not GL33.
         FakeGlState.reset();
         FakeGlState.openGl30 = true;
+        FakeGlState.openGl32 = true;
         FakeGlState.openGl33 = false;
         FakeGlState.arbSampler = true;
         FakeGlState.samplerUnit0 = 13;
@@ -2562,11 +2578,13 @@ public final class VesselHudCacheBridgeTest {
         // 3. GL < 3.0: bind returns null when context is current, and deferred instance bypasses.
         FakeGlState.reset();
         FakeGlState.openGl30 = false;
+        FakeGlState.openGl32 = false;
+        FakeGlState.openGl33 = false;
         check(Lwjgl3HudGl.bindFromClasses(
                 FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
                 FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
                 null, FakeLwjgl3Gl.class, diag) == null,
-                "L3 returns null without OpenGL30 when context is current");
+                "L3 returns null without OpenGL30/OpenGL32 when context is current");
 
         FakeGlState.reset();
         FakeGlState.noContext = true;
@@ -2577,14 +2595,59 @@ public final class VesselHudCacheBridgeTest {
         check(deferred != null, "L3 deferred bind succeeds before context exists");
         FakeGlState.noContext = false;
         FakeGlState.openGl30 = false;
+        FakeGlState.openGl32 = false;
+        FakeGlState.openGl33 = false;
         VesselHudCacheBridge bBypass = new VesselHudCacheBridge(diag);
         AtomicInteger draws = new AtomicInteger();
         check(bBypass.executeHud(key, deferred, draws::incrementAndGet) == Outcome.BYPASSED,
-                "L3 deferred bypasses without OpenGL30");
+                "L3 deferred bypasses without OpenGL30/OpenGL32");
         checkEq(1, draws.get(), "L3 deferred bypass draws vanilla HUD");
 
-        // 4. Missing GL capability class returns null (fail closed).
+        // 4. GL 3.0/3.1 (OpenGL30 without OpenGL32): lacks GLSL 1.50 core; reject bind and bypass deferred.
         FakeGlState.reset();
+        FakeGlState.openGl30 = true;
+        FakeGlState.openGl32 = false;
+        FakeGlState.openGl33 = false;
+        check(Lwjgl3HudGl.bindFromClasses(
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
+                null, FakeLwjgl3Gl.class, diag) == null,
+                "L3 returns null on GL 3.0/3.1 without OpenGL32");
+
+        FakeGlState.reset();
+        FakeGlState.noContext = true;
+        Lwjgl3HudGl deferred31 = Lwjgl3HudGl.bindFromClasses(
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
+                null, FakeLwjgl3Gl.class, diag);
+        check(deferred31 != null, "L3 deferred bind succeeds before GL 3.1 context exists");
+        FakeGlState.noContext = false;
+        FakeGlState.openGl30 = true;
+        FakeGlState.openGl32 = false;
+        FakeGlState.openGl33 = false;
+        FakeGlState.compileSuccess = false;
+        check(!deferred31.isSupported(), "L3 deferred reports unsupported on GL 3.1 without OpenGL32");
+        VesselHudCacheBridge b31 = new VesselHudCacheBridge(diag);
+        AtomicInteger draws31 = new AtomicInteger();
+        check(b31.executeHud(key, deferred31, draws31::incrementAndGet) == Outcome.BYPASSED,
+                "L3 deferred bypasses on GL 3.1 before compiling shader");
+        checkEq(1, draws31.get(), "L3 GL 3.1 bypass draws vanilla HUD directly");
+        check(FakeGlState.liveFbos.isEmpty() && FakeGlState.liveTextures.isEmpty()
+                && FakeGlState.liveShaders.isEmpty() && FakeGlState.drawArraysCalls == 0,
+                "L3 GL 3.1 bypass allocates no offscreen FBO or shader");
+        FakeGlState.openGl32 = true;
+        FakeGlState.compileSuccess = true;
+        check(deferred31.isSupported(), "L3 deferred reports supported once OpenGL32 context is current");
+        check(b31.executeHud(key, deferred31, () -> {}) == Outcome.CACHE_MISS,
+                "L3 deferred caches on GL 3.2 context");
+        b31.destroy(deferred31);
+
+        // 5. Missing OpenGL32 field or missing GL capability class returns null (fail closed).
+        FakeGlState.reset();
+        check(Lwjgl3HudGl.bindFromClasses(
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
+                FakeLwjgl3.class, FakeLwjgl3.class, null, null, FakeLwjgl3GlNoGl32.class, diag) == null,
+                "L3 without OpenGL32 capability field returns null");
         check(Lwjgl3HudGl.bindFromClasses(
                 FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
                 FakeLwjgl3.class, FakeLwjgl3.class, null, null, null, diag) == null,

@@ -1100,8 +1100,8 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
 
         /**
          * Returns the monotonic generation incremented by {@link #onResourceReload()},
-         * {@link #onDatapackReload()}, {@link #clear()}, disabling the cache, and replacing an
-         * existing entry's cached value with a different value.
+         * {@link #onDatapackReload()}, {@link #clear()}, disabling the cache, replacing an
+         * existing entry's cached value with a different value, and evicting an entry.
          */
         public long reloadGeneration() {
             synchronized (lock) {
@@ -1389,6 +1389,7 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
                 values[victim] = null;
                 index.remove(victim);
                 evictions++;
+                reloadGeneration++;
                 slot = index.findEmptySlot(hash);
             }
             int e = index.allocSlot();

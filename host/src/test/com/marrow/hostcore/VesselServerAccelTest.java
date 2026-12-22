@@ -52,6 +52,7 @@ public final class VesselServerAccelTest {
         testServerTickBridgeBindingAndFailOpen();
         testServerTickBridgeRecipeCloseAndManagerInvalidation();
         testRecipeUpdateInvalidatesThreadLocalSlot();
+        testRecipeEvictionInvalidatesThreadLocalSlot();
         testServerTickBridgeEntitySectionManagerTicking();
         testServerTickBridgeEntitySectionManagerConcurrentReservation();
         testServerTickBridgeDisableKeepsLiveReservationAndOrdersCompletions();
@@ -374,6 +375,7 @@ public final class VesselServerAccelTest {
         }
         // Touch 0 so 1 becomes LRU.
         check(cache.get(1, 1, 1, 1L, keys[0], 1) == recipes[0], "touch 0");
+        checkEq(0L, cache.reloadGeneration(), "initial reloadGeneration is 0 before eviction");
         cache.put(1, 1, 1, 5L, keys[4], 1, recipes[4]);
         checkEq(4, cache.size(), "size capped at 4");
         checkEq(1L, cache.evictions(), "1 eviction");
@@ -382,7 +384,7 @@ public final class VesselServerAccelTest {
         check(cache.get(1, 1, 1, 5L, keys[4], 1) == recipes[4], "4 retained");
 
         long g0 = cache.reloadGeneration();
-        checkEq(0L, g0, "initial reloadGeneration is 0");
+        checkEq(1L, g0, "eviction increments reloadGeneration");
         cache.onResourceReload();
         checkEq(g0 + 1L, cache.reloadGeneration(), "onResourceReload increments reloadGeneration");
         checkEq(0, cache.size(), "onResourceReload clears");
@@ -1591,6 +1593,71 @@ public final class VesselServerAccelTest {
             checkEq(1, rm.calls, "vanilla not called when shared cache holds updated recipe");
         } finally {
             bridge.close();
+        }
+    }
+
+    private static void testRecipeEvictionInvalidatesThreadLocalSlot() {
+        ClassLoader cl = VesselServerAccelTest.class.getClassLoader();
+        SymbolTable sym = buildSyntheticServerTickSymbols();
+        VesselServerAccel accel = new VesselServerAccel(8, 20, 1, 8, 8, 8);
+        RecipeLookupCache cache = accel.recipeLookupCache();
+        ServerTickBridge bridge = ServerTickBridge.bind(accel, sym, cl);
+        try {
+            FakeRecipeManager rm = new FakeRecipeManager();
+            FakeRecipeType rType = new FakeRecipeType();
+            FakeRecipeInput rIn = new FakeRecipeInput();
+            FakeLevel lvl = new FakeLevel();
+            long[] keyA = new long[] { 601L, 602L };
+            long[] keyB = new long[] { 701L, 702L };
+            long hashA = RecipeLookupCache.hashIngredients(keyA);
+            long hashB = RecipeLookupCache.hashIngredients(keyB);
+
+            // Prime thread-local slot with NO_MATCH for A.
+            rm.nextReturn = Optional.empty();
+            Optional<?> initial = bridge.getRecipeFor(rm, rType, rIn, lvl, 1, 1, 2, hashA, keyA, keyA.length);
+            check(initial != null && !initial.isPresent(), "initial NO_MATCH cached for A");
+            checkEq(1, rm.calls, "vanilla called once to prime A");
+            long gen0 = cache.reloadGeneration();
+
+            // Evict A by inserting B, then reinsert A with a real recipe (both skip in-place replacement).
+            String recipeB = new String("iron_ingot");
+            String diamond = new String("diamond_sword");
+            check(cache.put(1, 1, 2, hashB, keyB, keyB.length, recipeB), "put B evicts A");
+            checkEq(1L, cache.evictions(), "1 eviction after inserting B");
+            checkEq(gen0 + 1L, cache.reloadGeneration(), "evicting A advances generation");
+            check(cache.put(1, 1, 2, hashA, keyA, keyA.length, diamond), "reinsert A with diamond evicts B");
+            checkEq(2L, cache.evictions(), "2 evictions after reinserting A");
+            checkEq(gen0 + 2L, cache.reloadGeneration(), "evicting B advances generation");
+
+            // Original thread must see diamond instead of stale NO_MATCH without calling vanilla.
+            Optional<?> afterReinsert = bridge.getRecipeFor(rm, rType, rIn, lvl, 1, 1, 2, hashA, keyA, keyA.length);
+            check(afterReinsert != null && afterReinsert.isPresent() && afterReinsert.get() == diamond,
+                "getRecipeFor observes reinserted recipe instead of stale NO_MATCH");
+            checkEq(1, rm.calls, "vanilla not called when shared cache holds reinserted recipe");
+
+            // Reverse: evict diamond and reinsert NO_MATCH; thread-local slot must observe empty.
+            check(cache.put(1, 1, 2, hashB, keyB, keyB.length, recipeB), "put B evicts diamond");
+            check(cache.put(1, 1, 2, hashA, keyA, keyA.length, null), "reinsert A with NO_MATCH");
+            Optional<?> afterNeg = bridge.getRecipeFor(rm, rType, rIn, lvl, 1, 1, 2, hashA, keyA, keyA.length);
+            check(afterNeg != null && !afterNeg.isPresent(),
+                "getRecipeFor observes reinserted NO_MATCH instead of stale recipe");
+            checkEq(1, rm.calls, "vanilla not called when shared cache holds reinserted NO_MATCH");
+
+            // lookupCachedRecipe observes eviction miss and reinserted value directly.
+            check(cache.put(1, 1, 2, hashB, keyB, keyB.length, recipeB), "put B evicts A before lookup");
+            check(bridge.lookupCachedRecipe(1, 1, 2, hashA, keyA, 0, keyA.length) == null,
+                "lookupCachedRecipe returns null after A is evicted");
+            Optional<?> reprime = bridge.getRecipeFor(rm, rType, rIn, lvl, 1, 1, 2, hashA, keyA, keyA.length);
+            check(reprime != null && !reprime.isPresent(), "reprimed NO_MATCH for A");
+            checkEq(2, rm.calls, "vanilla called to reprime A after eviction");
+            String emerald = new String("emerald_pickaxe");
+            check(cache.put(1, 1, 2, hashB, keyB, keyB.length, recipeB), "evict reprimed A");
+            check(cache.put(1, 1, 2, hashA, keyA, keyA.length, emerald), "reinsert A with emerald");
+            check(bridge.lookupCachedRecipe(1, 1, 2, hashA, keyA, 0, keyA.length) == emerald,
+                "lookupCachedRecipe observes emerald after eviction cycle");
+        } finally {
+            bridge.close();
+            accel.onShutdown();
         }
     }
 
