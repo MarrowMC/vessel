@@ -3,34 +3,55 @@ namespace vessel
 // Fixed-size 128-byte `@repr(C)` telemetry snapshot (`VesselTelemetry`) and
 // zero-heap-allocation binary and compact JSON formatters for `mods/vessel`.
 //
+// Exposes unified counters and state gauges for:
+// - `TerrainRegionArena` draw/upload stats (`quads_drawn`, `terrain_bytes_uploaded`,
+//   `sections_loaded`, `sections_culled`, `terrain_regions_drawn`, `terrain_draw_calls`,
+//   `terrain_ubo_uploads`),
+// - `perf_batch` flush/draw-call savings (`draw_calls_before`, `draw_calls_after`, `batch_flushes`),
+// - `entitycull` culled/visible counts (`entities_visible`, `entities_bfs_culled`, `entities_dda_culled`),
+// - `HudFbo` hit/miss stats (`hud_fbo_blits`, `hud_fbo_redraws`),
+// - `VesselRuntime` counters (`dedup_hits`, `bytes_saved`, `renderer_epoch`),
+// - `dynamicfps` cap state (`dynamic_fps_cap`, `dynamic_fps_state`),
+// - `c2me` worker throughput (`worker_jobs_done`), and
+// - active masks and profile (`active_modules_mask`, `active_features_mask`, `active_profile`).
+//
 // Hot-path functions remain unannotated per repository rules; private
 // `@budget(max_heap_allocs: 0)` probes in `config_tests.blood` enforce the
 // zero-allocation contract on the native backend.
 
 /// Exact in-memory and little-endian wire size of `VesselTelemetry` in bytes (2 cache lines).
 ///
-/// Layout (all 16 fields are naturally aligned `u64`, zero implicit padding):
-/// - `0x00`: `frame_count`
-/// - `0x08`: `sections_loaded`
-/// - `0x10`: `sections_culled`
-/// - `0x18`: `quads_drawn`
-/// - `0x20`: `draw_calls_before`
-/// - `0x28`: `draw_calls_after`
-/// - `0x30`: `entities_bfs_culled`
-/// - `0x38`: `entities_dda_culled`
-/// - `0x40`: `hud_fbo_blits`
-/// - `0x48`: `hud_fbo_redraws`
-/// - `0x50`: `aot_quad_bytes_saved`
-/// - `0x58`: `aot_state_bytes_saved`
-/// - `0x60`: `worker_jobs_done`
-/// - `0x68`: `dynamic_fps_state`
-/// - `0x70`: `active_modules_mask`
-/// - `0x78`: `reserved` (must be zero)
+/// Layout (all 25 fields are naturally aligned with zero implicit padding):
+/// - `0x00` (`u64`): `frame_count`
+/// - `0x08` (`u64`): `quads_drawn`
+/// - `0x10` (`u64`): `terrain_bytes_uploaded`
+/// - `0x18` (`u64`): `draw_calls_before`
+/// - `0x20` (`u64`): `draw_calls_after`
+/// - `0x28` (`u64`): `entities_visible`
+/// - `0x30` (`u64`): `entities_bfs_culled`
+/// - `0x38` (`u64`): `entities_dda_culled`
+/// - `0x40` (`u64`): `dedup_hits`
+/// - `0x48` (`u64`): `bytes_saved`
+/// - `0x50` (`u32`): `sections_loaded` (gauge)
+/// - `0x54` (`u32`): `sections_culled`
+/// - `0x58` (`u32`): `terrain_regions_drawn`
+/// - `0x5C` (`u32`): `terrain_draw_calls`
+/// - `0x60` (`u32`): `terrain_ubo_uploads`
+/// - `0x64` (`u32`): `batch_flushes`
+/// - `0x68` (`u32`): `hud_fbo_blits` (HUD cache hits)
+/// - `0x6C` (`u32`): `hud_fbo_redraws` (HUD cache misses)
+/// - `0x70` (`u32`): `renderer_epoch` (state)
+/// - `0x74` (`u32`): `worker_jobs_done`
+/// - `0x78` (`u16`): `active_modules_mask` (state, bits `0..9`)
+/// - `0x7A` (`u16`): `active_features_mask` (state, bits `0..11`)
+/// - `0x7C` (`u16`): `dynamic_fps_cap` (state, FPS target cap)
+/// - `0x7E` (`u8`): `dynamic_fps_state` (state, `VesselPowerState.index`, `0..5`)
+/// - `0x7F` (`u8`): `active_profile` (state, `VesselProfile.code`, `0..6`)
 pub const VESSEL_TELEMETRY_BYTES: u64 = 128u64
 
 /// Caller buffer capacity guaranteed to hold `format_telemetry_json_into` output
-/// even when every `u64` field equals `std.u64.MAX` (exact worst case is `605` bytes).
-pub const VESSEL_TELEMETRY_JSON_MAX_BYTES: u64 = 640u64
+/// even when every integer field equals its maximum value (`1,024` bytes).
+pub const VESSEL_TELEMETRY_JSON_MAX_BYTES: u64 = 1024u64
 
 /// Exact 128-byte (`@repr(C)`, 8-byte aligned) unified Vessel telemetry snapshot.
 @repr(C)
@@ -38,36 +59,86 @@ pub const VESSEL_TELEMETRY_JSON_MAX_BYTES: u64 = 640u64
 pub struct VesselTelemetry {
     /// Total rendered frames recorded in this telemetry window (`0x00`).
     pub frame_count: u64 = 0u64
-    /// Chunk sections resident in the terrain region arena (`0x08`).
-    pub sections_loaded: u64 = 0u64
-    /// Chunk sections skipped by frustum or graph occlusion (`0x10`).
-    pub sections_culled: u64 = 0u64
-    /// Terrain and batched quads emitted for drawing (`0x18`).
+    /// Terrain quads submitted via `TerrainRegionArena` (`0x08`).
     pub quads_drawn: u64 = 0u64
-    /// Draw-call count prior to multi-bucket batching (`0x20`).
+    /// Total vertex plus index bytes uploaded by `TerrainRegionArena` (`0x10`).
+    pub terrain_bytes_uploaded: u64 = 0u64
+    /// Draw-call count submitted to `perf_batch` before batching (`0x18`).
     pub draw_calls_before: u64 = 0u64
-    /// Draw-call count actually submitted after batching (`0x28`).
+    /// Draw-call count actually emitted after `perf_batch` batching (`0x20`).
     pub draw_calls_after: u64 = 0u64
-    /// Entities skipped by coarse section-graph BFS occlusion (`0x30`).
+    /// Entities kept visible (skipped, cached-visible, or queued) by `entitycull` (`0x28`).
+    pub entities_visible: u64 = 0u64
+    /// Entities culled by coarse section-graph BFS occlusion in `entitycull` (`0x30`).
     pub entities_bfs_culled: u64 = 0u64
-    /// Entities skipped by 3D DDA voxel-ray occlusion (`0x38`).
+    /// Entities culled by 3D DDA voxel-ray occlusion in `entitycull` (`0x38`).
     pub entities_dda_culled: u64 = 0u64
-    /// HUD frames composited directly from the cached offscreen FBO (`0x40`).
-    pub hud_fbo_blits: u64 = 0u64
-    /// HUD frames requiring a full redraw into the offscreen FBO (`0x48`).
-    pub hud_fbo_redraws: u64 = 0u64
-    /// Estimated JVM heap bytes saved by AOT `BakedQuad` and `VoxelShape` dedup (`0x50`).
-    pub aot_quad_bytes_saved: u64 = 0u64
-    /// Estimated JVM heap bytes saved by AOT compact `StateHolder` neighbor tables (`0x58`).
-    pub aot_state_bytes_saved: u64 = 0u64
-    /// Completed chunk worker-pool jobs (`0x60`).
-    pub worker_jobs_done: u64 = 0u64
-    /// Current `VesselPowerState.index` (`0..6`) reported by `dynamicfps` (`0x68`).
-    pub dynamic_fps_state: u64 = 0u64
-    /// Bitmask of active `VESSEL_MODULES` entries (`MODULE_BIT_*`) (`0x70`).
-    pub active_modules_mask: u64 = 0u64
-    /// Reserved zero-initialized ABI padding (`0x78`).
-    pub reserved: u64 = 0u64
+    /// Cumulative AOT deduplication hits reported by `VesselRuntime.dedupHits()` (`0x40`).
+    pub dedup_hits: u64 = 0u64
+    /// Cumulative JVM heap bytes saved reported by `VesselRuntime.bytesSaved()` (`0x48`).
+    pub bytes_saved: u64 = 0u64
+    /// Current resident chunk sections in `TerrainRegionArena` (gauge, `0x50`).
+    pub sections_loaded: u32 = 0u32
+    /// Cumulative chunk sections skipped by frustum or graph occlusion (`0x54`).
+    pub sections_culled: u32 = 0u32
+    /// Cumulative active regions drawn by `TerrainRegionArena.draw_visible_regions` (`0x58`).
+    pub terrain_regions_drawn: u32 = 0u32
+    /// Cumulative draw calls issued by `TerrainRegionArena.draw_visible_regions` (`0x5C`).
+    pub terrain_draw_calls: u32 = 0u32
+    /// Cumulative dirty `RegionOrigins` UBO uploads issued by `TerrainRegionArena` (`0x60`).
+    pub terrain_ubo_uploads: u32 = 0u32
+    /// Cumulative non-empty batch flushes executed by `perf_batch` (`0x64`).
+    pub batch_flushes: u32 = 0u32
+    /// Cumulative `HudFbo` cache hits composited from the offscreen framebuffer (`0x68`).
+    pub hud_fbo_blits: u32 = 0u32
+    /// Cumulative `HudFbo` cache misses requiring a full HUD redraw (`0x6C`).
+    pub hud_fbo_redraws: u32 = 0u32
+    /// Current renderer cache invalidation epoch from `VesselRuntime.currentRendererEpoch()` (`0x70`).
+    pub renderer_epoch: u32 = 0u32
+    /// Cumulative completed `c2me` chunk worker-pool jobs (`0x74`).
+    pub worker_jobs_done: u32 = 0u32
+    /// Active `VESSEL_MODULES` bitmask (`MODULE_BIT_*`, bits `0..9`, `0x78`).
+    pub active_modules_mask: u16 = 0u16
+    /// Active `vessel.bcfg` subsystem bitmask (`FEATURE_BIT_*`, bits `0..11`, `0x7A`).
+    pub active_features_mask: u16 = 0u16
+    /// Active `dynamicfps` frame-rate target cap in FPS (`260` = unlimited, `0x7C`).
+    pub dynamic_fps_cap: u16 = 0u16
+    /// Current `VesselPowerState.index` (`0..5`) reported by `dynamicfps` (`0x7E`).
+    pub dynamic_fps_state: u8 = 0u8
+    /// Active `VesselProfile.code` (`0` = `Full`, `1` = `VanillaParity`, `2` = `SafeMode`, `3` = `Custom`, `0x7F`).
+    pub active_profile: u8 = 0u8
+}
+
+priv fn sat_add_u32(a: u32, b: u32) -> u32 {
+    if b > std.u32.MAX - a {
+        std.u32.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn sat_sub_u32(a: u32, b: u32) -> u32 {
+    if a >= b {
+        a - b
+    } else {
+        0u32
+    }
+}
+
+priv fn clamp_u64_to_u32(v: u64) -> u32 {
+    if v > std.u32.MAX.to_u64() {
+        std.u32.MAX
+    } else {
+        v.to_u32()
+    }
+}
+
+priv fn clamp_u32_to_u16(v: u32) -> u16 {
+    if v > std.u16.MAX.to_u32() {
+        std.u16.MAX
+    } else {
+        v.to_u16()
+    }
 }
 
 /// Returns a zeroed `VesselTelemetry` snapshot.
@@ -75,25 +146,34 @@ pub fn VesselTelemetry.empty() -> VesselTelemetry {
     VesselTelemetry {}
 }
 
-/// Returns a copied snapshot of `t` with `reserved` normalized to `0`.
+/// Returns an exact copied snapshot of `t`.
 pub fn VesselTelemetry.snapshot(t: VesselTelemetry) -> VesselTelemetry {
     VesselTelemetry {
         frame_count: t.frame_count,
-        sections_loaded: t.sections_loaded,
-        sections_culled: t.sections_culled,
         quads_drawn: t.quads_drawn,
+        terrain_bytes_uploaded: t.terrain_bytes_uploaded,
         draw_calls_before: t.draw_calls_before,
         draw_calls_after: t.draw_calls_after,
+        entities_visible: t.entities_visible,
         entities_bfs_culled: t.entities_bfs_culled,
         entities_dda_culled: t.entities_dda_culled,
+        dedup_hits: t.dedup_hits,
+        bytes_saved: t.bytes_saved,
+        sections_loaded: t.sections_loaded,
+        sections_culled: t.sections_culled,
+        terrain_regions_drawn: t.terrain_regions_drawn,
+        terrain_draw_calls: t.terrain_draw_calls,
+        terrain_ubo_uploads: t.terrain_ubo_uploads,
+        batch_flushes: t.batch_flushes,
         hud_fbo_blits: t.hud_fbo_blits,
         hud_fbo_redraws: t.hud_fbo_redraws,
-        aot_quad_bytes_saved: t.aot_quad_bytes_saved,
-        aot_state_bytes_saved: t.aot_state_bytes_saved,
+        renderer_epoch: t.renderer_epoch,
         worker_jobs_done: t.worker_jobs_done,
-        dynamic_fps_state: t.dynamic_fps_state,
         active_modules_mask: t.active_modules_mask,
-        reserved: 0u64,
+        active_features_mask: t.active_features_mask,
+        dynamic_fps_cap: t.dynamic_fps_cap,
+        dynamic_fps_state: t.dynamic_fps_state,
+        active_profile: t.active_profile,
     }
 }
 
@@ -102,52 +182,218 @@ pub fn VesselTelemetry.reset(mut t: VesselTelemetry) {
     t = VesselTelemetry.empty()
 }
 
-/// Returns the saturating counter delta `curr - prev` for all 13 cumulative counters,
-/// preserving `curr.dynamic_fps_state` and `curr.active_modules_mask`.
+/// Returns the saturating counter delta `curr - prev` for all cumulative counters,
+/// preserving instantaneous gauges and state fields (`sections_loaded`, `renderer_epoch`,
+/// `active_modules_mask`, `active_features_mask`, `dynamic_fps_cap`, `dynamic_fps_state`,
+/// and `active_profile`) directly from `curr`.
 pub fn VesselTelemetry.delta(curr: VesselTelemetry, prev: VesselTelemetry) -> VesselTelemetry {
     VesselTelemetry {
         frame_count: prim.sat_sub_u64(curr.frame_count, prev.frame_count),
-        sections_loaded: prim.sat_sub_u64(curr.sections_loaded, prev.sections_loaded),
-        sections_culled: prim.sat_sub_u64(curr.sections_culled, prev.sections_culled),
         quads_drawn: prim.sat_sub_u64(curr.quads_drawn, prev.quads_drawn),
+        terrain_bytes_uploaded: prim.sat_sub_u64(curr.terrain_bytes_uploaded, prev.terrain_bytes_uploaded),
         draw_calls_before: prim.sat_sub_u64(curr.draw_calls_before, prev.draw_calls_before),
         draw_calls_after: prim.sat_sub_u64(curr.draw_calls_after, prev.draw_calls_after),
+        entities_visible: prim.sat_sub_u64(curr.entities_visible, prev.entities_visible),
         entities_bfs_culled: prim.sat_sub_u64(curr.entities_bfs_culled, prev.entities_bfs_culled),
         entities_dda_culled: prim.sat_sub_u64(curr.entities_dda_culled, prev.entities_dda_culled),
-        hud_fbo_blits: prim.sat_sub_u64(curr.hud_fbo_blits, prev.hud_fbo_blits),
-        hud_fbo_redraws: prim.sat_sub_u64(curr.hud_fbo_redraws, prev.hud_fbo_redraws),
-        aot_quad_bytes_saved: prim.sat_sub_u64(curr.aot_quad_bytes_saved, prev.aot_quad_bytes_saved),
-        aot_state_bytes_saved: prim.sat_sub_u64(curr.aot_state_bytes_saved, prev.aot_state_bytes_saved),
-        worker_jobs_done: prim.sat_sub_u64(curr.worker_jobs_done, prev.worker_jobs_done),
-        dynamic_fps_state: curr.dynamic_fps_state,
+        dedup_hits: prim.sat_sub_u64(curr.dedup_hits, prev.dedup_hits),
+        bytes_saved: prim.sat_sub_u64(curr.bytes_saved, prev.bytes_saved),
+        sections_loaded: curr.sections_loaded,
+        sections_culled: sat_sub_u32(curr.sections_culled, prev.sections_culled),
+        terrain_regions_drawn: sat_sub_u32(curr.terrain_regions_drawn, prev.terrain_regions_drawn),
+        terrain_draw_calls: sat_sub_u32(curr.terrain_draw_calls, prev.terrain_draw_calls),
+        terrain_ubo_uploads: sat_sub_u32(curr.terrain_ubo_uploads, prev.terrain_ubo_uploads),
+        batch_flushes: sat_sub_u32(curr.batch_flushes, prev.batch_flushes),
+        hud_fbo_blits: sat_sub_u32(curr.hud_fbo_blits, prev.hud_fbo_blits),
+        hud_fbo_redraws: sat_sub_u32(curr.hud_fbo_redraws, prev.hud_fbo_redraws),
+        renderer_epoch: curr.renderer_epoch,
+        worker_jobs_done: sat_sub_u32(curr.worker_jobs_done, prev.worker_jobs_done),
         active_modules_mask: curr.active_modules_mask,
-        reserved: 0u64,
+        active_features_mask: curr.active_features_mask,
+        dynamic_fps_cap: curr.dynamic_fps_cap,
+        dynamic_fps_state: curr.dynamic_fps_state,
+        active_profile: curr.active_profile,
     }
 }
 
-/// Encodes `t` as 128 little-endian bytes into `dst` (writing `0` for `reserved`).
+/// Returns draw calls eliminated by batching (`sat_sub(draw_calls_before, draw_calls_after)`).
+pub fn VesselTelemetry.draw_calls_saved(t: VesselTelemetry) -> u64 {
+    prim.sat_sub_u64(t.draw_calls_before, t.draw_calls_after)
+}
+
+/// Returns total entities culled across BFS and 3D DDA (`sat_add(bfs, dda)`).
+pub fn VesselTelemetry.entities_culled(t: VesselTelemetry) -> u64 {
+    prim.sat_add_u64(t.entities_bfs_culled, t.entities_dda_culled)
+}
+
+/// Returns the `HudFbo` cache hit count (`hud_fbo_blits`).
+pub fn VesselTelemetry.hud_fbo_hits(t: VesselTelemetry) -> u32 {
+    t.hud_fbo_blits
+}
+
+/// Returns the `HudFbo` cache miss count (`hud_fbo_redraws`).
+pub fn VesselTelemetry.hud_fbo_misses(t: VesselTelemetry) -> u32 {
+    t.hud_fbo_redraws
+}
+
+/// Returns the `HudFbo` hit ratio in basis points (`0..=10000`), or `0` when no HUD frames ran.
+pub fn VesselTelemetry.hud_hit_rate_bps(t: VesselTelemetry) -> u32 {
+    let hits: u64 = t.hud_fbo_blits.to_u64()
+    let total: u64 = hits + t.hud_fbo_redraws.to_u64()
+    if total == 0u64 {
+        return 0u32
+    }
+    match prim.U128.mul_div_u64(hits, prim.BASIS_POINTS_SCALE, total) {
+        .Some(bps) => bps.to_u32(),
+        .None => 0u32,
+    }
+}
+
+/// Decodes `t.active_profile` into a `VesselProfile`, or `.None` if out of range.
+pub fn VesselTelemetry.profile(t: VesselTelemetry) -> Option<VesselProfile> {
+    VesselProfile.from_code(t.active_profile)
+}
+
+/// Stores `p.code()` into `t.active_profile`.
+pub fn VesselTelemetry.set_profile(mut t: VesselTelemetry, p: VesselProfile) {
+    t.active_profile = p.code()
+}
+
+/// Synchronizes `active_profile`, `active_modules_mask`, and `active_features_mask`
+/// from `cfg` (using `cfg.effective_profile()` so customized presets report `.Custom`).
+pub fn VesselTelemetry.apply_control_config(mut t: VesselTelemetry, cfg: VesselControlConfig) {
+    t.active_profile = cfg.effective_profile().code()
+    t.active_modules_mask = cfg.active_modules_mask().to_u16()
+    t.active_features_mask = cfg.active_features_mask().to_u16()
+}
+
+/// Accumulates one `TerrainRegionArena.draw_visible_regions` result into `t`.
+pub fn VesselTelemetry.record_terrain_draw(
+    mut t: VesselTelemetry,
+    regions_drawn: u32,
+    draw_calls: u32,
+    quads: u64,
+    ubo_uploads: u32,
+) {
+    t.terrain_regions_drawn = sat_add_u32(t.terrain_regions_drawn, regions_drawn)
+    t.terrain_draw_calls = sat_add_u32(t.terrain_draw_calls, draw_calls)
+    t.quads_drawn = prim.sat_add_u64(t.quads_drawn, quads)
+    t.terrain_ubo_uploads = sat_add_u32(t.terrain_ubo_uploads, ubo_uploads)
+}
+
+/// Accumulates incremental `TerrainRegionArena` vertex/index upload bytes into `t`.
+pub fn VesselTelemetry.record_terrain_upload(
+    mut t: VesselTelemetry,
+    vertex_bytes: u64,
+    index_bytes: u64,
+    origin_ubo_uploads: u32,
+) {
+    let added: u64 = prim.sat_add_u64(vertex_bytes, index_bytes)
+    t.terrain_bytes_uploaded = prim.sat_add_u64(t.terrain_bytes_uploaded, added)
+    t.terrain_ubo_uploads = sat_add_u32(t.terrain_ubo_uploads, origin_ubo_uploads)
+}
+
+/// Sets cumulative `TerrainRegionArena` upload totals (matching `gpu.TerrainArenaUploadStats`).
+pub fn VesselTelemetry.set_terrain_upload_totals(
+    mut t: VesselTelemetry,
+    vertex_bytes_uploaded: u64,
+    index_bytes_uploaded: u64,
+    origin_ubo_uploads: u64,
+) {
+    t.terrain_bytes_uploaded = prim.sat_add_u64(vertex_bytes_uploaded, index_bytes_uploaded)
+    t.terrain_ubo_uploads = clamp_u64_to_u32(origin_ubo_uploads)
+}
+
+/// Accumulates incremental `HudFbo` cache hit (`blits`) and miss (`redraws`) counts into `t`.
+pub fn VesselTelemetry.record_hud_fbo(mut t: VesselTelemetry, hits: u32, misses: u32) {
+    t.hud_fbo_blits = sat_add_u32(t.hud_fbo_blits, hits)
+    t.hud_fbo_redraws = sat_add_u32(t.hud_fbo_redraws, misses)
+}
+
+/// Sets cumulative `HudFbo` lifetime counters (matching `gpu.HudFbo.{blits, redraws}`).
+pub fn VesselTelemetry.set_hud_fbo_totals(mut t: VesselTelemetry, blits: u64, redraws: u64) {
+    t.hud_fbo_blits = clamp_u64_to_u32(blits)
+    t.hud_fbo_redraws = clamp_u64_to_u32(redraws)
+}
+
+/// Accumulates `entitycull` visible, BFS-culled, and DDA-culled entity counts into `t`.
+pub fn VesselTelemetry.record_entity_cull(
+    mut t: VesselTelemetry,
+    visible: u64,
+    bfs_culled: u64,
+    dda_culled: u64,
+) {
+    t.entities_visible = prim.sat_add_u64(t.entities_visible, visible)
+    t.entities_bfs_culled = prim.sat_add_u64(t.entities_bfs_culled, bfs_culled)
+    t.entities_dda_culled = prim.sat_add_u64(t.entities_dda_culled, dda_culled)
+}
+
+/// Accumulates `perf_batch` submitted draws, emitted draws, and non-empty flushes into `t`.
+pub fn VesselTelemetry.record_batch_frame(
+    mut t: VesselTelemetry,
+    draws_before: u64,
+    draws_after: u64,
+    flushes: u32,
+) {
+    t.draw_calls_before = prim.sat_add_u64(t.draw_calls_before, draws_before)
+    t.draw_calls_after = prim.sat_add_u64(t.draw_calls_after, draws_after)
+    t.batch_flushes = sat_add_u32(t.batch_flushes, flushes)
+}
+
+/// Updates the `dynamicfps` power state and active FPS cap gauge (clamped to `u16.MAX`).
+pub fn VesselTelemetry.set_dynamic_fps(
+    mut t: VesselTelemetry,
+    state: VesselPowerState,
+    cap_fps: u32,
+) {
+    t.dynamic_fps_state = state.index().to_u8()
+    t.dynamic_fps_cap = clamp_u32_to_u16(cap_fps)
+}
+
+/// Updates cumulative `VesselRuntime` deduplication counters and renderer invalidation epoch.
+pub fn VesselTelemetry.set_vessel_runtime(
+    mut t: VesselTelemetry,
+    dedup_hits: u64,
+    bytes_saved: u64,
+    renderer_epoch: u32,
+) {
+    t.dedup_hits = dedup_hits
+    t.bytes_saved = bytes_saved
+    t.renderer_epoch = renderer_epoch
+}
+
+/// Encodes `t` as 128 little-endian bytes into `dst`.
 ///
 /// Returns `false` without writing if `dst.len() < VESSEL_TELEMETRY_BYTES`.
 pub fn VesselTelemetry.encode_le(t: VesselTelemetry, mut dst: [u8]) -> bool {
     if dst.len() < VESSEL_TELEMETRY_BYTES {
         return false
     }
-    let _ = prim.write_u64_le(mut dst, 0u64, t.frame_count)
-    let _ = prim.write_u64_le(mut dst, 8u64, t.sections_loaded)
-    let _ = prim.write_u64_le(mut dst, 16u64, t.sections_culled)
-    let _ = prim.write_u64_le(mut dst, 24u64, t.quads_drawn)
-    let _ = prim.write_u64_le(mut dst, 32u64, t.draw_calls_before)
-    let _ = prim.write_u64_le(mut dst, 40u64, t.draw_calls_after)
-    let _ = prim.write_u64_le(mut dst, 48u64, t.entities_bfs_culled)
-    let _ = prim.write_u64_le(mut dst, 56u64, t.entities_dda_culled)
-    let _ = prim.write_u64_le(mut dst, 64u64, t.hud_fbo_blits)
-    let _ = prim.write_u64_le(mut dst, 72u64, t.hud_fbo_redraws)
-    let _ = prim.write_u64_le(mut dst, 80u64, t.aot_quad_bytes_saved)
-    let _ = prim.write_u64_le(mut dst, 88u64, t.aot_state_bytes_saved)
-    let _ = prim.write_u64_le(mut dst, 96u64, t.worker_jobs_done)
-    let _ = prim.write_u64_le(mut dst, 104u64, t.dynamic_fps_state)
-    let _ = prim.write_u64_le(mut dst, 112u64, t.active_modules_mask)
-    let _ = prim.write_u64_le(mut dst, 120u64, 0u64)
+    let _ = prim.write_u64_le(mut dst, 0x00u64, t.frame_count)
+    let _ = prim.write_u64_le(mut dst, 0x08u64, t.quads_drawn)
+    let _ = prim.write_u64_le(mut dst, 0x10u64, t.terrain_bytes_uploaded)
+    let _ = prim.write_u64_le(mut dst, 0x18u64, t.draw_calls_before)
+    let _ = prim.write_u64_le(mut dst, 0x20u64, t.draw_calls_after)
+    let _ = prim.write_u64_le(mut dst, 0x28u64, t.entities_visible)
+    let _ = prim.write_u64_le(mut dst, 0x30u64, t.entities_bfs_culled)
+    let _ = prim.write_u64_le(mut dst, 0x38u64, t.entities_dda_culled)
+    let _ = prim.write_u64_le(mut dst, 0x40u64, t.dedup_hits)
+    let _ = prim.write_u64_le(mut dst, 0x48u64, t.bytes_saved)
+    let _ = prim.write_u32_le(mut dst, 0x50u64, t.sections_loaded)
+    let _ = prim.write_u32_le(mut dst, 0x54u64, t.sections_culled)
+    let _ = prim.write_u32_le(mut dst, 0x58u64, t.terrain_regions_drawn)
+    let _ = prim.write_u32_le(mut dst, 0x5Cu64, t.terrain_draw_calls)
+    let _ = prim.write_u32_le(mut dst, 0x60u64, t.terrain_ubo_uploads)
+    let _ = prim.write_u32_le(mut dst, 0x64u64, t.batch_flushes)
+    let _ = prim.write_u32_le(mut dst, 0x68u64, t.hud_fbo_blits)
+    let _ = prim.write_u32_le(mut dst, 0x6Cu64, t.hud_fbo_redraws)
+    let _ = prim.write_u32_le(mut dst, 0x70u64, t.renderer_epoch)
+    let _ = prim.write_u32_le(mut dst, 0x74u64, t.worker_jobs_done)
+    let _ = prim.write_u16_le(mut dst, 0x78u64, t.active_modules_mask)
+    let _ = prim.write_u16_le(mut dst, 0x7Au64, t.active_features_mask)
+    let _ = prim.write_u16_le(mut dst, 0x7Cu64, t.dynamic_fps_cap)
+    let _ = prim.write_u8(mut dst, 0x7Eu64, t.dynamic_fps_state)
+    let _ = prim.write_u8(mut dst, 0x7Fu64, t.active_profile)
     true
 }
 
@@ -158,38 +404,57 @@ pub fn VesselTelemetry.decode_le(src: [u8]) -> Option<VesselTelemetry> {
     if src.len() < VESSEL_TELEMETRY_BYTES {
         return .None
     }
-    let .Some(frame_count) = prim.read_u64_le(src, 0u64) else { return .None }
-    let .Some(sections_loaded) = prim.read_u64_le(src, 8u64) else { return .None }
-    let .Some(sections_culled) = prim.read_u64_le(src, 16u64) else { return .None }
-    let .Some(quads_drawn) = prim.read_u64_le(src, 24u64) else { return .None }
-    let .Some(draw_calls_before) = prim.read_u64_le(src, 32u64) else { return .None }
-    let .Some(draw_calls_after) = prim.read_u64_le(src, 40u64) else { return .None }
-    let .Some(entities_bfs_culled) = prim.read_u64_le(src, 48u64) else { return .None }
-    let .Some(entities_dda_culled) = prim.read_u64_le(src, 56u64) else { return .None }
-    let .Some(hud_fbo_blits) = prim.read_u64_le(src, 64u64) else { return .None }
-    let .Some(hud_fbo_redraws) = prim.read_u64_le(src, 72u64) else { return .None }
-    let .Some(aot_quad_bytes_saved) = prim.read_u64_le(src, 80u64) else { return .None }
-    let .Some(aot_state_bytes_saved) = prim.read_u64_le(src, 88u64) else { return .None }
-    let .Some(worker_jobs_done) = prim.read_u64_le(src, 96u64) else { return .None }
-    let .Some(dynamic_fps_state) = prim.read_u64_le(src, 104u64) else { return .None }
-    let .Some(active_modules_mask) = prim.read_u64_le(src, 112u64) else { return .None }
+    let .Some(frame_count) = prim.read_u64_le(src, 0x00u64) else { return .None }
+    let .Some(quads_drawn) = prim.read_u64_le(src, 0x08u64) else { return .None }
+    let .Some(terrain_bytes_uploaded) = prim.read_u64_le(src, 0x10u64) else { return .None }
+    let .Some(draw_calls_before) = prim.read_u64_le(src, 0x18u64) else { return .None }
+    let .Some(draw_calls_after) = prim.read_u64_le(src, 0x20u64) else { return .None }
+    let .Some(entities_visible) = prim.read_u64_le(src, 0x28u64) else { return .None }
+    let .Some(entities_bfs_culled) = prim.read_u64_le(src, 0x30u64) else { return .None }
+    let .Some(entities_dda_culled) = prim.read_u64_le(src, 0x38u64) else { return .None }
+    let .Some(dedup_hits) = prim.read_u64_le(src, 0x40u64) else { return .None }
+    let .Some(bytes_saved) = prim.read_u64_le(src, 0x48u64) else { return .None }
+    let .Some(sections_loaded) = prim.read_u32_le(src, 0x50u64) else { return .None }
+    let .Some(sections_culled) = prim.read_u32_le(src, 0x54u64) else { return .None }
+    let .Some(terrain_regions_drawn) = prim.read_u32_le(src, 0x58u64) else { return .None }
+    let .Some(terrain_draw_calls) = prim.read_u32_le(src, 0x5Cu64) else { return .None }
+    let .Some(terrain_ubo_uploads) = prim.read_u32_le(src, 0x60u64) else { return .None }
+    let .Some(batch_flushes) = prim.read_u32_le(src, 0x64u64) else { return .None }
+    let .Some(hud_fbo_blits) = prim.read_u32_le(src, 0x68u64) else { return .None }
+    let .Some(hud_fbo_redraws) = prim.read_u32_le(src, 0x6Cu64) else { return .None }
+    let .Some(renderer_epoch) = prim.read_u32_le(src, 0x70u64) else { return .None }
+    let .Some(worker_jobs_done) = prim.read_u32_le(src, 0x74u64) else { return .None }
+    let .Some(active_modules_mask) = prim.read_u16_le(src, 0x78u64) else { return .None }
+    let .Some(active_features_mask) = prim.read_u16_le(src, 0x7Au64) else { return .None }
+    let .Some(dynamic_fps_cap) = prim.read_u16_le(src, 0x7Cu64) else { return .None }
+    let .Some(dynamic_fps_state) = prim.read_u8(src, 0x7Eu64) else { return .None }
+    let .Some(active_profile) = prim.read_u8(src, 0x7Fu64) else { return .None }
     .Some(VesselTelemetry {
         frame_count: frame_count,
-        sections_loaded: sections_loaded,
-        sections_culled: sections_culled,
         quads_drawn: quads_drawn,
+        terrain_bytes_uploaded: terrain_bytes_uploaded,
         draw_calls_before: draw_calls_before,
         draw_calls_after: draw_calls_after,
+        entities_visible: entities_visible,
         entities_bfs_culled: entities_bfs_culled,
         entities_dda_culled: entities_dda_culled,
+        dedup_hits: dedup_hits,
+        bytes_saved: bytes_saved,
+        sections_loaded: sections_loaded,
+        sections_culled: sections_culled,
+        terrain_regions_drawn: terrain_regions_drawn,
+        terrain_draw_calls: terrain_draw_calls,
+        terrain_ubo_uploads: terrain_ubo_uploads,
+        batch_flushes: batch_flushes,
         hud_fbo_blits: hud_fbo_blits,
         hud_fbo_redraws: hud_fbo_redraws,
-        aot_quad_bytes_saved: aot_quad_bytes_saved,
-        aot_state_bytes_saved: aot_state_bytes_saved,
+        renderer_epoch: renderer_epoch,
         worker_jobs_done: worker_jobs_done,
-        dynamic_fps_state: dynamic_fps_state,
         active_modules_mask: active_modules_mask,
-        reserved: 0u64,
+        active_features_mask: active_features_mask,
+        dynamic_fps_cap: dynamic_fps_cap,
+        dynamic_fps_state: dynamic_fps_state,
+        active_profile: active_profile,
     })
 }
 
@@ -244,27 +509,53 @@ priv fn put_json_u64_field(mut dst: [u8], mut at: u64, prefix: str, v: u64) -> b
     put_u64_dec(mut dst, mut at, v)
 }
 
+priv fn put_json_str_field(mut dst: [u8], mut at: u64, prefix: str, val: str) -> bool {
+    if !put_ascii(mut dst, mut at, prefix) {
+        return false
+    }
+    if !put_ascii(mut dst, mut at, val) {
+        return false
+    }
+    put_ascii(mut dst, mut at, "\"")
+}
+
 /// Formats `t` as a compact RFC-8259 JSON object into `dst` with zero heap allocations.
 ///
 /// Returns `.Some(written)` on success, or `.None` if `dst` is too small. A buffer of
-/// `VESSEL_TELEMETRY_JSON_MAX_BYTES` (`640`) bytes always succeeds for every input.
+/// `VESSEL_TELEMETRY_JSON_MAX_BYTES` (`1,024`) bytes always succeeds for every input.
 pub fn format_telemetry_json_into(t: VesselTelemetry, mut dst: [u8]) -> Option<u64> {
     let at: u64 = 0u64
     if !put_json_u64_field(mut dst, mut at, "{\"frame_count\":", t.frame_count) { return .None }
-    if !put_json_u64_field(mut dst, mut at, ",\"sections_loaded\":", t.sections_loaded) { return .None }
-    if !put_json_u64_field(mut dst, mut at, ",\"sections_culled\":", t.sections_culled) { return .None }
     if !put_json_u64_field(mut dst, mut at, ",\"quads_drawn\":", t.quads_drawn) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"terrain_bytes_uploaded\":", t.terrain_bytes_uploaded) { return .None }
     if !put_json_u64_field(mut dst, mut at, ",\"draw_calls_before\":", t.draw_calls_before) { return .None }
     if !put_json_u64_field(mut dst, mut at, ",\"draw_calls_after\":", t.draw_calls_after) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"draw_calls_saved\":", t.draw_calls_saved()) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"entities_visible\":", t.entities_visible) { return .None }
     if !put_json_u64_field(mut dst, mut at, ",\"entities_bfs_culled\":", t.entities_bfs_culled) { return .None }
     if !put_json_u64_field(mut dst, mut at, ",\"entities_dda_culled\":", t.entities_dda_culled) { return .None }
-    if !put_json_u64_field(mut dst, mut at, ",\"hud_fbo_blits\":", t.hud_fbo_blits) { return .None }
-    if !put_json_u64_field(mut dst, mut at, ",\"hud_fbo_redraws\":", t.hud_fbo_redraws) { return .None }
-    if !put_json_u64_field(mut dst, mut at, ",\"aot_quad_bytes_saved\":", t.aot_quad_bytes_saved) { return .None }
-    if !put_json_u64_field(mut dst, mut at, ",\"aot_state_bytes_saved\":", t.aot_state_bytes_saved) { return .None }
-    if !put_json_u64_field(mut dst, mut at, ",\"worker_jobs_done\":", t.worker_jobs_done) { return .None }
-    if !put_json_u64_field(mut dst, mut at, ",\"dynamic_fps_state\":", t.dynamic_fps_state) { return .None }
-    if !put_json_u64_field(mut dst, mut at, ",\"active_modules_mask\":", t.active_modules_mask) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"dedup_hits\":", t.dedup_hits) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"bytes_saved\":", t.bytes_saved) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"sections_loaded\":", t.sections_loaded.to_u64()) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"sections_culled\":", t.sections_culled.to_u64()) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"terrain_regions_drawn\":", t.terrain_regions_drawn.to_u64()) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"terrain_draw_calls\":", t.terrain_draw_calls.to_u64()) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"terrain_ubo_uploads\":", t.terrain_ubo_uploads.to_u64()) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"batch_flushes\":", t.batch_flushes.to_u64()) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"hud_fbo_blits\":", t.hud_fbo_blits.to_u64()) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"hud_fbo_redraws\":", t.hud_fbo_redraws.to_u64()) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"renderer_epoch\":", t.renderer_epoch.to_u64()) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"worker_jobs_done\":", t.worker_jobs_done.to_u64()) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"active_modules_mask\":", t.active_modules_mask.to_u64()) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"active_features_mask\":", t.active_features_mask.to_u64()) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"dynamic_fps_cap\":", t.dynamic_fps_cap.to_u64()) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"dynamic_fps_state\":", t.dynamic_fps_state.to_u64()) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"active_profile\":", t.active_profile.to_u64()) { return .None }
+    let prof_name: str = match VesselProfile.from_code(t.active_profile) {
+        .Some(p) => p.name(),
+        .None => "unknown",
+    }
+    if !put_json_str_field(mut dst, mut at, ",\"active_profile_name\":\"", prof_name) { return .None }
     if !put_ascii(mut dst, mut at, "}") { return .None }
     .Some(at)
 }
@@ -272,7 +563,7 @@ pub fn format_telemetry_json_into(t: VesselTelemetry, mut dst: [u8]) -> Option<u
 /// Formats `t` as an owned compact RFC-8259 JSON string, byte-identical to
 /// `format_telemetry_json_into`.
 pub fn format_telemetry_json(t: VesselTelemetry) -> str {
-    let scratch: [u8; 640] = [0u8; 640]
+    let scratch: [u8; 1024] = [0u8; 1024]
     let .Some(n) = format_telemetry_json_into(t, mut scratch) else {
         return "{}"
     }

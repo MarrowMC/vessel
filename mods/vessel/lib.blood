@@ -40,24 +40,51 @@ pub const CONFIG_HEADER: str = "Vessel unified performance suite configuration (
 /// High-level tuning preset controlling module toggles and numeric defaults.
 @derive(Copy, Eq)
 pub enum VesselProfile {
-    /// All 10 modules enabled with responsive unfocused FPS (15) and 20 Hz HUD caching.
+    /// All Vessel subsystems and modules enabled (canonical default full profile, code 0).
+    Full
+    /// All 10 modules enabled with responsive unfocused FPS (15) and 20 Hz HUD caching (code 4).
     Balanced
-    /// All 10 modules enabled tuned for maximum frame rate (10 Hz HUD caching, 1 FPS unfocused).
+    /// All 10 modules enabled tuned for maximum frame rate (10 Hz HUD caching, 1 FPS unfocused, code 5).
     MaxFps
-    /// Minimizes RAM by keeping memory-saving modules active and disabling FBO HUD cache and C2ME workers.
+    /// Minimizes RAM by keeping memory-saving modules active and disabling FBO HUD cache and C2ME workers (code 6).
     LowMemory
-    /// Disables all 10 optimization modules as a clean vanilla-parity A/B baseline.
+    /// Conservative recovery preset disabling all AOT bytecode and off-heap transforms, keeping only idle FPS pacing (code 2).
+    SafeMode
+    /// Disables all optimization modules and transforms as a clean vanilla-parity A/B baseline (code 1).
     VanillaParity
-    /// User-customized configuration starting from `Balanced` defaults.
+    /// User-customized configuration starting from full defaults (code 3).
     Custom
 }
+
+/// Wire profile code for `VesselProfile.Full` (`0`).
+pub const PROFILE_CODE_FULL: u8 = 0u8
+
+/// Wire profile code for `VesselProfile.VanillaParity` (`1`).
+pub const PROFILE_CODE_VANILLA_PARITY: u8 = 1u8
+
+/// Wire profile code for `VesselProfile.SafeMode` (`2`).
+pub const PROFILE_CODE_SAFE_MODE: u8 = 2u8
+
+/// Wire profile code for `VesselProfile.Custom` (`3`).
+pub const PROFILE_CODE_CUSTOM: u8 = 3u8
+
+/// Wire profile code for `VesselProfile.Balanced` (`4`).
+pub const PROFILE_CODE_BALANCED: u8 = 4u8
+
+/// Wire profile code for `VesselProfile.MaxFps` (`5`).
+pub const PROFILE_CODE_MAX_FPS: u8 = 5u8
+
+/// Wire profile code for `VesselProfile.LowMemory` (`6`).
+pub const PROFILE_CODE_LOW_MEMORY: u8 = 6u8
 
 /// Returns the canonical lowercase `.bcfg` name for `p`.
 pub fn VesselProfile.name(p: VesselProfile) -> str {
     match p {
+        .Full => "full",
         .Balanced => "balanced",
         .MaxFps => "max_fps",
         .LowMemory => "low_memory",
+        .SafeMode => "safe_mode",
         .VanillaParity => "vanilla_parity",
         .Custom => "custom",
     }
@@ -65,18 +92,49 @@ pub fn VesselProfile.name(p: VesselProfile) -> str {
 
 /// Parses a canonical `.bcfg` profile name into a `VesselProfile`, or `.None`.
 pub fn VesselProfile.from_name(raw: str) -> Option<VesselProfile> {
-    if raw == "balanced" {
+    if raw == "full" {
+        .Some(.Full)
+    } else if raw == "balanced" {
         .Some(.Balanced)
     } else if raw == "max_fps" {
         .Some(.MaxFps)
     } else if raw == "low_memory" {
         .Some(.LowMemory)
+    } else if raw == "safe_mode" {
+        .Some(.SafeMode)
     } else if raw == "vanilla_parity" {
         .Some(.VanillaParity)
     } else if raw == "custom" {
         .Some(.Custom)
     } else {
         .None
+    }
+}
+
+/// Returns the stable compact numeric wire code (`0..=6`) for `p`.
+pub fn VesselProfile.code(p: VesselProfile) -> u8 {
+    match p {
+        .Full => PROFILE_CODE_FULL,
+        .VanillaParity => PROFILE_CODE_VANILLA_PARITY,
+        .SafeMode => PROFILE_CODE_SAFE_MODE,
+        .Custom => PROFILE_CODE_CUSTOM,
+        .Balanced => PROFILE_CODE_BALANCED,
+        .MaxFps => PROFILE_CODE_MAX_FPS,
+        .LowMemory => PROFILE_CODE_LOW_MEMORY,
+    }
+}
+
+/// Converts a wire code (`0..=6`) into a `VesselProfile`, or `.None` if unknown.
+pub fn VesselProfile.from_code(code: u8) -> Option<VesselProfile> {
+    match code {
+        0u8 => .Some(.Full),
+        1u8 => .Some(.VanillaParity),
+        2u8 => .Some(.SafeMode),
+        3u8 => .Some(.Custom),
+        4u8 => .Some(.Balanced),
+        5u8 => .Some(.MaxFps),
+        6u8 => .Some(.LowMemory),
+        _ => .None,
     }
 }
 
@@ -181,6 +239,38 @@ pub fn VesselConfig.default() -> VesselConfig {
 /// Builds the canonical `VesselConfig` for preset `p`.
 pub fn VesselConfig.for_profile(p: VesselProfile) -> VesselConfig {
     match p {
+        .Full => VesselConfig {
+            profile: .Full,
+            enable_terrain: true,
+            enable_batch: true,
+            enable_hudcache: true,
+            enable_entitycull: true,
+            enable_ferrite: true,
+            enable_startup: true,
+            enable_sim: true,
+            enable_dynamicfps: true,
+            enable_badopt: true,
+            enable_c2me: true,
+            hudcache_hz: 20u32,
+            c2me_threads: 0u32,
+            dynamic_fps_unfocused: 15u32,
+        },
+        .SafeMode => VesselConfig {
+            profile: .SafeMode,
+            enable_terrain: false,
+            enable_batch: false,
+            enable_hudcache: false,
+            enable_entitycull: false,
+            enable_ferrite: false,
+            enable_startup: false,
+            enable_sim: false,
+            enable_dynamicfps: true,
+            enable_badopt: false,
+            enable_c2me: false,
+            hudcache_hz: 20u32,
+            c2me_threads: 1u32,
+            dynamic_fps_unfocused: 15u32,
+        },
         .Balanced => VesselConfig {
             profile: .Balanced,
             enable_terrain: true,
@@ -464,7 +554,7 @@ pub const VESSEL_MODULES: [VesselModuleInfo; 10] = [
         id: "perf_batch",
         license: "MIT",
         is_clean_room: true,
-        mc_versions: "1.21.1, 26.1.2",
+        mc_versions: "1.7.10, 1.21.1, 26.1.2",
         summary: "Multi-bucket draw-call batching, off-heap streaming ring-buffer allocation, and GL state-diff elision.",
         domain: .NativeOffHeap,
     },
@@ -480,7 +570,7 @@ pub const VESSEL_MODULES: [VesselModuleInfo; 10] = [
         id: "entitycull",
         license: "MIT",
         is_clean_room: true,
-        mc_versions: "1.21.1, 26.1.2",
+        mc_versions: "1.7.10, 1.21.1, 26.1.2",
         summary: "Batch off-heap BFS and tick-stamped 3D DDA (Amanatides-Woo) entity and block-entity occlusion culler.",
         domain: .NativeOffHeap,
     },

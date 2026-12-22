@@ -15,6 +15,30 @@ pub const CACHE_PROBE_WINDOW: u64 = 8u64
 /// Default cache lifetime in game ticks (`1` tick = reuse within the same tick only).
 pub const DEFAULT_CACHE_TTL_TICKS: u64 = 1u64
 
+/// `CullTarget.flags` value indicating no special culling exemptions.
+pub const CULL_FLAG_NONE: u32 = 0u32
+
+/// `CullTarget.flags` bit for glowing entities (outline visible through opaque walls).
+pub const CULL_FLAG_GLOWING: u32 = 1u32 << 0u32
+
+/// `CullTarget.flags` bit for beacons and global-render block entities with beams outside their AABB.
+pub const CULL_FLAG_BEACON: u32 = 1u32 << 1u32
+
+/// `CullTarget.flags` bit for boss entities (Ender Dragon, Wither, Elder Guardian, Warden).
+pub const CULL_FLAG_BOSS: u32 = 1u32 << 2u32
+
+/// `CullTarget.flags` bit for caller-marked entities that must never be occlusion-culled.
+pub const CULL_FLAG_ALWAYS_VISIBLE: u32 = 1u32 << 3u32
+
+/// Combined mask of `CULL_FLAG_*` bits that unconditionally exempt a target from culling.
+pub const CULL_FLAG_EXEMPT_MASK: u32 =
+    CULL_FLAG_GLOWING | CULL_FLAG_BEACON | CULL_FLAG_BOSS | CULL_FLAG_ALWAYS_VISIBLE
+
+/// Returns `true` when `flags` carries any exemption bit in `CULL_FLAG_EXEMPT_MASK`.
+pub fn cull_flags_is_exempt(flags: u32) -> bool {
+    (flags & CULL_FLAG_EXEMPT_MASK) != 0u32
+}
+
 priv const STATE_EMPTY: u8 = 0u8
 priv const STATE_VISIBLE: u8 = 1u8
 priv const STATE_CULLED: u8 = 2u8
@@ -85,6 +109,23 @@ pub struct CullTarget {
     pub min_p: Vec3d
     /// Maximum world-space corner of the target axis-aligned bounding box.
     pub max_p: Vec3d
+    /// Optional `CULL_FLAG_*` exemption bitmask (`0` for ordinary cullable targets).
+    pub flags: u32 = 0u32
+}
+
+/// Constructs an ordinary cullable `CullTarget` with `flags = CULL_FLAG_NONE`.
+pub fn CullTarget.new(id: u64, min_p: Vec3d, max_p: Vec3d) -> CullTarget {
+    CullTarget { id: id, min_p: min_p, max_p: max_p, flags: CULL_FLAG_NONE }
+}
+
+/// Constructs a `CullTarget` with explicit `CULL_FLAG_*` exemption flags.
+pub fn CullTarget.with_flags(id: u64, min_p: Vec3d, max_p: Vec3d, flags: u32) -> CullTarget {
+    CullTarget { id: id, min_p: min_p, max_p: max_p, flags: flags }
+}
+
+/// Returns `true` when `t` carries an exemption bit (glowing, beacon, boss, or always-visible).
+pub fn CullTarget.is_exempt(t: CullTarget) -> bool {
+    cull_flags_is_exempt(t.flags)
 }
 
 /// Exact outcome counts reported by `cull_batch`.
@@ -309,10 +350,28 @@ pub fn cull_batch(
 ) -> CullStats {
     let stats: CullStats = CullStats.zero()
     let out_len: u64 = out_visible.len()
+    let n: u64 = targets.len()
+    if !vec_in_range(cam) {
+        let j: u64 = 0u64
+        while j < n {
+            if j < out_len {
+                out_visible[j] = true
+            }
+            j += 1u64
+        }
+        stats.skipped_count = n
+        return stats
+    }
+    let cam_vx: i32 = std.f64.floor(cam.x).to_i32()
+    let cam_vy: i32 = std.f64.floor(cam.y).to_i32()
+    let cam_vz: i32 = std.f64.floor(cam.z).to_i32()
     let i: u64 = 0u64
-    while i < targets.len() {
+    while i < n {
         let t: CullTarget = targets[i]
-        let render: bool = if aabb_should_skip(cam, t.min_p, t.max_p, config.skip_dist, config.max_box_size) {
+        let render: bool = if cull_flags_is_exempt(t.flags)
+            || aabb_should_skip(cam, t.min_p, t.max_p, config.skip_dist, config.max_box_size)
+            || aabb_intersects_voxel(t.min_p, t.max_p, cam_vx, cam_vy, cam_vz)
+        {
             stats.skipped_count += 1u64
             true
         } else if cache.lookup(t.id, tick, config.ttl_ticks) is .Some(cached) {

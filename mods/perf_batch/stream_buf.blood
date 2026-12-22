@@ -166,13 +166,7 @@ pub fn RingBufferAlloc.new(capacity: u64) -> RingBufferAlloc {
 ///
 /// Saturates at `u64` maximum if `bytes_per_frame * 3` would overflow.
 pub fn RingBufferAlloc.triple_buffered(bytes_per_frame: u64) -> RingBufferAlloc {
-    let max_each: u64 = RING_U64_MAX / 3u64
-    let cap: u64 = if bytes_per_frame > max_each {
-        RING_U64_MAX
-    } else {
-        bytes_per_frame * 3u64
-    }
-    RingBufferAlloc.new(cap)
+    RingBufferAlloc.new(prim.sat_mul_u64(bytes_per_frame, RING_FRAMES.to_u64()))
 }
 
 /// Returns total unretired bytes currently live in the active generation.
@@ -541,9 +535,9 @@ pub enum Primitive {
     TriangleFan
 }
 
-/// Returns `true` when adjacent draws of `prim` can merge directly by concatenation.
-pub fn Primitive.is_mergeable(prim: Primitive) -> bool {
-    match prim {
+/// Returns `true` when adjacent draws of `topo` can merge directly by concatenation.
+pub fn Primitive.is_mergeable(topo: Primitive) -> bool {
+    match topo {
         Primitive.Triangles => true,
         Primitive.Quads => true,
         Primitive.Lines => true,
@@ -570,6 +564,19 @@ pub struct BatchKey {
 /// Returns `true` when `key` uses a translucent `blend_mode`.
 pub fn BatchKey.is_translucent(key: BatchKey) -> bool {
     key.blend_mode.is_translucent()
+}
+
+/// Computes the canonical 64-bit FNV-1a hash of `key` via `prim.fnv1a_u64` with zero allocations.
+///
+/// Serializes `(pipeline_hash, tex_id, blend_mode.code(), depth_write)` into a packed 14-byte
+/// little-endian buffer with no implicit padding.
+pub fn BatchKey.hash(key: BatchKey) -> u64 {
+    let buf: [u8; 14] = [0u8; 14]
+    let _ = prim.write_u64_le(mut buf, 0u64, key.pipeline_hash)
+    let _ = prim.write_u32_le(mut buf, 8u64, key.tex_id)
+    let _ = prim.write_u8(mut buf, 12u64, key.blend_mode.code())
+    let _ = prim.write_u8(mut buf, 13u64, if key.depth_write { 1u8 } else { 0u8 })
+    prim.fnv1a_u64(buf)
 }
 
 /// Single immediate-mode draw request submitted to `DrawBatcher.submit`.

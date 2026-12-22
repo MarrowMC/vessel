@@ -506,3 +506,294 @@ test "zero_heap_alloc_bfs_and_adaptive_cache" {
     // vc = 2 (slots 0 and 1), queued_async = 1, applied = 1, cache_hits = 1 -> 5.
     assert acc == 5u64
 }
+test "camera_cell_and_exempt_entities_are_never_culled" {
+    // 1. Camera's own 1x1x1 voxel cell is never culled even at skip_dist = 0 with stale cache.
+    let grid: OpacityGrid = OpacityGrid.with_capacity(64u64)
+    let cache: CullCache = CullCache.with_capacity(64u64)
+    let cam: Vec3d = vec3d(-16.1f64, -0.2f64, 5.1f64) // voxel (-17, -1, 5), section (-2, -1, 0)
+    assert aabb_intersects_voxel(vec3d(-16.9f64, -0.9f64, 5.8f64), vec3d(-16.5f64, -0.5f64, 5.9f64), -17i32, -1i32, 5i32)
+    assert !aabb_intersects_voxel(vec3d(-16.0f64, -0.9f64, 5.8f64), vec3d(-15.5f64, -0.5f64, 5.9f64), -17i32, -1i32, 5i32)
+
+    // Pre-seed stale Culled entries for every target in both synchronous and adaptive caches.
+    let wall_x: i32 = -12i32
+    grid.fill_box(wall_x, -5i32, 0i32, wall_x, 10i32, 10i32, true)
+    let id: u64 = 1u64
+    while id <= 6u64 {
+        cache.store(id, 10u64, CullResult.Culled)
+        id += 1u64
+    }
+
+    let targets: Vec<CullTarget> = [
+        // 0: inside camera's own negative voxel (-17, -1, 5), skip_dist = 0.0 -> never culled.
+        CullTarget.new(1u64, vec3d(-16.9f64, -0.9f64, 5.8f64), vec3d(-16.7f64, -0.7f64, 5.9f64)),
+        // 1: glowing entity behind wall -> never culled.
+        CullTarget.with_flags(2u64, vec3d(-5.5f64, 1.0f64, 4.5f64), vec3d(-5.0f64, 2.0f64, 5.5f64), CULL_FLAG_GLOWING),
+        // 2: beacon 1x1x1 block entity behind wall -> never culled.
+        CullTarget.with_flags(3u64, vec3d(-5.0f64, 1.0f64, 4.0f64), vec3d(-4.0f64, 2.0f64, 5.0f64), CULL_FLAG_BEACON),
+        // 3: boss entity behind wall (small AABB like Warden/Wither) -> never culled.
+        CullTarget.with_flags(4u64, vec3d(-5.5f64, 1.0f64, 4.5f64), vec3d(-4.6f64, 3.9f64, 5.4f64), CULL_FLAG_BOSS),
+        // 4: always-visible entity behind wall -> never culled.
+        CullTarget.with_flags(5u64, vec3d(-5.5f64, 1.0f64, 4.5f64), vec3d(-5.0f64, 2.0f64, 5.5f64), CULL_FLAG_ALWAYS_VISIBLE),
+        // 5: ordinary entity behind wall -> culled.
+        CullTarget.new(6u64, vec3d(-5.5f64, 1.0f64, 4.5f64), vec3d(-5.0f64, 2.0f64, 5.5f64)),
+    ]
+    assert targets[1u64].is_exempt() && targets[2u64].is_exempt() && targets[3u64].is_exempt() && targets[4u64].is_exempt()
+    assert !targets[0u64].is_exempt() && !targets[5u64].is_exempt()
+
+    let cfg: CullConfig = CullConfig { max_steps: 128u32, skip_dist: 0.0f64, max_box_size: 16.0f64, ttl_ticks: 10u64 }
+    let out: Vec<bool> = Vec.filled<bool>(6u64, false)
+    let st: CullStats = cull_batch(grid, mut cache, cam, 10u64, cfg, targets, mut out)
+    assert out[0u64] && out[1u64] && out[2u64] && out[3u64] && out[4u64]
+    assert !out[5u64]
+    assert st.skipped_count == 5u64 && st.culled_count == 1u64
+
+    // 2. BFS async pass: camera's own 16x16x16 section (-2, -1, 0) is NEVER BFS-culled
+    // even when every bit in SectionVisBitset is 0; exempt flags bypass hidden BFS + stale cache.
+    let vis: SectionVisBitset = SectionVisBitset.centered(0i32, -4i32, 0i32, 4u32, 8u32)
+    // Intentionally leave vis completely cleared (0 visible bits).
+    let cam_sec: SectionPos = section_pos(-2i32, -1i32, 0i32)
+    assert bfs_cull_entity_aabb_with_cam(vis, cam_sec, -30.0f64, -10.0f64, 1.0f64, -29.0f64, -9.0f64, 2.0f64)
+    assert !bfs_cull_entity_aabb(vis, -30.0f64, -10.0f64, 1.0f64, -29.0f64, -9.0f64, 2.0f64)
+    // Boundary: [-16.0, -15.0] is section -1, NOT section -2.
+    assert !bfs_cull_entity_aabb_with_cam(vis, cam_sec, -16.0f64, -10.0f64, 1.0f64, -15.0f64, -9.0f64, 2.0f64)
+    // Straddling -16.0001..-15.5 touches section -2 -> kept visible by BFS!
+    assert bfs_cull_entity_aabb_with_cam(vis, cam_sec, -16.0001f64, -10.0f64, 1.0f64, -15.5f64, -9.0f64, 2.0f64)
+
+    let acache: AdaptiveCullCache = AdaptiveCullCache.with_capacity(64u64)
+    let _ = acache.sync_context(cam_sec, 1u64)
+    // Stale Culled entry in adaptive cache for camera's own voxel entity and exempt entities.
+    acache.store(1u64, vec3d(-16.8f64, -0.8f64, 5.85f64), cam_sec, 10u64, 1u64, CullResult.Culled)
+    acache.store(2u64, vec3d(-5.25f64, 1.5f64, 5.0f64), cam_sec, 10u64, 1u64, CullResult.Culled)
+
+    let bfs_targets: Vec<CullTarget> = [
+        // 0: camera's own voxel (skip_dist=0, stale cache Culled) -> skipped (visible).
+        CullTarget.new(1u64, vec3d(-16.9f64, -0.9f64, 5.8f64), vec3d(-16.7f64, -0.7f64, 5.9f64)),
+        // 1: glowing in hidden section (-1, 0, 0) -> skipped (visible).
+        CullTarget.with_flags(2u64, vec3d(-5.5f64, 1.0f64, 4.5f64), vec3d(-5.0f64, 2.0f64, 5.5f64), CULL_FLAG_GLOWING),
+        // 2: beacon in hidden section -> skipped (visible).
+        CullTarget.with_flags(3u64, vec3d(30.0f64, 1.0f64, 4.0f64), vec3d(31.0f64, 2.0f64, 5.0f64), CULL_FLAG_BEACON),
+        // 3: boss in hidden section -> skipped (visible).
+        CullTarget.with_flags(4u64, vec3d(30.0f64, 1.0f64, 4.0f64), vec3d(31.0f64, 3.0f64, 5.0f64), CULL_FLAG_BOSS),
+        // 4: ordinary entity inside camera's own section (-2, -1, 0), far from cam -> NOT BFS-culled (queued async).
+        CullTarget.new(7u64, vec3d(-30.0f64, -14.0f64, 12.0f64), vec3d(-29.0f64, -13.0f64, 13.0f64)),
+        // 5: ordinary entity in hidden section (-1, 0, 0) -> BFS-culled.
+        CullTarget.new(8u64, vec3d(-5.5f64, 1.0f64, 4.5f64), vec3d(-5.0f64, 2.0f64, 5.5f64)),
+    ]
+    let bfs_out: Vec<bool> = Vec.filled<bool>(6u64, false)
+    let batch: AsyncDdaJobBatch = AsyncDdaJobBatch.with_capacity(16u64)
+    let bs: BfsCullStats = cull_batch_bfs_async(vis, mut acache, cam, 10u64, 1u64, cfg, bfs_targets, mut bfs_out, mut batch)
+    assert bfs_out[0u64] && bfs_out[1u64] && bfs_out[2u64] && bfs_out[3u64] && bfs_out[4u64]
+    assert !bfs_out[5u64]
+    assert bs.skipped_count == 4u64
+    assert bs.queued_async == 1u64
+    assert bs.bfs_culled == 1u64
+    assert bs.total_visible() == 5u64
+    assert bs.total_culled() == 1u64
+    assert bs.total_visible() + bs.total_culled() == 6u64
+
+    // Invalid camera coordinate skips all targets conservatively in cull_batch too.
+    let nan_cam: Vec3d = vec3d(std.f64.NAN, 0.0f64, 0.0f64)
+    let st_nan: CullStats = cull_batch(grid, mut cache, nan_cam, 10u64, cfg, targets, mut out)
+    assert st_nan.skipped_count == 6u64 && out[5u64]
+}
+
+priv fn make_uniform_record(sx: i32, sy: i32, sz: i32, state: u16, gen: u32) -> [u8; 40] {
+    let buf: [u8; 40] = [0u8; 40]
+    let hdr: chunk.ChunkIngestRecord = chunk.ChunkIngestRecord {
+        total_bytes: 40u32,
+        op_mode: chunk.INGEST_OP_UNIFORM,
+        bpe: 0u8,
+        flags: 0u16,
+        dim: 0i32,
+        sx: sx,
+        sy: sy,
+        sz: sz,
+        palette_len: 1u16,
+        long_count: 0u16,
+        generation: gen,
+    }
+    assert chunk.ingest_write_header(hdr, mut buf, 0u64)
+    assert prim.write_u16_le(mut buf, chunk.INGEST_HEADER_BYTES, state)
+    buf
+}
+
+priv fn make_unload_record(op: u8, sx: i32, sy: i32, sz: i32, gen: u32) -> [u8; 32] {
+    let buf: [u8; 32] = [0u8; 32]
+    let hdr: chunk.ChunkIngestRecord = chunk.ChunkIngestRecord {
+        total_bytes: 32u32,
+        op_mode: op,
+        bpe: 0u8,
+        flags: 0u16,
+        dim: 0i32,
+        sx: sx,
+        sy: sy,
+        sz: sz,
+        palette_len: 0u16,
+        long_count: 0u16,
+        generation: gen,
+    }
+    assert chunk.ingest_write_header(hdr, mut buf, 0u64)
+    buf
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_ingest_sync_and_ring(
+    mut g: OpacityGrid,
+    mut scratch: chunk.PaddedSection,
+    mut ring: [u8],
+    flags: [u8],
+    rec_stone: [u8],
+    rec_stale: [u8],
+    rec_unload: [u8],
+) -> u64 {
+    let _r0 = g.sync_ingest_record(rec_stone, flags, mut scratch, -4i32, 19i32)
+    let _r1 = g.sync_ingest_record(rec_stale, flags, mut scratch, -4i32, 19i32)
+    let _ = chunk.ingest_ring_push_raw(mut ring, rec_stone)
+    let _ = chunk.ingest_ring_push_raw(mut ring, rec_unload)
+    let ds: IngestDrainStats = g.drain_ingest_ring(mut ring, flags, mut scratch, -4i32, 19i32, 8u32)
+    ds.synced.to_u64() + ds.unloaded_sections.to_u64() + g.edit_generation()
+}
+
+test "opacity_grid_chunk_ingest_record_sync_and_ring_drain" {
+    let g: OpacityGrid = OpacityGrid.with_capacity(64u64)
+    let scratch: chunk.PaddedSection = chunk.padded_section_new()
+    // State 0: air, 1: opaque full cube (stone), 2: opaque non-full cube (slab), 16: 1.7.10 stone (id=1, meta=0).
+    let flags: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    flags[0u64] = chunk.BLOCK_AIR
+    flags[1u64] = chunk.BLOCK_OPAQUE | chunk.BLOCK_FULL_CUBE
+    flags[2u64] = chunk.BLOCK_OPAQUE
+    flags[16u64] = chunk.BLOCK_OPAQUE | chunk.BLOCK_FULL_CUBE
+
+    // Uniform stone at negative section (-1, -2, -3), gen = 2.
+    let r_stone: [u8; 40] = make_uniform_record(-1i32, -2i32, -3i32, 1u16, 2u32)
+    assert g.sync_ingest_record(r_stone, flags.view_of(), mut scratch, -4i32, 19i32)
+        == .Ok(IngestSyncOutcome.Loaded { sx: -1i32, sy: -2i32, sz: -3i32, generation: 2u32, opaque_count: 4096u32 })
+    assert g.is_opaque(-16i32, -32i32, -48i32)
+    assert g.is_opaque(-1i32, -17i32, -33i32)
+    assert g.section_generation(-1i32, -2i32, -3i32) == .Some(2u32)
+    let gen_after_load: u64 = g.edit_generation()
+
+    // Stale uniform air (gen = 1 < 2) must be rejected without mutating voxels or edit_gen.
+    let r_stale: [u8; 40] = make_uniform_record(-1i32, -2i32, -3i32, 0u16, 1u32)
+    assert g.sync_ingest_record(r_stale, flags.view_of(), mut scratch, -4i32, 19i32)
+        == .Ok(IngestSyncOutcome.SkippedStale { sx: -1i32, sy: -2i32, sz: -3i32, generation: 1u32 })
+    assert g.is_opaque(-1i32, -17i32, -33i32)
+    assert g.edit_generation() == gen_after_load
+
+    // Uniform non-full-cube slab (gen = 3) produces 0 opaque voxels.
+    let r_slab: [u8; 40] = make_uniform_record(-1i32, -2i32, -3i32, 2u16, 3u32)
+    assert g.sync_ingest_record(r_slab, flags.view_of(), mut scratch, -4i32, 19i32)
+        == .Ok(IngestSyncOutcome.Loaded { sx: -1i32, sy: -2i32, sz: -3i32, generation: 3u32, opaque_count: 0u32 })
+    assert !g.is_opaque(-1i32, -17i32, -33i32)
+
+    // Indirect paletted (bpe = 1, palette = [0, 1], 64 longs = 512 B, total = 32 + 8 + 512 = 552 B).
+    let ind: Vec<u8> = Vec.filled<u8>(552u64, 0u8)
+    let ind_hdr: chunk.ChunkIngestRecord = chunk.ChunkIngestRecord {
+        total_bytes: 552u32,
+        op_mode: chunk.INGEST_OP_INDIRECT_PALETTED,
+        bpe: 1u8,
+        flags: 0u16,
+        dim: 0i32,
+        sx: 2i32,
+        sy: 0i32,
+        sz: -1i32,
+        palette_len: 2u16,
+        long_count: 64u16,
+        generation: 10u32,
+    }
+    assert chunk.ingest_write_header(ind_hdr, mut ind.view_of_mut(), 0u64)
+    assert prim.write_u16_le(mut ind.view_of_mut(), 32u64, 0u16)
+    assert prim.write_u16_le(mut ind.view_of_mut(), 34u64, 1u16)
+    // Set bit at (0,0,0) -> idx 0 (word 0 bit 0) and (15,15,15) -> idx 4095 (word 63 bit 63).
+    assert prim.write_u64_le(mut ind.view_of_mut(), 40u64, 1u64)
+    assert prim.write_u64_le(mut ind.view_of_mut(), 40u64 + 63u64 * 8u64, 1u64 << 63u64)
+    assert g.sync_ingest_record(ind.view_of(), flags.view_of(), mut scratch, -4i32, 19i32)
+        == .Ok(IngestSyncOutcome.Loaded { sx: 2i32, sy: 0i32, sz: -1i32, generation: 10u32, opaque_count: 2u32 })
+    assert g.is_opaque(32i32, 0i32, -16i32)
+    assert g.is_opaque(47i32, 15i32, -1i32)
+    assert !g.is_opaque(33i32, 0i32, -16i32)
+
+    // Verify load_states_4096 parity with load_padded_section.
+    let flat: Vec<u16> = Vec.filled<u16>(4096u64, 0u16)
+    flat[0u64] = 1u16
+    flat[4095u64] = 1u16
+    assert g.load_states_4096(3i32, 0i32, 0i32, flat.view_of(), flags.view_of()) == .Some(2u32)
+    assert g.is_opaque(48i32, 0i32, 0i32) && g.is_opaque(63i32, 15i32, 15i32) && !g.is_opaque(49i32, 0i32, 0i32)
+
+    // 1.7.10 split layout (no MSB: 32 + 4096 + 2048 = 6176 B).
+    let leg: Vec<u8> = Vec.filled<u8>(6176u64, 0u8)
+    let leg_hdr: chunk.ChunkIngestRecord = chunk.ChunkIngestRecord {
+        total_bytes: 6176u32,
+        op_mode: chunk.INGEST_OP_LEGACY_1710_SPLIT,
+        bpe: 0u8,
+        flags: 0u16,
+        dim: 0i32,
+        sx: 4i32,
+        sy: 1i32,
+        sz: 0i32,
+        palette_len: 0u16,
+        long_count: 0u16,
+        generation: 5u32,
+    }
+    assert chunk.ingest_write_header(leg_hdr, mut leg.view_of_mut(), 0u64)
+    // Voxel (5, 2, 7) -> idx = (2<<8)|(7<<4)|5 = 512 + 112 + 5 = 629; lsb=1, meta=0 -> state 16 (stone).
+    leg[32u64 + 629u64] = 1u8
+    assert g.sync_ingest_record(leg.view_of(), flags.view_of(), mut scratch, 0i32, 15i32)
+        == .Ok(IngestSyncOutcome.Loaded { sx: 4i32, sy: 1i32, sz: 0i32, generation: 5u32, opaque_count: 1u32 })
+    assert g.is_opaque(69i32, 18i32, 7i32) && !g.is_opaque(68i32, 18i32, 7i32)
+
+    // Stale unload-section rejected; fresh unload-section removes it.
+    let u_stale: [u8; 32] = make_unload_record(chunk.INGEST_OP_UNLOAD_SECTION, 4i32, 1i32, 0i32, 4u32)
+    assert g.sync_ingest_record(u_stale, flags.view_of(), mut scratch, 0i32, 15i32)
+        == .Ok(IngestSyncOutcome.SkippedStale { sx: 4i32, sy: 1i32, sz: 0i32, generation: 4u32 })
+    assert g.has_section(4i32, 1i32, 0i32)
+    let u_ok: [u8; 32] = make_unload_record(chunk.INGEST_OP_UNLOAD_SECTION, 4i32, 1i32, 0i32, 5u32)
+    assert g.sync_ingest_record(u_ok, flags.view_of(), mut scratch, 0i32, 15i32)
+        == .Ok(IngestSyncOutcome.UnloadedSection { sx: 4i32, sy: 1i32, sz: 0i32, was_resident: true })
+    assert !g.has_section(4i32, 1i32, 0i32)
+
+    // Unload column removes only matching (sx, sz) sections and leaves adjacent column intact.
+    let c0: [u8; 40] = make_uniform_record(7i32, -4i32, 9i32, 1u16, 1u32)
+    let c1: [u8; 40] = make_uniform_record(7i32, 19i32, 9i32, 1u16, 1u32)
+    let c_adj: [u8; 40] = make_uniform_record(8i32, 0i32, 9i32, 1u16, 1u32)
+    let _ = g.sync_ingest_record(c0, flags.view_of(), mut scratch, -4i32, 19i32)
+    let _ = g.sync_ingest_record(c1, flags.view_of(), mut scratch, -4i32, 19i32)
+    let _ = g.sync_ingest_record(c_adj, flags.view_of(), mut scratch, -4i32, 19i32)
+    let u_col: [u8; 32] = make_unload_record(chunk.INGEST_OP_UNLOAD_COLUMN, 7i32, 0i32, 9i32, 0u32)
+    assert g.sync_ingest_record(u_col, flags.view_of(), mut scratch, -4i32, 19i32)
+        == .Ok(IngestSyncOutcome.UnloadedColumn { sx: 7i32, sz: 9i32, unloaded_count: 2u32 })
+    assert !g.has_section(7i32, -4i32, 9i32) && !g.has_section(7i32, 19i32, 9i32)
+    assert g.has_section(8i32, 0i32, 9i32)
+
+    // Huge column range stays strictly bounded (O(1)) without overflowing.
+    assert g.unload_column(99i32, 99i32, std.i32.MIN, std.i32.MAX) == 0u32
+
+    // Ring drain with wrap-around and fail-closed corrupt header.
+    let ring: Vec<u8> = Vec.filled<u8>(192u64 + 96u64, 0u8)
+    assert chunk.ingest_ring_init(mut ring.view_of_mut(), 96u64)
+    let r_a: [u8; 40] = make_uniform_record(10i32, 0i32, 0i32, 1u16, 1u32)
+    let r_b: [u8; 40] = make_uniform_record(10i32, 1i32, 0i32, 1u16, 1u32)
+    let r_c: [u8; 40] = make_uniform_record(10i32, 2i32, 0i32, 1u16, 1u32)
+    assert chunk.ingest_ring_push_raw(mut ring.view_of_mut(), r_a)
+    assert chunk.ingest_ring_push_raw(mut ring.view_of_mut(), r_b)
+    let d1: IngestDrainStats = g.drain_ingest_ring(mut ring.view_of_mut(), flags.view_of(), mut scratch, -4i32, 19i32, 1u32)
+    assert d1.synced == 1u32 && d1.error.is_none() && g.has_section(10i32, 0i32, 0i32) && !g.has_section(10i32, 1i32, 0i32)
+    // Pushing r_c (40 B) into remaining 16 B at tail of 96 B payload forces a wrap marker!
+    assert chunk.ingest_ring_push_raw(mut ring.view_of_mut(), r_c)
+    let d2: IngestDrainStats = g.drain_ingest_ring(mut ring.view_of_mut(), flags.view_of(), mut scratch, -4i32, 19i32, 8u32)
+    assert d2.synced == 2u32 && d2.wraps_skipped == 1u32 && d2.error.is_none()
+    assert g.has_section(10i32, 1i32, 0i32) && g.has_section(10i32, 2i32, 0i32)
+
+    // Corrupt record (bad total_bytes) fails closed without advancing grid.
+    let bad: [u8; 16] = [0u8; 16]
+    assert g.sync_ingest_record(bad, flags.view_of(), mut scratch, -4i32, 19i32) is .Err(_)
+
+    // Zero-alloc budget probe on ingest sync and ring drain.
+    let ring_z: Vec<u8> = Vec.filled<u8>(192u64 + 256u64, 0u8)
+    assert chunk.ingest_ring_init(mut ring_z.view_of_mut(), 256u64)
+    let rs: [u8; 40] = make_uniform_record(20i32, 0i32, 0i32, 1u16, 2u32)
+    let rst: [u8; 40] = make_uniform_record(20i32, 0i32, 0i32, 0u16, 1u32)
+    let ru: [u8; 32] = make_unload_record(chunk.INGEST_OP_UNLOAD_SECTION, 20i32, 0i32, 0i32, 2u32)
+    let acc: u64 = budget_ingest_sync_and_ring(mut g, mut scratch, mut ring_z.view_of_mut(), flags.view_of(), rs, rst, ru)
+    assert acc >= 3u64
+}

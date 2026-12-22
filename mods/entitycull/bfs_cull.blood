@@ -484,7 +484,6 @@ pub fn SectionVisBitset.visible_count(vis: SectionVisBitset) -> u64 {
 /// none of those sections is marked visible. Fails open (`true`) for `NaN`, infinite,
 /// out-of-range, or inverted coordinates, empty bitsets, AABBs wholly or partially
 /// outside `vis`, and oversized AABBs spanning more than `8` sections.
-@budget(max_heap_allocs: 0)
 pub fn bfs_cull_entity_aabb(
     vis: SectionVisBitset,
     min_x: f64,
@@ -566,6 +565,59 @@ pub fn bfs_cull_entity_aabb(
         ly += 1u64
     }
     false
+}
+
+/// Returns `true` when the world-space AABB `[min_x, min_y, min_z]..=[max_x, max_y, max_z]`
+/// overlaps the `16x16x16` chunk section `sec` (or when any bound is non-finite/out-of-range).
+pub fn aabb_intersects_section(
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+    sec: SectionPos,
+) -> bool {
+    if !coord_in_range(min_x) || !coord_in_range(min_y) || !coord_in_range(min_z) {
+        return true
+    }
+    if !coord_in_range(max_x) || !coord_in_range(max_y) || !coord_in_range(max_z) {
+        return true
+    }
+    let sx0: i64 = std.f64.floor(min_x / SECTION_EXTENT_F64).to_i64()
+    let sx1: i64 = std.f64.floor(max_x / SECTION_EXTENT_F64).to_i64()
+    let cx: i64 = sec.sx.to_i64()
+    if cx < sx0 || cx > sx1 {
+        return false
+    }
+    let sy0: i64 = std.f64.floor(min_y / SECTION_EXTENT_F64).to_i64()
+    let sy1: i64 = std.f64.floor(max_y / SECTION_EXTENT_F64).to_i64()
+    let cy: i64 = sec.sy.to_i64()
+    if cy < sy0 || cy > sy1 {
+        return false
+    }
+    let sz0: i64 = std.f64.floor(min_z / SECTION_EXTENT_F64).to_i64()
+    let sz1: i64 = std.f64.floor(max_z / SECTION_EXTENT_F64).to_i64()
+    let cz: i64 = sec.sz.to_i64()
+    cz >= sz0 && cz <= sz1
+}
+
+/// Tests an entity AABB against `vis` in O(1) while treating the camera's own `16x16x16`
+/// section `cam_section` as unconditionally visible (even if omitted from `vis`).
+pub fn bfs_cull_entity_aabb_with_cam(
+    vis: SectionVisBitset,
+    cam_section: SectionPos,
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+) -> bool {
+    if aabb_intersects_section(min_x, min_y, min_z, max_x, max_y, max_z, cam_section) {
+        return true
+    }
+    bfs_cull_entity_aabb(vis, min_x, min_y, min_z, max_x, max_y, max_z)
 }
 
 /// Returns the distance-scaled cache TTL in ticks for squared distance `dist_sq` (blocks^2).
@@ -747,7 +799,6 @@ pub fn AdaptiveCullCache.sync_context(
 /// Returns `.None` immediately when absent, epoch-stale, `cam_section` differs,
 /// `world_edit_gen` differs, `pos` moved more than `0.5` blocks from the stored
 /// position, `tick < entry.tick`, `dist_sq` is invalid, or age `>= ttl_ticks`.
-@budget(max_heap_allocs: 0)
 pub fn AdaptiveCullCache.query_at(
     cache: AdaptiveCullCache,
     entity_id: u64,
@@ -804,7 +855,6 @@ pub fn AdaptiveCullCache.query_at(
 /// Computes `cam_section` and squared distance without `sqrt`, enforcing distance-scaled
 /// TTL (`2`/`6`/`12`/`20` ticks) and instant invalidation on camera-section change,
 /// entity movement `> 0.5` blocks, or `world_edit_gen` mismatch.
-@budget(max_heap_allocs: 0)
 pub fn AdaptiveCullCache.query(
     cache: AdaptiveCullCache,
     entity_id: u64,
@@ -1354,6 +1404,16 @@ pub fn BfsCullStats.zero() -> BfsCullStats {
     }
 }
 
+/// Returns total culled entities (`bfs_culled + cache_culled`).
+pub fn BfsCullStats.total_culled(s: BfsCullStats) -> u64 {
+    s.bfs_culled + s.cache_culled
+}
+
+/// Returns total visible entities (`skipped_count + cache_visible + queued_async + dropped_async`).
+pub fn BfsCullStats.total_visible(s: BfsCullStats) -> u64 {
+    s.skipped_count + s.cache_visible + s.queued_async + s.dropped_async
+}
+
 /// Runs the zero-ray main-thread BFS + adaptive-cache pass over `targets`.
 ///
 /// Never executes DDA rays on the main thread (notice it does not even accept an
@@ -1394,21 +1454,28 @@ pub fn cull_batch_bfs_async(
 
     let _inv: bool = cache.sync_context(cam_section, world_edit_gen)
     batch.reset(cam, cam_section, tick, world_edit_gen, config.max_steps)
+    let cam_vx: i32 = std.f64.floor(cam.x).to_i32()
+    let cam_vy: i32 = std.f64.floor(cam.y).to_i32()
+    let cam_vz: i32 = std.f64.floor(cam.z).to_i32()
 
     let i: u64 = 0u64
     while i < n {
         let t: CullTarget = targets[i]
-        let render: bool = if aabb_should_skip(
-            cam,
-            t.min_p,
-            t.max_p,
-            config.skip_dist,
-            config.max_box_size,
-        ) {
+        let render: bool = if cull_flags_is_exempt(t.flags)
+            || aabb_should_skip(
+                cam,
+                t.min_p,
+                t.max_p,
+                config.skip_dist,
+                config.max_box_size,
+            )
+            || aabb_intersects_voxel(t.min_p, t.max_p, cam_vx, cam_vy, cam_vz)
+        {
             stats.skipped_count += 1u64
             true
-        } else if !bfs_cull_entity_aabb(
+        } else if !bfs_cull_entity_aabb_with_cam(
             vis,
+            cam_section,
             t.min_p.x,
             t.min_p.y,
             t.min_p.z,
@@ -1420,7 +1487,11 @@ pub fn cull_batch_bfs_async(
             false
         } else {
             let center: Vec3d = aabb_center(t.min_p, t.max_p)
-            if cache.query(t.id, center, cam, tick, world_edit_gen) is .Some(cached) {
+            let dx: f64 = center.x - cam.x
+            let dy: f64 = center.y - cam.y
+            let dz: f64 = center.z - cam.z
+            let dist_sq: f64 = dx * dx + dy * dy + dz * dz
+            if cache.query_at(t.id, center, cam_section, dist_sq, tick, world_edit_gen) is .Some(cached) {
                 stats.cache_hits += 1u64
                 if cached.is_visible() {
                     stats.cache_visible += 1u64

@@ -996,3 +996,186 @@ test "multi_bucket and shared_ring_allocator hot paths perform zero heap allocat
     let r2: u64 = budget_multi_bucket_eviction_and_translucent(mut b2)
     assert r2 > 80u64
 }
+// ---------------------------------------------------------------------------
+// 5. Prim state-key hashing, depth-sorted flush, and BatchContext wiring tests
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn budget_state_hashing_and_sorted_flush(
+    mut b: MultiBucketBatcher,
+    mut ctx: BatchContext,
+) -> u64 {
+    let ph: u64 = pipeline_state_hash(PipelineState { program: 7u32, vao: 3u32, depth_test: true, cull_face: true, scissor_enabled: false, color_mask: COLOR_MASK_ALL | 0xF0u8 })
+    let k0: BucketKey = BucketKey.new(ph, 1u32, TOPO_QUADS, BlendMode.Opaque.code(), true)
+    let k1: BucketKey = BucketKey.new(ph, 2u32, TOPO_QUADS, BlendMode.Opaque.code(), true)
+    let kt: BucketKey = BucketKey.new(ph, 3u32, TOPO_QUADS, BlendMode.Alpha.code(), false)
+    let bk: BatchKey = BatchKey { pipeline_hash: ph, tex_id: 1u32, blend_mode: BlendMode.Opaque, depth_write: true }
+    let h_acc: u64 = (k0.hash() ^ k1.hash() ^ kt.hash() ^ bk.hash()) & 1u64
+
+    let _ = b.submit_sorted(BucketDraw.new_at_depth(kt, 0u32, 32u32, 4u32, 0u32, depth_key_from_f32(5.0f32)))
+    let _ = b.submit_sorted(BucketDraw.new_at_depth(k1, 32u32, 32u32, 4u32, 0u32, depth_key_from_f32(40.0f32)))
+    let _ = b.submit_sorted(BucketDraw.new_at_depth(kt, 64u32, 32u32, 4u32, 0u32, depth_key_from_f32(100.0f32)))
+    let _ = b.submit_sorted(BucketDraw.new_at_depth(k0, 96u32, 32u32, 4u32, 0u32, depth_key_from_f32(12.0f32)))
+    let _ = b.submit_sorted(BucketDraw.new_at_depth(k1, 128u32, 32u32, 4u32, 0u32, depth_key_from_f32(8.0f32)))
+    let _ = b.submit_sorted(BucketDraw.new_at_depth(kt, 160u32, 32u32, 4u32, 0u32, depth_key_from_f32(25.0f32)))
+    let flushed: u32 = b.flush()
+    let cleared: u32 = b.clear_emitted()
+
+    let _ = ctx.begin_frame()
+    let _ = ctx.submit_bucket_sorted(BucketDraw.new_at_depth(k0, 0u32, 32u32, 4u32, 0u32, 20u32))
+    let _ = ctx.submit_bucket_sorted(BucketDraw.new_at_depth(kt, 32u32, 32u32, 4u32, 0u32, 50u32))
+    let _ = ctx.submit_bucket_sorted(BucketDraw.new_at_depth(k0, 64u32, 32u32, 4u32, 0u32, 10u32))
+    let sum: FlushSummary = ctx.flush_buckets_and_apply(7u32)
+    let fin: FrameEnd = ctx.end_frame()
+    h_acc + flushed.to_u64() + cleared.to_u64() + sum.draws_covered + fin.stats.draws_saved
+}
+
+test "prim state-key hashing is deterministic, exact, and masks color_mask" {
+    let base_ps: PipelineState = PipelineState {
+        program: 1u32, vao: 2u32, depth_test: true, cull_face: true, scissor_enabled: false, color_mask: COLOR_MASK_ALL,
+    }
+    let h_base: u64 = pipeline_state_hash(base_ps)
+    let h_pad: u64 = pipeline_state_hash(PipelineState {
+        program: 1u32, vao: 2u32, depth_test: true, cull_face: true, scissor_enabled: false, color_mask: 0xFFu8,
+    })
+    assert h_base == h_pad
+    assert h_base != pipeline_state_hash(PipelineState { program: 2u32, vao: 2u32, depth_test: true, cull_face: true, scissor_enabled: false, color_mask: COLOR_MASK_ALL })
+    assert h_base != pipeline_state_hash(PipelineState { program: 1u32, vao: 3u32, depth_test: true, cull_face: true, scissor_enabled: false, color_mask: COLOR_MASK_ALL })
+    assert h_base != pipeline_state_hash(PipelineState { program: 1u32, vao: 2u32, depth_test: false, cull_face: true, scissor_enabled: false, color_mask: COLOR_MASK_ALL })
+    assert h_base != pipeline_state_hash(PipelineState { program: 1u32, vao: 2u32, depth_test: true, cull_face: false, scissor_enabled: false, color_mask: COLOR_MASK_ALL })
+    assert h_base != pipeline_state_hash(PipelineState { program: 1u32, vao: 2u32, depth_test: true, cull_face: true, scissor_enabled: true, color_mask: COLOR_MASK_ALL })
+    assert h_base != pipeline_state_hash(PipelineState { program: 1u32, vao: 2u32, depth_test: true, cull_face: true, scissor_enabled: false, color_mask: COLOR_MASK_R })
+
+    let sc: GlStateCache = GlStateCache.new()
+    let _ = sc.use_program(1u32)
+    let _ = sc.bind_vao(2u32)
+    let _ = sc.set_depth_test(true)
+    let _ = sc.set_cull_face(true)
+    let _ = sc.set_scissor_enabled(false)
+    let _ = sc.set_color_mask(COLOR_MASK_ALL)
+    assert sc.pipeline_hash() == h_base
+    assert sc.pipeline_state() == base_ps
+    assert std.mem.size_of<DrawBucket>() <= 64u64
+
+    let k0: BucketKey = BucketKey.new(h_base, 10u32, TOPO_QUADS, BlendMode.Opaque.code(), true)
+    assert k0.hash() == BucketKey.new(h_base, 10u32, TOPO_QUADS, BlendMode.Opaque.code(), true).hash()
+    assert k0.hash() != BucketKey.new(h_base, 11u32, TOPO_QUADS, BlendMode.Opaque.code(), true).hash()
+    assert k0.hash() != BucketKey.new(h_base, 10u32, TOPO_TRIANGLES, BlendMode.Opaque.code(), true).hash()
+    assert k0.hash() != BucketKey.new(h_base, 10u32, TOPO_QUADS, BlendMode.Cutout.code(), true).hash()
+    assert k0.hash() != BucketKey.new(h_base, 10u32, TOPO_QUADS, BlendMode.Opaque.code(), false).hash()
+
+    let b0: BatchKey = BatchKey { pipeline_hash: h_base, tex_id: 10u32, blend_mode: BlendMode.Opaque, depth_write: true }
+    assert b0.hash() != BatchKey { pipeline_hash: h_base, tex_id: 11u32, blend_mode: BlendMode.Opaque, depth_write: true }.hash()
+    assert b0.hash() != BatchKey { pipeline_hash: h_base, tex_id: 10u32, blend_mode: BlendMode.Alpha, depth_write: true }.hash()
+    assert b0.hash() != BatchKey { pipeline_hash: h_base, tex_id: 10u32, blend_mode: BlendMode.Opaque, depth_write: false }.hash()
+}
+
+test "depth_key_from_f32 orders strictly and submit_sorted flushes opaque F2B and translucent B2F" {
+    let nan: f32 = 0.0f32 / 0.0f32
+    let inf: f32 = 1.0f32 / 0.0f32
+    assert depth_key_from_f32(-inf) == 0u32
+    assert depth_key_from_f32(-5.0f32) == 0u32
+    assert depth_key_from_f32(-0.0f32) == 0u32
+    assert depth_key_from_f32(0.0f32) == 0u32
+    assert depth_key_from_f32(inf) == std.u32.MAX
+    assert depth_key_from_f32(nan) == std.u32.MAX
+    assert depth_key_from_f32(0.5f32) < depth_key_from_f32(1.0f32)
+    assert depth_key_from_f32(1.0f32) < depth_key_from_f32(16.0f32)
+    assert depth_key_from_f32(16.0f32) < depth_key_from_f32(256.5f32)
+    assert depth_band_from_f32(16.0f32, 31u32) == 0u32
+    assert depth_band_from_f32(16.0f32, 99u32) == 0u32
+
+    let b: MultiBucketBatcher = MultiBucketBatcher.with_capacity(32u32)
+    let oa: BucketKey = mb_opaque_key(100u64, 1u32)
+    let ob: BucketKey = mb_opaque_key(50u64, 2u32)
+    let oc: BucketKey = mb_opaque_key(10u64, 3u32)
+    let ta: BucketKey = mb_key(200u64, 9u32, TOPO_QUADS, BlendMode.Alpha.code(), false)
+
+    // Interleave translucent and opaque draws out of depth order.
+    let d_t_near: u32 = depth_key_from_f32(5.0f32)
+    let d_t_mid: u32 = depth_key_from_f32(25.0f32)
+    let d_t_far: u32 = depth_key_from_f32(120.0f32)
+
+    match b.submit_sorted(BucketDraw.new_at_depth(ta, 0u32, 16u32, 4u32, 0u32, d_t_near)) {
+        BucketSubmit.DeferredTranslucent { queue_index } => assert queue_index == 0u32,
+        _ => assert false,
+    }
+    let _ = b.submit_sorted(BucketDraw.new_at_depth(oc, 16u32, 32u32, 4u32, 0u32, depth_key_from_f32(80.0f32)))
+    let _ = b.submit_sorted(BucketDraw.new_at_depth(ta, 48u32, 20u32, 4u32, 0u32, d_t_far))
+    let _ = b.submit_sorted(BucketDraw.new_at_depth(ob, 68u32, 32u32, 4u32, 0u32, depth_key_from_f32(50.0f32)))
+    // Equal-depth translucent pair: seq order (byte_len 24 then 28) must be preserved.
+    let _ = b.submit_sorted(BucketDraw.new_at_depth(ta, 100u32, 24u32, 4u32, 0u32, d_t_mid))
+    let _ = b.submit_sorted(BucketDraw.new_at_depth(ta, 124u32, 28u32, 4u32, 0u32, d_t_mid))
+    let _ = b.submit_sorted(BucketDraw.new_at_depth(oa, 152u32, 32u32, 4u32, 0u32, depth_key_from_f32(60.0f32)))
+    // Second draw into ob at closer depth 10.0 pulls ob's min_depth_key ahead of oa and oc.
+    let _ = b.submit_sorted(BucketDraw.new_at_depth(ob, 184u32, 32u32, 4u32, 0u32, depth_key_from_f32(10.0f32)))
+
+    assert b.open_count() == 3u32
+    assert b.pending_translucent() == 4u32
+    assert b.pending_total() == 7u32
+    assert b.pending_emitted() == 0u32
+
+    assert b.flush() == 7u32
+    assert b.pending_total() == 0u32
+    assert b.pending_emitted() == 7u32
+    assert b.flushes == 1u64
+
+    // First 3 emitted: opaque strictly front-to-back (ob@10, oa@60, oc@80).
+    let e0: EmittedBatch = mb_expect_batch(b, 0u32)
+    let e1: EmittedBatch = mb_expect_batch(b, 1u32)
+    let e2: EmittedBatch = mb_expect_batch(b, 2u32)
+    assert !e0.is_translucent && e0.key == ob && e0.merged_count == 2u32
+    assert !e1.is_translucent && e1.key == oa && e1.merged_count == 1u32
+    assert !e2.is_translucent && e2.key == oc && e2.merged_count == 1u32
+    assert e0.depth_key < e1.depth_key && e1.depth_key < e2.depth_key
+
+    // Next 4 emitted: translucent strictly back-to-front (120, 25 seq-first, 25 seq-second, 5).
+    let e3: EmittedBatch = mb_expect_batch(b, 3u32)
+    let e4: EmittedBatch = mb_expect_batch(b, 4u32)
+    let e5: EmittedBatch = mb_expect_batch(b, 5u32)
+    let e6: EmittedBatch = mb_expect_batch(b, 6u32)
+    assert e3.is_translucent && e3.depth_key == d_t_far && e3.byte_len == 20u32
+    assert e4.is_translucent && e4.depth_key == d_t_mid && e4.byte_len == 24u32
+    assert e5.is_translucent && e5.depth_key == d_t_mid && e5.byte_len == 28u32
+    assert e4.first_seq < e5.first_seq
+    assert e6.is_translucent && e6.depth_key == d_t_near && e6.byte_len == 16u32
+
+    let st: BatchElisionStats = b.stats()
+    assert st.flushes == 1u64
+    assert st.draws_saved == 1u64
+    assert st.translucent_preserved == 4u64
+    assert b.draws_saved() == 1u64
+
+    // Immediate submit after submit_sorted flushes queued translucents before direct draw.
+    let bm: MultiBucketBatcher = MultiBucketBatcher.with_capacity(16u32)
+    let _ = bm.submit_sorted(BucketDraw.new_at_depth(ta, 0u32, 16u32, 4u32, 0u32, d_t_near))
+    let _ = bm.submit_sorted(BucketDraw.new_at_depth(ta, 16u32, 20u32, 4u32, 0u32, d_t_far))
+    let _ = bm.submit(BucketDraw.new_at_depth(ta, 36u32, 24u32, 4u32, 0u32, d_t_mid))
+    assert bm.pending_translucent() == 0u32
+    assert bm.pending_emitted() == 3u32
+    assert mb_expect_batch(bm, 0u32).byte_len == 20u32
+    assert mb_expect_batch(bm, 1u32).byte_len == 16u32
+    assert mb_expect_batch(bm, 2u32).byte_len == 24u32
+
+    // BatchContext multi-bucket stats aggregation and disabled-mode barrier.
+    let c2: BatchContext = BatchContext.with_config(4096u64, 16u32)
+    let _ = c2.begin_frame()
+    let _ = c2.submit_bucket_sorted(BucketDraw.new_at_depth(oa, 0u32, 32u32, 4u32, 0u32, 30u32))
+    let _ = c2.submit_bucket_sorted(BucketDraw.new_at_depth(ta, 32u32, 32u32, 4u32, 0u32, 60u32))
+    let _ = c2.submit_bucket_sorted(BucketDraw.new_at_depth(oa, 64u32, 32u32, 4u32, 0u32, 10u32))
+    let fsum: FlushSummary = c2.flush_buckets_and_apply(5u32)
+    assert fsum.cmds_flushed == 2u32 && fsum.draws_covered == 3u64
+    let cs: FrameStats = c2.stats()
+    assert cs.draws_submitted == 3u64 && cs.draws_emitted == 2u64
+    assert cs.draws_saved == 1u64 && cs.flushes == 1u64
+    c2.enabled = false
+    let _ = c2.submit_bucket_sorted(BucketDraw.new_at_depth(oa, 96u32, 32u32, 4u32, 0u32, 10u32))
+    assert c2.multi.open_count() == 0u32 && c2.multi.pending_emitted() == 1u32
+    let _ = c2.end_frame()
+
+    // Zero-alloc budget probe covering hashing, sorted flush, and BatchContext multi-bucket path.
+    let mb: MultiBucketBatcher = MultiBucketBatcher.with_capacity(32u32)
+    let ctx: BatchContext = BatchContext.with_config(4096u64, 32u32)
+    let acc: u64 = budget_state_hashing_and_sorted_flush(mut mb, mut ctx)
+    assert acc >= 14u64
+}

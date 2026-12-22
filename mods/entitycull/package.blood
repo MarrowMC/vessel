@@ -2,5 +2,8 @@ Package {
     name: "entitycull"
     caps: []
     unloaded: ["mods/entitycull/marrow.blood"]
-    deps: []
+    deps: [
+        Dep { name: "chunk", caps: [] },
+        Dep { name: "prim", caps: [] },
+    ]
 }

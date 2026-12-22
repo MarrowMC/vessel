@@ -72,6 +72,8 @@ pub struct BatchContext {
     pub ring: RingBufferAlloc
     /// Pre-allocated adjacent draw-call batcher.
     pub batcher: DrawBatcher
+    /// Pre-allocated 64-bucket reordering draw-call batcher with depth-sorted flushing.
+    pub multi: MultiBucketBatcher
     /// Monotonic frame counter incremented by `end_frame`.
     pub frame_index: u64
     /// Whether adjacent batch coalescing is active (when `false`, a barrier follows each draw).
@@ -89,6 +91,7 @@ pub fn BatchContext.with_config(ring_capacity: u64, batch_capacity: u32) -> Batc
         state: GlStateCache.new()
         ring: RingBufferAlloc.new(ring_capacity)
         batcher: DrawBatcher.with_capacity(batch_capacity)
+        multi: MultiBucketBatcher.with_capacity(batch_capacity)
         frame_index: 0u64
         enabled: true
     }
@@ -100,6 +103,7 @@ pub fn BatchContext.with_config(ring_capacity: u64, batch_capacity: u32) -> Batc
 /// cached GL state across the frame boundary, and opens the next ring fence slot.
 pub fn BatchContext.begin_frame(mut ctx: BatchContext) -> FrameBegin {
     let _ = ctx.batcher.flush()
+    ctx.multi.reset()
     ctx.state.reset_stats()
     ctx.ring.reset_stats()
     ctx.batcher.reset_stats()
@@ -113,6 +117,7 @@ pub fn BatchContext.begin_frame(mut ctx: BatchContext) -> FrameBegin {
 /// and invalidates every cached GL state slot.
 pub fn BatchContext.on_vanilla_boundary(mut ctx: BatchContext) {
     ctx.batcher.barrier()
+    let _ = ctx.multi.barrier()
     ctx.state.invalidate_all()
 }
 
@@ -152,6 +157,68 @@ pub fn BatchContext.flush_and_apply(mut ctx: BatchContext, program: u32) -> Flus
     }
 }
 
+/// Applies `batch`'s key state (`program`, unit-0 `tex_id`, `blend_mode`, `depth_write`)
+/// through `ctx.state` and returns the number of GL calls that must be issued.
+pub fn BatchContext.apply_batch_state(mut ctx: BatchContext, batch: EmittedBatch, program: u32) -> u32 {
+    let issued: u32 = 0u32
+    if ctx.state.use_program(program) {
+        issued += 1u32
+    }
+    let tex_delta: TexBindDelta = ctx.state.bind_tex_2d_unit(0u32, batch.key.tex_id)
+    issued += tex_delta.issued_count()
+    let mode: BlendMode = match blend_mode_from_code(batch.key.blend_mode) {
+        .Some(m) => m,
+        .None => BlendMode.Alpha,
+    }
+    issued += ctx.state.apply_blend_mode(mode)
+    if ctx.state.set_depth_mask(batch.key.depth_write) {
+        issued += 1u32
+    }
+    issued
+}
+
+/// Submits `draw` into `ctx.multi` (with immediate painter's-order translucent handling),
+/// inserting a trailing barrier when `ctx.enabled` is `false`.
+pub fn BatchContext.submit_bucket(mut ctx: BatchContext, draw: BucketDraw) -> BucketSubmit {
+    let res: BucketSubmit = ctx.multi.submit(draw)
+    if !ctx.enabled {
+        let _ = ctx.multi.barrier()
+    }
+    res
+}
+
+/// Submits `draw` into `ctx.multi` with deferred back-to-front translucent sorting,
+/// inserting a trailing barrier when `ctx.enabled` is `false`.
+pub fn BatchContext.submit_bucket_sorted(mut ctx: BatchContext, draw: BucketDraw) -> BucketSubmit {
+    let res: BucketSubmit = ctx.multi.submit_sorted(draw)
+    if !ctx.enabled {
+        let _ = ctx.multi.barrier()
+    }
+    res
+}
+
+/// Flushes `ctx.multi` (opaque front-to-back, translucent back-to-front), applies cached
+/// GL state diffs for every emitted batch using `program`, and clears the emitted buffer.
+pub fn BatchContext.flush_buckets_and_apply(mut ctx: BatchContext, program: u32) -> FlushSummary {
+    let _ = ctx.multi.flush()
+    let n: u32 = ctx.multi.pending_emitted()
+    let covered: u64 = 0u64
+    let issued: u32 = 0u32
+    let i: u32 = 0u32
+    while i < n {
+        let batch: EmittedBatch = ctx.multi.emitted[i.to_u64()]
+        covered += batch.merged_count.to_u64()
+        issued += ctx.apply_batch_state(batch, program)
+        i += 1u32
+    }
+    let cleared: u32 = ctx.multi.clear_emitted()
+    FlushSummary {
+        cmds_flushed: cleared
+        draws_covered: covered
+        gl_calls_issued: issued
+    }
+}
+
 /// Submits `req` to `ctx.batcher`, inserting a trailing barrier when `ctx.enabled` is `false`.
 pub fn BatchContext.submit(mut ctx: BatchContext, req: DrawRequest) -> SubmitResult {
     let res: SubmitResult = ctx.batcher.submit(req)
@@ -179,16 +246,19 @@ pub fn BatchContext.stats(ctx: BatchContext) -> FrameStats {
         ring_wraps: ctx.ring.wrap_count
         ring_orphans: ctx.ring.orphan_count
         ring_bytes_allocated: ctx.ring.bytes_allocated
-        draws_submitted: ctx.batcher.draws_submitted
-        draws_emitted: ctx.batcher.draws_emitted
-        draws_saved: ctx.batcher.draws_saved()
-        flushes: ctx.batcher.flushes
+        draws_submitted: ctx.batcher.draws_submitted + ctx.multi.submitted
+        draws_emitted: ctx.batcher.draws_emitted + ctx.multi.emitted_total
+        draws_saved: ctx.batcher.draws_saved() + ctx.multi.draws_saved()
+        flushes: ctx.batcher.flushes + ctx.multi.flushes
     }
 }
 
 /// Finishes the current render frame, sealing its ring fence and invalidating GL state.
 pub fn BatchContext.end_frame(mut ctx: BatchContext) -> FrameEnd {
-    let pending: u32 = ctx.batcher.flush()
+    let pending_adj: u32 = ctx.batcher.flush()
+    let pending_multi: u32 = ctx.multi.flush()
+    let _ = ctx.multi.clear_emitted()
+    let pending: u32 = pending_adj + pending_multi
     let snap: FrameStats = ctx.stats()
     let fid: u64 = ctx.ring.end_frame()
     ctx.state.invalidate_all()

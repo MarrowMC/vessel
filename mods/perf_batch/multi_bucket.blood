@@ -53,15 +53,14 @@ pub const TOPO_TRIANGLE_FAN: u8 = 6u8
 
 priv const MB_U32_MAX: u32 = 0xFFFF_FFFFu32
 priv const MB_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
-priv const MB_BPS_SCALE: u64 = 10000u64
 
 // ---------------------------------------------------------------------------
-// Topology and key helpers
+// Topology, depth-key, and key-hashing helpers
 // ---------------------------------------------------------------------------
 
 /// Converts a `Primitive` enum into its compact `u8` topology code (`0..6`).
-pub fn primitive_code(prim: Primitive) -> u8 {
-    match prim {
+pub fn primitive_code(topo: Primitive) -> u8 {
+    match topo {
         Primitive.Triangles => TOPO_TRIANGLES,
         Primitive.Quads => TOPO_QUADS,
         Primitive.Lines => TOPO_LINES,
@@ -131,6 +130,50 @@ pub fn BucketKey.is_translucent(key: BucketKey) -> bool {
     }
 }
 
+/// Computes the canonical 64-bit FNV-1a hash of `key` via `prim.fnv1a_u64` with zero allocations.
+///
+/// Serializes `(pipeline_hash, tex_id, topology, blend_mode, depth_write)` into a packed 15-byte
+/// little-endian buffer with no implicit padding.
+pub fn BucketKey.hash(key: BucketKey) -> u64 {
+    let buf: [u8; 15] = [0u8; 15]
+    let _ = prim.write_u64_le(mut buf, 0u64, key.pipeline_hash)
+    let _ = prim.write_u32_le(mut buf, 8u64, key.tex_id)
+    let _ = prim.write_u8(mut buf, 12u64, key.topology)
+    let _ = prim.write_u8(mut buf, 13u64, key.blend_mode)
+    let _ = prim.write_u8(mut buf, 14u64, if key.depth_write { 1u8 } else { 0u8 })
+    prim.fnv1a_u64(buf)
+}
+
+/// Encodes a camera-space distance `dist` into a monotonic unsigned sort key.
+///
+/// Smaller keys are closer to the camera. Values `<= 0.0` (including `-0.0` and `-Inf`)
+/// clamp to `0`; `NaN` and `+Inf` clamp to `std.u32.MAX`. Positive finite IEEE-754 floats
+/// preserve strict ordering as little-endian `u32` bit patterns with zero allocations.
+pub fn depth_key_from_f32(dist: f32) -> u32 {
+    if !std.f32.is_finite(dist) {
+        if dist < 0.0f32 {
+            return 0u32
+        }
+        return std.u32.MAX
+    }
+    if dist <= 0.0f32 {
+        return 0u32
+    }
+    let buf: [u8; 4] = [0u8; 4]
+    let _ = prim.write_f32_le(mut buf, 0u64, dist)
+    match prim.read_u32_le(buf, 0u64) {
+        .Some(bits) => bits,
+        .None => 0u32,
+    }
+}
+
+/// Quantizes `depth_key_from_f32(dist)` into a coarse front-to-back depth band by shifting
+/// right `min(shift_bits, 31)` bits so draws in the same band stay grouped by state key.
+pub fn depth_band_from_f32(dist: f32, shift_bits: u32) -> u32 {
+    let sh: u32 = if shift_bits > 31u32 { 31u32 } else { shift_bits }
+    depth_key_from_f32(dist) >> sh
+}
+
 /// Single draw submission routed into `MultiBucketBatcher`.
 @derive(Copy, Eq)
 pub struct BucketDraw {
@@ -144,11 +187,16 @@ pub struct BucketDraw {
     pub vertex_count: u32
     /// Number of indices in this draw (`0` for non-indexed draws).
     pub index_count: u32
-    /// Whether the draw must preserve strict submission painter's order.
+    /// Whether the draw must be treated as translucent (never merged into opaque buckets).
     pub is_translucent: bool
+    /// Monotonic camera-distance sort key (`0` = closest or unspecified; see `depth_key_from_f32`).
+    ///
+    /// Opaque buckets flush front-to-back (ascending `depth_key`); deferred translucent draws
+    /// submitted via `submit_sorted` flush back-to-front (descending `depth_key`).
+    pub depth_key: u32 = 0u32
 }
 
-/// Constructs a `BucketDraw` with `is_translucent` derived from `key.is_translucent()`.
+/// Constructs a `BucketDraw` with `is_translucent` derived from `key.is_translucent()` and `depth_key = 0`.
 pub fn BucketDraw.new(
     key: BucketKey,
     ring_offset: u32,
@@ -163,10 +211,11 @@ pub fn BucketDraw.new(
         vertex_count: vertex_count
         index_count: index_count
         is_translucent: key.is_translucent()
+        depth_key: 0u32
     }
 }
 
-/// Constructs a `BucketDraw` with `is_translucent` explicitly forced to `true`.
+/// Constructs a `BucketDraw` with `is_translucent` explicitly forced to `true` and `depth_key = 0`.
 pub fn BucketDraw.translucent(
     key: BucketKey,
     ring_offset: u32,
@@ -181,6 +230,40 @@ pub fn BucketDraw.translucent(
         vertex_count: vertex_count
         index_count: index_count
         is_translucent: true
+        depth_key: 0u32
+    }
+}
+
+/// Returns a copy of `draw` tagged with monotonic camera-distance sort key `depth_key`.
+pub fn BucketDraw.with_depth(draw: BucketDraw, depth_key: u32) -> BucketDraw {
+    BucketDraw {
+        key: draw.key
+        ring_offset: draw.ring_offset
+        byte_len: draw.byte_len
+        vertex_count: draw.vertex_count
+        index_count: draw.index_count
+        is_translucent: draw.is_translucent
+        depth_key: depth_key
+    }
+}
+
+/// Constructs a `BucketDraw` with explicit `depth_key` and `is_translucent` derived from `key`.
+pub fn BucketDraw.new_at_depth(
+    key: BucketKey,
+    ring_offset: u32,
+    byte_len: u32,
+    vertex_count: u32,
+    index_count: u32,
+    depth_key: u32,
+) -> BucketDraw {
+    BucketDraw {
+        key: key
+        ring_offset: ring_offset
+        byte_len: byte_len
+        vertex_count: vertex_count
+        index_count: index_count
+        is_translucent: key.is_translucent()
+        depth_key: depth_key
     }
 }
 
@@ -330,8 +413,10 @@ pub enum BucketSubmit {
     Opened { bucket_index: u32 }
     /// Evicted the largest open bucket `evicted_key` and opened the draw at `bucket_index`.
     EvictedAndOpened { bucket_index: u32, evicted_key: BucketKey }
-    /// Emitted directly at `emitted_index` (translucent or non-mergeable topology).
+    /// Emitted directly at `emitted_index` (immediate translucent or non-mergeable topology).
     EmittedDirect { emitted_index: u32 }
+    /// Queued in the deferred translucent buffer at `queue_index` for back-to-front flush.
+    DeferredTranslucent { queue_index: u32 }
     /// Ignored because both `vertex_count` and `index_count` were zero.
     SkippedEmpty
     /// Rejected because `ring_offset + byte_len` would overflow `u32`.
@@ -390,6 +475,8 @@ pub struct EmittedBatch {
     pub is_contiguous: bool
     /// Reason this batch was flushed.
     pub reason: FlushReason
+    /// Sort depth key (minimum depth for merged opaque buckets; exact depth for translucent draws).
+    pub depth_key: u32 = 0u32
 }
 
 /// Telemetry snapshot returned by `MultiBucketBatcher.stats`.
@@ -403,24 +490,37 @@ pub struct BatchElisionStats {
     pub reordered_merges: u64
     /// Total non-empty flushes triggered by explicit `barrier` calls.
     pub barrier_flushes: u64
-    /// Total translucent draws emitted immediately in strict submission painter's order.
+    /// Total translucent draws preserved (immediate painter's order or deferred back-to-front).
     pub translucent_preserved: u64
     /// Draw-call reduction rate in basis points (`0..10000`), or `0` when none submitted.
     pub elision_bps: u32
+    /// Total non-empty flush operations (`flush` and `barrier`).
+    pub flushes: u64 = 0u64
+    /// Total draw calls saved by bucket coalescing (`total_merges`).
+    pub draws_saved: u64 = 0u64
 }
 
-/// 64-bucket state-reordering draw-call batcher with strict translucent ordering.
+/// 64-bucket state-reordering draw-call batcher with front-to-back opaque and
+/// back-to-front translucent (or strict immediate painter's-order) flushing.
 ///
-/// Pre-allocates `emitted` in `with_capacity` (or `new`) so steady-state `submit`,
-/// `barrier`, `flush`, and `clear_emitted` perform zero heap allocations while
-/// remaining within the pre-allocated output capacity.
+/// Pre-allocates `emitted` and `translucent_queue` in `with_capacity` (or `new`) so
+/// steady-state `submit`, `submit_sorted`, `barrier`, `flush`, and `clear_emitted`
+/// perform zero heap allocations while remaining within pre-allocated capacity.
 pub struct MultiBucketBatcher {
     /// Fixed 64-slot table of active opaque/cutout accumulation buckets.
     pub buckets: [DrawBucket; 64]
+    /// Cached canonical `BucketKey.hash` values aligned 1:1 with `buckets` for fast pre-filtering.
+    pub bucket_hashes: [u64; 64]
+    /// Minimum `depth_key` per active bucket slot for front-to-back opaque flushing (keeps `DrawBucket` at 64 bytes).
+    pub bucket_min_depths: [u32; 64]
     /// Bitmask of occupied bucket slots (`(active_mask >> i) & 1 == 1`).
     pub active_mask: u64
     /// Number of currently occupied bucket slots (`0..=64`).
     pub active_count: u32
+    /// Deferred translucent draw buffer flushed back-to-front after opaque buckets on `flush`/`barrier`.
+    pub translucent_queue: Vec<EmittedBatch>
+    /// Number of queued deferred translucent draws occupying `translucent_queue[0..translucent_count]`.
+    pub translucent_count: u32
     /// Output command backing store; valid flushed batches occupy `0..emitted_count`.
     pub emitted: Vec<EmittedBatch>
     /// Number of unread flushed batches currently queued in `emitted`.
@@ -435,9 +535,11 @@ pub struct MultiBucketBatcher {
     pub total_merges: u64
     /// Cumulative draws absorbed into a non-adjacent open bucket via reordering.
     pub reordered_merges: u64
+    /// Cumulative non-empty flush operations (`flush` and `barrier`).
+    pub flushes: u64
     /// Cumulative non-empty flushes triggered by `barrier`.
     pub barrier_flushes: u64
-    /// Cumulative translucent draws flushed immediately in painter's order.
+    /// Cumulative translucent draws preserved (immediate painter's order or deferred back-to-front).
     pub translucent_preserved: u64
     /// Cumulative largest-bucket evictions when all 64 slots were full.
     pub evictions: u64
@@ -496,12 +598,16 @@ pub fn MultiBucketBatcher.new() -> MultiBucketBatcher {
     MultiBucketBatcher.with_capacity(DEFAULT_MULTI_EMITTED_CAP)
 }
 
-/// Creates a `MultiBucketBatcher` with `emitted_cap` pre-allocated output slots.
+/// Creates a `MultiBucketBatcher` with `emitted_cap` pre-allocated output and translucent slots.
 pub fn MultiBucketBatcher.with_capacity(emitted_cap: u32) -> MultiBucketBatcher {
     MultiBucketBatcher {
         buckets: [DrawBucket.empty(); 64]
+        bucket_hashes: [0u64; 64]
+        bucket_min_depths: [0u32; 64]
         active_mask: 0u64
         active_count: 0u32
+        translucent_queue: Vec.filled<EmittedBatch>(emitted_cap.to_u64(), EmittedBatch.empty())
+        translucent_count: 0u32
         emitted: Vec.filled<EmittedBatch>(emitted_cap.to_u64(), EmittedBatch.empty())
         emitted_count: 0u32
         next_seq: 0u64
@@ -509,6 +615,7 @@ pub fn MultiBucketBatcher.with_capacity(emitted_cap: u32) -> MultiBucketBatcher 
         emitted_total: 0u64
         total_merges: 0u64
         reordered_merges: 0u64
+        flushes: 0u64
         barrier_flushes: 0u64
         translucent_preserved: 0u64
         evictions: 0u64
@@ -518,35 +625,7 @@ pub fn MultiBucketBatcher.with_capacity(emitted_cap: u32) -> MultiBucketBatcher 
 }
 
 priv fn ctz64(x: u64) -> u32 {
-    if x == 0u64 {
-        return 64u32
-    }
-    let n: u32 = 0u32
-    let v: u64 = x
-    if (v & 0x0000_0000_FFFF_FFFFu64) == 0u64 {
-        n += 32u32
-        v = v >> 32u64
-    }
-    if (v & 0x0000_0000_0000_FFFFu64) == 0u64 {
-        n += 16u32
-        v = v >> 16u64
-    }
-    if (v & 0x0000_0000_0000_00FFu64) == 0u64 {
-        n += 8u32
-        v = v >> 8u64
-    }
-    if (v & 0x0000_0000_0000_000Fu64) == 0u64 {
-        n += 4u32
-        v = v >> 4u64
-    }
-    if (v & 0x0000_0000_0000_0003u64) == 0u64 {
-        n += 2u32
-        v = v >> 2u64
-    }
-    if (v & 0x0000_0000_0000_0001u64) == 0u64 {
-        n += 1u32
-    }
-    n
+    std.u64.trailing_zeros(x).to_u32()
 }
 
 priv fn bucket_from_draw(draw: BucketDraw, seq: u64) -> DrawBucket {
@@ -564,7 +643,7 @@ priv fn bucket_from_draw(draw: BucketDraw, seq: u64) -> DrawBucket {
     }
 }
 
-priv fn batch_from_bucket(bucket: DrawBucket, reason: FlushReason) -> EmittedBatch {
+priv fn batch_from_bucket(bucket: DrawBucket, min_depth_key: u32, reason: FlushReason) -> EmittedBatch {
     EmittedBatch {
         key: bucket.key
         first_ring_offset: bucket.first_ring_offset
@@ -578,6 +657,7 @@ priv fn batch_from_bucket(bucket: DrawBucket, reason: FlushReason) -> EmittedBat
         is_translucent: false
         is_contiguous: bucket.span_count == 1u32
         reason: reason
+        depth_key: min_depth_key
     }
 }
 
@@ -600,6 +680,7 @@ priv fn batch_from_direct(
         is_translucent: is_translucent
         is_contiguous: true
         reason: reason
+        depth_key: draw.depth_key
     }
 }
 
@@ -615,10 +696,14 @@ priv fn push_emitted(mut b: MultiBucketBatcher, batch: EmittedBatch) -> u32 {
     idx
 }
 
-// Strict deterministic state-sort order minimizing GL pipeline and texture switches:
+// Strict deterministic opaque flush order: front-to-back (`min_depth_key` asc)
+// first to maximize early-Z rejection, then state-sorted to minimize GL switches:
 // `(pipeline_hash asc, tex_id asc, topology asc, blend_mode asc, depth_write true first,
 // non-indexed first, first_seq asc)`.
-priv fn bucket_comes_before(a: DrawBucket, b: DrawBucket) -> bool {
+priv fn bucket_comes_before(a: DrawBucket, a_depth: u32, b: DrawBucket, b_depth: u32) -> bool {
+    if a_depth != b_depth {
+        return a_depth < b_depth
+    }
     if a.key.pipeline_hash != b.key.pipeline_hash {
         return a.key.pipeline_hash < b.key.pipeline_hash
     }
@@ -673,17 +758,98 @@ priv fn can_merge_counts(bucket: DrawBucket, draw: BucketDraw) -> bool {
     bucket.merged_count < MB_U32_MAX
 }
 
-priv fn find_matching_bucket(b: MultiBucketBatcher, key: BucketKey, is_indexed: bool) -> Option<u32> {
+priv fn find_matching_bucket(
+    b: MultiBucketBatcher,
+    key: BucketKey,
+    key_hash: u64,
+    is_indexed: bool,
+) -> Option<u32> {
     let mask: u64 = b.active_mask
     while mask != 0u64 {
         let slot: u32 = ctz64(mask)
         mask = mask ^ (1u64 << slot.to_u64())
-        let cand: DrawBucket = b.buckets[slot.to_u64()]
-        if cand.key == key && (cand.index_count > 0u32) == is_indexed {
-            return .Some(slot)
+        let idx: u64 = slot.to_u64()
+        if b.bucket_hashes[idx] == key_hash {
+            let cand: DrawBucket = b.buckets[idx]
+            if cand.key == key && (cand.index_count > 0u32) == is_indexed {
+                return .Some(slot)
+            }
         }
     }
     .None
+}
+
+priv fn push_translucent(mut b: MultiBucketBatcher, batch: EmittedBatch) -> u32 {
+    let idx: u32 = b.translucent_count
+    if idx.to_u64() < b.translucent_queue.len() {
+        b.translucent_queue[idx.to_u64()] = batch
+    } else {
+        b.translucent_queue.push(batch)
+    }
+    b.translucent_count = idx + 1u32
+    idx
+}
+
+// Strict total order for translucent back-to-front sorting: farthest `depth_key` first,
+// breaking equal-depth ties by submission order (`first_seq` asc) to preserve painter's order.
+priv fn translucent_comes_before(a: EmittedBatch, b: EmittedBatch) -> bool {
+    if a.depth_key != b.depth_key {
+        return a.depth_key > b.depth_key
+    }
+    a.first_seq < b.first_seq
+}
+
+priv fn translucent_sift_down(mut q: Vec<EmittedBatch>, start: u64, end: u64) {
+    let root: u64 = start
+    while root * 2u64 + 1u64 < end {
+        let child: u64 = root * 2u64 + 1u64
+        let swap_idx: u64 = root
+        if translucent_comes_before(q[swap_idx], q[child]) {
+            swap_idx = child
+        }
+        if child + 1u64 < end && translucent_comes_before(q[swap_idx], q[child + 1u64]) {
+            swap_idx = child + 1u64
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp: EmittedBatch = q[root]
+        q[root] = q[swap_idx]
+        q[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn flush_translucent_queue(mut b: MultiBucketBatcher, reason: FlushReason) -> u32 {
+    let count: u32 = b.translucent_count
+    if count == 0u32 {
+        return 0u32
+    }
+    let n: u64 = count.to_u64()
+    if n > 1u64 {
+        let start: u64 = n >> 1u64
+        while start > 0u64 {
+            start -= 1u64
+            translucent_sift_down(mut b.translucent_queue, start, n)
+        }
+        let end: u64 = n
+        while end > 1u64 {
+            end -= 1u64
+            let tmp: EmittedBatch = b.translucent_queue[0u64]
+            b.translucent_queue[0u64] = b.translucent_queue[end]
+            b.translucent_queue[end] = tmp
+            translucent_sift_down(mut b.translucent_queue, 0u64, end)
+        }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let batch: EmittedBatch = b.translucent_queue[i]
+        batch.reason = reason
+        let _ = push_emitted(mut b, batch)
+        i += 1u64
+    }
+    b.translucent_count = 0u32
+    count
 }
 
 priv fn pick_eviction_victim(b: MultiBucketBatcher) -> u32 {
@@ -714,7 +880,12 @@ priv fn flush_open_buckets(mut b: MultiBucketBatcher, reason: FlushReason) -> u3
         let pos: u32 = count
         while pos > 0u32 {
             let prev: u32 = order[(pos - 1u32).to_u64()]
-            if bucket_comes_before(b.buckets[slot.to_u64()], b.buckets[prev.to_u64()]) {
+            if bucket_comes_before(
+                b.buckets[slot.to_u64()],
+                b.bucket_min_depths[slot.to_u64()],
+                b.buckets[prev.to_u64()],
+                b.bucket_min_depths[prev.to_u64()],
+            ) {
                 order[pos.to_u64()] = prev
                 pos -= 1u32
             } else {
@@ -727,7 +898,7 @@ priv fn flush_open_buckets(mut b: MultiBucketBatcher, reason: FlushReason) -> u3
     let i: u32 = 0u32
     while i < count {
         let slot: u32 = order[i.to_u64()]
-        let batch: EmittedBatch = batch_from_bucket(b.buckets[slot.to_u64()], reason)
+        let batch: EmittedBatch = batch_from_bucket(b.buckets[slot.to_u64()], b.bucket_min_depths[slot.to_u64()], reason)
         let _ = push_emitted(mut b, batch)
         i += 1u32
     }
@@ -739,6 +910,21 @@ priv fn flush_open_buckets(mut b: MultiBucketBatcher, reason: FlushReason) -> u3
 /// Returns the number of currently active open buckets (`0..=64`).
 pub fn MultiBucketBatcher.open_count(b: MultiBucketBatcher) -> u32 {
     b.active_count
+}
+
+/// Returns the number of deferred translucent draws queued for back-to-front flush.
+pub fn MultiBucketBatcher.pending_translucent(b: MultiBucketBatcher) -> u32 {
+    b.translucent_count
+}
+
+/// Returns the total number of unflushed entries (`open_count + pending_translucent`).
+pub fn MultiBucketBatcher.pending_total(b: MultiBucketBatcher) -> u32 {
+    b.active_count + b.translucent_count
+}
+
+/// Returns the total draw calls saved by bucket coalescing (`total_merges`).
+pub fn MultiBucketBatcher.draws_saved(b: MultiBucketBatcher) -> u64 {
+    b.total_merges
 }
 
 /// Returns the number of unread flushed batches queued in `emitted`.
@@ -759,16 +945,11 @@ pub fn MultiBucketBatcher.get_emitted(b: MultiBucketBatcher, index: u32) -> Opti
     .Some(b.emitted[index.to_u64()])
 }
 
-/// Submits `draw` for multi-bucket reordering or immediate painter's-order emission.
-///
-/// Treats a draw as translucent whenever `draw.is_translucent` or
-/// `draw.key.is_translucent()` is `true`. Translucent draws flush all open
-/// buckets in deterministic state-sorted order before emitting immediately.
-/// Opaque/cutout mergeable draws merge into any matching open bucket (even when
-/// interleaved with other keys) or evict the largest bucket when all 64 slots
-/// are occupied. Performs zero heap allocations while `emitted` stays within
-/// its pre-allocated capacity.
-pub fn MultiBucketBatcher.submit(mut b: MultiBucketBatcher, draw: BucketDraw) -> BucketSubmit {
+priv fn submit_internal(
+    mut b: MultiBucketBatcher,
+    draw: BucketDraw,
+    defer_translucent: bool,
+) -> BucketSubmit {
     if draw.vertex_count == 0u32 && draw.index_count == 0u32 {
         b.empty_skipped += 1u64
         return BucketSubmit.SkippedEmpty
@@ -784,9 +965,14 @@ pub fn MultiBucketBatcher.submit(mut b: MultiBucketBatcher, draw: BucketDraw) ->
 
     let translucent: bool = draw.is_translucent || draw.key.is_translucent()
     if translucent {
-        let _ = flush_open_buckets(mut b, FlushReason.Translucent)
-        let out_idx: u32 = push_emitted(mut b, batch_from_direct(draw, seq, true, FlushReason.Translucent))
         b.translucent_preserved += 1u64
+        if defer_translucent {
+            let q_idx: u32 = push_translucent(mut b, batch_from_direct(draw, seq, true, FlushReason.Translucent))
+            return BucketSubmit.DeferredTranslucent { queue_index: q_idx }
+        }
+        let _ = flush_open_buckets(mut b, FlushReason.Translucent)
+        let _ = flush_translucent_queue(mut b, FlushReason.Translucent)
+        let out_idx: u32 = push_emitted(mut b, batch_from_direct(draw, seq, true, FlushReason.Translucent))
         return BucketSubmit.EmittedDirect { emitted_index: out_idx }
     }
 
@@ -796,17 +982,23 @@ pub fn MultiBucketBatcher.submit(mut b: MultiBucketBatcher, draw: BucketDraw) ->
     }
 
     let is_indexed: bool = draw.index_count > 0u32
-    match find_matching_bucket(b, draw.key, is_indexed) {
+    let key_hash: u64 = draw.key.hash()
+    match find_matching_bucket(b, draw.key, key_hash, is_indexed) {
         .Some(slot) => {
             let cur: DrawBucket = b.buckets[slot.to_u64()]
             if !can_merge_counts(cur, draw) {
-                let _ = push_emitted(mut b, batch_from_bucket(cur, FlushReason.Overflow))
+                let _ = push_emitted(mut b, batch_from_bucket(cur, b.bucket_min_depths[slot.to_u64()], FlushReason.Overflow))
                 b.buckets[slot.to_u64()] = bucket_from_draw(draw, seq)
+                b.bucket_hashes[slot.to_u64()] = key_hash
+                b.bucket_min_depths[slot.to_u64()] = draw.depth_key
                 return BucketSubmit.Opened { bucket_index: slot }
             }
             let contiguous: bool = cur.last_ring_end == draw.ring_offset
             let next_spans: u32 = if contiguous { cur.span_count } else { cur.span_count + 1u32 }
             let reordered: bool = cur.last_seq + 1u64 != seq
+            if draw.depth_key < b.bucket_min_depths[slot.to_u64()] {
+                b.bucket_min_depths[slot.to_u64()] = draw.depth_key
+            }
             b.buckets[slot.to_u64()] = DrawBucket {
                 key: cur.key
                 first_ring_offset: cur.first_ring_offset
@@ -830,14 +1022,18 @@ pub fn MultiBucketBatcher.submit(mut b: MultiBucketBatcher, draw: BucketDraw) ->
                 let victim: u32 = pick_eviction_victim(b)
                 let victim_bucket: DrawBucket = b.buckets[victim.to_u64()]
                 let evicted_key: BucketKey = victim_bucket.key
-                let _ = push_emitted(mut b, batch_from_bucket(victim_bucket, FlushReason.Eviction))
+                let _ = push_emitted(mut b, batch_from_bucket(victim_bucket, b.bucket_min_depths[victim.to_u64()], FlushReason.Eviction))
                 b.evictions += 1u64
                 b.buckets[victim.to_u64()] = bucket_from_draw(draw, seq)
+                b.bucket_hashes[victim.to_u64()] = key_hash
+                b.bucket_min_depths[victim.to_u64()] = draw.depth_key
                 return BucketSubmit.EvictedAndOpened { bucket_index: victim, evicted_key: evicted_key }
             }
             let free_mask: u64 = MB_U64_MAX ^ b.active_mask
             let slot: u32 = ctz64(free_mask)
             b.buckets[slot.to_u64()] = bucket_from_draw(draw, seq)
+            b.bucket_hashes[slot.to_u64()] = key_hash
+            b.bucket_min_depths[slot.to_u64()] = draw.depth_key
             b.active_mask = b.active_mask | (1u64 << slot.to_u64())
             b.active_count += 1u32
             BucketSubmit.Opened { bucket_index: slot }
@@ -845,24 +1041,58 @@ pub fn MultiBucketBatcher.submit(mut b: MultiBucketBatcher, draw: BucketDraw) ->
     }
 }
 
-/// Inserts an explicit ordering barrier, flushing all open buckets in deterministic
-/// state-sorted order before returning.
+/// Submits `draw` for multi-bucket reordering or immediate painter's-order emission.
 ///
-/// Increments `barrier_flushes` only when at least one open bucket was flushed.
-/// Returns the number of buckets flushed.
+/// Treats a draw as translucent whenever `draw.is_translucent` or
+/// `draw.key.is_translucent()` is `true`. Translucent draws flush all open
+/// buckets (front-to-back, then state-sorted) and any previously deferred translucent
+/// queue before emitting immediately. Opaque/cutout mergeable draws merge into any
+/// matching open bucket (even when interleaved with other keys) or evict the largest
+/// bucket when all 64 slots are occupied. Performs zero heap allocations while
+/// `emitted` stays within its pre-allocated capacity.
+pub fn MultiBucketBatcher.submit(mut b: MultiBucketBatcher, draw: BucketDraw) -> BucketSubmit {
+    submit_internal(mut b, draw, false)
+}
+
+/// Submits `draw` with deferred back-to-front translucent sorting.
+///
+/// Opaque and cutout mergeable draws route into the 64-slot bucket table and flush
+/// front-to-back (ascending `depth_key`, state-sorted on ties). Translucent draws are
+/// queued without flushing open opaque buckets and emitted after all opaque batches in
+/// strict back-to-front order (descending `depth_key`, ascending `first_seq` on ties)
+/// when `flush` or `barrier` executes. Performs zero heap allocations while within capacity.
+pub fn MultiBucketBatcher.submit_sorted(mut b: MultiBucketBatcher, draw: BucketDraw) -> BucketSubmit {
+    submit_internal(mut b, draw, true)
+}
+
+/// Inserts an explicit ordering barrier, flushing all open opaque buckets front-to-back
+/// followed by all deferred translucent draws back-to-front before returning.
+///
+/// Increments `flushes` and `barrier_flushes` only when at least one entry was flushed.
+/// Returns the total number of batches flushed.
 pub fn MultiBucketBatcher.barrier(mut b: MultiBucketBatcher) -> u32 {
-    let flushed: u32 = flush_open_buckets(mut b, FlushReason.Barrier)
+    let opq: u32 = flush_open_buckets(mut b, FlushReason.Barrier)
+    let trn: u32 = flush_translucent_queue(mut b, FlushReason.Barrier)
+    let flushed: u32 = opq + trn
     if flushed > 0u32 {
+        b.flushes += 1u64
         b.barrier_flushes += 1u64
     }
     flushed
 }
 
-/// Flushes all currently open buckets into `emitted` in deterministic state-sorted order.
+/// Flushes all open opaque buckets front-to-back followed by all deferred translucent
+/// draws back-to-front into `emitted`.
 ///
-/// Returns the number of buckets flushed.
+/// Increments `flushes` when at least one entry was flushed. Returns the count flushed.
 pub fn MultiBucketBatcher.flush(mut b: MultiBucketBatcher) -> u32 {
-    flush_open_buckets(mut b, FlushReason.Explicit)
+    let opq: u32 = flush_open_buckets(mut b, FlushReason.Explicit)
+    let trn: u32 = flush_translucent_queue(mut b, FlushReason.Explicit)
+    let flushed: u32 = opq + trn
+    if flushed > 0u32 {
+        b.flushes += 1u64
+    }
+    flushed
 }
 
 /// Clears unread entries from `emitted` while preserving its backing allocation.
@@ -880,6 +1110,7 @@ pub fn MultiBucketBatcher.reset_stats(mut b: MultiBucketBatcher) {
     b.emitted_total = 0u64
     b.total_merges = 0u64
     b.reordered_merges = 0u64
+    b.flushes = 0u64
     b.barrier_flushes = 0u64
     b.translucent_preserved = 0u64
     b.evictions = 0u64
@@ -892,6 +1123,7 @@ pub fn MultiBucketBatcher.reset_stats(mut b: MultiBucketBatcher) {
 pub fn MultiBucketBatcher.reset(mut b: MultiBucketBatcher) {
     b.active_mask = 0u64
     b.active_count = 0u32
+    b.translucent_count = 0u32
     b.emitted_count = 0u32
     b.next_seq = 0u64
     b.reset_stats()
@@ -904,10 +1136,11 @@ pub fn MultiBucketBatcher.reset(mut b: MultiBucketBatcher) {
 pub fn MultiBucketBatcher.stats(b: MultiBucketBatcher) -> BatchElisionStats {
     let bps: u32 = if b.submitted == 0u64 {
         0u32
-    } else if b.total_merges <= MB_U64_MAX / MB_BPS_SCALE {
-        ((b.total_merges * MB_BPS_SCALE) / b.submitted).to_u32()
     } else {
-        (b.total_merges / (b.submitted / MB_BPS_SCALE)).to_u32()
+        match prim.U128.mul_div_u64(b.total_merges, prim.BASIS_POINTS_SCALE, b.submitted) {
+            .Some(v) => v.to_u32(),
+            .None => 0u32,
+        }
     }
     BatchElisionStats {
         submitted: b.submitted
@@ -916,5 +1149,7 @@ pub fn MultiBucketBatcher.stats(b: MultiBucketBatcher) -> BatchElisionStats {
         barrier_flushes: b.barrier_flushes
         translucent_preserved: b.translucent_preserved
         elision_bps: bps
+        flushes: b.flushes
+        draws_saved: b.total_merges
     }
 }

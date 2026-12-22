@@ -83,13 +83,42 @@ test "vessel_all_five_profiles_and_budget" {
     edited.enable_hudcache = true
     assert budget_enabled_count(edited) == 3u32
 
-    // Profile name round-trip.
-    assert VesselProfile.from_name(VesselProfile.Balanced.name()) == .Some(.Balanced)
-    assert VesselProfile.from_name(VesselProfile.MaxFps.name()) == .Some(.MaxFps)
-    assert VesselProfile.from_name(VesselProfile.LowMemory.name()) == .Some(.LowMemory)
-    assert VesselProfile.from_name(VesselProfile.VanillaParity.name()) == .Some(.VanillaParity)
-    assert VesselProfile.from_name(VesselProfile.Custom.name()) == .Some(.Custom)
+    let (full, full_n): (VesselConfig, u32) = budget_for_profile_and_count(.Full)
+    assert full.profile == .Full
+    assert full_n == 10u32
+    assert full.hudcache_hz == 20u32
+    assert full.c2me_threads == 0u32
+    assert full.dynamic_fps_unfocused == 15u32
+
+    let (safe, safe_n): (VesselConfig, u32) = budget_for_profile_and_count(.SafeMode)
+    assert safe.profile == .SafeMode
+    assert safe_n == 1u32
+    assert safe.enable_dynamicfps
+    assert !safe.enable_ferrite && !safe.enable_badopt && !safe.enable_startup
+    assert !safe.enable_terrain && !safe.enable_batch && !safe.enable_entitycull
+    assert !safe.enable_hudcache && !safe.enable_c2me && !safe.enable_sim
+
+    // Profile name and wire-code round-trip across all 7 profiles.
+    let all_profs: [VesselProfile; 7] = [
+        .Full,
+        .VanillaParity,
+        .SafeMode,
+        .Custom,
+        .Balanced,
+        .MaxFps,
+        .LowMemory,
+    ]
+    let pi: u64 = 0u64
+    while pi < 7u64 {
+        let p: VesselProfile = all_profs[pi]
+        assert VesselProfile.from_name(p.name()) == .Some(p)
+        assert p.code() == pi.to_u8()
+        assert VesselProfile.from_code(p.code()) == .Some(p)
+        pi += 1u64
+    }
     assert VesselProfile.from_name("unknown").is_none()
+    assert VesselProfile.from_code(7u8).is_none()
+    assert VesselProfile.from_code(255u8).is_none()
 }
 
 test "vessel_bcfg_roundtrip_and_clamping" {
@@ -186,8 +215,10 @@ test "vessel_modules_metadata_ten_entries" {
     assert !VESSEL_MODULES[3u64].is_clean_room && VESSEL_MODULES[3u64].id == "c2me"
     assert VESSEL_MODULES[4u64].is_clean_room && VESSEL_MODULES[4u64].id == "perf_terrain"
     assert VESSEL_MODULES[5u64].is_clean_room && VESSEL_MODULES[5u64].id == "perf_batch"
+    assert VESSEL_MODULES[5u64].mc_versions == "1.7.10, 1.21.1, 26.1.2"
     assert VESSEL_MODULES[6u64].is_clean_room && VESSEL_MODULES[6u64].id == "hudcache"
     assert VESSEL_MODULES[7u64].is_clean_room && VESSEL_MODULES[7u64].id == "entitycull"
+    assert VESSEL_MODULES[7u64].mc_versions == "1.7.10, 1.21.1, 26.1.2"
     assert VESSEL_MODULES[8u64].is_clean_room && VESSEL_MODULES[8u64].id == "perf_startup"
     assert VESSEL_MODULES[9u64].is_clean_room && VESSEL_MODULES[9u64].id == "perf_sim"
     assert find_module_index("nonexistent").is_none()

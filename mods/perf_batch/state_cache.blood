@@ -71,7 +71,43 @@ pub const GL_ONE_MINUS_DST_COLOR: u32 = 0x0307u32
 
 priv const ALL_U32_BITS: u32 = 0xFFFF_FFFFu32
 priv const ALL_U16_BITS: u16 = 0xFFFFu16
-priv const BPS_SCALE: u64 = 10000u64
+
+/// Fixed-function and shader pipeline state descriptor hashed by `pipeline_state_hash`.
+@derive(Copy, Eq)
+pub struct PipelineState {
+    /// Bound shader program handle (`glUseProgram`).
+    pub program: u32
+    /// Bound vertex array object handle (`glBindVertexArray`).
+    pub vao: u32
+    /// Whether `GL_DEPTH_TEST` is enabled.
+    pub depth_test: bool
+    /// Whether `GL_CULL_FACE` is enabled.
+    pub cull_face: bool
+    /// Whether `GL_SCISSOR_TEST` is enabled.
+    pub scissor_enabled: bool
+    /// 4-bit RGBA write mask (`COLOR_MASK_*`; upper bits are masked off before hashing).
+    pub color_mask: u8
+}
+
+/// Computes the canonical 64-bit FNV-1a pipeline state hash via `prim.fnv1a_u64`.
+///
+/// Serializes `(program, vao, depth_test, cull_face, scissor_enabled, color_mask & 0x0F)`
+/// into a packed 12-byte little-endian buffer with zero heap allocations and no padding.
+pub fn PipelineState.hash(s: PipelineState) -> u64 {
+    let buf: [u8; 12] = [0u8; 12]
+    let _ = prim.write_u32_le(mut buf, 0u64, s.program)
+    let _ = prim.write_u32_le(mut buf, 4u64, s.vao)
+    let _ = prim.write_u8(mut buf, 8u64, if s.depth_test { 1u8 } else { 0u8 })
+    let _ = prim.write_u8(mut buf, 9u64, if s.cull_face { 1u8 } else { 0u8 })
+    let _ = prim.write_u8(mut buf, 10u64, if s.scissor_enabled { 1u8 } else { 0u8 })
+    let _ = prim.write_u8(mut buf, 11u64, s.color_mask & COLOR_MASK_ALL)
+    prim.fnv1a_u64(buf)
+}
+
+/// Free-function wrapper returning `PipelineState.hash(s)`.
+pub fn pipeline_state_hash(s: PipelineState) -> u64 {
+    s.hash()
+}
 
 /// Canonical blending mode shared by `GlStateCache` and `DrawBatcher`.
 @derive(Copy, Eq)
@@ -279,17 +315,32 @@ pub fn GlStateCache.total_calls(c: GlStateCache) -> u64 {
     c.calls_issued + c.calls_saved
 }
 
-/// Returns the elision rate in basis points (`0..10000`), or `0` when no calls ran.
+/// Returns a `PipelineState` snapshot of `c`'s tracked shader and fixed-function slots.
+pub fn GlStateCache.pipeline_state(c: GlStateCache) -> PipelineState {
+    PipelineState {
+        program: c.program
+        vao: c.vao
+        depth_test: c.depth_test
+        cull_face: c.cull_face
+        scissor_enabled: c.scissor_enabled
+        color_mask: c.color_mask & COLOR_MASK_ALL
+    }
+}
+
+/// Returns the canonical `prim.fnv1a_u64` pipeline hash of `c`'s tracked pipeline slots.
+pub fn GlStateCache.pipeline_hash(c: GlStateCache) -> u64 {
+    c.pipeline_state().hash()
+}
+
+/// Returns the exact overflow-free elision rate in basis points (`0..10000`), or `0` when no calls ran.
 pub fn GlStateCache.elision_ratio_bps(c: GlStateCache) -> u32 {
     let total: u64 = c.calls_issued + c.calls_saved
     if total == 0u64 {
         return 0u32
     }
-    let saved: u64 = c.calls_saved
-    if saved <= 0xFFFF_FFFF_FFFF_FFFFu64 / BPS_SCALE {
-        ((saved * BPS_SCALE) / total).to_u32()
-    } else {
-        (saved / (total / BPS_SCALE)).to_u32()
+    match prim.U128.mul_div_u64(c.calls_saved, prim.BASIS_POINTS_SCALE, total) {
+        .Some(bps) => bps.to_u32(),
+        .None => 0u32,
     }
 }
 

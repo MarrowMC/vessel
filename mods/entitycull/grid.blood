@@ -31,6 +31,20 @@ pub const DEFAULT_SECTION_SLOTS: u64 = 4096u64
 /// Maximum number of cached chunk-section slots (`65,536` slots = `32 MiB` bitsets).
 pub const MAX_SECTION_SLOTS: u64 = 65536u64
 
+/// Upper bound on sections probed by a single `unload_column` call (`256` sections = `4,096` blocks),
+/// keeping column unload strictly O(1) while covering every legal Minecraft world height.
+pub const MAX_UNLOAD_COLUMN_SECTIONS: u64 = 256u64
+
+/// Block-state flag mask tested when classifying an opaque full-cube occluder.
+pub const OCCLUDER_FLAG_MASK: u8 = chunk.BLOCK_OPAQUE | chunk.BLOCK_FULL_CUBE | chunk.BLOCK_AIR
+
+/// Required `BLOCK_*` bit pattern for an opaque full-cube occluder (matching `chunk.extract_opaque_bitset`).
+pub const OCCLUDER_FLAG_WANT: u8 = chunk.BLOCK_OPAQUE | chunk.BLOCK_FULL_CUBE
+
+priv const PAD_STRIDE_Z: u64 = 18u64
+priv const PAD_STRIDE_Y: u64 = 324u64
+priv const PAD_INTERIOR_BASE: u64 = 343u64
+
 @derive(Copy, Eq)
 priv struct SectionSlot {
     /// Section X coordinate (`world_x >> 4`).
@@ -41,6 +55,10 @@ priv struct SectionSlot {
     pub sz: i32
     /// Occupancy flag (`0` empty, `1` occupied).
     pub occupied: u8
+    /// `1` when `generation` holds a valid `ChunkIngestRecord` edit generation.
+    pub has_gen: u8
+    /// Last applied `ChunkIngestRecord.generation` for stale-update rejection.
+    pub generation: u32
     /// Grid generation epoch recorded when this slot was populated.
     pub epoch: u64
     /// Monotonic insertion sequence number used for FIFO set eviction.
@@ -53,6 +71,8 @@ priv fn empty_section_slot() -> SectionSlot {
         sy: 0i32
         sz: 0i32
         occupied: 0u8
+        has_gen: 0u8
+        generation: 0u32
         epoch: 0u64
         insert_seq: 0u64
     }
@@ -122,6 +142,8 @@ pub struct OpacityGrid {
     priv live_count: u64
     /// Cumulative count of live sections evicted to make room for newer sections.
     priv eviction_total: u64
+    /// Monotonic wrapping counter incremented on every section load, unload, clear, or voxel flip.
+    priv edit_gen: u64
 }
 
 /// Creates an `OpacityGrid` with `DEFAULT_SECTION_SLOTS` (`4,096`) section slots.
@@ -145,6 +167,7 @@ pub fn OpacityGrid.with_capacity(min_slots: u64) -> OpacityGrid {
         next_seq: 1u64
         live_count: 0u64
         eviction_total: 0u64
+        edit_gen: 0u64
     }
 }
 
@@ -163,8 +186,35 @@ pub fn OpacityGrid.evictions(grid: OpacityGrid) -> u64 {
     grid.eviction_total
 }
 
+/// Returns the monotonic wrapping edit generation counter for syncing `AdaptiveCullCache`.
+pub fn OpacityGrid.edit_generation(grid: OpacityGrid) -> u64 {
+    grid.edit_gen
+}
+
+/// Returns the tracked `ChunkIngestRecord.generation` for resident section `(sx, sy, sz)`,
+/// or `.None` when unloaded or loaded without an ingest generation.
+pub fn OpacityGrid.section_generation(
+    grid: OpacityGrid,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+) -> Option<u32> {
+    let .Some(idx) = grid.find_section(sx, sy, sz) else {
+        return .None
+    }
+    let s: SectionSlot = grid.slots[idx]
+    if s.has_gen == 0u8 {
+        .None
+    } else {
+        .Some(s.generation)
+    }
+}
+
 /// Removes all resident sections in O(1) without freeing backing storage.
 pub fn OpacityGrid.clear(mut grid: OpacityGrid) {
+    if grid.live_count > 0u64 {
+        grid.edit_gen = grid.edit_gen.wrapping_add(1u64)
+    }
     grid.live_count = 0u64
     grid.next_seq = 1u64
     let next_ep: u64 = grid.epoch.wrapping_add(1u64)
@@ -257,6 +307,8 @@ priv fn acquire_slot(mut grid: OpacityGrid, sx: i32, sy: i32, sz: i32) -> (u64, 
         sy: sy
         sz: sz
         occupied: 1u8
+        has_gen: 0u8
+        generation: 0u32
         epoch: ep
         insert_seq: seq
     }
@@ -283,12 +335,15 @@ pub fn OpacityGrid.load_section(
         return false
     }
     let (slot_idx, _is_new): (u64, bool) = acquire_slot(mut grid, sx, sy, sz)
+    grid.slots[slot_idx].has_gen = 0u8
+    grid.slots[slot_idx].generation = 0u32
     let base: u64 = slot_idx * SECTION_WORDS
     let i: u64 = 0u64
     while i < SECTION_WORDS {
         grid.words[base + i] = bitset[i]
         i += 1u64
     }
+    grid.edit_gen = grid.edit_gen.wrapping_add(1u64)
     true
 }
 
@@ -298,9 +353,12 @@ pub fn OpacityGrid.load_section(
 pub fn OpacityGrid.unload_section(mut grid: OpacityGrid, sx: i32, sy: i32, sz: i32) -> bool {
     if grid.find_section(sx, sy, sz) is .Some(idx) {
         grid.slots[idx].occupied = 0u8
+        grid.slots[idx].has_gen = 0u8
+        grid.slots[idx].generation = 0u32
         if grid.live_count > 0u64 {
             grid.live_count -= 1u64
         }
+        grid.edit_gen = grid.edit_gen.wrapping_add(1u64)
         true
     } else {
         false
@@ -331,10 +389,11 @@ pub fn OpacityGrid.set_opaque(mut grid: OpacityGrid, x: i32, y: i32, z: i32, opa
     let bit_idx: u32 = voxel_bit_index(local_coord(x), local_coord(y), local_coord(z))
     let w_idx: u64 = slot_idx * SECTION_WORDS + voxel_word_index(bit_idx)
     let mask: u64 = 1u64 << (bit_idx & 63u32)
-    if opaque {
-        grid.words[w_idx] = grid.words[w_idx] | mask
-    } else {
-        grid.words[w_idx] = grid.words[w_idx] & (~mask)
+    let prev: u64 = grid.words[w_idx]
+    let next: u64 = if opaque { prev | mask } else { prev & (~mask) }
+    if next != prev {
+        grid.words[w_idx] = next
+        grid.edit_gen = grid.edit_gen.wrapping_add(1u64)
     }
 }
 
@@ -397,4 +456,358 @@ pub fn OpacityGrid.is_opaque(grid: OpacityGrid, x: i32, y: i32, z: i32) -> bool 
         return false
     }
     grid.is_opaque_in_slot(slot_idx, local_coord(x), local_coord(y), local_coord(z))
+}
+
+/// Outcome returned by `OpacityGrid.sync_ingest_record` for a valid `ChunkIngestRecord`.
+@derive(Copy, Eq)
+pub enum IngestSyncOutcome {
+    /// Section was decoded and its 64-word opaque bitset was installed in the grid.
+    Loaded { sx: i32, sy: i32, sz: i32, generation: u32, opaque_count: u32 }
+    /// Single-section unload record was applied.
+    UnloadedSection { sx: i32, sy: i32, sz: i32, was_resident: bool }
+    /// Column unload record was applied across `[min_sy, max_sy]` (clamped to `MAX_UNLOAD_COLUMN_SECTIONS`).
+    UnloadedColumn { sx: i32, sz: i32, unloaded_count: u32 }
+    /// Record was ignored because the resident section already held a strictly newer generation.
+    SkippedStale { sx: i32, sy: i32, sz: i32, generation: u32 }
+}
+
+/// Summary returned by `OpacityGrid.drain_ingest_ring`.
+@derive(Copy, Eq)
+pub struct IngestDrainStats {
+    /// Number of valid records applied (loaded or unloaded) and committed.
+    pub synced: u32
+    /// Number of stale-generation records skipped and committed.
+    pub stale: u32
+    /// Total resident sections removed by unload-section and unload-column records.
+    pub unloaded_sections: u32
+    /// Number of ring `INGEST_WRAP_MARKER` padding gaps skipped.
+    pub wraps_skipped: u32
+    /// First ring or decode error encountered, leaving the offending record unread.
+    pub error: Option<chunk.IngestError>
+}
+
+/// Returns a zero-initialized `IngestDrainStats`.
+pub fn IngestDrainStats.zero() -> IngestDrainStats {
+    IngestDrainStats {
+        synced: 0u32
+        stale: 0u32
+        unloaded_sections: 0u32
+        wraps_skipped: 0u32
+        error: .None
+    }
+}
+
+priv fn state_is_occluder(state: u16, state_flags: [u8]) -> bool {
+    let idx: u64 = state.to_u64()
+    idx < state_flags.len() && (state_flags[idx] & OCCLUDER_FLAG_MASK) == OCCLUDER_FLAG_WANT
+}
+
+priv fn is_stale_generation(grid: OpacityGrid, sx: i32, sy: i32, sz: i32, gen: u32) -> bool {
+    if gen == 0u32 {
+        return false
+    }
+    match grid.find_section(sx, sy, sz) {
+        .Some(idx) => {
+            let s: SectionSlot = grid.slots[idx]
+            s.has_gen != 0u8 && gen < s.generation
+        }
+        .None => false,
+    }
+}
+
+priv fn write_padded_into_slot(
+    mut grid: OpacityGrid,
+    slot_idx: u64,
+    padded: chunk.PaddedSection,
+    state_flags: [u8],
+) -> u32 {
+    let base: u64 = slot_idx * SECTION_WORDS
+    let flags_len: u64 = state_flags.len()
+    if flags_len == 0u64 {
+        zero_slot_words(mut grid, slot_idx)
+        return 0u32
+    }
+    let states: [u16] = padded.states.view_of()
+    let total: u32 = 0u32
+    let y: u64 = 0u64
+    while y < 16u64 {
+        let y_off: u64 = PAD_INTERIOR_BASE + y * PAD_STRIDE_Y
+        let z_grp: u64 = 0u64
+        while z_grp < 4u64 {
+            let word: u64 = 0u64
+            let dz: u64 = 0u64
+            while dz < 4u64 {
+                let z: u64 = (z_grp << 2u64) + dz
+                let row_off: u64 = y_off + z * PAD_STRIDE_Z
+                let shift_base: u64 = dz << 4u64
+                let x: u64 = 0u64
+                while x < 16u64 {
+                    let st: u64 = states[row_off + x].to_u64()
+                    if st < flags_len && (state_flags[st] & OCCLUDER_FLAG_MASK) == OCCLUDER_FLAG_WANT {
+                        word = word | (1u64 << (shift_base + x).to_u32())
+                    }
+                    x += 1u64
+                }
+                dz += 1u64
+            }
+            grid.words[base + (y << 2u64) + z_grp] = word
+            total += std.u64.popcount(word).to_u32()
+            z_grp += 1u64
+        }
+        y += 1u64
+    }
+    total
+}
+
+/// Extracts the `16x16x16` interior of `padded` (`[1..17)^3`) directly into section
+/// `(sx, sy, sz)` using `chunk.BLOCK_OPAQUE | chunk.BLOCK_FULL_CUBE` and `!BLOCK_AIR`.
+///
+/// Performs zero heap allocations. Returns `.Some(opaque_count)` (`0..=4096`) on success,
+/// or `.None` without mutating `grid` if `padded` is undersized.
+pub fn OpacityGrid.load_padded_section(
+    mut grid: OpacityGrid,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    padded: chunk.PaddedSection,
+    state_flags: [u8],
+) -> Option<u32> {
+    if !chunk.padded_section_is_valid(padded) {
+        return .None
+    }
+    let (slot_idx, _is_new): (u64, bool) = acquire_slot(mut grid, sx, sy, sz)
+    grid.slots[slot_idx].has_gen = 0u8
+    grid.slots[slot_idx].generation = 0u32
+    let total: u32 = write_padded_into_slot(mut grid, slot_idx, padded, state_flags)
+    grid.edit_gen = grid.edit_gen.wrapping_add(1u64)
+    .Some(total)
+}
+
+/// Extracts the packed 64-word opaque bitset from a flat `4,096`-voxel `YZX` state slice
+/// via `chunk.extract_opaque_bitset` and loads it into section `(sx, sy, sz)`.
+///
+/// Performs zero heap allocations. Returns `.Some(opaque_count)` on success, or `.None`
+/// without mutating `grid` when `src_4096.len() < 4,096`.
+pub fn OpacityGrid.load_states_4096(
+    mut grid: OpacityGrid,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    src_4096: [u16],
+    state_flags: [u8],
+) -> Option<u32> {
+    if src_4096.len() < SECTION_VOXELS {
+        return .None
+    }
+    let bits: [u64; 64] = [0u64; 64]
+    let total: u32 = chunk.extract_opaque_bitset(src_4096, state_flags, mut bits)
+    if !grid.load_section(sx, sy, sz, bits) {
+        return .None
+    }
+    .Some(total)
+}
+
+/// Unloads every resident section in chunk column `(sx, sz)` for `sy` in `[min_sy, max_sy]`,
+/// clamped to at most `MAX_UNLOAD_COLUMN_SECTIONS` (`256`) sections so removal stays O(1)
+/// without scanning the entire grid. Returns the number of resident sections unloaded.
+pub fn OpacityGrid.unload_column(
+    mut grid: OpacityGrid,
+    sx: i32,
+    sz: i32,
+    min_sy: i32,
+    max_sy: i32,
+) -> u32 {
+    if min_sy > max_sy || grid.live_count == 0u64 {
+        return 0u32
+    }
+    let lo: i64 = min_sy.to_i64()
+    let raw_hi: i64 = max_sy.to_i64()
+    let span: u64 = (raw_hi - lo).to_u64() + 1u64
+    let hi: i64 = if span > MAX_UNLOAD_COLUMN_SECTIONS {
+        lo + (MAX_UNLOAD_COLUMN_SECTIONS - 1u64).to_i64()
+    } else {
+        raw_hi
+    }
+    let removed: u32 = 0u32
+    let sy: i64 = lo
+    while sy <= hi {
+        if grid.unload_section(sx, sy.to_i32(), sz) {
+            removed += 1u32
+        }
+        sy += 1i64
+    }
+    removed
+}
+
+/// Synchronizes a single validated `ChunkIngestRecord` wire slice into `grid` without
+/// allocating heap memory.
+///
+/// Supports `INGEST_OP_UNIFORM` (fast-path 64-word fill), `INGEST_OP_INDIRECT_PALETTED`,
+/// `INGEST_OP_DIRECT_GLOBAL`, `INGEST_OP_LEGACY_1710_SPLIT`, `INGEST_OP_UNLOAD_SECTION`,
+/// and `INGEST_OP_UNLOAD_COLUMN`. Non-zero `generation` values strictly older than a
+/// resident section's last ingested generation return `.SkippedStale` without mutating
+/// `grid` or `scratch`. Fails closed on corrupt headers or undersized `scratch`.
+pub fn OpacityGrid.sync_ingest_record(
+    mut grid: OpacityGrid,
+    raw: [u8],
+    state_flags: [u8],
+    mut scratch: chunk.PaddedSection,
+    min_sy: i32,
+    max_sy: i32,
+) -> Result<IngestSyncOutcome, chunk.IngestError> {
+    let hdr: chunk.ChunkIngestRecord = match chunk.ingest_parse_header(raw) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    if hdr.op_mode == chunk.INGEST_OP_UNLOAD_COLUMN {
+        let removed: u32 = grid.unload_column(hdr.sx, hdr.sz, min_sy, max_sy)
+        return .Ok(IngestSyncOutcome.UnloadedColumn {
+            sx: hdr.sx,
+            sz: hdr.sz,
+            unloaded_count: removed,
+        })
+    }
+    if hdr.op_mode == chunk.INGEST_OP_UNLOAD_SECTION {
+        if is_stale_generation(grid, hdr.sx, hdr.sy, hdr.sz, hdr.generation) {
+            return .Ok(IngestSyncOutcome.SkippedStale {
+                sx: hdr.sx,
+                sy: hdr.sy,
+                sz: hdr.sz,
+                generation: hdr.generation,
+            })
+        }
+        let was: bool = grid.unload_section(hdr.sx, hdr.sy, hdr.sz)
+        return .Ok(IngestSyncOutcome.UnloadedSection {
+            sx: hdr.sx,
+            sy: hdr.sy,
+            sz: hdr.sz,
+            was_resident: was,
+        })
+    }
+    if is_stale_generation(grid, hdr.sx, hdr.sy, hdr.sz, hdr.generation) {
+        return .Ok(IngestSyncOutcome.SkippedStale {
+            sx: hdr.sx,
+            sy: hdr.sy,
+            sz: hdr.sz,
+            generation: hdr.generation,
+        })
+    }
+    let track_gen: u8 = if hdr.generation != 0u32 { 1u8 } else { 0u8 }
+    if hdr.op_mode == chunk.INGEST_OP_UNIFORM {
+        let .Some(state) = prim.read_u16_le(raw, chunk.INGEST_HEADER_BYTES) else {
+            return .Err(.Truncated)
+        }
+        let occ: bool = state_is_occluder(state, state_flags)
+        let fill_word: u64 = if occ { std.u64.MAX } else { 0u64 }
+        let (slot_idx, _is_new): (u64, bool) = acquire_slot(mut grid, hdr.sx, hdr.sy, hdr.sz)
+        let base: u64 = slot_idx * SECTION_WORDS
+        let i: u64 = 0u64
+        while i < SECTION_WORDS {
+            grid.words[base + i] = fill_word
+            i += 1u64
+        }
+        grid.slots[slot_idx].has_gen = track_gen
+        grid.slots[slot_idx].generation = hdr.generation
+        grid.edit_gen = grid.edit_gen.wrapping_add(1u64)
+        return .Ok(IngestSyncOutcome.Loaded {
+            sx: hdr.sx,
+            sy: hdr.sy,
+            sz: hdr.sz,
+            generation: hdr.generation,
+            opaque_count: if occ { 4096u32 } else { 0u32 },
+        })
+    }
+    if !chunk.padded_section_is_valid(scratch) {
+        return .Err(.InvalidDestination)
+    }
+    let no_biomes: [u32; 1] = [0u32]
+    match chunk.ingest_decode_into_padded(raw, mut scratch, mut no_biomes[0u64..0u64]) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let (slot_idx, _is_new): (u64, bool) = acquire_slot(mut grid, hdr.sx, hdr.sy, hdr.sz)
+    let opaque_count: u32 = write_padded_into_slot(mut grid, slot_idx, scratch, state_flags)
+    grid.slots[slot_idx].has_gen = track_gen
+    grid.slots[slot_idx].generation = hdr.generation
+    grid.edit_gen = grid.edit_gen.wrapping_add(1u64)
+    .Ok(IngestSyncOutcome.Loaded {
+        sx: hdr.sx,
+        sy: hdr.sy,
+        sz: hdr.sz,
+        generation: hdr.generation,
+        opaque_count: opaque_count,
+    })
+}
+
+/// Drains up to `max_records` valid `ChunkIngestRecord` entries from an SPSC
+/// `ChunkIngestRing` into `grid` with zero heap allocations.
+///
+/// Advances `tail` only after each record succeeds (or skips a trailing wrap marker or
+/// stale-generation record). Halts fail-closed on the first ring or decode error without
+/// advancing `tail` past the offending record.
+pub fn OpacityGrid.drain_ingest_ring(
+    mut grid: OpacityGrid,
+    mut ring: [u8],
+    state_flags: [u8],
+    mut scratch: chunk.PaddedSection,
+    min_sy: i32,
+    max_sy: i32,
+    max_records: u32,
+) -> IngestDrainStats {
+    let stats: IngestDrainStats = IngestDrainStats.zero()
+    let processed: u32 = 0u32
+    while processed < max_records {
+        match chunk.ingest_ring_peek(ring) {
+            .Empty => break,
+            .WrapOnly(next_tail) => {
+                if chunk.ingest_ring_commit_tail(mut ring, next_tail) {
+                    stats.wraps_skipped += 1u32
+                }
+                break
+            }
+            .Error(e) => {
+                stats.error = .Some(e)
+                break
+            }
+            .Record(span) => {
+                let off: u64 = span.record_offset
+                let end: u64 = off + span.record_len
+                let next_tail: u64 = span.next_tail
+                let wrapped: bool = span.wrapped
+                let res: Result<IngestSyncOutcome, chunk.IngestError> =
+                    grid.sync_ingest_record(ring[off..end], state_flags, mut scratch, min_sy, max_sy)
+                match res {
+                    .Err(e) => {
+                        stats.error = .Some(e)
+                        break
+                    }
+                    .Ok(outcome) => {
+                        if !chunk.ingest_ring_commit_tail(mut ring, next_tail) {
+                            stats.error = .Some(.InvalidRing)
+                            break
+                        }
+                        if wrapped {
+                            stats.wraps_skipped += 1u32
+                        }
+                        match outcome {
+                            .Loaded { .. } => stats.synced += 1u32,
+                            .UnloadedSection { was_resident, .. } => {
+                                stats.synced += 1u32
+                                if was_resident {
+                                    stats.unloaded_sections += 1u32
+                                }
+                            }
+                            .UnloadedColumn { unloaded_count, .. } => {
+                                stats.synced += 1u32
+                                stats.unloaded_sections += unloaded_count
+                            }
+                            .SkippedStale { .. } => stats.stale += 1u32,
+                        }
+                        processed += 1u32
+                    }
+                }
+            }
+        }
+    }
+    stats
 }

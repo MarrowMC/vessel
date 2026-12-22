@@ -56,8 +56,8 @@ for Marrow under the `MIT` license with zero third-party source code or assets:
 | Module | Minecraft Versions | Scope |
 |---|---|---|
 | `perf_terrain` | `1.21.1, 26.1.2` | Frustum/graph occlusion, dirty-section scheduling, and indirect draw batching. |
-| `perf_batch` | `1.21.1, 26.1.2` | Draw-call batching, streaming ring-buffer allocation, and GL state-diff elision. |
+| `perf_batch` | `1.7.10, 1.21.1, 26.1.2` | Draw-call batching, streaming ring-buffer allocation, and GL state-diff elision. |
 | `hudcache` | `1.7.10, 1.21.1, 26.1.2` | Offscreen 2D HUD compositor with dirty-state invalidation and refresh cadence. |
-| `entitycull` | `1.21.1, 26.1.2` | Tick-stamped 3D DDA (Amanatides-Woo) entity and block-entity occlusion culler. |
+| `entitycull` | `1.7.10, 1.21.1, 26.1.2` | Tick-stamped 3D DDA (Amanatides-Woo) entity and block-entity occlusion culler. |
 | `perf_startup` | `1.21.1, 26.1.2` | ResourceLocation interning, dynamic model cache, and lazy sorted asset index. |
 | `perf_sim` | `1.21.1, 26.1.2` | AABB voxel sweep collision, chunk-section POI spatial hash, and tick timing wheel. |

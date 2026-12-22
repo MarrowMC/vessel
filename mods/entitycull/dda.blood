@@ -214,6 +214,29 @@ pub fn dda_is_occluded(
     false
 }
 
+/// Returns `true` when the inclusive world-space AABB `[min_p, max_p]` overlaps the
+/// integer voxel cell `(vx, vy, vz)` (for example the camera's own `1x1x1` voxel cell).
+///
+/// Uses floor division so negative coordinates map cleanly (`-0.1` -> `-1`, `-16.0` -> `-16`).
+pub fn aabb_intersects_voxel(min_p: Vec3d, max_p: Vec3d, vx: i32, vy: i32, vz: i32) -> bool {
+    if !vec_in_range(min_p) || !vec_in_range(max_p) {
+        return true
+    }
+    let x0: i32 = std.f64.floor(min_p.x).to_i32()
+    let x1: i32 = std.f64.floor(max_p.x).to_i32()
+    if vx < x0 || vx > x1 {
+        return false
+    }
+    let y0: i32 = std.f64.floor(min_p.y).to_i32()
+    let y1: i32 = std.f64.floor(max_p.y).to_i32()
+    if vy < y0 || vy > y1 {
+        return false
+    }
+    let z0: i32 = std.f64.floor(min_p.z).to_i32()
+    let z1: i32 = std.f64.floor(max_p.z).to_i32()
+    vz >= z0 && vz <= z1
+}
+
 /// Returns `true` when the fast-path guard bypasses occlusion rays for `[min_p, max_p]`:
 /// non-finite or out-of-range coordinates, inverted bounds, side length exceeding
 /// `max_box_size`, camera inside the AABB, or closest distance `<= skip_dist`.

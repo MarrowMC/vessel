@@ -13,35 +13,65 @@ pub const DEFAULT_DYNAMIC_FPS_IDLE: u32 = 10u32
 /// Header comment written at the top of encoded `vessel.bcfg` files.
 pub const VESSEL_CONTROL_HEADER: str = "Vessel control-plane configuration (vessel.bcfg)"
 
-/// Feature mask bit for AOT JVM `StateHolder` compact neighbor tables.
-pub const FEATURE_BIT_AOT_STATE_TABLE: u64 = 1u64 << 0u64
+/// Total number of individually toggleable Vessel subsystems in `VesselControlConfig`.
+pub const VESSEL_FEATURE_COUNT: u32 = 12u32
 
-/// Feature mask bit for AOT JVM `BakedQuad` and `VoxelShape` deduplication.
+/// Bitmask covering all 12 individually toggleable Vessel subsystems.
+pub const FEATURE_MASK_ALL: u64 = (1u64 << 12u64) - 1u64
+
+/// Feature mask bit for AOT JVM `StateHolder` compact neighbor matrices (`aot_state_matrix`).
+pub const FEATURE_BIT_AOT_STATE_MATRIX: u64 = 1u64 << 0u64
+
+/// Backwards-compatible alias for `FEATURE_BIT_AOT_STATE_MATRIX`.
+pub const FEATURE_BIT_AOT_STATE_TABLE: u64 = FEATURE_BIT_AOT_STATE_MATRIX
+
+/// Feature mask bit for AOT JVM `BakedQuad` deduplication (`aot_quad_dedup`).
 pub const FEATURE_BIT_AOT_QUAD_DEDUP: u64 = 1u64 << 1u64
 
-/// Feature mask bit for AOT JVM lazy `DataFixers` initialization.
+/// Feature mask bit for AOT JVM lazy `DataFixers` initialization (`aot_lazy_dfu`).
 pub const FEATURE_BIT_AOT_LAZY_DFU: u64 = 1u64 << 2u64
 
-/// Feature mask bit for AOT JVM cached entity and block-entity renderer fields.
+/// Feature mask bit for AOT JVM cached entity and block-entity renderer fields (`aot_renderer_cache`).
 pub const FEATURE_BIT_AOT_RENDERER_CACHE: u64 = 1u64 << 3u64
 
-/// Feature mask bit for the off-heap terrain region arena and occlusion pipeline.
+/// Feature mask bit for the off-heap terrain region arena and occlusion pipeline (`terrain_region_arena`).
 pub const FEATURE_BIT_TERRAIN_REGION_ARENA: u64 = 1u64 << 4u64
 
-/// Feature mask bit for off-heap BFS and 3D DDA entity occlusion culling.
-pub const FEATURE_BIT_BFS_ENTITY_CULL: u64 = 1u64 << 5u64
+/// Feature mask bit for off-heap BFS and 3D DDA entity occlusion culling (`entity_cull_bfs`).
+pub const FEATURE_BIT_ENTITY_CULL_BFS: u64 = 1u64 << 5u64
 
-/// Feature mask bit for the host frame-hook offscreen HUD FBO cache.
-pub const FEATURE_BIT_HUD_FBO_CACHE: u64 = 1u64 << 6u64
+/// Backwards-compatible alias for `FEATURE_BIT_ENTITY_CULL_BFS`.
+pub const FEATURE_BIT_BFS_ENTITY_CULL: u64 = FEATURE_BIT_ENTITY_CULL_BFS
 
-/// Feature mask bit for multi-bucket draw-call batching.
-pub const FEATURE_BIT_MULTI_BUCKET_BATCH: u64 = 1u64 << 7u64
+/// Feature mask bit for the host frame-hook offscreen HUD FBO cache (`hud_cache`).
+pub const FEATURE_BIT_HUD_CACHE: u64 = 1u64 << 6u64
 
-/// Feature mask bit for the concurrent chunk worker pool.
-pub const FEATURE_BIT_WORKER_POOL_CHUNKS: u64 = 1u64 << 8u64
+/// Backwards-compatible alias for `FEATURE_BIT_HUD_CACHE`.
+pub const FEATURE_BIT_HUD_FBO_CACHE: u64 = FEATURE_BIT_HUD_CACHE
 
-/// Feature mask bit for host frame-hook idle and unfocused FPS throttling.
-pub const FEATURE_BIT_DYNAMIC_FPS_IDLE: u64 = 1u64 << 9u64
+/// Feature mask bit for multi-bucket draw-call batching (`perf_batch`).
+pub const FEATURE_BIT_PERF_BATCH: u64 = 1u64 << 7u64
+
+/// Backwards-compatible alias for `FEATURE_BIT_PERF_BATCH`.
+pub const FEATURE_BIT_MULTI_BUCKET_BATCH: u64 = FEATURE_BIT_PERF_BATCH
+
+/// Feature mask bit for the concurrent chunk worker pool (`c2me_workers`).
+pub const FEATURE_BIT_C2ME_WORKERS: u64 = 1u64 << 8u64
+
+/// Backwards-compatible alias for `FEATURE_BIT_C2ME_WORKERS`.
+pub const FEATURE_BIT_WORKER_POOL_CHUNKS: u64 = FEATURE_BIT_C2ME_WORKERS
+
+/// Feature mask bit for host frame-hook idle and unfocused FPS throttling (`dynamic_fps`).
+pub const FEATURE_BIT_DYNAMIC_FPS: u64 = 1u64 << 9u64
+
+/// Backwards-compatible alias for `FEATURE_BIT_DYNAMIC_FPS`.
+pub const FEATURE_BIT_DYNAMIC_FPS_IDLE: u64 = FEATURE_BIT_DYNAMIC_FPS
+
+/// Feature mask bit for AOT JVM `VoxelShape` deduplication (`aot_shape_dedup`).
+pub const FEATURE_BIT_AOT_SHAPE_DEDUP: u64 = 1u64 << 10u64
+
+/// Feature mask bit for `badopt` lightmap and sky-color dirty-flag caching (`badopt`).
+pub const FEATURE_BIT_BADOPT: u64 = 1u64 << 11u64
 
 /// Module mask bit aligned with `VESSEL_MODULES[0]` (`ferrite`).
 pub const MODULE_BIT_FERRITE: u64 = 1u64 << 0u64
@@ -82,6 +112,8 @@ pub const CONFIG_RC_UNKNOWN_KEY: i32 = -1i32
 /// `marrow_set_config` return code indicating an invalid or out-of-range value.
 pub const CONFIG_RC_INVALID_VALUE: i32 = -2i32
 
+priv const EXPECTED_PROFILES: str = "full|vanilla_parity|safe_mode|custom|balanced|max_fps|low_memory"
+
 /// Error returned by strict `vessel.bcfg` parsing and override application.
 @derive(Eq)
 pub enum VesselConfigError {
@@ -110,7 +142,7 @@ pub enum VesselConfigError {
 
 /// Feature-granular Vessel control-plane configuration serialized as `vessel.bcfg`.
 ///
-/// `profile` selects the base preset; individual feature toggles and numeric knobs
+/// `profile` selects the base preset; individual subsystem toggles and numeric knobs
 /// override fields in place without overwriting `profile`. `enabled` acts as a
 /// non-destructive master switch: when `false`, `enabled_count`, `active_features_mask`,
 /// and `active_modules_mask` return `0` while preserving stored toggles.
@@ -120,10 +152,12 @@ pub struct VesselControlConfig {
     pub profile: VesselProfile = .Balanced
     /// Non-destructive master switch enabling or bypassing all Vessel optimizations.
     pub enabled: bool = true
-    /// Enables AOT JVM compact `StateHolder` neighbor tables (`ferrite`).
-    pub aot_state_table: bool = true
-    /// Enables AOT JVM `BakedQuad` and `VoxelShape` deduplication (`ferrite`).
+    /// Enables AOT JVM compact `StateHolder` neighbor matrices (`ferrite`).
+    pub aot_state_matrix: bool = true
+    /// Enables AOT JVM `BakedQuad` deduplication (`ferrite`).
     pub aot_quad_dedup: bool = true
+    /// Enables AOT JVM `VoxelShape` deduplication (`ferrite`).
+    pub aot_shape_dedup: bool = true
     /// Enables AOT JVM lazy `DataFixers` initialization (`perf_startup`).
     pub aot_lazy_dfu: bool = true
     /// Enables AOT JVM cached entity and block-entity renderer fields (`badopt`).
@@ -131,15 +165,17 @@ pub struct VesselControlConfig {
     /// Enables the off-heap terrain region arena and occlusion pipeline (`perf_terrain`).
     pub terrain_region_arena: bool = true
     /// Enables off-heap BFS and 3D DDA entity occlusion culling (`entitycull`).
-    pub bfs_entity_cull: bool = true
-    /// Enables the host frame-hook offscreen 2D HUD FBO cache (`hudcache`).
-    pub hud_fbo_cache: bool = true
+    pub entity_cull_bfs: bool = true
     /// Enables multi-bucket draw-call batching (`perf_batch`).
-    pub multi_bucket_batch: bool = true
-    /// Enables the concurrent chunk worker pool (`c2me`).
-    pub worker_pool_chunks: bool = true
+    pub perf_batch: bool = true
+    /// Enables the host frame-hook offscreen 2D HUD FBO cache (`hudcache`).
+    pub hud_cache: bool = true
     /// Enables host frame-hook idle and unfocused FPS throttling (`dynamicfps`).
-    pub dynamic_fps_idle: bool = true
+    pub dynamic_fps: bool = true
+    /// Enables `badopt` lightmap and sky-color dirty-flag caching (`badopt`).
+    pub badopt: bool = true
+    /// Enables the concurrent chunk worker pool (`c2me`).
+    pub c2me_workers: bool = true
     /// Worker thread count (`0` selects automatic CPU sizing, or `1..=32767`).
     pub worker_threads: u32 = 0u32
     /// Offscreen HUD refresh cadence in Hertz (`1..=240`).
@@ -155,99 +191,101 @@ pub fn VesselControlConfig.default() -> VesselControlConfig {
     VesselControlConfig.for_profile(.Balanced)
 }
 
+priv fn control_all_on(
+    profile: VesselProfile,
+    hud_hz: u32,
+    idle_fps: u32,
+    unfocused_fps: u32,
+) -> VesselControlConfig {
+    VesselControlConfig {
+        profile: profile,
+        enabled: true,
+        aot_state_matrix: true,
+        aot_quad_dedup: true,
+        aot_shape_dedup: true,
+        aot_lazy_dfu: true,
+        aot_renderer_cache: true,
+        terrain_region_arena: true,
+        entity_cull_bfs: true,
+        perf_batch: true,
+        hud_cache: true,
+        dynamic_fps: true,
+        badopt: true,
+        c2me_workers: true,
+        worker_threads: 0u32,
+        hud_hz: hud_hz,
+        idle_fps: idle_fps,
+        unfocused_fps: unfocused_fps,
+    }
+}
+
 /// Builds the canonical `VesselControlConfig` preset for `p`.
 pub fn VesselControlConfig.for_profile(p: VesselProfile) -> VesselControlConfig {
     match p {
-        .Balanced => VesselControlConfig {
-            profile: .Balanced,
-            enabled: true,
-            aot_state_table: true,
-            aot_quad_dedup: true,
-            aot_lazy_dfu: true,
-            aot_renderer_cache: true,
-            terrain_region_arena: true,
-            bfs_entity_cull: true,
-            hud_fbo_cache: true,
-            multi_bucket_batch: true,
-            worker_pool_chunks: true,
-            dynamic_fps_idle: true,
-            worker_threads: 0u32,
-            hud_hz: 20u32,
-            idle_fps: DEFAULT_DYNAMIC_FPS_IDLE,
-            unfocused_fps: 15u32,
-        },
-        .MaxFps => VesselControlConfig {
-            profile: .MaxFps,
-            enabled: true,
-            aot_state_table: true,
-            aot_quad_dedup: true,
-            aot_lazy_dfu: true,
-            aot_renderer_cache: true,
-            terrain_region_arena: true,
-            bfs_entity_cull: true,
-            hud_fbo_cache: true,
-            multi_bucket_batch: true,
-            worker_pool_chunks: true,
-            dynamic_fps_idle: true,
-            worker_threads: 0u32,
-            hud_hz: 10u32,
-            idle_fps: 5u32,
-            unfocused_fps: 1u32,
-        },
+        .Full => control_all_on(.Full, 20u32, DEFAULT_DYNAMIC_FPS_IDLE, 15u32),
+        .Balanced => control_all_on(.Balanced, 20u32, DEFAULT_DYNAMIC_FPS_IDLE, 15u32),
+        .MaxFps => control_all_on(.MaxFps, 10u32, 5u32, 1u32),
         .LowMemory => VesselControlConfig {
             profile: .LowMemory,
             enabled: true,
-            aot_state_table: true,
+            aot_state_matrix: true,
             aot_quad_dedup: true,
+            aot_shape_dedup: true,
             aot_lazy_dfu: true,
             aot_renderer_cache: true,
             terrain_region_arena: true,
-            bfs_entity_cull: true,
-            hud_fbo_cache: false,
-            multi_bucket_batch: true,
-            worker_pool_chunks: false,
-            dynamic_fps_idle: true,
+            entity_cull_bfs: true,
+            perf_batch: true,
+            hud_cache: false,
+            dynamic_fps: true,
+            badopt: true,
+            c2me_workers: false,
             worker_threads: 1u32,
             hud_hz: 20u32,
             idle_fps: 1u32,
             unfocused_fps: 1u32,
         },
-        .VanillaParity => VesselControlConfig {
-            profile: .VanillaParity,
+        .SafeMode => VesselControlConfig {
+            profile: .SafeMode,
             enabled: true,
-            aot_state_table: false,
+            aot_state_matrix: false,
             aot_quad_dedup: false,
+            aot_shape_dedup: false,
             aot_lazy_dfu: false,
             aot_renderer_cache: false,
             terrain_region_arena: false,
-            bfs_entity_cull: false,
-            hud_fbo_cache: false,
-            multi_bucket_batch: false,
-            worker_pool_chunks: false,
-            dynamic_fps_idle: false,
+            entity_cull_bfs: false,
+            perf_batch: false,
+            hud_cache: false,
+            dynamic_fps: true,
+            badopt: false,
+            c2me_workers: false,
+            worker_threads: 1u32,
+            hud_hz: 20u32,
+            idle_fps: DEFAULT_DYNAMIC_FPS_IDLE,
+            unfocused_fps: 15u32,
+        },
+        .VanillaParity => VesselControlConfig {
+            profile: .VanillaParity,
+            enabled: true,
+            aot_state_matrix: false,
+            aot_quad_dedup: false,
+            aot_shape_dedup: false,
+            aot_lazy_dfu: false,
+            aot_renderer_cache: false,
+            terrain_region_arena: false,
+            entity_cull_bfs: false,
+            perf_batch: false,
+            hud_cache: false,
+            dynamic_fps: false,
+            badopt: false,
+            c2me_workers: false,
             worker_threads: 1u32,
             hud_hz: 20u32,
             idle_fps: MAX_DYNAMIC_FPS_UNFOCUSED,
             unfocused_fps: MAX_DYNAMIC_FPS_UNFOCUSED,
         },
-        .Custom => VesselControlConfig {
-            profile: .Custom,
-            enabled: true,
-            aot_state_table: true,
-            aot_quad_dedup: true,
-            aot_lazy_dfu: true,
-            aot_renderer_cache: true,
-            terrain_region_arena: true,
-            bfs_entity_cull: true,
-            hud_fbo_cache: true,
-            multi_bucket_batch: true,
-            worker_pool_chunks: true,
-            dynamic_fps_idle: true,
-            worker_threads: 0u32,
-            hud_hz: 20u32,
-            idle_fps: DEFAULT_DYNAMIC_FPS_IDLE,
-            unfocused_fps: 15u32,
-        },
+        .Custom => control_all_on(.Custom, 20u32, DEFAULT_DYNAMIC_FPS_IDLE, 15u32),
     }
 }
 
@@ -271,62 +309,98 @@ pub fn VesselControlConfig.normalized(cfg: VesselControlConfig) -> VesselControl
     out
 }
 
-/// Returns the number of active feature toggles in `cfg` (`0..=10`), or `0` when `!cfg.enabled`.
+/// Returns the number of active subsystem toggles in `cfg` (`0..=12`), or `0` when `!cfg.enabled`.
 pub fn VesselControlConfig.enabled_count(cfg: VesselControlConfig) -> u32 {
     if !cfg.enabled {
         return 0u32
     }
     let n: u32 = 0u32
-    if cfg.aot_state_table { n += 1u32 }
+    if cfg.aot_state_matrix { n += 1u32 }
     if cfg.aot_quad_dedup { n += 1u32 }
+    if cfg.aot_shape_dedup { n += 1u32 }
     if cfg.aot_lazy_dfu { n += 1u32 }
     if cfg.aot_renderer_cache { n += 1u32 }
     if cfg.terrain_region_arena { n += 1u32 }
-    if cfg.bfs_entity_cull { n += 1u32 }
-    if cfg.hud_fbo_cache { n += 1u32 }
-    if cfg.multi_bucket_batch { n += 1u32 }
-    if cfg.worker_pool_chunks { n += 1u32 }
-    if cfg.dynamic_fps_idle { n += 1u32 }
+    if cfg.entity_cull_bfs { n += 1u32 }
+    if cfg.perf_batch { n += 1u32 }
+    if cfg.hud_cache { n += 1u32 }
+    if cfg.dynamic_fps { n += 1u32 }
+    if cfg.badopt { n += 1u32 }
+    if cfg.c2me_workers { n += 1u32 }
     n
 }
 
-/// Returns the 10-bit `FEATURE_BIT_*` mask for `cfg`, or `0` when `!cfg.enabled`.
+/// Returns the 12-bit `FEATURE_BIT_*` mask for `cfg`, or `0` when `!cfg.enabled`.
 pub fn VesselControlConfig.active_features_mask(cfg: VesselControlConfig) -> u64 {
     if !cfg.enabled {
         return 0u64
     }
     let mask: u64 = 0u64
-    if cfg.aot_state_table { mask = mask | FEATURE_BIT_AOT_STATE_TABLE }
+    if cfg.aot_state_matrix { mask = mask | FEATURE_BIT_AOT_STATE_MATRIX }
     if cfg.aot_quad_dedup { mask = mask | FEATURE_BIT_AOT_QUAD_DEDUP }
+    if cfg.aot_shape_dedup { mask = mask | FEATURE_BIT_AOT_SHAPE_DEDUP }
     if cfg.aot_lazy_dfu { mask = mask | FEATURE_BIT_AOT_LAZY_DFU }
     if cfg.aot_renderer_cache { mask = mask | FEATURE_BIT_AOT_RENDERER_CACHE }
     if cfg.terrain_region_arena { mask = mask | FEATURE_BIT_TERRAIN_REGION_ARENA }
-    if cfg.bfs_entity_cull { mask = mask | FEATURE_BIT_BFS_ENTITY_CULL }
-    if cfg.hud_fbo_cache { mask = mask | FEATURE_BIT_HUD_FBO_CACHE }
-    if cfg.multi_bucket_batch { mask = mask | FEATURE_BIT_MULTI_BUCKET_BATCH }
-    if cfg.worker_pool_chunks { mask = mask | FEATURE_BIT_WORKER_POOL_CHUNKS }
-    if cfg.dynamic_fps_idle { mask = mask | FEATURE_BIT_DYNAMIC_FPS_IDLE }
+    if cfg.entity_cull_bfs { mask = mask | FEATURE_BIT_ENTITY_CULL_BFS }
+    if cfg.perf_batch { mask = mask | FEATURE_BIT_PERF_BATCH }
+    if cfg.hud_cache { mask = mask | FEATURE_BIT_HUD_CACHE }
+    if cfg.dynamic_fps { mask = mask | FEATURE_BIT_DYNAMIC_FPS }
+    if cfg.badopt { mask = mask | FEATURE_BIT_BADOPT }
+    if cfg.c2me_workers { mask = mask | FEATURE_BIT_C2ME_WORKERS }
     mask
+}
+
+/// Returns `true` when all bits in `feature_bits` are active in `cfg` and `cfg.enabled` is `true`.
+pub fn VesselControlConfig.is_subsystem_enabled(cfg: VesselControlConfig, feature_bits: u64) -> bool {
+    feature_bits != 0u64 && (cfg.active_features_mask() & feature_bits) == feature_bits
+}
+
+/// Returns `true` when all Vessel transforms are disabled (either `!cfg.enabled` or all 12 toggles off).
+pub fn VesselControlConfig.is_vanilla_parity(cfg: VesselControlConfig) -> bool {
+    cfg.active_features_mask() == 0u64
+}
+
+/// Returns the effective `VesselProfile` represented by `cfg`.
+///
+/// Returns `.VanillaParity` when all transforms are disabled (`!cfg.enabled` or all 12
+/// toggles off), returns the matching preset when `cfg` matches `for_profile(cfg.profile)`,
+/// and returns `.Custom` whenever any toggle or knob diverges from that base preset.
+pub fn VesselControlConfig.effective_profile(cfg: VesselControlConfig) -> VesselProfile {
+    if cfg.is_vanilla_parity() {
+        return .VanillaParity
+    }
+    let norm: VesselControlConfig = cfg.normalized()
+    if norm.profile == .Custom {
+        return .Custom
+    }
+    if norm == VesselControlConfig.for_profile(norm.profile) {
+        norm.profile
+    } else {
+        .Custom
+    }
 }
 
 /// Returns the `MODULE_BIT_*` mask (aligned with `VESSEL_MODULES`) for `cfg`,
 /// or `0` when `!cfg.enabled`.
 ///
-/// `MODULE_BIT_PERF_SIM` remains `0` because none of the 10 `vessel.bcfg`
-/// feature toggles control `perf_sim`.
+/// `MODULE_BIT_PERF_SIM` remains `0` because none of the 12 `vessel.bcfg`
+/// subsystem toggles control `perf_sim`.
 pub fn VesselControlConfig.active_modules_mask(cfg: VesselControlConfig) -> u64 {
     if !cfg.enabled {
         return 0u64
     }
     let mask: u64 = 0u64
-    if cfg.aot_state_table || cfg.aot_quad_dedup { mask = mask | MODULE_BIT_FERRITE }
-    if cfg.dynamic_fps_idle { mask = mask | MODULE_BIT_DYNAMICFPS }
-    if cfg.aot_renderer_cache { mask = mask | MODULE_BIT_BADOPT }
-    if cfg.worker_pool_chunks { mask = mask | MODULE_BIT_C2ME }
+    if cfg.aot_state_matrix || cfg.aot_quad_dedup || cfg.aot_shape_dedup {
+        mask = mask | MODULE_BIT_FERRITE
+    }
+    if cfg.dynamic_fps { mask = mask | MODULE_BIT_DYNAMICFPS }
+    if cfg.aot_renderer_cache || cfg.badopt { mask = mask | MODULE_BIT_BADOPT }
+    if cfg.c2me_workers { mask = mask | MODULE_BIT_C2ME }
     if cfg.terrain_region_arena { mask = mask | MODULE_BIT_PERF_TERRAIN }
-    if cfg.multi_bucket_batch { mask = mask | MODULE_BIT_PERF_BATCH }
-    if cfg.hud_fbo_cache { mask = mask | MODULE_BIT_HUDCACHE }
-    if cfg.bfs_entity_cull { mask = mask | MODULE_BIT_ENTITYCULL }
+    if cfg.perf_batch { mask = mask | MODULE_BIT_PERF_BATCH }
+    if cfg.hud_cache { mask = mask | MODULE_BIT_HUDCACHE }
+    if cfg.entity_cull_bfs { mask = mask | MODULE_BIT_ENTITYCULL }
     if cfg.aot_lazy_dfu { mask = mask | MODULE_BIT_PERF_STARTUP }
     mask
 }
@@ -334,22 +408,22 @@ pub fn VesselControlConfig.active_modules_mask(cfg: VesselControlConfig) -> u64 
 /// Projects `cfg` onto the legacy module-level `VesselConfig`.
 ///
 /// When `cfg.enabled` is `false`, all module enables are cleared. `enable_sim`
-/// is always `false` because no `vessel.bcfg` feature toggle controls `perf_sim`.
+/// is always `false` because no `vessel.bcfg` subsystem toggle controls `perf_sim`.
 pub fn VesselControlConfig.to_vessel_config(cfg: VesselControlConfig) -> VesselConfig {
     let c: VesselControlConfig = cfg.normalized()
     let on: bool = c.enabled
     VesselConfig {
         profile: c.profile,
         enable_terrain: on && c.terrain_region_arena,
-        enable_batch: on && c.multi_bucket_batch,
-        enable_hudcache: on && c.hud_fbo_cache,
-        enable_entitycull: on && c.bfs_entity_cull,
-        enable_ferrite: on && (c.aot_state_table || c.aot_quad_dedup),
+        enable_batch: on && c.perf_batch,
+        enable_hudcache: on && c.hud_cache,
+        enable_entitycull: on && c.entity_cull_bfs,
+        enable_ferrite: on && (c.aot_state_matrix || c.aot_quad_dedup || c.aot_shape_dedup),
         enable_startup: on && c.aot_lazy_dfu,
         enable_sim: false,
-        enable_dynamicfps: on && c.dynamic_fps_idle,
-        enable_badopt: on && c.aot_renderer_cache,
-        enable_c2me: on && c.worker_pool_chunks,
+        enable_dynamicfps: on && c.dynamic_fps,
+        enable_badopt: on && (c.aot_renderer_cache || c.badopt),
+        enable_c2me: on && c.c2me_workers,
         hudcache_hz: c.hud_hz,
         c2me_threads: c.worker_threads,
         dynamic_fps_unfocused: c.unfocused_fps,
@@ -365,16 +439,18 @@ pub fn VesselControlConfig.from_vessel_config(v: VesselConfig) -> VesselControlC
     VesselControlConfig {
         profile: c.profile,
         enabled: true,
-        aot_state_table: c.enable_ferrite,
+        aot_state_matrix: c.enable_ferrite,
         aot_quad_dedup: c.enable_ferrite,
+        aot_shape_dedup: c.enable_ferrite,
         aot_lazy_dfu: c.enable_startup,
         aot_renderer_cache: c.enable_badopt,
         terrain_region_arena: c.enable_terrain,
-        bfs_entity_cull: c.enable_entitycull,
-        hud_fbo_cache: c.enable_hudcache,
-        multi_bucket_batch: c.enable_batch,
-        worker_pool_chunks: c.enable_c2me,
-        dynamic_fps_idle: c.enable_dynamicfps,
+        entity_cull_bfs: c.enable_entitycull,
+        perf_batch: c.enable_batch,
+        hud_cache: c.enable_hudcache,
+        dynamic_fps: c.enable_dynamicfps,
+        badopt: c.enable_badopt,
+        c2me_workers: c.enable_c2me,
         worker_threads: c.c2me_threads,
         hud_hz: c.hudcache_hz,
         idle_fps: base.idle_fps,
@@ -389,16 +465,18 @@ pub fn encode_vessel_bcfg_doc(cfg: VesselControlConfig) -> bcfg.BcfgDoc {
     doc.set_header(VESSEL_CONTROL_HEADER)
     doc.set("profile", c.profile.name())
     doc.set_bool("enabled", c.enabled)
-    doc.set_bool("aot_state_table", c.aot_state_table)
+    doc.set_bool("aot_state_matrix", c.aot_state_matrix)
     doc.set_bool("aot_quad_dedup", c.aot_quad_dedup)
+    doc.set_bool("aot_shape_dedup", c.aot_shape_dedup)
     doc.set_bool("aot_lazy_dfu", c.aot_lazy_dfu)
     doc.set_bool("aot_renderer_cache", c.aot_renderer_cache)
     doc.set_bool("terrain_region_arena", c.terrain_region_arena)
-    doc.set_bool("bfs_entity_cull", c.bfs_entity_cull)
-    doc.set_bool("hud_fbo_cache", c.hud_fbo_cache)
-    doc.set_bool("multi_bucket_batch", c.multi_bucket_batch)
-    doc.set_bool("worker_pool_chunks", c.worker_pool_chunks)
-    doc.set_bool("dynamic_fps_idle", c.dynamic_fps_idle)
+    doc.set_bool("entity_cull_bfs", c.entity_cull_bfs)
+    doc.set_bool("perf_batch", c.perf_batch)
+    doc.set_bool("hud_cache", c.hud_cache)
+    doc.set_bool("dynamic_fps", c.dynamic_fps)
+    doc.set_bool("badopt", c.badopt)
+    doc.set_bool("c2me_workers", c.c2me_workers)
     doc.set_i64("worker_threads", c.worker_threads.to_i64())
     doc.set_i64("hud_hz", c.hud_hz.to_i64())
     doc.set_i64("idle_fps", c.idle_fps.to_i64())
@@ -470,7 +548,7 @@ priv fn apply_field(
             fail VesselConfigError.InvalidValue {
                 key: full_key.clone(),
                 value: value.clone(),
-                expected: "balanced|max_fps|low_memory|vanilla_parity|custom",
+                expected: EXPECTED_PROFILES,
             }
         }
         let keep_enabled: bool = cfg.enabled
@@ -482,12 +560,16 @@ priv fn apply_field(
         cfg.enabled = parse_bool_field(full_key, value)?
         return
     }
-    if slice_eq_str(name, "aot_state_table") {
-        cfg.aot_state_table = parse_bool_field(full_key, value)?
+    if slice_eq_str(name, "aot_state_matrix") || slice_eq_str(name, "aot_state_table") {
+        cfg.aot_state_matrix = parse_bool_field(full_key, value)?
         return
     }
     if slice_eq_str(name, "aot_quad_dedup") {
         cfg.aot_quad_dedup = parse_bool_field(full_key, value)?
+        return
+    }
+    if slice_eq_str(name, "aot_shape_dedup") {
+        cfg.aot_shape_dedup = parse_bool_field(full_key, value)?
         return
     }
     if slice_eq_str(name, "aot_lazy_dfu") {
@@ -502,24 +584,28 @@ priv fn apply_field(
         cfg.terrain_region_arena = parse_bool_field(full_key, value)?
         return
     }
-    if slice_eq_str(name, "bfs_entity_cull") {
-        cfg.bfs_entity_cull = parse_bool_field(full_key, value)?
+    if slice_eq_str(name, "entity_cull_bfs") || slice_eq_str(name, "bfs_entity_cull") {
+        cfg.entity_cull_bfs = parse_bool_field(full_key, value)?
         return
     }
-    if slice_eq_str(name, "hud_fbo_cache") {
-        cfg.hud_fbo_cache = parse_bool_field(full_key, value)?
+    if slice_eq_str(name, "perf_batch") || slice_eq_str(name, "multi_bucket_batch") {
+        cfg.perf_batch = parse_bool_field(full_key, value)?
         return
     }
-    if slice_eq_str(name, "multi_bucket_batch") {
-        cfg.multi_bucket_batch = parse_bool_field(full_key, value)?
+    if slice_eq_str(name, "hud_cache") || slice_eq_str(name, "hud_fbo_cache") {
+        cfg.hud_cache = parse_bool_field(full_key, value)?
         return
     }
-    if slice_eq_str(name, "worker_pool_chunks") {
-        cfg.worker_pool_chunks = parse_bool_field(full_key, value)?
+    if slice_eq_str(name, "dynamic_fps") || slice_eq_str(name, "dynamic_fps_idle") {
+        cfg.dynamic_fps = parse_bool_field(full_key, value)?
         return
     }
-    if slice_eq_str(name, "dynamic_fps_idle") {
-        cfg.dynamic_fps_idle = parse_bool_field(full_key, value)?
+    if slice_eq_str(name, "badopt") {
+        cfg.badopt = parse_bool_field(full_key, value)?
+        return
+    }
+    if slice_eq_str(name, "c2me_workers") || slice_eq_str(name, "worker_pool_chunks") {
+        cfg.c2me_workers = parse_bool_field(full_key, value)?
         return
     }
     if slice_eq_str(name, "worker_threads") {
@@ -568,8 +654,11 @@ priv fn apply_field(
 /// Strictly decodes a `VesselControlConfig` from `doc`.
 ///
 /// Resolves `profile` first (defaulting to `Balanced` when omitted) regardless of
-/// entry order, then applies every remaining entry. Fails on unknown keys,
-/// invalid booleans or integers, invalid profile names, or out-of-range values.
+/// entry order, then applies every remaining entry. Accepts the 12 canonical
+/// subsystem toggle keys (plus backwards-compatible aliases `aot_state_table`,
+/// `bfs_entity_cull`, `multi_bucket_batch`, `hud_fbo_cache`, `dynamic_fps_idle`,
+/// and `worker_pool_chunks`). Fails on unknown keys, invalid booleans or integers,
+/// invalid profile names, or out-of-range values.
 pub fn decode_vessel_bcfg_doc(doc: bcfg.BcfgDoc) -> VesselControlConfig fails { VesselConfigError } {
     let prof: VesselProfile = match doc.get("profile") {
         .Some(raw) => {
@@ -577,7 +666,7 @@ pub fn decode_vessel_bcfg_doc(doc: bcfg.BcfgDoc) -> VesselControlConfig fails { 
                 fail VesselConfigError.InvalidValue {
                     key: "profile",
                     value: raw.clone(),
-                    expected: "balanced|max_fps|low_memory|vanilla_parity|custom",
+                    expected: EXPECTED_PROFILES,
                 }
             }
             p

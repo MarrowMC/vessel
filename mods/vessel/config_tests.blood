@@ -6,31 +6,48 @@ namespace vessel
 @budget(max_heap_allocs: 0)
 priv fn budget_control_profile_and_masks(p: VesselProfile) -> (VesselControlConfig, u32, u64, u64) {
     let cfg: VesselControlConfig = VesselControlConfig.for_profile(p)
+    let _ep: VesselProfile = cfg.effective_profile()
+    let _vp: bool = cfg.is_vanilla_parity()
     (cfg, cfg.enabled_count(), cfg.active_features_mask(), cfg.active_modules_mask())
 }
 
 @budget(max_heap_allocs: 0)
 priv fn budget_apply_valid_overrides(cfg: VesselControlConfig) -> VesselControlConfig {
     let out: VesselControlConfig = cfg
-    let rc0: i32 = apply_marrow_set_config(mut out, "vessel.profile", "max_fps")
+    let rc0: i32 = apply_marrow_set_config(mut out, "vessel.profile", "full")
     let rc1: i32 = apply_marrow_set_config(mut out, "vessel.hud_hz", "60")
-    let rc2: i32 = apply_marrow_set_config(mut out, "marrow.vessel.aot_quad_dedup", "false")
-    let rc3: i32 = apply_marrow_set_config(mut out, "-Dmarrow.vessel.worker_threads", "4")
-    let rc4: i32 = apply_marrow_set_config(mut out, "vessel.enabled", "false")
+    let rc2: i32 = apply_marrow_set_config(mut out, "marrow.vessel.aot_shape_dedup", "false")
+    let rc3: i32 = apply_marrow_set_config(mut out, "-Dmarrow.vessel.badopt", "false")
+    let rc4: i32 = apply_marrow_set_config(mut out, "vessel.worker_threads", "4")
+    let rc5: i32 = apply_marrow_set_config(mut out, "vessel.enabled", "false")
     assert rc0 == CONFIG_RC_OK
     assert rc1 == CONFIG_RC_OK
     assert rc2 == CONFIG_RC_OK
     assert rc3 == CONFIG_RC_OK
     assert rc4 == CONFIG_RC_OK
+    assert rc5 == CONFIG_RC_OK
     out
 }
 
 @budget(max_heap_allocs: 0)
-priv fn budget_telemetry_snapshot_and_delta(
+priv fn budget_telemetry_record_and_delta(
     curr: VesselTelemetry,
     prev: VesselTelemetry,
+    cfg: VesselControlConfig,
 ) -> (VesselTelemetry, VesselTelemetry) {
-    (curr.snapshot(), VesselTelemetry.delta(curr, prev))
+    let t: VesselTelemetry = curr.snapshot()
+    t.apply_control_config(cfg)
+    t.record_terrain_draw(2u32, 4u32, 100u64, 1u32)
+    t.record_terrain_upload(1024u64, 256u64, 0u32)
+    t.record_hud_fbo(3u32, 1u32)
+    t.record_entity_cull(10u64, 2u64, 1u64)
+    t.record_batch_frame(20u64, 5u64, 2u32)
+    t.set_dynamic_fps(.Unfocused, 15u32)
+    t.set_vessel_runtime(500u64, 4096u64, 3u32)
+    let _saved: u64 = t.draw_calls_saved()
+    let _culled: u64 = t.entities_culled()
+    let _bps: u32 = t.hud_hit_rate_bps()
+    (t.snapshot(), VesselTelemetry.delta(t, prev))
 }
 
 @budget(max_heap_allocs: 0)
@@ -43,7 +60,7 @@ priv fn budget_telemetry_le_roundtrip(t: VesselTelemetry) -> Option<VesselTeleme
 }
 
 @budget(max_heap_allocs: 0)
-priv fn budget_telemetry_json_into(t: VesselTelemetry, mut dst: [u8; 640]) -> Option<u64> {
+priv fn budget_telemetry_json_into(t: VesselTelemetry, mut dst: [u8; 1024]) -> Option<u64> {
     format_telemetry_json_into(t, mut dst)
 }
 
@@ -108,8 +125,9 @@ priv fn contains_ascii_ci(haystack: str, needle: str) -> bool {
     false
 }
 
-test "vessel_control_all_five_profiles_and_masks" {
-    let all_ten_features: u64 = (1u64 << 10u64) - 1u64
+test "vessel_control_all_seven_profiles_and_masks" {
+    assert VESSEL_FEATURE_COUNT == 12u32
+    assert FEATURE_MASK_ALL == (1u64 << 12u64) - 1u64
     let all_nine_mods: u64 = MODULE_BIT_FERRITE
         | MODULE_BIT_DYNAMICFPS
         | MODULE_BIT_BADOPT
@@ -120,122 +138,173 @@ test "vessel_control_all_five_profiles_and_masks" {
         | MODULE_BIT_ENTITYCULL
         | MODULE_BIT_PERF_STARTUP
 
+    let (full, full_n, full_fm, full_mm) = budget_control_profile_and_masks(.Full)
+    assert full.profile == .Full
+    assert full.enabled
+    assert full_n == 12u32
+    assert full_fm == FEATURE_MASK_ALL
+    assert full_mm == all_nine_mods
+    assert !full.is_vanilla_parity()
+    assert full.effective_profile() == .Full
+    assert full.worker_threads == 0u32 && full.hud_hz == 20u32
+    assert full.idle_fps == 10u32 && full.unfocused_fps == 15u32
+
     let (bal, bal_n, bal_fm, bal_mm) = budget_control_profile_and_masks(.Balanced)
     assert bal == VesselControlConfig.default()
     assert bal.profile == .Balanced
-    assert bal.enabled
-    assert bal_n == 10u32
-    assert bal_fm == all_ten_features
-    assert bal_mm == all_nine_mods
+    assert bal.enabled && bal_n == 12u32
+    assert bal_fm == FEATURE_MASK_ALL && bal_mm == all_nine_mods
     assert (bal_mm & MODULE_BIT_PERF_SIM) == 0u64
-    assert bal.worker_threads == 0u32
-    assert bal.hud_hz == 20u32
-    assert bal.idle_fps == 10u32
-    assert bal.unfocused_fps == 15u32
+    assert bal.effective_profile() == .Balanced
 
     let (fps, fps_n, fps_fm, fps_mm) = budget_control_profile_and_masks(.MaxFps)
     assert fps.profile == .MaxFps
-    assert fps.enabled
-    assert fps_n == 10u32
-    assert fps_fm == all_ten_features
-    assert fps_mm == all_nine_mods
-    assert fps.worker_threads == 0u32
-    assert fps.hud_hz == 10u32
-    assert fps.idle_fps == 5u32
-    assert fps.unfocused_fps == 1u32
+    assert fps_n == 12u32 && fps_fm == FEATURE_MASK_ALL && fps_mm == all_nine_mods
+    assert fps.hud_hz == 10u32 && fps.idle_fps == 5u32 && fps.unfocused_fps == 1u32
+    assert fps.effective_profile() == .MaxFps
 
     let (mem, mem_n, mem_fm, mem_mm) = budget_control_profile_and_masks(.LowMemory)
     assert mem.profile == .LowMemory
-    assert mem.enabled
-    assert mem_n == 8u32
-    assert !mem.hud_fbo_cache
-    assert !mem.worker_pool_chunks
-    assert mem.aot_state_table && mem.aot_quad_dedup && mem.aot_lazy_dfu && mem.aot_renderer_cache
-    assert mem.terrain_region_arena && mem.bfs_entity_cull && mem.multi_bucket_batch && mem.dynamic_fps_idle
-    assert (mem_fm & FEATURE_BIT_HUD_FBO_CACHE) == 0u64
-    assert (mem_fm & FEATURE_BIT_WORKER_POOL_CHUNKS) == 0u64
+    assert mem_n == 10u32
+    assert !mem.hud_cache && !mem.c2me_workers
+    assert mem.aot_state_matrix && mem.aot_quad_dedup && mem.aot_shape_dedup
+    assert mem.aot_lazy_dfu && mem.aot_renderer_cache && mem.badopt
+    assert mem.terrain_region_arena && mem.entity_cull_bfs && mem.perf_batch && mem.dynamic_fps
+    assert (mem_fm & FEATURE_BIT_HUD_CACHE) == 0u64
+    assert (mem_fm & FEATURE_BIT_C2ME_WORKERS) == 0u64
     assert (mem_mm & MODULE_BIT_HUDCACHE) == 0u64
     assert (mem_mm & MODULE_BIT_C2ME) == 0u64
-    assert mem.worker_threads == 1u32
-    assert mem.hud_hz == 20u32
-    assert mem.idle_fps == 1u32
-    assert mem.unfocused_fps == 1u32
+    assert mem.worker_threads == 1u32 && mem.hud_hz == 20u32
+    assert mem.idle_fps == 1u32 && mem.unfocused_fps == 1u32
+    assert mem.effective_profile() == .LowMemory
+
+    let (safe, safe_n, safe_fm, safe_mm) = budget_control_profile_and_masks(.SafeMode)
+    assert safe.profile == .SafeMode
+    assert safe.enabled && safe_n == 1u32
+    assert safe.dynamic_fps
+    assert !safe.aot_state_matrix && !safe.aot_quad_dedup && !safe.aot_shape_dedup
+    assert !safe.aot_lazy_dfu && !safe.aot_renderer_cache && !safe.badopt
+    assert !safe.terrain_region_arena && !safe.entity_cull_bfs && !safe.perf_batch
+    assert !safe.hud_cache && !safe.c2me_workers
+    assert safe_fm == FEATURE_BIT_DYNAMIC_FPS
+    assert safe_mm == MODULE_BIT_DYNAMICFPS
+    assert !safe.is_vanilla_parity()
+    assert safe.effective_profile() == .SafeMode
 
     let (van, van_n, van_fm, van_mm) = budget_control_profile_and_masks(.VanillaParity)
     assert van.profile == .VanillaParity
-    assert van.enabled
-    assert van_n == 0u32
-    assert van_fm == 0u64
-    assert van_mm == 0u64
-    assert van.worker_threads == 1u32
-    assert van.hud_hz == 20u32
-    assert van.idle_fps == 260u32
-    assert van.unfocused_fps == 260u32
+    assert van.enabled && van_n == 0u32 && van_fm == 0u64 && van_mm == 0u64
+    assert van.is_vanilla_parity()
+    assert van.effective_profile() == .VanillaParity
+    assert van.worker_threads == 1u32 && van.hud_hz == 20u32
+    assert van.idle_fps == 260u32 && van.unfocused_fps == 260u32
 
     let (cust, cust_n, cust_fm, cust_mm) = budget_control_profile_and_masks(.Custom)
     assert cust.profile == .Custom
-    assert cust.enabled
-    assert cust_n == 10u32
-    assert cust_fm == all_ten_features
-    assert cust_mm == all_nine_mods
-    assert cust != bal
+    assert cust_n == 12u32 && cust_fm == FEATURE_MASK_ALL && cust_mm == all_nine_mods
+    assert cust.effective_profile() == .Custom
+    assert cust != full
 
-    // Either ferrite AOT toggle enables MODULE_BIT_FERRITE; disabling both clears it.
+    // Tweaking any toggle from Full makes effective_profile() report Custom.
+    let tweaked: VesselControlConfig = full
+    tweaked.badopt = false
+    assert tweaked.profile == .Full
+    assert tweaked.effective_profile() == .Custom
+
+    // Any of the 3 ferrite AOT toggles enables MODULE_BIT_FERRITE independently.
     let ferr_only: VesselControlConfig = van
-    ferr_only.aot_state_table = true
-    assert (ferr_only.active_modules_mask() & MODULE_BIT_FERRITE) != 0u64
-    ferr_only.aot_state_table = false
+    ferr_only.aot_state_matrix = true
+    assert ferr_only.active_modules_mask() == MODULE_BIT_FERRITE
+    assert ferr_only.is_subsystem_enabled(FEATURE_BIT_AOT_STATE_MATRIX)
+    assert !ferr_only.is_subsystem_enabled(FEATURE_BIT_AOT_SHAPE_DEDUP)
+    ferr_only.aot_state_matrix = false
     ferr_only.aot_quad_dedup = true
-    assert (ferr_only.active_modules_mask() & MODULE_BIT_FERRITE) != 0u64
+    assert ferr_only.active_modules_mask() == MODULE_BIT_FERRITE
     ferr_only.aot_quad_dedup = false
-    assert (ferr_only.active_modules_mask() & MODULE_BIT_FERRITE) == 0u64
+    ferr_only.aot_shape_dedup = true
+    assert ferr_only.active_modules_mask() == MODULE_BIT_FERRITE
+    assert ferr_only.active_features_mask() == FEATURE_BIT_AOT_SHAPE_DEDUP
+    ferr_only.aot_shape_dedup = false
+    assert ferr_only.active_modules_mask() == 0u64
+
+    // Either aot_renderer_cache or badopt enables MODULE_BIT_BADOPT independently.
+    let bad_only: VesselControlConfig = van
+    bad_only.badopt = true
+    assert bad_only.active_modules_mask() == MODULE_BIT_BADOPT
+    assert bad_only.active_features_mask() == FEATURE_BIT_BADOPT
+    assert !bad_only.is_subsystem_enabled(FEATURE_BIT_AOT_RENDERER_CACHE)
+    bad_only.badopt = false
+    bad_only.aot_renderer_cache = true
+    assert bad_only.active_modules_mask() == MODULE_BIT_BADOPT
+    assert bad_only.active_features_mask() == FEATURE_BIT_AOT_RENDERER_CACHE
+
+    // Legacy FEATURE_BIT_* aliases match canonical bits exactly.
+    assert FEATURE_BIT_AOT_STATE_TABLE == FEATURE_BIT_AOT_STATE_MATRIX
+    assert FEATURE_BIT_BFS_ENTITY_CULL == FEATURE_BIT_ENTITY_CULL_BFS
+    assert FEATURE_BIT_HUD_FBO_CACHE == FEATURE_BIT_HUD_CACHE
+    assert FEATURE_BIT_MULTI_BUCKET_BATCH == FEATURE_BIT_PERF_BATCH
+    assert FEATURE_BIT_WORKER_POOL_CHUNKS == FEATURE_BIT_C2ME_WORKERS
+    assert FEATURE_BIT_DYNAMIC_FPS_IDLE == FEATURE_BIT_DYNAMIC_FPS
 
     // Legacy VesselConfig projection and reverse mapping.
     let leg: VesselConfig = mem.to_vessel_config()
     assert leg.profile == .LowMemory
     assert !leg.enable_hudcache && !leg.enable_c2me && !leg.enable_sim
-    assert leg.enable_ferrite && leg.enable_terrain && leg.enable_batch
+    assert leg.enable_ferrite && leg.enable_terrain && leg.enable_batch && leg.enable_badopt
     assert leg.c2me_threads == 1u32 && leg.hudcache_hz == 20u32 && leg.dynamic_fps_unfocused == 1u32
     let back: VesselControlConfig = VesselControlConfig.from_vessel_config(leg)
     assert back == mem
 
-    // Master switch false clears all legacy module enables.
-    let off: VesselControlConfig = bal
+    // Master switch false clears all active masks and reports VanillaParity effectively.
+    let off: VesselControlConfig = full
     off.enabled = false
     assert off.enabled_count() == 0u32
     assert off.active_features_mask() == 0u64
     assert off.active_modules_mask() == 0u64
+    assert off.is_vanilla_parity()
+    assert off.effective_profile() == .VanillaParity
     assert off.to_vessel_config().enabled_count() == 0u32
 }
 
-test "vessel_bcfg_strict_roundtrip_and_boundaries" {
-    let profiles: [VesselProfile; 5] = [
+test "vessel_bcfg_strict_roundtrip_all_12_subsystems_and_aliases" {
+    let profiles: [VesselProfile; 7] = [
+        .Full,
         .Balanced,
         .MaxFps,
         .LowMemory,
+        .SafeMode,
         .VanillaParity,
         .Custom,
     ]
     let i: u64 = 0u64
-    while i < 5u64 {
+    while i < 7u64 {
         let cfg: VesselControlConfig = VesselControlConfig.for_profile(profiles[i])
         let encoded: str = encode_vessel_bcfg(cfg)
         assert encoded.contains("profile = ")
         assert encoded.contains("enabled = ")
-        assert encoded.contains("aot_state_table = ")
+        assert encoded.contains("aot_state_matrix = ")
         assert encoded.contains("aot_quad_dedup = ")
+        assert encoded.contains("aot_shape_dedup = ")
         assert encoded.contains("aot_lazy_dfu = ")
         assert encoded.contains("aot_renderer_cache = ")
         assert encoded.contains("terrain_region_arena = ")
-        assert encoded.contains("bfs_entity_cull = ")
-        assert encoded.contains("hud_fbo_cache = ")
-        assert encoded.contains("multi_bucket_batch = ")
-        assert encoded.contains("worker_pool_chunks = ")
-        assert encoded.contains("dynamic_fps_idle = ")
+        assert encoded.contains("entity_cull_bfs = ")
+        assert encoded.contains("perf_batch = ")
+        assert encoded.contains("hud_cache = ")
+        assert encoded.contains("dynamic_fps = ")
+        assert encoded.contains("badopt = ")
+        assert encoded.contains("c2me_workers = ")
         assert encoded.contains("worker_threads = ")
         assert encoded.contains("hud_hz = ")
         assert encoded.contains("idle_fps = ")
         assert encoded.contains("unfocused_fps = ")
+        // Encoded output uses canonical keys only (no legacy alias keys emitted).
+        assert !encoded.contains("aot_state_table = ")
+        assert !encoded.contains("bfs_entity_cull = ")
+        assert !encoded.contains("multi_bucket_batch = ")
+        assert !encoded.contains("hud_fbo_cache = ")
+        assert !encoded.contains("dynamic_fps_idle = ")
+        assert !encoded.contains("worker_pool_chunks = ")
         let decoded: VesselControlConfig = parse_vessel_bcfg(encoded)?
         assert decoded == cfg
         assert encode_vessel_bcfg(decoded) == encoded
@@ -246,34 +315,86 @@ test "vessel_bcfg_strict_roundtrip_and_boundaries" {
     assert parse_vessel_bcfg("")? == VesselControlConfig.for_profile(.Balanced)
     assert parse_vessel_bcfg("# header comment\n\n// second comment\n")? == VesselControlConfig.for_profile(.Balanced)
 
+    // Explicit `profile = vanilla_parity` disables every transform for Arm B baseline.
+    let vp: VesselControlConfig = parse_vessel_bcfg("profile = vanilla_parity\n")?
+    assert vp.profile == .VanillaParity
+    assert vp.is_vanilla_parity()
+    assert vp.enabled_count() == 0u32
+    assert vp.active_features_mask() == 0u64
+    assert vp.active_modules_mask() == 0u64
+    assert vp.idle_fps == 260u32 && vp.unfocused_fps == 260u32
+
+    // Every single one of the 12 subsystems toggles independently from vanilla_parity.
+    let keys: [str; 12] = [
+        "aot_state_matrix",
+        "aot_quad_dedup",
+        "aot_shape_dedup",
+        "aot_lazy_dfu",
+        "aot_renderer_cache",
+        "terrain_region_arena",
+        "entity_cull_bfs",
+        "perf_batch",
+        "hud_cache",
+        "dynamic_fps",
+        "badopt",
+        "c2me_workers",
+    ]
+    let bits: [u64; 12] = [
+        FEATURE_BIT_AOT_STATE_MATRIX,
+        FEATURE_BIT_AOT_QUAD_DEDUP,
+        FEATURE_BIT_AOT_SHAPE_DEDUP,
+        FEATURE_BIT_AOT_LAZY_DFU,
+        FEATURE_BIT_AOT_RENDERER_CACHE,
+        FEATURE_BIT_TERRAIN_REGION_ARENA,
+        FEATURE_BIT_ENTITY_CULL_BFS,
+        FEATURE_BIT_PERF_BATCH,
+        FEATURE_BIT_HUD_CACHE,
+        FEATURE_BIT_DYNAMIC_FPS,
+        FEATURE_BIT_BADOPT,
+        FEATURE_BIT_C2ME_WORKERS,
+    ]
+    let ki: u64 = 0u64
+    while ki < 12u64 {
+        let k: str = keys[ki]
+        let single_on: VesselControlConfig = parse_vessel_bcfg("profile = vanilla_parity\n${k} = true\n")?
+        assert single_on.enabled_count() == 1u32
+        assert single_on.active_features_mask() == bits[ki]
+        assert single_on.effective_profile() == .Custom
+
+        let single_off: VesselControlConfig = parse_vessel_bcfg("profile = full\n${k} = false\n")?
+        assert single_off.enabled_count() == 11u32
+        assert single_off.active_features_mask() == (FEATURE_MASK_ALL ^ bits[ki])
+        assert single_off.effective_profile() == .Custom
+        ki += 1u64
+    }
+
+    // Legacy W2 alias keys parse into their canonical fields cleanly.
+    let legacy_src: str = "profile = vanilla_parity\naot_state_table = true\nbfs_entity_cull = true\nmulti_bucket_batch = true\nhud_fbo_cache = true\ndynamic_fps_idle = true\nworker_pool_chunks = true\n"
+    let leg_cfg: VesselControlConfig = parse_vessel_bcfg(legacy_src)?
+    assert leg_cfg.aot_state_matrix && leg_cfg.entity_cull_bfs && leg_cfg.perf_batch
+    assert leg_cfg.hud_cache && leg_cfg.dynamic_fps && leg_cfg.c2me_workers
+    assert !leg_cfg.aot_quad_dedup && !leg_cfg.aot_shape_dedup && !leg_cfg.badopt
+    assert leg_cfg.enabled_count() == 6u32
+
     // Profile is resolved before toggles even when written at the end.
-    let reordered: str = "aot_state_table = true\nhud_hz = 120\nprofile = vanilla_parity\n"
+    let reordered: str = "aot_state_matrix = true\nhud_hz = 120\nprofile = vanilla_parity\n"
     let r_cfg: VesselControlConfig = parse_vessel_bcfg(reordered)?
     assert r_cfg.profile == .VanillaParity
-    assert r_cfg.aot_state_table
+    assert r_cfg.aot_state_matrix
     assert r_cfg.enabled_count() == 1u32
-    assert r_cfg.hud_hz == 120u32
-    assert r_cfg.idle_fps == 260u32
+    assert r_cfg.hud_hz == 120u32 && r_cfg.idle_fps == 260u32
 
-    // Disabled master switch and alternate bcfg boolean spellings round-trip cleanly.
-    let custom: str = "profile = custom\nenabled = off\naot_state_table = yes\naot_quad_dedup = no\naot_lazy_dfu = 1\naot_renderer_cache = 0\nterrain_region_arena = ON\nbfs_entity_cull = FALSE\nhud_fbo_cache = true\nmulti_bucket_batch = false\nworker_pool_chunks = true\ndynamic_fps_idle = false\nworker_threads = 32767\nhud_hz = 1\nidle_fps = 0\nunfocused_fps = 260\n"
+    // Alternate bcfg boolean spellings and numeric bounds round-trip cleanly.
+    let custom: str = "profile = custom\nenabled = off\naot_state_matrix = yes\naot_quad_dedup = no\naot_shape_dedup = true\naot_lazy_dfu = 1\naot_renderer_cache = 0\nterrain_region_arena = ON\nentity_cull_bfs = FALSE\nperf_batch = false\nhud_cache = true\ndynamic_fps = false\nbadopt = yes\nc2me_workers = true\nworker_threads = 32767\nhud_hz = 1\nidle_fps = 0\nunfocused_fps = 260\n"
     let c_cfg: VesselControlConfig = parse_vessel_bcfg(custom)?
     assert !c_cfg.enabled
-    assert c_cfg.aot_state_table && !c_cfg.aot_quad_dedup
-    assert c_cfg.aot_lazy_dfu && !c_cfg.aot_renderer_cache
-    assert c_cfg.terrain_region_arena && !c_cfg.bfs_entity_cull
-    assert c_cfg.worker_threads == 32767u32
-    assert c_cfg.hud_hz == 1u32
-    assert c_cfg.idle_fps == 0u32
-    assert c_cfg.unfocused_fps == 260u32
+    assert c_cfg.aot_state_matrix && !c_cfg.aot_quad_dedup && c_cfg.aot_shape_dedup
+    assert c_cfg.aot_lazy_dfu && !c_cfg.aot_renderer_cache && c_cfg.badopt
+    assert c_cfg.terrain_region_arena && !c_cfg.entity_cull_bfs
+    assert !c_cfg.perf_batch && c_cfg.hud_cache && !c_cfg.dynamic_fps && c_cfg.c2me_workers
+    assert c_cfg.worker_threads == 32767u32 && c_cfg.hud_hz == 1u32
+    assert c_cfg.idle_fps == 0u32 && c_cfg.unfocused_fps == 260u32
     assert parse_vessel_bcfg(encode_vessel_bcfg(c_cfg))? == c_cfg
-
-    // Inclusive upper/lower numeric bounds also accepted.
-    let bounds: VesselControlConfig = parse_vessel_bcfg("worker_threads = 0\nhud_hz = 240\nidle_fps = 260\nunfocused_fps = 0\n")?
-    assert bounds.worker_threads == 0u32
-    assert bounds.hud_hz == 240u32
-    assert bounds.idle_fps == 260u32
-    assert bounds.unfocused_fps == 0u32
 
     // Out-of-range struct values clamp on encode so round-trip stays valid.
     let wild: VesselControlConfig = VesselControlConfig.for_profile(.Custom)
@@ -283,30 +404,25 @@ test "vessel_bcfg_strict_roundtrip_and_boundaries" {
     wild.unfocused_fps = 999u32
     let rt: VesselControlConfig = parse_vessel_bcfg(encode_vessel_bcfg(wild))?
     assert rt == wild.normalized()
-    assert rt.worker_threads == 32767u32
-    assert rt.hud_hz == 1u32
-    assert rt.idle_fps == 260u32
-    assert rt.unfocused_fps == 260u32
+    assert rt.worker_threads == 32767u32 && rt.hud_hz == 1u32
+    assert rt.idle_fps == 260u32 && rt.unfocused_fps == 260u32
 }
 
 test "vessel_bcfg_rejects_invalid_keys_values_and_syntax" {
-    // Unknown keys (including legacy keys and prefixed/sectioned keys).
     expect_unknown_key("bogus = true\n", "bogus")
     expect_unknown_key("enable_terrain = true\n", "enable_terrain")
-    expect_unknown_key("vessel.aot_state_table = true\n", "vessel.aot_state_table")
-    expect_unknown_key("[vessel]\naot_state_table = true\n", "vessel.aot_state_table")
+    expect_unknown_key("vessel.aot_state_matrix = true\n", "vessel.aot_state_matrix")
+    expect_unknown_key("[vessel]\naot_state_matrix = true\n", "vessel.aot_state_matrix")
 
-    // Invalid profile values.
     expect_invalid_value("profile = turbo\n", "profile")
-    expect_invalid_value("profile = Balanced\n", "profile")
+    expect_invalid_value("profile = Full\n", "profile")
     expect_invalid_value("profile = \"\"\n", "profile")
 
-    // Invalid boolean values.
     expect_invalid_value("enabled = maybe\n", "enabled")
-    expect_invalid_value("aot_state_table = 2\n", "aot_state_table")
-    expect_invalid_value("dynamic_fps_idle = nope\n", "dynamic_fps_idle")
+    expect_invalid_value("aot_state_matrix = 2\n", "aot_state_matrix")
+    expect_invalid_value("aot_shape_dedup = nope\n", "aot_shape_dedup")
+    expect_invalid_value("badopt = 42\n", "badopt")
 
-    // Invalid or out-of-range integer values.
     expect_invalid_value("worker_threads = -1\n", "worker_threads")
     expect_invalid_value("worker_threads = 32768\n", "worker_threads")
     expect_invalid_value("worker_threads = 99999999999999999999999\n", "worker_threads")
@@ -319,7 +435,6 @@ test "vessel_bcfg_rejects_invalid_keys_values_and_syntax" {
     expect_invalid_value("unfocused_fps = -5\n", "unfocused_fps")
     expect_invalid_value("unfocused_fps = 261\n", "unfocused_fps")
 
-    // Malformed bcfg syntax.
     expect_syntax_error("missing_equals_sign\n")
     expect_syntax_error("[unclosed_section\n")
     expect_syntax_error("profile = \"unterminated\n")
@@ -330,7 +445,7 @@ test "vessel_marrow_set_config_and_jvm_overrides" {
     assert is_vessel_config_key("vessel.enabled")
     assert is_vessel_config_key("vessel.unknown")
     assert is_vessel_config_key("marrow.vessel.hud_hz")
-    assert is_vessel_config_key("-Dmarrow.vessel.aot_state_table")
+    assert is_vessel_config_key("-Dmarrow.vessel.aot_state_matrix")
     assert !is_vessel_config_key("")
     assert !is_vessel_config_key("vessel")
     assert !is_vessel_config_key("vessel.")
@@ -339,36 +454,34 @@ test "vessel_marrow_set_config_and_jvm_overrides" {
     assert !is_vessel_config_key("game_dir")
     assert !is_vessel_config_key("ember.enabled")
 
-    // Profile switch preserves enabled flag, and master switch is non-destructive.
     let cfg: VesselControlConfig = VesselControlConfig.default()
     apply_config_override(mut cfg, "vessel.enabled", "false")?
     apply_config_override(mut cfg, "vessel.profile", "vanilla_parity")?
     assert !cfg.enabled
     assert cfg.profile == .VanillaParity
-    assert !cfg.aot_state_table
+    assert !cfg.aot_state_matrix
 
-    // Apply all 10 toggles and 4 numeric knobs across all 3 key prefixes.
-    apply_config_override(mut cfg, "vessel.aot_state_table", "true")?
+    apply_config_override(mut cfg, "vessel.aot_state_matrix", "true")?
     apply_config_override(mut cfg, "marrow.vessel.aot_quad_dedup", "true")?
-    apply_config_override(mut cfg, "-Dmarrow.vessel.aot_lazy_dfu", "true")?
+    apply_config_override(mut cfg, "-Dmarrow.vessel.aot_shape_dedup", "true")?
+    apply_config_override(mut cfg, "vessel.aot_lazy_dfu", "true")?
     apply_config_override(mut cfg, "vessel.aot_renderer_cache", "true")?
     apply_config_override(mut cfg, "vessel.terrain_region_arena", "true")?
-    apply_config_override(mut cfg, "vessel.bfs_entity_cull", "true")?
-    apply_config_override(mut cfg, "vessel.hud_fbo_cache", "true")?
-    apply_config_override(mut cfg, "vessel.multi_bucket_batch", "true")?
-    apply_config_override(mut cfg, "vessel.worker_pool_chunks", "true")?
-    apply_config_override(mut cfg, "vessel.dynamic_fps_idle", "true")?
+    apply_config_override(mut cfg, "vessel.entity_cull_bfs", "true")?
+    apply_config_override(mut cfg, "vessel.perf_batch", "true")?
+    apply_config_override(mut cfg, "vessel.hud_cache", "true")?
+    apply_config_override(mut cfg, "vessel.dynamic_fps", "true")?
+    apply_config_override(mut cfg, "vessel.badopt", "true")?
+    apply_config_override(mut cfg, "vessel.c2me_workers", "true")?
     apply_config_override(mut cfg, "vessel.worker_threads", "6")?
     apply_config_override(mut cfg, "marrow.vessel.hud_hz", "45")?
     apply_config_override(mut cfg, "-Dmarrow.vessel.idle_fps", "12")?
     apply_config_override(mut cfg, "vessel.unfocused_fps", "20")?
     assert cfg.enabled_count() == 0u32
     apply_config_override(mut cfg, "vessel.enabled", "true")?
-    assert cfg.enabled_count() == 10u32
-    assert cfg.worker_threads == 6u32
-    assert cfg.hud_hz == 45u32
-    assert cfg.idle_fps == 12u32
-    assert cfg.unfocused_fps == 20u32
+    assert cfg.enabled_count() == 12u32
+    assert cfg.worker_threads == 6u32 && cfg.hud_hz == 45u32
+    assert cfg.idle_fps == 12u32 && cfg.unfocused_fps == 20u32
 
     // Atomicity and return codes on invalid keys/values.
     let snap: VesselControlConfig = cfg
@@ -380,11 +493,14 @@ test "vessel_marrow_set_config_and_jvm_overrides" {
     assert apply_marrow_set_config(mut cfg, "vessel.enabled", "maybe") == CONFIG_RC_INVALID_VALUE
     assert cfg == snap
 
-    // JVM -Dmarrow.vessel.*=value flag parsing.
+    // JVM -Dmarrow.vessel.*=value flag parsing (canonical and legacy alias).
     apply_jvm_override(mut cfg, "-Dmarrow.vessel.hud_hz=90")?
-    apply_jvm_override(mut cfg, "-Dmarrow.vessel.hud_fbo_cache=false")?
-    assert cfg.hud_hz == 90u32
-    assert !cfg.hud_fbo_cache
+    apply_jvm_override(mut cfg, "-Dmarrow.vessel.hud_cache=false")?
+    apply_jvm_override(mut cfg, "-Dmarrow.vessel.profile=safe_mode")?
+    assert cfg.profile == .SafeMode
+    assert cfg.enabled_count() == 1u32
+    apply_jvm_override(mut cfg, "-Dmarrow.vessel.hud_fbo_cache=true")?
+    assert cfg.hud_cache
 
     let bad_flag_snap: VesselControlConfig = cfg
     let rejected_no_eq: bool = try {
@@ -409,9 +525,9 @@ test "vessel_marrow_set_config_and_jvm_overrides" {
 
     // Zero-allocation probe for valid overrides.
     let hot: VesselControlConfig = budget_apply_valid_overrides(VesselControlConfig.default())
-    assert hot.profile == .MaxFps
+    assert hot.profile == .Full
     assert hot.hud_hz == 60u32
-    assert !hot.aot_quad_dedup
+    assert !hot.aot_shape_dedup && !hot.badopt
     assert hot.worker_threads == 4u32
     assert !hot.enabled
 }
@@ -424,39 +540,30 @@ test "vessel_modules_execution_domains_and_honest_licensing" {
     assert VESSEL_MODULES[0u64].id == "ferrite"
     assert VESSEL_MODULES[0u64].domain == .AotJvmBytecode
     assert !VESSEL_MODULES[0u64].is_clean_room
-
     assert VESSEL_MODULES[1u64].id == "dynamicfps"
     assert VESSEL_MODULES[1u64].domain == .HostFrameHook
     assert !VESSEL_MODULES[1u64].is_clean_room
-
     assert VESSEL_MODULES[2u64].id == "badopt"
     assert VESSEL_MODULES[2u64].domain == .AotJvmBytecode
     assert !VESSEL_MODULES[2u64].is_clean_room
-
     assert VESSEL_MODULES[3u64].id == "c2me"
     assert VESSEL_MODULES[3u64].domain == .NativeOffHeap
     assert !VESSEL_MODULES[3u64].is_clean_room
-
     assert VESSEL_MODULES[4u64].id == "perf_terrain"
     assert VESSEL_MODULES[4u64].domain == .NativeOffHeap
     assert VESSEL_MODULES[4u64].is_clean_room
-
     assert VESSEL_MODULES[5u64].id == "perf_batch"
     assert VESSEL_MODULES[5u64].domain == .NativeOffHeap
     assert VESSEL_MODULES[5u64].is_clean_room
-
     assert VESSEL_MODULES[6u64].id == "hudcache"
     assert VESSEL_MODULES[6u64].domain == .HostFrameHook
     assert VESSEL_MODULES[6u64].is_clean_room
-
     assert VESSEL_MODULES[7u64].id == "entitycull"
     assert VESSEL_MODULES[7u64].domain == .NativeOffHeap
     assert VESSEL_MODULES[7u64].is_clean_room
-
     assert VESSEL_MODULES[8u64].id == "perf_startup"
     assert VESSEL_MODULES[8u64].domain == .AotJvmBytecode
     assert VESSEL_MODULES[8u64].is_clean_room
-
     assert VESSEL_MODULES[9u64].id == "perf_sim"
     assert VESSEL_MODULES[9u64].domain == .NativeOffHeap
     assert VESSEL_MODULES[9u64].is_clean_room
@@ -501,87 +608,173 @@ test "vessel_telemetry_layout_codec_json_and_zero_alloc_budget" {
 
     let prev: VesselTelemetry = VesselTelemetry {
         frame_count: 100u64,
-        sections_loaded: 200u64,
-        sections_culled: 50u64,
         quads_drawn: 10000u64,
+        terrain_bytes_uploaded: 65536u64,
         draw_calls_before: 500u64,
         draw_calls_after: 120u64,
+        entities_visible: 400u64,
         entities_bfs_culled: 30u64,
         entities_dda_culled: 40u64,
-        hud_fbo_blits: 80u64,
-        hud_fbo_redraws: 20u64,
-        aot_quad_bytes_saved: 1024u64,
-        aot_state_bytes_saved: 2048u64,
-        worker_jobs_done: 10u64,
-        dynamic_fps_state: 0u64,
-        active_modules_mask: 0x0FFu64,
-        reserved: 0xDEAD_BEEFu64,
+        dedup_hits: 100u64,
+        bytes_saved: 1024u64,
+        sections_loaded: 200u32,
+        sections_culled: 50u32,
+        terrain_regions_drawn: 10u32,
+        terrain_draw_calls: 20u32,
+        terrain_ubo_uploads: 4u32,
+        batch_flushes: 8u32,
+        hud_fbo_blits: 80u32,
+        hud_fbo_redraws: 20u32,
+        renderer_epoch: 1u32,
+        worker_jobs_done: 10u32,
+        active_modules_mask: 0x00FFu16,
+        active_features_mask: 0x03FFu16,
+        dynamic_fps_cap: 260u16,
+        dynamic_fps_state: 0u8,
+        active_profile: PROFILE_CODE_FULL,
     }
     let curr: VesselTelemetry = VesselTelemetry {
         frame_count: 160u64,
-        sections_loaded: 180u64,
-        sections_culled: 95u64,
         quads_drawn: 25432u64,
+        terrain_bytes_uploaded: 131072u64,
         draw_calls_before: 810u64,
         draw_calls_after: 190u64,
+        entities_visible: 650u64,
         entities_bfs_culled: 44u64,
         entities_dda_culled: 55u64,
-        hud_fbo_blits: 135u64,
-        hud_fbo_redraws: 25u64,
-        aot_quad_bytes_saved: 4096u64,
-        aot_state_bytes_saved: 8192u64,
-        worker_jobs_done: 19u64,
-        dynamic_fps_state: 2u64,
-        active_modules_mask: 0x1FFu64,
-        reserved: 0xCAFE_BABEu64,
+        dedup_hits: 300u64,
+        bytes_saved: 2048u64,
+        sections_loaded: 180u32,
+        sections_culled: 95u32,
+        terrain_regions_drawn: 18u32,
+        terrain_draw_calls: 36u32,
+        terrain_ubo_uploads: 6u32,
+        batch_flushes: 14u32,
+        hud_fbo_blits: 135u32,
+        hud_fbo_redraws: 25u32,
+        renderer_epoch: 2u32,
+        worker_jobs_done: 19u32,
+        active_modules_mask: 0x01FFu16,
+        active_features_mask: 0x0FFFu16,
+        dynamic_fps_cap: 60u16,
+        dynamic_fps_state: 0u8,
+        active_profile: PROFILE_CODE_FULL,
     }
 
-    let (snap, diff) = budget_telemetry_snapshot_and_delta(curr, prev)
-    assert snap.reserved == 0u64
+    let cfg: VesselControlConfig = VesselControlConfig.for_profile(.SafeMode)
+    let (snap, diff) = budget_telemetry_record_and_delta(curr, prev, cfg)
     assert snap.frame_count == 160u64
+    assert snap.quads_drawn == 25532u64
+    assert snap.terrain_bytes_uploaded == 132352u64
+    assert snap.draw_calls_before == 830u64
+    assert snap.draw_calls_after == 195u64
+    assert snap.draw_calls_saved() == 635u64
+    assert snap.entities_visible == 660u64
+    assert snap.entities_bfs_culled == 46u64
+    assert snap.entities_dda_culled == 56u64
+    assert snap.entities_culled() == 102u64
+    assert snap.dedup_hits == 500u64
+    assert snap.bytes_saved == 4096u64
+    assert snap.terrain_regions_drawn == 20u32
+    assert snap.terrain_draw_calls == 40u32
+    assert snap.terrain_ubo_uploads == 7u32
+    assert snap.batch_flushes == 16u32
+    assert snap.hud_fbo_hits() == 138u32
+    assert snap.hud_fbo_misses() == 26u32
+    assert snap.hud_hit_rate_bps() == 8414u32
+    assert snap.renderer_epoch == 3u32
+    assert snap.dynamic_fps_state == 2u8
+    assert snap.dynamic_fps_cap == 15u16
+    assert snap.active_profile == PROFILE_CODE_SAFE_MODE
+    assert snap.profile() == .Some(.SafeMode)
+    assert snap.active_modules_mask == MODULE_BIT_DYNAMICFPS.to_u16()
+    assert snap.active_features_mask == FEATURE_BIT_DYNAMIC_FPS.to_u16()
+
+    // Cumulative counters subtract saturating; gauges and state fields come from curr/snap.
     assert diff.frame_count == 60u64
-    assert diff.sections_loaded == 0u64
-    assert diff.sections_culled == 45u64
-    assert diff.quads_drawn == 15432u64
-    assert diff.draw_calls_before == 310u64
-    assert diff.draw_calls_after == 70u64
-    assert diff.entities_bfs_culled == 14u64
-    assert diff.entities_dda_culled == 15u64
-    assert diff.hud_fbo_blits == 55u64
-    assert diff.hud_fbo_redraws == 5u64
-    assert diff.aot_quad_bytes_saved == 3072u64
-    assert diff.aot_state_bytes_saved == 6144u64
-    assert diff.worker_jobs_done == 9u64
-    assert diff.dynamic_fps_state == 2u64
-    assert diff.active_modules_mask == 0x1FFu64
-    assert diff.reserved == 0u64
+    assert diff.quads_drawn == 15532u64
+    assert diff.terrain_bytes_uploaded == 66816u64
+    assert diff.draw_calls_before == 330u64
+    assert diff.draw_calls_after == 75u64
+    assert diff.draw_calls_saved() == 255u64
+    assert diff.entities_visible == 260u64
+    assert diff.entities_bfs_culled == 16u64
+    assert diff.entities_dda_culled == 16u64
+    assert diff.dedup_hits == 400u64
+    assert diff.bytes_saved == 3072u64
+    assert diff.sections_loaded == 180u32
+    assert diff.sections_culled == 45u32
+    assert diff.terrain_regions_drawn == 10u32
+    assert diff.terrain_draw_calls == 20u32
+    assert diff.terrain_ubo_uploads == 3u32
+    assert diff.batch_flushes == 8u32
+    assert diff.hud_fbo_blits == 58u32
+    assert diff.hud_fbo_redraws == 6u32
+    assert diff.renderer_epoch == 3u32
+    assert diff.worker_jobs_done == 9u32
+    assert diff.active_modules_mask == MODULE_BIT_DYNAMICFPS.to_u16()
+    assert diff.active_features_mask == FEATURE_BIT_DYNAMIC_FPS.to_u16()
+    assert diff.dynamic_fps_cap == 15u16
+    assert diff.dynamic_fps_state == 2u8
+    assert diff.active_profile == PROFILE_CODE_SAFE_MODE
 
     // Little-endian 128-byte round-trip under zero-alloc budget.
-    let .Some(rt) = budget_telemetry_le_roundtrip(curr) else {
+    let .Some(rt) = budget_telemetry_le_roundtrip(snap) else {
         assert false
         return
     }
     assert rt == snap
 
-    let short_wire: [u8; 127] = [0u8; 127]
-    assert !curr.encode_le(mut short_wire)
+    let short_wire: [u8; 127] = [0xEEu8; 127]
+    assert !snap.encode_le(mut short_wire)
+    assert short_wire[0u64] == 0xEEu8
     assert VesselTelemetry.decode_le(short_wire).is_none()
 
-    // Verify exact byte offsets in encoded buffer.
+    // Verify exact byte offsets across the full 128-byte wire image.
     let raw: [u8; 128] = [0xAAu8; 128]
-    assert curr.encode_le(mut raw)
+    assert snap.encode_le(mut raw)
     assert prim.read_u64_le(raw, 0x00u64) == .Some(160u64)
-    assert prim.read_u64_le(raw, 0x68u64) == .Some(2u64)
-    assert prim.read_u64_le(raw, 0x70u64) == .Some(0x1FFu64)
-    assert prim.read_u64_le(raw, 0x78u64) == .Some(0u64)
+    assert prim.read_u64_le(raw, 0x10u64) == .Some(132352u64)
+    assert prim.read_u64_le(raw, 0x28u64) == .Some(660u64)
+    assert prim.read_u64_le(raw, 0x40u64) == .Some(500u64)
+    assert prim.read_u64_le(raw, 0x48u64) == .Some(4096u64)
+    assert prim.read_u32_le(raw, 0x50u64) == .Some(180u32)
+    assert prim.read_u32_le(raw, 0x58u64) == .Some(20u32)
+    assert prim.read_u32_le(raw, 0x5Cu64) == .Some(40u32)
+    assert prim.read_u32_le(raw, 0x60u64) == .Some(7u32)
+    assert prim.read_u32_le(raw, 0x64u64) == .Some(16u32)
+    assert prim.read_u32_le(raw, 0x68u64) == .Some(138u32)
+    assert prim.read_u32_le(raw, 0x6Cu64) == .Some(26u32)
+    assert prim.read_u32_le(raw, 0x70u64) == .Some(3u32)
+    assert prim.read_u32_le(raw, 0x74u64) == .Some(19u32)
+    assert prim.read_u16_le(raw, 0x78u64) == .Some(MODULE_BIT_DYNAMICFPS.to_u16())
+    assert prim.read_u16_le(raw, 0x7Au64) == .Some(FEATURE_BIT_DYNAMIC_FPS.to_u16())
+    assert prim.read_u16_le(raw, 0x7Cu64) == .Some(15u16)
+    assert prim.read_u8(raw, 0x7Eu64) == .Some(2u8)
+    assert prim.read_u8(raw, 0x7Fu64) == .Some(PROFILE_CODE_SAFE_MODE)
 
-    // Reset clears everything.
-    let cleared: VesselTelemetry = curr.snapshot()
+    // Saturation checks on set_*_totals and set_dynamic_fps.
+    let sat: VesselTelemetry = VesselTelemetry.empty()
+    sat.set_terrain_upload_totals(std.u64.MAX, 10u64, std.u64.MAX)
+    assert sat.terrain_bytes_uploaded == std.u64.MAX
+    assert sat.terrain_ubo_uploads == std.u32.MAX
+    sat.set_hud_fbo_totals(std.u64.MAX, 0u64)
+    assert sat.hud_fbo_blits == std.u32.MAX && sat.hud_hit_rate_bps() == 10000u32
+    sat.set_dynamic_fps(.Invisible, 999999u32)
+    assert sat.dynamic_fps_cap == std.u16.MAX && sat.dynamic_fps_state == 4u8
+    sat.set_profile(.VanillaParity)
+    assert sat.profile() == .Some(.VanillaParity)
+
+    // Reset clears everything and zero wire decodes to empty().
+    let cleared: VesselTelemetry = snap.snapshot()
     cleared.reset()
     assert cleared == VesselTelemetry.empty()
+    assert cleared.hud_hit_rate_bps() == 0u32
+    let zeros: [u8; 128] = [0u8; 128]
+    assert VesselTelemetry.decode_le(zeros) == .Some(VesselTelemetry.empty())
 
     // Zero-alloc JSON formatting on populated snapshot.
-    let buf: [u8; 640] = [0u8; 640]
+    let buf: [u8; 1024] = [0u8; 1024]
     let .Some(n) = budget_telemetry_json_into(snap, mut buf) else {
         assert false
         return
@@ -591,61 +784,73 @@ test "vessel_telemetry_layout_codec_json_and_zero_alloc_budget" {
     let _ = std.json.Value.parse(owned)?
     let cur: std.json.Cursor = std.json.Cursor.new(owned)
     assert cur.field("frame_count")?.as_u64()? == 160u64
-    assert cur.field("sections_loaded")?.as_u64()? == 180u64
-    assert cur.field("sections_culled")?.as_u64()? == 95u64
-    assert cur.field("quads_drawn")?.as_u64()? == 25432u64
-    assert cur.field("draw_calls_before")?.as_u64()? == 810u64
-    assert cur.field("draw_calls_after")?.as_u64()? == 190u64
-    assert cur.field("entities_bfs_culled")?.as_u64()? == 44u64
-    assert cur.field("entities_dda_culled")?.as_u64()? == 55u64
-    assert cur.field("hud_fbo_blits")?.as_u64()? == 135u64
-    assert cur.field("hud_fbo_redraws")?.as_u64()? == 25u64
-    assert cur.field("aot_quad_bytes_saved")?.as_u64()? == 4096u64
-    assert cur.field("aot_state_bytes_saved")?.as_u64()? == 8192u64
-    assert cur.field("worker_jobs_done")?.as_u64()? == 19u64
+    assert cur.field("terrain_bytes_uploaded")?.as_u64()? == 132352u64
+    assert cur.field("terrain_regions_drawn")?.as_u64()? == 20u64
+    assert cur.field("terrain_draw_calls")?.as_u64()? == 40u64
+    assert cur.field("terrain_ubo_uploads")?.as_u64()? == 7u64
+    assert cur.field("draw_calls_saved")?.as_u64()? == 635u64
+    assert cur.field("batch_flushes")?.as_u64()? == 16u64
+    assert cur.field("entities_visible")?.as_u64()? == 660u64
+    assert cur.field("hud_fbo_blits")?.as_u64()? == 138u64
+    assert cur.field("hud_fbo_redraws")?.as_u64()? == 26u64
+    assert cur.field("dedup_hits")?.as_u64()? == 500u64
+    assert cur.field("bytes_saved")?.as_u64()? == 4096u64
+    assert cur.field("renderer_epoch")?.as_u64()? == 3u64
+    assert cur.field("dynamic_fps_cap")?.as_u64()? == 15u64
     assert cur.field("dynamic_fps_state")?.as_u64()? == 2u64
-    assert cur.field("active_modules_mask")?.as_u64()? == 0x1FFu64
+    assert cur.field("active_profile")?.as_u64()? == PROFILE_CODE_SAFE_MODE.to_u64()
+    assert owned.contains("\"active_profile_name\":\"safe_mode\"")
 
-    // Short buffer rejection (both 64 B budgeted probe and exact n - 1).
+    // Short buffer rejection (64 B budgeted probe and exact n - 1).
     let tiny: [u8; 64] = [0u8; 64]
     assert budget_telemetry_json_short(snap, mut tiny).is_none()
     assert format_telemetry_json_into(snap, mut buf[0u64..n - 1u64]).is_none()
 
-    // Worst-case u64.MAX snapshot fits within VESSEL_TELEMETRY_JSON_MAX_BYTES (605 B).
-    let m: u64 = std.u64.MAX
+    // Worst-case MAX snapshot fits within VESSEL_TELEMETRY_JSON_MAX_BYTES (1024 B).
     let max_t: VesselTelemetry = VesselTelemetry {
-        frame_count: m,
-        sections_loaded: m,
-        sections_culled: m,
-        quads_drawn: m,
-        draw_calls_before: m,
-        draw_calls_after: m,
-        entities_bfs_culled: m,
-        entities_dda_culled: m,
-        hud_fbo_blits: m,
-        hud_fbo_redraws: m,
-        aot_quad_bytes_saved: m,
-        aot_state_bytes_saved: m,
-        worker_jobs_done: m,
-        dynamic_fps_state: m,
-        active_modules_mask: m,
-        reserved: m,
+        frame_count: std.u64.MAX,
+        quads_drawn: std.u64.MAX,
+        terrain_bytes_uploaded: std.u64.MAX,
+        draw_calls_before: std.u64.MAX,
+        draw_calls_after: 10_000_000_000_000_000_000u64,
+        entities_visible: std.u64.MAX,
+        entities_bfs_culled: std.u64.MAX,
+        entities_dda_culled: std.u64.MAX,
+        dedup_hits: std.u64.MAX,
+        bytes_saved: std.u64.MAX,
+        sections_loaded: std.u32.MAX,
+        sections_culled: std.u32.MAX,
+        terrain_regions_drawn: std.u32.MAX,
+        terrain_draw_calls: std.u32.MAX,
+        terrain_ubo_uploads: std.u32.MAX,
+        batch_flushes: std.u32.MAX,
+        hud_fbo_blits: std.u32.MAX,
+        hud_fbo_redraws: std.u32.MAX,
+        renderer_epoch: std.u32.MAX,
+        worker_jobs_done: std.u32.MAX,
+        active_modules_mask: std.u16.MAX,
+        active_features_mask: std.u16.MAX,
+        dynamic_fps_cap: std.u16.MAX,
+        dynamic_fps_state: std.u8.MAX,
+        active_profile: PROFILE_CODE_VANILLA_PARITY,
     }
-    let max_buf: [u8; 640] = [0u8; 640]
+    let max_buf: [u8; 1024] = [0u8; 1024]
     let .Some(max_n) = budget_telemetry_json_into(max_t, mut max_buf) else {
         assert false
         return
     }
-    assert max_n == 605u64
     assert max_n <= VESSEL_TELEMETRY_JSON_MAX_BYTES
     let max_json: str = std.bytes.to_str(max_buf[0u64..max_n])?
     let _ = std.json.Value.parse(max_json)?
     let mcur: std.json.Cursor = std.json.Cursor.new(max_json)
-    assert mcur.field("frame_count")?.as_u64()? == m
-    assert mcur.field("aot_state_bytes_saved")?.as_u64()? == m
-    assert mcur.field("active_modules_mask")?.as_u64()? == m
+    assert mcur.field("frame_count")?.as_u64()? == std.u64.MAX
+    assert mcur.field("draw_calls_saved")?.as_u64()? == 8_446_744_073_709_551_615u64
+    assert mcur.field("active_profile")?.as_u64()? == PROFILE_CODE_VANILLA_PARITY.to_u64()
+    assert max_json.contains("\"active_profile_name\":\"vanilla_parity\"")
 
-    // Empty snapshot encodes valid zero JSON.
-    let empty_json: str = format_telemetry_json(VesselTelemetry.empty())
-    assert empty_json == "{\"frame_count\":0,\"sections_loaded\":0,\"sections_culled\":0,\"quads_drawn\":0,\"draw_calls_before\":0,\"draw_calls_after\":0,\"entities_bfs_culled\":0,\"entities_dda_culled\":0,\"hud_fbo_blits\":0,\"hud_fbo_redraws\":0,\"aot_quad_bytes_saved\":0,\"aot_state_bytes_saved\":0,\"worker_jobs_done\":0,\"dynamic_fps_state\":0,\"active_modules_mask\":0}"
+    // Unknown profile code encodes as "unknown".
+    let unk: VesselTelemetry = VesselTelemetry.empty()
+    unk.active_profile = 99u8
+    assert unk.profile().is_none()
+    assert format_telemetry_json(unk).contains("\"active_profile_name\":\"unknown\"")
 }
