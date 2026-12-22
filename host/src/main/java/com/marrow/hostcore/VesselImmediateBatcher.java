@@ -267,8 +267,9 @@ public final class VesselImmediateBatcher {
      * {@link BatchFlushSink} backed by an orphaned streaming ring VBO ({@code GL_STREAM_DRAW}) for
      * stall-free immediate-mode uploads.
      *
-     * <p>Use {@link #bindAuto(ClassLoader)} to bind live LWJGL 3 entry points (returning
-     * {@code null} cleanly when LWJGL 3 is absent), or construct with a custom {@link GlOps} for
+     * <p>Use {@link #bindAuto(ClassLoader, int, int, RenderStateBinder, HostDiagRing)} with a
+     * non-null {@link RenderStateBinder} to bind live LWJGL 3 entry points (returning {@code null}
+     * cleanly when LWJGL 3 or a binder is absent), or construct with a custom {@link GlOps} for
      * headless testing. When configured with {@link #GL_TRIANGLES} (the default) and flushed a
      * batch of four-vertex quads ({@code quadCount > 0} and
      * {@code vertexCount == quadCount * DEFAULT_QUAD_VERTICES}), each quad
@@ -339,9 +340,10 @@ public final class VesselImmediateBatcher {
         }
 
         /**
-         * Optional callback invoked after vertex bytes are uploaded and immediately before
+         * Callback invoked after vertex bytes are uploaded and immediately before
          * {@link GlOps#drawArrays(int, int, int)} so the host can bind shader/texture/blend state
-         * and configure vertex attribute pointers for {@code renderKey}.
+         * and configure vertex attribute pointers for {@code renderKey} on the bound sink VAO.
+         * Required for live LWJGL 3 sinks created via {@link #bindAuto} or {@link #bindLwjgl3}.
          */
         @FunctionalInterface
         public interface RenderStateBinder {
@@ -360,6 +362,7 @@ public final class VesselImmediateBatcher {
             private final MethodHandle glBufferSubData;
             private final MethodHandle glDrawArrays;
             private final MethodHandle glGetInteger;
+            final boolean requiresStateBinder;
             private final HostDiagRing diag;
 
             Lwjgl3GlOps(
@@ -373,6 +376,7 @@ public final class VesselImmediateBatcher {
                 MethodHandle glBufferSubData,
                 MethodHandle glDrawArrays,
                 MethodHandle glGetInteger,
+                boolean requiresStateBinder,
                 HostDiagRing diag
             ) {
                 this.glGenVertexArrays = glGenVertexArrays;
@@ -385,6 +389,7 @@ public final class VesselImmediateBatcher {
                 this.glBufferSubData = glBufferSubData;
                 this.glDrawArrays = glDrawArrays;
                 this.glGetInteger = glGetInteger;
+                this.requiresStateBinder = requiresStateBinder;
                 this.diag = diag;
             }
 
@@ -523,6 +528,10 @@ public final class VesselImmediateBatcher {
             HostDiagRing diag
         ) {
             this.gl = Objects.requireNonNull(gl, "gl");
+            if (gl instanceof Lwjgl3GlOps && ((Lwjgl3GlOps) gl).requiresStateBinder && stateBinder == null) {
+                throw new IllegalArgumentException(
+                    "stateBinder must not be null for live LWJGL 3 draws");
+            }
             if (initialCapacityBytes < MIN_RING_CAPACITY_BYTES
                 || initialCapacityBytes > MAX_RING_CAPACITY_BYTES) {
                 throw new IllegalArgumentException(
@@ -536,8 +545,10 @@ public final class VesselImmediateBatcher {
         }
 
         /**
-         * Binds LWJGL 3 entry points from {@code loader} with default 1 MiB capacity, returning
-         * {@code null} cleanly when LWJGL 3 is absent.
+         * Returns {@code null} because live LWJGL 3 draws allocate a fresh VAO and require a
+         * {@link RenderStateBinder} to configure the shader and vertex attribute layout. Call
+         * {@link #bindAuto(ClassLoader, int, int, RenderStateBinder, HostDiagRing)} with a binder,
+         * or leave the sink unset to keep vanilla drawing.
          */
         public static StreamingVboFlushSink bindAuto(ClassLoader loader) {
             return bindAuto(loader, DEFAULT_RING_CAPACITY_BYTES, GL_TRIANGLES, null, null);
@@ -545,7 +556,8 @@ public final class VesselImmediateBatcher {
 
         /**
          * Binds LWJGL 3 entry points from {@code loader}, returning {@code null} cleanly when
-         * LWJGL 3 is absent or any required OpenGL entry point is missing.
+         * {@code stateBinder} is {@code null}, LWJGL 3 is absent, or any required OpenGL entry
+         * point is missing so callers keep vanilla drawing.
          */
         public static StreamingVboFlushSink bindAuto(
             ClassLoader loader,
@@ -554,6 +566,14 @@ public final class VesselImmediateBatcher {
             RenderStateBinder stateBinder,
             HostDiagRing diag
         ) {
+            if (stateBinder == null) {
+                if (diag != null) {
+                    diag.info(
+                        "VESSEL_BATCHER_NO_STATE_BINDER",
+                        "StreamingVboFlushSink requires a RenderStateBinder for live draws");
+                }
+                return null;
+            }
             GlOps bound = bindLwjgl3(loader, diag);
             if (bound == null) {
                 return null;
@@ -563,7 +583,8 @@ public final class VesselImmediateBatcher {
 
         /**
          * Binds LWJGL 3 static methods from {@code loader} via {@link MethodHandle}, returning
-         * {@code null} cleanly if LWJGL 3 classes or methods are unavailable.
+         * {@code null} cleanly if LWJGL 3 classes or methods are unavailable. Sinks constructed
+         * from the returned {@link GlOps} require a non-null {@link RenderStateBinder}.
          */
         public static GlOps bindLwjgl3(ClassLoader loader, HostDiagRing diag) {
             ClassLoader cl = loader != null ? loader : StreamingVboFlushSink.class.getClassLoader();
@@ -577,7 +598,7 @@ public final class VesselImmediateBatcher {
                 }
                 return null;
             }
-            return bindGlFromClasses(gl11, gl15, gl30, arbVao, diag);
+            return bindGlFromClasses(gl11, gl15, gl30, arbVao, true, diag);
         }
 
         static StreamingVboFlushSink bindFromClasses(
@@ -590,11 +611,46 @@ public final class VesselImmediateBatcher {
             RenderStateBinder stateBinder,
             HostDiagRing diag
         ) {
-            GlOps bound = bindGlFromClasses(gl11, gl15, gl30, arbVao, diag);
+            GlOps bound = bindGlFromClasses(gl11, gl15, gl30, arbVao, false, diag);
             if (bound == null) {
                 return null;
             }
             return new StreamingVboFlushSink(bound, initialCapacityBytes, drawMode, stateBinder, diag);
+        }
+
+        static StreamingVboFlushSink bindAutoFromClasses(
+            Class<?> gl11,
+            Class<?> gl15,
+            Class<?> gl30,
+            Class<?> arbVao,
+            int initialCapacityBytes,
+            int drawMode,
+            RenderStateBinder stateBinder,
+            HostDiagRing diag
+        ) {
+            if (stateBinder == null) {
+                if (diag != null) {
+                    diag.info(
+                        "VESSEL_BATCHER_NO_STATE_BINDER",
+                        "StreamingVboFlushSink requires a RenderStateBinder for live draws");
+                }
+                return null;
+            }
+            GlOps bound = bindGlFromClasses(gl11, gl15, gl30, arbVao, true, diag);
+            if (bound == null) {
+                return null;
+            }
+            return new StreamingVboFlushSink(bound, initialCapacityBytes, drawMode, stateBinder, diag);
+        }
+
+        static GlOps bindLiveGlFromClasses(
+            Class<?> gl11,
+            Class<?> gl15,
+            Class<?> gl30,
+            Class<?> arbVao,
+            HostDiagRing diag
+        ) {
+            return bindGlFromClasses(gl11, gl15, gl30, arbVao, true, diag);
         }
 
         private static GlOps bindGlFromClasses(
@@ -602,6 +658,7 @@ public final class VesselImmediateBatcher {
             Class<?> gl15,
             Class<?> gl30,
             Class<?> arbVao,
+            boolean requiresStateBinder,
             HostDiagRing diag
         ) {
             if (gl11 == null || gl15 == null) {
@@ -644,7 +701,7 @@ public final class VesselImmediateBatcher {
             }
             return new Lwjgl3GlOps(
                 genVao, delVao, bindVao, genBuf, delBuf, bindBuf,
-                bufDataSize, bufSub, drawArrays, getInt, diag);
+                bufDataSize, bufSub, drawArrays, getInt, requiresStateBinder, diag);
         }
 
         /**

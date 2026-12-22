@@ -559,16 +559,18 @@ public final class VesselCullBridge implements AutoCloseable {
     }
 
     /**
-     * Immediately invalidates cached DDA entries in {@code dim} whose camera-to-entity XZ column
-     * envelope (expanded by 1 section) includes chunk {@code (cx, cz)}.
+     * Unloads chunk column {@code (cx, cz)} from any installed {@link ChunkIngestOpacityLookup},
+     * then immediately invalidates cached DDA entries in {@code dim} whose camera-to-entity XZ
+     * column envelope (expanded by 1 section) includes chunk {@code (cx, cz)}.
      */
     public void onChunkUnload(int dim, int cx, int cz) {
         cache.onChunkUnload(dim, cx, cz);
     }
 
     /**
-     * Clears any active {@link SectionVisBitset} belonging to {@code dim}, drops camera state if
-     * it targeted {@code dim}, and invalidates all cached DDA entries in {@code dim}.
+     * Clears any active {@link SectionVisBitset} belonging to {@code dim}, unloads all sections for
+     * {@code dim} from any installed {@link ChunkIngestOpacityLookup}, drops camera state if it
+     * targeted {@code dim}, and invalidates all cached DDA entries in {@code dim}.
      */
     public void onWorldUnload(int dim) {
         sectionVis.clearIfDim(dim);
@@ -2712,6 +2714,10 @@ public final class VesselCullBridge implements AutoCloseable {
          * envelope (expanded by 1 chunk) covers {@code (cx, cz)}.
          */
         public void onChunkUnload(int dim, int cx, int cz) {
+            ChunkOpacityLookup lookup = this.opacityLookup;
+            if (lookup instanceof ChunkIngestOpacityLookup) {
+                ((ChunkIngestOpacityLookup) lookup).unloadColumn(dim, cx, cz);
+            }
             synchronized (tableWriteLock) {
                 dirtySeq.incrementAndGet();
                 if (activeCount == 0) {
@@ -2733,8 +2739,15 @@ public final class VesselCullBridge implements AutoCloseable {
             }
         }
 
-        /** Clears cached entries in {@code dim} and invalidates camera state if it targeted {@code dim}. */
+        /**
+         * Unloads all sections for {@code dim} from any installed {@link ChunkIngestOpacityLookup},
+         * invalidates camera state if it targeted {@code dim}, and clears cached entries in {@code dim}.
+         */
         public void onWorldUnload(int dim) {
+            ChunkOpacityLookup lookup = this.opacityLookup;
+            if (lookup instanceof ChunkIngestOpacityLookup) {
+                ((ChunkIngestOpacityLookup) lookup).unloadWorld(dim);
+            }
             synchronized (cameraLock) {
                 if (camera.valid && camera.dim == dim) {
                     int nextGen = nextCameraGen();

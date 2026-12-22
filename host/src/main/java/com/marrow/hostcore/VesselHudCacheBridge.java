@@ -90,6 +90,8 @@ public final class VesselHudCacheBridge {
     public static final int GL_BLEND_SRC = 0x0BE1;
     /** {@code GL_BLEND}. */
     public static final int GL_BLEND = 0x0BE2;
+    /** {@code GL_SCISSOR_BOX}. */
+    public static final int GL_SCISSOR_BOX = 0x0C10;
     /** {@code GL_SCISSOR_TEST}. */
     public static final int GL_SCISSOR_TEST = 0x0C11;
     /** {@code GL_COLOR_CLEAR_VALUE}. */
@@ -1008,6 +1010,24 @@ public final class VesselHudCacheBridge {
         }
         /** Sets the OpenGL viewport rectangle. */
         void viewport(int x, int y, int width, int height);
+        /**
+         * Sets the OpenGL scissor rectangle.
+         *
+         * <p>The default is a no-op so callers implementing earlier {@link HudGl} contracts remain
+         * compatible.
+         */
+        default void scissor(int x, int y, int width, int height) {
+        }
+        /**
+         * Returns {@code true} when the active OpenGL context supports all operations required for
+         * offscreen HUD caching, including split read/draw framebuffer bindings.
+         *
+         * <p>The default returns {@code true} so callers implementing earlier {@link HudGl}
+         * contracts remain compatible.
+         */
+        default boolean isSupported() {
+            return true;
+        }
         /** Sets the RGBA color used by {@link #clear(int)}. */
         void clearColor(float r, float g, float b, float a);
         /** Clears the specified buffers. */
@@ -1091,6 +1111,7 @@ public final class VesselHudCacheBridge {
         private final MethodHandle glGetBoolean;
         private final MethodHandle glGetBooleanv;
         private final MethodHandle glViewport;
+        private final MethodHandle glScissor;
         private final MethodHandle glClearColor;
         private final MethodHandle glClear;
         private final MethodHandle glIsEnabled;
@@ -1119,7 +1140,9 @@ public final class VesselHudCacheBridge {
         private final MethodHandle glGenVertexArrays;
         private final MethodHandle glDeleteVertexArrays;
         private final MethodHandle glBindVertexArray;
-        private final MethodHandle glBindSampler;
+        private final MethodHandle glBindSamplerCore;
+        private final MethodHandle glBindSamplerArb;
+        private final HudCapProbe capProbe;
         private final ByteBuffer boolScratch;
         private final int[] viewportScratch;
         private final boolean[] colorMaskScratch;
@@ -1145,6 +1168,7 @@ public final class VesselHudCacheBridge {
                 MethodHandle glGetBoolean,
                 MethodHandle glGetBooleanv,
                 MethodHandle glViewport,
+                MethodHandle glScissor,
                 MethodHandle glClearColor,
                 MethodHandle glClear,
                 MethodHandle glIsEnabled,
@@ -1173,7 +1197,9 @@ public final class VesselHudCacheBridge {
                 MethodHandle glGenVertexArrays,
                 MethodHandle glDeleteVertexArrays,
                 MethodHandle glBindVertexArray,
-                MethodHandle glBindSampler,
+                MethodHandle glBindSamplerCore,
+                MethodHandle glBindSamplerArb,
+                HudCapProbe capProbe,
                 HostDiagRing diag) {
             this.glGenFramebuffers = glGenFramebuffers;
             this.glDeleteFramebuffers = glDeleteFramebuffers;
@@ -1191,6 +1217,7 @@ public final class VesselHudCacheBridge {
             this.glGetBoolean = glGetBoolean;
             this.glGetBooleanv = glGetBooleanv;
             this.glViewport = glViewport;
+            this.glScissor = glScissor;
             this.glClearColor = glClearColor;
             this.glClear = glClear;
             this.glIsEnabled = glIsEnabled;
@@ -1219,7 +1246,9 @@ public final class VesselHudCacheBridge {
             this.glGenVertexArrays = glGenVertexArrays;
             this.glDeleteVertexArrays = glDeleteVertexArrays;
             this.glBindVertexArray = glBindVertexArray;
-            this.glBindSampler = glBindSampler;
+            this.glBindSamplerCore = glBindSamplerCore;
+            this.glBindSamplerArb = glBindSamplerArb;
+            this.capProbe = capProbe;
             this.boolScratch = ByteBuffer.allocateDirect(BOOL_SCRATCH_BYTES).order(ByteOrder.nativeOrder());
             this.viewportScratch = new int[4];
             this.colorMaskScratch = new boolean[4];
@@ -1241,7 +1270,9 @@ public final class VesselHudCacheBridge {
                 Class<?> gl20 = Class.forName("org.lwjgl.opengl.GL20", false, cl);
                 Class<?> gl30 = Class.forName("org.lwjgl.opengl.GL30", false, cl);
                 Class<?> gl33 = loadClassOptional("org.lwjgl.opengl.GL33", cl);
-                return bindFromClasses(gl11, gl13, gl14, gl20, gl30, gl33, diag);
+                Class<?> arbSampler = loadClassOptional("org.lwjgl.opengl.ARBSamplerObjects", cl);
+                Class<?> glClass = loadClassOptional("org.lwjgl.opengl.GL", cl);
+                return bindFromClasses(gl11, gl13, gl14, gl20, gl30, gl33, arbSampler, glClass, diag);
             } catch (ClassNotFoundException | LinkageError e) {
                 logInfo(diag, "HUD_LWJGL3_UNAVAILABLE", "LWJGL 3 OpenGL classes unavailable: " + e);
                 return null;
@@ -1255,11 +1286,24 @@ public final class VesselHudCacheBridge {
                 Class<?> gl20,
                 Class<?> gl30,
                 Class<?> gl33,
+                Class<?> arbSampler,
+                Class<?> glClass,
                 HostDiagRing diag) {
             if (gl11 == null || gl13 == null || gl14 == null || gl20 == null || gl30 == null) {
                 return null;
             }
             MethodHandles.Lookup pub = MethodHandles.publicLookup();
+            HudCapProbe capProbe = HudCapProbe.create(pub, glClass, diag);
+            if (capProbe == null) {
+                logInfo(diag, "HUD_LWJGL3_NO_CAPS", "LWJGL 3 capability provider unavailable");
+                return null;
+            }
+            Object caps = capProbe.tryGetCapabilities();
+            if (caps != null && !capProbe.openGl30(caps)) {
+                logInfo(diag, "HUD_LWJGL3_UNSUPPORTED_FBO",
+                        "Current OpenGL context lacks OpenGL 3.0 framebuffer support");
+                return null;
+            }
             try {
                 MethodType voidInt = MethodType.methodType(void.class, int.class);
                 MethodType voidIntInt = MethodType.methodType(void.class, int.class, int.class);
@@ -1299,6 +1343,7 @@ public final class VesselHudCacheBridge {
                 MethodHandle getBoolv = pub.findStatic(
                         gl11, "glGetBooleanv", MethodType.methodType(void.class, int.class, ByteBuffer.class));
                 MethodHandle viewport = pub.findStatic(gl11, "glViewport", voidFourInts);
+                MethodHandle scissor = pub.findStatic(gl11, "glScissor", voidFourInts);
                 MethodHandle clearCol = pub.findStatic(
                         gl11,
                         "glClearColor",
@@ -1342,8 +1387,11 @@ public final class VesselHudCacheBridge {
                 MethodHandle genVao = pub.findStatic(gl30, "glGenVertexArrays", intVoid);
                 MethodHandle delVao = pub.findStatic(gl30, "glDeleteVertexArrays", voidInt);
                 MethodHandle bindVao = pub.findStatic(gl30, "glBindVertexArray", voidInt);
-                MethodHandle bindSampler = gl33 != null
+                MethodHandle bindSamplerCore = gl33 != null
                         ? findStaticOptional(pub, gl33, "glBindSampler", voidIntInt)
+                        : null;
+                MethodHandle bindSamplerArb = arbSampler != null
+                        ? findStaticOptional(pub, arbSampler, "glBindSampler", voidIntInt)
                         : null;
 
                 return new Lwjgl3HudGl(
@@ -1351,13 +1399,13 @@ public final class VesselHudCacheBridge {
                         genTex, delTex, bindTex, texImg, texParami,
                         fbTex2D, checkFb,
                         getInt, getIntv, getFltv, getBool, getBoolv,
-                        viewport, clearCol, clear,
+                        viewport, scissor, clearCol, clear,
                         isEn, en, dis, dMask, cMask, drawArrays,
                         activeTex, blendSep,
                         createShader, shaderSrc, compileShader, getShaderi, getShaderLog, delShader,
                         createProg, attachShader, linkProg, getProgi, getProgLog, delProg,
                         useProg, getUniLoc, uni1i,
-                        genVao, delVao, bindVao, bindSampler,
+                        genVao, delVao, bindVao, bindSamplerCore, bindSamplerArb, capProbe,
                         diag);
             } catch (NoSuchMethodException | IllegalAccessException | LinkageError e) {
                 logInfo(diag, "HUD_LWJGL3_BIND_FAILED", "LWJGL 3 HUD method binding failed: " + e);
@@ -1511,6 +1559,20 @@ public final class VesselHudCacheBridge {
         }
 
         @Override
+        public void scissor(int x, int y, int width, int height) {
+            try {
+                glScissor.invokeExact(x, y, width, height);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glScissor", t);
+            }
+        }
+
+        @Override
+        public boolean isSupported() {
+            return capProbe.openGl30(capProbe.tryGetCapabilities());
+        }
+
+        @Override
         public void clearColor(float r, float g, float b, float a) {
             try {
                 glClearColor.invokeExact(r, g, b, a);
@@ -1582,7 +1644,8 @@ public final class VesselHudCacheBridge {
             int prevActiveTex = getInteger(GL_ACTIVE_TEXTURE);
             activeTexture(GL_TEXTURE0);
             int prevTex2D = getInteger(GL_TEXTURE_BINDING_2D);
-            int prevSampler = glBindSampler != null ? getInteger(GL_SAMPLER_BINDING) : 0;
+            MethodHandle samplerBind = resolveBindSampler();
+            int prevSampler = samplerBind != null ? getInteger(GL_SAMPLER_BINDING) : 0;
             boolean prevDepth = isEnabled(GL_DEPTH_TEST);
             boolean prevCull = isEnabled(GL_CULL_FACE);
             boolean prevScissor = isEnabled(GL_SCISSOR_TEST);
@@ -1614,8 +1677,8 @@ public final class VesselHudCacheBridge {
                 enable(GL_BLEND);
                 int alphaSrc = srcFactor == GL_SRC_ALPHA ? GL_ONE : srcFactor;
                 blendFuncSeparate(srcFactor, dstFactor, alphaSrc, dstFactor);
-                if (glBindSampler != null) {
-                    bindSampler(0, 0);
+                if (samplerBind != null) {
+                    bindSampler(samplerBind, 0, 0);
                 }
                 bindTexture(GL_TEXTURE_2D, texture);
                 useProgram(compositeProgram);
@@ -1639,8 +1702,8 @@ public final class VesselHudCacheBridge {
                 try {
                     activeTexture(GL_TEXTURE0);
                     bindTexture(GL_TEXTURE_2D, prevTex2D);
-                    if (glBindSampler != null) {
-                        bindSampler(0, prevSampler);
+                    if (samplerBind != null) {
+                        bindSampler(samplerBind, 0, prevSampler);
                     }
                     activeTexture(prevActiveTex);
                 } catch (Throwable t) {
@@ -1864,9 +1927,26 @@ public final class VesselHudCacheBridge {
             }
         }
 
-        private void bindSampler(int unit, int sampler) {
+        private MethodHandle resolveBindSampler() {
+            if (glBindSamplerCore == null && glBindSamplerArb == null) {
+                return null;
+            }
+            Object caps = capProbe.tryGetCapabilities();
+            if (caps == null) {
+                return null;
+            }
+            if (glBindSamplerCore != null && capProbe.openGl33(caps)) {
+                return glBindSamplerCore;
+            }
+            if (glBindSamplerArb != null && capProbe.arbSampler(caps)) {
+                return glBindSamplerArb;
+            }
+            return null;
+        }
+
+        private void bindSampler(MethodHandle handle, int unit, int sampler) {
             try {
-                glBindSampler.invokeExact(unit, sampler);
+                handle.invokeExact(unit, sampler);
             } catch (Throwable t) {
                 throw wrapGlFailure(diag, "LWJGL3.glBindSampler", t);
             }
@@ -1883,11 +1963,10 @@ public final class VesselHudCacheBridge {
     public static final class Lwjgl2HudGl implements HudGl {
         private static final int SCRATCH_LANES = 16;
 
-        private final MethodHandle glGenFramebuffers;
-        private final MethodHandle glDeleteFramebuffers;
-        private final MethodHandle glBindFramebuffer;
-        private final MethodHandle glFramebufferTexture2D;
-        private final MethodHandle glCheckFramebufferStatus;
+        private final FboOps coreFbo;
+        private final FboOps arbFbo;
+        private final FboOps extFbo;
+        private final HudCapProbe capProbe;
         private final MethodHandle glGenTextures;
         private final MethodHandle glDeleteTextures;
         private final MethodHandle glBindTexture;
@@ -1899,6 +1978,7 @@ public final class VesselHudCacheBridge {
         private final MethodHandle glGetBoolean;
         private final MethodHandle glGetBooleanBuf;
         private final MethodHandle glViewport;
+        private final MethodHandle glScissor;
         private final MethodHandle glClearColor;
         private final MethodHandle glClear;
         private final MethodHandle glIsEnabled;
@@ -1928,11 +2008,10 @@ public final class VesselHudCacheBridge {
         private final HostDiagRing diag;
 
         private Lwjgl2HudGl(
-                MethodHandle glGenFramebuffers,
-                MethodHandle glDeleteFramebuffers,
-                MethodHandle glBindFramebuffer,
-                MethodHandle glFramebufferTexture2D,
-                MethodHandle glCheckFramebufferStatus,
+                FboOps coreFbo,
+                FboOps arbFbo,
+                FboOps extFbo,
+                HudCapProbe capProbe,
                 MethodHandle glGenTextures,
                 MethodHandle glDeleteTextures,
                 MethodHandle glBindTexture,
@@ -1944,6 +2023,7 @@ public final class VesselHudCacheBridge {
                 MethodHandle glGetBoolean,
                 MethodHandle glGetBooleanBuf,
                 MethodHandle glViewport,
+                MethodHandle glScissor,
                 MethodHandle glClearColor,
                 MethodHandle glClear,
                 MethodHandle glIsEnabled,
@@ -1965,11 +2045,10 @@ public final class VesselHudCacheBridge {
                 MethodHandle glTexCoord2f,
                 MethodHandle glVertex2f,
                 HostDiagRing diag) {
-            this.glGenFramebuffers = glGenFramebuffers;
-            this.glDeleteFramebuffers = glDeleteFramebuffers;
-            this.glBindFramebuffer = glBindFramebuffer;
-            this.glFramebufferTexture2D = glFramebufferTexture2D;
-            this.glCheckFramebufferStatus = glCheckFramebufferStatus;
+            this.coreFbo = coreFbo;
+            this.arbFbo = arbFbo;
+            this.extFbo = extFbo;
+            this.capProbe = capProbe;
             this.glGenTextures = glGenTextures;
             this.glDeleteTextures = glDeleteTextures;
             this.glBindTexture = glBindTexture;
@@ -1981,6 +2060,7 @@ public final class VesselHudCacheBridge {
             this.glGetBoolean = glGetBoolean;
             this.glGetBooleanBuf = glGetBooleanBuf;
             this.glViewport = glViewport;
+            this.glScissor = glScissor;
             this.glClearColor = glClearColor;
             this.glClear = glClear;
             this.glIsEnabled = glIsEnabled;
@@ -2028,8 +2108,10 @@ public final class VesselHudCacheBridge {
                 Class<?> gl14 = loadClassOptional("org.lwjgl.opengl.GL14", cl);
                 Class<?> gl20 = loadClassOptional("org.lwjgl.opengl.GL20", cl);
                 Class<?> gl30 = loadClassOptional("org.lwjgl.opengl.GL30", cl);
+                Class<?> arbFbo = loadClassOptional("org.lwjgl.opengl.ARBFramebufferObject", cl);
                 Class<?> extFbo = loadClassOptional("org.lwjgl.opengl.EXTFramebufferObject", cl);
-                return bindFromClasses(gl11, gl13, gl14, gl20, gl30, extFbo, diag);
+                Class<?> glCtx = loadClassOptional("org.lwjgl.opengl.GLContext", cl);
+                return bindFromClasses(gl11, gl13, gl14, gl20, gl30, arbFbo, extFbo, glCtx, diag);
             } catch (ClassNotFoundException | LinkageError e) {
                 logInfo(diag, "HUD_LWJGL2_UNAVAILABLE", "LWJGL 2 OpenGL classes unavailable: " + e);
                 return null;
@@ -2042,12 +2124,19 @@ public final class VesselHudCacheBridge {
                 Class<?> gl14,
                 Class<?> gl20,
                 Class<?> gl30,
-                Class<?> extFbo,
+                Class<?> arbFboClass,
+                Class<?> extFboClass,
+                Class<?> glCtxClass,
                 HostDiagRing diag) {
             if (gl11 == null || gl13 == null) {
                 return null;
             }
             MethodHandles.Lookup pub = MethodHandles.publicLookup();
+            HudCapProbe capProbe = HudCapProbe.create(pub, glCtxClass, diag);
+            if (capProbe == null) {
+                logInfo(diag, "HUD_LWJGL2_NO_CAPS", "LWJGL 2 capability provider unavailable");
+                return null;
+            }
             MethodType voidVoid = MethodType.methodType(void.class);
             MethodType voidInt = MethodType.methodType(void.class, int.class);
             MethodType voidIntInt = MethodType.methodType(void.class, int.class, int.class);
@@ -2058,21 +2147,18 @@ public final class VesselHudCacheBridge {
                     void.class, int.class, int.class, int.class, int.class);
             MethodType intVoid = MethodType.methodType(int.class);
             MethodType intInt = MethodType.methodType(int.class, int.class);
-            MethodType fbTexType = MethodType.methodType(
-                    void.class, int.class, int.class, int.class, int.class, int.class);
 
-            MethodHandle genFbo = findStaticPair(
-                    pub, gl30, "glGenFramebuffers", extFbo, "glGenFramebuffersEXT", intVoid);
-            MethodHandle delFbo = findStaticPair(
-                    pub, gl30, "glDeleteFramebuffers", extFbo, "glDeleteFramebuffersEXT", voidInt);
-            MethodHandle bindFbo = findStaticPair(
-                    pub, gl30, "glBindFramebuffer", extFbo, "glBindFramebufferEXT", voidIntInt);
-            MethodHandle fbTex2D = findStaticPair(
-                    pub, gl30, "glFramebufferTexture2D", extFbo, "glFramebufferTexture2DEXT", fbTexType);
-            MethodHandle checkFb = findStaticPair(
-                    pub, gl30, "glCheckFramebufferStatus", extFbo, "glCheckFramebufferStatusEXT", intInt);
-            if (genFbo == null || delFbo == null || bindFbo == null || fbTex2D == null || checkFb == null) {
+            FboOps coreFbo = FboOps.bind(pub, gl30, "");
+            FboOps arbFbo = FboOps.bind(pub, arbFboClass, "");
+            FboOps extFbo = FboOps.bind(pub, extFboClass, "EXT");
+            if (coreFbo == null && arbFbo == null && extFbo == null) {
                 logInfo(diag, "HUD_LWJGL2_NO_FBO", "LWJGL 2 FBO entry points not found");
+                return null;
+            }
+            Object caps = capProbe.tryGetCapabilities();
+            if (caps != null && selectFboOps(capProbe, caps, coreFbo, arbFbo, extFbo) == null) {
+                logInfo(diag, "HUD_LWJGL2_UNSUPPORTED_FBO",
+                        "Current OpenGL context lacks supported split read/draw framebuffer operations");
                 return null;
             }
             try {
@@ -2098,6 +2184,7 @@ public final class VesselHudCacheBridge {
                 MethodHandle getBoolBuf = pub.findStatic(
                         gl11, "glGetBoolean", MethodType.methodType(void.class, int.class, ByteBuffer.class));
                 MethodHandle viewport = pub.findStatic(gl11, "glViewport", voidFourInts);
+                MethodHandle scissor = pub.findStatic(gl11, "glScissor", voidFourInts);
                 MethodHandle clearCol = pub.findStatic(gl11, "glClearColor", voidFourFloats);
                 MethodHandle clear = pub.findStatic(gl11, "glClear", voidInt);
                 MethodHandle isEn = pub.findStatic(
@@ -2130,10 +2217,10 @@ public final class VesselHudCacheBridge {
                 MethodHandle vertex2f = pub.findStatic(gl11, "glVertex2f", voidFloatFloat);
 
                 return new Lwjgl2HudGl(
-                        genFbo, delFbo, bindFbo, fbTex2D, checkFb,
+                        coreFbo, arbFbo, extFbo, capProbe,
                         genTex, delTex, bindTex, texImg, texParami,
                         getInt, getIntBuf, getFltBuf, getBool, getBoolBuf,
-                        viewport, clearCol, clear,
+                        viewport, scissor, clearCol, clear,
                         isEn, en, dis, dMask, cMask, blendFunc, blendSep,
                         activeTex, useProg,
                         matrixMode, pushMatrix, popMatrix, loadIdentity,
@@ -2145,10 +2232,41 @@ public final class VesselHudCacheBridge {
             }
         }
 
+        private static FboOps selectFboOps(
+                HudCapProbe capProbe, Object caps, FboOps coreFbo, FboOps arbFbo, FboOps extFbo) {
+            if (caps == null) {
+                return null;
+            }
+            if (coreFbo != null && capProbe.openGl30(caps)) {
+                return coreFbo;
+            }
+            if (arbFbo != null && capProbe.arbFbo(caps)) {
+                return arbFbo;
+            }
+            if (extFbo != null && capProbe.extFbo(caps) && capProbe.extFboBlit(caps)) {
+                return extFbo;
+            }
+            return null;
+        }
+
+        private FboOps requireFboOps() {
+            FboOps ops = selectFboOps(capProbe, capProbe.tryGetCapabilities(), coreFbo, arbFbo, extFbo);
+            if (ops == null) {
+                throw new IllegalStateException(
+                        "Current OpenGL context lacks supported split read/draw framebuffer operations");
+            }
+            return ops;
+        }
+
+        @Override
+        public boolean isSupported() {
+            return selectFboOps(capProbe, capProbe.tryGetCapabilities(), coreFbo, arbFbo, extFbo) != null;
+        }
+
         @Override
         public int genFramebuffer() {
             try {
-                return (int) glGenFramebuffers.invokeExact();
+                return (int) requireFboOps().gen.invokeExact();
             } catch (Throwable t) {
                 throw wrapGlFailure(diag, "LWJGL2.glGenFramebuffers", t);
             }
@@ -2157,7 +2275,7 @@ public final class VesselHudCacheBridge {
         @Override
         public void deleteFramebuffer(int framebuffer) {
             try {
-                glDeleteFramebuffers.invokeExact(framebuffer);
+                requireFboOps().delete.invokeExact(framebuffer);
             } catch (Throwable t) {
                 throw wrapGlFailure(diag, "LWJGL2.glDeleteFramebuffers", t);
             }
@@ -2166,7 +2284,7 @@ public final class VesselHudCacheBridge {
         @Override
         public void bindFramebuffer(int target, int framebuffer) {
             try {
-                glBindFramebuffer.invokeExact(target, framebuffer);
+                requireFboOps().bind.invokeExact(target, framebuffer);
             } catch (Throwable t) {
                 throw wrapGlFailure(diag, "LWJGL2.glBindFramebuffer", t);
             }
@@ -2231,7 +2349,7 @@ public final class VesselHudCacheBridge {
         public void framebufferTexture2D(
                 int target, int attachment, int textarget, int texture, int level) {
             try {
-                glFramebufferTexture2D.invokeExact(target, attachment, textarget, texture, level);
+                requireFboOps().framebufferTexture2D.invokeExact(target, attachment, textarget, texture, level);
             } catch (Throwable t) {
                 throw wrapGlFailure(diag, "LWJGL2.glFramebufferTexture2D", t);
             }
@@ -2240,7 +2358,7 @@ public final class VesselHudCacheBridge {
         @Override
         public int checkFramebufferStatus(int target) {
             try {
-                return (int) glCheckFramebufferStatus.invokeExact(target);
+                return (int) requireFboOps().checkStatus.invokeExact(target);
             } catch (Throwable t) {
                 throw wrapGlFailure(diag, "LWJGL2.glCheckFramebufferStatus", t);
             }
@@ -2313,6 +2431,15 @@ public final class VesselHudCacheBridge {
         }
 
         @Override
+        public void scissor(int x, int y, int width, int height) {
+            try {
+                glScissor.invokeExact(x, y, width, height);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL2.glScissor", t);
+            }
+        }
+
+        @Override
         public void clearColor(float r, float g, float b, float a) {
             try {
                 glClearColor.invokeExact(r, g, b, a);
@@ -2360,7 +2487,7 @@ public final class VesselHudCacheBridge {
         @Override
         public void blendFuncSeparate(int srcRgb, int dstRgb, int srcAlpha, int dstAlpha) {
             try {
-                if (glBlendFuncSeparate != null) {
+                if (glBlendFuncSeparate != null && capProbe.openGl14(capProbe.tryGetCapabilities())) {
                     glBlendFuncSeparate.invokeExact(srcRgb, dstRgb, srcAlpha, dstAlpha);
                 } else {
                     glBlendFunc.invokeExact(srcRgb, dstRgb);
@@ -2381,7 +2508,10 @@ public final class VesselHudCacheBridge {
 
         @Override
         public void blitOrCompositeQuad(int texture, int width, int height, int srcFactor, int dstFactor) {
-            int prevProgram = glUseProgram != null ? getInteger(GL_CURRENT_PROGRAM) : 0;
+            Object caps = capProbe.tryGetCapabilities();
+            boolean hasProgram = glUseProgram != null && capProbe.openGl20(caps);
+            boolean hasBlendSep = glBlendFuncSeparate != null && capProbe.openGl14(caps);
+            int prevProgram = hasProgram ? getInteger(GL_CURRENT_PROGRAM) : 0;
             int prevActiveTex = getInteger(GL_ACTIVE_TEXTURE);
             activeTexture(GL_TEXTURE0);
             int prevTex2D = getInteger(GL_TEXTURE_BINDING_2D);
@@ -2392,10 +2522,10 @@ public final class VesselHudCacheBridge {
             boolean prevLighting = isEnabled(GL_LIGHTING);
             boolean prevAlphaTest = isEnabled(GL_ALPHA_TEST);
             boolean prevBlend = isEnabled(GL_BLEND);
-            int prevSrcRgb = glBlendFuncSeparate != null ? getInteger(GL_BLEND_SRC_RGB) : getInteger(GL_BLEND_SRC);
-            int prevDstRgb = glBlendFuncSeparate != null ? getInteger(GL_BLEND_DST_RGB) : getInteger(GL_BLEND_DST);
-            int prevSrcAlpha = glBlendFuncSeparate != null ? getInteger(GL_BLEND_SRC_ALPHA) : prevSrcRgb;
-            int prevDstAlpha = glBlendFuncSeparate != null ? getInteger(GL_BLEND_DST_ALPHA) : prevDstRgb;
+            int prevSrcRgb = hasBlendSep ? getInteger(GL_BLEND_SRC_RGB) : getInteger(GL_BLEND_SRC);
+            int prevDstRgb = hasBlendSep ? getInteger(GL_BLEND_DST_RGB) : getInteger(GL_BLEND_DST);
+            int prevSrcAlpha = hasBlendSep ? getInteger(GL_BLEND_SRC_ALPHA) : prevSrcRgb;
+            int prevDstAlpha = hasBlendSep ? getInteger(GL_BLEND_DST_ALPHA) : prevDstRgb;
             boolean prevDepthMask = getBoolean(GL_DEPTH_WRITEMASK);
             readBooleans(glGetBooleanBuf, boolScratch, GL_COLOR_WRITEMASK, colorMaskScratch, diag, "LWJGL2.glGetBoolean");
             boolean cmR = colorMaskScratch[0];
@@ -2418,7 +2548,7 @@ public final class VesselHudCacheBridge {
             boolean pushedMv = false;
             Throwable primary = null;
             try {
-                if (glUseProgram != null) {
+                if (hasProgram) {
                     useProgram(0);
                 }
                 viewport(0, 0, width, height);
@@ -2499,7 +2629,7 @@ public final class VesselHudCacheBridge {
                 } catch (Throwable t) {
                     restoreFailure = recordRestoreFailure(diag, "LWJGL2.composite.matrixMode", primary, restoreFailure, t);
                 }
-                if (glUseProgram != null) {
+                if (hasProgram) {
                     try {
                         useProgram(prevProgram);
                     } catch (Throwable t) {
@@ -2613,6 +2743,7 @@ public final class VesselHudCacheBridge {
     private final HudTarget target;
     private final HudStateKey lastRenderedKey;
     private final int[] savedViewport;
+    private final int[] savedScissorBox;
     private final float[] savedClearColor;
     private final boolean[] savedColorMask;
 
@@ -2651,6 +2782,7 @@ public final class VesselHudCacheBridge {
         this.target = new HudTarget();
         this.lastRenderedKey = new HudStateKey();
         this.savedViewport = new int[4];
+        this.savedScissorBox = new int[4];
         this.savedClearColor = new float[4];
         this.savedColorMask = new boolean[4];
     }
@@ -2830,7 +2962,7 @@ public final class VesselHudCacheBridge {
      */
     public BypassReason bypassReason(HudStateKey key, HudGl gl) {
         Objects.requireNonNull(key, "key");
-        return evaluateBypassReason(key, enabled, gl != null, maxFboDim, inExecute);
+        return evaluateBypassReason(key, enabled, gl, maxFboDim, inExecute);
     }
 
     /**
@@ -2890,7 +3022,7 @@ public final class VesselHudCacheBridge {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(drawVanillaHud, "drawVanillaHud");
 
-        BypassReason reason = evaluateBypassReason(key, enabled, gl != null, maxFboDim, inExecute);
+        BypassReason reason = evaluateBypassReason(key, enabled, gl, maxFboDim, inExecute);
         if (reason.isBypass()) {
             bypasses++;
             if (reason == BypassReason.REENTRANT) {
@@ -2969,6 +3101,11 @@ public final class VesselHudCacheBridge {
         int prevSrcAlpha = gl.getInteger(GL_BLEND_SRC_ALPHA);
         int prevDstAlpha = gl.getInteger(GL_BLEND_DST_ALPHA);
         boolean prevScissor = gl.isEnabled(GL_SCISSOR_TEST);
+        gl.getIntegerv(GL_SCISSOR_BOX, savedScissorBox);
+        int scX = savedScissorBox[0];
+        int scY = savedScissorBox[1];
+        int scW = savedScissorBox[2];
+        int scH = savedScissorBox[3];
         gl.getBooleanv(GL_COLOR_WRITEMASK, savedColorMask);
         boolean cmR = savedColorMask[0];
         boolean cmG = savedColorMask[1];
@@ -2996,6 +3133,11 @@ public final class VesselHudCacheBridge {
                 gl.colorMask(cmR, cmG, cmB, cmA);
             } catch (Throwable t) {
                 restoreFailure = recordRestoreFailure(diag, "executeHud.colorMask", primary, restoreFailure, t);
+            }
+            try {
+                gl.scissor(scX, scY, scW, scH);
+            } catch (Throwable t) {
+                restoreFailure = recordRestoreFailure(diag, "executeHud.scissorBox", primary, restoreFailure, t);
             }
             try {
                 setEnabled(gl, GL_SCISSOR_TEST, prevScissor);
@@ -3151,6 +3293,15 @@ public final class VesselHudCacheBridge {
     // -----------------------------------------------------------------------
 
     private static BypassReason evaluateBypassReason(
+            HudStateKey key, boolean enabled, HudGl gl, int maxFboDim, boolean reentrant) {
+        BypassReason reason = evaluateBypassReason(key, enabled, gl != null, maxFboDim, reentrant);
+        if (reason == BypassReason.NONE && !gl.isSupported()) {
+            return BypassReason.GL_UNAVAILABLE;
+        }
+        return reason;
+    }
+
+    private static BypassReason evaluateBypassReason(
             HudStateKey key, boolean enabled, boolean glAvailable, int maxFboDim, boolean reentrant) {
         if (key.hideGui) {
             return BypassReason.HIDE_GUI;
@@ -3269,23 +3420,188 @@ public final class VesselHudCacheBridge {
         }
     }
 
-    private static MethodHandle findStaticPair(
-            MethodHandles.Lookup lookup,
-            Class<?> primary,
-            String primaryName,
-            Class<?> fallback,
-            String fallbackName,
-            MethodType type) {
-        if (primary != null) {
-            MethodHandle mh = findStaticOptional(lookup, primary, primaryName, type);
-            if (mh != null) {
-                return mh;
+    private static final class FboOps {
+        final MethodHandle gen;
+        final MethodHandle delete;
+        final MethodHandle bind;
+        final MethodHandle framebufferTexture2D;
+        final MethodHandle checkStatus;
+
+        private FboOps(
+                MethodHandle gen,
+                MethodHandle delete,
+                MethodHandle bind,
+                MethodHandle framebufferTexture2D,
+                MethodHandle checkStatus) {
+            this.gen = gen;
+            this.delete = delete;
+            this.bind = bind;
+            this.framebufferTexture2D = framebufferTexture2D;
+            this.checkStatus = checkStatus;
+        }
+
+        static FboOps bind(MethodHandles.Lookup pub, Class<?> owner, String suffix) {
+            if (owner == null) {
+                return null;
+            }
+            MethodHandle gen = findStaticOptional(
+                    pub, owner, "glGenFramebuffers" + suffix, MethodType.methodType(int.class));
+            MethodHandle delete = findStaticOptional(
+                    pub, owner, "glDeleteFramebuffers" + suffix, MethodType.methodType(void.class, int.class));
+            MethodHandle bind = findStaticOptional(
+                    pub, owner, "glBindFramebuffer" + suffix,
+                    MethodType.methodType(void.class, int.class, int.class));
+            MethodHandle fbTex2D = findStaticOptional(
+                    pub, owner, "glFramebufferTexture2D" + suffix,
+                    MethodType.methodType(void.class, int.class, int.class, int.class, int.class, int.class));
+            MethodHandle check = findStaticOptional(
+                    pub, owner, "glCheckFramebufferStatus" + suffix, MethodType.methodType(int.class, int.class));
+            if (gen == null || delete == null || bind == null || fbTex2D == null || check == null) {
+                return null;
+            }
+            return new FboOps(gen, delete, bind, fbTex2D, check);
+        }
+    }
+
+    private static final class HudCapProbe {
+        private final MethodHandle getCapabilities;
+        private final MethodHandle openGl14;
+        private final MethodHandle openGl20;
+        private final MethodHandle openGl30;
+        private final MethodHandle openGl33;
+        private final MethodHandle arbFbo;
+        private final MethodHandle extFbo;
+        private final MethodHandle extFboBlit;
+        private final MethodHandle arbSampler;
+        private final HostDiagRing diag;
+
+        private HudCapProbe(
+                MethodHandle getCapabilities,
+                MethodHandle openGl14,
+                MethodHandle openGl20,
+                MethodHandle openGl30,
+                MethodHandle openGl33,
+                MethodHandle arbFbo,
+                MethodHandle extFbo,
+                MethodHandle extFboBlit,
+                MethodHandle arbSampler,
+                HostDiagRing diag) {
+            this.getCapabilities = getCapabilities;
+            this.openGl14 = openGl14;
+            this.openGl20 = openGl20;
+            this.openGl30 = openGl30;
+            this.openGl33 = openGl33;
+            this.arbFbo = arbFbo;
+            this.extFbo = extFbo;
+            this.extFboBlit = extFboBlit;
+            this.arbSampler = arbSampler;
+            this.diag = diag;
+        }
+
+        static HudCapProbe create(MethodHandles.Lookup pub, Class<?> glOrCtxClass, HostDiagRing diag) {
+            if (glOrCtxClass == null) {
+                return null;
+            }
+            java.lang.reflect.Method method;
+            try {
+                method = glOrCtxClass.getMethod("getCapabilities");
+            } catch (NoSuchMethodException | LinkageError e) {
+                return null;
+            }
+            Class<?> capsClass = method.getReturnType();
+            if (capsClass == null || capsClass.isPrimitive()) {
+                return null;
+            }
+            MethodHandle rawGet = findStaticOptional(
+                    pub, glOrCtxClass, "getCapabilities", MethodType.methodType(capsClass));
+            if (rawGet == null) {
+                return null;
+            }
+            MethodHandle getCapsObj = rawGet.asType(MethodType.methodType(Object.class));
+            return new HudCapProbe(
+                    getCapsObj,
+                    findGetterOptional(pub, capsClass, "OpenGL14"),
+                    findGetterOptional(pub, capsClass, "OpenGL20"),
+                    findGetterOptional(pub, capsClass, "OpenGL30"),
+                    findGetterOptional(pub, capsClass, "OpenGL33"),
+                    findGetterOptional(pub, capsClass, "GL_ARB_framebuffer_object"),
+                    findGetterOptional(pub, capsClass, "GL_EXT_framebuffer_object"),
+                    findGetterOptional(pub, capsClass, "GL_EXT_framebuffer_blit"),
+                    findGetterOptional(pub, capsClass, "GL_ARB_sampler_objects"),
+                    diag);
+        }
+
+        private static MethodHandle findGetterOptional(
+                MethodHandles.Lookup pub, Class<?> capsClass, String fieldName) {
+            try {
+                MethodHandle raw = pub.findGetter(capsClass, fieldName, boolean.class);
+                return raw.asType(MethodType.methodType(boolean.class, Object.class));
+            } catch (NoSuchFieldException | IllegalAccessException | LinkageError e) {
+                return null;
             }
         }
-        if (fallback != null) {
-            return findStaticOptional(lookup, fallback, fallbackName, type);
+
+        Object tryGetCapabilities() {
+            try {
+                return getCapabilities.invokeExact();
+            } catch (RuntimeException e) {
+                // LWJGL 2 (RuntimeException) and LWJGL 3 (IllegalStateException) throw without a current context.
+                return null;
+            } catch (Throwable t) {
+                if (t instanceof Error) {
+                    throw (Error) t;
+                }
+                logWarn(diag, "HUD_CAPS_PROBE_FAILED", "OpenGL capability probe failed: " + t);
+                return null;
+            }
         }
-        return null;
+
+        boolean openGl14(Object caps) {
+            return readFlag(openGl14, caps);
+        }
+
+        boolean openGl20(Object caps) {
+            return readFlag(openGl20, caps);
+        }
+
+        boolean openGl30(Object caps) {
+            return readFlag(openGl30, caps);
+        }
+
+        boolean openGl33(Object caps) {
+            return readFlag(openGl33, caps);
+        }
+
+        boolean arbFbo(Object caps) {
+            return readFlag(arbFbo, caps);
+        }
+
+        boolean extFbo(Object caps) {
+            return readFlag(extFbo, caps);
+        }
+
+        boolean extFboBlit(Object caps) {
+            return readFlag(extFboBlit, caps);
+        }
+
+        boolean arbSampler(Object caps) {
+            return readFlag(arbSampler, caps);
+        }
+
+        private boolean readFlag(MethodHandle getter, Object caps) {
+            if (getter == null || caps == null) {
+                return false;
+            }
+            try {
+                return (boolean) getter.invokeExact(caps);
+            } catch (Throwable t) {
+                if (t instanceof Error) {
+                    throw (Error) t;
+                }
+                logWarn(diag, "HUD_CAPS_FLAG_FAILED", "OpenGL capability flag read failed: " + t);
+                return false;
+            }
+        }
     }
 
     private static MethodHandle findStaticOptional(

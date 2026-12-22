@@ -1099,8 +1099,9 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
         }
 
         /**
-         * Returns the monotonic reload generation incremented by {@link #onResourceReload()},
-         * {@link #onDatapackReload()}, {@link #clear()}, and disabling the cache.
+         * Returns the monotonic generation incremented by {@link #onResourceReload()},
+         * {@link #onDatapackReload()}, {@link #clear()}, disabling the cache, and replacing an
+         * existing entry's cached value with a different value.
          */
         public long reloadGeneration() {
             synchronized (lock) {
@@ -1366,7 +1367,10 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
                 if (matchesUnlocked(
                     e, recipeTypeId, width, height, ingredientKeyHash, exactKey, exactKeyOffset, exactKeyLen
                 )) {
-                    values[e] = stored;
+                    if (values[e] != stored) {
+                        values[e] = stored;
+                        reloadGeneration++;
+                    }
                     index.moveToHead(e);
                     return true;
                 }

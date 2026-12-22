@@ -51,6 +51,7 @@ public final class VesselServerAccelTest {
         testConcurrentSmoke();
         testServerTickBridgeBindingAndFailOpen();
         testServerTickBridgeRecipeCloseAndManagerInvalidation();
+        testRecipeUpdateInvalidatesThreadLocalSlot();
         testServerTickBridgeEntitySectionManagerTicking();
         testServerTickBridgeEntitySectionManagerConcurrentReservation();
         testServerTickBridgeDisableKeepsLiveReservationAndOrdersCompletions();
@@ -1531,6 +1532,66 @@ public final class VesselServerAccelTest {
         b1.close();
         b2.close();
         accel4.onShutdown();
+    }
+
+    private static void testRecipeUpdateInvalidatesThreadLocalSlot() {
+        ClassLoader cl = VesselServerAccelTest.class.getClassLoader();
+        SymbolTable sym = buildSyntheticServerTickSymbols();
+        VesselServerAccel accel = new VesselServerAccel();
+        RecipeLookupCache cache = accel.recipeLookupCache();
+        ServerTickBridge bridge = ServerTickBridge.bind(accel, sym, cl);
+        try {
+            FakeRecipeManager rm = new FakeRecipeManager();
+            FakeRecipeType rType = new FakeRecipeType();
+            FakeRecipeInput rIn = new FakeRecipeInput();
+            FakeLevel lvl = new FakeLevel();
+            long[] key = new long[] { 501L, 502L };
+            long hash = RecipeLookupCache.hashIngredients(key);
+
+            // Prime thread-local slot with a negative match.
+            rm.nextReturn = Optional.empty();
+            Optional<?> initial = bridge.getRecipeFor(rm, rType, rIn, lvl, 1, 1, 2, hash, key, key.length);
+            check(initial != null && !initial.isPresent(), "initial negative match cached");
+            checkEq(1, rm.calls, "vanilla called once to prime negative match");
+            check(bridge.lookupCachedRecipe(1, 1, 2, hash, key, 0, key.length) == RecipeLookupCache.NO_MATCH,
+                "lookupCachedRecipe returns primed NO_MATCH");
+
+            // Putting the same NO_MATCH value does not advance generation.
+            long genBeforeSame = cache.reloadGeneration();
+            check(cache.put(1, 1, 2, hash, key, key.length, null), "put same NO_MATCH");
+            checkEq(genBeforeSame, cache.reloadGeneration(), "same-value NO_MATCH put keeps generation");
+
+            // Replacing NO_MATCH with a matching recipe advances generation and invalidates lookupCachedRecipe TL.
+            String golden = new String("golden_apple");
+            check(cache.put(1, 1, 2, hash, key, key.length, golden), "put golden_apple replacing NO_MATCH");
+            checkEq(genBeforeSame + 1L, cache.reloadGeneration(), "replacing NO_MATCH advances generation");
+            check(bridge.lookupCachedRecipe(1, 1, 2, hash, key, 0, key.length) == golden,
+                "lookupCachedRecipe observes updated recipe instead of stale NO_MATCH");
+
+            // Same-reference update keeps generation unchanged.
+            long genAfterGolden = cache.reloadGeneration();
+            check(cache.put(1, 1, 2, hash, key, key.length, golden), "put identical reference");
+            checkEq(genAfterGolden, cache.reloadGeneration(), "same-reference put keeps generation");
+
+            // Replacing recipe with NO_MATCH invalidates getRecipeFor TL without calling vanilla.
+            check(cache.put(1, 1, 2, hash, key, key.length, null), "replace golden_apple with NO_MATCH");
+            checkEq(genAfterGolden + 1L, cache.reloadGeneration(), "replacing recipe with NO_MATCH advances generation");
+            Optional<?> afterNeg = bridge.getRecipeFor(rm, rType, rIn, lvl, 1, 1, 2, hash, key, key.length);
+            check(afterNeg != null && !afterNeg.isPresent(), "getRecipeFor observes NO_MATCH after update");
+            checkEq(1, rm.calls, "vanilla not called when shared cache holds updated NO_MATCH");
+
+            // Replacing NO_MATCH with a new recipe invalidates getRecipeFor TL too.
+            String emerald = new String("emerald_block");
+            long genBeforeEmerald = cache.reloadGeneration();
+            check(cache.put(1, 1, 2, hash, key, key.length, emerald), "replace NO_MATCH with emerald_block");
+            checkEq(genBeforeEmerald + 1L, cache.reloadGeneration(), "replacing NO_MATCH with emerald advances generation");
+            Optional<?> afterPos = bridge.getRecipeFor(rm, rType, rIn, lvl, 1, 1, 2, hash, key, key.length);
+            check(afterPos != null && afterPos.isPresent() && afterPos.get() == emerald,
+                "getRecipeFor observes emerald_block instead of stale NO_MATCH");
+            checkEq(1, rm.calls, "vanilla not called when shared cache holds updated recipe");
+        } finally {
+            bridge.close();
+        }
     }
 
     private static void testServerTickBridgeEntitySectionManagerTicking() {

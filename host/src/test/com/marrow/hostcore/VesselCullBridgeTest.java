@@ -46,6 +46,7 @@ public final class VesselCullBridgeTest {
             testAwaitDrainWaitsForLaterPublishedSlotBehindPausedProducer();
             testChunkIngestOpacityLookupAndFailOpen();
             testChunkIngestOpacityLookupEndToEndWithBridge();
+            testWorldAndChunkUnloadClearIngestOpacityLookup();
         } finally {
             VesselPatchHooks.resetForTest();
         }
@@ -1707,6 +1708,74 @@ public final class VesselCullBridgeTest {
             }
             checkEq(Integer.valueOf(0), Integer.valueOf(badValues.get()),
                 "concurrent seqlock reader observes only valid opacity codes");
+        } finally {
+            bridge.shutdown();
+        }
+    }
+
+    private static void testWorldAndChunkUnloadClearIngestOpacityLookup() throws Exception {
+        ChunkIngestOpacityLookup lookup = new ChunkIngestOpacityLookup(1024);
+        boolean[] opaque = new boolean[] {false, true};
+        lookup.recordUniform(0, 0, 0, 0, 0, opaque);
+        lookup.recordUniform(0, 1, 0, 0, 1, opaque);
+        lookup.recordUniform(0, 2, 0, 0, 0, opaque);
+        lookup.recordUniform(0, 5, 0, 0, 1, opaque);
+        lookup.recordUniform(1, 0, 0, 0, 0, opaque);
+        lookup.recordUniform(1, 1, 0, 0, 1, opaque);
+        lookup.recordUniform(1, 2, 0, 0, 0, opaque);
+
+        VesselCullBridge bridge = new VesselCullBridge(lookup);
+        try {
+            bridge.updateCamera(0, 8.0d, 8.0d, 8.0d);
+            check(bridge.isEntityVisibleFast(1, 0, 39.5d, 7.5d, 7.5d, 40.5d, 8.5d, 8.5d, 0, 1L),
+                "initial query fails open");
+            check(bridge.awaitDrain(5_000L), "drain initial dim 0 wall");
+            check(!bridge.isEntityVisibleFast(1, 0, 39.5d, 7.5d, 7.5d, 40.5d, 8.5d, 8.5d, 0, 1L),
+                "entity culled behind dim 0 wall");
+
+            // Chunk unload removes only column (0, 1, 0) and restores visibility.
+            bridge.onChunkUnload(0, 1, 0);
+            checkEq(VesselCullBridge.OPACITY_UNKNOWN, lookup.isOpaque(0, 20, 8, 8),
+                "onChunkUnload cleared unloaded column");
+            checkEq(VesselCullBridge.OPACITY_OPAQUE, lookup.isOpaque(0, 84, 8, 8),
+                "onChunkUnload preserved other dim 0 column");
+            checkEq(VesselCullBridge.OPACITY_OPAQUE, lookup.isOpaque(1, 20, 8, 8),
+                "onChunkUnload preserved dim 1 column");
+            check(bridge.isEntityVisibleFast(1, 0, 39.5d, 7.5d, 7.5d, 40.5d, 8.5d, 8.5d, 0, 2L),
+                "post-chunk-unload miss visible");
+            check(bridge.awaitDrain(5_000L), "drain post-chunk-unload");
+            check(bridge.isEntityVisibleFast(1, 0, 39.5d, 7.5d, 7.5d, 40.5d, 8.5d, 8.5d, 0, 2L),
+                "entity visible after chunk unload without stale wall");
+
+            // Reload wall in dim 0, cull again, then unload world 0 and reopen with same dim ID.
+            lookup.recordUniform(0, 1, 0, 0, 1, opaque);
+            bridge.onSectionDirty(0, 1, 0, 0);
+            bridge.isEntityVisibleFast(1, 0, 39.5d, 7.5d, 7.5d, 40.5d, 8.5d, 8.5d, 0, 3L);
+            check(bridge.awaitDrain(5_000L), "drain reloaded dim 0 wall");
+            check(!bridge.isEntityVisibleFast(1, 0, 39.5d, 7.5d, 7.5d, 40.5d, 8.5d, 8.5d, 0, 3L),
+                "entity culled again before world unload");
+
+            bridge.onWorldUnload(0);
+            checkEq(VesselCullBridge.OPACITY_UNKNOWN, lookup.isOpaque(0, 20, 8, 8),
+                "onWorldUnload cleared dim 0 wall (1,0,0)");
+            checkEq(VesselCullBridge.OPACITY_UNKNOWN, lookup.isOpaque(0, 84, 8, 8),
+                "onWorldUnload cleared dim 0 wall (5,0,0)");
+            checkEq(VesselCullBridge.OPACITY_OPAQUE, lookup.isOpaque(1, 20, 8, 8),
+                "onWorldUnload preserved dim 1 wall");
+
+            bridge.updateCamera(0, 8.0d, 8.0d, 8.0d);
+            check(bridge.isEntityVisibleFast(2, 0, 39.5d, 7.5d, 7.5d, 40.5d, 8.5d, 8.5d, 0, 4L),
+                "reopened dim 0 miss visible");
+            check(bridge.awaitDrain(5_000L), "drain reopened dim 0");
+            check(bridge.isEntityVisibleFast(2, 0, 39.5d, 7.5d, 7.5d, 40.5d, 8.5d, 8.5d, 0, 4L),
+                "reopened dim 0 stays visible before fresh sections arrive");
+
+            // Dim 1 still culls behind its retained wall.
+            bridge.updateCamera(1, 8.0d, 8.0d, 8.0d);
+            bridge.isEntityVisibleFast(3, 1, 39.5d, 7.5d, 7.5d, 40.5d, 8.5d, 8.5d, 0, 5L);
+            check(bridge.awaitDrain(5_000L), "drain dim 1 after dim 0 unload");
+            check(!bridge.isEntityVisibleFast(3, 1, 39.5d, 7.5d, 7.5d, 40.5d, 8.5d, 8.5d, 0, 5L),
+                "dim 1 still culls behind retained wall");
         } finally {
             bridge.shutdown();
         }

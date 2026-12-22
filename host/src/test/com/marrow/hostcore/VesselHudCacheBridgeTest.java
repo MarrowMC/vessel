@@ -68,6 +68,10 @@ public final class VesselHudCacheBridgeTest {
         testScissorColorMaskClearAndLwjgl2CurrentColor();
         testLwjgl2ErrorPreservationAndLwjgl3CleanupVme();
         testLwjgl2GlEndFailurePreservation();
+        testLwjgl2CapabilitySelectionAndSplitFboBypass();
+        testLwjgl3CapabilitySelectionAndSamplerSkip();
+        testScissorBoxSavedAndRestoredOnCacheMiss();
+        testStreamingVboFlushSinkRequiresStateBinder();
         testVesselLiveReadersEntityAabb();
         testVesselLiveReadersBlockEntityPos();
         testVesselLiveReadersLightmapRenderState26();
@@ -823,7 +827,7 @@ public final class VesselHudCacheBridgeTest {
         HostDiagRing diag = new HostDiagRing();
         Lwjgl3HudGl gl = Lwjgl3HudGl.bindFromClasses(
                 FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
-                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class, diag);
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class, null, FakeLwjgl3Gl.class, diag);
         check(gl != null, "Lwjgl3HudGl bound");
 
         VesselHudCacheBridge bridge = new VesselHudCacheBridge(diag);
@@ -864,18 +868,20 @@ public final class VesselHudCacheBridgeTest {
         // Also test optional GL33 == null.
         Lwjgl3HudGl glNo33 = Lwjgl3HudGl.bindFromClasses(
                 FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
-                FakeLwjgl3.class, FakeLwjgl3.class, null, diag);
+                FakeLwjgl3.class, FakeLwjgl3.class, null, null, FakeLwjgl3Gl.class, diag);
         check(glNo33 != null, "Lwjgl3HudGl binds without GL33");
         glNo33.releaseResources();
         check(Lwjgl3HudGl.bindFromClasses(null, FakeLwjgl3.class, FakeLwjgl3.class,
-                FakeLwjgl3.class, FakeLwjgl3.class, null, diag) == null, "null class returns null");
+                FakeLwjgl3.class, FakeLwjgl3.class, null, null, FakeLwjgl3Gl.class, diag) == null,
+                "null class returns null");
     }
 
     private static void testReflectiveLwjgl3ShaderFailureCleanup() {
         HostDiagRing diag = new HostDiagRing();
+        FakeGlState.reset();
         Lwjgl3HudGl gl = Lwjgl3HudGl.bindFromClasses(
                 FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
-                FakeLwjgl3.class, FakeLwjgl3.class, null, diag);
+                FakeLwjgl3.class, FakeLwjgl3.class, null, null, FakeLwjgl3Gl.class, diag);
         check(gl != null, "L3 bound for failure test");
 
         // Shader compile failure leaks 0 shaders/programs/VAOs.
@@ -913,7 +919,7 @@ public final class VesselHudCacheBridgeTest {
         HostDiagRing diag = new HostDiagRing();
         Lwjgl2HudGl glCore = Lwjgl2HudGl.bindFromClasses(
                 FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class,
-                FakeLwjgl2.class, FakeLwjgl2Gl30.class, null, diag);
+                FakeLwjgl2.class, FakeLwjgl2Gl30.class, null, null, FakeLwjgl2Context.class, diag);
         check(glCore != null, "Lwjgl2HudGl core bound");
 
         VesselHudCacheBridge bridge = new VesselHudCacheBridge(diag);
@@ -938,9 +944,13 @@ public final class VesselHudCacheBridgeTest {
 
         // EXTFramebufferObject fallback (with GL14/GL20 absent).
         FakeGlState.reset();
+        FakeGlState.openGl30 = false;
+        FakeGlState.arbFbo = false;
+        FakeGlState.extFbo = true;
+        FakeGlState.extFboBlit = true;
         Lwjgl2HudGl glExt = Lwjgl2HudGl.bindFromClasses(
                 FakeLwjgl2.class, FakeLwjgl2.class, null,
-                null, null, FakeLwjgl2Ext.class, diag);
+                null, null, null, FakeLwjgl2Ext.class, FakeLwjgl2Context.class, diag);
         check(glExt != null, "Lwjgl2HudGl EXT bound");
         VesselHudCacheBridge bridgeExt = new VesselHudCacheBridge(diag);
         check(bridgeExt.executeHud(key, glExt, draws::incrementAndGet) == Outcome.CACHE_MISS, "L2 EXT miss");
@@ -950,9 +960,11 @@ public final class VesselHudCacheBridgeTest {
         checkEq(0, FakeGlState.liveFbos.size(), "L2 EXT 0 live FBOs");
         checkEq(0, FakeGlState.liveTextures.size(), "L2 EXT 0 live textures");
 
-        // Missing both GL30 and EXT returns null.
+        // Missing all FBO classes returns null.
+        FakeGlState.reset();
         check(Lwjgl2HudGl.bindFromClasses(
-                FakeLwjgl2.class, FakeLwjgl2.class, null, null, null, null, diag) == null,
+                FakeLwjgl2.class, FakeLwjgl2.class, null, null, null, null, null,
+                FakeLwjgl2Context.class, diag) == null,
                 "L2 without FBO classes returns null");
     }
 
@@ -1002,7 +1014,7 @@ public final class VesselHudCacheBridgeTest {
         HostDiagRing diag = new HostDiagRing();
         VesselHudCacheBridge.Lwjgl3HudGl gl3 = VesselHudCacheBridge.Lwjgl3HudGl.bindFromClasses(
                 FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
-                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class, diag);
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class, null, FakeLwjgl3Gl.class, diag);
         check(gl3 != null, "Lwjgl3HudGl bound");
         VesselHudCacheBridge b3 = new VesselHudCacheBridge(diag);
         check(b3.executeHud(key, gl3, () -> {}) == Outcome.CACHE_MISS, "L3 miss");
@@ -1023,7 +1035,7 @@ public final class VesselHudCacheBridgeTest {
         FakeGlState.currentColor = new float[] { 0.25f, 0.5f, 0.75f, 0.4f };
         Lwjgl2HudGl gl2 = Lwjgl2HudGl.bindFromClasses(
                 FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class,
-                FakeLwjgl2.class, FakeLwjgl2Gl30.class, null, diag);
+                FakeLwjgl2.class, FakeLwjgl2Gl30.class, null, null, FakeLwjgl2Context.class, diag);
         check(gl2 != null, "Lwjgl2HudGl bound");
         VesselHudCacheBridge b2 = new VesselHudCacheBridge(diag);
         check(b2.executeHud(key, gl2, () -> {}) == Outcome.CACHE_MISS, "L2 miss");
@@ -1063,7 +1075,7 @@ public final class VesselHudCacheBridgeTest {
         FakeGlState.reset();
         Lwjgl2HudGl gl2 = Lwjgl2HudGl.bindFromClasses(
                 FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class,
-                FakeLwjgl2.class, FakeLwjgl2Gl30.class, null, diag);
+                FakeLwjgl2.class, FakeLwjgl2Gl30.class, null, null, FakeLwjgl2Context.class, diag);
         check(gl2 != null, "L2 bound for error preservation");
         VesselHudCacheBridge b2 = new VesselHudCacheBridge(diag);
         AssertionError primaryErr = new AssertionError("primary-begin-error");
@@ -1089,7 +1101,7 @@ public final class VesselHudCacheBridgeTest {
         FakeGlState.throwOnDeleteProgram = new IllegalStateException("delete-program-fail");
         Lwjgl3HudGl gl3 = Lwjgl3HudGl.bindFromClasses(
                 FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
-                FakeLwjgl3.class, FakeLwjgl3.class, null, diag);
+                FakeLwjgl3.class, FakeLwjgl3.class, null, null, FakeLwjgl3Gl.class, diag);
         check(gl3 != null, "L3 bound for cleanup test");
         VesselHudCacheBridge b3 = new VesselHudCacheBridge(diag);
         try {
@@ -1129,7 +1141,7 @@ public final class VesselHudCacheBridgeTest {
         FakeGlState.currentColor = new float[] { 0.2f, 0.3f, 0.5f, 0.8f };
         Lwjgl2HudGl gl2 = Lwjgl2HudGl.bindFromClasses(
                 FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class,
-                FakeLwjgl2.class, FakeLwjgl2Gl30.class, null, diag);
+                FakeLwjgl2.class, FakeLwjgl2Gl30.class, null, null, FakeLwjgl2Context.class, diag);
         check(gl2 != null, "L2 bound for glEnd preservation");
         VesselHudCacheBridge b2 = new VesselHudCacheBridge(diag);
         AssertionError vertexErr = new AssertionError("vertex-draw-fail");
@@ -1294,6 +1306,7 @@ public final class VesselHudCacheBridgeTest {
         int activeTexture = VesselHudCacheBridge.GL_TEXTURE0;
         int boundTex2DUnit0;
         final int[] viewport = { 0, 0, 1280, 720 };
+        final int[] scissorBox = { 0, 0, 1280, 720 };
         final float[] clearColor = { 0.0f, 0.0f, 0.0f, 1.0f };
         boolean blendEnabled;
         boolean scissorEnabled;
@@ -1442,6 +1455,8 @@ public final class VesselHudCacheBridgeTest {
         public void getIntegerv(int pname, int[] out) {
             if (pname == VesselHudCacheBridge.GL_VIEWPORT) {
                 System.arraycopy(viewport, 0, out, 0, 4);
+            } else if (pname == VesselHudCacheBridge.GL_SCISSOR_BOX) {
+                System.arraycopy(scissorBox, 0, out, 0, 4);
             }
         }
 
@@ -1458,6 +1473,14 @@ public final class VesselHudCacheBridgeTest {
             viewport[1] = y;
             viewport[2] = width;
             viewport[3] = height;
+        }
+
+        @Override
+        public void scissor(int x, int y, int width, int height) {
+            scissorBox[0] = x;
+            scissorBox[1] = y;
+            scissorBox[2] = width;
+            scissorBox[3] = height;
         }
 
         @Override
@@ -1579,6 +1602,7 @@ public final class VesselHudCacheBridgeTest {
         static int srcAlpha;
         static int dstAlpha;
         static int[] viewport;
+        static int[] scissorBox;
         static float[] clearColor;
         static float[] currentColor;
         static float[] colorAtLastBegin;
@@ -1598,7 +1622,24 @@ public final class VesselHudCacheBridgeTest {
         static int beginCalls;
         static int endCalls;
         static int extFboCalls;
+        static int arbFboCalls;
+        static int gl30FboCalls;
         static int blendFuncCalls;
+        static int samplerQueries;
+        static int samplerBinds;
+        static int arbSamplerBinds;
+        static boolean openGl14;
+        static boolean openGl20;
+        static boolean openGl30;
+        static boolean openGl33;
+        static boolean arbFbo;
+        static boolean extFbo;
+        static boolean extFboBlit;
+        static boolean arbSampler;
+        static boolean noContext;
+        static boolean throwOnGl30Fbo;
+        static boolean throwOnSamplerQuery;
+        static boolean throwOnCoreSamplerBind;
 
         static void reset() {
             nextId = 1;
@@ -1630,6 +1671,7 @@ public final class VesselHudCacheBridgeTest {
             srcAlpha = VesselHudCacheBridge.GL_ONE;
             dstAlpha = VesselHudCacheBridge.GL_ZERO;
             viewport = new int[] { 0, 0, 1280, 720 };
+            scissorBox = new int[] { 0, 0, 1280, 720 };
             clearColor = new float[] { 0f, 0f, 0f, 1f };
             currentColor = new float[] { 1f, 1f, 1f, 1f };
             colorAtLastBegin = new float[] { 0f, 0f, 0f, 0f };
@@ -1649,7 +1691,24 @@ public final class VesselHudCacheBridgeTest {
             beginCalls = 0;
             endCalls = 0;
             extFboCalls = 0;
+            arbFboCalls = 0;
+            gl30FboCalls = 0;
             blendFuncCalls = 0;
+            samplerQueries = 0;
+            samplerBinds = 0;
+            arbSamplerBinds = 0;
+            openGl14 = true;
+            openGl20 = true;
+            openGl30 = true;
+            openGl33 = true;
+            arbFbo = true;
+            extFbo = true;
+            extFboBlit = true;
+            arbSampler = true;
+            noContext = false;
+            throwOnGl30Fbo = false;
+            throwOnSamplerQuery = false;
+            throwOnCoreSamplerBind = false;
         }
     }
 
@@ -1726,6 +1785,10 @@ public final class VesselHudCacheBridgeTest {
                 case VesselHudCacheBridge.GL_TEXTURE_BINDING_2D:
                     return FakeGlState.boundTex2DUnit0;
                 case VesselHudCacheBridge.GL_SAMPLER_BINDING:
+                    FakeGlState.samplerQueries++;
+                    if (FakeGlState.throwOnSamplerQuery) {
+                        throw new AssertionError("GL_SAMPLER_BINDING queried without sampler support");
+                    }
                     return FakeGlState.samplerUnit0;
                 case VesselHudCacheBridge.GL_MATRIX_MODE:
                     return FakeGlState.matrixMode;
@@ -1747,6 +1810,8 @@ public final class VesselHudCacheBridgeTest {
         public static void glGetIntegerv(int pname, int[] out) {
             if (pname == VesselHudCacheBridge.GL_VIEWPORT) {
                 System.arraycopy(FakeGlState.viewport, 0, out, 0, 4);
+            } else if (pname == VesselHudCacheBridge.GL_SCISSOR_BOX) {
+                System.arraycopy(FakeGlState.scissorBox, 0, out, 0, 4);
             }
         }
 
@@ -1773,6 +1838,13 @@ public final class VesselHudCacheBridgeTest {
             FakeGlState.viewport[1] = y;
             FakeGlState.viewport[2] = w;
             FakeGlState.viewport[3] = h;
+        }
+
+        public static void glScissor(int x, int y, int w, int h) {
+            FakeGlState.scissorBox[0] = x;
+            FakeGlState.scissorBox[1] = y;
+            FakeGlState.scissorBox[2] = w;
+            FakeGlState.scissorBox[3] = h;
         }
 
         public static void glClearColor(float r, float g, float b, float a) {
@@ -1960,6 +2032,10 @@ public final class VesselHudCacheBridgeTest {
         }
 
         public static void glBindSampler(int unit, int sampler) {
+            FakeGlState.samplerBinds++;
+            if (FakeGlState.throwOnCoreSamplerBind) {
+                throw new AssertionError("GL33.glBindSampler invoked without OpenGL33 support");
+            }
             if (unit == 0) {
                 FakeGlState.samplerUnit0 = sampler;
             }
@@ -1996,6 +2072,10 @@ public final class VesselHudCacheBridgeTest {
                 for (int i = 0; i < 4; i++) {
                     out.put(i, FakeGlState.viewport[i]);
                 }
+            } else if (pname == VesselHudCacheBridge.GL_SCISSOR_BOX) {
+                for (int i = 0; i < 4; i++) {
+                    out.put(i, FakeGlState.scissorBox[i]);
+                }
             }
         }
 
@@ -2021,6 +2101,10 @@ public final class VesselHudCacheBridgeTest {
 
         public static void glViewport(int x, int y, int w, int h) {
             FakeLwjgl3.glViewport(x, y, w, h);
+        }
+
+        public static void glScissor(int x, int y, int w, int h) {
+            FakeLwjgl3.glScissor(x, y, w, h);
         }
 
         public static void glClearColor(float r, float g, float b, float a) {
@@ -2143,6 +2227,44 @@ public final class VesselHudCacheBridgeTest {
 
     public static final class FakeLwjgl2Gl30 {
         public static int glGenFramebuffers() {
+            FakeGlState.gl30FboCalls++;
+            if (FakeGlState.throwOnGl30Fbo) {
+                throw new IllegalStateException("Function is not supported: GL30.glGenFramebuffers");
+            }
+            return FakeLwjgl3.glGenFramebuffers();
+        }
+
+        public static void glDeleteFramebuffers(int id) {
+            if (FakeGlState.throwOnGl30Fbo) {
+                throw new IllegalStateException("Function is not supported: GL30.glDeleteFramebuffers");
+            }
+            FakeLwjgl3.glDeleteFramebuffers(id);
+        }
+
+        public static void glBindFramebuffer(int target, int id) {
+            if (FakeGlState.throwOnGl30Fbo) {
+                throw new IllegalStateException("Function is not supported: GL30.glBindFramebuffer");
+            }
+            FakeLwjgl3.glBindFramebuffer(target, id);
+        }
+
+        public static void glFramebufferTexture2D(int target, int att, int tt, int tex, int level) {
+            if (FakeGlState.throwOnGl30Fbo) {
+                throw new IllegalStateException("Function is not supported: GL30.glFramebufferTexture2D");
+            }
+        }
+
+        public static int glCheckFramebufferStatus(int target) {
+            if (FakeGlState.throwOnGl30Fbo) {
+                throw new IllegalStateException("Function is not supported: GL30.glCheckFramebufferStatus");
+            }
+            return VesselHudCacheBridge.GL_FRAMEBUFFER_COMPLETE;
+        }
+    }
+
+    public static final class FakeLwjgl2Arb {
+        public static int glGenFramebuffers() {
+            FakeGlState.arbFboCalls++;
             return FakeLwjgl3.glGenFramebuffers();
         }
 
@@ -2182,6 +2304,419 @@ public final class VesselHudCacheBridgeTest {
         public static int glCheckFramebufferStatusEXT(int target) {
             return VesselHudCacheBridge.GL_FRAMEBUFFER_COMPLETE;
         }
+    }
+
+    public static final class FakeLwjgl3ArbSampler {
+        public static void glBindSampler(int unit, int sampler) {
+            FakeGlState.arbSamplerBinds++;
+            if (unit == 0) {
+                FakeGlState.samplerUnit0 = sampler;
+            }
+        }
+    }
+
+    public static final class FakeCapabilities {
+        public final boolean OpenGL14;
+        public final boolean OpenGL20;
+        public final boolean OpenGL30;
+        public final boolean OpenGL33;
+        public final boolean GL_ARB_framebuffer_object;
+        public final boolean GL_EXT_framebuffer_object;
+        public final boolean GL_EXT_framebuffer_blit;
+        public final boolean GL_ARB_sampler_objects;
+
+        FakeCapabilities() {
+            this.OpenGL14 = FakeGlState.openGl14;
+            this.OpenGL20 = FakeGlState.openGl20;
+            this.OpenGL30 = FakeGlState.openGl30;
+            this.OpenGL33 = FakeGlState.openGl33;
+            this.GL_ARB_framebuffer_object = FakeGlState.arbFbo;
+            this.GL_EXT_framebuffer_object = FakeGlState.extFbo;
+            this.GL_EXT_framebuffer_blit = FakeGlState.extFboBlit;
+            this.GL_ARB_sampler_objects = FakeGlState.arbSampler;
+        }
+    }
+
+    public static final class FakeLwjgl3Gl {
+        public static FakeCapabilities getCapabilities() {
+            if (FakeGlState.noContext) {
+                throw new IllegalStateException("No OpenGL context current in the current thread");
+            }
+            return new FakeCapabilities();
+        }
+    }
+
+    public static final class FakeLwjgl2Context {
+        public static FakeCapabilities getCapabilities() {
+            if (FakeGlState.noContext) {
+                throw new RuntimeException("No OpenGL context found in the current thread");
+            }
+            return new FakeCapabilities();
+        }
+    }
+
+    public static final class FakeBatchGl {
+        static int nextVao;
+        static int nextVbo;
+        static int boundVao;
+        static int boundVbo;
+        static int genCalls;
+        static int drawCalls;
+        static int binderCalls;
+        static boolean binderSawBoundObjects;
+        static boolean drawSawBinder;
+
+        static void reset() {
+            nextVao = 10;
+            nextVbo = 20;
+            boundVao = 7;
+            boundVbo = 8;
+            genCalls = 0;
+            drawCalls = 0;
+            binderCalls = 0;
+            binderSawBoundObjects = false;
+            drawSawBinder = false;
+        }
+
+        public static int glGenVertexArrays() {
+            genCalls++;
+            return nextVao++;
+        }
+
+        public static void glDeleteVertexArrays(int vao) {
+        }
+
+        public static void glBindVertexArray(int vao) {
+            boundVao = vao;
+        }
+
+        public static int glGenBuffers() {
+            genCalls++;
+            return nextVbo++;
+        }
+
+        public static void glDeleteBuffers(int buf) {
+        }
+
+        public static void glBindBuffer(int target, int buf) {
+            if (target == VesselImmediateBatcher.StreamingVboFlushSink.GL_ARRAY_BUFFER) {
+                boundVbo = buf;
+            }
+        }
+
+        public static void glBufferData(int target, long size, int usage) {
+        }
+
+        public static void glBufferSubData(int target, long offset, ByteBuffer data) {
+        }
+
+        public static void glDrawArrays(int mode, int first, int count) {
+            drawCalls++;
+            if (binderCalls > 0) {
+                drawSawBinder = true;
+            }
+        }
+
+        public static int glGetInteger(int pname) {
+            if (pname == VesselImmediateBatcher.StreamingVboFlushSink.GL_VERTEX_ARRAY_BINDING) {
+                return boundVao;
+            }
+            if (pname == VesselImmediateBatcher.StreamingVboFlushSink.GL_ARRAY_BUFFER_BINDING) {
+                return boundVbo;
+            }
+            return 0;
+        }
+    }
+
+    private static void testLwjgl2CapabilitySelectionAndSplitFboBypass() {
+        HostDiagRing diag = new HostDiagRing();
+        HudStateKey key = sampleKey();
+
+        // 1. EXT-only with blit: GL30 Java class exists (and throws), must select EXTFramebufferObject.
+        FakeGlState.reset();
+        FakeGlState.openGl30 = false;
+        FakeGlState.arbFbo = false;
+        FakeGlState.extFbo = true;
+        FakeGlState.extFboBlit = true;
+        FakeGlState.throwOnGl30Fbo = true;
+        Lwjgl2HudGl glExt = Lwjgl2HudGl.bindFromClasses(
+                FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class,
+                FakeLwjgl2Gl30.class, FakeLwjgl2Arb.class, FakeLwjgl2Ext.class,
+                FakeLwjgl2Context.class, diag);
+        check(glExt != null, "L2 EXT+blit bound when GL30 is unsupported");
+        check(glExt.isSupported(), "L2 EXT+blit reports supported");
+        VesselHudCacheBridge bExt = new VesselHudCacheBridge(diag);
+        AtomicInteger draws = new AtomicInteger();
+        check(bExt.executeHud(key, glExt, draws::incrementAndGet) == Outcome.CACHE_MISS, "L2 EXT+blit miss");
+        checkEq(1, FakeGlState.extFboCalls, "L2 EXT+blit invoked EXT FBO");
+        checkEq(0, FakeGlState.gl30FboCalls, "L2 EXT+blit never invoked GL30 FBO");
+        bExt.destroy(glExt);
+
+        // 2. EXT-only WITHOUT blit: no split read/draw FBO support -> bind returns null when context is current.
+        FakeGlState.reset();
+        FakeGlState.openGl30 = false;
+        FakeGlState.arbFbo = false;
+        FakeGlState.extFbo = true;
+        FakeGlState.extFboBlit = false;
+        FakeGlState.throwOnGl30Fbo = true;
+        check(Lwjgl2HudGl.bindFromClasses(
+                FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class,
+                FakeLwjgl2Gl30.class, FakeLwjgl2Arb.class, FakeLwjgl2Ext.class,
+                FakeLwjgl2Context.class, diag) == null,
+                "L2 EXT without blit returns null when context is current");
+
+        // 3. Deferred context: bind with no current context, then executeHud on EXT-without-blit bypasses cleanly.
+        FakeGlState.reset();
+        FakeGlState.noContext = true;
+        Lwjgl2HudGl deferred = Lwjgl2HudGl.bindFromClasses(
+                FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class,
+                FakeLwjgl2Gl30.class, FakeLwjgl2Arb.class, FakeLwjgl2Ext.class,
+                FakeLwjgl2Context.class, diag);
+        check(deferred != null, "L2 deferred bind succeeds before context exists");
+        check(!deferred.isSupported(), "L2 deferred reports unsupported without context");
+        FakeGlState.noContext = false;
+        FakeGlState.openGl30 = false;
+        FakeGlState.arbFbo = false;
+        FakeGlState.extFbo = true;
+        FakeGlState.extFboBlit = false;
+        FakeGlState.throwOnGl30Fbo = true;
+        VesselHudCacheBridge bBypass = new VesselHudCacheBridge(diag);
+        check(bBypass.bypassReason(key, deferred) == BypassReason.GL_UNAVAILABLE,
+                "L2 EXT without blit reports GL_UNAVAILABLE bypass reason");
+        draws.set(0);
+        check(bBypass.executeHud(key, deferred, draws::incrementAndGet) == Outcome.BYPASSED,
+                "L2 EXT without blit bypasses HUD cache");
+        checkEq(1, draws.get(), "L2 bypass still draws vanilla HUD");
+        checkEq(0, FakeGlState.gl30FboCalls, "L2 bypass never invoked GL30");
+        checkEq(0, FakeGlState.extFboCalls, "L2 bypass never invoked EXT");
+
+        // 4. ARB_framebuffer_object without OpenGL30 selects ARB bundle instead of GL30.
+        FakeGlState.reset();
+        FakeGlState.openGl30 = false;
+        FakeGlState.arbFbo = true;
+        FakeGlState.extFbo = true;
+        FakeGlState.extFboBlit = false;
+        FakeGlState.throwOnGl30Fbo = true;
+        Lwjgl2HudGl glArb = Lwjgl2HudGl.bindFromClasses(
+                FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class,
+                FakeLwjgl2Gl30.class, FakeLwjgl2Arb.class, FakeLwjgl2Ext.class,
+                FakeLwjgl2Context.class, diag);
+        check(glArb != null, "L2 ARB FBO bound without OpenGL30");
+        VesselHudCacheBridge bArb = new VesselHudCacheBridge(diag);
+        check(bArb.executeHud(key, glArb, () -> {}) == Outcome.CACHE_MISS, "L2 ARB miss");
+        checkEq(1, FakeGlState.arbFboCalls, "L2 ARB invoked ARBFramebufferObject");
+        checkEq(0, FakeGlState.gl30FboCalls, "L2 ARB never invoked GL30");
+        bArb.destroy(glArb);
+
+        // 5. Missing GLContext returns null (fail closed).
+        FakeGlState.reset();
+        check(Lwjgl2HudGl.bindFromClasses(
+                FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class,
+                FakeLwjgl2Gl30.class, null, null, null, diag) == null,
+                "L2 without GLContext returns null");
+    }
+
+    private static void testLwjgl3CapabilitySelectionAndSamplerSkip() {
+        HostDiagRing diag = new HostDiagRing();
+        HudStateKey key = sampleKey();
+
+        // 1. GL 3.2 without sampler objects: skips GL_SAMPLER_BINDING query and glBindSampler.
+        FakeGlState.reset();
+        FakeGlState.openGl30 = true;
+        FakeGlState.openGl33 = false;
+        FakeGlState.arbSampler = false;
+        FakeGlState.throwOnSamplerQuery = true;
+        FakeGlState.throwOnCoreSamplerBind = true;
+        Lwjgl3HudGl gl32 = Lwjgl3HudGl.bindFromClasses(
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
+                FakeLwjgl3ArbSampler.class, FakeLwjgl3Gl.class, diag);
+        check(gl32 != null, "L3 binds on GL 3.2 without sampler objects");
+        VesselHudCacheBridge b32 = new VesselHudCacheBridge(diag);
+        check(b32.executeHud(key, gl32, () -> {}) == Outcome.CACHE_MISS, "L3 GL 3.2 miss");
+        checkEq(0, FakeGlState.samplerQueries, "L3 GL 3.2 skipped GL_SAMPLER_BINDING query");
+        checkEq(0, FakeGlState.samplerBinds, "L3 GL 3.2 skipped GL33.glBindSampler");
+        checkEq(0, FakeGlState.arbSamplerBinds, "L3 GL 3.2 skipped ARB glBindSampler");
+        b32.destroy(gl32);
+
+        // 2. GL 3.2 with GL_ARB_sampler_objects: uses ARBSamplerObjects, not GL33.
+        FakeGlState.reset();
+        FakeGlState.openGl30 = true;
+        FakeGlState.openGl33 = false;
+        FakeGlState.arbSampler = true;
+        FakeGlState.samplerUnit0 = 13;
+        FakeGlState.throwOnCoreSamplerBind = true;
+        Lwjgl3HudGl glArb = Lwjgl3HudGl.bindFromClasses(
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
+                FakeLwjgl3ArbSampler.class, FakeLwjgl3Gl.class, diag);
+        check(glArb != null, "L3 binds on GL 3.2 with ARB_sampler_objects");
+        VesselHudCacheBridge bArb = new VesselHudCacheBridge(diag);
+        check(bArb.executeHud(key, glArb, () -> {}) == Outcome.CACHE_MISS, "L3 ARB sampler miss");
+        checkEq(1, FakeGlState.samplerQueries, "L3 ARB sampler queried GL_SAMPLER_BINDING");
+        checkEq(0, FakeGlState.samplerBinds, "L3 ARB sampler never called GL33.glBindSampler");
+        checkEq(2, FakeGlState.arbSamplerBinds, "L3 ARB sampler unbound and restored via ARB");
+        checkEq(13, FakeGlState.samplerUnit0, "L3 ARB sampler restored previous sampler");
+        bArb.destroy(glArb);
+
+        // 3. GL < 3.0: bind returns null when context is current, and deferred instance bypasses.
+        FakeGlState.reset();
+        FakeGlState.openGl30 = false;
+        check(Lwjgl3HudGl.bindFromClasses(
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
+                null, FakeLwjgl3Gl.class, diag) == null,
+                "L3 returns null without OpenGL30 when context is current");
+
+        FakeGlState.reset();
+        FakeGlState.noContext = true;
+        Lwjgl3HudGl deferred = Lwjgl3HudGl.bindFromClasses(
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
+                null, FakeLwjgl3Gl.class, diag);
+        check(deferred != null, "L3 deferred bind succeeds before context exists");
+        FakeGlState.noContext = false;
+        FakeGlState.openGl30 = false;
+        VesselHudCacheBridge bBypass = new VesselHudCacheBridge(diag);
+        AtomicInteger draws = new AtomicInteger();
+        check(bBypass.executeHud(key, deferred, draws::incrementAndGet) == Outcome.BYPASSED,
+                "L3 deferred bypasses without OpenGL30");
+        checkEq(1, draws.get(), "L3 deferred bypass draws vanilla HUD");
+
+        // 4. Missing GL capability class returns null (fail closed).
+        FakeGlState.reset();
+        check(Lwjgl3HudGl.bindFromClasses(
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
+                FakeLwjgl3.class, FakeLwjgl3.class, null, null, null, diag) == null,
+                "L3 without GL class returns null");
+    }
+
+    private static void testScissorBoxSavedAndRestoredOnCacheMiss() {
+        HostDiagRing diag = new HostDiagRing();
+        HudStateKey key = sampleKey();
+        int[] boxA = new int[] { 10, 20, 300, 200 };
+
+        // 1. MockHudGl: enabled with A -> callback sets B and disables -> restored to enabled with A.
+        MockHudGl mock = new MockHudGl();
+        mock.scissorEnabled = true;
+        mock.scissor(10, 20, 300, 200);
+        VesselHudCacheBridge bMock = new VesselHudCacheBridge(diag);
+        check(bMock.executeHud(key, mock, () -> {
+            mock.scissor(1, 2, 3, 4);
+            mock.disable(VesselHudCacheBridge.GL_SCISSOR_TEST);
+        }) == Outcome.CACHE_MISS, "mock scissor miss");
+        check(mock.scissorEnabled, "mock scissor test restored enabled");
+        check(Arrays.equals(boxA, mock.scissorBox), "mock scissor box restored to A");
+
+        // Restored even when callback throws.
+        key.foodLevel = 5;
+        assertThrows(RuntimeException.class, () -> bMock.executeHud(key, mock, () -> {
+            mock.scissor(50, 60, 70, 80);
+            mock.disable(VesselHudCacheBridge.GL_SCISSOR_TEST);
+            throw new RuntimeException("boom");
+        }), "mock scissor throw propagates");
+        check(mock.scissorEnabled, "mock scissor test restored after throw");
+        check(Arrays.equals(boxA, mock.scissorBox), "mock scissor box restored after throw");
+
+        // Restored even when entering with scissor disabled.
+        key.foodLevel = 6;
+        mock.scissorEnabled = false;
+        check(bMock.executeHud(key, mock, () -> {
+            mock.enable(VesselHudCacheBridge.GL_SCISSOR_TEST);
+            mock.scissor(9, 8, 7, 6);
+        }) == Outcome.CACHE_MISS, "mock scissor disabled miss");
+        check(!mock.scissorEnabled, "mock scissor test restored disabled");
+        check(Arrays.equals(boxA, mock.scissorBox), "mock scissor box restored when initially disabled");
+
+        // 2. Lwjgl3HudGl: box A and enabled flag restored.
+        FakeGlState.reset();
+        FakeGlState.scissorTest = true;
+        FakeGlState.scissorBox = new int[] { 10, 20, 300, 200 };
+        Lwjgl3HudGl gl3 = Lwjgl3HudGl.bindFromClasses(
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
+                null, FakeLwjgl3Gl.class, diag);
+        check(gl3 != null, "L3 bound for scissor box test");
+        VesselHudCacheBridge b3 = new VesselHudCacheBridge(diag);
+        check(b3.executeHud(key, gl3, () -> {
+            gl3.scissor(1, 2, 3, 4);
+            gl3.disable(VesselHudCacheBridge.GL_SCISSOR_TEST);
+        }) == Outcome.CACHE_MISS, "L3 scissor box miss");
+        check(FakeGlState.scissorTest, "L3 scissor test restored enabled");
+        check(Arrays.equals(boxA, FakeGlState.scissorBox), "L3 scissor box restored to A");
+        b3.destroy(gl3);
+
+        // 3. Lwjgl2HudGl: box A and enabled flag restored.
+        FakeGlState.reset();
+        FakeGlState.scissorTest = true;
+        FakeGlState.scissorBox = new int[] { 10, 20, 300, 200 };
+        Lwjgl2HudGl gl2 = Lwjgl2HudGl.bindFromClasses(
+                FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class,
+                FakeLwjgl2Gl30.class, null, null, FakeLwjgl2Context.class, diag);
+        check(gl2 != null, "L2 bound for scissor box test");
+        VesselHudCacheBridge b2 = new VesselHudCacheBridge(diag);
+        check(b2.executeHud(key, gl2, () -> {
+            gl2.scissor(1, 2, 3, 4);
+            gl2.disable(VesselHudCacheBridge.GL_SCISSOR_TEST);
+        }) == Outcome.CACHE_MISS, "L2 scissor box miss");
+        check(FakeGlState.scissorTest, "L2 scissor test restored enabled");
+        check(Arrays.equals(boxA, FakeGlState.scissorBox), "L2 scissor box restored to A");
+        b2.destroy(gl2);
+    }
+
+    private static void testStreamingVboFlushSinkRequiresStateBinder() {
+        HostDiagRing diag = new HostDiagRing();
+        ClassLoader cl = VesselHudCacheBridgeTest.class.getClassLoader();
+
+        check(VesselImmediateBatcher.StreamingVboFlushSink.bindAuto(cl) == null,
+                "bindAuto(loader) returns null without RenderStateBinder");
+        long before = diag.totalRecorded();
+        check(VesselImmediateBatcher.StreamingVboFlushSink.bindAuto(
+                cl, 4096, VesselImmediateBatcher.StreamingVboFlushSink.GL_TRIANGLES, null, diag) == null,
+                "bindAuto with null binder returns null");
+        check(diag.totalRecorded() > before, "bindAuto with null binder logs diagnostic");
+
+        FakeBatchGl.reset();
+        check(VesselImmediateBatcher.StreamingVboFlushSink.bindAutoFromClasses(
+                FakeBatchGl.class, FakeBatchGl.class, FakeBatchGl.class, null,
+                4096, VesselImmediateBatcher.StreamingVboFlushSink.GL_TRIANGLES, null, diag) == null,
+                "bindAutoFromClasses returns null when stateBinder is null even with GL present");
+        checkEq(0, FakeBatchGl.genCalls, "rejected live bind allocates zero GL objects");
+
+        final VesselImmediateBatcher.StreamingVboFlushSink.GlOps liveOps =
+                VesselImmediateBatcher.StreamingVboFlushSink.bindLiveGlFromClasses(
+                        FakeBatchGl.class, FakeBatchGl.class, FakeBatchGl.class, null, diag);
+        check(liveOps != null, "bindLiveGlFromClasses returns live GlOps");
+        assertThrows(IllegalArgumentException.class,
+                () -> new VesselImmediateBatcher.StreamingVboFlushSink(liveOps),
+                "1-arg constructor rejects live GlOps without binder");
+        assertThrows(IllegalArgumentException.class,
+                () -> new VesselImmediateBatcher.StreamingVboFlushSink(
+                        liveOps, 4096, VesselImmediateBatcher.StreamingVboFlushSink.GL_TRIANGLES, null, diag),
+                "5-arg constructor rejects live GlOps with null binder");
+
+        VesselImmediateBatcher.StreamingVboFlushSink.RenderStateBinder binder =
+                new VesselImmediateBatcher.StreamingVboFlushSink.RenderStateBinder() {
+                    @Override
+                    public void bind(long renderKey, int vao, int vbo, int strideBytes, int vertexCount, int quadCount) {
+                        FakeBatchGl.binderCalls++;
+                        if (FakeBatchGl.boundVao == vao && FakeBatchGl.boundVbo == vbo && FakeBatchGl.drawCalls == 0) {
+                            FakeBatchGl.binderSawBoundObjects = true;
+                        }
+                    }
+                };
+        VesselImmediateBatcher.StreamingVboFlushSink sink =
+                VesselImmediateBatcher.StreamingVboFlushSink.bindAutoFromClasses(
+                        FakeBatchGl.class, FakeBatchGl.class, FakeBatchGl.class, null,
+                        4096, VesselImmediateBatcher.StreamingVboFlushSink.GL_TRIANGLES, binder, diag);
+        check(sink != null, "bindAutoFromClasses succeeds with non-null binder");
+        ByteBuffer quad = ByteBuffer.allocateDirect(64);
+        sink.flush(99L, quad, 4, 1);
+        checkEq(1, FakeBatchGl.binderCalls, "stateBinder called before draw");
+        check(FakeBatchGl.binderSawBoundObjects, "stateBinder saw sink VAO and VBO bound before draw");
+        checkEq(1, FakeBatchGl.drawCalls, "draw issued after stateBinder");
+        check(FakeBatchGl.drawSawBinder, "draw ran after stateBinder");
+        sink.close();
     }
 
     private static void check(boolean cond, String msg) {
