@@ -16,6 +16,12 @@ namespace perf_terrain
 
 priv const V2_QUEUE_CAP: u32 = 64u32
 priv const V2_DRAIN_SLOTS: u64 = 12u64
+priv const V2_STAGED_TASK_CAP: u64 = 128u64
+priv const V2_DEFAULT_REGION_VERTS: u32 = 1_048_576u32
+priv const V2_DEFAULT_REGION_INDICES: u32 = 1_572_864u32
+priv const V2_MESH_SCRATCH_QUADS: u64 = 12_288u64
+priv const V2_PASS_BATCH_CAP: u64 = REGION_ORIGIN_SLOTS * 7u64
+priv const V2_DEFAULT_MODEL_STATE: u16 = 1u16
 priv const V2_OVERWORLD_DIM: i32 = 0i32
 priv const V2_DEFAULT_CAM_SY: i32 = 4i32
 priv const V2_MAX_COORD: f64 = 1_000_000_000.0f64
@@ -123,7 +129,7 @@ pub fn PerfTerrainV2State.new() -> PerfTerrainV2State {
     PerfTerrainV2State {
         queue: SectionBuildQueue.new(V2_QUEUE_CAP),
         grid: SectionGrid.new(-1i32, 0i32, -1i32, 3u32, 8u32, 3u32),
-        origin_table: chunk.region_origin_table_new(64u32, 96u32),
+        origin_table: chunk.region_origin_table_new(V2_DEFAULT_REGION_VERTS, V2_DEFAULT_REGION_INDICES),
         batcher: MdiBatchBuilder.new(64u32),
         last_tick: 0u64,
         frames_seen: 0u64,
@@ -134,11 +140,46 @@ pub fn PerfTerrainV2State.new() -> PerfTerrainV2State {
     }
 }
 
+priv fn prk_clear_origin_table(mut tbl: chunk.RegionOriginTable) {
+    if tbl.active_count == 0u32 {
+        return
+    }
+    let slot: u32 = 0u32
+    while slot < REGION_ORIGIN_SLOTS.to_u32() && tbl.active_count > 0u32 {
+        let _ = chunk.region_origin_table_remove(mut tbl, slot.to_u16())
+        slot += 1u32
+    }
+}
+
+priv fn prk_remove_origin_slot_only(mut tbl: chunk.RegionOriginTable, sx: i32, sy: i32, sz: i32) -> bool {
+    let slot: u16 = chunk.region_section_slot(sx, sy, sz)
+    let si: u64 = slot.to_u64()
+    if si < tbl.entries.len() {
+        let e: chunk.RegionSectionEntry = tbl.entries[si]
+        if e.occupied && e.sx == sx && e.sy == sy && e.sz == sz {
+            return chunk.region_origin_table_remove(mut tbl, slot)
+        }
+    }
+    false
+}
+
+priv fn prk_remove_origin_section(
+    mut grid: SectionGrid,
+    mut tbl: chunk.RegionOriginTable,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+) -> bool {
+    grid.clear_section(sx, sy, sz)
+    prk_remove_origin_slot_only(mut tbl, sx, sy, sz)
+}
+
 /// Cancels all queued terrain rebuilds and clears tracked section generations on world unload.
 @budget(max_heap_allocs: 0)
 pub fn PerfTerrainV2State.apply_world_unload(mut st: PerfTerrainV2State) {
     st.queue.cancel_all()
     st.grid.clear()
+    prk_clear_origin_table(mut st.origin_table)
     st.loaded_chunks_seen = 0u32
     st.last_frustum_visible = 0u32
     st.last_frustum_culled = 0u32
@@ -159,7 +200,7 @@ pub fn PerfTerrainV2State.apply_frame_begin(
 /// flushes the build queue on dimension switch, enqueues the camera section if loaded,
 /// and drains up to 12 tasks without allocating.
 @budget(max_heap_allocs: 0)
-pub fn PerfTerrainV2State.apply_frame_begin_at(
+priv fn prk_apply_frame_begin_at(
     mut st: PerfTerrainV2State,
     tick: u64,
     dim: i32,
@@ -169,6 +210,7 @@ pub fn PerfTerrainV2State.apply_frame_begin_at(
     yaw: f32,
     pitch: f32,
     center_loaded: bool,
+    mut out: [SectionBuildTask; 12],
 ) -> u32 {
     let prev_has_cam: bool = st.has_camera
     let prev_dim: i32 = st.last_dim
@@ -182,6 +224,7 @@ pub fn PerfTerrainV2State.apply_frame_begin_at(
     if prev_has_cam && dim != prev_dim {
         st.queue.cancel_all()
         st.grid.clear()
+        prk_clear_origin_table(mut st.origin_table)
     }
     let syaw: f32 = prk_sanitize_angle(yaw)
     let spitch: f32 = prk_sanitize_angle(pitch)
@@ -246,7 +289,6 @@ pub fn PerfTerrainV2State.apply_frame_begin_at(
         st.frames_seen = std.u64.saturating_add(st.frames_seen, 1u64)
         return 0u32
     }
-    let out: [SectionBuildTask; 12] = [SectionBuildTask.empty(); 12]
     let budget: RebuildBudget = RebuildBudget { max_immediate: 4u32, max_async: 8u32 }
     let stats: DrainStats = st.queue.drain_frame(
         cam_sx,
@@ -259,6 +301,25 @@ pub fn PerfTerrainV2State.apply_frame_begin_at(
     st.drained_total = std.u64.saturating_add(st.drained_total, drained.to_u64())
     st.frames_seen = std.u64.saturating_add(st.frames_seen, 1u64)
     drained
+}
+
+/// Evaluates the live camera-relative facing mask and conservative 3x3 frustum ring,
+/// flushes the build queue on dimension switch, enqueues the camera section if loaded,
+/// and drains up to 12 tasks without allocating.
+@budget(max_heap_allocs: 0)
+pub fn PerfTerrainV2State.apply_frame_begin_at(
+    mut st: PerfTerrainV2State,
+    tick: u64,
+    dim: i32,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    yaw: f32,
+    pitch: f32,
+    center_loaded: bool,
+) -> u32 {
+    let out: [SectionBuildTask; 12] = [SectionBuildTask.empty(); 12]
+    prk_apply_frame_begin_at(mut st, tick, dim, cam_x, cam_y, cam_z, yaw, pitch, center_loaded, mut out)
 }
 
 /// Updates queue priorities and enqueues loaded sections in the 3x3 origin bitmask.
@@ -289,6 +350,7 @@ pub fn PerfTerrainV2State.apply_client_tick_at(
     if st.has_camera && dim != st.last_dim {
         st.queue.cancel_all()
         st.grid.clear()
+        prk_clear_origin_table(mut st.origin_table)
     }
     st.has_camera = true
     st.last_dim = dim
@@ -323,6 +385,7 @@ pub fn PerfTerrainV2State.apply_client_tick_at(
                 }
             } else if st.queue.current_generation(sx, cam_sy, sz) != BUILD_GEN_NONE {
                 let _ = st.queue.forget_section(sx, cam_sy, sz)
+                let _ = prk_remove_origin_section(mut st.grid, mut st.origin_table, sx, cam_sy, sz)
             }
             idx += 1u32
             dx += 1i32
@@ -495,7 +558,18 @@ priv struct PerfTerrainLiveBox {
     pub center_sz: i32
     pub terrain_rebuilds_seen: u64
     pub terrain_draws_seen: u64
-    pub draw_batch: chunk.MultiDrawBatch
+    pub terrain_sections_committed: u64
+    pub terrain_sections_removed: u64
+    pub terrain_sections_stale: u64
+    pub last_pass_draws: [u32; 4]
+    pub draw_batch_solid: chunk.MultiDrawBatch
+    pub draw_batch_cutout: chunk.MultiDrawBatch
+    pub draw_batch_translucent: chunk.MultiDrawBatch
+    pub draw_batch_tripwire: chunk.MultiDrawBatch
+    pub staged_tasks: Vec<SectionBuildTask>
+    pub mesher: chunk.BakedModelChunkMesher
+    pub padded: chunk.PaddedSection
+    pub mesh_scratch: chunk.BakedSectionMesh
     pub state: PerfTerrainV2State
 }
 
@@ -561,6 +635,49 @@ priv fn prk_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
     }
 }
 
+priv fn prk_build_default_mesher() -> chunk.BakedModelChunkMesher {
+    let tbl: chunk.BakedModelTable = chunk.baked_model_table_new(2u32)
+    let quads: [chunk.BakedModelQuad; 6] = [
+        chunk.baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 64i16, 64i16, chunk.FACE_DOWN, 0u32, chunk.FACE_DOWN.to_i8(), chunk.BAKED_TINT_NONE, true, chunk.LAYER_SOLID),
+        chunk.baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 64i16, 64i16, chunk.FACE_UP, 0u32, chunk.FACE_UP.to_i8(), chunk.BAKED_TINT_NONE, true, chunk.LAYER_SOLID),
+        chunk.baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 64i16, 64i16, chunk.FACE_NORTH, 0u32, chunk.FACE_NORTH.to_i8(), chunk.BAKED_TINT_NONE, true, chunk.LAYER_SOLID),
+        chunk.baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 64i16, 64i16, chunk.FACE_SOUTH, 0u32, chunk.FACE_SOUTH.to_i8(), chunk.BAKED_TINT_NONE, true, chunk.LAYER_SOLID),
+        chunk.baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 64i16, 64i16, chunk.FACE_WEST, 0u32, chunk.FACE_WEST.to_i8(), chunk.BAKED_TINT_NONE, true, chunk.LAYER_SOLID),
+        chunk.baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 64i16, 64i16, chunk.FACE_EAST, 0u32, chunk.FACE_EAST.to_i8(), chunk.BAKED_TINT_NONE, true, chunk.LAYER_SOLID),
+    ]
+    let _: bool = chunk.baked_model_table_set_state(mut tbl, V2_DEFAULT_MODEL_STATE.to_u32(), quads, chunk.BakedOcclusion.FullOpaque)
+    let sprites: Vec<chunk.SpriteRect> = Vec.with_capacity<chunk.SpriteRect>(1u64)
+    sprites.push(chunk.sprite_rect_full())
+    chunk.baked_mesher_new(move tbl, move sprites)
+}
+
+priv fn prk_clear_one_batch(mut batch: chunk.MultiDrawBatch) {
+    batch.counts.clear()
+    batch.byte_offsets.clear()
+    batch.base_vertices.clear()
+}
+
+priv fn prk_clear_draw_batches(mut box_val: PerfTerrainLiveBox) {
+    prk_clear_one_batch(mut box_val.draw_batch_solid)
+    prk_clear_one_batch(mut box_val.draw_batch_cutout)
+    prk_clear_one_batch(mut box_val.draw_batch_translucent)
+    prk_clear_one_batch(mut box_val.draw_batch_tripwire)
+    box_val.last_pass_draws = [0u32; 4]
+}
+
+priv fn prk_copy_draw_batch(src: chunk.MultiDrawBatch, mut dst: chunk.MultiDrawBatch) -> u32 {
+    prk_clear_one_batch(mut dst)
+    let n: u64 = src.counts.len()
+    let i: u64 = 0u64
+    while i < n {
+        dst.counts.push(src.counts[i])
+        dst.byte_offsets.push(src.byte_offsets[i])
+        dst.base_vertices.push(src.base_vertices[i])
+        i += 1u64
+    }
+    n.to_u32()
+}
+
 priv fn prk_fresh_box(gen: u64) -> PerfTerrainLiveBox {
     PerfTerrainLiveBox {
         tag: PERF_TERRAIN_LIVE_BOX_TAG,
@@ -575,7 +692,18 @@ priv fn prk_fresh_box(gen: u64) -> PerfTerrainLiveBox {
         center_sz: 0i32,
         terrain_rebuilds_seen: 0u64,
         terrain_draws_seen: 0u64,
-        draw_batch: chunk.multi_draw_batch_new(64u64),
+        terrain_sections_committed: 0u64,
+        terrain_sections_removed: 0u64,
+        terrain_sections_stale: 0u64,
+        last_pass_draws: [0u32; 4],
+        draw_batch_solid: chunk.multi_draw_batch_new(V2_PASS_BATCH_CAP),
+        draw_batch_cutout: chunk.multi_draw_batch_new(V2_PASS_BATCH_CAP),
+        draw_batch_translucent: chunk.multi_draw_batch_new(V2_PASS_BATCH_CAP),
+        draw_batch_tripwire: chunk.multi_draw_batch_new(V2_PASS_BATCH_CAP),
+        staged_tasks: Vec.with_capacity<SectionBuildTask>(V2_STAGED_TASK_CAP),
+        mesher: prk_build_default_mesher(),
+        padded: chunk.padded_section_new(),
+        mesh_scratch: chunk.baked_section_mesh_with_capacity(V2_MESH_SCRATCH_QUADS),
         state: PerfTerrainV2State.new(),
     }
 }
@@ -717,6 +845,73 @@ pub fn live_terrain_hook_counts() -> (u64, u64) needs { marrow.Core } {
     }
 }
 
+/// Returns `(committed, removed, stale)` section mesh counters from `on_vessel_terrain_rebuild`,
+/// or `(0, 0, 0)` when uninitialized, invalid, or currently claimed elsewhere.
+pub fn live_terrain_mesh_counts() -> (u64, u64, u64) needs { marrow.Core } {
+    match prk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let counts: (u64, u64, u64) = (
+                slot.terrain_sections_committed,
+                slot.terrain_sections_removed,
+                slot.terrain_sections_stale,
+            )
+            prk_release_live_box(handle, persisted, move slot)
+            counts
+        }
+        .Busy => (0u64, 0u64, 0u64),
+        .Missing => (0u64, 0u64, 0u64),
+    }
+}
+
+/// Returns the number of occupied sections currently resident in `origin_table`,
+/// or `0` when uninitialized, invalid, or currently claimed elsewhere.
+pub fn live_resident_section_count() -> u32 needs { marrow.Core } {
+    match prk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let count: u32 = slot.state.origin_table.active_count
+            prk_release_live_box(handle, persisted, move slot)
+            count
+        }
+        .Busy => 0u32,
+        .Missing => 0u32,
+    }
+}
+
+/// Returns per-pass emitted draw counts `[solid, cutout, translucent, tripwire]` recorded by
+/// the most recent `on_vessel_terrain_draw`, or all zeroes when unavailable.
+pub fn live_last_pass_draw_counts() -> [u32; 4] needs { marrow.Core } {
+    match prk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let counts: [u32; 4] = slot.last_pass_draws
+            prk_release_live_box(handle, persisted, move slot)
+            counts
+        }
+        .Busy => [0u32; 4],
+        .Missing => [0u32; 4],
+    }
+}
+
+/// Copies the retained `chunk.MultiDrawBatch` emitted for `pass` by the most recent
+/// `on_vessel_terrain_draw` into `out` without allocating when `out` is pre-reserved.
+/// Returns the exact draw count copied (`0` when unavailable or empty).
+pub fn live_copy_pass_batch(pass: RenderPass, mut out: chunk.MultiDrawBatch) -> u32 needs { marrow.Core } {
+    prk_clear_one_batch(mut out)
+    match prk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let copied: u32 = match pass {
+                .Solid => prk_copy_draw_batch(slot.draw_batch_solid, mut out),
+                .Cutout => prk_copy_draw_batch(slot.draw_batch_cutout, mut out),
+                .Translucent => prk_copy_draw_batch(slot.draw_batch_translucent, mut out),
+                .Tripwire => prk_copy_draw_batch(slot.draw_batch_tripwire, mut out),
+            }
+            prk_release_live_box(handle, persisted, move slot)
+            copied
+        }
+        .Busy => 0u32,
+        .Missing => 0u32,
+    }
+}
+
 priv fn prk_apply_cfg(mut st: PerfTerrainV2State) -> bool needs { marrow.Core } {
     let _ = st.last_tick
     if !prk_cfg_bool("vessel.enabled", true) {
@@ -731,38 +926,299 @@ priv fn prk_apply_cfg(mut st: PerfTerrainV2State) -> bool needs { marrow.Core } 
     }
 }
 
-// Precedence for Blood MDI hooks: `vessel.terrain_mdi` > `vessel.mdi_terrain` >
-// `vessel.terrain_region_arena` > `true` (always false when `!enabled`).
+// Precedence for Blood MDI hooks: canonical `vessel.mdi_terrain` > fallback
+// `vessel.terrain_mdi` > `vessel.terrain_region_arena` > `true` (false when `!enabled`).
 priv fn prk_cfg_mdi_enabled(enabled: bool) -> bool needs { marrow.Core } {
     if !enabled {
         return false
     }
-    match prk_cfg_opt_bool("vessel.terrain_mdi") {
+    match prk_cfg_opt_bool("vessel.mdi_terrain") {
         .Some(v) => v,
-        .None => match prk_cfg_opt_bool("vessel.mdi_terrain") {
+        .None => match prk_cfg_opt_bool("vessel.terrain_mdi") {
             .Some(v) => v,
             .None => prk_cfg_bool("vessel.terrain_region_arena", true),
         },
     }
 }
 
-@budget(max_heap_allocs: 0)
-priv fn PerfTerrainV2State.apply_terrain_rebuild(mut st: PerfTerrainV2State) -> u32 {
-    if st.queue.pending_count() == 0u32 {
+priv fn prk_section_in_i32_bounds(sx: i32, sy: i32, sz: i32) -> bool {
+    let x0: i64 = sx.to_i64() * 16i64
+    let y0: i64 = sy.to_i64() * 16i64
+    let z0: i64 = sz.to_i64() * 16i64
+    x0 - 1i64 >= V2_I32_MIN_I64
+        && x0 + 16i64 <= V2_I32_MAX_I64
+        && y0 - 1i64 >= V2_I32_MIN_I64
+        && y0 + 16i64 <= V2_I32_MAX_I64
+        && z0 - 1i64 >= V2_I32_MIN_I64
+        && z0 + 16i64 <= V2_I32_MAX_I64
+}
+
+priv fn prk_map_block_state(models: chunk.BakedModelTable, raw: u32) -> u16 {
+    if raw == 0u32 {
+        return 0u16
+    }
+    if raw <= 0xFFFFu32 && raw.to_u64() < models.spans.len() {
+        if models.spans[raw.to_u64()].quad_count > 0u32 {
+            return raw.to_u16()
+        }
+    }
+    V2_DEFAULT_MODEL_STATE
+}
+
+priv fn prk_mark_light_bit(mut bits: [u64; 92], px: u32, py: u32, pz: u32) {
+    let idx: u32 = chunk.padded_idx(px, py, pz)
+    let w: u64 = (idx >> 6u32).to_u64()
+    bits[w] = bits[w] | (1u64 << (idx & 63u32).to_u64())
+}
+
+// Samples the 16x16x16 section plus 1-voxel halo and local 26-neighborhood light into `pad`.
+// Returns `false` immediately after scanning the interior when all 4,096 voxels are air.
+priv fn prk_sample_padded_section(
+    dim: i32,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    models: chunk.BakedModelTable,
+    mut pad: chunk.PaddedSection,
+) -> bool needs { marrow.WorldRead } {
+    chunk.padded_section_clear(mut pad)
+    if !prk_section_in_i32_bounds(sx, sy, sz) {
+        return false
+    }
+    let bx0: i32 = sx * 16i32
+    let by0: i32 = sy * 16i32
+    let bz0: i32 = sz * 16i32
+    let need_light: [u64; 92] = [0u64; 92]
+    let y: u32 = 0u32
+    while y < 16u32 {
+        let wy: i32 = by0 + y.to_i32()
+        let z: u32 = 0u32
+        while z < 16u32 {
+            let wz: i32 = bz0 + z.to_i32()
+            let x: u32 = 0u32
+            while x < 16u32 {
+                let raw: u32 = marrow.WorldRead.get_block(dim, bx0 + x.to_i32(), wy, wz)
+                if raw != 0u32 {
+                    chunk.padded_section_set(mut pad, x, y, z, prk_map_block_state(models, raw))
+                    let dy: u32 = 0u32
+                    while dy < 3u32 {
+                        let dz: u32 = 0u32
+                        while dz < 3u32 {
+                            let dx: u32 = 0u32
+                            while dx < 3u32 {
+                                prk_mark_light_bit(mut need_light, x + dx, y + dy, z + dz)
+                                dx += 1u32
+                            }
+                            dz += 1u32
+                        }
+                        dy += 1u32
+                    }
+                }
+                x += 1u32
+            }
+            z += 1u32
+        }
+        y += 1u32
+    }
+    if pad.non_air_count == 0u16 {
+        return false
+    }
+    let py: u32 = 0u32
+    while py < 18u32 {
+        let wy: i32 = by0 + py.to_i32() - 1i32
+        let y_edge: bool = py == 0u32 || py == 17u32
+        let pz: u32 = 0u32
+        while pz < 18u32 {
+            let wz: i32 = bz0 + pz.to_i32() - 1i32
+            let z_edge: bool = pz == 0u32 || pz == 17u32
+            let px: u32 = 0u32
+            while px < 18u32 {
+                if y_edge || z_edge || px == 0u32 || px == 17u32 {
+                    let raw: u32 = marrow.WorldRead.get_block(dim, bx0 + px.to_i32() - 1i32, wy, wz)
+                    if raw != 0u32 {
+                        chunk.padded_section_set_padded(mut pad, px, py, pz, prk_map_block_state(models, raw))
+                    }
+                }
+                px += 1u32
+            }
+            pz += 1u32
+        }
+        py += 1u32
+    }
+    chunk.padded_section_fill_light(mut pad, 0u8, 15u8)
+    let ly: u32 = 0u32
+    while ly < 18u32 {
+        let wy: i32 = by0 + ly.to_i32() - 1i32
+        let lz: u32 = 0u32
+        while lz < 18u32 {
+            let wz: i32 = bz0 + lz.to_i32() - 1i32
+            let lx: u32 = 0u32
+            while lx < 18u32 {
+                let idx: u32 = chunk.padded_idx(lx, ly, lz)
+                if (need_light[(idx >> 6u32).to_u64()] & (1u64 << (idx & 63u32).to_u64())) != 0u64 {
+                    let (bl, sl): (u8, u8) = marrow.WorldRead.light_at(dim, bx0 + lx.to_i32() - 1i32, wy, wz)
+                    chunk.padded_section_set_light(mut pad, lx, ly, lz, bl, sl)
+                }
+                lx += 1u32
+            }
+            lz += 1u32
+        }
+        ly += 1u32
+    }
+    true
+}
+
+priv fn prk_stage_task(mut staged: Vec<SectionBuildTask>, queue: SectionBuildQueue, task: SectionBuildTask) {
+    let i: u64 = 0u64
+    let n: u64 = staged.len()
+    while i < n {
+        let cur: SectionBuildTask = staged[i]
+        if cur.sx == task.sx && cur.sy == task.sy && cur.sz == task.sz {
+            staged[i] = task
+            return
+        }
+        i += 1u64
+    }
+    if n < V2_STAGED_TASK_CAP {
+        staged.push(task)
+        return
+    }
+    let j: u64 = 0u64
+    while j < n {
+        if !queue.is_task_current(staged[j]) {
+            staged[j] = task
+            return
+        }
+        j += 1u64
+    }
+}
+
+priv fn prk_pop_staged_tasks(mut staged: Vec<SectionBuildTask>, mut out: [SectionBuildTask]) -> u32 {
+    let n: u64 = staged.len()
+    let cap: u64 = out.len()
+    if n == 0u64 || cap == 0u64 {
         return 0u32
     }
-    let out: [SectionBuildTask; 12] = [SectionBuildTask.empty(); 12]
-    let budget: RebuildBudget = RebuildBudget { max_immediate: 4u32, max_async: 8u32 }
-    let stats: DrainStats = st.queue.drain_frame(
-        st.last_cam_sx,
-        st.last_cam_sy,
-        st.last_cam_sz,
-        budget,
-        mut out[0u64..V2_DRAIN_SLOTS],
-    )
-    let drained: u32 = stats.immediate_popped + stats.near_popped + stats.far_popped
-    st.drained_total = std.u64.saturating_add(st.drained_total, drained.to_u64())
-    drained
+    let take: u64 = if n < cap { n } else { cap }
+    let i: u64 = 0u64
+    while i < take {
+        out[i] = staged[i]
+        i += 1u64
+    }
+    let rem: u64 = n - take
+    let s: u64 = 0u64
+    while s < rem {
+        staged[s] = staged[s + take]
+        s += 1u64
+    }
+    let p: u64 = 0u64
+    while p < take {
+        let _: Option<SectionBuildTask> = try { .Some(staged.pop()?) } catch { std.NotFound { .. } => .None }
+        p += 1u64
+    }
+    take.to_u32()
+}
+
+priv fn prk_rebuild_live_box(mut box_val: PerfTerrainLiveBox) -> u32 needs { marrow.WorldRead } {
+    if box_val.staged_tasks.len() == 0u64 && box_val.state.queue.pending_count() == 0u32 {
+        return 0u32
+    }
+    let tasks: [SectionBuildTask; 12] = [SectionBuildTask.empty(); 12]
+    let count: u32 = prk_pop_staged_tasks(mut box_val.staged_tasks, mut tasks[0u64..V2_DRAIN_SLOTS])
+    let rem_slots: u64 = V2_DRAIN_SLOTS - count.to_u64()
+    if rem_slots > 0u64 && box_val.state.queue.pending_count() > 0u32 {
+        let rem_u32: u32 = rem_slots.to_u32()
+        let max_imm: u32 = if rem_u32 < 4u32 { rem_u32 } else { 4u32 }
+        let max_async: u32 = if rem_u32 < 8u32 { rem_u32 } else { 8u32 }
+        let budget: RebuildBudget = RebuildBudget { max_immediate: max_imm, max_async: max_async }
+        let stats: DrainStats = box_val.state.queue.drain_frame(
+            box_val.state.last_cam_sx,
+            box_val.state.last_cam_sy,
+            box_val.state.last_cam_sz,
+            budget,
+            mut tasks[count.to_u64()..V2_DRAIN_SLOTS],
+        )
+        let newly_drained: u32 = stats.immediate_popped + stats.near_popped + stats.far_popped
+        box_val.state.drained_total = std.u64.saturating_add(box_val.state.drained_total, newly_drained.to_u64())
+        count += newly_drained
+    }
+    if count == 0u32 {
+        return 0u32
+    }
+    let dim: i32 = if box_val.state.has_camera { box_val.state.last_dim } else { V2_OVERWORLD_DIM }
+    let no_tints: [u32] = []
+    let uniform_tints: [u32; 4] = [chunk.TINT_WHITE; 4]
+    let i: u32 = 0u32
+    while i < count {
+        let task: SectionBuildTask = tasks[i.to_u64()]
+        if !box_val.state.queue.is_task_current(task) {
+            let _: bool = box_val.state.queue.try_accept_completed(task)
+            box_val.terrain_sections_stale = std.u64.saturating_add(box_val.terrain_sections_stale, 1u64)
+        } else if !prk_section_in_i32_bounds(task.sx, task.sy, task.sz)
+            || !marrow.WorldRead.is_loaded(dim, task.sx, task.sz)
+        {
+            let _: bool = box_val.state.queue.forget_section(task.sx, task.sy, task.sz)
+            if prk_remove_origin_section(mut box_val.state.grid, mut box_val.state.origin_table, task.sx, task.sy, task.sz) {
+                box_val.terrain_sections_removed = std.u64.saturating_add(box_val.terrain_sections_removed, 1u64)
+            }
+        } else {
+            let nonempty: bool = prk_sample_padded_section(
+                dim,
+                task.sx,
+                task.sy,
+                task.sz,
+                box_val.mesher.models,
+                mut box_val.padded,
+            )
+            if !nonempty {
+                let _: bool = box_val.state.queue.try_accept_completed(task)
+                if prk_remove_origin_section(mut box_val.state.grid, mut box_val.state.origin_table, task.sx, task.sy, task.sz) {
+                    box_val.terrain_sections_removed = std.u64.saturating_add(box_val.terrain_sections_removed, 1u64)
+                }
+            } else {
+                let vis_queue: [u16; 4096] = [0u16; 4096]
+                let vis_visited: [u64; 64] = [0u64; 64]
+                let res: BakedRemeshResult = mesh_baked_section_for_task(
+                    mut box_val.state.queue,
+                    task,
+                    box_val.mesher,
+                    box_val.padded,
+                    no_tints,
+                    chunk.BakedTintMode.Uniform,
+                    uniform_tints,
+                    mut box_val.mesh_scratch,
+                    mut vis_queue,
+                    mut vis_visited,
+                    mut box_val.state.grid,
+                    mut box_val.state.origin_table,
+                )
+                if res.ok {
+                    if res.index_count == 0u32 {
+                        if prk_remove_origin_slot_only(mut box_val.state.origin_table, task.sx, task.sy, task.sz) {
+                            box_val.terrain_sections_removed = std.u64.saturating_add(box_val.terrain_sections_removed, 1u64)
+                        }
+                    } else {
+                        box_val.terrain_sections_committed = std.u64.saturating_add(box_val.terrain_sections_committed, 1u64)
+                    }
+                } else if res.cancelled {
+                    box_val.terrain_sections_stale = std.u64.saturating_add(box_val.terrain_sections_stale, 1u64)
+                } else {
+                    // Origin table VBO/EBO spans were full; re-enqueue so the section retries later.
+                    let _ = box_val.state.queue.enqueue(
+                        task.sx,
+                        task.sy,
+                        task.sz,
+                        task.flags,
+                        box_val.state.last_cam_sx,
+                        box_val.state.last_cam_sy,
+                        box_val.state.last_cam_sz,
+                    )
+                }
+            }
+        }
+        i += 1u32
+    }
+    count
 }
 
 /// Standalone 0-argument init entrypoint anchoring resident `PerfTerrainV2State` in `std.hot`.
@@ -774,9 +1230,15 @@ pub fn on_init() -> bool needs { marrow.Core } {
                 box_val.generation = prk_next_gen(box_val.generation)
             }
             box_val.state = PerfTerrainV2State.new()
+            box_val.mesher = prk_build_default_mesher()
+            box_val.staged_tasks.clear()
+            prk_clear_draw_batches(mut box_val)
             box_val.has_center_probe = false
             box_val.terrain_rebuilds_seen = 0u64
             box_val.terrain_draws_seen = 0u64
+            box_val.terrain_sections_committed = 0u64
+            box_val.terrain_sections_removed = 0u64
+            box_val.terrain_sections_stale = 0u64
             box_val.enabled = prk_apply_cfg(mut box_val.state)
             box_val.mdi_enabled = prk_cfg_mdi_enabled(box_val.enabled)
             prk_release_live_box(handle, persisted, move box_val)
@@ -853,7 +1315,31 @@ pub fn on_frame_begin() -> u32 needs { marrow.Core, marrow.WorldRead } {
                     box_val.center_sz = cam_sz
                     probed
                 }
-                box_val.state.apply_frame_begin_at(tick, dim, cx, cy, cz, yaw, pitch, loaded)
+                if box_val.state.has_camera && dim != box_val.state.last_dim {
+                    box_val.staged_tasks.clear()
+                    prk_clear_draw_batches(mut box_val)
+                }
+                let popped: [SectionBuildTask; 12] = [SectionBuildTask.empty(); 12]
+                let drained: u32 = prk_apply_frame_begin_at(
+                    mut box_val.state,
+                    tick,
+                    dim,
+                    cx,
+                    cy,
+                    cz,
+                    yaw,
+                    pitch,
+                    loaded,
+                    mut popped,
+                )
+                if box_val.mdi_enabled && drained > 0u32 {
+                    let pi: u32 = 0u32
+                    while pi < drained && pi.to_u64() < V2_DRAIN_SLOTS {
+                        prk_stage_task(mut box_val.staged_tasks, box_val.state.queue, popped[pi.to_u64()])
+                        pi += 1u32
+                    }
+                }
+                drained
             } else {
                 0u32
             }
@@ -883,6 +1369,10 @@ pub fn on_client_tick() -> u32 needs { marrow.Core, marrow.WorldRead } {
                 box_val.center_dim = dim
                 box_val.center_sx = cam_sx
                 box_val.center_sz = cam_sz
+                if box_val.state.has_camera && dim != box_val.state.last_dim {
+                    box_val.staged_tasks.clear()
+                    prk_clear_draw_batches(mut box_val)
+                }
                 let blk: u32 = marrow.WorldRead.get_block(dim, prk_clamp_block(cx), prk_clamp_block(cy), prk_clamp_block(cz))
                 box_val.state.apply_client_tick_at(tick, dim, cam_sx, cam_sy, cam_sz, mask, blk)
             } else {
@@ -899,14 +1389,17 @@ pub fn on_client_tick() -> u32 needs { marrow.Core, marrow.WorldRead } {
 /// Standalone 0-argument `.VesselTerrainRebuild` (hook bit 40) entrypoint for fused `.bmod` dispatch.
 ///
 /// Immediately returns `0` with zero heap allocations when uninitialized, busy, disabled, or
-/// when `vessel.terrain_mdi` (or `vessel.mdi_terrain` / `vessel.terrain_region_arena`) is off.
-pub fn on_vessel_terrain_rebuild() -> u32 needs { marrow.Core } {
+/// when canonical `vessel.mdi_terrain` (or fallback `vessel.terrain_mdi` /
+/// `vessel.terrain_region_arena`) is off. Drains up to 12 staged or queued section tasks,
+/// drops stale generations, removes unloaded or all-air sections, and meshes and commits
+/// current nonempty sections into `origin_table` and `grid` via `mesh_baked_section_for_task`.
+pub fn on_vessel_terrain_rebuild() -> u32 needs { marrow.Core, marrow.WorldRead } {
     match prk_try_claim_existing() {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfTerrainLiveBox = move slot
             let out: u32 = if box_val.enabled && box_val.mdi_enabled {
                 box_val.terrain_rebuilds_seen = std.u64.saturating_add(box_val.terrain_rebuilds_seen, 1u64)
-                box_val.state.apply_terrain_rebuild()
+                prk_rebuild_live_box(mut box_val)
             } else {
                 0u32
             }
@@ -921,7 +1414,12 @@ pub fn on_vessel_terrain_rebuild() -> u32 needs { marrow.Core } {
 /// Standalone 0-argument `.VesselTerrainDraw` (hook bit 41) entrypoint for fused `.bmod` dispatch.
 ///
 /// Immediately returns `0` with zero heap allocations when uninitialized, busy, disabled, or
-/// when `vessel.terrain_mdi` (or `vessel.mdi_terrain` / `vessel.terrain_region_arena`) is off.
+/// when canonical `vessel.mdi_terrain` (or fallback `vessel.terrain_mdi` /
+/// `vessel.terrain_region_arena`) is off. Emits each of the four render passes (`Solid`,
+/// `Cutout`, `Translucent`, `Tripwire`) into its own retained pre-reserved `MultiDrawBatch`
+/// so later passes never clear earlier ones before inspection or submission. Does not call
+/// `Core.cancel_event()` because `marrow.GpuV2` does not yet expose a terrain-region MDI
+/// upload or draw primitive, leaving vanilla terrain rendering intact.
 pub fn on_vessel_terrain_draw() -> u32 needs { marrow.Core } {
     match prk_try_claim_existing() {
         .Ready { handle, persisted, fresh: _, slot } => {
@@ -929,13 +1427,18 @@ pub fn on_vessel_terrain_draw() -> u32 needs { marrow.Core } {
             let out: u32 = if box_val.enabled && box_val.mdi_enabled {
                 box_val.terrain_draws_seen = std.u64.saturating_add(box_val.terrain_draws_seen, 1u64)
                 if box_val.state.origin_table.active_count == 0u32 {
+                    prk_clear_draw_batches(mut box_val)
                     0u32
                 } else {
                     let masks: [u8; 256] = [0u8; 256]
-                    let n_solid: u32 = box_val.state.emit_pass_batch(RenderPass.Solid, mut masks, mut box_val.draw_batch)
-                    let n_cutout: u32 = box_val.state.emit_pass_batch(RenderPass.Cutout, mut masks, mut box_val.draw_batch)
-                    let n_trans: u32 = box_val.state.emit_pass_batch(RenderPass.Translucent, mut masks, mut box_val.draw_batch)
-                    let n_trip: u32 = box_val.state.emit_pass_batch(RenderPass.Tripwire, mut masks, mut box_val.draw_batch)
+                    let n_solid: u32 = box_val.state.emit_pass_batch(RenderPass.Solid, mut masks, mut box_val.draw_batch_solid)
+                    let n_cutout: u32 = box_val.state.emit_pass_batch(RenderPass.Cutout, mut masks, mut box_val.draw_batch_cutout)
+                    let n_trans: u32 = box_val.state.emit_pass_batch(RenderPass.Translucent, mut masks, mut box_val.draw_batch_translucent)
+                    let n_trip: u32 = box_val.state.emit_pass_batch(RenderPass.Tripwire, mut masks, mut box_val.draw_batch_tripwire)
+                    box_val.last_pass_draws[0u64] = n_solid
+                    box_val.last_pass_draws[1u64] = n_cutout
+                    box_val.last_pass_draws[2u64] = n_trans
+                    box_val.last_pass_draws[3u64] = n_trip
                     n_solid + n_cutout + n_trans + n_trip
                 }
             } else {

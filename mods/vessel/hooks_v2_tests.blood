@@ -553,7 +553,7 @@ test "vessel_hooks_v2_bridge_config_projection_and_save_publish" {
         assert marrow.Save.cfg_get("vessel.profile", "") == "low_memory"
         assert marrow.Save.cfg_get("vessel.benchmark_mode", "") == "true"
 
-        // Canonical vessel.mdi_terrain overrides vessel.terrain_mdi alias.
+        // Canonical vessel.mdi_terrain overrides vessel.terrain_mdi alias (both directions).
         marrow.Save.cfg_set("vessel.mdi_terrain", "true")
         let _: u32 = on_config_reload()
         let .Some(b1) = effective_bridge_config() else {
@@ -565,6 +565,19 @@ test "vessel_hooks_v2_bridge_config_projection_and_save_publish" {
         assert sync_effective_config() == 1u32
         assert marrow.Save.cfg_get("vessel.section_cull", "") == "true"
 
+        marrow.Save.cfg_set("vessel.terrain_mdi", "true")
+        marrow.Save.cfg_set("vessel.mdi_terrain", "false")
+        let _: u32 = on_config_reload()
+        let .Some(b2) = effective_bridge_config() else {
+            assert false
+            return
+        }
+        assert !b2.mdi_terrain
+        assert !b2.section_cull
+        marrow.Save.cfg_set("vessel.terrain_mdi", "false")
+        marrow.Save.cfg_set("vessel.mdi_terrain", "true")
+        let _: u32 = on_config_reload()
+
         // Publishing disabled state writes only vessel.enabled = "false" without clobbering toggles.
         assert publish_bridge_config(VesselBridgeConfig.disabled()) == 1u32
         assert marrow.Save.cfg_get("vessel.enabled", "") == "false"
@@ -572,4 +585,310 @@ test "vessel_hooks_v2_bridge_config_projection_and_save_publish" {
         assert publish_bridge_config(VesselBridgeConfig.disabled()) == 0u32
         assert on_shutdown()
     }
+}
+
+test "vessel_hooks_v2_first_enable_by_reload_initializes_holder" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.frame = 5u64
+        s.config.insert("vessel.enabled", "false")
+        s.mods.push(marrow.ModInfo {
+            slot: 0u32,
+            caps_mask: 1u64,
+            hooks_mask: 1u64,
+            traps: 0u32,
+            enabled: true,
+            last_us: 2u32,
+        })
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert snapshot() is .None
+
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert on_config_reload() == 12u32
+        assert marrow.Core.state_handle_get() != 0u64
+
+        let .Some(s1) = snapshot() else {
+            assert false
+            return
+        }
+        assert s1.initialized
+        assert s1.reload_count == 1u64
+        assert s1.mc_code == 12101u32
+        assert s1.last_tick == 5u64
+        assert s1.loaded_mod_count == 1u32
+        assert s1.enabled_modules == 12u32
+        assert s1.active_modules_mask != 0u64
+
+        let .Some(b1) = effective_bridge_config() else {
+            assert false
+            return
+        }
+        assert b1.enabled
+        assert b1.mdi_terrain
+
+        // Subsequent reload keeps initialized true and increments reload_count.
+        assert on_config_reload() == 12u32
+        let .Some(s2) = snapshot() else {
+            assert false
+            return
+        }
+        assert s2.initialized
+        assert s2.reload_count == 2u64
+
+        assert on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // First reload after shutdown also creates an initialized holder with reload_count 1.
+        assert on_config_reload() == 12u32
+        let .Some(s3) = snapshot() else {
+            assert false
+            return
+        }
+        assert s3.initialized
+        assert s3.reload_count == 1u64
+        assert on_shutdown()
+    }
+
+    // First reload logged once (not twice), plus one each for the 2nd reload and post-shutdown reload.
+    let logs: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        s.logs.len()
+    })
+    assert logs == 3u64
+}
+
+priv struct V2BmodMockState {
+    pub handle: u64
+    pub enabled_raw: str
+    pub cfg_calls: u32
+    pub handle_get_calls: u32
+    pub handle_set_calls: u32
+    pub mod_meta_calls: u32
+    pub log_calls: u32
+    pub other_calls: u32
+}
+
+priv layer V2CountingBmodInvoker(
+    st: std.sync.Shared<std.sync.Mutex<V2BmodMockState>>,
+): marrow.VtableInvoker {
+    fn call(_ctx: marrow.VtableCallCtx, _svc_id: u32, op: u32, in_bytes: [u8], mut out: [u8]) -> i32 {
+        if op == marrow.OP_CORE_CFG_GET_STR {
+            let val: str = std.sync.Shared.with_mutex<V2BmodMockState, str>(st, |mut s: V2BmodMockState| -> str {
+                s.cfg_calls += 1u32
+                s.enabled_raw.clone()
+            })
+            let resp: Vec<u8> = marrow.encode_opt_str_resp(.Some(move val))
+            if out.len() < resp.len() {
+                return -4i32
+            }
+            let i: u64 = 0u64
+            while i < resp.len() {
+                out[i] = resp[i]
+                i += 1u64
+            }
+            return resp.len().to_i32()
+        }
+        if op == marrow.OP_CORE_STATE_HANDLE_GET {
+            let h: u64 = std.sync.Shared.with_mutex<V2BmodMockState, u64>(st, |mut s: V2BmodMockState| -> u64 {
+                s.handle_get_calls += 1u32
+                s.handle
+            })
+            let _ = marrow.encode_u64_resp(mut out, h)
+            return 8i32
+        }
+        if op == marrow.OP_CORE_STATE_HANDLE_SET {
+            let next_h: u64 = marrow.decode_u64_resp(in_bytes) ?? 0u64
+            std.sync.Shared.with_mutex<V2BmodMockState, ()>(st, |mut s: V2BmodMockState| {
+                s.handle_set_calls += 1u32
+                s.handle = next_h
+            })
+            return 0i32
+        }
+        if op == marrow.OP_CORE_MC_CODE {
+            let _ = marrow.encode_u32_resp(mut out, 12101u32)
+            return 4i32
+        }
+        if op == marrow.OP_CORE_TICK {
+            let _ = marrow.encode_u64_resp(mut out, 9u64)
+            return 8i32
+        }
+        std.sync.Shared.with_mutex<V2BmodMockState, i32>(st, |mut s: V2BmodMockState| -> i32 {
+            if op == marrow.OP_CORE_MOD_META {
+                s.mod_meta_calls += 1u32
+                32i32
+            } else if op == marrow.OP_CORE_LOG {
+                s.log_calls += 1u32
+                0i32
+            } else {
+                s.other_calls += 1u32
+                0i32
+            }
+        })
+    }
+}
+
+priv layer V2ZeroAllocBmodEmptyInvoker(): marrow.VtableInvoker {
+    fn call(_ctx: marrow.VtableCallCtx, _svc_id: u32, op: u32, _in_bytes: [u8], mut out: [u8]) -> i32 {
+        if op == marrow.OP_CORE_STATE_HANDLE_GET {
+            let _ = marrow.encode_u64_resp(mut out, 0u64)
+            return 8i32
+        }
+        0i32
+    }
+}
+
+@derive(Copy)
+priv struct V2ZeroAllocCoreState {
+    pub handle: u64
+    pub cfg_calls: u32
+}
+
+priv layer V2ZeroAllocDormantCore(
+    st: std.sync.Shared<std.sync.Mutex<V2ZeroAllocCoreState>>,
+): marrow.Core {
+    fn tick() -> u64 { 11u64 }
+    fn dt() -> f32 { 0.05f32 }
+    fn wall_time_ns() -> u64 { 0u64 }
+    fn mc_code() -> u32 { 12101u32 }
+    fn host_caps_mask() -> u64 { 1u64 }
+    fn log(_level: marrow.LogLevel, _msg: str) {}
+    fn mod_meta(slot: u32) -> marrow.ModInfo {
+        marrow.ModInfo { slot: slot, caps_mask: 0u64, hooks_mask: 0u64, traps: 0u32, enabled: false, last_us: 0u32 }
+    }
+    fn rng_seed() -> u64 { 0u64 }
+    fn cfg_get_str(key: str, default_val: str) -> str {
+        std.sync.Shared.with_mutex<V2ZeroAllocCoreState, ()>(st, |mut s: V2ZeroAllocCoreState| {
+            s.cfg_calls += 1u32
+        })
+        if key == "vessel.enabled" { "false" } else { default_val.clone() }
+    }
+    fn state_handle_get() -> u64 {
+        std.sync.Shared.with_mutex<V2ZeroAllocCoreState, u64>(st, |mut s: V2ZeroAllocCoreState| -> u64 {
+            s.handle
+        })
+    }
+    fn state_handle_set(handle: u64) {
+        std.sync.Shared.with_mutex<V2ZeroAllocCoreState, ()>(st, |mut s: V2ZeroAllocCoreState| {
+            s.handle = handle
+        })
+    }
+    fn event_context() -> marrow.EventContext { marrow.event_context_empty() }
+    fn gui_screen_open() -> bool { false }
+    fn gui_screen_id() -> u32 { 0u32 }
+    fn camera_pose() -> marrow.CameraPose { marrow.camera_pose_empty() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2_budget_bmod_dormant_queries() -> (bool, bool, bool, bool) needs { marrow.Core } {
+    (
+        snapshot() is .None,
+        effective_bridge_config() is .None,
+        sync_camera_dim() is .None,
+        on_shutdown(),
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2_budget_dormant_init_and_reload() -> (bool, u32) needs { marrow.Core } {
+    (on_init(), on_config_reload())
+}
+
+test "vessel_hooks_v2_dormant_bmod_core_single_cfg_probe_and_budget" {
+    let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+        vtable_addr: 0x0000_7000_0000_1000u64,
+        host_ctx: 0x1234u64,
+        mod_slot: 0u32,
+        granted_caps: 1u64,
+    }
+
+    // Live BmodCoreLayer dormant path on an empty slot makes exactly one cfg_get_str probe per hook
+    // and never allocates a holder box, scans mods, or logs.
+    // Note: on_init/on_config_reload through BmodCoreLayer still incur bmod_call_cfg_str's own Vec
+    // allocation until marrow.Core exposes a fixed-buffer boolean lookup on both sides of the SDK.
+    let mst = std.sync.Shared.new_mutex<V2BmodMockState>(V2BmodMockState {
+        handle: 0u64,
+        enabled_raw: "false",
+        cfg_calls: 0u32,
+        handle_get_calls: 0u32,
+        handle_set_calls: 0u32,
+        mod_meta_calls: 0u32,
+        log_calls: 0u32,
+        other_calls: 0u32,
+    })
+    defer std.sync.Shared.release_mutex<V2BmodMockState>(move mst)
+
+    provide { marrow.VtableInvoker = V2CountingBmodInvoker(mst) } {
+        provide { marrow.Core = marrow.BmodCoreLayer(ctx) } {
+            assert on_init()
+            assert on_config_reload() == 0u32
+        }
+    }
+    let (h0, cfg0, hg0, hs0, mm0, lg0, ot0): (u64, u32, u32, u32, u32, u32, u32) =
+        std.sync.Shared.with_mutex<V2BmodMockState, (u64, u32, u32, u32, u32, u32, u32)>(
+            mst,
+            |mut s: V2BmodMockState| -> (u64, u32, u32, u32, u32, u32, u32) {
+                (s.handle, s.cfg_calls, s.handle_get_calls, s.handle_set_calls, s.mod_meta_calls, s.log_calls, s.other_calls)
+            },
+        )
+    assert h0 == 0u64
+    assert cfg0 == 2u32
+    assert hg0 == 2u32
+    assert hs0 == 0u32
+    assert mm0 == 0u32
+    assert lg0 == 0u32
+    assert ot0 == 0u32
+
+    // Live BmodCoreLayer dormant read-only queries and shutdown are strictly zero-alloc.
+    provide { marrow.VtableInvoker = V2ZeroAllocBmodEmptyInvoker() } {
+        provide { marrow.Core = marrow.BmodCoreLayer(ctx) } {
+            assert v2_budget_bmod_dormant_queries() == (true, true, true, true)
+        }
+    }
+
+    // With a zero-alloc Core.cfg_get_str boundary, both empty and already-anchored dormant
+    // on_init + on_config_reload stay strictly zero-alloc and read vessel.enabled once per hook.
+    let zst = std.sync.Shared.new_mutex<V2ZeroAllocCoreState>(V2ZeroAllocCoreState { handle: 0u64, cfg_calls: 0u32 })
+    defer std.sync.Shared.release_mutex<V2ZeroAllocCoreState>(move zst)
+
+    provide { marrow.Core = V2ZeroAllocDormantCore(zst) } {
+        assert v2_budget_dormant_init_and_reload() == (true, 0u32)
+    }
+    let z_calls_empty: u32 = std.sync.Shared.with_mutex<V2ZeroAllocCoreState, u32>(zst, |mut s: V2ZeroAllocCoreState| -> u32 {
+        let c: u32 = s.cfg_calls
+        s.cfg_calls = 0u32
+        c
+    })
+    assert z_calls_empty == 2u32
+
+    // Anchor a live holder and confirm dormant init + reload still probe cfg_get_str once per hook with 0 allocs.
+    let anchored_h: u64 = match std.hot.try_box_new_shared<VesselV2Holder>(VesselV2Holder.new()) {
+        .Ok(h) => h,
+        .Err(err_holder) => {
+            err_holder.release()
+            0u64
+        }
+    }
+    assert anchored_h != 0u64
+    std.sync.Shared.with_mutex<V2ZeroAllocCoreState, ()>(zst, |mut s: V2ZeroAllocCoreState| { s.handle = anchored_h })
+    provide { marrow.Core = V2ZeroAllocDormantCore(zst) } {
+        assert v2_budget_dormant_init_and_reload() == (true, 0u32)
+        let .Some(s_anc) = snapshot() else {
+            assert false
+            return
+        }
+        assert s_anc.initialized
+        assert s_anc.reload_count == 1u64
+        assert s_anc.enabled_modules == 0u32
+        assert on_shutdown()
+    }
+    let z_calls_anc: u32 = std.sync.Shared.with_mutex<V2ZeroAllocCoreState, u32>(zst, |mut s: V2ZeroAllocCoreState| -> u32 {
+        s.cfg_calls
+    })
+    assert z_calls_anc == 2u32
 }
