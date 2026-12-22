@@ -15,6 +15,49 @@ namespace badopt
 priv const V2_OVERWORLD_DIM: i32 = 0i32
 priv const V2_DAY_TICKS: u64 = 24000u64
 priv const V2_DAY_TICKS_F32: f32 = 24000.0f32
+priv const V2_MAX_COORD: f64 = 1_000_000_000.0f64
+
+@budget(max_heap_allocs: 0)
+priv fn bdk_clamp_block(v: f64) -> i32 {
+    if !std.f64.is_finite(v) {
+        0i32
+    } else if v < -V2_MAX_COORD {
+        (-V2_MAX_COORD).to_i32()
+    } else if v > V2_MAX_COORD {
+        V2_MAX_COORD.to_i32()
+    } else {
+        std.f64.floor(v).to_i64().to_i32()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bdk_floor_div_16(v: i32) -> i32 {
+    let vi: i64 = v.to_i64()
+    if vi >= 0i64 { (vi / 16i64).to_i32() } else { ((vi - 15i64) / 16i64).to_i32() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bdk_sanitize_angle(a: f32) -> f32 {
+    if std.f32.is_finite(a) { a } else { 0.0f32 }
+}
+
+priv fn bdk_resolve_camera() -> (i32, i32, i32, i32, f32, f32) needs { marrow.Core } {
+    let cam: marrow.CameraPose = marrow.Core.camera_pose()
+    if std.f64.is_finite(cam.x) && std.f64.is_finite(cam.y) && std.f64.is_finite(cam.z)
+        && cam != marrow.camera_pose_empty()
+    {
+        (
+            cam.dim,
+            bdk_clamp_block(cam.x),
+            bdk_clamp_block(cam.y),
+            bdk_clamp_block(cam.z),
+            bdk_sanitize_angle(cam.yaw),
+            bdk_sanitize_angle(cam.pitch),
+        )
+    } else {
+        (V2_OVERWORLD_DIM, 0i32, 64i32, 0i32, 0.0f32, 0.0f32)
+    }
+}
 
 /// Snapshot of runtime counters exported from `BadOptV2Holder`.
 @derive(Copy, Eq)
@@ -53,6 +96,22 @@ pub struct BadOptV2State {
     pub last_sees_sky: bool
     /// Cumulative configuration reload count.
     pub reloads: u64
+    /// Whether a dimension identifier has been observed yet.
+    pub has_dim: bool = false
+    /// Latest dimension identifier sampled from `marrow.Core.camera_pose()`.
+    pub last_dim: i32 = 0i32
+    /// Latest sampled block light level at the live camera block.
+    pub last_block_light: u8 = 0u8
+    /// Latest sampled camera block X coordinate.
+    pub last_cam_x: i32 = 0i32
+    /// Latest sampled camera block Y coordinate.
+    pub last_cam_y: i32 = 64i32
+    /// Latest sampled camera block Z coordinate.
+    pub last_cam_z: i32 = 0i32
+    /// Latest sampled camera yaw angle in degrees.
+    pub last_yaw: f32 = 0.0f32
+    /// Latest sampled camera pitch angle in degrees.
+    pub last_pitch: f32 = 0.0f32
 }
 
 /// Constructs a fresh `BadOptV2State` with default normalized configuration.
@@ -72,17 +131,64 @@ pub fn BadOptV2State.new() -> BadOptV2State {
 ///
 /// `marrow.WorldRead` does not expose precipitation gradients, so weather factors
 /// stay `0.0` while `biome_at`, `light_at`, and `sees_sky` deltas set `common_hook_dirty`.
+@budget(max_heap_allocs: 0)
 pub fn BadOptV2State.apply_client_tick(
     mut st: BadOptV2State,
     biome: u32,
     sky_light: u8,
     sees_sky: bool,
 ) -> i64 {
+    let dim: i32 = st.last_dim
+    let cx: i32 = st.last_cam_x
+    let cy: i32 = st.last_cam_y
+    let cz: i32 = st.last_cam_z
+    let bl: u8 = st.last_block_light
+    let yaw: f32 = st.last_yaw
+    let pitch: f32 = st.last_pitch
+    st.apply_client_tick_at(dim, cx, cy, cz, yaw, pitch, biome, bl, sky_light, sees_sky)
+}
+
+/// Advances `state.client_tick` using the live camera pose `(dim, cam_x, cam_y, cam_z, yaw, pitch)`
+/// and world samples, invalidating all caches immediately when `dim` changes.
+@budget(max_heap_allocs: 0)
+pub fn BadOptV2State.apply_client_tick_at(
+    mut st: BadOptV2State,
+    dim: i32,
+    cam_x: i32,
+    cam_y: i32,
+    cam_z: i32,
+    yaw: f32,
+    pitch: f32,
+    biome: u32,
+    block_light: u8,
+    sky_light: u8,
+    sees_sky: bool,
+) -> i64 {
     st.state.client_tick += 1i64
-    let dirty: bool = st.has_sample
-        && (biome != st.last_biome || sky_light != st.last_sky_light || sees_sky != st.last_sees_sky)
+    let dim_changed: bool = (st.has_sample || st.has_dim) && dim != st.last_dim
+    if dim_changed {
+        invalidate_all(mut st.state)
+    }
+    let dirty: bool = dim_changed
+        || (st.has_sample
+            && (biome != st.last_biome
+                || block_light != st.last_block_light
+                || sky_light != st.last_sky_light
+                || sees_sky != st.last_sees_sky
+                || cam_y != st.last_cam_y))
+    if st.has_sample && cam_y != st.last_cam_y {
+        invalidate_fog(mut st.state)
+    }
     st.has_sample = true
+    st.has_dim = true
+    st.last_dim = dim
+    st.last_cam_x = cam_x
+    st.last_cam_y = cam_y
+    st.last_cam_z = cam_z
+    st.last_yaw = bdk_sanitize_angle(yaw)
+    st.last_pitch = bdk_sanitize_angle(pitch)
     st.last_biome = biome
+    st.last_block_light = block_light
     st.last_sky_light = sky_light
     st.last_sees_sky = sees_sky
     tick_common_color_factors(mut st.state.common, st.state.client_tick, 0.0f32, 0.0f32, 0i32, dirty)
@@ -90,7 +196,40 @@ pub fn BadOptV2State.apply_client_tick(
 }
 
 /// Records `tick` and refreshes the cached sky angle when the wrapped day tick changed.
+@budget(max_heap_allocs: 0)
 pub fn BadOptV2State.apply_frame_begin(mut st: BadOptV2State, tick: u64) -> bool {
+    let dim: i32 = st.last_dim
+    let cx: i32 = st.last_cam_x
+    let cy: i32 = st.last_cam_y
+    let cz: i32 = st.last_cam_z
+    let yaw: f32 = st.last_yaw
+    let pitch: f32 = st.last_pitch
+    st.apply_frame_begin_at(tick, dim, cx, cy, cz, yaw, pitch)
+}
+
+/// Records `tick` and live camera pose `(dim, cam_x, cam_y, cam_z, yaw, pitch)`, invalidating
+/// cached sky/fog/lightmap entries on dimension change, and refreshes the cached sky angle.
+@budget(max_heap_allocs: 0)
+pub fn BadOptV2State.apply_frame_begin_at(
+    mut st: BadOptV2State,
+    tick: u64,
+    dim: i32,
+    cam_x: i32,
+    cam_y: i32,
+    cam_z: i32,
+    yaw: f32,
+    pitch: f32,
+) -> bool {
+    if (st.has_sample || st.has_dim) && dim != st.last_dim {
+        invalidate_all(mut st.state)
+    }
+    st.has_dim = true
+    st.last_dim = dim
+    st.last_cam_x = cam_x
+    st.last_cam_y = cam_y
+    st.last_cam_z = cam_z
+    st.last_yaw = bdk_sanitize_angle(yaw)
+    st.last_pitch = bdk_sanitize_angle(pitch)
     st.state.last_frame = tick
     let day_time: i64 = (tick % V2_DAY_TICKS).to_i64()
     if should_recompute_sky_angle(mut st.state, st.config, day_time) {
@@ -167,20 +306,22 @@ pub fn BadOptV2Holder.snapshot(h: BadOptV2Holder) -> BadOptV2Snapshot {
 /// Runs the stateful `.ClientTick` hook against `h` using `marrow.Core` and `marrow.WorldRead`.
 pub fn BadOptV2Holder.on_client_tick(h: BadOptV2Holder) -> i64 needs { marrow.Core, marrow.WorldRead } {
     let _tick: u64 = marrow.Core.tick()
-    let biome: u32 = marrow.WorldRead.biome_at(V2_OVERWORLD_DIM, 0i32, 64i32, 0i32)
-    let (_blk_light, sky_light): (u8, u8) = marrow.WorldRead.light_at(V2_OVERWORLD_DIM, 0i32, 64i32, 0i32)
-    let sees_sky: bool = marrow.WorldRead.sees_sky(V2_OVERWORLD_DIM, 0i32, 64i32, 0i32)
+    let (dim, bx, by, bz, yaw, pitch): (i32, i32, i32, i32, f32, f32) = bdk_resolve_camera()
+    let biome: u32 = marrow.WorldRead.biome_at(dim, bx, by, bz)
+    let (blk_light, sky_light): (u8, u8) = marrow.WorldRead.light_at(dim, bx, by, bz)
+    let sees_sky: bool = marrow.WorldRead.sees_sky(dim, bx, by, bz)
     std.sync.Shared.with_mutex(h.inner) { mut st =>
-        st.apply_client_tick(biome, sky_light, sees_sky)
+        st.apply_client_tick_at(dim, bx, by, bz, yaw, pitch, biome, blk_light, sky_light, sees_sky)
     }
 }
 
 /// Runs the stateful `.FrameBegin` hook against `h` using `marrow.Core` and `marrow.WorldRead`.
 pub fn BadOptV2Holder.on_frame_begin(h: BadOptV2Holder) -> bool needs { marrow.Core, marrow.WorldRead } {
     let tick: u64 = marrow.Core.tick()
-    let _loaded: bool = marrow.WorldRead.is_loaded(V2_OVERWORLD_DIM, 0i32, 0i32)
+    let (dim, bx, by, bz, yaw, pitch): (i32, i32, i32, i32, f32, f32) = bdk_resolve_camera()
+    let _loaded: bool = marrow.WorldRead.is_loaded(dim, bdk_floor_div_16(bx), bdk_floor_div_16(bz))
     std.sync.Shared.with_mutex(h.inner) { mut st =>
-        st.apply_frame_begin(tick)
+        st.apply_frame_begin_at(tick, dim, bx, by, bz, yaw, pitch)
     }
 }
 
@@ -469,10 +610,11 @@ pub fn on_client_tick() -> i64 needs { marrow.Core, marrow.WorldRead } {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: BadOptLiveBox = move slot
             let out: i64 = if box_val.enabled {
-                let biome: u32 = marrow.WorldRead.biome_at(V2_OVERWORLD_DIM, 0i32, 64i32, 0i32)
-                let (_blk_light, sky_light): (u8, u8) = marrow.WorldRead.light_at(V2_OVERWORLD_DIM, 0i32, 64i32, 0i32)
-                let sees_sky: bool = marrow.WorldRead.sees_sky(V2_OVERWORLD_DIM, 0i32, 64i32, 0i32)
-                box_val.state.apply_client_tick(biome, sky_light, sees_sky)
+                let (dim, bx, by, bz, yaw, pitch): (i32, i32, i32, i32, f32, f32) = bdk_resolve_camera()
+                let biome: u32 = marrow.WorldRead.biome_at(dim, bx, by, bz)
+                let (blk_light, sky_light): (u8, u8) = marrow.WorldRead.light_at(dim, bx, by, bz)
+                let sees_sky: bool = marrow.WorldRead.sees_sky(dim, bx, by, bz)
+                box_val.state.apply_client_tick_at(dim, bx, by, bz, yaw, pitch, biome, blk_light, sky_light, sees_sky)
             } else {
                 box_val.state.state.client_tick
             }
@@ -487,11 +629,12 @@ pub fn on_client_tick() -> i64 needs { marrow.Core, marrow.WorldRead } {
 /// Standalone 0-argument `.FrameBegin` entrypoint for fused `.bmod` dispatch.
 pub fn on_frame_begin() -> bool needs { marrow.Core, marrow.WorldRead } {
     let tick: u64 = marrow.Core.tick()
-    let _loaded: bool = marrow.WorldRead.is_loaded(V2_OVERWORLD_DIM, 0i32, 0i32)
+    let (dim, bx, by, bz, yaw, pitch): (i32, i32, i32, i32, f32, f32) = bdk_resolve_camera()
+    let _loaded: bool = marrow.WorldRead.is_loaded(dim, bdk_floor_div_16(bx), bdk_floor_div_16(bz))
     match bdk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: BadOptLiveBox = move slot
-            let out: bool = box_val.state.apply_frame_begin(tick)
+            let out: bool = box_val.state.apply_frame_begin_at(tick, dim, bx, by, bz, yaw, pitch)
             bdk_release_live_box(handle, persisted, move box_val)
             out
         }

@@ -30,11 +30,15 @@ pub const CULL_FLAG_BOSS: u32 = 1u32 << 2u32
 /// `CullTarget.flags` bit for caller-marked entities that must never be occlusion-culled.
 pub const CULL_FLAG_ALWAYS_VISIBLE: u32 = 1u32 << 3u32
 
+/// `CullTarget.flags` bit for end portals and gateways whose beams/planes exceed a 1x1x1 block.
+pub const CULL_FLAG_END_PORTAL: u32 = 1u32 << 4u32
+
 /// Combined mask of `CULL_FLAG_*` bits that unconditionally exempt a target from culling.
 pub const CULL_FLAG_EXEMPT_MASK: u32 =
-    CULL_FLAG_GLOWING | CULL_FLAG_BEACON | CULL_FLAG_BOSS | CULL_FLAG_ALWAYS_VISIBLE
+    CULL_FLAG_GLOWING | CULL_FLAG_BEACON | CULL_FLAG_BOSS | CULL_FLAG_ALWAYS_VISIBLE | CULL_FLAG_END_PORTAL
 
 /// Returns `true` when `flags` carries any exemption bit in `CULL_FLAG_EXEMPT_MASK`.
+@budget(max_heap_allocs: 0)
 pub fn cull_flags_is_exempt(flags: u32) -> bool {
     (flags & CULL_FLAG_EXEMPT_MASK) != 0u32
 }
@@ -339,6 +343,7 @@ pub fn CullCache.invalidate(mut cache: CullCache, entity_id: u64) -> bool {
 /// multi-tick cache entry. Writes `true` (render) or `false` (culled) to
 /// `out_visible[i]` whenever `i < out_visible.len()`, and returns exact counts across
 /// all `targets` with zero heap allocations.
+@budget(max_heap_allocs: 0)
 pub fn cull_batch(
     grid: OpacityGrid,
     mut cache: CullCache,

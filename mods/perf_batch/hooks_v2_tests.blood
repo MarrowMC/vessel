@@ -102,3 +102,40 @@ test "perf_batch_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
         assert on_shutdown()
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn pb_budget_frame_cycle() -> u64 needs { marrow.Core, marrow.UiV2 } {
+    let _ = on_frame_begin()
+    let _ = on_hud_2d()
+    on_frame_end()
+}
+
+test "perf_batch_hooks_v2_dim_switch_and_budget" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        let _ = on_frame_begin()
+        let _ = on_frame_end()
+        assert pb_budget_frame_cycle() >= 2u64
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 1.0f64,
+            y: 64.0f64,
+            z: 1.0f64,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            partial_tick: 0.5f32,
+            dim: 1i32,
+            pad: 0u64,
+        })
+        let _ = on_frame_begin()
+        let _ = on_frame_end()
+        assert on_shutdown()
+    }
+}

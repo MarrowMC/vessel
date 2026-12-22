@@ -122,3 +122,49 @@ test "hudcache_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
         assert on_shutdown()
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn hc_budget_hud_2d() -> u8 needs { marrow.Core, marrow.UiV2 } {
+    on_hud_2d()
+}
+
+test "hudcache_hooks_v2_screen_open_dim_switch_and_budget" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.time_ns = 10_000_000u64
+        s.frame = 50u64
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert on_hud_2d() == HUD_ACTION_REDRAW
+        assert hc_budget_hud_2d() == HUD_ACTION_BLIT
+
+        // Open GUI screen bypasses cached HUD FBO.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.gui_screen_open = true
+        })
+        assert on_hud_2d() == HUD_ACTION_BYPASS
+
+        // Close GUI screen and switch dimension -> forces redraw.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.gui_screen_open = false
+        })
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 0.0f64,
+            y: 64.0f64,
+            z: 0.0f64,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            partial_tick: 0.5f32,
+            dim: -1i32,
+            pad: 0u64,
+        })
+        assert on_hud_2d() == HUD_ACTION_REDRAW
+        assert on_shutdown()
+    }
+}

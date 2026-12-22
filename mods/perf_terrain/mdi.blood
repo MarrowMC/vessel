@@ -135,6 +135,7 @@ pub fn FacingBucket.from_u8(v: u8) -> FacingBucket {
 ///   - Always keep `Unassigned` (bit `6`).
 ///
 /// Non-finite (`NaN`) camera coordinates fail open and keep the corresponding axis visible.
+@budget(max_heap_allocs: 0)
 pub fn section_visible_face_mask(sx: i32, sy: i32, sz: i32, cam_x: f64, cam_y: f64, cam_z: f64) -> u8 {
     let x0: f64 = sx.to_f64() * SECTION_EXTENT_F64
     let y0: f64 = sy.to_f64() * SECTION_EXTENT_F64

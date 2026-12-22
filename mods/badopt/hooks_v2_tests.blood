@@ -138,3 +138,54 @@ test "badopt_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
         assert std.hot.try_box_into_inner<u64>(foreign_h) == .Some(42u64)
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn bd_budget_tick_and_frame() -> (i64, bool) needs { marrow.Core, marrow.WorldRead } {
+    (on_client_tick(), on_frame_begin())
+}
+
+test "badopt_hooks_v2_live_camera_dim_invalidation_and_budget" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 6000u64
+        s.mc_version = 10710u32
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 100.5f64,
+            y: 72.0f64,
+            z: -40.5f64,
+            yaw: 45.0f32,
+            pitch: 12.0f32,
+            partial_tick: 0.5f32,
+            dim: 0i32,
+            pad: 0u64,
+        })
+        assert on_client_tick() == 1i64
+        assert on_frame_begin()
+        assert !on_frame_begin()
+
+        // Steady-state tick + frame allocate 0 heap bytes.
+        let (tc, rec): (i64, bool) = bd_budget_tick_and_frame()
+        assert tc == 2i64
+        assert !rec
+
+        // Switching to Nether invalidates sky_angle cache even at the same tick.
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 12.5f64,
+            y: 64.0f64,
+            z: -5.5f64,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            partial_tick: 0.5f32,
+            dim: -1i32,
+            pad: 0u64,
+        })
+        assert on_frame_begin()
+        assert on_shutdown()
+    }
+}

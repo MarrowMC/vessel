@@ -316,6 +316,7 @@ pub fn ResourceInterner.with_capacity(loc_cap: u64) -> ResourceInterner {
 
 /// Performs a zero-allocation, read-only lookup of raw `(ns, path)` bytes.
 /// Does not mutate `intern_hits` or `intern_misses`.
+@budget(max_heap_allocs: 0)
 pub fn intern_lookup_bytes(r: ResourceInterner, ns: [u8], path: [u8]) -> Option<u32> {
     if r.loc_ns.len() == 0u64 {
         return .None
@@ -361,6 +362,7 @@ pub fn intern_lookup_bytes(r: ResourceInterner, ns: [u8], path: [u8]) -> Option<
 
 /// Performs a zero-allocation, read-only lookup of a `(ns, path)` string pair.
 /// Does not mutate `intern_hits` or `intern_misses`.
+@budget(max_heap_allocs: 0)
 pub fn intern_lookup(r: ResourceInterner, ns: str, path: str) -> Option<u32> {
     let nb: [u8] = ns
     let pb: [u8] = path

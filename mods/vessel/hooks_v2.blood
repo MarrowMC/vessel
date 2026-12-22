@@ -111,6 +111,8 @@ pub struct VesselState {
     pub loaded_mod_count: u32
     /// Cumulative number of configuration reloads processed.
     pub reload_count: u64
+    /// Latest dimension identifier observed from `marrow.Core.camera_pose()`.
+    pub last_cam_dim: i32 = 0i32
 }
 
 /// Constructs an uninitialized `VesselState` with default normalized configs.
@@ -207,6 +209,7 @@ pub fn VesselState.apply_init(
 }
 
 /// Resets telemetry and marks `VesselState` shut down.
+@budget(max_heap_allocs: 0)
 pub fn VesselState.apply_shutdown(mut st: VesselState, tick: u64) -> bool {
     st.telemetry.reset()
     st.report = VesselReport.empty()
@@ -233,6 +236,7 @@ pub fn VesselState.apply_config_reload(
 }
 
 /// Captures a copyable counter snapshot of `st`.
+@budget(max_heap_allocs: 0)
 pub fn VesselState.snapshot(st: VesselState) -> VesselV2Snapshot {
     VesselV2Snapshot {
         initialized: st.initialized,
@@ -419,6 +423,30 @@ pub fn telemetry_snapshot() -> Option<VesselTelemetry> needs { marrow.Core } {
             let tel: VesselTelemetry = value.telemetry_snapshot()
             v2_release_hot_slot(h, true, move value)
             .Some(tel)
+        }
+        .Busy => .None,
+        .Invalid => .None,
+    }
+}
+
+priv fn VesselV2Holder.set_camera_dim(h: VesselV2Holder, dim: i32) {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.last_cam_dim = dim
+    }
+}
+
+/// Synchronizes the active camera dimension from `marrow.Core.camera_pose()` and returns it.
+pub fn sync_camera_dim() -> Option<i32> needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
+        return .None
+    }
+    let cam: marrow.CameraPose = marrow.Core.camera_pose()
+    match std.hot.try_box_claim<VesselV2Holder>(h) {
+        .Claimed { value } => {
+            value.set_camera_dim(cam.dim)
+            v2_release_hot_slot(h, true, move value)
+            .Some(cam.dim)
         }
         .Busy => .None,
         .Invalid => .None,

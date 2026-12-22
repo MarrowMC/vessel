@@ -330,3 +330,40 @@ test "vessel_hooks_v2_slot_isolation_foreign_and_busy_handles" {
     }
     marrow.sim_set_active_mod_slot(sim, 0u16)
 }
+
+test "vessel_hooks_v2_cross_version_and_camera_dim_sync" {
+    let versions: [u32; 3] = [10710u32, 12101u32, 260102u32]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let mc: u32 = versions[i]
+        let sim = marrow.sim_new()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.mc_version = mc
+            s.frame = i + 1u64
+        })
+        provide { marrow.SimHostV2(sim) } {
+            assert on_init()
+            if snapshot() is .Some(snap) {
+                assert snap.mc_code == mc
+                assert snap.initialized
+            } else {
+                assert false
+            }
+            marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+                x: 10.0f64,
+                y: 64.0f64,
+                z: 10.0f64,
+                yaw: 0.0f32,
+                pitch: 0.0f32,
+                partial_tick: 0.5f32,
+                dim: -1i32,
+                pad: 0u64,
+            })
+            assert sync_camera_dim() == .Some(-1i32)
+            assert on_shutdown()
+            assert sync_camera_dim() is .None
+        }
+        marrow.sim_close(move sim)
+        i += 1u64
+    }
+}

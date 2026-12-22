@@ -37,12 +37,47 @@ pub struct PerfSimV2State {
     pub last_drained: u64
     /// Whether the origin chunk passed throttle evaluation on the latest call.
     pub last_origin_allowed: bool
+    /// Latest live anchor dimension identifier.
+    pub last_dim: i32 = 0i32
+    /// Latest live anchor chunk X coordinate.
+    pub last_anchor_cx: i32 = 0i32
+    /// Latest live anchor chunk Z coordinate.
+    pub last_anchor_cz: i32 = 0i32
 }
 
-/// Constructs a fresh `PerfSimV2State` with default throttle settings.
+priv const PSK_MAX_COORD: f64 = 1_000_000_000.0f64
+
+@budget(max_heap_allocs: 0)
+priv fn psk_coord_to_chunk(v: f64) -> i32 {
+    if !std.f64.is_finite(v) {
+        0i32
+    } else if v < -PSK_MAX_COORD {
+        (-PSK_MAX_COORD / 16.0f64).to_i32()
+    } else if v > PSK_MAX_COORD {
+        (PSK_MAX_COORD / 16.0f64).to_i32()
+    } else {
+        std.f64.floor(v / 16.0f64).to_i64().to_i32()
+    }
+}
+
+priv fn psk_resolve_anchor() -> (i32, i32, i32) needs { marrow.Core } {
+    let cam: marrow.CameraPose = marrow.Core.camera_pose()
+    if std.f64.is_finite(cam.x) && std.f64.is_finite(cam.y) && std.f64.is_finite(cam.z)
+        && cam != marrow.camera_pose_empty()
+    {
+        return (cam.dim, psk_coord_to_chunk(cam.x), psk_coord_to_chunk(cam.z))
+    }
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.hook_id != 0u16 {
+        return (ev.dim, ev.cx, ev.cz)
+    }
+    (0i32, 0i32, 0i32)
+}
+
+/// Constructs a fresh `PerfSimV2State` with preallocated capacities and default throttle settings.
 pub fn PerfSimV2State.new() -> PerfSimV2State {
     PerfSimV2State {
-        sim: PerfSimState.new(),
+        sim: PerfSimState.with_capacity(0u64, 64u64, 128u64, 256u64, 256u64),
         throttler: ChunkTickThrottler.new(ChunkTickThrottleConfig.default()),
         last_tick: 0u64,
         last_drained: 0u64,
@@ -52,10 +87,25 @@ pub fn PerfSimV2State.new() -> PerfSimV2State {
 
 /// Begins the throttler window for `tick`, evaluates the origin chunk, and steps `PerfSimState`.
 pub fn PerfSimV2State.apply_server_tick(mut st: PerfSimV2State, tick: u64) -> u64 {
+    st.apply_server_tick_at(tick, 0i32, 0i32, 0i32)
+}
+
+/// Begins the throttler window for `tick`, evaluates the live anchor chunk `(dim, anchor_cx, anchor_cz)`,
+/// and steps `PerfSimState`.
+pub fn PerfSimV2State.apply_server_tick_at(
+    mut st: PerfSimV2State,
+    tick: u64,
+    dim: i32,
+    anchor_cx: i32,
+    anchor_cz: i32,
+) -> u64 {
     st.last_tick = tick
+    st.last_dim = dim
+    st.last_anchor_cx = anchor_cx
+    st.last_anchor_cz = anchor_cz
     st.throttler.begin_tick(tick)
-    let anchors: [ChunkAnchor; 1] = [ChunkAnchor { cx: 0i32, cz: 0i32 }]
-    st.last_origin_allowed = st.throttler.should_tick_chunk(0i32, 0i32, anchors)
+    let anchors: [ChunkAnchor; 1] = [ChunkAnchor { cx: anchor_cx, cz: anchor_cz }]
+    st.last_origin_allowed = st.throttler.should_tick_chunk(anchor_cx, anchor_cz, anchors)
     st.last_drained = step_server_tick(mut st.sim)
     st.sim.ticks_processed
 }
@@ -119,8 +169,9 @@ pub fn PerfSimV2Holder.snapshot(h: PerfSimV2Holder) -> PerfSimV2Snapshot {
 /// Runs the stateful `.ServerTick` hook against `h` using `marrow.Core`.
 pub fn PerfSimV2Holder.on_server_tick(h: PerfSimV2Holder) -> u64 needs { marrow.Core } {
     let tick: u64 = marrow.Core.tick()
+    let (dim, cx, cz): (i32, i32, i32) = psk_resolve_anchor()
     std.sync.Shared.with_mutex(h.inner) { mut st =>
-        st.apply_server_tick(tick)
+        st.apply_server_tick_at(tick, dim, cx, cz)
     }
 }
 
@@ -348,7 +399,9 @@ pub fn on_init() -> bool needs { marrow.Core } {
 pub fn on_shutdown() -> bool needs { marrow.Core } {
     match psk_try_claim_existing() {
         .Ready { handle, persisted, fresh: _, slot } => {
-            psk_drop_claimed_box(handle, persisted, move slot)
+            let box_val: PerfSimLiveBox = move slot
+            box_val.state.sim.clear()
+            psk_drop_claimed_box(handle, persisted, move box_val)
             true
         }
         .Busy => false,
@@ -381,7 +434,8 @@ pub fn on_server_tick() -> u64 needs { marrow.Core } {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfSimLiveBox = move slot
             let out: u64 = if box_val.enabled {
-                box_val.state.apply_server_tick(tick)
+                let (dim, cx, cz): (i32, i32, i32) = psk_resolve_anchor()
+                box_val.state.apply_server_tick_at(tick, dim, cx, cz)
             } else {
                 box_val.state.sim.ticks_processed
             }

@@ -2,7 +2,11 @@ package com.marrow.hostcore;
 
 import com.marrow.hostcore.VesselAotRuntime.CompactStateSchema;
 import com.marrow.hostcore.VesselAotRuntime.CompactStateTable;
+import com.marrow.hostcore.VesselAotRuntime.DedupSnapshot;
+import com.marrow.hostcore.VesselAotRuntime.DrawCacheSnapshot;
+import com.marrow.hostcore.VesselAotRuntime.DrawStateCache;
 import com.marrow.hostcore.VesselAotRuntime.LazyDfuHolder;
+import com.marrow.hostcore.VesselAotRuntime.SectionDrawSnapshot;
 import com.marrow.hostcore.VesselAotRuntime.StartupDeduplicator;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -35,6 +39,13 @@ public final class VesselAotRuntimeTest {
         testStartupDeduplicatorConcurrentEndReload();
         testLazyDfuHolderSingleInitUnderContention();
         testLazyDfuHolderEdgeCases();
+        testCrossVersionBoundsAndKeyPacking();
+        testCompactStateDecodeIntoAndSchemaPool();
+        testFrustumBoundariesRotatedTallBeaconAndLeaves();
+        testDrawStateCacheDirtyChunkWorldAndStaleReject();
+        testDrawStateCacheConcurrentReadersAndInvalidators();
+        testStartupDeduplicatorCategoriesAndSnapshots();
+        testStaticLifecycleOnChunkWorldAndShutdown();
 
         System.out.println(
             "[VesselAotRuntimeTest] passed=" + passed + " failed=" + failed
@@ -698,6 +709,331 @@ public final class VesselAotRuntimeTest {
             FakeShape other = (FakeShape) o;
             return x0 == other.x0 && y0 == other.y0 && z0 == other.z0
                 && x1 == other.x1 && y1 == other.y1 && z1 == other.z1;
+        }
+    }
+
+    private static void testCrossVersionBoundsAndKeyPacking() {
+        checkEq(Integer.valueOf(0), Integer.valueOf(VesselAotRuntime.minSectionY(VesselAotRuntime.MC_1_7_10)), "1.7.10 minSy");
+        checkEq(Integer.valueOf(15), Integer.valueOf(VesselAotRuntime.maxSectionY(VesselAotRuntime.MC_1_7_10)), "1.7.10 maxSy");
+        checkEq(Integer.valueOf(-4), Integer.valueOf(VesselAotRuntime.minSectionY(VesselAotRuntime.MC_1_21_1)), "1.21.1 minSy");
+        checkEq(Integer.valueOf(19), Integer.valueOf(VesselAotRuntime.maxSectionY(VesselAotRuntime.MC_1_21_1)), "1.21.1 maxSy");
+        checkEq(Integer.valueOf(-4), Integer.valueOf(VesselAotRuntime.minSectionY(VesselAotRuntime.MC_26_1_2)), "26.1.2 minSy");
+        checkEq(Integer.valueOf(19), Integer.valueOf(VesselAotRuntime.maxSectionY(VesselAotRuntime.MC_26_1_2)), "26.1.2 maxSy");
+
+        long kNeg = VesselAotRuntime.packSectionKey(-12345, -4, -67890);
+        long kPos = VesselAotRuntime.packSectionKey(12345, 19, 67890);
+        long kZero = VesselAotRuntime.packSectionKey(0, 0, 0);
+        check(kNeg != kPos && kNeg != kZero && kPos != kZero, "packSectionKey distinct for +/- coords");
+        check(VesselAotRuntime.packChunkKey(-1, 0) != VesselAotRuntime.packChunkKey(0, -1), "packChunkKey distinct");
+    }
+
+    private static void testCompactStateDecodeIntoAndSchemaPool() {
+        CompactStateSchema s1 = new CompactStateSchema(4, 2, 5, 2);
+        int[] buf = new int[4];
+        for (int i = 0; i < s1.stateCount(); i++) {
+            s1.decodeInto(i, buf);
+            checkEq(Integer.valueOf(i), Integer.valueOf(s1.indexOf(buf)), "decodeInto round-trip " + i);
+        }
+        expectThrows(IllegalArgumentException.class, "decodeInto short", new Action() {
+            @Override
+            public void run() {
+                s1.decodeInto(0, new int[3]);
+            }
+        });
+
+        VesselAotRuntime.onShutdown();
+        try {
+            CompactStateSchema a = new CompactStateSchema(4, 2, 5, 2);
+            CompactStateSchema b = new CompactStateSchema(4, 2, 5, 2);
+            CompactStateSchema c = new CompactStateSchema(3, 3, 3, 3, 16);
+            CompactStateSchema ia = VesselAotRuntime.internSchema(a);
+            CompactStateSchema ib = VesselAotRuntime.internSchema(b);
+            CompactStateSchema ic = VesselAotRuntime.internSchema(c);
+            check(ia == ib && ia == a, "internSchema deduplicates equal cardinalities");
+            check(ic == c && ic != ia, "internSchema separates distinct cardinalities");
+            check(VesselAotRuntime.internSchema(null) == null, "internSchema null");
+            checkEq(Integer.valueOf(2), Integer.valueOf(VesselAotRuntime.sharedSchemaCount()), "sharedSchemaCount == 2");
+        } finally {
+            VesselAotRuntime.onShutdown();
+        }
+    }
+
+    private static void testFrustumBoundariesRotatedTallBeaconAndLeaves() {
+        float[] planes = new float[24];
+        check(VesselAotRuntime.frustumFromCameraPose(0.0f, 0.0f, 70.0f, 16.0f / 9.0f, 0.05f, 256.0f, planes), "frustum +Z built");
+        check(!VesselAotRuntime.frustumFromCameraPose(0.0f, 0.0f, 70.0f, 16.0f / 9.0f, 0.05f, 256.0f, new float[16]), "short plane array rejected");
+        check(!VesselAotRuntime.frustumFromCameraPose(Float.NaN, 0.0f, 70.0f, 1.0f, 0.1f, 100.0f, planes), "NaN yaw rejected");
+
+        // Box directly in front (+Z) is visible; box well behind (-Z) is culled.
+        check(VesselAotRuntime.isAabbVisible(planes, -0.5, -0.5, 10.0, 0.5, 0.5, 11.0, 0.0, 0), "box in front visible");
+        check(!VesselAotRuntime.isAabbVisible(planes, -0.5, -0.5, -15.0, 0.5, 0.5, -14.0, 0.0, 0), "box behind culled");
+
+        // Beacon, end portal, boss, glowing, always-visible behind camera are NEVER culled.
+        int[] exemptFlags = new int[] {
+            VesselAotRuntime.CULL_FLAG_BEACON,
+            VesselAotRuntime.CULL_FLAG_END_PORTAL,
+            VesselAotRuntime.CULL_FLAG_BOSS,
+            VesselAotRuntime.CULL_FLAG_GLOWING,
+            VesselAotRuntime.CULL_FLAG_ALWAYS_VISIBLE
+        };
+        for (int i = 0; i < exemptFlags.length; i++) {
+            check(
+                VesselAotRuntime.isAabbVisible(planes, -0.5, -0.5, -20.0, 0.5, 0.5, -19.0, 0.0, exemptFlags[i]),
+                "exempt flag " + exemptFlags[i] + " never culled behind camera"
+            );
+        }
+
+        // Tall entity whose base is below the bottom plane, with top within TALL_ENTITY_PAD of the bottom plane.
+        // At z = 10, fovY = 70 -> bottom plane y = -10 * tan(35 deg) ~= -7.002075.
+        double bottomY = -10.0d * Math.tan(Math.toRadians(35.0d));
+        check(
+            VesselAotRuntime.isAabbVisible(planes, -0.3, bottomY - 3.0, 9.9, 0.3, bottomY - 0.03, 10.1, 0.0, 0),
+            "tall entity within TALL_ENTITY_PAD kept visible"
+        );
+        // Tall entity strictly below far outside bottom plane is still culled.
+        check(
+            !VesselAotRuntime.isAabbVisible(planes, -0.3, bottomY - 8.0, 9.9, 0.3, bottomY - 5.0, 10.1, 0.0, 0),
+            "tall entity far below frustum culled"
+        );
+
+        // Chunk-border leaf slightly outside near plane by 0.05 (< CHUNK_BORDER_LEAF_PAD = 0.0625) stays visible.
+        check(
+            VesselAotRuntime.isAabbVisible(planes, -0.5, -0.5, -0.5, 0.5, 0.5, 0.05 - 0.05, 0.0, VesselAotRuntime.CULL_FLAG_CHUNK_BORDER_LEAF),
+            "chunk-border leaf within CHUNK_BORDER_LEAF_PAD kept visible"
+        );
+
+        // Sub-millimeter grazing outside near plane stays visible via FRUSTUM_EPSILON.
+        check(
+            VesselAotRuntime.isAabbVisible(planes, -0.5, -0.5, -0.5, 0.5, 0.5, 0.05 - 0.0005, 0.0, 0),
+            "grazing box within FRUSTUM_EPSILON kept visible"
+        );
+
+        // Rotated camera sweep: box directly along forward vector is always visible for all 360 yaw angles.
+        for (int deg = 0; deg < 360; deg += 15) {
+            for (int pdeg = -75; pdeg <= 75; pdeg += 25) {
+                check(VesselAotRuntime.frustumFromCameraPose((float) deg, (float) pdeg, 70.0f, 16.0f / 9.0f, 0.05f, 256.0f, planes), "rotated frustum");
+                double yr = Math.toRadians(deg);
+                double pr = Math.toRadians(pdeg);
+                double fx = -Math.sin(yr) * Math.cos(pr) * 32.0d;
+                double fy = -Math.sin(pr) * 32.0d;
+                double fz = Math.cos(yr) * Math.cos(pr) * 32.0d;
+                check(
+                    VesselAotRuntime.isAabbVisible(planes, fx - 0.2, fy - 0.2, fz - 0.2, fx + 0.2, fy + 0.2, fz + 0.2, 0.0, 0),
+                    "rotated forward visible yaw=" + deg + " pitch=" + pdeg
+                );
+                check(
+                    !VesselAotRuntime.isAabbVisible(planes, -fx - 0.2, -fy - 0.2, -fz - 0.2, -fx + 0.2, -fy + 0.2, -fz + 0.2, 0.0, 0),
+                    "rotated backward culled yaw=" + deg + " pitch=" + pdeg
+                );
+            }
+        }
+
+        // Large world coordinate precision (camera at 10,000,000 blocks).
+        double big = 10_000_000.0d;
+        VesselAotRuntime.frustumFromCameraPose(0.0f, 0.0f, 70.0f, 16.0f / 9.0f, 0.05f, 256.0f, planes);
+        check(
+            VesselAotRuntime.isAabbVisibleCameraRelative(planes, big - 0.5, 64.0, big + 20.0, big + 0.5, 65.0, big + 21.0, big, 64.5, big, 0.0, 0),
+            "camera-relative far coordinate visible"
+        );
+        check(
+            !VesselAotRuntime.isAabbVisibleCameraRelative(planes, big - 0.5, 64.0, big - 21.0, big + 0.5, 65.0, big - 20.0, big, 64.5, big, 0.0, 0),
+            "camera-relative far coordinate behind culled"
+        );
+
+        // Non-finite inputs and inverted bounds fail open.
+        check(VesselAotRuntime.isAabbVisible(planes, Double.NaN, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0), "NaN aabb fails open");
+        check(VesselAotRuntime.isAabbVisible(planes, 2.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0), "inverted aabb fails open");
+        check(VesselAotRuntime.isAabbVisible((float[]) null, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0), "null planes fails open");
+        check(VesselAotRuntime.isSectionVisible(planes, 0, 4, 1, 8.0, 72.0, 8.0, 0.0), "section ahead visible");
+        check(!VesselAotRuntime.isSectionVisible(planes, 0, 4, -2, 8.0, 72.0, 8.0, 0.0), "section behind culled");
+    }
+
+    private static void testDrawStateCacheDirtyChunkWorldAndStaleReject() {
+        DrawStateCache cache = new DrawStateCache();
+        Object batchA = new Object();
+        Object batchB = new Object();
+        Object batchStale = new Object();
+
+        long rev0 = cache.sectionRevision(0, 1, 4, -2);
+        check(cache.putSectionIfCurrent(0, 1, 4, -2, rev0, batchA, 100L), "put initial succeeds");
+        check(cache.getSection(0, 1, 4, -2) == batchA, "get returns batchA");
+        SectionDrawSnapshot snap = cache.getSectionSnapshot(0, 1, 4, -2);
+        check(snap != null && snap.tick() == 100L && snap.revision() == rev0, "snapshot metadata exact");
+
+        // Stale async build captured before onSectionDirty is rejected.
+        long staleRev = cache.sectionRevision(0, 1, 4, -2);
+        checkEq(Integer.valueOf(1), Integer.valueOf(cache.onSectionDirty(0, 1, 4, -2)), "onSectionDirty removes 1");
+        check(cache.getSection(0, 1, 4, -2) == null, "dirty section returns null");
+        checkEq(Integer.valueOf(0), Integer.valueOf(cache.sectionCount()), "sectionCount 0 after dirty");
+        checkEq(Integer.valueOf(0), Integer.valueOf(cache.dimensionCount()), "empty dim pruned after dirty");
+        check(!cache.putSectionIfCurrent(0, 1, 4, -2, staleRev, batchStale, 101L), "stale put rejected");
+
+        // Fresh build after dirty succeeds.
+        long rev1 = cache.sectionRevision(0, 1, 4, -2);
+        check(rev1 != staleRev, "revision advanced");
+        check(cache.putSectionIfCurrent(0, 1, 4, -2, rev1, batchB, 102L), "fresh put succeeds");
+        check(cache.getSection(0, 1, 4, -2) == batchB, "get returns batchB");
+
+        // Cross-version column population & chunk unload across 1.7.10, 1.21.1, 26.1.2.
+        int[] versions = new int[] { VesselAotRuntime.MC_1_7_10, VesselAotRuntime.MC_1_21_1, VesselAotRuntime.MC_26_1_2 };
+        for (int v = 0; v < versions.length; v++) {
+            int minSy = VesselAotRuntime.minSectionY(versions[v]);
+            int maxSy = VesselAotRuntime.maxSectionY(versions[v]);
+            int dim = v - 1;
+            int expected = maxSy - minSy + 1;
+            for (int sy = minSy; sy <= maxSy; sy++) {
+                cache.putSection(dim, 7, sy, -3, "b-" + sy, 200L + sy);
+            }
+            checkEq(Integer.valueOf(expected), Integer.valueOf(cache.onChunkUnload(dim, 7, -3)), "chunkUnload v=" + versions[v]);
+            for (int sy = minSy; sy <= maxSy; sy++) {
+                check(cache.getSection(dim, 7, sy, -3) == null, "evicted sy=" + sy);
+            }
+        }
+
+        // In-flight build for an empty chunk that unloads before commit is rejected.
+        long emptyRev = cache.sectionRevision(0, 99, 4, 99);
+        checkEq(Integer.valueOf(0), Integer.valueOf(cache.onChunkUnload(0, 99, 99)), "empty chunkUnload removes 0");
+        check(!cache.putSectionIfCurrent(0, 99, 4, 99, emptyRev, batchStale, 300L), "in-flight unload commit rejected");
+
+        // World unload clears only target dimension; clear() clears all.
+        cache.putSection(0, 2, 4, 2, batchA, 1L);
+        cache.putSection(-1, 2, 4, 2, batchB, 2L);
+        cache.putSection(1, 2, 4, 2, batchA, 3L);
+        checkEq(Integer.valueOf(1), Integer.valueOf(cache.onWorldUnload(-1)), "unload nether removes 1");
+        check(cache.getSection(-1, 2, 4, 2) == null, "nether cleared");
+        check(cache.getSection(0, 2, 4, 2) == batchA, "overworld preserved");
+        check(cache.getSection(1, 2, 4, 2) == batchA, "end preserved");
+        cache.clear();
+        DrawCacheSnapshot ds = cache.snapshot();
+        checkEq(Integer.valueOf(0), Integer.valueOf(ds.sectionCount()), "clear sectionCount 0");
+        checkEq(Integer.valueOf(0), Integer.valueOf(ds.dimensionCount()), "clear dimensionCount 0");
+        check(ds.staleRejections() >= 2L, "staleRejections tracked");
+    }
+
+    private static void testDrawStateCacheConcurrentReadersAndInvalidators() throws Exception {
+        final DrawStateCache cache = new DrawStateCache();
+        final int readers = 4;
+        final int writers = 2;
+        final int total = readers + writers;
+        final CountDownLatch start = new CountDownLatch(1);
+        final CountDownLatch done = new CountDownLatch(total);
+        final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+
+        for (int t = 0; t < total; t++) {
+            final int tid = t;
+            Thread th = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        start.await(5L, TimeUnit.SECONDS);
+                        for (int i = 0; i < 4000; i++) {
+                            int dim = (i + tid) & 1;
+                            int sx = (i * 7 + tid) & 15;
+                            int sy = (i & 7) - 2;
+                            int sz = (i * 13 + tid) & 15;
+                            if (tid < readers) {
+                                SectionDrawSnapshot s = cache.getSectionSnapshot(dim, sx, sy, sz);
+                                if (s != null) {
+                                    if (s.dim() != dim || s.sx() != sx || s.sy() != sy || s.sz() != sz || s.drawBatch() == null) {
+                                        throw new AssertionError("corrupt snapshot");
+                                    }
+                                }
+                            } else if ((i & 3) == 0) {
+                                cache.onSectionDirty(dim, sx, sy, sz);
+                            } else if ((i & 15) == 1) {
+                                cache.onChunkUnload(dim, sx, sz);
+                            } else {
+                                long rev = cache.sectionRevision(dim, sx, sy, sz);
+                                cache.putSectionIfCurrent(dim, sx, sy, sz, rev, Integer.valueOf(i), (long) i);
+                            }
+                        }
+                    } catch (Throwable ex) {
+                        err.compareAndSet(null, ex);
+                    } finally {
+                        done.countDown();
+                    }
+                }
+            }, "vessel-draw-cache-" + tid);
+            th.setDaemon(true);
+            th.start();
+        }
+        start.countDown();
+        check(done.await(15L, TimeUnit.SECONDS), "concurrent draw cache threads finished");
+        check(err.get() == null, "concurrent draw cache zero errors: " + err.get());
+        cache.clear();
+        checkEq(Integer.valueOf(0), Integer.valueOf(cache.sectionCount()), "concurrent clear sectionCount 0");
+        checkEq(Integer.valueOf(0), Integer.valueOf(cache.dimensionCount()), "concurrent clear dimensionCount 0");
+    }
+
+    private static void testStartupDeduplicatorCategoriesAndSnapshots() {
+        StartupDeduplicator dedup = new StartupDeduplicator();
+        dedup.beginReload();
+
+        long[] l1 = new long[] { 1L, 2L, 3L, 4L };
+        long[] l2 = new long[] { 1L, 2L, 3L, 4L };
+        check(dedup.internLongArray(l1) == l1, "first long[]");
+        check(dedup.internLongArray(l2) == l1, "duplicate long[]");
+
+        byte[] b1 = new byte[] { 10, 20, 30 };
+        byte[] b2 = new byte[] { 10, 20, 30 };
+        check(dedup.internByteArray(b1) == b1, "first byte[]");
+        check(dedup.internByteArray(b2) == b1, "duplicate byte[]");
+
+        String bs1 = new String("minecraft:stone");
+        String bs2 = new String("minecraft:stone");
+        String vs1 = new String("minecraft:stone");
+        String vs2 = new String("minecraft:stone");
+        String mp1 = new String("fence:north=true");
+        String mp2 = new String("fence:north=true");
+        String cs1 = new String("section:air");
+        String cs2 = new String("section:air");
+
+        check(dedup.internBlockState(bs1) == bs1 && dedup.internBlockState(bs2) == bs1, "blockState dedup");
+        // Partitioned category table: equal String in VoxelShape does not return BlockState instance.
+        check(dedup.internVoxelShape(vs1) == vs1 && dedup.internVoxelShape(vs2) == vs1 && dedup.internVoxelShape(vs1) != bs1, "voxelShape partitioned dedup");
+        check(dedup.internMultipart(mp1) == mp1 && dedup.internMultipart(mp2) == mp1, "multipart dedup");
+        check(dedup.internChunkSection(cs1) == cs1 && dedup.internChunkSection(cs2) == cs1, "chunkSection dedup");
+
+        DedupSnapshot sActive = dedup.snapshot();
+        check(sActive.isReloadActive(), "snapshot active");
+        checkEq(Long.valueOf(6L), Long.valueOf(sActive.retainedEntries()), "snapshot retained 6");
+        checkEq(Long.valueOf(1L), Long.valueOf(sActive.blockStateHits()), "blockStateHits 1");
+        checkEq(Long.valueOf(2L), Long.valueOf(sActive.voxelShapeHits()), "voxelShapeHits 2");
+        checkEq(Long.valueOf(1L), Long.valueOf(sActive.multipartHits()), "multipartHits 1");
+        checkEq(Long.valueOf(1L), Long.valueOf(sActive.chunkSectionHits()), "chunkSectionHits 1");
+
+        dedup.onWorldUnload();
+        DedupSnapshot sAfter = dedup.snapshot();
+        check(!sAfter.isReloadActive(), "snapshot inactive after onWorldUnload");
+        checkEq(Long.valueOf(0L), Long.valueOf(sAfter.retainedEntries()), "0 retained after onWorldUnload");
+        check(sAfter.bytesSaved() > 0L, "bytesSaved preserved after onWorldUnload");
+    }
+
+    private static void testStaticLifecycleOnChunkWorldAndShutdown() {
+        VesselAotRuntime.onShutdown();
+        try {
+            VesselAotRuntime.sharedDeduplicator().beginReload();
+            VesselAotRuntime.sharedDeduplicator().internIntArray(new int[] { 1, 2, 3 });
+            VesselAotRuntime.internSchema(new CompactStateSchema(2, 3));
+            VesselAotRuntime.drawStateCache().putSection(0, 1, 4, 1, "s0", 1L);
+            VesselAotRuntime.drawStateCache().putSection(0, 1, 5, 1, "s1", 1L);
+            VesselAotRuntime.drawStateCache().putSection(0, 2, 4, 2, "s2", 1L);
+            VesselAotRuntime.drawStateCache().putSection(-1, 0, 2, 0, "n0", 1L);
+
+            checkEq(Integer.valueOf(1), Integer.valueOf(VesselAotRuntime.onSectionDirty(0, 1, 4, 1)), "static onSectionDirty");
+            checkEq(Integer.valueOf(1), Integer.valueOf(VesselAotRuntime.onChunkUnload(0, 1, 1)), "static onChunkUnload remaining in col");
+            checkEq(Integer.valueOf(1), Integer.valueOf(VesselAotRuntime.onWorldUnload(-1)), "static onWorldUnload nether");
+            check(VesselAotRuntime.onWorldUnload() == 1, "static onWorldUnload all clears remaining overworld");
+            check(!VesselAotRuntime.sharedDeduplicator().isReloadActive(), "onWorldUnload closes shared dedup reload");
+
+            VesselAotRuntime.drawStateCache().putSection(0, 3, 4, 3, "s3", 2L);
+            VesselAotRuntime.sharedDeduplicator().beginReload();
+            VesselAotRuntime.sharedDeduplicator().internObject("k");
+            VesselAotRuntime.onShutdown();
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselAotRuntime.totalRetainedEntries()), "onShutdown leaves 0 retained entries");
+            checkEq(Integer.valueOf(0), Integer.valueOf(VesselAotRuntime.sharedSchemaCount()), "onShutdown clears schema pool");
+        } finally {
+            VesselAotRuntime.onShutdown();
         }
     }
 

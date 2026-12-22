@@ -96,6 +96,7 @@ priv fn init_axis(orig: f64, d: f64, v: i32, t: i32) -> (i32, f64, f64, bool) {
 /// - start and target lie in the same voxel or face-adjacent voxels,
 /// - a section is unloaded (transparent), or
 /// - only the starting camera voxel or target voxel is opaque (both are skipped).
+@budget(max_heap_allocs: 0)
 pub fn dda_is_occluded(
     grid: OpacityGrid,
     cam_x: f64,
@@ -290,8 +291,10 @@ priv fn axis_samples(lo: f64, hi: f64) -> ([f64; 2], u64) {
     }
 }
 
-/// Casts occlusion rays from `cam` to the center and up to 8 corners of `[min_p, max_p]`,
-/// returning `true` on the first visible ray. Assumes `aabb_should_skip` is `false`.
+/// Casts occlusion rays from `cam` to the center, intermediate heights for tall AABBs
+/// (`height > 2.0`), and up to 8 corners of `[min_p, max_p]`, returning `true` on the
+/// first visible ray. Assumes `aabb_should_skip` is `false`.
+@budget(max_heap_allocs: 0)
 pub fn aabb_rays_visible(
     grid: OpacityGrid,
     cam: Vec3d,
@@ -300,10 +303,21 @@ pub fn aabb_rays_visible(
     max_steps: u32,
 ) -> bool {
     let mid_x: f64 = min_p.x + (max_p.x - min_p.x) * 0.5f64
-    let mid_y: f64 = min_p.y + (max_p.y - min_p.y) * 0.5f64
+    let span_y: f64 = max_p.y - min_p.y
+    let mid_y: f64 = min_p.y + span_y * 0.5f64
     let mid_z: f64 = min_p.z + (max_p.z - min_p.z) * 0.5f64
     if !dda_is_occluded(grid, cam.x, cam.y, cam.z, mid_x, mid_y, mid_z, max_steps) {
         return true
+    }
+    if span_y > 2.0f64 {
+        let q1_y: f64 = min_p.y + span_y * 0.25f64
+        let q3_y: f64 = min_p.y + span_y * 0.75f64
+        if !dda_is_occluded(grid, cam.x, cam.y, cam.z, mid_x, q1_y, mid_z, max_steps) {
+            return true
+        }
+        if !dda_is_occluded(grid, cam.x, cam.y, cam.z, mid_x, q3_y, mid_z, max_steps) {
+            return true
+        }
     }
 
     let (xs, nx): ([f64; 2], u64) = axis_samples(min_p.x, max_p.x)

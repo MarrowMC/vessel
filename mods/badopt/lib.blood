@@ -1080,6 +1080,7 @@ pub fn invalidate_sky_angle(mut st: BadOptState) {
 }
 
 /// Invalidates all dynamic per-world caches (for example on dimension change) while keeping stats.
+@budget(max_heap_allocs: 0)
 pub fn invalidate_all(mut st: BadOptState) {
     st.common = CommonColorFactors {}
     st.lightmap = LightmapCache {}
@@ -1134,6 +1135,7 @@ priv fn take_tick_changed(mut slot: ColorFactorSlot) -> bool {
 /// pending consumer latches. Otherwise updates cached rain, thunder, and lightning
 /// values and raises `tick_changed` (and `dirty` when any factor changed) on both
 /// `ccf.sky_color` and `ccf.lightmap`.
+@budget(max_heap_allocs: 0)
 pub fn tick_common_color_factors(
     mut ccf: CommonColorFactors,
     player_tick: i64,
@@ -1221,6 +1223,7 @@ priv fn is_lightmap_local_dirty(mut st: BadOptState, cfg: BadOptConfig, s: Light
 /// `lightmap_time_change_needed_for_update < 2`) or on the first uninitialized call.
 /// On repeated calls within the same `player_tick`, returns `false` and increments
 /// `st.stats.lightmap_hits`.
+@budget(max_heap_allocs: 0)
 pub fn should_recompute_lightmap(mut st: BadOptState, cfg: BadOptConfig, s: LightmapSample) -> bool {
     if !effective_lightmap_caching(cfg) {
         st.stats.lightmap_misses += 1u64
@@ -1348,6 +1351,7 @@ pub fn evaluate_sky_color(mut st: BadOptState, cfg: BadOptConfig, s: SkyColorSam
 }
 
 /// Returns `true` when the sky color must be recomputed (fast path or vanilla blend).
+@budget(max_heap_allocs: 0)
 pub fn should_recompute_sky_color(mut st: BadOptState, cfg: BadOptConfig, s: SkyColorSample) -> bool {
     evaluate_sky_color(mut st, cfg, s) != .UseCached
 }
@@ -1489,6 +1493,7 @@ priv fn snapshot_fog(mut cache: FogCache, s: FogColorSample, mask: u8) {
 /// uninitialized call. Invalidates immediately on any change to dimension, submersion
 /// medium, status effects, render distance, biome fog color, sky color, quantized
 /// camera Y, external hook flag, weather factors, or day-time delta.
+@budget(max_heap_allocs: 0)
 pub fn should_recompute_fog(mut st: BadOptState, cfg: BadOptConfig, s: FogColorSample) -> bool {
     if !cfg.enable_fog_caching {
         st.stats.fog_misses += 1u64
@@ -1660,6 +1665,7 @@ pub fn sky_angle_radians(angle_01: f32) -> f32 {
 }
 
 /// Returns `true` when the sky angle must be recomputed for `day_time`.
+@budget(max_heap_allocs: 0)
 pub fn should_recompute_sky_angle(mut st: BadOptState, cfg: BadOptConfig, day_time: i64) -> bool {
     if !cfg.enable_sky_angle_caching_in_worldrenderer {
         st.stats.sky_angle_misses += 1u64

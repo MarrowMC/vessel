@@ -15,6 +15,36 @@ priv const V2_QUEUE_CAP: u32 = 64u32
 priv const V2_DRAIN_SLOTS: u64 = 12u64
 priv const V2_OVERWORLD_DIM: i32 = 0i32
 priv const V2_DEFAULT_CAM_SY: i32 = 4i32
+priv const V2_MAX_COORD: f64 = 1_000_000_000.0f64
+
+@budget(max_heap_allocs: 0)
+priv fn prk_clamp_block(v: f64) -> i32 {
+    if !std.f64.is_finite(v) {
+        0i32
+    } else if v < -V2_MAX_COORD {
+        (-V2_MAX_COORD).to_i32()
+    } else if v > V2_MAX_COORD {
+        V2_MAX_COORD.to_i32()
+    } else {
+        std.f64.floor(v).to_i64().to_i32()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn prk_sanitize_angle(a: f32) -> f32 {
+    if std.f32.is_finite(a) { a } else { 0.0f32 }
+}
+
+priv fn prk_resolve_camera() -> (i32, f64, f64, f64, f32, f32) needs { marrow.Core } {
+    let cam: marrow.CameraPose = marrow.Core.camera_pose()
+    if std.f64.is_finite(cam.x) && std.f64.is_finite(cam.y) && std.f64.is_finite(cam.z)
+        && cam != marrow.camera_pose_empty()
+    {
+        (cam.dim, cam.x, cam.y, cam.z, prk_sanitize_angle(cam.yaw), prk_sanitize_angle(cam.pitch))
+    } else {
+        (V2_OVERWORLD_DIM, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32)
+    }
+}
 
 /// Snapshot of runtime counters exported from `PerfTerrainV2Holder`.
 @derive(Copy, Eq)
@@ -55,8 +85,32 @@ pub struct PerfTerrainV2State {
     pub loaded_chunks_seen: u32
     /// Visible face mask of the origin section `(0, 4, 0)`.
     pub last_face_mask: u8
-    /// Latest sampled origin block state ID.
+    /// Latest sampled block state ID at the active camera block.
     pub last_origin_block: u32
+    /// Whether a live camera pose has been synchronized into `st`.
+    pub has_camera: bool = false
+    /// Active dimension identifier synced from `marrow.Core.camera_pose()`.
+    pub last_dim: i32 = 0i32
+    /// Latest camera world X coordinate in blocks.
+    pub last_cam_x: f64 = 0.0f64
+    /// Latest camera world Y coordinate in blocks.
+    pub last_cam_y: f64 = 64.0f64
+    /// Latest camera world Z coordinate in blocks.
+    pub last_cam_z: f64 = 0.0f64
+    /// Latest camera yaw angle in degrees.
+    pub last_yaw: f32 = 0.0f32
+    /// Latest camera pitch angle in degrees.
+    pub last_pitch: f32 = 0.0f32
+    /// Latest camera section X coordinate.
+    pub last_cam_sx: i32 = 0i32
+    /// Latest camera section Y coordinate.
+    pub last_cam_sy: i32 = 4i32
+    /// Latest camera section Z coordinate.
+    pub last_cam_sz: i32 = 0i32
+    /// Sections in the 3x3 ring around the camera passing conservative frustum culling.
+    pub last_frustum_visible: u32 = 0u32
+    /// Sections in the 3x3 ring around the camera rejected by conservative frustum culling.
+    pub last_frustum_culled: u32 = 0u32
 }
 
 /// Constructs a compact `PerfTerrainV2State` backed by `SectionBuildQueue` and `SectionGrid`.
@@ -75,38 +129,98 @@ pub fn PerfTerrainV2State.new() -> PerfTerrainV2State {
     }
 }
 
-/// Enqueues any newly loaded chunk in the 3x3 origin ring and drains up to 12 tasks.
+/// Cancels all queued terrain rebuilds and clears tracked section generations on world unload.
+@budget(max_heap_allocs: 0)
+pub fn PerfTerrainV2State.apply_world_unload(mut st: PerfTerrainV2State) {
+    st.queue.cancel_all()
+    st.loaded_chunks_seen = 0u32
+    st.last_frustum_visible = 0u32
+    st.last_frustum_culled = 0u32
+    st.has_camera = false
+}
+
+/// Enqueues the origin section when loaded and drains up to 12 tasks at the default camera.
+@budget(max_heap_allocs: 0)
 pub fn PerfTerrainV2State.apply_frame_begin(
     mut st: PerfTerrainV2State,
     tick: u64,
     origin_loaded: bool,
 ) -> u32 {
+    st.apply_frame_begin_at(tick, V2_OVERWORLD_DIM, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, origin_loaded)
+}
+
+/// Evaluates the live camera-relative facing mask and conservative 3x3 frustum ring,
+/// flushes the build queue on dimension switch, enqueues the camera section if loaded,
+/// and drains up to 12 tasks without allocating.
+@budget(max_heap_allocs: 0)
+pub fn PerfTerrainV2State.apply_frame_begin_at(
+    mut st: PerfTerrainV2State,
+    tick: u64,
+    dim: i32,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    yaw: f32,
+    pitch: f32,
+    center_loaded: bool,
+) -> u32 {
     st.last_tick = tick
-    st.last_face_mask = section_visible_face_mask(
-        0i32,
-        V2_DEFAULT_CAM_SY,
-        0i32,
-        0.0f64,
-        64.0f64,
-        0.0f64,
-    )
-    if origin_loaded && st.queue.current_generation(0i32, V2_DEFAULT_CAM_SY, 0i32) == BUILD_GEN_NONE {
+    if st.has_camera && dim != st.last_dim {
+        st.queue.cancel_all()
+    }
+    let syaw: f32 = prk_sanitize_angle(yaw)
+    let spitch: f32 = prk_sanitize_angle(pitch)
+    let cam_sx: i32 = world_to_section_f64(cam_x)
+    let cam_sy: i32 = world_to_section_f64(cam_y)
+    let cam_sz: i32 = world_to_section_f64(cam_z)
+    st.has_camera = true
+    st.last_dim = dim
+    st.last_cam_x = cam_x
+    st.last_cam_y = cam_y
+    st.last_cam_z = cam_z
+    st.last_yaw = syaw
+    st.last_pitch = spitch
+    st.last_cam_sx = cam_sx
+    st.last_cam_sy = cam_sy
+    st.last_cam_sz = cam_sz
+    st.last_face_mask = section_visible_face_mask(cam_sx, cam_sy, cam_sz, cam_x, cam_y, cam_z)
+
+    let fr: math.Frustum = frustum_from_camera_pose(syaw, spitch, 70.0f32, 16.0f32 / 9.0f32, 0.05f32, 512.0f32)
+    let fvis: u32 = 0u32
+    let fcul: u32 = 0u32
+    let dz: i32 = -1i32
+    while dz <= 1i32 {
+        let dx: i32 = -1i32
+        while dx <= 1i32 {
+            if section_in_frustum_conservative(fr, cam_sx + dx, cam_sy, cam_sz + dz, cam_x, cam_y, cam_z, FRUSTUM_CULL_EPSILON) {
+                fvis += 1u32
+            } else {
+                fcul += 1u32
+            }
+            dx += 1i32
+        }
+        dz += 1i32
+    }
+    st.last_frustum_visible = fvis
+    st.last_frustum_culled = fcul
+
+    if center_loaded && st.queue.current_generation(cam_sx, cam_sy, cam_sz) == BUILD_GEN_NONE {
         let _ = st.queue.enqueue(
-            0i32,
-            V2_DEFAULT_CAM_SY,
-            0i32,
+            cam_sx,
+            cam_sy,
+            cam_sz,
             DIRTY_FLAG_NEIGHBOR_BORDER,
-            0i32,
-            V2_DEFAULT_CAM_SY,
-            0i32,
+            cam_sx,
+            cam_sy,
+            cam_sz,
         )
     }
     let out: [SectionBuildTask; 12] = [SectionBuildTask.empty(); 12]
     let budget: RebuildBudget = RebuildBudget { max_immediate: 4u32, max_async: 8u32 }
     let stats: DrainStats = st.queue.drain_frame(
-        0i32,
-        V2_DEFAULT_CAM_SY,
-        0i32,
+        cam_sx,
+        cam_sy,
+        cam_sz,
         budget,
         mut out[0u64..V2_DRAIN_SLOTS],
     )
@@ -117,45 +231,75 @@ pub fn PerfTerrainV2State.apply_frame_begin(
 }
 
 /// Updates queue priorities and enqueues loaded sections in the 3x3 origin bitmask.
+@budget(max_heap_allocs: 0)
 pub fn PerfTerrainV2State.apply_client_tick(
     mut st: PerfTerrainV2State,
     tick: u64,
     ring_loaded_mask: u32,
     origin_block: u32,
 ) -> u32 {
+    st.apply_client_tick_at(tick, V2_OVERWORLD_DIM, 0i32, V2_DEFAULT_CAM_SY, 0i32, ring_loaded_mask, origin_block)
+}
+
+/// Updates queue priorities around `(dim, cam_sx, cam_sy, cam_sz)`, flushes the queue on
+/// dimension change, enqueues loaded 3x3 ring sections, and forgets unloaded ones.
+@budget(max_heap_allocs: 0)
+pub fn PerfTerrainV2State.apply_client_tick_at(
+    mut st: PerfTerrainV2State,
+    tick: u64,
+    dim: i32,
+    cam_sx: i32,
+    cam_sy: i32,
+    cam_sz: i32,
+    ring_loaded_mask: u32,
+    center_block: u32,
+) -> u32 {
     st.last_tick = tick
-    st.last_origin_block = origin_block
+    if st.has_camera && dim != st.last_dim {
+        st.queue.cancel_all()
+    }
+    st.has_camera = true
+    st.last_dim = dim
+    st.last_cam_sx = cam_sx
+    st.last_cam_sy = cam_sy
+    st.last_cam_sz = cam_sz
+    st.last_origin_block = center_block
     let loaded: u32 = 0u32
     let idx: u32 = 0u32
     let dz: i32 = -1i32
     while dz <= 1i32 {
         let dx: i32 = -1i32
         while dx <= 1i32 {
+            let sx: i32 = cam_sx + dx
+            let sz: i32 = cam_sz + dz
             if (ring_loaded_mask & (1u32 << idx)) != 0u32 {
                 loaded += 1u32
-                if st.queue.current_generation(dx, V2_DEFAULT_CAM_SY, dz) == BUILD_GEN_NONE {
+                if st.queue.current_generation(sx, cam_sy, sz) == BUILD_GEN_NONE {
                     let _ = st.queue.enqueue(
-                        dx,
-                        V2_DEFAULT_CAM_SY,
-                        dz,
+                        sx,
+                        cam_sy,
+                        sz,
                         DIRTY_FLAG_NEIGHBOR_BORDER,
-                        0i32,
-                        V2_DEFAULT_CAM_SY,
-                        0i32,
+                        cam_sx,
+                        cam_sy,
+                        cam_sz,
                     )
                 }
+            } else if st.queue.current_generation(sx, cam_sy, sz) != BUILD_GEN_NONE {
+                let _ = st.queue.forget_section(sx, cam_sy, sz)
             }
             idx += 1u32
             dx += 1i32
         }
         dz += 1i32
     }
-    st.queue.reprioritize(0i32, V2_DEFAULT_CAM_SY, 0i32)
+    st.queue.reprioritize(cam_sx, cam_sy, cam_sz)
     st.loaded_chunks_seen = loaded
     loaded
 }
 
 /// Captures a copyable counter snapshot of `st`.
+@budget(max_heap_allocs: 0)
 pub fn PerfTerrainV2State.snapshot(st: PerfTerrainV2State) -> PerfTerrainV2Snapshot {
     PerfTerrainV2Snapshot {
         last_tick: st.last_tick,
@@ -168,14 +312,14 @@ pub fn PerfTerrainV2State.snapshot(st: PerfTerrainV2State) -> PerfTerrainV2Snaps
     }
 }
 
-priv fn probe_origin_ring_mask() -> u32 needs { marrow.WorldRead } {
+priv fn probe_ring_mask(dim: i32, cam_cx: i32, cam_cz: i32) -> u32 needs { marrow.WorldRead } {
     let mask: u32 = 0u32
     let idx: u32 = 0u32
     let dz: i32 = -1i32
     while dz <= 1i32 {
         let dx: i32 = -1i32
         while dx <= 1i32 {
-            if marrow.WorldRead.is_loaded(V2_OVERWORLD_DIM, dx, dz) {
+            if marrow.WorldRead.is_loaded(dim, cam_cx + dx, cam_cz + dz) {
                 mask = mask | (1u32 << idx)
             }
             idx += 1u32
@@ -220,19 +364,26 @@ pub fn PerfTerrainV2Holder.snapshot(h: PerfTerrainV2Holder) -> PerfTerrainV2Snap
 /// Runs the stateful `.FrameBegin` hook against `h` using `marrow.Core` and `marrow.WorldRead`.
 pub fn PerfTerrainV2Holder.on_frame_begin(h: PerfTerrainV2Holder) -> u32 needs { marrow.Core, marrow.WorldRead } {
     let tick: u64 = marrow.Core.tick()
-    let loaded: bool = marrow.WorldRead.is_loaded(V2_OVERWORLD_DIM, 0i32, 0i32)
+    let (dim, cx, cy, cz, yaw, pitch): (i32, f64, f64, f64, f32, f32) = prk_resolve_camera()
+    let cam_sx: i32 = world_to_section_f64(cx)
+    let cam_sz: i32 = world_to_section_f64(cz)
+    let loaded: bool = marrow.WorldRead.is_loaded(dim, cam_sx, cam_sz)
     std.sync.Shared.with_mutex(h.inner) { mut st =>
-        st.apply_frame_begin(tick, loaded)
+        st.apply_frame_begin_at(tick, dim, cx, cy, cz, yaw, pitch, loaded)
     }
 }
 
 /// Runs the stateful `.ClientTick` hook against `h` using `marrow.Core` and `marrow.WorldRead`.
 pub fn PerfTerrainV2Holder.on_client_tick(h: PerfTerrainV2Holder) -> u32 needs { marrow.Core, marrow.WorldRead } {
     let tick: u64 = marrow.Core.tick()
-    let mask: u32 = probe_origin_ring_mask()
-    let blk: u32 = marrow.WorldRead.get_block(V2_OVERWORLD_DIM, 0i32, 64i32, 0i32)
+    let (dim, cx, cy, cz, _yaw, _pitch): (i32, f64, f64, f64, f32, f32) = prk_resolve_camera()
+    let cam_sx: i32 = world_to_section_f64(cx)
+    let cam_sy: i32 = world_to_section_f64(cy)
+    let cam_sz: i32 = world_to_section_f64(cz)
+    let mask: u32 = probe_ring_mask(dim, cam_sx, cam_sz)
+    let blk: u32 = marrow.WorldRead.get_block(dim, prk_clamp_block(cx), prk_clamp_block(cy), prk_clamp_block(cz))
     std.sync.Shared.with_mutex(h.inner) { mut st =>
-        st.apply_client_tick(tick, mask, blk)
+        st.apply_client_tick_at(tick, dim, cam_sx, cam_sy, cam_sz, mask, blk)
     }
 }
 
@@ -459,7 +610,9 @@ pub fn on_init() -> bool needs { marrow.Core } {
 pub fn on_shutdown() -> bool needs { marrow.Core } {
     match prk_try_claim_existing() {
         .Ready { handle, persisted, fresh: _, slot } => {
-            prk_drop_claimed_box(handle, persisted, move slot)
+            let box_val: PerfTerrainLiveBox = move slot
+            box_val.state.apply_world_unload()
+            prk_drop_claimed_box(handle, persisted, move box_val)
             true
         }
         .Busy => false,
@@ -492,8 +645,11 @@ pub fn on_frame_begin() -> u32 needs { marrow.Core, marrow.WorldRead } {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfTerrainLiveBox = move slot
             let out: u32 = if box_val.enabled {
-                let loaded: bool = marrow.WorldRead.is_loaded(V2_OVERWORLD_DIM, 0i32, 0i32)
-                box_val.state.apply_frame_begin(tick, loaded)
+                let (dim, cx, cy, cz, yaw, pitch): (i32, f64, f64, f64, f32, f32) = prk_resolve_camera()
+                let cam_sx: i32 = world_to_section_f64(cx)
+                let cam_sz: i32 = world_to_section_f64(cz)
+                let loaded: bool = marrow.WorldRead.is_loaded(dim, cam_sx, cam_sz)
+                box_val.state.apply_frame_begin_at(tick, dim, cx, cy, cz, yaw, pitch, loaded)
             } else {
                 0u32
             }
@@ -512,9 +668,13 @@ pub fn on_client_tick() -> u32 needs { marrow.Core, marrow.WorldRead } {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfTerrainLiveBox = move slot
             let out: u32 = if box_val.enabled {
-                let mask: u32 = probe_origin_ring_mask()
-                let blk: u32 = marrow.WorldRead.get_block(V2_OVERWORLD_DIM, 0i32, 64i32, 0i32)
-                box_val.state.apply_client_tick(tick, mask, blk)
+                let (dim, cx, cy, cz, _yaw, _pitch): (i32, f64, f64, f64, f32, f32) = prk_resolve_camera()
+                let cam_sx: i32 = world_to_section_f64(cx)
+                let cam_sy: i32 = world_to_section_f64(cy)
+                let cam_sz: i32 = world_to_section_f64(cz)
+                let mask: u32 = probe_ring_mask(dim, cam_sx, cam_sz)
+                let blk: u32 = marrow.WorldRead.get_block(dim, prk_clamp_block(cx), prk_clamp_block(cy), prk_clamp_block(cz))
+                box_val.state.apply_client_tick_at(tick, dim, cam_sx, cam_sy, cam_sz, mask, blk)
             } else {
                 0u32
             }

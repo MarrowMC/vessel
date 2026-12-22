@@ -70,6 +70,12 @@ pub struct HudCacheV2State {
     pub last_time_ns: u64
     /// Total number of evaluated HUD frames.
     pub frames_evaluated: u64
+    /// Whether a dimension identifier has been observed yet.
+    pub has_dim: bool = false
+    /// Latest dimension identifier observed from `marrow.Core.camera_pose()`.
+    pub last_dim: i32 = 0i32
+    /// Latest modal GUI screen-open flag observed from `marrow.Core.gui_screen_open()`.
+    pub last_screen_open: bool = false
 }
 
 /// Constructs an uninitialized `HudCacheV2State`.
@@ -128,6 +134,7 @@ pub fn HudCacheV2State.apply_resize(
 }
 
 /// Evaluates whether the current HUD frame should redraw, blit cached, or bypass direct.
+@budget(max_heap_allocs: 0)
 pub fn HudCacheV2State.apply_hud_2d(
     mut st: HudCacheV2State,
     now_ns: u64,
@@ -135,6 +142,28 @@ pub fn HudCacheV2State.apply_hud_2d(
     fb_h: u32,
     tick: u64,
 ) -> u8 {
+    let dim: i32 = st.last_dim
+    st.apply_hud_2d_with_screen(now_ns, fb_w, fb_h, tick, false, dim)
+}
+
+/// Evaluates whether the current HUD frame should redraw, blit cached, or bypass direct,
+/// respecting live `screen_open` and invalidating cached regions when `dim` changes.
+@budget(max_heap_allocs: 0)
+pub fn HudCacheV2State.apply_hud_2d_with_screen(
+    mut st: HudCacheV2State,
+    now_ns: u64,
+    fb_w: u32,
+    fb_h: u32,
+    tick: u64,
+    screen_open: bool,
+    dim: i32,
+) -> u8 {
+    if st.has_dim && dim != st.last_dim {
+        st.compositor.invalidate()
+    }
+    st.has_dim = true
+    st.last_dim = dim
+    st.last_screen_open = screen_open
     st.last_time_ns = now_ns
     st.last_w = fb_w
     st.last_h = fb_h
@@ -142,6 +171,7 @@ pub fn HudCacheV2State.apply_hud_2d(
     snap.fb_w = fb_w
     snap.fb_h = fb_h
     snap.gui_scale = if fb_w > 0u32 && fb_h > 0u32 { 1u32 } else { 0u32 }
+    snap.screen_open = screen_open
     snap.time_of_day = (tick % 24000u64).to_i64()
     let act: HudCacheAction = st.compositor.state.evaluate_frame(now_ns, snap)
     let code: u8 = action_code(act)
@@ -231,11 +261,13 @@ pub fn HudCacheV2Holder.on_resize(h: HudCacheV2Holder) -> u64 needs { marrow.Cor
 pub fn HudCacheV2Holder.on_hud_2d(h: HudCacheV2Holder) -> u8 needs { marrow.Core, marrow.UiV2 } {
     let now_ns: u64 = marrow.Core.wall_time_ns()
     let tick: u64 = marrow.Core.tick()
+    let screen_open: bool = marrow.Core.gui_screen_open()
+    let cam: marrow.CameraPose = marrow.Core.camera_pose()
     let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
     let w: u32 = clamp_viewport_dim(vw)
     let hh: u32 = clamp_viewport_dim(vh)
     std.sync.Shared.with_mutex(h.inner) { mut st =>
-        st.apply_hud_2d(now_ns, w, hh, tick)
+        st.apply_hud_2d_with_screen(now_ns, w, hh, tick, screen_open, cam.dim)
     }
 }
 
@@ -554,6 +586,8 @@ pub fn on_resize() -> u64 needs { marrow.Core, marrow.UiV2 } {
 pub fn on_hud_2d() -> u8 needs { marrow.Core, marrow.UiV2 } {
     let now_ns: u64 = marrow.Core.wall_time_ns()
     let tick: u64 = marrow.Core.tick()
+    let screen_open: bool = marrow.Core.gui_screen_open()
+    let cam: marrow.CameraPose = marrow.Core.camera_pose()
     let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
     let w: u32 = clamp_viewport_dim(vw)
     let hh: u32 = clamp_viewport_dim(vh)
@@ -561,11 +595,14 @@ pub fn on_hud_2d() -> u8 needs { marrow.Core, marrow.UiV2 } {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: HudCacheLiveBox = move slot
             let code: u8 = if box_val.enabled {
-                box_val.state.apply_hud_2d(now_ns, w, hh, tick)
+                box_val.state.apply_hud_2d_with_screen(now_ns, w, hh, tick, screen_open, cam.dim)
             } else {
                 box_val.state.last_time_ns = now_ns
                 box_val.state.last_w = w
                 box_val.state.last_h = hh
+                box_val.state.last_screen_open = screen_open
+                box_val.state.last_dim = cam.dim
+                box_val.state.has_dim = true
                 box_val.state.last_action = HUD_ACTION_BYPASS
                 box_val.state.frames_evaluated = std.u64.saturating_add(box_val.state.frames_evaluated, 1u64)
                 HUD_ACTION_BYPASS

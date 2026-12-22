@@ -62,6 +62,10 @@ pub struct PerfBatchV2State {
     pub hud_boundaries: u64
     /// Cumulative number of frames finalized by `on_frame_end`.
     pub frames_completed: u64
+    /// Whether a dimension identifier has been observed yet.
+    pub has_dim: bool = false
+    /// Latest dimension identifier synced from `marrow.Core.camera_pose()`.
+    pub last_dim: i32 = 0i32
 }
 
 /// Constructs a fresh `PerfBatchV2State`.
@@ -81,6 +85,7 @@ pub fn PerfBatchV2State.new() -> PerfBatchV2State {
 }
 
 /// Opens the next triple-buffered frame slot and synchronizes `SharedRingAllocator`.
+@budget(max_heap_allocs: 0)
 pub fn PerfBatchV2State.apply_frame_begin(mut st: PerfBatchV2State, tick: u64) -> u32 {
     st.last_tick = tick
     let fb: FrameBegin = st.ctx.begin_frame()
@@ -89,7 +94,21 @@ pub fn PerfBatchV2State.apply_frame_begin(mut st: PerfBatchV2State, tick: u64) -
     fb.slot
 }
 
+/// Opens the next frame slot and flushes/resets pending multi-bucket draws when `dim` changes.
+@budget(max_heap_allocs: 0)
+pub fn PerfBatchV2State.apply_frame_begin_in_dim(mut st: PerfBatchV2State, tick: u64, dim: i32) -> u32 {
+    if st.has_dim && dim != st.last_dim {
+        let _ = st.multi.flush()
+        let _ = st.multi.clear_emitted()
+        st.ctx.on_vanilla_boundary()
+    }
+    st.has_dim = true
+    st.last_dim = dim
+    st.apply_frame_begin(tick)
+}
+
 /// Invalidates cached GL state and inserts a multi-bucket barrier at the HUD boundary.
+@budget(max_heap_allocs: 0)
 pub fn PerfBatchV2State.apply_hud_2d(
     mut st: PerfBatchV2State,
     tick: u64,
@@ -106,6 +125,7 @@ pub fn PerfBatchV2State.apply_hud_2d(
 }
 
 /// Flushes open multi-bucket draws and closes the active `BatchContext` frame.
+@budget(max_heap_allocs: 0)
 pub fn PerfBatchV2State.apply_frame_end(mut st: PerfBatchV2State, tick: u64) -> u64 {
     st.last_tick = tick
     let _ = st.multi.flush()
@@ -164,8 +184,9 @@ pub fn PerfBatchV2Holder.snapshot(h: PerfBatchV2Holder) -> PerfBatchV2Snapshot {
 /// Runs the stateful `.FrameBegin` hook against `h` using `marrow.Core`.
 pub fn PerfBatchV2Holder.on_frame_begin(h: PerfBatchV2Holder) -> u32 needs { marrow.Core } {
     let tick: u64 = marrow.Core.tick()
+    let cam: marrow.CameraPose = marrow.Core.camera_pose()
     std.sync.Shared.with_mutex(h.inner) { mut st =>
-        st.apply_frame_begin(tick)
+        st.apply_frame_begin_in_dim(tick, cam.dim)
     }
 }
 
@@ -445,10 +466,11 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
 /// Standalone 0-argument `.FrameBegin` entrypoint for fused `.bmod` dispatch.
 pub fn on_frame_begin() -> u32 needs { marrow.Core } {
     let tick: u64 = marrow.Core.tick()
+    let cam: marrow.CameraPose = marrow.Core.camera_pose()
     match pbk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfBatchLiveBox = move slot
-            let out: u32 = box_val.state.apply_frame_begin(tick)
+            let out: u32 = box_val.state.apply_frame_begin_in_dim(tick, cam.dim)
             pbk_release_live_box(handle, persisted, move box_val)
             out
         }

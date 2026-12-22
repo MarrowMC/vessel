@@ -738,6 +738,142 @@ priv fn advance_stamp(mut scratch: TraversalScratch, vol: u64) -> u32 {
     scratch.stamp
 }
 
+/// Minimum conservative frustum plane epsilon in blocks preventing sub-millimeter pop-in.
+pub const FRUSTUM_CULL_EPSILON: f64 = 1.0e-3f64
+
+priv const PT_DEG_TO_RAD: f64 = 0.017453292519943295f64
+
+@budget(max_heap_allocs: 0)
+priv fn pt_norm_plane(a: f64, b: f64, c: f64, d: f64) -> math.V4 {
+    if !std.f64.is_finite(a) || !std.f64.is_finite(b) || !std.f64.is_finite(c) || !std.f64.is_finite(d) {
+        return math.V4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+    }
+    let len: f64 = std.f64.sqrt(a * a + b * b + c * c)
+    if !(len > 0.0f64) || !std.f64.is_finite(len) {
+        return math.V4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+    }
+    math.V4 {
+        x: (a / len).to_f32(),
+        y: (b / len).to_f32(),
+        z: (c / len).to_f32(),
+        w: (d / len).to_f32(),
+    }
+}
+
+/// Builds a normalized camera-relative 6-plane `math.Frustum` from Minecraft's
+/// `(yaw_deg, pitch_deg)` convention (`yaw = 0` looks `+Z`, positive `pitch` looks down)
+/// with zero heap allocations. Returns an all-pass frustum when parameters are invalid.
+@budget(max_heap_allocs: 0)
+pub fn frustum_from_camera_pose(
+    yaw_deg: f32,
+    pitch_deg: f32,
+    fov_y_deg: f32,
+    aspect: f32,
+    near: f32,
+    far: f32,
+) -> math.Frustum {
+    let pass: math.V4 = math.V4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+    if !std.f32.is_finite(yaw_deg) || !std.f32.is_finite(pitch_deg)
+        || !std.f32.is_finite(fov_y_deg) || !std.f32.is_finite(aspect)
+        || !std.f32.is_finite(near) || !std.f32.is_finite(far)
+        || fov_y_deg <= 0.0f32 || fov_y_deg >= 180.0f32
+        || aspect <= 0.0f32 || near <= 0.0f32 || far <= near
+    {
+        return math.Frustum { planes: [pass; 6] }
+    }
+    let yaw: f64 = yaw_deg.to_f64() * PT_DEG_TO_RAD
+    let p_clamped: f64 = if pitch_deg.to_f64() < -89.999f64 {
+        -89.999f64
+    } else if pitch_deg.to_f64() > 89.999f64 {
+        89.999f64
+    } else {
+        pitch_deg.to_f64()
+    }
+    let pitch: f64 = p_clamped * PT_DEG_TO_RAD
+    let cos_p: f64 = std.f64.cos(pitch)
+    let fx: f64 = -std.f64.sin(yaw) * cos_p
+    let fy: f64 = -std.f64.sin(pitch)
+    let fz: f64 = std.f64.cos(yaw) * cos_p
+
+    let rx_raw: f64 = -fz
+    let rz_raw: f64 = fx
+    let r_len: f64 = std.f64.sqrt(rx_raw * rx_raw + rz_raw * rz_raw)
+    let rx: f64 = if r_len > 0.0f64 { rx_raw / r_len } else { 1.0f64 }
+    let rz: f64 = if r_len > 0.0f64 { rz_raw / r_len } else { 0.0f64 }
+
+    let ux: f64 = -rz * fy
+    let uy: f64 = rz * fx - rx * fz
+    let uz: f64 = rx * fy
+
+    let half_rad: f64 = 0.5f64 * fov_y_deg.to_f64() * PT_DEG_TO_RAD
+    let cos_h: f64 = std.f64.cos(half_rad)
+    let half_v: f64 = if cos_h > 1.0e-9f64 { std.f64.sin(half_rad) / cos_h } else { 1.0e6f64 }
+    let half_h: f64 = half_v * aspect.to_f64()
+
+    math.Frustum {
+        planes: [
+            pt_norm_plane(rx + fx * half_h, fy * half_h, rz + fz * half_h, 0.0f64),
+            pt_norm_plane(-rx + fx * half_h, fy * half_h, -rz + fz * half_h, 0.0f64),
+            pt_norm_plane(ux + fx * half_v, uy + fy * half_v, uz + fz * half_v, 0.0f64),
+            pt_norm_plane(-ux + fx * half_v, -uy + fy * half_v, -uz + fz * half_v, 0.0f64),
+            pt_norm_plane(fx, fy, fz, -near.to_f64()),
+            pt_norm_plane(-fx, -fy, -fz, far.to_f64()),
+        ],
+    }
+}
+
+/// Conservative camera-relative frustum test for chunk section `(sx, sy, sz)` with
+/// `max(eps, FRUSTUM_CULL_EPSILON)` plus a 1/16-block chunk-border leaf pad so rotated
+/// cameras and overhanging foliage never pop out. Fails open (`true`) on non-finite inputs.
+@budget(max_heap_allocs: 0)
+pub fn section_in_frustum_conservative(
+    frustum: math.Frustum,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    eps: f64,
+) -> bool {
+    if !std.f64.is_finite(cam_x) || !std.f64.is_finite(cam_y) || !std.f64.is_finite(cam_z) {
+        return true
+    }
+    let safe_eps: f64 = if std.f64.is_finite(eps) && eps > FRUSTUM_CULL_EPSILON {
+        eps
+    } else {
+        FRUSTUM_CULL_EPSILON
+    }
+    let pad: f64 = 0.0625f64 + safe_eps
+    let wx0: f64 = sx.to_f64() * SECTION_EXTENT_F64
+    let wy0: f64 = sy.to_f64() * SECTION_EXTENT_F64
+    let wz0: f64 = sz.to_f64() * SECTION_EXTENT_F64
+    let min_x: f64 = wx0 - cam_x - pad
+    let min_y: f64 = wy0 - cam_y - pad
+    let min_z: f64 = wz0 - cam_z - pad
+    let max_x: f64 = wx0 + SECTION_EXTENT_F64 - cam_x + pad
+    let max_y: f64 = wy0 + SECTION_EXTENT_F64 - cam_y + pad
+    let max_z: f64 = wz0 + SECTION_EXTENT_F64 - cam_z + pad
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let p: math.V4 = frustum.planes[i]
+        if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y)
+            || !std.f32.is_finite(p.z) || !std.f32.is_finite(p.w)
+        {
+            return true
+        }
+        let px: f64 = if p.x >= 0.0f32 { max_x } else { min_x }
+        let py: f64 = if p.y >= 0.0f32 { max_y } else { min_y }
+        let pz: f64 = if p.z >= 0.0f32 { max_z } else { min_z }
+        let dist: f64 = p.x.to_f64() * px + p.y.to_f64() * py + p.z.to_f64() * pz + p.w.to_f64()
+        if dist < -safe_eps {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
 /// Runs monotonic 6-face BFS visibility traversal starting from the camera's section at
 /// `(cam_x, cam_y, cam_z)` with 6-plane camera-relative `frustum` culling
 /// (`chunk.section_in_frustum`), `SectionVisMatrix` entry-to-exit face gating, and an
@@ -748,6 +884,7 @@ priv fn advance_stamp(mut scratch: TraversalScratch, vol: u64) -> u32 {
 /// predecessors of a section share depth `L - 1`, so their entry faces are unioned into
 /// `scratch.entry_mask[slot]` before that section is dequeued. Each visible section is
 /// enqueued and frustum-tested at most once. Strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
 pub fn traverse_visible_sections(
     grid: SectionGrid,
     frustum: math.Frustum,

@@ -134,3 +134,49 @@ test "c2me_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
         assert std.hot.try_box_into_inner<u64>(foreign_h) == .Some(77u64)
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn c2_budget_server_tick() -> u32 needs { marrow.Core } {
+    on_server_tick()
+}
+
+test "c2me_hooks_v2_live_camera_focus_event_chunk_and_budget" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 260102u32
+        s.frame = 3u64
+        s.rng_seed = 123u64
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 160.0f64,
+            y: 64.0f64,
+            z: -80.0f64,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            partial_tick: 0.5f32,
+            dim: 0i32,
+            pad: 0u64,
+        })
+        let _ = on_server_tick()
+        assert c2_budget_server_tick() == 0u32
+
+        let ev: marrow.EventContext = marrow.event_context_empty()
+        ev.hook_id = 10u16
+        ev.dim = 0i32
+        ev.cx = 10i32
+        ev.cz = -5i32
+        marrow.sim_set_event_context(sim, ev)
+        assert on_chunk_gen()
+        if live_snapshot() is .Some(snap) {
+            assert snap.chunks_processed == 1u64
+        } else {
+            assert false
+        }
+        let _ = on_shutdown()
+    }
+}

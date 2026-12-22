@@ -484,6 +484,7 @@ pub fn SectionVisBitset.visible_count(vis: SectionVisBitset) -> u64 {
 /// none of those sections is marked visible. Fails open (`true`) for `NaN`, infinite,
 /// out-of-range, or inverted coordinates, empty bitsets, AABBs wholly or partially
 /// outside `vis`, and oversized AABBs spanning more than `8` sections.
+@budget(max_heap_allocs: 0)
 pub fn bfs_cull_entity_aabb(
     vis: SectionVisBitset,
     min_x: f64,
@@ -772,6 +773,7 @@ pub fn AdaptiveCullCache.clear(mut cache: AdaptiveCullCache) {
 ///
 /// Triggers an O(1) epoch invalidation and returns `true` whenever a previously
 /// synced camera section or world edit generation changes.
+@budget(max_heap_allocs: 0)
 pub fn AdaptiveCullCache.sync_context(
     mut cache: AdaptiveCullCache,
     cam_section: SectionPos,

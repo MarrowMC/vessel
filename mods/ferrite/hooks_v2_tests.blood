@@ -116,3 +116,22 @@ test "ferrite_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
         assert on_shutdown()
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn fe_budget_snapshot(st: FerriteV2State) -> FerriteV2Snapshot {
+    st.snapshot()
+}
+
+test "ferrite_hooks_v2_cross_version_and_budget" {
+    let versions: [u32; 3] = [10710u32, 12101u32, 260102u32]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let mc: u32 = versions[i]
+        let st: FerriteV2State = FerriteV2State.new()
+        assert st.apply_init(mc, i + 1u64)
+        let snap: FerriteV2Snapshot = fe_budget_snapshot(st)
+        assert snap.mc_code == mc && snap.initialized && snap.config_valid
+        assert st.apply_shutdown(i + 2u64)
+        i += 1u64
+    }
+}

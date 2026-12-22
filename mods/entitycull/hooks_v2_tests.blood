@@ -111,3 +111,152 @@ test "entitycull_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
         assert on_shutdown()
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn ec_budget_frame_begin_and_apply(
+    mut st: EntityCullV2State,
+    players: [u32],
+) -> u64 needs { marrow.Core } {
+    let (dim, cx, cy, cz, yaw, pitch): (i32, f64, f64, f64, f32, f32) = eck_resolve_camera()
+    st.apply_frame_begin_at(marrow.Core.tick(), 1u64, dim, cx, cy, cz, yaw, pitch, players)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ec_budget_hot_box_roundtrip() -> bool needs { marrow.Core } {
+    match eck_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            eck_release_live_box(handle, persisted, move slot)
+            true
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+test "entitycull_hooks_v2_live_camera_event_context_tall_beacon_and_budget" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // Cross-version section bounds: 1.7.10 (0..=15), 1.21.1 (-4..=19), 26.1.2 (-4..=19).
+    assert eck_section_y_bounds(10710u32) == (0i32, 15i32)
+    assert eck_section_y_bounds(12101u32) == (-4i32, 19i32)
+    assert eck_section_y_bounds(260102u32) == (-4i32, 19i32)
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 10i32, -5i32, true)
+    let _ = marrow.sim_add_player(sim, 99u32, 0i32, marrow.Vec3d { x: 164.0f64, y: 80.0f64, z: -76.0f64 })
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 160i32, 80i32, -80i32, 1u32)
+        assert on_init()
+
+        // Live chunk load event at (10, -5) in Overworld.
+        let ev_load: marrow.EventContext = marrow.event_context_empty()
+        ev_load.hook_id = 23u16
+        ev_load.dim = 0i32
+        ev_load.cx = 10i32
+        ev_load.cz = -5i32
+        ev_load.y = 80i32
+        marrow.sim_set_event_context(sim, ev_load)
+        assert on_chunk_load() == 1u64
+
+        // Live block place event at (162, 81, -78).
+        marrow.WorldWrite.set_block(0i32, 162i32, 81i32, -78i32, 2u32)
+        let ev_blk: marrow.EventContext = marrow.event_context_empty()
+        ev_blk.hook_id = 20u16
+        ev_blk.dim = 0i32
+        ev_blk.x = 162i32
+        ev_blk.y = 81i32
+        ev_blk.z = -78i32
+        marrow.sim_set_event_context(sim, ev_blk)
+        assert on_block_place() == 1u64
+
+        // Live camera pose at (160.5, 81.0, -79.5) yaw=90 pitch=-15.
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 160.5f64,
+            y: 81.0f64,
+            z: -79.5f64,
+            yaw: 90.0f32,
+            pitch: -15.0f32,
+            partial_tick: 0.5f32,
+            dim: 0i32,
+            pad: 0u64,
+        })
+        assert on_frame_begin() == 1u64
+
+        // Steady-state camera resolution, std.hot round-trip, and apply_frame_begin_at allocate 0 heap bytes.
+        assert ec_budget_hot_box_roundtrip()
+        let probe_st: EntityCullV2State = EntityCullV2State.new()
+        let probe_ids: [u32; 2] = [99u32, 100u32]
+        assert ec_budget_frame_begin_and_apply(mut probe_st, probe_ids) == 2u64
+
+        // Switching to Nether (dim = -1) clears Overworld sections to prevent cross-dim leaks.
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 20.5f64,
+            y: 65.0f64,
+            z: -10.5f64,
+            yaw: 180.0f32,
+            pitch: 0.0f32,
+            partial_tick: 0.25f32,
+            dim: -1i32,
+            pad: 0u64,
+        })
+        let _ = on_frame_begin()
+        if live_snapshot() is .Some(snap) {
+            assert snap.section_count == 0u64
+        } else {
+            assert false
+        }
+
+        // Load Nether column (1, -1) and unload via live event context.
+        marrow.sim_set_chunk_loaded(sim, -1i32, 1i32, -1i32, true)
+        ev_load.dim = -1i32
+        ev_load.cx = 1i32
+        ev_load.cz = -1i32
+        ev_load.y = 64i32
+        marrow.sim_set_event_context(sim, ev_load)
+        assert on_chunk_load() == 1u64
+
+        marrow.sim_set_chunk_loaded(sim, -1i32, 1i32, -1i32, false)
+        let ev_un: marrow.EventContext = marrow.event_context_empty()
+        ev_un.hook_id = 24u16
+        ev_un.dim = -1i32
+        ev_un.cx = 1i32
+        ev_un.cz = -1i32
+        marrow.sim_set_event_context(sim, ev_un)
+        assert on_chunk_unload()
+        if live_snapshot() is .Some(snap2) {
+            assert snap2.section_count == 0u64
+        } else {
+            assert false
+        }
+        assert on_shutdown()
+    }
+
+    // Tall entity with horizontal slit at q1 (y=1.0) and q3 (y=3.0) stays visible,
+    // and end portal + beacon flags are exempt even behind a solid wall.
+    let g: OpacityGrid = OpacityGrid.with_capacity(16u64)
+    let bits: [u64; 64] = [0u64; 64]
+    let _ = g.load_section(0i32, 0i32, 0i32, bits)
+    let wy: i32 = 0i32
+    while wy < 6i32 {
+        let wz: i32 = 0i32
+        while wz < 8i32 {
+            // Leave a horizontal slit open at y=1 for the tall entity's 25% height ray.
+            if wy != 1i32 {
+                g.set_opaque(5i32, wy, wz, true)
+            }
+            wz += 1i32
+        }
+        wy += 1i32
+    }
+    let cache: CullCache = CullCache.with_capacity(16u64)
+    let targets: [CullTarget; 3] = [
+        CullTarget.new(1u64, vec3d(8.2f64, 0.0f64, 3.2f64), vec3d(8.8f64, 4.0f64, 3.8f64)),
+        CullTarget.with_flags(2u64, vec3d(8.0f64, 2.0f64, 3.0f64), vec3d(9.0f64, 3.0f64, 4.0f64), CULL_FLAG_END_PORTAL),
+        CullTarget.with_flags(3u64, vec3d(8.0f64, 2.0f64, 3.0f64), vec3d(9.0f64, 3.0f64, 4.0f64), CULL_FLAG_BEACON),
+    ]
+    let vis: [bool; 3] = [false; 3]
+    let _ = cull_batch(g, mut cache, vec3d(1.5f64, 1.5f64, 3.5f64), 1u64, CullConfig.new(), targets, mut vis)
+    assert vis[0u64]
+    assert vis[1u64]
+    assert vis[2u64]
+}

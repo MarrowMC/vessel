@@ -12,6 +12,43 @@ namespace c2me
 
 priv const V2_DEFAULT_CPU_CORES: u32 = 4u32
 priv const V2_OVERWORLD_ID: u32 = 0u32
+priv const V2_MAX_COORD: f64 = 1_000_000_000.0f64
+
+@budget(max_heap_allocs: 0)
+priv fn cmk_coord_to_chunk(v: f64) -> i32 {
+    if !std.f64.is_finite(v) {
+        0i32
+    } else if v < -V2_MAX_COORD {
+        (-V2_MAX_COORD / 16.0f64).to_i32()
+    } else if v > V2_MAX_COORD {
+        (V2_MAX_COORD / 16.0f64).to_i32()
+    } else {
+        std.f64.floor(v / 16.0f64).to_i64().to_i32()
+    }
+}
+
+priv fn cmk_resolve_focus() -> Option<(i32, i32, i32)> needs { marrow.Core } {
+    let cam: marrow.CameraPose = marrow.Core.camera_pose()
+    if std.f64.is_finite(cam.x) && std.f64.is_finite(cam.y) && std.f64.is_finite(cam.z)
+        && cam != marrow.camera_pose_empty()
+    {
+        return .Some((cam.dim, cmk_coord_to_chunk(cam.x), cmk_coord_to_chunk(cam.z)))
+    }
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.hook_id != 0u16 {
+        return .Some((ev.dim, ev.cx, ev.cz))
+    }
+    .None
+}
+
+priv fn cmk_resolve_chunk_event() -> Option<(i32, i32, i32)> needs { marrow.Core } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.hook_id != 0u16 {
+        .Some((ev.dim, ev.cx, ev.cz))
+    } else {
+        .None
+    }
+}
 
 /// Snapshot of runtime counters exported from `C2meV2Holder`.
 @derive(Copy, Eq)
@@ -56,6 +93,12 @@ pub struct C2meV2State {
     pub shutdown_canceled: u32
     /// Latest recipe count observed from `marrow.DataV2`.
     pub recipe_count: u32
+    /// Latest scheduler focus chunk X coordinate.
+    pub last_focus_x: i32 = 0i32
+    /// Latest scheduler focus chunk Z coordinate.
+    pub last_focus_z: i32 = 0i32
+    /// Latest dimension identifier observed from camera or chunk event context.
+    pub last_dim: i32 = 0i32
 }
 
 /// Constructs an uninitialized `C2meV2State` with default 4-core scheduler sizing.
@@ -110,10 +153,27 @@ pub fn C2meV2State.apply_shutdown(mut st: C2meV2State, tick: u64) -> u32 {
 }
 
 /// Updates scheduler focus for `tick`, pops up to one ready ticket, and completes it.
+@budget(max_heap_allocs: 0)
 pub fn C2meV2State.apply_server_tick(mut st: C2meV2State, tick: u64) -> u32 {
-    st.last_tick = tick
     let focus_x: i32 = (tick % 16u64).to_i32() - 8i32
-    st.scheduler.set_focus(focus_x, 0i32)
+    st.apply_server_tick_at(tick, 0i32, focus_x, 0i32)
+}
+
+/// Updates scheduler focus to live `(dim, focus_x, focus_z)`, pops up to one ready ticket,
+/// and completes it without allocating.
+@budget(max_heap_allocs: 0)
+pub fn C2meV2State.apply_server_tick_at(
+    mut st: C2meV2State,
+    tick: u64,
+    dim: i32,
+    focus_x: i32,
+    focus_z: i32,
+) -> u32 {
+    st.last_tick = tick
+    st.last_dim = dim
+    st.last_focus_x = focus_x
+    st.last_focus_z = focus_z
+    st.scheduler.set_focus(focus_x, focus_z)
     if st.scheduler.try_pop_ready(0u32) is .Some(ticket) {
         let _ = st.scheduler.complete_ticket(ticket, true)
     }
@@ -128,15 +188,29 @@ pub fn C2meV2State.apply_chunk_gen(
     rng_seed: u64,
     recipe_count: u32,
 ) -> bool {
+    let cx: i32 = (tick % 64u64).to_i32() - 32i32
+    let cz: i32 = ((rng_seed ^ tick) % 64u64).to_i32() - 32i32
+    st.apply_chunk_gen_at(tick, rng_seed, recipe_count, V2_OVERWORLD_ID, cx, cz)
+}
+
+/// Enqueues and advances one chunk-gen ticket for the live chunk `(dim_id, cx, cz)`.
+pub fn C2meV2State.apply_chunk_gen_at(
+    mut st: C2meV2State,
+    tick: u64,
+    rng_seed: u64,
+    recipe_count: u32,
+    dim_id: u32,
+    cx: i32,
+    cz: i32,
+) -> bool {
     st.last_tick = tick
     st.rng_seed = rng_seed
     st.recipe_count = recipe_count
-    let cx: i32 = (tick % 64u64).to_i32() - 32i32
-    let cz: i32 = ((rng_seed ^ tick) % 64u64).to_i32() - 32i32
+    st.last_dim = dim_id.to_i32()
     st.scheduler.set_enforce_dependencies(false)
-    let _ = st.scheduler.set_chunk_status(V2_OVERWORLD_ID, cx, cz, ChunkStatus.Empty)
+    let _ = st.scheduler.set_chunk_status(dim_id, cx, cz, ChunkStatus.Empty)
     if st.scheduler.enqueue(
-        V2_OVERWORLD_ID,
+        dim_id,
         cx,
         cz,
         ChunkStatus.StructureStarts,
@@ -221,8 +295,12 @@ pub fn C2meV2Holder.on_shutdown(h: C2meV2Holder) -> u32 needs { marrow.Core } {
 /// Runs the stateful `.ServerTick` hook against `h` using `marrow.Core`.
 pub fn C2meV2Holder.on_server_tick(h: C2meV2Holder) -> u32 needs { marrow.Core } {
     let tick: u64 = marrow.Core.tick()
+    let focus: Option<(i32, i32, i32)> = cmk_resolve_focus()
     std.sync.Shared.with_mutex(h.inner) { mut st =>
-        st.apply_server_tick(tick)
+        match focus {
+            .Some((dim, fx, fz)) => st.apply_server_tick_at(tick, dim, fx, fz),
+            .None => st.apply_server_tick(tick),
+        }
     }
 }
 
@@ -231,8 +309,12 @@ pub fn C2meV2Holder.on_chunk_gen(h: C2meV2Holder) -> bool needs { marrow.Core, m
     let tick: u64 = marrow.Core.tick()
     let seed: u64 = marrow.Core.rng_seed()
     let recipes: u32 = marrow.DataV2.recipe_count()
+    let ev_chunk: Option<(i32, i32, i32)> = cmk_resolve_chunk_event()
     std.sync.Shared.with_mutex(h.inner) { mut st =>
-        st.apply_chunk_gen(tick, seed, recipes)
+        match ev_chunk {
+            .Some((dim, cx, cz)) => st.apply_chunk_gen_at(tick, seed, recipes, dim.to_u32(), cx, cz),
+            .None => st.apply_chunk_gen(tick, seed, recipes),
+        }
     }
 }
 
@@ -554,7 +636,10 @@ pub fn on_server_tick() -> u32 needs { marrow.Core } {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: C2meLiveBox = move slot
             let pending: u32 = if box_val.enabled {
-                box_val.state.apply_server_tick(tick)
+                match cmk_resolve_focus() {
+                    .Some((dim, fx, fz)) => box_val.state.apply_server_tick_at(tick, dim, fx, fz),
+                    .None => box_val.state.apply_server_tick(tick),
+                }
             } else {
                 box_val.state.scheduler.pending_count()
             }
@@ -575,7 +660,10 @@ pub fn on_chunk_gen() -> bool needs { marrow.Core, marrow.DataV2 } {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: C2meLiveBox = move slot
             let ok: bool = if box_val.enabled {
-                box_val.state.apply_chunk_gen(tick, seed, recipes)
+                match cmk_resolve_chunk_event() {
+                    .Some((dim, cx, cz)) => box_val.state.apply_chunk_gen_at(tick, seed, recipes, dim.to_u32(), cx, cz),
+                    .None => box_val.state.apply_chunk_gen(tick, seed, recipes),
+                }
             } else {
                 false
             }

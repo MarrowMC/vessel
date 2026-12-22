@@ -58,6 +58,20 @@ pub struct DynamicFpsV2State {
     pub frames_skipped: u64
     /// Cumulative config reload notifications.
     pub reloads: u64
+    /// Whether a baseline live camera pose has been recorded for motion activity detection.
+    pub has_camera: bool = false
+    /// Last sampled camera world X coordinate.
+    pub prev_cam_x: f64 = 0.0f64
+    /// Last sampled camera world Y coordinate.
+    pub prev_cam_y: f64 = 0.0f64
+    /// Last sampled camera world Z coordinate.
+    pub prev_cam_z: f64 = 0.0f64
+    /// Last sampled camera yaw angle in degrees.
+    pub prev_yaw: f32 = 0.0f32
+    /// Last sampled camera pitch angle in degrees.
+    pub prev_pitch: f32 = 0.0f32
+    /// Last sampled camera dimension identifier.
+    pub prev_dim: i32 = 0i32
 }
 
 /// Constructs an uninitialized `DynamicFpsV2State` at timestamp `0`.
@@ -101,7 +115,52 @@ pub fn DynamicFpsV2State.apply_shutdown(mut st: DynamicFpsV2State, now_ns: u64) 
     !st.initialized
 }
 
+/// Records live camera pose `cam` at `now_ns` and fires `on_activity` when the camera moved,
+/// rotated, or switched dimension compared to the previous finite observation.
+@budget(max_heap_allocs: 0)
+pub fn DynamicFpsV2State.apply_camera_pose(
+    mut st: DynamicFpsV2State,
+    now_ns: u64,
+    cam: marrow.CameraPose,
+) -> bool {
+    if !std.f64.is_finite(cam.x) || !std.f64.is_finite(cam.y) || !std.f64.is_finite(cam.z) {
+        return false
+    }
+    let yaw: f32 = if std.f32.is_finite(cam.yaw) { cam.yaw } else { 0.0f32 }
+    let pitch: f32 = if std.f32.is_finite(cam.pitch) { cam.pitch } else { 0.0f32 }
+    if !st.has_camera {
+        st.has_camera = true
+        st.prev_cam_x = cam.x
+        st.prev_cam_y = cam.y
+        st.prev_cam_z = cam.z
+        st.prev_yaw = yaw
+        st.prev_pitch = pitch
+        st.prev_dim = cam.dim
+        return false
+    }
+    let moved: bool = cam.x != st.prev_cam_x
+        || cam.y != st.prev_cam_y
+        || cam.z != st.prev_cam_z
+        || yaw != st.prev_yaw
+        || pitch != st.prev_pitch
+        || cam.dim != st.prev_dim
+    st.prev_cam_x = cam.x
+    st.prev_cam_y = cam.y
+    st.prev_cam_z = cam.z
+    st.prev_yaw = yaw
+    st.prev_pitch = pitch
+    st.prev_dim = cam.dim
+    if moved {
+        if st.state.on_activity(st.config, now_ns).is_some() {
+            st.transitions = std.u64.saturating_add(st.transitions, 1u64)
+        }
+        st.activity_events = std.u64.saturating_add(st.activity_events, 1u64)
+    }
+    moved
+}
+
 /// Advances idle/volume transition logic on a client tick and returns target FPS.
+@budget(max_heap_allocs: 0)
 pub fn DynamicFpsV2State.apply_client_tick(mut st: DynamicFpsV2State, now_ns: u64) -> u32 {
     st.last_time_ns = now_ns
     if st.state.on_client_tick(st.config, now_ns).is_some() {
@@ -111,6 +170,7 @@ pub fn DynamicFpsV2State.apply_client_tick(mut st: DynamicFpsV2State, now_ns: u6
 }
 
 /// Evaluates frame-rate pacing for `now_ns` and records whether the frame renders.
+@budget(max_heap_allocs: 0)
 pub fn DynamicFpsV2State.apply_frame_begin(mut st: DynamicFpsV2State, now_ns: u64) -> bool {
     st.last_time_ns = now_ns
     let render: bool = st.state.should_render_frame(now_ns)
@@ -234,7 +294,9 @@ pub fn DynamicFpsV2Holder.on_client_tick(h: DynamicFpsV2Holder) -> u32 needs { m
 /// Runs the stateful `.FrameBegin` hook against `h` using `marrow.Core`.
 pub fn DynamicFpsV2Holder.on_frame_begin(h: DynamicFpsV2Holder) -> bool needs { marrow.Core } {
     let now_ns: u64 = marrow.Core.wall_time_ns()
+    let cam: marrow.CameraPose = marrow.Core.camera_pose()
     std.sync.Shared.with_mutex(h.inner) { mut st =>
+        let _ = st.apply_camera_pose(now_ns, cam)
         st.apply_frame_begin(now_ns)
     }
 }
@@ -524,9 +586,11 @@ pub fn on_client_tick() -> u32 needs { marrow.Core } {
 /// Standalone 0-argument `.FrameBegin` entrypoint for fused `.bmod` dispatch.
 pub fn on_frame_begin() -> bool needs { marrow.Core } {
     let now_ns: u64 = marrow.Core.wall_time_ns()
+    let cam: marrow.CameraPose = marrow.Core.camera_pose()
     match dfk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: DynamicFpsLiveBox = move slot
+            let _ = box_val.state.apply_camera_pose(now_ns, cam)
             let render: bool = box_val.state.apply_frame_begin(now_ns)
             dfk_release_live_box(handle, persisted, move box_val)
             render

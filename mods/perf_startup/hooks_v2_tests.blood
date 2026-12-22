@@ -86,3 +86,26 @@ test "perf_startup_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
         assert on_shutdown()
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn ptk_budget_intern_lookup(r: ResourceInterner) -> bool {
+    intern_lookup(r, "minecraft", "stone").is_some()
+        && intern_lookup(r, "minecraft", "nonexistent_block").is_none()
+}
+
+test "perf_startup_hooks_v2_cross_version_and_budget" {
+    let r: ResourceInterner = ResourceInterner.new()
+    let _ = r.intern("minecraft", "stone")
+    assert ptk_budget_intern_lookup(r)
+
+    let versions: [u32; 3] = [10710u32, 12101u32, 260102u32]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let mc: u32 = versions[i]
+        let st: PerfStartupV2State = PerfStartupV2State.new()
+        assert st.apply_init(mc, i + 1u64, 12u32, true)
+        assert st.mc_code == mc && st.manifest_interned
+        assert st.apply_shutdown(i + 2u64)
+        i += 1u64
+    }
+}

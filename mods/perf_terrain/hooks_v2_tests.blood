@@ -95,3 +95,70 @@ test "perf_terrain_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
         assert on_shutdown()
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn pt_budget_frame_and_tick() -> (u32, u32) needs { marrow.Core, marrow.WorldRead } {
+    (on_client_tick(), on_frame_begin())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_budget_frustum_probe(yaw: f32, pitch: f32) -> bool {
+    let fr: math.Frustum = frustum_from_camera_pose(yaw, pitch, 70.0f32, 16.0f32 / 9.0f32, 0.05f32, 256.0f32)
+    section_in_frustum_conservative(fr, 0i32, 4i32, 1i32, 8.0f64, 72.0f64, 8.0f64, FRUSTUM_CULL_EPSILON)
+}
+
+test "perf_terrain_hooks_v2_live_camera_ring_dim_switch_and_budget" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // Load 2 chunks around chunk (20, -10) in Overworld, and 1 chunk in Nether.
+    marrow.sim_set_chunk_loaded(sim, 0i32, 20i32, -10i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 21i32, -10i32, true)
+    marrow.sim_set_chunk_loaded(sim, -1i32, 2i32, -1i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 325i32, 70i32, -155i32, 42u32)
+        assert on_init()
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 325.5f64,
+            y: 70.2f64,
+            z: -154.5f64,
+            yaw: 0.0f32,
+            pitch: -10.0f32,
+            partial_tick: 0.5f32,
+            dim: 0i32,
+            pad: 0u64,
+        })
+        assert on_client_tick() == 2u32
+        assert on_frame_begin() == 2u32
+        if live_snapshot() is .Some(snap) {
+            assert snap.loaded_chunks_seen == 2u32
+            assert snap.last_origin_block == 42u32
+        } else {
+            assert false
+        }
+
+        // Steady-state tick + frame are strictly zero-alloc.
+        let (lt, df): (u32, u32) = pt_budget_frame_and_tick()
+        assert lt == 2u32
+        assert df == 0u32
+
+        // Switch to Nether: queue resets and picks up Nether chunk (2, -1).
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 40.0f64,
+            y: 66.0f64,
+            z: -8.0f64,
+            yaw: 135.0f32,
+            pitch: 20.0f32,
+            partial_tick: 0.25f32,
+            dim: -1i32,
+            pad: 0u64,
+        })
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_shutdown()
+    }
+
+    // Rotated camera frustum: looking +Z (yaw=0) sees (0,4,1), looking -Z (yaw=180) culls (0,4,1).
+    assert pt_budget_frustum_probe(0.0f32, 0.0f32)
+    assert !pt_budget_frustum_probe(180.0f32, 0.0f32)
+}
