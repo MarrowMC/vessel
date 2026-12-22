@@ -1,5 +1,6 @@
 package com.marrow.hostcore;
 
+import com.marrow.bridge.VesselRuntime;
 import com.marrow.hostcore.ShaderGbufferBridge.GlCallbacks;
 import com.marrow.hostcore.VesselChunkRenderDriver.FogParams;
 import com.marrow.hostcore.VesselChunkRenderDriver.FreeSpan;
@@ -15,8 +16,12 @@ import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -66,6 +71,10 @@ public final class VesselChunkRenderDriverTest {
         testSharedEboGrowthRemapsSavedArrayBufferBinding();
         testConcurrentUnloadDoesNotHideSurvivingDimension();
         testExplicitUploadRejectsMismatchedAttachedBackend();
+        testSectionCompileDelegateNullResortUnrecognizedAndUnbound();
+        testSectionCompileDelegate26AcceptedAndOwnershipAndMetadata();
+        testSectionCompileDelegate121ObfuscatedCompiledSection();
+        testSectionCompileDelegateExceptionsCustomHandlerCloseAndCounters();
 
         System.out.println(
                 "[VesselChunkRenderDriverTest] passed=" + passed + " failed=" + failed);
@@ -77,6 +86,791 @@ public final class VesselChunkRenderDriverTest {
     // -----------------------------------------------------------------------
     // Tests
     // -----------------------------------------------------------------------
+
+    // -----------------------------------------------------------------------
+    // VesselSectionCompileDelegate tests
+    // -----------------------------------------------------------------------
+
+    private static final String VSC_DISPATCHER =
+            "net/minecraft/client/renderer/chunk/SectionRenderDispatcher";
+    private static final String VSC_COMPILED_SECTION =
+            "net/minecraft/client/renderer/chunk/SectionRenderDispatcher$CompiledSection";
+    private static final String VSC_RENDER_SECTION =
+            "net/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection";
+    private static final String VSC_COMPILE_TASK =
+            "net/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection$CompileTask";
+    private static final String VSC_REBUILD_TASK =
+            "net/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection$RebuildTask";
+    private static final String VSC_RESORT_TASK =
+            "net/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection$ResortTransparencyTask";
+    private static final String VSC_SECTION_MESH =
+            "net/minecraft/client/renderer/chunk/SectionMesh";
+    private static final String VSC_COMPILED_SECTION_MESH =
+            "net/minecraft/client/renderer/chunk/CompiledSectionMesh";
+    private static final String VSC_COMPILER_RESULTS =
+            "net/minecraft/client/renderer/chunk/SectionCompiler$Results";
+    private static final String VSC_TRANSLUCENCY_POV =
+            "net/minecraft/client/renderer/chunk/TranslucencyPointOfView";
+    private static final String VSC_VISIBILITY_SET =
+            "net/minecraft/client/renderer/chunk/VisibilitySet";
+    private static final String VSC_BLOCK_POS = "net/minecraft/core/BlockPos";
+
+    private static String internalName(Class<?> cls) {
+        return cls.getName().replace('.', '/');
+    }
+
+    private static String descOf(Class<?> cls) {
+        return "L" + internalName(cls) + ";";
+    }
+
+    private static long packBlockPos(int x, int y, int z) {
+        return (((long) x & 0x3FFFFFFL) << 38)
+                | (((long) z & 0x3FFFFFFL) << 12)
+                | ((long) y & 0xFFFL);
+    }
+
+    // Synthetic 26.1.2 reflection fakes (matching vanilla field/method visibility).
+    private interface Fake26SectionMesh {
+        default List<Object> getRenderableBlockEntities() {
+            return Collections.emptyList();
+        }
+        default boolean hasRenderableLayers() {
+            return false;
+        }
+    }
+
+    private static final class Fake26VisibilitySet {
+        final String label;
+        boolean allVisible;
+
+        Fake26VisibilitySet() {
+            this.label = "fresh";
+        }
+
+        Fake26VisibilitySet(String label) {
+            this.label = label;
+        }
+
+        public void setAll(boolean visible) {
+            this.allVisible = visible;
+        }
+    }
+
+    private static final class Fake26Pov {
+        Fake26Pov() { }
+    }
+
+    private static final class Fake26Results {
+        public final List<Object> blockEntities = new ArrayList<Object>();
+        public final List<String> renderedLayers = new ArrayList<String>();
+        public Fake26VisibilitySet visibilitySet = new Fake26VisibilitySet("results-default");
+
+        Fake26Results() { }
+    }
+
+    private static final class Fake26CompiledSectionMesh implements Fake26SectionMesh {
+        public static final Fake26SectionMesh UNCOMPILED = new Fake26SectionMesh() { };
+        public static final Fake26SectionMesh EMPTY = new Fake26SectionMesh() { };
+
+        final List<Object> renderableBlockEntities;
+        private final Fake26VisibilitySet visibilitySet;
+        final Fake26Pov pov;
+        final boolean hasLayers;
+
+        Fake26CompiledSectionMesh(Fake26Pov pov, Fake26Results results) {
+            this.pov = pov;
+            this.renderableBlockEntities = results.blockEntities;
+            this.visibilitySet = results.visibilitySet;
+            this.hasLayers = !results.renderedLayers.isEmpty();
+        }
+
+        @Override
+        public List<Object> getRenderableBlockEntities() {
+            return renderableBlockEntities;
+        }
+
+        @Override
+        public boolean hasRenderableLayers() {
+            return hasLayers;
+        }
+
+        Fake26VisibilitySet visibility() {
+            return visibilitySet;
+        }
+    }
+
+    private static final class Fake26Dispatcher {
+        private final ReentrantLock copyLock = new ReentrantLock();
+    }
+
+    private static final class Fake26RenderSection {
+        public final AtomicReference<Fake26SectionMesh> sectionMesh =
+                new AtomicReference<Fake26SectionMesh>(Fake26CompiledSectionMesh.UNCOMPILED);
+        final Fake26Dispatcher this$0;
+        private final long sectionNode;
+        boolean throwBeforeSwap;
+        boolean throwAfterSwap;
+        boolean throwOnRelease;
+        final List<Fake26SectionMesh> releasedMeshes = new ArrayList<Fake26SectionMesh>();
+        final List<Boolean> releasedWithLockHeld = new ArrayList<Boolean>();
+        int setMeshCalls;
+
+        Fake26RenderSection(Fake26Dispatcher dispatcher, long sectionNode) {
+            this.this$0 = dispatcher;
+            this.sectionNode = sectionNode;
+        }
+
+        public long getSectionNode() {
+            return sectionNode;
+        }
+
+        @SuppressWarnings("unused")
+        private Fake26SectionMesh setSectionMesh(Fake26SectionMesh next) {
+            setMeshCalls++;
+            if (throwBeforeSwap) {
+                throw new IllegalStateException("boom-before-swap");
+            }
+            Fake26SectionMesh prev = sectionMesh.getAndSet(next);
+            if (throwAfterSwap) {
+                throw new IllegalStateException("boom-after-swap");
+            }
+            return prev;
+        }
+
+        @SuppressWarnings("unused")
+        private void releaseSectionMesh(Fake26SectionMesh prev) {
+            releasedMeshes.add(prev);
+            releasedWithLockHeld.add(Boolean.valueOf(this$0.copyLock.isHeldByCurrentThread()));
+            if (throwOnRelease) {
+                throw new IllegalStateException("boom-release");
+            }
+        }
+    }
+
+    private abstract static class Fake26CompileTask {
+        protected final AtomicBoolean isCancelled = new AtomicBoolean();
+        protected final AtomicBoolean isCompleted = new AtomicBoolean();
+        final Fake26RenderSection this$1;
+
+        Fake26CompileTask(Fake26RenderSection section) {
+            this.this$1 = section;
+        }
+    }
+
+    private static final class Fake26RebuildTask extends Fake26CompileTask {
+        Fake26RebuildTask(Fake26RenderSection section) {
+            super(section);
+        }
+    }
+
+    private static final class Fake26ResortTask extends Fake26CompileTask {
+        Fake26ResortTask(Fake26RenderSection section) {
+            super(section);
+        }
+    }
+
+    private static final class Fake26OtherTask extends Fake26CompileTask {
+        Fake26OtherTask(Fake26RenderSection section) {
+            super(section);
+        }
+    }
+
+    private abstract static class Fake26CompileTaskNoCompleted {
+        @SuppressWarnings("unused")
+        protected final AtomicBoolean isCancelled = new AtomicBoolean();
+    }
+
+    private static final class Fake26RebuildTaskNoCompleted extends Fake26CompileTaskNoCompleted { }
+
+    private static SymbolTable buildFake26SymbolTable(boolean includeMeshMembers, boolean includeCompleted) {
+        List<String[]> entries = new ArrayList<String[]>();
+        entries.add(new String[]{"C\t" + VSC_DISPATCHER, internalName(Fake26Dispatcher.class), ""});
+        entries.add(new String[]{"C\t" + VSC_RENDER_SECTION, internalName(Fake26RenderSection.class), ""});
+        if (includeCompleted) {
+            entries.add(new String[]{"C\t" + VSC_COMPILE_TASK, internalName(Fake26CompileTask.class), ""});
+            entries.add(new String[]{"C\t" + VSC_REBUILD_TASK, internalName(Fake26RebuildTask.class), ""});
+        } else {
+            entries.add(new String[]{"C\t" + VSC_COMPILE_TASK, internalName(Fake26CompileTaskNoCompleted.class), ""});
+            entries.add(new String[]{"C\t" + VSC_REBUILD_TASK, internalName(Fake26RebuildTaskNoCompleted.class), ""});
+        }
+        entries.add(new String[]{"C\t" + VSC_RESORT_TASK, internalName(Fake26ResortTask.class), ""});
+        if (includeMeshMembers) {
+            entries.add(new String[]{"C\t" + VSC_SECTION_MESH, internalName(Fake26SectionMesh.class), ""});
+            entries.add(new String[]{"C\t" + VSC_COMPILED_SECTION_MESH, internalName(Fake26CompiledSectionMesh.class), ""});
+            entries.add(new String[]{"C\t" + VSC_COMPILER_RESULTS, internalName(Fake26Results.class), ""});
+            entries.add(new String[]{"C\t" + VSC_TRANSLUCENCY_POV, internalName(Fake26Pov.class), ""});
+            entries.add(new String[]{"C\t" + VSC_VISIBILITY_SET, internalName(Fake26VisibilitySet.class), ""});
+            entries.add(new String[]{
+                "M\t" + VSC_RENDER_SECTION + "\tsetSectionMesh\t(L" + VSC_SECTION_MESH + ";)L" + VSC_SECTION_MESH + ";",
+                "setSectionMesh",
+                "(" + descOf(Fake26SectionMesh.class) + ")" + descOf(Fake26SectionMesh.class)
+            });
+            entries.add(new String[]{
+                "M\t" + VSC_RENDER_SECTION + "\treleaseSectionMesh\t(L" + VSC_SECTION_MESH + ";)V",
+                "releaseSectionMesh",
+                "(" + descOf(Fake26SectionMesh.class) + ")V"
+            });
+        }
+        return VesselLightSimTest.buildSyntheticSymbolTable(
+                SymbolTable.MC_26_1_2, entries.toArray(new String[entries.size()][]));
+    }
+
+    // Synthetic 1.21.1 renamed reflection fakes (mapped exclusively via SymbolTable).
+    private static final class Fake21BlockPos {
+        private final long packed;
+
+        Fake21BlockPos(int x, int y, int z) {
+            this.packed = packBlockPos(x, y, z);
+        }
+
+        @SuppressWarnings("unused")
+        public long p() {
+            return packed;
+        }
+    }
+
+    private static final class Fake21Vis {
+        final String label;
+        boolean allVisible;
+
+        Fake21Vis() {
+            this.label = "fresh-21";
+        }
+
+        Fake21Vis(String label) {
+            this.label = label;
+        }
+
+        @SuppressWarnings("unused")
+        public void sa(boolean v) {
+            this.allVisible = v;
+        }
+    }
+
+    private static class Fake21Compiled {
+        public static final Fake21Compiled U = new Fake21Compiled() { };
+        public static final Fake21Compiled E = new Fake21Compiled() { };
+
+        final Set<String> hb = new HashSet<String>();
+        final List<Object> be = new ArrayList<Object>();
+        Fake21Vis vs = new Fake21Vis("default-closed");
+
+        Fake21Compiled() { }
+    }
+
+    private static final class Fake21RenderSection {
+        public final AtomicReference<Fake21Compiled> c =
+                new AtomicReference<Fake21Compiled>(Fake21Compiled.U);
+        private final Fake21BlockPos origin;
+        List<Object> globalBe;
+        boolean throwOnSet;
+        boolean mutateBeforeThrow;
+        int setCalls;
+
+        Fake21RenderSection(int sx, int sy, int sz) {
+            this.origin = new Fake21BlockPos(sx << 4, sy << 4, sz << 4);
+        }
+
+        @SuppressWarnings("unused")
+        public Fake21BlockPos go() {
+            return origin;
+        }
+
+        @SuppressWarnings("unused")
+        void sc(Fake21Compiled next) {
+            setCalls++;
+            if (mutateBeforeThrow) {
+                c.set(next);
+            }
+            if (throwOnSet) {
+                throw new IllegalStateException("boom-set-compiled");
+            }
+            c.set(next);
+        }
+
+        @SuppressWarnings("unused")
+        void ug(java.util.Collection<Object> globals) {
+            this.globalBe = new ArrayList<Object>(globals);
+        }
+    }
+
+    private abstract static class Fake21CompileTask {
+        @SuppressWarnings("unused")
+        protected final AtomicBoolean b = new AtomicBoolean();
+    }
+
+    private static final class Fake21RebuildTask extends Fake21CompileTask {
+        protected Object r;
+        @SuppressWarnings("unused")
+        final Fake21RenderSection e;
+
+        Fake21RebuildTask(Fake21RenderSection section, Object region) {
+            this.e = section;
+            this.r = region;
+        }
+    }
+
+    private static final class Fake21ResortTask extends Fake21CompileTask { }
+
+    private static SymbolTable buildFake21SymbolTable(boolean includeCompiled) {
+        List<String[]> entries = new ArrayList<String[]>();
+        entries.add(new String[]{"C\t" + VSC_RENDER_SECTION, internalName(Fake21RenderSection.class), ""});
+        entries.add(new String[]{"C\t" + VSC_COMPILE_TASK, internalName(Fake21CompileTask.class), ""});
+        entries.add(new String[]{"C\t" + VSC_REBUILD_TASK, internalName(Fake21RebuildTask.class), ""});
+        entries.add(new String[]{"C\t" + VSC_RESORT_TASK, internalName(Fake21ResortTask.class), ""});
+        entries.add(new String[]{"C\t" + VSC_BLOCK_POS, internalName(Fake21BlockPos.class), ""});
+        entries.add(new String[]{
+            "F\t" + VSC_COMPILE_TASK + "\tisCancelled", "b", "Ljava/util/concurrent/atomic/AtomicBoolean;"
+        });
+        entries.add(new String[]{
+            "F\t" + VSC_REBUILD_TASK + "\tthis$1", "e", descOf(Fake21RenderSection.class)
+        });
+        entries.add(new String[]{
+            "F\t" + VSC_REBUILD_TASK + "\tregion", "r", "Ljava/lang/Object;"
+        });
+        entries.add(new String[]{
+            "M\t" + VSC_RENDER_SECTION + "\tgetOrigin\t()L" + VSC_BLOCK_POS + ";",
+            "go", "()" + descOf(Fake21BlockPos.class)
+        });
+        entries.add(new String[]{"M\t" + VSC_BLOCK_POS + "\tasLong\t()J", "p", "()J"});
+        if (includeCompiled) {
+            entries.add(new String[]{"C\t" + VSC_COMPILED_SECTION, internalName(Fake21Compiled.class), ""});
+            entries.add(new String[]{"C\t" + VSC_VISIBILITY_SET, internalName(Fake21Vis.class), ""});
+            entries.add(new String[]{"F\t" + VSC_COMPILED_SECTION + "\tUNCOMPILED", "U", descOf(Fake21Compiled.class)});
+            entries.add(new String[]{"F\t" + VSC_COMPILED_SECTION + "\tEMPTY", "E", descOf(Fake21Compiled.class)});
+            entries.add(new String[]{"F\t" + VSC_COMPILED_SECTION + "\trenderableBlockEntities", "be", "Ljava/util/List;"});
+            entries.add(new String[]{"F\t" + VSC_COMPILED_SECTION + "\tvisibilitySet", "vs", descOf(Fake21Vis.class)});
+            entries.add(new String[]{"M\t" + VSC_VISIBILITY_SET + "\tsetAll\t(Z)V", "sa", "(Z)V"});
+            entries.add(new String[]{
+                "F\t" + VSC_RENDER_SECTION + "\tcompiled", "c", "Ljava/util/concurrent/atomic/AtomicReference;"
+            });
+            entries.add(new String[]{
+                "M\t" + VSC_RENDER_SECTION + "\tsetCompiled\t(L" + VSC_COMPILED_SECTION + ";)V",
+                "sc", "(" + descOf(Fake21Compiled.class) + ")V"
+            });
+            entries.add(new String[]{
+                "M\t" + VSC_RENDER_SECTION + "\tupdateGlobalBlockEntities\t(Ljava/util/Collection;)V",
+                "ug", "(Ljava/util/Collection;)V"
+            });
+        }
+        return VesselLightSimTest.buildSyntheticSymbolTable(
+                SymbolTable.MC_1_21_1, entries.toArray(new String[entries.size()][]));
+    }
+
+    private static void testSectionCompileDelegateNullResortUnrecognizedAndUnbound() {
+        ClassLoader cl = VesselChunkRenderDriverTest.class.getClassLoader();
+        HostDiagRing diag = new HostDiagRing();
+        SymbolTable sym26 = buildFake26SymbolTable(true, true);
+        VesselSectionCompileDelegate del = VesselSectionCompileDelegate.bind(
+                sym26, cl, (sx, sy, sz) -> true, diag);
+        check(del.isBound(), "vsc26 bound");
+        checkEq(VesselSectionCompileDelegate.Layout.SECTION_MESH, del.layout(), "vsc26 layout");
+        check(del.unbindReason() == null, "vsc26 unbindReason null");
+        checkEq(SymbolTable.MC_26_1_2, del.mcCode(), "vsc26 mcCode");
+
+        Fake26Dispatcher disp = new Fake26Dispatcher();
+        Fake26RenderSection sec = new Fake26RenderSection(disp, 0L);
+
+        check(!del.vetoSectionCompile(null), "vsc null task passes through");
+        Fake26ResortTask resort = new Fake26ResortTask(sec);
+        check(!del.vetoSectionCompile(resort), "vsc resort task passes through");
+        check(!resort.isCompleted.get(), "vsc resort isCompleted untouched");
+        check(!del.vetoSectionCompile(new Object()), "vsc unrecognized object passes through");
+        Fake26OtherTask other = new Fake26OtherTask(sec);
+        check(!del.vetoSectionCompile(other), "vsc non-rebuild CompileTask passes through");
+        check(!other.isCompleted.get(), "vsc non-rebuild isCompleted untouched");
+        checkEq(0, sec.setMeshCalls, "vsc no mesh writes on pass-through");
+        checkEq(0L, del.acceptedCount(), "vsc accepted=0");
+        checkEq(4L, del.passedThroughCount(), "vsc passed=4");
+        checkEq(1L, del.resortPassThroughCount(), "vsc resort=1");
+        checkEq(0L, del.errorPassThroughCount(), "vsc error=0");
+
+        // Unbound cases.
+        SymbolTable empty21 = VesselLightSimTest.buildSyntheticSymbolTable(
+                SymbolTable.MC_1_21_1, new String[0][]);
+        VesselSectionCompileDelegate unboundEmpty = VesselSectionCompileDelegate.bind(
+                empty21, cl, (sx, sy, sz) -> true, diag);
+        check(!unboundEmpty.isBound(), "vsc empty 1.21.1 unbound");
+        checkEq(VesselSectionCompileDelegate.Layout.UNBOUND, unboundEmpty.layout(), "vsc empty layout");
+        check(unboundEmpty.unbindReason() != null, "vsc empty reason present");
+        check(!unboundEmpty.vetoSectionCompile(new Fake26RebuildTask(sec)), "vsc unbound passes through");
+
+        SymbolTable noCompleted26 = buildFake26SymbolTable(true, false);
+        VesselSectionCompileDelegate unboundNoComp = VesselSectionCompileDelegate.bind(
+                noCompleted26, cl, (sx, sy, sz) -> true, diag);
+        check(!unboundNoComp.isBound(), "vsc 26 missing isCompleted unbound");
+
+        SymbolTable noMesh26 = buildFake26SymbolTable(false, true);
+        VesselSectionCompileDelegate unboundNoMesh = VesselSectionCompileDelegate.bind(
+                noMesh26, cl, (sx, sy, sz) -> true, diag);
+        check(!unboundNoMesh.isBound(), "vsc 26 missing mesh members unbound");
+
+        SymbolTable aliasedResort = VesselLightSimTest.buildSyntheticSymbolTable(
+                SymbolTable.MC_26_1_2,
+                new String[][]{
+                    {"C\t" + VSC_REBUILD_TASK, internalName(Fake26RebuildTask.class), ""},
+                    {"C\t" + VSC_RESORT_TASK, internalName(Fake26RebuildTask.class), ""},
+                });
+        VesselSectionCompileDelegate unboundAliased = VesselSectionCompileDelegate.bind(
+                aliasedResort, cl, (sx, sy, sz) -> true, diag);
+        check(!unboundAliased.isBound(), "vsc aliased resort/rebuild rejected");
+
+        VesselSectionCompileDelegate unboundNoPred = VesselSectionCompileDelegate.bind(
+                sym26, cl, null, null, null, diag);
+        check(!unboundNoPred.isBound(), "vsc null predicates rejected");
+
+        SymbolTable partial21 = buildFake21SymbolTable(false);
+        VesselSectionCompileDelegate unboundPartial21 = VesselSectionCompileDelegate.bind(
+                partial21, cl, (sx, sy, sz) -> true, diag);
+        check(!unboundPartial21.isBound(), "vsc partial 1.21.1 unbound");
+        check(!unboundPartial21.vetoSectionCompile(new Fake21ResortTask()),
+                "vsc partial 1.21.1 resort passes through");
+        checkEq(1L, unboundPartial21.resortPassThroughCount(),
+                "vsc partial 1.21.1 still tracks resort count");
+    }
+
+    private static void testSectionCompileDelegate26AcceptedAndOwnershipAndMetadata() {
+        ClassLoader cl = VesselChunkRenderDriverTest.class.getClassLoader();
+        SymbolTable sym26 = buildFake26SymbolTable(true, true);
+        AtomicBoolean globalOwned = new AtomicBoolean(false);
+        final int[] lastCoords = new int[3];
+        final int[] ownerCalls = new int[1];
+        AtomicBoolean allowSection = new AtomicBoolean(false);
+        AtomicReference<VesselSectionCompileDelegate.SectionMetadata> nextMeta =
+                new AtomicReference<VesselSectionCompileDelegate.SectionMetadata>(
+                        VesselSectionCompileDelegate.SectionMetadata.preserveExisting());
+
+        VesselSectionCompileDelegate del = VesselSectionCompileDelegate.bind(
+                sym26,
+                cl,
+                globalOwned::get,
+                (sx, sy, sz) -> {
+                    ownerCalls[0]++;
+                    lastCoords[0] = sx;
+                    lastCoords[1] = sy;
+                    lastCoords[2] = sz;
+                    return allowSection.get();
+                },
+                (task, section, sx, sy, sz, existing) -> nextMeta.get(),
+                new HostDiagRing());
+        check(del.isBound(), "vsc26 full bound");
+
+        Fake26Dispatcher disp = new Fake26Dispatcher();
+        long node = VesselSectionCompileDelegate.packSectionNode(-3, -4, 7);
+        Fake26RenderSection sec = new Fake26RenderSection(disp, node);
+
+        // Pre-populate compiled mesh with terrain layers, block entities, and custom visibility.
+        Fake26Results prevResults = new Fake26Results();
+        Object chest = "chest-be";
+        Object sign = "sign-be";
+        prevResults.blockEntities.add(chest);
+        prevResults.blockEntities.add(sign);
+        prevResults.renderedLayers.add("solid");
+        Fake26VisibilitySet customVis = new Fake26VisibilitySet("custom-vis");
+        prevResults.visibilitySet = customVis;
+        Fake26CompiledSectionMesh prevMesh = new Fake26CompiledSectionMesh(new Fake26Pov(), prevResults);
+        sec.sectionMesh.set(prevMesh);
+
+        // 1. Global predicate false -> fail open without querying sectionOwnership.
+        Fake26RebuildTask t1 = new Fake26RebuildTask(sec);
+        check(!del.vetoSectionCompile(t1), "vsc26 global false -> pass through");
+        checkEq(0, ownerCalls[0], "vsc26 global false skips section ownership");
+        check(!t1.isCompleted.get(), "vsc26 global false keeps isCompleted false");
+
+        // 2. Global true, section unowned -> fail open and verify negative coords.
+        globalOwned.set(true);
+        check(!del.vetoSectionCompile(t1), "vsc26 unowned section -> pass through");
+        checkEq(1, ownerCalls[0], "vsc26 section ownership invoked");
+        checkEq(-3, lastCoords[0], "vsc26 sx=-3");
+        checkEq(-4, lastCoords[1], "vsc26 sy=-4");
+        checkEq(7, lastCoords[2], "vsc26 sz=7");
+        check(!t1.isCompleted.get(), "vsc26 unowned keeps isCompleted false");
+
+        // 3. Owned section with preserveExisting -> installs metadata-only mesh and releases prev.
+        allowSection.set(true);
+        check(del.vetoSectionCompile(t1), "vsc26 owned rebuild accepted");
+        check(t1.isCompleted.get(), "vsc26 accepted marks isCompleted true");
+        check(!t1.isCancelled.get(), "vsc26 accepted keeps isCancelled false");
+        Fake26SectionMesh installedObj = sec.sectionMesh.get();
+        check(installedObj instanceof Fake26CompiledSectionMesh, "vsc26 installed compiled mesh");
+        Fake26CompiledSectionMesh installed = (Fake26CompiledSectionMesh) installedObj;
+        check(installed != prevMesh, "vsc26 installed is fresh instance");
+        check(!installed.hasRenderableLayers(), "vsc26 installed has 0 terrain layers");
+        checkEq(Arrays.asList(chest, sign), installed.getRenderableBlockEntities(),
+                "vsc26 preserved renderableBlockEntities");
+        check(installed.getRenderableBlockEntities() != prevMesh.getRenderableBlockEntities(),
+                "vsc26 block entities copied into fresh list");
+        check(installed.visibility() == customVis, "vsc26 preserved visibilitySet");
+        checkEq(1, sec.releasedMeshes.size(), "vsc26 released previous mesh once");
+        check(sec.releasedMeshes.get(0) == prevMesh, "vsc26 released exact previous mesh");
+        check(Boolean.TRUE.equals(sec.releasedWithLockHeld.get(0)),
+                "vsc26 release held copyLock");
+        check(!disp.copyLock.isLocked(), "vsc26 copyLock unlocked after accept");
+
+        // 4. Already-completed and already-cancelled tasks fail open without mutating.
+        int callsBefore = sec.setMeshCalls;
+        check(!del.vetoSectionCompile(t1), "vsc26 already completed passes through");
+        Fake26RebuildTask cancelled = new Fake26RebuildTask(sec);
+        cancelled.isCancelled.set(true);
+        check(!del.vetoSectionCompile(cancelled), "vsc26 cancelled passes through");
+        check(!cancelled.isCompleted.get(), "vsc26 cancelled stays incomplete");
+        checkEq(callsBefore, sec.setMeshCalls, "vsc26 no mesh write for completed/cancelled");
+
+        // 5. Explicit metadata replacement (bed + banner + newVis).
+        Object bed = "bed-be";
+        Object banner = "banner-be";
+        Fake26VisibilitySet newVis = new Fake26VisibilitySet("new-vis");
+        nextMeta.set(VesselSectionCompileDelegate.SectionMetadata.of(
+                Arrays.asList(bed, banner), newVis));
+        Fake26RebuildTask t2 = new Fake26RebuildTask(sec);
+        check(del.vetoSectionCompile(t2), "vsc26 explicit metadata accepted");
+        Fake26CompiledSectionMesh m2 = (Fake26CompiledSectionMesh) sec.sectionMesh.get();
+        checkEq(Arrays.asList(bed, banner), m2.getRenderableBlockEntities(),
+                "vsc26 replaced block entities");
+        check(m2.visibility() == newVis, "vsc26 replaced visibilitySet");
+
+        // 6. Empty list clears stale block entities while preserving newVis.
+        nextMeta.set(VesselSectionCompileDelegate.SectionMetadata.of(
+                Collections.emptyList(), null));
+        Fake26RebuildTask t3 = new Fake26RebuildTask(sec);
+        check(del.vetoSectionCompile(t3), "vsc26 empty be list accepted");
+        Fake26CompiledSectionMesh m3 = (Fake26CompiledSectionMesh) sec.sectionMesh.get();
+        checkEq(0, m3.getRenderableBlockEntities().size(), "vsc26 cleared block entities");
+        check(m3.visibility() == newVis, "vsc26 preserved visibilitySet when null");
+
+        // 7. Provider returning null declines veto without incrementing error counter.
+        nextMeta.set(null);
+        Fake26RebuildTask t4 = new Fake26RebuildTask(sec);
+        check(!del.vetoSectionCompile(t4), "vsc26 null metadata declines veto");
+        check(!t4.isCompleted.get(), "vsc26 declined task stays incomplete");
+        checkEq(0L, del.errorPassThroughCount(), "vsc26 null metadata is not an error");
+
+        // 8. UNCOMPILED section at Long.MIN_VALUE node (-2097152, 0, 0) gets open VisibilitySet.
+        long minNode = VesselSectionCompileDelegate.packSectionNode(-2097152, 0, 0);
+        checkEq(Long.MIN_VALUE, minNode, "vsc26 packSectionNode matches Long.MIN_VALUE");
+        Fake26RenderSection uncompSec = new Fake26RenderSection(disp, minNode);
+        nextMeta.set(VesselSectionCompileDelegate.SectionMetadata.preserveExisting());
+        Fake26RebuildTask t5 = new Fake26RebuildTask(uncompSec);
+        check(del.vetoSectionCompile(t5), "vsc26 Long.MIN_VALUE section accepted");
+        checkEq(-2097152, lastCoords[0], "vsc26 min sx=-2097152");
+        checkEq(0, lastCoords[1], "vsc26 min sy=0");
+        checkEq(0, lastCoords[2], "vsc26 min sz=0");
+        Fake26CompiledSectionMesh m5 = (Fake26CompiledSectionMesh) uncompSec.sectionMesh.get();
+        check(m5.visibility().allVisible, "vsc26 UNCOMPILED gets open VisibilitySet");
+        checkEq(0, m5.getRenderableBlockEntities().size(), "vsc26 UNCOMPILED has 0 block entities");
+    }
+
+    private static void testSectionCompileDelegate121ObfuscatedCompiledSection() {
+        ClassLoader cl = VesselChunkRenderDriverTest.class.getClassLoader();
+        SymbolTable sym21 = buildFake21SymbolTable(true);
+        final int[] coords = new int[3];
+        AtomicReference<VesselSectionCompileDelegate.SectionMetadata> metaRef =
+                new AtomicReference<VesselSectionCompileDelegate.SectionMetadata>(
+                        VesselSectionCompileDelegate.SectionMetadata.preserveExisting());
+        VesselSectionCompileDelegate del = VesselSectionCompileDelegate.bind(
+                sym21,
+                cl,
+                null,
+                (sx, sy, sz) -> {
+                    coords[0] = sx;
+                    coords[1] = sy;
+                    coords[2] = sz;
+                    return true;
+                },
+                (task, section, sx, sy, sz, existing) -> metaRef.get(),
+                new HostDiagRing());
+        check(del.isBound(), "vsc21 bound");
+        checkEq(VesselSectionCompileDelegate.Layout.COMPILED_SECTION, del.layout(), "vsc21 layout");
+
+        Fake21RenderSection sec = new Fake21RenderSection(-2, -1, 3);
+        Fake21Compiled prev = new Fake21Compiled();
+        prev.hb.add("solid");
+        prev.be.add("chest-21");
+        prev.be.add("sign-21");
+        Fake21Vis customVis = new Fake21Vis("vis-21");
+        prev.vs = customVis;
+        sec.c.set(prev);
+
+        Fake21RebuildTask task = new Fake21RebuildTask(sec, new Object());
+        check(del.vetoSectionCompile(task), "vsc21 rebuild accepted");
+        checkEq(-2, coords[0], "vsc21 sx=-2");
+        checkEq(-1, coords[1], "vsc21 sy=-1");
+        checkEq(3, coords[2], "vsc21 sz=3");
+        Fake21Compiled next = sec.c.get();
+        check(next != prev, "vsc21 installed fresh CompiledSection");
+        checkEq(0, next.hb.size(), "vsc21 installed has 0 terrain layers");
+        checkEq(Arrays.asList("chest-21", "sign-21"), next.be, "vsc21 preserved block entities");
+        check(next.vs == customVis, "vsc21 preserved visibilitySet");
+        check(task.r == null, "vsc21 cleared RebuildTask.region after install");
+
+        // EMPTY anonymous subclass gets fresh open VisibilitySet, plus global block entities updated.
+        sec.c.set(Fake21Compiled.E);
+        metaRef.set(VesselSectionCompileDelegate.SectionMetadata.of(
+                null, null, Collections.singletonList("beacon-21")));
+        Fake21RebuildTask taskEmpty = new Fake21RebuildTask(sec, new Object());
+        check(del.vetoSectionCompile(taskEmpty), "vsc21 EMPTY rebuild accepted");
+        Fake21Compiled fromEmpty = sec.c.get();
+        check(fromEmpty.vs.allVisible, "vsc21 EMPTY gets fresh open VisibilitySet");
+        checkEq(Collections.singletonList("beacon-21"), sec.globalBe,
+                "vsc21 updated globalBlockEntities");
+
+        // Resort passes through.
+        check(!del.vetoSectionCompile(new Fake21ResortTask()), "vsc21 resort passes through");
+        checkEq(1L, del.resortPassThroughCount(), "vsc21 resort count=1");
+
+        // setCompiled throw rolls back via CAS and keeps region intact.
+        Fake21Compiled beforeThrow = sec.c.get();
+        Object retainedRegion = new Object();
+        Fake21RebuildTask taskThrow = new Fake21RebuildTask(sec, retainedRegion);
+        sec.mutateBeforeThrow = true;
+        sec.throwOnSet = true;
+        metaRef.set(VesselSectionCompileDelegate.SectionMetadata.preserveExisting());
+        check(!del.vetoSectionCompile(taskThrow), "vsc21 setCompiled throw fails open");
+        check(sec.c.get() == beforeThrow, "vsc21 setCompiled throw rolled back compiled ref");
+        check(taskThrow.r == retainedRegion, "vsc21 setCompiled throw keeps region intact");
+        checkEq(1L, del.errorPassThroughCount(), "vsc21 error count=1");
+    }
+
+    private static void testSectionCompileDelegateExceptionsCustomHandlerCloseAndCounters() {
+        ClassLoader cl = VesselChunkRenderDriverTest.class.getClassLoader();
+        HostDiagRing diag = new HostDiagRing();
+        SymbolTable sym26 = buildFake26SymbolTable(true, true);
+        AtomicBoolean failCollect = new AtomicBoolean(false);
+        AtomicReference<Object> badVis = new AtomicReference<Object>(null);
+
+        VesselSectionCompileDelegate del = VesselSectionCompileDelegate.bind(
+                sym26,
+                cl,
+                () -> true,
+                (sx, sy, sz) -> true,
+                (task, section, sx, sy, sz, existing) -> {
+                    if (failCollect.get()) {
+                        throw new RuntimeException("boom-collect");
+                    }
+                    if (badVis.get() != null) {
+                        return VesselSectionCompileDelegate.SectionMetadata.of(null, badVis.get());
+                    }
+                    return VesselSectionCompileDelegate.SectionMetadata.preserveExisting();
+                },
+                diag);
+
+        Fake26Dispatcher disp = new Fake26Dispatcher();
+        Fake26RenderSection sec = new Fake26RenderSection(disp, 0L);
+        Fake26SectionMesh initial = sec.sectionMesh.get();
+
+        // 1. Metadata provider throws.
+        failCollect.set(true);
+        Fake26RebuildTask tCollect = new Fake26RebuildTask(sec);
+        check(!del.vetoSectionCompile(tCollect), "vsc err collect fails open");
+        check(!tCollect.isCompleted.get(), "vsc err collect leaves isCompleted false");
+        check(sec.sectionMesh.get() == initial, "vsc err collect leaves mesh untouched");
+        failCollect.set(false);
+
+        // 2. Incompatible visibilitySet type.
+        badVis.set(new Object());
+        Fake26RebuildTask tBadVis = new Fake26RebuildTask(sec);
+        check(!del.vetoSectionCompile(tBadVis), "vsc err badVis fails open");
+        check(!tBadVis.isCompleted.get(), "vsc err badVis leaves isCompleted false");
+        badVis.set(null);
+
+        // 3. setSectionMesh throws before swap.
+        sec.throwBeforeSwap = true;
+        Fake26RebuildTask tBefore = new Fake26RebuildTask(sec);
+        check(!del.vetoSectionCompile(tBefore), "vsc err beforeSwap fails open");
+        check(!tBefore.isCompleted.get(), "vsc err beforeSwap leaves isCompleted false");
+        check(sec.sectionMesh.get() == initial, "vsc err beforeSwap leaves mesh untouched");
+        sec.throwBeforeSwap = false;
+
+        // 4. setSectionMesh throws after swap -> rolled back via CAS, prev not released.
+        sec.throwAfterSwap = true;
+        Fake26RebuildTask tAfter = new Fake26RebuildTask(sec);
+        check(!del.vetoSectionCompile(tAfter), "vsc err afterSwap fails open");
+        check(!tAfter.isCompleted.get(), "vsc err afterSwap leaves isCompleted false");
+        check(sec.sectionMesh.get() == initial, "vsc err afterSwap rolled back mesh");
+        checkEq(0, sec.releasedMeshes.size(), "vsc err afterSwap did not release prev");
+        sec.throwAfterSwap = false;
+
+        // 5. releaseSectionMesh throws -> copyLock unlocked, isCompleted false.
+        sec.throwOnRelease = true;
+        Fake26RebuildTask tRel = new Fake26RebuildTask(sec);
+        check(!del.vetoSectionCompile(tRel), "vsc err release fails open");
+        check(!tRel.isCompleted.get(), "vsc err release leaves isCompleted false");
+        check(!disp.copyLock.isLocked(), "vsc err release unlocked copyLock");
+        sec.throwOnRelease = false;
+
+        checkEq(0L, del.acceptedCount(), "vsc err accepted=0");
+        checkEq(5L, del.passedThroughCount(), "vsc err passed=5");
+        checkEq(5L, del.errorPassThroughCount(), "vsc err error=5");
+        checkEq(0L, del.resortPassThroughCount(), "vsc err resort=0");
+        check(del.lastError() != null, "vsc err lastError recorded");
+
+        // 6. Custom completion handler (works even without mesh class mappings).
+        SymbolTable taskOnly26 = buildFake26SymbolTable(false, true);
+        List<Object> handled = new ArrayList<Object>();
+        AtomicBoolean failHandler = new AtomicBoolean(false);
+        Consumer<Object> handler = t -> {
+            if (failHandler.get()) {
+                throw new IllegalStateException("boom-handler");
+            }
+            handled.add(t);
+        };
+        BooleanSupplier alwaysOwned = () -> true;
+        VesselSectionCompileDelegate custom = VesselSectionCompileDelegate.bindWithCompletionHandler(
+                taskOnly26, cl, alwaysOwned, null, handler, diag);
+        check(custom.isBound(), "vsc custom handler bound");
+
+        failHandler.set(true);
+        Fake26RebuildTask tFailH = new Fake26RebuildTask(sec);
+        check(!custom.vetoSectionCompile(tFailH), "vsc custom throw fails open");
+        check(!tFailH.isCompleted.get(), "vsc custom throw leaves isCompleted false");
+        checkEq(1L, custom.errorPassThroughCount(), "vsc custom error=1");
+
+        failHandler.set(false);
+        Fake26RebuildTask tOkH = new Fake26RebuildTask(sec);
+        check(custom.vetoSectionCompile(tOkH), "vsc custom ok accepted");
+        check(tOkH.isCompleted.get(), "vsc custom ok sets isCompleted true");
+        checkEq(1, handled.size(), "vsc custom handler invoked once");
+        check(handled.get(0) == tOkH, "vsc custom handler received exact task");
+        checkEq(1L, custom.acceptedCount(), "vsc custom accepted=1");
+        checkEq(1L, custom.passedThroughCount(), "vsc custom passed=1");
+
+        // 7. VesselRuntime integration and close/resetForTest lifecycle.
+        VesselRuntime.HotLoopGateAdapter prevAdapter = VesselRuntime.hotLoopGate;
+        VesselRuntime.setHotLoopGateAdapter(custom);
+        try {
+            Fake26RebuildTask tRt = new Fake26RebuildTask(sec);
+            check(VesselRuntime.vetoSectionCompile(tRt), "vsc runtime accepts owned rebuild");
+            check(tRt.isCompleted.get(), "vsc runtime marks isCompleted true");
+            check(!VesselRuntime.vetoSectionCompile(new Fake26ResortTask(sec)),
+                    "vsc runtime passes through resort");
+        } finally {
+            VesselRuntime.setHotLoopGateAdapter(prevAdapter);
+        }
+
+        custom.close();
+        check(custom.isClosed(), "vsc closed flag set");
+        Fake26RebuildTask tClosed = new Fake26RebuildTask(sec);
+        check(!custom.vetoSectionCompile(tClosed), "vsc closed fails open");
+        check(!tClosed.isCompleted.get(), "vsc closed leaves isCompleted false");
+        checkEq(5L, custom.acceptedCount() + custom.passedThroughCount(),
+                "vsc custom accepted+passed equals total calls");
+        checkEq(2L, custom.acceptedCount(), "vsc custom accepted=2 before reset");
+        checkEq(3L, custom.passedThroughCount(), "vsc custom passed=3 before reset");
+        checkEq(1L, custom.resortPassThroughCount(), "vsc custom resort=1 before reset");
+        checkEq(1L, custom.errorPassThroughCount(), "vsc custom error=1 before reset");
+
+        custom.resetForTest();
+        check(!custom.isClosed(), "vsc reset clears closed flag");
+        check(custom.lastError() == null, "vsc reset clears lastError");
+        checkEq(0L, custom.acceptedCount(), "vsc reset accepted=0");
+        checkEq(0L, custom.passedThroughCount(), "vsc reset passed=0");
+        checkEq(0L, custom.resortPassThroughCount(), "vsc reset resort=0");
+        checkEq(0L, custom.errorPassThroughCount(), "vsc reset error=0");
+        Fake26RebuildTask tAfterReset = new Fake26RebuildTask(sec);
+        check(custom.vetoSectionCompile(tAfterReset), "vsc accepts again after reset");
+        check(tAfterReset.isCompleted.get(), "vsc marks isCompleted after reset");
+    }
+
 
     private static void testFastExitBypassWhenDisabledNullOrEmpty() {
         FakeTerrainGl gl = new FakeTerrainGl(true, true);
