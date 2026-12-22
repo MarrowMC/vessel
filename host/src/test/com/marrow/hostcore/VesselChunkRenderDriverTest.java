@@ -2370,7 +2370,8 @@ public final class VesselChunkRenderDriverTest {
         assertAttr(vao, 2, false, 2, VesselChunkRenderDriver.GL_UNSIGNED_SHORT, true, 20, 12L);
         assertAttr(vao, 3, false, 2, VesselChunkRenderDriver.GL_UNSIGNED_BYTE, true, 20, 16L);
         assertAttr(vao, 4, true, 2, VesselChunkRenderDriver.GL_UNSIGNED_BYTE, false, 20, 18L);
-        assertAttr(vao, 5, false, 1, VesselChunkRenderDriver.GL_UNSIGNED_SHORT, false, 20, 6L);
+        FakeAttr loc5 = vao.attrs.get(Integer.valueOf(ShaderGbufferBridge.ATTR_LOC_MC_ENTITY));
+        check(loc5 == null || !loc5.enabled, "attr 5 disabled until separate sidecar VBO attached");
 
         // Second region shares the exact same EBO handle.
         check(driver.uploadSection(0, 8, 0, 0, 1L, buf, first, count, VesselChunkRenderDriver.CAVE_VIS_ALL),
@@ -3034,6 +3035,12 @@ public final class VesselChunkRenderDriverTest {
                 new int[] { 6 }, VesselChunkRenderDriver.GL_UNSIGNED_SHORT,
                 new int[] { 0 }, new int[] { 4 }, 1);
         checkEq(1, StubGlStatic.mdebvCalls, "gl3 multiDrawElementsBaseVertex invoked via PointerBuffer");
+        gl3.disableVertexAttribArray(5);
+        gl3.vertexAttrib4f(5, 32000.0f, 0.0f, 0.0f, 0.0f);
+        checkEq(1, StubGlStatic.disableAttrCalls, "gl3 disableVertexAttribArray invoked");
+        checkEq(1, StubGlStatic.attrib4fCalls, "gl3 vertexAttrib4f invoked");
+        check(StubGlStatic.lastAttrib4fX == 32000.0f && StubGlStatic.lastAttrib4fW == 0.0f,
+                "gl3 vertexAttrib4f forwarded (32000,0,0,0)");
         gl3.deleteProgram(prog3);
 
         // Failed shader compile cleans up shader handles and returns 0.
@@ -3061,6 +3068,10 @@ public final class VesselChunkRenderDriverTest {
                 new int[] { 6, 12 }, VesselChunkRenderDriver.GL_UNSIGNED_SHORT,
                 new int[] { 0, 0 }, new int[] { 0, 4 }, 2);
         checkEq(2, StubGlStatic.debvCalls, "gl2 multiDrawElementsBaseVertex loops drawElementsBaseVertex");
+        gl2.disableVertexAttribArray(5);
+        gl2.vertexAttrib4f(5, 0.0f, 0.0f, 0.0f, 0.0f);
+        checkEq(1, StubGlStatic.disableAttrCalls, "gl2 disableVertexAttribArray invoked");
+        checkEq(1, StubGlStatic.attrib4fCalls, "gl2 vertexAttrib4f invoked");
         gl2.deleteProgram(prog2);
         checkEq(0, StubGlStatic.liveShaders, "gl2 shaders cleaned up");
         checkEq(0, StubGlStatic.livePrograms, "gl2 programs cleaned up");
@@ -4456,47 +4467,175 @@ public final class VesselChunkRenderDriverTest {
     }
 
     private static void testTerrainVaoLoc5AfterGrowCompactAndDefaultZero() {
-        FakeTerrainGl gl = new FakeTerrainGl(true, true);
-        VesselChunkRenderDriver driver = new VesselChunkRenderDriver(gl);
+        final FakeTerrainGl gl = new FakeTerrainGl(true, true);
+        final VesselChunkRenderDriver driver = new VesselChunkRenderDriver(gl);
         driver.setInitialRegionVertices(64);
+        checkEq(0, driver.defaultWaterEntityId(), "defaultWaterEntityId initially 0");
+        driver.setDefaultWaterEntityId(-5);
+        checkEq(0, driver.defaultWaterEntityId(), "defaultWaterEntityId clamps negative to 0");
+        driver.setDefaultWaterEntityId(70000);
+        checkEq(65535, driver.defaultWaterEntityId(), "defaultWaterEntityId clamps > 65535");
+        driver.setDefaultWaterEntityId(0);
 
         int[] first = new int[VesselChunkRenderDriver.BUCKET_COUNT];
         int[] count = new int[VesselChunkRenderDriver.BUCKET_COUNT];
         count[0] = 4;
-        ByteBuffer defaultBuf = makePackedVertices(4, (byte) 0x05, 0);
-        check(driver.uploadSection(0, 0, 0, 0, 1L, defaultBuf, first, count, VesselChunkRenderDriver.CAVE_VIS_ALL),
-                "loc5 initial default upload");
+        // Upload section in slot 7: byte offset 6 holds chunk_id = 7, never aliased as mc_Entity.
+        int slot7 = VesselChunkRenderDriver.sectionSlot(7, 0, 0);
+        checkEq(7, slot7, "section (7,0,0) maps to slot 7");
+        ByteBuffer slot7Buf = makePackedVertices(4, (byte) 0x05, slot7);
+        check(driver.uploadSection(0, 7, 0, 0, 1L, slot7Buf, first, count, VesselChunkRenderDriver.CAVE_VIS_ALL),
+                "loc5 initial slot-7 upload");
 
-        GpuRegion region = driver.region(0, 0, 0, 0);
+        final GpuRegion region = driver.region(0, 0, 0, 0);
         int initialVbo = region.vboId();
+        checkEq(0, region.entitySidecarVboId(), "no sidecar VBO attached initially");
         FakeVao vao = gl.vaos.get(Integer.valueOf(region.vaoId()));
-        assertAttr(vao, 5, false, 1, VesselChunkRenderDriver.GL_UNSIGNED_SHORT, false, 20, 6L);
-        checkEq(initialVbo, vao.attrs.get(Integer.valueOf(5)).boundBuffer, "loc5 points to initial region VBO");
+        assertAttr(vao, 0, true, 4, VesselChunkRenderDriver.GL_UNSIGNED_SHORT, false, 20, 0L);
+        FakeAttr loc5 = vao.attrs.get(Integer.valueOf(ShaderGbufferBridge.ATTR_LOC_MC_ENTITY));
+        check(loc5 == null || !loc5.enabled, "loc5 stays disabled without sidecar VBO");
+        check(loc5 == null || loc5.boundBuffer != initialVbo, "loc5 never points at main 20B VBO");
 
-        // Unmapped default pos_pad at byte offset 6 must decode to 0 (0.0f).
+        // Byte offset 6 remains strictly chunk_id (7) for a_PosChunkId.w.
         byte[] rawInitial = gl.buffers.get(Integer.valueOf(initialVbo));
         ByteBuffer viewInitial = ByteBuffer.wrap(rawInitial).order(ByteOrder.LITTLE_ENDIAN);
         for (int v = 0; v < 4; v++) {
-            checkEq(0, viewInitial.getShort(v * 20 + 6) & 0xFFFF, "loc5 default vertex " + v + " is 0");
+            checkEq(7, viewInitial.getShort(v * 20 + 6) & 0xFFFF, "offset 6 stays chunk_id 7 on vertex " + v);
         }
 
-        // Upload high u16 mc_Entity values (32000 water, 40000/65535 > 32767) at offset 6 with 20 B stride.
-        ByteBuffer entityBuf = makePackedVertices(4, (byte) 0x06, 0);
-        entityBuf.putShort(0 * 20 + 6, (short) 32000);
-        entityBuf.putShort(1 * 20 + 6, (short) 40000);
-        entityBuf.putShort(2 * 20 + 6, (short) 65535);
-        entityBuf.putShort(3 * 20 + 6, (short) 0);
-        check(driver.uploadSection(0, 1, 0, 0, 1L, entityBuf, first, count, VesselChunkRenderDriver.CAVE_VIS_ALL),
-                "loc5 entity upload");
-        byte[] rawAfter = gl.buffers.get(Integer.valueOf(region.vboId()));
-        ByteBuffer viewAfter = ByteBuffer.wrap(rawAfter).order(ByteOrder.LITTLE_ENDIAN);
-        int baseOff = 4 * 20;
-        checkEq(32000, viewAfter.getShort(baseOff + 6) & 0xFFFF, "loc5 water id 32000");
-        checkEq(40000, viewAfter.getShort(baseOff + 20 + 6) & 0xFFFF, "loc5 unsigned id 40000");
-        checkEq(65535, viewAfter.getShort(baseOff + 40 + 6) & 0xFFFF, "loc5 unsigned id 65535");
-        checkEq(0, viewAfter.getShort(baseOff + 60 + 6) & 0xFFFF, "loc5 unmapped id 0");
+        // Drawing without a sidecar sets generic loc 5 to (0,0,0,0), overwriting any stale value.
+        gl.genericAttrib5 = new float[] { 9999.0f, 1.0f, 2.0f, 3.0f };
+        gl.genericAttrib5Calls = 0;
+        float[] id = identity4x4();
+        float[] openPlanes = new float[24];
+        for (int i = 0; i < 6; i++) {
+            openPlanes[i * 4 + 3] = 1000.0f;
+        }
+        check(driver.renderPass(0, VesselChunkRenderDriver.PASS_SOLID, 0.0d, 0.0d, 0.0d, id, id, openPlanes),
+                "solid renderPass without sidecar succeeds");
+        checkEq(1, gl.genericAttrib5Calls, "solid renderPass wrote generic loc 5 once");
+        check(gl.genericAttrib5AtLastDraw[0] == 0.0f && gl.genericAttrib5AtLastDraw[1] == 0.0f
+                && gl.genericAttrib5AtLastDraw[2] == 0.0f && gl.genericAttrib5AtLastDraw[3] == 0.0f,
+                "solid renderPass draws with generic loc 5 = (0,0,0,0)");
+        check(gl.genericAttrib5[0] == 0.0f && gl.genericAttrib5[3] == 0.0f,
+                "generic loc 5 stays (0,0,0,0) after solid pass");
 
-        // Force region VBO growth/reallocation and verify loc 5 is rebound to the new VBO handle.
+        // Translucent pass applies configured defaultWaterEntityId during draw and resets to (0,0,0,0).
+        int[] waterCount = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        waterCount[VesselChunkRenderDriver.bucketIndex(
+                VesselChunkRenderDriver.PASS_TRANSLUCENT, VesselChunkRenderDriver.FACE_UP)] = 4;
+        ByteBuffer waterBuf = makePackedVertices(4, (byte) 0x09, VesselChunkRenderDriver.sectionSlot(1, 0, 0));
+        check(driver.uploadSection(0, 1, 0, 0, 1L, waterBuf, first, waterCount, VesselChunkRenderDriver.CAVE_VIS_ALL),
+                "upload translucent section");
+        driver.setDefaultWaterEntityId(32000);
+        gl.genericAttrib5Calls = 0;
+        check(driver.renderPass(0, VesselChunkRenderDriver.PASS_TRANSLUCENT, 16.0d, 32.0d, 16.0d, id, id, openPlanes),
+                "translucent renderPass with defaultWaterEntityId succeeds");
+        check(gl.genericAttrib5AtLastDraw[0] == 32000.0f && gl.genericAttrib5AtLastDraw[1] == 0.0f
+                && gl.genericAttrib5AtLastDraw[2] == 0.0f && gl.genericAttrib5AtLastDraw[3] == 0.0f,
+                "translucent renderPass draws with generic loc 5 = (32000,0,0,0)");
+        check(gl.genericAttrib5[0] == 0.0f && gl.genericAttrib5[1] == 0.0f
+                && gl.genericAttrib5[2] == 0.0f && gl.genericAttrib5[3] == 0.0f,
+                "generic loc 5 reset to (0,0,0,0) after translucent pass");
+        // Solid pass still receives (0,0,0,0) even when defaultWaterEntityId is non-zero.
+        check(driver.renderPass(0, VesselChunkRenderDriver.PASS_SOLID, 0.0d, 0.0d, 0.0d, id, id, openPlanes),
+                "solid renderPass ignores defaultWaterEntityId");
+        check(gl.genericAttrib5AtLastDraw[0] == 0.0f, "solid pass still sees (0,0,0,0)");
+
+        // Validation for attachEntitySidecarVbo / detachEntitySidecarVbo.
+        expectThrows(IllegalArgumentException.class, "attach sidecarVboId=0 rejected", new Runnable() {
+            @Override public void run() {
+                driver.attachEntitySidecarVbo(0, 0, 0, 0, 0);
+            }
+        });
+        expectThrows(IllegalArgumentException.class, "attach sidecarVboId=-1 rejected", new Runnable() {
+            @Override public void run() {
+                driver.attachEntitySidecarVbo(0, 0, 0, 0, -1);
+            }
+        });
+        expectThrows(IllegalArgumentException.class, "attach region main VBO as sidecar rejected", new Runnable() {
+            @Override public void run() {
+                driver.attachEntitySidecarVbo(0, 0, 0, 0, region.vboId());
+            }
+        });
+        final FakeTerrainGl otherGl = new FakeTerrainGl(true, true);
+        expectThrows(IllegalStateException.class, "attach on wrong TerrainGl rejected", new Runnable() {
+            @Override public void run() {
+                driver.attachEntitySidecarVbo(otherGl, 0, 0, 0, 0, 999);
+            }
+        });
+        checkEq(0, otherGl.totalCalls, "rejected attach made 0 GL calls on otherGl");
+        check(!driver.attachEntitySidecarVbo(null, 0, 0, 0, 0, 999), "attach null gl returns false");
+        check(!driver.attachEntitySidecarVbo(99, 0, 0, 0, 999), "attach missing dim returns false");
+        check(!driver.attachEntitySidecarVbo(0, 9, 0, 0, 999), "attach missing region returns false");
+        check(!driver.detachEntitySidecarVbo(0, 0, 0, 0), "detach when none attached returns false");
+        check(!driver.detachEntitySidecarVbo(null, 0, 0, 0, 0), "detach null gl returns false");
+        expectThrows(IllegalStateException.class, "detach on wrong TerrainGl rejected", new Runnable() {
+            @Override public void run() {
+                driver.detachEntitySidecarVbo(otherGl, 0, 0, 0, 0);
+            }
+        });
+        checkEq(0, otherGl.totalCalls, "rejected detach made 0 GL calls on otherGl");
+
+        // Allocate a separate caller-owned u16 sidecar VBO with high unsigned IDs (32000, 40000, 65535, 0).
+        int sidecar1 = gl.genBuffers();
+        ByteBuffer scBytes = ByteBuffer.allocateDirect(8).order(ByteOrder.nativeOrder());
+        scBytes.putShort((short) 32000);
+        scBytes.putShort((short) 40000);
+        scBytes.putShort((short) 65535);
+        scBytes.putShort((short) 0);
+        scBytes.flip();
+        gl.bindBuffer(VesselChunkRenderDriver.GL_ARRAY_BUFFER, sidecar1);
+        gl.bufferData(VesselChunkRenderDriver.GL_ARRAY_BUFFER, scBytes, 0x88E4);
+        int sidecar2 = gl.genBuffers();
+
+        FakeVao callerVao = new FakeVao();
+        callerVao.boundEbo = 555;
+        gl.vaos.put(Integer.valueOf(500), callerVao);
+        gl.boundVao = 500;
+        gl.boundElementArrayBuffer = 555;
+        gl.boundArrayBuffer = 501;
+
+        check(driver.attachEntitySidecarVbo(0, 0, 0, 0, sidecar1), "attach sidecar1 succeeds");
+        checkEq(sidecar1, region.entitySidecarVboId(), "region tracks sidecar1");
+        checkEq(500, gl.boundVao, "attach restored caller VAO");
+        checkEq(501, gl.boundArrayBuffer, "attach restored caller ARRAY_BUFFER");
+        checkEq(555, gl.boundElementArrayBuffer, "attach restored caller EBO");
+        assertAttr(vao, 5, false, 1, VesselChunkRenderDriver.GL_UNSIGNED_SHORT, false, 2, 0L);
+        checkEq(sidecar1, vao.attrs.get(Integer.valueOf(5)).boundBuffer, "loc5 points to sidecar1");
+        // Verify sidecar data and untouched main VBO chunk_id at byte 6.
+        byte[] scRaw = gl.buffers.get(Integer.valueOf(sidecar1));
+        ByteBuffer scView = ByteBuffer.wrap(scRaw).order(ByteOrder.nativeOrder());
+        checkEq(32000, scView.getShort(0) & 0xFFFF, "sidecar1 elem 0 = 32000");
+        checkEq(40000, scView.getShort(2) & 0xFFFF, "sidecar1 elem 1 = 40000");
+        checkEq(65535, scView.getShort(4) & 0xFFFF, "sidecar1 elem 2 = 65535");
+        checkEq(0, scView.getShort(6) & 0xFFFF, "sidecar1 elem 3 = 0");
+        ByteBuffer mainCheck = ByteBuffer.wrap(gl.buffers.get(Integer.valueOf(region.vboId())))
+                .order(ByteOrder.LITTLE_ENDIAN);
+        checkEq(7, mainCheck.getShort(6) & 0xFFFF, "main VBO offset 6 still holds chunk_id 7");
+
+        // Drawing when sidecar is attached skips generic vertexAttrib4f(5, ...).
+        gl.genericAttrib5Calls = 0;
+        check(driver.renderPass(0, VesselChunkRenderDriver.PASS_TRANSLUCENT, 16.0d, 32.0d, 16.0d, id, id, openPlanes),
+                "translucent renderPass with sidecar succeeds");
+        checkEq(0, gl.genericAttrib5Calls, "renderPass skips generic loc 5 write when sidecar attached");
+
+        // Re-attaching swaps to sidecar2; detach disables loc 5 without deleting caller-owned VBOs.
+        check(driver.attachEntitySidecarVbo(0, 0, 0, 0, sidecar2), "re-attach sidecar2 succeeds");
+        checkEq(sidecar2, region.entitySidecarVboId(), "region tracks sidecar2");
+        checkEq(sidecar2, vao.attrs.get(Integer.valueOf(5)).boundBuffer, "loc5 points to sidecar2");
+        check(driver.detachEntitySidecarVbo(0, 0, 0, 0), "detach sidecar2 succeeds");
+        checkEq(0, region.entitySidecarVboId(), "region sidecar cleared after detach");
+        check(!vao.attrs.get(Integer.valueOf(5)).enabled, "loc5 disabled after detach");
+        checkEq(500, gl.boundVao, "detach restored caller VAO");
+        checkEq(501, gl.boundArrayBuffer, "detach restored caller ARRAY_BUFFER");
+        check(gl.buffers.containsKey(Integer.valueOf(sidecar1)), "sidecar1 not deleted by driver");
+        check(gl.buffers.containsKey(Integer.valueOf(sidecar2)), "sidecar2 not deleted by driver");
+        check(!driver.detachEntitySidecarVbo(0, 0, 0, 0), "second detach returns false");
+
+        // Growing the region while sidecar1 is attached clears the attachment and disables loc 5
+        // without deleting sidecar1 so shifted/grown slices never read stale sidecar IDs.
+        check(driver.attachEntitySidecarVbo(0, 0, 0, 0, sidecar1), "attach sidecar1 before grow");
         int growVerts = region.capacityVertices() + 4;
         int[] growCount = new int[VesselChunkRenderDriver.BUCKET_COUNT];
         growCount[0] = growVerts;
@@ -4505,25 +4644,32 @@ public final class VesselChunkRenderDriverTest {
                 "loc5 grow upload");
         int grownVbo = region.vboId();
         check(grownVbo != initialVbo, "loc5 region VBO grew to new handle");
-        assertAttr(vao, 5, false, 1, VesselChunkRenderDriver.GL_UNSIGNED_SHORT, false, 20, 6L);
-        checkEq(grownVbo, vao.attrs.get(Integer.valueOf(5)).boundBuffer, "loc5 rebound to grown region VBO");
+        checkEq(0, region.entitySidecarVboId(), "grow clears sidecar attachment");
+        check(!vao.attrs.get(Integer.valueOf(5)).enabled, "loc5 disabled after grow");
+        check(gl.buffers.containsKey(Integer.valueOf(sidecar1)), "grow does not delete caller-owned sidecar1");
 
-        // Verify explicit compaction also rebinds loc 5 to the compacted VBO handle.
+        // Re-attach before explicit compaction, verify compaction also clears attachment cleanly.
+        check(driver.attachEntitySidecarVbo(0, 0, 0, 0, sidecar2), "re-attach sidecar2 before compact");
         driver.setAutoCompact(false);
-        check(driver.removeSection(0, 0, 0, 0), "loc5 remove section 0");
+        check(driver.removeSection(0, 7, 0, 0), "loc5 remove section 7");
         check(driver.removeSection(0, 1, 0, 0), "loc5 remove section 1");
         int preCompactVbo = region.vboId();
         check(driver.compactRegion(0, 0, 0, 0, 0.0f), "loc5 explicit compaction succeeds");
         int postCompactVbo = region.vboId();
         check(postCompactVbo != preCompactVbo, "loc5 compaction swapped VBO");
-        assertAttr(vao, 5, false, 1, VesselChunkRenderDriver.GL_UNSIGNED_SHORT, false, 20, 6L);
-        checkEq(postCompactVbo, vao.attrs.get(Integer.valueOf(5)).boundBuffer,
-                "loc5 rebound to compacted VBO");
+        checkEq(0, region.entitySidecarVboId(), "compaction clears sidecar attachment");
+        check(!vao.attrs.get(Integer.valueOf(5)).enabled, "loc5 disabled after compaction");
+        check(gl.buffers.containsKey(Integer.valueOf(sidecar2)), "compaction does not delete caller-owned sidecar2");
 
+        // Re-attach after compaction, then destroy: caller-owned sidecar stays intact for caller cleanup.
+        check(driver.attachEntitySidecarVbo(0, 0, 0, 0, sidecar2), "re-attach sidecar2 after compact");
         driver.destroy(gl);
+        check(gl.buffers.containsKey(Integer.valueOf(sidecar2)), "destroy does not delete caller-owned sidecar2");
+        gl.deleteBuffers(sidecar1);
+        gl.deleteBuffers(sidecar2);
+        gl.vaos.remove(Integer.valueOf(500));
         assertZeroGlLeaks(gl, "testTerrainVaoLoc5AfterGrowCompactAndDefaultZero");
     }
-
     private static void testVanillaChunkEntityAttrib21LifecycleRebindAndZeroLeaks() {
         FakeSidecarGl gl = new FakeSidecarGl();
         gl.createVao(10);
@@ -4601,14 +4747,57 @@ public final class VesselChunkRenderDriverTest {
         check(!mgr.release(10), "second release returns false");
         checkEq(0, gl.buffers.size(), "0 leaked buffers after release");
 
-        // releaseAll() frees everything while keeping manager open.
+        // releaseAll() disables loc 5 and deletes while each live VAO is bound, skips destroyed VAOs, and restores caller VAO.
         gl.createVao(10);
+        gl.createVao(12);
+        gl.boundVao = 77;
         check(mgr.upload(10, new short[] { 1 }), "upload 10 before releaseAll");
         check(mgr.upload(11, new short[] { 2 }), "upload 11 before releaseAll");
-        checkEq(2, mgr.releaseAll(), "releaseAll freed 2 VBOs");
+        check(mgr.upload(12, new short[] { 3 }), "upload 12 before releaseAll");
+        int relVbo10 = mgr.bufferIdForVao(10);
+        int relVbo11 = mgr.bufferIdForVao(11);
+        int relVbo12 = mgr.bufferIdForVao(12);
+        gl.deleteVao(12);
+        gl.boundVaoHistory.clear();
+        gl.retainedByUnboundVao.clear();
+        checkEq(3, mgr.releaseAll(), "releaseAll freed 3 VBOs");
         checkEq(0, mgr.trackedCount(), "trackedCount=0 after releaseAll");
         checkEq(0, gl.buffers.size(), "0 leaked buffers after releaseAll");
+        checkEq(77, gl.boundVao, "releaseAll restored caller VAO 77");
+        check(!gl.vaos.get(Integer.valueOf(10)).enabled, "releaseAll disabled loc 5 on live vao=10");
+        check(!gl.vaos.get(Integer.valueOf(11)).enabled, "releaseAll disabled loc 5 on live vao=11");
+        checkEq(0, gl.vaos.get(Integer.valueOf(10)).boundBuffer, "releaseAll cleared vao=10 buffer ref");
+        checkEq(0, gl.vaos.get(Integer.valueOf(11)).boundBuffer, "releaseAll cleared vao=11 buffer ref");
+        checkEq(Integer.valueOf(10), gl.boundVaoAtDelete.get(Integer.valueOf(relVbo10)),
+                "releaseAll deleted vbo10 while vao=10 was bound");
+        checkEq(Integer.valueOf(11), gl.boundVaoAtDelete.get(Integer.valueOf(relVbo11)),
+                "releaseAll deleted vbo11 while vao=11 was bound");
+        check(!gl.boundVaoHistory.contains(Integer.valueOf(12)),
+                "releaseAll did not bind destroyed vao=12");
+        check(gl.boundVaoAtDelete.containsKey(Integer.valueOf(relVbo12)),
+                "releaseAll still deleted vbo12 for destroyed vao=12");
+        check(gl.retainedByUnboundVao.isEmpty(), "releaseAll left zero buffers retained by live VAOs");
         check(!mgr.isClosed(), "manager remains open after releaseAll");
+
+        // detach() on a live VAO deletes while that VAO is bound; detach() on a destroyed VAO skips binding.
+        check(mgr.upload(10, new short[] { 4 }), "upload 10 before detach order check");
+        int detVbo10 = mgr.bufferIdForVao(10);
+        gl.boundVao = 11;
+        gl.retainedByUnboundVao.clear();
+        check(mgr.detach(10), "detach live vao=10 succeeds");
+        checkEq(Integer.valueOf(10), gl.boundVaoAtDelete.get(Integer.valueOf(detVbo10)),
+                "detach deleted vbo10 while vao=10 was bound (before restoring vao=11)");
+        checkEq(0, gl.vaos.get(Integer.valueOf(10)).boundBuffer, "detach cleared vao=10 buffer ref");
+        check(gl.retainedByUnboundVao.isEmpty(), "detach left zero retained buffers");
+        checkEq(11, gl.boundVao, "detach restored caller VAO 11");
+
+        check(mgr.upload(10, new short[] { 4 }), "upload 10 before destroyed detach");
+        gl.deleteVao(10);
+        int bindBeforeDestroyedDetach = gl.bindVaoCalls;
+        check(mgr.detach(10), "detach destroyed vao=10 returns true");
+        checkEq(bindBeforeDestroyedDetach, gl.bindVaoCalls, "detach destroyed vao=10 does not bind VAO");
+        checkEq(0, gl.buffers.size(), "detach destroyed vao=10 deletes VBO");
+        gl.createVao(10);
 
         // close() frees remaining VBOs, is idempotent, and rejects further upload/rebind.
         check(mgr.upload(10, new short[] { 5 }), "upload after releaseAll");
@@ -4678,9 +4867,18 @@ public final class VesselChunkRenderDriverTest {
         check(mgr.upload(2, new short[] { 22 }), "lru upload 2");
         check(mgr.bufferIdForVao(1) > 0, "read-only bufferIdForVao(1)");
         checkEq(1, mgr.vertexCountForVao(1), "read-only vertexCountForVao(1)");
+        int lruVbo1 = mgr.bufferIdForVao(1);
+        gl.boundVao = 2;
+        gl.retainedByUnboundVao.clear();
         check(mgr.upload(3, new short[] { 33 }), "lru upload 3 evicts 1");
         checkEq(0, mgr.bufferIdForVao(1), "vao=1 evicted despite read-only lookup");
         check(!gl.vaos.get(Integer.valueOf(1)).enabled, "evicted vao=1 had loc 5 disabled");
+        checkEq(Integer.valueOf(1), gl.boundVaoAtDelete.get(Integer.valueOf(lruVbo1)),
+                "eviction deleted vao=1 VBO while vao=1 was bound");
+        checkEq(0, gl.vaos.get(Integer.valueOf(1)).boundBuffer, "eviction cleared vao=1 buffer ref");
+        check(gl.retainedByUnboundVao.isEmpty(), "eviction left zero retained buffers");
+        checkEq(2, gl.boundVao, "eviction restored caller VAO 2");
+        gl.boundVao = 90;
         check(mgr.bufferIdForVao(2) > 0, "vao=2 kept");
         check(mgr.bufferIdForVao(3) > 0, "vao=3 kept");
         checkEq(1L, mgr.totalEvictions(), "totalEvictions=1");
@@ -4887,33 +5085,131 @@ public final class VesselChunkRenderDriverTest {
         check(VanillaChunkEntityAttrib21.bindBufferBuilderVerticesGetter(identity, null, diag) == null,
                 "missing BufferBuilder class returns null getter");
 
-        // Reflective Lwjgl3SidecarGl binding against stub static class.
+        // Owner verification: closed/reassigned VertexBuffer VAO is never bound on releaseAll or detach.
+        FakeVertexBufferObj ownedVb = new FakeVertexBufferObj(21);
+        FakeVertexBufferObj staleVb = new FakeVertexBufferObj(22);
+        check(mgr.upload(ownedVb, 21, new short[] { 7 }, 0, 1), "upload ownedVb on vao=21");
+        check(mgr.upload(staleVb, 22, new short[] { 8 }, 0, 1), "upload staleVb on vao=22");
+        staleVb.arrayObjectId = -1; // Simulate VertexBuffer.close() before releaseAll().
+        gl.boundVao = 0;
+        gl.boundVaoHistory.clear();
+        checkEq(2, mgr.releaseAll(), "releaseAll deletes both owned and stale owner VBOs");
+        check(!gl.vaos.get(Integer.valueOf(21)).enabled, "still-owned vao=21 had loc 5 disabled");
+        check(gl.vaos.get(Integer.valueOf(22)).enabled, "no-longer-owned vao=22 was not touched");
+        check(!gl.boundVaoHistory.contains(Integer.valueOf(22)), "releaseAll did not bind unowned vao=22");
+
+        // disableVertexAttribArray failure during detach still deletes VBO while VAO is bound and restores caller VAO.
+        gl.vaos.get(Integer.valueOf(21)).enabled = true;
+        check(mgr.upload(21, new short[] { 9 }), "upload 21 before disable throw");
+        int failDisVbo = mgr.bufferIdForVao(21);
+        gl.boundVao = 22;
+        gl.throwOnNextDisableAttrib = true;
+        expectThrows(RuntimeException.class, "detach propagates disableVertexAttribArray failure", new Runnable() {
+            @Override public void run() {
+                mgr.detach(21);
+            }
+        });
+        checkEq(Integer.valueOf(21), gl.boundVaoAtDelete.get(Integer.valueOf(failDisVbo)),
+                "VBO deleted while vao=21 bound despite disable failure");
+        checkEq(22, gl.boundVao, "caller VAO 22 restored after disable failure");
+        checkEq(0, gl.buffers.size(), "no leaked VBO after disable failure");
+
+        // Reflective Lwjgl3SidecarGl binding with capability-gated divisor selection.
         StubSidecarGlStatic.reset();
+        StubSidecarGlStatic.currentCaps = new StubSidecarCaps(true, true);
         Lwjgl3SidecarGl bound = Lwjgl3SidecarGl.bindFromClasses(
                 StubSidecarGlStatic.class, StubSidecarGlStatic.class, StubSidecarGlStatic.class,
-                StubSidecarGlStatic.class, null, StubSidecarGlStatic.class, null, diag);
+                StubSidecarGlStatic.class, null, StubSidecarGlStatic.class, StubSidecarGlStatic.class,
+                StubSidecarGlStatic.class, diag);
         check(bound != null, "Lwjgl3SidecarGl binds complete stub");
+        check(bound.hasVertexAttribDivisor(), "OpenGL33=true enables divisor");
         VanillaChunkEntityAttrib21 reflMgr = new VanillaChunkEntityAttrib21(bound, diag);
         check(reflMgr.upload(30, new short[] { 10, 20 }), "Lwjgl3SidecarGl upload succeeds");
         checkEq(1, StubSidecarGlStatic.genCalls, "Lwjgl3SidecarGl called glGenBuffers");
         checkEq(1, StubSidecarGlStatic.bufferDataCalls, "Lwjgl3SidecarGl called glBufferData");
         checkEq(1, StubSidecarGlStatic.enableCalls, "Lwjgl3SidecarGl called glEnableVertexAttribArray");
         checkEq(1, StubSidecarGlStatic.ptrCalls, "Lwjgl3SidecarGl called glVertexAttribPointer");
-        checkEq(1, StubSidecarGlStatic.divisorCalls, "Lwjgl3SidecarGl called glVertexAttribDivisor");
+        checkEq(1, StubSidecarGlStatic.divisorCalls, "OpenGL33=true called core glVertexAttribDivisor");
+        checkEq(0, StubSidecarGlStatic.arbDivisorCalls, "OpenGL33=true did not call ARB divisor");
         check(reflMgr.detach(30), "Lwjgl3SidecarGl detach succeeds");
         checkEq(1, StubSidecarGlStatic.disableCalls, "Lwjgl3SidecarGl called glDisableVertexAttribArray");
         checkEq(1, StubSidecarGlStatic.deleteCalls, "Lwjgl3SidecarGl called glDeleteBuffers");
         bound.deleteBuffers(0);
         checkEq(1, StubSidecarGlStatic.deleteCalls, "Lwjgl3SidecarGl ignores deleteBuffers(0)");
+        check(!bound.isVertexArray(0), "Lwjgl3SidecarGl.isVertexArray(0) is false");
         reflMgr.close();
 
-        // Optional GL33 divisor absent still binds cleanly.
+        // OpenGL 3.2 with GL_ARB_instanced_arrays (GL33 class still present on classpath) selects ARB.
+        StubSidecarGlStatic.reset();
+        StubSidecarGlStatic.currentCaps = new StubSidecarCaps(false, true);
+        Lwjgl3SidecarGl arbOnly = Lwjgl3SidecarGl.bindFromClasses(
+                StubSidecarGlStatic.class, StubSidecarGlStatic.class, StubSidecarGlStatic.class,
+                StubSidecarGlStatic.class, null, StubSidecarGlStatic.class, StubSidecarGlStatic.class,
+                StubSidecarGlStatic.class, diag);
+        check(arbOnly != null && arbOnly.hasVertexAttribDivisor(), "ARB_instanced_arrays enables ARB divisor");
+        arbOnly.vertexAttribDivisor(5, 0);
+        checkEq(0, StubSidecarGlStatic.divisorCalls, "GL33 core divisor skipped on OpenGL 3.2");
+        checkEq(1, StubSidecarGlStatic.arbDivisorCalls, "ARB divisor invoked when OpenGL33=false");
+
+        // OpenGL 3.2 without GL_ARB_instanced_arrays leaves divisor handle null even when GL33/ARB classes exist.
+        StubSidecarGlStatic.reset();
+        StubSidecarGlStatic.currentCaps = new StubSidecarCaps(false, false);
+        Lwjgl3SidecarGl gl32NoInst = Lwjgl3SidecarGl.bindFromClasses(
+                StubSidecarGlStatic.class, StubSidecarGlStatic.class, StubSidecarGlStatic.class,
+                StubSidecarGlStatic.class, null, StubSidecarGlStatic.class, StubSidecarGlStatic.class,
+                StubSidecarGlStatic.class, diag);
+        check(gl32NoInst != null && !gl32NoInst.hasVertexAttribDivisor(),
+                "OpenGL 3.2 without instanced arrays leaves divisor null");
+        gl32NoInst.vertexAttribDivisor(5, 0);
+        checkEq(0, StubSidecarGlStatic.divisorCalls, "core divisor skipped on plain OpenGL 3.2");
+        checkEq(0, StubSidecarGlStatic.arbDivisorCalls, "ARB divisor skipped on plain OpenGL 3.2");
+
+        // Switching to a 3.3 context re-selects core; switching back to 3.2 skips again.
+        StubSidecarGlStatic.currentCaps = new StubSidecarCaps(true, false);
+        gl32NoInst.vertexAttribDivisor(5, 0);
+        checkEq(1, StubSidecarGlStatic.divisorCalls, "context upgrade to 3.3 enables core divisor");
+        StubSidecarGlStatic.currentCaps = new StubSidecarCaps(false, false);
+        gl32NoInst.vertexAttribDivisor(5, 0);
+        checkEq(1, StubSidecarGlStatic.divisorCalls, "context downgrade to 3.2 skips core divisor");
+        StubSidecarGlStatic.currentCaps.OpenGL33 = true;
+        gl32NoInst.invalidateCapabilities();
+        gl32NoInst.vertexAttribDivisor(5, 0);
+        checkEq(2, StubSidecarGlStatic.divisorCalls, "invalidateCapabilities re-probes mutated caps");
+
+        // Binding with no current context (IllegalStateException) defers probing until a context is current.
+        StubSidecarGlStatic.reset();
+        StubSidecarGlStatic.throwNoContextOnCaps = true;
+        Lwjgl3SidecarGl deferred = Lwjgl3SidecarGl.bindFromClasses(
+                StubSidecarGlStatic.class, StubSidecarGlStatic.class, StubSidecarGlStatic.class,
+                StubSidecarGlStatic.class, null, StubSidecarGlStatic.class, StubSidecarGlStatic.class,
+                StubSidecarGlStatic.class, diag);
+        check(deferred != null && !deferred.hasVertexAttribDivisor(), "no-context bind leaves divisor null");
+        deferred.vertexAttribDivisor(5, 0);
+        checkEq(0, StubSidecarGlStatic.divisorCalls + StubSidecarGlStatic.arbDivisorCalls,
+                "no-context divisor call is safe no-op");
+        StubSidecarGlStatic.throwNoContextOnCaps = false;
+        StubSidecarGlStatic.currentCaps = new StubSidecarCaps(false, true);
+        deferred.vertexAttribDivisor(5, 0);
+        checkEq(1, StubSidecarGlStatic.arbDivisorCalls, "deferred probe selects ARB once context is current");
+
+        // Without GL capabilities class (8-arg bindFromClasses), divisor is left null (never assumed supported).
+        StubSidecarGlStatic.reset();
+        Lwjgl3SidecarGl noCaps = Lwjgl3SidecarGl.bindFromClasses(
+                StubSidecarGlStatic.class, StubSidecarGlStatic.class, StubSidecarGlStatic.class,
+                StubSidecarGlStatic.class, null, StubSidecarGlStatic.class, StubSidecarGlStatic.class, diag);
+        check(noCaps != null && !noCaps.hasVertexAttribDivisor(), "missing GL class leaves divisor null");
+        noCaps.vertexAttribDivisor(5, 0);
+        checkEq(0, StubSidecarGlStatic.divisorCalls + StubSidecarGlStatic.arbDivisorCalls,
+                "missing GL class never calls divisor");
+
+        // Optional GL33 divisor absent still binds cleanly via ARBVertexArrayObject.
         Lwjgl3SidecarGl noDivisor = Lwjgl3SidecarGl.bindFromClasses(
                 StubSidecarGlStatic.class, StubSidecarGlStatic.class, StubSidecarGlStatic.class,
-                null, StubSidecarGlStatic.class, null, null, diag);
-        check(noDivisor != null, "Lwjgl3SidecarGl binds via ARBVertexArrayObject without GL33");
+                null, StubSidecarGlStatic.class, null, null, StubSidecarGlStatic.class, diag);
+        check(noDivisor != null && !noDivisor.hasVertexAttribDivisor(),
+                "Lwjgl3SidecarGl binds via ARBVertexArrayObject without GL33");
         noDivisor.vertexAttribDivisor(5, 0);
-        checkEq(1, StubSidecarGlStatic.divisorCalls, "no-op divisor when GL33 absent");
+        checkEq(0, StubSidecarGlStatic.divisorCalls, "no-op divisor when GL33 absent");
 
         // Missing required methods return null.
         check(Lwjgl3SidecarGl.bindFromClasses(
@@ -5162,6 +5458,9 @@ public final class VesselChunkRenderDriverTest {
         int debvDrawCalls;
         int copyBufferSubDataCalls;
         int useProgramCalls;
+        int genericAttrib5Calls;
+        float[] genericAttrib5 = new float[4];
+        float[] genericAttrib5AtLastDraw = new float[4];
         final List<Integer> boundProgramsHistory = new ArrayList<Integer>();
         final List<MdiCmd> lastMdiCommands = new ArrayList<MdiCmd>();
 
@@ -5377,6 +5676,28 @@ public final class VesselChunkRenderDriverTest {
             attr(index).enabled = true;
         }
 
+        @Override public void disableVertexAttribArray(int index) {
+            totalCalls++;
+            FakeVao v = vaos.get(Integer.valueOf(boundVao));
+            if (v != null) {
+                FakeAttr a = v.attrs.get(Integer.valueOf(index));
+                if (a != null) {
+                    a.enabled = false;
+                }
+            }
+        }
+
+        @Override public void vertexAttrib4f(int index, float x, float y, float z, float w) {
+            totalCalls++;
+            if (index == ShaderGbufferBridge.ATTR_LOC_MC_ENTITY) {
+                genericAttrib5Calls++;
+                genericAttrib5[0] = x;
+                genericAttrib5[1] = y;
+                genericAttrib5[2] = z;
+                genericAttrib5[3] = w;
+            }
+        }
+
         @Override public void vertexAttribIPointer(
                 int index, int size, int type, int stride, long pointerOffset) {
             totalCalls++;
@@ -5408,6 +5729,7 @@ public final class VesselChunkRenderDriverTest {
             if (throwOnDraw) {
                 throw new RuntimeException("simulated draw failure");
             }
+            System.arraycopy(genericAttrib5, 0, genericAttrib5AtLastDraw, 0, 4);
             mdiDrawCalls++;
             byte[] raw = buffers.get(Integer.valueOf(boundIndirectBuffer));
             ByteBuffer view = ByteBuffer.wrap(raw).order(ByteOrder.nativeOrder());
@@ -5430,6 +5752,7 @@ public final class VesselChunkRenderDriverTest {
             if (throwOnDraw) {
                 throw new RuntimeException("simulated draw failure");
             }
+            System.arraycopy(genericAttrib5, 0, genericAttrib5AtLastDraw, 0, 4);
             mdebvDrawCalls++;
             lastMdiCommands.clear();
             for (int i = 0; i < drawCount; i++) {
@@ -5443,6 +5766,7 @@ public final class VesselChunkRenderDriverTest {
             if (throwOnDraw) {
                 throw new RuntimeException("simulated draw failure");
             }
+            System.arraycopy(genericAttrib5, 0, genericAttrib5AtLastDraw, 0, 4);
             debvDrawCalls++;
         }
 
@@ -5612,6 +5936,10 @@ public final class VesselChunkRenderDriverTest {
         static int mdebvCalls;
         static int debvCalls;
         static int mat4BufCalls;
+        static int disableAttrCalls;
+        static int attrib4fCalls;
+        static float lastAttrib4fX;
+        static float lastAttrib4fW;
         static boolean failCompile;
 
         static void reset() {
@@ -5621,6 +5949,10 @@ public final class VesselChunkRenderDriverTest {
             mdebvCalls = 0;
             debvCalls = 0;
             mat4BufCalls = 0;
+            disableAttrCalls = 0;
+            attrib4fCalls = 0;
+            lastAttrib4fX = 0.0f;
+            lastAttrib4fW = 0.0f;
             failCompile = false;
         }
 
@@ -5648,6 +5980,14 @@ public final class VesselChunkRenderDriverTest {
         public static void glBindVertexArray(int id) { }
         /** Stub glEnableVertexAttribArray. */
         public static void glEnableVertexAttribArray(int i) { }
+        /** Stub glDisableVertexAttribArray. */
+        public static void glDisableVertexAttribArray(int i) { disableAttrCalls++; }
+        /** Stub glVertexAttrib4f. */
+        public static void glVertexAttrib4f(int i, float x, float y, float z, float w) {
+            attrib4fCalls++;
+            lastAttrib4fX = x;
+            lastAttrib4fW = w;
+        }
         /** Stub glVertexAttribIPointer. */
         public static void glVertexAttribIPointer(int i, int s, int t, int st, long p) { }
         /** Stub glVertexAttribPointer. */
@@ -5725,7 +6065,7 @@ public final class VesselChunkRenderDriverTest {
     }
 
     private static final class FakeVertexBufferObj {
-        private final int arrayObjectId;
+        private int arrayObjectId;
 
         FakeVertexBufferObj(int arrayObjectId) {
             this.arrayObjectId = arrayObjectId;
@@ -5755,6 +6095,9 @@ public final class VesselChunkRenderDriverTest {
     private static final class FakeSidecarGl implements SidecarGl {
         final Map<Integer, byte[]> buffers = new HashMap<Integer, byte[]>();
         final Map<Integer, FakeSidecarVao> vaos = new HashMap<Integer, FakeSidecarVao>();
+        final Map<Integer, Integer> boundVaoAtDelete = new HashMap<Integer, Integer>();
+        final List<Integer> boundVaoHistory = new ArrayList<Integer>();
+        final Set<Integer> retainedByUnboundVao = new HashSet<Integer>();
         int nextBuf = 1;
         int boundVao;
         int boundArrayBuffer;
@@ -5764,6 +6107,7 @@ public final class VesselChunkRenderDriverTest {
         int lastUsage;
         boolean returnZeroOnNextGenBuffers;
         boolean throwOnNextBufferData;
+        boolean throwOnNextDisableAttrib;
         int throwOnDeleteBufferId;
 
         void createVao(int vaoId) {
@@ -5788,8 +6132,18 @@ public final class VesselChunkRenderDriverTest {
 
         @Override public void deleteBuffers(int buffer) {
             totalCalls++;
+            boundVaoAtDelete.put(Integer.valueOf(buffer), Integer.valueOf(boundVao));
             if (buffers.remove(Integer.valueOf(buffer)) == null) {
                 throw new IllegalStateException("Double/unknown sidecar deleteBuffers(" + buffer + ")");
+            }
+            FakeSidecarVao bound = vaos.get(Integer.valueOf(boundVao));
+            if (bound != null && bound.boundBuffer == buffer) {
+                bound.boundBuffer = 0;
+            }
+            for (Map.Entry<Integer, FakeSidecarVao> e : vaos.entrySet()) {
+                if (e.getKey().intValue() != boundVao && e.getValue().boundBuffer == buffer) {
+                    retainedByUnboundVao.add(Integer.valueOf(buffer));
+                }
             }
             if (throwOnDeleteBufferId != 0 && buffer == throwOnDeleteBufferId) {
                 throwOnDeleteBufferId = 0;
@@ -5829,6 +6183,12 @@ public final class VesselChunkRenderDriverTest {
             totalCalls++;
             bindVaoCalls++;
             boundVao = vao;
+            boundVaoHistory.add(Integer.valueOf(vao));
+        }
+
+        @Override public boolean isVertexArray(int vao) {
+            totalCalls++;
+            return vaos.containsKey(Integer.valueOf(vao));
         }
 
         private FakeSidecarVao currentVao() {
@@ -5848,6 +6208,10 @@ public final class VesselChunkRenderDriverTest {
 
         @Override public void disableVertexAttribArray(int index) {
             totalCalls++;
+            if (throwOnNextDisableAttrib) {
+                throwOnNextDisableAttrib = false;
+                throw new RuntimeException("simulated sidecar disableVertexAttribArray failure");
+            }
             FakeSidecarVao v = currentVao();
             v.enabled = false;
             v.attrIndex = index;
@@ -5885,6 +6249,19 @@ public final class VesselChunkRenderDriverTest {
         }
     }
 
+    /** Public stub mimicking LWJGL 3 {@code GLCapabilities} fields for {@link Lwjgl3SidecarGl}. */
+    public static final class StubSidecarCaps {
+        /** Simulated OpenGL 3.3 capability flag. */
+        public boolean OpenGL33;
+        /** Simulated {@code GL_ARB_instanced_arrays} capability flag. */
+        public boolean GL_ARB_instanced_arrays;
+
+        StubSidecarCaps(boolean openGl33, boolean arbInstanced) {
+            this.OpenGL33 = openGl33;
+            this.GL_ARB_instanced_arrays = arbInstanced;
+        }
+    }
+
     /** Public static stub mimicking LWJGL 3 entry points for {@link Lwjgl3SidecarGl}. */
     public static final class StubSidecarGlStatic {
         static int nextId = 1;
@@ -5895,6 +6272,9 @@ public final class VesselChunkRenderDriverTest {
         static int disableCalls;
         static int ptrCalls;
         static int divisorCalls;
+        static int arbDivisorCalls;
+        static boolean throwNoContextOnCaps;
+        static StubSidecarCaps currentCaps = new StubSidecarCaps(true, true);
 
         static void reset() {
             nextId = 1;
@@ -5905,8 +6285,18 @@ public final class VesselChunkRenderDriverTest {
             disableCalls = 0;
             ptrCalls = 0;
             divisorCalls = 0;
+            arbDivisorCalls = 0;
+            throwNoContextOnCaps = false;
+            currentCaps = new StubSidecarCaps(true, true);
         }
 
+        /** Stub capability query. */
+        public static StubSidecarCaps getCapabilities() {
+            if (throwNoContextOnCaps) {
+                throw new IllegalStateException("No OpenGL context is current");
+            }
+            return currentCaps;
+        }
         /** Stub glGenBuffers. */
         public static int glGenBuffers() { genCalls++; return nextId++; }
         /** Stub glDeleteBuffers. */
@@ -5917,6 +6307,8 @@ public final class VesselChunkRenderDriverTest {
         public static void glBufferData(int t, ByteBuffer b, int u) { bufferDataCalls++; }
         /** Stub glBindVertexArray. */
         public static void glBindVertexArray(int vao) { }
+        /** Stub glIsVertexArray. */
+        public static boolean glIsVertexArray(int vao) { return vao > 0; }
         /** Stub glEnableVertexAttribArray. */
         public static void glEnableVertexAttribArray(int i) { enableCalls++; }
         /** Stub glDisableVertexAttribArray. */
@@ -5925,6 +6317,8 @@ public final class VesselChunkRenderDriverTest {
         public static void glVertexAttribPointer(int i, int s, int t, boolean n, int st, long p) { ptrCalls++; }
         /** Stub glVertexAttribDivisor. */
         public static void glVertexAttribDivisor(int i, int d) { divisorCalls++; }
+        /** Stub glVertexAttribDivisorARB. */
+        public static void glVertexAttribDivisorARB(int i, int d) { arbDivisorCalls++; }
         /** Stub glGetInteger. */
         public static int glGetInteger(int p) { return 0; }
     }

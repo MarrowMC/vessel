@@ -41,6 +41,12 @@ public final class VesselChunkRenderDriver {
     /** Exact byte size of one emitted quad ({@code 4 * 20 = 80} bytes). */
     public static final int QUAD_BYTES = VERTEX_BYTES * VERTS_PER_QUAD;
 
+    /** Byte size of one unsigned 16-bit per-vertex {@code mc_Entity} sidecar element. */
+    public static final int MC_ENTITY_ELEMENT_BYTES = 2;
+
+    /** Default {@code mc_Entity} ID when no sidecar VBO is attached ({@code 0 -> 0.0f}). */
+    public static final int DEFAULT_MC_ENTITY = 0;
+
     /** Render pass 0: opaque solid terrain. */
     public static final int PASS_SOLID = 0;
 
@@ -573,6 +579,7 @@ public final class VesselChunkRenderDriver {
     private boolean forceDisableMdi;
     private boolean forceDisableMultiBaseVertex;
     private boolean shaderPackVertexAdapterCompatible;
+    private int defaultWaterEntityId;
     private int initialRegionVertices = DEFAULT_INITIAL_REGION_VERTICES;
     private int maxUnloadTombstones = DEFAULT_MAX_UNLOAD_TOMBSTONES;
 
@@ -765,6 +772,153 @@ public final class VesselChunkRenderDriver {
      */
     public void setShaderPackVertexAdapterCompatible(boolean compatible) {
         this.shaderPackVertexAdapterCompatible = compatible;
+    }
+
+    /**
+     * Returns the default unsigned 16-bit {@code mc_Entity} ID applied as the generic attribute
+     * value {@code (id, 0, 0, 0)} at location {@code 5} when drawing {@link #PASS_TRANSLUCENT}
+     * regions without an attached sidecar VBO. Defaults to {@code 0}.
+     */
+    public int defaultWaterEntityId() {
+        return defaultWaterEntityId;
+    }
+
+    /**
+     * Sets the default unsigned 16-bit {@code mc_Entity} ID applied on {@link #PASS_TRANSLUCENT}
+     * regions without an attached sidecar VBO (clamped to {@code 0..65535}).
+     */
+    public void setDefaultWaterEntityId(int entityId) {
+        if (entityId <= 0) {
+            this.defaultWaterEntityId = DEFAULT_MC_ENTITY;
+        } else {
+            this.defaultWaterEntityId = Math.min(0xFFFF, entityId);
+        }
+    }
+
+    /**
+     * Attaches a caller-owned per-vertex {@code u16} {@code mc_Entity} sidecar VBO to
+     * {@link GpuRegion} {@code (dim, rx, ry, rz)} at attribute location {@code 5} using
+     * the currently attached {@link TerrainGl} backend.
+     *
+     * @return {@code true} if the region is resident and its VAO was updated
+     */
+    public boolean attachEntitySidecarVbo(int dim, int rx, int ry, int rz, int sidecarVboId) {
+        return attachEntitySidecarVbo(this.gl, dim, rx, ry, rz, sidecarVboId);
+    }
+
+    /**
+     * Attaches a caller-owned per-vertex {@code u16} {@code mc_Entity} sidecar VBO to
+     * {@link GpuRegion} {@code (dim, rx, ry, rz)} at attribute location {@code 5}
+     * ({@code GL_UNSIGNED_SHORT}, size {@code 1}, non-normalized, stride {@code 2}, offset {@code 0}).
+     *
+     * <p>The caller retains ownership of {@code sidecarVboId}; this driver never deletes it on
+     * detach, compaction, region unload, or {@link #destroy}. Growing or compacting a region
+     * clears the attachment and disables location {@code 5} so shifted vertex slices never read
+     * stale IDs.
+     *
+     * @param sidecarVboId positive OpenGL buffer object name holding packed {@code u16} IDs
+     * @return {@code true} if {@code targetGl} is non-null, the region is resident, and its VAO was updated
+     */
+    public boolean attachEntitySidecarVbo(
+            TerrainGl targetGl, int dim, int rx, int ry, int rz, int sidecarVboId) {
+        if (sidecarVboId <= 0) {
+            throw new IllegalArgumentException("sidecarVboId must be > 0, got " + sidecarVboId);
+        }
+        if (targetGl == null) {
+            return false;
+        }
+        ensureOwningBackend(targetGl, "attach entity sidecar VBO");
+        DimensionState state = findDimension(dim);
+        if (state == null) {
+            return false;
+        }
+        GpuRegion region = state.regions.get(VesselAotRuntime.packSectionKey(rx, ry, rz));
+        if (region == null || region.vaoId <= 0) {
+            return false;
+        }
+        if (sidecarVboId == region.vboId) {
+            throw new IllegalArgumentException(
+                    "sidecarVboId must be separate from region vertex VBO " + region.vboId);
+        }
+        int savedVao = targetGl.getInteger(GL_VERTEX_ARRAY_BINDING);
+        int savedArrayBuf = targetGl.getInteger(GL_ARRAY_BUFFER_BINDING);
+        int savedElemBuf = savedVao != 0 ? targetGl.getInteger(GL_ELEMENT_ARRAY_BUFFER_BINDING) : 0;
+        Throwable primary = null;
+        Throwable restore = null;
+        try {
+            targetGl.bindVertexArray(region.vaoId);
+            targetGl.bindBuffer(GL_ARRAY_BUFFER, sidecarVboId);
+            targetGl.vertexAttribPointer(
+                    ShaderGbufferBridge.ATTR_LOC_MC_ENTITY,
+                    1,
+                    GL_UNSIGNED_SHORT,
+                    false,
+                    MC_ENTITY_ELEMENT_BYTES,
+                    0L);
+            targetGl.enableVertexAttribArray(ShaderGbufferBridge.ATTR_LOC_MC_ENTITY);
+            region.entitySidecarVboId = sidecarVboId;
+        } catch (Throwable t) {
+            primary = t;
+            throw rethrowUnchecked(t);
+        } finally {
+            restore = restoreBufferAndVaoState(
+                    targetGl, savedVao, savedArrayBuf, savedElemBuf, primary, restore);
+        }
+        if (primary == null && restore != null) {
+            throw rethrowUnchecked(restore);
+        }
+        return true;
+    }
+
+    /**
+     * Detaches any {@code mc_Entity} sidecar VBO from {@link GpuRegion} {@code (dim, rx, ry, rz)}
+     * and disables attribute location {@code 5} using the currently attached {@link TerrainGl}.
+     *
+     * @return {@code true} if a sidecar VBO was attached and detached
+     */
+    public boolean detachEntitySidecarVbo(int dim, int rx, int ry, int rz) {
+        return detachEntitySidecarVbo(this.gl, dim, rx, ry, rz);
+    }
+
+    /**
+     * Detaches any {@code mc_Entity} sidecar VBO from {@link GpuRegion} {@code (dim, rx, ry, rz)}
+     * and disables attribute location {@code 5} without deleting the caller-owned buffer.
+     *
+     * @return {@code true} if {@code targetGl} is non-null and a sidecar VBO was detached
+     */
+    public boolean detachEntitySidecarVbo(TerrainGl targetGl, int dim, int rx, int ry, int rz) {
+        if (targetGl == null) {
+            return false;
+        }
+        ensureOwningBackend(targetGl, "detach entity sidecar VBO");
+        DimensionState state = findDimension(dim);
+        if (state == null) {
+            return false;
+        }
+        GpuRegion region = state.regions.get(VesselAotRuntime.packSectionKey(rx, ry, rz));
+        if (region == null || region.vaoId <= 0 || region.entitySidecarVboId <= 0) {
+            return false;
+        }
+        int savedVao = targetGl.getInteger(GL_VERTEX_ARRAY_BINDING);
+        int savedArrayBuf = targetGl.getInteger(GL_ARRAY_BUFFER_BINDING);
+        int savedElemBuf = savedVao != 0 ? targetGl.getInteger(GL_ELEMENT_ARRAY_BUFFER_BINDING) : 0;
+        Throwable primary = null;
+        Throwable restore = null;
+        try {
+            targetGl.bindVertexArray(region.vaoId);
+            targetGl.disableVertexAttribArray(ShaderGbufferBridge.ATTR_LOC_MC_ENTITY);
+            region.entitySidecarVboId = 0;
+        } catch (Throwable t) {
+            primary = t;
+            throw rethrowUnchecked(t);
+        } finally {
+            restore = restoreBufferAndVaoState(
+                    targetGl, savedVao, savedArrayBuf, savedElemBuf, primary, restore);
+        }
+        if (primary == null && restore != null) {
+            throw rethrowUnchecked(restore);
+        }
+        return true;
     }
 
     /** Returns the maximum number of unload-generation tombstones kept per dimension. */
@@ -1655,6 +1809,7 @@ public final class VesselChunkRenderDriver {
             } else {
                 region.vboId = 0;
                 region.vaoId = 0;
+                region.entitySidecarVboId = 0;
                 region.owningGl = null;
             }
             state.activeRegions[i] = null;
@@ -1950,6 +2105,8 @@ public final class VesselChunkRenderDriver {
         boolean handled = true;
         boolean indirectBound = false;
         boolean programChanged = false;
+        boolean mcEntityGenericSet = false;
+        boolean mcEntityGenericNonZero = false;
         int lastBoundVao = -1;
         Throwable primaryFailure = null;
         Throwable restoreFailure = null;
@@ -2101,6 +2258,15 @@ public final class VesselChunkRenderDriver {
                                     targetGl.bindVertexArray(region.vaoId);
                                     lastBoundVao = region.vaoId;
                                     uploadRegionOrigin(targetGl, progInfo, region, camX, camY, camZ);
+                                    if (region.entitySidecarVboId == 0 && !mcEntityGenericSet) {
+                                        int genericEntityId = (pass == PASS_TRANSLUCENT)
+                                                ? defaultWaterEntityId : DEFAULT_MC_ENTITY;
+                                        targetGl.vertexAttrib4f(
+                                                ShaderGbufferBridge.ATTR_LOC_MC_ENTITY,
+                                                (float) genericEntityId, 0.0f, 0.0f, 0.0f);
+                                        mcEntityGenericSet = true;
+                                        mcEntityGenericNonZero = (genericEntityId != DEFAULT_MC_ENTITY);
+                                    }
                                 }
                                 indirectBound = flushCommands(
                                         targetGl, useMdi, useMultiBaseVertex, indexType,
@@ -2117,6 +2283,15 @@ public final class VesselChunkRenderDriver {
                             targetGl.bindVertexArray(region.vaoId);
                             lastBoundVao = region.vaoId;
                             uploadRegionOrigin(targetGl, progInfo, region, camX, camY, camZ);
+                            if (region.entitySidecarVboId == 0 && !mcEntityGenericSet) {
+                                int genericEntityId = (pass == PASS_TRANSLUCENT)
+                                        ? defaultWaterEntityId : DEFAULT_MC_ENTITY;
+                                targetGl.vertexAttrib4f(
+                                        ShaderGbufferBridge.ATTR_LOC_MC_ENTITY,
+                                        (float) genericEntityId, 0.0f, 0.0f, 0.0f);
+                                mcEntityGenericSet = true;
+                                mcEntityGenericNonZero = (genericEntityId != DEFAULT_MC_ENTITY);
+                            }
                         }
                         indirectBound = flushCommands(
                                 targetGl, useMdi, useMultiBaseVertex, indexType,
@@ -2188,6 +2363,15 @@ public final class VesselChunkRenderDriver {
                 } catch (Throwable t) {
                     restoreFailure = recordRestoreFailure(
                             diag, "renderPass.activeTexture", primaryFailure, restoreFailure, t);
+                }
+            }
+            if (mcEntityGenericNonZero) {
+                try {
+                    targetGl.vertexAttrib4f(
+                            ShaderGbufferBridge.ATTR_LOC_MC_ENTITY, 0.0f, 0.0f, 0.0f, 0.0f);
+                } catch (Throwable t) {
+                    restoreFailure = recordRestoreFailure(
+                            diag, "renderPass.mcEntityAttrib", primaryFailure, restoreFailure, t);
                 }
             }
             if (programChanged) {
@@ -2882,6 +3066,7 @@ public final class VesselChunkRenderDriver {
                 }
             }
             region.vboId = newVbo;
+            region.entitySidecarVboId = 0;
             region.owningGl = targetGl;
             region.resetFreeList(newCapacityVertices, commitCursor);
             newVbo = 0;
@@ -2975,6 +3160,7 @@ public final class VesselChunkRenderDriver {
                 }
             }
             region.vboId = newVbo;
+            region.entitySidecarVboId = 0;
             region.owningGl = targetGl;
             region.resetFreeList(newCapacityVertices, commitCursor + newVertexCount);
             newVbo = 0;
@@ -3028,10 +3214,9 @@ public final class VesselChunkRenderDriver {
         // loc 4: u8x2 integer (material_bits, facing) (offset 18).
         targetGl.enableVertexAttribArray(4);
         targetGl.vertexAttribIPointer(4, 2, GL_UNSIGNED_BYTE, VERTEX_BYTES, 18L);
-        // loc 5: u16 mc_Entity from TerrainVertex20.pos_pad (offset 6, default 0 -> 0.0), float-converted.
-        targetGl.enableVertexAttribArray(ShaderGbufferBridge.ATTR_LOC_MC_ENTITY);
-        targetGl.vertexAttribPointer(
-                ShaderGbufferBridge.ATTR_LOC_MC_ENTITY, 1, GL_UNSIGNED_SHORT, false, VERTEX_BYTES, 6L);
+        // loc 5 (mc_Entity) must not alias byte offset 6 (a_PosChunkId.w / chunk_id).
+        // Keep it disabled unless a separate per-vertex u16 sidecar VBO is attached.
+        targetGl.disableVertexAttribArray(ShaderGbufferBridge.ATTR_LOC_MC_ENTITY);
     }
 
     private void uploadBufferData(TerrainGl targetGl, long offsetBytes, ByteBuffer src) {
@@ -3201,6 +3386,7 @@ public final class VesselChunkRenderDriver {
         int vbo = region.vboId;
         region.vaoId = 0;
         region.vboId = 0;
+        region.entitySidecarVboId = 0;
         region.owningGl = null;
         region.capacityVertices = 0;
         region.usedVertices = 0;
@@ -3465,6 +3651,7 @@ public final class VesselChunkRenderDriver {
         int indexInDim = -1;
         int vboId;
         int vaoId;
+        int entitySidecarVboId;
         TerrainGl owningGl;
         int capacityVertices;
         int usedVertices;
@@ -3493,6 +3680,9 @@ public final class VesselChunkRenderDriver {
 
         /** OpenGL vertex array object handle, or {@code 0} when unallocated. */
         public int vaoId() { return vaoId; }
+
+        /** Attached caller-owned {@code mc_Entity} sidecar VBO handle, or {@code 0} if detached. */
+        public int entitySidecarVboId() { return entitySidecarVboId; }
 
         /** Current VBO capacity in 20-byte vertices. */
         public int capacityVertices() { return capacityVertices; }
@@ -3682,6 +3872,14 @@ public final class VesselChunkRenderDriver {
         /** Enables generic vertex attribute array {@code index} ({@code glEnableVertexAttribArray}). */
         void enableVertexAttribArray(int index);
 
+        /** Disables generic vertex attribute array {@code index} ({@code glDisableVertexAttribArray}). */
+        default void disableVertexAttribArray(int index) {
+        }
+
+        /** Sets the default generic 4-float value for attribute {@code index} ({@code glVertexAttrib4f}). */
+        default void vertexAttrib4f(int index, float x, float y, float z, float w) {
+        }
+
         /** Configures an integer generic vertex attribute ({@code glVertexAttribIPointer}). */
         void vertexAttribIPointer(int index, int size, int type, int stride, long pointerOffset);
 
@@ -3773,6 +3971,8 @@ public final class VesselChunkRenderDriver {
         private final MethodHandle glDeleteVertexArrays;
         private final MethodHandle glBindVertexArray;
         private final MethodHandle glEnableVertexAttribArray;
+        private final MethodHandle glDisableVertexAttribArray;
+        private final MethodHandle glVertexAttrib4f;
         private final MethodHandle glVertexAttribIPointer;
         private final MethodHandle glVertexAttribPointer;
         private final MethodHandle glMultiDrawElementsIndirect;
@@ -3819,6 +4019,8 @@ public final class VesselChunkRenderDriver {
                 MethodHandle glDeleteVertexArrays,
                 MethodHandle glBindVertexArray,
                 MethodHandle glEnableVertexAttribArray,
+                MethodHandle glDisableVertexAttribArray,
+                MethodHandle glVertexAttrib4f,
                 MethodHandle glVertexAttribIPointer,
                 MethodHandle glVertexAttribPointer,
                 MethodHandle glMultiDrawElementsIndirect,
@@ -3856,6 +4058,8 @@ public final class VesselChunkRenderDriver {
             this.glDeleteVertexArrays = glDeleteVertexArrays;
             this.glBindVertexArray = glBindVertexArray;
             this.glEnableVertexAttribArray = glEnableVertexAttribArray;
+            this.glDisableVertexAttribArray = glDisableVertexAttribArray;
+            this.glVertexAttrib4f = glVertexAttrib4f;
             this.glVertexAttribIPointer = glVertexAttribIPointer;
             this.glVertexAttribPointer = glVertexAttribPointer;
             this.glMultiDrawElementsIndirect = glMultiDrawElementsIndirect;
@@ -3948,6 +4152,9 @@ public final class VesselChunkRenderDriver {
             MethodHandle delVao = findStaticPair(pub, gl30, "glDeleteVertexArrays", arbVao, "glDeleteVertexArrays", MethodType.methodType(void.class, int.class));
             MethodHandle bindVao = findStaticPair(pub, gl30, "glBindVertexArray", arbVao, "glBindVertexArray", MethodType.methodType(void.class, int.class));
             MethodHandle enableAttr = findStaticOptional(pub, gl20, "glEnableVertexAttribArray", MethodType.methodType(void.class, int.class));
+            MethodHandle disableAttr = findStaticOptional(pub, gl20, "glDisableVertexAttribArray", MethodType.methodType(void.class, int.class));
+            MethodHandle attr4f = findStaticOptional(pub, gl20, "glVertexAttrib4f",
+                    MethodType.methodType(void.class, int.class, float.class, float.class, float.class, float.class));
             MethodHandle attrIPtr = findStaticOptional(pub, gl30, "glVertexAttribIPointer",
                     MethodType.methodType(void.class, int.class, int.class, int.class, int.class, long.class));
             MethodHandle attrPtr = findStaticOptional(pub, gl20, "glVertexAttribPointer",
@@ -4014,7 +4221,7 @@ public final class VesselChunkRenderDriver {
             CapProbe probe = CapProbe.create(pub, glClass, mdiIsCore, mdebvIsCore);
             return new Lwjgl3TerrainGl(
                     genBuf, delBuf, bindBuf, bufDataSize, bufDataBuf, bufSub, copyBuf,
-                    genVao, delVao, bindVao, enableAttr, attrIPtr, attrPtr,
+                    genVao, delVao, bindVao, enableAttr, disableAttr, attr4f, attrIPtr, attrPtr,
                     mdi, mdebv, debv, useProg, delProg, getUnif, matArr, matBuf,
                     u3f, u4f, u1i, u1f, getInt, activeTex, bindTex, shaders,
                     ptr != null ? ptr.allocateDirect : null,
@@ -4088,6 +4295,22 @@ public final class VesselChunkRenderDriver {
         @Override public void enableVertexAttribArray(int index) {
             try { glEnableVertexAttribArray.invokeExact(index); }
             catch (Throwable t) { throw wrapGlFailure(diag, "glEnableVertexAttribArray", t); }
+        }
+
+        @Override public void disableVertexAttribArray(int index) {
+            if (glDisableVertexAttribArray == null) {
+                return;
+            }
+            try { glDisableVertexAttribArray.invokeExact(index); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "glDisableVertexAttribArray", t); }
+        }
+
+        @Override public void vertexAttrib4f(int index, float x, float y, float z, float w) {
+            if (glVertexAttrib4f == null) {
+                return;
+            }
+            try { glVertexAttrib4f.invokeExact(index, x, y, z, w); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "glVertexAttrib4f", t); }
         }
 
         @Override public void vertexAttribIPointer(
@@ -4268,6 +4491,8 @@ public final class VesselChunkRenderDriver {
         private final MethodHandle glDeleteVertexArrays;
         private final MethodHandle glBindVertexArray;
         private final MethodHandle glEnableVertexAttribArray;
+        private final MethodHandle glDisableVertexAttribArray;
+        private final MethodHandle glVertexAttrib4f;
         private final MethodHandle glVertexAttribIPointer;
         private final MethodHandle glVertexAttribPointer;
         private final MethodHandle glMultiDrawElementsIndirect;
@@ -4303,6 +4528,8 @@ public final class VesselChunkRenderDriver {
                 MethodHandle glDeleteVertexArrays,
                 MethodHandle glBindVertexArray,
                 MethodHandle glEnableVertexAttribArray,
+                MethodHandle glDisableVertexAttribArray,
+                MethodHandle glVertexAttrib4f,
                 MethodHandle glVertexAttribIPointer,
                 MethodHandle glVertexAttribPointer,
                 MethodHandle glMultiDrawElementsIndirect,
@@ -4333,6 +4560,8 @@ public final class VesselChunkRenderDriver {
             this.glDeleteVertexArrays = glDeleteVertexArrays;
             this.glBindVertexArray = glBindVertexArray;
             this.glEnableVertexAttribArray = glEnableVertexAttribArray;
+            this.glDisableVertexAttribArray = glDisableVertexAttribArray;
+            this.glVertexAttrib4f = glVertexAttrib4f;
             this.glVertexAttribIPointer = glVertexAttribIPointer;
             this.glVertexAttribPointer = glVertexAttribPointer;
             this.glMultiDrawElementsIndirect = glMultiDrawElementsIndirect;
@@ -4413,6 +4642,9 @@ public final class VesselChunkRenderDriver {
             MethodHandle delVao = findStaticPair(pub, gl30, "glDeleteVertexArrays", arbVao, "glDeleteVertexArrays", MethodType.methodType(void.class, int.class));
             MethodHandle bindVao = findStaticPair(pub, gl30, "glBindVertexArray", arbVao, "glBindVertexArray", MethodType.methodType(void.class, int.class));
             MethodHandle enableAttr = findStaticOptional(pub, gl20, "glEnableVertexAttribArray", MethodType.methodType(void.class, int.class));
+            MethodHandle disableAttr = findStaticOptional(pub, gl20, "glDisableVertexAttribArray", MethodType.methodType(void.class, int.class));
+            MethodHandle attr4f = findStaticOptional(pub, gl20, "glVertexAttrib4f",
+                    MethodType.methodType(void.class, int.class, float.class, float.class, float.class, float.class));
             MethodHandle attrIPtr = findStaticOptional(pub, gl30, "glVertexAttribIPointer",
                     MethodType.methodType(void.class, int.class, int.class, int.class, int.class, long.class));
             MethodHandle attrPtr = findStaticOptional(pub, gl20, "glVertexAttribPointer",
@@ -4458,7 +4690,7 @@ public final class VesselChunkRenderDriver {
             CapProbe probe = CapProbe.create(pub, glCtxClass, mdiIsCore, false);
             return new Lwjgl2TerrainGl(
                     genBuf, delBuf, bindBuf, bufDataSize, bufDataBuf, bufSub, copyBuf,
-                    genVao, delVao, bindVao, enableAttr, attrIPtr, attrPtr,
+                    genVao, delVao, bindVao, enableAttr, disableAttr, attr4f, attrIPtr, attrPtr,
                     mdi, debv, useProg, delProg, getUnif, matBuf, u3f, u4f, u1i, u1f,
                     getInt, activeTex, bindTex, shaders, probe, mdiOverride, diag);
         }
@@ -4517,6 +4749,22 @@ public final class VesselChunkRenderDriver {
         @Override public void enableVertexAttribArray(int index) {
             try { glEnableVertexAttribArray.invokeExact(index); }
             catch (Throwable t) { throw wrapGlFailure(diag, "glEnableVertexAttribArray", t); }
+        }
+
+        @Override public void disableVertexAttribArray(int index) {
+            if (glDisableVertexAttribArray == null) {
+                return;
+            }
+            try { glDisableVertexAttribArray.invokeExact(index); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "glDisableVertexAttribArray", t); }
+        }
+
+        @Override public void vertexAttrib4f(int index, float x, float y, float z, float w) {
+            if (glVertexAttrib4f == null) {
+                return;
+            }
+            try { glVertexAttrib4f.invokeExact(index, x, y, z, w); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "glVertexAttrib4f", t); }
         }
 
         @Override public void vertexAttribIPointer(
