@@ -189,9 +189,14 @@ pub fn PerfStartupV2Holder.on_shutdown(h: PerfStartupV2Holder) -> bool needs { m
 }
 
 /// Runs the stateful `.ConfigReload` hook against `h`.
+///
+/// Keeps disabled reloads free of asset and recipe probes. On the first enabled
+/// reload while uninitialized, applies config and runs `ptk_init_state` before
+/// counting the reload.
 pub fn PerfStartupV2Holder.on_config_reload(h: PerfStartupV2Holder) -> u64 needs {
     marrow.Core,
     marrow.Assets,
+    marrow.DataV2,
 } {
     let .Some(cfg) = ptk_read_cfg() else {
         let tick_off: u64 = marrow.Core.tick()
@@ -204,8 +209,24 @@ pub fn PerfStartupV2Holder.on_config_reload(h: PerfStartupV2Holder) -> u64 needs
     let tick: u64 = marrow.Core.tick()
     let hash: u64 = std.hash.xxh64(V2_MANIFEST_ASSET_PATH, 0u64)
     let present: bool = marrow.Assets.asset_exists(hash)
+    let fast: Option<u64> = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        if st.state.initialized {
+            st.state.apply_config(cfg)
+            Option<u64>.Some(st.apply_config_reload(tick, present))
+        } else {
+            Option<u64>.None
+        }
+    }
+    if fast is .Some(reloads) {
+        return reloads
+    }
+    let mc: u32 = marrow.Core.mc_code()
+    let recipes: u32 = marrow.DataV2.recipe_count()
     std.sync.Shared.with_mutex(h.inner) { mut st =>
         st.state.apply_config(cfg)
+        if !st.state.initialized {
+            let _init_ok: bool = ptk_init_state(mut st, mc, tick, recipes, present)
+        }
         st.apply_config_reload(tick, present)
     }
 }

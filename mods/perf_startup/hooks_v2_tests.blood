@@ -479,4 +479,107 @@ test "perf_startup_hooks_v2_first_enable_on_reload_initializes_and_holder_restor
             assert st.state.mcpt.effective_mask_64() == VESSEL_MCPT1_ALL_MASK_64
         })
     }
+
+    // Disabled PerfStartupV2Holder.on_init stays probe-free; first enabled reload initializes state.
+    let cold_holder: PerfStartupV2Holder = PerfStartupV2Holder.new()
+    defer cold_holder.release()
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.frame = 20u64
+        s.recipe_count = 42u32
+        s.config.insert("vessel.enabled", "false")
+        s.config.insert("perf_startup.intern_locations", "true")
+        s.config.insert("perf_startup.compact_quads", "true")
+    })
+    std.sync.Shared.with_mutex<PtkDataProbeState, ()>(probe_st, |mut s: PtkDataProbeState| {
+        s.calls = 0u32
+        s.deny = true
+    })
+    provide { marrow.SimHostV2(sim) } {
+        provide { marrow.Assets = PtkDenyAssets } {
+            provide { marrow.VtableInvoker = PtkDataProbeInvoker(probe_st) } {
+                provide { marrow.DataV2 = marrow.BmodDataLayer(data_ctx) } {
+                    assert cold_holder.on_init()
+                    let s0: PerfStartupV2Snapshot = cold_holder.snapshot()
+                    assert !s0.initialized
+                    assert s0.recipe_count == 0u32
+                    assert !s0.manifest_present
+                    assert !s0.manifest_interned
+                    assert s0.reload_count == 0u64
+
+                    assert cold_holder.on_config_reload() == 1u64
+                    let s1: PerfStartupV2Snapshot = cold_holder.snapshot()
+                    assert !s1.initialized
+                    assert s1.recipe_count == 0u32
+                    assert !s1.manifest_present
+                    assert !s1.manifest_interned
+                    assert s1.reload_count == 1u64
+                }
+            }
+        }
+        let cold_denied_calls: u32 = std.sync.Shared.with_mutex<PtkDataProbeState, u32>(
+            probe_st,
+            |mut s: PtkDataProbeState| -> u32 { s.calls },
+        )
+        assert cold_denied_calls == 0u32
+
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set("perf_startup.compact_quads", "false")
+        assert cold_holder.on_config_reload() == 2u64
+        let s2: PerfStartupV2Snapshot = cold_holder.snapshot()
+        assert s2.initialized
+        assert s2.mc_code == 12101u32
+        assert s2.recipe_count == 42u32
+        assert s2.manifest_present
+        assert s2.manifest_interned
+        assert s2.reload_count == 2u64
+        std.sync.Shared.with_mutex<PerfStartupV2State, ()>(cold_holder.inner, |mut st: PerfStartupV2State| {
+            assert st.state.dynamic_resources
+            assert st.state.intern_locations
+            assert !st.state.compact_quads
+            assert st.state.mcpt.effective_mask_64() == VESSEL_MCPT1_ALL_MASK_64
+        })
+
+        // Subsequent enabled reload skips redundant DataV2 probing.
+        provide { marrow.VtableInvoker = PtkDataProbeInvoker(probe_st) } {
+            provide { marrow.DataV2 = marrow.BmodDataLayer(data_ctx) } {
+                assert cold_holder.on_config_reload() == 3u64
+            }
+        }
+
+        // Disabled on_init resets state; first enabled reload directly initializes and counts 1 reload,
+        // applying intern_locations before ptk_init_state runs.
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        provide { marrow.Assets = PtkDenyAssets } {
+            provide { marrow.VtableInvoker = PtkDataProbeInvoker(probe_st) } {
+                provide { marrow.DataV2 = marrow.BmodDataLayer(data_ctx) } {
+                    assert cold_holder.on_init()
+                }
+            }
+        }
+        let s_reset: PerfStartupV2Snapshot = cold_holder.snapshot()
+        assert !s_reset.initialized && s_reset.recipe_count == 0u32 && !s_reset.manifest_interned && s_reset.reload_count == 0u64
+
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set("perf_startup.intern_locations", "false")
+        assert cold_holder.on_config_reload() == 1u64
+        let s_no_intern: PerfStartupV2Snapshot = cold_holder.snapshot()
+        assert s_no_intern.initialized
+        assert s_no_intern.recipe_count == 42u32
+        assert s_no_intern.manifest_present
+        assert !s_no_intern.manifest_interned
+        assert s_no_intern.reload_count == 1u64
+
+        // Shutdown clears initialized; next enabled reload re-initializes with updated config.
+        assert cold_holder.on_shutdown()
+        assert !cold_holder.snapshot().initialized
+        marrow.Save.cfg_set("perf_startup.intern_locations", "true")
+        assert cold_holder.on_config_reload() == 2u64
+        let s_after_shut: PerfStartupV2Snapshot = cold_holder.snapshot()
+        assert s_after_shut.initialized
+        assert s_after_shut.recipe_count == 42u32
+        assert s_after_shut.manifest_present
+        assert s_after_shut.manifest_interned
+        assert s_after_shut.reload_count == 2u64
+    }
 }
