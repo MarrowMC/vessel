@@ -112,7 +112,7 @@ pub const CONFIG_RC_UNKNOWN_KEY: i32 = -1i32
 /// `marrow_set_config` return code indicating an invalid or out-of-range value.
 pub const CONFIG_RC_INVALID_VALUE: i32 = -2i32
 
-priv const EXPECTED_PROFILES: str = "full|vanilla_parity|safe_mode|custom|balanced|max_fps|low_memory"
+priv const EXPECTED_PROFILES: str = "full|vanilla_parity|off|safe_mode|safe|custom|balanced|max_fps|max|ultra|low_memory"
 
 /// Error returned by strict `vessel.bcfg` parsing and override application.
 @derive(Eq)
@@ -564,7 +564,7 @@ priv fn apply_field(
         cfg.aot_state_matrix = parse_bool_field(full_key, value)?
         return
     }
-    if slice_eq_str(name, "aot_quad_dedup") {
+    if slice_eq_str(name, "aot_quad_dedup") || slice_eq_str(name, "quad_intern") {
         cfg.aot_quad_dedup = parse_bool_field(full_key, value)?
         return
     }
@@ -580,15 +580,15 @@ priv fn apply_field(
         cfg.aot_renderer_cache = parse_bool_field(full_key, value)?
         return
     }
-    if slice_eq_str(name, "terrain_region_arena") {
+    if slice_eq_str(name, "terrain_region_arena") || slice_eq_str(name, "mdi_terrain") {
         cfg.terrain_region_arena = parse_bool_field(full_key, value)?
         return
     }
-    if slice_eq_str(name, "entity_cull_bfs") || slice_eq_str(name, "bfs_entity_cull") {
+    if slice_eq_str(name, "entity_cull_bfs") || slice_eq_str(name, "bfs_entity_cull") || slice_eq_str(name, "entity_cull") {
         cfg.entity_cull_bfs = parse_bool_field(full_key, value)?
         return
     }
-    if slice_eq_str(name, "perf_batch") || slice_eq_str(name, "multi_bucket_batch") {
+    if slice_eq_str(name, "perf_batch") || slice_eq_str(name, "multi_bucket_batch") || slice_eq_str(name, "immediate_batch") {
         cfg.perf_batch = parse_bool_field(full_key, value)?
         return
     }
@@ -596,7 +596,7 @@ priv fn apply_field(
         cfg.hud_cache = parse_bool_field(full_key, value)?
         return
     }
-    if slice_eq_str(name, "dynamic_fps") || slice_eq_str(name, "dynamic_fps_idle") {
+    if slice_eq_str(name, "dynamic_fps") || slice_eq_str(name, "dynamic_fps_idle") || slice_eq_str(name, "frame_pacer") {
         cfg.dynamic_fps = parse_bool_field(full_key, value)?
         return
     }

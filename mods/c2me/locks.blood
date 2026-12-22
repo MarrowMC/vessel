@@ -211,6 +211,9 @@ priv fn find_slot(
     h: u64,
 ) -> Option<u64> {
     let cap: u64 = tbl.occ.len()
+    if cap == 0u64 {
+        return .None
+    }
     let mask: u64 = cap - 1u64
     let idx: u64 = h & mask
     let probes: u64 = 0u64
@@ -238,6 +241,9 @@ priv fn try_insert_one(
     owner: u64,
 ) -> u64 {
     let cap: u64 = tbl.occ.len()
+    if cap == 0u64 {
+        return owner
+    }
     let mask: u64 = cap - 1u64
     let h: u64 = hash_chunk_token(world_id, utag, cx, cz)
     let idx: u64 = h & mask

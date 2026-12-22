@@ -134,4 +134,5 @@ test "ferrite_hooks_v2_cross_version_and_budget" {
         assert st.apply_shutdown(i + 2u64)
         i += 1u64
     }
+    assert i == 3u64
 }

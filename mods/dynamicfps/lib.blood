@@ -206,18 +206,25 @@ pub fn SmoothVolumeState.tick(
     let i: u64 = 0u64
     while i < SOUND_CHANNEL_COUNT {
         if SoundChannel.from_index(i) is .Some(ch) {
-            let desired: f32 = target.volume_multiplier(ch)
+            let desired: f32 = sanitize_unit_f32(target.volume_multiplier(ch), 1.0f32)
             let cur: f32 = sv.current.channels[i]
-            if cur != desired {
+            if !std.f32.is_finite(cur) {
+                sv.current.channels[i] = desired
+                changed_mask = changed_mask | (1u32 << i.to_u32())
+            } else if cur != desired {
                 let next: f32 = if cur < desired {
-                    if step_up <= 0.0f32 {
+                    if !std.f32.is_finite(step_up) {
+                        desired
+                    } else if step_up <= 0.0f32 {
                         cur
                     } else {
                         let cand: f32 = cur + step_up
                         if cand > desired { desired } else { cand }
                     }
                 } else {
-                    if step_down <= 0.0f32 {
+                    if !std.f32.is_finite(step_down) {
+                        desired
+                    } else if step_down <= 0.0f32 {
                         cur
                     } else {
                         let cand: f32 = cur - step_down
@@ -436,13 +443,14 @@ pub fn DynamicFpsState.effective_display_fps(
         let tgt: u32 = st.target_fps()
         if tgt < MIN_FRAME_RATE_LIMIT { MIN_FRAME_RATE_LIMIT } else { tgt }
     } else if cfg.idle.condition == .Vanilla && query.vanilla_idle {
-        if query.user_fps_limit < TITLE_FRAME_RATE_LIMIT {
-            query.user_fps_limit
+        let user_lim: u32 = if query.user_fps_limit == 0u32 { NO_FRAME_RATE_LIMIT } else { query.user_fps_limit }
+        if user_lim < TITLE_FRAME_RATE_LIMIT {
+            user_lim
         } else {
             TITLE_FRAME_RATE_LIMIT
         }
     } else if query.in_level {
-        query.user_fps_limit
+        if query.user_fps_limit == 0u32 { NO_FRAME_RATE_LIMIT } else { query.user_fps_limit }
     } else if cfg.uncap_menu_frame_rate {
         menu_frame_rate_limit(query)
     } else {
@@ -919,10 +927,11 @@ priv fn apply_state_change(
 }
 
 priv fn menu_frame_rate_limit(query: DisplayFpsQuery) -> u32 {
+    let user_lim: u32 = if query.user_fps_limit == 0u32 { NO_FRAME_RATE_LIMIT } else { query.user_fps_limit }
     if query.user_vsync {
         NO_FRAME_RATE_LIMIT
-    } else if query.user_fps_limit < UNCAP_MENU_FRAME_RATE_CAP {
-        query.user_fps_limit
+    } else if user_lim < UNCAP_MENU_FRAME_RATE_CAP {
+        user_lim
     } else {
         UNCAP_MENU_FRAME_RATE_CAP
     }

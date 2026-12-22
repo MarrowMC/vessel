@@ -854,3 +854,34 @@ test "vessel_telemetry_layout_codec_json_and_zero_alloc_budget" {
     assert unk.profile().is_none()
     assert format_telemetry_json(unk).contains("\"active_profile_name\":\"unknown\"")
 }
+
+test "vessel_config_bridge_profile_and_toggle_aliases_and_hud_hidden" {
+    assert VesselProfile.from_name("off") == .Some(.VanillaParity)
+    assert VesselProfile.from_name("safe") == .Some(.SafeMode)
+    assert VesselProfile.from_name("balanced") == .Some(.Balanced)
+    assert VesselProfile.from_name("max") == .Some(.MaxFps)
+    assert VesselProfile.from_name("ultra") == .Some(.MaxFps)
+    assert HUD_HIDDEN_CFG_KEY == "hud.hidden"
+
+    let cfg: VesselControlConfig = VesselControlConfig.for_profile(.VanillaParity)
+    assert apply_marrow_set_config(mut cfg, "vessel.profile", "off") == CONFIG_RC_OK
+    assert cfg.is_vanilla_parity()
+    assert apply_marrow_set_config(mut cfg, "vessel.profile", "safe") == CONFIG_RC_OK
+    assert cfg.profile == .SafeMode && cfg.dynamic_fps
+    assert apply_marrow_set_config(mut cfg, "vessel.profile", "max") == CONFIG_RC_OK
+    assert cfg.profile == .MaxFps && cfg.enabled_count() == 12u32
+    assert apply_marrow_set_config(mut cfg, "vessel.profile", "ultra") == CONFIG_RC_OK
+    assert cfg.profile == .MaxFps
+
+    // VesselConfigBridge key aliases map cleanly to VesselControlConfig toggles.
+    assert apply_marrow_set_config(mut cfg, "vessel.entity_cull", "false") == CONFIG_RC_OK
+    assert !cfg.entity_cull_bfs
+    assert apply_marrow_set_config(mut cfg, "vessel.quad_intern", "false") == CONFIG_RC_OK
+    assert !cfg.aot_quad_dedup
+    assert apply_marrow_set_config(mut cfg, "vessel.immediate_batch", "false") == CONFIG_RC_OK
+    assert !cfg.perf_batch
+    assert apply_marrow_set_config(mut cfg, "vessel.frame_pacer", "false") == CONFIG_RC_OK
+    assert !cfg.dynamic_fps
+    assert apply_marrow_set_config(mut cfg, "vessel.mdi_terrain", "false") == CONFIG_RC_OK
+    assert !cfg.terrain_region_arena
+}

@@ -668,3 +668,49 @@ test "zero_heap_alloc_hot_path" {
     let acc: u64 = zero_alloc_hot_path(mut g, mut cache, bits, targets, mut out)
     assert acc == 4u64
 }
+
+test "entitycull_exempt_flags_parity_stride_and_direct_nan_fail_open" {
+    // Exact bit parity with VesselCullBridge / VesselAotRuntime.
+    assert CULL_FLAG_GLOWING == (1u32 << 0u32)
+    assert CULL_FLAG_BEACON == (1u32 << 1u32)
+    assert CULL_FLAG_BOSS == (1u32 << 2u32)
+    assert CULL_FLAG_ALWAYS_VISIBLE == (1u32 << 3u32)
+    assert CULL_FLAG_END_PORTAL == (1u32 << 4u32)
+    assert CULL_FLAG_TRANSPARENT == (1u32 << 5u32)
+    assert CULL_FLAG_CHUNK_BORDER_LEAF == (1u32 << 6u32)
+    assert CULL_FLAG_SHOULD_RENDER_OFF_SCREEN == (1u32 << 7u32)
+    assert CULL_FLAG_LEASHED == (1u32 << 8u32)
+    assert CULL_FLAG_EXEMPT_MASK == 0x19Fu32
+
+    assert !cull_flags_is_exempt(CULL_FLAG_NONE)
+    assert !cull_flags_is_exempt(CULL_FLAG_TRANSPARENT)
+    assert !cull_flags_is_exempt(CULL_FLAG_CHUNK_BORDER_LEAF)
+    assert cull_flags_is_exempt(CULL_FLAG_SHOULD_RENDER_OFF_SCREEN)
+    assert cull_flags_is_exempt(CULL_FLAG_LEASHED)
+
+    // Verify canonical (ly * size_z + lz) * size_x + lx stride matches VesselPatchHooks.sectionGridSlot.
+    let vis: SectionVisBitset = SectionVisBitset.with_dims(-2i32, -1i32, 3i32, 5u32, 4u32, 7u32)
+    assert vis.slot_of(0i32, 1i32, 6i32) == .Some((2u64 * 7u64 + 3u64) * 5u64 + 2u64)
+
+    // Off-screen, leashed, NaN, and inverted AABBs always fail open even behind a solid wall.
+    let g: OpacityGrid = OpacityGrid.with_capacity(16u64)
+    g.fill_box(3i32, 0i32, 0i32, 3i32, 10i32, 10i32, true)
+    let cache: CullCache = CullCache.with_capacity(16u64)
+    let nan: f64 = std.f64.NAN
+    let cam: Vec3d = vec3d(0.5f64, 5.5f64, 5.5f64)
+    let targets: [CullTarget; 4] = [
+        CullTarget.with_flags(1u64, vec3d(6.2f64, 5.0f64, 5.0f64), vec3d(6.8f64, 6.0f64, 6.0f64), CULL_FLAG_SHOULD_RENDER_OFF_SCREEN),
+        CullTarget.with_flags(2u64, vec3d(6.2f64, 5.0f64, 5.0f64), vec3d(6.8f64, 6.0f64, 6.0f64), CULL_FLAG_LEASHED),
+        CullTarget.new(3u64, vec3d(nan, 5.0f64, 5.0f64), vec3d(6.8f64, 6.0f64, 6.0f64)),
+        CullTarget.new(4u64, vec3d(7.0f64, 5.0f64, 5.0f64), vec3d(6.0f64, 6.0f64, 6.0f64)),
+    ]
+    let out: [bool; 4] = [false; 4]
+    let stats: CullStats = cull_batch(g, mut cache, cam, 1u64, CullConfig.new(), targets, mut out)
+    assert out[0u64] && out[1u64] && out[2u64] && out[3u64]
+    assert stats.skipped_count == 4u64 && stats.culled_count == 0u64
+
+    // Direct aabb_rays_visible also fails open on inverted, NaN, and Inf AABBs.
+    assert aabb_rays_visible(g, cam, vec3d(7.0f64, 5.0f64, 5.0f64), vec3d(6.0f64, 6.0f64, 6.0f64), 32u32)
+    assert aabb_rays_visible(g, cam, vec3d(nan, 5.0f64, 5.0f64), vec3d(6.8f64, 6.0f64, 6.0f64), 32u32)
+    assert aabb_rays_visible(g, cam, vec3d(6.2f64, 5.0f64, 5.0f64), vec3d(std.f64.INFINITY, 6.0f64, 6.0f64), 32u32)
+}

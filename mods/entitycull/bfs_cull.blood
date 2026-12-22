@@ -819,7 +819,7 @@ pub fn AdaptiveCullCache.query_at(
     let ep: u64 = cache.epoch
     let p: u64 = 0u64
     while p < CACHE_PROBE_WINDOW {
-        let idx: u64 = (base + p) & mask
+        let idx: u64 = base.wrapping_add(p) & mask
         if cache.entries[idx].epoch == ep
             && cache.entries[idx].state != STATE_EMPTY
             && cache.entries[idx].entity_id == entity_id
@@ -919,7 +919,7 @@ pub fn AdaptiveCullCache.store(
 
     let p: u64 = 0u64
     while p < CACHE_PROBE_WINDOW {
-        let idx: u64 = (base + p) & mask
+        let idx: u64 = base.wrapping_add(p) & mask
         if cache.entries[idx].epoch == ep && cache.entries[idx].state != STATE_EMPTY {
             if cache.entries[idx].entity_id == entity_id {
                 cache.entries[idx] = next_entry
@@ -948,7 +948,7 @@ pub fn AdaptiveCullCache.invalidate(mut cache: AdaptiveCullCache, entity_id: u64
     let ep: u64 = cache.epoch
     let p: u64 = 0u64
     while p < CACHE_PROBE_WINDOW {
-        let idx: u64 = (base + p) & mask
+        let idx: u64 = base.wrapping_add(p) & mask
         if cache.entries[idx].epoch == ep
             && cache.entries[idx].state != STATE_EMPTY
             && cache.entries[idx].entity_id == entity_id

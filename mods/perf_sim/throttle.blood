@@ -266,7 +266,7 @@ pub fn ChunkTickThrottler.should_tick_chunk(
         th.stats.throttled_budget = std.u64.saturating_add(th.stats.throttled_budget, 1u64)
         return false
     }
-    th.chunks_allowed_this_tick += 1u32
+    th.chunks_allowed_this_tick = std.u32.saturating_add(th.chunks_allowed_this_tick, 1u32)
     th.stats.allowed = std.u64.saturating_add(th.stats.allowed, 1u64)
     true
 }

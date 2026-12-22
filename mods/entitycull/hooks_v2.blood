@@ -765,7 +765,10 @@ priv fn eck_apply_cfg(mut st: EntityCullV2State) -> bool needs { marrow.Core } {
     let master_on: bool = eck_cfg_bool("vessel.enabled", true)
     let mod_on: bool = match eck_cfg_opt_bool("entitycull.enabled") {
         .Some(v) => v,
-        .None => eck_cfg_bool("vessel.entity_cull_bfs", true),
+        .None => match eck_cfg_opt_bool("vessel.entity_cull_bfs") {
+            .Some(v) => v,
+            .None => eck_cfg_bool("vessel.entity_cull", true),
+        },
     }
     let enabled: bool = master_on && mod_on
     let cfg: CullConfig = CullConfig.new()

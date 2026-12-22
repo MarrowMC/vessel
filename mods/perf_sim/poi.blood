@@ -157,6 +157,9 @@ priv fn buckets_for_sections(section_cap: u64) -> u64 {
     if section_cap == 0u64 {
         return 0u64
     }
+    if section_cap > (1u64 << 56u64) {
+        return 1u64 << 60u64
+    }
     let min_slots: u64 = (section_cap * 10u64 + 6u64) / 7u64 + 1u64
     next_pow2_buckets(min_slots)
 }
@@ -273,7 +276,7 @@ priv fn ensure_section_space(mut idx: PoiSpatialIndex) {
         rehash_sections(mut idx, MIN_SECTION_BUCKETS)
         return
     }
-    if (idx.active_sections + 1u64) * 10u64 > cur_cap * 7u64 {
+    if cur_cap < (1u64 << 60u64) && (idx.active_sections + 1u64) * 10u64 > cur_cap * 7u64 {
         rehash_sections(mut idx, cur_cap << 1u64)
     }
 }

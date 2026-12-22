@@ -193,3 +193,33 @@ test "perf_terrain_hooks_v2_stationary_pose_and_center_probe_cache" {
         assert on_shutdown()
     }
 }
+
+test "perf_terrain_dim_isolation_clears_grid_and_extreme_coords_and_nan_cam" {
+    let st: PerfTerrainV2State = PerfTerrainV2State.new()
+    st.grid.set_section(0i32, 4i32, 0i32, VIS_ALL)
+    assert st.grid.loaded_count == 1u32
+    let _ = st.apply_frame_begin_at(1u64, 0i32, 8.0f64, 64.0f64, 8.0f64, 0.0f32, 0.0f32, true)
+    assert st.grid.loaded_count == 1u32
+
+    // Dimension switch clears both SectionBuildQueue and SectionGrid.
+    let _ = st.apply_frame_begin_at(2u64, -1i32, 8.0f64, 64.0f64, 8.0f64, 0.0f32, 0.0f32, false)
+    assert st.grid.loaded_count == 0u32
+
+    // World unload also clears SectionGrid.
+    st.grid.set_section(0i32, 4i32, 0i32, VIS_ALL)
+    st.apply_world_unload()
+    assert st.grid.loaded_count == 0u32
+
+    // Extreme finite camera coords that saturate i32 section indices do not trap on +/-1 ring scan.
+    let _ = st.apply_frame_begin_at(3u64, 0i32, 1.0e20f64, 64.0f64, -1.0e20f64, 0.0f32, 0.0f32, false)
+    let _ = st.apply_client_tick_at(4u64, 0i32, std.i32.MAX, 4i32, std.i32.MIN, 0x1FFu32, 1u32)
+    assert st.last_frustum_visible + st.last_frustum_culled == 9u32
+
+    // traverse_visible_sections fails open (all loaded sections visible) on NaN/Inf camera.
+    let g: SectionGrid = SectionGrid.new_filled(0i32, 0i32, 0i32, 2u32, 2u32, 2u32, VIS_ALL)
+    let scratch: TraversalScratch = TraversalScratch.new(8u64)
+    let out: [VisibleSection; 8] = [VisibleSection.empty(); 8]
+    let fr: math.Frustum = frustum_from_camera_pose(0.0f32, 0.0f32, 70.0f32, 1.0f32, 0.05f32, 128.0f32)
+    let ts: TraverseStats = traverse_visible_sections(g, fr, std.f64.NAN, 8.0f64, 8.0f64, mut scratch, mut out)
+    assert ts.sections_visible == 8u32 && ts.sections_written == 8u32
+}

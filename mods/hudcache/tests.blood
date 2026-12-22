@@ -695,3 +695,46 @@ test "hudcache_time_of_day_resize_hash_and_fbo_compositor" {
     assert gl_api.mock_gl_is_clean(gl)
     gl_api.mock_gl_close(move gl)
 }
+
+test "hudcache_state_key_parity_and_hide_gui_bypass" {
+    let a: HudSnapshot = base_snapshot()
+    assert a.flags_mask() == 0u32
+
+    let b: HudSnapshot = base_snapshot()
+    b.hide_gui = true
+    b.screen_open = true
+    b.overlay_message_active = true
+    b.chat_open = true
+    b.debug_open = true
+    b.hit_flash_active = true
+    b.in_water = true
+    b.in_portal = true
+    b.animated_sprite_present = true
+    assert b.flags_mask() == 0x1FFu32
+    assert diff_dirty_mask(a, b) != DIRTY_NONE
+    assert dirty_has(diff_dirty_mask(a, b), DIRTY_HIDE_GUI)
+    assert dirty_has(diff_dirty_mask(a, b), DIRTY_OVERLAY)
+    assert HudSnapshot.fingerprint(a) != HudSnapshot.fingerprint(b)
+
+    let st: HudCacheState = HudCacheState.new()
+    let s: HudSnapshot = base_snapshot()
+    assert st.evaluate_frame(0u64, s) == .RedrawIntoFbo
+    assert st.evaluate_frame(1_000_000u64, s) == .BlitCachedFbo
+
+    // hide_gui bypasses without invalidating or blitting the cached FBO.
+    s.hide_gui = true
+    assert st.evaluate_frame(2_000_000u64, s) == .BypassDirect
+    assert st.fbo_valid
+    s.hide_gui = false
+    assert st.evaluate_frame(3_000_000u64, s) == .BlitCachedFbo
+
+    // chat_open, in_portal, and hit_flash_active bypass direct matching VesselHudCacheBridge.
+    s.chat_open = true
+    assert st.evaluate_frame(4_000_000u64, s) == .BypassDirect
+    s.chat_open = false
+    s.in_portal = true
+    assert st.evaluate_frame(5_000_000u64, s) == .BypassDirect
+    s.in_portal = false
+    s.hit_flash_active = true
+    assert st.evaluate_frame(6_000_000u64, s) == .BypassDirect
+}

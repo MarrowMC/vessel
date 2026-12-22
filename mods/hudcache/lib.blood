@@ -12,6 +12,36 @@ namespace hudcache
 /// Contract version for `mods/hudcache`.
 pub const HUDCACHE_VERSION: u32 = 1u32
 
+/// Host configuration key mirroring Minecraft `options.hideGui` (`F1`, `"1"` when hidden).
+pub const HUD_HIDDEN_CFG_KEY: str = "hud.hidden"
+
+/// `HudSnapshot.flags_mask` bit 0: HUD hidden (`F1` / `options.hideGui`), matching `VesselHudCacheBridge`.
+pub const HUD_KEY_FLAG_HIDE_GUI: u32 = 1u32 << 0u32
+
+/// `HudSnapshot.flags_mask` bit 1: modal GUI screen is open, matching `VesselHudCacheBridge`.
+pub const HUD_KEY_FLAG_SCREEN_OPEN: u32 = 1u32 << 1u32
+
+/// `HudSnapshot.flags_mask` bit 2: action-bar overlay message is active, matching `VesselHudCacheBridge`.
+pub const HUD_KEY_FLAG_OVERLAY_MESSAGE: u32 = 1u32 << 2u32
+
+/// `HudSnapshot.flags_mask` bit 3: chat overlay or input box is open, matching `VesselHudCacheBridge`.
+pub const HUD_KEY_FLAG_CHAT_OPEN: u32 = 1u32 << 3u32
+
+/// `HudSnapshot.flags_mask` bit 4: debug overlay (`F3`) is open, matching `VesselHudCacheBridge`.
+pub const HUD_KEY_FLAG_DEBUG_OVERLAY: u32 = 1u32 << 4u32
+
+/// `HudSnapshot.flags_mask` bit 5: damage hit flash is active, matching `VesselHudCacheBridge`.
+pub const HUD_KEY_FLAG_HIT_FLASH: u32 = 1u32 << 5u32
+
+/// `HudSnapshot.flags_mask` bit 6: player camera is submerged in water, matching `VesselHudCacheBridge`.
+pub const HUD_KEY_FLAG_IN_WATER: u32 = 1u32 << 6u32
+
+/// `HudSnapshot.flags_mask` bit 7: player is inside a portal overlay, matching `VesselHudCacheBridge`.
+pub const HUD_KEY_FLAG_IN_PORTAL: u32 = 1u32 << 7u32
+
+/// `HudSnapshot.flags_mask` bit 8: animated HUD sprite is visible, matching `VesselHudCacheBridge`.
+pub const HUD_KEY_FLAG_ANIMATED_SPRITE: u32 = 1u32 << 8u32
+
 /// Default periodic HUD refresh rate in Hertz (20 Hz = 50 ms per refresh).
 pub const DEFAULT_REFRESH_HZ: u32 = 20u32
 
@@ -84,6 +114,12 @@ pub const DIRTY_FORCED: u32 = 1u32 << 16u32
 /// Dirty-region bit: world time-of-day (clock item, day/night HUD tint, or debug clock) changed.
 pub const DIRTY_TIME_OF_DAY: u32 = 1u32 << 17u32
 
+/// Dirty-region bit: HUD hidden state (`hide_gui` / `hud.hidden`) changed.
+pub const DIRTY_HIDE_GUI: u32 = 1u32 << 18u32
+
+/// Dirty-region bit: overlay message, subtitle, gamma, or animated-sprite state changed.
+pub const DIRTY_OVERLAY: u32 = 1u32 << 19u32
+
 /// Dirty-region bit: resize geometry digest (framebuffer dimensions and GUI scale) changed.
 pub const DIRTY_RESIZE: u32 = DIRTY_FRAMEBUFFER | DIRTY_GUI_SCALE
 
@@ -91,10 +127,10 @@ pub const DIRTY_RESIZE: u32 = DIRTY_FRAMEBUFFER | DIRTY_GUI_SCALE
 pub const DIRTY_VITALS: u32 = DIRTY_HEALTH | DIRTY_FOOD | DIRTY_ARMOR | DIRTY_AIR
 
 /// Combined dirty-region mask covering all snapshot-driven HUD regions.
-pub const DIRTY_ALL_REGIONS: u32 = ((1u32 << 15u32) - 1u32) | DIRTY_TIME_OF_DAY
+pub const DIRTY_ALL_REGIONS: u32 = ((1u32 << 15u32) - 1u32) | DIRTY_TIME_OF_DAY | DIRTY_HIDE_GUI | DIRTY_OVERLAY
 
 /// Combined dirty-region mask covering all snapshot regions plus timer and forced bits.
-pub const DIRTY_ALL: u32 = (1u32 << 18u32) - 1u32
+pub const DIRTY_ALL: u32 = (1u32 << 20u32) - 1u32
 
 // Domain separator "HUDCACHE" in ASCII for `HudSnapshot.fingerprint`.
 priv const FINGERPRINT_DOMAIN: u64 = 0x4855_4443_4143_4845u64
@@ -146,6 +182,30 @@ pub struct HudSnapshot {
     pub time_of_day: i64 = 0i64
     /// Optional caller-supplied resize digest (for example DPI or safe-area insets).
     pub resize_hash: u64 = 0u64
+    /// Whether HUD rendering is hidden (`F1` / `options.hideGui`).
+    pub hide_gui: bool = false
+    /// IEEE-754 bit pattern of player absorption hearts (`VesselHudCacheBridge.HudStateKey.absorptionBits`).
+    pub absorption_bits: u32 = 0u32
+    /// IEEE-754 bit pattern of player maximum health (`VesselHudCacheBridge.HudStateKey.maxHealthBits`).
+    pub max_health_bits: u32 = 0u32
+    /// Caller-supplied 64-bit digest of the offhand item slot.
+    pub offhand_hash: u64 = 0u64
+    /// Caller-supplied 64-bit digest of visible subtitles.
+    pub subtitle_hash: u64 = 0u64
+    /// IEEE-754 bit pattern of brightness/gamma setting.
+    pub gamma_bits: u32 = 0u32
+    /// Whether an action-bar overlay message is fading or visible.
+    pub overlay_message_active: bool = false
+    /// Whether the chat overlay or input box is open.
+    pub chat_open: bool = false
+    /// Whether the damage hit flash is active.
+    pub hit_flash_active: bool = false
+    /// Whether the player camera is submerged in water.
+    pub in_water: bool = false
+    /// Whether the player is inside a portal overlay.
+    pub in_portal: bool = false
+    /// Whether a visible hotbar or HUD sprite animates across frames.
+    pub animated_sprite_present: bool = false
 }
 
 /// Returns an empty `HudSnapshot` with all fields zeroed and flags set to `false`.
@@ -189,6 +249,21 @@ pub fn HudSnapshot.has_valid_extent(snap: HudSnapshot) -> bool {
     snap.fb_w > 0u32 && snap.fb_h > 0u32
 }
 
+/// Returns the 9-bit `HUD_KEY_FLAG_*` bitmask matching `VesselHudCacheBridge.HudStateKey`.
+pub fn HudSnapshot.flags_mask(snap: HudSnapshot) -> u32 {
+    let m: u32 = 0u32
+    if snap.hide_gui { m = m | HUD_KEY_FLAG_HIDE_GUI }
+    if snap.screen_open { m = m | HUD_KEY_FLAG_SCREEN_OPEN }
+    if snap.overlay_message_active { m = m | HUD_KEY_FLAG_OVERLAY_MESSAGE }
+    if snap.chat_open { m = m | HUD_KEY_FLAG_CHAT_OPEN }
+    if snap.debug_open { m = m | HUD_KEY_FLAG_DEBUG_OVERLAY }
+    if snap.hit_flash_active { m = m | HUD_KEY_FLAG_HIT_FLASH }
+    if snap.in_water { m = m | HUD_KEY_FLAG_IN_WATER }
+    if snap.in_portal { m = m | HUD_KEY_FLAG_IN_PORTAL }
+    if snap.animated_sprite_present { m = m | HUD_KEY_FLAG_ANIMATED_SPRITE }
+    m
+}
+
 @overflow(wrap)
 priv fn mix_u64(acc: u64, val: u64) -> u64 {
     let x: u64 = (acc ^ val) + 0x9E37_79B9_7F4A_7C15u64
@@ -208,7 +283,7 @@ priv fn sat_add_u64(a: u64, b: u64) -> u64 {
 /// Computes a deterministic, zero-allocation 64-bit fingerprint covering every field
 /// of `snap`. Uses bijective SplitMix64 mixing across non-overlapping bit lanes.
 pub fn HudSnapshot.fingerprint(snap: HudSnapshot) -> u64 {
-    let flags: u64 = (if snap.debug_open { 2u64 } else { 0u64 }) | (if snap.screen_open { 1u64 } else { 0u64 })
+    let flags: u64 = HudSnapshot.flags_mask(snap).to_u64()
     let w0: u64 = (snap.fb_w.to_u64() << 32u64) | snap.fb_h.to_u64()
     let w1: u64 = (snap.gui_scale.to_u64() << 32u64) | (snap.selected_slot.to_u64() << 16u64) | flags
     let w2: u64 = (snap.health_bits.to_u64() << 32u64) | i32_bias_u64(snap.food)
@@ -228,7 +303,12 @@ pub fn HudSnapshot.fingerprint(snap: HudSnapshot) -> u64 {
     h = mix_u64(h, snap.effects_hash)
     h = mix_u64(h, snap.crosshair_state.to_u64())
     h = mix_u64(h, snap.time_of_day.to_u64())
-    mix_u64(h, snap.resize_hash)
+    h = mix_u64(h, snap.resize_hash)
+    let w5: u64 = (snap.absorption_bits.to_u64() << 32u64) | snap.max_health_bits.to_u64()
+    h = mix_u64(h, w5)
+    h = mix_u64(h, snap.offhand_hash)
+    h = mix_u64(h, snap.subtitle_hash)
+    mix_u64(h, snap.gamma_bits.to_u64())
 }
 
 /// Computes a deterministic 64-bit resize digest from framebuffer extent, GUI scale,
@@ -295,6 +375,31 @@ pub fn diff_dirty_mask(prev: HudSnapshot, cur: HudSnapshot) -> u32 {
     }
     if prev.time_of_day != cur.time_of_day {
         mask = mask | DIRTY_TIME_OF_DAY
+    }
+    if prev.hide_gui != cur.hide_gui {
+        mask = mask | DIRTY_HIDE_GUI
+    }
+    if prev.absorption_bits != cur.absorption_bits || prev.max_health_bits != cur.max_health_bits {
+        mask = mask | DIRTY_HEALTH
+    }
+    if prev.offhand_hash != cur.offhand_hash {
+        mask = mask | DIRTY_HOTBAR
+    }
+    if prev.chat_open != cur.chat_open {
+        mask = mask | DIRTY_CHAT
+    }
+    if prev.hit_flash_active != cur.hit_flash_active
+        || prev.in_water != cur.in_water
+        || prev.in_portal != cur.in_portal
+    {
+        mask = mask | DIRTY_EFFECTS
+    }
+    if prev.overlay_message_active != cur.overlay_message_active
+        || prev.subtitle_hash != cur.subtitle_hash
+        || prev.gamma_bits != cur.gamma_bits
+        || prev.animated_sprite_present != cur.animated_sprite_present
+    {
+        mask = mask | DIRTY_OVERLAY
     }
     mask
 }
@@ -525,6 +630,14 @@ pub fn HudCacheState.evaluate_frame(
         DIRTY_FORCED | DIRTY_ALL_REGIONS
     }
 
+    if snap.hide_gui {
+        st.fbo_needs_recreate = false
+        st.last_dirty_mask = region_dirty | st.pending_dirty_mask
+        st.last_action = .BypassDirect
+        st.frames_bypassed = sat_add_u64(st.frames_bypassed, 1u64)
+        return .BypassDirect
+    }
+
     if !HudSnapshot.has_valid_extent(snap) {
         st.fbo_valid = false
         st.fbo_needs_recreate = false
@@ -536,6 +649,9 @@ pub fn HudCacheState.evaluate_frame(
 
     let should_bypass: bool = (st.bypass_when_screen_open && snap.screen_open)
         || (st.bypass_when_debug_open && snap.debug_open)
+        || snap.chat_open
+        || snap.in_portal
+        || snap.hit_flash_active
     if should_bypass {
         st.fbo_needs_recreate = false
         st.last_dirty_mask = region_dirty | st.pending_dirty_mask

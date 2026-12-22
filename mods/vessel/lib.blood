@@ -34,6 +34,9 @@ pub const DEFAULT_DYNAMIC_FPS_UNFOCUSED: u32 = 1u32
 /// Unfocused frame-rate cap treated as unlimited FPS (matches Minecraft/Dynamic FPS).
 pub const MAX_DYNAMIC_FPS_UNFOCUSED: u32 = 260u32
 
+/// Host configuration key mirroring Minecraft `options.hideGui` (`F1`, `"1"` when hidden).
+pub const HUD_HIDDEN_CFG_KEY: str = "hud.hidden"
+
 /// Header comment written at the top of encoded `vessel.bcfg` files.
 pub const CONFIG_HEADER: str = "Vessel unified performance suite configuration (marrow/mods/vessel)"
 
@@ -90,19 +93,20 @@ pub fn VesselProfile.name(p: VesselProfile) -> str {
     }
 }
 
-/// Parses a canonical `.bcfg` profile name into a `VesselProfile`, or `.None`.
+/// Parses a canonical `.bcfg` profile name or `VesselConfigBridge` preset alias
+/// (`off`, `safe`, `balanced`, `max`, `ultra`) into a `VesselProfile`, or `.None`.
 pub fn VesselProfile.from_name(raw: str) -> Option<VesselProfile> {
     if raw == "full" {
         .Some(.Full)
     } else if raw == "balanced" {
         .Some(.Balanced)
-    } else if raw == "max_fps" {
+    } else if raw == "max_fps" || raw == "max" || raw == "ultra" {
         .Some(.MaxFps)
     } else if raw == "low_memory" {
         .Some(.LowMemory)
-    } else if raw == "safe_mode" {
+    } else if raw == "safe_mode" || raw == "safe" {
         .Some(.SafeMode)
-    } else if raw == "vanilla_parity" {
+    } else if raw == "vanilla_parity" || raw == "off" {
         .Some(.VanillaParity)
     } else if raw == "custom" {
         .Some(.Custom)

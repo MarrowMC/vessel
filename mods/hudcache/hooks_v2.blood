@@ -76,6 +76,8 @@ pub struct HudCacheV2State {
     pub last_dim: i32 = 0i32
     /// Latest modal GUI screen-open flag observed from `marrow.Core.gui_screen_open()`.
     pub last_screen_open: bool = false
+    /// Latest HUD hidden flag observed from host config `hud.hidden` (`F1`).
+    pub last_hud_hidden: bool = false
 }
 
 /// Constructs an uninitialized `HudCacheV2State`.
@@ -158,12 +160,27 @@ pub fn HudCacheV2State.apply_hud_2d_with_screen(
     screen_open: bool,
     dim: i32,
 ) -> u8 {
+    st.apply_hud_2d_with_flags(now_ns, fb_w, fb_h, tick, screen_open, false, dim)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn HudCacheV2State.apply_hud_2d_with_flags(
+    mut st: HudCacheV2State,
+    now_ns: u64,
+    fb_w: u32,
+    fb_h: u32,
+    tick: u64,
+    screen_open: bool,
+    hide_gui: bool,
+    dim: i32,
+) -> u8 {
     if st.has_dim && dim != st.last_dim {
         st.compositor.invalidate()
     }
     st.has_dim = true
     st.last_dim = dim
     st.last_screen_open = screen_open
+    st.last_hud_hidden = hide_gui
     st.last_time_ns = now_ns
     st.last_w = fb_w
     st.last_h = fb_h
@@ -172,6 +189,7 @@ pub fn HudCacheV2State.apply_hud_2d_with_screen(
     snap.fb_h = fb_h
     snap.gui_scale = if fb_w > 0u32 && fb_h > 0u32 { 1u32 } else { 0u32 }
     snap.screen_open = screen_open
+    snap.hide_gui = hide_gui
     snap.time_of_day = (tick % 24000u64).to_i64()
     let act: HudCacheAction = st.compositor.state.evaluate_frame(now_ns, snap)
     let code: u8 = action_code(act)
@@ -262,12 +280,13 @@ pub fn HudCacheV2Holder.on_hud_2d(h: HudCacheV2Holder) -> u8 needs { marrow.Core
     let now_ns: u64 = marrow.Core.wall_time_ns()
     let tick: u64 = marrow.Core.tick()
     let screen_open: bool = marrow.Core.gui_screen_open()
+    let hide_gui: bool = hck_cfg_bool(HUD_HIDDEN_CFG_KEY, false)
     let cam: marrow.CameraPose = marrow.Core.camera_pose()
     let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
     let w: u32 = clamp_viewport_dim(vw)
     let hh: u32 = clamp_viewport_dim(vh)
     std.sync.Shared.with_mutex(h.inner) { mut st =>
-        st.apply_hud_2d_with_screen(now_ns, w, hh, tick, screen_open, cam.dim)
+        st.apply_hud_2d_with_flags(now_ns, w, hh, tick, screen_open, hide_gui, cam.dim)
     }
 }
 
@@ -602,8 +621,9 @@ pub fn on_hud_2d() -> u8 needs { marrow.Core, marrow.UiV2 } {
                 let now_ns: u64 = marrow.Core.wall_time_ns()
                 let tick: u64 = marrow.Core.tick()
                 let screen_open: bool = marrow.Core.gui_screen_open()
+                let hide_gui: bool = hck_cfg_bool(HUD_HIDDEN_CFG_KEY, false)
                 let cam: marrow.CameraPose = marrow.Core.camera_pose()
-                box_val.state.apply_hud_2d_with_screen(now_ns, w, hh, tick, screen_open, cam.dim)
+                box_val.state.apply_hud_2d_with_flags(now_ns, w, hh, tick, screen_open, hide_gui, cam.dim)
             } else {
                 box_val.state.last_action = HUD_ACTION_BYPASS
                 box_val.state.frames_evaluated = std.u64.saturating_add(box_val.state.frames_evaluated, 1u64)

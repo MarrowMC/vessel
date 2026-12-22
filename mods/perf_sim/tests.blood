@@ -928,3 +928,12 @@ test "perf_sim_spatial_chunk_tick_throttling_and_zero_alloc" {
     let _ = TickWheel.schedule(mut st.ticks, 2u64, PRIO_NORMAL, 1i32, 64i32, 1i32, 3u32)
     assert probe_throttle_zero_alloc(mut st, mut th, anchors, cands, mut out_idx) >= 2u64
 }
+
+test "perf_sim_epsilon_parity_and_counter_saturation" {
+    assert COLLIDE_EPS == 1.0e-7f64
+    let th: ChunkTickThrottler = ChunkTickThrottler.new(ChunkTickThrottleConfig.default())
+    th.chunks_allowed_this_tick = std.u32.MAX
+    let anchors: [ChunkAnchor; 1] = [ChunkAnchor { cx: 0i32, cz: 0i32 }]
+    assert th.should_tick_chunk(0i32, 0i32, anchors)
+    assert th.chunks_allowed_this_tick == std.u32.MAX
+}

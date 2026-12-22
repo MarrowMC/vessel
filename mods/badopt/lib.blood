@@ -963,46 +963,50 @@ pub struct BadOptStats {
 
 /// Returns total sky color misses (fast-path plus vanilla-blend recomputations).
 pub fn BadOptStats.sky_color_misses(s: BadOptStats) -> u64 {
-    s.sky_color_fast_recomputes + s.sky_color_vanilla_recomputes
+    std.u64.saturating_add(s.sky_color_fast_recomputes, s.sky_color_vanilla_recomputes)
+}
+
+priv fn sat_sum_hits(s: BadOptStats) -> u64 {
+    let acc: u64 = s.lightmap_hits
+    acc = std.u64.saturating_add(acc, s.sky_color_hits)
+    acc = std.u64.saturating_add(acc, s.fog_hits)
+    acc = std.u64.saturating_add(acc, s.fps_string_hits)
+    acc = std.u64.saturating_add(acc, s.debug_string_hits)
+    acc = std.u64.saturating_add(acc, s.fov_skips)
+    acc = std.u64.saturating_add(acc, s.toast_skips)
+    acc = std.u64.saturating_add(acc, s.debug_skips)
+    acc = std.u64.saturating_add(acc, s.particle_skips)
+    acc = std.u64.saturating_add(acc, s.tutorial_skips)
+    acc = std.u64.saturating_add(acc, s.sky_angle_hits)
+    acc = std.u64.saturating_add(acc, s.entity_renderer_hits)
+    acc = std.u64.saturating_add(acc, s.block_entity_renderer_hits)
+    acc = std.u64.saturating_add(acc, s.block_entity_check_skips)
+    std.u64.saturating_add(acc, s.entity_flag_hits)
 }
 
 /// Returns total cache hits and skipped operations across all subsystems.
 pub fn BadOptStats.total_hits(s: BadOptStats) -> u64 {
-    s.lightmap_hits
-        + s.sky_color_hits
-        + s.fog_hits
-        + s.fps_string_hits
-        + s.debug_string_hits
-        + s.fov_skips
-        + s.toast_skips
-        + s.debug_skips
-        + s.particle_skips
-        + s.tutorial_skips
-        + s.sky_angle_hits
-        + s.entity_renderer_hits
-        + s.block_entity_renderer_hits
-        + s.block_entity_check_skips
-        + s.entity_flag_hits
+    sat_sum_hits(s)
 }
 
 /// Returns total cache misses and executed operations across all subsystems.
 pub fn BadOptStats.total_misses(s: BadOptStats) -> u64 {
-    s.lightmap_misses
-        + s.sky_color_fast_recomputes
-        + s.sky_color_vanilla_recomputes
-        + s.fog_misses
-        + s.fps_string_misses
-        + s.debug_string_misses
-        + s.fov_misses
-        + s.toast_ticks
-        + s.debug_renders
-        + s.particle_renders
-        + s.tutorial_ticks
-        + s.sky_angle_misses
-        + s.entity_renderer_misses
-        + s.block_entity_renderer_misses
-        + s.block_entity_checks
-        + s.entity_flag_misses
+    let acc: u64 = s.lightmap_misses
+    acc = std.u64.saturating_add(acc, s.sky_color_fast_recomputes)
+    acc = std.u64.saturating_add(acc, s.sky_color_vanilla_recomputes)
+    acc = std.u64.saturating_add(acc, s.fog_misses)
+    acc = std.u64.saturating_add(acc, s.fps_string_misses)
+    acc = std.u64.saturating_add(acc, s.debug_string_misses)
+    acc = std.u64.saturating_add(acc, s.fov_misses)
+    acc = std.u64.saturating_add(acc, s.toast_ticks)
+    acc = std.u64.saturating_add(acc, s.debug_renders)
+    acc = std.u64.saturating_add(acc, s.particle_renders)
+    acc = std.u64.saturating_add(acc, s.tutorial_ticks)
+    acc = std.u64.saturating_add(acc, s.sky_angle_misses)
+    acc = std.u64.saturating_add(acc, s.entity_renderer_misses)
+    acc = std.u64.saturating_add(acc, s.block_entity_renderer_misses)
+    acc = std.u64.saturating_add(acc, s.block_entity_checks)
+    std.u64.saturating_add(acc, s.entity_flag_misses)
 }
 
 /// Inline, zero-allocation state for the BadOptimizations caching mod.
@@ -1150,20 +1154,32 @@ pub fn tick_common_color_factors(
     ccf.last_update_tick = player_tick
 
     let changed: bool = false
-    if rain_gradient != ccf.last_rain_gradient {
+    let rain_finite: bool = std.f32.is_finite(rain_gradient)
+    if !rain_finite {
+        changed = true
+        ccf.last_rain_gradient = 0.0f32
+        ccf.rain_gradient_multiplier = 0.0f32
+    } else if rain_gradient != ccf.last_rain_gradient {
         changed = true
         ccf.last_rain_gradient = rain_gradient
         ccf.rain_gradient_multiplier = if rain_gradient > 0.0f32 {
-            1.0f32 - rain_gradient * WEATHER_GRADIENT_SCALE
+            let m: f32 = 1.0f32 - rain_gradient * WEATHER_GRADIENT_SCALE
+            if std.f32.is_finite(m) { m } else { 0.0f32 }
         } else {
             0.0f32
         }
     }
-    if thunder_gradient != ccf.last_thunder_gradient {
+    let thunder_finite: bool = std.f32.is_finite(thunder_gradient)
+    if !thunder_finite {
+        changed = true
+        ccf.last_thunder_gradient = 0.0f32
+        ccf.thunder_gradient_multiplier = 0.0f32
+    } else if thunder_gradient != ccf.last_thunder_gradient {
         changed = true
         ccf.last_thunder_gradient = thunder_gradient
         ccf.thunder_gradient_multiplier = if thunder_gradient > 0.0f32 {
-            1.0f32 - thunder_gradient * WEATHER_GRADIENT_SCALE
+            let m: f32 = 1.0f32 - thunder_gradient * WEATHER_GRADIENT_SCALE
+            if std.f32.is_finite(m) { m } else { 0.0f32 }
         } else {
             0.0f32
         }
@@ -1208,6 +1224,8 @@ priv fn is_lightmap_local_dirty(mut st: BadOptState, cfg: BadOptConfig, s: Light
         || s.has_darkness
         || (st.lightmap.last_conduit_power != s.has_conduit_power)
         || (st.lightmap.last_dimension != s.dimension_id)
+        || !std.f32.is_finite(s.sky_darkness)
+        || !std.f64.is_finite(s.gamma)
         || (st.lightmap.previous_sky_darkness != s.sky_darkness)
         || (st.lightmap.last_gamma != s.gamma)
         || s.cache_hook_dirty
@@ -1242,6 +1260,17 @@ pub fn should_recompute_lightmap(mut st: BadOptState, cfg: BadOptConfig, s: Ligh
         let _ = take_dirty(mut st.common.lightmap)
         st.common.lightmap.last_time = s.day_time
         snapshot_lightmap(mut st.lightmap, s)
+        st.stats.lightmap_misses += 1u64
+        return true
+    }
+    let non_finite: bool = !std.f32.is_finite(s.rain_gradient)
+        || !std.f32.is_finite(s.thunder_gradient)
+        || !std.f32.is_finite(s.sky_darkness)
+        || !std.f64.is_finite(s.gamma)
+    if non_finite {
+        let _ = take_tick_changed(mut st.common.lightmap)
+        let _ = take_dirty(mut st.common.lightmap)
+        st.lightmap.initialized = false
         st.stats.lightmap_misses += 1u64
         return true
     }
@@ -1323,6 +1352,13 @@ pub fn evaluate_sky_color(mut st: BadOptState, cfg: BadOptConfig, s: SkyColorSam
         st.stats.sky_color_vanilla_recomputes += 1u64
         return .VanillaBlend
     }
+    if !std.f32.is_finite(s.rain_gradient) || !std.f32.is_finite(s.thunder_gradient) {
+        let _ = take_tick_changed(mut st.common.sky_color)
+        let _ = take_dirty(mut st.common.sky_color)
+        st.sky_color.last_mode = .VanillaBlend
+        st.stats.sky_color_vanilla_recomputes += 1u64
+        return .VanillaBlend
+    }
     if !take_tick_changed(mut st.common.sky_color) {
         st.sky_color.last_mode = .UseCached
         st.stats.sky_color_hits += 1u64
@@ -1381,7 +1417,9 @@ pub fn calc_fast_sky_color(st: BadOptState, sky_angle_01: f32, partial_tick: f32
     let b0: f64 = (rgb & 0xFFu32).to_f64() / 255.0f64
 
     let safe_angle: f32 = if std.f32.is_finite(sky_angle_01) { sky_angle_01 } else { 0.0f32 }
-    let angle: f64 = math.clamp01(std.f32.cos(safe_angle * SKY_ANGLE_TAU) * 2.0f32 + 0.5f32).to_f64()
+    let rad: f32 = safe_angle * SKY_ANGLE_TAU
+    let cos_v: f32 = if std.f32.is_finite(rad) { std.f32.cos(rad) } else { 1.0f32 }
+    let angle: f64 = math.clamp01(cos_v * 2.0f32 + 0.5f32).to_f64()
 
     let x: f64 = r0 * angle
     let y: f64 = g0 * angle
@@ -1429,7 +1467,7 @@ pub fn fast_fov_modifier(s: FovSample) -> f32 {
 
 /// Stores a vanilla-computed FOV modifier into `st.fov.cached_modifier`.
 pub fn store_fov_modifier(mut st: BadOptState, modifier: f32) {
-    st.fov.cached_modifier = modifier
+    st.fov.cached_modifier = if std.f32.is_finite(modifier) { modifier } else { FOV_NEUTRAL_MODIFIER }
 }
 
 /// Returns `true` when the full vanilla FOV modifier calculation must run.
@@ -1519,6 +1557,11 @@ pub fn should_recompute_fog(mut st: BadOptState, cfg: BadOptConfig, s: FogColorS
     let common_dirty: bool = take_dirty(mut st.common.fog)
     let _tick_adv: bool = take_tick_changed(mut st.common.fog)
     let time_delta: u64 = abs_diff_i64(s.day_time, st.common.fog.last_time)
+    if !std.f32.is_finite(s.rain_gradient) || !std.f32.is_finite(s.thunder_gradient) {
+        st.fog.initialized = false
+        st.stats.fog_misses += 1u64
+        return true
+    }
     let local_dirty: bool = st.fog.last_dimension != s.dimension_id
         || st.fog.last_submersion != s.submersion_type
         || st.fog.last_effects_mask != mask
@@ -1661,7 +1704,11 @@ pub fn should_tick_tutorial(mut st: BadOptState, cfg: BadOptConfig, is_demo: boo
 
 /// Converts a normalized sky angle in `[0.0, 1.0)` into radians (`angle * SKY_ANGLE_TAU`).
 pub fn sky_angle_radians(angle_01: f32) -> f32 {
-    angle_01 * SKY_ANGLE_TAU
+    if !std.f32.is_finite(angle_01) {
+        return 0.0f32
+    }
+    let rad: f32 = angle_01 * SKY_ANGLE_TAU
+    if std.f32.is_finite(rad) { rad } else { 0.0f32 }
 }
 
 /// Returns `true` when the sky angle must be recomputed for `day_time`.
@@ -1683,6 +1730,12 @@ pub fn should_recompute_sky_angle(mut st: BadOptState, cfg: BadOptConfig, day_ti
 
 /// Stores a newly computed normalized sky angle and its pre-multiplied radian value.
 pub fn store_sky_angle(mut st: BadOptState, angle_01: f32) {
+    if !std.f32.is_finite(angle_01) {
+        st.sky_angle.cached_angle_01 = 0.0f32
+        st.sky_angle.cached_radians = 0.0f32
+        st.sky_angle.initialized = false
+        return
+    }
     st.sky_angle.cached_angle_01 = angle_01
     st.sky_angle.cached_radians = sky_angle_radians(angle_01)
 }

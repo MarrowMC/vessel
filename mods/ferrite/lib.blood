@@ -419,11 +419,16 @@ pub fn SharedStateMatrix.from_cardinalities(cardinalities: [u32]) -> SharedState
 /// Returns the value index of `prop_index` encoded in `state_index`, or `.None` if out of range.
 @budget(max_heap_allocs: 0)
 pub fn SharedStateMatrix.value_index(m: SharedStateMatrix, state_index: u32, prop_index: u32) -> Option<u32> {
-    if state_index >= m.state_count || prop_index >= m.prop_count.to_u32() {
+    let pi: u64 = prop_index.to_u64()
+    if state_index >= m.state_count || pi >= m.prop_count.to_u64() || pi >= MAX_SCHEMA_PROPERTIES {
         return .None
     }
-    let pi: u64 = prop_index.to_u64()
-    .Some((state_index / m.strides[pi]) % m.cardinalities[pi])
+    let stride: u32 = m.strides[pi]
+    let card: u32 = m.cardinalities[pi]
+    if stride == 0u32 || card == 0u32 {
+        return .None
+    }
+    .Some((state_index / stride) % card)
 }
 
 /// Computes the flat neighbor state index when replacing `prop_index` of `state_index`
@@ -435,17 +440,20 @@ pub fn SharedStateMatrix.neighbor_index(
     prop_index: u32,
     new_value_index: u32,
 ) -> Option<u32> {
-    if state_index >= m.state_count || prop_index >= m.prop_count.to_u32() {
-        return .None
-    }
     let pi: u64 = prop_index.to_u64()
-    let card: u32 = m.cardinalities[pi]
-    if new_value_index >= card {
+    if state_index >= m.state_count || pi >= m.prop_count.to_u64() || pi >= MAX_SCHEMA_PROPERTIES {
         return .None
     }
+    let card: u32 = m.cardinalities[pi]
     let stride: u32 = m.strides[pi]
+    if stride == 0u32 || new_value_index >= card {
+        return .None
+    }
     let cur: u32 = (state_index / stride) % card
     let next_i64: i64 = state_index.to_i64() + (new_value_index.to_i64() - cur.to_i64()) * stride.to_i64()
+    if next_i64 < 0i64 || next_i64 >= m.state_count.to_i64() {
+        return .None
+    }
     .Some(next_i64.to_u32())
 }
 
@@ -453,32 +461,44 @@ pub fn SharedStateMatrix.neighbor_index(
 @budget(max_heap_allocs: 0)
 pub fn SharedStateMatrix.encode(m: SharedStateMatrix, values: [u32]) -> Option<u32> {
     let n: u64 = m.prop_count.to_u64()
-    if values.len() != n {
+    if n > MAX_SCHEMA_PROPERTIES || values.len() != n {
         return .None
     }
-    let idx: u32 = 0u32
+    let idx: u64 = 0u64
     let i: u64 = 0u64
     while i < n {
         let v: u32 = values[i]
         if v >= m.cardinalities[i] {
             return .None
         }
-        idx += v * m.strides[i]
+        let term: u64 = v.to_u64() * m.strides[i].to_u64()
+        if idx > std.u64.MAX - term {
+            return .None
+        }
+        idx += term
         i += 1u64
     }
-    .Some(idx)
+    if idx >= m.state_count.to_u64() {
+        return .None
+    }
+    .Some(idx.to_u32())
 }
 
 /// Decodes `state_index` into `out[0..prop_count]` without allocating.
 @budget(max_heap_allocs: 0)
 pub fn SharedStateMatrix.decode_into(m: SharedStateMatrix, state_index: u32, mut out: [u32]) -> bool {
     let n: u64 = m.prop_count.to_u64()
-    if state_index >= m.state_count || out.len() < n {
+    if n > MAX_SCHEMA_PROPERTIES || state_index >= m.state_count || out.len() < n {
         return false
     }
     let i: u64 = 0u64
     while i < n {
-        out[i] = (state_index / m.strides[i]) % m.cardinalities[i]
+        let stride: u32 = m.strides[i]
+        let card: u32 = m.cardinalities[i]
+        if stride == 0u32 || card == 0u32 {
+            return false
+        }
+        out[i] = (state_index / stride) % card
         i += 1u64
     }
     true
@@ -489,9 +509,13 @@ pub fn SharedStateMatrix.decode_into(m: SharedStateMatrix, state_index: u32, mut
 pub fn SharedStateMatrix.neighbors_per_state(m: SharedStateMatrix) -> u32 {
     let sum: u32 = 0u32
     let i: u64 = 0u64
-    let n: u64 = m.prop_count.to_u64()
+    let raw_n: u64 = m.prop_count.to_u64()
+    let n: u64 = if raw_n > MAX_SCHEMA_PROPERTIES { MAX_SCHEMA_PROPERTIES } else { raw_n }
     while i < n {
-        sum = std.u32.saturating_add(sum, m.cardinalities[i] - 1u32)
+        let c: u32 = m.cardinalities[i]
+        if c > 1u32 {
+            sum = std.u32.saturating_add(sum, c - 1u32)
+        }
         i += 1u64
     }
     sum
@@ -679,15 +703,23 @@ pub fn StartupDeduplicator.reset_counters(mut d: StartupDeduplicator) {
 /// Returns the deduplication hit ratio in basis points (`0..=10000`).
 @budget(max_heap_allocs: 0)
 pub fn StartupDeduplicator.hit_ratio_bps(d: StartupDeduplicator) -> u32 {
-    let total: u64 = std.u64.saturating_add(d.interned_count, d.dedup_hits)
-    if total == 0u64 {
+    let hits: u64 = d.dedup_hits
+    let misses: u64 = d.interned_count
+    if hits == 0u64 && misses == 0u64 {
         return 0u32
     }
-    if d.dedup_hits > std.u64.MAX / 10_000u64 {
-        let scaled: u64 = d.dedup_hits / (total / 10_000u64 + 1u64)
-        if scaled > 10_000u64 { 10_000u32 } else { scaled.to_u32() }
+    if hits <= std.u64.MAX / 10_000u64 && misses <= std.u64.MAX - hits {
+        ((hits * 10_000u64) / (hits + misses)).to_u32()
     } else {
-        ((d.dedup_hits * 10_000u64) / total).to_u32()
+        let h_s: u64 = hits / 20_000u64
+        let m_s: u64 = misses / 20_000u64
+        let t_s: u64 = h_s + m_s
+        if t_s == 0u64 {
+            0u32
+        } else {
+            let bps: u64 = (h_s * 10_000u64) / t_s
+            if bps > 10_000u64 { 10_000u32 } else { bps.to_u32() }
+        }
     }
 }
 
@@ -890,6 +922,80 @@ pub fn verify_ferrite_mcpt_contract() -> bool {
             mat_n += 1u32
         } else if is_dedup_target(t) {
             ded_n += 1u32
+        }
+        i += 1u64
+    }
+    mat_n == SHARED_STATE_MATRIX_TARGET_COUNT && ded_n == STARTUP_DEDUP_TARGET_COUNT
+}
+
+priv fn ferrite_span_eq(raw: [u8], span: patch.PatchSpan, expected: str) -> bool {
+    let .Some(bytes) = patch.mcpt_span_bytes(raw, span) else {
+        return false
+    }
+    let exp_bytes: [u8] = expected
+    std.bytes.eq(bytes, exp_bytes)
+}
+
+priv fn ferrite_entry_matches_target(raw: [u8], e: patch.PatchEntry, t: patch.PatchTarget) -> bool {
+    e.mc_min == t.mc_min
+        && e.mc_max == t.mc_max
+        && e.priority == t.priority
+        && e.kind == t.kind
+        && e.flags == t.flags
+        && ferrite_span_eq(raw, e.owner, t.owner_mojang)
+        && ferrite_span_eq(raw, e.member, t.member_mojang)
+        && ferrite_span_eq(raw, e.desc, t.desc_mojang)
+        && ferrite_span_eq(raw, e.helper_class, t.helper_class)
+        && ferrite_span_eq(raw, e.helper_method, t.helper_method)
+        && ferrite_span_eq(raw, e.helper_desc, t.helper_desc)
+}
+
+/// Verifies that an encoded `MCPT1` table `raw` is valid and contains a superset of
+/// all `8` baseline Ferrite targets from `patch.vessel_aot_patch_set()` (`2`
+/// `SharedStateMatrix` plus `6` `StartupDeduplicator`), including exact descriptors,
+/// version ranges, helper bindings, and flags (such as the gated `0x003D` `26.1.2`
+/// `StateHolder.initializeNeighbors` entry).
+///
+/// Accepts Ferrite-only (`8`), full Vessel (`15`), and extended (`>= 15`) tables
+/// while rejecting malformed buffers, missing baseline targets, or altered metadata.
+pub fn verify_ferrite_mcpt_superset(raw: [u8]) -> bool {
+    if !patch.mcpt_verify(raw) {
+        return false
+    }
+    let count: u32 = patch.mcpt_count(raw)
+    if count < FERRITE_MCPT1_TARGET_COUNT {
+        return false
+    }
+    let baseline: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
+    let mat_n: u32 = 0u32
+    let ded_n: u32 = 0u32
+    let i: u64 = 0u64
+    while i < baseline.len() {
+        let t: patch.PatchTarget = baseline[i]
+        let is_ferrite: bool = if is_state_matrix_target(t) {
+            mat_n += 1u32
+            true
+        } else if is_dedup_target(t) {
+            ded_n += 1u32
+            true
+        } else {
+            false
+        }
+        if is_ferrite {
+            let found: bool = false
+            let j: u32 = 0u32
+            while j < count {
+                if patch.mcpt_read_entry(raw, j) is .Some(e) {
+                    if ferrite_entry_matches_target(raw, e, t) {
+                        found = true
+                        break
+                    }
+                }
+                j += 1u32
+            }
+            if !found {
+                return false
+            }
         }
         i += 1u64
     }

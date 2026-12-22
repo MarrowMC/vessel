@@ -562,7 +562,7 @@ pub fn SectionGrid.new_filled(
 
 /// Returns the total number of slots (`size_x * size_y * size_z`) in `g`.
 pub fn SectionGrid.volume(g: SectionGrid) -> u64 {
-    g.size_x.to_u64() * g.size_y.to_u64() * g.size_z.to_u64()
+    sat_mul_u64(g.size_x.to_u64() * g.size_y.to_u64(), g.size_z.to_u64())
 }
 
 /// Returns the dense slot index for world section `(sx, sy, sz)`, or `.None` if out of bounds.
@@ -611,6 +611,19 @@ pub fn SectionGrid.clear_section(mut g: SectionGrid, sx: i32, sy: i32, sz: i32) 
         }
         g.vis_bits[idx] = VIS_NONE
     }
+}
+
+/// Unloads every section in `g` and clears all visibility masks without allocating.
+@budget(max_heap_allocs: 0)
+pub fn SectionGrid.clear(mut g: SectionGrid) {
+    let n: u64 = if g.present.len() < g.vis_bits.len() { g.present.len() } else { g.vis_bits.len() }
+    let i: u64 = 0u64
+    while i < n {
+        g.present[i] = 0u8
+        g.vis_bits[i] = VIS_NONE
+        i += 1u64
+    }
+    g.loaded_count = 0u32
 }
 
 /// One queued node inside `TraversalScratch`.
@@ -914,6 +927,51 @@ pub fn traverse_visible_sections(
         }
     }
 
+    if !std.f64.is_finite(cam_x) || !std.f64.is_finite(cam_y) || !std.f64.is_finite(cam_z) {
+        let out_cap_nf: u64 = out_visible.len()
+        let vis_nf: u32 = 0u32
+        let wr_nf: u64 = 0u64
+        let sx_lim_nf: u64 = grid.size_x.to_u64()
+        let sy_lim_nf: u64 = grid.size_y.to_u64()
+        let sz_lim_nf: u64 = grid.size_z.to_u64()
+        let ly_nf: u64 = 0u64
+        while ly_nf < sy_lim_nf {
+            let lz_nf: u64 = 0u64
+            while lz_nf < sz_lim_nf {
+                let row_nf: u64 = (ly_nf * sz_lim_nf + lz_nf) * sx_lim_nf
+                let lx_nf: u64 = 0u64
+                while lx_nf < sx_lim_nf {
+                    let s_idx: u64 = row_nf + lx_nf
+                    if grid.present[s_idx] != 0u8 {
+                        if wr_nf < out_cap_nf {
+                            out_visible[wr_nf] = VisibleSection {
+                                slot: s_idx.to_u32(),
+                                sx: (grid.origin_x.to_i64() + lx_nf.to_i64()).to_i32(),
+                                sy: (grid.origin_y.to_i64() + ly_nf.to_i64()).to_i32(),
+                                sz: (grid.origin_z.to_i64() + lz_nf.to_i64()).to_i32(),
+                                steps: 0u16,
+                                entry_mask: 0u8,
+                                dir_mask: 0u8,
+                            }
+                            wr_nf += 1u64
+                        }
+                        vis_nf += 1u32
+                    }
+                    lx_nf += 1u64
+                }
+                lz_nf += 1u64
+            }
+            ly_nf += 1u64
+        }
+        let rem_nf: u32 = if total >= vis_nf { total - vis_nf } else { 0u32 }
+        return TraverseStats {
+            sections_total: total,
+            sections_frustum_culled: 0u32,
+            sections_graph_culled: rem_nf,
+            sections_visible: vis_nf,
+            sections_written: wr_nf.to_u32(),
+        }
+    }
     let cam_sx: i32 = world_to_section_f64(cam_x)
     let cam_sy: i32 = world_to_section_f64(cam_y)
     let cam_sz: i32 = world_to_section_f64(cam_z)

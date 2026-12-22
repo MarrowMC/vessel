@@ -302,6 +302,12 @@ pub fn aabb_rays_visible(
     max_p: Vec3d,
     max_steps: u32,
 ) -> bool {
+    if !vec_in_range(cam) || !vec_in_range(min_p) || !vec_in_range(max_p) {
+        return true
+    }
+    if min_p.x > max_p.x || min_p.y > max_p.y || min_p.z > max_p.z {
+        return true
+    }
     let mid_x: f64 = min_p.x + (max_p.x - min_p.x) * 0.5f64
     let span_y: f64 = max_p.y - min_p.y
     let mid_y: f64 = min_p.y + span_y * 0.5f64

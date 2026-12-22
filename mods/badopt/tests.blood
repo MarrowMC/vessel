@@ -964,3 +964,66 @@ test "badopt_fog_and_debug_string_caching_exact_invalidation" {
     let stz: BadOptState = BadOptState.new()
     assert probe_badopt_fog_and_debug_zero_alloc(mut stz, cfg, fs, ds) == 2u64
 }
+
+test "badopt_non_finite_weather_sky_angle_fov_and_stats_guards" {
+    let cfg: BadOptConfig = BadOptConfig.new()
+    let st: BadOptState = BadOptState.new()
+    let nan: f32 = std.f32.NAN
+    let inf: f32 = std.f32.INFINITY
+
+    // Non-finite sky angle does not cache NaN/Inf or return NaN/Inf radians.
+    assert should_recompute_sky_angle(mut st, cfg, 100i64)
+    store_sky_angle(mut st, nan)
+    assert !st.sky_angle.initialized
+    assert st.sky_angle.cached_angle_01 == 0.0f32 && st.sky_angle.cached_radians == 0.0f32
+    assert should_recompute_sky_angle(mut st, cfg, 100i64)
+    store_sky_angle(mut st, inf)
+    assert !st.sky_angle.initialized
+    assert sky_angle_radians(nan) == 0.0f32
+    assert sky_angle_radians(inf) == 0.0f32
+    assert sky_angle_radians(1.0e38f32) == 0.0f32
+    assert std.f32.is_finite(sky_angle_radians(0.25f32))
+
+    // Huge finite sky angle does not produce NaN in calc_fast_sky_color.
+    st.sky_color.last_biome_color = 0x0080_4020u32
+    assert calc_fast_sky_color(st, 1.0e38f32, 0.0f32) == 0xFF80_4020u32
+    assert calc_fast_sky_color(st, nan, inf) == 0xFF80_4020u32
+
+    // Non-finite FOV modifier sanitizes to neutral 1.0.
+    store_fov_modifier(mut st, nan)
+    assert st.fov.cached_modifier == FOV_NEUTRAL_MODIFIER
+    store_fov_modifier(mut st, inf)
+    assert st.fov.cached_modifier == FOV_NEUTRAL_MODIFIER
+
+    // Non-finite weather gradients never store Inf multipliers or falsely hit cache.
+    let lm_ok: LightmapSample = base_lightmap(1i64, 100i64)
+    assert should_recompute_lightmap(mut st, cfg, lm_ok)
+    assert !should_recompute_lightmap(mut st, cfg, lm_ok)
+    let lm_inf: LightmapSample = base_lightmap(1i64, 100i64)
+    lm_inf.rain_gradient = inf
+    assert should_recompute_lightmap(mut st, cfg, lm_inf)
+    assert should_recompute_lightmap(mut st, cfg, lm_inf)
+    let lm_inf_t2: LightmapSample = base_lightmap(2i64, 101i64)
+    lm_inf_t2.rain_gradient = inf
+    lm_inf_t2.thunder_gradient = nan
+    assert should_recompute_lightmap(mut st, cfg, lm_inf_t2)
+    assert std.f32.is_finite(st.common.rain_gradient_multiplier)
+    assert std.f32.is_finite(st.common.thunder_gradient_multiplier)
+    assert st.common.rain_gradient_multiplier == 0.0f32
+    assert st.common.thunder_gradient_multiplier == 0.0f32
+
+    // Non-finite sky color fails open to VanillaBlend even on the same tick.
+    let sky_ok: SkyColorSample = base_sky(3i64, 102i64, 0x0078_A7FFu32)
+    let _ = evaluate_sky_color(mut st, cfg, sky_ok)
+    let sky_bad: SkyColorSample = base_sky(3i64, 102i64, 0x0078_A7FFu32)
+    sky_bad.rain_gradient = nan
+    assert evaluate_sky_color(mut st, cfg, sky_bad) == .VanillaBlend
+
+    // Stats sums saturate instead of trapping on overflow.
+    st.stats.lightmap_hits = std.u64.MAX
+    st.stats.fog_hits = 10u64
+    assert st.stats.total_hits() == std.u64.MAX
+    st.stats.lightmap_misses = std.u64.MAX
+    st.stats.fog_misses = 10u64
+    assert st.stats.total_misses() == std.u64.MAX
+}

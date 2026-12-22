@@ -194,10 +194,13 @@ pub fn DynamicFpsV2State.apply_input(
     typed_count: u32,
 ) -> bool {
     st.last_time_ns = now_ns
-    let moved: bool = st.has_pointer && (px != st.prev_pointer_x || py != st.prev_pointer_y)
-    st.prev_pointer_x = px
-    st.prev_pointer_y = py
-    st.has_pointer = true
+    let ptr_finite: bool = std.f32.is_finite(px) && std.f32.is_finite(py)
+    let moved: bool = ptr_finite && st.has_pointer && (px != st.prev_pointer_x || py != st.prev_pointer_y)
+    if ptr_finite {
+        st.prev_pointer_x = px
+        st.prev_pointer_y = py
+        st.has_pointer = true
+    }
     let scrolled: bool = std.f32.is_finite(scroll) && scroll != 0.0f32
     let active: bool = moved || buttons != 0u32 || scrolled || mods != 0u8 || typed_count != 0u32
     if active {
@@ -517,7 +520,10 @@ priv fn dfk_apply_cfg(mut st: DynamicFpsV2State) -> bool needs { marrow.Core } {
     let master_on: bool = dfk_cfg_bool("vessel.enabled", true)
     let mod_on: bool = match dfk_cfg_opt_bool("dynamicfps.enabled") {
         .Some(v) => v,
-        .None => dfk_cfg_bool("vessel.dynamic_fps", true),
+        .None => match dfk_cfg_opt_bool("vessel.dynamic_fps") {
+            .Some(v) => v,
+            .None => dfk_cfg_bool("vessel.frame_pacer", true),
+        },
     }
     let enabled: bool = master_on && mod_on
     st.config.enabled = enabled
@@ -619,7 +625,9 @@ pub fn on_input() -> bool needs { marrow.Core, marrow.Input } {
                 let buttons: u32 = marrow.Input.mouse_buttons()
                 let scroll: f32 = marrow.Input.scroll_delta()
                 let mods: u8 = marrow.Input.mods_mask()
-                let moved: bool = box_val.state.has_pointer
+                let moved: bool = std.f32.is_finite(px)
+                    && std.f32.is_finite(py)
+                    && box_val.state.has_pointer
                     && (px != box_val.state.prev_pointer_x || py != box_val.state.prev_pointer_y)
                 let scrolled: bool = std.f32.is_finite(scroll) && scroll != 0.0f32
                 let typed: u32 = if moved || buttons != 0u32 || scrolled || mods != 0u8 {

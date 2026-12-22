@@ -663,15 +663,22 @@ pub struct StartupReport {
 
 /// Computes `hits / (hits + misses)` in integer basis points (`0..10_000`).
 priv fn ratio_bps(hits: u64, misses: u64) -> u32 {
-    let total: u64 = std.u64.saturating_add(hits, misses)
-    if total == 0u64 {
+    if hits == 0u64 && misses == 0u64 {
         return 0u32
     }
-    if hits > std.u64.MAX / RATIO_BPS_SCALE {
-        let scaled: u64 = hits / (total / RATIO_BPS_SCALE + 1u64)
-        return if scaled > RATIO_BPS_SCALE { RATIO_BPS_SCALE.to_u32() } else { scaled.to_u32() }
+    if hits <= std.u64.MAX / RATIO_BPS_SCALE && misses <= std.u64.MAX - hits {
+        ((hits * RATIO_BPS_SCALE) / (hits + misses)).to_u32()
+    } else {
+        let h_s: u64 = hits / (RATIO_BPS_SCALE * 2u64)
+        let m_s: u64 = misses / (RATIO_BPS_SCALE * 2u64)
+        let t_s: u64 = h_s + m_s
+        if t_s == 0u64 {
+            0u32
+        } else {
+            let bps: u64 = (h_s * RATIO_BPS_SCALE) / t_s
+            if bps > RATIO_BPS_SCALE { RATIO_BPS_SCALE.to_u32() } else { bps.to_u32() }
+        }
     }
-    ((hits * RATIO_BPS_SCALE) / total).to_u32()
 }
 
 /// Returns the model cache hit rate in basis points (`0..10_000`).

@@ -16,6 +16,8 @@ priv const V2_DRAIN_SLOTS: u64 = 12u64
 priv const V2_OVERWORLD_DIM: i32 = 0i32
 priv const V2_DEFAULT_CAM_SY: i32 = 4i32
 priv const V2_MAX_COORD: f64 = 1_000_000_000.0f64
+priv const V2_I32_MIN_I64: i64 = -2147483648i64
+priv const V2_I32_MAX_I64: i64 = 2147483647i64
 
 @budget(max_heap_allocs: 0)
 priv fn prk_clamp_block(v: f64) -> i32 {
@@ -133,6 +135,7 @@ pub fn PerfTerrainV2State.new() -> PerfTerrainV2State {
 @budget(max_heap_allocs: 0)
 pub fn PerfTerrainV2State.apply_world_unload(mut st: PerfTerrainV2State) {
     st.queue.cancel_all()
+    st.grid.clear()
     st.loaded_chunks_seen = 0u32
     st.last_frustum_visible = 0u32
     st.last_frustum_culled = 0u32
@@ -175,6 +178,7 @@ pub fn PerfTerrainV2State.apply_frame_begin_at(
     st.last_tick = tick
     if prev_has_cam && dim != prev_dim {
         st.queue.cancel_all()
+        st.grid.clear()
     }
     let syaw: f32 = prk_sanitize_angle(yaw)
     let spitch: f32 = prk_sanitize_angle(pitch)
@@ -207,7 +211,11 @@ pub fn PerfTerrainV2State.apply_frame_begin_at(
         while dz <= 1i32 {
             let dx: i32 = -1i32
             while dx <= 1i32 {
-                if section_in_frustum_conservative(fr, cam_sx + dx, cam_sy, cam_sz + dz, cam_x, cam_y, cam_z, FRUSTUM_CULL_EPSILON) {
+                let sx64: i64 = cam_sx.to_i64() + dx.to_i64()
+                let sz64: i64 = cam_sz.to_i64() + dz.to_i64()
+                if sx64 < V2_I32_MIN_I64 || sx64 > V2_I32_MAX_I64 || sz64 < V2_I32_MIN_I64 || sz64 > V2_I32_MAX_I64 {
+                    fvis += 1u32
+                } else if section_in_frustum_conservative(fr, sx64.to_i32(), cam_sy, sz64.to_i32(), cam_x, cam_y, cam_z, FRUSTUM_CULL_EPSILON) {
                     fvis += 1u32
                 } else {
                     fcul += 1u32
@@ -277,6 +285,7 @@ pub fn PerfTerrainV2State.apply_client_tick_at(
     st.last_tick = tick
     if st.has_camera && dim != st.last_dim {
         st.queue.cancel_all()
+        st.grid.clear()
     }
     st.has_camera = true
     st.last_dim = dim
@@ -290,9 +299,13 @@ pub fn PerfTerrainV2State.apply_client_tick_at(
     while dz <= 1i32 {
         let dx: i32 = -1i32
         while dx <= 1i32 {
-            let sx: i32 = cam_sx + dx
-            let sz: i32 = cam_sz + dz
-            if (ring_loaded_mask & (1u32 << idx)) != 0u32 {
+            let sx64: i64 = cam_sx.to_i64() + dx.to_i64()
+            let sz64: i64 = cam_sz.to_i64() + dz.to_i64()
+            let in_range: bool = sx64 >= V2_I32_MIN_I64 && sx64 <= V2_I32_MAX_I64 && sz64 >= V2_I32_MIN_I64 && sz64 <= V2_I32_MAX_I64
+            let sx: i32 = if in_range { sx64.to_i32() } else { cam_sx }
+            let sz: i32 = if in_range { sz64.to_i32() } else { cam_sz }
+            if !in_range {
+            } else if (ring_loaded_mask & (1u32 << idx)) != 0u32 {
                 loaded += 1u32
                 if st.queue.current_generation(sx, cam_sy, sz) == BUILD_GEN_NONE {
                     let _ = st.queue.enqueue(
@@ -339,8 +352,12 @@ priv fn probe_ring_mask(dim: i32, cam_cx: i32, cam_cz: i32) -> u32 needs { marro
     while dz <= 1i32 {
         let dx: i32 = -1i32
         while dx <= 1i32 {
-            if marrow.WorldRead.is_loaded(dim, cam_cx + dx, cam_cz + dz) {
-                mask = mask | (1u32 << idx)
+            let cx64: i64 = cam_cx.to_i64() + dx.to_i64()
+            let cz64: i64 = cam_cz.to_i64() + dz.to_i64()
+            if cx64 >= V2_I32_MIN_I64 && cx64 <= V2_I32_MAX_I64 && cz64 >= V2_I32_MIN_I64 && cz64 <= V2_I32_MAX_I64 {
+                if marrow.WorldRead.is_loaded(dim, cx64.to_i32(), cz64.to_i32()) {
+                    mask = mask | (1u32 << idx)
+                }
             }
             idx += 1u32
             dx += 1i32
@@ -614,7 +631,10 @@ priv fn prk_apply_cfg(mut st: PerfTerrainV2State) -> bool needs { marrow.Core } 
     let master_on: bool = prk_cfg_bool("vessel.enabled", true)
     let mod_on: bool = match prk_cfg_opt_bool("perf_terrain.enabled") {
         .Some(v) => v,
-        .None => prk_cfg_bool("vessel.terrain_region_arena", true),
+        .None => match prk_cfg_opt_bool("vessel.terrain_region_arena") {
+            .Some(v) => v,
+            .None => prk_cfg_bool("vessel.mdi_terrain", true),
+        },
     }
     master_on && mod_on
 }

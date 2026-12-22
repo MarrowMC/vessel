@@ -20,12 +20,17 @@ priv const V2_MAX_MOD_SLOTS_SCAN: u32 = 64u32
 priv const V2_CFG_PROFILE_KEY: str = "vessel.profile"
 
 // Applied before `V2_CFG_CONTROL_KEYS` so canonical keys always take precedence.
-priv const V2_CFG_ALIAS_KEYS: [str; 6] = [
+priv const V2_CFG_ALIAS_KEYS: [str; 11] = [
     "vessel.aot_state_table",
+    "vessel.quad_intern",
+    "vessel.mdi_terrain",
     "vessel.bfs_entity_cull",
+    "vessel.entity_cull",
     "vessel.multi_bucket_batch",
+    "vessel.immediate_batch",
     "vessel.hud_fbo_cache",
     "vessel.dynamic_fps_idle",
+    "vessel.frame_pacer",
     "vessel.worker_pool_chunks",
 ]
 
@@ -113,6 +118,8 @@ pub struct VesselState {
     pub reload_count: u64
     /// Latest dimension identifier observed from `marrow.Core.camera_pose()`.
     pub last_cam_dim: i32 = 0i32
+    /// Latest HUD hidden state read from host config `hud.hidden` (`F1`).
+    pub hud_hidden: bool = false
 }
 
 /// Constructs an uninitialized `VesselState` with default normalized configs.
@@ -214,6 +221,7 @@ pub fn VesselState.apply_shutdown(mut st: VesselState, tick: u64) -> bool {
     st.telemetry.reset()
     st.report = VesselReport.empty()
     st.last_tick = tick
+    st.hud_hidden = false
     st.initialized = false
     !st.initialized
 }
@@ -298,7 +306,9 @@ pub fn VesselV2Holder.on_init(h: VesselV2Holder) -> bool needs { marrow.Core } {
     let tick: u64 = marrow.Core.tick()
     let loaded: u32 = count_enabled_mods()
     let control: VesselControlConfig = load_control_config_from_core()
+    let hidden: bool = is_hud_hidden()
     let ok: bool = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.hud_hidden = hidden
         st.apply_control_init(mc, tick, loaded, control)
     }
     marrow.Core.log(marrow.LogLevel.Info, "vessel: initialized umbrella suite")
@@ -319,7 +329,9 @@ pub fn VesselV2Holder.on_config_reload(h: VesselV2Holder) -> u32 needs { marrow.
     let tick: u64 = marrow.Core.tick()
     let loaded: u32 = count_enabled_mods()
     let control: VesselControlConfig = load_control_config_from_core()
+    let hidden: bool = is_hud_hidden()
     std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.hud_hidden = hidden
         st.apply_control_reload(mc, tick, loaded, control)
     }
 }
@@ -433,6 +445,16 @@ priv fn VesselV2Holder.set_camera_dim(h: VesselV2Holder, dim: i32) {
     std.sync.Shared.with_mutex(h.inner) { mut st =>
         st.last_cam_dim = dim
     }
+}
+
+/// Returns `true` when host config `hud.hidden` is set to a truthy value (`F1` hideGui).
+pub fn is_hud_hidden() -> bool needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str(HUD_HIDDEN_CFG_KEY, "")
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    bcfg.parse_bool_scalar(trimmed) ?? false
 }
 
 /// Synchronizes the active camera dimension from `marrow.Core.camera_pose()` and returns it.

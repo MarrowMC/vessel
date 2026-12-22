@@ -33,9 +33,26 @@ pub const CULL_FLAG_ALWAYS_VISIBLE: u32 = 1u32 << 3u32
 /// `CullTarget.flags` bit for end portals and gateways whose beams/planes exceed a 1x1x1 block.
 pub const CULL_FLAG_END_PORTAL: u32 = 1u32 << 4u32
 
+/// `CullTarget.flags` bit for transparent targets (non-exempt; matches `VesselAotRuntime`).
+pub const CULL_FLAG_TRANSPARENT: u32 = 1u32 << 5u32
+
+/// `CullTarget.flags` bit for chunk-border leaf blocks (non-exempt; matches `VesselAotRuntime`).
+pub const CULL_FLAG_CHUNK_BORDER_LEAF: u32 = 1u32 << 6u32
+
+/// `CullTarget.flags` bit for targets with `shouldRenderOffScreen` or `noCulling` set.
+pub const CULL_FLAG_SHOULD_RENDER_OFF_SCREEN: u32 = 1u32 << 7u32
+
+/// `CullTarget.flags` bit for leashed entities or entities holding a leash.
+pub const CULL_FLAG_LEASHED: u32 = 1u32 << 8u32
+
 /// Combined mask of `CULL_FLAG_*` bits that unconditionally exempt a target from culling.
-pub const CULL_FLAG_EXEMPT_MASK: u32 =
-    CULL_FLAG_GLOWING | CULL_FLAG_BEACON | CULL_FLAG_BOSS | CULL_FLAG_ALWAYS_VISIBLE | CULL_FLAG_END_PORTAL
+pub const CULL_FLAG_EXEMPT_MASK: u32 = CULL_FLAG_GLOWING
+    | CULL_FLAG_BEACON
+    | CULL_FLAG_BOSS
+    | CULL_FLAG_ALWAYS_VISIBLE
+    | CULL_FLAG_END_PORTAL
+    | CULL_FLAG_SHOULD_RENDER_OFF_SCREEN
+    | CULL_FLAG_LEASHED
 
 /// Returns `true` when `flags` carries any exemption bit in `CULL_FLAG_EXEMPT_MASK`.
 @budget(max_heap_allocs: 0)
@@ -127,7 +144,7 @@ pub fn CullTarget.with_flags(id: u64, min_p: Vec3d, max_p: Vec3d, flags: u32) ->
     CullTarget { id: id, min_p: min_p, max_p: max_p, flags: flags }
 }
 
-/// Returns `true` when `t` carries an exemption bit (glowing, beacon, boss, or always-visible).
+/// Returns `true` when `t` carries any exemption bit in `CULL_FLAG_EXEMPT_MASK`.
 pub fn CullTarget.is_exempt(t: CullTarget) -> bool {
     cull_flags_is_exempt(t.flags)
 }
@@ -254,7 +271,7 @@ pub fn CullCache.lookup(
     let ep: u64 = cache.epoch
     let p: u64 = 0u64
     while p < CACHE_PROBE_WINDOW {
-        let idx: u64 = (base + p) & mask
+        let idx: u64 = base.wrapping_add(p) & mask
         let e: CacheEntry = cache.entries[idx]
         if e.epoch == ep && e.state != STATE_EMPTY && e.entity_id == entity_id {
             if tick >= e.tick && (tick - e.tick) < ttl_ticks {
@@ -284,7 +301,7 @@ pub fn CullCache.store(mut cache: CullCache, entity_id: u64, tick: u64, result: 
 
     let p: u64 = 0u64
     while p < CACHE_PROBE_WINDOW {
-        let idx: u64 = (base + p) & mask
+        let idx: u64 = base.wrapping_add(p) & mask
         let e: CacheEntry = cache.entries[idx]
         if e.epoch == ep && e.state != STATE_EMPTY {
             if e.entity_id == entity_id {
@@ -325,7 +342,7 @@ pub fn CullCache.invalidate(mut cache: CullCache, entity_id: u64) -> bool {
     let ep: u64 = cache.epoch
     let p: u64 = 0u64
     while p < CACHE_PROBE_WINDOW {
-        let idx: u64 = (base + p) & mask
+        let idx: u64 = base.wrapping_add(p) & mask
         let e: CacheEntry = cache.entries[idx]
         if e.epoch == ep && e.state != STATE_EMPTY && e.entity_id == entity_id {
             cache.entries[idx].state = STATE_EMPTY

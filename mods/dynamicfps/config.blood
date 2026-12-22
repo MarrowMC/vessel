@@ -384,10 +384,11 @@ pub fn VolumeMultipliers.raw(vols: VolumeMultipliers, channel: SoundChannel) -> 
 ///
 /// Matches upstream `Config.volumeMultiplier(SoundSource)` 1:1.
 pub fn VolumeMultipliers.effective(vols: VolumeMultipliers, channel: SoundChannel) -> f32 {
-    if vols.channels[0u64] == 0.0f32 {
+    let master: f32 = sanitize_unit_f32(vols.channels[0u64], 1.0f32)
+    if master == 0.0f32 {
         0.0f32
     } else {
-        vols.channels[channel.index()]
+        sanitize_unit_f32(vols.channels[channel.index()], 1.0f32)
     }
 }
 
@@ -612,7 +613,7 @@ pub fn VolumeTransitionConfig.immediate() -> VolumeTransitionConfig {
 
 /// Returns the effective ramp-up speed (`VOLUME_TRANSITION_IMMEDIATE` when `-1.0`).
 pub fn VolumeTransitionConfig.up_rate(vt: VolumeTransitionConfig) -> f32 {
-    if vt.up_raw < 0.0f32 {
+    if !std.f32.is_finite(vt.up_raw) || vt.up_raw < 0.0f32 || vt.up_raw > VOLUME_TRANSITION_IMMEDIATE {
         VOLUME_TRANSITION_IMMEDIATE
     } else {
         vt.up_raw
@@ -621,7 +622,7 @@ pub fn VolumeTransitionConfig.up_rate(vt: VolumeTransitionConfig) -> f32 {
 
 /// Returns the effective ramp-down speed (`VOLUME_TRANSITION_IMMEDIATE` when `-1.0`).
 pub fn VolumeTransitionConfig.down_rate(vt: VolumeTransitionConfig) -> f32 {
-    if vt.down_raw < 0.0f32 {
+    if !std.f32.is_finite(vt.down_raw) || vt.down_raw < 0.0f32 || vt.down_raw > VOLUME_TRANSITION_IMMEDIATE {
         VOLUME_TRANSITION_IMMEDIATE
     } else {
         vt.down_raw

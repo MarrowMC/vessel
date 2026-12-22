@@ -366,4 +366,28 @@ test "vessel_hooks_v2_cross_version_and_camera_dim_sync" {
         marrow.sim_close(move sim)
         i += 1u64
     }
+    assert i == 3u64
+}
+
+test "vessel_hooks_v2_is_hud_hidden_and_bridge_aliases" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    provide { marrow.SimHostV2(sim) } {
+        assert !is_hud_hidden()
+        marrow.Save.cfg_set("hud.hidden", "1")
+        assert is_hud_hidden()
+        marrow.Save.cfg_set("vessel.profile", "max")
+        marrow.Save.cfg_set("vessel.entity_cull", "false")
+        assert on_init()
+        let .Some(c0) = control_snapshot() else {
+            assert false
+            return
+        }
+        assert c0.profile == .MaxFps
+        assert !c0.entity_cull_bfs
+        marrow.Save.cfg_set("hud.hidden", "0")
+        assert !is_hud_hidden()
+        assert on_shutdown()
+    }
 }

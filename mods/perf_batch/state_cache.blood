@@ -312,7 +312,7 @@ pub fn GlStateCache.is_tex_2d_valid(c: GlStateCache, unit: u32) -> bool {
 
 /// Returns the total number of state calls processed (`calls_issued + calls_saved`).
 pub fn GlStateCache.total_calls(c: GlStateCache) -> u64 {
-    c.calls_issued + c.calls_saved
+    prim.sat_add_u64(c.calls_issued, c.calls_saved)
 }
 
 /// Returns a `PipelineState` snapshot of `c`'s tracked shader and fixed-function slots.
@@ -334,13 +334,26 @@ pub fn GlStateCache.pipeline_hash(c: GlStateCache) -> u64 {
 
 /// Returns the exact overflow-free elision rate in basis points (`0..10000`), or `0` when no calls ran.
 pub fn GlStateCache.elision_ratio_bps(c: GlStateCache) -> u32 {
-    let total: u64 = c.calls_issued + c.calls_saved
-    if total == 0u64 {
+    let saved: u64 = c.calls_saved
+    let issued: u64 = c.calls_issued
+    if saved == 0u64 && issued == 0u64 {
         return 0u32
     }
-    match prim.U128.mul_div_u64(c.calls_saved, prim.BASIS_POINTS_SCALE, total) {
-        .Some(bps) => bps.to_u32(),
-        .None => 0u32,
+    if issued <= std.u64.MAX - saved {
+        match prim.U128.mul_div_u64(saved, prim.BASIS_POINTS_SCALE, issued + saved) {
+            .Some(bps) => bps.to_u32(),
+            .None => 0u32,
+        }
+    } else {
+        let s_s: u64 = saved / 20_000u64
+        let i_s: u64 = issued / 20_000u64
+        let t_s: u64 = s_s + i_s
+        if t_s == 0u64 {
+            0u32
+        } else {
+            let bps: u64 = (s_s * prim.BASIS_POINTS_SCALE) / t_s
+            if bps > prim.BASIS_POINTS_SCALE { prim.BASIS_POINTS_SCALE.to_u32() } else { bps.to_u32() }
+        }
     }
 }
 

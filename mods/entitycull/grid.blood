@@ -85,7 +85,7 @@ priv fn next_pow2_clamped(val: u64, lo: u64, hi: u64) -> u64 {
     if val >= hi {
         return hi
     }
-    let p: u64 = lo
+    let p: u64 = if lo == 0u64 { 1u64 } else { lo }
     while p < val && p < hi {
         p = p << 1u32
     }

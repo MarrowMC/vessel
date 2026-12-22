@@ -464,6 +464,9 @@ pub fn ChunkStatusMap.with_capacity(max_entries: u32) -> ChunkStatusMap {
 /// Looks up the recorded `ChunkStatus` for `(world_id, cx, cz)`.
 pub fn ChunkStatusMap.get(m: ChunkStatusMap, world_id: u32, cx: i32, cz: i32) -> Option<ChunkStatus> {
     let cap: u64 = m.occ.len()
+    if cap == 0u64 {
+        return .None
+    }
     let mask: u64 = cap - 1u64
     let idx: u64 = hash_chunk_token(world_id, 2u8, cx, cz) & mask
     let probes: u64 = 0u64
@@ -490,6 +493,9 @@ pub fn ChunkStatusMap.set(
     st: ChunkStatus,
 ) -> bool {
     let cap: u64 = m.occ.len()
+    if cap == 0u64 {
+        return false
+    }
     let mask: u64 = cap - 1u64
     let idx: u64 = hash_chunk_token(world_id, 2u8, cx, cz) & mask
     let probes: u64 = 0u64
@@ -801,7 +807,12 @@ pub fn ChunkGenScheduler.effective_level(
         return ticket_level
     }
     let dist: u32 = chebyshev_dist(cx, cz, sched.sync_load_x, sched.sync_load_z)
-    if dist <= sched.config.sync_load_boost_radius {
+    let boost_rad: u32 = if sched.config.sync_load_boost_radius > MAX_LOCK_RADIUS {
+        MAX_LOCK_RADIUS
+    } else {
+        sched.config.sync_load_boost_radius
+    }
+    if dist <= boost_rad {
         let boost: i32 = dist.to_i32()
         if boost < ticket_level { boost } else { ticket_level }
     } else {
@@ -812,7 +823,7 @@ pub fn ChunkGenScheduler.effective_level(
 /// Maps an effective ticket level into a `FlowSched` `BucketTaskPriorityQueue` bucket index
 /// in `[0, config.priority_buckets)`.
 pub fn ChunkGenScheduler.priority_bucket(sched: ChunkGenScheduler, eff_level: i32) -> u32 {
-    if eff_level <= 0i32 {
+    if eff_level <= 0i32 || sched.config.priority_buckets == 0u32 {
         return 0u32
     }
     let u: u32 = eff_level.to_u32()
@@ -975,7 +986,7 @@ pub fn ChunkGenScheduler.enqueue_with(
         sched.next_seq = 1u64
     }
     let seq: u64 = sched.next_seq
-    sched.next_seq += 1u64
+    sched.next_seq = if seq == std.u64.MAX { 1u64 } else { seq + 1u64 }
     sched.free_len -= 1u32
     let slot: u32 = sched.free_stack[sched.free_len.to_u64()]
     let si: u64 = slot.to_u64()
@@ -1174,6 +1185,9 @@ pub fn ChunkGenScheduler.try_pop_ready(
             sched.free_stack[sched.free_len.to_u64()] = slot
             sched.free_len += 1u32
             sched.stale_dropped_count += 1u64
+            if sched.total_in_flight == 0u32 && sched.pending_len == 0u32 && sched.cw_len > 0u32 {
+                sched_clear_watermarks(mut sched)
+            }
             continue
         }
         if kind != .ChunkMesh && sched.enforce_dependencies && !sched.deps_ready(world_id, cx, cz, st, is_loading) {
@@ -1379,6 +1393,10 @@ priv fn cw_set_min_gen(mut sched: ChunkGenScheduler, scope: u8, world_id: u32, c
     while probes < cap {
         if sched.cw_occ[idx] == 0u8 {
             if sched.cw_len >= sched.cw_cap {
+                // Fail-safe: advance global_epoch and clear watermarks rather than silently
+                // dropping a cancellation when the watermark table is full.
+                sched.global_epoch = if sched.global_epoch == std.u64.MAX { 1u64 } else { sched.global_epoch + 1u64 }
+                sched_clear_watermarks(mut sched)
                 return
             }
             sched.cw_occ[idx] = 1u8
@@ -1613,7 +1631,7 @@ pub fn ChunkGenScheduler.enqueue_mesh(
         sched.next_seq = 1u64
     }
     let seq: u64 = sched.next_seq
-    sched.next_seq += 1u64
+    sched.next_seq = if seq == std.u64.MAX { 1u64 } else { seq + 1u64 }
     sched.free_len -= 1u32
     let slot: u32 = sched.free_stack[sched.free_len.to_u64()]
     let si: u64 = slot.to_u64()
@@ -1707,11 +1725,11 @@ pub fn ChunkGenScheduler.complete_worker_task(
 ) -> bool {
     let st: ChunkStatus = match ChunkStatus.from_index(task.target_status) {
         .Some(v) => v,
-        .None => .Empty,
+        .None => return false,
     }
     let kind: C2meJobKind = match C2meJobKind.from_tag(task.job_kind) {
         .Some(v) => v,
-        .None => .ChunkGen,
+        .None => return false,
     }
     let ticket: ChunkTicket = ChunkTicket {
         seq: task.seq,
@@ -1766,6 +1784,9 @@ pub fn ChunkGenScheduler.requeue_after_wp_reject(
         sched.total_in_flight -= 1u32
     }
     if submit_rc != WP_STATUS_ERR_FULL || !sched.is_task_current(task) {
+        if sched.total_in_flight == 0u32 && sched.pending_len == 0u32 && sched.cw_len > 0u32 {
+            sched_clear_watermarks(mut sched)
+        }
         return false
     }
     let dist: u32 = chebyshev_dist(task.cx, task.cz, sched.focus_x, sched.focus_z)

@@ -1080,4 +1080,81 @@ test "perf_startup_mcpt1_15_target_config_toggles_and_build" {
     let active_blob: Vec<u8> = st.build_active_mcpt_table(wire.MC_26_1_2)?
     assert patch.mcpt_verify(active_blob.view_of())
     assert patch.mcpt_count(active_blob.view_of()) == 10u32
+    assert verify_vessel_mcpt_superset(blob_all.view_of())
+    assert !verify_vessel_mcpt_superset(active_blob.view_of())
+    assert !verify_vessel_mcpt_superset(blob_empty.view_of())
+}
+
+test "perf_startup_mcpt_superset_accepts_extra_and_rejects_mutated_gate" {
+    assert PATCH_FLAGS_STATE_MATRIX_2612_GATED == 0x003Du16
+    let all: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
+
+    // 16-target superset with all 15 baseline entries intact passes.
+    let pb16: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
+    pb16.add_all(all.view_of())
+    pb16.add(patch.PatchTarget {
+        owner_mojang: "net/minecraft/world/level/Level",
+        member_mojang: "tickBlockEntities",
+        desc_mojang: "()V",
+        mc_min: wire.MC_1_21_1,
+        mc_max: wire.MC_26_1_2,
+        priority: 100i16,
+        kind: patch.PatchKind.HeadHook,
+        helper_class: "com/marrow/bridge/VesselRuntime",
+        helper_method: "noop",
+        helper_desc: "()V",
+        flags: patch.PATCH_FLAG_OPTIONAL,
+    })
+    let raw16: Vec<u8> = patch.PatchSetBuilder.finish(move pb16)?
+    assert patch.mcpt_count(raw16.view_of()) == 16u32
+    assert verify_vessel_mcpt_superset(raw16.view_of())
+
+    // Corrupting CRC-32 fails.
+    let corrupt: Vec<u8> = raw16.clone()
+    corrupt[0x14u64] = corrupt[0x14u64] ^ 0xFFu8
+    assert !verify_vessel_mcpt_superset(corrupt.view_of())
+
+    // Dropping a baseline entry fails (14 targets, even if replaced by an extra to stay 15).
+    let pb_drop: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
+    let pb_gate: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
+    let i: u64 = 0u64
+    let checked_bit1: bool = false
+    while i < all.len() {
+        let t: patch.PatchTarget = all[i].clone()
+        if t.member_mojang == "initializeNeighbors" {
+            assert t.flags == PATCH_FLAGS_STATE_MATRIX_2612_GATED
+            checked_bit1 = true
+            let ungated: patch.PatchTarget = t.clone()
+            ungated.flags = 0x0031u16
+            pb_gate.add(ungated)
+        } else {
+            pb_drop.add(t)
+            pb_gate.add(t)
+        }
+        i += 1u64
+    }
+    assert checked_bit1
+    pb_drop.add(patch.PatchTarget {
+        owner_mojang: "net/minecraft/world/level/Level",
+        member_mojang: "tickBlockEntities",
+        desc_mojang: "()V",
+        mc_min: wire.MC_1_21_1,
+        mc_max: wire.MC_26_1_2,
+        priority: 100i16,
+        kind: patch.PatchKind.HeadHook,
+        helper_class: "com/marrow/bridge/VesselRuntime",
+        helper_method: "noop",
+        helper_desc: "()V",
+        flags: patch.PATCH_FLAG_OPTIONAL,
+    })
+    let raw_drop: Vec<u8> = patch.PatchSetBuilder.finish(move pb_drop)?
+    let raw_gate: Vec<u8> = patch.PatchSetBuilder.finish(move pb_gate)?
+    assert !verify_vessel_mcpt_superset(raw_drop.view_of())
+    assert !verify_vessel_mcpt_superset(raw_gate.view_of())
+
+    // Extreme ratio_bps stays accurate at u64::MAX + u64::MAX.
+    let st: StartupState = StartupState.new()
+    st.models.hit_count = std.u64.MAX
+    st.models.miss_count = std.u64.MAX
+    assert st.report().cache_hit_ratio_bps() == 5000u32
 }

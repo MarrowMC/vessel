@@ -407,7 +407,10 @@ priv fn pbk_apply_cfg(mut st: PerfBatchV2State) -> bool needs { marrow.Core } {
     let master_on: bool = pbk_cfg_bool("vessel.enabled", true)
     let mod_on: bool = match pbk_cfg_opt_bool("perf_batch.enabled") {
         .Some(v) => v,
-        .None => pbk_cfg_bool("vessel.perf_batch", true),
+        .None => match pbk_cfg_opt_bool("vessel.perf_batch") {
+            .Some(v) => v,
+            .None => pbk_cfg_bool("vessel.immediate_batch", true),
+        },
     }
     let enabled: bool = master_on && mod_on
     st.ctx.enabled = enabled

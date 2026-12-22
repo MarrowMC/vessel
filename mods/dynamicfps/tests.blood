@@ -938,3 +938,69 @@ test "dynamicfps_state_machine_chunk_uploads_gc_cooldown_and_zero_frame_wake" {
     let .Some(t5) = st.on_window_event(cfg, .FocusLost, 75_000_000_001u64) else { assert false; return }
     assert t5.run_gc && st.gc_requests_emitted == 3u64
 }
+
+test "dynamicfps_nan_volume_rates_zero_user_limit_and_nan_pointer_guards" {
+    let nan: f32 = std.f32.NAN
+    let inf: f32 = std.f32.INFINITY
+
+    // VolumeTransitionConfig sanitizes NaN/Inf/oversized raw rates to immediate.
+    let vt_bad: VolumeTransitionConfig = VolumeTransitionConfig { up_raw: nan, down_raw: inf }
+    assert vt_bad.up_rate() == VOLUME_TRANSITION_IMMEDIATE
+    assert vt_bad.down_rate() == VOLUME_TRANSITION_IMMEDIATE
+
+    // VolumeMultipliers.effective sanitizes directly mutated NaN/Inf channels.
+    let vols: VolumeMultipliers = VolumeMultipliers.unity()
+    vols.channels[0u64] = nan
+    vols.channels[1u64] = inf
+    vols.channels[2u64] = -5.0f32
+    assert vols.effective(.Master) == 1.0f32
+    assert vols.effective(.Music) == 1.0f32
+    assert vols.effective(.Weather) == 0.0f32
+
+    // SmoothVolumeState.tick repairs NaN channel state and converges cleanly without looping.
+    let sv: SmoothVolumeState = SmoothVolumeState.new()
+    sv.current.channels[0u64] = nan
+    sv.needs_updating = true
+    let tgt: StateConfig = StateConfig.default_for(.Unfocused)
+    let vt: VolumeTransitionConfig = VolumeTransitionConfig.default()
+    let mask: u32 = sv.tick(tgt, vt)
+    assert (mask & 1u32) != 0u32
+    assert std.f32.is_finite(sv.current.channels[0u64])
+    assert approx_f32(sv.current.channels[0u64], 0.25f32, 0.0001f32)
+    assert !sv.needs_updating
+
+    // user_fps_limit == 0 resolves to unlimited (never 0) when focused.
+    let cfg: DynamicFpsConfig = DynamicFpsConfig.default()
+    let st: DynamicFpsState = DynamicFpsState.new(0u64)
+    let q_zero: DisplayFpsQuery = DisplayFpsQuery {
+        user_fps_limit: 0u32,
+        user_vsync: false,
+        in_level: true,
+        vanilla_idle: false,
+    }
+    assert st.effective_display_fps(cfg, q_zero) == NO_FRAME_RATE_LIMIT
+    let q_zero_idle: DisplayFpsQuery = DisplayFpsQuery {
+        user_fps_limit: 0u32,
+        user_vsync: false,
+        in_level: true,
+        vanilla_idle: true,
+    }
+    assert st.effective_display_fps(cfg, q_zero_idle) == TITLE_FRAME_RATE_LIMIT
+    cfg.uncap_menu_frame_rate = true
+    let q_zero_menu: DisplayFpsQuery = DisplayFpsQuery {
+        user_fps_limit: 0u32,
+        user_vsync: false,
+        in_level: false,
+        vanilla_idle: false,
+    }
+    assert st.effective_display_fps(cfg, q_zero_menu) == UNCAP_MENU_FRAME_RATE_CAP
+
+    // NaN/Inf pointer coordinates do not register as mouse movement or poison cached coords.
+    let v2: DynamicFpsV2State = DynamicFpsV2State.new()
+    assert v2.apply_init(0u64)
+    assert !v2.apply_input(1_000u64, 10.0f32, 20.0f32, 0u32, 0.0f32, 0u8, 0u32)
+    assert !v2.apply_input(2_000u64, nan, 20.0f32, 0u32, nan, 0u8, 0u32)
+    assert !v2.apply_input(3_000u64, inf, -inf, 0u32, inf, 0u8, 0u32)
+    assert !v2.apply_input(4_000u64, 10.0f32, 20.0f32, 0u32, 0.0f32, 0u8, 0u32)
+    assert v2.activity_events == 0u64
+}

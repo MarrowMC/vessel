@@ -869,3 +869,54 @@ test "c2me_mesh_jobs_generation_cancel_and_worker_task_abi" {
     let sz: [ChunkLockKey; 2] = kz
     assert probe_c2me_batch_and_task_zero_alloc(mut tbl_z, kz, mut sz, mut raw, t_mesh) >= 3u64
 }
+
+test "c2me_seq_wrap_invalid_worker_task_and_zero_bucket_guards" {
+    let cfg: C2meConfig = C2meConfig.default(2u32)
+    cfg.max_pending_tickets = 16u32
+    cfg.lock_table_capacity = 32u32
+    let sched: ChunkGenScheduler = ChunkGenScheduler.new(cfg)
+    sched.set_enforce_dependencies(false)
+
+    // next_seq wraps from u64::MAX back to 1 instead of trapping.
+    sched.next_seq = std.u64.MAX
+    let .Some(s1) = sched.enqueue(0u32, 0i32, 0i32, .StructureStarts, FULL_CHUNK_LEVEL) else {
+        assert false
+        return
+    }
+    let .Some(s2) = sched.enqueue(0u32, 1i32, 0i32, .StructureStarts, FULL_CHUNK_LEVEL) else {
+        assert false
+        return
+    }
+    assert s1 == std.u64.MAX
+    assert s2 == 1u64
+
+    // complete_worker_task rejects invalid job_kind and target_status tags without releasing locks.
+    let .Some(task) = sched.try_pop_worker_task(0u32, 0u32) else {
+        assert false
+        return
+    }
+    let bad_kind: C2meWorkerTask = task
+    bad_kind.job_kind = 99u8
+    assert !sched.complete_worker_task(bad_kind, WP_STATUS_OK)
+    let bad_status: C2meWorkerTask = task
+    bad_status.target_status = 99u8
+    assert !sched.complete_worker_task(bad_status, WP_STATUS_OK)
+    assert sched.complete_worker_task(task, WP_STATUS_OK)
+
+    // Unload/cancel clears pending tickets and rejects stale in-flight commits.
+    let .Some(task2) = sched.try_pop_worker_task(0u32, 1u32) else {
+        assert false
+        return
+    }
+    let _ = sched.cancel_chunk(0u32, 1i32, 0i32)
+    assert !sched.is_task_current(task2)
+    assert sched.complete_worker_task(task2, WP_STATUS_OK)
+    assert sched.stale_dropped_count == 1u64
+
+    // Zero priority_buckets guard and extreme sync_load_boost_radius guard.
+    sched.config.priority_buckets = 0u32
+    assert sched.priority_bucket(33i32) == 0u32
+    sched.config.sync_load_boost_radius = 0xFFFF_FFFFu32
+    sched.set_sync_load(0u32, 0i32, 0i32)
+    assert sched.effective_level(0u32, 100i32, 0i32, 33i32) == 33i32
+}

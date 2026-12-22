@@ -15,6 +15,13 @@ pub const PATCH_BIT_STATE_NEIGHBOURS_1211: u32 = 1u32 << 0u32
 /// Target bit `1`: `StateHolder.initializeNeighbors` (`26.1.2`, `ReplaceFieldTable`).
 pub const PATCH_BIT_STATE_MATRIX_2612: u32 = 1u32 << 1u32
 
+/// Expected `PATCH_FLAG_*` bitmask (`0x003D`) for the gated `26.1.2`
+/// `StateHolder.initializeNeighbors` target (bit `1`).
+pub const PATCH_FLAGS_STATE_MATRIX_2612_GATED: u16 = patch.PATCH_FLAG_PASS_THIS
+    | patch.PATCH_FLAG_PASS_ARGS
+    | patch.PATCH_FLAG_OPTIONAL
+    | patch.PATCH_FLAG_GATED_BOTH_SIDES
+
 /// Target bit `2`: `FaceBakery.bakeQuad` (`1.21.1`, `DeduplicateReturn`).
 pub const PATCH_BIT_BAKED_QUAD_1211: u32 = 1u32 << 2u32
 
@@ -329,6 +336,72 @@ pub fn verify_vessel_mcpt_contract() -> bool {
                 seen = seen | b
             },
             .None => return false,
+        }
+        i += 1u64
+    }
+    seen == VESSEL_MCPT1_ALL_MASK
+}
+
+priv fn mcpt_span_eq(raw: [u8], span: patch.PatchSpan, expected: str) -> bool {
+    let .Some(bytes) = patch.mcpt_span_bytes(raw, span) else {
+        return false
+    }
+    let exp_bytes: [u8] = expected
+    std.bytes.eq(bytes, exp_bytes)
+}
+
+priv fn mcpt_entry_matches_target(raw: [u8], e: patch.PatchEntry, t: patch.PatchTarget) -> bool {
+    e.mc_min == t.mc_min
+        && e.mc_max == t.mc_max
+        && e.priority == t.priority
+        && e.kind == t.kind
+        && e.flags == t.flags
+        && mcpt_span_eq(raw, e.owner, t.owner_mojang)
+        && mcpt_span_eq(raw, e.member, t.member_mojang)
+        && mcpt_span_eq(raw, e.desc, t.desc_mojang)
+        && mcpt_span_eq(raw, e.helper_class, t.helper_class)
+        && mcpt_span_eq(raw, e.helper_method, t.helper_method)
+        && mcpt_span_eq(raw, e.helper_desc, t.helper_desc)
+}
+
+/// Verifies that an encoded `MCPT1` table `raw` is valid, holds at least `15` entries,
+/// and preserves all `15` baseline targets in `VESSEL_MCPT1_ALL_MASK` verbatim
+/// (including the gated `0x003D` `26.1.2` `StateHolder.initializeNeighbors` bit `1`).
+///
+/// Additional entries beyond the `15` baseline targets are allowed so future Vessel
+/// patch sets can grow additively without breaking compatibility checks.
+pub fn verify_vessel_mcpt_superset(raw: [u8]) -> bool {
+    if !patch.mcpt_verify(raw) {
+        return false
+    }
+    let count: u32 = patch.mcpt_count(raw)
+    if count < VESSEL_MCPT1_TARGET_COUNT {
+        return false
+    }
+    let baseline: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
+    let seen: u32 = 0u32
+    let i: u64 = 0u64
+    while i < baseline.len() {
+        let t: patch.PatchTarget = baseline[i]
+        if classify_mcpt_target(t) is .Some(bit) {
+            if (seen & bit) != 0u32 {
+                return false
+            }
+            let found: bool = false
+            let j: u32 = 0u32
+            while j < count {
+                if patch.mcpt_read_entry(raw, j) is .Some(e) {
+                    if mcpt_entry_matches_target(raw, e, t) {
+                        found = true
+                        break
+                    }
+                }
+                j += 1u32
+            }
+            if !found {
+                return false
+            }
+            seen = seen | bit
         }
         i += 1u64
     }

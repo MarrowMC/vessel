@@ -331,8 +331,8 @@ pub fn RingBufferAlloc.end_frame(mut r: RingBufferAlloc) -> u64 {
     if r.fence_states[idx] == FENCE_IN_FLIGHT {
         return 0u64
     }
-    let fid: u64 = r.next_fence_id
-    r.next_fence_id += 1u64
+    let fid: u64 = if r.next_fence_id == 0u64 { 1u64 } else { r.next_fence_id }
+    r.next_fence_id = if fid == RING_U64_MAX { 1u64 } else { fid + 1u64 }
     r.fence_ids[idx] = fid
     r.fence_end_pos[idx] = r.write_pos
     r.fence_states[idx] = FENCE_IN_FLIGHT

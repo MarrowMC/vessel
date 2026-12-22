@@ -245,3 +245,73 @@ test "startup_deduplicator_reload_lifecycle_and_sim_host" {
     let st2: FerriteState = FerriteState.new()
     assert probe_ferrite_math_zero_alloc(m, mut d2, mut st2) > 0u64
 }
+
+test "ferrite_mcpt_superset_and_malformed_matrix_guards" {
+    // Full 15-target Vessel table and 16-target superset both satisfy verify_ferrite_mcpt_superset.
+    let all: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
+    let pb15: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
+    pb15.add_all(all.view_of())
+    let raw15: Vec<u8> = patch.PatchSetBuilder.finish(move pb15)?
+    assert verify_ferrite_mcpt_superset(raw15.view_of())
+
+    let pb16: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
+    pb16.add_all(all.view_of())
+    pb16.add(patch.PatchTarget {
+        owner_mojang: "net/minecraft/world/entity/Entity",
+        member_mojang: "tick",
+        desc_mojang: "()V",
+        mc_min: 12101u32,
+        mc_max: 260102u32,
+        priority: 100i16,
+        kind: patch.PatchKind.HeadHook,
+        helper_class: "com/marrow/bridge/VesselRuntime",
+        helper_method: "noop",
+        helper_desc: "()V",
+        flags: patch.PATCH_FLAG_OPTIONAL,
+    })
+    let raw16: Vec<u8> = patch.PatchSetBuilder.finish(move pb16)?
+    assert patch.mcpt_count(raw16.view_of()) == 16u32
+    assert verify_ferrite_mcpt_superset(raw16.view_of())
+
+    // Mutating 26.1.2 StateHolder.initializeNeighbors flags (0x003D) fails superset check.
+    let pb_bad: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
+    let i: u64 = 0u64
+    let saw_gated: bool = false
+    while i < all.len() {
+        let t: patch.PatchTarget = all[i].clone()
+        if t.member_mojang == "initializeNeighbors" {
+            assert t.flags == 0x003Du16
+            saw_gated = true
+            t.flags = 0x0031u16
+        }
+        pb_bad.add(t)
+        i += 1u64
+    }
+    assert saw_gated
+    let raw_bad: Vec<u8> = patch.PatchSetBuilder.finish(move pb_bad)?
+    assert !verify_ferrite_mcpt_superset(raw_bad.view_of())
+
+    // Empty / invalid buffers fail cleanly.
+    let empty: [u8; 4] = [0u8; 4]
+    assert !verify_ferrite_mcpt_superset(empty)
+
+    // Manually constructed malformed SharedStateMatrix never traps on div-by-zero or OOB.
+    let bad_m: SharedStateMatrix = SharedStateMatrix {
+        prop_count: 99u8,
+        cardinalities: [0u32; 32],
+        strides: [0u32; 32],
+        state_count: 10u32,
+    }
+    assert bad_m.value_index(0u32, 0u32).is_none()
+    assert bad_m.value_index(0u32, 50u32).is_none()
+    assert bad_m.neighbor_index(0u32, 0u32, 0u32).is_none()
+    let buf: [u32; 4] = [0u32; 4]
+    assert !bad_m.decode_into(0u32, mut buf)
+    assert bad_m.neighbors_per_state() == 0u32
+
+    // Extreme hit_ratio_bps stays accurate at u64::MAX + u64::MAX.
+    let d: StartupDeduplicator = StartupDeduplicator.new()
+    d.interned_count = std.u64.MAX
+    d.dedup_hits = std.u64.MAX
+    assert d.hit_ratio_bps() == 5000u32
+}

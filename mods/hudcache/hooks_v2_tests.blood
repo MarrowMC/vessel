@@ -195,3 +195,32 @@ test "hudcache_hooks_v2_caches_viewport_until_resize_and_skips_when_disabled" {
         assert on_shutdown()
     }
 }
+
+test "hudcache_hooks_v2_honors_hud_hidden_config_key" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.time_ns = 10_000_000u64
+        s.frame = 5u64
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert on_hud_2d() == HUD_ACTION_REDRAW
+        assert on_hud_2d() == HUD_ACTION_BLIT
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "1")
+        })
+        assert hc_budget_hud_2d() == HUD_ACTION_BYPASS
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "0")
+        })
+        assert hc_budget_hud_2d() == HUD_ACTION_BLIT
+        assert on_shutdown()
+    }
+}

@@ -1173,3 +1173,18 @@ test "hot paths perform zero heap allocations" {
     let ctx: BatchContext = BatchContext.with_config(4096u64, 32u32)
     assert budget_batch_context_frame(mut ctx) == 22u64
 }
+
+test "perf_batch_overflow_safe_elision_ratio_and_fence_wrap" {
+    let sc: GlStateCache = GlStateCache.new()
+    sc.calls_saved = std.u64.MAX
+    sc.calls_issued = std.u64.MAX
+    assert sc.total_calls() == std.u64.MAX
+    assert sc.elision_ratio_bps() == 5000u32
+
+    let ring: RingBufferAlloc = RingBufferAlloc.new(1024u64)
+    ring.next_fence_id = std.u64.MAX
+    assert ring.end_frame() == std.u64.MAX
+    assert ring.next_fence_id == 1u64
+    let _ = ring.begin_frame()
+    assert ring.end_frame() == 1u64
+}
