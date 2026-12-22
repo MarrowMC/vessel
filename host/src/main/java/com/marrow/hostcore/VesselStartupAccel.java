@@ -371,6 +371,9 @@ public final class VesselStartupAccel {
                             }
                             lastFailure = ex;
                             continue;
+                        } catch (Error err) {
+                            this.buildFailures++;
+                            throw err;
                         }
                         if (created == null) {
                             this.buildFailures++;

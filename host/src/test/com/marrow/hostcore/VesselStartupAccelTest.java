@@ -313,19 +313,51 @@ public final class VesselStartupAccelTest {
         recurse.set(false);
         checkEq("no-recurse", recGate.getOrBuild(), "recursive gate recovers once fixed");
 
-        // 6. Error propagates immediately without retrying.
+        // 6. Error propagates immediately without retrying, increments buildFailures, and clears building.
         AtomicInteger errCalls = new AtomicInteger();
+        AtomicBoolean throwErr = new AtomicBoolean(true);
         LazyDataFixerGate<String> errGate = new LazyDataFixerGate<String>(
             3955,
             () -> {
                 errCalls.incrementAndGet();
-                throw new AssertionError("fatal-test-error");
+                if (throwErr.get()) {
+                    throw new AssertionError("fatal-test-error");
+                }
+                return "recovered-after-error";
             },
             3
         );
         expectThrows(AssertionError.class, "Error propagates", errGate::getOrBuild);
         checkEq(1, errCalls.get(), "Error is not retried");
+        checkEq(1, errGate.buildAttempts(), "Error counted in buildAttempts");
+        checkEq(1, errGate.buildFailures(), "Error counted in buildFailures");
+        checkEq(0, errGate.buildCount(), "Error does not increment buildCount");
         check(!errGate.isBuilt(), "Error does not poison cache");
+
+        // Subsequent call must not report recursive initialization and can recover.
+        throwErr.set(false);
+        checkEq("recovered-after-error", errGate.getOrBuild(), "gate recovers after Error clears building");
+        checkEq(2, errGate.buildAttempts(), "buildAttempts == 2 after recovery");
+        checkEq(1, errGate.buildFailures(), "buildFailures stays 1 after recovery");
+        checkEq(1, errGate.buildCount(), "buildCount == 1 after recovery");
+
+        // RuntimeException followed by Error counts both failures.
+        AtomicInteger mixedCalls = new AtomicInteger();
+        LazyDataFixerGate<String> mixedGate = new LazyDataFixerGate<String>(
+            3955,
+            () -> {
+                int n = mixedCalls.incrementAndGet();
+                if (n == 1) {
+                    throw new IllegalStateException("transient");
+                }
+                throw new AssertionError("fatal-second");
+            },
+            3
+        );
+        expectThrows(AssertionError.class, "Error on retry propagates", mixedGate::getOrBuild);
+        checkEq(2, mixedGate.buildAttempts(), "mixed buildAttempts == 2");
+        checkEq(2, mixedGate.buildFailures(), "mixed buildFailures == 2");
+        checkEq(0, mixedGate.buildCount(), "mixed buildCount == 0");
     }
 
     private static void testLazyDataFixerGateValidationAndDowngrade() {

@@ -85,6 +85,12 @@ public final class VesselChunkIoPool implements AutoCloseable {
     private static final int STATE_COMPLETED = 2;
     private static final int STATE_CANCELLED = 3;
     private static final int STATE_FAILED = 4;
+    private static final int STATE_PUBLISHING = 5;
+
+    private static final int OP_RAW = 0;
+    private static final int OP_DECOMPRESS = 1;
+    private static final int CODEC_NONE = -1;
+    private static final int CAP_UNBOUNDED = -1;
 
     private static final AtomicInteger TOTAL_ACTIVE_NATIVE_HANDLES = new AtomicInteger();
     private static final ThreadLocal<CodecState> CODEC_LOCAL = new ThreadLocal<CodecState>();
@@ -192,15 +198,31 @@ public final class VesselChunkIoPool implements AutoCloseable {
         }
     }
 
+    private static final class FocusChunk {
+        final int dim;
+        final int cx;
+        final int cz;
+
+        FocusChunk(int dim, int cx, int cz) {
+            this.dim = dim;
+            this.cx = cx;
+            this.cz = cz;
+        }
+    }
+
     private static final class PendingTask {
         final int dim;
         final int cx;
         final int cz;
+        final int opKind;
+        final int codecType;
+        final int maxOutputBytes;
         final long packedKey;
         final long dimGeneration;
         final long generationSeq;
         final Callable<byte[]> loader;
         final CompletableFuture<byte[]> future;
+        final Object publishLock = new Object();
 
         int priorityTier;
         long cachedDistSq;
@@ -212,6 +234,9 @@ public final class VesselChunkIoPool implements AutoCloseable {
             int dim,
             int cx,
             int cz,
+            int opKind,
+            int codecType,
+            int maxOutputBytes,
             long packedKey,
             int priorityTier,
             long cachedDistSq,
@@ -222,6 +247,9 @@ public final class VesselChunkIoPool implements AutoCloseable {
             this.dim = dim;
             this.cx = cx;
             this.cz = cz;
+            this.opKind = opKind;
+            this.codecType = codecType;
+            this.maxOutputBytes = maxOutputBytes;
             this.packedKey = packedKey;
             this.priorityTier = priorityTier;
             this.cachedDistSq = cachedDistSq;
@@ -233,8 +261,24 @@ public final class VesselChunkIoPool implements AutoCloseable {
             this.state = STATE_QUEUED;
         }
 
-        boolean matches(int targetDim, int targetCx, int targetCz) {
+        boolean matchesCoord(int targetDim, int targetCx, int targetCz) {
             return dim == targetDim && cx == targetCx && cz == targetCz;
+        }
+
+        boolean matches(
+            int targetDim,
+            int targetCx,
+            int targetCz,
+            int targetOpKind,
+            int targetCodecType,
+            int targetMaxOutputBytes
+        ) {
+            return dim == targetDim
+                && cx == targetCx
+                && cz == targetCz
+                && opKind == targetOpKind
+                && codecType == targetCodecType
+                && maxOutputBytes == targetMaxOutputBytes;
         }
     }
 
@@ -368,9 +412,8 @@ public final class VesselChunkIoPool implements AutoCloseable {
     private long nextSeq;
     private boolean shutdown;
 
-    private volatile int focusDim;
-    private volatile int focusCx;
-    private volatile int focusCz;
+    private volatile FocusChunk focus = new FocusChunk(0, 0, 0);
+    private volatile Runnable beforePublishHookForTest;
 
     private long submittedCount;
     private long coalescedCount;
@@ -475,17 +518,17 @@ public final class VesselChunkIoPool implements AutoCloseable {
 
     /** Returns the current focus dimension used to prioritize queued chunks. */
     public int focusDim() {
-        return focusDim;
+        return focus.dim;
     }
 
     /** Returns the current focus chunk X coordinate. */
     public int focusChunkX() {
-        return focusCx;
+        return focus.cx;
     }
 
     /** Returns the current focus chunk Z coordinate. */
     public int focusChunkZ() {
-        return focusCz;
+        return focus.cz;
     }
 
     /**
@@ -493,7 +536,8 @@ public final class VesselChunkIoPool implements AutoCloseable {
      * within the focus dimension.
      */
     public long squaredDistFromFocusChunk(int cx, int cz) {
-        return saturatedDistSq(cx, cz, focusCx, focusCz);
+        FocusChunk snapshot = focus;
+        return saturatedDistSq(cx, cz, snapshot.cx, snapshot.cz);
     }
 
     /**
@@ -501,30 +545,32 @@ public final class VesselChunkIoPool implements AutoCloseable {
      * or {@link Long#MAX_VALUE} when {@code dim} differs from the current focus dimension.
      */
     public long squaredDistFromFocusChunk(int dim, int cx, int cz) {
-        return dim == focusDim ? saturatedDistSq(cx, cz, focusCx, focusCz) : Long.MAX_VALUE;
+        return computeDistSq(focus, dim, cx, cz);
     }
 
     /**
-     * Updates the focus chunk and rebuilds the queued min-heap in O(n) time with zero allocations.
+     * Updates the focus chunk atomically and rebuilds the queued min-heap in O(n) time.
      *
-     * <p>Returns immediately without acquiring locks when {@code (dim, cx, cz)} is unchanged.
+     * <p>Returns immediately without acquiring locks or allocating when {@code (dim, cx, cz)} is
+     * unchanged.
      */
     public void setFocusChunk(int dim, int cx, int cz) {
-        if (dim == focusDim && cx == focusCx && cz == focusCz) {
+        FocusChunk current = focus;
+        if (dim == current.dim && cx == current.cx && cz == current.cz) {
             return;
         }
         queueLock.lock();
         try {
-            if (dim == focusDim && cx == focusCx && cz == focusCz) {
+            FocusChunk locked = focus;
+            if (dim == locked.dim && cx == locked.cx && cz == locked.cz) {
                 return;
             }
-            focusDim = dim;
-            focusCx = cx;
-            focusCz = cz;
+            FocusChunk updated = new FocusChunk(dim, cx, cz);
+            focus = updated;
             if (heapSize > 0) {
                 for (int i = 0; i < heapSize; i++) {
                     PendingTask task = heap[i];
-                    task.cachedDistSq = computeDistSqLocked(task.dim, task.cx, task.cz);
+                    task.cachedDistSq = computeDistSq(updated, task.dim, task.cx, task.cz);
                 }
                 if (heapSize > 1) {
                     heapifyLocked();
@@ -591,6 +637,19 @@ public final class VesselChunkIoPool implements AutoCloseable {
         int priorityTier,
         Callable<byte[]> loader
     ) {
+        return submitInternal(dim, cx, cz, priorityTier, OP_RAW, CODEC_NONE, CAP_UNBOUNDED, loader);
+    }
+
+    private CompletableFuture<byte[]> submitInternal(
+        int dim,
+        int cx,
+        int cz,
+        int priorityTier,
+        int opKind,
+        int codecType,
+        int maxOutputBytes,
+        Callable<byte[]> loader
+    ) {
         Objects.requireNonNull(loader, "loader");
         long packed = packChunkKey(dim, cx, cz);
         Long boxedKey = Long.valueOf(packed);
@@ -600,7 +659,9 @@ public final class VesselChunkIoPool implements AutoCloseable {
             if (shutdown) {
                 return failedFuture(new RejectedExecutionException("VesselChunkIoPool is shut down"));
             }
-            PendingTask existing = findInFlightLocked(boxedKey, dim, cx, cz);
+            PendingTask existing = findInFlightLocked(
+                boxedKey, dim, cx, cz, opKind, codecType, maxOutputBytes
+            );
             if (existing != null && !existing.future.isCancelled()) {
                 submittedCount++;
                 coalescedCount++;
@@ -625,8 +686,11 @@ public final class VesselChunkIoPool implements AutoCloseable {
 
             long dimGen = currentDimGenerationLocked(dim);
             long seq = nextSeq++;
-            long distSq = computeDistSqLocked(dim, cx, cz);
-            PendingTask task = new PendingTask(dim, cx, cz, packed, priorityTier, distSq, dimGen, seq, loader);
+            long distSq = computeDistSq(focus, dim, cx, cz);
+            PendingTask task = new PendingTask(
+                dim, cx, cz, opKind, codecType, maxOutputBytes,
+                packed, priorityTier, distSq, dimGen, seq, loader
+            );
             insertInFlightLocked(boxedKey, task);
             pushHeapLocked(task);
             submittedCount++;
@@ -658,6 +722,10 @@ public final class VesselChunkIoPool implements AutoCloseable {
     /**
      * Submits a chunk load task that reads raw bytes and decompresses them on the worker thread
      * with an explicit {@code maxOutputBytes} cap.
+     *
+     * <p>Coalescing keys include the operation kind, compression codec, and {@code maxOutputBytes}
+     * so callers with stricter caps or different codecs never collide with or bypass caps via
+     * another in-flight request for the same coordinates.
      */
     public CompletableFuture<byte[]> submitReadAndDecompress(
         int dim,
@@ -673,76 +741,82 @@ public final class VesselChunkIoPool implements AutoCloseable {
         if (maxOutputBytes < 0) {
             throw new IllegalArgumentException("maxOutputBytes must be >= 0, got " + maxOutputBytes);
         }
-        return submitRawTracked(dim, cx, cz, priorityTier, new Callable<byte[]>() {
-            @Override
-            public byte[] call() throws Exception {
-                byte[] raw = rawLoader.call();
-                if (raw == null) {
-                    return null;
-                }
-                addBytesRead(raw.length);
-                if (compression == Compression.NONE) {
-                    if (raw.length > maxOutputBytes) {
-                        throw new DataFormatException(
-                            "Uncompressed chunk exceeds maxOutputBytes (" + maxOutputBytes + ")");
+        return submitInternal(
+            dim,
+            cx,
+            cz,
+            priorityTier,
+            OP_DECOMPRESS,
+            compression.ordinal(),
+            maxOutputBytes,
+            new Callable<byte[]>() {
+                @Override
+                public byte[] call() throws Exception {
+                    byte[] raw = rawLoader.call();
+                    if (raw == null) {
+                        return null;
                     }
-                    return raw;
+                    addBytesRead(raw.length);
+                    if (compression == Compression.NONE) {
+                        if (raw.length > maxOutputBytes) {
+                            throw new DataFormatException(
+                                "Uncompressed chunk exceeds maxOutputBytes (" + maxOutputBytes + ")");
+                        }
+                        return raw;
+                    }
+                    if (compression == Compression.GZIP) {
+                        return decompressChunkGzip(raw, 0, raw.length, maxOutputBytes);
+                    }
+                    return decompressChunkZlib(raw, 0, raw.length, maxOutputBytes);
                 }
-                if (compression == Compression.GZIP) {
-                    return decompressChunkGzip(raw, 0, raw.length, maxOutputBytes);
-                }
-                return decompressChunkZlib(raw, 0, raw.length, maxOutputBytes);
             }
-        });
-    }
-
-    private CompletableFuture<byte[]> submitRawTracked(
-        int dim,
-        int cx,
-        int cz,
-        int priorityTier,
-        Callable<byte[]> loader
-    ) {
-        // Wrap with a marker callable so workerLoop does not double-count decompressed output as bytesRead.
-        return submit(dim, cx, cz, priorityTier, new PreAccountedReadCallable(loader));
-    }
-
-    private static final class PreAccountedReadCallable implements Callable<byte[]> {
-        final Callable<byte[]> delegate;
-
-        PreAccountedReadCallable(Callable<byte[]> delegate) {
-            this.delegate = delegate;
-        }
-
-        @Override
-        public byte[] call() throws Exception {
-            return delegate.call();
-        }
+        );
     }
 
     /**
-     * Cancels a queued task for {@code (dim, cx, cz)} if present.
+     * Cancels queued tasks for {@code (dim, cx, cz)} if present.
      *
-     * @return {@code true} if a queued task was cancelled, {@code false} if absent or already running
+     * @return {@code true} if at least one queued task was cancelled, {@code false} if absent or
+     *     already running
      */
     public boolean cancel(int dim, int cx, int cz) {
         Long boxedKey = Long.valueOf(packChunkKey(dim, cx, cz));
-        CompletableFuture<byte[]> toCancel = null;
+        CompletableFuture<byte[]> single = null;
+        List<CompletableFuture<byte[]>> toCancel = null;
         queueLock.lock();
         try {
-            PendingTask task = findInFlightLocked(boxedKey, dim, cx, cz);
-            if (task != null && task.state == STATE_QUEUED) {
-                removeFromHeapLocked(task);
-                removeFromInFlightLocked(task);
-                task.state = STATE_CANCELLED;
-                cancelledCount++;
-                toCancel = task.future;
+            PendingTask cursor = inFlight.get(boxedKey);
+            while (cursor != null) {
+                PendingTask next = cursor.collisionNext;
+                if (cursor.matchesCoord(dim, cx, cz) && cursor.state == STATE_QUEUED) {
+                    removeFromHeapLocked(cursor);
+                    removeFromInFlightLocked(cursor);
+                    cursor.state = STATE_CANCELLED;
+                    cancelledCount++;
+                    if (single == null && toCancel == null) {
+                        single = cursor.future;
+                    } else {
+                        if (toCancel == null) {
+                            toCancel = new ArrayList<CompletableFuture<byte[]>>();
+                            toCancel.add(single);
+                            single = null;
+                        }
+                        toCancel.add(cursor.future);
+                    }
+                }
+                cursor = next;
             }
         } finally {
             queueLock.unlock();
         }
+        if (single != null) {
+            single.cancel(false);
+            return true;
+        }
         if (toCancel != null) {
-            toCancel.cancel(false);
+            for (int i = 0; i < toCancel.size(); i++) {
+                toCancel.get(i).cancel(false);
+            }
             return true;
         }
         return false;
@@ -750,13 +824,14 @@ public final class VesselChunkIoPool implements AutoCloseable {
 
     /**
      * Advances the generation stamp for {@code dim}, cancels all queued tasks for {@code dim},
-     * and detaches currently executing tasks for {@code dim} so they cannot deliver cross-world
-     * data or block subsequent reloads of the same coordinates.
+     * and cancels or waits on in-flight tasks for {@code dim} so they cannot deliver cross-world
+     * data after this call returns or block subsequent reloads of the same coordinates.
      *
      * @return number of queued and running tasks cancelled for {@code dim}
      */
     public int onWorldUnload(int dim) {
         List<CompletableFuture<byte[]>> toCancel = null;
+        List<PendingTask> toSync = null;
         queueLock.lock();
         try {
             dimGenerations.put(Integer.valueOf(dim), Long.valueOf(currentDimGenerationLocked(dim) + 1L));
@@ -788,26 +863,62 @@ public final class VesselChunkIoPool implements AutoCloseable {
             for (int i = runningTasks.size() - 1; i >= 0; i--) {
                 PendingTask task = runningTasks.get(i);
                 if (task.dim == dim) {
-                    runningTasks.remove(i);
-                    task.state = STATE_CANCELLED;
-                    removeFromInFlightLocked(task);
-                    cancelledCount++;
-                    if (toCancel == null) {
-                        toCancel = new ArrayList<CompletableFuture<byte[]>>();
+                    if (task.state == STATE_RUNNING) {
+                        runningTasks.remove(i);
+                        task.state = STATE_CANCELLED;
+                        removeFromInFlightLocked(task);
+                        cancelledCount++;
+                        if (toCancel == null) {
+                            toCancel = new ArrayList<CompletableFuture<byte[]>>();
+                        }
+                        toCancel.add(task.future);
+                    } else if (task.state == STATE_PUBLISHING
+                        || task.state == STATE_COMPLETED
+                        || task.state == STATE_FAILED) {
+                        removeFromInFlightLocked(task);
+                        if (toSync == null) {
+                            toSync = new ArrayList<PendingTask>();
+                        }
+                        toSync.add(task);
                     }
-                    toCancel.add(task.future);
                 }
             }
         } finally {
             queueLock.unlock();
         }
-        if (toCancel == null) {
-            return 0;
+        int cancelledTotal = 0;
+        if (toCancel != null) {
+            for (int i = 0; i < toCancel.size(); i++) {
+                toCancel.get(i).cancel(false);
+            }
+            cancelledTotal += toCancel.size();
         }
-        for (int i = 0; i < toCancel.size(); i++) {
-            toCancel.get(i).cancel(false);
+        if (toSync != null) {
+            for (int i = 0; i < toSync.size(); i++) {
+                PendingTask task = toSync.get(i);
+                boolean cancelledHere = false;
+                synchronized (task.publishLock) {
+                    queueLock.lock();
+                    try {
+                        if (task.state == STATE_PUBLISHING) {
+                            runningTasks.remove(task);
+                            task.state = STATE_CANCELLED;
+                            cancelledCount++;
+                            cancelledHere = true;
+                        }
+                    } finally {
+                        queueLock.unlock();
+                    }
+                    if (cancelledHere) {
+                        task.future.cancel(false);
+                    }
+                }
+                if (cancelledHere) {
+                    cancelledTotal++;
+                }
+            }
         }
-        return toCancel.size();
+        return cancelledTotal;
     }
 
     /**
@@ -827,7 +938,8 @@ public final class VesselChunkIoPool implements AutoCloseable {
      * @return number of queued tasks cancelled
      */
     public int cancelFarChunks(int dim, long maxRadiusSq) {
-        return cancelFarChunks(dim, focusCx, focusCz, maxRadiusSq);
+        FocusChunk snapshot = focus;
+        return cancelFarChunks(dim, snapshot.cx, snapshot.cz, maxRadiusSq);
     }
 
     /**
@@ -1260,7 +1372,7 @@ public final class VesselChunkIoPool implements AutoCloseable {
             if (task == null) {
                 return;
             }
-            boolean preAccounted = task.loader instanceof PreAccountedReadCallable;
+            boolean preAccounted = task.opKind == OP_DECOMPRESS;
             byte[] result = null;
             Throwable failure = null;
             Error fatalError = null;
@@ -1273,42 +1385,116 @@ public final class VesselChunkIoPool implements AutoCloseable {
                 fatalError = err;
             }
 
-            boolean deliverSuccess = false;
-            boolean deliverFailure = false;
+            boolean shouldPublish = false;
+            boolean cancelNow = false;
             queueLock.lock();
             try {
                 if (task.state == STATE_RUNNING) {
-                    runningTasks.remove(task);
                     removeFromInFlightLocked(task);
                     if (task.dimGeneration != currentDimGenerationLocked(task.dim) || task.future.isCancelled()) {
+                        runningTasks.remove(task);
                         task.state = STATE_CANCELLED;
                         cancelledCount++;
-                    } else if (failure != null) {
-                        task.state = STATE_FAILED;
-                        failedCount++;
-                        deliverFailure = true;
+                        cancelNow = true;
                     } else {
-                        task.state = STATE_COMPLETED;
-                        completedCount++;
-                        if (!preAccounted && result != null) {
-                            bytesReadCount += result.length;
-                        }
-                        deliverSuccess = true;
+                        // Keep task in runningTasks until publication finishes so onWorldUnload stays synchronized.
+                        task.state = STATE_PUBLISHING;
+                        shouldPublish = true;
                     }
                 }
             } finally {
                 queueLock.unlock();
             }
 
-            if (deliverSuccess) {
-                task.future.complete(result);
-            } else if (deliverFailure) {
-                task.future.completeExceptionally(failure);
+            if (cancelNow) {
+                task.future.cancel(false);
+            } else if (shouldPublish) {
+                Runnable hook = beforePublishHookForTest;
+                if (hook != null) {
+                    hook.run();
+                }
+                publishTaskResult(task, preAccounted, result, failure);
             }
             if (fatalError != null) {
                 throw fatalError;
             }
         }
+    }
+
+    private void publishTaskResult(
+        PendingTask task,
+        boolean preAccounted,
+        byte[] result,
+        Throwable failure
+    ) {
+        synchronized (task.publishLock) {
+            boolean deliverSuccess = false;
+            boolean deliverFailure = false;
+            boolean cancelHere = false;
+            long countedBytes = 0L;
+            queueLock.lock();
+            try {
+                if (task.state != STATE_PUBLISHING) {
+                    return;
+                }
+                if (task.dimGeneration != currentDimGenerationLocked(task.dim) || task.future.isCancelled()) {
+                    runningTasks.remove(task);
+                    task.state = STATE_CANCELLED;
+                    cancelledCount++;
+                    cancelHere = true;
+                } else if (failure != null) {
+                    task.state = STATE_FAILED;
+                    failedCount++;
+                    deliverFailure = true;
+                } else {
+                    task.state = STATE_COMPLETED;
+                    completedCount++;
+                    if (!preAccounted && result != null) {
+                        countedBytes = result.length;
+                        bytesReadCount += countedBytes;
+                    }
+                    deliverSuccess = true;
+                }
+            } finally {
+                queueLock.unlock();
+            }
+
+            if (cancelHere) {
+                task.future.cancel(false);
+                return;
+            }
+            boolean won = false;
+            try {
+                if (deliverSuccess) {
+                    won = task.future.complete(result);
+                } else if (deliverFailure) {
+                    won = task.future.completeExceptionally(failure);
+                } else {
+                    won = true;
+                }
+            } finally {
+                queueLock.lock();
+                try {
+                    runningTasks.remove(task);
+                    if (!won && (deliverSuccess || deliverFailure)) {
+                        if (deliverSuccess) {
+                            completedCount--;
+                            bytesReadCount -= countedBytes;
+                        } else {
+                            failedCount--;
+                        }
+                        task.state = STATE_CANCELLED;
+                        cancelledCount++;
+                    }
+                } finally {
+                    queueLock.unlock();
+                }
+            }
+        }
+    }
+
+    void setBeforePublishHookForTest(Runnable hook) {
+        this.beforePublishHookForTest = hook;
     }
 
     private PendingTask pollNextTask() {
@@ -1372,14 +1558,22 @@ public final class VesselChunkIoPool implements AutoCloseable {
         return value == null ? 0L : value.longValue();
     }
 
-    private long computeDistSqLocked(int dim, int cx, int cz) {
-        return dim == focusDim ? saturatedDistSq(cx, cz, focusCx, focusCz) : Long.MAX_VALUE;
+    private static long computeDistSq(FocusChunk snapshot, int dim, int cx, int cz) {
+        return dim == snapshot.dim ? saturatedDistSq(cx, cz, snapshot.cx, snapshot.cz) : Long.MAX_VALUE;
     }
 
-    private PendingTask findInFlightLocked(Long boxedKey, int dim, int cx, int cz) {
+    private PendingTask findInFlightLocked(
+        Long boxedKey,
+        int dim,
+        int cx,
+        int cz,
+        int opKind,
+        int codecType,
+        int maxOutputBytes
+    ) {
         PendingTask cursor = inFlight.get(boxedKey);
         while (cursor != null) {
-            if (cursor.matches(dim, cx, cz)) {
+            if (cursor.matches(dim, cx, cz, opKind, codecType, maxOutputBytes)) {
                 return cursor;
             }
             cursor = cursor.collisionNext;

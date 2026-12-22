@@ -21,6 +21,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.CRC32;
@@ -45,13 +46,17 @@ public final class VesselChunkIoTest {
             testDefaultsAndValidation();
             testPriorityOrderingAndDynamicFocus();
             testInFlightCoalescingAndKeyIsolation();
+            testCoalescingCapAndOpCodecIsolation();
             testWorldUnloadAndCancelFarChunks();
+            testUnloadBetweenInFlightRemovalAndPublish();
+            testAtomicFocusTupleSnapshot();
             testFailureIsolationAndShutdown();
             testConcurrent8ThreadStress();
             testZlibGzipCodecsAndZipBombProtection();
             testDynamicFramePacerTransitions();
             testDynamicFramePacerInstantWakePark();
             testRenderFactorCacheInvalidationAndParity();
+            testRenderFactorCacheExactKeysAndAtomicPublish();
         } finally {
             VesselChunkIoPool.releaseCurrentThreadCodec();
         }
@@ -712,9 +717,9 @@ public final class VesselChunkIoTest {
         check(cache.cachedSunAngle() == 1.23f, "cached sun angle");
         checkEq("FPS: 240", cache.cachedDebugText(), "cached debug text");
 
-        // Steady-state calls skip (including -0.0 and sub-quantization jitter 1e-7).
-        check(!cache.shouldRecomputeLightmap(0, 6000L, -0.0f, 1e-7f, 0.5f + 1e-7f, 0.0f, 0.0f, 0), "lightmap skips steady state");
-        check(!cache.shouldRecomputeSkyColor(0, 6000L, 0.0f, 0.0f, 0, 1, 4, -2, 0x1234L, 64.0d + 1e-8d), "sky skips steady state");
+        // Steady-state calls skip (including -0.0 normalized to +0.0).
+        check(!cache.shouldRecomputeLightmap(0, 6000L, -0.0f, -0.0f, 0.5f, -0.0f, -0.0f, 0), "lightmap skips steady state");
+        check(!cache.shouldRecomputeSkyColor(0, 6000L, -0.0f, -0.0f, 0, 1, 4, -2, 0x1234L, 64.0d), "sky skips steady state");
         check(!cache.shouldRecomputeFogColor(0, 6000L, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1, 4, -2, 0x1234L, 64.0d), "fog skips steady state");
         check(!cache.shouldRecomputeCloudColor(0, 6000L, 0.0f, 0.0f, 0), "cloud skips steady state");
         check(!cache.shouldRecomputeSunAngle(0, 6000L, 0.25f), "sunAngle skips steady state");
@@ -728,6 +733,7 @@ public final class VesselChunkIoTest {
         check(cache.shouldRecomputeLightmap(0, 6001L, 0.001f, 0.001f, 0.6f, 0.1f, 0.0f, 0), "lightmap invalidates on nightVision");
         check(cache.shouldRecomputeLightmap(0, 6001L, 0.001f, 0.001f, 0.6f, 0.1f, 0.1f, 0), "lightmap invalidates on darkness");
         check(cache.shouldRecomputeLightmap(0, 6001L, 0.001f, 0.001f, 0.6f, 0.1f, 0.1f, 2), "lightmap invalidates on skyFlash");
+        cache.setCachedLightmapTexId(78);
         check(!cache.shouldRecomputeLightmap(0, 6001L, 0.001f, 0.001f, 0.6f, 0.1f, 0.1f, 2), "lightmap skips again after update");
 
         check(cache.shouldRecomputeSkyColor(0, 6000L, 0.0f, 0.0f, 0, 1, 4, -2, 0x9999L, 64.0d), "sky invalidates on biomeHash");
@@ -741,6 +747,7 @@ public final class VesselChunkIoTest {
         check(cache.shouldRecomputeLightmap(0, 6001L, Float.NaN, 0.0f, 0.5f, 0.0f, 0.0f, 0), "NaN triggers lightmap recompute");
         check(cache.shouldRecomputeLightmap(0, 6001L, Float.NaN, 0.0f, 0.5f, 0.0f, 0.0f, 0), "repeated NaN still recomputes");
         check(cache.shouldRecomputeLightmap(0, 6001L, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0), "valid call after NaN recomputes");
+        cache.setCachedLightmapTexId(79);
         check(!cache.shouldRecomputeLightmap(0, 6001L, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0), "subsequent valid call skips");
 
         // Dimension switch invalidates all factors.
@@ -753,6 +760,7 @@ public final class VesselChunkIoTest {
         // Resource reload and shaderpack change invalidate all factors.
         cache.onResourceReload();
         check(cache.shouldRecomputeLightmap(-1, 6001L, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0), "resource reload invalidates lightmap");
+        cache.setCachedLightmapTexId(80);
         check(!cache.shouldRecomputeLightmap(-1, 6001L, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0), "lightmap clean after reload");
         cache.onShaderPackChange();
         check(cache.shouldRecomputeLightmap(-1, 6001L, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0), "shaderpack change invalidates lightmap");
@@ -764,6 +772,353 @@ public final class VesselChunkIoTest {
         checkEq(Long.valueOf(14L), Long.valueOf(stats.lightmapRecomputes()), "PacerStats lightmapRecomputes == 14");
         checkEq(Long.valueOf(1L), Long.valueOf(stats.skySkips()), "PacerStats skySkips == 1");
         checkEq(Long.valueOf(1L), Long.valueOf(stats.fogSkips()), "PacerStats fogSkips == 1");
+    }
+
+    private static void testCoalescingCapAndOpCodecIsolation() throws Exception {
+        String prefix = "vessel-test-cap-iso-";
+        VesselChunkIoPool pool = new VesselChunkIoPool(2, prefix);
+        try {
+            byte[] plain = new byte[2048];
+            for (int i = 0; i < plain.length; i++) {
+                plain[i] = (byte) ((i * 31) & 0xFF);
+            }
+            byte[] zBytes = VesselChunkIoPool.compressChunkZlib(plain);
+            byte[] gzBytes = gzipCompress(plain);
+
+            // Hold a 4096-byte-cap zlib read; a concurrent 1024-byte-cap read must not coalesce and bypass its cap.
+            CountDownLatch started = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            CompletableFuture<byte[]> cap4096 = pool.submitReadAndDecompress(
+                0, 3, 4, VesselChunkIoPool.PRIORITY_NORMAL, Compression.ZLIB, 4096,
+                () -> {
+                    started.countDown();
+                    release.await(5L, TimeUnit.SECONDS);
+                    return zBytes;
+                }
+            );
+            check(started.await(5L, TimeUnit.SECONDS), "cap4096 task started");
+
+            CompletableFuture<byte[]> cap4096Dup = pool.submitReadAndDecompress(
+                0, 3, 4, VesselChunkIoPool.PRIORITY_NORMAL, Compression.ZLIB, 4096,
+                () -> {
+                    throw new AssertionError("duplicate same-cap request should coalesce");
+                }
+            );
+            check(cap4096 == cap4096Dup, "identical op/codec/cap coalesces onto same future");
+
+            CompletableFuture<byte[]> cap1024 = pool.submitReadAndDecompress(
+                0, 3, 4, VesselChunkIoPool.PRIORITY_NORMAL, Compression.ZLIB, 1024,
+                () -> {
+                    release.await(5L, TimeUnit.SECONDS);
+                    return zBytes;
+                }
+            );
+            CompletableFuture<byte[]> rawRead = pool.submit(0, 3, 4, () -> {
+                release.await(5L, TimeUnit.SECONDS);
+                return zBytes;
+            });
+            CompletableFuture<byte[]> noneRead = pool.submitReadAndDecompress(
+                0, 3, 4, VesselChunkIoPool.PRIORITY_NORMAL, Compression.NONE, 4096,
+                () -> {
+                    release.await(5L, TimeUnit.SECONDS);
+                    return plain;
+                }
+            );
+            CompletableFuture<byte[]> gzipRead = pool.submitReadAndDecompress(
+                0, 3, 4, VesselChunkIoPool.PRIORITY_NORMAL, Compression.GZIP, 4096,
+                () -> {
+                    release.await(5L, TimeUnit.SECONDS);
+                    return gzBytes;
+                }
+            );
+
+            check(cap4096 != cap1024, "1024-cap does not share 4096-cap future");
+            check(cap4096 != rawRead, "raw submit does not share decoded zlib future");
+            check(rawRead != noneRead, "raw submit does not share Compression.NONE future");
+            check(cap4096 != gzipRead, "zlib does not share gzip future");
+
+            release.countDown();
+            check(Arrays.equals(plain, cap4096.get(5L, TimeUnit.SECONDS)), "4096-cap returns 2048 decoded bytes");
+            check(Arrays.equals(zBytes, rawRead.get(5L, TimeUnit.SECONDS)), "raw submit returns raw compressed bytes");
+            check(Arrays.equals(plain, noneRead.get(5L, TimeUnit.SECONDS)), "Compression.NONE returns plain bytes");
+            check(Arrays.equals(plain, gzipRead.get(5L, TimeUnit.SECONDS)), "gzip returns decoded bytes");
+            try {
+                cap1024.get(5L, TimeUnit.SECONDS);
+                check(false, "1024-cap must reject 2048-byte payload");
+            } catch (ExecutionException ex) {
+                check(ex.getCause() instanceof DataFormatException, "1024-cap fails with DataFormatException: " + ex.getCause());
+            }
+
+            // Reverse order: holding 1024-cap first must not fail a concurrent 4096-cap caller.
+            CountDownLatch revStarted = new CountDownLatch(1);
+            CountDownLatch revRelease = new CountDownLatch(1);
+            CompletableFuture<byte[]> smallFirst = pool.submitReadAndDecompress(
+                0, 7, 8, VesselChunkIoPool.PRIORITY_NORMAL, Compression.ZLIB, 1024,
+                () -> {
+                    revStarted.countDown();
+                    revRelease.await(5L, TimeUnit.SECONDS);
+                    return zBytes;
+                }
+            );
+            check(revStarted.await(5L, TimeUnit.SECONDS), "smallFirst started");
+            CompletableFuture<byte[]> largeSecond = pool.submitReadAndDecompress(
+                0, 7, 8, VesselChunkIoPool.PRIORITY_NORMAL, Compression.ZLIB, 4096,
+                () -> zBytes
+            );
+            check(smallFirst != largeSecond, "4096-cap does not share 1024-cap future");
+            revRelease.countDown();
+            check(Arrays.equals(plain, largeSecond.get(5L, TimeUnit.SECONDS)), "4096-cap succeeds despite 1024-cap in flight");
+            try {
+                smallFirst.get(5L, TimeUnit.SECONDS);
+                check(false, "smallFirst must fail with DataFormatException");
+            } catch (ExecutionException ex) {
+                check(ex.getCause() instanceof DataFormatException, "smallFirst DataFormatException");
+            }
+
+            // cancel(dim, cx, cz) cancels all queued tasks for that coordinate across distinct caps/ops.
+            CountDownLatch gateStarted = new CountDownLatch(2);
+            CountDownLatch gateRelease = new CountDownLatch(1);
+            CompletableFuture<byte[]> g1 = pool.submit(9, 0, 0, VesselChunkIoPool.PRIORITY_IMMEDIATE, () -> {
+                gateStarted.countDown();
+                gateRelease.await(5L, TimeUnit.SECONDS);
+                return bytes("g1");
+            });
+            CompletableFuture<byte[]> g2 = pool.submit(9, 1, 0, VesselChunkIoPool.PRIORITY_IMMEDIATE, () -> {
+                gateStarted.countDown();
+                gateRelease.await(5L, TimeUnit.SECONDS);
+                return bytes("g2");
+            });
+            check(gateStarted.await(5L, TimeUnit.SECONDS), "both workers occupied for cancel check");
+            CompletableFuture<byte[]> qRaw = pool.submit(9, 5, 5, () -> bytes("q-raw"));
+            CompletableFuture<byte[]> qZlib = pool.submitReadAndDecompress(
+                9, 5, 5, VesselChunkIoPool.PRIORITY_NORMAL, Compression.ZLIB, 1024, () -> zBytes
+            );
+            check(pool.cancel(9, 5, 5), "cancel(9,5,5) cancels queued tasks");
+            check(qRaw.isCancelled() && qZlib.isCancelled(), "cancel removes both queued raw and decoded tasks");
+            gateRelease.countDown();
+            g1.get(5L, TimeUnit.SECONDS);
+            g2.get(5L, TimeUnit.SECONDS);
+
+            IoStats s = pool.stats();
+            checkEq(
+                Long.valueOf(s.submitted()),
+                Long.valueOf(s.coalesced() + s.completed() + s.cancelled() + s.failed()),
+                "cap isolation pool accounting invariant"
+            );
+        } finally {
+            check(pool.shutdown(5_000L), "cap isolation pool shutdown");
+        }
+        checkEq(Integer.valueOf(0), Integer.valueOf(countThreadsWithPrefix(prefix)), "cap isolation zero leaked threads");
+    }
+
+    private static void testUnloadBetweenInFlightRemovalAndPublish() throws Exception {
+        String prefix = "vessel-test-unload-race-";
+        VesselChunkIoPool pool = new VesselChunkIoPool(1, prefix);
+        try {
+            CountDownLatch beforePublish = new CountDownLatch(1);
+            CountDownLatch allowPublish = new CountDownLatch(1);
+            AtomicBoolean hookArmed = new AtomicBoolean(true);
+            pool.setBeforePublishHookForTest(() -> {
+                if (hookArmed.compareAndSet(true, false)) {
+                    beforePublish.countDown();
+                    try {
+                        allowPublish.await(5L, TimeUnit.SECONDS);
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            });
+
+            CompletableFuture<byte[]> stale = pool.submit(4, 1, 2, () -> bytes("stale-payload-12345"));
+            check(beforePublish.await(5L, TimeUnit.SECONDS), "worker paused after inFlight removal, before publish");
+            checkEq(Integer.valueOf(0), Integer.valueOf(pool.inFlightCount()), "task already detached from inFlight");
+
+            // Unload while worker sits between inFlight removal and future.complete.
+            int cancelled = pool.onWorldUnload(4);
+            checkEq(Integer.valueOf(1), Integer.valueOf(cancelled), "onWorldUnload cancels publishing task");
+            check(stale.isCancelled(), "stale future is cancelled immediately by onWorldUnload");
+
+            CompletableFuture<byte[]> fresh = pool.submit(4, 1, 2, () -> bytes("fresh"));
+            check(fresh != stale && !fresh.isCancelled(), "fresh reload after unload gets distinct future");
+
+            allowPublish.countDown();
+            check(Arrays.equals(bytes("fresh"), fresh.get(5L, TimeUnit.SECONDS)), "fresh reload delivers fresh payload");
+            check(stale.isCancelled(), "stale future stays cancelled after worker resumes");
+
+            // Same race when the loader threw an exception: unload cancels instead of delivering stale failure.
+            CountDownLatch errBeforePublish = new CountDownLatch(1);
+            CountDownLatch errAllowPublish = new CountDownLatch(1);
+            AtomicBoolean errArmed = new AtomicBoolean(true);
+            pool.setBeforePublishHookForTest(() -> {
+                if (errArmed.compareAndSet(true, false)) {
+                    errBeforePublish.countDown();
+                    try {
+                        errAllowPublish.await(5L, TimeUnit.SECONDS);
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            });
+            CompletableFuture<byte[]> staleErr = pool.submit(4, 9, 9, () -> {
+                throw new IOException("stale-disk-error");
+            });
+            check(errBeforePublish.await(5L, TimeUnit.SECONDS), "failing worker paused before publish");
+            checkEq(Integer.valueOf(1), Integer.valueOf(pool.onWorldUnload(4)), "onWorldUnload cancels publishing failure");
+            check(staleErr.isCancelled(), "stale failing future is cancelled");
+            errAllowPublish.countDown();
+            pool.setBeforePublishHookForTest(null);
+
+            IoStats s = pool.stats();
+            checkEq(Long.valueOf(3L), Long.valueOf(s.submitted()), "unload race submitted == 3");
+            checkEq(Long.valueOf(1L), Long.valueOf(s.completed()), "unload race completed == 1");
+            checkEq(Long.valueOf(2L), Long.valueOf(s.cancelled()), "unload race cancelled == 2");
+            checkEq(Long.valueOf(0L), Long.valueOf(s.failed()), "unload race failed == 0");
+            checkEq(Long.valueOf(bytes("fresh").length), Long.valueOf(s.bytesRead()), "unload race bytesRead excludes stale payload");
+        } finally {
+            check(pool.shutdown(5_000L), "unload race pool shutdown");
+        }
+        checkEq(Integer.valueOf(0), Integer.valueOf(countThreadsWithPrefix(prefix)), "unload race zero leaked threads");
+    }
+
+    private static void testAtomicFocusTupleSnapshot() throws Exception {
+        String prefix = "vessel-test-focus-atom-";
+        VesselChunkIoPool pool = new VesselChunkIoPool(1, prefix);
+        try {
+            pool.setFocusChunk(0, 0, 0);
+            AtomicBoolean stop = new AtomicBoolean(false);
+            AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
+            Thread writer = new Thread(() -> {
+                try {
+                    for (int i = 0; !stop.get(); i++) {
+                        if ((i & 1) == 0) {
+                            pool.setFocusChunk(0, 0, 0);
+                        } else {
+                            pool.setFocusChunk(0, 1000, 1000);
+                        }
+                    }
+                } catch (Throwable t) {
+                    failure.compareAndSet(null, t);
+                }
+            }, "vessel-focus-writer");
+            writer.setDaemon(true);
+            writer.start();
+
+            try {
+                // Distance to off-diagonal (0, 1000) is always 1_000_000 for both (0,0) and (1000,1000).
+                for (int i = 0; i < 50_000; i++) {
+                    long dist = pool.squaredDistFromFocusChunk(0, 1000);
+                    if (dist != 1_000_000L) {
+                        throw new AssertionError("mixed focus tuple observed: dist=" + dist);
+                    }
+                }
+
+                // Queue off-diagonal chunks behind a held worker; cancelFarChunks(0, 10) must always cancel them.
+                CountDownLatch held = new CountDownLatch(1);
+                CountDownLatch release = new CountDownLatch(1);
+                CompletableFuture<byte[]> gate = pool.submit(1, 0, 0, VesselChunkIoPool.PRIORITY_IMMEDIATE, () -> {
+                    held.countDown();
+                    release.await(5L, TimeUnit.SECONDS);
+                    return bytes("gate");
+                });
+                check(held.await(5L, TimeUnit.SECONDS), "focus atom gate held");
+                for (int i = 0; i < 500; i++) {
+                    CompletableFuture<byte[]> offA = pool.submit(0, 0, 1000, () -> bytes("a"));
+                    CompletableFuture<byte[]> offB = pool.submit(0, 1000, 0, () -> bytes("b"));
+                    int n = pool.cancelFarChunks(0, 10L);
+                    if (n != 2 || !offA.isCancelled() || !offB.isCancelled()) {
+                        throw new AssertionError("off-diagonal chunk survived cancelFarChunks (mixed focus): n=" + n);
+                    }
+                }
+                release.countDown();
+                gate.get(5L, TimeUnit.SECONDS);
+            } finally {
+                stop.set(true);
+                writer.join(5_000L);
+            }
+            check(failure.get() == null, "focus writer zero errors: " + failure.get());
+            check(true, "atomic focus tuple never observed mixed coordinates");
+        } finally {
+            check(pool.shutdown(5_000L), "focus atom pool shutdown");
+        }
+        checkEq(Integer.valueOf(0), Integer.valueOf(countThreadsWithPrefix(prefix)), "focus atom zero leaked threads");
+    }
+
+    private static void testRenderFactorCacheExactKeysAndAtomicPublish() throws Exception {
+        // 1. Exact IEEE-754 bit keys with -0.0 normalized to +0.0.
+        RenderFactorCache cache = new RenderFactorCache();
+        check(cache.shouldRecomputeLightmap(0, 100L, 0.499999f, 0.0f, 0.5f, 0.0f, 0.0f, 0), "0.499999f initial");
+        check(cache.shouldRecomputeLightmap(0, 100L, 0.500001f, 0.0f, 0.5f, 0.0f, 0.0f, 0), "0.500001f must not collide with 0.499999f");
+        check(cache.shouldRecomputeLightmap(0, 100L, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0), "0.0f recomputes");
+        check(cache.shouldRecomputeLightmap(0, 100L, 0.0f, 1e-7f, 0.5f, 0.0f, 0.0f, 0), "1e-7f must not collide with 0.0f");
+        check(cache.shouldRecomputeLightmap(0, 100L, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0), "reset to +0.0f");
+        check(!cache.shouldRecomputeLightmap(0, 100L, -0.0f, -0.0f, 0.5f, -0.0f, -0.0f, 0), "-0.0f normalizes to +0.0f");
+
+        check(cache.shouldRecomputeSkyColor(0, 100L, 0.499999f, 0.0f, 0, 0, 4, 0, 1L, 0.0d), "sky 0.499999f initial");
+        check(cache.shouldRecomputeSkyColor(0, 100L, 0.500001f, 0.0f, 0, 0, 4, 0, 1L, 0.0d), "sky 0.500001f distinct");
+        check(cache.shouldRecomputeSkyColor(0, 100L, 0.500001f, 0.0f, 0, 0, 4, 0, 1L, 1e-8d), "sky cameraY 1e-8d distinct");
+        check(cache.shouldRecomputeSkyColor(0, 100L, 0.500001f, 0.0f, 0, 0, 4, 0, 1L, 0.0d), "sky cameraY +0.0d");
+        check(!cache.shouldRecomputeSkyColor(0, 100L, 0.500001f, 0.0f, 0, 0, 4, 0, 1L, -0.0d), "sky cameraY -0.0d normalizes to +0.0d");
+        check(cache.shouldRecomputeSunAngle(0, 100L, 0.499999f), "sun 0.499999f initial");
+        check(cache.shouldRecomputeSunAngle(0, 100L, 0.500001f), "sun 0.500001f distinct");
+
+        // 2. Atomic (key, cachedLightmapTexId) publication prevents skipping onto a stale texture ID.
+        RenderFactorCache atomicCache = new RenderFactorCache();
+        check(atomicCache.shouldRecomputeLightmap(0, 1L, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0), "K1 initial");
+        atomicCache.setCachedLightmapTexId(11);
+        check(!atomicCache.shouldRecomputeLightmap(0, 1L, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0), "K1 skips after publish");
+        checkEq(Integer.valueOf(11), Integer.valueOf(atomicCache.cachedLightmapTexId()), "K1 texId == 11");
+
+        // Begin recomputing K2 without publishing texId yet.
+        check(atomicCache.shouldRecomputeLightmap(0, 2L, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0), "K2 triggers recompute");
+        check(atomicCache.shouldRecomputeLightmap(0, 2L, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0), "K2 must not skip before setCachedLightmapTexId");
+
+        AtomicReference<Boolean> otherThreadRecompute = new AtomicReference<Boolean>();
+        Thread reader = new Thread(() -> {
+            boolean mustRecompute = atomicCache.shouldRecomputeLightmap(0, 2L, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0);
+            otherThreadRecompute.set(Boolean.valueOf(mustRecompute));
+        }, "vessel-lm-reader");
+        reader.setDaemon(true);
+        reader.start();
+        reader.join(5_000L);
+        checkEq(Boolean.TRUE, otherThreadRecompute.get(), "other thread must not skip K2 before publish");
+
+        // Publish K2 with texId 22; now K2 skips and returns 22.
+        atomicCache.setCachedLightmapTexId(22);
+        check(!atomicCache.shouldRecomputeLightmap(0, 2L, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0), "K2 skips after publish");
+        checkEq(Integer.valueOf(22), Integer.valueOf(atomicCache.cachedLightmapTexId()), "K2 texId == 22");
+
+        // Two threads computing distinct keys must not cross-attach texIds, and invalidateAll rejects stale publishes.
+        check(atomicCache.shouldRecomputeLightmap(0, 3L, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0), "main starts K3");
+        Thread t4 = new Thread(() -> {
+            atomicCache.shouldRecomputeLightmap(0, 4L, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0);
+        }, "vessel-lm-t4");
+        t4.setDaemon(true);
+        t4.start();
+        t4.join(5_000L);
+        atomicCache.setCachedLightmapTexId(33);
+        check(!atomicCache.shouldRecomputeLightmap(0, 3L, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0), "K3 published with 33");
+        checkEq(Integer.valueOf(33), Integer.valueOf(atomicCache.cachedLightmapTexId()), "K3 texId == 33");
+        check(atomicCache.shouldRecomputeLightmap(0, 4L, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0), "K4 was not mis-bound to 33");
+
+        // Invalidate while K4 is pending; stale setCachedLightmapTexId(44) must not publish K4 or poison K5.
+        atomicCache.invalidateAll();
+        Thread t5 = new Thread(() -> {
+            atomicCache.shouldRecomputeLightmap(0, 5L, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0);
+        }, "vessel-lm-t5");
+        t5.setDaemon(true);
+        t5.start();
+        t5.join(5_000L);
+        atomicCache.setCachedLightmapTexId(44);
+        check(atomicCache.shouldRecomputeLightmap(0, 4L, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0), "stale K4 rejected after invalidateAll");
+        check(atomicCache.shouldRecomputeLightmap(0, 5L, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0), "stale K4 publish did not poison K5");
+        atomicCache.setCachedLightmapTexId(55);
+        check(!atomicCache.shouldRecomputeLightmap(0, 5L, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0), "K5 skips after valid publish");
+        checkEq(Integer.valueOf(55), Integer.valueOf(atomicCache.cachedLightmapTexId()), "K5 texId == 55");
+
+        // 3. Pure dirty-key mode (no setCachedLightmapTexId ever called) still skips identical keys.
+        RenderFactorCache dirtyOnly = new RenderFactorCache();
+        check(dirtyOnly.shouldRecomputeLightmap(0, 99L, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0), "dirty-only first recomputes");
+        check(!dirtyOnly.shouldRecomputeLightmap(0, 99L, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0), "dirty-only repeat skips");
     }
 
     private static Callable<byte[]> record(final List<String> order, final String label) {

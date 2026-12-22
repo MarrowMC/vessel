@@ -1,7 +1,9 @@
 package com.marrow.hostcore;
 
+import com.marrow.hostcore.VesselConfigBridge.SettingsSnapshot;
 import com.marrow.hostcore.VesselPatchHooks.FramePacer;
 import com.marrow.hostcore.VesselPatchHooks.QuadInterner;
+import com.marrow.hostcore.VesselPatchHooks.RenderFactorCache;
 import com.marrow.hostcore.VesselPatchHooks.TelemetrySnapshot;
 import java.io.BufferedReader;
 import java.io.File;
@@ -14,6 +16,7 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -46,6 +49,7 @@ public final class VesselConfigBridgeTest {
             testApplySystemPropertiesAndPrecedence();
             testBenchAbEnvSubprocess();
             testExactTelemetryJsonAndRfc8259();
+            testAtomicSettingsSnapshotAndUnlockedCallbacks();
             testConcurrentConfigAndTelemetrySafety();
         } finally {
             VesselConfigBridge.resetForTest();
@@ -704,6 +708,118 @@ public final class VesselConfigBridgeTest {
         checkStr(expectedFull, actualFull1, "exact populated telemetry JSON");
         checkStr(actualFull1, actualFull2, "telemetry JSON deterministic");
         assertStrictFlatJsonObject(actualFull1, 19);
+    }
+
+    private static void testAtomicSettingsSnapshotAndUnlockedCallbacks() throws Exception {
+        reset();
+        check(VesselConfigBridge.applyConfig("vessel.profile", "max"), "prime max");
+
+        // 1. Register a RenderFactorCache whose invalidateAll invokes VesselConfigBridge from another thread.
+        // If VesselConfigBridge held LOCK while notifying callbacks, this join would deadlock.
+        final AtomicInteger callbackCount = new AtomicInteger();
+        final AtomicReference<Throwable> callbackError = new AtomicReference<Throwable>();
+        VesselPatchHooks.registerRenderFactorCache(new RenderFactorCache() {
+            @Override
+            public boolean shouldRecomputeLightmap(long envKey) { return true; }
+            @Override
+            public boolean shouldRecomputeFog(long envKey) { return true; }
+            @Override
+            public boolean shouldRecomputeSky(long envKey) { return true; }
+            @Override
+            public void invalidateAll() {
+                callbackCount.incrementAndGet();
+                Thread helper = new Thread(() -> {
+                    try {
+                        VesselConfigBridge.activeProfile();
+                        VesselConfigBridge.formatTelemetryJson();
+                        if (!VesselConfigBridge.applyConfig("vessel.benchmark_mode", "true")) {
+                            throw new AssertionError("helper applyConfig returned false");
+                        }
+                    } catch (Throwable t) {
+                        callbackError.compareAndSet(null, t);
+                    }
+                }, "vessel-cfg-callback-helper");
+                helper.setDaemon(true);
+                helper.start();
+                try {
+                    helper.join(5_000L);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    callbackError.compareAndSet(null, ex);
+                    return;
+                }
+                if (helper.isAlive()) {
+                    callbackError.compareAndSet(null, new AssertionError("deadlock: LOCK held during invalidateAll callback"));
+                }
+            }
+        });
+
+        check(VesselConfigBridge.applyConfig("vessel.profile", "off"), "max -> off fires unlocked callback");
+        check(VesselConfigBridge.applyConfig("vessel.lightmap_cache", "true"), "feature bit fires unlocked callback");
+        check(VesselConfigBridge.applyConfig("vessel.invalidate_all", "true"), "invalidate_all fires unlocked callback");
+        Properties props = new Properties();
+        props.setProperty("vessel.profile", "safe");
+        props.setProperty("vessel.invalidate_all", "true");
+        checkEq(2, VesselConfigBridge.applyProperties(props, null), "applyProperties fires unlocked callback");
+        check(callbackCount.get() >= 4, "all callback triggers ran: " + callbackCount.get());
+        check(callbackError.get() == null, "callbacks ran without holding LOCK: " + callbackError.get());
+        VesselPatchHooks.registerRenderFactorCache(null);
+
+        // 2. Lock-free SettingsSnapshot never observes torn max <-> safe (or off/balanced) transitions.
+        reset();
+        final int threads = 6;
+        final int iters = 10_000;
+        final CountDownLatch start = new CountDownLatch(1);
+        final CountDownLatch done = new CountDownLatch(threads);
+        final AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
+        final String[] profiles = new String[] { "max", "safe", "balanced", "off" };
+
+        for (int t = 0; t < threads; t++) {
+            final int tid = t;
+            Thread worker = new Thread(() -> {
+                try {
+                    start.await(5L, TimeUnit.SECONDS);
+                    if ((tid & 1) == 0) {
+                        for (int i = 0; i < iters; i++) {
+                            VesselConfigBridge.applyConfig("vessel.profile", profiles[(tid + i) & 3]);
+                        }
+                    } else {
+                        for (int i = 0; i < iters * 4; i++) {
+                            SettingsSnapshot s = VesselConfigBridge.settingsSnapshot();
+                            String p = s.profile();
+                            if ("custom".equals(p)) {
+                                throw new AssertionError(
+                                    "torn SettingsSnapshot: enabled=" + s.enabled()
+                                        + " mask=0x" + Integer.toHexString(s.featureMask())
+                                        + " mdi=" + s.mdiTerrain()
+                                );
+                            }
+                            if ("max".equals(p) && (!s.enabled() || s.featureMask() != VesselConfigBridge.MASK_MAX || !s.mdiTerrain())) {
+                                throw new AssertionError("inconsistent max snapshot");
+                            }
+                            if ("safe".equals(p) && (!s.enabled() || s.featureMask() != VesselConfigBridge.MASK_SAFE || s.mdiTerrain())) {
+                                throw new AssertionError("inconsistent safe snapshot");
+                            }
+                            if ("balanced".equals(p) && (!s.enabled() || s.featureMask() != VesselConfigBridge.MASK_BALANCED || s.mdiTerrain())) {
+                                throw new AssertionError("inconsistent balanced snapshot");
+                            }
+                            if ("off".equals(p) && s.enabled()) {
+                                throw new AssertionError("inconsistent off snapshot");
+                            }
+                        }
+                    }
+                } catch (Throwable err) {
+                    failure.compareAndSet(null, err);
+                } finally {
+                    done.countDown();
+                }
+            }, "vessel-cfg-snap-" + tid);
+            worker.setDaemon(true);
+            worker.start();
+        }
+        start.countDown();
+        check(done.await(15L, TimeUnit.SECONDS), "snapshot concurrency workers finished");
+        check(failure.get() == null, "lock-free SettingsSnapshot zero torn states: " + failure.get());
     }
 
     private static void testConcurrentConfigAndTelemetrySafety() throws Exception {

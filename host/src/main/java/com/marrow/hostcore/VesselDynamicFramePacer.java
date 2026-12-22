@@ -16,8 +16,9 @@ import java.util.concurrent.locks.LockSupport;
  *       thread), and strictly returns {@code 0} whenever {@code benchmarkMode} is enabled.</li>
  *   <li>{@link RenderFactorCache}: a zero-allocation dirty tracker for per-frame {@code lightmap},
  *       {@code skyColor}, {@code fogColor}, {@code cloudColor}, {@code sunAngle}, and
- *       {@code debugText} computations keyed on 16-bit-fine quantized input tuples with instant
- *       invalidation on dimension switch, resource reload, or shaderpack change.</li>
+ *       {@code debugText} computations keyed on exact IEEE-754 input bit tuples (with
+ *       {@code -0.0} normalized to {@code +0.0}) and instant invalidation on dimension switch,
+ *       resource reload, or shaderpack change.</li>
  * </ul>
  */
 public final class VesselDynamicFramePacer {
@@ -118,44 +119,115 @@ public final class VesselDynamicFramePacer {
     }
 
     /**
-     * Thread-safe, zero-allocation dirty tracker for expensive per-frame vanilla render factors.
+     * Thread-safe dirty tracker for expensive per-frame vanilla render factors.
      *
-     * <p>Continuous float/double inputs are quantized at {@code 1 / 65536} granularity (finer than
-     * 16-bit normalized channels) to absorb insignificant IEEE-754 jitter and unify {@code -0.0}
-     * with {@code +0.0} while preserving exact 8-bit/10-bit output parity. Any {@code NaN} input
-     * fails safe by invalidating that factor and returning {@code true}.
+     * <p>Continuous float and double inputs are keyed using exact IEEE-754 bit representations
+     * ({@link Float#floatToIntBits(float)} and {@link Double#doubleToLongBits(double)}) with
+     * {@code -0.0} normalized to {@code +0.0}, preserving exact output parity across rounding
+     * boundaries. Any {@code NaN} input fails safe by invalidating that factor and returning
+     * {@code true}. Once {@link #setCachedLightmapTexId(int)} is used, the lightmap key and
+     * texture ID are published atomically inside one immutable {@code CachedEntry} so readers
+     * cannot skip recomputation and observe a previous texture ID.
      */
     public static final class RenderFactorCache {
-        /** Quantization scale applied to normalized render factors and camera Y ({@code 2^16}). */
+        /** Legacy quantization scale constant retained for API compatibility ({@code 2^16}). */
         public static final double QUANTIZATION_SCALE = 65_536.0d;
 
-        private static final int BIT_LIGHTMAP = 1 << 0;
         private static final int BIT_SKY = 1 << 1;
         private static final int BIT_FOG = 1 << 2;
         private static final int BIT_CLOUD = 1 << 3;
         private static final int BIT_SUN_ANGLE = 1 << 4;
         private static final int BIT_DEBUG_TEXT = 1 << 5;
 
+        private static final class LightmapKey {
+            final int dim;
+            final long worldTime;
+            final int rainBits;
+            final int thunderBits;
+            final int gammaBits;
+            final int nightVisionBits;
+            final int darknessBits;
+            final int skyFlash;
+
+            LightmapKey(
+                int dim,
+                long worldTime,
+                int rainBits,
+                int thunderBits,
+                int gammaBits,
+                int nightVisionBits,
+                int darknessBits,
+                int skyFlash
+            ) {
+                this.dim = dim;
+                this.worldTime = worldTime;
+                this.rainBits = rainBits;
+                this.thunderBits = thunderBits;
+                this.gammaBits = gammaBits;
+                this.nightVisionBits = nightVisionBits;
+                this.darknessBits = darknessBits;
+                this.skyFlash = skyFlash;
+            }
+
+            boolean matches(
+                int targetDim,
+                long targetWorldTime,
+                int targetRainBits,
+                int targetThunderBits,
+                int targetGammaBits,
+                int targetNightVisionBits,
+                int targetDarknessBits,
+                int targetSkyFlash
+            ) {
+                return dim == targetDim
+                    && worldTime == targetWorldTime
+                    && rainBits == targetRainBits
+                    && thunderBits == targetThunderBits
+                    && gammaBits == targetGammaBits
+                    && nightVisionBits == targetNightVisionBits
+                    && darknessBits == targetDarknessBits
+                    && skyFlash == targetSkyFlash;
+            }
+        }
+
+        private static final class CachedEntry {
+            final LightmapKey key;
+            final int texId;
+            final boolean hasTexId;
+
+            CachedEntry(LightmapKey key, int texId, boolean hasTexId) {
+                this.key = key;
+                this.texId = texId;
+                this.hasTexId = hasTexId;
+            }
+        }
+
+        private static final class PendingLightmap {
+            final LightmapKey key;
+            final long epoch;
+
+            PendingLightmap(LightmapKey key, long epoch) {
+                this.key = key;
+                this.epoch = epoch;
+            }
+        }
+
         private int validMask;
         private boolean hasDimension;
         private int lastDimension;
         private long invalidationEpoch;
+        private long lightmapEpoch;
+        private boolean tracksLightmapTexId;
+        private PendingLightmap lastPendingLightmap;
+        private final ThreadLocal<PendingLightmap> pendingLightmap = new ThreadLocal<PendingLightmap>();
+        private volatile CachedEntry cachedLightmap;
+        private volatile int lastLightmapTexId;
 
-        // Cached quantized tuples for lightmap.
-        private int lmDim;
-        private long lmWorldTime;
-        private long lmRain;
-        private long lmThunder;
-        private long lmGamma;
-        private long lmNightVision;
-        private long lmDarkness;
-        private int lmSkyFlash;
-
-        // Cached quantized tuples for skyColor.
+        // Cached exact-bit tuples for skyColor.
         private int skyDim;
         private long skyWorldTime;
-        private long skyRain;
-        private long skyThunder;
+        private int skyRain;
+        private int skyThunder;
         private int skyFlash;
         private int skyChunkX;
         private int skyChunkY;
@@ -163,13 +235,13 @@ public final class VesselDynamicFramePacer {
         private long skyBiomeHash;
         private long skyCameraY;
 
-        // Cached quantized tuples for fogColor.
+        // Cached exact-bit tuples for fogColor.
         private int fogDim;
         private long fogWorldTime;
-        private long fogRain;
-        private long fogThunder;
-        private long fogNightVision;
-        private long fogDarkness;
+        private int fogRain;
+        private int fogThunder;
+        private int fogNightVision;
+        private int fogDarkness;
         private int fogSkyFlash;
         private int fogChunkX;
         private int fogChunkY;
@@ -177,19 +249,19 @@ public final class VesselDynamicFramePacer {
         private long fogBiomeHash;
         private long fogCameraY;
 
-        // Cached quantized tuples for cloudColor.
+        // Cached exact-bit tuples for cloudColor.
         private int cloudDim;
         private long cloudWorldTime;
-        private long cloudRain;
-        private long cloudThunder;
+        private int cloudRain;
+        private int cloudThunder;
         private int cloudSkyFlash;
 
-        // Cached quantized tuples for sunAngle.
+        // Cached exact-bit tuples for sunAngle.
         private int sunDim;
         private long sunWorldTime;
-        private long sunPartialTick;
+        private int sunPartialTick;
 
-        // Cached quantized tuples for debugText.
+        // Cached exact-bit tuples for debugText.
         private int dbgDim;
         private long dbgWorldTime;
         private int dbgChunkX;
@@ -200,7 +272,6 @@ public final class VesselDynamicFramePacer {
         private long dbgExtraHash;
 
         // Optional cached computed outputs.
-        private int cachedLightmapTexId;
         private int cachedSkyColor;
         private int cachedFogColor;
         private int cachedCloudColor;
@@ -231,6 +302,9 @@ public final class VesselDynamicFramePacer {
          */
         public synchronized void invalidateAll() {
             validMask = 0;
+            cachedLightmap = null;
+            lightmapEpoch++;
+            lastPendingLightmap = null;
             cachedDebugText = null;
             invalidationEpoch++;
         }
@@ -255,7 +329,11 @@ public final class VesselDynamicFramePacer {
         }
 
         /** Marks only the lightmap cache entry dirty. */
-        public synchronized void invalidateLightmap() { validMask &= ~BIT_LIGHTMAP; }
+        public synchronized void invalidateLightmap() {
+            cachedLightmap = null;
+            lightmapEpoch++;
+            lastPendingLightmap = null;
+        }
         /** Marks only the sky color cache entry dirty. */
         public synchronized void invalidateSkyColor() { validMask &= ~BIT_SKY; }
         /** Marks only the fog color cache entry dirty. */
@@ -291,36 +369,36 @@ public final class VesselDynamicFramePacer {
                 || Float.isNaN(gamma)
                 || Float.isNaN(nightVision)
                 || Float.isNaN(darkness)) {
-                validMask &= ~BIT_LIGHTMAP;
+                cachedLightmap = null;
+                lightmapEpoch++;
+                lastPendingLightmap = null;
+                pendingLightmap.remove();
                 lightmapRecomputes++;
                 return true;
             }
-            long qRain = quantize(rainLevel);
-            long qThunder = quantize(thunderLevel);
-            long qGamma = quantize(gamma);
-            long qNightVision = quantize(nightVision);
-            long qDarkness = quantize(darkness);
-            if ((validMask & BIT_LIGHTMAP) != 0
-                && lmDim == dimension
-                && lmWorldTime == worldTime
-                && lmRain == qRain
-                && lmThunder == qThunder
-                && lmGamma == qGamma
-                && lmNightVision == qNightVision
-                && lmDarkness == qDarkness
-                && lmSkyFlash == skyFlash) {
+            int kRain = floatKey(rainLevel);
+            int kThunder = floatKey(thunderLevel);
+            int kGamma = floatKey(gamma);
+            int kNightVision = floatKey(nightVision);
+            int kDarkness = floatKey(darkness);
+            CachedEntry entry = cachedLightmap;
+            if (entry != null
+                && entry.key.matches(
+                    dimension, worldTime, kRain, kThunder, kGamma, kNightVision, kDarkness, skyFlash
+                )) {
+                pendingLightmap.remove();
                 lightmapSkips++;
                 return false;
             }
-            lmDim = dimension;
-            lmWorldTime = worldTime;
-            lmRain = qRain;
-            lmThunder = qThunder;
-            lmGamma = qGamma;
-            lmNightVision = qNightVision;
-            lmDarkness = qDarkness;
-            lmSkyFlash = skyFlash;
-            validMask |= BIT_LIGHTMAP;
+            LightmapKey key = new LightmapKey(
+                dimension, worldTime, kRain, kThunder, kGamma, kNightVision, kDarkness, skyFlash
+            );
+            PendingLightmap pending = new PendingLightmap(key, lightmapEpoch);
+            pendingLightmap.set(pending);
+            lastPendingLightmap = pending;
+            if (!tracksLightmapTexId) {
+                cachedLightmap = new CachedEntry(key, lastLightmapTexId, false);
+            }
             lightmapRecomputes++;
             return true;
         }
@@ -344,9 +422,9 @@ public final class VesselDynamicFramePacer {
                 skyRecomputes++;
                 return true;
             }
-            long qRain = quantize(rainLevel);
-            long qThunder = quantize(thunderLevel);
-            long qCameraY = quantize(cameraY);
+            int qRain = floatKey(rainLevel);
+            int qThunder = floatKey(thunderLevel);
+            long qCameraY = doubleKey(cameraY);
             if ((validMask & BIT_SKY) != 0
                 && skyDim == dimension
                 && skyWorldTime == worldTime
@@ -401,11 +479,11 @@ public final class VesselDynamicFramePacer {
                 fogRecomputes++;
                 return true;
             }
-            long qRain = quantize(rainLevel);
-            long qThunder = quantize(thunderLevel);
-            long qNightVision = quantize(nightVision);
-            long qDarkness = quantize(darkness);
-            long qCameraY = quantize(cameraY);
+            int qRain = floatKey(rainLevel);
+            int qThunder = floatKey(thunderLevel);
+            int qNightVision = floatKey(nightVision);
+            int qDarkness = floatKey(darkness);
+            long qCameraY = doubleKey(cameraY);
             if ((validMask & BIT_FOG) != 0
                 && fogDim == dimension
                 && fogWorldTime == worldTime
@@ -453,8 +531,8 @@ public final class VesselDynamicFramePacer {
                 cloudRecomputes++;
                 return true;
             }
-            long qRain = quantize(rainLevel);
-            long qThunder = quantize(thunderLevel);
+            int qRain = floatKey(rainLevel);
+            int qThunder = floatKey(thunderLevel);
             if ((validMask & BIT_CLOUD) != 0
                 && cloudDim == dimension
                 && cloudWorldTime == worldTime
@@ -490,7 +568,7 @@ public final class VesselDynamicFramePacer {
                 sunAngleRecomputes++;
                 return true;
             }
-            long qPartial = quantize(partialTick);
+            int qPartial = floatKey(partialTick);
             if ((validMask & BIT_SUN_ANGLE) != 0
                 && sunDim == dimension
                 && sunWorldTime == worldTime
@@ -541,7 +619,7 @@ public final class VesselDynamicFramePacer {
                 debugTextRecomputes++;
                 return true;
             }
-            long qCameraY = quantize(cameraY);
+            long qCameraY = doubleKey(cameraY);
             if ((validMask & BIT_DEBUG_TEXT) != 0
                 && dbgDim == dimension
                 && dbgWorldTime == worldTime
@@ -567,10 +645,44 @@ public final class VesselDynamicFramePacer {
             return true;
         }
 
-        /** Stores the last uploaded lightmap OpenGL texture ID. */
-        public synchronized void setCachedLightmapTexId(int textureId) { cachedLightmapTexId = textureId; }
+        /**
+         * Stores the last uploaded lightmap OpenGL texture ID and publishes it atomically alongside
+         * the matching pending lightmap key inside one immutable {@code CachedEntry}.
+         */
+        public synchronized void setCachedLightmapTexId(int textureId) {
+            tracksLightmapTexId = true;
+            lastLightmapTexId = textureId;
+            PendingLightmap pending = pendingLightmap.get();
+            pendingLightmap.remove();
+            if (pending != null) {
+                if (pending.epoch == lightmapEpoch) {
+                    cachedLightmap = new CachedEntry(pending.key, textureId, true);
+                    if (lastPendingLightmap == pending) {
+                        lastPendingLightmap = null;
+                    }
+                }
+                return;
+            }
+            PendingLightmap fallback = lastPendingLightmap;
+            if (fallback != null && fallback.epoch == lightmapEpoch) {
+                cachedLightmap = new CachedEntry(fallback.key, textureId, true);
+                lastPendingLightmap = null;
+                return;
+            }
+            CachedEntry existing = cachedLightmap;
+            if (existing != null) {
+                cachedLightmap = new CachedEntry(existing.key, textureId, true);
+            }
+        }
+
         /** Returns the last stored lightmap OpenGL texture ID. */
-        public synchronized int cachedLightmapTexId() { return cachedLightmapTexId; }
+        public int cachedLightmapTexId() {
+            CachedEntry entry = cachedLightmap;
+            if (entry != null && entry.hasTexId) {
+                return entry.texId;
+            }
+            return lastLightmapTexId;
+        }
         /** Stores the last packed sky color (ARGB/RGB). */
         public synchronized void setCachedSkyColor(int packedColor) { cachedSkyColor = packedColor; }
         /** Returns the last stored packed sky color. */
@@ -635,26 +747,20 @@ public final class VesselDynamicFramePacer {
             } else if (lastDimension != dimension) {
                 lastDimension = dimension;
                 validMask = 0;
+                cachedLightmap = null;
+                lightmapEpoch++;
+                lastPendingLightmap = null;
                 cachedDebugText = null;
                 invalidationEpoch++;
             }
         }
 
-        private static long quantize(double value) {
-            if (Double.isInfinite(value)) {
-                return value > 0.0d ? Long.MAX_VALUE : Long.MIN_VALUE;
-            }
-            if (value == 0.0d) {
-                return 0L;
-            }
-            double scaled = value * QUANTIZATION_SCALE;
-            if (scaled >= (double) (Long.MAX_VALUE - 1L)) {
-                return Long.MAX_VALUE - 1L;
-            }
-            if (scaled <= (double) (Long.MIN_VALUE + 1L)) {
-                return Long.MIN_VALUE + 1L;
-            }
-            return Math.round(scaled);
+        private static int floatKey(float value) {
+            return Float.floatToIntBits(value == 0.0f ? 0.0f : value);
+        }
+
+        private static long doubleKey(double value) {
+            return Double.doubleToLongBits(value == 0.0d ? 0.0d : value);
         }
     }
 

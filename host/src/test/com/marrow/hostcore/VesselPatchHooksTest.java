@@ -10,6 +10,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -36,6 +37,8 @@ public final class VesselPatchHooksTest {
             testDelegatesBenchmarkModeAndRandomTick();
             testDelegateErrorReportingAndFailOpen();
             testLifecycleForwardingAndShutdown();
+            testStaleFrustumEpochAcrossDisableUnloadAndInvalidate();
+            testCrossThreadTelemetrySnapshotAndReset();
             testConcurrentMultiThreadSafety();
         } finally {
             VesselPatchHooks.resetForTest();
@@ -287,11 +290,13 @@ public final class VesselPatchHooksTest {
         check(VesselPatchHooks.shouldRenderEntity(7.5, 71.0, 52.0, 8.5, 73.0, 53.0, 0), "entity in visible section visible");
         check(VesselPatchHooks.shouldRenderBlockEntity(8, 72, 52, 0), "BE in visible section visible");
 
-        // onWorldUnload clears snapshot so occluded section fails open again.
+        // onWorldUnload clears snapshot and advances frame generation so stale frustum fails open until next beginFrame.
         VesselPatchHooks.onWorldUnload(0);
         check(!VesselPatchHooks.hasVisibleSectionGrid(), "onWorldUnload clears grid");
         check(VesselPatchHooks.shouldRenderSection(0, 4, 2), "section visible after onWorldUnload clears grid");
-        check(!VesselPatchHooks.shouldRenderSection(0, 4, -2), "section behind still frustum-culled");
+        check(VesselPatchHooks.shouldRenderSection(0, 4, -2), "section behind fails open after onWorldUnload until next beginFrame");
+        VesselPatchHooks.beginFrame(0, 8.0, 72.0, 8.0, 0.0f, 0.0f, 70.0f, 16.0f / 9.0f, 0.05f, 256.0f, 2L);
+        check(!VesselPatchHooks.shouldRenderSection(0, 4, -2), "section behind culled again after next beginFrame");
     }
 
     private static void testVisibleSectionGridValidationAndMultiSectionEntity() {
@@ -703,6 +708,130 @@ public final class VesselPatchHooksTest {
 
         VesselPatchHooks.resetCounters();
         checkAllCountersZero("after resetCounters");
+    }
+
+    private static void testStaleFrustumEpochAcrossDisableUnloadAndInvalidate() {
+        VesselPatchHooks.resetForTest();
+        VesselPatchHooks.setEnabled(true);
+        // Frame A: camera at (8, 72, 8) looking +Z (yaw=0).
+        VesselPatchHooks.beginFrame(0, 8.0, 72.0, 8.0, 0.0f, 0.0f, 70.0f, 16.0f / 9.0f, 0.05f, 256.0f, 1L);
+        check(!VesselPatchHooks.shouldRenderEntity(7.5, 71.0, -40.0, 8.5, 73.0, -39.0, 0), "entity behind culled before disable");
+        check(!VesselPatchHooks.shouldRenderBlockEntity(8, 72, -40, 0), "BE behind culled before disable");
+        check(!VesselPatchHooks.shouldRenderSection(0, 4, -2), "section behind culled before disable");
+
+        // Disable, camera moves while disabled (beginFrame is a no-op), re-enable before next beginFrame.
+        VesselPatchHooks.setEnabled(false);
+        VesselPatchHooks.beginFrame(0, 8.0, 72.0, 8.0, 180.0f, 0.0f, 70.0f, 16.0f / 9.0f, 0.05f, 256.0f, 2L);
+        VesselPatchHooks.setEnabled(true);
+        check(VesselPatchHooks.shouldRenderEntity(7.5, 71.0, -40.0, 8.5, 73.0, -39.0, 0), "entity fails open after re-enable before beginFrame");
+        check(VesselPatchHooks.shouldRenderBlockEntity(8, 72, -40, 0), "BE fails open after re-enable before beginFrame");
+        check(VesselPatchHooks.shouldRenderSection(0, 4, -2), "section fails open after re-enable before beginFrame");
+
+        // Next beginFrame facing -Z restores culling for +Z.
+        VesselPatchHooks.beginFrame(0, 8.0, 72.0, 8.0, 180.0f, 0.0f, 70.0f, 16.0f / 9.0f, 0.05f, 256.0f, 3L);
+        check(VesselPatchHooks.shouldRenderSection(0, 4, -2), "section ahead (-Z) visible after yaw=180 beginFrame");
+        check(!VesselPatchHooks.shouldRenderEntity(7.5, 71.0, 40.0, 8.5, 73.0, 41.0, 0), "entity behind (+Z) culled after yaw=180");
+        check(!VesselPatchHooks.shouldRenderBlockEntity(8, 72, 40, 0), "BE behind (+Z) culled after yaw=180");
+        check(!VesselPatchHooks.shouldRenderSection(0, 4, 2), "section behind (+Z) culled after yaw=180");
+
+        // invalidateAll retires cached frustum planes until next beginFrame.
+        VesselPatchHooks.invalidateAll();
+        check(VesselPatchHooks.shouldRenderEntity(7.5, 71.0, 40.0, 8.5, 73.0, 41.0, 0), "entity fails open after invalidateAll");
+        check(VesselPatchHooks.shouldRenderBlockEntity(8, 72, 40, 0), "BE fails open after invalidateAll");
+        check(VesselPatchHooks.shouldRenderSection(0, 4, 2), "section fails open after invalidateAll");
+
+        // Dimension switch inside beginFrame must keep the new frame's frustum active immediately.
+        VesselPatchHooks.beginFrame(0, 8.0, 72.0, 8.0, 0.0f, 0.0f, 70.0f, 16.0f / 9.0f, 0.05f, 256.0f, 4L);
+        VesselPatchHooks.beginFrame(-1, 8.0, 72.0, 8.0, 0.0f, 0.0f, 70.0f, 16.0f / 9.0f, 0.05f, 256.0f, 5L);
+        check(!VesselPatchHooks.shouldRenderSection(0, 4, -2), "dim switch beginFrame retains its own newly built frustum");
+
+        // onWorldUnload retires cached frustum planes for all three cull hooks.
+        VesselPatchHooks.onWorldUnload(-1);
+        check(VesselPatchHooks.shouldRenderEntity(7.5, 71.0, -40.0, 8.5, 73.0, -39.0, 0), "entity fails open after onWorldUnload");
+        check(VesselPatchHooks.shouldRenderBlockEntity(8, 72, -40, 0), "BE fails open after onWorldUnload");
+        check(VesselPatchHooks.shouldRenderSection(0, 4, -2), "section fails open after onWorldUnload");
+    }
+
+    private static void testCrossThreadTelemetrySnapshotAndReset() throws Exception {
+        VesselPatchHooks.resetForTest();
+        VesselPatchHooks.setEnabled(true);
+        final int threads = 4;
+        final int iters = 2_000;
+        final CountDownLatch start = new CountDownLatch(1);
+        final CountDownLatch done = new CountDownLatch(threads);
+        final AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
+
+        for (int t = 0; t < threads; t++) {
+            Thread worker = new Thread(() -> {
+                try {
+                    start.await(5L, TimeUnit.SECONDS);
+                    VesselPatchHooks.beginFrame(0, 8.0, 72.0, 8.0, 0.0f, 0.0f, 70.0f, 1.5f, 0.05f, 256.0f, 1L);
+                    VesselPatchHooks.shouldRecomputeLightmap(7L);
+                    for (int i = 0; i < iters; i++) {
+                        VesselPatchHooks.shouldRenderEntity(7.5, 71.0, -40.0, 8.5, 73.0, -39.0, 0);
+                        VesselPatchHooks.shouldRenderBlockEntity(8, 72, -40, 0);
+                        VesselPatchHooks.shouldRenderSection(0, 4, -2);
+                        VesselPatchHooks.shouldRecomputeLightmap(7L);
+                    }
+                } catch (Throwable err) {
+                    failure.compareAndSet(null, err);
+                } finally {
+                    done.countDown();
+                }
+            }, "vessel-telemetry-worker-" + t);
+            worker.setDaemon(true);
+            worker.start();
+        }
+        start.countDown();
+        check(done.await(15L, TimeUnit.SECONDS), "telemetry workers finished");
+        check(failure.get() == null, "telemetry workers zero errors: " + failure.get());
+
+        long expected = (long) threads * (long) iters;
+        TelemetrySnapshot exact = VesselPatchHooks.snapshot();
+        checkEq(expected, exact.entitiesTested(), "cross-thread entitiesTested exact");
+        checkEq(expected, exact.entitiesCulled(), "cross-thread entitiesCulled exact");
+        checkEq(expected, exact.blockEntitiesTested(), "cross-thread blockEntitiesTested exact");
+        checkEq(expected, exact.blockEntitiesCulled(), "cross-thread blockEntitiesCulled exact");
+        checkEq(expected, exact.sectionsTested(), "cross-thread sectionsTested exact");
+        checkEq(expected, exact.sectionsCulled(), "cross-thread sectionsCulled exact");
+        checkEq(expected, exact.lightmapSkips(), "cross-thread lightmapSkips exact");
+
+        // Concurrent resetCounters and snapshot must never report negative counts or culled > tested.
+        final AtomicBoolean stop = new AtomicBoolean(false);
+        Thread resetter = new Thread(() -> {
+            while (!stop.get()) {
+                VesselPatchHooks.resetCounters();
+            }
+        }, "vessel-telemetry-resetter");
+        Thread reader = new Thread(() -> {
+            try {
+                for (int i = 0; i < 20_000; i++) {
+                    TelemetrySnapshot s = VesselPatchHooks.snapshot();
+                    if (s.entitiesCulled() < 0L || s.entitiesCulled() > s.entitiesTested()
+                        || s.blockEntitiesCulled() < 0L || s.blockEntitiesCulled() > s.blockEntitiesTested()
+                        || s.sectionsCulled() < 0L || s.sectionsCulled() > s.sectionsTested()
+                        || s.lightmapSkips() < 0L || s.fogSkips() < 0L || s.skySkips() < 0L) {
+                        throw new AssertionError("inconsistent telemetry snapshot: " + s);
+                    }
+                }
+            } catch (Throwable err) {
+                failure.compareAndSet(null, err);
+            }
+        }, "vessel-telemetry-reader");
+        resetter.setDaemon(true);
+        reader.setDaemon(true);
+        resetter.start();
+        reader.start();
+        VesselPatchHooks.beginFrame(0, 8.0, 72.0, 8.0, 0.0f, 0.0f, 70.0f, 1.5f, 0.05f, 256.0f, 2L);
+        while (reader.isAlive()) {
+            VesselPatchHooks.shouldRenderEntity(7.5, 71.0, -40.0, 8.5, 73.0, -39.0, 0);
+            VesselPatchHooks.shouldRenderBlockEntity(8, 72, -40, 0);
+            VesselPatchHooks.shouldRenderSection(0, 4, -2);
+        }
+        stop.set(true);
+        resetter.join(5_000L);
+        reader.join(5_000L);
+        check(failure.get() == null, "concurrent reset/snapshot zero errors: " + failure.get());
     }
 
     private static void testConcurrentMultiThreadSafety() throws Exception {

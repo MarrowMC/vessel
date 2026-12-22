@@ -20,11 +20,11 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p>Framing and rendering hooks ({@link #beginFrame}, {@link #shouldRenderEntity},
  * {@link #shouldRenderBlockEntity}, {@link #shouldRenderSection},
  * {@link #shouldRecomputeLightmap}, {@link #shouldRecomputeFog}, {@link #shouldRecomputeSky})
- * store their per-frame frustum and dirty-key state in a reusable {@link ThreadLocal} holder
- * and update plain render-thread telemetry counters with zero synchronization. Hooks commonly
- * invoked from worker or server threads ({@link #internQuadVertices},
- * {@link #shouldRandomTickSection}) use {@link AtomicLong} counters, and the CaveGraph
- * visibility bitset snapshot is published via a single lock-free {@code volatile} reference.
+ * store their per-frame frustum and dirty-key state in a reusable {@link ThreadLocal} holder.
+ * All telemetry counters use {@link AtomicLong} with a reset-generation sequence check so
+ * cross-thread {@link #snapshot()} calls never observe torn or stale 64-bit values, and the
+ * CaveGraph visibility bitset snapshot is published via a single lock-free {@code volatile}
+ * reference.
  */
 public final class VesselPatchHooks {
     /** Per-subsystem mask bit enabling entity frustum and optional CaveGraph culling. */
@@ -119,6 +119,8 @@ public final class VesselPatchHooks {
     public static volatile int featureMask = MASK_ALL;
 
     private static final Object CONFIG_LOCK = new Object();
+    private static final Object COUNTER_LOCK = new Object();
+    private static final int SNAPSHOT_SPIN_ATTEMPTS = 8;
 
     private static volatile VisibleSectionGrid visibleSectionGrid;
     private static volatile QuadInterner quadInterner;
@@ -129,6 +131,8 @@ public final class VesselPatchHooks {
     private static final AtomicLong LIGHTMAP_GENERATION = new AtomicLong(1L);
     private static final AtomicLong FOG_GENERATION = new AtomicLong(1L);
     private static final AtomicLong SKY_GENERATION = new AtomicLong(1L);
+    private static final AtomicLong DIRECT_GATE_VERSION = new AtomicLong();
+    private static final AtomicLong COUNTER_RESET_GEN = new AtomicLong();
 
     private static final ThreadLocal<FrameState> FRAME_STATE = new ThreadLocal<FrameState>() {
         @Override
@@ -137,20 +141,40 @@ public final class VesselPatchHooks {
         }
     };
 
-    // Plain render-thread telemetry counters (no locks or atomic RMWs on the render hot path).
-    private static long entitiesTested;
-    private static long entitiesCulled;
-    private static long blockEntitiesTested;
-    private static long blockEntitiesCulled;
-    private static long sectionsTested;
-    private static long sectionsCulled;
-    private static long lightmapSkips;
-    private static long fogSkips;
-    private static long skySkips;
-
-    // Multi-threaded telemetry counters updated from model-loader and server tick threads.
+    // Cross-thread-safe telemetry counters.
+    private static final AtomicLong ENTITIES_TESTED = new AtomicLong();
+    private static final AtomicLong ENTITIES_CULLED = new AtomicLong();
+    private static final AtomicLong BLOCK_ENTITIES_TESTED = new AtomicLong();
+    private static final AtomicLong BLOCK_ENTITIES_CULLED = new AtomicLong();
+    private static final AtomicLong SECTIONS_TESTED = new AtomicLong();
+    private static final AtomicLong SECTIONS_CULLED = new AtomicLong();
+    private static final AtomicLong LIGHTMAP_SKIPS = new AtomicLong();
+    private static final AtomicLong FOG_SKIPS = new AtomicLong();
+    private static final AtomicLong SKY_SKIPS = new AtomicLong();
     private static final AtomicLong QUADS_INTERNED = new AtomicLong();
     private static final AtomicLong RANDOM_TICK_SKIPS = new AtomicLong();
+
+    static final class GateState {
+        final boolean enabled;
+        final int featureMask;
+        final long directGateVersion;
+
+        GateState(boolean enabled, int featureMask, long directGateVersion) {
+            this.enabled = enabled;
+            this.featureMask = featureMask;
+            this.directGateVersion = directGateVersion;
+        }
+    }
+
+    static final class GateUpdateResult {
+        final boolean notifyCache;
+        final long directGateVersion;
+
+        GateUpdateResult(boolean notifyCache, long directGateVersion) {
+            this.notifyCache = notifyCache;
+            this.directGateVersion = directGateVersion;
+        }
+    }
 
     private static final AtomicLong ERROR_COUNT = new AtomicLong();
     private static volatile Throwable lastError;
@@ -412,6 +436,10 @@ public final class VesselPatchHooks {
         boolean changed;
         synchronized (CONFIG_LOCK) {
             changed = ENABLED != enabled;
+            if (changed) {
+                FRAME_GENERATION.incrementAndGet();
+                DIRECT_GATE_VERSION.incrementAndGet();
+            }
             ENABLED = enabled;
         }
         if (changed) {
@@ -434,6 +462,9 @@ public final class VesselPatchHooks {
         synchronized (CONFIG_LOCK) {
             prev = featureMask;
             featureMask = normalized;
+            if (prev != normalized) {
+                DIRECT_GATE_VERSION.incrementAndGet();
+            }
         }
         invalidateChangedCacheBits(prev ^ normalized);
     }
@@ -447,6 +478,9 @@ public final class VesselPatchHooks {
             prev = featureMask;
             next = prev | bits;
             featureMask = next;
+            if (prev != next) {
+                DIRECT_GATE_VERSION.incrementAndGet();
+            }
         }
         invalidateChangedCacheBits(prev ^ next);
     }
@@ -460,8 +494,62 @@ public final class VesselPatchHooks {
             prev = featureMask;
             next = prev & ~bits;
             featureMask = next;
+            if (prev != next) {
+                DIRECT_GATE_VERSION.incrementAndGet();
+            }
         }
         invalidateChangedCacheBits(prev ^ next);
+    }
+
+    static long directGateVersion() {
+        return DIRECT_GATE_VERSION.get();
+    }
+
+    static GateState readGateState() {
+        synchronized (CONFIG_LOCK) {
+            return new GateState(ENABLED, featureMask, DIRECT_GATE_VERSION.get());
+        }
+    }
+
+    static GateUpdateResult updateGateStateNoNotify(boolean enabled, int mask, boolean invalidateAll) {
+        int normalized = mask & MASK_ALL;
+        boolean enabledChanged;
+        int changedBits;
+        long directVer;
+        synchronized (CONFIG_LOCK) {
+            enabledChanged = ENABLED != enabled;
+            int prevMask = featureMask;
+            changedBits = prevMask ^ normalized;
+            if (enabled && enabledChanged) {
+                FRAME_GENERATION.incrementAndGet();
+                featureMask = normalized;
+                ENABLED = true;
+            } else if (!enabled && enabledChanged) {
+                ENABLED = false;
+                featureMask = normalized;
+                FRAME_GENERATION.incrementAndGet();
+            } else {
+                featureMask = normalized;
+            }
+            directVer = DIRECT_GATE_VERSION.get();
+        }
+        boolean notify;
+        if (invalidateAll) {
+            visibleSectionGrid = null;
+            FRAME_GENERATION.incrementAndGet();
+            LIGHTMAP_GENERATION.incrementAndGet();
+            FOG_GENERATION.incrementAndGet();
+            SKY_GENERATION.incrementAndGet();
+            notify = true;
+        } else if (enabledChanged) {
+            LIGHTMAP_GENERATION.incrementAndGet();
+            FOG_GENERATION.incrementAndGet();
+            SKY_GENERATION.incrementAndGet();
+            notify = true;
+        } else {
+            notify = invalidateChangedCacheBitsNoNotify(changedBits);
+        }
+        return new GateUpdateResult(notify, directVer);
     }
 
     /** Returns the current {@link #featureMask}. */
@@ -539,7 +627,7 @@ public final class VesselPatchHooks {
             state.lightmapGen = 0L;
             state.fogGen = 0L;
             state.skyGen = 0L;
-            invalidateAll();
+            state.frameGeneration = invalidateAllInternal();
         }
         if (!Double.isFinite(camX) || !Double.isFinite(camY) || !Double.isFinite(camZ)) {
             state.frustumValid = false;
@@ -600,7 +688,7 @@ public final class VesselPatchHooks {
         if ((mask & MASK_ENTITY_CULL) == 0) {
             return true;
         }
-        entitiesTested++;
+        ENTITIES_TESTED.incrementAndGet();
         if (VesselAotRuntime.isCullExempt(cullFlags)) {
             return true;
         }
@@ -642,13 +730,13 @@ public final class VesselPatchHooks {
             0.0d,
             cullFlags
         )) {
-            entitiesCulled++;
+            ENTITIES_CULLED.incrementAndGet();
             return false;
         }
         if ((mask & MASK_CAVE_GRAPH) != 0) {
             VisibleSectionGrid grid = visibleSectionGrid;
             if (grid != null && !grid.isAnySectionVisibleOrOutside(minSx, minSy, minSz, maxSx, maxSy, maxSz)) {
-                entitiesCulled++;
+                ENTITIES_CULLED.incrementAndGet();
                 return false;
             }
         }
@@ -675,7 +763,7 @@ public final class VesselPatchHooks {
         if ((mask & MASK_BE_CULL) == 0) {
             return true;
         }
-        blockEntitiesTested++;
+        BLOCK_ENTITIES_TESTED.incrementAndGet();
         if (VesselAotRuntime.isCullExempt(cullFlags)) {
             return true;
         }
@@ -699,13 +787,13 @@ public final class VesselPatchHooks {
             0.0d,
             cullFlags
         )) {
-            blockEntitiesCulled++;
+            BLOCK_ENTITIES_CULLED.incrementAndGet();
             return false;
         }
         if ((mask & MASK_CAVE_GRAPH) != 0) {
             VisibleSectionGrid grid = visibleSectionGrid;
             if (grid != null && !grid.isVisibleOrOutside(sx, sy, sz)) {
-                blockEntitiesCulled++;
+                BLOCK_ENTITIES_CULLED.incrementAndGet();
                 return false;
             }
         }
@@ -730,7 +818,7 @@ public final class VesselPatchHooks {
         if ((mask & MASK_SECTION_CULL) == 0) {
             return true;
         }
-        sectionsTested++;
+        SECTIONS_TESTED.incrementAndGet();
         FrameState state = FRAME_STATE.get();
         if (state.frameGeneration != FRAME_GENERATION.get() || !state.frustumValid) {
             return true;
@@ -741,13 +829,13 @@ public final class VesselPatchHooks {
             state.camX, state.camY, state.camZ,
             VesselAotRuntime.CHUNK_BORDER_LEAF_PAD
         )) {
-            sectionsCulled++;
+            SECTIONS_CULLED.incrementAndGet();
             return false;
         }
         if ((mask & MASK_CAVE_GRAPH) != 0) {
             VisibleSectionGrid grid = visibleSectionGrid;
             if (grid != null && !grid.isVisibleOrOutside(sx, sy, sz)) {
-                sectionsCulled++;
+                SECTIONS_CULLED.incrementAndGet();
                 return false;
             }
         }
@@ -774,7 +862,7 @@ public final class VesselPatchHooks {
         if (delegate != null) {
             try {
                 if (!delegate.shouldRecomputeLightmap(envKey)) {
-                    lightmapSkips++;
+                    LIGHTMAP_SKIPS.incrementAndGet();
                     return false;
                 }
                 return true;
@@ -786,7 +874,7 @@ public final class VesselPatchHooks {
         FrameState state = FRAME_STATE.get();
         long gen = LIGHTMAP_GENERATION.get();
         if (state.lightmapGen == gen && state.lightmapKey == envKey) {
-            lightmapSkips++;
+            LIGHTMAP_SKIPS.incrementAndGet();
             return false;
         }
         state.lightmapGen = gen;
@@ -814,7 +902,7 @@ public final class VesselPatchHooks {
         if (delegate != null) {
             try {
                 if (!delegate.shouldRecomputeFog(envKey)) {
-                    fogSkips++;
+                    FOG_SKIPS.incrementAndGet();
                     return false;
                 }
                 return true;
@@ -826,7 +914,7 @@ public final class VesselPatchHooks {
         FrameState state = FRAME_STATE.get();
         long gen = FOG_GENERATION.get();
         if (state.fogGen == gen && state.fogKey == envKey) {
-            fogSkips++;
+            FOG_SKIPS.incrementAndGet();
             return false;
         }
         state.fogGen = gen;
@@ -854,7 +942,7 @@ public final class VesselPatchHooks {
         if (delegate != null) {
             try {
                 if (!delegate.shouldRecomputeSky(envKey)) {
-                    skySkips++;
+                    SKY_SKIPS.incrementAndGet();
                     return false;
                 }
                 return true;
@@ -866,7 +954,7 @@ public final class VesselPatchHooks {
         FrameState state = FRAME_STATE.get();
         long gen = SKY_GENERATION.get();
         if (state.skyGen == gen && state.skyKey == envKey) {
-            skySkips++;
+            SKY_SKIPS.incrementAndGet();
             return false;
         }
         state.skyGen = gen;
@@ -875,12 +963,19 @@ public final class VesselPatchHooks {
     }
 
     /**
-     * Clears the active CaveGraph visibility snapshot and invalidates all built-in and
-     * delegated render-factor caches (lightmap, fog, and sky).
+     * Clears the active CaveGraph visibility snapshot, retires cached per-thread frustum planes
+     * until the next {@link #beginFrame}, and invalidates all built-in and delegated render-factor
+     * caches (lightmap, fog, and sky).
      */
     public static void invalidateAll() {
+        invalidateAllInternal();
+    }
+
+    private static long invalidateAllInternal() {
         visibleSectionGrid = null;
+        long nextGen = FRAME_GENERATION.incrementAndGet();
         invalidateRenderFactorCaches();
+        return nextGen;
     }
 
     /**
@@ -1129,14 +1224,17 @@ public final class VesselPatchHooks {
      */
     public static void onShutdown() {
         synchronized (CONFIG_LOCK) {
+            if (ENABLED) {
+                DIRECT_GATE_VERSION.incrementAndGet();
+            }
             ENABLED = false;
+            FRAME_GENERATION.incrementAndGet();
         }
         visibleSectionGrid = null;
         quadInterner = null;
         framePacer = null;
         invalidateRenderFactorCaches();
         renderFactorCache = null;
-        FRAME_GENERATION.incrementAndGet();
         FRAME_STATE.remove();
         VesselAotRuntime.onShutdown();
     }
@@ -1187,18 +1285,41 @@ public final class VesselPatchHooks {
 
     /** Returns an immutable snapshot of current telemetry counters and gate configuration. */
     public static TelemetrySnapshot snapshot() {
+        for (int attempt = 0; attempt < SNAPSHOT_SPIN_ATTEMPTS; attempt++) {
+            long genBefore = COUNTER_RESET_GEN.get();
+            if ((genBefore & 1L) != 0L) {
+                continue;
+            }
+            TelemetrySnapshot snap = captureSnapshot();
+            if (genBefore == COUNTER_RESET_GEN.get()) {
+                return snap;
+            }
+        }
+        synchronized (COUNTER_LOCK) {
+            return captureSnapshot();
+        }
+    }
+
+    private static TelemetrySnapshot captureSnapshot() {
         boolean en = ENABLED;
         int mask = featureMask;
+        // Read culled before tested so an atomic increment between reads never yields culled > tested.
+        long ec = ENTITIES_CULLED.get();
+        long et = ENTITIES_TESTED.get();
+        long bec = BLOCK_ENTITIES_CULLED.get();
+        long bet = BLOCK_ENTITIES_TESTED.get();
+        long sc = SECTIONS_CULLED.get();
+        long st = SECTIONS_TESTED.get();
         return new TelemetrySnapshot(
-            entitiesTested,
-            entitiesCulled,
-            blockEntitiesTested,
-            blockEntitiesCulled,
-            sectionsTested,
-            sectionsCulled,
-            lightmapSkips,
-            fogSkips,
-            skySkips,
+            et,
+            Math.min(ec, et),
+            bet,
+            Math.min(bec, bet),
+            st,
+            Math.min(sc, st),
+            LIGHTMAP_SKIPS.get(),
+            FOG_SKIPS.get(),
+            SKY_SKIPS.get(),
             QUADS_INTERNED.get(),
             RANDOM_TICK_SKIPS.get(),
             en,
@@ -1208,17 +1329,24 @@ public final class VesselPatchHooks {
 
     /** Resets all telemetry counters to {@code 0} without changing gates or delegates. */
     public static void resetCounters() {
-        entitiesTested = 0L;
-        entitiesCulled = 0L;
-        blockEntitiesTested = 0L;
-        blockEntitiesCulled = 0L;
-        sectionsTested = 0L;
-        sectionsCulled = 0L;
-        lightmapSkips = 0L;
-        fogSkips = 0L;
-        skySkips = 0L;
-        QUADS_INTERNED.set(0L);
-        RANDOM_TICK_SKIPS.set(0L);
+        synchronized (COUNTER_LOCK) {
+            COUNTER_RESET_GEN.incrementAndGet();
+            try {
+                ENTITIES_TESTED.set(0L);
+                ENTITIES_CULLED.set(0L);
+                BLOCK_ENTITIES_TESTED.set(0L);
+                BLOCK_ENTITIES_CULLED.set(0L);
+                SECTIONS_TESTED.set(0L);
+                SECTIONS_CULLED.set(0L);
+                LIGHTMAP_SKIPS.set(0L);
+                FOG_SKIPS.set(0L);
+                SKY_SKIPS.set(0L);
+                QUADS_INTERNED.set(0L);
+                RANDOM_TICK_SKIPS.set(0L);
+            } finally {
+                COUNTER_RESET_GEN.incrementAndGet();
+            }
+        }
     }
 
     /** Returns the total number of delegate exceptions caught by {@link VesselPatchHooks}. */
@@ -1245,6 +1373,7 @@ public final class VesselPatchHooks {
         synchronized (CONFIG_LOCK) {
             ENABLED = false;
             featureMask = MASK_ALL;
+            DIRECT_GATE_VERSION.incrementAndGet();
         }
         visibleSectionGrid = null;
         quadInterner = null;
@@ -1278,6 +1407,12 @@ public final class VesselPatchHooks {
     }
 
     private static void invalidateChangedCacheBits(int changedBits) {
+        if (invalidateChangedCacheBitsNoNotify(changedBits)) {
+            notifyRenderFactorCacheInvalidate();
+        }
+    }
+
+    private static boolean invalidateChangedCacheBitsNoNotify(int changedBits) {
         if ((changedBits & MASK_LIGHTMAP_CACHE) != 0) {
             LIGHTMAP_GENERATION.incrementAndGet();
         }
@@ -1287,9 +1422,7 @@ public final class VesselPatchHooks {
         if ((changedBits & MASK_SKY_CACHE) != 0) {
             SKY_GENERATION.incrementAndGet();
         }
-        if ((changedBits & RENDER_FACTOR_CACHE_MASK) != 0) {
-            notifyRenderFactorCacheInvalidate();
-        }
+        return (changedBits & RENDER_FACTOR_CACHE_MASK) != 0;
     }
 
     private static void invalidateRenderFactorCaches() {
@@ -1299,7 +1432,7 @@ public final class VesselPatchHooks {
         notifyRenderFactorCacheInvalidate();
     }
 
-    private static void notifyRenderFactorCacheInvalidate() {
+    static void notifyRenderFactorCacheInvalidate() {
         RenderFactorCache delegate = renderFactorCache;
         if (delegate != null) {
             try {

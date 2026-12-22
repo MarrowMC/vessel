@@ -107,14 +107,86 @@ public final class VesselConfigBridge {
     private static final int BOOL_TRUE = 1;
     private static final int MAX_MASK_VALUE_LEN = 64;
 
+    /** Immutable snapshot of active Vessel configuration published atomically for lock-free readers. */
+    public static final class SettingsSnapshot {
+        private final boolean enabled;
+        private final int featureMask;
+        private final boolean benchmarkMode;
+        private final boolean mdiTerrain;
+        private final boolean serverAccel;
+        private final String profile;
+        final long directGateVersion;
+
+        SettingsSnapshot(
+            boolean enabled,
+            int featureMask,
+            boolean benchmarkMode,
+            boolean mdiTerrain,
+            boolean serverAccel,
+            long directGateVersion
+        ) {
+            this.enabled = enabled;
+            this.featureMask = featureMask & VesselPatchHooks.MASK_ALL;
+            this.benchmarkMode = benchmarkMode;
+            this.mdiTerrain = mdiTerrain;
+            this.serverAccel = serverAccel;
+            this.profile = resolveProfile(enabled, this.featureMask, mdiTerrain);
+            this.directGateVersion = directGateVersion;
+        }
+
+        /** Returns {@code true} when the global hook gate is enabled. */
+        public boolean enabled() { return enabled; }
+        /** Returns the active per-subsystem feature mask. */
+        public int featureMask() { return featureMask; }
+        /** Returns {@code true} when benchmark mode is enabled. */
+        public boolean benchmarkMode() { return benchmarkMode; }
+        /** Returns {@code true} when MDI terrain is enabled. */
+        public boolean mdiTerrain() { return mdiTerrain; }
+        /** Returns {@code true} when server-side acceleration is enabled. */
+        public boolean serverAccel() { return serverAccel; }
+        /** Returns the canonical profile name matching this snapshot. */
+        public String profile() { return profile; }
+    }
+
+    private static final class PendingUpdate {
+        boolean enabled;
+        int featureMask;
+        boolean benchmarkMode;
+        boolean mdiTerrain;
+        boolean serverAccel;
+        long directGateVersion;
+        boolean gateDirty;
+        boolean invalidateAll;
+        boolean resetCounters;
+
+        PendingUpdate(SettingsSnapshot base) {
+            this.enabled = base.enabled;
+            this.featureMask = base.featureMask;
+            this.benchmarkMode = base.benchmarkMode;
+            this.mdiTerrain = base.mdiTerrain;
+            this.serverAccel = base.serverAccel;
+            this.directGateVersion = base.directGateVersion;
+        }
+    }
+
     private static final Object LOCK = new Object();
 
-    private static volatile boolean benchmarkMode;
-    private static volatile boolean mdiTerrainEnabled;
-    private static volatile boolean serverAccelEnabled;
+    private static volatile SettingsSnapshot settings = initialSettings();
 
     private static final AtomicLong APPLIED_CONFIGS = new AtomicLong();
     private static final AtomicLong REJECTED_CONFIGS = new AtomicLong();
+
+    private static SettingsSnapshot initialSettings() {
+        VesselPatchHooks.GateState gate = VesselPatchHooks.readGateState();
+        return new SettingsSnapshot(
+            gate.enabled,
+            gate.featureMask,
+            false,
+            false,
+            false,
+            gate.directGateVersion
+        );
+    }
 
     private static final Comparator<String> PROPERTY_ORDER = new Comparator<String>() {
         @Override
@@ -147,9 +219,19 @@ public final class VesselConfigBridge {
         if (key == null || !key.startsWith(PREFIX)) {
             return false;
         }
+        boolean accepted;
+        boolean notifyCache = false;
         synchronized (LOCK) {
-            return applyConfigLocked(key, value);
+            PendingUpdate draft = new PendingUpdate(readSettingsSnapshot());
+            accepted = stageConfig(draft, key, value);
+            if (accepted) {
+                notifyCache = commitUpdateLocked(draft);
+            }
         }
+        if (notifyCache) {
+            VesselPatchHooks.notifyRenderFactorCacheInvalidate();
+        }
+        return accepted;
     }
 
     /**
@@ -183,10 +265,12 @@ public final class VesselConfigBridge {
             Collections.sort(keys, PROPERTY_ORDER);
         }
         int applied = 0;
+        boolean notifyCache = false;
         synchronized (LOCK) {
+            PendingUpdate draft = new PendingUpdate(readSettingsSnapshot());
             for (int i = 0; i < keys.size(); i++) {
                 String key = keys.get(i);
-                if (applyConfigLocked(key, props.getProperty(key))) {
+                if (stageConfig(draft, key, props.getProperty(key))) {
                     applied++;
                 }
             }
@@ -195,8 +279,8 @@ public final class VesselConfigBridge {
                 if (!trimmed.isEmpty()) {
                     int parsed = parseBoolean(trimmed);
                     if (parsed == BOOL_TRUE) {
-                        if (!benchmarkMode) {
-                            benchmarkMode = true;
+                        if (!draft.benchmarkMode) {
+                            draft.benchmarkMode = true;
                             APPLIED_CONFIGS.incrementAndGet();
                             applied++;
                         }
@@ -205,36 +289,91 @@ public final class VesselConfigBridge {
                     }
                 }
             }
+            if (applied > 0) {
+                notifyCache = commitUpdateLocked(draft);
+            }
+        }
+        if (notifyCache) {
+            VesselPatchHooks.notifyRenderFactorCacheInvalidate();
         }
         return applied;
     }
 
+    /** Returns an atomic immutable snapshot of the active Vessel configuration without locking. */
+    public static SettingsSnapshot settingsSnapshot() {
+        return readSettingsSnapshot();
+    }
+
     /** Returns {@code true} when benchmark mode is active (FPS throttling must be bypassed). */
     public static boolean isBenchmarkMode() {
-        return benchmarkMode;
+        return settings.benchmarkMode;
     }
 
     /** Returns {@code true} when the MDI terrain engine flag is enabled. */
     public static boolean isMdiTerrainEnabled() {
-        return mdiTerrainEnabled;
+        return settings.mdiTerrain;
     }
 
     /** Returns {@code true} when the server-side acceleration engine flag is enabled. */
     public static boolean isServerAccelEnabled() {
-        return serverAccelEnabled;
+        return settings.serverAccel;
     }
 
     /** Returns the canonical profile name matching the currently active Vessel state. */
     public static String activeProfile() {
-        boolean enabled;
-        int mask;
-        boolean mdi;
-        synchronized (LOCK) {
-            enabled = VesselPatchHooks.isEnabled();
-            mask = VesselPatchHooks.featureMask();
-            mdi = mdiTerrainEnabled;
+        return readSettingsSnapshot().profile;
+    }
+
+    private static SettingsSnapshot readSettingsSnapshot() {
+        SettingsSnapshot current = settings;
+        long directVer = VesselPatchHooks.directGateVersion();
+        if (current.directGateVersion == directVer) {
+            return current;
         }
-        return resolveProfile(enabled, mask, mdi);
+        synchronized (LOCK) {
+            SettingsSnapshot locked = settings;
+            long lockedDirectVer = VesselPatchHooks.directGateVersion();
+            if (locked.directGateVersion == lockedDirectVer) {
+                return locked;
+            }
+            VesselPatchHooks.GateState gate = VesselPatchHooks.readGateState();
+            SettingsSnapshot synced = new SettingsSnapshot(
+                gate.enabled,
+                gate.featureMask,
+                locked.benchmarkMode,
+                locked.mdiTerrain,
+                locked.serverAccel,
+                gate.directGateVersion
+            );
+            settings = synced;
+            return synced;
+        }
+    }
+
+    private static boolean commitUpdateLocked(PendingUpdate draft) {
+        boolean notifyCache = false;
+        long directVer = draft.directGateVersion;
+        if (draft.gateDirty || draft.invalidateAll) {
+            VesselPatchHooks.GateUpdateResult result = VesselPatchHooks.updateGateStateNoNotify(
+                draft.enabled,
+                draft.featureMask,
+                draft.invalidateAll
+            );
+            notifyCache = result.notifyCache;
+            directVer = result.directGateVersion;
+        }
+        if (draft.resetCounters) {
+            VesselPatchHooks.resetCounters();
+        }
+        settings = new SettingsSnapshot(
+            draft.enabled,
+            draft.featureMask,
+            draft.benchmarkMode,
+            draft.mdiTerrain,
+            draft.serverAccel,
+            directVer
+        );
+        return notifyCache;
     }
 
     /**
@@ -274,31 +413,19 @@ public final class VesselConfigBridge {
      * library.
      */
     public static String formatTelemetryJson() {
-        TelemetrySnapshot snap;
-        boolean bench;
-        boolean mdi;
-        boolean srv;
-        long errors;
-        long applied;
-        long rejected;
-        synchronized (LOCK) {
-            snap = VesselPatchHooks.snapshot();
-            bench = benchmarkMode;
-            mdi = mdiTerrainEnabled;
-            srv = serverAccelEnabled;
-            errors = VesselPatchHooks.errorCount();
-            applied = APPLIED_CONFIGS.get();
-            rejected = REJECTED_CONFIGS.get();
-        }
-        String profile = resolveProfile(snap.enabled(), snap.featureMask(), mdi);
+        SettingsSnapshot cfg = readSettingsSnapshot();
+        TelemetrySnapshot snap = VesselPatchHooks.snapshot();
+        long errors = VesselPatchHooks.errorCount();
+        long applied = APPLIED_CONFIGS.get();
+        long rejected = REJECTED_CONFIGS.get();
         StringBuilder sb = new StringBuilder(384);
-        sb.append("{\"enabled\":").append(snap.enabled())
+        sb.append("{\"enabled\":").append(cfg.enabled)
             .append(",\"profile\":");
-        HostDiagRing.appendJsonString(sb, profile);
-        sb.append(",\"feature_mask\":").append(snap.featureMask())
-            .append(",\"benchmark_mode\":").append(bench)
-            .append(",\"mdi_terrain\":").append(mdi)
-            .append(",\"server_accel\":").append(srv)
+        HostDiagRing.appendJsonString(sb, cfg.profile);
+        sb.append(",\"feature_mask\":").append(cfg.featureMask)
+            .append(",\"benchmark_mode\":").append(cfg.benchmarkMode)
+            .append(",\"mdi_terrain\":").append(cfg.mdiTerrain)
+            .append(",\"server_accel\":").append(cfg.serverAccel)
             .append(",\"entities_tested\":").append(snap.entitiesTested())
             .append(",\"entities_culled\":").append(snap.entitiesCulled())
             .append(",\"block_entities_tested\":").append(snap.blockEntitiesTested())
@@ -322,16 +449,14 @@ public final class VesselConfigBridge {
      */
     public static void resetForTest() {
         synchronized (LOCK) {
-            benchmarkMode = false;
-            mdiTerrainEnabled = false;
-            serverAccelEnabled = false;
             APPLIED_CONFIGS.set(0L);
             REJECTED_CONFIGS.set(0L);
             VesselPatchHooks.resetForTest();
+            settings = initialSettings();
         }
     }
 
-    private static boolean applyConfigLocked(String key, String value) {
+    private static boolean stageConfig(PendingUpdate draft, String key, String value) {
         if (value == null) {
             return reject();
         }
@@ -345,47 +470,49 @@ public final class VesselConfigBridge {
                 if (parsed == BOOL_INVALID) {
                     return reject();
                 }
-                VesselPatchHooks.setEnabled(parsed == BOOL_TRUE);
+                draft.enabled = parsed == BOOL_TRUE;
+                draft.gateDirty = true;
                 return accept();
             }
             case KEY_PROFILE:
-                return applyProfileLocked(trimmed);
+                return stageProfile(draft, trimmed);
             case KEY_FEATURE_MASK: {
                 long parsed = parseFeatureMask(trimmed);
                 if (parsed < 0L) {
                     return reject();
                 }
-                VesselPatchHooks.setFeatureMask((int) parsed);
+                draft.featureMask = ((int) parsed) & VesselPatchHooks.MASK_ALL;
+                draft.gateDirty = true;
                 return accept();
             }
             case KEY_ENTITY_CULL:
-                return applyFeatureBitLocked(VesselPatchHooks.MASK_ENTITY_CULL, trimmed);
+                return stageFeatureBit(draft, VesselPatchHooks.MASK_ENTITY_CULL, trimmed);
             case KEY_BE_CULL:
-                return applyFeatureBitLocked(VesselPatchHooks.MASK_BE_CULL, trimmed);
+                return stageFeatureBit(draft, VesselPatchHooks.MASK_BE_CULL, trimmed);
             case KEY_SECTION_CULL:
-                return applyFeatureBitLocked(VesselPatchHooks.MASK_SECTION_CULL, trimmed);
+                return stageFeatureBit(draft, VesselPatchHooks.MASK_SECTION_CULL, trimmed);
             case KEY_CAVE_GRAPH:
-                return applyFeatureBitLocked(VesselPatchHooks.MASK_CAVE_GRAPH, trimmed);
+                return stageFeatureBit(draft, VesselPatchHooks.MASK_CAVE_GRAPH, trimmed);
             case KEY_LIGHTMAP_CACHE:
-                return applyFeatureBitLocked(VesselPatchHooks.MASK_LIGHTMAP_CACHE, trimmed);
+                return stageFeatureBit(draft, VesselPatchHooks.MASK_LIGHTMAP_CACHE, trimmed);
             case KEY_FOG_CACHE:
-                return applyFeatureBitLocked(VesselPatchHooks.MASK_FOG_CACHE, trimmed);
+                return stageFeatureBit(draft, VesselPatchHooks.MASK_FOG_CACHE, trimmed);
             case KEY_SKY_CACHE:
-                return applyFeatureBitLocked(VesselPatchHooks.MASK_SKY_CACHE, trimmed);
+                return stageFeatureBit(draft, VesselPatchHooks.MASK_SKY_CACHE, trimmed);
             case KEY_QUAD_INTERN:
-                return applyFeatureBitLocked(VesselPatchHooks.MASK_QUAD_INTERN, trimmed);
+                return stageFeatureBit(draft, VesselPatchHooks.MASK_QUAD_INTERN, trimmed);
             case KEY_RANDOM_TICK:
-                return applyFeatureBitLocked(VesselPatchHooks.MASK_RANDOM_TICK, trimmed);
+                return stageFeatureBit(draft, VesselPatchHooks.MASK_RANDOM_TICK, trimmed);
             case KEY_IMMEDIATE_BATCH:
-                return applyFeatureBitLocked(VesselPatchHooks.MASK_IMMEDIATE_BATCH, trimmed);
+                return stageFeatureBit(draft, VesselPatchHooks.MASK_IMMEDIATE_BATCH, trimmed);
             case KEY_FRAME_PACER:
-                return applyFeatureBitLocked(VesselPatchHooks.MASK_FRAME_PACER, trimmed);
+                return stageFeatureBit(draft, VesselPatchHooks.MASK_FRAME_PACER, trimmed);
             case KEY_BENCHMARK_MODE: {
                 int parsed = parseBoolean(trimmed);
                 if (parsed == BOOL_INVALID) {
                     return reject();
                 }
-                benchmarkMode = parsed == BOOL_TRUE;
+                draft.benchmarkMode = parsed == BOOL_TRUE;
                 return accept();
             }
             case KEY_MDI_TERRAIN: {
@@ -393,7 +520,7 @@ public final class VesselConfigBridge {
                 if (parsed == BOOL_INVALID) {
                     return reject();
                 }
-                mdiTerrainEnabled = parsed == BOOL_TRUE;
+                draft.mdiTerrain = parsed == BOOL_TRUE;
                 return accept();
             }
             case KEY_SERVER_ACCEL: {
@@ -401,7 +528,7 @@ public final class VesselConfigBridge {
                 if (parsed == BOOL_INVALID) {
                     return reject();
                 }
-                serverAccelEnabled = parsed == BOOL_TRUE;
+                draft.serverAccel = parsed == BOOL_TRUE;
                 return accept();
             }
             case KEY_RESET_COUNTERS: {
@@ -410,7 +537,7 @@ public final class VesselConfigBridge {
                     return reject();
                 }
                 if (parsed == BOOL_TRUE) {
-                    VesselPatchHooks.resetCounters();
+                    draft.resetCounters = true;
                 }
                 return accept();
             }
@@ -420,7 +547,7 @@ public final class VesselConfigBridge {
                     return reject();
                 }
                 if (parsed == BOOL_TRUE) {
-                    VesselPatchHooks.invalidateAll();
+                    draft.invalidateAll = true;
                 }
                 return accept();
             }
@@ -429,46 +556,50 @@ public final class VesselConfigBridge {
         }
     }
 
-    private static boolean applyProfileLocked(String trimmed) {
+    private static boolean stageProfile(PendingUpdate draft, String trimmed) {
         String normalized = trimmed.toLowerCase(Locale.ROOT);
         switch (normalized) {
             case PROFILE_OFF:
-                // Disable master gate before clearing mask and auxiliary engine flags.
-                VesselPatchHooks.setEnabled(false);
-                VesselPatchHooks.setFeatureMask(MASK_OFF);
-                mdiTerrainEnabled = false;
-                serverAccelEnabled = false;
+                draft.enabled = false;
+                draft.featureMask = MASK_OFF;
+                draft.mdiTerrain = false;
+                draft.serverAccel = false;
+                draft.gateDirty = true;
                 return accept();
             case PROFILE_SAFE:
-                mdiTerrainEnabled = false;
-                VesselPatchHooks.setFeatureMask(MASK_SAFE);
-                VesselPatchHooks.setEnabled(true);
+                draft.mdiTerrain = false;
+                draft.featureMask = MASK_SAFE;
+                draft.enabled = true;
+                draft.gateDirty = true;
                 return accept();
             case PROFILE_BALANCED:
-                mdiTerrainEnabled = false;
-                VesselPatchHooks.setFeatureMask(MASK_BALANCED);
-                VesselPatchHooks.setEnabled(true);
+                draft.mdiTerrain = false;
+                draft.featureMask = MASK_BALANCED;
+                draft.enabled = true;
+                draft.gateDirty = true;
                 return accept();
             case PROFILE_MAX:
-                mdiTerrainEnabled = true;
-                VesselPatchHooks.setFeatureMask(MASK_MAX);
-                VesselPatchHooks.setEnabled(true);
+                draft.mdiTerrain = true;
+                draft.featureMask = MASK_MAX;
+                draft.enabled = true;
+                draft.gateDirty = true;
                 return accept();
             default:
                 return reject();
         }
     }
 
-    private static boolean applyFeatureBitLocked(int bit, String trimmed) {
+    private static boolean stageFeatureBit(PendingUpdate draft, int bit, String trimmed) {
         int parsed = parseBoolean(trimmed);
         if (parsed == BOOL_INVALID) {
             return reject();
         }
         if (parsed == BOOL_TRUE) {
-            VesselPatchHooks.enableFeature(bit);
+            draft.featureMask |= bit & VesselPatchHooks.MASK_ALL;
         } else {
-            VesselPatchHooks.disableFeature(bit);
+            draft.featureMask &= ~(bit & VesselPatchHooks.MASK_ALL);
         }
+        draft.gateDirty = true;
         return accept();
     }
 
