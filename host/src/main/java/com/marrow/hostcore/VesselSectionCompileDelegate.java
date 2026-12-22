@@ -745,7 +745,7 @@ public final class VesselSectionCompileDelegate
             }
         }
 
-        if (needsCoords) {
+        if (needsCoords || (!sectionMeshMode && completionHandler == null)) {
             MethodHandles.Lookup rsPriv = privateLookupFor(renderSectionCls, diag);
             if (sectionMeshMode) {
                 sectionNodeGetter = adaptOpt(
@@ -825,7 +825,15 @@ public final class VesselSectionCompileDelegate
                                     && sectionPosX != null
                                     && sectionPosY != null
                                     && sectionPosZ != null));
-            if (sectionNodeGetter == null && !hasOriginDecoder) {
+            if (!hasOriginDecoder) {
+                renderOriginGetter = null;
+                blockPosAsLong = null;
+                sectionPosOfBlockPos = null;
+                sectionPosX = null;
+                sectionPosY = null;
+                sectionPosZ = null;
+            }
+            if (needsCoords && sectionNodeGetter == null && !hasOriginDecoder) {
                 return unbound(mc, resortTaskCls, "missing section coordinate mapping", diag);
             }
         }
@@ -1292,6 +1300,8 @@ public final class VesselSectionCompileDelegate
         int sz = 0;
         boolean hasSectionNode = false;
         long snapshotSectionNode = 0L;
+        boolean hasOriginCoords = false;
+        long snapshotOriginBlockPos = 0L;
         if (renderSectionGetter != null) {
             try {
                 renderSection = renderSectionGetter.invokeExact(compileTask);
@@ -1304,7 +1314,8 @@ public final class VesselSectionCompileDelegate
                 return false;
             }
             if (sectionOwnership != null || metadataProvider != null
-                    || (completionHandler == null && sectionNodeGetter != null)) {
+                    || (completionHandler == null
+                            && (sectionNodeGetter != null || renderOriginGetter != null))) {
                 try {
                     if (sectionNodeGetter != null) {
                         snapshotSectionNode = (long) sectionNodeGetter.invokeExact(renderSection);
@@ -1312,7 +1323,7 @@ public final class VesselSectionCompileDelegate
                         sx = unpackSectionX(snapshotSectionNode);
                         sy = unpackSectionY(snapshotSectionNode);
                         sz = unpackSectionZ(snapshotSectionNode);
-                    } else if (sectionOwnership != null || metadataProvider != null) {
+                    } else if (renderOriginGetter != null) {
                         Object origin = renderOriginGetter.invokeExact(renderSection);
                         if (origin == null) {
                             recordPassedThrough(renderSection, compileTask, cancelled, completed);
@@ -1320,10 +1331,10 @@ public final class VesselSectionCompileDelegate
                             return false;
                         }
                         if (blockPosAsLong != null) {
-                            long bp = (long) blockPosAsLong.invokeExact(origin);
-                            sx = ((int) (bp >> 38)) >> 4;
-                            sy = ((int) ((bp << 52) >> 52)) >> 4;
-                            sz = ((int) ((bp << 26) >> 38)) >> 4;
+                            snapshotOriginBlockPos = (long) blockPosAsLong.invokeExact(origin);
+                            sx = ((int) (snapshotOriginBlockPos >> 38)) >> 4;
+                            sy = ((int) ((snapshotOriginBlockPos << 52) >> 52)) >> 4;
+                            sz = ((int) ((snapshotOriginBlockPos << 26) >> 38)) >> 4;
                         } else {
                             Object sp = sectionPosOfBlockPos.invokeExact(origin);
                             if (sp == null) {
@@ -1335,6 +1346,7 @@ public final class VesselSectionCompileDelegate
                             sy = (int) sectionPosY.invokeExact(sp);
                             sz = (int) sectionPosZ.invokeExact(sp);
                         }
+                        hasOriginCoords = true;
                     }
                 } catch (Throwable t) {
                     rethrowFatal(t);
@@ -1373,7 +1385,9 @@ public final class VesselSectionCompileDelegate
                     compileTask, renderSection, sx, sy, sz,
                     hasSectionNode, snapshotSectionNode, cancelled, completed);
         }
-        return commitCompiledSection(compileTask, renderSection, sx, sy, sz, cancelled, completed);
+        return commitCompiledSection(
+                compileTask, renderSection, sx, sy, sz,
+                hasOriginCoords, snapshotOriginBlockPos, cancelled, completed);
     }
 
     private boolean commitWithCustomHandler(
@@ -1403,6 +1417,8 @@ public final class VesselSectionCompileDelegate
             int sx,
             int sy,
             int sz,
+            boolean hasOriginCoords,
+            long snapshotOriginBlockPos,
             AtomicBoolean cancelled,
             AtomicBoolean completed) {
         final AtomicReference<?> compiledRef;
@@ -1517,13 +1533,22 @@ public final class VesselSectionCompileDelegate
                     return false;
                 }
             }
+            if (hasSectionOriginChanged(
+                    renderSection, hasOriginCoords, snapshotOriginBlockPos, sx, sy, sz)) {
+                recordPassedThroughLocked(renderSection, compileTask, cancelled, completed);
+                passedThroughCount.incrementAndGet();
+                return false;
+            }
             if (!casSwap(compiledRef, existing, replacement)) {
                 recordPassedThroughLocked(renderSection, compileTask, cancelled, completed);
                 passedThroughCount.incrementAndGet();
                 return false;
             }
-            if (cancelled.get()) {
+            if (cancelled.get()
+                    || hasSectionOriginChanged(
+                            renderSection, hasOriginCoords, snapshotOriginBlockPos, sx, sy, sz)) {
                 casSwap(compiledRef, replacement, existing);
+                recordPassedThroughLocked(renderSection, compileTask, cancelled, completed);
                 passedThroughCount.incrementAndGet();
                 return false;
             }
@@ -1808,6 +1833,43 @@ public final class VesselSectionCompileDelegate
         } catch (Throwable t) {
             rethrowFatal(t);
             String msg = "VesselSectionCompileDelegate.getSectionNode failed: " + t;
+            lastError = msg;
+            if (diag != null) {
+                diag.warn("VESSEL_SECTION_COMPILE_ERR", msg);
+            }
+            return true;
+        }
+    }
+
+    private boolean hasSectionOriginChanged(
+            Object renderSection,
+            boolean hasOriginCoords,
+            long snapshotOriginBlockPos,
+            int sx,
+            int sy,
+            int sz) {
+        if (!hasOriginCoords || renderOriginGetter == null) {
+            return false;
+        }
+        try {
+            Object origin = renderOriginGetter.invokeExact(renderSection);
+            if (origin == null) {
+                return true;
+            }
+            if (blockPosAsLong != null) {
+                return (long) blockPosAsLong.invokeExact(origin) != snapshotOriginBlockPos;
+            }
+            Object sp = sectionPosOfBlockPos.invokeExact(origin);
+            if (sp == null) {
+                return true;
+            }
+            int curSx = (int) sectionPosX.invokeExact(sp);
+            int curSy = (int) sectionPosY.invokeExact(sp);
+            int curSz = (int) sectionPosZ.invokeExact(sp);
+            return curSx != sx || curSy != sy || curSz != sz;
+        } catch (Throwable t) {
+            rethrowFatal(t);
+            String msg = "VesselSectionCompileDelegate.getOrigin failed: " + t;
             lastError = msg;
             if (diag != null) {
                 diag.warn("VESSEL_SECTION_COMPILE_ERR", msg);

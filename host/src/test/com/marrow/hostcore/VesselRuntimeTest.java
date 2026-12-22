@@ -16,6 +16,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -98,6 +99,7 @@ public final class VesselRuntimeTest {
         testSectionTaskReturnCancellationIsolation();
         testNullRendererSentinelContract();
         testRendererCacheMapIdentityAndStaleWriterRace();
+        testCustomRendererCacheAdapterWeakMapReference();
         testLazyDataFixerStaleSupplierAcrossReset();
         testResetRestoresDefaultsAndClearsState();
 
@@ -1283,7 +1285,8 @@ public final class VesselRuntimeTest {
             check(
                 zombie.marrow$cachedRenderer instanceof RendererCacheEntry
                     && ((RendererCacheEntry) zombie.marrow$cachedRenderer).renderer == zombieRenderer2
-                    && ((RendererCacheEntry) zombie.marrow$cachedRenderer).map == entityMap
+                    && ((RendererCacheEntry) zombie.marrow$cachedRenderer).map instanceof WeakReference<?>
+                    && ((WeakReference<?>) ((RendererCacheEntry) zombie.marrow$cachedRenderer).map).get() == entityMap
                     && ((RendererCacheEntry) zombie.marrow$cachedRenderer).epoch == ep2,
                 "stale cacheEntityRenderer ignored"
             );
@@ -1318,7 +1321,8 @@ public final class VesselRuntimeTest {
             check(
                 chest.marrow$cachedRenderer instanceof RendererCacheEntry
                     && ((RendererCacheEntry) chest.marrow$cachedRenderer).renderer == chestRenderer
-                    && ((RendererCacheEntry) chest.marrow$cachedRenderer).map == blockMap
+                    && ((RendererCacheEntry) chest.marrow$cachedRenderer).map instanceof WeakReference<?>
+                    && ((WeakReference<?>) ((RendererCacheEntry) chest.marrow$cachedRenderer).map).get() == blockMap
                     && ((RendererCacheEntry) chest.marrow$cachedRenderer).epoch == ep2
                     && chest.marrow$rendererEpoch == ep2,
                 "chest slot filled"
@@ -2831,6 +2835,163 @@ public final class VesselRuntimeTest {
                 Thread.currentThread().interrupt();
                 break;
             }
+        }
+    }
+
+    private static boolean awaitEnqueuedOrCleared(WeakReference<?> ref, ReferenceQueue<Object> queue) {
+        for (int i = 0; i < 60; i++) {
+            if (ref.get() == null) {
+                return true;
+            }
+            byte[] pressure = new byte[64 * 1024];
+            gcKeepAlive = pressure;
+            gcKeepAlive = null;
+            System.gc();
+            try {
+                if (queue.remove(50L) == ref || ref.get() == null) {
+                    return true;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        return ref.get() == null;
+    }
+
+    private static WeakReference<Object> cacheMissingRendererOnTemporaryMap(
+        FakeType resolveType,
+        FakeType cacheType,
+        int epoch,
+        ReferenceQueue<Object> queue
+    ) {
+        CountingMap tempMap = new CountingMap();
+        check(
+            VesselRuntime.resolveBlockEntityRenderer(resolveType, tempMap) == null,
+            "tempMap resolve caches missing renderer"
+        );
+        check(
+            VesselRuntime.cacheBlockEntityRenderer(cacheType, tempMap, epoch) == null,
+            "tempMap cacheBlockEntityRenderer caches missing renderer"
+        );
+        checkEq(Integer.valueOf(2), Integer.valueOf(tempMap.gets), "tempMap queried twice on initial fills");
+        check(
+            VesselRuntime.resolveBlockEntityRenderer(resolveType, tempMap) == null,
+            "tempMap resolve hits while map is live"
+        );
+        check(
+            VesselRuntime.resolveBlockEntityRenderer(cacheType, tempMap) == null,
+            "tempMap cached fill hits while map is live"
+        );
+        checkEq(Integer.valueOf(2), Integer.valueOf(tempMap.gets), "tempMap live hits avoid extra gets");
+        return new WeakReference<Object>(tempMap, queue);
+    }
+
+    private static void testCustomRendererCacheAdapterWeakMapReference() {
+        RendererCacheAdapter prevEntity = VesselRuntime.entityRendererCache;
+        RendererCacheAdapter prevBlock = VesselRuntime.blockEntityRendererCache;
+        VesselRuntime.reset();
+        try {
+            RendererCacheAdapter adapter = new RendererCacheAdapter() {
+                @Override
+                public int getEpoch(Object type) {
+                    return ((FakeType) type).marrow$rendererEpoch;
+                }
+
+                @Override
+                public Object getRenderer(Object type) {
+                    return ((FakeType) type).marrow$cachedRenderer;
+                }
+
+                @Override
+                public void set(Object type, Object renderer, int epoch) {
+                    FakeType ft = (FakeType) type;
+                    ft.marrow$cachedRenderer = renderer;
+                    ft.marrow$rendererEpoch = epoch;
+                }
+            };
+            VesselRuntime.entityRendererCache = adapter;
+            VesselRuntime.blockEntityRendererCache = adapter;
+
+            int ep = VesselRuntime.currentRendererEpoch();
+            FakeType typeA = new FakeType("weak-custom-a");
+            Object rShared = new Object();
+            CountingMap mapA = new CountingMap();
+            mapA.put(typeA, rShared);
+            CountingMap mapEqual = new CountingMap();
+            mapEqual.put(typeA, rShared);
+            check(mapA.equals(mapEqual), "distinct maps compare equal by value");
+            mapA.gets = 0;
+            mapEqual.gets = 0;
+
+            // Resolve caches a weak reference and uses identity on the live referent.
+            check(VesselRuntime.resolveEntityRenderer(typeA, mapA) == rShared, "custom weak resolve miss");
+            check(
+                typeA.marrow$cachedRenderer instanceof RendererCacheEntry
+                    && ((RendererCacheEntry) typeA.marrow$cachedRenderer).map instanceof WeakReference<?>,
+                "custom resolve stores WeakReference map"
+            );
+            WeakReference<?> weakMapRef = (WeakReference<?>) ((RendererCacheEntry) typeA.marrow$cachedRenderer).map;
+            check(weakMapRef.get() == mapA, "custom resolve weak referent matches mapA by identity");
+            check(VesselRuntime.resolveEntityRenderer(typeA, mapA) == rShared, "custom weak resolve hit");
+            checkEq(Integer.valueOf(1), Integer.valueOf(mapA.gets), "mapA queried once");
+
+            check(VesselRuntime.resolveEntityRenderer(typeA, mapEqual) == rShared, "equal distinct map misses");
+            checkEq(Integer.valueOf(1), Integer.valueOf(mapEqual.gets), "mapEqual queried on identity miss");
+
+            // Clearing the weak reference forces a miss even within the same epoch.
+            WeakReference<?> equalWeakRef = (WeakReference<?>) ((RendererCacheEntry) typeA.marrow$cachedRenderer).map;
+            equalWeakRef.clear();
+            check(VesselRuntime.resolveEntityRenderer(typeA, mapEqual) == rShared, "cleared weak ref misses");
+            checkEq(Integer.valueOf(2), Integer.valueOf(mapEqual.gets), "mapEqual requeried after clear");
+            check(
+                ((WeakReference<?>) ((RendererCacheEntry) typeA.marrow$cachedRenderer).map).get() == mapEqual,
+                "cleared weak ref replaced with live WeakReference"
+            );
+
+            // Explicit null-referent WeakReference entry also misses cleanly.
+            typeA.marrow$cachedRenderer = new RendererCacheEntry(new WeakReference<Object>(null), ep, null);
+            check(VesselRuntime.resolveEntityRenderer(typeA, mapEqual) == rShared, "null-referent weak entry misses");
+            checkEq(Integer.valueOf(3), Integer.valueOf(mapEqual.gets), "mapEqual queried after null referent");
+
+            // Long-lived types with cached null hits must not retain obsolete maps after reload (bump).
+            FakeType resolveType = new FakeType("weak-missing-resolve");
+            FakeType cacheType = new FakeType("weak-missing-cache");
+            ReferenceQueue<Object> queue1 = new ReferenceQueue<Object>();
+            WeakReference<Object> oldMapRef = cacheMissingRendererOnTemporaryMap(resolveType, cacheType, ep, queue1);
+            VesselRuntime.bumpRendererEpoch();
+            check(
+                awaitEnqueuedOrCleared(oldMapRef, queue1),
+                "obsolete renderer map collected without requerying custom cache slots after bump"
+            );
+            check(
+                ((WeakReference<?>) ((RendererCacheEntry) resolveType.marrow$cachedRenderer).map).get() == null,
+                "resolve slot weak ref cleared after GC"
+            );
+            check(
+                ((WeakReference<?>) ((RendererCacheEntry) cacheType.marrow$cachedRenderer).map).get() == null,
+                "cache slot weak ref cleared after GC"
+            );
+
+            // Also collectible without bumping epoch once the map is dropped.
+            int ep2 = VesselRuntime.currentRendererEpoch();
+            ReferenceQueue<Object> queue2 = new ReferenceQueue<Object>();
+            WeakReference<Object> oldMapRef2 = cacheMissingRendererOnTemporaryMap(resolveType, cacheType, ep2, queue2);
+            check(
+                awaitEnqueuedOrCleared(oldMapRef2, queue2),
+                "obsolete renderer map collected in same epoch once unreachable"
+            );
+            CountingMap newMap = new CountingMap();
+            Object freshRenderer = new Object();
+            newMap.put(resolveType, freshRenderer);
+            newMap.put(cacheType, freshRenderer);
+            check(VesselRuntime.resolveBlockEntityRenderer(resolveType, newMap) == freshRenderer, "newMap resolves after GC");
+            check(VesselRuntime.resolveBlockEntityRenderer(cacheType, newMap) == freshRenderer, "newMap resolves cacheType after GC");
+            checkEq(Integer.valueOf(2), Integer.valueOf(newMap.gets), "newMap queried once per slot");
+        } finally {
+            VesselRuntime.entityRendererCache = prevEntity;
+            VesselRuntime.blockEntityRendererCache = prevBlock;
+            VesselRuntime.reset();
         }
     }
 

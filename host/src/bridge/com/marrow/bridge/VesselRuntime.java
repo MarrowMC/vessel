@@ -339,11 +339,12 @@ public final class VesselRuntime {
         Object getRenderer(Object type);
 
         /**
-         * Stores {@code renderer} (may be {@code null}, wrapped in {@link RendererCacheEntry} by
-         * {@link VesselRuntime} to bind map identity and epoch) and {@code epoch} on {@code type}.
-         * Implementations should write the renderer reference before updating the epoch field.
-         * Values returned by {@link #getRenderer} that are not a {@link RendererCacheEntry}
-         * matching the current epoch and map identity are treated as cache misses.
+         * Stores {@code renderer} (may be {@code null}, wrapped in {@link RendererCacheEntry} with
+         * a {@link WeakReference} to the backing map by {@link VesselRuntime} so obsolete maps stay
+         * eligible for garbage collection) and {@code epoch} on {@code type}. Implementations should
+         * write the renderer reference before updating the epoch field. Values returned by
+         * {@link #getRenderer} that are not a {@link RendererCacheEntry} matching the current epoch
+         * and live map identity (including cleared weak references) are treated as cache misses.
          */
         void set(Object type, Object renderer, int epoch);
     }
@@ -355,7 +356,10 @@ public final class VesselRuntime {
      * never pair an older renderer with a newer epoch or a different renderer map.
      */
     public static final class RendererCacheEntry {
-        /** Identity-compared backing renderer map from which {@link #renderer} was resolved. */
+        /**
+         * Identity-compared backing renderer map from which {@link #renderer} was resolved, or a
+         * {@link WeakReference} wrapping that map for custom {@link RendererCacheAdapter} slots.
+         */
         public final Object map;
 
         /** Global {@link VesselRuntime#rendererEpoch} sampled before reading {@link #map}. */
@@ -2337,14 +2341,23 @@ public final class VesselRuntime {
                 Object cached = adapter.getRenderer(type);
                 if (cached instanceof RendererCacheEntry) {
                     RendererCacheEntry entry = (RendererCacheEntry) cached;
-                    if (rendererMap instanceof Map<?, ?> && entry.epoch == ep && entry.map == rendererMap) {
-                        return entry.renderer;
+                    if (rendererMap instanceof Map<?, ?> && entry.epoch == ep) {
+                        Object entryMap = entry.map instanceof WeakReference<?>
+                            ? ((WeakReference<?>) entry.map).get()
+                            : entry.map;
+                        if (entryMap != null && entryMap == rendererMap) {
+                            return entry.renderer;
+                        }
                     }
                 }
             }
             Object resolved = lookupRendererMap(rendererMap, type);
             if (rendererEpoch == ep && rendererMap instanceof Map<?, ?>) {
-                adapter.set(type, new RendererCacheEntry(rendererMap, ep, resolved), ep);
+                adapter.set(
+                    type,
+                    new RendererCacheEntry(new WeakReference<Object>(rendererMap), ep, resolved),
+                    ep
+                );
             }
             return resolved;
         }
@@ -2383,7 +2396,11 @@ public final class VesselRuntime {
                 storeFallbackRenderer(type, rendererMap, resolved, epoch, isEntity);
             }
         } else if (adapter != null) {
-            adapter.set(type, new RendererCacheEntry(rendererMap, epoch, resolved), epoch);
+            adapter.set(
+                type,
+                new RendererCacheEntry(new WeakReference<Object>(rendererMap), epoch, resolved),
+                epoch
+            );
         } else {
             storeFallbackRenderer(type, rendererMap, resolved, epoch, isEntity);
         }

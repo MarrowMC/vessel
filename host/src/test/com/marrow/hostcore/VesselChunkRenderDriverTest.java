@@ -484,9 +484,13 @@ public final class VesselChunkRenderDriverTest {
 
     // Synthetic 1.21.1 renamed reflection fakes (mapped exclusively via SymbolTable).
     private static final class Fake21BlockPos {
-        private final long packed;
+        private volatile long packed;
 
         Fake21BlockPos(int x, int y, int z) {
+            this.packed = packBlockPos(x, y, z);
+        }
+
+        void set(int x, int y, int z) {
             this.packed = packBlockPos(x, y, z);
         }
 
@@ -553,7 +557,9 @@ public final class VesselChunkRenderDriverTest {
                 new AtomicReference<Fake21Compiled>(Fake21Compiled.U);
         final Fake21Dispatcher d;
         final AtomicInteger ic = new AtomicInteger();
-        private final Fake21BlockPos origin;
+        volatile Fake21BlockPos origin;
+        int getOriginCalls;
+        Runnable onGetOrigin;
         boolean dirty = true;
         int isDirtyCalls;
         Runnable onIsDirty;
@@ -572,6 +578,10 @@ public final class VesselChunkRenderDriverTest {
 
         @SuppressWarnings("unused")
         public Fake21BlockPos go() {
+            getOriginCalls++;
+            if (onGetOrigin != null) {
+                onGetOrigin.run();
+            }
             return origin;
         }
 
@@ -1528,6 +1538,124 @@ public final class VesselChunkRenderDriverTest {
         checkEq(0, sec21.ic.get(), "vsc race21 cancel count not reverted when C2 won");
         sec21.onGlobalBe = null;
         sec21.throwOnGlobalBe = false;
+
+        // 1.21.1: section relocated during collect (in-place MutableBlockPos) with same UNCOMPILED sentinel declines.
+        Fake21RenderSection secReloc = new Fake21RenderSection(0, 0, 0);
+        secReloc.ic.set(3);
+        int notifiesBeforeReloc = secReloc.d.lr.recentlyCompiled.size();
+        VesselSectionCompileDelegate del21RelocCollect = VesselSectionCompileDelegate.bind(
+                sym21,
+                cl,
+                null,
+                (sx, sy, sz) -> true,
+                (task, section, sx, sy, sz, existing) -> {
+                    ((Fake21RenderSection) section).origin.set(3 << 4, 0, 0);
+                    return VesselSectionCompileDelegate.SectionMetadata.of(
+                            Collections.singletonList("chest-A"), null, Collections.singletonList("beacon-A"));
+                },
+                diag);
+        Fake21RebuildTask tRelocCollect = new Fake21RebuildTask(secReloc, reg21);
+        check(!del21RelocCollect.vetoSectionCompile(tRelocCollect),
+                "vsc race21 relocation during collect declines");
+        check(secReloc.c.get() == Fake21Compiled.U,
+                "vsc race21 relocation during collect leaves UNCOMPILED intact");
+        check(secReloc.globalBe == null, "vsc race21 relocation during collect skips globalBe update");
+        checkEq(3, secReloc.ic.get(), "vsc race21 relocation during collect keeps cancel count");
+        checkEq(notifiesBeforeReloc, secReloc.d.lr.recentlyCompiled.size(),
+                "vsc race21 relocation during collect does not notify");
+        check(tRelocCollect.r == reg21, "vsc race21 relocation during collect keeps region intact");
+        checkEq(0L, del21RelocCollect.errorPassThroughCount(),
+                "vsc race21 relocation during collect is not an error");
+
+        // 1.21.1: post-CAS relocation while replacement is still installed rolls back to UNCOMPILED.
+        Fake21RenderSection secPostCas = new Fake21RenderSection(1, 0, 0);
+        secPostCas.ic.set(4);
+        final boolean[] sawReplacementInstalled = new boolean[1];
+        secPostCas.onGetOrigin = () -> {
+            // 1: initial read, 2: pre-CAS guard, 3: post-CAS guard.
+            if (secPostCas.getOriginCalls == 3) {
+                sawReplacementInstalled[0] = secPostCas.c.get() != Fake21Compiled.U;
+                secPostCas.origin.set(5 << 4, 0, 0);
+            }
+        };
+        VesselSectionCompileDelegate del21Fresh = VesselSectionCompileDelegate.bind(
+                sym21,
+                cl,
+                null,
+                (sx, sy, sz) -> true,
+                (task, section, sx, sy, sz, existing) ->
+                        VesselSectionCompileDelegate.SectionMetadata.of(
+                                Collections.singletonList("chest-A"), null, Collections.singletonList("beacon-A")),
+                diag);
+        Fake21RebuildTask tPostCas = new Fake21RebuildTask(secPostCas, reg21);
+        check(!del21Fresh.vetoSectionCompile(tPostCas),
+                "vsc race21 post-CAS relocation declines");
+        check(sawReplacementInstalled[0],
+                "vsc race21 post-CAS test observed replacement installed before rollback");
+        check(secPostCas.c.get() == Fake21Compiled.U,
+                "vsc race21 post-CAS relocation rolled back to UNCOMPILED");
+        check(secPostCas.globalBe == null, "vsc race21 post-CAS relocation skips globalBe update");
+        checkEq(4, secPostCas.ic.get(), "vsc race21 post-CAS relocation keeps cancel count");
+        checkEq(0, secPostCas.d.lr.recentlyCompiled.size(),
+                "vsc race21 post-CAS relocation does not notify");
+        check(tPostCas.r == reg21, "vsc race21 post-CAS relocation keeps region intact");
+        checkEq(0L, del21Fresh.errorPassThroughCount(),
+                "vsc race21 post-CAS relocation is not an error");
+        secPostCas.onGetOrigin = null;
+
+        // 1.21.1: post-CAS relocation after concurrent winner replaces slot keeps the winner intact.
+        Fake21RenderSection secPostCasWinner = new Fake21RenderSection(2, 0, 0);
+        Fake21Compiled cWinner = new Fake21Compiled();
+        cWinner.be.add("chest-B");
+        secPostCasWinner.onGetOrigin = () -> {
+            if (secPostCasWinner.getOriginCalls == 3) {
+                secPostCasWinner.origin.set(6 << 4, 0, 0);
+                secPostCasWinner.c.set(cWinner);
+            }
+        };
+        Fake21RebuildTask tPostCasWinner = new Fake21RebuildTask(secPostCasWinner, reg21);
+        check(!del21Fresh.vetoSectionCompile(tPostCasWinner),
+                "vsc race21 post-CAS relocation with winner declines");
+        check(secPostCasWinner.c.get() == cWinner,
+                "vsc race21 post-CAS rollback does not clobber concurrent winner");
+        check(secPostCasWinner.globalBe == null,
+                "vsc race21 post-CAS relocation with winner skips globalBe update");
+        checkEq(0, secPostCasWinner.d.lr.recentlyCompiled.size(),
+                "vsc race21 post-CAS relocation with winner does not notify");
+        secPostCasWinner.onGetOrigin = null;
+
+        // 1.21.1: post-CAS origin getter returning null fails closed and rolls back.
+        Fake21RenderSection secNullOrigin = new Fake21RenderSection(3, 0, 0);
+        secNullOrigin.onGetOrigin = () -> {
+            if (secNullOrigin.getOriginCalls == 3) {
+                secNullOrigin.origin = null;
+            }
+        };
+        check(!del21Fresh.vetoSectionCompile(new Fake21RebuildTask(secNullOrigin, reg21)),
+                "vsc race21 post-CAS null origin fails closed");
+        check(secNullOrigin.c.get() == Fake21Compiled.U,
+                "vsc race21 post-CAS null origin restored UNCOMPILED");
+        checkEq(0, secNullOrigin.d.lr.recentlyCompiled.size(),
+                "vsc race21 post-CAS null origin does not notify");
+        secNullOrigin.onGetOrigin = null;
+
+        // 1.21.1: global owningPredicate (no sectionOwnership/metadataProvider) still guards origin relocation.
+        VesselSectionCompileDelegate del21Global = VesselSectionCompileDelegate.bind(
+                sym21, cl, () -> true, null, null, diag);
+        Fake21RenderSection secGlobal = new Fake21RenderSection(4, 0, 0);
+        Fake21Compiled cClean = new Fake21Compiled();
+        secGlobal.c.set(cClean);
+        secGlobal.dirty = false;
+        secGlobal.onGetOrigin = () -> {
+            if (secGlobal.getOriginCalls == 3) {
+                secGlobal.origin.set(7 << 4, 0, 0);
+            }
+        };
+        check(!del21Global.vetoSectionCompile(new Fake21RebuildTask(secGlobal, reg21)),
+                "vsc race21 global-predicate post-CAS relocation declines");
+        check(secGlobal.c.get() == cClean,
+                "vsc race21 global-predicate post-CAS relocation restored prior compiled section");
+        secGlobal.onGetOrigin = null;
     }
 
     private static void testSectionCompileDelegateReleaseFailurePerAllocationRetryAndCommit() {
