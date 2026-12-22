@@ -65,6 +65,7 @@ public final class VesselMmdl2ExporterTest {
         testBodyStructuralValidation();
         testUnpackBakedQuad32();
         testCullFaceMask();
+        testCoversUnitFaceRejectsPartialDiamondAndNonConvexQuads();
         testCubeFaceWinding();
         testDeduplicationAndScale();
         testMthGetSeedAndOffsetParity();
@@ -606,6 +607,125 @@ public final class VesselMmdl2ExporterTest {
             0f, 0f, 1f, 1f, VesselMmdl2Exporter.FACE_NONE, 0, true, 0);
         checkEq(0, VesselMmdl2Exporter.computeCullFaceMask(Collections.singletonList(unculled)),
             "FACE_NONE does not set cull mask");
+    }
+
+    private static QuadEntry makeFaceProjectedQuad(
+        int face, float u0, float v0, float u1, float v1, float u2, float v2, float u3, float v3
+    ) {
+        int axis = face / 2;
+        float fixed = (face & 1) == 0 ? 0f : 1f;
+        float[] p0 = faceTo3D(axis, fixed, u0, v0);
+        float[] p1 = faceTo3D(axis, fixed, u1, v1);
+        float[] p2 = faceTo3D(axis, fixed, u2, v2);
+        float[] p3 = faceTo3D(axis, fixed, u3, v3);
+        return makeQuad(
+            p0[0], p0[1], p0[2],
+            p1[0], p1[1], p1[2],
+            p2[0], p2[1], p2[2],
+            p3[0], p3[1], p3[2],
+            0f, 0f, 1f, 1f, face, 0, true, 0);
+    }
+
+    private static float[] faceTo3D(int axis, float fixed, float u, float v) {
+        if (axis == 0) {
+            return new float[] {u, fixed, v};
+        }
+        if (axis == 1) {
+            return new float[] {u, v, fixed};
+        }
+        return new float[] {fixed, u, v};
+    }
+
+    private static void testCoversUnitFaceRejectsPartialDiamondAndNonConvexQuads() {
+        // 1. Diamond (-0.25,0.5), (0.5,-0.25), (1.25,0.5), (0.5,1.25) spans [0,1] on both axes
+        //    and has area 1.125, yet misses all four corners. Reject on all 6 faces (both windings).
+        for (int face = 0; face < VesselMmdl2Exporter.FACE_COUNT; face++) {
+            QuadEntry ccw = makeFaceProjectedQuad(face, -0.25f, 0.5f, 0.5f, -0.25f, 1.25f, 0.5f, 0.5f, 1.25f);
+            QuadEntry cw = makeFaceProjectedQuad(face, -0.25f, 0.5f, 0.5f, 1.25f, 1.25f, 0.5f, 0.5f, -0.25f);
+            checkEq(0, VesselMmdl2Exporter.computeOccludingFaceMask(Collections.singletonList(ccw)),
+                "partial diamond CCW does not occlude face " + face);
+            checkEq(0, VesselMmdl2Exporter.computeOccludingFaceMask(Collections.singletonList(cw)),
+                "partial diamond CW does not occlude face " + face);
+
+            // 5 full faces + 1 partial diamond face must NOT report CULL_MASK_ALL.
+            List<QuadEntry> fivePlusDiamond = new ArrayList<QuadEntry>(6);
+            for (int f = 0; f < VesselMmdl2Exporter.FACE_COUNT; f++) {
+                if (f == face) {
+                    fivePlusDiamond.add(ccw);
+                } else {
+                    fivePlusDiamond.add(VesselMmdl2Exporter.buildCubeFaceQuad(f, 0f, 0f, 1f, 1f, 0, true, 0));
+                }
+            }
+            checkEq(VesselMmdl2Exporter.CULL_MASK_ALL & ~(1 << face),
+                VesselMmdl2Exporter.computeOccludingFaceMask(fivePlusDiamond),
+                "5 full + 1 diamond clears face " + face + " bit");
+
+            // Minimal covering diamond (-0.5,0.5), (0.5,-0.5), (1.5,0.5), (0.5,1.5) contains all 4 corners.
+            QuadEntry coverCcw = makeFaceProjectedQuad(face, -0.5f, 0.5f, 0.5f, -0.5f, 1.5f, 0.5f, 0.5f, 1.5f);
+            QuadEntry coverCw = makeFaceProjectedQuad(face, -0.5f, 0.5f, 0.5f, 1.5f, 1.5f, 0.5f, 0.5f, -0.5f);
+            checkEq(1 << face, VesselMmdl2Exporter.computeOccludingFaceMask(Collections.singletonList(coverCcw)),
+                "covering diamond CCW occludes face " + face);
+            checkEq(1 << face, VesselMmdl2Exporter.computeOccludingFaceMask(Collections.singletonList(coverCw)),
+                "covering diamond CW occludes face " + face);
+        }
+
+        // 2. Diamond one quantized step smaller than the minimal cover misses the corners -> rejected.
+        float step = 1.0f / (float) VesselMmdl2Exporter.POS_SCALE;
+        QuadEntry barelyShort = makeFaceProjectedQuad(
+            VesselMmdl2Exporter.FACE_UP, -0.5f + step, 0.5f, 0.5f, -0.5f, 1.5f, 0.5f, 0.5f, 1.5f);
+        checkEq(0, VesselMmdl2Exporter.computeOccludingFaceMask(Collections.singletonList(barelyShort)),
+            "diamond 1 quant step short of corner rejected");
+
+        // 3. Concave dart/arrowhead, self-intersecting bowtie, collinear, and folded-back quads rejected
+        //    (all coordinates kept within vanilla [-1.0, 2.0] so clampVanillaPos leaves geometry exact).
+        QuadEntry concave = makeFaceProjectedQuad(
+            VesselMmdl2Exporter.FACE_UP, -1f, -1f, 2f, -1f, 0.25f, 0.25f, -1f, 2f);
+        checkEq(0, VesselMmdl2Exporter.computeOccludingFaceMask(Collections.singletonList(concave)),
+            "concave dart rejected");
+        QuadEntry concaveDirect = QuadEntry.of(new QuadVertex[] {
+            QuadVertex.ofQuantized(VesselMmdl2Exporter.quantizePos(-0.5f), VesselMmdl2Exporter.QUANT_ONE,
+                VesselMmdl2Exporter.quantizePos(-0.5f), 0, 0, (byte) 0, (byte) 127, (byte) 0),
+            QuadVertex.ofQuantized(VesselMmdl2Exporter.quantizePos(4.0f), VesselMmdl2Exporter.QUANT_ONE,
+                VesselMmdl2Exporter.quantizePos(-0.5f), 0, 0, (byte) 0, (byte) 127, (byte) 0),
+            QuadVertex.ofQuantized(VesselMmdl2Exporter.quantizePos(1.25f), VesselMmdl2Exporter.QUANT_ONE,
+                VesselMmdl2Exporter.quantizePos(1.25f), 0, 0, (byte) 0, (byte) 127, (byte) 0),
+            QuadVertex.ofQuantized(VesselMmdl2Exporter.quantizePos(-0.5f), VesselMmdl2Exporter.QUANT_ONE,
+                VesselMmdl2Exporter.quantizePos(4.0f), 0, 0, (byte) 0, (byte) 127, (byte) 0)
+        }, VesselMmdl2Exporter.FACE_UP, 0, true, 0);
+        checkEq(0, VesselMmdl2Exporter.computeOccludingFaceMask(Collections.singletonList(concaveDirect)),
+            "large nonconvex quad rejected even when containing all four corners");
+        QuadEntry bowtie = makeFaceProjectedQuad(
+            VesselMmdl2Exporter.FACE_UP, -1f, -1f, 2f, 2f, 2f, -1f, -1f, 2f);
+        checkEq(0, VesselMmdl2Exporter.computeOccludingFaceMask(Collections.singletonList(bowtie)),
+            "self-intersecting bowtie rejected");
+        QuadEntry collinear = makeFaceProjectedQuad(
+            VesselMmdl2Exporter.FACE_UP, 0f, 0f, 1f, 1f, 2f, 2f, 0.5f, 0.5f);
+        checkEq(0, VesselMmdl2Exporter.computeOccludingFaceMask(Collections.singletonList(collinear)),
+            "collinear quad rejected");
+        QuadEntry folded = makeFaceProjectedQuad(
+            VesselMmdl2Exporter.FACE_UP, 0f, 0f, 2f, 0f, 0f, 2f, 1f, 1f);
+        checkEq(0, VesselMmdl2Exporter.computeOccludingFaceMask(Collections.singletonList(folded)),
+            "folded-back collinear reversal rejected");
+        QuadEntry oppositeDup = makeFaceProjectedQuad(
+            VesselMmdl2Exporter.FACE_UP, 0f, 0f, 2f, 0f, 0f, 0f, 0f, 2f);
+        checkEq(0, VesselMmdl2Exporter.computeOccludingFaceMask(Collections.singletonList(oppositeDup)),
+            "opposite-vertex duplicate rejected");
+
+        // 4. Oversized rectangle and degenerate triangle fully covering [0,1]^2 accepted; short triangle rejected.
+        QuadEntry bigRect = makeFaceProjectedQuad(
+            VesselMmdl2Exporter.FACE_UP, -0.25f, -0.25f, 1.25f, -0.25f, 1.25f, 1.25f, -0.25f, 1.25f);
+        checkEq(1 << VesselMmdl2Exporter.FACE_UP,
+            VesselMmdl2Exporter.computeOccludingFaceMask(Collections.singletonList(bigRect)),
+            "oversized rectangle occludes");
+        QuadEntry bigTri = makeFaceProjectedQuad(
+            VesselMmdl2Exporter.FACE_UP, 0f, 0f, 2f, 0f, 0f, 2f, 0f, 0f);
+        checkEq(1 << VesselMmdl2Exporter.FACE_UP,
+            VesselMmdl2Exporter.computeOccludingFaceMask(Collections.singletonList(bigTri)),
+            "covering triangle with duplicated 4th vertex occludes");
+        QuadEntry shortTri = makeFaceProjectedQuad(
+            VesselMmdl2Exporter.FACE_UP, 0f, 0f, 1.5f, 0f, 0f, 1.5f, 0f, 0f);
+        checkEq(0, VesselMmdl2Exporter.computeOccludingFaceMask(Collections.singletonList(shortTri)),
+            "triangle missing (1,1) corner rejected");
     }
 
     private static void testCubeFaceWinding() {

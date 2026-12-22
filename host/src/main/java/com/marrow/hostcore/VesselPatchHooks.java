@@ -124,7 +124,7 @@ public final class VesselPatchHooks {
      */
     public static volatile int featureMask = MASK_ALL;
 
-    private static final Object CONFIG_LOCK = new Object();
+    static final Object CONFIG_LOCK = new Object();
     private static final Object COUNTER_LOCK = new Object();
     private static final int SNAPSHOT_SPIN_ATTEMPTS = 8;
 

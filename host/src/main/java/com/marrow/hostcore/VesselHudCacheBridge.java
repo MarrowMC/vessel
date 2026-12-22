@@ -44,6 +44,9 @@ public final class VesselHudCacheBridge {
     /** Number of slots in the vanilla player hotbar. */
     public static final int HOTBAR_SLOT_COUNT = 9;
 
+    /** Maximum number of draw buffers saved individually for indexed blend state. */
+    private static final int MAX_INDEXED_BLEND_BUFFERS = 64;
+
     // -----------------------------------------------------------------------
     // OpenGL constants (zero compile-time org.lwjgl.* dependency)
     // -----------------------------------------------------------------------
@@ -138,6 +141,8 @@ public final class VesselHudCacheBridge {
     public static final int GL_ACTIVE_TEXTURE = 0x84E0;
     /** {@code GL_VERTEX_ARRAY_BINDING}. */
     public static final int GL_VERTEX_ARRAY_BINDING = 0x85B5;
+    /** {@code GL_MAX_DRAW_BUFFERS}. */
+    public static final int GL_MAX_DRAW_BUFFERS = ShaderGbufferBridge.GL_MAX_DRAW_BUFFERS;
     /** {@code GL_SAMPLER_BINDING}. */
     public static final int GL_SAMPLER_BINDING = 0x8919;
     /** {@code GL_FRAGMENT_SHADER}. */
@@ -1040,6 +1045,56 @@ public final class VesselHudCacheBridge {
         void disable(int cap);
         /** Sets separate RGB and alpha blend factors. */
         void blendFuncSeparate(int srcRgb, int dstRgb, int srcAlpha, int dstAlpha);
+        /**
+         * Returns {@code true} when indexed capability queries and toggles ({@link #isEnabledi},
+         * {@link #enablei}, {@link #disablei}) are supported by this binding and active context.
+         */
+        default boolean supportsIndexedEnable() {
+            return false;
+        }
+        /**
+         * Queries whether an indexed OpenGL capability (such as {@link #GL_BLEND}) is enabled for
+         * draw buffer {@code index}. Callers must check {@link #supportsIndexedEnable()} first.
+         */
+        default boolean isEnabledi(int cap, int index) {
+            throw new UnsupportedOperationException("isEnabledi is not supported");
+        }
+        /**
+         * Enables an indexed OpenGL capability (such as {@link #GL_BLEND}) for draw buffer
+         * {@code index}. Callers must check {@link #supportsIndexedEnable()} first.
+         */
+        default void enablei(int cap, int index) {
+            throw new UnsupportedOperationException("enablei is not supported");
+        }
+        /**
+         * Disables an indexed OpenGL capability (such as {@link #GL_BLEND}) for draw buffer
+         * {@code index}. Callers must check {@link #supportsIndexedEnable()} first.
+         */
+        default void disablei(int cap, int index) {
+            throw new UnsupportedOperationException("disablei is not supported");
+        }
+        /**
+         * Returns {@code true} when per-draw-buffer blend factor queries and setters
+         * ({@link #getIntegeri}, {@link #blendFuncSeparatei}) are supported by this binding and
+         * active context.
+         */
+        default boolean supportsIndexedBlendFunc() {
+            return false;
+        }
+        /**
+         * Queries an indexed integer state parameter (such as {@link #GL_BLEND_SRC_RGB}) for
+         * draw buffer {@code index}. Callers must check {@link #supportsIndexedBlendFunc()} first.
+         */
+        default int getIntegeri(int pname, int index) {
+            throw new UnsupportedOperationException("getIntegeri is not supported");
+        }
+        /**
+         * Sets separate RGB and alpha blend factors for a single draw buffer {@code buf}.
+         * Callers must check {@link #supportsIndexedBlendFunc()} first.
+         */
+        default void blendFuncSeparatei(int buf, int srcRgb, int dstRgb, int srcAlpha, int dstAlpha) {
+            throw new UnsupportedOperationException("blendFuncSeparatei is not supported");
+        }
         /** Selects the active texture unit (e.g. {@link #GL_TEXTURE0}). */
         void activeTexture(int texture);
         /**
@@ -1142,10 +1197,12 @@ public final class VesselHudCacheBridge {
         private final MethodHandle glBindVertexArray;
         private final MethodHandle glBindSamplerCore;
         private final MethodHandle glBindSamplerArb;
+        private final IndexedBlendHandles indexedBlend;
         private final HudCapProbe capProbe;
         private final ByteBuffer boolScratch;
         private final int[] viewportScratch;
         private final boolean[] colorMaskScratch;
+        private final SavedBlendState compositeBlend;
         private final HostDiagRing diag;
 
         private int compositeProgram;
@@ -1199,6 +1256,7 @@ public final class VesselHudCacheBridge {
                 MethodHandle glBindVertexArray,
                 MethodHandle glBindSamplerCore,
                 MethodHandle glBindSamplerArb,
+                IndexedBlendHandles indexedBlend,
                 HudCapProbe capProbe,
                 HostDiagRing diag) {
             this.glGenFramebuffers = glGenFramebuffers;
@@ -1248,10 +1306,12 @@ public final class VesselHudCacheBridge {
             this.glBindVertexArray = glBindVertexArray;
             this.glBindSamplerCore = glBindSamplerCore;
             this.glBindSamplerArb = glBindSamplerArb;
+            this.indexedBlend = indexedBlend;
             this.capProbe = capProbe;
             this.boolScratch = ByteBuffer.allocateDirect(BOOL_SCRATCH_BYTES).order(ByteOrder.nativeOrder());
             this.viewportScratch = new int[4];
             this.colorMaskScratch = new boolean[4];
+            this.compositeBlend = new SavedBlendState();
             this.diag = diag;
         }
 
@@ -1271,8 +1331,13 @@ public final class VesselHudCacheBridge {
                 Class<?> gl30 = Class.forName("org.lwjgl.opengl.GL30", false, cl);
                 Class<?> gl33 = loadClassOptional("org.lwjgl.opengl.GL33", cl);
                 Class<?> arbSampler = loadClassOptional("org.lwjgl.opengl.ARBSamplerObjects", cl);
+                Class<?> gl40 = loadClassOptional("org.lwjgl.opengl.GL40", cl);
+                Class<?> arbDrawBuffersBlend = loadClassOptional("org.lwjgl.opengl.ARBDrawBuffersBlend", cl);
+                Class<?> extDrawBuffers2 = loadClassOptional("org.lwjgl.opengl.EXTDrawBuffers2", cl);
                 Class<?> glClass = loadClassOptional("org.lwjgl.opengl.GL", cl);
-                return bindFromClasses(gl11, gl13, gl14, gl20, gl30, gl33, arbSampler, glClass, diag);
+                return bindFromClasses(
+                        gl11, gl13, gl14, gl20, gl30, gl33, arbSampler,
+                        gl40, arbDrawBuffersBlend, extDrawBuffers2, glClass, diag);
             } catch (ClassNotFoundException | LinkageError e) {
                 logInfo(diag, "HUD_LWJGL3_UNAVAILABLE", "LWJGL 3 OpenGL classes unavailable: " + e);
                 return null;
@@ -1287,6 +1352,23 @@ public final class VesselHudCacheBridge {
                 Class<?> gl30,
                 Class<?> gl33,
                 Class<?> arbSampler,
+                Class<?> glClass,
+                HostDiagRing diag) {
+            return bindFromClasses(
+                    gl11, gl13, gl14, gl20, gl30, gl33, arbSampler, null, null, null, glClass, diag);
+        }
+
+        static Lwjgl3HudGl bindFromClasses(
+                Class<?> gl11,
+                Class<?> gl13,
+                Class<?> gl14,
+                Class<?> gl20,
+                Class<?> gl30,
+                Class<?> gl33,
+                Class<?> arbSampler,
+                Class<?> gl40,
+                Class<?> arbDrawBuffersBlend,
+                Class<?> extDrawBuffers2,
                 Class<?> glClass,
                 HostDiagRing diag) {
             if (gl11 == null || gl13 == null || gl14 == null || gl20 == null || gl30 == null) {
@@ -1393,6 +1475,9 @@ public final class VesselHudCacheBridge {
                 MethodHandle bindSamplerArb = arbSampler != null
                         ? findStaticOptional(pub, arbSampler, "glBindSampler", voidIntInt)
                         : null;
+                IndexedBlendHandles indexedBlend = IndexedBlendHandles.bind(
+                        pub, gl30, "glGetIntegeri", extDrawBuffers2, gl40, arbDrawBuffersBlend,
+                        capProbe, "LWJGL3", diag);
 
                 return new Lwjgl3HudGl(
                         genFbo, delFbo, bindFbo,
@@ -1405,7 +1490,7 @@ public final class VesselHudCacheBridge {
                         createShader, shaderSrc, compileShader, getShaderi, getShaderLog, delShader,
                         createProg, attachShader, linkProg, getProgi, getProgLog, delProg,
                         useProg, getUniLoc, uni1i,
-                        genVao, delVao, bindVao, bindSamplerCore, bindSamplerArb, capProbe,
+                        genVao, delVao, bindVao, bindSamplerCore, bindSamplerArb, indexedBlend, capProbe,
                         diag);
             } catch (NoSuchMethodException | IllegalAccessException | LinkageError e) {
                 logInfo(diag, "HUD_LWJGL3_BIND_FAILED", "LWJGL 3 HUD method binding failed: " + e);
@@ -1627,6 +1712,59 @@ public final class VesselHudCacheBridge {
         }
 
         @Override
+        public boolean supportsIndexedEnable() {
+            return indexedBlend != null && indexedBlend.supportsEnable();
+        }
+
+        @Override
+        public boolean isEnabledi(int cap, int index) {
+            if (indexedBlend == null) {
+                return HudGl.super.isEnabledi(cap, index);
+            }
+            return indexedBlend.isEnabledi(cap, index);
+        }
+
+        @Override
+        public void enablei(int cap, int index) {
+            if (indexedBlend == null) {
+                HudGl.super.enablei(cap, index);
+                return;
+            }
+            indexedBlend.enablei(cap, index);
+        }
+
+        @Override
+        public void disablei(int cap, int index) {
+            if (indexedBlend == null) {
+                HudGl.super.disablei(cap, index);
+                return;
+            }
+            indexedBlend.disablei(cap, index);
+        }
+
+        @Override
+        public boolean supportsIndexedBlendFunc() {
+            return indexedBlend != null && indexedBlend.supportsBlendFunc();
+        }
+
+        @Override
+        public int getIntegeri(int pname, int index) {
+            if (indexedBlend == null) {
+                return HudGl.super.getIntegeri(pname, index);
+            }
+            return indexedBlend.getIntegeri(pname, index);
+        }
+
+        @Override
+        public void blendFuncSeparatei(int buf, int srcRgb, int dstRgb, int srcAlpha, int dstAlpha) {
+            if (indexedBlend == null) {
+                HudGl.super.blendFuncSeparatei(buf, srcRgb, dstRgb, srcAlpha, dstAlpha);
+                return;
+            }
+            indexedBlend.blendFuncSeparatei(buf, srcRgb, dstRgb, srcAlpha, dstAlpha);
+        }
+
+        @Override
         public void activeTexture(int texture) {
             try {
                 glActiveTexture.invokeExact(texture);
@@ -1649,11 +1787,7 @@ public final class VesselHudCacheBridge {
             boolean prevDepth = isEnabled(GL_DEPTH_TEST);
             boolean prevCull = isEnabled(GL_CULL_FACE);
             boolean prevScissor = isEnabled(GL_SCISSOR_TEST);
-            boolean prevBlend = isEnabled(GL_BLEND);
-            int prevSrcRgb = getInteger(GL_BLEND_SRC_RGB);
-            int prevDstRgb = getInteger(GL_BLEND_DST_RGB);
-            int prevSrcAlpha = getInteger(GL_BLEND_SRC_ALPHA);
-            int prevDstAlpha = getInteger(GL_BLEND_DST_ALPHA);
+            compositeBlend.save(this, true);
             boolean prevDepthMask = getBoolean(GL_DEPTH_WRITEMASK);
             readBooleans(glGetBooleanv, boolScratch, GL_COLOR_WRITEMASK, colorMaskScratch, diag, "LWJGL3.glGetBooleanv");
             boolean cmR = colorMaskScratch[0];
@@ -1674,9 +1808,8 @@ public final class VesselHudCacheBridge {
                 disable(GL_SCISSOR_TEST);
                 depthMask(false);
                 colorMask(true, true, true, true);
-                enable(GL_BLEND);
                 int alphaSrc = srcFactor == GL_SRC_ALPHA ? GL_ONE : srcFactor;
-                blendFuncSeparate(srcFactor, dstFactor, alphaSrc, dstFactor);
+                compositeBlend.applyCompositeBlend(this, srcFactor, dstFactor, alphaSrc, dstFactor);
                 if (samplerBind != null) {
                     bindSampler(samplerBind, 0, 0);
                 }
@@ -1709,9 +1842,9 @@ public final class VesselHudCacheBridge {
                 } catch (Throwable t) {
                     restoreFailure = recordRestoreFailure(diag, "LWJGL3.composite.tex", primary, restoreFailure, t);
                 }
+                restoreFailure = compositeBlend.restore(
+                        this, diag, "LWJGL3.composite.blend", primary, restoreFailure);
                 try {
-                    blendFuncSeparate(prevSrcRgb, prevDstRgb, prevSrcAlpha, prevDstAlpha);
-                    setEnabled(this, GL_BLEND, prevBlend);
                     setEnabled(this, GL_DEPTH_TEST, prevDepth);
                     setEnabled(this, GL_CULL_FACE, prevCull);
                     setEnabled(this, GL_SCISSOR_TEST, prevScissor);
@@ -1966,6 +2099,7 @@ public final class VesselHudCacheBridge {
         private final FboOps coreFbo;
         private final FboOps arbFbo;
         private final FboOps extFbo;
+        private final IndexedBlendHandles indexedBlend;
         private final HudCapProbe capProbe;
         private final MethodHandle glGenTextures;
         private final MethodHandle glDeleteTextures;
@@ -2005,12 +2139,14 @@ public final class VesselHudCacheBridge {
         private final int[] viewportScratch;
         private final boolean[] colorMaskScratch;
         private final float[] currentColorScratch;
+        private final SavedBlendState compositeBlend;
         private final HostDiagRing diag;
 
         private Lwjgl2HudGl(
                 FboOps coreFbo,
                 FboOps arbFbo,
                 FboOps extFbo,
+                IndexedBlendHandles indexedBlend,
                 HudCapProbe capProbe,
                 MethodHandle glGenTextures,
                 MethodHandle glDeleteTextures,
@@ -2048,6 +2184,7 @@ public final class VesselHudCacheBridge {
             this.coreFbo = coreFbo;
             this.arbFbo = arbFbo;
             this.extFbo = extFbo;
+            this.indexedBlend = indexedBlend;
             this.capProbe = capProbe;
             this.glGenTextures = glGenTextures;
             this.glDeleteTextures = glDeleteTextures;
@@ -2091,6 +2228,7 @@ public final class VesselHudCacheBridge {
             this.viewportScratch = new int[4];
             this.colorMaskScratch = new boolean[4];
             this.currentColorScratch = new float[4];
+            this.compositeBlend = new SavedBlendState();
             this.diag = diag;
         }
 
@@ -2110,8 +2248,13 @@ public final class VesselHudCacheBridge {
                 Class<?> gl30 = loadClassOptional("org.lwjgl.opengl.GL30", cl);
                 Class<?> arbFbo = loadClassOptional("org.lwjgl.opengl.ARBFramebufferObject", cl);
                 Class<?> extFbo = loadClassOptional("org.lwjgl.opengl.EXTFramebufferObject", cl);
+                Class<?> gl40 = loadClassOptional("org.lwjgl.opengl.GL40", cl);
+                Class<?> arbDrawBuffersBlend = loadClassOptional("org.lwjgl.opengl.ARBDrawBuffersBlend", cl);
+                Class<?> extDrawBuffers2 = loadClassOptional("org.lwjgl.opengl.EXTDrawBuffers2", cl);
                 Class<?> glCtx = loadClassOptional("org.lwjgl.opengl.GLContext", cl);
-                return bindFromClasses(gl11, gl13, gl14, gl20, gl30, arbFbo, extFbo, glCtx, diag);
+                return bindFromClasses(
+                        gl11, gl13, gl14, gl20, gl30, arbFbo, extFbo,
+                        gl40, arbDrawBuffersBlend, extDrawBuffers2, glCtx, diag);
             } catch (ClassNotFoundException | LinkageError e) {
                 logInfo(diag, "HUD_LWJGL2_UNAVAILABLE", "LWJGL 2 OpenGL classes unavailable: " + e);
                 return null;
@@ -2126,6 +2269,23 @@ public final class VesselHudCacheBridge {
                 Class<?> gl30,
                 Class<?> arbFboClass,
                 Class<?> extFboClass,
+                Class<?> glCtxClass,
+                HostDiagRing diag) {
+            return bindFromClasses(
+                    gl11, gl13, gl14, gl20, gl30, arbFboClass, extFboClass, null, null, null, glCtxClass, diag);
+        }
+
+        static Lwjgl2HudGl bindFromClasses(
+                Class<?> gl11,
+                Class<?> gl13,
+                Class<?> gl14,
+                Class<?> gl20,
+                Class<?> gl30,
+                Class<?> arbFboClass,
+                Class<?> extFboClass,
+                Class<?> gl40,
+                Class<?> arbDrawBuffersBlend,
+                Class<?> extDrawBuffers2,
                 Class<?> glCtxClass,
                 HostDiagRing diag) {
             if (gl11 == null || gl13 == null) {
@@ -2216,8 +2376,12 @@ public final class VesselHudCacheBridge {
                 MethodHandle texCoord2f = pub.findStatic(gl11, "glTexCoord2f", voidFloatFloat);
                 MethodHandle vertex2f = pub.findStatic(gl11, "glVertex2f", voidFloatFloat);
 
+                IndexedBlendHandles indexedBlend = IndexedBlendHandles.bind(
+                        pub, gl30, "glGetInteger", extDrawBuffers2, gl40, arbDrawBuffersBlend,
+                        capProbe, "LWJGL2", diag);
+
                 return new Lwjgl2HudGl(
-                        coreFbo, arbFbo, extFbo, capProbe,
+                        coreFbo, arbFbo, extFbo, indexedBlend, capProbe,
                         genTex, delTex, bindTex, texImg, texParami,
                         getInt, getIntBuf, getFltBuf, getBool, getBoolBuf,
                         viewport, scissor, clearCol, clear,
@@ -2498,6 +2662,59 @@ public final class VesselHudCacheBridge {
         }
 
         @Override
+        public boolean supportsIndexedEnable() {
+            return indexedBlend != null && indexedBlend.supportsEnable();
+        }
+
+        @Override
+        public boolean isEnabledi(int cap, int index) {
+            if (indexedBlend == null) {
+                return HudGl.super.isEnabledi(cap, index);
+            }
+            return indexedBlend.isEnabledi(cap, index);
+        }
+
+        @Override
+        public void enablei(int cap, int index) {
+            if (indexedBlend == null) {
+                HudGl.super.enablei(cap, index);
+                return;
+            }
+            indexedBlend.enablei(cap, index);
+        }
+
+        @Override
+        public void disablei(int cap, int index) {
+            if (indexedBlend == null) {
+                HudGl.super.disablei(cap, index);
+                return;
+            }
+            indexedBlend.disablei(cap, index);
+        }
+
+        @Override
+        public boolean supportsIndexedBlendFunc() {
+            return indexedBlend != null && indexedBlend.supportsBlendFunc();
+        }
+
+        @Override
+        public int getIntegeri(int pname, int index) {
+            if (indexedBlend == null) {
+                return HudGl.super.getIntegeri(pname, index);
+            }
+            return indexedBlend.getIntegeri(pname, index);
+        }
+
+        @Override
+        public void blendFuncSeparatei(int buf, int srcRgb, int dstRgb, int srcAlpha, int dstAlpha) {
+            if (indexedBlend == null) {
+                HudGl.super.blendFuncSeparatei(buf, srcRgb, dstRgb, srcAlpha, dstAlpha);
+                return;
+            }
+            indexedBlend.blendFuncSeparatei(buf, srcRgb, dstRgb, srcAlpha, dstAlpha);
+        }
+
+        @Override
         public void activeTexture(int texture) {
             try {
                 glActiveTexture.invokeExact(texture);
@@ -2521,11 +2738,7 @@ public final class VesselHudCacheBridge {
             boolean prevScissor = isEnabled(GL_SCISSOR_TEST);
             boolean prevLighting = isEnabled(GL_LIGHTING);
             boolean prevAlphaTest = isEnabled(GL_ALPHA_TEST);
-            boolean prevBlend = isEnabled(GL_BLEND);
-            int prevSrcRgb = hasBlendSep ? getInteger(GL_BLEND_SRC_RGB) : getInteger(GL_BLEND_SRC);
-            int prevDstRgb = hasBlendSep ? getInteger(GL_BLEND_DST_RGB) : getInteger(GL_BLEND_DST);
-            int prevSrcAlpha = hasBlendSep ? getInteger(GL_BLEND_SRC_ALPHA) : prevSrcRgb;
-            int prevDstAlpha = hasBlendSep ? getInteger(GL_BLEND_DST_ALPHA) : prevDstRgb;
+            compositeBlend.save(this, hasBlendSep);
             boolean prevDepthMask = getBoolean(GL_DEPTH_WRITEMASK);
             readBooleans(glGetBooleanBuf, boolScratch, GL_COLOR_WRITEMASK, colorMaskScratch, diag, "LWJGL2.glGetBoolean");
             boolean cmR = colorMaskScratch[0];
@@ -2561,9 +2774,8 @@ public final class VesselHudCacheBridge {
                 colorMask(true, true, true, true);
                 enable(GL_TEXTURE_2D);
                 bindTexture(GL_TEXTURE_2D, texture);
-                enable(GL_BLEND);
                 int alphaSrc = srcFactor == GL_SRC_ALPHA ? GL_ONE : srcFactor;
-                blendFuncSeparate(srcFactor, dstFactor, alphaSrc, dstFactor);
+                compositeBlend.applyCompositeBlend(this, srcFactor, dstFactor, alphaSrc, dstFactor);
 
                 matrixMode(GL_PROJECTION);
                 pushMatrix();
@@ -2649,9 +2861,9 @@ public final class VesselHudCacheBridge {
                 } catch (Throwable t) {
                     restoreFailure = recordRestoreFailure(diag, "LWJGL2.composite.color", primary, restoreFailure, t);
                 }
+                restoreFailure = compositeBlend.restore(
+                        this, diag, "LWJGL2.composite.blend", primary, restoreFailure);
                 try {
-                    blendFuncSeparate(prevSrcRgb, prevDstRgb, prevSrcAlpha, prevDstAlpha);
-                    setEnabled(this, GL_BLEND, prevBlend);
                     setEnabled(this, GL_DEPTH_TEST, prevDepth);
                     setEnabled(this, GL_CULL_FACE, prevCull);
                     setEnabled(this, GL_SCISSOR_TEST, prevScissor);
@@ -2746,6 +2958,7 @@ public final class VesselHudCacheBridge {
     private final int[] savedScissorBox;
     private final float[] savedClearColor;
     private final boolean[] savedColorMask;
+    private final SavedBlendState savedBlend;
 
     private volatile boolean enabled = true;
     private int maxFboDim;
@@ -2785,6 +2998,7 @@ public final class VesselHudCacheBridge {
         this.savedScissorBox = new int[4];
         this.savedClearColor = new float[4];
         this.savedColorMask = new boolean[4];
+        this.savedBlend = new SavedBlendState();
     }
 
     // -----------------------------------------------------------------------
@@ -3095,11 +3309,7 @@ public final class VesselHudCacheBridge {
         float ccG = savedClearColor[1];
         float ccB = savedClearColor[2];
         float ccA = savedClearColor[3];
-        boolean prevBlend = gl.isEnabled(GL_BLEND);
-        int prevSrcRgb = gl.getInteger(GL_BLEND_SRC_RGB);
-        int prevDstRgb = gl.getInteger(GL_BLEND_DST_RGB);
-        int prevSrcAlpha = gl.getInteger(GL_BLEND_SRC_ALPHA);
-        int prevDstAlpha = gl.getInteger(GL_BLEND_DST_ALPHA);
+        savedBlend.save(gl, true);
         boolean prevScissor = gl.isEnabled(GL_SCISSOR_TEST);
         gl.getIntegerv(GL_SCISSOR_BOX, savedScissorBox);
         int scX = savedScissorBox[0];
@@ -3149,12 +3359,7 @@ public final class VesselHudCacheBridge {
             } catch (Throwable t) {
                 restoreFailure = recordRestoreFailure(diag, "executeHud.clearColor", primary, restoreFailure, t);
             }
-            try {
-                gl.blendFuncSeparate(prevSrcRgb, prevDstRgb, prevSrcAlpha, prevDstAlpha);
-                setEnabled(gl, GL_BLEND, prevBlend);
-            } catch (Throwable t) {
-                restoreFailure = recordRestoreFailure(diag, "executeHud.blend", primary, restoreFailure, t);
-            }
+            restoreFailure = savedBlend.restore(gl, diag, "executeHud.blend", primary, restoreFailure);
             try {
                 gl.viewport(vpX, vpY, vpW, vpH);
             } catch (Throwable t) {
@@ -3186,18 +3391,14 @@ public final class VesselHudCacheBridge {
         int vpY = savedViewport[1];
         int vpW = savedViewport[2];
         int vpH = savedViewport[3];
-        boolean prevBlend = gl.isEnabled(GL_BLEND);
-        int prevSrcRgb = gl.getInteger(GL_BLEND_SRC_RGB);
-        int prevDstRgb = gl.getInteger(GL_BLEND_DST_RGB);
-        int prevSrcAlpha = gl.getInteger(GL_BLEND_SRC_ALPHA);
-        int prevDstAlpha = gl.getInteger(GL_BLEND_DST_ALPHA);
+        savedBlend.save(gl, true);
 
         Throwable primary = null;
         try {
             gl.bindTexture(GL_TEXTURE_2D, texture);
             gl.viewport(0, 0, width, height);
-            gl.enable(GL_BLEND);
-            gl.blendFuncSeparate(mode.srcFactor(), mode.dstFactor(), mode.srcAlphaFactor(), mode.dstAlphaFactor());
+            savedBlend.applyCompositeBlend(
+                    gl, mode.srcFactor(), mode.dstFactor(), mode.srcAlphaFactor(), mode.dstAlphaFactor());
             gl.blitOrCompositeQuad(texture, width, height, mode.srcFactor(), mode.dstFactor());
         } catch (Throwable t) {
             primary = t;
@@ -3211,12 +3412,7 @@ public final class VesselHudCacheBridge {
             } catch (Throwable t) {
                 restoreFailure = recordRestoreFailure(diag, "composite.tex", primary, restoreFailure, t);
             }
-            try {
-                gl.blendFuncSeparate(prevSrcRgb, prevDstRgb, prevSrcAlpha, prevDstAlpha);
-                setEnabled(gl, GL_BLEND, prevBlend);
-            } catch (Throwable t) {
-                restoreFailure = recordRestoreFailure(diag, "composite.blend", primary, restoreFailure, t);
-            }
+            restoreFailure = savedBlend.restore(gl, diag, "composite.blend", primary, restoreFailure);
             try {
                 gl.viewport(vpX, vpY, vpW, vpH);
             } catch (Throwable t) {
@@ -3366,6 +3562,367 @@ public final class VesselHudCacheBridge {
         }
     }
 
+    private static void setEnabledIndexed(HudGl gl, int cap, int index, boolean enabled) {
+        if (enabled) {
+            gl.enablei(cap, index);
+        } else {
+            gl.disablei(cap, index);
+        }
+    }
+
+    private static final class SavedBlendState {
+        private int rawMaxDrawBuffers;
+        private int enableCount;
+        private boolean scalarEnabled;
+        private boolean[] slotEnabled = new boolean[0];
+        private int funcCount;
+        private int scalarSrcRgb;
+        private int scalarDstRgb;
+        private int scalarSrcAlpha;
+        private int scalarDstAlpha;
+        private int[] slotFactors = new int[0];
+
+        void save(HudGl gl, boolean separateScalarFactors) {
+            this.rawMaxDrawBuffers = 0;
+            this.enableCount = 0;
+            this.funcCount = 0;
+            boolean idxEnable = gl.supportsIndexedEnable();
+            boolean idxFunc = gl.supportsIndexedBlendFunc();
+            int rawMax = 0;
+            if (idxEnable || idxFunc) {
+                rawMax = gl.getInteger(GL_MAX_DRAW_BUFFERS);
+                this.rawMaxDrawBuffers = rawMax;
+            }
+            if (idxEnable && rawMax > 0) {
+                int count = Math.min(rawMax, MAX_INDEXED_BLEND_BUFFERS);
+                boolean[] slots = this.slotEnabled;
+                if (slots.length < count) {
+                    slots = new boolean[count];
+                    this.slotEnabled = slots;
+                }
+                for (int i = 0; i < count; i++) {
+                    slots[i] = gl.isEnabledi(GL_BLEND, i);
+                }
+                this.enableCount = count;
+            } else {
+                this.scalarEnabled = gl.isEnabled(GL_BLEND);
+            }
+            if (idxFunc && rawMax > 0) {
+                int count = Math.min(rawMax, MAX_INDEXED_BLEND_BUFFERS);
+                int needed = count * 4;
+                int[] factors = this.slotFactors;
+                if (factors.length < needed) {
+                    factors = new int[needed];
+                    this.slotFactors = factors;
+                }
+                for (int i = 0; i < count; i++) {
+                    int off = i * 4;
+                    factors[off] = gl.getIntegeri(GL_BLEND_SRC_RGB, i);
+                    factors[off + 1] = gl.getIntegeri(GL_BLEND_DST_RGB, i);
+                    factors[off + 2] = gl.getIntegeri(GL_BLEND_SRC_ALPHA, i);
+                    factors[off + 3] = gl.getIntegeri(GL_BLEND_DST_ALPHA, i);
+                }
+                this.funcCount = count;
+            } else if (separateScalarFactors) {
+                this.scalarSrcRgb = gl.getInteger(GL_BLEND_SRC_RGB);
+                this.scalarDstRgb = gl.getInteger(GL_BLEND_DST_RGB);
+                this.scalarSrcAlpha = gl.getInteger(GL_BLEND_SRC_ALPHA);
+                this.scalarDstAlpha = gl.getInteger(GL_BLEND_DST_ALPHA);
+            } else {
+                int src = gl.getInteger(GL_BLEND_SRC);
+                int dst = gl.getInteger(GL_BLEND_DST);
+                this.scalarSrcRgb = src;
+                this.scalarDstRgb = dst;
+                this.scalarSrcAlpha = src;
+                this.scalarDstAlpha = dst;
+            }
+        }
+
+        void applyCompositeBlend(HudGl gl, int srcRgb, int dstRgb, int srcAlpha, int dstAlpha) {
+            if (this.enableCount > 0 && this.enableCount < this.rawMaxDrawBuffers) {
+                for (int i = 0; i < this.enableCount; i++) {
+                    gl.enablei(GL_BLEND, i);
+                }
+            } else {
+                gl.enable(GL_BLEND);
+            }
+            if (this.funcCount > 0 && this.funcCount < this.rawMaxDrawBuffers) {
+                for (int i = 0; i < this.funcCount; i++) {
+                    gl.blendFuncSeparatei(i, srcRgb, dstRgb, srcAlpha, dstAlpha);
+                }
+            } else {
+                gl.blendFuncSeparate(srcRgb, dstRgb, srcAlpha, dstAlpha);
+            }
+        }
+
+        Throwable restore(
+                HudGl gl, HostDiagRing diag, String site, Throwable primary, Throwable firstRestore) {
+            Throwable restoreFailure = firstRestore;
+            if (this.funcCount > 0) {
+                int[] factors = this.slotFactors;
+                for (int i = 0; i < this.funcCount; i++) {
+                    int off = i * 4;
+                    try {
+                        gl.blendFuncSeparatei(i, factors[off], factors[off + 1], factors[off + 2], factors[off + 3]);
+                    } catch (Throwable t) {
+                        restoreFailure = recordRestoreFailure(
+                                diag, site + ".func[" + i + "]", primary, restoreFailure, t);
+                    }
+                }
+            } else {
+                try {
+                    gl.blendFuncSeparate(
+                            this.scalarSrcRgb, this.scalarDstRgb, this.scalarSrcAlpha, this.scalarDstAlpha);
+                } catch (Throwable t) {
+                    restoreFailure = recordRestoreFailure(
+                            diag, site + ".func", primary, restoreFailure, t);
+                }
+            }
+            if (this.enableCount > 0) {
+                boolean[] slots = this.slotEnabled;
+                for (int i = 0; i < this.enableCount; i++) {
+                    try {
+                        setEnabledIndexed(gl, GL_BLEND, i, slots[i]);
+                    } catch (Throwable t) {
+                        restoreFailure = recordRestoreFailure(
+                                diag, site + ".enable[" + i + "]", primary, restoreFailure, t);
+                    }
+                }
+            } else {
+                try {
+                    setEnabled(gl, GL_BLEND, this.scalarEnabled);
+                } catch (Throwable t) {
+                    restoreFailure = recordRestoreFailure(
+                            diag, site + ".enable", primary, restoreFailure, t);
+                }
+            }
+            return restoreFailure;
+        }
+    }
+
+    private static final class IndexedBlendHandles {
+        private static final int MODE_NONE = 0;
+        private static final int MODE_CORE = 1;
+        private static final int MODE_EXT = 2;
+
+        private static final MethodType BOOL_INT_INT = MethodType.methodType(boolean.class, int.class, int.class);
+        private static final MethodType VOID_INT_INT = MethodType.methodType(void.class, int.class, int.class);
+        private static final MethodType INT_INT_INT = MethodType.methodType(int.class, int.class, int.class);
+        private static final MethodType VOID_FIVE_INTS = MethodType.methodType(
+                void.class, int.class, int.class, int.class, int.class, int.class);
+
+        private final MethodHandle coreIsEnabledi;
+        private final MethodHandle coreEnablei;
+        private final MethodHandle coreDisablei;
+        private final MethodHandle coreGetIntegeri;
+        private final String coreGetIntegeriName;
+        private final MethodHandle extIsEnabledi;
+        private final MethodHandle extEnablei;
+        private final MethodHandle extDisablei;
+        private final MethodHandle extGetIntegeri;
+        private final MethodHandle coreBlendFuncSepi;
+        private final MethodHandle arbBlendFuncSepi;
+        private final HudCapProbe capProbe;
+        private final String prefix;
+        private final HostDiagRing diag;
+
+        private IndexedBlendHandles(
+                MethodHandle coreIsEnabledi,
+                MethodHandle coreEnablei,
+                MethodHandle coreDisablei,
+                MethodHandle coreGetIntegeri,
+                String coreGetIntegeriName,
+                MethodHandle extIsEnabledi,
+                MethodHandle extEnablei,
+                MethodHandle extDisablei,
+                MethodHandle extGetIntegeri,
+                MethodHandle coreBlendFuncSepi,
+                MethodHandle arbBlendFuncSepi,
+                HudCapProbe capProbe,
+                String prefix,
+                HostDiagRing diag) {
+            this.coreIsEnabledi = coreIsEnabledi;
+            this.coreEnablei = coreEnablei;
+            this.coreDisablei = coreDisablei;
+            this.coreGetIntegeri = coreGetIntegeri;
+            this.coreGetIntegeriName = coreGetIntegeriName;
+            this.extIsEnabledi = extIsEnabledi;
+            this.extEnablei = extEnablei;
+            this.extDisablei = extDisablei;
+            this.extGetIntegeri = extGetIntegeri;
+            this.coreBlendFuncSepi = coreBlendFuncSepi;
+            this.arbBlendFuncSepi = arbBlendFuncSepi;
+            this.capProbe = capProbe;
+            this.prefix = prefix;
+            this.diag = diag;
+        }
+
+        static IndexedBlendHandles bind(
+                MethodHandles.Lookup pub,
+                Class<?> gl30,
+                String coreGetIntName,
+                Class<?> extDrawBuffers2,
+                Class<?> gl40,
+                Class<?> arbDrawBuffersBlend,
+                HudCapProbe capProbe,
+                String prefix,
+                HostDiagRing diag) {
+            MethodHandle cIs = gl30 != null ? findStaticOptional(pub, gl30, "glIsEnabledi", BOOL_INT_INT) : null;
+            MethodHandle cEn = gl30 != null ? findStaticOptional(pub, gl30, "glEnablei", VOID_INT_INT) : null;
+            MethodHandle cDis = gl30 != null ? findStaticOptional(pub, gl30, "glDisablei", VOID_INT_INT) : null;
+            if (cIs == null || cEn == null || cDis == null) {
+                cIs = null;
+                cEn = null;
+                cDis = null;
+            }
+            MethodHandle cGetInt = gl30 != null ? findStaticOptional(pub, gl30, coreGetIntName, INT_INT_INT) : null;
+
+            MethodHandle eIs = extDrawBuffers2 != null
+                    ? findStaticOptional(pub, extDrawBuffers2, "glIsEnabledIndexedEXT", BOOL_INT_INT) : null;
+            MethodHandle eEn = extDrawBuffers2 != null
+                    ? findStaticOptional(pub, extDrawBuffers2, "glEnableIndexedEXT", VOID_INT_INT) : null;
+            MethodHandle eDis = extDrawBuffers2 != null
+                    ? findStaticOptional(pub, extDrawBuffers2, "glDisableIndexedEXT", VOID_INT_INT) : null;
+            if (eIs == null || eEn == null || eDis == null) {
+                eIs = null;
+                eEn = null;
+                eDis = null;
+            }
+            MethodHandle eGetInt = extDrawBuffers2 != null
+                    ? findStaticOptional(pub, extDrawBuffers2, "glGetIntegerIndexedEXT", INT_INT_INT) : null;
+
+            MethodHandle cBlend = gl40 != null
+                    ? findStaticOptional(pub, gl40, "glBlendFuncSeparatei", VOID_FIVE_INTS) : null;
+            MethodHandle aBlend = arbDrawBuffersBlend != null
+                    ? findStaticOptional(pub, arbDrawBuffersBlend, "glBlendFuncSeparateiARB", VOID_FIVE_INTS) : null;
+
+            if (cIs == null && eIs == null && ((cGetInt == null && eGetInt == null) || (cBlend == null && aBlend == null))) {
+                return null;
+            }
+            return new IndexedBlendHandles(
+                    cIs, cEn, cDis, cGetInt, coreGetIntName,
+                    eIs, eEn, eDis, eGetInt,
+                    cBlend, aBlend, capProbe, prefix, diag);
+        }
+
+        private int selectEnableMode() {
+            Object caps = capProbe.tryGetCapabilities();
+            if (caps == null) {
+                return MODE_NONE;
+            }
+            if (coreIsEnabledi != null && capProbe.openGl30(caps)) {
+                return MODE_CORE;
+            }
+            if (extIsEnabledi != null && capProbe.extDrawBuffers2(caps)) {
+                return MODE_EXT;
+            }
+            return MODE_NONE;
+        }
+
+        private MethodHandle selectGetIntegeri(Object caps) {
+            if (caps == null) {
+                return null;
+            }
+            if (coreGetIntegeri != null && capProbe.openGl30(caps)) {
+                return coreGetIntegeri;
+            }
+            if (extGetIntegeri != null && capProbe.extDrawBuffers2(caps)) {
+                return extGetIntegeri;
+            }
+            return null;
+        }
+
+        private MethodHandle selectBlendFuncSepi(Object caps) {
+            if (caps == null) {
+                return null;
+            }
+            if (coreBlendFuncSepi != null && capProbe.openGl40(caps)) {
+                return coreBlendFuncSepi;
+            }
+            if (arbBlendFuncSepi != null && capProbe.arbDrawBuffersBlend(caps)) {
+                return arbBlendFuncSepi;
+            }
+            return null;
+        }
+
+        boolean supportsEnable() {
+            return selectEnableMode() != MODE_NONE;
+        }
+
+        boolean supportsBlendFunc() {
+            Object caps = capProbe.tryGetCapabilities();
+            return selectGetIntegeri(caps) != null && selectBlendFuncSepi(caps) != null;
+        }
+
+        boolean isEnabledi(int cap, int index) {
+            int mode = selectEnableMode();
+            MethodHandle h = mode == MODE_CORE ? coreIsEnabledi : (mode == MODE_EXT ? extIsEnabledi : null);
+            if (h == null) {
+                throw new UnsupportedOperationException(prefix + " indexed capability queries are unsupported");
+            }
+            try {
+                return (boolean) h.invokeExact(cap, index);
+            } catch (Throwable t) {
+                String name = mode == MODE_CORE ? ".glIsEnabledi" : ".glIsEnabledIndexedEXT";
+                throw wrapGlFailure(diag, prefix + name, t);
+            }
+        }
+
+        void enablei(int cap, int index) {
+            int mode = selectEnableMode();
+            MethodHandle h = mode == MODE_CORE ? coreEnablei : (mode == MODE_EXT ? extEnablei : null);
+            if (h == null) {
+                throw new UnsupportedOperationException(prefix + " indexed capability toggles are unsupported");
+            }
+            try {
+                h.invokeExact(cap, index);
+            } catch (Throwable t) {
+                String name = mode == MODE_CORE ? ".glEnablei" : ".glEnableIndexedEXT";
+                throw wrapGlFailure(diag, prefix + name, t);
+            }
+        }
+
+        void disablei(int cap, int index) {
+            int mode = selectEnableMode();
+            MethodHandle h = mode == MODE_CORE ? coreDisablei : (mode == MODE_EXT ? extDisablei : null);
+            if (h == null) {
+                throw new UnsupportedOperationException(prefix + " indexed capability toggles are unsupported");
+            }
+            try {
+                h.invokeExact(cap, index);
+            } catch (Throwable t) {
+                String name = mode == MODE_CORE ? ".glDisablei" : ".glDisableIndexedEXT";
+                throw wrapGlFailure(diag, prefix + name, t);
+            }
+        }
+
+        int getIntegeri(int pname, int index) {
+            MethodHandle h = selectGetIntegeri(capProbe.tryGetCapabilities());
+            if (h == null) {
+                throw new UnsupportedOperationException(prefix + " indexed integer queries are unsupported");
+            }
+            try {
+                return (int) h.invokeExact(pname, index);
+            } catch (Throwable t) {
+                String name = h == coreGetIntegeri ? "." + coreGetIntegeriName : ".glGetIntegerIndexedEXT";
+                throw wrapGlFailure(diag, prefix + name, t);
+            }
+        }
+
+        void blendFuncSeparatei(int buf, int srcRgb, int dstRgb, int srcAlpha, int dstAlpha) {
+            MethodHandle h = selectBlendFuncSepi(capProbe.tryGetCapabilities());
+            if (h == null) {
+                throw new UnsupportedOperationException(prefix + " indexed blend factors are unsupported");
+            }
+            try {
+                h.invokeExact(buf, srcRgb, dstRgb, srcAlpha, dstAlpha);
+            } catch (Throwable t) {
+                String name = h == coreBlendFuncSepi ? ".glBlendFuncSeparatei" : ".glBlendFuncSeparateiARB";
+                throw wrapGlFailure(diag, prefix + name, t);
+            }
+        }
+    }
+
     private static void restoreReadDrawFbos(HudGl gl, int savedReadFbo, int savedDrawFbo, HostDiagRing diag) {
         if (savedReadFbo == savedDrawFbo) {
             if (gl.getInteger(GL_DRAW_FRAMEBUFFER_BINDING) != savedDrawFbo
@@ -3470,10 +4027,13 @@ public final class VesselHudCacheBridge {
         private final MethodHandle openGl30;
         private final MethodHandle openGl32;
         private final MethodHandle openGl33;
+        private final MethodHandle openGl40;
         private final MethodHandle arbFbo;
         private final MethodHandle extFbo;
         private final MethodHandle extFboBlit;
         private final MethodHandle arbSampler;
+        private final MethodHandle extDrawBuffers2;
+        private final MethodHandle arbDrawBuffersBlend;
         private final HostDiagRing diag;
 
         private HudCapProbe(
@@ -3483,10 +4043,13 @@ public final class VesselHudCacheBridge {
                 MethodHandle openGl30,
                 MethodHandle openGl32,
                 MethodHandle openGl33,
+                MethodHandle openGl40,
                 MethodHandle arbFbo,
                 MethodHandle extFbo,
                 MethodHandle extFboBlit,
                 MethodHandle arbSampler,
+                MethodHandle extDrawBuffers2,
+                MethodHandle arbDrawBuffersBlend,
                 HostDiagRing diag) {
             this.getCapabilities = getCapabilities;
             this.openGl14 = openGl14;
@@ -3494,10 +4057,13 @@ public final class VesselHudCacheBridge {
             this.openGl30 = openGl30;
             this.openGl32 = openGl32;
             this.openGl33 = openGl33;
+            this.openGl40 = openGl40;
             this.arbFbo = arbFbo;
             this.extFbo = extFbo;
             this.extFboBlit = extFboBlit;
             this.arbSampler = arbSampler;
+            this.extDrawBuffers2 = extDrawBuffers2;
+            this.arbDrawBuffersBlend = arbDrawBuffersBlend;
             this.diag = diag;
         }
 
@@ -3528,10 +4094,13 @@ public final class VesselHudCacheBridge {
                     findGetterOptional(pub, capsClass, "OpenGL30"),
                     findGetterOptional(pub, capsClass, "OpenGL32"),
                     findGetterOptional(pub, capsClass, "OpenGL33"),
+                    findGetterOptional(pub, capsClass, "OpenGL40"),
                     findGetterOptional(pub, capsClass, "GL_ARB_framebuffer_object"),
                     findGetterOptional(pub, capsClass, "GL_EXT_framebuffer_object"),
                     findGetterOptional(pub, capsClass, "GL_EXT_framebuffer_blit"),
                     findGetterOptional(pub, capsClass, "GL_ARB_sampler_objects"),
+                    findGetterOptional(pub, capsClass, "GL_EXT_draw_buffers2"),
+                    findGetterOptional(pub, capsClass, "GL_ARB_draw_buffers_blend"),
                     diag);
         }
 
@@ -3580,6 +4149,10 @@ public final class VesselHudCacheBridge {
             return readFlag(openGl33, caps);
         }
 
+        boolean openGl40(Object caps) {
+            return readFlag(openGl40, caps);
+        }
+
         boolean arbFbo(Object caps) {
             return readFlag(arbFbo, caps);
         }
@@ -3594,6 +4167,14 @@ public final class VesselHudCacheBridge {
 
         boolean arbSampler(Object caps) {
             return readFlag(arbSampler, caps);
+        }
+
+        boolean extDrawBuffers2(Object caps) {
+            return readFlag(extDrawBuffers2, caps);
+        }
+
+        boolean arbDrawBuffersBlend(Object caps) {
+            return readFlag(arbDrawBuffersBlend, caps);
         }
 
         private boolean readFlag(MethodHandle getter, Object caps) {

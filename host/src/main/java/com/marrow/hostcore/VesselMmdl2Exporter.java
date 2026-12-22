@@ -2160,45 +2160,72 @@ public final class VesselMmdl2Exporter {
     private static boolean coversUnitFace(QuadEntry q, int face) {
         int axis = face / 2; // 0 = Y, 1 = Z, 2 = X
         int target = (face & 1) == 0 ? QUANT_ZERO : QUANT_ONE;
-        double[] ax = new double[VERTS_PER_QUAD];
-        double[] ay = new double[VERTS_PER_QUAD];
+        long[] ux = new long[VERTS_PER_QUAD];
+        long[] uy = new long[VERTS_PER_QUAD];
         for (int i = 0; i < VERTS_PER_QUAD; i++) {
             QuadVertex v = q.vertex(i);
             int coord;
-            double p0;
-            double p1;
+            int p0;
+            int p1;
             if (axis == 0) {
                 coord = v.y();
-                p0 = (v.x() - POS_BIAS) / POS_SCALE_D;
-                p1 = (v.z() - POS_BIAS) / POS_SCALE_D;
+                p0 = v.x() - POS_BIAS;
+                p1 = v.z() - POS_BIAS;
             } else if (axis == 1) {
                 coord = v.z();
-                p0 = (v.x() - POS_BIAS) / POS_SCALE_D;
-                p1 = (v.y() - POS_BIAS) / POS_SCALE_D;
+                p0 = v.x() - POS_BIAS;
+                p1 = v.y() - POS_BIAS;
             } else {
                 coord = v.x();
-                p0 = (v.y() - POS_BIAS) / POS_SCALE_D;
-                p1 = (v.z() - POS_BIAS) / POS_SCALE_D;
+                p0 = v.y() - POS_BIAS;
+                p1 = v.z() - POS_BIAS;
             }
             if (Math.abs(coord - target) > 1) {
                 return false;
             }
-            ax[i] = p0;
-            ay[i] = p1;
+            ux[i] = p0;
+            uy[i] = p1;
         }
-        double minX = Math.min(Math.min(ax[0], ax[1]), Math.min(ax[2], ax[3]));
-        double maxX = Math.max(Math.max(ax[0], ax[1]), Math.max(ax[2], ax[3]));
-        double minY = Math.min(Math.min(ay[0], ay[1]), Math.min(ay[2], ay[3]));
-        double maxY = Math.max(Math.max(ay[0], ay[1]), Math.max(ay[2], ay[3]));
-        if (minX > 1e-4 || maxX < 1.0 - 1e-4 || minY > 1e-4 || maxY < 1.0 - 1e-4) {
-            return false;
-        }
-        double area2 = 0.0;
+        // Require a non-degenerate, non-reversing weakly convex projected quad in exact fixed-point
+        // coordinates (|coord| <= 49151, so every cross product fits well within 64-bit long).
+        boolean hasPos = false;
+        boolean hasNeg = false;
         for (int i = 0; i < VERTS_PER_QUAD; i++) {
             int j = (i + 1) & 3;
-            area2 += ax[i] * ay[j] - ax[j] * ay[i];
+            int k = (i + 2) & 3;
+            long e1x = ux[j] - ux[i];
+            long e1y = uy[j] - uy[i];
+            long e2x = ux[k] - ux[j];
+            long e2y = uy[k] - uy[j];
+            long turn = e1x * e2y - e1y * e2x;
+            if (turn > 0L) {
+                hasPos = true;
+            } else if (turn < 0L) {
+                hasNeg = true;
+            } else if (e1x * e2x + e1y * e2y < 0L) {
+                return false;
+            }
         }
-        return Math.abs(area2) * 0.5 >= 0.999;
+        if (hasPos == hasNeg) {
+            return false;
+        }
+        // A convex polygon covers [0, POS_SCALE]^2 if and only if it contains all four corners.
+        long sign = hasPos ? 1L : -1L;
+        long unit = POS_SCALE;
+        for (int i = 0; i < VERTS_PER_QUAD; i++) {
+            int j = (i + 1) & 3;
+            long ex = ux[j] - ux[i];
+            long ey = uy[j] - uy[i];
+            long vx = ux[i];
+            long vy = uy[i];
+            if ((ex * (-vy) - ey * (-vx)) * sign < 0L
+                || (ex * (-vy) - ey * (unit - vx)) * sign < 0L
+                || (ex * (unit - vy) - ey * (unit - vx)) * sign < 0L
+                || (ex * (unit - vy) - ey * (-vx)) * sign < 0L) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

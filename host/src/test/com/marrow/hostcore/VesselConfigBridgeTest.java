@@ -16,6 +16,7 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -53,6 +54,7 @@ public final class VesselConfigBridgeTest {
             testAtomicSettingsSnapshotAndUnlockedCallbacks();
             testConcurrentConfigAndTelemetrySafety();
             testServerAccelDisableGeneration();
+            testConcurrentDirectDisableNotOverwrittenByStagedConfig();
         } finally {
             VesselConfigBridge.resetForTest();
             VesselPatchHooks.resetForTest();
@@ -1159,6 +1161,214 @@ public final class VesselConfigBridgeTest {
         checkEq(0, nonMonotonic.get(), "disable gen strictly monotonic across concurrent readers");
         checkEq(2L * iterations, VesselConfigBridge.serverAccelDisableGeneration(),
             "exact count of concurrent false commits recorded");
+    }
+
+    private static void testConcurrentDirectDisableNotOverwrittenByStagedConfig() throws Exception {
+        // 1. Thread A stages vessel.entity_cull=false while enabled; Thread B calls
+        //    VesselPatchHooks.setEnabled(false) concurrently before A commits. Both must survive.
+        reset();
+        check(VesselConfigBridge.applyConfig("vessel.profile", "balanced"), "prime balanced enabled");
+        check(VesselPatchHooks.isEnabled(), "starts enabled");
+        check(VesselPatchHooks.isFeatureEnabled(VesselPatchHooks.MASK_ENTITY_CULL), "entity_cull starts on");
+
+        final CountDownLatch aPaused = new CountDownLatch(1);
+        final CountDownLatch bStarted = new CountDownLatch(1);
+        final AtomicBoolean bDone = new AtomicBoolean(false);
+        final AtomicBoolean bBlockedWhileAHoldsLock = new AtomicBoolean(false);
+        final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+
+        final Thread threadB = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    bStarted.countDown();
+                    VesselPatchHooks.setEnabled(false);
+                    bDone.set(true);
+                } catch (Throwable t) {
+                    err.compareAndSet(null, t);
+                }
+            }
+        }, "vcb-direct-disable-b");
+        threadB.setDaemon(true);
+
+        VesselConfigBridge.beforeCommitHookForTest = new Runnable() {
+            @Override
+            public void run() {
+                aPaused.countDown();
+                threadB.start();
+                try {
+                    if (!bStarted.await(5L, TimeUnit.SECONDS)) {
+                        err.compareAndSet(null, new AssertionError("threadB did not start"));
+                        return;
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    err.compareAndSet(null, e);
+                    return;
+                }
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                while (System.nanoTime() < deadline && !bDone.get()) {
+                    if (threadB.getState() == Thread.State.BLOCKED) {
+                        bBlockedWhileAHoldsLock.set(true);
+                        break;
+                    }
+                    Thread.yield();
+                }
+            }
+        };
+
+        try {
+            check(VesselConfigBridge.applyConfig("vessel.entity_cull", "false"), "entity_cull=false applied");
+        } finally {
+            VesselConfigBridge.beforeCommitHookForTest = null;
+        }
+        threadB.join(5_000L);
+        check(aPaused.getCount() == 0L, "pre-commit hook executed");
+        check(!threadB.isAlive(), "threadB finished");
+        check(err.get() == null, "no thread error: " + err.get());
+        check(bBlockedWhileAHoldsLock.get(), "direct setEnabled(false) blocked until staged commit released CONFIG_LOCK");
+        check(bDone.get(), "threadB completed setEnabled(false)");
+        check(!VesselPatchHooks.isEnabled(), "concurrent direct disable survived applyConfig commit");
+        check(!VesselPatchHooks.isFeatureEnabled(VesselPatchHooks.MASK_ENTITY_CULL),
+            "staged entity_cull=false survived concurrent direct disable");
+        SettingsSnapshot snap = VesselConfigBridge.settingsSnapshot();
+        check(!snap.enabled(), "snapshot reflects concurrent direct disable");
+        check((snap.featureMask() & VesselPatchHooks.MASK_ENTITY_CULL) == 0,
+            "snapshot reflects entity_cull=false");
+
+        // 2. Same serialization guarantee for applyProperties + concurrent direct disableFeature/setEnabled.
+        reset();
+        check(VesselConfigBridge.applyConfig("vessel.profile", "balanced"), "prime balanced for batch");
+        final CountDownLatch b2Started = new CountDownLatch(1);
+        final AtomicBoolean b2Done = new AtomicBoolean(false);
+        final AtomicBoolean b2Blocked = new AtomicBoolean(false);
+        final Thread threadB2 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    b2Started.countDown();
+                    VesselPatchHooks.disableFeature(VesselPatchHooks.MASK_BE_CULL);
+                    VesselPatchHooks.setEnabled(false);
+                    b2Done.set(true);
+                } catch (Throwable t) {
+                    err.compareAndSet(null, t);
+                }
+            }
+        }, "vcb-direct-disable-b2");
+        threadB2.setDaemon(true);
+        VesselConfigBridge.beforeCommitHookForTest = new Runnable() {
+            @Override
+            public void run() {
+                threadB2.start();
+                try {
+                    b2Started.await(5L, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    err.compareAndSet(null, e);
+                    return;
+                }
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                while (System.nanoTime() < deadline && !b2Done.get()) {
+                    if (threadB2.getState() == Thread.State.BLOCKED) {
+                        b2Blocked.set(true);
+                        break;
+                    }
+                    Thread.yield();
+                }
+            }
+        };
+        try {
+            Properties p = new Properties();
+            p.setProperty("vessel.entity_cull", "false");
+            checkEq(1, VesselConfigBridge.applyProperties(p, null), "applyProperties applied 1 key");
+        } finally {
+            VesselConfigBridge.beforeCommitHookForTest = null;
+        }
+        threadB2.join(5_000L);
+        check(!threadB2.isAlive(), "threadB2 finished");
+        check(err.get() == null, "no threadB2 error: " + err.get());
+        check(b2Blocked.get(), "direct disableFeature blocked until applyProperties released CONFIG_LOCK");
+        check(!VesselPatchHooks.isEnabled(), "batch: concurrent disable survived");
+        check(!VesselPatchHooks.isFeatureEnabled(VesselPatchHooks.MASK_ENTITY_CULL), "batch: entity_cull=false survived");
+        check(!VesselPatchHooks.isFeatureEnabled(VesselPatchHooks.MASK_BE_CULL), "batch: be_cull=false survived");
+
+        // 3. Direct setEnabled(false) running right before applyConfig (while holding CONFIG_LOCK)
+        //    is visible when applyConfig acquires the lock, so both changes survive.
+        reset();
+        check(VesselConfigBridge.applyConfig("vessel.profile", "balanced"), "prime balanced for pre-disable");
+        final CountDownLatch aStarted = new CountDownLatch(1);
+        final AtomicBoolean aResult = new AtomicBoolean(false);
+        final Thread threadA3 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    aStarted.countDown();
+                    aResult.set(VesselConfigBridge.applyConfig("vessel.entity_cull", "false"));
+                } catch (Throwable t) {
+                    err.compareAndSet(null, t);
+                }
+            }
+        }, "vcb-apply-a3");
+        threadA3.setDaemon(true);
+        synchronized (VesselPatchHooks.CONFIG_LOCK) {
+            threadA3.start();
+            check(aStarted.await(5L, TimeUnit.SECONDS), "threadA3 started");
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+            while (System.nanoTime() < deadline && threadA3.getState() != Thread.State.BLOCKED) {
+                Thread.yield();
+            }
+            check(threadA3.getState() == Thread.State.BLOCKED, "applyConfig waited for CONFIG_LOCK");
+            VesselPatchHooks.setEnabled(false);
+        }
+        threadA3.join(5_000L);
+        check(!threadA3.isAlive() && aResult.get(), "threadA3 finished after lock release");
+        check(err.get() == null, "no threadA3 error: " + err.get());
+        check(!VesselPatchHooks.isEnabled(), "pre-disable survived subsequent applyConfig");
+        check(!VesselPatchHooks.isFeatureEnabled(VesselPatchHooks.MASK_ENTITY_CULL),
+            "subsequent entity_cull=false survived pre-disable");
+        check(!VesselConfigBridge.settingsSnapshot().enabled(), "snapshot stays disabled after pre-disable");
+
+        // 4. Cache-invalidation callback runs outside CONFIG_LOCK so direct gate writers cannot deadlock.
+        reset();
+        check(VesselConfigBridge.applyConfig("vessel.profile", "balanced"), "prime balanced for unlocked notify");
+        final AtomicReference<Throwable> notifyErr = new AtomicReference<Throwable>();
+        VesselPatchHooks.registerRenderFactorCache(new RenderFactorCache() {
+            @Override public boolean shouldRecomputeLightmap(long envKey) { return true; }
+            @Override public boolean shouldRecomputeFog(long envKey) { return true; }
+            @Override public boolean shouldRecomputeSky(long envKey) { return true; }
+            @Override
+            public void invalidateAll() {
+                if (Thread.holdsLock(VesselPatchHooks.CONFIG_LOCK)) {
+                    notifyErr.compareAndSet(null, new AssertionError("CONFIG_LOCK held during invalidateAll"));
+                    return;
+                }
+                Thread helper = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        VesselPatchHooks.setEnabled(false);
+                        VesselPatchHooks.disableFeature(VesselPatchHooks.MASK_BE_CULL);
+                    }
+                }, "vcb-notify-direct-helper");
+                helper.setDaemon(true);
+                helper.start();
+                try {
+                    helper.join(5_000L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    notifyErr.compareAndSet(null, e);
+                    return;
+                }
+                if (helper.isAlive()) {
+                    notifyErr.compareAndSet(null, new AssertionError("deadlock: CONFIG_LOCK held on invalidateAll"));
+                }
+            }
+        });
+        try {
+            check(VesselConfigBridge.applyConfig("vessel.profile", "off"), "trigger unlocked invalidateAll");
+        } finally {
+            VesselPatchHooks.registerRenderFactorCache(null);
+        }
+        check(notifyErr.get() == null, "invalidateAll ran without holding CONFIG_LOCK: " + notifyErr.get());
     }
 
     private static void check(boolean cond, String msg) {

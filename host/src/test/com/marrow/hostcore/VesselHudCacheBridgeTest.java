@@ -59,6 +59,7 @@ public final class VesselHudCacheBridgeTest {
         testRestoreFailureSuppressedBehindPrimary();
         testDestroyIdempotentAndZeroLeaks();
         testBlendModesAndCompositeStateRestore();
+        testIndexedBlendSaveRestoreAcrossHitMissAndDirectComposite();
         testHotbarHashingSensitivity();
         testKeyAndStatsHelpers();
         testReentrantBypass();
@@ -706,6 +707,235 @@ public final class VesselHudCacheBridgeTest {
         bridge.destroy(gl);
     }
 
+    private static void initFakeGlIndexedSlots(int count) {
+        FakeGlState.maxDrawBuffers = count;
+        FakeGlState.slotBlend = new boolean[count];
+        FakeGlState.slotSrcRgb = new int[count];
+        FakeGlState.slotDstRgb = new int[count];
+        FakeGlState.slotSrcAlpha = new int[count];
+        FakeGlState.slotDstAlpha = new int[count];
+        for (int i = 0; i < count; i++) {
+            FakeGlState.slotSrcRgb[i] = VesselHudCacheBridge.GL_ONE;
+            FakeGlState.slotDstRgb[i] = VesselHudCacheBridge.GL_ZERO;
+            FakeGlState.slotSrcAlpha[i] = VesselHudCacheBridge.GL_ONE;
+            FakeGlState.slotDstAlpha[i] = VesselHudCacheBridge.GL_ZERO;
+        }
+        FakeGlState.slotBlend[0] = false;
+        FakeGlState.blendEnabled = false;
+        FakeGlState.slotBlend[1] = true;
+        FakeGlState.slotSrcRgb[0] = VesselHudCacheBridge.GL_ZERO;
+        FakeGlState.slotDstRgb[0] = VesselHudCacheBridge.GL_ONE;
+        FakeGlState.slotSrcAlpha[0] = VesselHudCacheBridge.GL_ZERO;
+        FakeGlState.slotDstAlpha[0] = VesselHudCacheBridge.GL_ONE;
+        FakeGlState.srcRgb = VesselHudCacheBridge.GL_ZERO;
+        FakeGlState.dstRgb = VesselHudCacheBridge.GL_ONE;
+        FakeGlState.srcAlpha = VesselHudCacheBridge.GL_ZERO;
+        FakeGlState.dstAlpha = VesselHudCacheBridge.GL_ONE;
+        FakeGlState.slotSrcRgb[1] = VesselHudCacheBridge.GL_SRC_ALPHA;
+        FakeGlState.slotDstRgb[1] = VesselHudCacheBridge.GL_ONE;
+        FakeGlState.slotSrcAlpha[1] = VesselHudCacheBridge.GL_ONE;
+        FakeGlState.slotDstAlpha[1] = VesselHudCacheBridge.GL_ZERO;
+    }
+
+    private static void testIndexedBlendSaveRestoreAcrossHitMissAndDirectComposite() {
+        // 1. Scalar-only MockHudGl never queries GL_MAX_DRAW_BUFFERS.
+        final MockHudGl scalarGl = new MockHudGl();
+        VesselHudCacheBridge scalarBridge = new VesselHudCacheBridge();
+        HudStateKey key = sampleKey();
+        check(scalarBridge.executeHud(key, scalarGl, () -> {}) == Outcome.CACHE_MISS, "scalar miss");
+        checkEq(0, scalarGl.maxDrawBuffersQueries, "scalar path skips GL_MAX_DRAW_BUFFERS");
+        scalarBridge.destroy(scalarGl);
+
+        // 2. Indexed MockHudGl: cache miss (with global + per-slot mutation in drawVanillaHud) and cache hit
+        //    both preserve independent per-slot blend enables and factors (slot 0 off, slot 1 on, etc.).
+        final MockHudGl gl = new MockHudGl();
+        gl.indexedEnableSupported = true;
+        gl.indexedBlendFuncSupported = true;
+        gl.initIndexedBlendSlots(4);
+        gl.setSlotBlend(0, false, VesselHudCacheBridge.GL_ZERO, VesselHudCacheBridge.GL_ONE,
+                VesselHudCacheBridge.GL_ZERO, VesselHudCacheBridge.GL_ONE);
+        gl.setSlotBlend(1, true, VesselHudCacheBridge.GL_SRC_ALPHA, VesselHudCacheBridge.GL_ONE,
+                VesselHudCacheBridge.GL_ONE, VesselHudCacheBridge.GL_ZERO);
+        gl.setSlotBlend(2, false, VesselHudCacheBridge.GL_ONE, VesselHudCacheBridge.GL_ONE,
+                VesselHudCacheBridge.GL_SRC_ALPHA, VesselHudCacheBridge.GL_ONE_MINUS_SRC_ALPHA);
+        gl.setSlotBlend(3, true, VesselHudCacheBridge.GL_ONE_MINUS_SRC_ALPHA, VesselHudCacheBridge.GL_SRC_ALPHA,
+                VesselHudCacheBridge.GL_ZERO, VesselHudCacheBridge.GL_ONE);
+
+        VesselHudCacheBridge bridge = new VesselHudCacheBridge();
+        check(bridge.executeHud(key, gl, new Runnable() {
+            @Override
+            public void run() {
+                gl.enable(VesselHudCacheBridge.GL_BLEND);
+                gl.blendFuncSeparate(VesselHudCacheBridge.GL_ONE, VesselHudCacheBridge.GL_ONE,
+                        VesselHudCacheBridge.GL_ONE, VesselHudCacheBridge.GL_ONE);
+                gl.disablei(VesselHudCacheBridge.GL_BLEND, 1);
+            }
+        }) == Outcome.CACHE_MISS, "indexed cache miss");
+        check(!gl.slotBlendEnabled[0], "miss: slot 0 restored off");
+        check(gl.slotBlendEnabled[1], "miss: slot 1 restored on");
+        check(!gl.slotBlendEnabled[2], "miss: slot 2 restored off");
+        check(gl.slotBlendEnabled[3], "miss: slot 3 restored on");
+        checkEq(VesselHudCacheBridge.GL_ZERO, gl.slotSrcRgb[0], "miss: slot 0 srcRgb restored");
+        checkEq(VesselHudCacheBridge.GL_SRC_ALPHA, gl.slotSrcRgb[1], "miss: slot 1 srcRgb restored");
+        checkEq(VesselHudCacheBridge.GL_ONE, gl.slotDstRgb[1], "miss: slot 1 dstRgb restored");
+        checkEq(VesselHudCacheBridge.GL_ONE, gl.slotSrcAlpha[1], "miss: slot 1 srcAlpha restored");
+        checkEq(VesselHudCacheBridge.GL_ZERO, gl.slotDstAlpha[1], "miss: slot 1 dstAlpha restored");
+        checkEq(VesselHudCacheBridge.GL_ONE_MINUS_SRC_ALPHA, gl.slotSrcRgb[3], "miss: slot 3 srcRgb restored");
+
+        int disablesBeforeHit = gl.globalBlendDisableCalls;
+        check(bridge.executeHud(key, gl, () -> {}) == Outcome.CACHE_HIT, "indexed cache hit");
+        checkEq(disablesBeforeHit, gl.globalBlendDisableCalls, "hit: restore does not call global glDisable(GL_BLEND)");
+        check(!gl.slotBlendEnabled[0], "hit: slot 0 restored off");
+        check(gl.slotBlendEnabled[1], "hit: slot 1 restored on");
+        check(!gl.slotBlendEnabled[2], "hit: slot 2 restored off");
+        check(gl.slotBlendEnabled[3], "hit: slot 3 restored on");
+        checkEq(VesselHudCacheBridge.GL_SRC_ALPHA, gl.slotSrcRgb[1], "hit: slot 1 srcRgb restored");
+        checkEq(VesselHudCacheBridge.GL_ONE_MINUS_SRC_ALPHA, gl.slotSrcRgb[3], "hit: slot 3 srcRgb restored");
+
+        // 3. Indexed enable only (GL 3.x without GL 4.0 / ARB_draw_buffers_blend): per-slot enables restored,
+        //    scalar factors restored without calling blendFuncSeparatei.
+        gl.indexedBlendFuncSupported = false;
+        gl.srcRgb = VesselHudCacheBridge.GL_ZERO;
+        gl.dstRgb = VesselHudCacheBridge.GL_ONE;
+        gl.srcAlpha = VesselHudCacheBridge.GL_ONE;
+        gl.dstAlpha = VesselHudCacheBridge.GL_ZERO;
+        check(bridge.executeHud(key, gl, () -> {}) == Outcome.CACHE_HIT, "enable-only hit");
+        check(!gl.slotBlendEnabled[0], "enable-only: slot 0 off");
+        check(gl.slotBlendEnabled[1], "enable-only: slot 1 on");
+        checkEq(VesselHudCacheBridge.GL_ZERO, gl.srcRgb, "enable-only: scalar srcRgb restored");
+        checkEq(VesselHudCacheBridge.GL_ONE, gl.dstRgb, "enable-only: scalar dstRgb restored");
+
+        // 4. Cap > 64 draw buffers: slots 0..63 restored, slots >= 64 never touched by global writes.
+        gl.indexedBlendFuncSupported = true;
+        gl.initIndexedBlendSlots(70);
+        gl.setSlotBlend(0, false, VesselHudCacheBridge.GL_ZERO, VesselHudCacheBridge.GL_ONE,
+                VesselHudCacheBridge.GL_ZERO, VesselHudCacheBridge.GL_ONE);
+        gl.setSlotBlend(1, true, VesselHudCacheBridge.GL_SRC_ALPHA, VesselHudCacheBridge.GL_ONE,
+                VesselHudCacheBridge.GL_ONE, VesselHudCacheBridge.GL_ZERO);
+        gl.setSlotBlend(65, true, VesselHudCacheBridge.GL_SRC_ALPHA, VesselHudCacheBridge.GL_ONE,
+                VesselHudCacheBridge.GL_ZERO, VesselHudCacheBridge.GL_ONE);
+        Arrays.fill(gl.slotTouched, false);
+        int globalEnBefore = gl.globalBlendEnableCalls;
+        int globalFuncBefore = gl.globalBlendFuncCalls;
+        check(bridge.executeHud(key, gl, () -> {}) == Outcome.CACHE_HIT, "over-cap hit");
+        checkEq(globalEnBefore, gl.globalBlendEnableCalls, "over-cap: skips global glEnable(GL_BLEND)");
+        checkEq(globalFuncBefore, gl.globalBlendFuncCalls, "over-cap: skips global glBlendFuncSeparate");
+        check(!gl.slotBlendEnabled[0] && gl.slotBlendEnabled[1], "over-cap: slots 0..1 restored");
+        check(!gl.slotTouched[65] && gl.slotBlendEnabled[65], "over-cap: slot 65 never touched");
+
+        // 5. Single-slot restore failure still restores all remaining slots.
+        gl.initIndexedBlendSlots(4);
+        gl.setSlotBlend(0, false, VesselHudCacheBridge.GL_ZERO, VesselHudCacheBridge.GL_ONE,
+                VesselHudCacheBridge.GL_ZERO, VesselHudCacheBridge.GL_ONE);
+        gl.setSlotBlend(1, true, VesselHudCacheBridge.GL_SRC_ALPHA, VesselHudCacheBridge.GL_ONE,
+                VesselHudCacheBridge.GL_ONE, VesselHudCacheBridge.GL_ZERO);
+        gl.setSlotBlend(2, true, VesselHudCacheBridge.GL_ONE, VesselHudCacheBridge.GL_ONE,
+                VesselHudCacheBridge.GL_ONE, VesselHudCacheBridge.GL_ONE);
+        gl.setSlotBlend(3, false, VesselHudCacheBridge.GL_ONE_MINUS_SRC_ALPHA, VesselHudCacheBridge.GL_ZERO,
+                VesselHudCacheBridge.GL_ZERO, VesselHudCacheBridge.GL_ONE);
+        gl.failOnBlendRestore = true;
+        gl.throwOnBlendFuncSeparateiSlot = 1;
+        gl.throwOnEnableiSlot = 2;
+        RuntimeException caught = null;
+        try {
+            bridge.executeHud(key, gl, () -> {});
+        } catch (RuntimeException e) {
+            caught = e;
+        } finally {
+            gl.failOnBlendRestore = false;
+            gl.throwOnBlendFuncSeparateiSlot = -1;
+            gl.throwOnEnableiSlot = -1;
+        }
+        check(caught != null, "slot restore failure propagated");
+        checkEq(1, caught != null ? caught.getSuppressed().length : 0, "second slot failure attached as suppressed");
+        check(!gl.slotBlendEnabled[0] && gl.slotBlendEnabled[1] && !gl.slotBlendEnabled[3],
+                "remaining enable slots restored despite slot 2 throw");
+        checkEq(VesselHudCacheBridge.GL_ZERO, gl.slotSrcRgb[0], "slot 0 func restored despite slot 1 throw");
+        checkEq(VesselHudCacheBridge.GL_ONE_MINUS_SRC_ALPHA, gl.slotSrcRgb[3], "slot 3 func restored despite slot 1 throw");
+        bridge.destroy(gl);
+
+        // 6. Lwjgl3HudGl: direct blitOrCompositeQuad preserves indexed blend with GL40 and ARB_draw_buffers_blend,
+        //    and reports false when no GL context is current or only OpenGL30 is present.
+        FakeGlState.reset();
+        FakeGlState.openGl40 = true;
+        initFakeGlIndexedSlots(3);
+        HostDiagRing diag = new HostDiagRing();
+        Lwjgl3HudGl gl3 = Lwjgl3HudGl.bindFromClasses(
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
+                FakeLwjgl3Gl30Indexed.class, FakeLwjgl3.class, null,
+                FakeGl40.class, FakeArbDrawBuffersBlend.class, FakeExtDrawBuffers2.class,
+                FakeLwjgl3Gl.class, diag);
+        check(gl3 != null && gl3.supportsIndexedEnable() && gl3.supportsIndexedBlendFunc(),
+                "L3 GL40 indexed enable + blendFunc supported");
+        gl3.blitOrCompositeQuad(7, 640, 360, VesselHudCacheBridge.GL_ONE, VesselHudCacheBridge.GL_ONE_MINUS_SRC_ALPHA);
+        check(!FakeGlState.slotBlend[0] && FakeGlState.slotBlend[1], "L3 direct composite restored slot enables");
+        checkEq(VesselHudCacheBridge.GL_SRC_ALPHA, FakeGlState.slotSrcRgb[1], "L3 direct composite restored slot 1 srcRgb");
+        checkEq(VesselHudCacheBridge.GL_ZERO, FakeGlState.slotSrcRgb[0], "L3 direct composite restored slot 0 srcRgb");
+        check(FakeGlState.coreBlendFuncSepiCalls >= 3, "L3 dispatched core glBlendFuncSeparatei");
+
+        // Full executeHud cache miss + cache hit via Lwjgl3HudGl also preserves independent slot settings.
+        VesselHudCacheBridge bridge3 = new VesselHudCacheBridge();
+        initFakeGlIndexedSlots(3);
+        check(bridge3.executeHud(key, gl3, new Runnable() {
+            @Override
+            public void run() {
+                FakeLwjgl3.glEnable(VesselHudCacheBridge.GL_BLEND);
+            }
+        }) == Outcome.CACHE_MISS, "L3 executeHud miss");
+        check(!FakeGlState.slotBlend[0] && FakeGlState.slotBlend[1], "L3 executeHud miss restored slot enables");
+        checkEq(VesselHudCacheBridge.GL_SRC_ALPHA, FakeGlState.slotSrcRgb[1], "L3 executeHud miss restored slot 1 srcRgb");
+        check(bridge3.executeHud(key, gl3, () -> {}) == Outcome.CACHE_HIT, "L3 executeHud hit");
+        check(!FakeGlState.slotBlend[0] && FakeGlState.slotBlend[1], "L3 executeHud hit restored slot enables");
+        checkEq(VesselHudCacheBridge.GL_SRC_ALPHA, FakeGlState.slotSrcRgb[1], "L3 executeHud hit restored slot 1 srcRgb");
+        bridge3.destroy(gl3);
+
+        FakeGlState.openGl40 = false;
+        FakeGlState.arbDrawBuffersBlend = true;
+        initFakeGlIndexedSlots(3);
+        gl3.blitOrCompositeQuad(7, 640, 360, VesselHudCacheBridge.GL_SRC_ALPHA, VesselHudCacheBridge.GL_ONE_MINUS_SRC_ALPHA);
+        check(!FakeGlState.slotBlend[0] && FakeGlState.slotBlend[1], "L3 ARB restored slot enables");
+        checkEq(VesselHudCacheBridge.GL_SRC_ALPHA, FakeGlState.slotSrcRgb[1], "L3 ARB restored slot 1 srcRgb");
+        check(FakeGlState.arbBlendFuncSepiCalls >= 3, "L3 dispatched glBlendFuncSeparateiARB");
+
+        FakeGlState.arbDrawBuffersBlend = false;
+        check(gl3.supportsIndexedEnable() && !gl3.supportsIndexedBlendFunc(),
+                "L3 GL30-only supports indexed enable but not indexed blendFunc");
+        FakeGlState.noContext = true;
+        check(!gl3.supportsIndexedEnable() && !gl3.supportsIndexedBlendFunc(),
+                "L3 reports no indexed support without current context");
+        FakeGlState.noContext = false;
+        gl3.releaseResources();
+
+        // 7. Lwjgl2HudGl: core GL30.glGetInteger(int, int) + GL40, and EXTDrawBuffers2 + ARB_draw_buffers_blend.
+        FakeGlState.reset();
+        FakeGlState.openGl40 = true;
+        initFakeGlIndexedSlots(3);
+        Lwjgl2HudGl gl2 = Lwjgl2HudGl.bindFromClasses(
+                FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class,
+                FakeLwjgl2Gl30Indexed.class, null, FakeLwjgl2Ext.class,
+                FakeGl40.class, FakeArbDrawBuffersBlend.class, FakeExtDrawBuffers2.class,
+                FakeLwjgl2Context.class, diag);
+        check(gl2 != null && gl2.supportsIndexedEnable() && gl2.supportsIndexedBlendFunc(),
+                "L2 core GL30+GL40 indexed supported");
+        gl2.blitOrCompositeQuad(9, 640, 360, VesselHudCacheBridge.GL_ONE, VesselHudCacheBridge.GL_ONE_MINUS_SRC_ALPHA);
+        check(!FakeGlState.slotBlend[0] && FakeGlState.slotBlend[1], "L2 core restored slot enables");
+        checkEq(VesselHudCacheBridge.GL_SRC_ALPHA, FakeGlState.slotSrcRgb[1], "L2 core restored slot 1 srcRgb");
+        check(FakeGlState.lwjgl2CoreGetIntIndexedCalls >= 12, "L2 core used GL30.glGetInteger(int, int)");
+
+        FakeGlState.openGl30 = false;
+        FakeGlState.openGl40 = false;
+        FakeGlState.extDrawBuffers2 = true;
+        FakeGlState.arbDrawBuffersBlend = true;
+        initFakeGlIndexedSlots(3);
+        gl2.blitOrCompositeQuad(9, 640, 360, VesselHudCacheBridge.GL_ONE, VesselHudCacheBridge.GL_ONE_MINUS_SRC_ALPHA);
+        check(!FakeGlState.slotBlend[0] && FakeGlState.slotBlend[1], "L2 EXT restored slot enables");
+        checkEq(VesselHudCacheBridge.GL_SRC_ALPHA, FakeGlState.slotSrcRgb[1], "L2 EXT restored slot 1 srcRgb");
+        check(FakeGlState.extIndexedEnableCalls >= 6, "L2 EXT used EXTDrawBuffers2 enable/query");
+        check(FakeGlState.extIndexedGetIntCalls >= 12, "L2 EXT used glGetIntegerIndexedEXT");
+        check(FakeGlState.arbBlendFuncSepiCalls >= 3, "L2 EXT used glBlendFuncSeparateiARB");
+        gl2.releaseResources();
+    }
+
     // -----------------------------------------------------------------------
     // 11. Hotbar hashing sensitivity
     // -----------------------------------------------------------------------
@@ -1318,6 +1548,53 @@ public final class VesselHudCacheBridgeTest {
         int dstRgb = VesselHudCacheBridge.GL_ZERO;
         int srcAlpha = VesselHudCacheBridge.GL_ONE;
         int dstAlpha = VesselHudCacheBridge.GL_ZERO;
+        boolean indexedEnableSupported;
+        boolean indexedBlendFuncSupported;
+        int maxDrawBuffers;
+        int maxDrawBuffersQueries;
+        boolean[] slotBlendEnabled = new boolean[0];
+        int[] slotSrcRgb = new int[0];
+        int[] slotDstRgb = new int[0];
+        int[] slotSrcAlpha = new int[0];
+        int[] slotDstAlpha = new int[0];
+        boolean[] slotTouched = new boolean[0];
+        int globalBlendEnableCalls;
+        int globalBlendDisableCalls;
+        int globalBlendFuncCalls;
+        int throwOnEnableiSlot = -1;
+        int throwOnBlendFuncSeparateiSlot = -1;
+        boolean failOnBlendRestore;
+
+        void initIndexedBlendSlots(int count) {
+            maxDrawBuffers = count;
+            slotBlendEnabled = new boolean[count];
+            slotSrcRgb = new int[count];
+            slotDstRgb = new int[count];
+            slotSrcAlpha = new int[count];
+            slotDstAlpha = new int[count];
+            slotTouched = new boolean[count];
+            for (int i = 0; i < count; i++) {
+                slotSrcRgb[i] = VesselHudCacheBridge.GL_ONE;
+                slotDstRgb[i] = VesselHudCacheBridge.GL_ZERO;
+                slotSrcAlpha[i] = VesselHudCacheBridge.GL_ONE;
+                slotDstAlpha[i] = VesselHudCacheBridge.GL_ZERO;
+            }
+        }
+
+        void setSlotBlend(int index, boolean enabled, int sr, int dr, int sa, int da) {
+            slotBlendEnabled[index] = enabled;
+            slotSrcRgb[index] = sr;
+            slotDstRgb[index] = dr;
+            slotSrcAlpha[index] = sa;
+            slotDstAlpha[index] = da;
+            if (index == 0) {
+                blendEnabled = enabled;
+                srcRgb = sr;
+                dstRgb = dr;
+                srcAlpha = sa;
+                dstAlpha = da;
+            }
+        }
         int fboStatus = VesselHudCacheBridge.GL_FRAMEBUFFER_COMPLETE;
         int lastInternalFormat;
         int clearCalls;
@@ -1438,14 +1715,17 @@ public final class VesselHudCacheBridgeTest {
                     return activeTexture;
                 case VesselHudCacheBridge.GL_TEXTURE_BINDING_2D:
                     return boundTex2DUnit0;
+                case VesselHudCacheBridge.GL_MAX_DRAW_BUFFERS:
+                    maxDrawBuffersQueries++;
+                    return maxDrawBuffers;
                 case VesselHudCacheBridge.GL_BLEND_SRC_RGB:
-                    return srcRgb;
+                    return (indexedBlendFuncSupported && slotSrcRgb.length > 0) ? slotSrcRgb[0] : srcRgb;
                 case VesselHudCacheBridge.GL_BLEND_DST_RGB:
-                    return dstRgb;
+                    return (indexedBlendFuncSupported && slotDstRgb.length > 0) ? slotDstRgb[0] : dstRgb;
                 case VesselHudCacheBridge.GL_BLEND_SRC_ALPHA:
-                    return srcAlpha;
+                    return (indexedBlendFuncSupported && slotSrcAlpha.length > 0) ? slotSrcAlpha[0] : srcAlpha;
                 case VesselHudCacheBridge.GL_BLEND_DST_ALPHA:
-                    return dstAlpha;
+                    return (indexedBlendFuncSupported && slotDstAlpha.length > 0) ? slotDstAlpha[0] : dstAlpha;
                 default:
                     return 0;
             }
@@ -1519,7 +1799,7 @@ public final class VesselHudCacheBridgeTest {
         @Override
         public boolean isEnabled(int cap) {
             if (cap == VesselHudCacheBridge.GL_BLEND) {
-                return blendEnabled;
+                return (indexedEnableSupported && slotBlendEnabled.length > 0) ? slotBlendEnabled[0] : blendEnabled;
             }
             if (cap == VesselHudCacheBridge.GL_SCISSOR_TEST) {
                 return scissorEnabled;
@@ -1530,7 +1810,12 @@ public final class VesselHudCacheBridgeTest {
         @Override
         public void enable(int cap) {
             if (cap == VesselHudCacheBridge.GL_BLEND) {
+                globalBlendEnableCalls++;
                 blendEnabled = true;
+                for (int i = 0; i < slotBlendEnabled.length; i++) {
+                    slotBlendEnabled[i] = true;
+                    slotTouched[i] = true;
+                }
             } else if (cap == VesselHudCacheBridge.GL_SCISSOR_TEST) {
                 scissorEnabled = true;
             }
@@ -1539,7 +1824,12 @@ public final class VesselHudCacheBridgeTest {
         @Override
         public void disable(int cap) {
             if (cap == VesselHudCacheBridge.GL_BLEND) {
+                globalBlendDisableCalls++;
                 blendEnabled = false;
+                for (int i = 0; i < slotBlendEnabled.length; i++) {
+                    slotBlendEnabled[i] = false;
+                    slotTouched[i] = true;
+                }
             } else if (cap == VesselHudCacheBridge.GL_SCISSOR_TEST) {
                 scissorEnabled = false;
             }
@@ -1547,10 +1837,110 @@ public final class VesselHudCacheBridgeTest {
 
         @Override
         public void blendFuncSeparate(int srcRgb, int dstRgb, int srcAlpha, int dstAlpha) {
+            globalBlendFuncCalls++;
             this.srcRgb = srcRgb;
             this.dstRgb = dstRgb;
             this.srcAlpha = srcAlpha;
             this.dstAlpha = dstAlpha;
+            for (int i = 0; i < slotSrcRgb.length; i++) {
+                slotSrcRgb[i] = srcRgb;
+                slotDstRgb[i] = dstRgb;
+                slotSrcAlpha[i] = srcAlpha;
+                slotDstAlpha[i] = dstAlpha;
+                slotTouched[i] = true;
+            }
+        }
+
+        @Override
+        public boolean supportsIndexedEnable() {
+            return indexedEnableSupported;
+        }
+
+        @Override
+        public boolean isEnabledi(int cap, int index) {
+            if (!indexedEnableSupported) {
+                return HudGl.super.isEnabledi(cap, index);
+            }
+            return cap == VesselHudCacheBridge.GL_BLEND && slotBlendEnabled[index];
+        }
+
+        @Override
+        public void enablei(int cap, int index) {
+            if (!indexedEnableSupported) {
+                HudGl.super.enablei(cap, index);
+                return;
+            }
+            if (cap == VesselHudCacheBridge.GL_BLEND) {
+                if (failOnBlendRestore && index == throwOnEnableiSlot) {
+                    throw new IllegalStateException("enablei boom " + index);
+                }
+                slotBlendEnabled[index] = true;
+                slotTouched[index] = true;
+                if (index == 0) {
+                    blendEnabled = true;
+                }
+            }
+        }
+
+        @Override
+        public void disablei(int cap, int index) {
+            if (!indexedEnableSupported) {
+                HudGl.super.disablei(cap, index);
+                return;
+            }
+            if (cap == VesselHudCacheBridge.GL_BLEND) {
+                slotBlendEnabled[index] = false;
+                slotTouched[index] = true;
+                if (index == 0) {
+                    blendEnabled = false;
+                }
+            }
+        }
+
+        @Override
+        public boolean supportsIndexedBlendFunc() {
+            return indexedBlendFuncSupported;
+        }
+
+        @Override
+        public int getIntegeri(int pname, int index) {
+            if (!indexedBlendFuncSupported) {
+                return HudGl.super.getIntegeri(pname, index);
+            }
+            switch (pname) {
+                case VesselHudCacheBridge.GL_BLEND_SRC_RGB:
+                    return slotSrcRgb[index];
+                case VesselHudCacheBridge.GL_BLEND_DST_RGB:
+                    return slotDstRgb[index];
+                case VesselHudCacheBridge.GL_BLEND_SRC_ALPHA:
+                    return slotSrcAlpha[index];
+                case VesselHudCacheBridge.GL_BLEND_DST_ALPHA:
+                    return slotDstAlpha[index];
+                default:
+                    return 0;
+            }
+        }
+
+        @Override
+        public void blendFuncSeparatei(int buf, int srcRgb, int dstRgb, int srcAlpha, int dstAlpha) {
+            if (!indexedBlendFuncSupported) {
+                HudGl.super.blendFuncSeparatei(buf, srcRgb, dstRgb, srcAlpha, dstAlpha);
+                return;
+            }
+            if (failOnBlendRestore && buf == throwOnBlendFuncSeparateiSlot) {
+                throw new IllegalStateException("blendFuncSeparatei boom " + buf);
+            }
+            slotSrcRgb[buf] = srcRgb;
+            slotDstRgb[buf] = dstRgb;
+            slotSrcAlpha[buf] = srcAlpha;
+            slotDstAlpha[buf] = dstAlpha;
+            slotTouched[buf] = true;
+            if (buf == 0) {
+                this.srcRgb = srcRgb;
+                this.dstRgb = dstRgb;
+                this.srcAlpha = srcAlpha;
+                this.dstAlpha = dstAlpha;
+            }
         }
 
         @Override
@@ -1633,10 +2023,24 @@ public final class VesselHudCacheBridgeTest {
         static boolean openGl30;
         static boolean openGl32;
         static boolean openGl33;
+        static boolean openGl40;
         static boolean arbFbo;
         static boolean extFbo;
         static boolean extFboBlit;
         static boolean arbSampler;
+        static boolean extDrawBuffers2;
+        static boolean arbDrawBuffersBlend;
+        static int maxDrawBuffers;
+        static boolean[] slotBlend;
+        static int[] slotSrcRgb;
+        static int[] slotDstRgb;
+        static int[] slotSrcAlpha;
+        static int[] slotDstAlpha;
+        static int extIndexedEnableCalls;
+        static int extIndexedGetIntCalls;
+        static int lwjgl2CoreGetIntIndexedCalls;
+        static int coreBlendFuncSepiCalls;
+        static int arbBlendFuncSepiCalls;
         static boolean noContext;
         static boolean throwOnGl30Fbo;
         static boolean throwOnSamplerQuery;
@@ -1703,10 +2107,24 @@ public final class VesselHudCacheBridgeTest {
             openGl30 = true;
             openGl32 = true;
             openGl33 = true;
+            openGl40 = false;
             arbFbo = true;
             extFbo = true;
             extFboBlit = true;
             arbSampler = true;
+            extDrawBuffers2 = false;
+            arbDrawBuffersBlend = false;
+            maxDrawBuffers = 0;
+            slotBlend = new boolean[0];
+            slotSrcRgb = new int[0];
+            slotDstRgb = new int[0];
+            slotSrcAlpha = new int[0];
+            slotDstAlpha = new int[0];
+            extIndexedEnableCalls = 0;
+            extIndexedGetIntCalls = 0;
+            lwjgl2CoreGetIntIndexedCalls = 0;
+            coreBlendFuncSepiCalls = 0;
+            arbBlendFuncSepiCalls = 0;
             noContext = false;
             throwOnGl30Fbo = false;
             throwOnSamplerQuery = false;
@@ -1794,6 +2212,8 @@ public final class VesselHudCacheBridgeTest {
                     return FakeGlState.samplerUnit0;
                 case VesselHudCacheBridge.GL_MATRIX_MODE:
                     return FakeGlState.matrixMode;
+                case VesselHudCacheBridge.GL_MAX_DRAW_BUFFERS:
+                    return FakeGlState.maxDrawBuffers;
                 case VesselHudCacheBridge.GL_BLEND_SRC_RGB:
                 case VesselHudCacheBridge.GL_BLEND_SRC:
                     return FakeGlState.srcRgb;
@@ -1894,6 +2314,9 @@ public final class VesselHudCacheBridgeTest {
             switch (cap) {
                 case VesselHudCacheBridge.GL_BLEND:
                     FakeGlState.blendEnabled = on;
+                    for (int i = 0; i < FakeGlState.slotBlend.length; i++) {
+                        FakeGlState.slotBlend[i] = on;
+                    }
                     break;
                 case VesselHudCacheBridge.GL_TEXTURE_2D:
                     FakeGlState.tex2DEnabled = on;
@@ -1945,6 +2368,12 @@ public final class VesselHudCacheBridgeTest {
             FakeGlState.dstRgb = dr;
             FakeGlState.srcAlpha = sa;
             FakeGlState.dstAlpha = da;
+            for (int i = 0; i < FakeGlState.slotSrcRgb.length; i++) {
+                FakeGlState.slotSrcRgb[i] = sr;
+                FakeGlState.slotDstRgb[i] = dr;
+                FakeGlState.slotSrcAlpha[i] = sa;
+                FakeGlState.slotDstAlpha[i] = da;
+            }
         }
 
         public static int glCreateShader(int type) {
@@ -2323,10 +2752,13 @@ public final class VesselHudCacheBridgeTest {
         public final boolean OpenGL30;
         public final boolean OpenGL32;
         public final boolean OpenGL33;
+        public final boolean OpenGL40;
         public final boolean GL_ARB_framebuffer_object;
         public final boolean GL_EXT_framebuffer_object;
         public final boolean GL_EXT_framebuffer_blit;
         public final boolean GL_ARB_sampler_objects;
+        public final boolean GL_EXT_draw_buffers2;
+        public final boolean GL_ARB_draw_buffers_blend;
 
         FakeCapabilities() {
             this.OpenGL14 = FakeGlState.openGl14;
@@ -2334,10 +2766,118 @@ public final class VesselHudCacheBridgeTest {
             this.OpenGL30 = FakeGlState.openGl30;
             this.OpenGL32 = FakeGlState.openGl32;
             this.OpenGL33 = FakeGlState.openGl33;
+            this.OpenGL40 = FakeGlState.openGl40;
             this.GL_ARB_framebuffer_object = FakeGlState.arbFbo;
             this.GL_EXT_framebuffer_object = FakeGlState.extFbo;
             this.GL_EXT_framebuffer_blit = FakeGlState.extFboBlit;
             this.GL_ARB_sampler_objects = FakeGlState.arbSampler;
+            this.GL_EXT_draw_buffers2 = FakeGlState.extDrawBuffers2;
+            this.GL_ARB_draw_buffers_blend = FakeGlState.arbDrawBuffersBlend;
+        }
+    }
+
+    public static final class FakeLwjgl3Gl30Indexed {
+        public static int glGenFramebuffers() { return FakeLwjgl3.glGenFramebuffers(); }
+        public static void glDeleteFramebuffers(int id) { FakeLwjgl3.glDeleteFramebuffers(id); }
+        public static void glBindFramebuffer(int target, int id) { FakeLwjgl3.glBindFramebuffer(target, id); }
+        public static void glFramebufferTexture2D(int t, int a, int tt, int tex, int lvl) {
+            FakeLwjgl3.glFramebufferTexture2D(t, a, tt, tex, lvl);
+        }
+        public static int glCheckFramebufferStatus(int t) { return FakeLwjgl3.glCheckFramebufferStatus(t); }
+        public static int glGenVertexArrays() { return FakeLwjgl3.glGenVertexArrays(); }
+        public static void glDeleteVertexArrays(int vao) { FakeLwjgl3.glDeleteVertexArrays(vao); }
+        public static void glBindVertexArray(int vao) { FakeLwjgl3.glBindVertexArray(vao); }
+        public static boolean glIsEnabledi(int cap, int idx) {
+            return cap == VesselHudCacheBridge.GL_BLEND && FakeGlState.slotBlend[idx];
+        }
+        public static void glEnablei(int cap, int idx) {
+            if (cap == VesselHudCacheBridge.GL_BLEND) {
+                FakeGlState.slotBlend[idx] = true;
+                if (idx == 0) { FakeGlState.blendEnabled = true; }
+            }
+        }
+        public static void glDisablei(int cap, int idx) {
+            if (cap == VesselHudCacheBridge.GL_BLEND) {
+                FakeGlState.slotBlend[idx] = false;
+                if (idx == 0) { FakeGlState.blendEnabled = false; }
+            }
+        }
+        public static int glGetIntegeri(int pname, int idx) {
+            switch (pname) {
+                case VesselHudCacheBridge.GL_BLEND_SRC_RGB: return FakeGlState.slotSrcRgb[idx];
+                case VesselHudCacheBridge.GL_BLEND_DST_RGB: return FakeGlState.slotDstRgb[idx];
+                case VesselHudCacheBridge.GL_BLEND_SRC_ALPHA: return FakeGlState.slotSrcAlpha[idx];
+                case VesselHudCacheBridge.GL_BLEND_DST_ALPHA: return FakeGlState.slotDstAlpha[idx];
+                default: return 0;
+            }
+        }
+    }
+
+    public static final class FakeLwjgl2Gl30Indexed {
+        public static int glGenFramebuffers() { return FakeLwjgl3.glGenFramebuffers(); }
+        public static void glDeleteFramebuffers(int id) { FakeLwjgl3.glDeleteFramebuffers(id); }
+        public static void glBindFramebuffer(int target, int id) { FakeLwjgl3.glBindFramebuffer(target, id); }
+        public static void glFramebufferTexture2D(int t, int a, int tt, int tex, int lvl) {
+            FakeLwjgl3.glFramebufferTexture2D(t, a, tt, tex, lvl);
+        }
+        public static int glCheckFramebufferStatus(int t) { return FakeLwjgl3.glCheckFramebufferStatus(t); }
+        public static boolean glIsEnabledi(int cap, int idx) { return FakeLwjgl3Gl30Indexed.glIsEnabledi(cap, idx); }
+        public static void glEnablei(int cap, int idx) { FakeLwjgl3Gl30Indexed.glEnablei(cap, idx); }
+        public static void glDisablei(int cap, int idx) { FakeLwjgl3Gl30Indexed.glDisablei(cap, idx); }
+        public static int glGetInteger(int pname, int idx) {
+            FakeGlState.lwjgl2CoreGetIntIndexedCalls++;
+            return FakeLwjgl3Gl30Indexed.glGetIntegeri(pname, idx);
+        }
+    }
+
+    public static final class FakeExtDrawBuffers2 {
+        public static boolean glIsEnabledIndexedEXT(int cap, int idx) {
+            FakeGlState.extIndexedEnableCalls++;
+            return FakeLwjgl3Gl30Indexed.glIsEnabledi(cap, idx);
+        }
+        public static void glEnableIndexedEXT(int cap, int idx) {
+            FakeGlState.extIndexedEnableCalls++;
+            FakeLwjgl3Gl30Indexed.glEnablei(cap, idx);
+        }
+        public static void glDisableIndexedEXT(int cap, int idx) {
+            FakeGlState.extIndexedEnableCalls++;
+            FakeLwjgl3Gl30Indexed.glDisablei(cap, idx);
+        }
+        public static int glGetIntegerIndexedEXT(int pname, int idx) {
+            FakeGlState.extIndexedGetIntCalls++;
+            return FakeLwjgl3Gl30Indexed.glGetIntegeri(pname, idx);
+        }
+    }
+
+    public static final class FakeGl40 {
+        public static void glBlendFuncSeparatei(int buf, int sr, int dr, int sa, int da) {
+            FakeGlState.coreBlendFuncSepiCalls++;
+            FakeGlState.slotSrcRgb[buf] = sr;
+            FakeGlState.slotDstRgb[buf] = dr;
+            FakeGlState.slotSrcAlpha[buf] = sa;
+            FakeGlState.slotDstAlpha[buf] = da;
+            if (buf == 0) {
+                FakeGlState.srcRgb = sr;
+                FakeGlState.dstRgb = dr;
+                FakeGlState.srcAlpha = sa;
+                FakeGlState.dstAlpha = da;
+            }
+        }
+    }
+
+    public static final class FakeArbDrawBuffersBlend {
+        public static void glBlendFuncSeparateiARB(int buf, int sr, int dr, int sa, int da) {
+            FakeGlState.arbBlendFuncSepiCalls++;
+            FakeGlState.slotSrcRgb[buf] = sr;
+            FakeGlState.slotDstRgb[buf] = dr;
+            FakeGlState.slotSrcAlpha[buf] = sa;
+            FakeGlState.slotDstAlpha[buf] = da;
+            if (buf == 0) {
+                FakeGlState.srcRgb = sr;
+                FakeGlState.dstRgb = dr;
+                FakeGlState.srcAlpha = sa;
+                FakeGlState.dstAlpha = da;
+            }
         }
     }
 

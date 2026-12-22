@@ -184,13 +184,17 @@ public final class VesselConfigBridge {
         }
     }
 
-    private static final Object LOCK = new Object();
+    // Share VesselPatchHooks.CONFIG_LOCK so snapshot reads and staged commits serialize
+    // directly with setEnabled/setFeatureMask/enableFeature/disableFeature/onShutdown while
+    // keeping cache-invalidation notifications strictly outside the lock.
+    private static final Object LOCK = VesselPatchHooks.CONFIG_LOCK;
 
     private static volatile SettingsSnapshot settings = initialSettings();
 
     private static final AtomicLong APPLIED_CONFIGS = new AtomicLong();
     private static final AtomicLong REJECTED_CONFIGS = new AtomicLong();
     private static final AtomicLong SERVER_ACCEL_DISABLE_GEN = new AtomicLong();
+    static volatile Runnable beforeCommitHookForTest;
     static volatile Runnable beforeDisableGenIncrementHookForTest;
 
     private static SettingsSnapshot initialSettings() {
@@ -384,6 +388,10 @@ public final class VesselConfigBridge {
     }
 
     private static boolean commitUpdateLocked(PendingUpdate draft) {
+        Runnable preCommitHook = beforeCommitHookForTest;
+        if (preCommitHook != null) {
+            preCommitHook.run();
+        }
         boolean notifyCache = false;
         long directVer = draft.directGateVersion;
         if (draft.gateDirty || draft.invalidateAll) {
@@ -496,6 +504,7 @@ public final class VesselConfigBridge {
             APPLIED_CONFIGS.set(0L);
             REJECTED_CONFIGS.set(0L);
             SERVER_ACCEL_DISABLE_GEN.set(0L);
+            beforeCommitHookForTest = null;
             beforeDisableGenIncrementHookForTest = null;
             VesselPatchHooks.resetForTest();
             settings = initialSettings();
