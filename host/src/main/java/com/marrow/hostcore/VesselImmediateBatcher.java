@@ -5,6 +5,7 @@ import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Pure Java 8, standalone immediate-mode vertex batcher for HUD text, GUI
@@ -25,7 +26,9 @@ import java.util.Objects;
  * buffer view with zero copy and zero heap allocation. Non-contiguous
  * interleaved buckets are gathered into a single reusable direct scratch buffer.
  *
- * <p>Not thread-safe; intended for single-threaded use on the render thread.
+ * <p>Intended for single-threaded submission on the render thread. Lifecycle state
+ * transitions, active-flush guards, and {@link #destroy()} are synchronized so concurrent
+ * or re-entrant teardown during a flush never races bucket cleanup or leaks buffers.
  */
 public final class VesselImmediateBatcher {
     /** Default initial staging arena size (64 KiB). */
@@ -58,6 +61,9 @@ public final class VesselImmediateBatcher {
     private static final int SLOT_EMPTY = -1;
     private static final int SLOT_TOMBSTONE = -2;
     private static final int NO_CHUNK = -1;
+    private static final int STATE_OPEN = 0;
+    private static final int STATE_DESTROY_PENDING = 1;
+    private static final int STATE_DESTROYED = 2;
 
     /**
      * Bit-packing helpers for 64-bit {@code RenderKey} values.
@@ -617,8 +623,12 @@ public final class VesselImmediateBatcher {
     private long currentKey;
     private boolean currentKeyOpaqueDepth;
     private boolean currentDrawEmitted;
+    private final ReentrantLock lifecycleLock = new ReentrantLock();
+    private volatile int lifecycleState;
+    private boolean opActive;
     private boolean flushing;
-    private boolean destroyed;
+    private Thread flushingThread;
+    volatile Runnable afterSinkHookForTest;
 
     private int totalPendingQuads;
     private int totalPendingBytes;
@@ -714,6 +724,7 @@ public final class VesselImmediateBatcher {
         Arrays.fill(this.slotTable, SLOT_EMPTY);
 
         this.scissorStack = new int[INITIAL_SCISSOR_CAPACITY * 4];
+        this.lifecycleState = STATE_OPEN;
     }
 
     private static int pickAutoChunkBytes(int initialArenaBytes) {
@@ -730,24 +741,34 @@ public final class VesselImmediateBatcher {
 
     /** Begins an immediate-mode draw group sharing {@code renderKey}. */
     public void begin(long renderKey) {
-        checkUsable();
-        if (inDraw) {
-            throw new IllegalStateException("Nested begin() call without matching end()");
+        lifecycleLock.lock();
+        try {
+            checkUsableLocked();
+            if (inDraw) {
+                throw new IllegalStateException("Nested begin() call without matching end()");
+            }
+            inDraw = true;
+            currentKey = renderKey;
+            currentKeyOpaqueDepth = RenderKey.isOpaqueDepthOrdered(renderKey);
+            currentDrawEmitted = false;
+        } finally {
+            lifecycleLock.unlock();
         }
-        inDraw = true;
-        currentKey = renderKey;
-        currentKeyOpaqueDepth = RenderKey.isOpaqueDepthOrdered(renderKey);
-        currentDrawEmitted = false;
     }
 
     /** Ends the active {@link #begin(long)} draw group. */
     public void end() {
-        checkUsable();
-        if (!inDraw) {
-            throw new IllegalStateException("end() called without matching begin()");
+        lifecycleLock.lock();
+        try {
+            checkUsableLocked();
+            if (!inDraw) {
+                throw new IllegalStateException("end() called without matching begin()");
+            }
+            inDraw = false;
+            currentDrawEmitted = false;
+        } finally {
+            lifecycleLock.unlock();
         }
-        inDraw = false;
-        currentDrawEmitted = false;
     }
 
     /** Emits an unbounded 4-vertex quad from {@code verts[0 .. byteLen)}. Conservatively flushes other keys. */
@@ -879,48 +900,55 @@ public final class VesselImmediateBatcher {
      * Flushes all pending batches immediately when the effective scissor state changes.
      */
     public void pushScissor(int x, int y, int w, int h) {
-        checkUsable();
-        if (w < 0 || h < 0) {
-            throw new IllegalArgumentException("Scissor dimensions must be >= 0, got " + w + "x" + h);
+        beginOperationLocked();
+        try {
+            if (w < 0 || h < 0) {
+                throw new IllegalArgumentException("Scissor dimensions must be >= 0, got " + w + "x" + h);
+            }
+            int ex = x;
+            int ey = y;
+            int ew = w;
+            int eh = h;
+            boolean changed;
+            if (scissorDepth == 0) {
+                changed = true;
+            } else {
+                int base = (scissorDepth - 1) * 4;
+                int px = scissorStack[base];
+                int py = scissorStack[base + 1];
+                int pw = scissorStack[base + 2];
+                int ph = scissorStack[base + 3];
+                long x0 = Math.max((long) px, (long) x);
+                long y0 = Math.max((long) py, (long) y);
+                long x1 = Math.min((long) px + (long) pw, (long) x + (long) w);
+                long y1 = Math.min((long) py + (long) ph, (long) y + (long) h);
+                ex = (int) x0;
+                ey = (int) y0;
+                ew = x1 > x0 ? (int) (x1 - x0) : 0;
+                eh = y1 > y0 ? (int) (y1 - y0) : 0;
+                changed = ex != px || ey != py || ew != pw || eh != ph;
+            }
+            if (changed && activeCount > 0) {
+                flushAllInternal();
+                scissorFlushes++;
+                if (lifecycleState != STATE_OPEN) {
+                    throw destroyedException();
+                }
+            }
+            int needed = (scissorDepth + 1) * 4;
+            if (needed > scissorStack.length) {
+                scissorStack = Arrays.copyOf(scissorStack, scissorStack.length << 1);
+            }
+            int top = scissorDepth * 4;
+            scissorStack[top] = ex;
+            scissorStack[top + 1] = ey;
+            scissorStack[top + 2] = ew;
+            scissorStack[top + 3] = eh;
+            scissorDepth++;
+            currentScissorHash = computeScissorHash(ex, ey, ew, eh);
+        } finally {
+            finishOperationLocked();
         }
-        int ex = x;
-        int ey = y;
-        int ew = w;
-        int eh = h;
-        boolean changed;
-        if (scissorDepth == 0) {
-            changed = true;
-        } else {
-            int base = (scissorDepth - 1) * 4;
-            int px = scissorStack[base];
-            int py = scissorStack[base + 1];
-            int pw = scissorStack[base + 2];
-            int ph = scissorStack[base + 3];
-            long x0 = Math.max((long) px, (long) x);
-            long y0 = Math.max((long) py, (long) y);
-            long x1 = Math.min((long) px + (long) pw, (long) x + (long) w);
-            long y1 = Math.min((long) py + (long) ph, (long) y + (long) h);
-            ex = (int) x0;
-            ey = (int) y0;
-            ew = x1 > x0 ? (int) (x1 - x0) : 0;
-            eh = y1 > y0 ? (int) (y1 - y0) : 0;
-            changed = ex != px || ey != py || ew != pw || eh != ph;
-        }
-        if (changed && activeCount > 0) {
-            flushAllInternal();
-            scissorFlushes++;
-        }
-        int needed = (scissorDepth + 1) * 4;
-        if (needed > scissorStack.length) {
-            scissorStack = Arrays.copyOf(scissorStack, scissorStack.length << 1);
-        }
-        int top = scissorDepth * 4;
-        scissorStack[top] = ex;
-        scissorStack[top + 1] = ey;
-        scissorStack[top + 2] = ew;
-        scissorStack[top + 3] = eh;
-        scissorDepth++;
-        currentScissorHash = computeScissorHash(ex, ey, ew, eh);
     }
 
     /**
@@ -928,69 +956,100 @@ public final class VesselImmediateBatcher {
      * effective scissor state changes.
      */
     public void popScissor() {
-        checkUsable();
-        if (scissorDepth == 0) {
-            throw new IllegalStateException("popScissor() called with empty scissor stack");
-        }
-        boolean changed;
-        if (scissorDepth == 1) {
-            changed = true;
-        } else {
-            int curBase = (scissorDepth - 1) * 4;
-            int prevBase = (scissorDepth - 2) * 4;
-            changed = scissorStack[curBase] != scissorStack[prevBase]
-                || scissorStack[curBase + 1] != scissorStack[prevBase + 1]
-                || scissorStack[curBase + 2] != scissorStack[prevBase + 2]
-                || scissorStack[curBase + 3] != scissorStack[prevBase + 3];
-        }
-        if (changed && activeCount > 0) {
-            flushAllInternal();
-            scissorFlushes++;
-        }
-        scissorDepth--;
-        if (scissorDepth == 0) {
-            currentScissorHash = 0;
-        } else {
-            int base = (scissorDepth - 1) * 4;
-            currentScissorHash = computeScissorHash(
-                scissorStack[base], scissorStack[base + 1], scissorStack[base + 2], scissorStack[base + 3]
-            );
+        beginOperationLocked();
+        try {
+            if (scissorDepth == 0) {
+                throw new IllegalStateException("popScissor() called with empty scissor stack");
+            }
+            boolean changed;
+            if (scissorDepth == 1) {
+                changed = true;
+            } else {
+                int curBase = (scissorDepth - 1) * 4;
+                int prevBase = (scissorDepth - 2) * 4;
+                changed = scissorStack[curBase] != scissorStack[prevBase]
+                    || scissorStack[curBase + 1] != scissorStack[prevBase + 1]
+                    || scissorStack[curBase + 2] != scissorStack[prevBase + 2]
+                    || scissorStack[curBase + 3] != scissorStack[prevBase + 3];
+            }
+            if (changed && activeCount > 0) {
+                flushAllInternal();
+                scissorFlushes++;
+                if (lifecycleState != STATE_OPEN) {
+                    throw destroyedException();
+                }
+            }
+            scissorDepth--;
+            if (scissorDepth == 0) {
+                currentScissorHash = 0;
+            } else {
+                int base = (scissorDepth - 1) * 4;
+                currentScissorHash = computeScissorHash(
+                    scissorStack[base], scissorStack[base + 1], scissorStack[base + 2], scissorStack[base + 3]
+                );
+            }
+        } finally {
+            finishOperationLocked();
         }
     }
 
     /** Returns the current scissor stack depth. */
     public int scissorDepth() {
-        return scissorDepth;
+        lifecycleLock.lock();
+        try {
+            return scissorDepth;
+        } finally {
+            lifecycleLock.unlock();
+        }
     }
 
     /** Returns {@code true} when at least one scissor rectangle is active. */
     public boolean hasScissor() {
-        return scissorDepth > 0;
+        lifecycleLock.lock();
+        try {
+            return scissorDepth > 0;
+        } finally {
+            lifecycleLock.unlock();
+        }
     }
 
     /** Returns the 16-bit hash of the active effective scissor rectangle, or {@code 0} when none is active. */
     public int currentScissorHash() {
-        return currentScissorHash;
+        lifecycleLock.lock();
+        try {
+            return currentScissorHash;
+        } finally {
+            lifecycleLock.unlock();
+        }
     }
 
     /** Returns the active scissor X coordinate, or {@code 0} when no scissor is active. */
     public int scissorX() {
-        return scissorDepth == 0 ? 0 : scissorStack[(scissorDepth - 1) * 4];
+        return scissorComponent(0);
     }
 
     /** Returns the active scissor Y coordinate, or {@code 0} when no scissor is active. */
     public int scissorY() {
-        return scissorDepth == 0 ? 0 : scissorStack[(scissorDepth - 1) * 4 + 1];
+        return scissorComponent(1);
     }
 
     /** Returns the active scissor width, or {@code 0} when no scissor is active. */
     public int scissorWidth() {
-        return scissorDepth == 0 ? 0 : scissorStack[(scissorDepth - 1) * 4 + 2];
+        return scissorComponent(2);
     }
 
     /** Returns the active scissor height, or {@code 0} when no scissor is active. */
     public int scissorHeight() {
-        return scissorDepth == 0 ? 0 : scissorStack[(scissorDepth - 1) * 4 + 3];
+        return scissorComponent(3);
+    }
+
+    private int scissorComponent(int offset) {
+        lifecycleLock.lock();
+        try {
+            return scissorDepth == 0 ? 0 : scissorStack[(scissorDepth - 1) * 4 + offset];
+        } finally {
+            lifecycleLock.unlock();
+        }
     }
 
     /**
@@ -999,8 +1058,12 @@ public final class VesselImmediateBatcher {
      * @return number of batches flushed.
      */
     public int flushAll() {
-        checkUsable();
-        return flushAllInternal();
+        beginOperationLocked();
+        try {
+            return flushAllInternal();
+        } finally {
+            finishOperationLocked();
+        }
     }
 
     /**
@@ -1010,33 +1073,57 @@ public final class VesselImmediateBatcher {
      * @return {@code true} if a batch was flushed.
      */
     public boolean flushForKey(long renderKey) {
-        checkUsable();
-        int bucketIdx = findBucketIndex(renderKey);
-        if (bucketIdx < 0) {
-            return false;
+        beginOperationLocked();
+        try {
+            int bucketIdx = findBucketIndex(renderKey);
+            if (bucketIdx < 0) {
+                return false;
+            }
+            flushBucket(bucketIdx);
+            return true;
+        } finally {
+            finishOperationLocked();
         }
-        flushBucket(bucketIdx);
-        return true;
     }
 
     /** Returns the number of currently pending distinct {@link RenderKey} batches. */
     public int pendingDrawCount() {
-        return destroyed ? 0 : activeCount;
+        lifecycleLock.lock();
+        try {
+            return lifecycleState == STATE_DESTROYED ? 0 : activeCount;
+        } finally {
+            lifecycleLock.unlock();
+        }
     }
 
     /** Returns the number of currently pending quads across all batches. */
     public int pendingQuadCount() {
-        return destroyed ? 0 : totalPendingQuads;
+        lifecycleLock.lock();
+        try {
+            return lifecycleState == STATE_DESTROYED ? 0 : totalPendingQuads;
+        } finally {
+            lifecycleLock.unlock();
+        }
     }
 
     /** Returns the total number of currently pending vertex bytes across all batches. */
     public int pendingByteCount() {
-        return destroyed ? 0 : totalPendingBytes;
+        lifecycleLock.lock();
+        try {
+            return lifecycleState == STATE_DESTROYED ? 0 : totalPendingBytes;
+        } finally {
+            lifecycleLock.unlock();
+        }
     }
 
     /** Returns the current allocated direct arena capacity in bytes, or {@code 0} after {@link #destroy()}. */
     public int arenaCapacityBytes() {
-        return arena == null ? 0 : arena.capacity();
+        lifecycleLock.lock();
+        try {
+            return arena == null ? 0 : arena.capacity();
+        } finally {
+            lifecycleLock.unlock();
+        }
     }
 
     /** Returns the configured maximum direct arena cap in bytes (aligned to {@link #chunkBytes()}). */
@@ -1054,9 +1141,13 @@ public final class VesselImmediateBatcher {
         return byteOrder;
     }
 
-    /** Returns {@code true} after {@link #destroy()} has been called. */
+    /**
+     * Returns {@code true} once {@link #destroy()} has released the batcher's backing buffers
+     * and bucket arrays. Returns {@code false} while a deferred {@link #destroy()} waits for
+     * an active flush operation to finish.
+     */
     public boolean isDestroyed() {
-        return destroyed;
+        return lifecycleState == STATE_DESTROYED;
     }
 
     /**
@@ -1065,30 +1156,44 @@ public final class VesselImmediateBatcher {
      * buffers and bucket pools for zero-allocation reuse on subsequent frames.
      */
     public void reset() {
-        checkUsable();
-        for (int i = 0; i < activeCount; i++) {
-            int idx = activeList[i];
-            buckets[idx].deactivate();
-            freeBuckets[freeBucketTop++] = idx;
+        lifecycleLock.lock();
+        try {
+            checkUsableLocked();
+            for (int i = 0; i < activeCount; i++) {
+                int idx = activeList[i];
+                buckets[idx].deactivate();
+                freeBuckets[freeBucketTop++] = idx;
+            }
+            activeCount = 0;
+            Arrays.fill(slotTable, SLOT_EMPTY);
+            mapUsed = 0;
+            mapTombstones = 0;
+            nextFreshChunk = 0;
+            freeTop = 0;
+            scissorDepth = 0;
+            currentScissorHash = 0;
+            inDraw = false;
+            currentDrawEmitted = false;
+            totalPendingQuads = 0;
+            totalPendingBytes = 0;
+            resetStatsLocked();
+            maxArenaBytes = (long) arena.capacity();
+        } finally {
+            lifecycleLock.unlock();
         }
-        activeCount = 0;
-        Arrays.fill(slotTable, SLOT_EMPTY);
-        mapUsed = 0;
-        mapTombstones = 0;
-        nextFreshChunk = 0;
-        freeTop = 0;
-        scissorDepth = 0;
-        currentScissorHash = 0;
-        inDraw = false;
-        currentDrawEmitted = false;
-        totalPendingQuads = 0;
-        totalPendingBytes = 0;
-        resetStats();
-        maxArenaBytes = (long) arena.capacity();
     }
 
     /** Resets cumulative statistics without discarding pending staged batches. */
     public void resetStats() {
+        lifecycleLock.lock();
+        try {
+            resetStatsLocked();
+        } finally {
+            lifecycleLock.unlock();
+        }
+    }
+
+    private void resetStatsLocked() {
         submittedQuads = 0L;
         submittedDraws = 0L;
         flushedDraws = 0L;
@@ -1100,16 +1205,38 @@ public final class VesselImmediateBatcher {
 
     /**
      * Releases all references to direct vertex buffers, scratch buffers, and bucket arrays.
-     * Idempotent. Any subsequent mutating call throws {@link IllegalStateException}.
+     * Idempotent once destroyed. Any subsequent mutating call throws {@link IllegalStateException}.
+     *
+     * <p>If called concurrently or re-entrantly while a flush or mutating operation is active,
+     * marks destruction pending so new mutating calls are rejected immediately and remaining
+     * queued batches are not dispatched, then throws {@link IllegalStateException} without
+     * blocking. The active outer operation releases all pooled buckets and buffers automatically
+     * when it exits, even if {@code destroy()} is never called again.
      */
     public void destroy() {
-        if (flushing) {
-            throw new IllegalStateException("Cannot destroy VesselImmediateBatcher during flush");
+        lifecycleLock.lock();
+        try {
+            if (lifecycleState == STATE_DESTROYED) {
+                return;
+            }
+            if (opActive) {
+                lifecycleState = STATE_DESTROY_PENDING;
+                throw new IllegalStateException(
+                    flushing
+                        ? "Cannot destroy VesselImmediateBatcher during flush"
+                        : "Cannot destroy VesselImmediateBatcher while an operation is active"
+                );
+            }
+            completeDestroyLocked();
+        } finally {
+            lifecycleLock.unlock();
         }
-        if (destroyed) {
+    }
+
+    private void completeDestroyLocked() {
+        if (lifecycleState == STATE_DESTROYED) {
             return;
         }
-        destroyed = true;
         if (buckets != null) {
             for (int i = 0; i < buckets.length; i++) {
                 if (buckets[i] != null) {
@@ -1137,26 +1264,34 @@ public final class VesselImmediateBatcher {
         freeTop = 0;
         freeBucketTop = 0;
         activeCount = 0;
+        mapUsed = 0;
+        mapTombstones = 0;
         scissorDepth = 0;
         currentScissorHash = 0;
         inDraw = false;
         currentDrawEmitted = false;
         totalPendingQuads = 0;
         totalPendingBytes = 0;
+        lifecycleState = STATE_DESTROYED;
     }
 
     /** Returns an immutable snapshot of current batcher statistics. */
     public BatchStats stats() {
-        return new BatchStats(
-            submittedQuads,
-            submittedDraws,
-            flushedDraws,
-            bytesStaged,
-            maxArenaBytes,
-            overlapFlushes,
-            scissorFlushes,
-            capacityFlushes
-        );
+        lifecycleLock.lock();
+        try {
+            return new BatchStats(
+                submittedQuads,
+                submittedDraws,
+                flushedDraws,
+                bytesStaged,
+                maxArenaBytes,
+                overlapFlushes,
+                scissorFlushes,
+                capacityFlushes
+            );
+        } finally {
+            lifecycleLock.unlock();
+        }
     }
 
     private void emitQuadBytesInternal(
@@ -1173,29 +1308,33 @@ public final class VesselImmediateBatcher {
         float maxZ
     ) {
         Objects.requireNonNull(verts, "verts");
-        checkUsable();
-        if (!inDraw) {
-            throw new IllegalStateException("emitQuad() called outside begin()/end()");
+        beginOperationLocked();
+        try {
+            if (!inDraw) {
+                throw new IllegalStateException("emitQuad() called outside begin()/end()");
+            }
+            if (vertexCount < 0) {
+                throw new IllegalArgumentException("vertexCount must be >= 0, got " + vertexCount);
+            }
+            if (off < 0 || byteLen < 0 || off > verts.length - byteLen) {
+                throw new IndexOutOfBoundsException(
+                    "off=" + off + ", byteLen=" + byteLen + ", arrayLen=" + verts.length
+                );
+            }
+            if (byteLen == 0) {
+                return;
+            }
+            if (byteLen > maxArenaCap) {
+                throw new IllegalArgumentException(
+                    "quad byteLen (" + byteLen + ") exceeds maxArenaBytes (" + maxArenaCap + ")"
+                );
+            }
+            Bucket target = prepareBucketForQuad(byteLen, unbounded, minX, minY, minZ, maxX, maxY, maxZ);
+            writeBytes(target, verts, off, byteLen);
+            recordQuad(target, byteLen, vertexCount, unbounded, minX, minY, minZ, maxX, maxY, maxZ);
+        } finally {
+            finishOperationLocked();
         }
-        if (vertexCount < 0) {
-            throw new IllegalArgumentException("vertexCount must be >= 0, got " + vertexCount);
-        }
-        if (off < 0 || byteLen < 0 || off > verts.length - byteLen) {
-            throw new IndexOutOfBoundsException(
-                "off=" + off + ", byteLen=" + byteLen + ", arrayLen=" + verts.length
-            );
-        }
-        if (byteLen == 0) {
-            return;
-        }
-        if (byteLen > maxArenaCap) {
-            throw new IllegalArgumentException(
-                "quad byteLen (" + byteLen + ") exceeds maxArenaBytes (" + maxArenaCap + ")"
-            );
-        }
-        Bucket target = prepareBucketForQuad(byteLen, unbounded, minX, minY, minZ, maxX, maxY, maxZ);
-        writeBytes(target, verts, off, byteLen);
-        recordQuad(target, byteLen, vertexCount, unbounded, minX, minY, minZ, maxX, maxY, maxZ);
     }
 
     private void emitQuadFloatsInternal(
@@ -1212,35 +1351,39 @@ public final class VesselImmediateBatcher {
         float maxZ
     ) {
         Objects.requireNonNull(verts, "verts");
-        checkUsable();
-        if (!inDraw) {
-            throw new IllegalStateException("emitQuad() called outside begin()/end()");
+        beginOperationLocked();
+        try {
+            if (!inDraw) {
+                throw new IllegalStateException("emitQuad() called outside begin()/end()");
+            }
+            if (vertexCount < 0) {
+                throw new IllegalArgumentException("vertexCount must be >= 0, got " + vertexCount);
+            }
+            if (byteLen < 0 || (byteLen & 3) != 0) {
+                throw new IllegalArgumentException(
+                    "byteLen for float[] must be a non-negative multiple of 4, got " + byteLen
+                );
+            }
+            int floatCount = byteLen >>> 2;
+            if (floatOff < 0 || floatCount > verts.length - floatOff) {
+                throw new IndexOutOfBoundsException(
+                    "floatOff=" + floatOff + ", floatCount=" + floatCount + ", arrayLen=" + verts.length
+                );
+            }
+            if (byteLen == 0) {
+                return;
+            }
+            if (byteLen > maxArenaCap) {
+                throw new IllegalArgumentException(
+                    "quad byteLen (" + byteLen + ") exceeds maxArenaBytes (" + maxArenaCap + ")"
+                );
+            }
+            Bucket target = prepareBucketForQuad(byteLen, unbounded, minX, minY, minZ, maxX, maxY, maxZ);
+            writeFloats(target, verts, floatOff, floatCount);
+            recordQuad(target, byteLen, vertexCount, unbounded, minX, minY, minZ, maxX, maxY, maxZ);
+        } finally {
+            finishOperationLocked();
         }
-        if (vertexCount < 0) {
-            throw new IllegalArgumentException("vertexCount must be >= 0, got " + vertexCount);
-        }
-        if (byteLen < 0 || (byteLen & 3) != 0) {
-            throw new IllegalArgumentException(
-                "byteLen for float[] must be a non-negative multiple of 4, got " + byteLen
-            );
-        }
-        int floatCount = byteLen >>> 2;
-        if (floatOff < 0 || floatCount > verts.length - floatOff) {
-            throw new IndexOutOfBoundsException(
-                "floatOff=" + floatOff + ", floatCount=" + floatCount + ", arrayLen=" + verts.length
-            );
-        }
-        if (byteLen == 0) {
-            return;
-        }
-        if (byteLen > maxArenaCap) {
-            throw new IllegalArgumentException(
-                "quad byteLen (" + byteLen + ") exceeds maxArenaBytes (" + maxArenaCap + ")"
-            );
-        }
-        Bucket target = prepareBucketForQuad(byteLen, unbounded, minX, minY, minZ, maxX, maxY, maxZ);
-        writeFloats(target, verts, floatOff, floatCount);
-        recordQuad(target, byteLen, vertexCount, unbounded, minX, minY, minZ, maxX, maxY, maxZ);
     }
 
     private Bucket prepareBucketForQuad(
@@ -1309,6 +1452,10 @@ public final class VesselImmediateBatcher {
                 }
                 for (int i = 0; i < flushCount; i++) {
                     flushBucket(flushOrderScratch[i]);
+                    if (lifecycleState != STATE_OPEN) {
+                        overlapFlushes++;
+                        throw destroyedException();
+                    }
                 }
                 overlapFlushes++;
             }
@@ -1330,6 +1477,10 @@ public final class VesselImmediateBatcher {
                 }
                 flushBucket(activeList[0]);
                 didCapacityFlush = true;
+                if (lifecycleState != STATE_OPEN) {
+                    capacityFlushes++;
+                    throw destroyedException();
+                }
                 targetIdx = findBucketIndex(currentKey);
                 neededChunks = computeNeededChunks(targetIdx, byteLen);
             }
@@ -1403,10 +1554,15 @@ public final class VesselImmediateBatcher {
             return 0;
         }
         System.arraycopy(activeList, 0, flushOrderScratch, 0, count);
+        int flushed = 0;
         for (int i = 0; i < count; i++) {
+            if (lifecycleState != STATE_OPEN) {
+                break;
+            }
             flushBucket(flushOrderScratch[i]);
+            flushed++;
         }
-        return count;
+        return flushed;
     }
 
     private void flushBucket(int bucketIdx) {
@@ -1445,13 +1601,24 @@ public final class VesselImmediateBatcher {
         long key = b.renderKey;
         int vCount = b.vertexCount;
         int qCount = b.quadCount;
+        flushedDraws++;
         flushing = true;
+        flushingThread = Thread.currentThread();
+        lifecycleLock.unlock();
         try {
-            flushedDraws++;
             sink.flush(key, view, vCount, qCount);
         } finally {
-            flushing = false;
-            releaseBucket(bucketIdx);
+            try {
+                Runnable afterSink = this.afterSinkHookForTest;
+                if (afterSink != null) {
+                    afterSink.run();
+                }
+            } finally {
+                lifecycleLock.lock();
+                flushing = false;
+                flushingThread = null;
+                releaseBucket(bucketIdx);
+            }
         }
     }
 
@@ -1743,12 +1910,76 @@ public final class VesselImmediateBatcher {
         return masked == 0 ? 1 : masked;
     }
 
-    private void checkUsable() {
-        if (destroyed) {
-            throw new IllegalStateException("VesselImmediateBatcher has been destroyed");
+    private void beginOperationLocked() {
+        lifecycleLock.lock();
+        boolean entered = false;
+        try {
+            checkUsableLocked();
+            opActive = true;
+            entered = true;
+        } finally {
+            if (!entered) {
+                lifecycleLock.unlock();
+            }
         }
-        if (flushing) {
-            throw new IllegalStateException("Re-entrant call during BatchFlushSink.flush");
+    }
+
+    private void finishOperationLocked() {
+        if (!lifecycleLock.isHeldByCurrentThread()) {
+            return;
+        }
+        try {
+            opActive = false;
+            if (lifecycleState == STATE_DESTROY_PENDING) {
+                completeDestroyLocked();
+            }
+        } finally {
+            lifecycleLock.unlock();
+        }
+    }
+
+    private void checkUsableLocked() {
+        if (lifecycleState != STATE_OPEN) {
+            throw destroyedException();
+        }
+        if (opActive) {
+            if (flushing) {
+                if (flushingThread == Thread.currentThread()) {
+                    throw new IllegalStateException("Re-entrant call during BatchFlushSink.flush");
+                }
+                throw new IllegalStateException("Concurrent call during BatchFlushSink.flush");
+            }
+            throw new IllegalStateException("Concurrent call on VesselImmediateBatcher");
+        }
+    }
+
+    private static IllegalStateException destroyedException() {
+        return new IllegalStateException("VesselImmediateBatcher has been destroyed");
+    }
+
+    boolean isDestroyPendingForTest() {
+        return lifecycleState == STATE_DESTROY_PENDING;
+    }
+
+    boolean hasBackingStorageForTest() {
+        lifecycleLock.lock();
+        try {
+            return buckets != null
+                || arena != null
+                || arenaReadView != null
+                || arenaFlushView != null
+                || flushScratch != null
+                || scratchFlushView != null
+                || chunkNext != null
+                || freeChunks != null
+                || freeBuckets != null
+                || activeList != null
+                || flushOrderScratch != null
+                || keyTable != null
+                || slotTable != null
+                || scissorStack != null;
+        } finally {
+            lifecycleLock.unlock();
         }
     }
 }
