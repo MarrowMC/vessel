@@ -8,7 +8,7 @@ Mod {
     side: .Both
     mc: ["1.7.10", "1.21.1", "26.1.2"]
     caps: [.Gen]
-    hooks: [.Init, .Shutdown, .ServerTick, .ConfigReload]
+    hooks: [.Init, .Shutdown, .ServerTick, .ChunkGen, .ConfigReload]
     deps: []
     license: "MIT"
     authors: ["ishland", "Marrow Contributors"]
