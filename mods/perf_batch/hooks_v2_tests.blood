@@ -331,6 +331,8 @@ test "perf_batch_hooks_v2_profile_off_dormant_bisect_and_reload_flush" {
 
         marrow.Save.cfg_set("vessel.enabled", "true")
         assert on_init()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_generation() == 0u64
         assert !live_enabled()
         marrow.Save.cfg_set("vessel.immediate_batch", "true")
         assert on_config_reload()
@@ -389,4 +391,117 @@ test "perf_batch_hooks_v2_alias_key_and_precedence" {
         assert live_enabled()
         assert on_shutdown()
     }
+}
+
+@derive(Copy)
+priv struct PbMockVtableState {
+    pub cfg_calls: u32
+    pub other_calls: u32
+}
+
+priv layer PbDisabledVtableInvoker(
+    st: std.sync.Shared<std.sync.Mutex<PbMockVtableState>>,
+): marrow.VtableInvoker {
+    fn call(_ctx: marrow.VtableCallCtx, _svc_id: u32, op: u32, _in_bytes: [u8], mut out: [u8]) -> i32 {
+        if op == marrow.OP_CORE_CFG_GET_STR {
+            std.sync.Shared.with_mutex<PbMockVtableState, ()>(st, |mut s: PbMockVtableState| {
+                s.cfg_calls += 1u32
+            })
+            let resp: Vec<u8> = marrow.encode_opt_str_resp(.Some("false"))
+            let i: u64 = 0u64
+            while i < resp.len() {
+                out[i] = resp[i]
+                i += 1u64
+            }
+            return resp.len().to_i32()
+        }
+        std.sync.Shared.with_mutex<PbMockVtableState, ()>(st, |mut s: PbMockVtableState| {
+            s.other_calls += 1u32
+        })
+        0i32
+    }
+}
+
+test "perf_batch_hooks_v2_vanilla_parity_cold_and_holder_gate" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.config.insert("vessel.enabled", "true")
+        s.config.insert("vessel.profile", "vanilla_parity")
+        s.config.insert("vessel.perf_batch", "false")
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert !on_config_reload()
+        assert on_resize() == 0u64
+        assert on_frame_begin() == 0u32
+        assert on_hud_2d() == 0u64
+        assert on_frame_end() == 0u64
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // Explicit per-mod disable under default profile stays cold.
+        marrow.Save.cfg_set("vessel.profile", "")
+        marrow.Save.cfg_set("vessel.perf_batch", "")
+        marrow.Save.cfg_set("perf_batch.enabled", "false")
+        assert on_init()
+        assert !on_config_reload()
+        assert on_frame_begin() == 0u32
+        assert on_hud_2d() == 0u64
+        assert on_frame_end() == 0u64
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+    let logs0: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs0 == 0u64
+
+    let h: PerfBatchV2Holder = PerfBatchV2Holder.new()
+    defer h.release()
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("perf_batch.enabled", "")
+        assert h.on_frame_begin() == 0u32
+        assert h.on_hud_2d() == 1u64
+        assert h.on_frame_end() >= 1u64
+        let before: PerfBatchV2Snapshot = h.snapshot()
+
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        assert h.on_frame_begin() == 0u32
+        assert h.on_hud_2d() == 0u64
+        assert h.on_frame_end() == 0u64
+        assert h.snapshot() == before
+
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set("vessel.profile", "vanilla_parity")
+        assert h.on_frame_begin() == 0u32
+        assert h.on_hud_2d() == 0u64
+        assert h.on_frame_end() == 0u64
+        assert h.snapshot() == before
+    }
+
+    let before_vt: PerfBatchV2Snapshot = h.snapshot()
+    let mst: std.sync.Shared<std.sync.Mutex<PbMockVtableState>> =
+        std.sync.Shared.new_mutex<PbMockVtableState>(PbMockVtableState { cfg_calls: 0u32, other_calls: 0u32 })
+    defer std.sync.Shared.release_mutex<PbMockVtableState>(move mst)
+    let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+        vtable_addr: 0x1000u64,
+        host_ctx: 0x2000u64,
+        mod_slot: 0u32,
+        granted_caps: std.u64.MAX,
+    }
+    provide { marrow.VtableInvoker = PbDisabledVtableInvoker(mst) } {
+        provide { marrow.Core = marrow.BmodCoreLayer(ctx), marrow.UiV2 = marrow.BmodUiLayer(ctx) } {
+            assert h.on_frame_begin() == 0u32
+            assert h.on_hud_2d() == 0u64
+            assert h.on_frame_end() == 0u64
+        }
+    }
+    assert h.snapshot() == before_vt
+    let (cfg_c, other_c): (u32, u32) =
+        std.sync.Shared.with_mutex<PbMockVtableState, (u32, u32)>(mst, |mut s: PbMockVtableState| -> (u32, u32) {
+            (s.cfg_calls, s.other_calls)
+        })
+    assert cfg_c == 3u32
+    assert other_c == 0u32
 }

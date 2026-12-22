@@ -168,6 +168,9 @@ pub fn PerfSimV2Holder.snapshot(h: PerfSimV2Holder) -> PerfSimV2Snapshot {
 
 /// Runs the stateful `.ServerTick` hook against `h` using `marrow.Core`.
 pub fn PerfSimV2Holder.on_server_tick(h: PerfSimV2Holder) -> u64 needs { marrow.Core } {
+    if !psk_is_enabled() {
+        return 0u64
+    }
     let tick: u64 = marrow.Core.tick()
     let (dim, cx, cz): (i32, i32, i32) = psk_resolve_anchor()
     std.sync.Shared.with_mutex(h.inner) { mut st =>
@@ -253,11 +256,16 @@ priv fn psk_is_profile_off() -> bool needs { marrow.Core } {
     psk_eq_ascii_lower(trimmed, "off") || psk_eq_ascii_lower(trimmed, "vanilla_parity")
 }
 
-priv fn psk_is_master_enabled() -> bool needs { marrow.Core } {
-    match psk_cfg_opt_bool("vessel.enabled") {
-        .Some(v) => v,
-        .None => !psk_is_profile_off(),
+priv fn psk_is_enabled() -> bool needs { marrow.Core } {
+    let master_opt: Option<bool> = psk_cfg_opt_bool("vessel.enabled")
+    if master_opt is .Some(false) {
+        return false
     }
+    let profile_off: bool = psk_is_profile_off()
+    if master_opt is .None && profile_off {
+        return false
+    }
+    psk_cfg_bool("perf_sim.enabled", !profile_off)
 }
 
 priv fn psk_fresh_box(gen: u64) -> PerfSimLiveBox {
@@ -301,12 +309,15 @@ priv fn psk_acquire_live_box(load_cfg: bool) -> PerfSimLiveClaim needs { marrow.
         .Busy => return .Busy,
         .Missing => {},
     }
-    if !psk_is_master_enabled() {
+    if !psk_is_enabled() {
         return .Missing
     }
     let initial: PerfSimLiveBox = psk_fresh_box(1u64)
     if load_cfg {
         initial.enabled = psk_apply_cfg(mut initial.state)
+        if !initial.enabled {
+            return .Missing
+        }
     }
     let new_h: u64 = match std.hot.try_box_new_shared<PerfSimLiveBox>(move initial) {
         .Ok(val) => val,
@@ -382,14 +393,7 @@ pub fn live_enabled() -> bool needs { marrow.Core } {
 }
 
 priv fn psk_apply_cfg(mut st: PerfSimV2State) -> bool needs { marrow.Core } {
-    let master_opt: Option<bool> = psk_cfg_opt_bool("vessel.enabled")
-    let profile_off: bool = psk_is_profile_off()
-    let master_on: bool = match master_opt {
-        .Some(v) => v,
-        .None => !profile_off,
-    }
-    let mod_on: bool = psk_cfg_bool("perf_sim.enabled", !profile_off)
-    let enabled: bool = master_on && mod_on
+    let enabled: bool = psk_is_enabled()
     let throttle_on: bool = psk_cfg_bool("perf_sim.throttle_enabled", true)
     let cfg: ChunkTickThrottleConfig = ChunkTickThrottleConfig.default()
     cfg.enabled = enabled && throttle_on
@@ -399,7 +403,7 @@ priv fn psk_apply_cfg(mut st: PerfSimV2State) -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument init entrypoint anchoring resident `PerfSimV2State` in `std.hot`.
 pub fn on_init() -> bool needs { marrow.Core } {
-    if !psk_is_master_enabled() {
+    if !psk_is_enabled() {
         return match psk_try_claim_existing() {
             .Ready { handle, persisted, fresh: _, slot } => {
                 let box_val: PerfSimLiveBox = move slot
@@ -424,8 +428,11 @@ pub fn on_init() -> bool needs { marrow.Core } {
             }
             box_val.state = PerfSimV2State.new()
             box_val.enabled = psk_apply_cfg(mut box_val.state)
+            let log_init: bool = box_val.enabled
             psk_release_live_box(handle, persisted, move box_val)
-            marrow.Core.log(marrow.LogLevel.Info, "perf_sim: initialized resident state")
+            if log_init {
+                marrow.Core.log(marrow.LogLevel.Info, "perf_sim: initialized resident state")
+            }
             true
         }
         .Busy => false,
@@ -449,7 +456,7 @@ pub fn on_shutdown() -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument config-reload entrypoint updating resident `PerfSimV2State` toggles.
 pub fn on_config_reload() -> bool needs { marrow.Core } {
-    if !psk_is_master_enabled() {
+    if !psk_is_enabled() {
         return match psk_try_claim_existing() {
             .Ready { handle, persisted, fresh: _, slot } => {
                 let box_val: PerfSimLiveBox = move slot

@@ -299,6 +299,9 @@ pub fn BadOptV2Holder.snapshot(h: BadOptV2Holder) -> BadOptV2Snapshot {
 
 /// Runs the stateful `.ClientTick` hook against `h` using `marrow.Core` and `marrow.WorldRead`.
 pub fn BadOptV2Holder.on_client_tick(h: BadOptV2Holder) -> i64 needs { marrow.Core, marrow.WorldRead } {
+    if !bdk_is_enabled() {
+        return 0i64
+    }
     let _tick: u64 = marrow.Core.tick()
     let (dim, bx, by, bz, yaw, pitch): (i32, i32, i32, i32, f32, f32) = bdk_resolve_camera()
     let biome: u32 = marrow.WorldRead.biome_at(dim, bx, by, bz)
@@ -311,6 +314,9 @@ pub fn BadOptV2Holder.on_client_tick(h: BadOptV2Holder) -> i64 needs { marrow.Co
 
 /// Runs the stateful `.FrameBegin` hook against `h` using `marrow.Core`.
 pub fn BadOptV2Holder.on_frame_begin(h: BadOptV2Holder) -> bool needs { marrow.Core } {
+    if !bdk_is_enabled() {
+        return true
+    }
     let tick: u64 = marrow.Core.tick()
     let (dim, bx, by, bz, yaw, pitch): (i32, i32, i32, i32, f32, f32) = bdk_resolve_camera()
     std.sync.Shared.with_mutex(h.inner) { mut st =>
@@ -320,7 +326,7 @@ pub fn BadOptV2Holder.on_frame_begin(h: BadOptV2Holder) -> bool needs { marrow.C
 
 /// Runs the stateful `.ConfigReload` hook against `h` using `marrow.Core`.
 pub fn BadOptV2Holder.on_config_reload(h: BadOptV2Holder) -> bool needs { marrow.Core } {
-    if !bdk_is_master_enabled() {
+    if !bdk_is_enabled() {
         return std.sync.Shared.with_mutex(h.inner) { mut st =>
             bdk_disable_in_place(mut st)
             st.reloads = std.u64.saturating_add(st.reloads, 1u64)
@@ -414,10 +420,18 @@ priv fn bdk_is_profile_off() -> bool needs { marrow.Core } {
     bdk_eq_ascii_lower(trimmed, "off") || bdk_eq_ascii_lower(trimmed, "vanilla_parity")
 }
 
-priv fn bdk_is_master_enabled() -> bool needs { marrow.Core } {
-    match bdk_cfg_opt_bool("vessel.enabled") {
+priv fn bdk_is_enabled() -> bool needs { marrow.Core } {
+    let master_opt: Option<bool> = bdk_cfg_opt_bool("vessel.enabled")
+    if master_opt is .Some(false) {
+        return false
+    }
+    let profile_off: bool = bdk_is_profile_off()
+    if master_opt is .None && profile_off {
+        return false
+    }
+    match bdk_cfg_opt_bool("badopt.enabled") {
         .Some(v) => v,
-        .None => !bdk_is_profile_off(),
+        .None => bdk_cfg_bool("vessel.badopt", !profile_off),
     }
 }
 
@@ -475,12 +489,15 @@ priv fn bdk_acquire_live_box(load_cfg: bool) -> BadOptLiveClaim needs { marrow.C
         .Busy => return .Busy,
         .Missing => {},
     }
-    if !bdk_is_master_enabled() {
+    if !bdk_is_enabled() {
         return .Missing
     }
     let initial: BadOptLiveBox = bdk_fresh_box(1u64)
     if load_cfg {
         initial.enabled = bdk_apply_cfg(mut initial.state)
+        if !initial.enabled {
+            return .Missing
+        }
     }
     let new_h: u64 = match std.hot.try_box_new_shared<BadOptLiveBox>(move initial) {
         .Ok(val) => val,
@@ -556,17 +573,7 @@ pub fn live_enabled() -> bool needs { marrow.Core } {
 }
 
 priv fn bdk_apply_cfg(mut st: BadOptV2State) -> bool needs { marrow.Core } {
-    let master_opt: Option<bool> = bdk_cfg_opt_bool("vessel.enabled")
-    let profile_off: bool = bdk_is_profile_off()
-    let master_on: bool = match master_opt {
-        .Some(v) => v,
-        .None => !profile_off,
-    }
-    let mod_on: bool = match bdk_cfg_opt_bool("badopt.enabled") {
-        .Some(v) => v,
-        .None => bdk_cfg_bool("vessel.badopt", !profile_off),
-    }
-    let enabled: bool = master_on && mod_on
+    let enabled: bool = bdk_is_enabled()
     let cfg: BadOptConfig = st.config
     cfg.enable_sky_angle_caching_in_worldrenderer = bdk_cfg_bool(
         "badopt.enable_sky_angle_caching_in_worldrenderer",
@@ -601,7 +608,7 @@ priv fn bdk_apply_cfg(mut st: BadOptV2State) -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument init entrypoint anchoring resident `BadOptV2State` in `std.hot`.
 pub fn on_init() -> bool needs { marrow.Core } {
-    if !bdk_is_master_enabled() {
+    if !bdk_is_enabled() {
         return match bdk_try_claim_existing() {
             .Ready { handle, persisted, fresh: _, slot } => {
                 let box_val: BadOptLiveBox = move slot
@@ -629,8 +636,11 @@ pub fn on_init() -> bool needs { marrow.Core } {
                 box_val.state.config = on_config_reload_bcfg(raw_bcfg, empty_mods.view_of())
             }
             box_val.enabled = bdk_apply_cfg(mut box_val.state)
+            let log_init: bool = box_val.enabled
             bdk_release_live_box(handle, persisted, move box_val)
-            marrow.Core.log(marrow.LogLevel.Info, "badopt: initialized resident state")
+            if log_init {
+                marrow.Core.log(marrow.LogLevel.Info, "badopt: initialized resident state")
+            }
             true
         }
         .Busy => false,
@@ -696,7 +706,7 @@ pub fn on_frame_begin() -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument `.ConfigReload` entrypoint for fused `.bmod` dispatch.
 pub fn on_config_reload() -> bool needs { marrow.Core } {
-    if !bdk_is_master_enabled() {
+    if !bdk_is_enabled() {
         return match bdk_try_claim_existing() {
             .Ready { handle, persisted, fresh: _, slot } => {
                 let box_val: BadOptLiveBox = move slot
@@ -722,9 +732,12 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
             let empty_mods: Vec<str> = Vec.new<str>()
             let _ = box_val.state.apply_config_reload(raw_bcfg, empty_mods.view_of())
             box_val.enabled = bdk_apply_cfg(mut box_val.state)
+            let log_reload: bool = box_val.enabled
             let ok: bool = box_val.enabled && box_val.state.config.enable_sky_angle_caching_in_worldrenderer
             bdk_release_live_box(handle, persisted, move box_val)
-            marrow.Core.log(marrow.LogLevel.Info, "badopt: reloaded config and invalidated caches")
+            if log_reload {
+                marrow.Core.log(marrow.LogLevel.Info, "badopt: reloaded config and invalidated caches")
+            }
             ok
         }
         .Busy => false,

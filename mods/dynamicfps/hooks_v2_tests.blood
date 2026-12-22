@@ -319,10 +319,17 @@ test "dynamicfps_hooks_v2_profile_off_dormant_and_bisect" {
         marrow.Save.cfg_set("vessel.enabled", "true")
         marrow.Save.cfg_set("vessel.profile", "off")
         assert on_init()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_generation() == 0u64
         assert !live_enabled()
         marrow.Save.cfg_set("vessel.frame_pacer", "true")
         let _ = on_config_reload()
         assert live_enabled()
+        if live_snapshot() is .Some(snap) {
+            assert snap.initialized
+        } else {
+            assert false
+        }
         assert on_shutdown()
     }
 }
@@ -362,4 +369,154 @@ test "dynamicfps_hooks_v2_alias_key_and_precedence" {
         assert live_enabled()
         assert on_shutdown()
     }
+}
+
+test "dynamicfps_hooks_v2_first_enable_reload_starts_focused_at_301s" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.time_ns = 0u64
+        s.config.insert("vessel.enabled", "false")
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // Vanilla parity with explicit master and false toggle stays cold with zero box allocation.
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set("vessel.profile", "vanilla_parity")
+        marrow.Save.cfg_set("vessel.dynamic_fps", "false")
+        assert on_init()
+        assert on_config_reload() == NO_FRAME_RATE_LIMIT
+        assert on_client_tick() == NO_FRAME_RATE_LIMIT
+        assert on_frame_begin()
+        assert !on_input()
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // Enable by reload at 301 seconds (past the 300s Abandoned timeout).
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.time_ns = 301u64 * NS_PER_SEC
+        })
+        marrow.Save.cfg_set("vessel.dynamic_fps", "true")
+        marrow.Save.cfg_set("dynamicfps.uncap_menu_frame_rate", "true")
+        assert on_config_reload() == NO_FRAME_RATE_LIMIT
+        assert marrow.Core.state_handle_get() != 0u64
+        if live_snapshot() is .Some(snap) {
+            assert snap.initialized
+            assert snap.power_state_index == PowerState.Focused.index()
+            assert snap.target_fps == NO_FRAME_RATE_LIMIT
+            assert snap.reloads == 1u64
+        } else {
+            assert false
+        }
+        assert on_client_tick() == NO_FRAME_RATE_LIMIT
+        assert on_shutdown()
+
+        // Explicit per-mod disable under default profile stays cold.
+        marrow.Save.cfg_set("vessel.profile", "")
+        marrow.Save.cfg_set("vessel.dynamic_fps", "")
+        marrow.Save.cfg_set("dynamicfps.enabled", "false")
+        assert on_init()
+        assert on_config_reload() == NO_FRAME_RATE_LIMIT
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+
+    // Fresh holder enabled via on_config_reload at 301s also initializes focused.
+    let h: DynamicFpsV2Holder = DynamicFpsV2Holder.new()
+    defer h.release()
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("dynamicfps.enabled", "")
+        assert h.on_config_reload() == NO_FRAME_RATE_LIMIT
+    }
+    let hs: DynamicFpsV2Snapshot = h.snapshot()
+    assert hs.initialized
+    assert hs.power_state_index == PowerState.Focused.index()
+    assert hs.target_fps == NO_FRAME_RATE_LIMIT
+}
+
+@derive(Copy)
+priv struct DfMockVtableState {
+    pub cfg_calls: u32
+    pub other_calls: u32
+}
+
+priv layer DfDisabledVtableInvoker(
+    st: std.sync.Shared<std.sync.Mutex<DfMockVtableState>>,
+): marrow.VtableInvoker {
+    fn call(_ctx: marrow.VtableCallCtx, _svc_id: u32, op: u32, _in_bytes: [u8], mut out: [u8]) -> i32 {
+        if op == marrow.OP_CORE_CFG_GET_STR {
+            std.sync.Shared.with_mutex<DfMockVtableState, ()>(st, |mut s: DfMockVtableState| {
+                s.cfg_calls += 1u32
+            })
+            let resp: Vec<u8> = marrow.encode_opt_str_resp(.Some("false"))
+            let i: u64 = 0u64
+            while i < resp.len() {
+                out[i] = resp[i]
+                i += 1u64
+            }
+            return resp.len().to_i32()
+        }
+        std.sync.Shared.with_mutex<DfMockVtableState, ()>(st, |mut s: DfMockVtableState| {
+            s.other_calls += 1u32
+        })
+        0i32
+    }
+}
+
+test "dynamicfps_hooks_v2_holder_respects_disabled_gate" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let h: DynamicFpsV2Holder = DynamicFpsV2Holder.new()
+    defer h.release()
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.time_ns = 1_000_000u64
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert h.on_init()
+        assert h.on_frame_begin()
+        let before: DynamicFpsV2Snapshot = h.snapshot()
+
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.time_ns = 500u64 * NS_PER_SEC
+            s.mouse_buttons = 1u32
+        })
+        assert h.on_client_tick() == NO_FRAME_RATE_LIMIT
+        assert h.on_frame_begin()
+        assert !h.on_input()
+        assert h.snapshot() == before
+
+        assert h.on_config_reload() == NO_FRAME_RATE_LIMIT
+        assert h.snapshot().target_fps == NO_FRAME_RATE_LIMIT
+        assert h.snapshot().reloads == 1u64
+    }
+
+    let before_vt: DynamicFpsV2Snapshot = h.snapshot()
+    let mst: std.sync.Shared<std.sync.Mutex<DfMockVtableState>> =
+        std.sync.Shared.new_mutex<DfMockVtableState>(DfMockVtableState { cfg_calls: 0u32, other_calls: 0u32 })
+    defer std.sync.Shared.release_mutex<DfMockVtableState>(move mst)
+    let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+        vtable_addr: 0x1000u64,
+        host_ctx: 0x2000u64,
+        mod_slot: 0u32,
+        granted_caps: std.u64.MAX,
+    }
+    provide { marrow.VtableInvoker = DfDisabledVtableInvoker(mst) } {
+        provide { marrow.Core = marrow.BmodCoreLayer(ctx), marrow.Input = marrow.BmodInputLayer(ctx) } {
+            assert h.on_client_tick() == NO_FRAME_RATE_LIMIT
+            assert h.on_frame_begin()
+            assert !h.on_input()
+        }
+    }
+    assert h.snapshot() == before_vt
+    let (cfg_c, other_c): (u32, u32) =
+        std.sync.Shared.with_mutex<DfMockVtableState, (u32, u32)>(mst, |mut s: DfMockVtableState| -> (u32, u32) {
+            (s.cfg_calls, s.other_calls)
+        })
+    assert cfg_c == 3u32
+    assert other_c == 0u32
 }

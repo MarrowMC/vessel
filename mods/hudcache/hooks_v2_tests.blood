@@ -398,10 +398,17 @@ test "hudcache_hooks_v2_profile_off_dormant_and_bisect" {
 
         marrow.Save.cfg_set("vessel.enabled", "true")
         assert on_init()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_generation() == 0u64
         assert !live_enabled()
         marrow.Save.cfg_set("vessel.hud_cache", "true")
         assert on_config_reload()
         assert live_enabled()
+        if live_snapshot() is .Some(snap) {
+            assert snap.initialized
+        } else {
+            assert false
+        }
         assert on_shutdown()
     }
 }
@@ -444,5 +451,80 @@ test "hudcache_hooks_v2_alias_key_and_precedence" {
         assert on_config_reload()
         assert live_enabled()
         assert on_shutdown()
+    }
+}
+
+test "hudcache_hooks_v2_first_enable_reload_vanilla_parity_and_disabled_telemetry" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.time_ns = 10_000_000u64
+        s.frame = 5u64
+        s.config.insert("vessel.enabled", "true")
+        s.config.insert("vessel.profile", "vanilla_parity")
+        s.config.insert("vessel.hud_cache", "false")
+    })
+
+    let h: HudCacheV2Holder = HudCacheV2Holder.new()
+    defer h.release()
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert !on_config_reload()
+        assert on_resize() == 0u64
+        assert on_hud_2d() == HUD_ACTION_BYPASS
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // Holder callbacks stay dormant under vanilla_parity without opt-in.
+        let h_before: HudCacheV2Snapshot = h.snapshot()
+        assert h.on_resize() == 0u64
+        assert h.on_hud_2d() == HUD_ACTION_BYPASS
+        assert h.snapshot() == h_before
+
+        // First enabled reload initializes state while keeping viewport lazy until Hud2d/Resize.
+        marrow.Save.cfg_set("vessel.hud_cache", "true")
+        marrow.Save.cfg_set("vessel.hud_hz", "60")
+        assert on_config_reload()
+        assert live_enabled()
+        if live_snapshot() is .Some(s0) {
+            assert s0.initialized
+            assert s0.frames_evaluated == 0u64
+            assert s0.last_action == 0u8
+        } else {
+            assert false
+        }
+
+        assert on_hud_2d() == HUD_ACTION_REDRAW
+        assert on_hud_2d() == HUD_ACTION_BLIT
+        let .Some(snap_before) = live_snapshot() else {
+            assert false
+            return
+        }
+        assert snap_before.initialized
+        assert snap_before.last_w == 1280u32 && snap_before.last_h == 720u32
+        assert snap_before.last_action == HUD_ACTION_BLIT
+        assert snap_before.frames_evaluated == 2u64
+
+        // Disabling via reload returns bypass on Hud2d without overwriting last_action or frames_evaluated.
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        assert !on_config_reload()
+        assert !live_enabled()
+        assert hc_budget_hud_2d() == HUD_ACTION_BYPASS
+        assert hc_budget_hud_2d() == HUD_ACTION_BYPASS
+        assert live_snapshot() == .Some(snap_before)
+        assert on_shutdown()
+
+        // Explicit per-mod disable under default profile stays cold.
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set("vessel.profile", "")
+        marrow.Save.cfg_set("vessel.hud_cache", "")
+        marrow.Save.cfg_set("hudcache.enabled", "false")
+        assert on_init()
+        assert !on_config_reload()
+        assert on_hud_2d() == HUD_ACTION_BYPASS
+        assert marrow.Core.state_handle_get() == 0u64
     }
 }

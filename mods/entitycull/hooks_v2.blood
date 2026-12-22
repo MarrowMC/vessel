@@ -467,6 +467,9 @@ pub fn EntityCullV2Holder.on_frame_begin(h: EntityCullV2Holder) -> u64 needs {
     marrow.WorldRead,
     marrow.Save,
 } {
+    if !eck_is_enabled() {
+        return 0u64
+    }
     let tick: u64 = marrow.Core.tick()
     let saved_gen: u64 = load_saved_edit_gen()
     let (dim, cx, cy, cz, yaw, pitch): (i32, f64, f64, f64, f32, f32) = eck_resolve_camera()
@@ -483,6 +486,9 @@ pub fn EntityCullV2Holder.on_chunk_load(h: EntityCullV2Holder) -> u64 needs {
     marrow.Core,
     marrow.WorldRead,
 } {
+    if !eck_is_enabled() {
+        return 0u64
+    }
     let tick: u64 = marrow.Core.tick()
     let (dim, cx, sy, cz): (i32, i32, i32, i32) = eck_resolve_chunk_event(V2_OVERWORLD_DIM, V2_ORIGIN_SY)
     let loaded: bool = marrow.WorldRead.is_loaded(dim, cx, cz)
@@ -504,6 +510,9 @@ pub fn EntityCullV2Holder.on_chunk_unload(h: EntityCullV2Holder) -> bool needs {
     marrow.Core,
     marrow.WorldRead,
 } {
+    if !eck_is_enabled() {
+        return false
+    }
     let tick: u64 = marrow.Core.tick()
     let (min_sy, max_sy): (i32, i32) = eck_section_y_bounds(marrow.Core.mc_code())
     let (dim, cx, sy, cz): (i32, i32, i32, i32) = eck_resolve_chunk_event(V2_OVERWORLD_DIM, V2_ORIGIN_SY)
@@ -519,6 +528,9 @@ pub fn EntityCullV2Holder.on_block_place(h: EntityCullV2Holder) -> u64 needs {
     marrow.WorldRead,
     marrow.Save,
 } {
+    if !eck_is_enabled() {
+        return 0u64
+    }
     let tick: u64 = marrow.Core.tick()
     let saved_gen: u64 = load_saved_edit_gen()
     let (dim, x, y, z): (i32, i32, i32, i32) = eck_resolve_block_event(V2_OVERWORLD_DIM)
@@ -536,6 +548,9 @@ pub fn EntityCullV2Holder.on_block_break(h: EntityCullV2Holder) -> u64 needs {
     marrow.WorldRead,
     marrow.Save,
 } {
+    if !eck_is_enabled() {
+        return 0u64
+    }
     let tick: u64 = marrow.Core.tick()
     let saved_gen: u64 = load_saved_edit_gen()
     let (dim, x, y, z): (i32, i32, i32, i32) = eck_resolve_block_event(V2_OVERWORLD_DIM)
@@ -631,11 +646,31 @@ priv fn eck_is_profile_off() -> bool needs { marrow.Core } {
     eck_eq_ascii_lower(trimmed, "off") || eck_eq_ascii_lower(trimmed, "vanilla_parity")
 }
 
-priv fn eck_is_master_enabled() -> bool needs { marrow.Core } {
-    match eck_cfg_opt_bool("vessel.enabled") {
-        .Some(v) => v,
-        .None => !eck_is_profile_off(),
+priv fn eck_resolve_gate() -> (bool, bool) needs { marrow.Core } {
+    let master_opt: Option<bool> = eck_cfg_opt_bool("vessel.enabled")
+    if master_opt is .Some(false) {
+        return (false, true)
     }
+    let profile_off: bool = eck_is_profile_off()
+    if master_opt is .None && profile_off {
+        return (false, true)
+    }
+    let mod_on: bool = match eck_cfg_opt_bool("entitycull.enabled") {
+        .Some(v) => v,
+        .None => match eck_cfg_opt_bool("vessel.entity_cull_bfs") {
+            .Some(v) => v,
+            .None => match eck_cfg_opt_bool("vessel.entity_cull") {
+                .Some(v) => v,
+                .None => eck_cfg_bool("vessel.bfs_entity_cull", !profile_off),
+            },
+        },
+    }
+    (mod_on, profile_off && !mod_on)
+}
+
+priv fn eck_is_enabled() -> bool needs { marrow.Core } {
+    let (enabled, _dormant): (bool, bool) = eck_resolve_gate()
+    enabled
 }
 
 priv fn eck_cfg_opt_u64(key: str) -> Option<u64> needs { marrow.Core } {
@@ -699,12 +734,15 @@ priv fn eck_acquire_live_box(load_cfg: bool) -> EntityCullLiveClaim needs { marr
         .Busy => return .Busy,
         .Missing => {},
     }
-    if !eck_is_master_enabled() {
+    if !eck_is_enabled() {
         return .Missing
     }
     let initial: EntityCullLiveBox = eck_fresh_box(1u64)
     if load_cfg {
         initial.enabled = eck_apply_cfg(mut initial.state)
+        if !initial.enabled {
+            return .Missing
+        }
     }
     let new_h: u64 = match std.hot.try_box_new_shared<EntityCullLiveBox>(move initial) {
         .Ok(val) => val,
@@ -780,23 +818,7 @@ pub fn live_enabled() -> bool needs { marrow.Core } {
 }
 
 priv fn eck_apply_cfg(mut st: EntityCullV2State) -> bool needs { marrow.Core } {
-    let master_opt: Option<bool> = eck_cfg_opt_bool("vessel.enabled")
-    let profile_off: bool = eck_is_profile_off()
-    let master_on: bool = match master_opt {
-        .Some(v) => v,
-        .None => !profile_off,
-    }
-    let mod_on: bool = match eck_cfg_opt_bool("entitycull.enabled") {
-        .Some(v) => v,
-        .None => match eck_cfg_opt_bool("vessel.entity_cull_bfs") {
-            .Some(v) => v,
-            .None => match eck_cfg_opt_bool("vessel.entity_cull") {
-                .Some(v) => v,
-                .None => eck_cfg_bool("vessel.bfs_entity_cull", !profile_off),
-            },
-        },
-    }
-    let enabled: bool = master_on && mod_on
+    let enabled: bool = eck_is_enabled()
     let cfg: CullConfig = CullConfig.new()
     if eck_cfg_opt_u64("entitycull.max_steps") is .Some(raw_steps) {
         let clamped: u64 = if raw_steps < 1u64 {
@@ -817,7 +839,8 @@ priv fn eck_apply_cfg(mut st: EntityCullV2State) -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument init entrypoint anchoring resident `EntityCullV2State` in `std.hot`.
 pub fn on_init() -> bool needs { marrow.Core } {
-    if !eck_is_master_enabled() {
+    let (want_on, want_dormant): (bool, bool) = eck_resolve_gate()
+    if want_dormant {
         return match eck_try_claim_existing() {
             .Ready { handle, persisted, fresh: _, slot } => {
                 let box_val: EntityCullLiveBox = move slot
@@ -842,6 +865,32 @@ pub fn on_init() -> bool needs { marrow.Core } {
             .Missing => true,
         }
     }
+    if !want_on {
+        return match eck_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let box_val: EntityCullLiveBox = move slot
+                box_val.generation = eck_next_gen(box_val.generation)
+                box_val.enabled = false
+                box_val.dormant = false
+                box_val.save_loaded = false
+                box_val.has_eval = false
+                box_val.last_eval_tick = 0u64
+                box_val.last_eval_edit_gen = 0u64
+                box_val.last_eval_count = 0u64
+                box_val.state.apply_world_unload()
+                box_val.state.config = CullConfig.new()
+                box_val.state.world_edit_gen = 0u64
+                box_val.state.last_tick = 0u64
+                box_val.state.last_visible = 0u64
+                box_val.state.last_culled = 0u64
+                box_val.state.last_skipped = 0u64
+                eck_release_live_box(handle, persisted, move box_val)
+                true
+            }
+            .Busy => false,
+            .Missing => true,
+        }
+    }
     match eck_acquire_live_box(false) {
         .Ready { handle, persisted, fresh, slot } => {
             let box_val: EntityCullLiveBox = move slot
@@ -849,15 +898,23 @@ pub fn on_init() -> bool needs { marrow.Core } {
                 box_val.generation = eck_next_gen(box_val.generation)
             }
             box_val.state = EntityCullV2State.new()
-            box_val.dormant = false
             box_val.save_loaded = false
             box_val.has_eval = false
             box_val.last_eval_tick = 0u64
             box_val.last_eval_edit_gen = 0u64
             box_val.last_eval_count = 0u64
             box_val.enabled = eck_apply_cfg(mut box_val.state)
+            let (_cur_on, cur_dormant): (bool, bool) = if box_val.enabled {
+                (true, false)
+            } else {
+                eck_resolve_gate()
+            }
+            box_val.dormant = cur_dormant
+            let log_init: bool = box_val.enabled
             eck_release_live_box(handle, persisted, move box_val)
-            marrow.Core.log(marrow.LogLevel.Info, "entitycull: initialized resident state")
+            if log_init {
+                marrow.Core.log(marrow.LogLevel.Info, "entitycull: initialized resident state")
+            }
             true
         }
         .Busy => false,
@@ -881,7 +938,8 @@ pub fn on_shutdown() -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument config-reload entrypoint updating resident `EntityCullV2State` toggles.
 pub fn on_config_reload() -> bool needs { marrow.Core } {
-    if !eck_is_master_enabled() {
+    let (want_on, want_dormant): (bool, bool) = eck_resolve_gate()
+    if want_dormant {
         return match eck_try_claim_existing() {
             .Ready { handle, persisted, fresh: _, slot } => {
                 let box_val: EntityCullLiveBox = move slot
@@ -897,16 +955,43 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
             .Missing => false,
         }
     }
+    if !want_on {
+        return match eck_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let box_val: EntityCullLiveBox = move slot
+                box_val.generation = eck_next_gen(box_val.generation)
+                box_val.dormant = false
+                box_val.enabled = eck_apply_cfg(mut box_val.state)
+                box_val.state.cache.clear()
+                box_val.state.adaptive.clear()
+                box_val.has_eval = false
+                let on: bool = box_val.enabled
+                eck_release_live_box(handle, persisted, move box_val)
+                on
+            }
+            .Busy => false,
+            .Missing => false,
+        }
+    }
     match eck_acquire_live_box(false) {
         .Ready { handle, persisted, fresh, slot } => {
             let box_val: EntityCullLiveBox = move slot
             if !fresh {
                 box_val.generation = eck_next_gen(box_val.generation)
             }
-            box_val.dormant = false
             box_val.enabled = eck_apply_cfg(mut box_val.state)
-            box_val.state.cache.clear()
-            box_val.state.adaptive.clear()
+            let (_cur_on, cur_dormant): (bool, bool) = if box_val.enabled {
+                (true, false)
+            } else {
+                eck_resolve_gate()
+            }
+            box_val.dormant = cur_dormant
+            if cur_dormant {
+                box_val.state.apply_world_unload()
+            } else {
+                box_val.state.cache.clear()
+                box_val.state.adaptive.clear()
+            }
             box_val.has_eval = false
             let on: bool = box_val.enabled
             eck_release_live_box(handle, persisted, move box_val)

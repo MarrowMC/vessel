@@ -124,7 +124,7 @@ pub fn FerriteV2Holder.snapshot(h: FerriteV2Holder) -> FerriteV2Snapshot {
 
 /// Runs the stateful `.Init` hook against `h` using `marrow.Core`.
 pub fn FerriteV2Holder.on_init(h: FerriteV2Holder) -> bool needs { marrow.Core } {
-    if !frk_is_master_enabled() {
+    if !frk_is_enabled() {
         let mc_off: u32 = marrow.Core.mc_code()
         let tick_off: u64 = marrow.Core.tick()
         return std.sync.Shared.with_mutex(h.inner) { mut st =>
@@ -151,7 +151,7 @@ pub fn FerriteV2Holder.on_shutdown(h: FerriteV2Holder) -> bool needs { marrow.Co
 
 /// Runs the stateful `.ConfigReload` hook against `h` using `marrow.Core`.
 pub fn FerriteV2Holder.on_config_reload(h: FerriteV2Holder) -> bool needs { marrow.Core } {
-    if !frk_is_master_enabled() {
+    if !frk_is_enabled() {
         let mc_off: u32 = marrow.Core.mc_code()
         let tick_off: u64 = marrow.Core.tick()
         return std.sync.Shared.with_mutex(h.inner) { mut st =>
@@ -162,6 +162,9 @@ pub fn FerriteV2Holder.on_config_reload(h: FerriteV2Holder) -> bool needs { marr
     let mc: u32 = marrow.Core.mc_code()
     let tick: u64 = marrow.Core.tick()
     std.sync.Shared.with_mutex(h.inner) { mut st =>
+        if !st.state.initialized {
+            let _ = st.apply_init(mc, tick)
+        }
         st.apply_config_reload(mc, tick)
     }
 }
@@ -244,11 +247,22 @@ priv fn frk_is_profile_off() -> bool needs { marrow.Core } {
     frk_eq_ascii_lower(trimmed, "off") || frk_eq_ascii_lower(trimmed, "vanilla_parity")
 }
 
-priv fn frk_is_master_enabled() -> bool needs { marrow.Core } {
-    match frk_cfg_opt_bool("vessel.enabled") {
-        .Some(v) => v,
-        .None => !frk_is_profile_off(),
+priv fn frk_resolve_gate() -> (bool, bool) needs { marrow.Core } {
+    let master_opt: Option<bool> = frk_cfg_opt_bool("vessel.enabled")
+    if master_opt is .Some(false) {
+        return (false, true)
     }
+    let profile_off: bool = frk_is_profile_off()
+    if master_opt is .None && profile_off {
+        return (false, true)
+    }
+    let mod_on: bool = frk_cfg_bool("ferrite.enabled", !profile_off)
+    (mod_on, profile_off && !mod_on)
+}
+
+priv fn frk_is_enabled() -> bool needs { marrow.Core } {
+    let (enabled, _dormant): (bool, bool) = frk_resolve_gate()
+    enabled
 }
 
 @budget(max_heap_allocs: 0)
@@ -307,12 +321,15 @@ priv fn frk_acquire_live_box(load_cfg: bool) -> FerriteLiveClaim needs { marrow.
         .Busy => return .Busy,
         .Missing => {},
     }
-    if !frk_is_master_enabled() {
+    if !frk_is_enabled() {
         return .Missing
     }
     let initial: FerriteLiveBox = frk_fresh_box(1u64)
     if load_cfg {
         initial.enabled = frk_apply_cfg(mut initial.state)
+        if !initial.enabled {
+            return .Missing
+        }
     }
     let new_h: u64 = match std.hot.try_box_new_shared<FerriteLiveBox>(move initial) {
         .Ok(val) => val,
@@ -388,14 +405,7 @@ pub fn live_enabled() -> bool needs { marrow.Core } {
 }
 
 priv fn frk_apply_cfg(mut st: FerriteV2State) -> bool needs { marrow.Core } {
-    let master_opt: Option<bool> = frk_cfg_opt_bool("vessel.enabled")
-    let profile_off: bool = frk_is_profile_off()
-    let master_on: bool = match master_opt {
-        .Some(v) => v,
-        .None => !profile_off,
-    }
-    let mod_on: bool = frk_cfg_bool("ferrite.enabled", !profile_off)
-    let enabled: bool = master_on && mod_on
+    let enabled: bool = frk_is_enabled()
     if !enabled {
         st.state.config = FerriteConfig.disabled()
         return false
@@ -429,7 +439,7 @@ pub fn live_config() -> Option<FerriteConfig> needs { marrow.Core } {
 
 /// Standalone 0-argument `.Init` entrypoint for fused `.bmod` dispatch.
 pub fn on_init() -> bool needs { marrow.Core } {
-    if !frk_is_master_enabled() {
+    if !frk_is_enabled() {
         return match frk_try_claim_existing() {
             .Ready { handle, persisted, fresh: _, slot } => {
                 let mc_off: u32 = marrow.Core.mc_code()
@@ -455,8 +465,11 @@ pub fn on_init() -> bool needs { marrow.Core } {
             }
             let ok: bool = box_val.state.apply_init(mc, tick)
             box_val.enabled = frk_apply_cfg(mut box_val.state)
+            let log_init: bool = box_val.enabled
             frk_release_live_box(handle, persisted, move box_val)
-            marrow.Core.log(marrow.LogLevel.Info, "ferrite: initialized state contract")
+            if log_init {
+                marrow.Core.log(marrow.LogLevel.Info, "ferrite: initialized state contract")
+            }
             ok
         }
         .Busy => false,
@@ -481,7 +494,8 @@ pub fn on_shutdown() -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument `.ConfigReload` entrypoint for fused `.bmod` dispatch.
 pub fn on_config_reload() -> bool needs { marrow.Core } {
-    if !frk_is_master_enabled() {
+    let (want_on, want_dormant): (bool, bool) = frk_resolve_gate()
+    if want_dormant {
         return match frk_try_claim_existing() {
             .Ready { handle, persisted, fresh: _, slot } => {
                 let mc_off: u32 = marrow.Core.mc_code()
@@ -497,6 +511,23 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
             .Missing => false,
         }
     }
+    if !want_on {
+        return match frk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let mc_off: u32 = marrow.Core.mc_code()
+                let tick_off: u64 = marrow.Core.tick()
+                let box_val: FerriteLiveBox = move slot
+                box_val.generation = frk_next_gen(box_val.generation)
+                let _ = box_val.state.apply_config_reload(mc_off, tick_off)
+                box_val.enabled = frk_apply_cfg(mut box_val.state)
+                let valid: bool = box_val.state.state.config.is_valid()
+                frk_release_live_box(handle, persisted, move box_val)
+                valid
+            }
+            .Busy => false,
+            .Missing => false,
+        }
+    }
     let mc: u32 = marrow.Core.mc_code()
     let tick: u64 = marrow.Core.tick()
     match frk_acquire_live_box(false) {
@@ -504,6 +535,9 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
             let box_val: FerriteLiveBox = move slot
             if !fresh {
                 box_val.generation = frk_next_gen(box_val.generation)
+            }
+            if fresh || !box_val.state.state.initialized {
+                let _ = box_val.state.apply_init(mc, tick)
             }
             let _ = box_val.state.apply_config_reload(mc, tick)
             box_val.enabled = frk_apply_cfg(mut box_val.state)

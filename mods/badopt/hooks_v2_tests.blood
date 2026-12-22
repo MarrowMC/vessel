@@ -296,16 +296,119 @@ test "badopt_hooks_v2_profile_off_dormant_and_bisect" {
         assert i0 && !r0 && t0 == 0i64 && f0 && s0
         assert marrow.Core.state_handle_get() == 0u64
 
-        // vessel.enabled=true + vessel.profile=off defaults badopt off unless explicitly opted in.
+        // vessel.enabled=true + vessel.profile=vanilla_parity stays cold and dormant unless explicitly opted in.
         marrow.Save.cfg_set("vessel.enabled", "true")
         marrow.Save.cfg_set("vessel.profile", "vanilla_parity")
         assert on_init()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_generation() == 0u64
         assert !live_enabled()
+        assert on_client_tick() == 0i64
+        assert on_frame_begin()
+        assert marrow.Core.state_handle_get() == 0u64
+        marrow.Save.cfg_set("vessel.badopt", "false")
+        assert !on_config_reload()
+        assert marrow.Core.state_handle_get() == 0u64
         marrow.Save.cfg_set("vessel.badopt", "true")
         assert on_config_reload()
         assert live_enabled()
         assert on_shutdown()
+
+        // Explicit per-mod disable under the default profile also avoids cold box allocation.
+        marrow.Save.cfg_set("vessel.profile", "")
+        marrow.Save.cfg_set("vessel.badopt", "")
+        marrow.Save.cfg_set("badopt.enabled", "false")
+        assert on_init()
+        assert !on_config_reload()
+        assert on_client_tick() == 0i64
+        assert on_frame_begin()
+        assert marrow.Core.state_handle_get() == 0u64
     }
     let logs: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
-    assert logs == 2u64
+    assert logs == 1u64
+}
+
+@derive(Copy)
+priv struct BdMockVtableState {
+    pub cfg_calls: u32
+    pub other_calls: u32
+}
+
+priv layer BdDisabledVtableInvoker(
+    st: std.sync.Shared<std.sync.Mutex<BdMockVtableState>>,
+): marrow.VtableInvoker {
+    fn call(_ctx: marrow.VtableCallCtx, _svc_id: u32, op: u32, _in_bytes: [u8], mut out: [u8]) -> i32 {
+        if op == marrow.OP_CORE_CFG_GET_STR {
+            std.sync.Shared.with_mutex<BdMockVtableState, ()>(st, |mut s: BdMockVtableState| {
+                s.cfg_calls += 1u32
+            })
+            let resp: Vec<u8> = marrow.encode_opt_str_resp(.Some("false"))
+            let i: u64 = 0u64
+            while i < resp.len() {
+                out[i] = resp[i]
+                i += 1u64
+            }
+            return resp.len().to_i32()
+        }
+        std.sync.Shared.with_mutex<BdMockVtableState, ()>(st, |mut s: BdMockVtableState| {
+            s.other_calls += 1u32
+        })
+        0i32
+    }
+}
+
+test "badopt_hooks_v2_holder_respects_disabled_gate" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 6000u64
+    })
+
+    let h: BadOptV2Holder = BadOptV2Holder.new()
+    defer h.release()
+
+    provide { marrow.SimHostV2(sim) } {
+        assert h.on_client_tick() == 1i64
+        assert h.on_frame_begin()
+        let before: BadOptV2Snapshot = h.snapshot()
+
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.frame = 6001u64
+        })
+        assert h.on_client_tick() == 0i64
+        assert h.on_frame_begin()
+        assert h.snapshot() == before
+
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set("vessel.profile", "vanilla_parity")
+        assert h.on_client_tick() == 0i64
+        assert h.on_frame_begin()
+        assert h.snapshot() == before
+    }
+
+    let before_vt: BadOptV2Snapshot = h.snapshot()
+    let mst: std.sync.Shared<std.sync.Mutex<BdMockVtableState>> =
+        std.sync.Shared.new_mutex<BdMockVtableState>(BdMockVtableState { cfg_calls: 0u32, other_calls: 0u32 })
+    defer std.sync.Shared.release_mutex<BdMockVtableState>(move mst)
+    let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+        vtable_addr: 0x1000u64,
+        host_ctx: 0x2000u64,
+        mod_slot: 0u32,
+        granted_caps: std.u64.MAX,
+    }
+    provide { marrow.VtableInvoker = BdDisabledVtableInvoker(mst) } {
+        provide { marrow.Core = marrow.BmodCoreLayer(ctx), marrow.WorldRead = marrow.BmodWorldReadLayer(ctx) } {
+            assert h.on_client_tick() == 0i64
+            assert h.on_frame_begin()
+        }
+    }
+    assert h.snapshot() == before_vt
+    let (cfg_c, other_c): (u32, u32) =
+        std.sync.Shared.with_mutex<BdMockVtableState, (u32, u32)>(mst, |mut s: BdMockVtableState| -> (u32, u32) {
+            (s.cfg_calls, s.other_calls)
+        })
+    assert cfg_c == 2u32
+    assert other_c == 0u32
 }

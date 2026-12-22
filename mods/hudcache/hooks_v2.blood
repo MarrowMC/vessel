@@ -245,7 +245,7 @@ pub fn HudCacheV2Holder.snapshot(h: HudCacheV2Holder) -> HudCacheV2Snapshot {
 
 /// Runs the stateful `.Init` hook against `h` using `marrow.Core` and `marrow.UiV2`.
 pub fn HudCacheV2Holder.on_init(h: HudCacheV2Holder) -> bool needs { marrow.Core, marrow.UiV2 } {
-    if !hck_is_master_enabled() {
+    if !hck_is_enabled() {
         let now_off: u64 = marrow.Core.wall_time_ns()
         return std.sync.Shared.with_mutex(h.inner) { mut st =>
             st.apply_init(now_off, 0u32, 0u32)
@@ -272,7 +272,7 @@ pub fn HudCacheV2Holder.on_shutdown(h: HudCacheV2Holder) -> bool needs { marrow.
 
 /// Runs the stateful `.Resize` hook against `h` using `marrow.Core` and `marrow.UiV2`.
 pub fn HudCacheV2Holder.on_resize(h: HudCacheV2Holder) -> u64 needs { marrow.Core, marrow.UiV2 } {
-    if !hck_is_master_enabled() {
+    if !hck_is_enabled() {
         return 0u64
     }
     let now_ns: u64 = marrow.Core.wall_time_ns()
@@ -286,7 +286,7 @@ pub fn HudCacheV2Holder.on_resize(h: HudCacheV2Holder) -> u64 needs { marrow.Cor
 
 /// Runs the stateful `.Hud2d` hook against `h` using `marrow.Core` and `marrow.UiV2`.
 pub fn HudCacheV2Holder.on_hud_2d(h: HudCacheV2Holder) -> u8 needs { marrow.Core, marrow.UiV2 } {
-    if !hck_is_master_enabled() {
+    if !hck_is_enabled() {
         return HUD_ACTION_BYPASS
     }
     if hck_is_hud_hidden() {
@@ -385,10 +385,21 @@ priv fn hck_is_profile_off() -> bool needs { marrow.Core } {
     hck_eq_ascii_lower(trimmed, "off") || hck_eq_ascii_lower(trimmed, "vanilla_parity")
 }
 
-priv fn hck_is_master_enabled() -> bool needs { marrow.Core } {
-    match hck_cfg_opt_bool("vessel.enabled") {
+priv fn hck_is_enabled() -> bool needs { marrow.Core } {
+    let master_opt: Option<bool> = hck_cfg_opt_bool("vessel.enabled")
+    if master_opt is .Some(false) {
+        return false
+    }
+    let profile_off: bool = hck_is_profile_off()
+    if master_opt is .None && profile_off {
+        return false
+    }
+    match hck_cfg_opt_bool("hudcache.enabled") {
         .Some(v) => v,
-        .None => !hck_is_profile_off(),
+        .None => match hck_cfg_opt_bool("vessel.hud_cache") {
+            .Some(v) => v,
+            .None => hck_cfg_bool("vessel.hud_fbo_cache", !profile_off),
+        },
     }
 }
 
@@ -463,12 +474,15 @@ priv fn hck_acquire_live_box(load_cfg: bool) -> HudCacheLiveClaim needs { marrow
         .Busy => return .Busy,
         .Missing => {},
     }
-    if !hck_is_master_enabled() {
+    if !hck_is_enabled() {
         return .Missing
     }
     let initial: HudCacheLiveBox = hck_fresh_box(1u64)
     if load_cfg {
         initial.enabled = hck_apply_cfg(mut initial.state)
+        if !initial.enabled {
+            return .Missing
+        }
     }
     let new_h: u64 = match std.hot.try_box_new_shared<HudCacheLiveBox>(move initial) {
         .Ok(val) => val,
@@ -544,20 +558,7 @@ pub fn live_enabled() -> bool needs { marrow.Core } {
 }
 
 priv fn hck_apply_cfg(mut st: HudCacheV2State) -> bool needs { marrow.Core } {
-    let master_opt: Option<bool> = hck_cfg_opt_bool("vessel.enabled")
-    let profile_off: bool = hck_is_profile_off()
-    let master_on: bool = match master_opt {
-        .Some(v) => v,
-        .None => !profile_off,
-    }
-    let mod_on: bool = match hck_cfg_opt_bool("hudcache.enabled") {
-        .Some(v) => v,
-        .None => match hck_cfg_opt_bool("vessel.hud_cache") {
-            .Some(v) => v,
-            .None => hck_cfg_bool("vessel.hud_fbo_cache", !profile_off),
-        },
-    }
-    let enabled: bool = master_on && mod_on
+    let enabled: bool = hck_is_enabled()
     let hz_opt: Option<u64> = match hck_cfg_opt_u64("hudcache.refresh_hz") {
         .Some(v) => .Some(v),
         .None => hck_cfg_opt_u64("vessel.hud_hz"),
@@ -585,7 +586,7 @@ priv fn hck_apply_cfg(mut st: HudCacheV2State) -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument `.Init` entrypoint for fused `.bmod` dispatch.
 pub fn on_init() -> bool needs { marrow.Core, marrow.UiV2 } {
-    if !hck_is_master_enabled() {
+    if !hck_is_enabled() {
         return match hck_try_claim_existing() {
             .Ready { handle, persisted, fresh: _, slot } => {
                 let now_off: u64 = marrow.Core.wall_time_ns()
@@ -614,8 +615,11 @@ pub fn on_init() -> bool needs { marrow.Core, marrow.UiV2 } {
             let ok: bool = box_val.state.apply_init(now_ns, w, hh)
             box_val.has_viewport = true
             box_val.enabled = hck_apply_cfg(mut box_val.state)
+            let log_init: bool = box_val.enabled
             hck_release_live_box(handle, persisted, move box_val)
-            marrow.Core.log(marrow.LogLevel.Info, "hudcache: initialized compositor")
+            if log_init {
+                marrow.Core.log(marrow.LogLevel.Info, "hudcache: initialized compositor")
+            }
             ok
         }
         .Busy => false,
@@ -640,7 +644,7 @@ pub fn on_shutdown() -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument config-reload entrypoint updating resident `HudCacheV2State` toggles.
 pub fn on_config_reload() -> bool needs { marrow.Core } {
-    if !hck_is_master_enabled() {
+    if !hck_is_enabled() {
         return match hck_try_claim_existing() {
             .Ready { handle, persisted, fresh: _, slot } => {
                 let box_val: HudCacheLiveBox = move slot
@@ -660,6 +664,11 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
             let box_val: HudCacheLiveBox = move slot
             if !fresh {
                 box_val.generation = hck_next_gen(box_val.generation)
+            }
+            if fresh || !box_val.state.initialized {
+                let now_ns: u64 = marrow.Core.wall_time_ns()
+                let _ = box_val.state.apply_init(now_ns, 0u32, 0u32)
+                box_val.has_viewport = false
             }
             box_val.enabled = hck_apply_cfg(mut box_val.state)
             box_val.state.compositor.invalidate()
@@ -704,7 +713,7 @@ pub fn on_hud_2d() -> u8 needs { marrow.Core, marrow.UiV2 } {
         }
         .Busy => return HUD_ACTION_BYPASS,
         .Missing => {
-            if !hck_is_master_enabled() || hck_is_hud_hidden() {
+            if !hck_is_enabled() || hck_is_hud_hidden() {
                 return HUD_ACTION_BYPASS
             }
             hck_acquire_live_box(true)
@@ -714,8 +723,6 @@ pub fn on_hud_2d() -> u8 needs { marrow.Core, marrow.UiV2 } {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: HudCacheLiveBox = move slot
             let code: u8 = if !box_val.enabled {
-                box_val.state.last_action = HUD_ACTION_BYPASS
-                box_val.state.frames_evaluated = std.u64.saturating_add(box_val.state.frames_evaluated, 1u64)
                 HUD_ACTION_BYPASS
             } else if hck_is_hud_hidden() {
                 hck_record_hidden_bypass(mut box_val.state)

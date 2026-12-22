@@ -183,6 +183,9 @@ pub fn PerfBatchV2Holder.snapshot(h: PerfBatchV2Holder) -> PerfBatchV2Snapshot {
 
 /// Runs the stateful `.FrameBegin` hook against `h` using `marrow.Core`.
 pub fn PerfBatchV2Holder.on_frame_begin(h: PerfBatchV2Holder) -> u32 needs { marrow.Core } {
+    if !pbk_is_enabled() {
+        return 0u32
+    }
     let tick: u64 = marrow.Core.tick()
     let cam: marrow.CameraPose = marrow.Core.camera_pose()
     std.sync.Shared.with_mutex(h.inner) { mut st =>
@@ -192,6 +195,9 @@ pub fn PerfBatchV2Holder.on_frame_begin(h: PerfBatchV2Holder) -> u32 needs { mar
 
 /// Runs the stateful `.Hud2d` hook against `h` using `marrow.Core` and `marrow.UiV2`.
 pub fn PerfBatchV2Holder.on_hud_2d(h: PerfBatchV2Holder) -> u64 needs { marrow.Core, marrow.UiV2 } {
+    if !pbk_is_enabled() {
+        return 0u64
+    }
     if pbk_is_hud_hidden() {
         return std.sync.Shared.with_mutex(h.inner) { mut st =>
             st.hud_boundaries
@@ -208,6 +214,9 @@ pub fn PerfBatchV2Holder.on_hud_2d(h: PerfBatchV2Holder) -> u64 needs { marrow.C
 
 /// Runs the stateful `.FrameEnd` hook against `h` using `marrow.Core`.
 pub fn PerfBatchV2Holder.on_frame_end(h: PerfBatchV2Holder) -> u64 needs { marrow.Core } {
+    if !pbk_is_enabled() {
+        return 0u64
+    }
     let tick: u64 = marrow.Core.tick()
     std.sync.Shared.with_mutex(h.inner) { mut st =>
         st.apply_frame_end(tick)
@@ -296,10 +305,24 @@ priv fn pbk_is_profile_off() -> bool needs { marrow.Core } {
     pbk_eq_ascii_lower(trimmed, "off") || pbk_eq_ascii_lower(trimmed, "vanilla_parity")
 }
 
-priv fn pbk_is_master_enabled() -> bool needs { marrow.Core } {
-    match pbk_cfg_opt_bool("vessel.enabled") {
+priv fn pbk_is_enabled() -> bool needs { marrow.Core } {
+    let master_opt: Option<bool> = pbk_cfg_opt_bool("vessel.enabled")
+    if master_opt is .Some(false) {
+        return false
+    }
+    let profile_off: bool = pbk_is_profile_off()
+    if master_opt is .None && profile_off {
+        return false
+    }
+    match pbk_cfg_opt_bool("perf_batch.enabled") {
         .Some(v) => v,
-        .None => !pbk_is_profile_off(),
+        .None => match pbk_cfg_opt_bool("vessel.perf_batch") {
+            .Some(v) => v,
+            .None => match pbk_cfg_opt_bool("vessel.immediate_batch") {
+                .Some(v) => v,
+                .None => pbk_cfg_bool("vessel.multi_bucket_batch", !profile_off),
+            },
+        },
     }
 }
 
@@ -350,12 +373,15 @@ priv fn pbk_acquire_live_box(load_cfg: bool) -> PerfBatchLiveClaim needs { marro
         .Busy => return .Busy,
         .Missing => {},
     }
-    if !pbk_is_master_enabled() {
+    if !pbk_is_enabled() {
         return .Missing
     }
     let initial: PerfBatchLiveBox = pbk_fresh_box(1u64)
     if load_cfg {
         initial.enabled = pbk_apply_cfg(mut initial.state)
+        if !initial.enabled {
+            return .Missing
+        }
     }
     let new_h: u64 = match std.hot.try_box_new_shared<PerfBatchLiveBox>(move initial) {
         .Ok(val) => val,
@@ -431,30 +457,14 @@ pub fn live_enabled() -> bool needs { marrow.Core } {
 }
 
 priv fn pbk_apply_cfg(mut st: PerfBatchV2State) -> bool needs { marrow.Core } {
-    let master_opt: Option<bool> = pbk_cfg_opt_bool("vessel.enabled")
-    let profile_off: bool = pbk_is_profile_off()
-    let master_on: bool = match master_opt {
-        .Some(v) => v,
-        .None => !profile_off,
-    }
-    let mod_on: bool = match pbk_cfg_opt_bool("perf_batch.enabled") {
-        .Some(v) => v,
-        .None => match pbk_cfg_opt_bool("vessel.perf_batch") {
-            .Some(v) => v,
-            .None => match pbk_cfg_opt_bool("vessel.immediate_batch") {
-                .Some(v) => v,
-                .None => pbk_cfg_bool("vessel.multi_bucket_batch", !profile_off),
-            },
-        },
-    }
-    let enabled: bool = master_on && mod_on
+    let enabled: bool = pbk_is_enabled()
     st.ctx.enabled = enabled
     enabled
 }
 
 /// Standalone 0-argument init entrypoint anchoring resident `PerfBatchV2State` in `std.hot`.
 pub fn on_init() -> bool needs { marrow.Core } {
-    if !pbk_is_master_enabled() {
+    if !pbk_is_enabled() {
         return match pbk_try_claim_existing() {
             .Ready { handle, persisted, fresh: _, slot } => {
                 let box_val: PerfBatchLiveBox = move slot
@@ -483,8 +493,11 @@ pub fn on_init() -> bool needs { marrow.Core } {
             box_val.has_viewport = false
             box_val.in_frame = false
             box_val.enabled = pbk_apply_cfg(mut box_val.state)
+            let log_init: bool = box_val.enabled
             pbk_release_live_box(handle, persisted, move box_val)
-            marrow.Core.log(marrow.LogLevel.Info, "perf_batch: initialized resident state")
+            if log_init {
+                marrow.Core.log(marrow.LogLevel.Info, "perf_batch: initialized resident state")
+            }
             true
         }
         .Busy => false,
@@ -509,7 +522,7 @@ pub fn on_shutdown() -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument config-reload entrypoint updating resident `PerfBatchV2State` toggles.
 pub fn on_config_reload() -> bool needs { marrow.Core } {
-    if !pbk_is_master_enabled() {
+    if !pbk_is_enabled() {
         return match pbk_try_claim_existing() {
             .Ready { handle, persisted, fresh: _, slot } => {
                 let box_val: PerfBatchLiveBox = move slot
@@ -606,7 +619,7 @@ pub fn on_hud_2d() -> u64 needs { marrow.Core, marrow.UiV2 } {
         }
         .Busy => return 0u64,
         .Missing => {
-            if !pbk_is_master_enabled() || pbk_is_hud_hidden() {
+            if !pbk_is_enabled() || pbk_is_hud_hidden() {
                 return 0u64
             }
             pbk_acquire_live_box(true)

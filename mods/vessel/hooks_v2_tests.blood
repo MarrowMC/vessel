@@ -986,3 +986,109 @@ test "vessel_hooks_v2_mixed_case_off_profile_with_explicit_master_bisect" {
     let logs1: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
     assert logs1 == 2u64
 }
+
+test "vessel_hooks_v2_vanilla_parity_explicit_master_cold_and_sync_noop" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.mods.push(marrow.ModInfo {
+            slot: 0u32,
+            caps_mask: 1u64,
+            hooks_mask: 1u64,
+            traps: 0u32,
+            enabled: true,
+            last_us: 1u32,
+        })
+        let doc: bcfg.BcfgDoc = encode_vessel_bcfg_doc(VesselControlConfig.for_profile(.VanillaParity))
+        let i: u64 = 0u64
+        while i < doc.entries.len() {
+            s.config.insert("vessel.${doc.entries[i].key}", doc.entries[i].value.clone())
+            i += 1u64
+        }
+    })
+
+    let h: VesselV2Holder = VesselV2Holder.new()
+    defer h.release()
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert snapshot().is_none()
+        assert on_config_reload() == 0u32
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // Explicit holder also stays dormant without scanning mods when vanilla_parity has no opt-ins.
+        assert h.on_init()
+        let hs0: VesselV2Snapshot = h.snapshot()
+        assert hs0.initialized
+        assert hs0.loaded_mod_count == 0u32
+        assert hs0.enabled_modules == 0u32
+        assert h.on_config_reload() == 0u32
+        assert h.snapshot().loaded_mod_count == 0u32
+
+        // Explicit opt-in preserves activation, and clearing it returns an anchored holder to dormant.
+        marrow.Save.cfg_set("vessel.entity_cull_bfs", "true")
+        assert on_init()
+        assert marrow.Core.state_handle_get() != 0u64
+        if snapshot() is .Some(s_on) {
+            assert s_on.enabled_modules == 1u32
+            assert s_on.loaded_mod_count == 1u32
+        } else {
+            assert false
+        }
+        marrow.Save.cfg_set("vessel.entity_cull_bfs", "false")
+        assert on_config_reload() == 0u32
+        assert sync_camera_dim().is_none()
+        assert on_shutdown()
+    }
+    let logs_vp: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_vp == 1u64
+
+    // Missing-holder sync_effective_config with only vessel.profile=off must not write vessel.enabled=false.
+    let sim2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim2)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim2, |mut s: marrow.SimState| {
+        s.config.insert("vessel.profile", "off")
+    })
+    provide { marrow.SimHostV2(sim2) } {
+        assert marrow.Core.state_handle_get() == 0u64
+        assert sync_effective_config() == 0u32
+        assert marrow.Save.cfg_get("vessel.enabled", "") == ""
+
+        marrow.Save.cfg_set("vessel.profile", "balanced")
+        assert on_init()
+        assert marrow.Core.state_handle_get() != 0u64
+        if snapshot() is .Some(s_bal) {
+            assert s_bal.enabled_modules == 12u32
+        } else {
+            assert false
+        }
+
+        // Busy anchored holder returns 0 without writing vessel.enabled even when master parses false.
+        let anchored: u64 = marrow.Core.state_handle_get()
+        marrow.Save.cfg_set("vessel.enabled", "0")
+        match std.hot.try_box_claim<VesselV2Holder>(anchored) {
+            .Claimed { value } => {
+                assert sync_effective_config() == 0u32
+                assert marrow.Save.cfg_get("vessel.enabled", "") == "0"
+                match std.hot.try_box_put<VesselV2Holder>(anchored, move value) {
+                    .None => {},
+                    .Some(returned) => {
+                        returned.release()
+                        assert false
+                    }
+                }
+            }
+            .Busy => assert false,
+            .Invalid => assert false,
+        }
+        assert on_shutdown()
+
+        // Missing holder with explicit false master key still canonicalizes vessel.enabled to "false".
+        assert sync_effective_config() == 1u32
+        assert marrow.Save.cfg_get("vessel.enabled", "") == "false"
+        assert sync_effective_config() == 0u32
+    }
+}

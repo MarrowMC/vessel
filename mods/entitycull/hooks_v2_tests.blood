@@ -399,7 +399,11 @@ test "entitycull_hooks_v2_profile_off_dormant_and_bisect" {
 
         marrow.Save.cfg_set("vessel.enabled", "true")
         assert on_init()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_generation() == 0u64
         assert !live_enabled()
+        assert on_block_place() == 0u64
+        assert marrow.Core.state_handle_get() == 0u64
         marrow.Save.cfg_set("vessel.entity_cull", "true")
         assert on_config_reload()
         assert live_enabled()
@@ -441,4 +445,205 @@ test "entitycull_hooks_v2_alias_key_and_precedence" {
         assert live_enabled()
         assert on_shutdown()
     }
+}
+
+@derive(Copy)
+priv struct EcMockVtableState {
+    pub handle: u64
+    pub cfg_calls: u32
+    pub handle_calls: u32
+    pub other_calls: u32
+}
+
+priv layer EcDisabledVtableInvoker(
+    st: std.sync.Shared<std.sync.Mutex<EcMockVtableState>>,
+): marrow.VtableInvoker {
+    fn call(_ctx: marrow.VtableCallCtx, _svc_id: u32, op: u32, _in_bytes: [u8], mut out: [u8]) -> i32 {
+        if op == marrow.OP_CORE_CFG_GET_STR {
+            std.sync.Shared.with_mutex<EcMockVtableState, ()>(st, |mut s: EcMockVtableState| {
+                s.cfg_calls += 1u32
+            })
+            let resp: Vec<u8> = marrow.encode_opt_str_resp(.Some("false"))
+            let i: u64 = 0u64
+            while i < resp.len() {
+                out[i] = resp[i]
+                i += 1u64
+            }
+            return resp.len().to_i32()
+        }
+        if op == marrow.OP_CORE_STATE_HANDLE_GET {
+            let h: u64 = std.sync.Shared.with_mutex<EcMockVtableState, u64>(st, |mut s: EcMockVtableState| -> u64 {
+                s.handle_calls += 1u32
+                s.handle
+            })
+            let _ = marrow.encode_u64_resp(mut out, h)
+            return 8i32
+        }
+        std.sync.Shared.with_mutex<EcMockVtableState, ()>(st, |mut s: EcMockVtableState| {
+            s.other_calls += 1u32
+        })
+        0i32
+    }
+}
+
+test "entitycull_hooks_v2_vanilla_parity_cold_and_reload_dormant" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    let _ = marrow.sim_add_player(sim, 7u32, 0i32, marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 0.0f64 })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert("vessel.enabled", "true")
+        s.config.insert("vessel.profile", "vanilla_parity")
+        s.config.insert("vessel.entity_cull_bfs", "false")
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 1u32)
+        assert on_init()
+        assert !on_config_reload()
+        assert on_chunk_load() == 0u64
+        assert on_frame_begin() == 0u64
+        assert on_block_place() == 0u64
+        assert on_block_break() == 0u64
+        assert !on_chunk_unload()
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // Explicit per-mod disable under default profile stays cold.
+        marrow.Save.cfg_set("vessel.profile", "")
+        marrow.Save.cfg_set("vessel.entity_cull_bfs", "")
+        marrow.Save.cfg_set("entitycull.enabled", "false")
+        assert on_init()
+        assert !on_config_reload()
+        assert on_block_place() == 0u64
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+    let (logs0, blobs0): (u64, u64) =
+        std.sync.Shared.with_mutex<marrow.SimState, (u64, u64)>(sim, |mut s: marrow.SimState| -> (u64, u64) {
+            (s.logs.len(), s.save_blobs.len())
+        })
+    assert logs0 == 0u64
+    assert blobs0 == 0u64
+
+    // Anchored box reloaded to vanilla_parity without opt-in becomes dormant and skips Save/WorldRead.
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("entitycull.enabled", "")
+        marrow.Save.cfg_set("vessel.profile", "vanilla_parity")
+        marrow.Save.cfg_set("vessel.entity_cull_bfs", "true")
+        assert on_init()
+        assert on_chunk_load() == 1u64
+        assert on_block_place() == 1u64
+
+        marrow.Save.cfg_set("vessel.entity_cull_bfs", "false")
+        assert !on_config_reload()
+        assert !live_enabled()
+        let h_dormant: u64 = marrow.Core.state_handle_get()
+        assert h_dormant != 0u64
+        if live_snapshot() is .Some(snap) {
+            assert snap.section_count == 0u64
+            assert snap.world_edit_gen == 1u64
+        } else {
+            assert false
+        }
+
+        let mst: std.sync.Shared<std.sync.Mutex<EcMockVtableState>> =
+            std.sync.Shared.new_mutex<EcMockVtableState>(EcMockVtableState {
+                handle: h_dormant,
+                cfg_calls: 0u32,
+                handle_calls: 0u32,
+                other_calls: 0u32,
+            })
+        defer std.sync.Shared.release_mutex<EcMockVtableState>(move mst)
+        let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64,
+            host_ctx: 0x2000u64,
+            mod_slot: 0u32,
+            granted_caps: std.u64.MAX,
+        }
+        provide { marrow.VtableInvoker = EcDisabledVtableInvoker(mst) } {
+            provide {
+                marrow.Core = marrow.BmodCoreLayer(ctx),
+                marrow.WorldRead = marrow.BmodWorldReadLayer(ctx),
+                marrow.Save = marrow.BmodSaveLayer(ctx),
+            } {
+                assert on_block_place() == 0u64
+                assert on_block_break() == 0u64
+                assert on_chunk_load() == 0u64
+                assert !on_chunk_unload()
+                assert on_frame_begin() == 0u64
+            }
+        }
+        let other_c: u32 =
+            std.sync.Shared.with_mutex<EcMockVtableState, u32>(mst, |mut s: EcMockVtableState| -> u32 {
+                s.other_calls
+            })
+        assert other_c == 0u32
+        assert load_saved_edit_gen() == 1u64
+        assert on_shutdown()
+    }
+}
+
+test "entitycull_hooks_v2_holder_respects_disabled_gate" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    let _ = marrow.sim_add_player(sim, 7u32, 0i32, marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 0.0f64 })
+
+    let h: EntityCullV2Holder = EntityCullV2Holder.new()
+    defer h.release()
+
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 1u32)
+        assert h.on_chunk_load() == 1u64
+        assert h.on_block_place() == 1u64
+        let before: EntityCullV2Snapshot = h.snapshot()
+
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 0u32)
+        marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, false)
+        assert h.on_frame_begin() == 0u64
+        assert h.on_chunk_load() == 0u64
+        assert !h.on_chunk_unload()
+        assert h.on_block_place() == 0u64
+        assert h.on_block_break() == 0u64
+        assert h.snapshot() == before
+        assert load_saved_edit_gen() == 1u64
+    }
+
+    let before_vt: EntityCullV2Snapshot = h.snapshot()
+    let mst: std.sync.Shared<std.sync.Mutex<EcMockVtableState>> =
+        std.sync.Shared.new_mutex<EcMockVtableState>(EcMockVtableState {
+            handle: 0u64,
+            cfg_calls: 0u32,
+            handle_calls: 0u32,
+            other_calls: 0u32,
+        })
+    defer std.sync.Shared.release_mutex<EcMockVtableState>(move mst)
+    let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+        vtable_addr: 0x1000u64,
+        host_ctx: 0x2000u64,
+        mod_slot: 0u32,
+        granted_caps: std.u64.MAX,
+    }
+    provide { marrow.VtableInvoker = EcDisabledVtableInvoker(mst) } {
+        provide {
+            marrow.Core = marrow.BmodCoreLayer(ctx),
+            marrow.WorldRead = marrow.BmodWorldReadLayer(ctx),
+            marrow.Save = marrow.BmodSaveLayer(ctx),
+        } {
+            assert h.on_frame_begin() == 0u64
+            assert h.on_chunk_load() == 0u64
+            assert !h.on_chunk_unload()
+            assert h.on_block_place() == 0u64
+            assert h.on_block_break() == 0u64
+        }
+    }
+    assert h.snapshot() == before_vt
+    let (cfg_c, other_c): (u32, u32) =
+        std.sync.Shared.with_mutex<EcMockVtableState, (u32, u32)>(mst, |mut s: EcMockVtableState| -> (u32, u32) {
+            (s.cfg_calls, s.other_calls)
+        })
+    assert cfg_c == 5u32
+    assert other_c == 0u32
 }
