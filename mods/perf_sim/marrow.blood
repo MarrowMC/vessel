@@ -6,7 +6,7 @@ Mod {
     side: .Both
     mc: ["1.7.10", "1.21.1", "26.1.2"]
     caps: []
-    hooks: [.ServerTick]
+    hooks: [.Init, .Shutdown, .ConfigReload, .ServerTick]
     deps: []
     license: "MIT"
     authors: ["Marrow Contributors"]

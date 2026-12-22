@@ -168,3 +168,30 @@ test "hudcache_hooks_v2_screen_open_dim_switch_and_budget" {
         assert on_shutdown()
     }
 }
+
+test "hudcache_hooks_v2_caches_viewport_until_resize_and_skips_when_disabled" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.time_ns = 10_000_000u64
+        s.frame = 1u64
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert on_hud_2d() == HUD_ACTION_REDRAW
+        // Viewport mutation without on_resize hits the cached viewport and blits without redraw.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.viewport_w = 800i32
+            s.viewport_h = 600i32
+        })
+        assert on_hud_2d() == HUD_ACTION_BLIT
+        // Explicit on_resize refreshes the cached viewport and triggers redraw.
+        assert on_resize() == 800u64 * 600u64
+        assert on_hud_2d() == HUD_ACTION_REDRAW
+        assert on_shutdown()
+    }
+}

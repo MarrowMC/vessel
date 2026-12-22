@@ -3,7 +3,7 @@ namespace c2me
 // SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `c2me`.
 //
 // Declared manifest capabilities: `[.Gen]` (grants `marrow.Core`, `marrow.DataV2`).
-// Declared manifest hooks: `[.Init, .Shutdown, .ServerTick, .ChunkGen]`.
+// Declared manifest hooks: `[.Init, .Shutdown, .ServerTick, .ConfigReload]`.
 //
 // `C2meV2Holder` persists state for explicit host drivers and `SimHostV2`
 // tests. The 0-arg `on_*()` entrypoints persist `C2meV2State` in a type- and
@@ -631,14 +631,20 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument `.ServerTick` entrypoint for fused `.bmod` dispatch.
 pub fn on_server_tick() -> u32 needs { marrow.Core } {
-    let tick: u64 = marrow.Core.tick()
     match cmk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: C2meLiveBox = move slot
             let pending: u32 = if box_val.enabled {
-                match cmk_resolve_focus() {
-                    .Some((dim, fx, fz)) => box_val.state.apply_server_tick_at(tick, dim, fx, fz),
-                    .None => box_val.state.apply_server_tick(tick),
+                let tick: u64 = marrow.Core.tick()
+                if box_val.state.scheduler.pending_count() == 0u32 {
+                    box_val.state.last_tick = tick
+                    box_val.state.ticks_run = std.u64.saturating_add(box_val.state.ticks_run, 1u64)
+                    0u32
+                } else {
+                    match cmk_resolve_focus() {
+                        .Some((dim, fx, fz)) => box_val.state.apply_server_tick_at(tick, dim, fx, fz),
+                        .None => box_val.state.apply_server_tick(tick),
+                    }
                 }
             } else {
                 box_val.state.scheduler.pending_count()
@@ -653,13 +659,13 @@ pub fn on_server_tick() -> u32 needs { marrow.Core } {
 
 /// Standalone 0-argument `.ChunkGen` entrypoint for fused `.bmod` dispatch.
 pub fn on_chunk_gen() -> bool needs { marrow.Core, marrow.DataV2 } {
-    let tick: u64 = marrow.Core.tick()
-    let seed: u64 = marrow.Core.rng_seed()
-    let recipes: u32 = marrow.DataV2.recipe_count()
     match cmk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: C2meLiveBox = move slot
             let ok: bool = if box_val.enabled {
+                let tick: u64 = marrow.Core.tick()
+                let seed: u64 = marrow.Core.rng_seed()
+                let recipes: u32 = marrow.DataV2.recipe_count()
                 match cmk_resolve_chunk_event() {
                     .Some((dim, cx, cz)) => box_val.state.apply_chunk_gen_at(tick, seed, recipes, dim.to_u32(), cx, cz),
                     .None => box_val.state.apply_chunk_gen(tick, seed, recipes),

@@ -4,7 +4,7 @@ namespace perf_batch
 //
 // Declared manifest capabilities: `[.Render, .Hud]` (grants `marrow.Core`,
 // `marrow.UiV2`, `marrow.GpuV2`).
-// Declared manifest hooks: `[.FrameBegin, .Hud2d, .FrameEnd]`.
+// Declared manifest hooks: `[.Init, .Shutdown, .ConfigReload, .Resize, .FrameBegin, .Hud2d, .FrameEnd]`.
 //
 // `PerfBatchV2Holder` persists state for explicit host drivers and `SimHostV2`
 // tests. The 0-arg `on_*()` entrypoints persist `PerfBatchV2State` in a type- and
@@ -216,6 +216,8 @@ priv struct PerfBatchLiveBox {
     pub tag: u64
     pub generation: u64
     pub enabled: bool
+    pub has_viewport: bool
+    pub in_frame: bool
     pub state: PerfBatchV2State
 }
 
@@ -286,6 +288,8 @@ priv fn pbk_fresh_box(gen: u64) -> PerfBatchLiveBox {
         tag: PERF_BATCH_LIVE_BOX_TAG,
         generation: gen,
         enabled: true,
+        has_viewport: false,
+        in_frame: false,
         state: PerfBatchV2State.new(),
     }
 }
@@ -419,6 +423,8 @@ pub fn on_init() -> bool needs { marrow.Core } {
                 box_val.generation = pbk_next_gen(box_val.generation)
             }
             box_val.state = PerfBatchV2State.new()
+            box_val.has_viewport = false
+            box_val.in_frame = false
             box_val.enabled = pbk_apply_cfg(mut box_val.state)
             pbk_release_live_box(handle, persisted, move box_val)
             marrow.Core.log(marrow.LogLevel.Info, "perf_batch: initialized resident state")
@@ -463,14 +469,39 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
     }
 }
 
-/// Standalone 0-argument `.FrameBegin` entrypoint for fused `.bmod` dispatch.
-pub fn on_frame_begin() -> u32 needs { marrow.Core } {
-    let tick: u64 = marrow.Core.tick()
-    let cam: marrow.CameraPose = marrow.Core.camera_pose()
+/// Standalone 0-argument `.Resize` entrypoint caching logical viewport dimensions for `.Hud2d`.
+pub fn on_resize() -> u64 needs { marrow.Core, marrow.UiV2 } {
+    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+    let w: u32 = clamp_vp_u32(vw)
+    let hh: u32 = clamp_vp_u32(vh)
     match pbk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfBatchLiveBox = move slot
-            let out: u32 = box_val.state.apply_frame_begin_in_dim(tick, cam.dim)
+            box_val.state.last_viewport_w = w
+            box_val.state.last_viewport_h = hh
+            box_val.has_viewport = true
+            pbk_release_live_box(handle, persisted, move box_val)
+            w.to_u64() * hh.to_u64()
+        }
+        .Busy => w.to_u64() * hh.to_u64(),
+        .Missing => w.to_u64() * hh.to_u64(),
+    }
+}
+
+/// Standalone 0-argument `.FrameBegin` entrypoint for fused `.bmod` dispatch.
+pub fn on_frame_begin() -> u32 needs { marrow.Core } {
+    match pbk_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: PerfBatchLiveBox = move slot
+            let out: u32 = if box_val.enabled {
+                let tick: u64 = marrow.Core.tick()
+                let cam: marrow.CameraPose = marrow.Core.camera_pose()
+                box_val.in_frame = true
+                box_val.state.apply_frame_begin_in_dim(tick, cam.dim)
+            } else {
+                box_val.in_frame = false
+                box_val.state.last_slot
+            }
             pbk_release_live_box(handle, persisted, move box_val)
             out
         }
@@ -481,14 +512,26 @@ pub fn on_frame_begin() -> u32 needs { marrow.Core } {
 
 /// Standalone 0-argument `.Hud2d` entrypoint for fused `.bmod` dispatch.
 pub fn on_hud_2d() -> u64 needs { marrow.Core, marrow.UiV2 } {
-    let tick: u64 = marrow.Core.tick()
-    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
-    let w: u32 = clamp_vp_u32(vw)
-    let hh: u32 = clamp_vp_u32(vh)
     match pbk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfBatchLiveBox = move slot
-            let out: u64 = box_val.state.apply_hud_2d(tick, w, hh)
+            let out: u64 = if box_val.enabled {
+                let tick: u64 = if box_val.in_frame {
+                    box_val.state.last_tick
+                } else {
+                    marrow.Core.tick()
+                }
+                let (w, hh): (u32, u32) = if box_val.has_viewport {
+                    (box_val.state.last_viewport_w, box_val.state.last_viewport_h)
+                } else {
+                    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+                    box_val.has_viewport = true
+                    (clamp_vp_u32(vw), clamp_vp_u32(vh))
+                }
+                box_val.state.apply_hud_2d(tick, w, hh)
+            } else {
+                box_val.state.hud_boundaries
+            }
             pbk_release_live_box(handle, persisted, move box_val)
             out
         }
@@ -499,11 +542,21 @@ pub fn on_hud_2d() -> u64 needs { marrow.Core, marrow.UiV2 } {
 
 /// Standalone 0-argument `.FrameEnd` entrypoint for fused `.bmod` dispatch.
 pub fn on_frame_end() -> u64 needs { marrow.Core } {
-    let tick: u64 = marrow.Core.tick()
     match pbk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfBatchLiveBox = move slot
-            let out: u64 = box_val.state.apply_frame_end(tick)
+            let out: u64 = if box_val.enabled {
+                let tick: u64 = if box_val.in_frame {
+                    box_val.state.last_tick
+                } else {
+                    marrow.Core.tick()
+                }
+                box_val.in_frame = false
+                box_val.state.apply_frame_end(tick)
+            } else {
+                box_val.in_frame = false
+                box_val.state.last_fence
+            }
             pbk_release_live_box(handle, persisted, move box_val)
             out
         }

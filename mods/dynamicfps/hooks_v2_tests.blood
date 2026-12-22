@@ -182,3 +182,32 @@ test "dynamicfps_hooks_v2_camera_motion_activity_and_budget" {
         assert on_shutdown()
     }
 }
+
+test "dynamicfps_hooks_v2_disabled_fast_path_and_typed_char_activity" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.time_ns = 1_000_000u64
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert !on_input()
+        // Idle pointer still reads typed_chars when no pointer/button/scroll/mod activity fired.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.typed_chars.push(65u32)
+            s.time_ns = 2_000_000u64
+        })
+        assert on_input()
+        // Disabled fast path keeps frame rendering enabled and reports inactive input.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.config.insert("vessel.dynamic_fps", "false")
+        })
+        assert on_config_reload() == NO_FRAME_RATE_LIMIT
+        assert on_client_tick() == NO_FRAME_RATE_LIMIT
+        assert on_frame_begin()
+        assert !on_input()
+        assert on_shutdown()
+    }
+}

@@ -260,3 +260,36 @@ test "entitycull_hooks_v2_live_camera_event_context_tall_beacon_and_budget" {
     assert vis[1u64]
     assert vis[2u64]
 }
+
+test "entitycull_hooks_v2_idle_frame_cache_and_invalidation" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 0.0f64 })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 5u64
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert on_chunk_load() == 1u64
+        assert on_frame_begin() == 1u64
+
+        // Same tick and camera pose reuses cached evaluation without re-running player_list.
+        let _ = marrow.sim_add_player(sim, 2u32, 0i32, marrow.Vec3d { x: 8.0f64, y: 64.0f64, z: 0.0f64 })
+        assert on_frame_begin() == 1u64
+
+        // Advancing tick invalidates the idle-frame cache and picks up the second player.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.frame = 6u64
+        })
+        assert on_frame_begin() == 2u64
+
+        // Block edit also invalidates the idle-frame cache on the same tick.
+        let _ = marrow.sim_add_player(sim, 3u32, 0i32, marrow.Vec3d { x: 12.0f64, y: 64.0f64, z: 0.0f64 })
+        assert on_block_place() == 1u64
+        assert on_frame_begin() == 3u64
+        assert on_shutdown()
+    }
+}

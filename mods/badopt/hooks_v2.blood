@@ -4,7 +4,7 @@ namespace badopt
 //
 // Declared manifest capabilities: `[.Render, .WorldRead]` (grants `marrow.Core`,
 // `marrow.GpuV2`, `marrow.WorldRead`, `marrow.DataV2`).
-// Declared manifest hooks: `[.ClientTick, .FrameBegin, .ConfigReload]`.
+// Declared manifest hooks: `[.Init, .Shutdown, .ClientTick, .FrameBegin, .ConfigReload]`.
 //
 // `BadOptV2Holder` persists state for explicit host drivers and `SimHostV2`
 // tests. The 0-arg `on_*()` entrypoints persist `BadOptV2State` in a type- and
@@ -28,12 +28,6 @@ priv fn bdk_clamp_block(v: f64) -> i32 {
     } else {
         std.f64.floor(v).to_i64().to_i32()
     }
-}
-
-@budget(max_heap_allocs: 0)
-priv fn bdk_floor_div_16(v: i32) -> i32 {
-    let vi: i64 = v.to_i64()
-    if vi >= 0i64 { (vi / 16i64).to_i32() } else { ((vi - 15i64) / 16i64).to_i32() }
 }
 
 @budget(max_heap_allocs: 0)
@@ -315,11 +309,10 @@ pub fn BadOptV2Holder.on_client_tick(h: BadOptV2Holder) -> i64 needs { marrow.Co
     }
 }
 
-/// Runs the stateful `.FrameBegin` hook against `h` using `marrow.Core` and `marrow.WorldRead`.
-pub fn BadOptV2Holder.on_frame_begin(h: BadOptV2Holder) -> bool needs { marrow.Core, marrow.WorldRead } {
+/// Runs the stateful `.FrameBegin` hook against `h` using `marrow.Core`.
+pub fn BadOptV2Holder.on_frame_begin(h: BadOptV2Holder) -> bool needs { marrow.Core } {
     let tick: u64 = marrow.Core.tick()
     let (dim, bx, by, bz, yaw, pitch): (i32, i32, i32, i32, f32, f32) = bdk_resolve_camera()
-    let _loaded: bool = marrow.WorldRead.is_loaded(dim, bdk_floor_div_16(bx), bdk_floor_div_16(bz))
     std.sync.Shared.with_mutex(h.inner) { mut st =>
         st.apply_frame_begin_at(tick, dim, bx, by, bz, yaw, pitch)
     }
@@ -605,7 +598,6 @@ pub fn on_shutdown() -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument `.ClientTick` entrypoint for fused `.bmod` dispatch.
 pub fn on_client_tick() -> i64 needs { marrow.Core, marrow.WorldRead } {
-    let _tick: u64 = marrow.Core.tick()
     match bdk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: BadOptLiveBox = move slot
@@ -627,14 +619,17 @@ pub fn on_client_tick() -> i64 needs { marrow.Core, marrow.WorldRead } {
 }
 
 /// Standalone 0-argument `.FrameBegin` entrypoint for fused `.bmod` dispatch.
-pub fn on_frame_begin() -> bool needs { marrow.Core, marrow.WorldRead } {
-    let tick: u64 = marrow.Core.tick()
-    let (dim, bx, by, bz, yaw, pitch): (i32, i32, i32, i32, f32, f32) = bdk_resolve_camera()
-    let _loaded: bool = marrow.WorldRead.is_loaded(dim, bdk_floor_div_16(bx), bdk_floor_div_16(bz))
+pub fn on_frame_begin() -> bool needs { marrow.Core } {
     match bdk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: BadOptLiveBox = move slot
-            let out: bool = box_val.state.apply_frame_begin_at(tick, dim, bx, by, bz, yaw, pitch)
+            let out: bool = if box_val.enabled {
+                let tick: u64 = marrow.Core.tick()
+                let (dim, bx, by, bz, yaw, pitch): (i32, i32, i32, i32, f32, f32) = bdk_resolve_camera()
+                box_val.state.apply_frame_begin_at(tick, dim, bx, by, bz, yaw, pitch)
+            } else {
+                true
+            }
             bdk_release_live_box(handle, persisted, move box_val)
             out
         }

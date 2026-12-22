@@ -162,3 +162,34 @@ test "perf_terrain_hooks_v2_live_camera_ring_dim_switch_and_budget" {
     assert pt_budget_frustum_probe(0.0f32, 0.0f32)
     assert !pt_budget_frustum_probe(180.0f32, 0.0f32)
 }
+
+test "perf_terrain_hooks_v2_stationary_pose_and_center_probe_cache" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 20u64
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        // Empty center chunk is probed once on tick 20 and cached across sub-tick frames.
+        assert on_client_tick() == 0u32
+        assert on_frame_begin() == 0u32
+        assert on_frame_begin() == 0u32
+        // Loading the chunk and advancing tick causes on_frame_begin to probe and enqueue it.
+        marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.frame = 21u64
+        })
+        assert on_frame_begin() == 1u32
+        assert on_frame_begin() == 0u32
+        if live_snapshot() is .Some(snap) {
+            assert snap.frames_seen == 4u64
+            assert snap.drained_total == 1u64
+        } else {
+            assert false
+        }
+        assert on_shutdown()
+    }
+}

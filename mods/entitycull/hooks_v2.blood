@@ -5,7 +5,7 @@ namespace entitycull
 // Declared manifest capabilities: `[.Render, .WorldRead, .WorldWrite]` (grants
 // `marrow.Core`, `marrow.GpuV2`, `marrow.WorldRead`, `marrow.WorldWrite`,
 // `marrow.Save`, `marrow.DataV2`).
-// Declared manifest hooks: `[.FrameBegin, .ChunkLoad, .ChunkUnload, .BlockPlace, .BlockBreak]`.
+// Declared manifest hooks: `[.Init, .Shutdown, .ConfigReload, .FrameBegin, .ChunkLoad, .ChunkUnload, .BlockPlace, .BlockBreak]`.
 //
 // `EntityCullV2Holder` persists state for explicit host drivers and `SimHostV2`
 // tests. The 0-arg `on_*()` entrypoints persist full `EntityCullV2State`
@@ -244,6 +244,17 @@ pub fn EntityCullV2State.apply_frame_begin_at(
     st.last_cam_sx = cam_sec.sx
     st.last_cam_sy = cam_sec.sy
     st.last_cam_sz = cam_sec.sz
+    let n: u64 = if player_ids.len() > V2_MAX_PLAYERS_SAMPLED {
+        V2_MAX_PLAYERS_SAMPLED
+    } else {
+        player_ids.len()
+    }
+    if n == 0u64 {
+        st.last_visible = 0u64
+        st.last_culled = 0u64
+        st.last_skipped = 0u64
+        return 0u64
+    }
     let empty_target: CullTarget = CullTarget {
         id: 0u64,
         min_p: vec3d(0.0f64, 0.0f64, 0.0f64),
@@ -251,11 +262,6 @@ pub fn EntityCullV2State.apply_frame_begin_at(
     }
     let targets: [CullTarget; 8] = [empty_target; 8]
     let out_vis: [bool; 8] = [false; 8]
-    let n: u64 = if player_ids.len() > V2_MAX_PLAYERS_SAMPLED {
-        V2_MAX_PLAYERS_SAMPLED
-    } else {
-        player_ids.len()
-    }
     let i: u64 = 0u64
     while i < n {
         let off: f64 = (i + 1u64).to_f64() * 4.0f64
@@ -548,6 +554,11 @@ priv struct EntityCullLiveBox {
     pub tag: u64
     pub generation: u64
     pub enabled: bool
+    pub save_loaded: bool
+    pub has_eval: bool
+    pub last_eval_tick: u64
+    pub last_eval_edit_gen: u64
+    pub last_eval_count: u64
     pub state: EntityCullV2State
 }
 
@@ -632,6 +643,11 @@ priv fn eck_fresh_box(gen: u64) -> EntityCullLiveBox {
         tag: ENTITYCULL_LIVE_BOX_TAG,
         generation: gen,
         enabled: true,
+        save_loaded: false,
+        has_eval: false,
+        last_eval_tick: 0u64,
+        last_eval_edit_gen: 0u64,
+        last_eval_count: 0u64,
         state: EntityCullV2State.new(),
     }
 }
@@ -779,6 +795,11 @@ pub fn on_init() -> bool needs { marrow.Core } {
                 box_val.generation = eck_next_gen(box_val.generation)
             }
             box_val.state = EntityCullV2State.new()
+            box_val.save_loaded = false
+            box_val.has_eval = false
+            box_val.last_eval_tick = 0u64
+            box_val.last_eval_edit_gen = 0u64
+            box_val.last_eval_count = 0u64
             box_val.enabled = eck_apply_cfg(mut box_val.state)
             eck_release_live_box(handle, persisted, move box_val)
             marrow.Core.log(marrow.LogLevel.Info, "entitycull: initialized resident state")
@@ -814,6 +835,7 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
             box_val.enabled = eck_apply_cfg(mut box_val.state)
             box_val.state.cache.clear()
             box_val.state.adaptive.clear()
+            box_val.has_eval = false
             let on: bool = box_val.enabled
             eck_release_live_box(handle, persisted, move box_val)
             on
@@ -825,21 +847,53 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument `.FrameBegin` entrypoint for fused `.bmod` dispatch.
 pub fn on_frame_begin() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Save } {
-    let tick: u64 = marrow.Core.tick()
     match eck_acquire_live_box(true) {
-        .Ready { handle, persisted, fresh, slot } => {
+        .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: EntityCullLiveBox = move slot
             let out: u64 = if box_val.enabled {
-                let saved_gen: u64 = if fresh || !persisted {
-                    load_saved_edit_gen()
+                let saved_gen: u64 = if !box_val.save_loaded {
+                    let g: u64 = load_saved_edit_gen()
+                    box_val.save_loaded = true
+                    g
                 } else {
                     box_val.state.world_edit_gen
                 }
+                let tick: u64 = marrow.Core.tick()
                 let (dim, cx, cy, cz, yaw, pitch): (i32, f64, f64, f64, f32, f32) = eck_resolve_camera()
-                let players: [u32; 8] = [0u32; 8]
-                let count: u64 = marrow.WorldRead.player_list(mut players).to_u64()
-                let n: u64 = if count > V2_MAX_PLAYERS_SAMPLED { V2_MAX_PLAYERS_SAMPLED } else { count }
-                box_val.state.apply_frame_begin_at(tick, saved_gen, dim, cx, cy, cz, yaw, pitch, players[0u64..n])
+                if box_val.has_eval
+                    && tick == box_val.last_eval_tick
+                    && saved_gen <= box_val.state.world_edit_gen
+                    && box_val.last_eval_edit_gen == box_val.state.world_edit_gen
+                    && box_val.state.has_camera
+                    && dim == box_val.state.last_dim
+                    && cx == box_val.state.last_cam_x
+                    && cy == box_val.state.last_cam_y
+                    && cz == box_val.state.last_cam_z
+                    && yaw == box_val.state.last_yaw
+                    && pitch == box_val.state.last_pitch
+                {
+                    box_val.last_eval_count
+                } else {
+                    let players: [u32; 8] = [0u32; 8]
+                    let count: u64 = marrow.WorldRead.player_list(mut players).to_u64()
+                    let n: u64 = if count > V2_MAX_PLAYERS_SAMPLED { V2_MAX_PLAYERS_SAMPLED } else { count }
+                    let evaluated: u64 = box_val.state.apply_frame_begin_at(
+                        tick,
+                        saved_gen,
+                        dim,
+                        cx,
+                        cy,
+                        cz,
+                        yaw,
+                        pitch,
+                        players[0u64..n],
+                    )
+                    box_val.has_eval = true
+                    box_val.last_eval_tick = tick
+                    box_val.last_eval_edit_gen = box_val.state.world_edit_gen
+                    box_val.last_eval_count = evaluated
+                    evaluated
+                }
             } else {
                 0u64
             }
@@ -868,6 +922,7 @@ pub fn on_chunk_load() -> u64 needs { marrow.Core, marrow.WorldRead } {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: EntityCullLiveBox = move slot
             let out: u64 = box_val.state.apply_chunk_load_at(tick, dim, cx, sy, cz, loaded, blk)
+            box_val.has_eval = false
             eck_release_live_box(handle, persisted, move box_val)
             out
         }
@@ -886,6 +941,7 @@ pub fn on_chunk_unload() -> bool needs { marrow.Core, marrow.WorldRead } {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: EntityCullLiveBox = move slot
             let out: bool = box_val.state.apply_chunk_unload_at(tick, dim, cx, sy, cz, still_loaded, min_sy, max_sy)
+            box_val.has_eval = false
             eck_release_live_box(handle, persisted, move box_val)
             out
         }
@@ -896,38 +952,52 @@ pub fn on_chunk_unload() -> bool needs { marrow.Core, marrow.WorldRead } {
 
 /// Standalone 0-argument `.BlockPlace` entrypoint for fused `.bmod` dispatch.
 pub fn on_block_place() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Save } {
-    let tick: u64 = marrow.Core.tick()
-    let saved_gen: u64 = load_saved_edit_gen()
-    let (dim, x, y, z): (i32, i32, i32, i32) = eck_resolve_block_event(V2_OVERWORLD_DIM)
-    let blk: u32 = marrow.WorldRead.get_block(dim, x, y, z)
     match eck_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: EntityCullLiveBox = move slot
+            let saved_gen: u64 = if !box_val.save_loaded {
+                let g: u64 = load_saved_edit_gen()
+                box_val.save_loaded = true
+                g
+            } else {
+                box_val.state.world_edit_gen
+            }
+            let tick: u64 = marrow.Core.tick()
+            let (dim, x, y, z): (i32, i32, i32, i32) = eck_resolve_block_event(V2_OVERWORLD_DIM)
+            let blk: u32 = marrow.WorldRead.get_block(dim, x, y, z)
             let next_gen: u64 = box_val.state.apply_block_change_at(tick, saved_gen, dim, x, y, z, blk)
+            box_val.has_eval = false
             eck_release_live_box(handle, persisted, move box_val)
             store_saved_edit_gen(next_gen)
             next_gen
         }
-        .Busy => saved_gen,
-        .Missing => saved_gen,
+        .Busy => 0u64,
+        .Missing => 0u64,
     }
 }
 
 /// Standalone 0-argument `.BlockBreak` entrypoint for fused `.bmod` dispatch.
 pub fn on_block_break() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Save } {
-    let tick: u64 = marrow.Core.tick()
-    let saved_gen: u64 = load_saved_edit_gen()
-    let (dim, x, y, z): (i32, i32, i32, i32) = eck_resolve_block_event(V2_OVERWORLD_DIM)
-    let blk: u32 = marrow.WorldRead.get_block(dim, x, y, z)
     match eck_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: EntityCullLiveBox = move slot
+            let saved_gen: u64 = if !box_val.save_loaded {
+                let g: u64 = load_saved_edit_gen()
+                box_val.save_loaded = true
+                g
+            } else {
+                box_val.state.world_edit_gen
+            }
+            let tick: u64 = marrow.Core.tick()
+            let (dim, x, y, z): (i32, i32, i32, i32) = eck_resolve_block_event(V2_OVERWORLD_DIM)
+            let blk: u32 = marrow.WorldRead.get_block(dim, x, y, z)
             let next_gen: u64 = box_val.state.apply_block_change_at(tick, saved_gen, dim, x, y, z, blk)
+            box_val.has_eval = false
             eck_release_live_box(handle, persisted, move box_val)
             store_saved_edit_gen(next_gen)
             next_gen
         }
-        .Busy => saved_gen,
-        .Missing => saved_gen,
+        .Busy => 0u64,
+        .Missing => 0u64,
     }
 }

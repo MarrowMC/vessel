@@ -3,7 +3,7 @@ namespace hudcache
 // SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `hudcache`.
 //
 // Declared manifest capabilities: `[.Render, .Hud]` (grants `marrow.Core`, `marrow.UiV2`, `marrow.GpuV2`).
-// Declared manifest hooks: `[.Init, .Shutdown, .Resize, .Hud2d]`.
+// Declared manifest hooks: `[.Init, .Shutdown, .ConfigReload, .Resize, .Hud2d]`.
 //
 // `HudCacheV2Holder` persists state for explicit host drivers and `SimHostV2`
 // tests. The 0-arg `on_*()` entrypoints persist `HudCacheV2State` in a type- and
@@ -278,6 +278,7 @@ priv struct HudCacheLiveBox {
     pub tag: u64
     pub generation: u64
     pub enabled: bool
+    pub has_viewport: bool
     pub state: HudCacheV2State
 }
 
@@ -362,6 +363,7 @@ priv fn hck_fresh_box(gen: u64) -> HudCacheLiveBox {
         tag: HUDCACHE_LIVE_BOX_TAG,
         generation: gen,
         enabled: true,
+        has_viewport: false,
         state: HudCacheV2State.new(),
     }
 }
@@ -520,6 +522,7 @@ pub fn on_init() -> bool needs { marrow.Core, marrow.UiV2 } {
                 box_val.generation = hck_next_gen(box_val.generation)
             }
             let ok: bool = box_val.state.apply_init(now_ns, w, hh)
+            box_val.has_viewport = true
             box_val.enabled = hck_apply_cfg(mut box_val.state)
             hck_release_live_box(handle, persisted, move box_val)
             marrow.Core.log(marrow.LogLevel.Info, "hudcache: initialized compositor")
@@ -574,6 +577,7 @@ pub fn on_resize() -> u64 needs { marrow.Core, marrow.UiV2 } {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: HudCacheLiveBox = move slot
             let area: u64 = box_val.state.apply_resize(now_ns, w, hh)
+            box_val.has_viewport = true
             hck_release_live_box(handle, persisted, move box_val)
             area
         }
@@ -584,25 +588,23 @@ pub fn on_resize() -> u64 needs { marrow.Core, marrow.UiV2 } {
 
 /// Standalone 0-argument `.Hud2d` entrypoint for fused `.bmod` dispatch.
 pub fn on_hud_2d() -> u8 needs { marrow.Core, marrow.UiV2 } {
-    let now_ns: u64 = marrow.Core.wall_time_ns()
-    let tick: u64 = marrow.Core.tick()
-    let screen_open: bool = marrow.Core.gui_screen_open()
-    let cam: marrow.CameraPose = marrow.Core.camera_pose()
-    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
-    let w: u32 = clamp_viewport_dim(vw)
-    let hh: u32 = clamp_viewport_dim(vh)
     match hck_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: HudCacheLiveBox = move slot
             let code: u8 = if box_val.enabled {
+                let (w, hh): (u32, u32) = if box_val.has_viewport {
+                    (box_val.state.last_w, box_val.state.last_h)
+                } else {
+                    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+                    box_val.has_viewport = true
+                    (clamp_viewport_dim(vw), clamp_viewport_dim(vh))
+                }
+                let now_ns: u64 = marrow.Core.wall_time_ns()
+                let tick: u64 = marrow.Core.tick()
+                let screen_open: bool = marrow.Core.gui_screen_open()
+                let cam: marrow.CameraPose = marrow.Core.camera_pose()
                 box_val.state.apply_hud_2d_with_screen(now_ns, w, hh, tick, screen_open, cam.dim)
             } else {
-                box_val.state.last_time_ns = now_ns
-                box_val.state.last_w = w
-                box_val.state.last_h = hh
-                box_val.state.last_screen_open = screen_open
-                box_val.state.last_dim = cam.dim
-                box_val.state.has_dim = true
                 box_val.state.last_action = HUD_ACTION_BYPASS
                 box_val.state.frames_evaluated = std.u64.saturating_add(box_val.state.frames_evaluated, 1u64)
                 HUD_ACTION_BYPASS

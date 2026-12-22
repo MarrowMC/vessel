@@ -7,7 +7,7 @@ Mod {
     side: .Client
     mc: ["1.7.10", "1.21.1", "26.1.2"]
     caps: [.Render, .Hud]
-    hooks: [.Init, .Shutdown, .Resize, .Hud2d]
+    hooks: [.Init, .Shutdown, .ConfigReload, .Resize, .Hud2d]
     deps: []
     license: "MIT"
     authors: ["Marrow Contributors"]

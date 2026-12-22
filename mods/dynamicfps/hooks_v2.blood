@@ -570,11 +570,15 @@ pub fn on_shutdown() -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument `.ClientTick` entrypoint for fused `.bmod` dispatch.
 pub fn on_client_tick() -> u32 needs { marrow.Core } {
-    let now_ns: u64 = marrow.Core.wall_time_ns()
     match dfk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: DynamicFpsLiveBox = move slot
-            let fps: u32 = box_val.state.apply_client_tick(now_ns)
+            let fps: u32 = if box_val.enabled {
+                let now_ns: u64 = marrow.Core.wall_time_ns()
+                box_val.state.apply_client_tick(now_ns)
+            } else {
+                NO_FRAME_RATE_LIMIT
+            }
             dfk_release_live_box(handle, persisted, move box_val)
             fps
         }
@@ -585,13 +589,17 @@ pub fn on_client_tick() -> u32 needs { marrow.Core } {
 
 /// Standalone 0-argument `.FrameBegin` entrypoint for fused `.bmod` dispatch.
 pub fn on_frame_begin() -> bool needs { marrow.Core } {
-    let now_ns: u64 = marrow.Core.wall_time_ns()
-    let cam: marrow.CameraPose = marrow.Core.camera_pose()
     match dfk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: DynamicFpsLiveBox = move slot
-            let _ = box_val.state.apply_camera_pose(now_ns, cam)
-            let render: bool = box_val.state.apply_frame_begin(now_ns)
+            let render: bool = if box_val.enabled {
+                let now_ns: u64 = marrow.Core.wall_time_ns()
+                let cam: marrow.CameraPose = marrow.Core.camera_pose()
+                let _ = box_val.state.apply_camera_pose(now_ns, cam)
+                box_val.state.apply_frame_begin(now_ns)
+            } else {
+                true
+            }
             dfk_release_live_box(handle, persisted, move box_val)
             render
         }
@@ -602,17 +610,28 @@ pub fn on_frame_begin() -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument `.Input` entrypoint for fused `.bmod` dispatch.
 pub fn on_input() -> bool needs { marrow.Core, marrow.Input } {
-    let now_ns: u64 = marrow.Core.wall_time_ns()
-    let (px, py): (f32, f32) = marrow.Input.mouse_pos()
-    let buttons: u32 = marrow.Input.mouse_buttons()
-    let scroll: f32 = marrow.Input.scroll_delta()
-    let mods: u8 = marrow.Input.mods_mask()
-    let chars: [u32; 8] = [0u32; 8]
-    let typed: u32 = marrow.Input.typed_chars(mut chars)
     match dfk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: DynamicFpsLiveBox = move slot
-            let active: bool = box_val.state.apply_input(now_ns, px, py, buttons, scroll, mods, typed)
+            let active: bool = if box_val.enabled {
+                let now_ns: u64 = marrow.Core.wall_time_ns()
+                let (px, py): (f32, f32) = marrow.Input.mouse_pos()
+                let buttons: u32 = marrow.Input.mouse_buttons()
+                let scroll: f32 = marrow.Input.scroll_delta()
+                let mods: u8 = marrow.Input.mods_mask()
+                let moved: bool = box_val.state.has_pointer
+                    && (px != box_val.state.prev_pointer_x || py != box_val.state.prev_pointer_y)
+                let scrolled: bool = std.f32.is_finite(scroll) && scroll != 0.0f32
+                let typed: u32 = if moved || buttons != 0u32 || scrolled || mods != 0u8 {
+                    0u32
+                } else {
+                    let chars: [u32; 8] = [0u32; 8]
+                    marrow.Input.typed_chars(mut chars)
+                }
+                box_val.state.apply_input(now_ns, px, py, buttons, scroll, mods, typed)
+            } else {
+                false
+            }
             dfk_release_live_box(handle, persisted, move box_val)
             active
         }

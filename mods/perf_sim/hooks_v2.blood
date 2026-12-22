@@ -3,7 +3,7 @@ namespace perf_sim
 // SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `perf_sim`.
 //
 // Declared manifest capabilities: `[]` (grants `marrow.Core`).
-// Declared manifest hooks: `[.ServerTick]`.
+// Declared manifest hooks: `[.Init, .Shutdown, .ConfigReload, .ServerTick]`.
 //
 // `PerfSimV2Holder` persists state for explicit host drivers and `SimHostV2`
 // tests. The 0-arg `on_*()` entrypoints persist `PerfSimV2State` in a type- and
@@ -429,11 +429,11 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument `.ServerTick` entrypoint for fused `.bmod` dispatch.
 pub fn on_server_tick() -> u64 needs { marrow.Core } {
-    let tick: u64 = marrow.Core.tick()
     match psk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfSimLiveBox = move slot
             let out: u64 = if box_val.enabled {
+                let tick: u64 = marrow.Core.tick()
                 let (dim, cx, cz): (i32, i32, i32) = psk_resolve_anchor()
                 box_val.state.apply_server_tick_at(tick, dim, cx, cz)
             } else {
