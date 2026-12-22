@@ -1,0 +1,1618 @@
+package com.marrow.hostcore;
+
+import com.marrow.hostcore.VesselMmdl2Exporter.BiomeColorEntry;
+import com.marrow.hostcore.VesselMmdl2Exporter.BlockOffset;
+import com.marrow.hostcore.VesselMmdl2Exporter.ExportResult;
+import com.marrow.hostcore.VesselMmdl2Exporter.ExportStats;
+import com.marrow.hostcore.VesselMmdl2Exporter.FastCubeResolver;
+import com.marrow.hostcore.VesselMmdl2Exporter.Header;
+import com.marrow.hostcore.VesselMmdl2Exporter.LegacyBlockEntry;
+import com.marrow.hostcore.VesselMmdl2Exporter.Mmdl2Builder;
+import com.marrow.hostcore.VesselMmdl2Exporter.Mmdl2Image;
+import com.marrow.hostcore.VesselMmdl2Exporter.QuadEntry;
+import com.marrow.hostcore.VesselMmdl2Exporter.QuadVertex;
+import com.marrow.hostcore.VesselMmdl2Exporter.ReflectiveModelExportSource;
+import com.marrow.hostcore.VesselMmdl2Exporter.StateEntry;
+import com.marrow.hostcore.VesselMmdl2Exporter.StateSpec;
+import com.marrow.hostcore.VesselMmdl2Exporter.TintChannelResolver;
+import com.marrow.hostcore.VesselMmdl2Exporter.VariantEntry;
+import com.marrow.hostcore.VesselMmdl2Exporter.VariantSpec;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.lang.invoke.MethodHandles;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.AbstractMap;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.function.Predicate;
+import java.util.zip.CRC32;
+
+/**
+ * Pure Java 8 verification suite for {@link VesselMmdl2Exporter}.
+ */
+public final class VesselMmdl2ExporterTest {
+    private static int passed;
+    private static int failed;
+
+    private VesselMmdl2ExporterTest() {}
+
+    /** Entry point; exits with code 0 when all checks pass and 1 otherwise. */
+    public static void main(String[] args) throws Exception {
+        testEmptyImage();
+        testFullRoundTrip();
+        testOffHeapRoundTrip();
+        testTamperTruncationAndOverflow();
+        testBodyStructuralValidation();
+        testUnpackBakedQuad32();
+        testCullFaceMask();
+        testCubeFaceWinding();
+        testDeduplicationAndScale();
+        testMthGetSeedAndOffsetParity();
+        testReflectiveModern1211();
+        testReflectiveModern2612IdentityOverrideAndFailClosed();
+        testReflectiveModernErrorReporting();
+        testReflectiveLegacy1710();
+        testStaticHygiene();
+
+        System.out.println("[VesselMmdl2ExporterTest] passed=" + passed + " failed=" + failed);
+        if (failed != 0) {
+            System.exit(1);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Empty image
+    // -------------------------------------------------------------------------
+
+    private static void testEmptyImage() {
+        Mmdl2Builder b = new Mmdl2Builder();
+        byte[] raw = b.build();
+        checkEq(32, raw.length, "empty image is 32 bytes");
+        checkEq('M', raw[0] & 0xFF, "magic byte 0");
+        checkEq('M', raw[1] & 0xFF, "magic byte 1");
+        checkEq('D', raw[2] & 0xFF, "magic byte 2");
+        checkEq('2', raw[3] & 0xFF, "magic byte 3");
+
+        Header h = VesselMmdl2Exporter.verify(raw);
+        checkEq(VesselMmdl2Exporter.MAGIC, h.magic(), "empty magic");
+        checkEq(1, h.version(), "empty version");
+        checkEq(0, h.flags(), "empty flags");
+        checkEq(0L, h.stateCount(), "empty states");
+        checkEq(0L, h.variantCount(), "empty variants");
+        checkEq(0L, h.quadCount(), "empty quads");
+        checkEq(0L, h.biomeCount(), "empty biomes");
+        checkEq(32L, h.totalBytes(), "empty totalBytes");
+        checkEq(32L, h.statesOffset(), "empty statesOffset");
+        checkEq(32L, h.variantsOffset(), "empty variantsOffset");
+        checkEq(32L, h.quadsOffset(), "empty quadsOffset");
+        checkEq(32L, h.biomesOffset(), "empty biomesOffset");
+
+        checkEq(1, Xxh64.le32(raw, 4), "raw LE u32 version");
+        checkEq(0, Xxh64.le32(raw, 8), "raw LE u32 flags");
+        checkEq(32, Xxh64.le32(raw, 28), "raw LE u32 total_bytes");
+        CRC32 crc = new CRC32();
+        crc.update(raw, 0, raw.length);
+        int expectedCrc = (int) crc.getValue();
+        checkEq(expectedCrc, VesselMmdl2Exporter.computeCrc32(raw), "empty external IEEE CRC-32");
+        VesselMmdl2Exporter.verify(raw, expectedCrc);
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Full round-trip (air, cube, cross flower, 3-variant grass, stair, 3 biomes)
+    // -------------------------------------------------------------------------
+
+    private static void testFullRoundTrip() {
+        Mmdl2Builder b = new Mmdl2Builder().setPackFlags(VesselMmdl2Exporter.PACK_FLAG_NETHER_SHADE);
+
+        // State 0: air (empty).
+        int sAir = b.addEmptyState();
+        checkEq(0, sAir, "air state id");
+
+        // State 1: stone full cube (6 faces).
+        List<QuadEntry> cubeQuads = makeUnitCube(0.0f, 0.0f, 0.0625f, 0.0625f, VesselMmdl2Exporter.TINT_NONE, true, 0);
+        int sCube = b.addState(StateSpec.single(
+            VesselMmdl2Exporter.PASS_SOLID,
+            VesselMmdl2Exporter.STATE_FLAG_OPAQUE_FULL,
+            7,
+            VesselMmdl2Exporter.CULL_MASK_ALL,
+            cubeQuads
+        ));
+        checkEq(1, sCube, "cube state id");
+
+        // State 2: 2-quad cross flower with OFFSET_XZ.
+        List<QuadEntry> flowerQuads = Arrays.asList(
+            makeQuad(0.15f, 0f, 0.15f, 0.15f, 1f, 0.15f, 0.85f, 1f, 0.85f, 0.85f, 0f, 0.85f,
+                0.1f, 0.2f, 0.1625f, 0.2625f,
+                VesselMmdl2Exporter.FACE_NONE, VesselMmdl2Exporter.TINT_GRASS, false,
+                VesselMmdl2Exporter.SPRITE_FLAG_CUTOUT),
+            makeQuad(0.15f, 0f, 0.85f, 0.15f, 1f, 0.85f, 0.85f, 1f, 0.15f, 0.85f, 0f, 0.15f,
+                0.1f, 0.2f, 0.1625f, 0.2625f,
+                VesselMmdl2Exporter.FACE_NONE, VesselMmdl2Exporter.TINT_GRASS, false,
+                VesselMmdl2Exporter.SPRITE_FLAG_CUTOUT)
+        );
+        int sFlower = b.addState(StateSpec.single(
+            VesselMmdl2Exporter.PASS_CUTOUT,
+            VesselMmdl2Exporter.STATE_FLAG_OFFSET_XZ,
+            VesselMmdl2Exporter.NO_FAST_CUBE,
+            0,
+            flowerQuads
+        ));
+        checkEq(2, sFlower, "flower state id");
+
+        // State 3: weighted 3-variant grass (weights 10, 5, 1).
+        VariantSpec gv0 = VariantSpec.of(10, 0, makeUnitCube(0.2f, 0f, 0.25f, 0.05f, VesselMmdl2Exporter.TINT_GRASS, true, 0));
+        VariantSpec gv1 = VariantSpec.of(5, 0, makeUnitCube(0.3f, 0f, 0.35f, 0.05f, VesselMmdl2Exporter.TINT_GRASS, true, 0));
+        VariantSpec gv2 = VariantSpec.of(1, 0, makeUnitCube(0.4f, 0f, 0.45f, 0.05f, VesselMmdl2Exporter.TINT_GRASS, true, 0));
+        int sGrass = b.addState(StateSpec.of(
+            VesselMmdl2Exporter.PASS_CUTOUT_MIPPED,
+            VesselMmdl2Exporter.STATE_FLAG_RANDOM_VARIANT,
+            VesselMmdl2Exporter.NO_FAST_CUBE,
+            Arrays.asList(gv0, gv1, gv2)
+        ));
+        checkEq(3, sGrass, "grass state id");
+
+        // State 4: 6-face stair (bottom -Y full, south +Z full, 4 partial faces).
+        List<QuadEntry> stairQuads = Arrays.asList(
+            VesselMmdl2Exporter.buildCubeFaceQuad(VesselMmdl2Exporter.FACE_DOWN, 0.5f, 0.5f, 0.6f, 0.6f, 0, true, 0),
+            VesselMmdl2Exporter.buildCubeFaceQuad(VesselMmdl2Exporter.FACE_SOUTH, 0.5f, 0.5f, 0.6f, 0.6f, 0, true, 0),
+            makeQuad(0f, 1f, 0.5f, 0f, 1f, 1f, 1f, 1f, 1f, 1f, 1f, 0.5f,
+                0.5f, 0.5f, 0.6f, 0.55f, VesselMmdl2Exporter.FACE_UP, 0, true, 0),
+            makeQuad(1f, 0.5f, 0f, 1f, 0f, 0f, 0f, 0f, 0f, 0f, 0.5f, 0f,
+                0.5f, 0.5f, 0.6f, 0.55f, VesselMmdl2Exporter.FACE_NORTH, 0, true, 0),
+            makeQuad(0f, 0.5f, 0f, 0f, 0f, 0f, 0f, 0f, 1f, 0f, 0.5f, 1f,
+                0.5f, 0.5f, 0.6f, 0.55f, VesselMmdl2Exporter.FACE_WEST, 0, true, 0),
+            makeQuad(1f, 0.5f, 1f, 1f, 0f, 1f, 1f, 0f, 0f, 1f, 0.5f, 0f,
+                0.5f, 0.5f, 0.6f, 0.55f, VesselMmdl2Exporter.FACE_EAST, 0, true, 0)
+        );
+        int stairOccMask = VesselMmdl2Exporter.computeOccludingFaceMask(stairQuads);
+        checkEq((1 << VesselMmdl2Exporter.FACE_DOWN) | (1 << VesselMmdl2Exporter.FACE_SOUTH), stairOccMask,
+            "stair occluding mask = DOWN | SOUTH");
+        int stairCullMask = VesselMmdl2Exporter.computeCullFaceMask(stairQuads);
+        checkEq(VesselMmdl2Exporter.CULL_MASK_ALL, stairCullMask, "stair carries cullable quads on all 6 faces");
+        int sStair = b.addState(StateSpec.of(
+            VesselMmdl2Exporter.PASS_SOLID,
+            0,
+            VesselMmdl2Exporter.NO_FAST_CUBE,
+            0xFF336699,
+            Collections.singletonList(VariantSpec.of(1, stairCullMask, stairQuads))
+        ));
+        checkEq(4, sStair, "stair state id");
+
+        // 3 biomes: plains, swamp, desert.
+        b.addBiomeRgb(0x91BD59, 0x77AB2F, 0x3F76E4);
+        b.addBiomeRgb(0x6A7039, 0x6A7039, 0x617B64);
+        b.addBiomeRgb(0xBFB755, 0xAEA42A, 0x32A598);
+
+        byte[] raw = b.build();
+        long expectedStates = 5;
+        long expectedVariants = 1 + 1 + 3 + 1;
+        long expectedQuads = 6 + 2 + 18 + 6;
+        long expectedBiomes = 3;
+        checkEq(16, VesselMmdl2Exporter.STATE_ENTRY_BYTES, "STATE_ENTRY_BYTES == 16");
+        checkEq(10, VesselMmdl2Exporter.VARIANT_ENTRY_BYTES, "VARIANT_ENTRY_BYTES == 10");
+        checkEq(13, VesselMmdl2Exporter.VERTEX_BYTES, "VERTEX_BYTES == 13");
+        checkEq(56, VesselMmdl2Exporter.QUAD_ENTRY_BYTES, "QUAD_ENTRY_BYTES == 56");
+        checkEq(12, VesselMmdl2Exporter.BIOME_ENTRY_BYTES, "BIOME_ENTRY_BYTES == 12");
+
+        long expectedTotal = 32L
+            + expectedStates * 16L
+            + expectedVariants * 10L
+            + expectedQuads * 56L
+            + expectedBiomes * 12L;
+
+        checkEq(expectedTotal, raw.length, "full round-trip total byte length");
+        checkEq(0x32444D4D, Xxh64.le32(raw, 0), "raw LE magic");
+        checkEq(1, Xxh64.le32(raw, 4), "raw LE version");
+        checkEq(VesselMmdl2Exporter.PACK_FLAG_NETHER_SHADE, Xxh64.le32(raw, 8), "raw LE flags");
+        checkEq((int) expectedStates, Xxh64.le32(raw, 12), "raw LE state_count");
+        checkEq((int) expectedVariants, Xxh64.le32(raw, 16), "raw LE variant_count");
+        checkEq((int) expectedQuads, Xxh64.le32(raw, 20), "raw LE quad_count");
+        checkEq((int) expectedBiomes, Xxh64.le32(raw, 24), "raw LE biome_count");
+        checkEq((int) expectedTotal, Xxh64.le32(raw, 28), "raw LE total_bytes");
+
+        CRC32 crc = new CRC32();
+        crc.update(raw, 0, raw.length);
+        int expectedCrc = (int) crc.getValue();
+        checkEq(expectedCrc, VesselMmdl2Exporter.computeCrc32(raw), "external IEEE CRC-32 matches");
+        VesselMmdl2Exporter.verify(raw, expectedCrc);
+
+        Mmdl2Image img = VesselMmdl2Exporter.decode(raw);
+        Header h = img.header();
+        checkEq(VesselMmdl2Exporter.PACK_FLAG_NETHER_SHADE, h.flags(), "decoded header nether flag");
+        checkEq(32L, h.statesOffset(), "statesOffset");
+        checkEq(32L + 80L, h.variantsOffset(), "variantsOffset");
+        checkEq(32L + 80L + 60L, h.quadsOffset(), "quadsOffset");
+        checkEq(32L + 80L + 60L + expectedQuads * 56L, h.biomesOffset(), "biomesOffset");
+
+        // Verify decoded states.
+        StateEntry eAir = img.state(0);
+        checkEq(0L, eAir.firstVariant(), "air firstVariant");
+        checkEq(0, eAir.variantCount(), "air variantCount");
+
+        StateEntry eCube = img.state(1);
+        checkEq(0L, eCube.firstVariant(), "cube firstVariant");
+        checkEq(1, eCube.variantCount(), "cube variantCount");
+        checkEq(VesselMmdl2Exporter.PASS_SOLID, eCube.renderPass(), "cube pass");
+        checkEq(VesselMmdl2Exporter.STATE_FLAG_OPAQUE_FULL, eCube.flags(), "cube flags");
+        checkEq(7, eCube.fastCubeId(), "cube fastCubeId");
+        checkEq(0, eCube.reserved(), "cube reserved");
+
+        StateEntry eFlower = img.state(2);
+        checkEq(1L, eFlower.firstVariant(), "flower firstVariant");
+        checkEq(1, eFlower.variantCount(), "flower variantCount");
+        checkEq(VesselMmdl2Exporter.PASS_CUTOUT, eFlower.renderPass(), "flower pass");
+        checkEq(VesselMmdl2Exporter.STATE_FLAG_OFFSET_XZ, eFlower.flags(), "flower flags");
+        VariantEntry vFlower = img.variant(1);
+        checkEq(2, vFlower.quadCount(), "flower quadCount");
+        QuadEntry qFlower0 = img.quad((int) vFlower.firstQuad());
+        checkEq(VesselMmdl2Exporter.FACE_NONE, qFlower0.cullFace(), "flower cullFace none");
+        checkEq(VesselMmdl2Exporter.TINT_GRASS, qFlower0.tintChannel(), "flower tint grass");
+        check(!qFlower0.shade(), "flower unshaded");
+        checkEq(VesselMmdl2Exporter.SPRITE_FLAG_CUTOUT, qFlower0.spriteFlags(), "flower spriteFlags cutout");
+        checkEq(flowerQuads.get(0), qFlower0, "flower quad 0 exact round-trip");
+
+        StateEntry eGrass = img.state(3);
+        checkEq(2L, eGrass.firstVariant(), "grass firstVariant");
+        checkEq(3, eGrass.variantCount(), "grass variantCount");
+        checkEq(10, img.variant(2).weight(), "grass v0 weight");
+        checkEq(5, img.variant(3).weight(), "grass v1 weight");
+        checkEq(1, img.variant(4).weight(), "grass v2 weight");
+
+        StateEntry eStair = img.state(4);
+        checkEq(5L, eStair.firstVariant(), "stair firstVariant");
+        checkEq(0xFF336699, eStair.constantTintAbgr8(), "stair constantTintAbgr8");
+        checkEq(stairCullMask, img.variant(5).cullFaceMask(), "stair cullFaceMask");
+        checkEq(0xFFFFFFFF, eCube.constantTintAbgr8(), "default constantTintAbgr8 is white");
+
+        // Verify biomes (ABGR8 = 0xFFBBGGRR).
+        BiomeColorEntry plains = img.biome(0);
+        checkEq(0xFF59BD91, plains.grassAbgr8(), "plains grass ABGR8");
+        checkEq(0xFF2FAB77, plains.foliageAbgr8(), "plains foliage ABGR8");
+        checkEq(0xFFE4763F, plains.waterAbgr8(), "plains water ABGR8");
+        checkEq(0x91BD59, VesselMmdl2Exporter.abgr8ToRgb(plains.grassAbgr8()), "plains grass RGB round-trip");
+        checkEq(0x80332211, VesselMmdl2Exporter.argbToAbgr8(0x80112233), "argbToAbgr8");
+        checkEq(0xFF647B61, img.biome(1).waterAbgr8(), "swamp water ABGR8");
+        checkEq(0xFF98A532, img.biome(2).waterAbgr8(), "desert water ABGR8");
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. OffHeapRegion round-trip
+    // -------------------------------------------------------------------------
+
+    private static void testOffHeapRoundTrip() {
+        NativeBackend backend = NativeBackend.create();
+        Mmdl2Builder b = new Mmdl2Builder();
+        b.addState(StateSpec.single(
+            VesselMmdl2Exporter.PASS_SOLID,
+            VesselMmdl2Exporter.STATE_FLAG_OPAQUE_FULL,
+            1,
+            VesselMmdl2Exporter.CULL_MASK_ALL,
+            makeUnitCube(0f, 0f, 1f, 1f, 0, true, 0)
+        ));
+        b.addBiomeRgb(0x112233, 0x445566, 0x778899);
+
+        byte[] expected = b.build();
+        OffHeapRegion region = b.buildOffHeap(backend);
+        check(region.byteSize() >= expected.length, "off-heap region size");
+        Header oh = VesselMmdl2Exporter.decodeHeader(region, 0L);
+        checkEq(expected.length, (int) oh.totalBytes(), "off-heap decodeHeader totalBytes");
+        Header vh = VesselMmdl2Exporter.verify(region, 0L, expected.length);
+        checkEq(oh, vh, "off-heap verify matches decodeHeader");
+
+        // Write at a non-zero aligned offset via buildInto.
+        OffHeapRegion big = backend.allocAligned(expected.length + 128L, HostAbi.ALIGNMENT);
+        int written = b.buildInto(big, 64L);
+        checkEq(expected.length, written, "buildInto written bytes");
+        byte[] copy = new byte[expected.length];
+        big.getBytes(64L, copy, 0, copy.length);
+        check(Arrays.equals(expected, copy), "buildInto bytes identical to build()");
+        VesselMmdl2Exporter.verify(big, 64L, expected.length);
+
+        // Overflowing offset rejected.
+        expectIae("buildInto past end", () -> b.buildInto(big, 129L));
+        expectIae("buildInto negative offset", () -> b.buildInto(big, -1L));
+        expectIae("verify off-heap past end", () -> VesselMmdl2Exporter.verify(big, 129L, expected.length));
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Tamper, truncation, trailing bytes, overflow
+    // -------------------------------------------------------------------------
+
+    private static void testTamperTruncationAndOverflow() {
+        Mmdl2Builder b = new Mmdl2Builder();
+        b.addState(StateSpec.single(0, 0, VesselMmdl2Exporter.NO_FAST_CUBE, 0,
+            makeUnitCube(0f, 0f, 0.5f, 0.5f, 0, true, 0)));
+        b.addBiomeRgb(0xABCDEF, 0x123456, 0x654321);
+        byte[] good = b.build();
+        int goodCrc = VesselMmdl2Exporter.computeCrc32(good);
+        Header h = VesselMmdl2Exporter.verify(good, goodCrc);
+
+        // Flip 1 bit across header and body: external CRC-32 catches every single bit flip.
+        int[] probeOffsets = new int[] {
+            0, 3, 4, 8, 12, 16, 20, 24, 28, 31,
+            (int) h.statesOffset(),
+            (int) h.variantsOffset(),
+            (int) h.quadsOffset() + 17,
+            (int) h.biomesOffset() + 5,
+            good.length - 1
+        };
+        for (int off : probeOffsets) {
+            byte[] bad = good.clone();
+            bad[off] ^= 0x01;
+            expectIae("CRC tamper bit at offset " + off, () -> VesselMmdl2Exporter.verify(bad, goodCrc));
+        }
+
+        // Structural header checks reject magic, version, counts, and total_bytes without CRC.
+        for (int off : new int[] {0, 3, 4, 12, 16, 20, 24, 28, 31}) {
+            byte[] bad = good.clone();
+            bad[off] ^= 0x01;
+            expectIae("structural tamper at header offset " + off, () -> VesselMmdl2Exporter.verify(bad));
+        }
+
+        // Truncation.
+        expectIae("null buffer", () -> VesselMmdl2Exporter.verify(null));
+        expectIae("empty buffer", () -> VesselMmdl2Exporter.verify(new byte[0]));
+        expectIae("31-byte buffer", () -> VesselMmdl2Exporter.verify(Arrays.copyOf(good, 31)));
+        expectIae("truncated by 1", () -> VesselMmdl2Exporter.verify(Arrays.copyOf(good, good.length - 1)));
+        expectIae("truncated header-only for non-empty", () -> VesselMmdl2Exporter.verify(Arrays.copyOf(good, 32)));
+
+        // Trailing bytes.
+        expectIae("trailing 1 byte", () -> VesselMmdl2Exporter.verify(Arrays.copyOf(good, good.length + 1)));
+
+        // u32 overflow header: quad_count = 0xFFFFFFFF with crafted total_bytes = 32.
+        byte[] overflowHdr = new byte[32];
+        Xxh64.putLe32(overflowHdr, 0, VesselMmdl2Exporter.MAGIC);
+        Xxh64.putLe32(overflowHdr, 4, 1);
+        Xxh64.putLe32(overflowHdr, 8, 0);
+        Xxh64.putLe32(overflowHdr, 20, 0xFFFFFFFF);
+        Xxh64.putLe32(overflowHdr, 28, 32);
+        expectIae("u32 overflow quad_count", () -> VesselMmdl2Exporter.decodeHeader(overflowHdr));
+
+        // Bad magic and version.
+        byte[] badMagic = good.clone();
+        badMagic[0] = 'X';
+        expectIae("bad magic", () -> VesselMmdl2Exporter.verify(badMagic));
+
+        byte[] badVer = good.clone();
+        Xxh64.putLe32(badVer, 4, 2);
+        expectIae("bad version", () -> VesselMmdl2Exporter.verify(badVer));
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Structural validation with valid CRC-32
+    // -------------------------------------------------------------------------
+
+    private static void testBodyStructuralValidation() {
+        Mmdl2Builder b = new Mmdl2Builder();
+        QuadEntry q = VesselMmdl2Exporter.buildCubeFaceQuad(VesselMmdl2Exporter.FACE_UP, 0f, 0f, 1f, 1f, 0, true, 0);
+        b.addState(StateSpec.single(0, 0, VesselMmdl2Exporter.NO_FAST_CUBE, 0, Collections.singletonList(q)));
+        byte[] good = b.build();
+        Header h = VesselMmdl2Exporter.verify(good);
+        int so = (int) h.statesOffset();
+        int vo = (int) h.variantsOffset();
+        int qo = (int) h.quadsOffset();
+
+        expectBadMutated(good, "state first_variant oob", d -> Xxh64.putLe32(d, so, 1));
+        expectBadMutated(good, "state variant_count oob", d -> putLe16(d, so + 4, 2));
+        expectBadMutated(good, "state first_variant u32 max", d -> Xxh64.putLe32(d, so, 0xFFFFFFFF));
+        expectBadMutated(good, "state render_pass = 4", d -> d[so + 6] = 4);
+        expectBadMutated(good, "state reserved flag 0x40", d -> d[so + 7] = (byte) 0x40);
+        expectBadMutated(good, "state reserved flag 0x80", d -> d[so + 7] = (byte) 0x80);
+        expectBadMutated(good, "state pad u16 != 0", d -> putLe16(d, so + 10, 1));
+
+        expectBadMutated(good, "variant first_quad oob", d -> Xxh64.putLe32(d, vo + 2, 1));
+        expectBadMutated(good, "variant quad_count oob", d -> putLe16(d, vo + 6, 2));
+        expectBadMutated(good, "variant cull_face_mask 0x40", d -> d[vo + 8] = 0x40);
+        expectBadMutated(good, "variant pad != 0", d -> d[vo + 9] = 1);
+
+        int mo = qo + 4 * VesselMmdl2Exporter.VERTEX_BYTES;
+        expectBadMutated(good, "quad cull_face = 7", d -> d[mo] = 7);
+        expectBadMutated(good, "quad tint_channel = 5", d -> d[mo + 1] = 5);
+        expectBadMutated(good, "quad shade = 2", d -> d[mo + 2] = 2);
+        expectBadMutated(good, "quad sprite_flags = 0x08", d -> d[mo + 3] = 0x08);
+    }
+
+    private interface Mutator {
+        void apply(byte[] data);
+    }
+
+    private static void expectBadMutated(byte[] base, String label, Mutator m) {
+        byte[] copy = base.clone();
+        m.apply(copy);
+        expectIae(label, () -> VesselMmdl2Exporter.verify(copy));
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. unpackBakedQuad32
+    // -------------------------------------------------------------------------
+
+    private static void testUnpackBakedQuad32() {
+        // Exact quantization endpoints matching mmdl2_pos_encode (bias=16384, scale=4096).
+        checkEq(12288, VesselMmdl2Exporter.quantizePos(-1.0f), "quantizePos(-1.0)");
+        checkEq(16384, VesselMmdl2Exporter.quantizePos(0.0f), "quantizePos(0.0)");
+        checkEq(16384, VesselMmdl2Exporter.quantizePos(-0.0f), "quantizePos(-0.0)");
+        checkEq(16640, VesselMmdl2Exporter.quantizePos(0.0625f), "quantizePos(1/16) exact");
+        checkEq(20480, VesselMmdl2Exporter.quantizePos(1.0f), "quantizePos(1.0)");
+        checkEq(24576, VesselMmdl2Exporter.quantizePos(2.0f), "quantizePos(2.0)");
+        checkEq(0, VesselMmdl2Exporter.quantizePos(-9.5f), "quantizePos clamps low at -4.0");
+        checkEq(65535, VesselMmdl2Exporter.quantizePos(20.0f), "quantizePos clamps high at 65535");
+        checkEq(0, VesselMmdl2Exporter.quantizeUv(-0.25f), "quantizeUv clamps low");
+        checkEq(65535, VesselMmdl2Exporter.quantizeUv(1.75f), "quantizeUv clamps high");
+
+        // Random accuracy sweep: pos error <= 5e-5, uv error <= 2e-5.
+        Random rng = new Random(0x5EED1234L);
+        float maxPosErr = 0f;
+        float maxUvErr = 0f;
+        int nUp = VesselMmdl2Exporter.packNormal((byte) 0, (byte) 127, (byte) 0);
+        for (int t = 0; t < 250; t++) {
+            int[] raw = new int[32];
+            float[][] expPos = new float[4][3];
+            float[][] expUv = new float[4][2];
+            for (int v = 0; v < 4; v++) {
+                float x = -1.0f + rng.nextFloat() * 3.0f;
+                float y = -1.0f + rng.nextFloat() * 3.0f;
+                float z = -1.0f + rng.nextFloat() * 3.0f;
+                float u = rng.nextFloat();
+                float w = rng.nextFloat();
+                expPos[v][0] = x;
+                expPos[v][1] = y;
+                expPos[v][2] = z;
+                expUv[v][0] = u;
+                expUv[v][1] = w;
+                writeBakedVert(raw, v, x, y, z, 0xFFFFFFFF, u, w, 0x00F000F0, nUp);
+            }
+            QuadVertex[] qv = VesselMmdl2Exporter.unpackBakedQuad32(raw);
+            for (int v = 0; v < 4; v++) {
+                maxPosErr = Math.max(maxPosErr, Math.abs(qv[v].posX() - expPos[v][0]));
+                maxPosErr = Math.max(maxPosErr, Math.abs(qv[v].posY() - expPos[v][1]));
+                maxPosErr = Math.max(maxPosErr, Math.abs(qv[v].posZ() - expPos[v][2]));
+                maxUvErr = Math.max(maxUvErr, Math.abs(qv[v].texU() - expUv[v][0]));
+                maxUvErr = Math.max(maxUvErr, Math.abs(qv[v].texV() - expUv[v][1]));
+                checkEq(0, qv[v].nx(), "preserved nx");
+                checkEq(127, qv[v].ny(), "preserved ny");
+                checkEq(0, qv[v].nz(), "preserved nz");
+            }
+        }
+        // Half-LSB of scale 4096 is 1/8192 = 1.220703125e-4; every 1/16 pixel is exact.
+        check(maxPosErr <= (1.0f / 8192.0f) + 1e-6f, "max pos error <= 1/8192 (got " + maxPosErr + ")");
+        check(maxUvErr <= 2e-5f, "max uv error <= 2e-5 (got " + maxUvErr + ")");
+
+        // -128 normal byte clamped to -127.
+        int[] rawNeg = new int[32];
+        int nMin = (0x80) | (0x80 << 8) | (0x80 << 16);
+        for (int v = 0; v < 4; v++) {
+            writeBakedVert(rawNeg, v, 0f, 0f, 0f, 0, 0f, 0f, 0, nMin);
+        }
+        QuadVertex[] qNeg = VesselMmdl2Exporter.unpackBakedQuad32(rawNeg);
+        checkEq(-127, qNeg[0].nx(), "nx -128 clamped to -127");
+        checkEq(-127, qNeg[0].ny(), "ny -128 clamped to -127");
+        checkEq(-127, qNeg[0].nz(), "nz -128 clamped to -127");
+
+        // Auto-computed face normal when packedNormal == 0 (or only high pad byte set).
+        int[] rawZeroN = new int[32];
+        writeBakedVert(rawZeroN, 0, 0f, 1f, 0f, 0, 0f, 0f, 0, 0);
+        writeBakedVert(rawZeroN, 1, 0f, 1f, 1f, 0, 0f, 1f, 0, 0xFF000000);
+        writeBakedVert(rawZeroN, 2, 1f, 1f, 1f, 0, 1f, 1f, 0, 0);
+        writeBakedVert(rawZeroN, 3, 1f, 1f, 0f, 0, 1f, 0f, 0, 0);
+        QuadVertex[] qUp = VesselMmdl2Exporter.unpackBakedQuad32(rawZeroN);
+        for (int v = 0; v < 4; v++) {
+            checkEq(0, qUp[v].nx(), "auto +Y nx v=" + v);
+            checkEq(127, qUp[v].ny(), "auto +Y ny v=" + v);
+            checkEq(0, qUp[v].nz(), "auto +Y nz v=" + v);
+        }
+
+        // Clamped out-of-range coordinates still compute accurate direction from raw coords.
+        int[] rawTilted = new int[32];
+        writeBakedVert(rawTilted, 0, -2f, 0f, 0f, 0, 0f, 0f, 0, 0);
+        writeBakedVert(rawTilted, 1, -2f, 0f, 1f, 0, 0f, 1f, 0, 0);
+        writeBakedVert(rawTilted, 2, -1f, 1f, 1f, 0, 1f, 1f, 0, 0);
+        writeBakedVert(rawTilted, 3, -1f, 1f, 0f, 0, 1f, 0f, 0, 0);
+        QuadVertex[] qTilt = VesselMmdl2Exporter.unpackBakedQuad32(rawTilted);
+        // e1 = (0,0,1), e2 = (1,1,1) -> e1 x e2 = (-1, 1, 0) -> (-90, 90, 0).
+        checkEq(12288, qTilt[0].x(), "clamped -2f -> -1.0 (12288)");
+        checkEq(-90, qTilt[0].nx(), "tilted nx");
+        checkEq(90, qTilt[0].ny(), "tilted ny");
+        checkEq(0, qTilt[0].nz(), "tilted nz");
+
+        // Degenerate first triangle falls back to (v0, v2, v3).
+        int[] rawDeg = new int[32];
+        writeBakedVert(rawDeg, 0, 0f, 0f, 0f, 0, 0f, 0f, 0, 0);
+        writeBakedVert(rawDeg, 1, 0f, 0f, 0f, 0, 0f, 0f, 0, 0);
+        writeBakedVert(rawDeg, 2, 1f, 0f, 0f, 0, 1f, 0f, 0, 0);
+        writeBakedVert(rawDeg, 3, 1f, 1f, 0f, 0, 1f, 1f, 0, 0);
+        QuadVertex[] qDeg = VesselMmdl2Exporter.unpackBakedQuad32(rawDeg);
+        checkEq(0, qDeg[0].nx(), "deg fallback nx");
+        checkEq(0, qDeg[0].ny(), "deg fallback ny");
+        checkEq(127, qDeg[0].nz(), "deg fallback nz (+Z)");
+
+        // Fully collinear returns (0, 0, 0).
+        int[] rawCol = new int[32];
+        QuadVertex[] qCol = VesselMmdl2Exporter.unpackBakedQuad32(rawCol);
+        checkEq(0, qCol[0].nx(), "collinear nx");
+        checkEq(0, qCol[0].ny(), "collinear ny");
+        checkEq(0, qCol[0].nz(), "collinear nz");
+
+        // NaN and Inf rejection across x, y, z, u, v.
+        float[] badFloats = new float[] {Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY};
+        int[] floatSlots = new int[] {0, 1, 2, 4, 5};
+        for (float bf : badFloats) {
+            for (int v = 0; v < 4; v++) {
+                for (int slot : floatSlots) {
+                    int[] arr = new int[32];
+                    arr[v * 8 + slot] = Float.floatToRawIntBits(bf);
+                    expectIae("reject " + bf + " at v" + v + "[" + slot + "]",
+                        () -> VesselMmdl2Exporter.unpackBakedQuad32(arr));
+                }
+            }
+        }
+        expectIae("null verts", () -> VesselMmdl2Exporter.unpackBakedQuad32(null));
+        expectIae("len 31", () -> VesselMmdl2Exporter.unpackBakedQuad32(new int[31]));
+        expectIae("len 33", () -> VesselMmdl2Exporter.unpackBakedQuad32(new int[33]));
+        expectIae("bad slice offset", () -> VesselMmdl2Exporter.unpackBakedQuad32(new int[40], 9));
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. computeCullFaceMask edge cases & cube face winding
+    // -------------------------------------------------------------------------
+
+    private static void testCullFaceMask() {
+        // Cutout full face must NOT occlude, though it carries a cullable FACE_UP quad.
+        QuadEntry cutoutUp = VesselMmdl2Exporter.buildCubeFaceQuad(
+            VesselMmdl2Exporter.FACE_UP, 0f, 0f, 1f, 1f, 0, true, VesselMmdl2Exporter.SPRITE_FLAG_CUTOUT);
+        checkEq(0, VesselMmdl2Exporter.computeOccludingFaceMask(Collections.singletonList(cutoutUp)),
+            "cutout face does not occlude");
+        checkEq(1 << VesselMmdl2Exporter.FACE_UP,
+            VesselMmdl2Exporter.computeCullFaceMask(Collections.singletonList(cutoutUp)),
+            "cutout face still sets mmdl2_variant_cull_mask bit");
+
+        // Triangle with full [0,1]x[0,1] bbox (v3 duplicates v0) has area 0.5 -> must NOT occlude.
+        QuadEntry tri = makeQuad(0f, 1f, 0f, 0f, 1f, 1f, 1f, 1f, 1f, 0f, 1f, 0f,
+            0f, 0f, 1f, 1f, VesselMmdl2Exporter.FACE_UP, 0, true, 0);
+        checkEq(0, VesselMmdl2Exporter.computeOccludingFaceMask(Collections.singletonList(tri)),
+            "diagonal triangle does not occlude");
+
+        // Unculled full face (FACE_NONE) does not set any cardinal bit.
+        QuadEntry unculled = makeQuad(0f, 1f, 0f, 0f, 1f, 1f, 1f, 1f, 1f, 1f, 1f, 0f,
+            0f, 0f, 1f, 1f, VesselMmdl2Exporter.FACE_NONE, 0, true, 0);
+        checkEq(0, VesselMmdl2Exporter.computeCullFaceMask(Collections.singletonList(unculled)),
+            "FACE_NONE does not set cull mask");
+    }
+
+    private static void testCubeFaceWinding() {
+        int[][] expectedNormals = {
+            {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}
+        };
+        for (int face = 0; face < 6; face++) {
+            QuadEntry q = VesselMmdl2Exporter.buildCubeFaceQuad(face, 0.1f, 0.2f, 0.3f, 0.4f, 0, true, 0);
+            QuadVertex v0 = q.vertex(0);
+            QuadVertex v1 = q.vertex(1);
+            QuadVertex v2 = q.vertex(2);
+            double e1x = v1.posX() - v0.posX();
+            double e1y = v1.posY() - v0.posY();
+            double e1z = v1.posZ() - v0.posZ();
+            double e2x = v2.posX() - v0.posX();
+            double e2y = v2.posY() - v0.posY();
+            double e2z = v2.posZ() - v0.posZ();
+            double cx = e1y * e2z - e1z * e2y;
+            double cy = e1z * e2x - e1x * e2z;
+            double cz = e1x * e2y - e1y * e2x;
+            check(Math.abs(cx - expectedNormals[face][0]) < 1e-4, "face " + face + " winding nx");
+            check(Math.abs(cy - expectedNormals[face][1]) < 1e-4, "face " + face + " winding ny");
+            check(Math.abs(cz - expectedNormals[face][2]) < 1e-4, "face " + face + " winding nz");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Quad-span & variant-span deduplication + 4,830-state scale check
+    // -------------------------------------------------------------------------
+
+    private static void testDeduplicationAndScale() {
+        List<QuadEntry> cube = makeUnitCube(0f, 0f, 0.0625f, 0.0625f, 0, true, 0);
+        StateSpec spec = StateSpec.single(0, VesselMmdl2Exporter.STATE_FLAG_OPAQUE_FULL, 0, 0x3F, cube);
+
+        Mmdl2Builder dedup = new Mmdl2Builder();
+        Mmdl2Builder raw = new Mmdl2Builder().setDeduplicate(false);
+        for (int i = 0; i < 500; i++) {
+            dedup.addState(spec);
+            raw.addState(spec);
+        }
+        checkEq(500, dedup.stateCount(), "500 identical states: stateCount");
+        checkEq(1, dedup.variantCount(), "500 identical states: share 1 variant");
+        checkEq(6, dedup.quadCount(), "500 identical states: share 6 quads");
+        ExportStats st = dedup.stats();
+        checkEq(499L, st.dedupedVariantSpans(), "499 deduped variant spans");
+        checkEq(499L, st.dedupedQuadRuns(), "499 deduped quad runs");
+        checkEq((long) (raw.byteSize() - dedup.byteSize()), st.savedBytes(), "savedBytes matches exact delta");
+
+        Mmdl2Image img = VesselMmdl2Exporter.decode(dedup.build());
+        for (int i = 0; i < 500; i++) {
+            StateEntry se = img.state(i);
+            checkEq(0L, se.firstVariant(), "state " + i + " shares variant 0");
+            checkEq(1, se.variantCount(), "state " + i + " variantCount 1");
+        }
+
+        // Single-variant and single-quad reuse inside multi-entry spans, plus differing weight sharing quad run.
+        Mmdl2Builder b2 = new Mmdl2Builder();
+        QuadEntry qa = VesselMmdl2Exporter.buildCubeFaceQuad(0, 0f, 0f, 0.5f, 0.5f, 0, true, 0);
+        QuadEntry qb = VesselMmdl2Exporter.buildCubeFaceQuad(1, 0f, 0f, 0.5f, 0.5f, 0, true, 0);
+        VariantSpec va = VariantSpec.of(4, 0, Arrays.asList(qa, qb));
+        VariantSpec vb = VariantSpec.of(2, 0, Collections.singletonList(qb));
+        VariantSpec vc = VariantSpec.of(9, 0, Arrays.asList(qa, qb)); // same quad run, different weight
+        b2.addState(StateSpec.of(0, 0, VesselMmdl2Exporter.NO_FAST_CUBE, Arrays.asList(va, vb)));
+        checkEq(2, b2.variantCount(), "initial 2 variants");
+        checkEq(2, b2.quadCount(), "vb single quad qb reused from [qa, qb]");
+        // Single-variant state reusing vb.
+        b2.addState(StateSpec.of(0, 0, VesselMmdl2Exporter.NO_FAST_CUBE, Collections.singletonList(vb)));
+        checkEq(2, b2.variantCount(), "single-variant vb reused from [va, vb]");
+        // Variant with different weight reuses quad run [qa, qb].
+        b2.addState(StateSpec.of(0, 0, VesselMmdl2Exporter.NO_FAST_CUBE, Collections.singletonList(vc)));
+        checkEq(3, b2.variantCount(), "different weight adds 1 variant");
+        checkEq(2, b2.quadCount(), "different weight reuses existing quad run");
+        Mmdl2Image img2 = VesselMmdl2Exporter.decode(b2.build());
+        checkEq(img2.variant(0).firstQuad(), img2.variant(2).firstQuad(), "va and vc share firstQuad");
+        checkEq(9, img2.variant(2).weight(), "vc keeps weight 9");
+
+        // Scale test: 4,830 modded blockstates across 150 unique cube textures.
+        List<StateSpec> unique = new ArrayList<StateSpec>(150);
+        for (int u = 0; u < 150; u++) {
+            float u0 = (u % 16) / 16.0f;
+            float v0 = (u / 16) / 16.0f;
+            unique.add(StateSpec.single(0, VesselMmdl2Exporter.STATE_FLAG_OPAQUE_FULL, u, 0x3F,
+                makeUnitCube(u0, v0, u0 + 0.0625f, v0 + 0.0625f, 0, true, 0)));
+        }
+        Mmdl2Builder scale = new Mmdl2Builder();
+        for (int i = 0; i < 4830; i++) {
+            scale.addState(unique.get(i % 150));
+        }
+        byte[] scaleBytes = scale.build();
+        checkEq(4830, scale.stateCount(), "4830 states");
+        checkEq(150, scale.variantCount(), "150 unique variants");
+        checkEq(900, scale.quadCount(), "900 unique quads");
+        check(scaleBytes.length < 256 * 1024, "4830-state buffer compact (< 256 KiB): " + scaleBytes.length);
+        VesselMmdl2Exporter.verify(scaleBytes);
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. Mth.getSeed & verifyBlockOffsetParity
+    // -------------------------------------------------------------------------
+
+    private static void testMthGetSeedAndOffsetParity() {
+        checkEq(0L, VesselMmdl2Exporter.mthGetSeed(0, 0, 0), "Mth.getSeed(0,0,0) == 0");
+
+        // Independent exact vanilla formula (32-bit int x*3129871 -> sign-extend -> xor -> square -> >> 16).
+        int[][] coords = {
+            {0, 0, 0},
+            {1, 0, 0},
+            {0, 1, 0},
+            {0, 0, 1},
+            {1, 2, 3},
+            {-1, -64, -13},
+            {1000, 0, 0},
+            {Integer.MAX_VALUE, -1, Integer.MIN_VALUE}
+        };
+        for (int[] c : coords) {
+            long l = (long) (c[0] * 3129871) ^ (long) c[2] * 116129781L ^ (long) c[1];
+            l = l * l * 42317861L + l * 11L;
+            long expected = l >> 16;
+            checkEq(expected, VesselMmdl2Exporter.mthGetSeed(c[0], c[1], c[2]),
+                "Mth.getSeed(" + c[0] + "," + c[1] + "," + c[2] + ")");
+        }
+
+        // Verify x=1000 specifically triggers 32-bit int wraparound (differs from 64-bit multiply).
+        long wrong64 = (1000L * 3129871L);
+        wrong64 = (wrong64 * wrong64 * 42317861L + wrong64 * 11L) >> 16;
+        check(VesselMmdl2Exporter.mthGetSeed(1000, 0, 0) != wrong64,
+            "Mth.getSeed(1000,0,0) preserves 32-bit x multiplication overflow");
+
+        // Known hardcoded spot checks for regression protection.
+        // (1, 0, 0): wrapping signed 64-bit (3129871^2 * 42317861 + 3129871 * 11) >> 16
+        checkEq(133076631897947L, VesselMmdl2Exporter.mthGetSeed(1, 0, 0), "known vector (1,0,0)");
+        // (0, 1, 0): (42317861 + 11) >> 16 = 42317872 >> 16 = 645
+        checkEq(645L, VesselMmdl2Exporter.mthGetSeed(0, 1, 0), "known vector (0,1,0)");
+        // (0, -1, 0): (42317861 - 11) >> 16 = 42317850 >> 16 = 645
+        checkEq(645L, VesselMmdl2Exporter.mthGetSeed(0, -1, 0), "known vector (0,-1,0)");
+
+        // Offset parity checks.
+        checkEq(BlockOffset.ZERO, VesselMmdl2Exporter.computeBlockOffset(7, 64, -9, 0), "no offset flag -> ZERO");
+        BlockOffset xz1 = VesselMmdl2Exporter.computeBlockOffset(7, 10, -9, VesselMmdl2Exporter.STATE_FLAG_OFFSET_XZ);
+        BlockOffset xz2 = VesselMmdl2Exporter.computeBlockOffset(7, 250, -9, VesselMmdl2Exporter.STATE_FLAG_OFFSET_XZ);
+        checkEq(xz1, xz2, "OFFSET_XZ independent of y");
+        checkEq(0.0, xz1.y(), "OFFSET_XZ dy == 0");
+        check(xz1.x() >= -0.25 && xz1.x() <= 0.25, "OFFSET_XZ dx in [-0.25, 0.25]");
+        check(xz1.z() >= -0.25 && xz1.z() <= 0.25, "OFFSET_XZ dz in [-0.25, 0.25]");
+
+        BlockOffset xyz1 = VesselMmdl2Exporter.computeBlockOffset(7, 10, -9, VesselMmdl2Exporter.STATE_FLAG_OFFSET_XYZ);
+        BlockOffset xyz2 = VesselMmdl2Exporter.computeBlockOffset(7, 99, -9, VesselMmdl2Exporter.STATE_FLAG_OFFSET_XYZ);
+        checkEq(xyz1, xyz2, "OFFSET_XYZ independent of y");
+        check(xyz1.y() >= -0.2 && xyz1.y() <= 0.0, "OFFSET_XYZ dy in [-0.2, 0.0]");
+
+        // Custom clamp (compare against float32 widening matching mmdl2_block_offset_xz).
+        BlockOffset clamped = VesselMmdl2Exporter.computeBlockOffset(7, 10, -9,
+            VesselMmdl2Exporter.STATE_FLAG_OFFSET_XZ, 0.05f, 0.1f);
+        double maxH05 = 0.05f;
+        check(clamped.x() >= -maxH05 && clamped.x() <= maxH05, "custom maxH clamps dx");
+        check(clamped.z() >= -maxH05 && clamped.z() <= maxH05, "custom maxH clamps dz");
+
+        // Negative maxH/maxV clamps to 0.0 (matching mmdl2_block_offset_xyz).
+        checkEq(BlockOffset.ZERO, VesselMmdl2Exporter.computeBlockOffset(7, 10, -9,
+            VesselMmdl2Exporter.STATE_FLAG_OFFSET_XYZ, -0.1f, -0.2f), "negative bounds clamp to zero");
+
+        // seedNextInt matches java.util.Random(seed).nextInt(bound).
+        for (int bound : new int[] {1, 2, 3, 4, 5, 16, 100}) {
+            long seed = VesselMmdl2Exporter.mthGetSeed(13, 64, -7);
+            Random jr = new Random(seed);
+            checkEq((long) jr.nextInt(bound), VesselMmdl2Exporter.seedNextInt(seed, bound),
+                "seedNextInt matches Random.nextInt(" + bound + ")");
+        }
+        int[] weights = new int[] {0, 10, 5};
+        int picked = VesselMmdl2Exporter.selectVariantIndex(
+            weights, VesselMmdl2Exporter.STATE_FLAG_RANDOM_VARIANT, 3, 4, 5);
+        check(picked == 1 || picked == 2, "selectVariantIndex skips zero-weight entry");
+        checkEq(0, VesselMmdl2Exporter.selectVariantIndex(weights, 0, 3, 4, 5),
+            "selectVariantIndex returns 0 without RANDOM_VARIANT");
+
+        // verifyBlockOffsetParity.
+        check(VesselMmdl2Exporter.verifyBlockOffsetParity(7, 10, -9, VesselMmdl2Exporter.STATE_FLAG_OFFSET_XYZ,
+            xyz1.x() + 1e-12, xyz1.y() - 1e-12, xyz1.z(), 1e-9), "parity within epsilon");
+        check(!VesselMmdl2Exporter.verifyBlockOffsetParity(7, 10, -9, VesselMmdl2Exporter.STATE_FLAG_OFFSET_XYZ,
+            xyz1.x() + 1e-6, xyz1.y(), xyz1.z(), 1e-9), "parity rejects outside epsilon");
+        check(!VesselMmdl2Exporter.verifyBlockOffsetParity(7, 10, -9, VesselMmdl2Exporter.STATE_FLAG_OFFSET_XYZ,
+            Double.NaN, 0.0, 0.0, 1e-9), "parity rejects NaN");
+        check(!VesselMmdl2Exporter.verifyBlockOffsetParity(7, 10, -9, VesselMmdl2Exporter.STATE_FLAG_OFFSET_XYZ,
+            null, 1e-9), "parity rejects null");
+        expectIae("parity negative epsilon", () -> VesselMmdl2Exporter.verifyBlockOffsetParity(
+            0, 0, 0, 0, 0.0, 0.0, 0.0, -1e-6));
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. Synthetic 1.21.1 ReflectiveModelExportSource (with remapped SymbolTable)
+    // -------------------------------------------------------------------------
+
+    /** Synthetic obfuscated-name 1.21.1 Direction. */
+    public enum SynDir {
+        D0(0), D1(1), D2(2), D3(3), D4(4), D5(5);
+        private final int id;
+        SynDir(int id) { this.id = id; }
+        public static SynDir synFromId(int i) { return values()[i]; }
+        public int synId() { return id; }
+    }
+
+    /** Synthetic 1.21.1 RandomSource. */
+    public static final class SynRandom {
+        public long seed;
+        public static SynRandom synCreate(long s) { SynRandom r = new SynRandom(); r.seed = s; return r; }
+        public void synSetSeed(long s) { this.seed = s; }
+    }
+
+    /** Synthetic 1.21.1 SpriteContents. */
+    public static final class SynContents {
+        private final Object synAnimObj;
+        public SynContents(Object anim) { this.synAnimObj = anim; }
+    }
+
+    /** Synthetic 1.21.1 TextureAtlasSprite. */
+    public static final class SynSprite {
+        private final boolean animated;
+        private final SynContents contents;
+        public SynSprite(boolean animated) { this(animated, null); }
+        public SynSprite(boolean animated, SynContents contents) {
+            this.animated = animated;
+            this.contents = contents;
+        }
+        public boolean synIsAnim() { return animated; }
+        public SynContents synContents() { return contents; }
+    }
+
+    /** Synthetic 1.21.1 BakedQuad. */
+    public static final class SynQuad {
+        public final int[] verts;
+        public final int tint;
+        public final boolean shade;
+        public final SynSprite sprite;
+        public SynQuad(int[] verts, int tint, boolean shade, SynSprite sprite) {
+            this.verts = verts;
+            this.tint = tint;
+            this.shade = shade;
+            this.sprite = sprite;
+        }
+        public int[] synVerts() { return verts; }
+        public int synTint() { return tint; }
+        public boolean synShade() { return shade; }
+        public SynSprite synSprite() { return sprite; }
+    }
+
+    /** Synthetic 1.21.1 OffsetType. */
+    public enum SynOffsetType {
+        NONE, XZ, XYZ
+    }
+
+    /** Synthetic 1.21.1 FluidState. */
+    public static final class SynFluid {
+        public static final SynFluid EMPTY = new SynFluid(true);
+        public static final SynFluid WATER = new SynFluid(false);
+        private final boolean empty;
+        SynFluid(boolean empty) { this.empty = empty; }
+        public boolean synEmpty() { return empty; }
+    }
+
+    /** Synthetic 1.21.1 BlockState. */
+    public static final class SynState {
+        public final String tag;
+        public final boolean occlude;
+        public final SynOffsetType offset;
+        public final SynFluid fluid;
+        public final SynRenderType renderType;
+        public SynState(String tag, boolean occlude, SynOffsetType offset, SynFluid fluid, SynRenderType rt) {
+            this.tag = tag;
+            this.occlude = occlude;
+            this.offset = offset;
+            this.fluid = fluid;
+            this.renderType = rt;
+        }
+        public boolean synOcclude() { return occlude; }
+        public SynOffsetType synOffset() { return offset; }
+        public SynFluid synFluid() { return fluid; }
+    }
+
+    /** Synthetic 1.21.1 RenderType. */
+    public static final class SynRenderType {
+        public static final SynRenderType SOLID = new SynRenderType("solid");
+        public static final SynRenderType CUTOUT_MIPPED = new SynRenderType("cutout_mipped");
+        public static final SynRenderType CUTOUT = new SynRenderType("cutout");
+        public static final SynRenderType TRANSLUCENT = new SynRenderType("translucent");
+        public final String synName;
+        SynRenderType(String n) { this.synName = n; }
+        public static SynRenderType synSolid() { return SOLID; }
+        public static SynRenderType synCutoutMipped() { return CUTOUT_MIPPED; }
+        public static SynRenderType synCutout() { return CUTOUT; }
+        public static SynRenderType synTranslucent() { return TRANSLUCENT; }
+        @Override public String toString() { return "RenderType[" + synName + "]"; }
+    }
+
+    /** Synthetic 1.21.1 ItemBlockRenderTypes. */
+    public static final class SynRenderTypes {
+        public static SynRenderType synChunkRt(SynState st) { return st.renderType; }
+    }
+
+    /** Synthetic 1.21.1 BakedModel. */
+    public interface SynModel {
+        List<SynQuad> synGetQuads(SynState state, SynDir dir, SynRandom rng);
+    }
+
+    /** Synthetic simple BakedModel holding per-face + null quad lists. */
+    public static final class SynSimpleModel implements SynModel {
+        private final Map<SynDir, List<SynQuad>> faces = new HashMap<SynDir, List<SynQuad>>();
+        public SynSimpleModel put(SynDir d, List<SynQuad> q) { faces.put(d, q); return this; }
+        @Override
+        public List<SynQuad> synGetQuads(SynState state, SynDir dir, SynRandom rng) {
+            List<SynQuad> list = faces.get(dir);
+            return list == null ? Collections.<SynQuad>emptyList() : list;
+        }
+    }
+
+    /** Synthetic Weight. */
+    public static final class SynWeight {
+        private final int synVal;
+        public SynWeight(int v) { this.synVal = v; }
+        public int synAsInt() { return synVal; }
+    }
+
+    /** Synthetic WeightedEntry.Wrapper. */
+    public static final class SynWrapper {
+        private final Object data;
+        private final SynWeight weight;
+        public SynWrapper(Object data, int w) { this.data = data; this.weight = new SynWeight(w); }
+        public Object synData() { return data; }
+        public SynWeight synWeight() { return weight; }
+    }
+
+    /** Synthetic WeightedBakedModel (intentionally private field to verify unreflectGetter!). */
+    public static final class SynWeightedModel implements SynModel {
+        @SuppressWarnings("unused")
+        private final List<SynWrapper> synList;
+        public SynWeightedModel(List<SynWrapper> list) { this.synList = list; }
+        @Override
+        public List<SynQuad> synGetQuads(SynState state, SynDir dir, SynRandom rng) { return Collections.emptyList(); }
+    }
+
+    /** Synthetic Pair mapped via SymbolTable. */
+    public static final class SynPair {
+        private final Object left;
+        private final Object right;
+        public SynPair(Object left, Object right) { this.left = left; this.right = right; }
+        public Object synLeft() { return left; }
+        public Object synRight() { return right; }
+    }
+
+    /** Synthetic MultiPartBakedModel (intentionally private field). */
+    public static final class SynMultiPartModel implements SynModel {
+        @SuppressWarnings("unused")
+        private final List<Object> synSelectors;
+        public SynMultiPartModel(List<Object> selectors) { this.synSelectors = selectors; }
+        @Override
+        public List<SynQuad> synGetQuads(SynState state, SynDir dir, SynRandom rng) { return Collections.emptyList(); }
+    }
+
+    /** Synthetic BlockModelShaper. */
+    public static final class SynShaper {
+        private final Map<SynState, SynModel> map = new HashMap<SynState, SynModel>();
+        public void put(SynState s, SynModel m) { map.put(s, m); }
+        public SynModel synGet(SynState s) { return map.get(s); }
+    }
+
+    /** Synthetic 1.21.1 Biome. */
+    public static final class SynBiome {
+        private final int grass;
+        private final int foliage;
+        private final int water;
+        public SynBiome(int grass, int foliage, int water) {
+            this.grass = grass;
+            this.foliage = foliage;
+            this.water = water;
+        }
+        public int synGrass(double x, double z) { return grass; }
+        public int synFoliage() { return foliage; }
+        public int synWater() { return water; }
+    }
+
+    /** Synthetic throwing model for error-reporting test. */
+    public static final class SynBrokenModel implements SynModel {
+        @Override
+        public List<SynQuad> synGetQuads(SynState state, SynDir dir, SynRandom rng) {
+            if (dir == SynDir.D0) {
+                throw new IllegalStateException("synthetic quad failure");
+            }
+            if (dir == SynDir.D1) {
+                int[] bad = new int[32];
+                bad[0] = Float.floatToRawIntBits(Float.NaN);
+                return Collections.singletonList(new SynQuad(bad, -1, true, null));
+            }
+            if (dir == SynDir.D2) {
+                return Collections.singletonList(new SynQuad(new int[16], -1, true, null));
+            }
+            return Collections.emptyList();
+        }
+    }
+
+    private static SymbolTable buildModernSymbolTable(int mcCode) throws IOException {
+        MvmapGen g = new MvmapGen(mcCode);
+        String dDir = desc(SynDir.class);
+        String dRng = desc(SynRandom.class);
+        String dSpr = desc(SynSprite.class);
+        String dCon = desc(SynContents.class);
+        String dQuad = desc(SynQuad.class);
+        String dOff = desc(SynOffsetType.class);
+        String dFl = desc(SynFluid.class);
+        String dSt = desc(SynState.class);
+        String dRt = desc(SynRenderType.class);
+        String dMod = desc(SynModel.class);
+        String dW = desc(SynWeight.class);
+
+        g.cls("net/minecraft/core/Direction", internal(SynDir.class));
+        g.m("net/minecraft/core/Direction", "from3DDataValue", "(I)Lnet/minecraft/core/Direction;",
+            "synFromId", "(I)" + dDir, true);
+
+        g.cls("net/minecraft/util/RandomSource", internal(SynRandom.class));
+        g.m("net/minecraft/util/RandomSource", "create", "(J)Lnet/minecraft/util/RandomSource;",
+            "synCreate", "(J)" + dRng, true);
+        g.m("net/minecraft/util/RandomSource", "setSeed", "(J)V", "synSetSeed", "(J)V", false);
+
+        g.cls("net/minecraft/client/renderer/texture/TextureAtlasSprite", internal(SynSprite.class));
+        g.m("net/minecraft/client/renderer/texture/TextureAtlasSprite", "isAnimated", "()Z", "synIsAnim", "()Z", false);
+        g.m("net/minecraft/client/renderer/texture/TextureAtlasSprite", "contents",
+            "()Lnet/minecraft/client/renderer/texture/SpriteContents;", "synContents", "()" + dCon, false);
+
+        g.cls("net/minecraft/client/renderer/texture/SpriteContents", internal(SynContents.class));
+        g.f("net/minecraft/client/renderer/texture/SpriteContents", "animatedTexture", "synAnimObj", "Ljava/lang/Object;", false);
+
+        g.cls("net/minecraft/client/renderer/block/model/BakedQuad", internal(SynQuad.class));
+        g.m("net/minecraft/client/renderer/block/model/BakedQuad", "getVertices", "()[I", "synVerts", "()[I", false);
+        g.m("net/minecraft/client/renderer/block/model/BakedQuad", "getTintIndex", "()I", "synTint", "()I", false);
+        g.m("net/minecraft/client/renderer/block/model/BakedQuad", "isShade", "()Z", "synShade", "()Z", false);
+        g.m("net/minecraft/client/renderer/block/model/BakedQuad", "getSprite",
+            "()Lnet/minecraft/client/renderer/texture/TextureAtlasSprite;", "synSprite", "()" + dSpr, false);
+
+        g.cls("net/minecraft/world/level/block/state/BlockBehaviour$OffsetType", internal(SynOffsetType.class));
+        g.f("net/minecraft/world/level/block/state/BlockBehaviour$OffsetType", "XZ", "XZ", dOff, true);
+        g.f("net/minecraft/world/level/block/state/BlockBehaviour$OffsetType", "XYZ", "XYZ", dOff, true);
+
+        g.cls("net/minecraft/world/level/material/FluidState", internal(SynFluid.class));
+        g.m("net/minecraft/world/level/material/FluidState", "isEmpty", "()Z", "synEmpty", "()Z", false);
+
+        g.cls("net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase", internal(SynState.class));
+        g.cls("net/minecraft/world/level/block/state/BlockState", internal(SynState.class));
+        g.m("net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase", "canOcclude", "()Z", "synOcclude", "()Z", false);
+        g.m("net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase", "getOffsetType",
+            "()Lnet/minecraft/world/level/block/state/BlockBehaviour$OffsetType;", "synOffset", "()" + dOff, false);
+        g.m("net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase", "getFluidState",
+            "()Lnet/minecraft/world/level/material/FluidState;", "synFluid", "()" + dFl, false);
+
+        g.cls("net/minecraft/client/renderer/RenderType", internal(SynRenderType.class));
+        g.cls("net/minecraft/client/renderer/RenderStateShard", internal(SynRenderType.class));
+        g.f("net/minecraft/client/renderer/RenderStateShard", "name", "synName", "Ljava/lang/String;", false);
+        g.m("net/minecraft/client/renderer/RenderType", "solid", "()Lnet/minecraft/client/renderer/RenderType;",
+            "synSolid", "()" + dRt, true);
+        g.m("net/minecraft/client/renderer/RenderType", "cutoutMipped", "()Lnet/minecraft/client/renderer/RenderType;",
+            "synCutoutMipped", "()" + dRt, true);
+        g.m("net/minecraft/client/renderer/RenderType", "cutout", "()Lnet/minecraft/client/renderer/RenderType;",
+            "synCutout", "()" + dRt, true);
+        g.m("net/minecraft/client/renderer/RenderType", "translucent", "()Lnet/minecraft/client/renderer/RenderType;",
+            "synTranslucent", "()" + dRt, true);
+
+        g.cls("net/minecraft/client/renderer/ItemBlockRenderTypes", internal(SynRenderTypes.class));
+        g.m("net/minecraft/client/renderer/ItemBlockRenderTypes", "getChunkRenderType",
+            "(Lnet/minecraft/world/level/block/state/BlockState;)Lnet/minecraft/client/renderer/RenderType;",
+            "synChunkRt", "(" + dSt + ")" + dRt, true);
+
+        g.cls("net/minecraft/client/renderer/block/BlockModelShaper", internal(SynShaper.class));
+        g.m("net/minecraft/client/renderer/block/BlockModelShaper", "getBlockModel",
+            "(Lnet/minecraft/world/level/block/state/BlockState;)Lnet/minecraft/client/resources/model/BakedModel;",
+            "synGet", "(" + dSt + ")" + dMod, false);
+
+        g.cls("net/minecraft/client/resources/model/BakedModel", internal(SynModel.class));
+        g.m("net/minecraft/client/resources/model/BakedModel", "getQuads",
+            "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/Direction;Lnet/minecraft/util/RandomSource;)Ljava/util/List;",
+            "synGetQuads", "(" + dSt + dDir + dRng + ")Ljava/util/List;", false);
+
+        g.cls("net/minecraft/client/resources/model/WeightedBakedModel", internal(SynWeightedModel.class));
+        g.f("net/minecraft/client/resources/model/WeightedBakedModel", "list", "synList", "Ljava/util/List;", false);
+        g.cls("net/minecraft/util/random/WeightedEntry$Wrapper", internal(SynWrapper.class));
+        g.m("net/minecraft/util/random/WeightedEntry$Wrapper", "getData", "()Ljava/lang/Object;", "synData", "()Ljava/lang/Object;", false);
+        g.m("net/minecraft/util/random/WeightedEntry$Wrapper", "getWeight", "()Lnet/minecraft/util/random/Weight;",
+            "synWeight", "()" + dW, false);
+        g.cls("net/minecraft/util/random/Weight", internal(SynWeight.class));
+        g.m("net/minecraft/util/random/Weight", "asInt", "()I", "synAsInt", "()I", false);
+
+        g.cls("net/minecraft/client/resources/model/MultiPartBakedModel", internal(SynMultiPartModel.class));
+        g.f("net/minecraft/client/resources/model/MultiPartBakedModel", "selectors", "synSelectors", "Ljava/util/List;", false);
+        g.cls("org/apache/commons/lang3/tuple/Pair", internal(SynPair.class));
+        g.m("org/apache/commons/lang3/tuple/Pair", "getLeft", "()Ljava/lang/Object;", "synLeft", "()Ljava/lang/Object;", false);
+        g.m("org/apache/commons/lang3/tuple/Pair", "getRight", "()Ljava/lang/Object;", "synRight", "()Ljava/lang/Object;", false);
+
+        g.cls("net/minecraft/world/level/biome/Biome", internal(SynBiome.class));
+        g.m("net/minecraft/world/level/biome/Biome", "getGrassColor", "(DD)I", "synGrass", "(DD)I", false);
+        g.m("net/minecraft/world/level/biome/Biome", "getFoliageColor", "()I", "synFoliage", "()I", false);
+        g.m("net/minecraft/world/level/biome/Biome", "getWaterColor", "()I", "synWater", "()I", false);
+
+        return g.build();
+    }
+
+    private static void testReflectiveModern1211() throws IOException {
+        SymbolTable st = buildModernSymbolTable(SymbolTable.MC_1_21_1);
+        SynShaper shaper = new SynShaper();
+        SynSprite staticSpr = new SynSprite(false);
+        SynSprite animSpr = new SynSprite(true);
+
+        // 0: full solid cube with 6 directional quads + 1 unculled quad (null dir).
+        SynState sCube = new SynState("cube", true, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+        SynSimpleModel mCube = new SynSimpleModel();
+        for (int f = 0; f < 6; f++) {
+            mCube.put(SynDir.synFromId(f), Collections.singletonList(
+                new SynQuad(packCubeFaceInts(f, 0f, 0f, 0.25f, 0.25f), -1, true, staticSpr)));
+        }
+        mCube.put(null, Collections.singletonList(
+            new SynQuad(packCubeFaceInts(1, 0.5f, 0.5f, 0.6f, 0.6f), 0, false, animSpr)));
+        shaper.put(sCube, mCube);
+
+        // 1: weighted 2-variant cutout_mipped grass with OFFSET_XYZ.
+        SynState sWeighted = new SynState("tall_grass", false, SynOffsetType.XYZ, SynFluid.EMPTY, SynRenderType.CUTOUT_MIPPED);
+        SynSimpleModel mw0 = new SynSimpleModel().put(null, Collections.singletonList(
+            new SynQuad(packCubeFaceInts(2, 0f, 0f, 0.1f, 0.1f), 0, false, staticSpr)));
+        SynSimpleModel mw1 = new SynSimpleModel().put(null, Collections.singletonList(
+            new SynQuad(packCubeFaceInts(3, 0.1f, 0f, 0.2f, 0.1f), 0, false, staticSpr)));
+        shaper.put(sWeighted, new SynWeightedModel(Arrays.asList(new SynWrapper(mw0, 8), new SynWrapper(mw1, 3))));
+
+        // 2: multipart fence (2 active selectors via Pair and Map.Entry, 1 inactive).
+        SynState sMulti = new SynState("fence_north", false, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.CUTOUT);
+        SynSimpleModel mpPost = new SynSimpleModel().put(null, Collections.singletonList(
+            new SynQuad(packCubeFaceInts(1, 0.2f, 0.2f, 0.3f, 0.3f), -1, true, staticSpr)));
+        SynSimpleModel mpNorth = new SynSimpleModel().put(SynDir.D2, Collections.singletonList(
+            new SynQuad(packCubeFaceInts(2, 0.2f, 0.2f, 0.3f, 0.3f), -1, true, staticSpr)));
+        SynSimpleModel mpSouth = new SynSimpleModel().put(SynDir.D3, Collections.singletonList(
+            new SynQuad(packCubeFaceInts(3, 0.2f, 0.2f, 0.3f, 0.3f), -1, true, staticSpr)));
+        Predicate<SynState> always = x -> true;
+        Predicate<SynState> hasNorth = x -> x.tag.contains("north");
+        Predicate<SynState> hasSouth = x -> x.tag.contains("south");
+        shaper.put(sMulti, new SynMultiPartModel(Arrays.<Object>asList(
+            new SynPair(always, mpPost),
+            new AbstractMap.SimpleEntry<Object, Object>(hasNorth, mpNorth),
+            new SynPair(hasSouth, mpSouth)
+        )));
+
+        // 3: translucent water fluid.
+        SynState sWater = new SynState("water", false, SynOffsetType.NONE, SynFluid.WATER, SynRenderType.TRANSLUCENT);
+        SynSimpleModel mWater = new SynSimpleModel().put(SynDir.D1, Collections.singletonList(
+            new SynQuad(packCubeFaceInts(1, 0f, 0f, 1f, 1f), 0, true, animSpr)));
+        shaper.put(sWater, mWater);
+
+        List<SynState> states = Arrays.asList(sCube, sWeighted, sMulti, sWater);
+        List<SynBiome> biomes = Arrays.asList(new SynBiome(0x91BD59, 0x77AB2F, 0x3F76E4));
+        TintChannelResolver tintRes = (sid, bs, tintIdx, fluid) -> {
+            if (tintIdx < 0) return VesselMmdl2Exporter.TINT_NONE;
+            if (fluid) return VesselMmdl2Exporter.TINT_WATER;
+            return ((SynState) bs).tag.contains("grass") ? VesselMmdl2Exporter.TINT_GRASS : VesselMmdl2Exporter.TINT_CONSTANT;
+        };
+        FastCubeResolver fcRes = (sid, bs, pass, flags, vars) ->
+            (flags & VesselMmdl2Exporter.STATE_FLAG_OPAQUE_FULL) != 0 ? 42 : VesselMmdl2Exporter.NO_FAST_CUBE;
+
+        HostDiagRing diag = new HostDiagRing();
+        ReflectiveModelExportSource src = ReflectiveModelExportSource.forModern(
+            st, VesselMmdl2ExporterTest.class.getClassLoader(), MethodHandles.publicLookup(),
+            shaper, states, biomes, tintRes, fcRes, diag);
+
+        ExportResult res = VesselMmdl2Exporter.export(src);
+        checkEq(0, src.errorCount(), "1.21.1 export 0 errors");
+        Mmdl2Image img = VesselMmdl2Exporter.decode(res.bytes());
+        checkEq(4, img.stateCount(), "1.21.1 stateCount");
+        checkEq(1, img.biomeCount(), "1.21.1 biomeCount");
+
+        StateEntry e0 = img.state(0);
+        checkEq(VesselMmdl2Exporter.PASS_SOLID, e0.renderPass(), "1.21.1 cube pass");
+        checkEq(VesselMmdl2Exporter.STATE_FLAG_OPAQUE_FULL, e0.flags(), "1.21.1 cube opaque full");
+        checkEq(42, e0.fastCubeId(), "1.21.1 cube fastCubeId");
+        VariantEntry v0 = img.variant((int) e0.firstVariant());
+        checkEq(7, v0.quadCount(), "1.21.1 cube 6 dirs + 1 unculled");
+        checkEq(0x3F, v0.cullFaceMask(), "1.21.1 cube cull mask 0x3F");
+        QuadEntry unculled = img.quad((int) v0.firstQuad() + 6);
+        checkEq(VesselMmdl2Exporter.FACE_NONE, unculled.cullFace(), "1.21.1 unculled FACE_NONE");
+        checkEq(VesselMmdl2Exporter.TINT_CONSTANT, unculled.tintChannel(), "1.21.1 unculled tint constant");
+        check(!unculled.shade(), "1.21.1 unculled unshaded");
+        checkEq(VesselMmdl2Exporter.SPRITE_FLAG_ANIMATED, unculled.spriteFlags(), "1.21.1 animated sprite flag");
+
+        StateEntry e1 = img.state(1);
+        checkEq(VesselMmdl2Exporter.PASS_CUTOUT_MIPPED, e1.renderPass(), "1.21.1 weighted pass cutout_mipped");
+        checkEq(VesselMmdl2Exporter.STATE_FLAG_OFFSET_XYZ | VesselMmdl2Exporter.STATE_FLAG_RANDOM_VARIANT,
+            e1.flags(), "1.21.1 weighted flags");
+        checkEq(2, e1.variantCount(), "1.21.1 weighted 2 variants");
+        checkEq(8, img.variant((int) e1.firstVariant()).weight(), "1.21.1 weighted v0 weight 8");
+        checkEq(3, img.variant((int) e1.firstVariant() + 1).weight(), "1.21.1 weighted v1 weight 3");
+        QuadEntry gq = img.quad((int) img.variant((int) e1.firstVariant()).firstQuad());
+        checkEq(VesselMmdl2Exporter.TINT_GRASS, gq.tintChannel(), "1.21.1 grass tint channel");
+        check((gq.spriteFlags() & VesselMmdl2Exporter.SPRITE_FLAG_CUTOUT) != 0, "1.21.1 cutout sprite flag");
+
+        StateEntry e2 = img.state(2);
+        checkEq(VesselMmdl2Exporter.PASS_CUTOUT, e2.renderPass(), "1.21.1 multipart pass cutout");
+        checkEq(VesselMmdl2Exporter.STATE_FLAG_MULTIPART, e2.flags(), "1.21.1 multipart flag");
+        checkEq(2, e2.variantCount(), "1.21.1 multipart emits 2 active selector variants (south skipped)");
+        checkEq(1, img.variant((int) e2.firstVariant()).quadCount(), "1.21.1 multipart post variant 1 quad");
+        checkEq(1, img.variant((int) e2.firstVariant() + 1).quadCount(), "1.21.1 multipart north variant 1 quad");
+
+        StateEntry e3 = img.state(3);
+        checkEq(VesselMmdl2Exporter.PASS_TRANSLUCENT, e3.renderPass(), "1.21.1 water translucent");
+        checkEq(VesselMmdl2Exporter.STATE_FLAG_FLUID, e3.flags(), "1.21.1 water flags (cull_self on PaddedSection18)");
+        QuadEntry wq = img.quad((int) img.variant((int) e3.firstVariant()).firstQuad());
+        checkEq(VesselMmdl2Exporter.TINT_WATER, wq.tintChannel(), "1.21.1 water tint channel");
+        checkEq(VesselMmdl2Exporter.SPRITE_FLAG_ANIMATED, wq.spriteFlags(), "1.21.1 water animated");
+
+        checkEq(0xFF59BD91, img.biome(0).grassAbgr8(), "1.21.1 biome grass ABGR8");
+        checkEq(0xFF2FAB77, img.biome(0).foliageAbgr8(), "1.21.1 biome foliage ABGR8");
+        checkEq(0xFFE4763F, img.biome(0).waterAbgr8(), "1.21.1 biome water ABGR8");
+    }
+
+    private static void testReflectiveModern2612IdentityOverrideAndFailClosed() throws IOException {
+        // Empty 1.21.1 SymbolTable fails closed cleanly (empty state, zero exceptions).
+        SymbolTable empty = new MvmapGen(SymbolTable.MC_1_21_1).build();
+        SynShaper shaper = new SynShaper();
+        SynState s = new SynState("x", true, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+        ReflectiveModelExportSource src = ReflectiveModelExportSource.forModern(
+            empty, VesselMmdl2ExporterTest.class.getClassLoader(), shaper,
+            Collections.singletonList(s), Collections.singletonList(new SynBiome(1, 2, 3)));
+        Mmdl2Image img = VesselMmdl2Exporter.decode(VesselMmdl2Exporter.export(src).bytes());
+        checkEq(1, img.stateCount(), "empty symtab stateCount 1");
+        checkEq(0, img.variantCount(), "empty symtab produces 0 variants");
+        checkEq(VesselMmdl2Exporter.DEFAULT_BIOME_COLOR_ABGR8, img.biome(0).grassAbgr8(), "empty symtab biome default");
+
+        // 26.1.2 table with exact overrides also works (identity mode).
+        SymbolTable st26 = buildModernSymbolTable(SymbolTable.MC_26_1_2);
+        shaper.put(s, new SynSimpleModel().put(SynDir.D0, Collections.singletonList(
+            new SynQuad(packCubeFaceInts(0, 0f, 0f, 1f, 1f), -1, true, null))));
+        ReflectiveModelExportSource src26 = ReflectiveModelExportSource.forModern(
+            st26, VesselMmdl2ExporterTest.class.getClassLoader(), shaper,
+            Collections.singletonList(s), Collections.emptyList());
+        Mmdl2Image img26 = VesselMmdl2Exporter.decode(VesselMmdl2Exporter.export(src26).bytes());
+        checkEq(1, img26.quadCount(), "26.1.2 export 1 quad");
+    }
+
+    private static void testReflectiveModernErrorReporting() throws IOException {
+        SymbolTable st = buildModernSymbolTable(SymbolTable.MC_1_21_1);
+        SynShaper shaper = new SynShaper();
+        SynState s = new SynState("broken", false, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+        shaper.put(s, new SynBrokenModel());
+        HostDiagRing diag = new HostDiagRing(64, 0L);
+        ReflectiveModelExportSource src = ReflectiveModelExportSource.forModern(
+            st, VesselMmdl2ExporterTest.class.getClassLoader(), MethodHandles.publicLookup(),
+            shaper, Collections.singletonList(s), Collections.emptyList(), null, null, diag);
+        Mmdl2Image img = VesselMmdl2Exporter.decode(VesselMmdl2Exporter.export(src).bytes());
+        checkEq(0, img.quadCount(), "broken quads dropped cleanly");
+        checkEq(3, src.errorCount(), "3 errors recorded (throw + NaN + bad len)");
+        check(diag.totalRecorded() >= 3L, "diagnostics logged to HostDiagRing");
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. Synthetic 1.7.10 ReflectiveModelExportSource
+    // -------------------------------------------------------------------------
+
+    /** Synthetic 1.7.10 IIcon. */
+    public interface SynIcon17 {
+        float synU0();
+        float synU1();
+        float synV0();
+        float synV1();
+    }
+
+    /** Concrete synthetic 1.7.10 IIcon. */
+    public static final class SynIconImpl17 implements SynIcon17 {
+        private final float u0, u1, v0, v1;
+        public SynIconImpl17(float u0, float u1, float v0, float v1) {
+            this.u0 = u0; this.u1 = u1; this.v0 = v0; this.v1 = v1;
+        }
+        @Override public float synU0() { return u0; }
+        @Override public float synU1() { return u1; }
+        @Override public float synV0() { return v0; }
+        @Override public float synV1() { return v1; }
+    }
+
+    /** Synthetic 1.7.10 Block. */
+    public static final class SynBlock17 {
+        private final boolean opaque;
+        private final boolean normal;
+        private final int pass;
+        private final int renderType;
+        private final SynIcon17[][] icons; // [meta][side]
+        public SynBlock17(boolean opaque, boolean normal, int pass, int renderType, SynIcon17[][] icons) {
+            this.opaque = opaque;
+            this.normal = normal;
+            this.pass = pass;
+            this.renderType = renderType;
+            this.icons = icons;
+        }
+        public SynIcon17 synIcon(int side, int meta) {
+            return (icons != null && meta < icons.length && icons[meta] != null) ? icons[meta][side] : null;
+        }
+        public boolean synOpaque() { return opaque; }
+        public boolean synNormal() { return normal; }
+        public int synPass() { return pass; }
+        public int synType() { return renderType; }
+    }
+
+    /** Synthetic 1.7.10 BiomeGenBase. */
+    public static final class SynBiome17 {
+        public final int synWaterMult;
+        private final int grass;
+        private final int foliage;
+        public SynBiome17(int grass, int foliage, int water) {
+            this.grass = grass;
+            this.foliage = foliage;
+            this.synWaterMult = water;
+        }
+        public int synGrass(int x, int y, int z) { return grass; }
+        public int synFoliage(int x, int y, int z) { return foliage; }
+    }
+
+    private static void testReflectiveLegacy1710() throws IOException {
+        MvmapGen g = new MvmapGen(SymbolTable.MC_1_7_10);
+        g.cls("net/minecraft/block/Block", internal(SynBlock17.class));
+        g.cls("net/minecraft/util/IIcon", internal(SynIcon17.class));
+        g.cls("net/minecraft/world/biome/BiomeGenBase", internal(SynBiome17.class));
+        g.m("net/minecraft/block/Block", "getIcon", "(II)Lnet/minecraft/util/IIcon;",
+            "synIcon", "(II)" + desc(SynIcon17.class), false);
+        g.m("net/minecraft/block/Block", "isOpaqueCube", "()Z", "synOpaque", "()Z", false);
+        g.m("net/minecraft/block/Block", "renderAsNormalBlock", "()Z", "synNormal", "()Z", false);
+        g.m("net/minecraft/block/Block", "getRenderBlockPass", "()I", "synPass", "()I", false);
+        g.m("net/minecraft/block/Block", "getRenderType", "()I", "synType", "()I", false);
+        g.m("net/minecraft/util/IIcon", "getMinU", "()F", "synU0", "()F", false);
+        g.m("net/minecraft/util/IIcon", "getMaxU", "()F", "synU1", "()F", false);
+        g.m("net/minecraft/util/IIcon", "getMinV", "()F", "synV0", "()F", false);
+        g.m("net/minecraft/util/IIcon", "getMaxV", "()F", "synV1", "()F", false);
+        g.m("net/minecraft/world/biome/BiomeGenBase", "getBiomeGrassColor", "(III)I", "synGrass", "(III)I", false);
+        g.m("net/minecraft/world/biome/BiomeGenBase", "getBiomeFoliageColor", "(III)I", "synFoliage", "(III)I", false);
+        g.f("net/minecraft/world/biome/BiomeGenBase", "waterColorMultiplier", "synWaterMult", "I", false);
+        SymbolTable st17 = g.build();
+
+        SynIcon17[] wool0 = new SynIcon17[6];
+        SynIcon17[] wool1 = new SynIcon17[6];
+        for (int s = 0; s < 6; s++) {
+            wool0[s] = new SynIconImpl17(0.0f, 0.0625f, 0.0f, 0.0625f);
+            wool1[s] = new SynIconImpl17(0.0625f, 0.125f, 0.0f, 0.0625f);
+        }
+        SynBlock17 wool = new SynBlock17(true, true, 0, 0, new SynIcon17[][] {wool0, wool1});
+        SynBlock17 air = new SynBlock17(false, false, 0, -1, null);
+        SynBlock17 water = new SynBlock17(false, false, 1, 4, new SynIcon17[][] {wool0});
+        SynBlock17 leaves = new SynBlock17(false, false, 0, 0, new SynIcon17[][] {wool0});
+
+        List<LegacyBlockEntry> entries = Arrays.asList(
+            new LegacyBlockEntry(air, 0),
+            new LegacyBlockEntry(wool, 0),
+            new LegacyBlockEntry(wool, 1),
+            new LegacyBlockEntry(water, 0),
+            new LegacyBlockEntry(leaves, 0)
+        );
+        List<SynBiome17> biomes = Collections.singletonList(new SynBiome17(0x79C05A, 0x59AE30, 0x3F76E4));
+
+        ReflectiveModelExportSource src = ReflectiveModelExportSource.forLegacy17(
+            st17, VesselMmdl2ExporterTest.class.getClassLoader(), entries, biomes);
+        check(src.isLegacy17(), "legacy17 flag");
+        Mmdl2Image img = VesselMmdl2Exporter.decode(VesselMmdl2Exporter.export(src).bytes());
+        checkEq(0, src.errorCount(), "1.7.10 export 0 errors");
+        checkEq(5, img.stateCount(), "1.7.10 5 states");
+
+        checkEq(0, img.state(0).variantCount(), "1.7.10 invisible air -> 0 variants");
+
+        StateEntry w0 = img.state(1);
+        checkEq(VesselMmdl2Exporter.PASS_SOLID, w0.renderPass(), "1.7.10 wool0 solid");
+        checkEq(VesselMmdl2Exporter.STATE_FLAG_OPAQUE_FULL, w0.flags(), "1.7.10 wool0 opaque full");
+        VariantEntry wv0 = img.variant((int) w0.firstVariant());
+        checkEq(6, wv0.quadCount(), "1.7.10 wool0 6 quads");
+        checkEq(0x3F, wv0.cullFaceMask(), "1.7.10 wool0 cull mask 0x3F");
+        check(Math.abs(img.quad((int) wv0.firstQuad()).vertex(0).texU() - 0.0f) < 1e-4f, "1.7.10 wool0 u0=0");
+
+        StateEntry w1 = img.state(2);
+        VariantEntry wv1 = img.variant((int) w1.firstVariant());
+        check(Math.abs(img.quad((int) wv1.firstQuad()).vertex(0).texU() - 0.0625f) < 1e-4f, "1.7.10 wool1 u0=0.0625");
+
+        StateEntry wt = img.state(3);
+        checkEq(VesselMmdl2Exporter.PASS_TRANSLUCENT, wt.renderPass(), "1.7.10 water translucent");
+        checkEq(VesselMmdl2Exporter.STATE_FLAG_FLUID, wt.flags(), "1.7.10 water flags (cull_self on PaddedSection18)");
+        checkEq(VesselMmdl2Exporter.TINT_WATER, img.quad((int) img.variant((int) wt.firstVariant()).firstQuad()).tintChannel(),
+            "1.7.10 water tint channel");
+
+        StateEntry lv = img.state(4);
+        checkEq(VesselMmdl2Exporter.PASS_CUTOUT_MIPPED, lv.renderPass(), "1.7.10 leaves cutout_mipped");
+        checkEq(0, lv.flags(), "1.7.10 leaves not opaque full");
+
+        checkEq(0xFF5AC079, img.biome(0).grassAbgr8(), "1.7.10 biome grass ABGR8");
+        checkEq(0xFF30AE59, img.biome(0).foliageAbgr8(), "1.7.10 biome foliage ABGR8");
+        checkEq(0xFFE4763F, img.biome(0).waterAbgr8(), "1.7.10 biome water ABGR8");
+
+        expectIae("legacy meta -1", () -> new LegacyBlockEntry(wool, -1));
+        expectIae("legacy meta 16", () -> new LegacyBlockEntry(wool, 16));
+    }
+
+    // -------------------------------------------------------------------------
+    // 12. Static hygiene check on VesselMmdl2Exporter.java
+    // -------------------------------------------------------------------------
+
+    private static void testStaticHygiene() throws IOException {
+        Path p = Paths.get("host/src/main/java/com/marrow/hostcore/VesselMmdl2Exporter.java");
+        if (!Files.isRegularFile(p)) {
+            return;
+        }
+        String src = new String(Files.readAllBytes(p), StandardCharsets.UTF_8);
+        check(src.indexOf('\u2014') < 0, "main source contains no em dash");
+        check(!src.contains("import net.minecraftforge"), "no Forge import");
+        check(!src.contains("import net.fabricmc"), "no Fabric import");
+        check(!src.contains("import org.spongepowered"), "no Mixin import");
+        check(!src.contains(":\\Users\\"), "no hardcoded user path");
+        String emptyCatch = "catch (Throwable " + "ignored)";
+        check(!src.contains(emptyCatch), "no silent catch (Throwable ignored)");
+    }
+
+    // -------------------------------------------------------------------------
+    // Helpers
+    // -------------------------------------------------------------------------
+
+    private static List<QuadEntry> makeUnitCube(
+        float u0, float v0, float u1, float v1, int tint, boolean shade, int spriteFlags
+    ) {
+        List<QuadEntry> out = new ArrayList<QuadEntry>(6);
+        for (int f = 0; f < 6; f++) {
+            out.add(VesselMmdl2Exporter.buildCubeFaceQuad(f, u0, v0, u1, v1, tint, shade, spriteFlags));
+        }
+        return out;
+    }
+
+    private static QuadEntry makeQuad(
+        float x0, float y0, float z0,
+        float x1, float y1, float z1,
+        float x2, float y2, float z2,
+        float x3, float y3, float z3,
+        float u0, float v0, float u1, float v1,
+        int cullFace, int tint, boolean shade, int spriteFlags
+    ) {
+        int[] raw = new int[32];
+        writeBakedVert(raw, 0, x0, y0, z0, 0xFFFFFFFF, u0, v0, 0, 0);
+        writeBakedVert(raw, 1, x1, y1, z1, 0xFFFFFFFF, u0, v1, 0, 0);
+        writeBakedVert(raw, 2, x2, y2, z2, 0xFFFFFFFF, u1, v1, 0, 0);
+        writeBakedVert(raw, 3, x3, y3, z3, 0xFFFFFFFF, u1, v0, 0, 0);
+        return VesselMmdl2Exporter.unpackBakedQuad32(raw, cullFace, tint, shade, spriteFlags);
+    }
+
+    private static int[] packCubeFaceInts(int face, float u0, float v0, float u1, float v1) {
+        QuadEntry q = VesselMmdl2Exporter.buildCubeFaceQuad(face, u0, v0, u1, v1, 0, true, 0);
+        int[] raw = new int[32];
+        for (int i = 0; i < 4; i++) {
+            QuadVertex qv = q.vertex(i);
+            writeBakedVert(raw, i, qv.posX(), qv.posY(), qv.posZ(), 0xFFFFFFFF, qv.texU(), qv.texV(), 0,
+                VesselMmdl2Exporter.packNormal(qv.nx(), qv.ny(), qv.nz()));
+        }
+        return raw;
+    }
+
+    private static void writeBakedVert(
+        int[] dst, int vIdx, float x, float y, float z, int color, float u, float v, int uv2, int normal
+    ) {
+        int b = vIdx * 8;
+        dst[b] = Float.floatToRawIntBits(x);
+        dst[b + 1] = Float.floatToRawIntBits(y);
+        dst[b + 2] = Float.floatToRawIntBits(z);
+        dst[b + 3] = color;
+        dst[b + 4] = Float.floatToRawIntBits(u);
+        dst[b + 5] = Float.floatToRawIntBits(v);
+        dst[b + 6] = uv2;
+        dst[b + 7] = normal;
+    }
+
+    private static String internal(Class<?> c) {
+        return c.getName().replace('.', '/');
+    }
+
+    private static String desc(Class<?> c) {
+        return "L" + internal(c) + ";";
+    }
+
+    private static int le16(byte[] d, int i) {
+        return (d[i] & 0xFF) | ((d[i + 1] & 0xFF) << 8);
+    }
+
+    private static void putLe16(byte[] d, int i, int v) {
+        d[i] = (byte) v;
+        d[i + 1] = (byte) (v >>> 8);
+    }
+
+    private static final class MvmapGen {
+        private static final class Rec {
+            final long hash;
+            final String key;
+            final String obfName;
+            final String obfDesc;
+            final int flags;
+            Rec(String key, String obfName, String obfDesc, int flags) {
+                this.hash = Xxh64.hash(key);
+                this.key = key;
+                this.obfName = obfName;
+                this.obfDesc = obfDesc;
+                this.flags = flags;
+            }
+        }
+
+        private final int mcCode;
+        private final List<Rec> list = new ArrayList<Rec>();
+
+        MvmapGen(int mcCode) { this.mcCode = mcCode; }
+
+        void cls(String moj, String obf) {
+            list.add(new Rec("C\t" + moj, obf, "", SymbolTable.KIND_CLASS));
+        }
+
+        void f(String owner, String moj, String obf, String obfDesc, boolean isStatic) {
+            list.add(new Rec("F\t" + owner + "\t" + moj, obf, obfDesc,
+                SymbolTable.KIND_FIELD | (isStatic ? SymbolTable.FLAG_STATIC : 0)));
+        }
+
+        void m(String owner, String moj, String mojDesc, String obf, String obfDesc, boolean isStatic) {
+            list.add(new Rec("M\t" + owner + "\t" + moj + "\t" + mojDesc, obf, obfDesc,
+                SymbolTable.KIND_METHOD | (isStatic ? SymbolTable.FLAG_STATIC : 0)));
+        }
+
+        SymbolTable build() throws IOException {
+            List<Rec> sorted = new ArrayList<Rec>(list);
+            sorted.sort(new Comparator<Rec>() {
+                @Override
+                public int compare(Rec a, Rec b) {
+                    int c = Long.compareUnsigned(a.hash, b.hash);
+                    return c != 0 ? c : a.key.compareTo(b.key);
+                }
+            });
+            ByteArrayOutputStream pool = new ByteArrayOutputStream();
+            int n = sorted.size();
+            int[] ko = new int[n], kl = new int[n], no = new int[n], nl = new int[n], doff = new int[n], dl = new int[n];
+            int cc = 0, fc = 0, mc = 0;
+            for (int i = 0; i < n; i++) {
+                Rec r = sorted.get(i);
+                byte[] kb = r.key.getBytes(StandardCharsets.UTF_8);
+                byte[] nb = r.obfName.getBytes(StandardCharsets.UTF_8);
+                byte[] db = r.obfDesc.getBytes(StandardCharsets.UTF_8);
+                ko[i] = pool.size(); kl[i] = kb.length; pool.write(kb);
+                no[i] = pool.size(); nl[i] = nb.length; pool.write(nb);
+                if (db.length > 0) {
+                    doff[i] = pool.size(); dl[i] = db.length; pool.write(db);
+                }
+                int k = r.flags & SymbolTable.KIND_MASK;
+                if (k == SymbolTable.KIND_CLASS) cc++;
+                else if (k == SymbolTable.KIND_FIELD) fc++;
+                else mc++;
+            }
+            byte[] pb = pool.toByteArray();
+            int bodyLen = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + pb.length;
+            byte[] out = new byte[bodyLen + SymbolTable.CHECKSUM_BYTES];
+            byte[] magic = {'M', 'V', 'M', 'A', 'P', 0, 0, 1};
+            System.arraycopy(magic, 0, out, 0, 8);
+            Xxh64.putLe32(out, 8, mcCode);
+            Xxh64.putLe32(out, 12, cc);
+            Xxh64.putLe32(out, 16, fc);
+            Xxh64.putLe32(out, 20, mc);
+            Xxh64.putLe32(out, 24, pb.length);
+            for (int i = 0; i < n; i++) {
+                Rec r = sorted.get(i);
+                int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
+                Xxh64.putLe32(out, off, (int) r.hash);
+                Xxh64.putLe32(out, off + 4, (int) (r.hash >>> 32));
+                Xxh64.putLe32(out, off + 8, ko[i]);
+                Xxh64.putLe32(out, off + 12, kl[i]);
+                Xxh64.putLe32(out, off + 16, no[i]);
+                Xxh64.putLe32(out, off + 20, nl[i]);
+                Xxh64.putLe32(out, off + 24, doff[i]);
+                Xxh64.putLe32(out, off + 28, dl[i]);
+                Xxh64.putLe32(out, off + 32, r.flags);
+            }
+            System.arraycopy(pb, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, pb.length);
+            byte[] digest = Blake3.hash(out, 0, bodyLen);
+            System.arraycopy(digest, 0, out, bodyLen, SymbolTable.CHECKSUM_BYTES);
+            return SymbolTable.parse(out);
+        }
+    }
+
+    private interface ThrowingRunnable {
+        void run() throws Exception;
+    }
+
+    private static void expectIae(String msg, ThrowingRunnable r) {
+        try {
+            r.run();
+        } catch (IllegalArgumentException e) {
+            passed++;
+            return;
+        } catch (Exception e) {
+            failed++;
+            System.err.println("FAIL [" + msg + "]: expected IllegalArgumentException, got " + e);
+            return;
+        }
+        failed++;
+        System.err.println("FAIL [" + msg + "]: expected IllegalArgumentException, succeeded");
+    }
+
+    private static void check(boolean cond, String msg) {
+        if (cond) {
+            passed++;
+        } else {
+            failed++;
+            System.err.println("FAIL [" + msg + "]");
+        }
+    }
+
+    private static void checkEq(long expected, long actual, String msg) {
+        if (expected == actual) {
+            passed++;
+        } else {
+            failed++;
+            System.err.println("FAIL [" + msg + "]: expected=" + expected + " actual=" + actual);
+        }
+    }
+
+    private static void checkEq(double expected, double actual, String msg) {
+        if (Double.compare(expected, actual) == 0) {
+            passed++;
+        } else {
+            failed++;
+            System.err.println("FAIL [" + msg + "]: expected=" + expected + " actual=" + actual);
+        }
+    }
+
+    private static void checkEq(Object expected, Object actual, String msg) {
+        if (expected == null ? actual == null : expected.equals(actual)) {
+            passed++;
+        } else {
+            failed++;
+            System.err.println("FAIL [" + msg + "]: expected=" + expected + " actual=" + actual);
+        }
+    }
+}
