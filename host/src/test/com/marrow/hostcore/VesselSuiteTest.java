@@ -1,7 +1,14 @@
 package com.marrow.hostcore;
 
 import com.marrow.bridge.MarrowBridge;
+import com.marrow.bridge.VesselRuntime;
+import com.marrow.hostcore.VesselCullBridge.ChunkOpacityLookup;
+import com.marrow.hostcore.VesselCullBridge.SectionVisBitset;
+import com.marrow.hostcore.VesselHudCacheBridge.HudGl;
+import com.marrow.hostcore.VesselHudCacheBridge.HudStateKey;
+import com.marrow.hostcore.VesselHudCacheBridge.Outcome;
 import com.marrow.hostcore.VesselSuite.LifecycleListener;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -41,6 +48,9 @@ public final class VesselSuiteTest {
             testSingletonAndConcurrentInitShutdown();
             testReinitializeAfterShutdown();
             testVirtualMachineErrorPropagatesAndClosesPool();
+            testCullBridgeLifecycleSyncAndShutdown();
+            testHudCacheAndSimIoLifecycle();
+            testVesselRuntimeLifecycleForwarding();
             testConstructorAndArgumentValidation();
         } finally {
             MarrowBridge.errorSink = savedSink;
@@ -49,6 +59,8 @@ public final class VesselSuiteTest {
             VesselPatchHooks.resetForTest();
             VesselAotRuntime.onShutdown();
             VesselAotRuntime.drawStateCache().resetCounters();
+            VesselSimIoBridge.resetForTest();
+            VesselRuntime.reset();
         }
         System.out.println("[VesselSuiteTest] passed=" + passed + " failed=" + failed);
         if (failed != 0) {
@@ -62,6 +74,8 @@ public final class VesselSuiteTest {
         VesselPatchHooks.resetForTest();
         VesselAotRuntime.onShutdown();
         VesselAotRuntime.drawStateCache().resetCounters();
+        VesselSimIoBridge.resetForTest();
+        VesselRuntime.reset();
     }
 
     private static VesselSuite newTestSuite(int workers, String suffix) {
@@ -94,11 +108,16 @@ public final class VesselSuiteTest {
         VesselSuite suite = new VesselSuite(2, prefix);
         try {
             checkEq(0, countLiveThreads(prefix), "no threads before init");
+            checkEq(0, countLiveThreads(VesselCullBridge.WORKER_THREAD_PREFIX), "no cull worker before init");
             check(!suite.isInitialized(), "not initialized initially");
             checkEq(0, suite.mcVersion(), "mcVersion 0 initially");
             check(suite.framePacer() == null, "framePacer null initially");
             check(suite.renderFactorCache() == null, "renderFactorCache null initially");
             check(suite.chunkIoPool() == null, "chunkIoPool null initially");
+            check(suite.cullBridge() == null, "cullBridge null initially");
+            check(suite.hudCacheBridge() == null, "hudCacheBridge null initially");
+            check(suite.chunkTickSkipper() == null, "chunkTickSkipper null initially");
+            check(suite.poiAdapter() == null, "poiAdapter null initially");
             check(suite.startupTimer() == null, "startupTimer null initially");
 
             Map<String, Object> preJson = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
@@ -106,6 +125,9 @@ public final class VesselSuiteTest {
             checkEq(Long.valueOf(0L), preJson.get("mc_version"), "pre-init JSON mc_version=0");
             check(preJson.containsKey("chunk_io") && preJson.get("chunk_io") == null, "pre-init chunk_io null");
             check(preJson.containsKey("pacer") && preJson.get("pacer") == null, "pre-init pacer null");
+            check(preJson.containsKey("cull") && preJson.get("cull") == null, "pre-init cull null");
+            check(preJson.containsKey("hud_cache") && preJson.get("hud_cache") == null, "pre-init hud_cache null");
+            check(preJson.containsKey("sim_io") && preJson.get("sim_io") == null, "pre-init sim_io null");
             check(preJson.containsKey("startup") && preJson.get("startup") == null, "pre-init startup null");
 
             // No-op lifecycle calls before init must not throw or increment errors.
@@ -122,6 +144,9 @@ public final class VesselSuiteTest {
             check(suite.framePacer() != null, "framePacer created");
             check(suite.renderFactorCache() != null, "renderFactorCache created");
             check(suite.chunkIoPool() != null, "chunkIoPool created");
+            check(suite.cullBridge() != null, "cullBridge created");
+            check(!suite.cullBridge().isWorkerAlive(), "cullBridge worker starts lazily");
+            checkEq(0, countLiveThreads(VesselCullBridge.WORKER_THREAD_PREFIX), "0 cull worker threads before DDA enqueue");
             check(suite.startupTimer() != null, "startupTimer created");
             checkEq(1, suite.startupTimer().phaseCount(), "vessel_init recorded once");
             checkEq(2, countLiveThreads(prefix), "2 chunk IO worker threads started");
@@ -129,10 +154,12 @@ public final class VesselSuiteTest {
             // Idempotent double-init keeps original state and pool.
             VesselDynamicFramePacer firstPacer = suite.framePacer();
             VesselChunkIoPool firstPool = suite.chunkIoPool();
+            VesselCullBridge firstCull = suite.cullBridge();
             check(!suite.initialize(HostAbi.MC_1_7_10, true), "second initialize returns false");
             checkEq(HostAbi.MC_1_21_1, suite.mcVersion(), "double-init preserves mcVersion");
             check(suite.framePacer() == firstPacer, "double-init preserves framePacer");
             check(suite.chunkIoPool() == firstPool, "double-init preserves chunkIoPool");
+            check(suite.cullBridge() == firstCull, "double-init preserves cullBridge");
             checkEq(2, countLiveThreads(prefix), "double-init does not leak threads");
 
             // Delegates are bound in VesselPatchHooks immediately.
@@ -191,8 +218,13 @@ public final class VesselSuiteTest {
             check(!suite.isInitialized(), "not initialized after shutdown");
             check(suite.framePacer() == null, "framePacer cleared after shutdown");
             check(suite.chunkIoPool() == null, "chunkIoPool cleared after shutdown");
+            check(suite.cullBridge() == null, "cullBridge cleared after shutdown");
+            check(firstCull.isShutdown(), "cullBridge shut down");
             check(suite.startupTimer() != null, "startupTimer retained for post-shutdown inspection");
             checkEq(0, countLiveThreads(prefix), "0 leaked chunk IO threads after shutdown");
+            checkEq(0, countLiveThreads(VesselCullBridge.WORKER_THREAD_PREFIX), "0 leaked cull worker threads after shutdown");
+            Map<String, Object> postJson = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            check(postJson.containsKey("cull") && postJson.get("cull") == null, "post-shutdown cull null");
 
             // Double-shutdown is idempotent.
             check(suite.shutdown(TIMEOUT_MS), "double-shutdown returns true");
@@ -484,6 +516,18 @@ public final class VesselSuiteTest {
             }).get(5L, TimeUnit.SECONDS);
             checkEq(4, payload.length, "chunk payload returned");
 
+            int visSlot = SectionVisBitset.slot(0, 0, 0, 4, 8, 4, 0, 4, 0);
+            long[] bits = new long[SectionVisBitset.requiredWords(4, 8, 4)];
+            bits[visSlot >>> 6] |= 1L << (visSlot & 63);
+            check(suite.cullBridge().sectionVis().publish(0, 0, 0, 0, 4, 8, 4, bits, 0, 7, 2), "publish cull bitset for JSON");
+            suite.onFrameBegin(0, 0.5d, 64.5d, 0.5d, 0.0f, 0.0f, 70.0f, 1.5f, 0.05f, 256.0f, 1L);
+            check(
+                !suite.cullBridge().isEntityVisibleFast(
+                    1, 0, 33.2d, 64.2d, 0.2d, 33.8d, 64.8d, 0.8d, VesselCullBridge.CULL_FLAG_NONE, 1L
+                ),
+                "hidden section entity culled by bitset for JSON"
+            );
+
             VesselPatchHooks.computeFrameSleepNs(false, false, false, false, false, 0.0d);
             VesselPatchHooks.shouldRecomputeLightmap(999L);
             VesselPatchHooks.shouldRecomputeLightmap(999L);
@@ -523,6 +567,39 @@ public final class VesselSuiteTest {
             checkEq(Long.valueOf(1L), pacer.get("frames_throttled"), "json.pacer.frames_throttled");
             checkEq(Long.valueOf(1L), pacer.get("lightmap_recomputes"), "json.pacer.lightmap_recomputes");
             checkEq(Long.valueOf(1L), pacer.get("lightmap_skips"), "json.pacer.lightmap_skips");
+
+            Map<String, Object> cull = asObject(root.get("cull"));
+            checkEq(Boolean.TRUE, cull.get("enabled"), "json.cull.enabled");
+            checkEq(Boolean.FALSE, cull.get("shutdown"), "json.cull.shutdown");
+            checkEq(Boolean.FALSE, cull.get("worker_alive"), "json.cull.worker_alive");
+            checkEq(Boolean.TRUE, cull.get("has_snapshot"), "json.cull.has_snapshot");
+            checkEq(Long.valueOf(7L), cull.get("frame_epoch"), "json.cull.frame_epoch");
+            checkEq(Long.valueOf(2L), cull.get("world_edit_gen"), "json.cull.world_edit_gen");
+            checkEq(Long.valueOf(0L), cull.get("active_entries"), "json.cull.active_entries");
+            checkEq(Long.valueOf(VesselCullBridge.DEFAULT_CACHE_CAPACITY), cull.get("cache_capacity"), "json.cull.cache_capacity");
+            check(((Long) cull.get("camera_generation")).longValue() >= 1L, "json.cull.camera_generation>=1");
+            checkEq(Long.valueOf(0L), cull.get("queue_drops"), "json.cull.queue_drops");
+            checkEq(Long.valueOf(0L), cull.get("errors"), "json.cull.errors");
+            checkEq(Long.valueOf(1L), cull.get("fast_queries"), "json.cull.fast_queries");
+            checkEq(Long.valueOf(1L), cull.get("section_bitset_culled"), "json.cull.section_bitset_culled");
+            checkEq(Long.valueOf(0L), cull.get("dda_culled"), "json.cull.dda_culled");
+            checkEq(Long.valueOf(0L), cull.get("dda_visible"), "json.cull.dda_visible");
+            checkEq(Long.valueOf(0L), cull.get("cache_hits"), "json.cull.cache_hits");
+            checkEq(Long.valueOf(0L), cull.get("cache_misses"), "json.cull.cache_misses");
+            checkEq(Long.valueOf(0L), cull.get("exempt_passes"), "json.cull.exempt_passes");
+            checkEq(Long.valueOf(0L), cull.get("async_jobs_run"), "json.cull.async_jobs_run");
+            checkEq(Long.valueOf(0L), cull.get("rays_cast"), "json.cull.rays_cast");
+
+            Map<String, Object> hudJson = asObject(root.get("hud_cache"));
+            checkEq(Boolean.TRUE, hudJson.get("enabled"), "json.hud_cache.enabled");
+            checkEq(Boolean.FALSE, hudJson.get("has_cached_frame"), "json.hud_cache.has_cached_frame");
+            checkEq(Boolean.FALSE, hudJson.get("target_valid"), "json.hud_cache.target_valid");
+            checkEq(Long.valueOf(0L), hudJson.get("hits"), "json.hud_cache.hits");
+
+            Map<String, Object> simIoJson = asObject(root.get("sim_io"));
+            checkEq(Long.valueOf(0L), simIoJson.get("cached_tick_sections"), "json.sim_io.cached_tick_sections");
+            checkEq(Boolean.FALSE, simIoJson.get("codec_bridge_attached"), "json.sim_io.codec_bridge_attached");
+            checkEq(Long.valueOf(0L), simIoJson.get("errors"), "json.sim_io.errors");
 
             Map<String, Object> startup = asObject(root.get("startup"));
             checkEq(Long.valueOf(0L), startup.get("active"), "json.startup.active=0");
@@ -679,28 +756,45 @@ public final class VesselSuiteTest {
         try {
             check(suite.initialize(HostAbi.MC_1_7_10, true), "first init 1.7.10");
             VesselDynamicFramePacer p1 = suite.framePacer();
+            VesselCullBridge c1 = suite.cullBridge();
             checkEq(1, countLiveThreads(prefix), "1 worker alive (run 1)");
             check(suite.shutdown(TIMEOUT_MS), "first shutdown");
+            check(c1.isShutdown(), "first cullBridge shut down");
             checkEq(0, countLiveThreads(prefix), "0 workers alive after run 1");
+            checkEq(0, countLiveThreads(VesselCullBridge.WORKER_THREAD_PREFIX), "0 cull workers after run 1");
 
             check(suite.initialize(HostAbi.MC_26_1_2, true), "second init 26.1.2");
             checkEq(HostAbi.MC_26_1_2, suite.mcVersion(), "mcVersion updated on re-init");
             check(suite.framePacer() != p1, "fresh pacer created on re-init");
+            check(suite.cullBridge() != null && suite.cullBridge() != c1, "fresh cullBridge created on re-init");
+            check(!suite.cullBridge().isShutdown(), "fresh cullBridge not shut down");
             checkEq(1, countLiveThreads(prefix), "1 worker alive (run 2)");
             suite.close();
             check(!suite.isInitialized(), "closed via AutoCloseable");
             checkEq(0, countLiveThreads(prefix), "0 workers alive after close");
+            checkEq(0, countLiveThreads(VesselCullBridge.WORKER_THREAD_PREFIX), "0 cull workers after close");
         } finally {
             suite.resetForTest();
         }
     }
 
-    private static void testVirtualMachineErrorPropagatesAndClosesPool() {
+    private static void testVirtualMachineErrorPropagatesAndClosesPool() throws Exception {
         resetGlobals();
         String prefix = TEST_THREAD_PREFIX + "vme-";
         final VesselSuite suite = new VesselSuite(1, prefix);
         try {
             check(suite.initialize(HostAbi.MC_1_21_1, true), "init for VME test");
+            VesselCullBridge cull = suite.cullBridge();
+            cull.setOpacityLookup(new ChunkOpacityLookup() {
+                @Override
+                public int isOpaque(int bx, int by, int bz) {
+                    return bx == 10 ? VesselCullBridge.OPACITY_OPAQUE : VesselCullBridge.OPACITY_TRANSPARENT;
+                }
+            });
+            suite.onFrameBegin(0, 0.5d, 64.5d, 0.5d, -90.0f, 0.0f, 70.0f, 1.5f, 0.05f, 256.0f, 1L);
+            cull.isEntityVisibleFast(1, 0, 33.2d, 64.2d, 0.2d, 33.8d, 64.8d, 0.8d, VesselCullBridge.CULL_FLAG_NONE, 1L);
+            check(cull.awaitDrain(TIMEOUT_MS), "cull worker drained before VME");
+            check(cull.isWorkerAlive(), "cull worker alive before VME");
             suite.registerSubsystem("oom", new LifecycleListener() {
                 @Override
                 public void onShutdown() {
@@ -714,7 +808,352 @@ public final class VesselSuiteTest {
                 }
             });
             check(!suite.isInitialized(), "suite marked uninitialized despite VME");
+            check(cull.isShutdown(), "cullBridge shut down on VME");
+            check(!cull.isWorkerAlive(), "cull worker stopped on VME");
             checkEq(0, countLiveThreads(prefix), "pool still shut down on VME");
+            checkEq(0, countLiveThreads(VesselCullBridge.WORKER_THREAD_PREFIX), "0 cull workers leaked on VME");
+        } finally {
+            suite.resetForTest();
+        }
+    }
+
+    public static final class SyntheticQuad {
+        public int[] vertices;
+
+        SyntheticQuad(int[] vertices) {
+            this.vertices = vertices;
+        }
+    }
+
+    private static void testCullBridgeLifecycleSyncAndShutdown() throws Exception {
+        resetGlobals();
+        final VesselSuite suite = newTestSuite(1, "cull");
+        try {
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for cull test");
+            check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_MAX), "enable max");
+            final VesselCullBridge cull = suite.cullBridge();
+            check(cull != null, "cullBridge initialized");
+            checkEq(0, countLiveThreads(VesselCullBridge.WORKER_THREAD_PREFIX), "no cull worker yet");
+
+            // External VesselPatchHooks grid must not be cleared when cullBridge has no snapshot.
+            VesselPatchHooks.setVisibleSectionGrid(0, 0, 0, 2, 2, 2, new long[] {0xFFL});
+            suite.onFrameBegin(0, 0.5d, 64.5d, 0.5d, -90.0f, 0.0f, 70.0f, 1.5f, 0.05f, 256.0f, 1L);
+            check(VesselPatchHooks.hasVisibleSectionGrid(), "external grid preserved when cull snapshot empty");
+            VesselPatchHooks.clearVisibleSectionGrid();
+
+            // Pre-frame publish syncs to VesselPatchHooks on onFrameBegin.
+            int visA = SectionVisBitset.slot(0, 0, 0, 4, 8, 4, 0, 4, 0);
+            int secX = SectionVisBitset.slot(0, 0, 0, 4, 8, 4, 2, 4, 0);
+            int secZ = SectionVisBitset.slot(0, 0, 0, 4, 8, 4, 0, 4, 2);
+            long[] bits1 = new long[SectionVisBitset.requiredWords(4, 8, 4)];
+            bits1[visA >>> 6] |= 1L << (visA & 63);
+            check(cull.sectionVis().publish(0, 0, 0, 0, 4, 8, 4, bits1), "unversioned publish 1");
+            suite.onFrameBegin(0, 0.5d, 64.5d, 0.5d, -90.0f, 0.0f, 70.0f, 1.5f, 0.05f, 256.0f, 2L);
+            check(VesselPatchHooks.hasVisibleSectionGrid(), "onFrameBegin synced bitset to VesselPatchHooks");
+            check(!VesselPatchHooks.shouldRenderSection(2, 4, 0), "hidden section (2,4,0) culled via VesselPatchHooks");
+
+            // Consecutive unversioned publish updates VesselPatchHooks (no stale grid).
+            long[] bits2 = new long[SectionVisBitset.requiredWords(4, 8, 4)];
+            bits2[visA >>> 6] |= 1L << (visA & 63);
+            bits2[secX >>> 6] |= 1L << (secX & 63);
+            check(cull.sectionVis().publish(0, 0, 0, 0, 4, 8, 4, bits2), "unversioned publish 2");
+            suite.onFrameBegin(0, 0.5d, 64.5d, 0.5d, -90.0f, 0.0f, 70.0f, 1.5f, 0.05f, 256.0f, 3L);
+            check(VesselPatchHooks.shouldRenderSection(2, 4, 0), "updated unversioned bitset made (2,4,0) visible");
+
+            // Clearing snapshot clears VesselPatchHooks on next onFrameBegin.
+            cull.sectionVis().clear();
+            suite.onFrameBegin(0, 0.5d, 64.5d, 0.5d, -90.0f, 0.0f, 70.0f, 1.5f, 0.05f, 256.0f, 4L);
+            check(!VesselPatchHooks.hasVisibleSectionGrid(), "cleared bitset cleared VesselPatchHooks grid");
+
+            // Listener publishing inside onFrameBegin also gets synced before onFrameBegin returns.
+            final long[] listenerBits = new long[SectionVisBitset.requiredWords(4, 8, 4)];
+            listenerBits[visA >>> 6] |= 1L << (visA & 63);
+            listenerBits[secZ >>> 6] |= 1L << (secZ & 63);
+            suite.registerSubsystem("vis-pub", new LifecycleListener() {
+                @Override
+                public void onFrameBegin(
+                    int dim, double camX, double camY, double camZ,
+                    float yawDeg, float pitchDeg, float fovDeg, float aspect,
+                    float near, float far, long frameIndex
+                ) {
+                    if (frameIndex == 5L) {
+                        cull.sectionVis().publish(dim, 0, 0, 0, 4, 8, 4, listenerBits, 0, 42, 7);
+                    }
+                }
+            });
+            suite.onFrameBegin(0, 0.5d, 64.5d, 0.5d, -90.0f, 0.0f, 70.0f, 1.5f, 0.05f, 256.0f, 5L);
+            check(VesselPatchHooks.hasVisibleSectionGrid(), "listener-published bitset synced");
+            check(!VesselPatchHooks.shouldRenderSection(2, 4, 0), "listener-published bitset hides (2,4,0)");
+            suite.unregisterSubsystem("vis-pub");
+
+            // Dimension change without onWorldUnload clears stale previous-dim snapshot and hooks grid.
+            suite.onFrameBegin(1, 0.5d, 64.5d, 0.5d, -90.0f, 0.0f, 70.0f, 1.5f, 0.05f, 256.0f, 6L);
+            check(!cull.sectionVis().hasSnapshot(), "dim change dropped stale dim 0 snapshot");
+            check(!VesselPatchHooks.hasVisibleSectionGrid(), "dim change cleared VesselPatchHooks grid");
+
+            // Pre-published target-dim snapshot survives dim change and syncs cleanly.
+            check(cull.sectionVis().publish(2, 0, 0, 0, 4, 8, 4, bits1, 0, 42, 7), "publish dim 2 snapshot");
+            suite.onFrameBegin(2, 0.5d, 64.5d, 0.5d, -90.0f, 0.0f, 70.0f, 1.5f, 0.05f, 256.0f, 7L);
+            check(cull.sectionVis().hasSnapshot(), "dim 2 snapshot preserved across dim change");
+            check(VesselPatchHooks.hasVisibleSectionGrid(), "dim 2 snapshot synced across dim change");
+            check(!VesselPatchHooks.shouldRenderSection(2, 4, 0), "dim 2 snapshot hides (2,4,0)");
+
+            // Async 9-ray DDA cache + dirty/unload/reload/shutdown forwarding.
+            cull.setOpacityLookup(new ChunkOpacityLookup() {
+                @Override
+                public int isOpaque(int bx, int by, int bz) {
+                    if (bx == 10 || bz == 10) {
+                        return VesselCullBridge.OPACITY_OPAQUE;
+                    }
+                    return VesselCullBridge.OPACITY_TRANSPARENT;
+                }
+            });
+            suite.onWorldUnload(2);
+            check(!cull.sectionVis().hasSnapshot(), "onWorldUnload cleared dim 2 snapshot");
+            check(!VesselPatchHooks.hasVisibleSectionGrid(), "onWorldUnload cleared VesselPatchHooks grid");
+
+            int genBefore = cull.cache().cameraGeneration();
+            suite.onFrameBegin(0, 0.5d, 64.5d, 0.5d, -90.0f, 0.0f, 70.0f, 1.5f, 0.05f, 256.0f, 8L);
+            check(cull.cache().cameraGeneration() != genBefore, "onFrameBegin updated cull camera generation");
+
+            check(cull.isEntityVisibleFast(101, 0, 33.2d, 64.2d, 0.2d, 33.8d, 64.8d, 0.8d, 0, 10L), "entity A miss fails open");
+            check(cull.isEntityVisibleFast(102, 0, 0.2d, 64.2d, 33.2d, 0.8d, 64.8d, 33.8d, 0, 10L), "entity B miss fails open");
+            check(cull.awaitDrain(TIMEOUT_MS), "async DDA drained");
+            check(cull.isWorkerAlive(), "cull worker started after DDA enqueue");
+            checkEq(1, countLiveThreads(VesselCullBridge.WORKER_THREAD_PREFIX), "1 cull worker thread alive");
+            checkEq(2, cull.cache().activeEntries(), "both entities cached");
+            check(!cull.isEntityVisibleFast(101, 0, 33.2d, 64.2d, 0.2d, 33.8d, 64.8d, 0.8d, 0, 10L), "entity A culled on cache hit");
+            check(!cull.isEntityVisibleFast(102, 0, 0.2d, 64.2d, 33.2d, 0.8d, 64.8d, 33.8d, 0, 10L), "entity B culled on cache hit");
+
+            // Check JSON reflects live async DDA activity.
+            Map<String, Object> liveJson = asObject(asObject(StrictJsonParser.parse(suite.formatStatusJson())).get("cull"));
+            checkEq(Boolean.TRUE, liveJson.get("worker_alive"), "live json worker_alive=true");
+            checkEq(Long.valueOf(2L), liveJson.get("active_entries"), "live json active_entries=2");
+            check(((Long) liveJson.get("dda_culled")).longValue() >= 2L, "live json dda_culled>=2");
+            check(((Long) liveJson.get("cache_hits")).longValue() >= 2L, "live json cache_hits>=2");
+            check(((Long) liveJson.get("async_jobs_run")).longValue() >= 2L, "live json async_jobs_run>=2");
+            check(((Long) liveJson.get("rays_cast")).longValue() >= 2L, "live json rays_cast>=2");
+
+            // onSectionDirty invalidates only entity A (section (2,4,0)).
+            suite.onSectionDirty(0, 2, 4, 0);
+            checkEq(1, cull.cache().activeEntries(), "onSectionDirty evicted entity A only");
+            check(cull.isEntityVisibleFast(101, 0, 33.2d, 64.2d, 0.2d, 33.8d, 64.8d, 0.8d, 0, 11L), "entity A re-missed after dirty");
+            check(!cull.isEntityVisibleFast(102, 0, 0.2d, 64.2d, 33.2d, 0.8d, 64.8d, 33.8d, 0, 11L), "entity B still cached after A dirty");
+            check(cull.awaitDrain(TIMEOUT_MS), "async DDA drained after dirty");
+            checkEq(2, cull.cache().activeEntries(), "entity A re-cached");
+
+            // onChunkUnload invalidates entity A (chunk (2,0)).
+            suite.onChunkUnload(0, 2, 0);
+            checkEq(1, cull.cache().activeEntries(), "onChunkUnload evicted entity A");
+
+            // onWorldUnload clears remaining dim 0 cache entries and snapshot.
+            check(cull.sectionVis().publish(0, 0, 0, 0, 4, 8, 4, bits1, 0, 50, 1), "publish dim 0 before unload");
+            suite.onWorldUnload(0);
+            checkEq(0, cull.cache().activeEntries(), "onWorldUnload evicted dim 0 DDA cache");
+            check(!cull.sectionVis().hasSnapshot(), "onWorldUnload cleared dim 0 snapshot");
+
+            // onResourceReload clears snapshot and DDA cache.
+            suite.onFrameBegin(0, 0.5d, 64.5d, 0.5d, -90.0f, 0.0f, 70.0f, 1.5f, 0.05f, 256.0f, 9L);
+            cull.isEntityVisibleFast(103, 0, 33.2d, 64.2d, 0.2d, 33.8d, 64.8d, 0.8d, 0, 12L);
+            check(cull.awaitDrain(TIMEOUT_MS), "async DDA drained before reload");
+            check(cull.sectionVis().publish(0, 0, 0, 0, 4, 8, 4, bits1, 0, 51, 1), "publish before reload");
+            suite.onResourceReload();
+            checkEq(0, cull.cache().activeEntries(), "onResourceReload cleared DDA cache");
+            check(!cull.sectionVis().hasSnapshot(), "onResourceReload cleared snapshot");
+            check(!VesselPatchHooks.hasVisibleSectionGrid(), "onResourceReload cleared VesselPatchHooks grid");
+
+            // Shutdown terminates worker cleanly.
+            check(suite.shutdown(TIMEOUT_MS), "shutdown returned true");
+            check(cull.isShutdown(), "cullBridge marked shutdown");
+            check(!cull.isWorkerAlive(), "cull worker stopped on shutdown");
+            checkEq(0, countLiveThreads(VesselCullBridge.WORKER_THREAD_PREFIX), "0 leaked cull workers");
+            check(suite.cullBridge() == null, "cullBridge getter null after shutdown");
+            checkEq(0L, suite.errorCount(), "0 errors during cull lifecycle");
+        } finally {
+            suite.resetForTest();
+        }
+    }
+
+    private static final class StubHudGl implements HudGl {
+        private int nextId = 1;
+        int liveFbos;
+        int liveTextures;
+        int releases;
+
+        @Override public int genFramebuffer() { liveFbos++; return nextId++; }
+        @Override public void deleteFramebuffer(int framebuffer) { if (framebuffer > 0) liveFbos--; }
+        @Override public void bindFramebuffer(int target, int framebuffer) {}
+        @Override public int genTexture() { liveTextures++; return nextId++; }
+        @Override public void deleteTexture(int texture) { if (texture > 0) liveTextures--; }
+        @Override public void bindTexture(int target, int texture) {}
+        @Override public void texImage2D(int t, int l, int i, int w, int h, int b, int f, int ty, ByteBuffer d) {}
+        @Override public void texParameteri(int target, int pname, int param) {}
+        @Override public void framebufferTexture2D(int target, int att, int tt, int tex, int level) {}
+        @Override public int checkFramebufferStatus(int target) { return VesselHudCacheBridge.GL_FRAMEBUFFER_COMPLETE; }
+        @Override public int getInteger(int pname) { return 0; }
+        @Override public void getIntegerv(int pname, int[] out) { Arrays.fill(out, 0); }
+        @Override public void getFloatv(int pname, float[] out) { Arrays.fill(out, 0.0f); }
+        @Override public void viewport(int x, int y, int width, int height) {}
+        @Override public void clearColor(float r, float g, float b, float a) {}
+        @Override public void clear(int mask) {}
+        @Override public boolean isEnabled(int cap) { return false; }
+        @Override public void enable(int cap) {}
+        @Override public void disable(int cap) {}
+        @Override public void blendFuncSeparate(int sr, int dr, int sa, int da) {}
+        @Override public void activeTexture(int texture) {}
+        @Override public void blitOrCompositeQuad(int tex, int w, int h, int sf, int df) {}
+        @Override public void releaseResources() { releases++; }
+    }
+
+    private static void testHudCacheAndSimIoLifecycle() {
+        resetGlobals();
+        VesselSuite suite = newTestSuite(1, "hudsim");
+        try {
+            StubHudGl gl = new StubHudGl();
+            suite.setHudGl(gl);
+            check(suite.hudGl() == gl, "hudGl stored before init");
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for hud/simio test");
+
+            VesselHudCacheBridge hud = suite.hudCacheBridge();
+            check(hud != null, "hudCacheBridge created");
+            HudStateKey key = new HudStateKey().setSize(320, 200);
+            final AtomicInteger draws = new AtomicInteger();
+            Outcome o1 = hud.executeHud(key, gl, new Runnable() {
+                @Override
+                public void run() {
+                    draws.incrementAndGet();
+                }
+            });
+            check(o1.isCacheMiss(), "first HUD frame is cache miss");
+            checkEq(1, draws.get(), "first HUD frame drew once");
+            checkEq(1, gl.liveFbos, "1 FBO allocated");
+            checkEq(1, gl.liveTextures, "1 texture allocated");
+
+            Outcome o2 = hud.executeHud(key, gl, new Runnable() {
+                @Override
+                public void run() {
+                    draws.incrementAndGet();
+                }
+            });
+            check(o2.isCacheHit(), "second identical HUD frame is cache hit");
+            checkEq(1, draws.get(), "cache hit skipped redraw");
+
+            // World unload invalidates HUD cache while retaining GL handles for reuse.
+            suite.onWorldUnload(0);
+            check(hud.isDirty(), "onWorldUnload invalidated hud cache");
+            check(!hud.hasCachedFrame(), "onWorldUnload cleared cached HUD flag");
+            checkEq(1, gl.liveFbos, "onWorldUnload retained FBO for reuse");
+
+            hud.executeHud(key, gl, new Runnable() {
+                @Override
+                public void run() {
+                    draws.incrementAndGet();
+                }
+            });
+            check(hud.hasCachedFrame(), "HUD re-cached");
+
+            // Resource reload invalidates HUD cache.
+            suite.onResourceReload();
+            check(hud.isDirty(), "onResourceReload invalidated hud cache");
+
+            // VesselSimIoBridge tick skipper receives section-dirty, chunk-unload, and world-unload.
+            VesselSimIoBridge.ChunkTickSkipper skipper = suite.chunkTickSkipper();
+            check(skipper != null, "chunkTickSkipper available");
+            check(suite.poiAdapter() != null, "poiAdapter available");
+            skipper.recordSectionTickableCount(0, 1, 2, 3, 0);
+            skipper.recordSectionTickableCount(0, 4, 0, 5, 0);
+            skipper.recordSectionTickableCount(1, 0, 0, 0, 0);
+            checkEq(3, skipper.cachedSectionCount(), "3 tick sections recorded");
+
+            suite.onSectionDirty(0, 1, 2, 3);
+            checkEq(VesselSimIoBridge.ChunkTickSkipper.UNKNOWN_COUNT, skipper.getCachedTickableCount(0, 1, 2, 3), "onSectionDirty evicted sim_io section");
+            checkEq(2, skipper.cachedSectionCount(), "2 tick sections remain");
+
+            suite.onChunkUnload(0, 4, 5);
+            checkEq(VesselSimIoBridge.ChunkTickSkipper.UNKNOWN_COUNT, skipper.getCachedTickableCount(0, 4, 0, 5), "onChunkUnload evicted sim_io chunk");
+            checkEq(1, skipper.cachedSectionCount(), "1 tick section remains");
+
+            suite.onWorldUnload(1);
+            checkEq(0, skipper.cachedSectionCount(), "onWorldUnload evicted dim 1 sim_io section");
+
+            skipper.recordSectionTickableCount(2, 0, 0, 0, 5);
+            Map<String, Object> root = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            Map<String, Object> hudJson = asObject(root.get("hud_cache"));
+            checkEq(Boolean.TRUE, hudJson.get("target_valid"), "hud_cache target_valid=true");
+            checkEq(Long.valueOf(320L), hudJson.get("target_width"), "hud_cache target_width=320");
+            checkEq(Long.valueOf(1L), hudJson.get("hits"), "hud_cache hits=1");
+            checkEq(Long.valueOf(2L), hudJson.get("misses"), "hud_cache misses=2");
+            Map<String, Object> simJson = asObject(root.get("sim_io"));
+            checkEq(Long.valueOf(1L), simJson.get("cached_tick_sections"), "sim_io cached_tick_sections=1");
+
+            // Shutdown destroys HUD GL handles and shuts down VesselSimIoBridge.
+            check(suite.shutdown(TIMEOUT_MS), "shutdown returned true");
+            check(suite.hudCacheBridge() == null, "hudCacheBridge cleared on shutdown");
+            check(suite.hudGl() == null, "hudGl cleared on shutdown");
+            check(suite.chunkTickSkipper() == null, "chunkTickSkipper null after shutdown");
+            checkEq(0, gl.liveFbos, "0 leaked FBOs after shutdown");
+            checkEq(0, gl.liveTextures, "0 leaked textures after shutdown");
+            checkEq(1, gl.releases, "HudGl.releaseResources called once on shutdown");
+            check(!hud.target().isValid(), "hud target invalid after shutdown");
+            checkEq(0, VesselSimIoBridge.chunkTickSkipper().cachedSectionCount(), "sim_io tick cache cleared on shutdown");
+            checkEq(0L, suite.errorCount(), "0 errors during hud/simio lifecycle");
+        } finally {
+            suite.resetForTest();
+        }
+    }
+
+    private static void testVesselRuntimeLifecycleForwarding() {
+        resetGlobals();
+        VesselSuite suite = newTestSuite(1, "vrt");
+        try {
+            // Pre-init calls are no-ops and do not alter active VesselRuntime pools.
+            VesselRuntime.beginReload();
+            int[] rawVerts = new int[32];
+            rawVerts[0] = 0x12345678;
+            SyntheticQuad quad = new SyntheticQuad(rawVerts);
+            VesselRuntime.internBakedQuad(quad);
+            VesselRuntime.dedupQuad(new int[] {1, 2, 3, 4});
+            int epochPreInit = VesselRuntime.currentRendererEpoch();
+            suite.onWorldUnload(0);
+            suite.onResourceReload();
+            suite.shutdown(TIMEOUT_MS);
+            check(VesselRuntime.isReloadActive(), "pre-init no-ops preserve VesselRuntime reload window");
+            check(VesselRuntime.retainedVertexCount() >= 1L, "pre-init no-ops preserve vertex pool");
+            checkEq(Integer.valueOf(epochPreInit), Integer.valueOf(VesselRuntime.currentRendererEpoch()), "pre-init no-ops preserve renderer epoch");
+
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for VesselRuntime forwarding");
+
+            // onWorldUnload clears weak vertex pool while keeping active reload quad pool.
+            suite.onWorldUnload(0);
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.retainedVertexCount()), "onWorldUnload cleared VesselRuntime vertex pool");
+            check(VesselRuntime.isReloadActive(), "onWorldUnload preserved active VesselRuntime reload window");
+            checkEq(Long.valueOf(1L), Long.valueOf(VesselRuntime.retainedQuadCount()), "onWorldUnload preserved quad pool");
+
+            // onResourceReload closes reload pools and bumps renderer epoch.
+            int epochBeforeReload = VesselRuntime.currentRendererEpoch();
+            int expectedReloadEpoch = epochBeforeReload == -1 ? 1 : epochBeforeReload + 1;
+            suite.onResourceReload();
+            check(!VesselRuntime.isReloadActive(), "onResourceReload closed VesselRuntime reload window");
+            check(!VesselRuntime.hasRetainedPools(), "onResourceReload released all VesselRuntime pools");
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.retainedEntryCount()), "onResourceReload retainedEntryCount=0");
+            checkEq(Integer.valueOf(expectedReloadEpoch), Integer.valueOf(VesselRuntime.currentRendererEpoch()), "onResourceReload bumped renderer epoch");
+
+            // shutdown closes reload pools, clears pending DFU optimize types, and bumps epoch.
+            VesselRuntime.beginReload();
+            VesselRuntime.dedupQuad(new int[] {5, 6, 7, 8});
+            VesselRuntime.deferDataFixerOptimize(Collections.singleton("vessel_suite_test_type"));
+            check(!VesselRuntime.pendingOptimizeTypes().isEmpty(), "pendingOptimizeTypes populated");
+            int epochBeforeShutdown = VesselRuntime.currentRendererEpoch();
+            int expectedShutdownEpoch = epochBeforeShutdown == -1 ? 1 : epochBeforeShutdown + 1;
+
+            check(suite.shutdown(TIMEOUT_MS), "shutdown returned true");
+            check(!VesselRuntime.isReloadActive(), "shutdown closed VesselRuntime reload window");
+            check(!VesselRuntime.hasRetainedPools(), "shutdown released all VesselRuntime pools");
+            check(VesselRuntime.pendingOptimizeTypes().isEmpty(), "shutdown cleared pendingOptimizeTypes");
+            checkEq(Integer.valueOf(expectedShutdownEpoch), Integer.valueOf(VesselRuntime.currentRendererEpoch()), "shutdown bumped renderer epoch");
+            checkEq(0L, suite.errorCount(), "0 errors during VesselRuntime forwarding");
+            // Keep strong reference to quad until after assertions on weak vertex pool.
+            check(quad.vertices == rawVerts, "synthetic quad reference intact");
         } finally {
             suite.resetForTest();
         }

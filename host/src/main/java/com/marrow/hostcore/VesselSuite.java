@@ -1,8 +1,18 @@
 package com.marrow.hostcore;
 
 import com.marrow.bridge.MarrowBridge;
+import com.marrow.bridge.VesselRuntime;
 import com.marrow.hostcore.VesselChunkIoPool.IoStats;
+import com.marrow.hostcore.VesselCullBridge.AsyncOcclusionCache;
+import com.marrow.hostcore.VesselCullBridge.CullBridgeStats;
+import com.marrow.hostcore.VesselCullBridge.SectionVisBitset;
 import com.marrow.hostcore.VesselDynamicFramePacer.PacerStats;
+import com.marrow.hostcore.VesselHudCacheBridge.HudCacheStats;
+import com.marrow.hostcore.VesselHudCacheBridge.HudGl;
+import com.marrow.hostcore.VesselHudCacheBridge.HudTarget;
+import com.marrow.hostcore.VesselSimIoBridge.ChunkTickSkipper;
+import com.marrow.hostcore.VesselSimIoBridge.PoiLookupAdapter;
+import com.marrow.hostcore.VesselSimIoBridge.SimIoStats;
 import com.marrow.hostcore.VesselStartupAccel.StartupPhaseTimer;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -26,9 +36,20 @@ import java.util.function.LongSupplier;
  *       phase across initialization.</li>
  *   <li>{@link VesselChunkIoPool}, started eagerly when requested or lazily via
  *       {@link #ensureChunkIoPool()}.</li>
+ *   <li>{@link VesselCullBridge}, created on {@link #initialize(int, boolean)} with a lazily
+ *       started async DDA worker, exposed via {@link #cullBridge()}, and synced into
+ *       {@link VesselPatchHooks} when a frame publishes a visibility bitset.</li>
+ *   <li>{@link VesselHudCacheBridge}, created on {@link #initialize(int, boolean)}, exposed via
+ *       {@link #hudCacheBridge()}, invalidated on world unload and resource reload, and destroyed
+ *       on shutdown (using any {@link VesselHudCacheBridge.HudGl} attached via
+ *       {@link #setHudGl(VesselHudCacheBridge.HudGl)} so zero GL handles leak).</li>
+ *   <li>{@link VesselSimIoBridge}, receiving section-dirty, chunk-unload, world-unload, and
+ *       shutdown lifecycle notifications and exposed via {@link #chunkTickSkipper()} and
+ *       {@link #poiAdapter()}.</li>
  *   <li>{@link VesselConfigBridge}, loading {@code -Dvessel.*} system properties and
  *       {@code MARROW_BENCH_AB} on startup and propagating live updates.</li>
- *   <li>{@link VesselPatchHooks} and {@link VesselAotRuntime} lifecycle hooks.</li>
+ *   <li>{@link VesselPatchHooks}, {@link VesselAotRuntime}, and {@link VesselRuntime} lifecycle
+ *       hooks.</li>
  *   <li>Optional pluggable subsystems registered via {@link #registerSubsystem(String, LifecycleListener)}
  *       and {@link #setQuadInterner(VesselPatchHooks.QuadInterner)}.</li>
  * </ul>
@@ -38,9 +59,12 @@ import java.util.function.LongSupplier;
  *
  * <p>Lock hierarchy (strictly acyclic):
  * {@code this.lock -> VesselConfigBridge.LOCK -> VesselPatchHooks.CONFIG_LOCK -> RenderFactorCache}.
- * Registered {@link LifecycleListener} callbacks and {@link VesselChunkIoPool#shutdown(long)} are
- * always invoked outside {@code this.lock}. Per-frame listener fan-out reads a copy-on-write array
- * snapshot with zero locking and zero allocations.
+ * {@code this.cullSyncLock} is strictly disjoint from {@code this.lock} and is only acquired off
+ * the steady-state fast path to serialize {@link VesselCullBridge#syncToPatchHooks()} and dimension
+ * transitions against lifecycle invalidation and shutdown. Registered {@link LifecycleListener}
+ * callbacks, {@link VesselCullBridge#shutdown(long)}, and {@link VesselChunkIoPool#shutdown(long)}
+ * are always invoked outside {@code this.lock}. Per-frame listener fan-out reads a copy-on-write
+ * array snapshot with zero locking and zero allocations.
  */
 public final class VesselSuite implements AutoCloseable {
     /** Startup timer phase recorded during {@link #initialize(int, boolean)}. */
@@ -219,6 +243,7 @@ public final class VesselSuite implements AutoCloseable {
     }
 
     private final Object lock = new Object();
+    private final Object cullSyncLock = new Object();
     private final int chunkIoWorkerCount;
     private final String chunkIoThreadPrefix;
     private final LongSupplier nanoClock;
@@ -234,6 +259,14 @@ public final class VesselSuite implements AutoCloseable {
     private volatile FramePacerAdapter framePacerAdapter;
     private volatile RenderFactorCacheAdapter renderFactorCacheAdapter;
     private volatile VesselChunkIoPool chunkIoPool;
+    private volatile VesselCullBridge cullBridge;
+    private volatile VesselHudCacheBridge hudCacheBridge;
+    private volatile HudGl hudGl;
+    private volatile boolean cullSyncedToHooks;
+    private volatile int lastCullFrameEpoch;
+    private volatile int lastCullWorldEditGen;
+    private volatile boolean hasCullDim;
+    private volatile int lastCullDim;
     private volatile StartupPhaseTimer startupTimer;
     private volatile VesselPatchHooks.QuadInterner quadInterner;
 
@@ -316,6 +349,8 @@ public final class VesselSuite implements AutoCloseable {
             StartupPhaseTimer timer = new StartupPhaseTimer(nanoClock);
             StartupPhaseTimer.PhaseScope initScope = timer.open(PHASE_VESSEL_INIT);
             VesselChunkIoPool pool = null;
+            VesselCullBridge cull = null;
+            VesselHudCacheBridge hudCache = null;
             FramePacerAdapter pacerAdapter = null;
             RenderFactorCacheAdapter cacheAdapter = null;
             VesselPatchHooks.QuadInterner pendingInterner = this.quadInterner;
@@ -332,6 +367,9 @@ public final class VesselSuite implements AutoCloseable {
                     VesselPatchHooks.registerQuadInterner(pendingInterner);
                 }
                 hooksBound = true;
+
+                hudCache = new VesselHudCacheBridge();
+                cull = new VesselCullBridge();
 
                 if (startChunkIoPool) {
                     pool = new VesselChunkIoPool(chunkIoWorkerCount, chunkIoThreadPrefix);
@@ -350,6 +388,13 @@ public final class VesselSuite implements AutoCloseable {
                 this.framePacerAdapter = pacerAdapter;
                 this.renderFactorCacheAdapter = cacheAdapter;
                 this.chunkIoPool = pool;
+                this.cullBridge = cull;
+                this.hudCacheBridge = hudCache;
+                this.cullSyncedToHooks = false;
+                this.lastCullFrameEpoch = 0;
+                this.lastCullWorldEditGen = 0;
+                this.hasCullDim = false;
+                this.lastCullDim = 0;
                 this.lastAppliedSystemProperties = applied;
                 this.initialized = true;
 
@@ -363,6 +408,20 @@ public final class VesselSuite implements AutoCloseable {
                 if (pool != null) {
                     try {
                         pool.shutdown(DEFAULT_SHUTDOWN_TIMEOUT_MS);
+                    } catch (Throwable closeErr) {
+                        t.addSuppressed(closeErr);
+                    }
+                }
+                if (cull != null) {
+                    try {
+                        cull.shutdown(DEFAULT_SHUTDOWN_TIMEOUT_MS);
+                    } catch (Throwable closeErr) {
+                        t.addSuppressed(closeErr);
+                    }
+                }
+                if (hudCache != null) {
+                    try {
+                        hudCache.destroy(null);
                     } catch (Throwable closeErr) {
                         t.addSuppressed(closeErr);
                     }
@@ -419,6 +478,54 @@ public final class VesselSuite implements AutoCloseable {
     /** Returns the active {@link VesselChunkIoPool}, or {@code null} if not started or shut down. */
     public VesselChunkIoPool chunkIoPool() {
         return chunkIoPool;
+    }
+
+    /**
+     * Returns the active {@link VesselCullBridge} owned by this suite, or {@code null} when not
+     * initialized or after shutdown.
+     */
+    public VesselCullBridge cullBridge() {
+        return cullBridge;
+    }
+
+    /**
+     * Returns the active {@link VesselHudCacheBridge} owned by this suite, or {@code null} when
+     * not initialized or after shutdown.
+     */
+    public VesselHudCacheBridge hudCacheBridge() {
+        return hudCacheBridge;
+    }
+
+    /**
+     * Attaches (or clears when {@code null}) the {@link VesselHudCacheBridge.HudGl} backend to
+     * pass to {@link VesselHudCacheBridge#destroy(VesselHudCacheBridge.HudGl)} on shutdown so
+     * offscreen HUD GL handles are released cleanly.
+     */
+    public void setHudGl(HudGl hudGl) {
+        synchronized (lock) {
+            this.hudGl = hudGl;
+        }
+    }
+
+    /** Returns the currently attached {@link VesselHudCacheBridge.HudGl}, or {@code null}. */
+    public HudGl hudGl() {
+        return hudGl;
+    }
+
+    /**
+     * Returns the shared {@link VesselSimIoBridge.ChunkTickSkipper}, or {@code null} when this
+     * suite is not initialized.
+     */
+    public ChunkTickSkipper chunkTickSkipper() {
+        return initialized ? VesselSimIoBridge.chunkTickSkipper() : null;
+    }
+
+    /**
+     * Returns the shared {@link VesselSimIoBridge.PoiLookupAdapter}, or {@code null} when this
+     * suite is not initialized.
+     */
+    public PoiLookupAdapter poiAdapter() {
+        return initialized ? VesselSimIoBridge.poiAdapter() : null;
     }
 
     /**
@@ -588,8 +695,10 @@ public final class VesselSuite implements AutoCloseable {
 
     /**
      * Broadcasts frame start to {@link VesselDynamicFramePacer.RenderFactorCache} (dimension
-     * tracking), {@link VesselPatchHooks#beginFrame}, {@link VesselChunkIoPool#setFocusChunk}, and
-     * all registered {@link LifecycleListener}s. No-op when not initialized.
+     * tracking), {@link VesselPatchHooks#beginFrame}, {@link VesselChunkIoPool#setFocusChunk},
+     * {@link VesselCullBridge#updateCamera}, all registered {@link LifecycleListener}s, and syncs
+     * {@link VesselCullBridge#syncToPatchHooks()} whenever a visibility bitset has been published
+     * (either before or during listener fan-out). No-op when not initialized.
      */
     public void onFrameBegin(
         int dim,
@@ -623,6 +732,25 @@ public final class VesselSuite implements AutoCloseable {
                 pool.setFocusChunk(dim, (int) cxD, (int) czD);
             }
         }
+        VesselCullBridge cull = this.cullBridge;
+        boolean cullDimChanged = false;
+        if (cull != null) {
+            try {
+                if (!this.hasCullDim || this.lastCullDim != dim) {
+                    synchronized (cullSyncLock) {
+                        if (this.hasCullDim && this.lastCullDim != dim) {
+                            cullDimChanged = true;
+                            cull.sectionVis().clearIfDim(this.lastCullDim);
+                        }
+                        this.lastCullDim = dim;
+                        this.hasCullDim = true;
+                    }
+                }
+                cull.updateCamera(dim, camX, camY, camZ);
+            } catch (Throwable t) {
+                recordFailure("onFrameBegin", "VesselCullBridge", t);
+            }
+        }
         RegisteredSubsystem[] snap = this.subsystemSnapshot;
         for (int i = 0; i < snap.length; i++) {
             RegisteredSubsystem entry = snap[i];
@@ -634,18 +762,38 @@ public final class VesselSuite implements AutoCloseable {
                 recordFailure("onFrameBegin", entry.name, t);
             }
         }
+        if (cull != null) {
+            try {
+                syncCullBitsetIfPublished(cull, cullDimChanged);
+            } catch (Throwable t) {
+                recordFailure("onFrameBegin", "VesselCullBridge", t);
+            }
+        }
     }
 
     /**
      * Broadcasts a dirty chunk-section notification to {@link VesselPatchHooks} (which forwards to
-     * {@link VesselAotRuntime}) and all registered {@link LifecycleListener}s. No-op when not
-     * initialized.
+     * {@link VesselAotRuntime}), {@link VesselCullBridge}, and all registered
+     * {@link LifecycleListener}s. No-op when not initialized.
      */
     public void onSectionDirty(int dim, int sx, int sy, int sz) {
         if (!initialized) {
             return;
         }
         VesselPatchHooks.onSectionDirty(dim, sx, sy, sz);
+        VesselCullBridge cull = this.cullBridge;
+        if (cull != null) {
+            try {
+                cull.onSectionDirty(dim, sx, sy, sz);
+            } catch (Throwable t) {
+                recordFailure("onSectionDirty", "VesselCullBridge", t);
+            }
+        }
+        try {
+            VesselSimIoBridge.onSectionDirty(dim, sx, sy, sz);
+        } catch (Throwable t) {
+            recordFailure("onSectionDirty", "VesselSimIoBridge", t);
+        }
         RegisteredSubsystem[] snap = this.subsystemSnapshot;
         for (int i = 0; i < snap.length; i++) {
             RegisteredSubsystem entry = snap[i];
@@ -659,8 +807,9 @@ public final class VesselSuite implements AutoCloseable {
 
     /**
      * Broadcasts a chunk-column unload to {@link VesselPatchHooks} (which forwards to
-     * {@link VesselAotRuntime}), cancels any queued read in {@link VesselChunkIoPool}, and notifies
-     * all registered {@link LifecycleListener}s. No-op when not initialized.
+     * {@link VesselAotRuntime}), cancels any queued read in {@link VesselChunkIoPool}, notifies
+     * {@link VesselCullBridge}, and notifies all registered {@link LifecycleListener}s. No-op when
+     * not initialized.
      */
     public void onChunkUnload(int dim, int cx, int cz) {
         if (!initialized) {
@@ -670,6 +819,19 @@ public final class VesselSuite implements AutoCloseable {
         VesselChunkIoPool pool = this.chunkIoPool;
         if (pool != null) {
             pool.cancel(dim, cx, cz);
+        }
+        VesselCullBridge cull = this.cullBridge;
+        if (cull != null) {
+            try {
+                cull.onChunkUnload(dim, cx, cz);
+            } catch (Throwable t) {
+                recordFailure("onChunkUnload", "VesselCullBridge", t);
+            }
+        }
+        try {
+            VesselSimIoBridge.onChunkUnload(dim, cx, cz);
+        } catch (Throwable t) {
+            recordFailure("onChunkUnload", "VesselSimIoBridge", t);
         }
         RegisteredSubsystem[] snap = this.subsystemSnapshot;
         for (int i = 0; i < snap.length; i++) {
@@ -686,8 +848,8 @@ public final class VesselSuite implements AutoCloseable {
      * Broadcasts a dimension unload to {@link VesselPatchHooks} (which forwards to
      * {@link VesselAotRuntime} and invalidates the attached render-factor cache),
      * {@link VesselDynamicFramePacer.RenderFactorCache} (if detached from hooks),
-     * {@link VesselChunkIoPool}, and all registered {@link LifecycleListener}s. No-op when not
-     * initialized.
+     * {@link VesselChunkIoPool}, {@link VesselCullBridge}, {@link VesselRuntime}, and all
+     * registered {@link LifecycleListener}s. No-op when not initialized.
      */
     public void onWorldUnload(int dim) {
         if (!initialized) {
@@ -704,6 +866,35 @@ public final class VesselSuite implements AutoCloseable {
         if (pool != null) {
             pool.onWorldUnload(dim);
         }
+        VesselCullBridge cull = this.cullBridge;
+        if (cull != null) {
+            try {
+                synchronized (cullSyncLock) {
+                    cull.onWorldUnload(dim);
+                    this.cullSyncedToHooks = false;
+                }
+            } catch (Throwable t) {
+                recordFailure("onWorldUnload", "VesselCullBridge", t);
+            }
+        }
+        VesselHudCacheBridge hudCache = this.hudCacheBridge;
+        if (hudCache != null) {
+            try {
+                hudCache.onWorldUnload();
+            } catch (Throwable t) {
+                recordFailure("onWorldUnload", "VesselHudCacheBridge", t);
+            }
+        }
+        try {
+            VesselSimIoBridge.onWorldUnload(dim);
+        } catch (Throwable t) {
+            recordFailure("onWorldUnload", "VesselSimIoBridge", t);
+        }
+        try {
+            VesselRuntime.onWorldUnload();
+        } catch (Throwable t) {
+            recordFailure("onWorldUnload", "VesselRuntime", t);
+        }
         RegisteredSubsystem[] snap = this.subsystemSnapshot;
         for (int i = 0; i < snap.length; i++) {
             RegisteredSubsystem entry = snap[i];
@@ -718,8 +909,9 @@ public final class VesselSuite implements AutoCloseable {
     /**
      * Broadcasts a resource or shader-pack reload to {@link VesselPatchHooks} (which clears
      * {@link VesselAotRuntime#drawStateCache()} and invalidates the attached render-factor cache),
-     * {@link VesselDynamicFramePacer.RenderFactorCache} (if detached from hooks), and all
-     * registered {@link LifecycleListener}s. No-op when not initialized.
+     * {@link VesselDynamicFramePacer.RenderFactorCache} (if detached from hooks),
+     * {@link VesselCullBridge}, {@link VesselRuntime}, and all registered
+     * {@link LifecycleListener}s. No-op when not initialized.
      */
     public void onResourceReload() {
         if (!initialized) {
@@ -731,6 +923,31 @@ public final class VesselSuite implements AutoCloseable {
         VesselPatchHooks.onResourceReload();
         if (cacheDetached) {
             rawCache.onResourceReload();
+        }
+        VesselCullBridge cull = this.cullBridge;
+        if (cull != null) {
+            try {
+                synchronized (cullSyncLock) {
+                    cull.sectionVis().clear();
+                    cull.cache().clear();
+                    this.cullSyncedToHooks = false;
+                }
+            } catch (Throwable t) {
+                recordFailure("onResourceReload", "VesselCullBridge", t);
+            }
+        }
+        VesselHudCacheBridge hudCache = this.hudCacheBridge;
+        if (hudCache != null) {
+            try {
+                hudCache.onResourceReload();
+            } catch (Throwable t) {
+                recordFailure("onResourceReload", "VesselHudCacheBridge", t);
+            }
+        }
+        try {
+            VesselRuntime.onResourceReload();
+        } catch (Throwable t) {
+            recordFailure("onResourceReload", "VesselRuntime", t);
         }
         RegisteredSubsystem[] snap = this.subsystemSnapshot;
         for (int i = 0; i < snap.length; i++) {
@@ -753,22 +970,26 @@ public final class VesselSuite implements AutoCloseable {
     }
 
     /**
-     * Shuts down this suite and joins any running {@link VesselChunkIoPool} worker threads up to
-     * {@code timeoutMs}. Idempotent and thread-safe.
+     * Shuts down this suite and joins any running {@link VesselChunkIoPool} and
+     * {@link VesselCullBridge} worker threads up to {@code timeoutMs}. Idempotent and thread-safe.
      *
      * <p>Registered listeners are notified in reverse registration order outside {@code this.lock}.
      * Non-VM failures in one listener are recorded and never prevent notifying sibling listeners,
-     * shutting down {@link VesselPatchHooks} and {@link VesselAotRuntime}, or terminating
-     * {@link VesselChunkIoPool}.
+     * shutting down {@link VesselPatchHooks}, {@link VesselAotRuntime}, {@link VesselRuntime}, and
+     * {@link VesselSimIoBridge}, destroying {@link VesselHudCacheBridge}, or terminating
+     * {@link VesselChunkIoPool} and {@link VesselCullBridge}.
      *
-     * @param timeoutMs maximum time in milliseconds to wait for chunk I/O worker threads ({@code >= 0})
-     * @return {@code true} if no chunk I/O pool was running or all worker threads terminated cleanly
+     * @param timeoutMs maximum time in milliseconds to wait for worker threads ({@code >= 0})
+     * @return {@code true} if no worker threads were running or all terminated cleanly
      */
     public boolean shutdown(long timeoutMs) {
         if (timeoutMs < 0L) {
             throw new IllegalArgumentException("timeoutMs must be >= 0, got " + timeoutMs);
         }
         VesselChunkIoPool poolToClose;
+        VesselCullBridge cullToClose;
+        VesselHudCacheBridge hudCacheToClose;
+        HudGl hudGlToRelease;
         VesselDynamicFramePacer pacerToWake;
         VesselDynamicFramePacer.RenderFactorCache cacheToInvalidate;
         RenderFactorCacheAdapter myCacheAdapter;
@@ -781,6 +1002,12 @@ public final class VesselSuite implements AutoCloseable {
             initialized = false;
             poolToClose = this.chunkIoPool;
             this.chunkIoPool = null;
+            cullToClose = this.cullBridge;
+            this.cullBridge = null;
+            hudCacheToClose = this.hudCacheBridge;
+            this.hudCacheBridge = null;
+            hudGlToRelease = this.hudGl;
+            this.hudGl = null;
             pacerToWake = this.framePacer;
             this.framePacer = null;
             cacheToInvalidate = this.renderFactorCache;
@@ -800,8 +1027,18 @@ public final class VesselSuite implements AutoCloseable {
             }
         }
 
+        boolean simIoStopped = true;
         boolean poolStopped = true;
+        boolean cullStopped = true;
+        Throwable primaryError = null;
         try {
+            synchronized (cullSyncLock) {
+                this.cullSyncedToHooks = false;
+                this.lastCullFrameEpoch = 0;
+                this.lastCullWorldEditGen = 0;
+                this.hasCullDim = false;
+                this.lastCullDim = 0;
+            }
             for (int i = snapshot.length - 1; i >= 0; i--) {
                 RegisteredSubsystem entry = snapshot[i];
                 try {
@@ -825,12 +1062,50 @@ public final class VesselSuite implements AutoCloseable {
                     recordFailure("onShutdown", "VesselAotRuntime", aotErr);
                 }
             }
+            try {
+                VesselRuntime.onShutdown();
+            } catch (Throwable t) {
+                recordFailure("onShutdown", "VesselRuntime", t);
+            }
+        } catch (Throwable t) {
+            primaryError = t;
+            throw t;
         } finally {
+            long closeStartNs = System.nanoTime();
+            try {
+                simIoStopped = VesselSimIoBridge.shutdown(timeoutMs);
+            } catch (Throwable t) {
+                simIoStopped = false;
+                primaryError = recordOrSuppressShutdownError(primaryError, t);
+            }
             if (poolToClose != null) {
-                poolStopped = poolToClose.shutdown(timeoutMs);
+                try {
+                    poolStopped = poolToClose.shutdown(remainingTimeoutMs(closeStartNs, timeoutMs));
+                } catch (Throwable t) {
+                    poolStopped = false;
+                    primaryError = recordOrSuppressShutdownError(primaryError, t);
+                }
+            }
+            if (cullToClose != null) {
+                try {
+                    cullStopped = cullToClose.shutdown(remainingTimeoutMs(closeStartNs, timeoutMs));
+                } catch (Throwable t) {
+                    cullStopped = false;
+                    primaryError = recordOrSuppressShutdownError(primaryError, t);
+                }
+            }
+            if (hudCacheToClose != null) {
+                try {
+                    hudCacheToClose.destroy(hudGlToRelease);
+                } catch (Throwable t) {
+                    primaryError = recordOrSuppressShutdownError(primaryError, t);
+                }
+            }
+            if (primaryError != null) {
+                rethrowUnchecked(primaryError);
             }
         }
-        return poolStopped;
+        return simIoStopped && poolStopped && cullStopped;
     }
 
     /** Calls {@link #shutdown(long)} with {@link #DEFAULT_SHUTDOWN_TIMEOUT_MS}. */
@@ -843,7 +1118,9 @@ public final class VesselSuite implements AutoCloseable {
      * Emits a compact, deterministic, strict RFC 8259 JSON status object combining suite state,
      * registered subsystems, listener error count, {@link VesselConfigBridge#formatTelemetryJson()},
      * {@link VesselChunkIoPool} stats (or {@code null}), {@link VesselDynamicFramePacer} stats (or
-     * {@code null}), and {@link StartupPhaseTimer#formatJson()} (or {@code null}).
+     * {@code null}), {@link VesselCullBridge} stats (or {@code null}), {@link VesselHudCacheBridge}
+     * stats (or {@code null}), {@link VesselSimIoBridge} stats (or {@code null}), and
+     * {@link StartupPhaseTimer#formatJson()} (or {@code null}).
      */
     public String formatStatusJson() {
         boolean init;
@@ -851,6 +1128,8 @@ public final class VesselSuite implements AutoCloseable {
         RegisteredSubsystem[] snap;
         VesselChunkIoPool pool;
         VesselDynamicFramePacer pacer;
+        VesselCullBridge cull;
+        VesselHudCacheBridge hudCache;
         StartupPhaseTimer timer;
         synchronized (lock) {
             init = this.initialized;
@@ -858,6 +1137,8 @@ public final class VesselSuite implements AutoCloseable {
             snap = this.subsystemSnapshot;
             pool = this.chunkIoPool;
             pacer = this.framePacer;
+            cull = this.cullBridge;
+            hudCache = this.hudCacheBridge;
             timer = this.startupTimer;
         }
         long errors = this.errorCount.get();
@@ -871,9 +1152,40 @@ public final class VesselSuite implements AutoCloseable {
         PacerStats pacerStats = pacer != null ? pacer.stats() : null;
         boolean pacerBench = pacer != null && pacer.isBenchmarkMode();
         int pacerTargetFps = pacer != null ? pacer.computeTargetFps() : 0;
+        CullBridgeStats cullStats = cull != null ? cull.stats() : null;
+        SectionVisBitset cullVis = cull != null ? cull.sectionVis() : null;
+        AsyncOcclusionCache cullCache = cull != null ? cull.cache() : null;
+        boolean cullEnabled = cull != null && cull.isEnabled();
+        boolean cullShutdown = cull != null && cull.isShutdown();
+        boolean cullWorkerAlive = cull != null && cull.isWorkerAlive();
+        boolean cullHasSnapshot = cullVis != null && cullVis.hasSnapshot();
+        int cullFrameEpoch = cullVis != null ? cullVis.frameEpoch() : 0;
+        int cullWorldEditGen = cullVis != null ? cullVis.worldEditGen() : 0;
+        int cullActiveEntries = cullCache != null ? cullCache.activeEntries() : 0;
+        int cullCacheCapacity = cullCache != null ? cullCache.capacity() : 0;
+        int cullCameraGen = cullCache != null ? cullCache.cameraGeneration() : 0;
+        long cullQueueDrops = cullCache != null ? cullCache.queueDrops() : 0L;
+        long cullErrors = cull != null ? cull.errorCount() : 0L;
+        HudCacheStats hudStats = hudCache != null ? hudCache.stats() : null;
+        HudTarget hudTarget = hudCache != null ? hudCache.target() : null;
+        boolean hudEnabled = hudCache != null && hudCache.isEnabled();
+        boolean hudHasFrame = hudCache != null && hudCache.hasCachedFrame();
+        boolean hudDirty = hudCache != null && hudCache.isDirty();
+        int hudFramesSince = hudCache != null ? hudCache.framesSinceRedraw() : 0;
+        int hudMaxDim = hudCache != null ? hudCache.maxFboDim() : 0;
+        boolean hudTargetValid = hudTarget != null && hudTarget.isValid();
+        int hudTargetW = hudTarget != null ? hudTarget.width() : 0;
+        int hudTargetH = hudTarget != null ? hudTarget.height() : 0;
+        SimIoStats simIoStats = init ? VesselSimIoBridge.stats() : null;
+        int simIoMcCode = init ? VesselSimIoBridge.boundMcCode() : 0;
+        boolean simIoShapeBound = init && VesselSimIoBridge.isShapeBound();
+        boolean simIoWorkerBound = init && VesselSimIoBridge.isIoWorkerBound();
+        int simIoCachedSections = init ? VesselSimIoBridge.chunkTickSkipper().cachedSectionCount() : 0;
+        boolean simIoCodecAttached = init && VesselSimIoBridge.chunkCodecBridge() != null;
+        long simIoErrors = init ? VesselSimIoBridge.errorCount() : 0L;
         String startupJson = timer != null ? timer.formatJson() : null;
 
-        StringBuilder sb = new StringBuilder(1024);
+        StringBuilder sb = new StringBuilder(2048);
         sb.append("{\"initialized\":").append(init)
             .append(",\"mc_version\":").append(ver)
             .append(",\"subsystem_count\":").append(snap.length)
@@ -919,6 +1231,71 @@ public final class VesselSuite implements AutoCloseable {
                 .append(",\"fog_skips\":").append(pacerStats.fogSkips())
                 .append('}');
         }
+        sb.append(",\"cull\":");
+        if (cullStats == null) {
+            sb.append("null");
+        } else {
+            sb.append("{\"enabled\":").append(cullEnabled)
+                .append(",\"shutdown\":").append(cullShutdown)
+                .append(",\"worker_alive\":").append(cullWorkerAlive)
+                .append(",\"has_snapshot\":").append(cullHasSnapshot)
+                .append(",\"frame_epoch\":").append(cullFrameEpoch)
+                .append(",\"world_edit_gen\":").append(cullWorldEditGen)
+                .append(",\"active_entries\":").append(cullActiveEntries)
+                .append(",\"cache_capacity\":").append(cullCacheCapacity)
+                .append(",\"camera_generation\":").append(cullCameraGen)
+                .append(",\"queue_drops\":").append(cullQueueDrops)
+                .append(",\"errors\":").append(cullErrors)
+                .append(",\"fast_queries\":").append(cullStats.fastQueries())
+                .append(",\"section_bitset_culled\":").append(cullStats.sectionBitsetCulled())
+                .append(",\"dda_culled\":").append(cullStats.ddaCulled())
+                .append(",\"dda_visible\":").append(cullStats.ddaVisible())
+                .append(",\"cache_hits\":").append(cullStats.cacheHits())
+                .append(",\"cache_misses\":").append(cullStats.cacheMisses())
+                .append(",\"exempt_passes\":").append(cullStats.exemptPasses())
+                .append(",\"async_jobs_run\":").append(cullStats.asyncJobsRun())
+                .append(",\"rays_cast\":").append(cullStats.raysCast())
+                .append('}');
+        }
+        sb.append(",\"hud_cache\":");
+        if (hudStats == null) {
+            sb.append("null");
+        } else {
+            sb.append("{\"enabled\":").append(hudEnabled)
+                .append(",\"has_cached_frame\":").append(hudHasFrame)
+                .append(",\"dirty\":").append(hudDirty)
+                .append(",\"frames_since_redraw\":").append(hudFramesSince)
+                .append(",\"max_fbo_dim\":").append(hudMaxDim)
+                .append(",\"target_valid\":").append(hudTargetValid)
+                .append(",\"target_width\":").append(hudTargetW)
+                .append(",\"target_height\":").append(hudTargetH)
+                .append(",\"hits\":").append(hudStats.hits())
+                .append(",\"misses\":").append(hudStats.misses())
+                .append(",\"bypasses\":").append(hudStats.bypasses())
+                .append(",\"resizes\":").append(hudStats.resizes())
+                .append(",\"invalidations\":").append(hudStats.invalidations())
+                .append(",\"skipped_hidden\":").append(hudStats.skippedHidden())
+                .append(",\"creates\":").append(hudStats.creates())
+                .append('}');
+        }
+        sb.append(",\"sim_io\":");
+        if (simIoStats == null) {
+            sb.append("null");
+        } else {
+            sb.append("{\"bound_mc_code\":").append(simIoMcCode)
+                .append(",\"shape_bound\":").append(simIoShapeBound)
+                .append(",\"io_worker_bound\":").append(simIoWorkerBound)
+                .append(",\"cached_tick_sections\":").append(simIoCachedSections)
+                .append(",\"codec_bridge_attached\":").append(simIoCodecAttached)
+                .append(",\"cube_collisions\":").append(simIoStats.cubeCollisions())
+                .append(",\"cube_early_outs\":").append(simIoStats.cubeEarlyOuts())
+                .append(",\"poi_lookups\":").append(simIoStats.poiLookups())
+                .append(",\"tick_sections_skipped\":").append(simIoStats.tickSectionsSkipped())
+                .append(",\"chunks_decoded\":").append(simIoStats.chunksDecoded())
+                .append(",\"chunks_encoded\":").append(simIoStats.chunksEncoded())
+                .append(",\"errors\":").append(simIoErrors)
+                .append('}');
+        }
         sb.append(",\"startup\":");
         if (startupJson == null) {
             sb.append("null");
@@ -953,8 +1330,8 @@ public final class VesselSuite implements AutoCloseable {
 
     /**
      * Shuts down this suite and clears its metadata, registered listeners, error counters,
-     * {@link VesselConfigBridge}, {@link VesselPatchHooks}, and {@link VesselAotRuntime} state
-     * for isolated tests.
+     * {@link VesselConfigBridge}, {@link VesselPatchHooks}, {@link VesselAotRuntime},
+     * {@link VesselSimIoBridge}, and {@link VesselRuntime} state for isolated tests.
      */
     public void resetForTest() {
         shutdown(DEFAULT_SHUTDOWN_TIMEOUT_MS);
@@ -963,12 +1340,104 @@ public final class VesselSuite implements AutoCloseable {
             this.lastAppliedSystemProperties = 0;
             this.startupTimer = null;
             this.quadInterner = null;
+            this.hudGl = null;
+            this.cullSyncedToHooks = false;
+            this.lastCullFrameEpoch = 0;
+            this.lastCullWorldEditGen = 0;
+            this.hasCullDim = false;
+            this.lastCullDim = 0;
             this.subsystems.clear();
             this.subsystemSnapshot = EMPTY_SUBSYSTEMS;
         }
         resetErrorsForTest();
         VesselConfigBridge.resetForTest();
         VesselAotRuntime.onShutdown();
+        VesselSimIoBridge.resetForTest();
+        VesselRuntime.onShutdown();
+    }
+
+    private static Throwable recordOrSuppressShutdownError(Throwable primary, Throwable next) {
+        if (primary == null) {
+            return next;
+        }
+        primary.addSuppressed(next);
+        return primary;
+    }
+
+    private static void rethrowUnchecked(Throwable t) {
+        if (t instanceof RuntimeException) {
+            throw (RuntimeException) t;
+        }
+        if (t instanceof Error) {
+            throw (Error) t;
+        }
+        throw new IllegalStateException("Unexpected checked exception during shutdown", t);
+    }
+
+    private void syncCullBitsetIfPublished(VesselCullBridge cull, boolean forceSync) {
+        if (!this.initialized || this.cullBridge != cull || cull.isShutdown()) {
+            return;
+        }
+        SectionVisBitset vis = cull.sectionVis();
+        if (!vis.hasSnapshot()) {
+            if (!this.cullSyncedToHooks) {
+                return;
+            }
+            synchronized (cullSyncLock) {
+                if (!this.initialized || this.cullBridge != cull || cull.isShutdown()) {
+                    return;
+                }
+                if (!vis.hasSnapshot() && this.cullSyncedToHooks) {
+                    this.cullSyncedToHooks = false;
+                    cull.syncToPatchHooks();
+                }
+            }
+            return;
+        }
+        int epoch = vis.frameEpoch();
+        int editGen = vis.worldEditGen();
+        boolean unversioned = (epoch == 0 && editGen == 0);
+        if (!forceSync
+            && !unversioned
+            && this.cullSyncedToHooks
+            && this.lastCullFrameEpoch == epoch
+            && this.lastCullWorldEditGen == editGen
+            && VesselPatchHooks.hasVisibleSectionGrid()) {
+            return;
+        }
+        synchronized (cullSyncLock) {
+            if (!this.initialized || this.cullBridge != cull || cull.isShutdown()) {
+                return;
+            }
+            if (!vis.hasSnapshot()) {
+                if (this.cullSyncedToHooks) {
+                    this.cullSyncedToHooks = false;
+                    cull.syncToPatchHooks();
+                }
+                return;
+            }
+            int curEpoch = vis.frameEpoch();
+            int curEditGen = vis.worldEditGen();
+            if (cull.syncToPatchHooks()) {
+                this.lastCullFrameEpoch = curEpoch;
+                this.lastCullWorldEditGen = curEditGen;
+                this.cullSyncedToHooks = true;
+            } else {
+                this.cullSyncedToHooks = false;
+            }
+        }
+    }
+
+    private static long remainingTimeoutMs(long startNs, long totalTimeoutMs) {
+        if (totalTimeoutMs <= 0L) {
+            return 0L;
+        }
+        long elapsedNs = System.nanoTime() - startNs;
+        if (elapsedNs <= 0L) {
+            return totalTimeoutMs;
+        }
+        long elapsedMs = elapsedNs / 1_000_000L;
+        return elapsedMs >= totalTimeoutMs ? 0L : totalTimeoutMs - elapsedMs;
     }
 
     private void rebuildSnapshotLocked() {
