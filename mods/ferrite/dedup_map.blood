@@ -1,6 +1,6 @@
 namespace ferrite
 
-// Clean-room Blood port of FerriteCore's `Deduplicator` and
+// Unofficial MIT port of FerriteCore's `Deduplicator` and
 // `ModelResourceLocationMixin` (`1.21.1`, `v7.0.3`):
 // - `StringInterner`: contiguous UTF-8 byte arena with open-addressing `u32`
 //   buckets storing each unique string exactly once (zero-alloc on cache hits).

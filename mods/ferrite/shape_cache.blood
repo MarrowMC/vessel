@@ -1,6 +1,6 @@
 namespace ferrite
 
-// Clean-room Blood port of FerriteCore's `BlockStateCacheImpl` and `hash/`
+// Unofficial MIT port of FerriteCore's `BlockStateCacheImpl` and `hash/`
 // package (`1.21.1`, `v7.0.3`):
 // - `ShapeCache`: deduplicates `content.BlockShapeBox` arrays (packed canonically
 //   via `pack_u48`) and floating-point `mesh.VoxelShape` definitions, mirroring

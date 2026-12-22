@@ -1,6 +1,6 @@
 namespace ferrite
 
-// Clean-room Blood port of FerriteCore's `fastmap` package (`1.21.1`, `v7.0.3`):
+// Unofficial MIT port of FerriteCore's `fastmap` package (`1.21.1`, `v7.0.3`):
 // `FastMap`, `FastMapKey`, `BinaryFastMapKey`, `CompactFastMapKey`,
 // `PropertyIndexer`, `FastMapStateHolder`, `FastmapNeighborTable`,
 // `CrashNeighborTable`, and `StateHolderImpl`.
