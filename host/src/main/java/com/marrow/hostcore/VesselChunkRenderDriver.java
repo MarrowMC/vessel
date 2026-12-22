@@ -3028,6 +3028,10 @@ public final class VesselChunkRenderDriver {
         // loc 4: u8x2 integer (material_bits, facing) (offset 18).
         targetGl.enableVertexAttribArray(4);
         targetGl.vertexAttribIPointer(4, 2, GL_UNSIGNED_BYTE, VERTEX_BYTES, 18L);
+        // loc 5: u16 mc_Entity from TerrainVertex20.pos_pad (offset 6, default 0 -> 0.0), float-converted.
+        targetGl.enableVertexAttribArray(ShaderGbufferBridge.ATTR_LOC_MC_ENTITY);
+        targetGl.vertexAttribPointer(
+                ShaderGbufferBridge.ATTR_LOC_MC_ENTITY, 1, GL_UNSIGNED_SHORT, false, VERTEX_BYTES, 6L);
     }
 
     private void uploadBufferData(TerrainGl targetGl, long offsetBytes, ByteBuffer src) {
