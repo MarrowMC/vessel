@@ -3301,8 +3301,13 @@ public final class VesselMmdl2Exporter {
                 return out;
             }
 
+            // Normalize each active group by its max weight before multiplying so large products
+            // cannot overflow or saturate to U16_MAX, then quantize once at the end. Keep exact
+            // integer products while the max product fits in [1, U16_MAX] to avoid rounding drift.
             List<WeightedCombo> combos = new ArrayList<WeightedCombo>();
-            combos.add(new WeightedCombo(1L, 0, Collections.<QuadEntry>emptyList()));
+            combos.add(new WeightedCombo(1, 1.0, 0, Collections.<QuadEntry>emptyList()));
+            boolean exactFitsU16 = true;
+            int exactMaxProduct = 1;
             boolean capped = false;
             for (int gi = 0; gi < groups.size(); gi++) {
                 List<VariantSpec> group = groups.get(gi);
@@ -3312,13 +3317,29 @@ public final class VesselMmdl2Exporter {
                     capped = true;
                     group = topWeightedAlternatives(group, maxKeep);
                 }
+                int groupMaxW = 1;
+                for (int ai = 0; ai < group.size(); ai++) {
+                    int altW = Math.max(1, group.get(ai).weight());
+                    if (altW > groupMaxW) {
+                        groupMaxW = altW;
+                    }
+                }
+                if (exactFitsU16) {
+                    if (exactMaxProduct > U16_MAX / groupMaxW) {
+                        exactFitsU16 = false;
+                    } else {
+                        exactMaxProduct *= groupMaxW;
+                    }
+                }
                 List<WeightedCombo> next = new ArrayList<WeightedCombo>(combos.size() * group.size());
                 for (int ci = 0; ci < combos.size(); ci++) {
                     WeightedCombo base = combos.get(ci);
                     for (int ai = 0; ai < group.size(); ai++) {
                         VariantSpec alt = group.get(ai);
                         int altW = Math.max(1, alt.weight());
-                        long combinedW = saturatingMulPositive(base.weight, altW);
+                        int combinedExact = exactFitsU16 ? (base.exactWeight * altW) : 0;
+                        double normAlt = altW == groupMaxW ? 1.0 : ((double) altW / (double) groupMaxW);
+                        double combinedNorm = base.normWeight * normAlt;
                         List<QuadEntry> altQuads = alt.quads();
                         List<QuadEntry> merged = new ArrayList<QuadEntry>(
                             Math.min(U16_MAX, base.quads.size() + altQuads.size()));
@@ -3331,7 +3352,8 @@ public final class VesselMmdl2Exporter {
                         for (int qi = 0; qi < take; qi++) {
                             merged.add(altQuads.get(qi));
                         }
-                        next.add(new WeightedCombo(combinedW, base.cullMask | alt.cullFaceMask(), merged));
+                        next.add(new WeightedCombo(
+                            combinedExact, combinedNorm, base.cullMask | alt.cullFaceMask(), merged));
                     }
                 }
                 combos = next;
@@ -3346,18 +3368,21 @@ public final class VesselMmdl2Exporter {
                     );
                 }
             }
-            long maxW = 1L;
-            for (int i = 0; i < combos.size(); i++) {
-                if (combos.get(i).weight > maxW) {
-                    maxW = combos.get(i).weight;
+            double maxNorm = 0.0;
+            if (!exactFitsU16) {
+                for (int i = 0; i < combos.size(); i++) {
+                    double nw = combos.get(i).normWeight;
+                    if (Double.isFinite(nw) && nw > maxNorm) {
+                        maxNorm = nw;
+                    }
                 }
             }
             List<VariantSpec> out = new ArrayList<VariantSpec>(combos.size());
             for (int i = 0; i < combos.size(); i++) {
                 WeightedCombo c = combos.get(i);
-                int w = maxW <= U16_MAX
-                    ? clampWeight(c.weight)
-                    : clampWeight(Math.round(((double) c.weight / (double) maxW) * U16_MAX));
+                int w = exactFitsU16
+                    ? clampWeight(c.exactWeight)
+                    : quantizeNormalizedWeight(c.normWeight, maxNorm);
                 out.add(VariantSpec.of(w, c.cullMask, c.quads));
             }
             if (out.size() > 1) {
@@ -3559,8 +3584,8 @@ public final class VesselMmdl2Exporter {
                 px[i] = ((Number) rx).floatValue();
                 py[i] = ((Number) ry).floatValue();
                 pz[i] = ((Number) rz).floatValue();
-                // Matches net.minecraft.client.model.geom.builders.UVPair.unpackU / unpackV.
-                pu[i] = Float.intBitsToFloat((int) (uvBits >> 32));
+                // Verified against 26.1.2 net.minecraft.client.model.geom.builders.UVPair: unpackU (>>> 32), unpackV (low 32-bit word).
+                pu[i] = Float.intBitsToFloat((int) (uvBits >>> 32));
                 pv[i] = Float.intBitsToFloat((int) uvBits);
             }
             int tintIndex = -1;
@@ -3852,12 +3877,14 @@ public final class VesselMmdl2Exporter {
         }
 
         private static final class WeightedCombo {
-            final long weight;
+            final int exactWeight;
+            final double normWeight;
             final int cullMask;
             final List<QuadEntry> quads;
 
-            WeightedCombo(long weight, int cullMask, List<QuadEntry> quads) {
-                this.weight = weight;
+            WeightedCombo(int exactWeight, double normWeight, int cullMask, List<QuadEntry> quads) {
+                this.exactWeight = exactWeight;
+                this.normWeight = normWeight;
                 this.cullMask = cullMask;
                 this.quads = quads;
             }
@@ -3885,17 +3912,21 @@ public final class VesselMmdl2Exporter {
             return out;
         }
 
-        private static long saturatingMulPositive(long a, long b) {
-            if (a <= 1L) {
-                return Math.max(1L, b);
+        // Quantizes a normalized combination weight relative to maxWeight into [1, U16_MAX].
+        // Package-private for unit tests; zero, negative, and non-finite inputs clamp to 1.
+        static int quantizeNormalizedWeight(double weight, double maxWeight) {
+            if (!(maxWeight > 0.0) || !Double.isFinite(maxWeight)
+                || !(weight > 0.0) || !Double.isFinite(weight)) {
+                return 1;
             }
-            if (b <= 1L) {
-                return a;
+            if (weight >= maxWeight) {
+                return U16_MAX;
             }
-            if (a > Long.MAX_VALUE / b) {
-                return Long.MAX_VALUE;
+            double ratio = weight / maxWeight;
+            if (!(ratio > 0.0) || !Double.isFinite(ratio)) {
+                return 1;
             }
-            return a * b;
+            return clampWeight(Math.round(ratio * U16_MAX_D));
         }
 
         private static List<String> computeMissingModernBindings(ModernHandles m, boolean is26) {

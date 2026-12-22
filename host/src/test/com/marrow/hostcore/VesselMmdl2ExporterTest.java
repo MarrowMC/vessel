@@ -61,6 +61,7 @@ public final class VesselMmdl2ExporterTest {
         testReflectiveModern2612IdentityOverrideAndFailClosed();
         testReflectiveModern2612RecordPipelineAndMissingBindingsWarn();
         testNestedWeightedMultiPartExpansionAndCap();
+        testNestedWeightedMultiPartWeightNormalization();
         testReflectiveModernErrorReporting();
         testReflectiveLegacy1710();
         testStaticHygiene();
@@ -1594,6 +1595,206 @@ public final class VesselMmdl2ExporterTest {
         check(e1.variantCount() <= ReflectiveModelExportSource.MAX_MULTIPART_WEIGHTED_COMBINATIONS,
             "capped multipart stays <= MAX_MULTIPART_WEIGHTED_COMBINATIONS");
         checkEq(1, src.cappedMultipartStates(), "cappedMultipartStates == 1");
+    }
+
+    private static void testNestedWeightedMultiPartWeightNormalization() throws IOException {
+        SymbolTable st = buildModernSymbolTable(SymbolTable.MC_1_21_1);
+        SynShaper shaper = new SynShaper();
+        SynSprite spr = new SynSprite(false);
+        Predicate<SynState> always = x -> true;
+
+        // 0: 5 binary groups weighted 30,000 : 60,000 (32 combinations).
+        // Unnormalized 30,000^5 and 60,000^5 both exceed Long.MAX_VALUE; normalization must
+        // preserve the 32:1 ratio (65535 vs 2048) instead of saturating every combo to 65535.
+        SynState sOverflow32 = new SynState(
+            "mp_overflow_32", false, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+        List<Object> groups5 = new ArrayList<Object>(5);
+        for (int g = 0; g < 5; g++) {
+            float uLo = g * 0.16f;
+            float uHi = uLo + 0.08f;
+            SynSimpleModel lo = new SynSimpleModel().put(SynDir.D0, Collections.singletonList(
+                new SynQuad(packCubeFaceInts(0, uLo, 0f, uLo + 0.06f, 0.2f), -1, true, spr)));
+            SynSimpleModel hi = new SynSimpleModel().put(SynDir.D0, Collections.singletonList(
+                new SynQuad(packCubeFaceInts(0, uHi, 0f, uHi + 0.06f, 0.2f), -1, true, spr)));
+            groups5.add(new SynPair(always, new SynWeightedModel(Arrays.asList(
+                new SynWrapper(lo, 30000), new SynWrapper(hi, 60000)))));
+        }
+        shaper.put(sOverflow32, new SynMultiPartModel(groups5));
+
+        // 1: Small [1, 2] x [1, 3] groups stay exact integers [1, 3, 2, 6].
+        SynSimpleModel m0 = new SynSimpleModel().put(SynDir.D2, Collections.singletonList(
+            new SynQuad(packCubeFaceInts(2, 0.0f, 0f, 0.1f, 0.2f), -1, true, spr)));
+        SynSimpleModel m1 = new SynSimpleModel().put(SynDir.D2, Collections.singletonList(
+            new SynQuad(packCubeFaceInts(2, 0.2f, 0f, 0.3f, 0.2f), -1, true, spr)));
+        SynSimpleModel m2 = new SynSimpleModel().put(SynDir.D3, Collections.singletonList(
+            new SynQuad(packCubeFaceInts(3, 0.4f, 0f, 0.5f, 0.2f), -1, true, spr)));
+        SynSimpleModel m3 = new SynSimpleModel().put(SynDir.D3, Collections.singletonList(
+            new SynQuad(packCubeFaceInts(3, 0.6f, 0f, 0.7f, 0.2f), -1, true, spr)));
+        SynState sSmall = new SynState(
+            "mp_small_exact", false, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+        shaper.put(sSmall, new SynMultiPartModel(Arrays.<Object>asList(
+            new SynPair(always, new SynWeightedModel(Arrays.asList(new SynWrapper(m0, 1), new SynWrapper(m1, 2)))),
+            new SynPair(always, new SynWeightedModel(Arrays.asList(new SynWrapper(m2, 1), new SynWrapper(m3, 3))))
+        )));
+
+        // 2: Exact u16 boundary [1, 255] x [1, 257] (255 * 257 == 65535) stays exact.
+        SynState sBoundary = new SynState(
+            "mp_u16_boundary", false, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+        shaper.put(sBoundary, new SynMultiPartModel(Arrays.<Object>asList(
+            new SynPair(always, new SynWeightedModel(Arrays.asList(new SynWrapper(m0, 1), new SynWrapper(m1, 255)))),
+            new SynPair(always, new SynWeightedModel(Arrays.asList(new SynWrapper(m2, 1), new SynWrapper(m3, 257))))
+        )));
+
+        // 3: Just over u16 boundary [1, 256] x [1, 256] (65536 > 65535) scales cleanly.
+        SynState sOver = new SynState(
+            "mp_u16_over", false, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+        shaper.put(sOver, new SynMultiPartModel(Arrays.<Object>asList(
+            new SynPair(always, new SynWeightedModel(Arrays.asList(new SynWrapper(m0, 1), new SynWrapper(m1, 256)))),
+            new SynPair(always, new SynWeightedModel(Arrays.asList(new SynWrapper(m2, 1), new SynWrapper(m3, 256))))
+        )));
+
+        // 4: Extreme ratio [1, 65535] x [1, 65535] clamps tiny positive combo to 1.
+        SynState sExtreme = new SynState(
+            "mp_extreme", false, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+        shaper.put(sExtreme, new SynMultiPartModel(Arrays.<Object>asList(
+            new SynPair(always, new SynWeightedModel(Arrays.asList(new SynWrapper(m0, 1), new SynWrapper(m1, 65535)))),
+            new SynPair(always, new SynWeightedModel(Arrays.asList(new SynWrapper(m2, 1), new SynWrapper(m3, 65535))))
+        )));
+
+        // 5: Non-power-of-two overflow: 5 binary groups weighted 20,000 : 60,000 (243:1).
+        SynState sThreeToOne = new SynState(
+            "mp_overflow_243", false, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+        List<Object> groups3to1 = new ArrayList<Object>(5);
+        for (int g = 0; g < 5; g++) {
+            groups3to1.add(new SynPair(always, new SynWeightedModel(Arrays.asList(
+                new SynWrapper(m0, 20000), new SynWrapper(m1, 60000)))));
+        }
+        shaper.put(sThreeToOne, new SynMultiPartModel(groups3to1));
+
+        // 6: Equal huge weights: 5 binary groups weighted 60,000 : 60,000 stay equal.
+        SynState sEqual = new SynState(
+            "mp_equal_huge", false, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+        List<Object> groupsEq = new ArrayList<Object>(5);
+        for (int g = 0; g < 5; g++) {
+            groupsEq.add(new SynPair(always, new SynWeightedModel(Arrays.asList(
+                new SynWrapper(m0, 60000), new SynWrapper(m1, 60000)))));
+        }
+        shaper.put(sEqual, new SynMultiPartModel(groupsEq));
+
+        // 7: 8 binary groups weighted 30,000 : 60,000 (256 combos == cap, 256:1 ratio).
+        SynState sFullCap = new SynState(
+            "mp_overflow_256", false, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+        List<Object> groups8 = new ArrayList<Object>(8);
+        for (int g = 0; g < 8; g++) {
+            groups8.add(new SynPair(always, new SynWeightedModel(Arrays.asList(
+                new SynWrapper(m0, 30000), new SynWrapper(m1, 60000)))));
+        }
+        shaper.put(sFullCap, new SynMultiPartModel(groups8));
+
+        HostDiagRing diag = new HostDiagRing(64, 0L);
+        List<SynState> states = Arrays.asList(
+            sOverflow32, sSmall, sBoundary, sOver, sExtreme, sThreeToOne, sEqual, sFullCap);
+        ReflectiveModelExportSource src = ReflectiveModelExportSource.forModern(
+            st, VesselMmdl2ExporterTest.class.getClassLoader(), MethodHandles.publicLookup(),
+            shaper, states, Collections.emptyList(), null, null, diag);
+        Mmdl2Image img = VesselMmdl2Exporter.decode(VesselMmdl2Exporter.export(src).bytes());
+        checkEq(0, src.cappedMultipartStates(), "none of the normalization test states exceed the 256 cap");
+
+        // Verify 5x [30,000, 60,000]: exact rounded weights per low-branch count and 32:1 ratio.
+        StateEntry e0 = img.state(0);
+        checkEq(VesselMmdl2Exporter.STATE_FLAG_RANDOM_VARIANT, e0.flags(), "5x 30k:60k uses RANDOM_VARIANT");
+        checkEq(32, e0.variantCount(), "5x 30k:60k produces 32 combinations");
+        int[] expectedByLoCount = { 65535, 32768, 16384, 8192, 4096, 2048 };
+        int minW = Integer.MAX_VALUE;
+        int maxW = Integer.MIN_VALUE;
+        for (int i = 0; i < 32; i++) {
+            VariantEntry v = img.variant((int) e0.firstVariant() + i);
+            int loCount = 5 - Integer.bitCount(i);
+            int w = v.weight();
+            checkEq(expectedByLoCount[loCount], w, "5x 30k:60k combo " + i + " weight");
+            checkEq(5, v.quadCount(), "5x 30k:60k combo " + i + " quadCount");
+            if (w < minW) {
+                minW = w;
+            }
+            if (w > maxW) {
+                maxW = w;
+            }
+        }
+        checkEq(2048, minW, "5x 30k:60k min weight is 2048");
+        checkEq(65535, maxW, "5x 30k:60k max weight is 65535");
+        check(Math.abs(((double) maxW / (double) minW) - 32.0) < 0.01, "5x 30k:60k preserves 32:1 ratio");
+
+        // Verify small [1, 2] x [1, 3].
+        StateEntry e1 = img.state(1);
+        checkEq(4, e1.variantCount(), "[1,2]x[1,3] produces 4 combinations");
+        int[] expSmall = { 1, 3, 2, 6 };
+        for (int i = 0; i < 4; i++) {
+            checkEq(expSmall[i], img.variant((int) e1.firstVariant() + i).weight(),
+                "[1,2]x[1,3] exact weight " + i);
+        }
+
+        // Verify exact u16 boundary [1, 255] x [1, 257].
+        StateEntry e2 = img.state(2);
+        int[] expBoundary = { 1, 257, 255, 65535 };
+        for (int i = 0; i < 4; i++) {
+            checkEq(expBoundary[i], img.variant((int) e2.firstVariant() + i).weight(),
+                "[1,255]x[1,257] exact boundary weight " + i);
+        }
+
+        // Verify just over u16 boundary [1, 256] x [1, 256].
+        StateEntry e3 = img.state(3);
+        int[] expOver = { 1, 256, 256, 65535 };
+        for (int i = 0; i < 4; i++) {
+            checkEq(expOver[i], img.variant((int) e3.firstVariant() + i).weight(),
+                "[1,256]x[1,256] scaled weight " + i);
+        }
+
+        // Verify extreme ratio [1, 65535] x [1, 65535] clamps tiny positive combos to 1.
+        StateEntry e4 = img.state(4);
+        int[] expExtreme = { 1, 1, 1, 65535 };
+        for (int i = 0; i < 4; i++) {
+            checkEq(expExtreme[i], img.variant((int) e4.firstVariant() + i).weight(),
+                "[1,65535]x[1,65535] clamped weight " + i);
+        }
+
+        // Verify 5x [20,000, 60,000] (243:1).
+        StateEntry e5 = img.state(5);
+        checkEq(32, e5.variantCount(), "5x 20k:60k produces 32 combinations");
+        checkEq(270, img.variant((int) e5.firstVariant()).weight(), "5x 20k:60k min weight is 270");
+        checkEq(65535, img.variant((int) e5.firstVariant() + 31).weight(), "5x 20k:60k max weight is 65535");
+
+        // Verify 5x [60,000, 60,000] stay equal.
+        StateEntry e6 = img.state(6);
+        for (int i = 0; i < 32; i++) {
+            checkEq(65535, img.variant((int) e6.firstVariant() + i).weight(),
+                "5x 60k:60k combo " + i + " stays 65535");
+        }
+
+        // Verify 8x [30,000, 60,000] (256 combinations, 256:1 ratio).
+        StateEntry e7 = img.state(7);
+        checkEq(256, e7.variantCount(), "8x 30k:60k produces 256 combinations");
+        checkEq(256, img.variant((int) e7.firstVariant()).weight(), "8x 30k:60k min weight is 256");
+        checkEq(65535, img.variant((int) e7.firstVariant() + 255).weight(), "8x 30k:60k max weight is 65535");
+
+        // Verify direct zero / negative / non-finite guards on quantizeNormalizedWeight.
+        checkEq(1, ReflectiveModelExportSource.quantizeNormalizedWeight(0.0, 1.0), "quantize 0.0 -> 1");
+        checkEq(1, ReflectiveModelExportSource.quantizeNormalizedWeight(-0.0, 1.0), "quantize -0.0 -> 1");
+        checkEq(1, ReflectiveModelExportSource.quantizeNormalizedWeight(-1.0, 1.0), "quantize negative -> 1");
+        checkEq(1, ReflectiveModelExportSource.quantizeNormalizedWeight(Double.NaN, 1.0), "quantize NaN -> 1");
+        checkEq(1, ReflectiveModelExportSource.quantizeNormalizedWeight(Double.POSITIVE_INFINITY, 1.0),
+            "quantize +Inf -> 1");
+        checkEq(1, ReflectiveModelExportSource.quantizeNormalizedWeight(Double.NEGATIVE_INFINITY, 1.0),
+            "quantize -Inf -> 1");
+        checkEq(1, ReflectiveModelExportSource.quantizeNormalizedWeight(1.0, 0.0), "quantize max 0.0 -> 1");
+        checkEq(1, ReflectiveModelExportSource.quantizeNormalizedWeight(1.0, Double.NaN), "quantize max NaN -> 1");
+        checkEq(1, ReflectiveModelExportSource.quantizeNormalizedWeight(1.0, Double.POSITIVE_INFINITY),
+            "quantize max +Inf -> 1");
+        checkEq(1, ReflectiveModelExportSource.quantizeNormalizedWeight(Double.MIN_VALUE, 1.0),
+            "quantize subnormal -> 1");
+        checkEq(65535, ReflectiveModelExportSource.quantizeNormalizedWeight(1.0, 1.0), "quantize 1.0/1.0 -> 65535");
+        checkEq(32768, ReflectiveModelExportSource.quantizeNormalizedWeight(0.5, 1.0), "quantize 0.5/1.0 -> 32768");
+        checkEq(65535, ReflectiveModelExportSource.quantizeNormalizedWeight(Double.MAX_VALUE, Double.MIN_VALUE),
+            "quantize weight >= maxWeight without overflow -> 65535");
     }
 
     private static void testReflectiveModernErrorReporting() throws IOException {
