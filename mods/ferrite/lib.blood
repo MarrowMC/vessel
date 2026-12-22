@@ -953,8 +953,9 @@ priv fn ferrite_entry_matches_target(raw: [u8], e: patch.PatchEntry, t: patch.Pa
 /// Verifies that an encoded `MCPT1` table `raw` is valid and contains a superset of
 /// all `8` baseline Ferrite targets from `patch.vessel_aot_patch_set()` (`2`
 /// `SharedStateMatrix` plus `6` `StartupDeduplicator`), including exact descriptors,
-/// version ranges, helper bindings, and flags (such as the gated `0x003D` `26.1.2`
-/// `StateHolder.initializeNeighbors` entry).
+/// version ranges, helper bindings, and flags (such as the `26.1.2`
+/// `StateHolder.initializeNeighbors` entry, ungated from `0x003D` to `0x0031` in
+/// `c9e8044`).
 ///
 /// Accepts Ferrite-only (`8`), full Vessel (`15`), and extended (`>= 15`) tables
 /// while rejecting malformed buffers, missing baseline targets, or altered metadata.

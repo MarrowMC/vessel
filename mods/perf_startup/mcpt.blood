@@ -366,7 +366,8 @@ priv fn mcpt_entry_matches_target(raw: [u8], e: patch.PatchEntry, t: patch.Patch
 
 /// Verifies that an encoded `MCPT1` table `raw` is valid, holds at least `15` entries,
 /// and preserves all `15` baseline targets in `VESSEL_MCPT1_ALL_MASK` verbatim
-/// (including the gated `0x003D` `26.1.2` `StateHolder.initializeNeighbors` bit `1`).
+/// (including the `26.1.2` `StateHolder.initializeNeighbors` bit `1`, ungated from
+/// `0x003D` to `0x0031` in `c9e8044`).
 ///
 /// Additional entries beyond the `15` baseline targets are allowed so future Vessel
 /// patch sets can grow additively without breaking compatibility checks.
