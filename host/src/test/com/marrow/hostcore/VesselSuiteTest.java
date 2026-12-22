@@ -123,6 +123,7 @@ public final class VesselSuiteTest {
             testDirectDisablePublishesSettingsBeforeGeneration();
             testAllEngineSettersClearedWithoutClosingCallerBridges();
             testAttachAllIfReadyRejectsClosingAndRestartedSuite();
+            testSectionCompileDelegateSlotIsolationAndLifecycle();
             testConstructorAndArgumentValidation();
         } finally {
             MarrowBridge.errorSink = savedSink;
@@ -5230,9 +5231,11 @@ public final class VesselSuiteTest {
             };
             Object preReceiver = new Object();
             suite.setHotLoopGateDelegate(preDelegate);
+            suite.setSectionCompileDelegate(preDelegate);
             suite.setLevelLightEngineBridge(lightBridge, preReceiver);
             suite.setServerTickBridge(tickBridge);
             check(suite.hotLoopGateDelegate() == preDelegate, "hotLoopGateDelegate stored pre-init");
+            check(suite.sectionCompileDelegate() == preDelegate, "sectionCompileDelegate stored pre-init");
             check(suite.levelLightEngineBridge() == lightBridge, "levelLightEngineBridge stored pre-init");
             check(suite.levelLightEngineReceiver() == preReceiver, "levelLightEngineReceiver stored pre-init");
             check(suite.serverTickBridge() == tickBridge, "serverTickBridge stored pre-init");
@@ -5259,6 +5262,7 @@ public final class VesselSuiteTest {
             check(VesselRuntime.hotLoopGate == null, "published STATE_STARTING rollback cleared VesselRuntime.hotLoopGate");
             check(suite.hotLoopGateAdapter() == null, "hotLoopGateAdapter null after published rollback");
             check(suite.hotLoopGateDelegate() == null, "hotLoopGateDelegate cleared after published rollback");
+            check(suite.sectionCompileDelegate() == null, "sectionCompileDelegate cleared after published rollback");
             check(suite.levelLightEngineBridge() == null, "levelLightEngineBridge cleared after published rollback");
             check(suite.levelLightEngineReceiver() == null, "levelLightEngineReceiver cleared after published rollback");
             check(suite.serverTickBridge() == null, "serverTickBridge cleared after published rollback");
@@ -5266,6 +5270,7 @@ public final class VesselSuiteTest {
 
             // Normal initialize -> shutdown lifecycle and stale adapter ref fail-open.
             suite.setHotLoopGateDelegate(preDelegate);
+            suite.setSectionCompileDelegate(preDelegate);
             suite.setLevelLightEngineBridge(lightBridge, preReceiver);
             suite.setServerTickBridge(tickBridge);
             suite.setTerrainGl(stubGl);
@@ -5278,6 +5283,7 @@ public final class VesselSuiteTest {
             check(suite.hotLoopGateAdapter() == null, "hotLoopGateAdapter null after shutdown");
             check(VesselRuntime.hotLoopGate == null, "VesselRuntime.hotLoopGate null after shutdown");
             check(suite.hotLoopGateDelegate() == null, "hotLoopGateDelegate null after shutdown");
+            check(suite.sectionCompileDelegate() == null, "sectionCompileDelegate null after shutdown");
             check(suite.levelLightEngineBridge() == null, "levelLightEngineBridge null after shutdown");
             check(suite.levelLightEngineReceiver() == null, "levelLightEngineReceiver null after shutdown");
             check(suite.serverTickBridge() == null, "serverTickBridge null after shutdown");
@@ -7522,6 +7528,7 @@ public final class VesselSuiteTest {
         final Object lightReceiver = new Object();
         final ServerTickKeyReader tickReader = new ServerTickKeyReader() {};
         final VesselRuntime.HotLoopGateAdapter gateDelegate = new VesselRuntime.HotLoopGateAdapter() {};
+        final VesselRuntime.HotLoopGateAdapter sectionDelegate = new VesselRuntime.HotLoopGateAdapter() {};
         final VesselPatchHooks.QuadInterner quadInterner = new VesselPatchHooks.QuadInterner() {
             @Override
             public int[] intern(int[] vertices) {
@@ -7541,6 +7548,7 @@ public final class VesselSuiteTest {
             suite.setServerTickBridge(tickBridge);
             suite.setServerTickKeyReader(tickReader);
             suite.setHotLoopGateDelegate(gateDelegate);
+            suite.setSectionCompileDelegate(sectionDelegate);
             suite.setQuadInterner(quadInterner);
 
             check(suite.hudGl() == hudGl, "hudGl attached");
@@ -7555,6 +7563,7 @@ public final class VesselSuiteTest {
             check(suite.serverTickBridge() == tickBridge, "serverTickBridge attached");
             check(suite.serverTickKeyReader() == tickReader, "serverTickKeyReader attached");
             check(suite.hotLoopGateDelegate() == gateDelegate, "hotLoopGateDelegate attached");
+            check(suite.sectionCompileDelegate() == sectionDelegate, "sectionCompileDelegate attached");
             check(suite.quadInterner() == quadInterner, "quadInterner attached");
 
             check(suite.shutdown(TIMEOUT_MS), "shutdown clears all engine setters");
@@ -7576,6 +7585,7 @@ public final class VesselSuiteTest {
             suite.setServerTickBridge(tickBridge);
             suite.setServerTickKeyReader(tickReader);
             suite.setHotLoopGateDelegate(gateDelegate);
+            suite.setSectionCompileDelegate(sectionDelegate);
             suite.setQuadInterner(quadInterner);
 
             suite.resetForTest();
@@ -8084,6 +8094,560 @@ public final class VesselSuiteTest {
         }
     }
 
+    private static void testSectionCompileDelegateSlotIsolationAndLifecycle() throws Exception {
+        resetGlobals();
+
+        // 1. Precondition check on uncreated chunkRenderDriver: sectionCompileDelegate is not
+        //    invoked and vetoSectionCompile does not lazily allocate the driver.
+        {
+            final VesselSuite suite = newTestSuite(1, "scd-nodrv");
+            final AtomicInteger vetoCalls = new AtomicInteger();
+            final VesselRuntime.HotLoopGateAdapter scDelegate = new VesselRuntime.HotLoopGateAdapter() {
+                @Override
+                public boolean vetoSectionCompile(Object task) {
+                    vetoCalls.incrementAndGet();
+                    return true;
+                }
+            };
+            try {
+                check(suite.initialize(HostAbi.MC_1_21_1, false), "scd-nodrv init");
+                check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_BALANCED),
+                    "scd-nodrv balanced profile");
+                check(suite.applyConfig(VesselConfigBridge.KEY_MDI_TERRAIN, "true"), "scd-nodrv mdi=true");
+                suite.setTerrainGl(new StubTerrainGl());
+                suite.setSectionCompileDelegate(scDelegate);
+                check(!VesselRuntime.vetoSectionCompile(new Object()),
+                    "scd-nodrv vetoSectionCompile returns false before driver allocation");
+                checkEq(Integer.valueOf(0), Integer.valueOf(vetoCalls.get()),
+                    "scd-nodrv skips sectionCompileDelegate before driver allocation");
+                Map<String, Object> json = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+                check(json.get("chunk_render_driver") == null,
+                    "scd-nodrv vetoSectionCompile does not lazily allocate chunkRenderDriver");
+            } finally {
+                suite.resetForTest();
+            }
+        }
+
+        // 2. Coexistence with ServerTickBridge fallback, LevelLightEngineBridge, and
+        //    hotLoopGateDelegate: strict routing, priority, fail-open, VME propagation, and fallback.
+        {
+            final VesselSuite suite = newTestSuite(1, "scd-coexist");
+            final LevelLightEngineBridge lightBridge = bindSyntheticLightBridge();
+            ServerTickBridge boundBridge = null;
+            try {
+                check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"), "scd enable server_accel");
+                check(suite.initialize(HostAbi.MC_1_21_1, false), "scd coexist init");
+                check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_BALANCED),
+                    "scd balanced profile");
+                check(suite.applyConfig(VesselConfigBridge.KEY_MDI_TERRAIN, "true"), "scd mdi=true");
+                check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"), "scd server_accel=true");
+
+                final StubTerrainGl stubGl = new StubTerrainGl();
+                suite.setTerrainGl(stubGl);
+                final VesselChunkRenderDriver driver = suite.chunkRenderDriver();
+                check(driver != null, "scd driver created");
+                driver.setEnabled(true);
+
+                final VesselServerAccel accel = suite.serverAccel();
+                check(accel != null, "scd serverAccel present");
+                boundBridge = bindSyntheticServerTickBridge(accel);
+                check(boundBridge.isAllBound(), "scd bound ServerTickBridge");
+
+                final VesselServerAccelTest.FakeLevel lvl = new VesselServerAccelTest.FakeLevel();
+                final VesselServerAccelTest.FakeBlockPos pos = new VesselServerAccelTest.FakeBlockPos(3, 65, -2);
+                final VesselServerAccelTest.FakeBlockState st = new VesselServerAccelTest.FakeBlockState();
+                final PatchedFakeHopper hopper = new PatchedFakeHopper();
+                final VesselServerAccelTest.FakeRecipeType rType = new VesselServerAccelTest.FakeRecipeType();
+                final VesselServerAccelTest.FakeRecipeInput rInput = new VesselServerAccelTest.FakeRecipeInput();
+                final PatchedFakeRecipeManager mgr = new PatchedFakeRecipeManager();
+                final PatchedFakeGoalSelector goal = new PatchedFakeGoalSelector();
+                final PatchedFakeEntitySectionManager pesm = new PatchedFakeEntitySectionManager();
+
+                final long[] recipeKey = new long[] {101L, 202L};
+                final long recipeHash = RecipeLookupCache.hashIngredients(recipeKey, 0, recipeKey.length);
+                final AtomicBoolean allowRecipeReader = new AtomicBoolean(false);
+                final ServerTickKeyReader tickReader = new ServerTickKeyReader() {
+                    @Override
+                    public boolean readHopperTick(Object l, Object p, Object b, Object h, HopperTickKey out) {
+                        out.dim = 0;
+                        out.x = 3;
+                        out.y = 65;
+                        out.z = -2;
+                        out.sourceRev = 11L;
+                        out.destRev = 22L;
+                        out.setEntityEpoch(42L);
+                        out.blockState = 7;
+                        out.redstoneLocked = false;
+                        out.currentTick = 12L;
+                        return true;
+                    }
+
+                    @Override
+                    public boolean readRecipeKey(Object m, Object ty, Object in, Object l, RecipeLookupKey out) {
+                        if (!allowRecipeReader.get()) {
+                            return false;
+                        }
+                        out.recipeTypeId = 5;
+                        out.width = 2;
+                        out.height = 1;
+                        long[] buf = out.ensureExactKeyCapacity(recipeKey.length);
+                        System.arraycopy(recipeKey, 0, buf, 0, recipeKey.length);
+                        out.exactKeyLen = recipeKey.length;
+                        return true;
+                    }
+
+                    @Override
+                    public boolean readGoalTick(Object selector, GoalTickKey out) {
+                        out.entityId = 7;
+                        out.goalOrSelectorId = 2;
+                        out.currentTick = 100L;
+                        return true;
+                    }
+                };
+                suite.setServerTickBridge(boundBridge);
+                suite.setServerTickKeyReader(tickReader);
+
+                boundBridge.recordHopperPushItemsTick(0, 3, 65, -2, 11L, 22L, 42L, 7, false, true, 10L);
+                accel.goalCooldownTable().setCooldown(7, 2, 100L, 5L);
+                mgr.nextReturn = Optional.of("marrow:iron_plate");
+                Optional<?> seeded = boundBridge.getRecipeFor(
+                    mgr, rType, rInput, lvl, 5, 2, 1, recipeHash, recipeKey, recipeKey.length);
+                check(seeded != null && "marrow:iron_plate".equals(seeded.orElse(null)), "scd seeded recipe");
+                allowRecipeReader.set(true);
+
+                final VesselLightSimTest.FakeLevelLightEngine fakeLle = new VesselLightSimTest.FakeLevelLightEngine();
+                final VesselLightSimTest.FakeBlockPos fakePos = new VesselLightSimTest.FakeBlockPos(8, 64, 8);
+                final SimpleLightStore lightStore = new SimpleLightStore();
+                lightStore.setEmission(8, 64, 8, 12);
+                lightBridge.attach(suite.lightEngine(), lightStore);
+                suite.setLevelLightEngineBridge(lightBridge, fakeLle);
+
+                final Object ownedTask = new Object();
+                final Object otherTask = new Object();
+                final AtomicInteger scVetoCalls = new AtomicInteger();
+                final AtomicInteger scWrongHookCalls = new AtomicInteger();
+                final AtomicBoolean scThrowRuntime = new AtomicBoolean(false);
+                final AtomicBoolean scThrowVme = new AtomicBoolean(false);
+                final VesselRuntime.HotLoopGateAdapter scDelegate = new VesselRuntime.HotLoopGateAdapter() {
+                    @Override
+                    public boolean vetoSectionCompile(Object task) {
+                        scVetoCalls.incrementAndGet();
+                        if (scThrowVme.get()) {
+                            throw new InternalError("scd-vme");
+                        }
+                        if (scThrowRuntime.get()) {
+                            throw new IllegalStateException("scd-boom");
+                        }
+                        return task == ownedTask;
+                    }
+
+                    @Override
+                    public void onBufferSourceEndBatch(Object source) {
+                        scWrongHookCalls.incrementAndGet();
+                    }
+
+                    @Override
+                    public boolean onHudRenderHead(Object gui, Object arg) {
+                        scWrongHookCalls.incrementAndGet();
+                        return true;
+                    }
+
+                    @Override
+                    public void onHudRenderTail(Object gui) {
+                        scWrongHookCalls.incrementAndGet();
+                    }
+
+                    @Override
+                    public int runLightUpdates(Object engine) {
+                        scWrongHookCalls.incrementAndGet();
+                        return 99;
+                    }
+
+                    @Override
+                    public void onCheckLightBlock(Object engine, Object p) {
+                        scWrongHookCalls.incrementAndGet();
+                    }
+
+                    @Override
+                    public boolean onHopperPushTick(Object l, Object p, Object s, Object h) {
+                        scWrongHookCalls.incrementAndGet();
+                        return false;
+                    }
+
+                    @Override
+                    public Object onGetRecipeFor(Object m, Object t, Object i, Object l) {
+                        scWrongHookCalls.incrementAndGet();
+                        return null;
+                    }
+
+                    @Override
+                    public boolean onGoalSelectorTick(Object selector) {
+                        scWrongHookCalls.incrementAndGet();
+                        return false;
+                    }
+
+                    @Override
+                    public boolean onEntitySectionTick(Object manager) {
+                        scWrongHookCalls.incrementAndGet();
+                        return true;
+                    }
+
+                    @Override
+                    public boolean shouldSkipBlockEntityRender(Object blockEntity) {
+                        scWrongHookCalls.incrementAndGet();
+                        return true;
+                    }
+                };
+
+                suite.setSectionCompileDelegate(scDelegate);
+                check(suite.sectionCompileDelegate() == scDelegate, "scd installed");
+                check(suite.hotLoopGateDelegate() == null, "scd leaves hotLoopGateDelegate null");
+                check(suite.serverTickBridge() == boundBridge, "scd leaves serverTickBridge intact");
+
+                // vetoSectionCompile routes to sectionCompileDelegate; ServerTickBridge & light bridge stay active.
+                check(VesselRuntime.vetoSectionCompile(ownedTask), "scd vetoes owned task");
+                check(!VesselRuntime.vetoSectionCompile(otherTask), "scd declines other task");
+                checkEq(Integer.valueOf(2), Integer.valueOf(scVetoCalls.get()), "scd veto call count");
+                check(VesselRuntime.onHopperPushTick(lvl, pos, st, hopper),
+                    "scd does not displace ServerTickBridge hopper fallback");
+                Object recipeHit = VesselRuntime.onGetRecipeFor(mgr, rType, rInput, lvl);
+                check(recipeHit instanceof Optional<?>
+                    && "marrow:iron_plate".equals(((Optional<?>) recipeHit).orElse(null)),
+                    "scd does not displace ServerTickBridge recipe fallback");
+                check(VesselRuntime.onGoalSelectorTick(goal),
+                    "scd does not displace ServerTickBridge goal fallback");
+                check(!VesselRuntime.onEntitySectionTick(pesm),
+                    "scd leaves entitySection fail-open without hotLoopGateDelegate");
+                VesselRuntime.onCheckLightBlock(fakeLle, fakePos);
+                checkEq(Integer.valueOf(1), Integer.valueOf(lightBridge.pendingCount()),
+                    "scd does not displace LevelLightEngineBridge checkBlock");
+                checkEq(Integer.valueOf(LevelLightEngineBridge.FAIL_OPEN),
+                    Integer.valueOf(VesselRuntime.runLightUpdates(fakeLle)),
+                    "scd does not displace LevelLightEngineBridge runLightUpdates");
+                checkEq(Integer.valueOf(0), Integer.valueOf(lightBridge.pendingCount()),
+                    "scd allowed LevelLightEngineBridge drain");
+                checkEq(Integer.valueOf(0), Integer.valueOf(scWrongHookCalls.get()),
+                    "scd never receives non-veto hooks when hotLoopGateDelegate is null");
+
+                // Precondition checks skip sectionCompileDelegate.
+                int callsBeforePre = scVetoCalls.get();
+                check(!VesselRuntime.vetoSectionCompile(null), "scd null task fails open");
+                check(suite.applyConfig(VesselConfigBridge.KEY_MDI_TERRAIN, "false"), "scd mdi=false");
+                check(!VesselRuntime.vetoSectionCompile(ownedTask), "scd mdi=false fails open");
+                check(suite.applyConfig(VesselConfigBridge.KEY_MDI_TERRAIN, "true"), "scd mdi=true restore");
+                driver.setEnabled(false);
+                check(!VesselRuntime.vetoSectionCompile(ownedTask), "scd disabled driver fails open");
+                driver.setEnabled(true);
+                suite.setTerrainGl(null);
+                check(!VesselRuntime.vetoSectionCompile(ownedTask), "scd detached TerrainGl fails open");
+                suite.setTerrainGl(stubGl);
+                driver.setGl(new StubTerrainGl());
+                check(!VesselRuntime.vetoSectionCompile(ownedTask), "scd mismatched driver.gl fails open");
+                driver.setGl(stubGl);
+                checkEq(Integer.valueOf(callsBeforePre), Integer.valueOf(scVetoCalls.get()),
+                    "scd precondition failures skip delegate");
+
+                // Install hotLoopGateDelegate alongside sectionCompileDelegate.
+                final AtomicInteger gateVetoCalls = new AtomicInteger();
+                final AtomicInteger gateLightCalls = new AtomicInteger();
+                final AtomicInteger gateCheckLightCalls = new AtomicInteger();
+                final AtomicInteger gateEndBatchCalls = new AtomicInteger();
+                final AtomicInteger gateHudHeadCalls = new AtomicInteger();
+                final AtomicInteger gateHudTailCalls = new AtomicInteger();
+                final AtomicInteger gateHopperCalls = new AtomicInteger();
+                final AtomicInteger gateRecipeCalls = new AtomicInteger();
+                final AtomicInteger gateGoalCalls = new AtomicInteger();
+                final AtomicInteger gateEntityCalls = new AtomicInteger();
+                final Optional<String> gateRecipe = Optional.of("marrow:delegate_recipe");
+                final VesselRuntime.HotLoopGateAdapter gateDelegate = new VesselRuntime.HotLoopGateAdapter() {
+                    @Override
+                    public boolean vetoSectionCompile(Object task) {
+                        gateVetoCalls.incrementAndGet();
+                        return true;
+                    }
+
+                    @Override
+                    public void onBufferSourceEndBatch(Object source) {
+                        gateEndBatchCalls.incrementAndGet();
+                    }
+
+                    @Override
+                    public boolean onHudRenderHead(Object gui, Object arg) {
+                        gateHudHeadCalls.incrementAndGet();
+                        return true;
+                    }
+
+                    @Override
+                    public void onHudRenderTail(Object gui) {
+                        gateHudTailCalls.incrementAndGet();
+                    }
+
+                    @Override
+                    public int runLightUpdates(Object engine) {
+                        gateLightCalls.incrementAndGet();
+                        return 7;
+                    }
+
+                    @Override
+                    public void onCheckLightBlock(Object engine, Object p) {
+                        gateCheckLightCalls.incrementAndGet();
+                    }
+
+                    @Override
+                    public boolean onHopperPushTick(Object l, Object p, Object s, Object h) {
+                        gateHopperCalls.incrementAndGet();
+                        return false;
+                    }
+
+                    @Override
+                    public Object onGetRecipeFor(Object m, Object t, Object i, Object l) {
+                        gateRecipeCalls.incrementAndGet();
+                        return gateRecipe;
+                    }
+
+                    @Override
+                    public boolean onGoalSelectorTick(Object selector) {
+                        gateGoalCalls.incrementAndGet();
+                        return false;
+                    }
+
+                    @Override
+                    public boolean onEntitySectionTick(Object manager) {
+                        gateEntityCalls.incrementAndGet();
+                        return true;
+                    }
+                };
+
+                suite.setHotLoopGateDelegate(gateDelegate);
+                check(suite.sectionCompileDelegate() == scDelegate,
+                    "setHotLoopGateDelegate does not displace sectionCompileDelegate");
+                check(suite.hotLoopGateDelegate() == gateDelegate, "hotLoopGateDelegate installed");
+
+                // sectionCompileDelegate takes priority for vetoSectionCompile even on false/throw.
+                check(VesselRuntime.vetoSectionCompile(ownedTask), "scd priority veto true");
+                check(!VesselRuntime.vetoSectionCompile(otherTask),
+                    "scd false result does not fall through to hotLoopGateDelegate");
+                checkEq(Integer.valueOf(0), Integer.valueOf(gateVetoCalls.get()),
+                    "hotLoopGateDelegate vetoSectionCompile skipped while scd is installed");
+
+                suite.resetErrorsForTest();
+                scThrowRuntime.set(true);
+                check(!VesselRuntime.vetoSectionCompile(ownedTask), "scd RuntimeException fails open");
+                checkEq("vetoSectionCompile:HotLoopGateAdapter", suite.lastErrorSource(),
+                    "scd RuntimeException error source");
+                checkEq(Integer.valueOf(0), Integer.valueOf(gateVetoCalls.get()),
+                    "scd RuntimeException does not fall through to hotLoopGateDelegate");
+                scThrowRuntime.set(false);
+
+                scThrowVme.set(true);
+                expectThrows(InternalError.class, "scd VirtualMachineError propagates", new Runnable() {
+                    @Override
+                    public void run() {
+                        VesselRuntime.vetoSectionCompile(ownedTask);
+                    }
+                });
+                checkEq(Integer.valueOf(0), Integer.valueOf(gateVetoCalls.get()),
+                    "scd VME does not fall through to hotLoopGateDelegate");
+                scThrowVme.set(false);
+                suite.resetErrorsForTest();
+
+                // All non-veto hooks route to hotLoopGateDelegate, never sectionCompileDelegate.
+                VesselRuntime.onBufferSourceEndBatch("src");
+                check(VesselRuntime.onHudRenderHead("gui", "arg"), "hudHead routes to gateDelegate");
+                VesselRuntime.onHudRenderTail("gui");
+                checkEq(Integer.valueOf(7), Integer.valueOf(VesselRuntime.runLightUpdates(fakeLle)),
+                    "runLightUpdates routes to gateDelegate");
+                VesselRuntime.onCheckLightBlock(fakeLle, fakePos);
+                check(!VesselRuntime.onHopperPushTick(lvl, pos, st, hopper),
+                    "hopper routes to gateDelegate");
+                check(VesselRuntime.onGetRecipeFor(mgr, rType, rInput, lvl) == gateRecipe,
+                    "recipe routes to gateDelegate");
+                check(!VesselRuntime.onGoalSelectorTick(goal), "goal routes to gateDelegate");
+                check(VesselRuntime.onEntitySectionTick(pesm), "entitySection routes to gateDelegate");
+                checkEq(Integer.valueOf(1), Integer.valueOf(gateEndBatchCalls.get()), "gate endBatch count");
+                checkEq(Integer.valueOf(1), Integer.valueOf(gateHudHeadCalls.get()), "gate hudHead count");
+                checkEq(Integer.valueOf(1), Integer.valueOf(gateHudTailCalls.get()), "gate hudTail count");
+                checkEq(Integer.valueOf(1), Integer.valueOf(gateLightCalls.get()), "gate runLight count");
+                checkEq(Integer.valueOf(1), Integer.valueOf(gateCheckLightCalls.get()), "gate checkLight count");
+                checkEq(Integer.valueOf(1), Integer.valueOf(gateHopperCalls.get()), "gate hopper count");
+                checkEq(Integer.valueOf(1), Integer.valueOf(gateRecipeCalls.get()), "gate recipe count");
+                checkEq(Integer.valueOf(1), Integer.valueOf(gateGoalCalls.get()), "gate goal count");
+                checkEq(Integer.valueOf(1), Integer.valueOf(gateEntityCalls.get()), "gate entity count");
+                checkEq(Integer.valueOf(0), Integer.valueOf(scWrongHookCalls.get()),
+                    "scd never receives non-veto hooks alongside hotLoopGateDelegate");
+
+                // Clearing sectionCompileDelegate restores vetoSectionCompile fallback to hotLoopGateDelegate.
+                int scCallsBeforeClear = scVetoCalls.get();
+                suite.setSectionCompileDelegate(null);
+                check(suite.sectionCompileDelegate() == null, "scd cleared");
+                check(suite.hotLoopGateDelegate() == gateDelegate,
+                    "clearing scd preserves hotLoopGateDelegate");
+                check(VesselRuntime.vetoSectionCompile(otherTask),
+                    "vetoSectionCompile falls back to hotLoopGateDelegate when scd is null");
+                checkEq(Integer.valueOf(scCallsBeforeClear), Integer.valueOf(scVetoCalls.get()),
+                    "cleared scd no longer invoked");
+                checkEq(Integer.valueOf(1), Integer.valueOf(gateVetoCalls.get()),
+                    "hotLoopGateDelegate invoked once after scd cleared");
+
+                // Clearing hotLoopGateDelegate keeps sectionCompileDelegate and restores ServerTickBridge.
+                suite.setSectionCompileDelegate(scDelegate);
+                suite.setHotLoopGateDelegate(null);
+                check(suite.sectionCompileDelegate() == scDelegate,
+                    "clearing hotLoopGateDelegate preserves sectionCompileDelegate");
+                check(VesselRuntime.vetoSectionCompile(ownedTask), "scd still vetoes after gate clear");
+                check(VesselRuntime.onHopperPushTick(lvl, pos, st, hopper),
+                    "ServerTickBridge hopper fallback active again with scd still attached");
+            } finally {
+                suite.resetForTest();
+                lightBridge.close();
+                if (boundBridge != null) {
+                    boundBridge.close();
+                }
+            }
+        }
+
+        // 3. Generation-checked setSectionCompileDelegateIfAbsent, STATE_CLOSING rejection,
+        //    shutdown(), close(), and resetForTest() cleanup without closing caller-owned delegate.
+        {
+            final VesselSuite suite = newTestSuite(1, "scd-lifecycle");
+            final AtomicInteger scACloseCalls = new AtomicInteger();
+            final class CloseableGateDelegate implements VesselRuntime.HotLoopGateAdapter, AutoCloseable {
+                private final AtomicInteger closeCounter;
+
+                CloseableGateDelegate(AtomicInteger closeCounter) {
+                    this.closeCounter = closeCounter;
+                }
+
+                @Override
+                public void close() {
+                    if (closeCounter != null) {
+                        closeCounter.incrementAndGet();
+                    }
+                }
+            }
+            final CloseableGateDelegate scA = new CloseableGateDelegate(scACloseCalls);
+            final VesselRuntime.HotLoopGateAdapter scB = new VesselRuntime.HotLoopGateAdapter() {};
+            final VesselRuntime.HotLoopGateAdapter gate = new VesselRuntime.HotLoopGateAdapter() {};
+            try {
+                long gen0 = suite.shutdownGeneration();
+                check(!suite.setSectionCompileDelegateIfAbsent(null, gen0), "scd ifAbsent null rejected");
+                check(!suite.setSectionCompileDelegateIfAbsent(scA, gen0 - 1L), "scd ifAbsent stale gen rejected");
+                check(!suite.setSectionCompileDelegateIfAbsent(scA, gen0 + 1L), "scd ifAbsent future gen rejected");
+                check(suite.sectionCompileDelegate() == null, "scd remains null after rejected installs");
+
+                // Occupied hotLoopGateDelegate must not block setSectionCompileDelegateIfAbsent.
+                suite.setHotLoopGateDelegate(gate);
+                check(suite.setSectionCompileDelegateIfAbsent(scA, gen0),
+                    "scd ifAbsent succeeds alongside occupied hotLoopGateDelegate");
+                check(suite.sectionCompileDelegate() == scA, "scd equals scA");
+                check(suite.hotLoopGateDelegate() == gate, "hotLoopGateDelegate untouched by scd ifAbsent");
+                check(!suite.setSectionCompileDelegateIfAbsent(scB, gen0), "scd ifAbsent occupied rejected");
+                check(suite.sectionCompileDelegate() == scA, "scd stays scA after occupied rejection");
+
+                suite.setSectionCompileDelegate(scB);
+                check(suite.sectionCompileDelegate() == scB, "setSectionCompileDelegate replaces existing");
+                suite.setSectionCompileDelegate(null);
+                check(suite.sectionCompileDelegate() == null, "setSectionCompileDelegate(null) clears slot");
+                check(suite.setSectionCompileDelegateIfAbsent(scA, gen0), "scd ifAbsent succeeds after clear");
+
+                // STATE_CLOSING gate via deterministic latches.
+                check(suite.initialize(HostAbi.MC_1_21_1, false), "scd lifecycle init");
+                final long genBeforeClose = suite.shutdownGeneration();
+                final CountDownLatch enteredClosing = new CountDownLatch(1);
+                final CountDownLatch releaseClosing = new CountDownLatch(1);
+                final AtomicBoolean shutdownOk = new AtomicBoolean(false);
+                final AtomicReference<Throwable> workerErr = new AtomicReference<Throwable>();
+                suite.registerSubsystem("scd-closing-gate", new LifecycleListener() {
+                    @Override
+                    public void onShutdown() {
+                        enteredClosing.countDown();
+                        try {
+                            if (!releaseClosing.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                                workerErr.set(new AssertionError("timed out awaiting scd releaseClosing"));
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            workerErr.set(e);
+                        }
+                    }
+                });
+                Thread shutdownWorker = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            shutdownOk.set(suite.shutdown(TIMEOUT_MS));
+                        } catch (Throwable t) {
+                            workerErr.set(t);
+                            if (t instanceof VirtualMachineError) {
+                                throw (VirtualMachineError) t;
+                            }
+                        } finally {
+                            enteredClosing.countDown();
+                        }
+                    }
+                }, "vst-scd-closing");
+                shutdownWorker.start();
+                try {
+                    check(enteredClosing.await(TIMEOUT_MS, TimeUnit.MILLISECONDS),
+                        "scd shutdown entered STATE_CLOSING");
+                    check(suite.sectionCompileDelegate() == null,
+                        "scd cleared before shutdown listeners run in STATE_CLOSING");
+                    check(!suite.setSectionCompileDelegateIfAbsent(scB, genBeforeClose),
+                        "scd ifAbsent rejected during STATE_CLOSING before generation bump");
+                    expectThrows(IllegalStateException.class,
+                        "setSectionCompileDelegate(nonNull) throws ISE during STATE_CLOSING",
+                        new Runnable() {
+                            @Override
+                            public void run() {
+                                suite.setSectionCompileDelegate(scB);
+                            }
+                        });
+                    suite.setSectionCompileDelegate(null);
+                    check(suite.sectionCompileDelegate() == null,
+                        "scd remains null after STATE_CLOSING calls");
+                } finally {
+                    releaseClosing.countDown();
+                }
+                shutdownWorker.join(TIMEOUT_MS);
+                check(!shutdownWorker.isAlive() && shutdownOk.get(), "scd shutdown completed cleanly");
+                check(workerErr.get() == null, "scd shutdown worker error: " + workerErr.get());
+                checkEq(Long.valueOf(genBeforeClose + 1L), Long.valueOf(suite.shutdownGeneration()),
+                    "scd shutdownGeneration incremented");
+                checkEq(Integer.valueOf(0), Integer.valueOf(scACloseCalls.get()),
+                    "shutdown did not close caller-owned sectionCompileDelegate");
+
+                // Stale generation rejected after shutdown; new generation succeeds.
+                long genAfterClose = suite.shutdownGeneration();
+                check(!suite.setSectionCompileDelegateIfAbsent(scB, genBeforeClose),
+                    "scd ifAbsent rejects stale generation after shutdown");
+                check(suite.sectionCompileDelegate() == null, "scd still null after stale gen rejection");
+                check(suite.setSectionCompileDelegateIfAbsent(scA, genAfterClose),
+                    "scd ifAbsent accepts current generation after shutdown");
+
+                // close() clears sectionCompileDelegate when running without closing it.
+                check(suite.initialize(HostAbi.MC_1_21_1, false), "scd init for close()");
+                suite.setHotLoopGateDelegate(gate);
+                check(suite.sectionCompileDelegate() == scA, "scd preserved into initialize");
+                suite.close();
+                check(suite.sectionCompileDelegate() == null, "close() cleared sectionCompileDelegate");
+                check(suite.hotLoopGateDelegate() == null, "close() cleared hotLoopGateDelegate");
+                checkEq(Integer.valueOf(0), Integer.valueOf(scACloseCalls.get()),
+                    "close() did not close caller-owned sectionCompileDelegate");
+                check(!suite.setSectionCompileDelegateIfAbsent(scB, genAfterClose),
+                    "scd ifAbsent rejects stale generation after close()");
+
+                // resetForTest() clears sectionCompileDelegate even while stopped.
+                suite.setSectionCompileDelegate(scA);
+                suite.resetForTest();
+                check(suite.sectionCompileDelegate() == null, "resetForTest() cleared sectionCompileDelegate");
+                checkEq(Integer.valueOf(0), Integer.valueOf(scACloseCalls.get()),
+                    "resetForTest() did not close caller-owned sectionCompileDelegate");
+            } finally {
+                suite.resetForTest();
+            }
+        }
+    }
+
     private static void checkAllSettersNull(VesselSuite suite, String phase) {
         check(suite.hudGl() == null, phase + " cleared hudGl");
         check(suite.terrainGl() == null, phase + " cleared terrainGl");
@@ -8097,6 +8661,7 @@ public final class VesselSuiteTest {
         check(suite.serverTickBridge() == null, phase + " cleared serverTickBridge");
         check(suite.serverTickKeyReader() == null, phase + " cleared serverTickKeyReader");
         check(suite.hotLoopGateDelegate() == null, phase + " cleared hotLoopGateDelegate");
+        check(suite.sectionCompileDelegate() == null, phase + " cleared sectionCompileDelegate");
         check(suite.quadInterner() == null, phase + " cleared quadInterner");
     }
 

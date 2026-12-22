@@ -887,7 +887,10 @@ public final class VesselSuite implements AutoCloseable {
             if (!VesselConfigBridge.isMdiTerrainEnabled()) {
                 return false;
             }
-            VesselRuntime.HotLoopGateAdapter delegate = hotLoopGateDelegate;
+            VesselRuntime.HotLoopGateAdapter delegate = sectionCompileDelegate;
+            if (delegate == null) {
+                delegate = hotLoopGateDelegate;
+            }
             if (delegate == null) {
                 return false;
             }
@@ -1380,6 +1383,7 @@ public final class VesselSuite implements AutoCloseable {
     private volatile SuiteRenderGateAdapter renderGateAdapter;
     private volatile SuiteHotLoopGateAdapter hotLoopGateAdapter;
     private volatile VesselRuntime.HotLoopGateAdapter hotLoopGateDelegate;
+    private volatile VesselRuntime.HotLoopGateAdapter sectionCompileDelegate;
     private volatile LightBridgeBinding lightBridgeBinding;
     private volatile ServerTickBridge serverTickBridge;
     private volatile ServerTickKeyReader serverTickKeyReader;
@@ -2586,9 +2590,11 @@ public final class VesselSuite implements AutoCloseable {
      * {@link VesselConfigBridge#isMdiTerrainEnabled()}, an attached {@link TerrainGl}, and a
      * created enabled {@link VesselChunkRenderDriver} bound to that {@link TerrainGl} (without
      * lazily allocating the driver), returning {@code false} whenever no delegate explicitly
-     * accepts the task. Server-tick callbacks additionally require
-     * {@link VesselConfigBridge#isServerAccelEnabled()}; when a delegate is attached it takes
-     * strict priority over the direct {@link ServerTickBridge} fallback, and
+     * accepts the task. When a dedicated {@link #sectionCompileDelegate()} is attached,
+     * {@code vetoSectionCompile} routes to that slot instead of this delegate while leaving all
+     * other callbacks on this slot (or their direct bridge fallbacks). Server-tick callbacks
+     * additionally require {@link VesselConfigBridge#isServerAccelEnabled()}; when a delegate is
+     * attached it takes strict priority over the direct {@link ServerTickBridge} fallback, and
      * {@code onEntitySectionTick} always requires a delegate. Callers that also attach a
      * {@link LevelLightEngineBridge} via
      * {@link #setLevelLightEngineBridge(LevelLightEngineBridge, Object)} should not call that same
@@ -2603,6 +2609,62 @@ public final class VesselSuite implements AutoCloseable {
     /** Returns the currently attached hot-loop gate delegate, or {@code null}. */
     public VesselRuntime.HotLoopGateAdapter hotLoopGateDelegate() {
         return hotLoopGateDelegate;
+    }
+
+    /**
+     * Attaches (or clears when {@code null}) a dedicated delegate for
+     * {@link VesselRuntime.HotLoopGateAdapter#vetoSectionCompile(Object)} without occupying
+     * {@link #hotLoopGateDelegate()} or displacing the direct {@link ServerTickBridge} fallback.
+     *
+     * <p>When non-null, {@code vetoSectionCompile} consults this delegate instead of
+     * {@link #hotLoopGateDelegate()} while keeping all suite, MDI terrain, {@link TerrainGl}, and
+     * enabled {@link VesselChunkRenderDriver} preconditions intact. All other hot-loop callbacks
+     * ignore this slot and continue routing through {@link #hotLoopGateDelegate()} or their direct
+     * bridge fallbacks.
+     *
+     * <p>Cleared automatically on shutdown, published startup rollback, and {@link #resetForTest()}
+     * without closing the caller-owned delegate. Attaching a non-null delegate while shutdown is in
+     * progress ({@code STATE_CLOSING}) throws {@link IllegalStateException}; passing {@code null}
+     * while closing clears the slot without throwing.
+     *
+     * @throws IllegalStateException if {@code delegate} is non-null while shutdown is in progress
+     */
+    public void setSectionCompileDelegate(VesselRuntime.HotLoopGateAdapter delegate) {
+        synchronized (lock) {
+            if (this.state == STATE_CLOSING) {
+                if (delegate == null) {
+                    this.sectionCompileDelegate = null;
+                    return;
+                }
+                throw new IllegalStateException(
+                    "Cannot attach sectionCompileDelegate while VesselSuite shutdown is in progress"
+                );
+            }
+            this.sectionCompileDelegate = delegate;
+        }
+    }
+
+    boolean setSectionCompileDelegateIfAbsent(
+        VesselRuntime.HotLoopGateAdapter delegate,
+        long expectedGeneration
+    ) {
+        if (delegate == null) {
+            return false;
+        }
+        synchronized (lock) {
+            if (this.state == STATE_CLOSING
+                || this.shutdownGeneration != expectedGeneration
+                || this.sectionCompileDelegate != null) {
+                return false;
+            }
+            this.sectionCompileDelegate = delegate;
+            return true;
+        }
+    }
+
+    /** Returns the currently attached dedicated section-compile delegate, or {@code null}. */
+    public VesselRuntime.HotLoopGateAdapter sectionCompileDelegate() {
+        return sectionCompileDelegate;
     }
 
     /**
@@ -3793,6 +3855,7 @@ public final class VesselSuite implements AutoCloseable {
                 this.renderGateAdapter = null;
                 this.hotLoopGateAdapter = null;
                 this.hotLoopGateDelegate = null;
+                this.sectionCompileDelegate = null;
                 this.lightBridgeBinding = null;
                 this.serverTickBridge = null;
                 this.serverTickKeyReader = null;
@@ -4601,6 +4664,7 @@ public final class VesselSuite implements AutoCloseable {
                 this.renderGateAdapter = null;
                 this.hotLoopGateAdapter = null;
                 this.hotLoopGateDelegate = null;
+                this.sectionCompileDelegate = null;
                 this.lightBridgeBinding = null;
                 this.serverTickBridge = null;
                 this.serverTickKeyReader = null;
