@@ -378,6 +378,29 @@ pub fn decode_config(src: str) -> VesselConfig {
     decode_config_doc(bcfg.parse(src))
 }
 
+/// Runtime execution domain where a Vessel optimization executes.
+@derive(Copy, Eq)
+pub enum VesselExecutionDomain {
+    /// Applied ahead-of-time via JVM bytecode transformation (`MCPT1` / `ClassFile` API)
+    /// directly inside the Minecraft JVM heap, avoiding per-lookup cross-boundary overhead.
+    AotJvmBytecode
+    /// Runs in native Blood over compact off-heap arenas, SoA arrays, or worker pools,
+    /// invoked at coarse chunk or batch granularity.
+    NativeOffHeap
+    /// Runs in a lightweight host-side frame or tick hook controlling pacing, dirty flags,
+    /// or offscreen framebuffer compositing.
+    HostFrameHook
+}
+
+/// Returns the canonical lowercase identifier for `domain`.
+pub fn VesselExecutionDomain.name(domain: VesselExecutionDomain) -> str {
+    match domain {
+        .AotJvmBytecode => "aot_jvm_bytecode",
+        .NativeOffHeap => "native_off_heap",
+        .HostFrameHook => "host_frame_hook",
+    }
+}
+
 /// Static provenance and capability descriptor for a single bundled Vessel module.
 @derive(Eq)
 pub struct VesselModuleInfo {
@@ -391,6 +414,8 @@ pub struct VesselModuleInfo {
     pub mc_versions: str
     /// One-line description of what the module optimizes.
     pub summary: str
+    /// Runtime execution domain where the module's active optimization runs.
+    pub domain: VesselExecutionDomain = .NativeOffHeap
 }
 
 /// Metadata table listing all 10 bundled Vessel modules in canonical manifest `deps` order.
@@ -400,70 +425,80 @@ pub const VESSEL_MODULES: [VesselModuleInfo; 10] = [
         license: "MIT",
         is_clean_room: false,
         mc_versions: "1.21.1, 26.1.2",
-        summary: "FerriteCore v7.0.3 port: block-state FastMap, neighbor table, interning, and voxel shape dedup.",
+        summary: "FerriteCore v7.0.3 port: AOT JVM compact StateHolder neighbor tables plus BakedQuad and VoxelShape deduplication.",
+        domain: .AotJvmBytecode,
     },
     VesselModuleInfo {
         id: "dynamicfps",
         license: "MIT",
         is_clean_room: false,
         mc_versions: "1.7.10, 1.21.1, 26.1.2",
-        summary: "Dynamic-FPS v3.11.10 port: power-state frame-rate limiting, volume scaling, and idle throttling.",
+        summary: "Dynamic-FPS v3.11.10 port: host frame-hook power-state FPS limiting, volume scaling, and idle throttling.",
+        domain: .HostFrameHook,
     },
     VesselModuleInfo {
         id: "badopt",
         license: "MIT",
         is_clean_room: false,
         mc_versions: "1.21.1, 26.1.2",
-        summary: "BadOptimizations v2.2.3 port: lightmap, sky-color, sky-angle, and renderer-lookup caching.",
+        summary: "BadOptimizations v2.2.3 port: AOT JVM cached entity and block-entity renderer fields plus dirty-flag lightmap and sky checks.",
+        domain: .AotJvmBytecode,
     },
     VesselModuleInfo {
         id: "c2me",
         license: "MIT",
         is_clean_room: false,
         mc_versions: "1.21.1, 26.1.2",
-        summary: "C2ME 0.4.0+beta.1 + FlowSched port: concurrent chunk-gen scheduler and striped radius locks.",
+        summary: "C2ME 0.4.0+beta.1 + FlowSched port: concurrent chunk worker-pool scheduling and striped radius locks.",
+        domain: .NativeOffHeap,
     },
     VesselModuleInfo {
         id: "perf_terrain",
         license: "MIT",
         is_clean_room: true,
         mc_versions: "1.21.1, 26.1.2",
-        summary: "Terrain frustum/graph occlusion, dirty-section scheduling, and indirect draw batching.",
+        summary: "Off-heap terrain region arena, frustum and graph occlusion, dirty-section scheduling, and indirect draw batching.",
+        domain: .NativeOffHeap,
     },
     VesselModuleInfo {
         id: "perf_batch",
         license: "MIT",
         is_clean_room: true,
         mc_versions: "1.21.1, 26.1.2",
-        summary: "Draw-call batching, streaming ring-buffer allocation, and GL state-diff elision cache.",
+        summary: "Multi-bucket draw-call batching, off-heap streaming ring-buffer allocation, and GL state-diff elision.",
+        domain: .NativeOffHeap,
     },
     VesselModuleInfo {
         id: "hudcache",
         license: "MIT",
         is_clean_room: true,
         mc_versions: "1.7.10, 1.21.1, 26.1.2",
-        summary: "Offscreen 2D HUD compositor with dirty-state invalidation and configurable refresh cadence.",
+        summary: "Host frame-hook offscreen 2D HUD FBO cache with dirty-state invalidation and configurable refresh cadence.",
+        domain: .HostFrameHook,
     },
     VesselModuleInfo {
         id: "entitycull",
         license: "MIT",
         is_clean_room: true,
         mc_versions: "1.21.1, 26.1.2",
-        summary: "Tick-stamped 3D DDA (Amanatides-Woo) entity and block-entity occlusion culler.",
+        summary: "Batch off-heap BFS and tick-stamped 3D DDA (Amanatides-Woo) entity and block-entity occlusion culler.",
+        domain: .NativeOffHeap,
     },
     VesselModuleInfo {
         id: "perf_startup",
         license: "MIT",
         is_clean_room: true,
         mc_versions: "1.21.1, 26.1.2",
-        summary: "ResourceLocation interning, dynamic model cache, and lazy sorted asset index.",
+        summary: "AOT JVM lazy DataFixers initialization and deferred startup model and asset indexing.",
+        domain: .AotJvmBytecode,
     },
     VesselModuleInfo {
         id: "perf_sim",
         license: "MIT",
         is_clean_room: true,
         mc_versions: "1.21.1, 26.1.2",
-        summary: "Full-cube AABB voxel sweep collision, chunk-section POI spatial hash, and tick timing wheel.",
+        summary: "Off-heap full-cube AABB voxel sweep collision, chunk-section POI spatial hash, and tick timing wheel.",
+        domain: .NativeOffHeap,
     },
 ]
 

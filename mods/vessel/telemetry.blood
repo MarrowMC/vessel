@@ -1,0 +1,284 @@
+namespace vessel
+
+// Fixed-size 128-byte `@repr(C)` telemetry snapshot (`VesselTelemetry`) and
+// zero-heap-allocation binary and compact JSON formatters for `mods/vessel`.
+//
+// Hot-path functions remain unannotated per repository rules; private
+// `@budget(max_heap_allocs: 0)` probes in `config_tests.blood` enforce the
+// zero-allocation contract on the native backend.
+
+/// Exact in-memory and little-endian wire size of `VesselTelemetry` in bytes (2 cache lines).
+///
+/// Layout (all 16 fields are naturally aligned `u64`, zero implicit padding):
+/// - `0x00`: `frame_count`
+/// - `0x08`: `sections_loaded`
+/// - `0x10`: `sections_culled`
+/// - `0x18`: `quads_drawn`
+/// - `0x20`: `draw_calls_before`
+/// - `0x28`: `draw_calls_after`
+/// - `0x30`: `entities_bfs_culled`
+/// - `0x38`: `entities_dda_culled`
+/// - `0x40`: `hud_fbo_blits`
+/// - `0x48`: `hud_fbo_redraws`
+/// - `0x50`: `aot_quad_bytes_saved`
+/// - `0x58`: `aot_state_bytes_saved`
+/// - `0x60`: `worker_jobs_done`
+/// - `0x68`: `dynamic_fps_state`
+/// - `0x70`: `active_modules_mask`
+/// - `0x78`: `reserved` (must be zero)
+pub const VESSEL_TELEMETRY_BYTES: u64 = 128u64
+
+/// Caller buffer capacity guaranteed to hold `format_telemetry_json_into` output
+/// even when every `u64` field equals `std.u64.MAX` (exact worst case is `605` bytes).
+pub const VESSEL_TELEMETRY_JSON_MAX_BYTES: u64 = 640u64
+
+/// Exact 128-byte (`@repr(C)`, 8-byte aligned) unified Vessel telemetry snapshot.
+@repr(C)
+@derive(Eq)
+pub struct VesselTelemetry {
+    /// Total rendered frames recorded in this telemetry window (`0x00`).
+    pub frame_count: u64 = 0u64
+    /// Chunk sections resident in the terrain region arena (`0x08`).
+    pub sections_loaded: u64 = 0u64
+    /// Chunk sections skipped by frustum or graph occlusion (`0x10`).
+    pub sections_culled: u64 = 0u64
+    /// Terrain and batched quads emitted for drawing (`0x18`).
+    pub quads_drawn: u64 = 0u64
+    /// Draw-call count prior to multi-bucket batching (`0x20`).
+    pub draw_calls_before: u64 = 0u64
+    /// Draw-call count actually submitted after batching (`0x28`).
+    pub draw_calls_after: u64 = 0u64
+    /// Entities skipped by coarse section-graph BFS occlusion (`0x30`).
+    pub entities_bfs_culled: u64 = 0u64
+    /// Entities skipped by 3D DDA voxel-ray occlusion (`0x38`).
+    pub entities_dda_culled: u64 = 0u64
+    /// HUD frames composited directly from the cached offscreen FBO (`0x40`).
+    pub hud_fbo_blits: u64 = 0u64
+    /// HUD frames requiring a full redraw into the offscreen FBO (`0x48`).
+    pub hud_fbo_redraws: u64 = 0u64
+    /// Estimated JVM heap bytes saved by AOT `BakedQuad` and `VoxelShape` dedup (`0x50`).
+    pub aot_quad_bytes_saved: u64 = 0u64
+    /// Estimated JVM heap bytes saved by AOT compact `StateHolder` neighbor tables (`0x58`).
+    pub aot_state_bytes_saved: u64 = 0u64
+    /// Completed chunk worker-pool jobs (`0x60`).
+    pub worker_jobs_done: u64 = 0u64
+    /// Current `VesselPowerState.index` (`0..6`) reported by `dynamicfps` (`0x68`).
+    pub dynamic_fps_state: u64 = 0u64
+    /// Bitmask of active `VESSEL_MODULES` entries (`MODULE_BIT_*`) (`0x70`).
+    pub active_modules_mask: u64 = 0u64
+    /// Reserved zero-initialized ABI padding (`0x78`).
+    pub reserved: u64 = 0u64
+}
+
+/// Returns a zeroed `VesselTelemetry` snapshot.
+pub fn VesselTelemetry.empty() -> VesselTelemetry {
+    VesselTelemetry {}
+}
+
+/// Returns a copied snapshot of `t` with `reserved` normalized to `0`.
+pub fn VesselTelemetry.snapshot(t: VesselTelemetry) -> VesselTelemetry {
+    VesselTelemetry {
+        frame_count: t.frame_count,
+        sections_loaded: t.sections_loaded,
+        sections_culled: t.sections_culled,
+        quads_drawn: t.quads_drawn,
+        draw_calls_before: t.draw_calls_before,
+        draw_calls_after: t.draw_calls_after,
+        entities_bfs_culled: t.entities_bfs_culled,
+        entities_dda_culled: t.entities_dda_culled,
+        hud_fbo_blits: t.hud_fbo_blits,
+        hud_fbo_redraws: t.hud_fbo_redraws,
+        aot_quad_bytes_saved: t.aot_quad_bytes_saved,
+        aot_state_bytes_saved: t.aot_state_bytes_saved,
+        worker_jobs_done: t.worker_jobs_done,
+        dynamic_fps_state: t.dynamic_fps_state,
+        active_modules_mask: t.active_modules_mask,
+        reserved: 0u64,
+    }
+}
+
+/// Resets every field of `t` to `0`.
+pub fn VesselTelemetry.reset(mut t: VesselTelemetry) {
+    t = VesselTelemetry.empty()
+}
+
+/// Returns the saturating counter delta `curr - prev` for all 13 cumulative counters,
+/// preserving `curr.dynamic_fps_state` and `curr.active_modules_mask`.
+pub fn VesselTelemetry.delta(curr: VesselTelemetry, prev: VesselTelemetry) -> VesselTelemetry {
+    VesselTelemetry {
+        frame_count: prim.sat_sub_u64(curr.frame_count, prev.frame_count),
+        sections_loaded: prim.sat_sub_u64(curr.sections_loaded, prev.sections_loaded),
+        sections_culled: prim.sat_sub_u64(curr.sections_culled, prev.sections_culled),
+        quads_drawn: prim.sat_sub_u64(curr.quads_drawn, prev.quads_drawn),
+        draw_calls_before: prim.sat_sub_u64(curr.draw_calls_before, prev.draw_calls_before),
+        draw_calls_after: prim.sat_sub_u64(curr.draw_calls_after, prev.draw_calls_after),
+        entities_bfs_culled: prim.sat_sub_u64(curr.entities_bfs_culled, prev.entities_bfs_culled),
+        entities_dda_culled: prim.sat_sub_u64(curr.entities_dda_culled, prev.entities_dda_culled),
+        hud_fbo_blits: prim.sat_sub_u64(curr.hud_fbo_blits, prev.hud_fbo_blits),
+        hud_fbo_redraws: prim.sat_sub_u64(curr.hud_fbo_redraws, prev.hud_fbo_redraws),
+        aot_quad_bytes_saved: prim.sat_sub_u64(curr.aot_quad_bytes_saved, prev.aot_quad_bytes_saved),
+        aot_state_bytes_saved: prim.sat_sub_u64(curr.aot_state_bytes_saved, prev.aot_state_bytes_saved),
+        worker_jobs_done: prim.sat_sub_u64(curr.worker_jobs_done, prev.worker_jobs_done),
+        dynamic_fps_state: curr.dynamic_fps_state,
+        active_modules_mask: curr.active_modules_mask,
+        reserved: 0u64,
+    }
+}
+
+/// Encodes `t` as 128 little-endian bytes into `dst` (writing `0` for `reserved`).
+///
+/// Returns `false` without writing if `dst.len() < VESSEL_TELEMETRY_BYTES`.
+pub fn VesselTelemetry.encode_le(t: VesselTelemetry, mut dst: [u8]) -> bool {
+    if dst.len() < VESSEL_TELEMETRY_BYTES {
+        return false
+    }
+    let _ = prim.write_u64_le(mut dst, 0u64, t.frame_count)
+    let _ = prim.write_u64_le(mut dst, 8u64, t.sections_loaded)
+    let _ = prim.write_u64_le(mut dst, 16u64, t.sections_culled)
+    let _ = prim.write_u64_le(mut dst, 24u64, t.quads_drawn)
+    let _ = prim.write_u64_le(mut dst, 32u64, t.draw_calls_before)
+    let _ = prim.write_u64_le(mut dst, 40u64, t.draw_calls_after)
+    let _ = prim.write_u64_le(mut dst, 48u64, t.entities_bfs_culled)
+    let _ = prim.write_u64_le(mut dst, 56u64, t.entities_dda_culled)
+    let _ = prim.write_u64_le(mut dst, 64u64, t.hud_fbo_blits)
+    let _ = prim.write_u64_le(mut dst, 72u64, t.hud_fbo_redraws)
+    let _ = prim.write_u64_le(mut dst, 80u64, t.aot_quad_bytes_saved)
+    let _ = prim.write_u64_le(mut dst, 88u64, t.aot_state_bytes_saved)
+    let _ = prim.write_u64_le(mut dst, 96u64, t.worker_jobs_done)
+    let _ = prim.write_u64_le(mut dst, 104u64, t.dynamic_fps_state)
+    let _ = prim.write_u64_le(mut dst, 112u64, t.active_modules_mask)
+    let _ = prim.write_u64_le(mut dst, 120u64, 0u64)
+    true
+}
+
+/// Decodes a `VesselTelemetry` snapshot from 128 little-endian bytes in `src`.
+///
+/// Returns `.None` if `src.len() < VESSEL_TELEMETRY_BYTES`.
+pub fn VesselTelemetry.decode_le(src: [u8]) -> Option<VesselTelemetry> {
+    if src.len() < VESSEL_TELEMETRY_BYTES {
+        return .None
+    }
+    let .Some(frame_count) = prim.read_u64_le(src, 0u64) else { return .None }
+    let .Some(sections_loaded) = prim.read_u64_le(src, 8u64) else { return .None }
+    let .Some(sections_culled) = prim.read_u64_le(src, 16u64) else { return .None }
+    let .Some(quads_drawn) = prim.read_u64_le(src, 24u64) else { return .None }
+    let .Some(draw_calls_before) = prim.read_u64_le(src, 32u64) else { return .None }
+    let .Some(draw_calls_after) = prim.read_u64_le(src, 40u64) else { return .None }
+    let .Some(entities_bfs_culled) = prim.read_u64_le(src, 48u64) else { return .None }
+    let .Some(entities_dda_culled) = prim.read_u64_le(src, 56u64) else { return .None }
+    let .Some(hud_fbo_blits) = prim.read_u64_le(src, 64u64) else { return .None }
+    let .Some(hud_fbo_redraws) = prim.read_u64_le(src, 72u64) else { return .None }
+    let .Some(aot_quad_bytes_saved) = prim.read_u64_le(src, 80u64) else { return .None }
+    let .Some(aot_state_bytes_saved) = prim.read_u64_le(src, 88u64) else { return .None }
+    let .Some(worker_jobs_done) = prim.read_u64_le(src, 96u64) else { return .None }
+    let .Some(dynamic_fps_state) = prim.read_u64_le(src, 104u64) else { return .None }
+    let .Some(active_modules_mask) = prim.read_u64_le(src, 112u64) else { return .None }
+    .Some(VesselTelemetry {
+        frame_count: frame_count,
+        sections_loaded: sections_loaded,
+        sections_culled: sections_culled,
+        quads_drawn: quads_drawn,
+        draw_calls_before: draw_calls_before,
+        draw_calls_after: draw_calls_after,
+        entities_bfs_culled: entities_bfs_culled,
+        entities_dda_culled: entities_dda_culled,
+        hud_fbo_blits: hud_fbo_blits,
+        hud_fbo_redraws: hud_fbo_redraws,
+        aot_quad_bytes_saved: aot_quad_bytes_saved,
+        aot_state_bytes_saved: aot_state_bytes_saved,
+        worker_jobs_done: worker_jobs_done,
+        dynamic_fps_state: dynamic_fps_state,
+        active_modules_mask: active_modules_mask,
+        reserved: 0u64,
+    })
+}
+
+priv fn put_ascii(mut dst: [u8], mut at: u64, s: str) -> bool {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    if !prim.has_range(dst.len(), at, n) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        dst[at + i] = raw[i]
+        i += 1u64
+    }
+    at += n
+    true
+}
+
+priv fn put_u64_dec(mut dst: [u8], mut at: u64, v: u64) -> bool {
+    if v == 0u64 {
+        if !prim.has_range(dst.len(), at, 1u64) {
+            return false
+        }
+        dst[at] = 48u8
+        at += 1u64
+        return true
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let count: u64 = 0u64
+    let cur: u64 = v
+    while cur > 0u64 {
+        digits[count] = (48u64 + (cur % 10u64)).to_u8()
+        cur = cur / 10u64
+        count += 1u64
+    }
+    if !prim.has_range(dst.len(), at, count) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < count {
+        dst[at + i] = digits[count - 1u64 - i]
+        i += 1u64
+    }
+    at += count
+    true
+}
+
+priv fn put_json_u64_field(mut dst: [u8], mut at: u64, prefix: str, v: u64) -> bool {
+    if !put_ascii(mut dst, mut at, prefix) {
+        return false
+    }
+    put_u64_dec(mut dst, mut at, v)
+}
+
+/// Formats `t` as a compact RFC-8259 JSON object into `dst` with zero heap allocations.
+///
+/// Returns `.Some(written)` on success, or `.None` if `dst` is too small. A buffer of
+/// `VESSEL_TELEMETRY_JSON_MAX_BYTES` (`640`) bytes always succeeds for every input.
+pub fn format_telemetry_json_into(t: VesselTelemetry, mut dst: [u8]) -> Option<u64> {
+    let at: u64 = 0u64
+    if !put_json_u64_field(mut dst, mut at, "{\"frame_count\":", t.frame_count) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"sections_loaded\":", t.sections_loaded) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"sections_culled\":", t.sections_culled) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"quads_drawn\":", t.quads_drawn) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"draw_calls_before\":", t.draw_calls_before) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"draw_calls_after\":", t.draw_calls_after) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"entities_bfs_culled\":", t.entities_bfs_culled) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"entities_dda_culled\":", t.entities_dda_culled) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"hud_fbo_blits\":", t.hud_fbo_blits) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"hud_fbo_redraws\":", t.hud_fbo_redraws) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"aot_quad_bytes_saved\":", t.aot_quad_bytes_saved) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"aot_state_bytes_saved\":", t.aot_state_bytes_saved) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"worker_jobs_done\":", t.worker_jobs_done) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"dynamic_fps_state\":", t.dynamic_fps_state) { return .None }
+    if !put_json_u64_field(mut dst, mut at, ",\"active_modules_mask\":", t.active_modules_mask) { return .None }
+    if !put_ascii(mut dst, mut at, "}") { return .None }
+    .Some(at)
+}
+
+/// Formats `t` as an owned compact RFC-8259 JSON string, byte-identical to
+/// `format_telemetry_json_into`.
+pub fn format_telemetry_json(t: VesselTelemetry) -> str {
+    let scratch: [u8; 640] = [0u8; 640]
+    let .Some(n) = format_telemetry_json_into(t, mut scratch) else {
+        return "{}"
+    }
+    try {
+        std.bytes.to_str(scratch[0u64..n])?
+    } catch {
+        std.Malformed { .. } => "{}",
+    }
+}
