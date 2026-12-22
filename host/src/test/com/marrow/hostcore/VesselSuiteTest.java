@@ -36,6 +36,7 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -94,6 +95,10 @@ public final class VesselSuiteTest {
             testShutdownDeadlockRejectedInsideWithChunkRenderDriver();
             testTerrainGlExplicitUploadOwnerGuardAndShutdown();
             testImmediateBatcherSinkIsolatedAcrossLifecycleRestart();
+            testBatcherCallbackLifecycleWaitAndTerrainLockDeferral();
+            testTerrainGlMismatchedExplicitUploadDetachedInSuite();
+            testServerAccelOverlappingDisableEnableInvalidatesCache();
+            testLightEnginePerDimensionIsolationAndUnloadRouting();
             testConstructorAndArgumentValidation();
         } finally {
             MarrowBridge.errorSink = savedSink;
@@ -3575,6 +3580,7 @@ public final class VesselSuiteTest {
     private static final class SimpleLightStore implements SectionLightStore {
         private final Map<Long, byte[]> arrays = new HashMap<Long, byte[]>();
         private final Map<Long, Integer> emissions = new HashMap<Long, Integer>();
+        private final Map<Long, Integer> opacities = new HashMap<Long, Integer>();
 
         private static long secKey(boolean isSky, int sx, int sy, int sz) {
             return (isSky ? (1L << 63) : 0L)
@@ -3591,6 +3597,10 @@ public final class VesselSuiteTest {
 
         void setEmission(int wx, int wy, int wz, int level) {
             emissions.put(Long.valueOf(blkKey(wx, wy, wz)), Integer.valueOf(level));
+        }
+
+        void setOpacity(int wx, int wy, int wz, int opacity) {
+            opacities.put(Long.valueOf(blkKey(wx, wy, wz)), Integer.valueOf(opacity));
         }
 
         @Override
@@ -3621,7 +3631,8 @@ public final class VesselSuiteTest {
 
         @Override
         public int getBlockOpacity(int wx, int wy, int wz) {
-            return 0;
+            Integer v = opacities.get(Long.valueOf(blkKey(wx, wy, wz)));
+            return v != null ? v.intValue() : 0;
         }
     }
 
@@ -4213,7 +4224,8 @@ public final class VesselSuiteTest {
             final byte[] quad = new byte[64];
 
             // 1. Two disjoint buckets: sink1 triggers shutdown(0) + re-init + sink2 during bucket 1.
-            //    Bucket 2 must still go to sink1 (never sink2), and batcher1 drains & clears proxy sink on exit.
+            //    shutdown(0) cancels remaining flushes (1 flush total, never routed to sink2), with
+            //    no "No BatchFlushSink attached" error, and batcher1 drains & clears proxy sink on exit.
             check(suite.initialize(HostAbi.MC_1_21_1, false), "init lifecycle 1");
             final List<Long> sink1Keys = new ArrayList<Long>();
             final List<Long> sink2Keys = new ArrayList<Long>();
@@ -4244,9 +4256,11 @@ public final class VesselSuiteTest {
             batcher1.emitQuad(quad, 0, quad.length, 20f, 0f, 25f, 5f);
             batcher1.end();
 
-            checkEq(2, suite.flushImmediateBatcher(), "both buckets flushed cleanly");
-            checkEq(2, sink1Keys.size(), "sink1 received both lifecycle-1 buckets");
+            checkEq(1, suite.flushImmediateBatcher(), "only bucket 1 flushed before cancelPendingFlushes");
+            checkEq(Collections.singletonList(Long.valueOf(key1)), sink1Keys, "sink1 received only bucket 1");
             checkEq(0, sink2Keys.size(), "sink2 received zero lifecycle-1 buckets");
+            check(suite.lastError() == null || !String.valueOf(suite.lastError().getMessage()).contains("No BatchFlushSink attached"),
+                "no missing-sink error after reentrant shutdown(0)");
             check(batcher1.isDestroyed(), "batcher1 destroyed on flushImmediateBatcher exit");
 
             // Lifecycle 1 proxy released its reference to sink1 once destroyed.
@@ -4270,7 +4284,8 @@ public final class VesselSuiteTest {
             check(suite.shutdown(TIMEOUT_MS), "shutdown lifecycle 2 ok");
             check(proxySinkField.get(proxy2) == null, "destroyed batcher2 proxy cleared sink2 reference");
 
-            // 2. Two disjoint buckets WITHOUT restart: bucket 2 still reaches sinkA without IllegalStateException.
+            // 2. Two disjoint buckets WITHOUT restart: shutdown(0) cancels bucket 2 (1 flush total),
+            //    and a direct flush into a null-sink cancelled proxy returns cleanly without throwing.
             suite.resetErrorsForTest();
             check(suite.initialize(HostAbi.MC_1_21_1, false), "init for no-restart 2-bucket flush");
             final List<Long> sinkAKeys = new ArrayList<Long>();
@@ -4280,21 +4295,748 @@ public final class VesselSuiteTest {
                 public void flush(long renderKey, ByteBuffer vertices, int vertexCount, int quadCount) {
                     sinkAKeys.add(Long.valueOf(renderKey));
                     if (shutOnce.compareAndSet(false, true)) {
+                        suite.setImmediateBatchSink(null);
                         check(!suite.shutdown(0L), "shutdown(0) deferred without restart");
                     }
                 }
             });
-            VesselImmediateBatcher batcher3 = suite.immediateBatcher();
+            final VesselImmediateBatcher batcher3 = suite.immediateBatcher();
+            final BatchFlushSink proxy3 = (BatchFlushSink) batcherSinkField.get(batcher3);
             batcher3.begin(key1);
             batcher3.emitQuad(quad, 0, quad.length, 0f, 0f, 5f, 5f);
             batcher3.end();
             batcher3.begin(key2);
             batcher3.emitQuad(quad, 0, quad.length, 20f, 0f, 25f, 5f);
             batcher3.end();
-            checkEq(2, suite.flushImmediateBatcher(), "both buckets flushed without IllegalStateException");
-            checkEq(2, sinkAKeys.size(), "sinkA received both buckets before shutdown drain");
-            check(batcher3.isDestroyed(), "batcher3 destroyed on outer flush exit");
+            check(suite.withImmediateBatcher(new Consumer<VesselImmediateBatcher>() {
+                @Override
+                public void accept(VesselImmediateBatcher b) {
+                    checkEq(1, b.flushAll(), "1 flush dispatched before cancelPendingFlushes stopped bucket 2");
+                    check(b.isFlushCancelled(), "batcher3 marked flushCancelled by shutdown(0)");
+                    check(!b.isDestroyed(), "batcher3 kept alive until outer exit");
+                    // Cancelled proxy with cleared sink must return silently (no missing-sink ISE).
+                    proxy3.flush(key2, ByteBuffer.allocateDirect(quad.length), 4, 1);
+                }
+            }), "outer withImmediateBatcher executed");
+            checkEq(Collections.singletonList(Long.valueOf(key1)), sinkAKeys, "sinkA received only bucket 1");
+            check(suite.lastError() == null || !String.valueOf(suite.lastError().getMessage()).contains("No BatchFlushSink attached"),
+                "no No BatchFlushSink attached error recorded");
+            check(batcher3.isDestroyed(), "batcher3 destroyed on outer exit");
             check(!suite.isInitialized(), "suite stayed stopped");
+        } finally {
+            suite.resetForTest();
+        }
+    }
+    private static void testBatcherCallbackLifecycleWaitAndTerrainLockDeferral() throws Exception {
+        resetGlobals();
+        final VesselSuite suite = newTestSuite(1, "batch-deadlock");
+        final long key1 = RenderKey.pack(1, 1, 0, false, 0, 0);
+        final byte[] quad = new byte[64];
+        try {
+            // 1. Inside withImmediateBatcher, blocking lifecycle waits during STATE_CLOSING throw ISE.
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for batcher deadlock schedule 1");
+            final VesselImmediateBatcher batcher1 = suite.immediateBatcher();
+            final CountDownLatch inBatcher1 = new CountDownLatch(1);
+            final CountDownLatch enteredClosing1 = new CountDownLatch(1);
+            final AtomicBoolean acqRej1 = new AtomicBoolean(false);
+            final AtomicBoolean initRej1 = new AtomicBoolean(false);
+            final AtomicBoolean shutMaxRej1 = new AtomicBoolean(false);
+            final AtomicBoolean shutFinRej1 = new AtomicBoolean(false);
+            final AtomicBoolean shutZeroFalse1 = new AtomicBoolean(false);
+            final AtomicReference<Throwable> errA1 = new AtomicReference<Throwable>();
+            final AtomicReference<Throwable> errB1 = new AtomicReference<Throwable>();
+            suite.registerSubsystem("closing-sig-1", new LifecycleListener() {
+                @Override
+                public void onShutdown() {
+                    enteredClosing1.countDown();
+                }
+            });
+            Thread workerA1 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        suite.withImmediateBatcher(new Consumer<VesselImmediateBatcher>() {
+                            @Override
+                            public void accept(VesselImmediateBatcher b) {
+                                inBatcher1.countDown();
+                                try {
+                                    if (!enteredClosing1.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                                        throw new AssertionError("timed out waiting for STATE_CLOSING");
+                                    }
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                    return;
+                                }
+                                try {
+                                    suite.acquire(HostAbi.MC_1_21_1, false);
+                                } catch (IllegalStateException expected) {
+                                    acqRej1.set(true);
+                                }
+                                try {
+                                    suite.initialize(HostAbi.MC_1_21_1, false);
+                                } catch (IllegalStateException expected) {
+                                    initRej1.set(true);
+                                }
+                                try {
+                                    suite.shutdown(Long.MAX_VALUE);
+                                } catch (IllegalStateException expected) {
+                                    shutMaxRej1.set(true);
+                                }
+                                try {
+                                    suite.shutdown(TIMEOUT_MS);
+                                } catch (IllegalStateException expected) {
+                                    shutFinRej1.set(true);
+                                }
+                                shutZeroFalse1.set(!suite.shutdown(0L));
+                            }
+                        });
+                    } catch (Throwable t) {
+                        errA1.set(t);
+                    }
+                }
+            }, "vessel-suite-batch-dl-a1");
+            workerA1.start();
+            check(inBatcher1.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), "A1 entered withImmediateBatcher");
+
+            final AtomicBoolean okB1 = new AtomicBoolean(false);
+            Thread closerB1 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        okB1.set(suite.shutdown(Long.MAX_VALUE));
+                    } catch (Throwable t) {
+                        errB1.set(t);
+                    }
+                }
+            }, "vessel-suite-batch-dl-b1");
+            closerB1.start();
+
+            workerA1.join(TIMEOUT_MS);
+            closerB1.join(TIMEOUT_MS);
+            check(!workerA1.isAlive() && !closerB1.isAlive(), "schedule 1 completed without deadlock");
+            check(errA1.get() == null, "A1 threw no unexpected error: " + errA1.get());
+            check(errB1.get() == null, "B1 threw no unexpected error: " + errB1.get());
+            check(acqRej1.get(), "acquire rejected inside withImmediateBatcher during STATE_CLOSING");
+            check(initRej1.get(), "initialize rejected inside withImmediateBatcher during STATE_CLOSING");
+            check(shutMaxRej1.get(), "shutdown(MAX) rejected inside withImmediateBatcher during STATE_CLOSING");
+            check(shutFinRej1.get(), "shutdown(timeout) rejected inside withImmediateBatcher during STATE_CLOSING");
+            check(shutZeroFalse1.get(), "shutdown(0) returned false inside withImmediateBatcher during STATE_CLOSING");
+            check(okB1.get(), "B1 shutdown returned true after A1 exited");
+            check(batcher1.isDestroyed(), "batcher1 destroyed cleanly");
+
+            // 2. Direct BatchFlushSink.flush (bypassing withImmediateBatcher) also rejects blocking waits.
+            suite.resetErrorsForTest();
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for batcher sink deadlock schedule");
+            final VesselImmediateBatcher batcher2 = suite.immediateBatcher();
+            final CountDownLatch inSink2 = new CountDownLatch(1);
+            final CountDownLatch enteredClosing2 = new CountDownLatch(1);
+            final AtomicBoolean acqRej2 = new AtomicBoolean(false);
+            final AtomicBoolean shutRej2 = new AtomicBoolean(false);
+            final AtomicReference<Throwable> errA2 = new AtomicReference<Throwable>();
+            suite.registerSubsystem("closing-sig-2", new LifecycleListener() {
+                @Override
+                public void onShutdown() {
+                    enteredClosing2.countDown();
+                }
+            });
+            suite.setImmediateBatchSink(new BatchFlushSink() {
+                @Override
+                public void flush(long renderKey, ByteBuffer vertices, int vertexCount, int quadCount) {
+                    inSink2.countDown();
+                    try {
+                        if (!enteredClosing2.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                            throw new AssertionError("timed out waiting for STATE_CLOSING in sink");
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    try {
+                        suite.acquire(HostAbi.MC_1_21_1, false);
+                    } catch (IllegalStateException expected) {
+                        acqRej2.set(true);
+                    }
+                    try {
+                        suite.shutdown(TIMEOUT_MS);
+                    } catch (IllegalStateException expected) {
+                        shutRej2.set(true);
+                    }
+                }
+            });
+            batcher2.begin(key1);
+            batcher2.emitQuad(quad, 0, quad.length, 0f, 0f, 5f, 5f);
+            batcher2.end();
+            Thread flusher2 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        batcher2.flushAll();
+                    } catch (Throwable t) {
+                        errA2.set(t);
+                    }
+                }
+            }, "vessel-suite-batch-dl-sink");
+            flusher2.start();
+            check(inSink2.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), "flusher2 entered sink.flush");
+            final AtomicBoolean okB2 = new AtomicBoolean(false);
+            Thread closerB2 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    okB2.set(suite.shutdown(Long.MAX_VALUE));
+                }
+            }, "vessel-suite-batch-dl-b2");
+            closerB2.start();
+            flusher2.join(TIMEOUT_MS);
+            closerB2.join(TIMEOUT_MS);
+            check(!flusher2.isAlive() && !closerB2.isAlive(), "direct sink schedule completed without deadlock");
+            check(errA2.get() == null, "flusher2 threw no error: " + errA2.get());
+            check(acqRej2.get(), "acquire rejected inside direct sink.flush during STATE_CLOSING");
+            check(shutRej2.get(), "shutdown(timeout) rejected inside direct sink.flush during STATE_CLOSING");
+            check(okB2.get(), "B2 shutdown returned true after sink returned");
+            check(batcher2.isDestroyed(), "batcher2 destroyed cleanly");
+
+            // 3. Closer holding terrainDriverLock defers busy batcher while A3 blocks on setTerrainGl(null).
+            suite.resetErrorsForTest();
+            StubTerrainGl gl = new StubTerrainGl();
+            suite.setTerrainGl(gl);
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for batcher deadlock schedule 2");
+            final VesselImmediateBatcher batcher3 = suite.immediateBatcher();
+            final CountDownLatch inTerrain3 = new CountDownLatch(1);
+            final CountDownLatch inBatcher3 = new CountDownLatch(1);
+            final CountDownLatch allowClose3 = new CountDownLatch(1);
+            final AtomicBoolean okB3 = new AtomicBoolean(true);
+            final AtomicReference<Throwable> errA3 = new AtomicReference<Throwable>();
+            final AtomicReference<Throwable> errB3 = new AtomicReference<Throwable>();
+            Thread closerB3 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        suite.withChunkRenderDriver(new Consumer<VesselChunkRenderDriver>() {
+                            @Override
+                            public void accept(VesselChunkRenderDriver d) {
+                                inTerrain3.countDown();
+                                try {
+                                    if (!allowClose3.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                                        throw new AssertionError("timed out waiting to start shutdown under terrainDriverLock");
+                                    }
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                    return;
+                                }
+                                okB3.set(suite.shutdown(Long.MAX_VALUE));
+                            }
+                        });
+                    } catch (Throwable t) {
+                        errB3.set(t);
+                    }
+                }
+            }, "vessel-suite-batch-dl-b3");
+            closerB3.start();
+            check(inTerrain3.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), "B3 entered withChunkRenderDriver");
+
+            Thread workerA3 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        suite.withImmediateBatcher(new Consumer<VesselImmediateBatcher>() {
+                            @Override
+                            public void accept(VesselImmediateBatcher b) {
+                                inBatcher3.countDown();
+                                suite.setTerrainGl(null);
+                            }
+                        });
+                    } catch (Throwable t) {
+                        errA3.set(t);
+                    }
+                }
+            }, "vessel-suite-batch-dl-a3");
+            workerA3.start();
+            check(inBatcher3.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), "A3 entered withImmediateBatcher");
+            long blockDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS);
+            while (workerA3.getState() != Thread.State.BLOCKED && System.nanoTime() < blockDeadline) {
+                Thread.yield();
+            }
+            check(workerA3.getState() == Thread.State.BLOCKED, "A3 blocked on terrainDriverLock inside setTerrainGl(null)");
+            allowClose3.countDown();
+
+            closerB3.join(TIMEOUT_MS);
+            workerA3.join(TIMEOUT_MS);
+            check(!closerB3.isAlive() && !workerA3.isAlive(), "schedule 2 completed without deadlock");
+            check(errB3.get() == null, "B3 threw no unexpected error: " + errB3.get());
+            check(errA3.get() == null, "A3 threw no unexpected error: " + errA3.get());
+            check(!okB3.get(), "B3 shutdown deferred busy batcher and returned false");
+            check(suite.errorCount() >= 1L, "deferred batcher failure recorded when closer held terrainDriverLock");
+            check(!suite.isInitialized(), "suite transitioned to stopped");
+            check(batcher3.isDestroyed(), "batcher3 drained immediately when A3 exited withImmediateBatcher");
+
+            // 4. Active deferred batcher callback also rejects blocking waits during STATE_STARTING.
+            suite.resetErrorsForTest();
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for batcher STATE_STARTING schedule");
+            final VesselImmediateBatcher batcher4 = suite.immediateBatcher();
+            final CountDownLatch inBatcher4 = new CountDownLatch(1);
+            final CountDownLatch inStarting4 = new CountDownLatch(1);
+            final CountDownLatch allowStart4 = new CountDownLatch(1);
+            final AtomicBoolean acqRej4 = new AtomicBoolean(false);
+            final AtomicBoolean shutRej4 = new AtomicBoolean(false);
+            final AtomicBoolean shutZeroFalse4 = new AtomicBoolean(false);
+            Thread workerA4 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    suite.withImmediateBatcher(new Consumer<VesselImmediateBatcher>() {
+                        @Override
+                        public void accept(VesselImmediateBatcher b) {
+                            inBatcher4.countDown();
+                            try {
+                                if (!inStarting4.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                                    return;
+                                }
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                return;
+                            }
+                            try {
+                                suite.acquire(HostAbi.MC_1_21_1, false);
+                            } catch (IllegalStateException expected) {
+                                acqRej4.set(true);
+                            }
+                            try {
+                                suite.shutdown(TIMEOUT_MS);
+                            } catch (IllegalStateException expected) {
+                                shutRej4.set(true);
+                            }
+                            shutZeroFalse4.set(!suite.shutdown(0L));
+                        }
+                    });
+                }
+            }, "vessel-suite-batch-dl-a4");
+            workerA4.start();
+            check(inBatcher4.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), "A4 entered withImmediateBatcher");
+            check(!suite.shutdown(0L), "shutdown(0) deferred batcher4");
+            suite.registerSubsystem("start-gate-4", new LifecycleListener() {
+                @Override
+                public void onConfigChanged(String k, String v, boolean bench, boolean mdi, boolean srv) {
+                    inStarting4.countDown();
+                    try {
+                        allowStart4.await(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            });
+            Thread starter4 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    suite.initialize(HostAbi.MC_1_21_1, false);
+                }
+            }, "vessel-suite-batch-dl-s4");
+            starter4.start();
+            workerA4.join(TIMEOUT_MS);
+            allowStart4.countDown();
+            starter4.join(TIMEOUT_MS);
+            check(!workerA4.isAlive() && !starter4.isAlive(), "STATE_STARTING schedule completed without deadlock");
+            check(acqRej4.get(), "acquire rejected inside batcher callback during STATE_STARTING");
+            check(shutRej4.get(), "shutdown(timeout) rejected inside batcher callback during STATE_STARTING");
+            check(shutZeroFalse4.get(), "shutdown(0) returned false inside batcher callback during STATE_STARTING");
+            check(batcher4.isDestroyed(), "batcher4 destroyed on A4 exit");
+            check(suite.shutdown(TIMEOUT_MS), "final shutdown for batcher deadlock test ok");
+        } finally {
+            suite.resetForTest();
+        }
+    }
+
+    private static void testTerrainGlMismatchedExplicitUploadDetachedInSuite() {
+        resetGlobals();
+        final VesselSuite suite = newTestSuite(1, "terrain-mismatch");
+        final float[] identity = new float[] {
+            1f, 0f, 0f, 0f,
+            0f, 1f, 0f, 0f,
+            0f, 0f, 1f, 0f,
+            0f, 0f, 0f, 1f
+        };
+        final float[] allVisiblePlanes = new float[] {
+            0f, 0f, 0f, 1f,
+            0f, 0f, 0f, 1f,
+            0f, 0f, 0f, 1f,
+            0f, 0f, 0f, 1f,
+            0f, 0f, 0f, 1f,
+            0f, 0f, 0f, 1f
+        };
+        try {
+            // 1. Attach B before creating driver; explicit upload on A via withChunkRenderDriver throws
+            //    and detaches B so rendering and shutdown never touch B.
+            final StubTerrainGl glA = new StubTerrainGl();
+            final StubTerrainGl glB = new StubTerrainGl();
+            suite.setTerrainGl(glB);
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init with glB attached");
+            expectThrows(IllegalStateException.class, "withChunkRenderDriver rejects mismatched explicit upload", new Runnable() {
+                @Override
+                public void run() {
+                    suite.withChunkRenderDriver(new Consumer<VesselChunkRenderDriver>() {
+                        @Override
+                        public void accept(VesselChunkRenderDriver d) {
+                            uploadSingleQuadSectionWithGl(d, glA, 0, 0, 0, 0, 1L);
+                        }
+                    });
+                }
+            });
+            VesselChunkRenderDriver driver = suite.chunkRenderDriver();
+            check(suite.terrainGl() == null && driver.gl() == null, "mismatched glB detached after withChunkRenderDriver");
+            check(!driver.renderPass(0, VesselChunkRenderDriver.PASS_SOLID, 0.0d, 0.0d, 0.0d, identity, identity, allVisiblePlanes),
+                "renderPass returns false once mismatched glB is detached");
+            expectThrows(IllegalStateException.class, "setTerrainGl(glB) still rejected while glA owns handles", new Runnable() {
+                @Override
+                public void run() {
+                    suite.setTerrainGl(glB);
+                }
+            });
+            check(suite.shutdown(TIMEOUT_MS), "shutdown after mismatched upload succeeded");
+            check(glA.buffers.isEmpty() && glA.vaos.isEmpty(), "shutdown freed all glA handles");
+            checkEq(0, glB.totalCalls, "glB touched zero times across upload, render, rebind, and shutdown");
+
+            // 2. Direct explicit upload bypassing withChunkRenderDriver: subsequent suite entry detaches B
+            //    and routes unloads and shutdown to A.
+            final StubTerrainGl glA2 = new StubTerrainGl();
+            final StubTerrainGl glB2 = new StubTerrainGl();
+            suite.setTerrainGl(glB2);
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "re-init with glB2 attached");
+            final VesselChunkRenderDriver driver2 = suite.chunkRenderDriver();
+            uploadSingleQuadSectionWithGl(driver2, glA2, 0, 0, 0, 0, 1L);
+            expectThrows(IllegalStateException.class, "setTerrainGl(glB2) rejects and detaches mismatched glB2", new Runnable() {
+                @Override
+                public void run() {
+                    suite.setTerrainGl(glB2);
+                }
+            });
+            check(suite.terrainGl() == null && driver2.gl() == null, "setTerrainGl detached stale glB2");
+            suite.onChunkUnload(0, 0, 0);
+            check(suite.shutdown(TIMEOUT_MS), "shutdown after direct explicit upload succeeded");
+            check(glA2.buffers.isEmpty() && glA2.vaos.isEmpty(), "all glA2 handles freed");
+            checkEq(0, glB2.totalCalls, "glB2 touched zero times");
+
+            // 3. Direct explicit upload followed by withChunkRenderDriver entry detaches B before action runs.
+            final StubTerrainGl glA3 = new StubTerrainGl();
+            final StubTerrainGl glB3 = new StubTerrainGl();
+            suite.setTerrainGl(glB3);
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "re-init with glB3 attached");
+            VesselChunkRenderDriver driver3 = suite.chunkRenderDriver();
+            uploadSingleQuadSectionWithGl(driver3, glA3, 0, 0, 0, 0, 1L);
+            final AtomicBoolean drewOnB3 = new AtomicBoolean(true);
+            check(suite.withChunkRenderDriver(new Consumer<VesselChunkRenderDriver>() {
+                @Override
+                public void accept(VesselChunkRenderDriver d) {
+                    drewOnB3.set(d.renderPass(0, VesselChunkRenderDriver.PASS_SOLID, 0.0d, 0.0d, 0.0d, identity, identity, allVisiblePlanes));
+                }
+            }), "withChunkRenderDriver executed after detaching glB3");
+            check(!drewOnB3.get(), "renderPass did not draw on detached glB3");
+            suite.onWorldUnload(0);
+            check(suite.shutdown(TIMEOUT_MS), "shutdown after glB3 entry detach succeeded");
+            check(glA3.buffers.isEmpty() && glA3.vaos.isEmpty(), "all glA3 handles freed");
+            checkEq(0, glB3.totalCalls, "glB3 touched zero times");
+        } finally {
+            suite.resetForTest();
+        }
+    }
+
+    private static void testServerAccelOverlappingDisableEnableInvalidatesCache() throws Exception {
+        resetGlobals();
+        final VesselSuite suite = newTestSuite(1, "sa-overlap-inv");
+        final long[] key = new long[] {7L, 13L};
+        final long hash = VesselServerAccel.RecipeLookupCache.hashIngredients(key);
+        try {
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for server_accel overlap test");
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"), "enable server_accel");
+            final VesselServerAccel accel = suite.serverAccel();
+            check(accel != null, "serverAccel non-null when enabled");
+
+            // 1. Pause disable right before syncServerAccelEnabled; complete concurrent enable; cache must clear.
+            check(accel.recipeLookupCache().put(1, 2, 1, hash, key, 2, "iron_pick"), "cache recipe 1");
+            final long gen1 = accel.recipeLookupCache().reloadGeneration();
+            final CountDownLatch disablePaused1 = new CountDownLatch(1);
+            final CountDownLatch resumeDisable1 = new CountDownLatch(1);
+            final AtomicReference<Thread> disableRef1 = new AtomicReference<Thread>();
+            suite.beforeServerAccelSyncHookForTest = new Runnable() {
+                @Override
+                public void run() {
+                    if (Thread.currentThread() == disableRef1.get()) {
+                        disablePaused1.countDown();
+                        try {
+                            resumeDisable1.await(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            };
+            Thread disableT1 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "false");
+                }
+            }, "vessel-suite-sa-dis1");
+            disableRef1.set(disableT1);
+            disableT1.start();
+            check(disablePaused1.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), "disable1 paused before sync");
+            check(suite.serverAccel() == null, "serverAccel() returns null while disable1 paused");
+            Map<String, Object> pausedJson = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            checkEq(Boolean.FALSE, asObject(pausedJson.get("server_accel")).get("enabled"),
+                "JSON reports server_accel.enabled=false while disable1 paused");
+
+            Thread enableT1 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true");
+                }
+            }, "vessel-suite-sa-en1");
+            enableT1.start();
+            enableT1.join(TIMEOUT_MS);
+            check(!enableT1.isAlive(), "enable1 completed while disable1 paused");
+            check(suite.serverAccel() == accel, "serverAccel() exposes re-enabled instance");
+            check(accel.recipeLookupCache().get(1, 2, 1, hash, key, 2) == null,
+                "stale recipe cleared before reuse after overlapping disable/enable");
+            checkEq(0, accel.recipeLookupCache().size(), "recipe cache size is 0 after overlap");
+            check(accel.recipeLookupCache().reloadGeneration() > gen1,
+                "reloadGeneration advanced after overlapping disable/enable");
+            resumeDisable1.countDown();
+            disableT1.join(TIMEOUT_MS);
+            suite.beforeServerAccelSyncHookForTest = null;
+            check(!disableT1.isAlive(), "disable1 resumed cleanly");
+            check(suite.serverAccel() == accel && accel.isEnabled(), "serverAccel remains enabled after disable1 resumes");
+
+            // 2. Pause both disable and enable before sync; serverAccel() getter consumes disable gen before returning.
+            check(accel.recipeLookupCache().put(1, 2, 1, hash, key, 2, "emerald"), "cache recipe 2");
+            final long gen2 = accel.recipeLookupCache().reloadGeneration();
+            final CountDownLatch disPaused2 = new CountDownLatch(1);
+            final CountDownLatch enPaused2 = new CountDownLatch(1);
+            final CountDownLatch resumeBoth2 = new CountDownLatch(1);
+            final AtomicReference<Thread> disRef2 = new AtomicReference<Thread>();
+            final AtomicReference<Thread> enRef2 = new AtomicReference<Thread>();
+            suite.beforeServerAccelSyncHookForTest = new Runnable() {
+                @Override
+                public void run() {
+                    if (Thread.currentThread() == disRef2.get()) {
+                        disPaused2.countDown();
+                        try {
+                            resumeBoth2.await(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    } else if (Thread.currentThread() == enRef2.get()) {
+                        enPaused2.countDown();
+                        try {
+                            resumeBoth2.await(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            };
+            Thread disT2 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "false");
+                }
+            }, "vessel-suite-sa-dis2");
+            Thread enT2 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true");
+                }
+            }, "vessel-suite-sa-en2");
+            disRef2.set(disT2);
+            enRef2.set(enT2);
+            disT2.start();
+            check(disPaused2.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), "disT2 paused before sync");
+            enT2.start();
+            check(enPaused2.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), "enT2 paused before sync");
+            check(VesselConfigBridge.isServerAccelEnabled(), "bridge flag is true while both syncs paused");
+            VesselServerAccel observed2 = suite.serverAccel();
+            check(observed2 == accel, "serverAccel() returned synced accelerator");
+            check(accel.recipeLookupCache().get(1, 2, 1, hash, key, 2) == null,
+                "serverAccel() cleared stale recipe before exposing re-enabled accelerator");
+            check(accel.recipeLookupCache().reloadGeneration() > gen2,
+                "reloadGeneration advanced before serverAccel() returned");
+            resumeBoth2.countDown();
+            disT2.join(TIMEOUT_MS);
+            enT2.join(TIMEOUT_MS);
+            suite.beforeServerAccelSyncHookForTest = null;
+
+            // 3. Direct VesselConfigBridge disable observed via serverAccel(), then direct re-enable.
+            check(accel.recipeLookupCache().put(1, 2, 1, hash, key, 2, "gold_ingot"), "cache recipe 3");
+            long gen3 = accel.recipeLookupCache().reloadGeneration();
+            check(VesselConfigBridge.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "false"), "direct bridge disable");
+            check(suite.serverAccel() == null, "serverAccel() returned null on direct bridge disable");
+            check(VesselConfigBridge.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"), "direct bridge re-enable");
+            check(suite.serverAccel() == accel, "serverAccel() returned accel after direct bridge re-enable");
+            check(accel.recipeLookupCache().get(1, 2, 1, hash, key, 2) == null,
+                "stale recipe cleared after observed direct bridge disable");
+            check(accel.recipeLookupCache().reloadGeneration() > gen3,
+                "reloadGeneration advanced after observed direct bridge disable");
+
+            // 4. Pause vessel.profile=off inside RenderFactorCache.invalidateAll(); concurrent enable still clears.
+            check(accel.recipeLookupCache().put(1, 2, 1, hash, key, 2, "diamond_sword"), "cache recipe 4");
+            long gen4 = accel.recipeLookupCache().reloadGeneration();
+            final CountDownLatch inInv4 = new CountDownLatch(1);
+            final CountDownLatch resumeInv4 = new CountDownLatch(1);
+            final AtomicBoolean pausedOnce4 = new AtomicBoolean(false);
+            VesselPatchHooks.RenderFactorCache prevCache = VesselPatchHooks.renderFactorCache();
+            VesselPatchHooks.registerRenderFactorCache(new VesselPatchHooks.RenderFactorCache() {
+                @Override public boolean shouldRecomputeLightmap(long envKey) { return true; }
+                @Override public boolean shouldRecomputeFog(long envKey) { return true; }
+                @Override public boolean shouldRecomputeSky(long envKey) { return true; }
+                @Override
+                public void invalidateAll() {
+                    if (pausedOnce4.compareAndSet(false, true)) {
+                        inInv4.countDown();
+                        try {
+                            resumeInv4.await(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            });
+            Thread profOff = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_OFF);
+                }
+            }, "vessel-suite-sa-profoff");
+            profOff.start();
+            check(inInv4.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), "profile=off paused in invalidateAll");
+            check(suite.serverAccel() == null, "serverAccel() null during profile=off");
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"), "concurrent enable during profile=off");
+            check(accel.recipeLookupCache().get(1, 2, 1, hash, key, 2) == null,
+                "stale recipe cleared when enable raced with profile=off invalidateAll");
+            check(accel.recipeLookupCache().reloadGeneration() > gen4,
+                "reloadGeneration advanced during profile=off overlap");
+            resumeInv4.countDown();
+            profOff.join(TIMEOUT_MS);
+            VesselPatchHooks.registerRenderFactorCache(prevCache);
+            check(accel.isEnabled(), "serverAccel remains enabled after profile=off completes");
+            checkEq(0L, suite.errorCount(), "0 errors across overlapping server_accel invalidation tests");
+        } finally {
+            suite.beforeServerAccelSyncHookForTest = null;
+            suite.resetForTest();
+        }
+    }
+
+    private static void testLightEnginePerDimensionIsolationAndUnloadRouting() throws Exception {
+        resetGlobals();
+        final List<VesselLightEngine> created = Collections.synchronizedList(new ArrayList<VesselLightEngine>());
+        final VesselSuite suite = new VesselSuite(
+            1,
+            TEST_THREAD_PREFIX + "le-dim-",
+            System::nanoTime,
+            new IntFunction<VesselLightEngine>() {
+                @Override
+                public VesselLightEngine apply(int ver) {
+                    VesselLightEngine le = VesselLightEngine.forVersion(ver);
+                    created.add(le);
+                    return le;
+                }
+            },
+            new Supplier<VesselServerAccel>() {
+                @Override
+                public VesselServerAccel get() {
+                    return new VesselServerAccel();
+                }
+            }
+        );
+        try {
+            check(suite.lightEngine(0) == null && suite.lightEngine(1) == null,
+                "lightEngine(dim) returns null while stopped");
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for per-dim light engine test");
+            VesselLightEngine dim0 = suite.lightEngine(0);
+            check(dim0 != null && dim0 == suite.lightEngine(), "lightEngine(0) matches lightEngine()");
+            int countBeforeUnusedUnload = created.size();
+            suite.onChunkUnload(99, 0, 0);
+            suite.onWorldUnload(99);
+            checkEq(countBeforeUnusedUnload, created.size(), "unloading unknown dim does not allocate light engine");
+
+            VesselLightEngine dim1 = suite.lightEngine(1);
+            VesselLightEngine dimNeg1 = suite.lightEngine(-1);
+            check(dim1 != null && dim1 != dim0, "dim 1 gets distinct light engine");
+            check(dimNeg1 != null && dimNeg1 != dim0 && dimNeg1 != dim1, "dim -1 gets distinct light engine");
+            check(suite.lightEngine(1) == dim1, "lightEngine(1) returns cached instance");
+
+            // Two stores without external heightmaps: dim 0 has a roof at y=80, dim 1 is open sky.
+            SimpleLightStore storeA = new SimpleLightStore();
+            storeA.setOpacity(0, 80, 0, 15);
+            SimpleLightStore storeB = new SimpleLightStore();
+            dim0.initSkyLightColumn(storeA, 0, 0);
+            dim1.initSkyLightColumn(storeB, 0, 0);
+            checkEq(80, dim0.getHeightmapValue(storeA, 0, 0, 0, 0), "dim 0 retains roof height after dim 1 init");
+            check(dim1.getHeightmapValue(storeB, 0, 0, 0, 0) < 80, "dim 1 has open sky height");
+
+            // Unloading (0,0) in dim 1 evicts only dim 1.
+            suite.onChunkUnload(1, 0, 0);
+            checkEq(Integer.MIN_VALUE, dim1.getHeightmapValue(storeB, 0, 0, 0, 0), "dim 1 (0,0) evicted");
+            checkEq(0, dim1.cachedHeightmapCount(), "dim 1 heightmap count 0 after chunk unload");
+            checkEq(80, dim0.getHeightmapValue(storeA, 0, 0, 0, 0), "dim 0 roof retained after dim 1 chunk unload");
+            checkEq(1, dim0.cachedHeightmapCount(), "dim 0 heightmap count preserved");
+
+            // Re-init dim 1 and verify JSON aggregates both dimensions and retains retired stats after world unload.
+            dim1.initSkyLightColumn(storeB, 0, 0);
+            long expectedSky = dim0.stats().skyUpdates() + dim1.stats().skyUpdates();
+            Map<String, Object> jsonBeforeUnload = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            checkEq(Long.valueOf(expectedSky), asObject(jsonBeforeUnload.get("light_engine")).get("sky_updates"),
+                "formatStatusJson aggregates sky_updates across dimensions");
+
+            suite.onWorldUnload(1);
+            checkEq(0, dim1.cachedQueueCapacity(), "unloaded dim 1 light engine released queues");
+            checkEq(80, dim0.getHeightmapValue(storeA, 0, 0, 0, 0), "dim 0 roof retained after dim 1 world unload");
+            check(dim0.cachedQueueCapacity() > 0, "dim 0 retained queues after dim 1 world unload");
+            Map<String, Object> jsonAfterUnload = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            checkEq(Long.valueOf(expectedSky), asObject(jsonAfterUnload.get("light_engine")).get("sky_updates"),
+                "formatStatusJson keeps retired dim 1 sky_updates after onWorldUnload(1)");
+            VesselLightEngine dim1Fresh = suite.lightEngine(1);
+            check(dim1Fresh != null && dim1Fresh != dim1, "lightEngine(1) allocates fresh instance after world unload");
+
+            // Concurrent creation for the same non-zero dimension returns one winner and shuts down any loser.
+            final CyclicBarrier barrier = new CyclicBarrier(2);
+            final AtomicReference<VesselLightEngine> r1 = new AtomicReference<VesselLightEngine>();
+            final AtomicReference<VesselLightEngine> r2 = new AtomicReference<VesselLightEngine>();
+            int beforeRace = created.size();
+            Thread t1 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        barrier.await(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                        r1.set(suite.lightEngine(42));
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+            }, "vessel-suite-le-race1");
+            Thread t2 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        barrier.await(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                        r2.set(suite.lightEngine(42));
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+            }, "vessel-suite-le-race2");
+            t1.start();
+            t2.start();
+            t1.join(TIMEOUT_MS);
+            t2.join(TIMEOUT_MS);
+            check(r1.get() != null && r1.get() == r2.get(), "concurrent lightEngine(42) calls return same winner");
+            for (int i = beforeRace; i < created.size(); i++) {
+                VesselLightEngine candidate = created.get(i);
+                if (candidate != r1.get()) {
+                    checkEq(0, candidate.cachedQueueCapacity(), "discarded duplicate dim light engine shut down");
+                }
+            }
+
+            check(suite.shutdown(TIMEOUT_MS), "shutdown releases all dimension light engines");
+            checkEq(0, dim0.cachedQueueCapacity(), "dim 0 released on shutdown");
+            checkEq(0, dim1Fresh.cachedQueueCapacity(), "dim 1 fresh released on shutdown");
+            checkEq(0, dimNeg1.cachedQueueCapacity(), "dim -1 released on shutdown");
+            checkEq(0, r1.get().cachedQueueCapacity(), "dim 42 released on shutdown");
+            check(suite.lightEngine(0) == null && suite.lightEngine(1) == null, "lightEngine(dim) null after shutdown");
         } finally {
             suite.resetForTest();
         }
