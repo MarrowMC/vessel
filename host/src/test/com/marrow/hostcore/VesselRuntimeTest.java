@@ -6,6 +6,7 @@ import com.marrow.bridge.VesselRuntime.HotLoopGateAdapter;
 import com.marrow.bridge.VesselRuntime.RenderGateAdapter;
 import com.marrow.bridge.VesselRuntime.RendererCacheAdapter;
 import com.marrow.bridge.VesselRuntime.RendererCacheEntry;
+import com.marrow.bridge.VesselRuntime.SectionTaskCompletionListener;
 import com.marrow.bridge.VesselRuntime.SharedStateMatrix;
 import com.marrow.bridge.VesselRuntime.StateFieldBinder;
 import com.marrow.bridge.VesselRuntime.StructuralKeyExtractor;
@@ -92,6 +93,7 @@ public final class VesselRuntimeTest {
         testOnTerrainDrawDelegates();
         testRenderGateAdapterLifecycle();
         testHotLoopGateAdapterLifecycle();
+        testSectionTaskCompletionListenerLifecycle();
         testNullRendererSentinelContract();
         testRendererCacheMapIdentityAndStaleWriterRace();
         testLazyDataFixerStaleSupplierAcrossReset();
@@ -3525,6 +3527,214 @@ public final class VesselRuntimeTest {
                     specs[i][0] + specs[i][1] + " bytecode length " + len + " <= 35 B"
                 );
             }
+        } finally {
+            MarrowBridge.errorSink = prevSink;
+            VesselRuntime.reset();
+        }
+    }
+
+    private static void testSectionTaskCompletionListenerLifecycle() throws Exception {
+        MarrowBridge.ErrorSink prevSink = MarrowBridge.errorSink;
+        VesselRuntime.reset();
+        try {
+            Set<String> methods = collectPublicStaticDescriptors(VesselRuntime.class);
+            String retDesc =
+                "(Ljava/util/concurrent/CompletableFuture;Ljava/lang/Object;)Ljava/util/concurrent/CompletableFuture;";
+            String[][] specs = new String[][] {
+                { "notifySectionTaskStarted", "(Ljava/lang/Object;)V" },
+                { "notifySectionTaskCancelled", "(Ljava/lang/Object;)V" },
+                { "notifySectionTaskCompleted", "(Ljava/lang/Object;)V" },
+                { "onSectionTaskReturn", retDesc },
+                {
+                    "registerSectionTaskCompletionListener",
+                    "(Lcom/marrow/bridge/VesselRuntime$SectionTaskCompletionListener;)V"
+                },
+                {
+                    "unregisterSectionTaskCompletionListener",
+                    "(Lcom/marrow/bridge/VesselRuntime$SectionTaskCompletionListener;)V"
+                }
+            };
+            for (int i = 0; i < specs.length; i++) {
+                check(
+                    methods.contains(specs[i][0] + specs[i][1]),
+                    "VesselRuntime exposes " + specs[i][0] + specs[i][1]
+                );
+            }
+            byte[] classBytes = readClassBytes(VesselRuntime.class);
+            for (int i = 0; i < 4; i++) {
+                int len = codeLengthOf(classBytes, specs[i][0], specs[i][1]);
+                check(
+                    len > 0 && len <= 35,
+                    specs[i][0] + specs[i][1] + " bytecode length " + len + " <= 35 B"
+                );
+            }
+
+            Object task = new Object();
+            CompletableFuture<String> emptyPending = new CompletableFuture<String>();
+            VesselRuntime.registerSectionTaskCompletionListener(null);
+            VesselRuntime.unregisterSectionTaskCompletionListener(null);
+            VesselRuntime.notifySectionTaskStarted(task);
+            VesselRuntime.notifySectionTaskCancelled(task);
+            VesselRuntime.notifySectionTaskCompleted(task);
+            check(
+                VesselRuntime.onSectionTaskReturn(emptyPending, task) == emptyPending,
+                "onSectionTaskReturn returns same future instance with no listener"
+            );
+
+            final List<String> events = new ArrayList<String>();
+            SectionTaskCompletionListener l1 = new SectionTaskCompletionListener() {
+                @Override
+                public void onSectionTaskCompleted(Object t) {
+                    events.add("l1:done:" + (t == task));
+                }
+
+                @Override
+                public void onSectionTaskStarted(Object t) {
+                    events.add("l1:start:" + (t == task));
+                }
+
+                @Override
+                public void onSectionTaskCancelled(Object t) {
+                    events.add("l1:cancel:" + (t == task));
+                }
+            };
+            final AtomicInteger l2Done = new AtomicInteger();
+            SectionTaskCompletionListener l2 = new SectionTaskCompletionListener() {
+                @Override
+                public void onSectionTaskCompleted(Object t) {
+                    l2Done.incrementAndGet();
+                }
+            };
+            // Deduplicated registration by identity.
+            VesselRuntime.registerSectionTaskCompletionListener(l1);
+            VesselRuntime.registerSectionTaskCompletionListener(l1);
+            VesselRuntime.registerSectionTaskCompletionListener(l2);
+
+            // Backing array stores WeakReference entries.
+            Field fListeners = VesselRuntime.class.getDeclaredField("sectionTaskListeners");
+            fListeners.setAccessible(true);
+            WeakReference<?>[] arr = (WeakReference<?>[]) fListeners.get(null);
+            checkEq(Integer.valueOf(2), Integer.valueOf(arr.length), "deduplicated 2 listener weak refs");
+
+            VesselRuntime.notifySectionTaskStarted(null);
+            VesselRuntime.notifySectionTaskCancelled(null);
+            VesselRuntime.notifySectionTaskCompleted(null);
+            check(
+                VesselRuntime.onSectionTaskReturn(emptyPending, null) == emptyPending,
+                "onSectionTaskReturn with null task returns same future"
+            );
+            check(events.isEmpty() && l2Done.get() == 0, "null task does not fire listeners");
+
+            VesselRuntime.notifySectionTaskStarted(task);
+            VesselRuntime.notifySectionTaskCancelled(task);
+            VesselRuntime.notifySectionTaskCompleted(task);
+            checkEq(
+                Arrays.asList("l1:start:true", "l1:cancel:true", "l1:done:true"),
+                events,
+                "l1 received start, cancel, completed in order"
+            );
+            checkEq(Integer.valueOf(1), Integer.valueOf(l2Done.get()), "l2 default start/cancel and done");
+
+            // Already-done and null futures notify immediately without allocating wrapper.
+            CompletableFuture<String> doneFut = CompletableFuture.completedFuture("ok");
+            check(
+                VesselRuntime.onSectionTaskReturn(doneFut, task) == doneFut,
+                "onSectionTaskReturn returns already-done future unchanged"
+            );
+            checkEq(Integer.valueOf(2), Integer.valueOf(l2Done.get()), "already-done future notified immediately");
+            check(
+                VesselRuntime.onSectionTaskReturn(null, task) == null,
+                "onSectionTaskReturn(null, task) returns null"
+            );
+            checkEq(Integer.valueOf(3), Integer.valueOf(l2Done.get()), "null future notified immediately");
+
+            // Pending future notifies strictly upon completion (normal and exceptional).
+            CompletableFuture<String> pending = new CompletableFuture<String>();
+            CompletableFuture<?> wrapped = VesselRuntime.onSectionTaskReturn(pending, task);
+            checkEq(Integer.valueOf(3), Integer.valueOf(l2Done.get()), "pending future waits before notifying");
+            pending.complete("val");
+            checkEq(Integer.valueOf(4), Integer.valueOf(l2Done.get()), "pending future notified on complete");
+            checkEq("val", wrapped.getNow(null), "wrapped future preserves completion value");
+
+            CompletableFuture<String> failing = new CompletableFuture<String>();
+            CompletableFuture<?> wrappedFail = VesselRuntime.onSectionTaskReturn(failing, task);
+            IllegalStateException boom = new IllegalStateException("task-fail");
+            failing.completeExceptionally(boom);
+            checkEq(Integer.valueOf(5), Integer.valueOf(l2Done.get()), "failing future notified on exception");
+            check(wrappedFail.isCompletedExceptionally(), "wrapped future preserves exceptional completion");
+
+            // Throwing listener reports error without blocking l2 or corrupting future result.
+            final List<String> reportedHooks = new ArrayList<String>();
+            MarrowBridge.errorSink = new MarrowBridge.ErrorSink() {
+                @Override
+                public void onHookError(String hook, Throwable t) {
+                    reportedHooks.add(hook);
+                }
+            };
+            SectionTaskCompletionListener bad = new SectionTaskCompletionListener() {
+                @Override
+                public void onSectionTaskCompleted(Object t) {
+                    throw new IllegalArgumentException("bad-listener");
+                }
+            };
+            VesselRuntime.unregisterSectionTaskCompletionListener(l2);
+            VesselRuntime.registerSectionTaskCompletionListener(bad);
+            VesselRuntime.registerSectionTaskCompletionListener(l2);
+            long prevErrs = VesselRuntime.errorCount();
+            CompletableFuture<String> pendingOk = new CompletableFuture<String>();
+            CompletableFuture<?> wrappedOk = VesselRuntime.onSectionTaskReturn(pendingOk, task);
+            pendingOk.complete("survived");
+            checkEq("survived", wrappedOk.getNow(null), "throwing listener does not fail wrapped future");
+            checkEq(Integer.valueOf(6), Integer.valueOf(l2Done.get()), "l2 still invoked after throwing listener");
+            check(VesselRuntime.errorCount() == prevErrs + 1L, "throwing listener increments errorCount");
+            check(
+                reportedHooks.contains("VesselRuntime.notifySectionTaskCompleted"),
+                "throwing listener reported to errorSink"
+            );
+            VesselRuntime.unregisterSectionTaskCompletionListener(bad);
+
+            // VirtualMachineError propagates from listener.
+            final InternalError vme = new InternalError("vme-test");
+            SectionTaskCompletionListener vmeListener = new SectionTaskCompletionListener() {
+                @Override
+                public void onSectionTaskCompleted(Object t) {
+                    throw vme;
+                }
+            };
+            VesselRuntime.registerSectionTaskCompletionListener(vmeListener);
+            Throwable caughtVme = null;
+            try {
+                VesselRuntime.notifySectionTaskCompleted(task);
+            } catch (Throwable t) {
+                caughtVme = t;
+            }
+            check(caughtVme == vme, "VirtualMachineError propagates from section task listener");
+            checkEq(Integer.valueOf(7), Integer.valueOf(l2Done.get()), "l2 ran before vmeListener threw");
+
+            // Cleared WeakReference is pruned cleanly on dispatch.
+            VesselRuntime.onShutdown();
+            checkEq(
+                Integer.valueOf(0),
+                Integer.valueOf(((WeakReference<?>[]) fListeners.get(null)).length),
+                "onShutdown clears sectionTaskListeners"
+            );
+            fListeners.set(null, new WeakReference<?>[] { new WeakReference<SectionTaskCompletionListener>(null) });
+            CompletableFuture<String> afterGc = new CompletableFuture<String>();
+            check(
+                VesselRuntime.onSectionTaskReturn(afterGc, task) == afterGc,
+                "only-cleared weak refs return future unchanged and prune"
+            );
+            checkEq(
+                Integer.valueOf(0),
+                Integer.valueOf(((WeakReference<?>[]) fListeners.get(null)).length),
+                "cleared weak ref pruned from sectionTaskListeners"
+            );
+
+            // reset() also clears listeners.
+            VesselRuntime.registerSectionTaskCompletionListener(l2);
+            VesselRuntime.reset();
+            VesselRuntime.notifySectionTaskCompleted(task);
+            checkEq(Integer.valueOf(7), Integer.valueOf(l2Done.get()), "reset clears sectionTaskListeners");
         } finally {
             MarrowBridge.errorSink = prevSink;
             VesselRuntime.reset();

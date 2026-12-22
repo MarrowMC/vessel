@@ -287,6 +287,7 @@ public final class VesselSectionCompileDelegate
         final WeakReference<Object> taskRef;
         final AtomicBoolean cancelled;
         final AtomicBoolean completed;
+        boolean started;
 
         TrackedVanillaTask(Object task, AtomicBoolean cancelled, AtomicBoolean completed) {
             this.taskRef = new WeakReference<Object>(task);
@@ -397,6 +398,8 @@ public final class VesselSectionCompileDelegate
     private final Object commitLock = new Object();
     private final WeakHashMap<Object, SectionFlightState> sectionFlights =
             new WeakHashMap<Object, SectionFlightState>();
+    private volatile boolean hasTrackedTasks;
+    private final VesselRuntime.SectionTaskCompletionListener taskCompletionListener;
     private final Object pendingReleaseLock = new Object();
     private final List<PendingRelease> pendingReleases = new ArrayList<PendingRelease>();
     private final AtomicInteger pendingReleaseCount = new AtomicInteger();
@@ -556,6 +559,32 @@ public final class VesselSectionCompileDelegate
                 : null;
         this.meshUncompiled = meshUncompiled;
         this.meshEmpty = meshEmpty;
+        this.taskCompletionListener =
+                (layout != Layout.UNBOUND && completionHandler == null && renderSectionGetter != null)
+                        ? new VesselRuntime.SectionTaskCompletionListener() {
+                            @Override
+                            public void onSectionTaskCompleted(Object task) {
+                                notifyTaskCompleted(task);
+                            }
+
+                            @Override
+                            public void onSectionTaskStarted(Object task) {
+                                notifyTaskStarted(task);
+                            }
+
+                            @Override
+                            public void onSectionTaskCancelled(Object task) {
+                                notifyTaskCancelled(task);
+                            }
+                        }
+                        : null;
+    }
+
+    private VesselSectionCompileDelegate registerCompletionListener() {
+        if (taskCompletionListener != null && !closed) {
+            VesselRuntime.registerSectionTaskCompletionListener(taskCompletionListener);
+        }
+        return this;
     }
 
     /**
@@ -1086,7 +1115,7 @@ public final class VesselSectionCompileDelegate
                     dispatcherUberBuffersGetter, uberVertexBufferGetter, uberIndexBufferGetter,
                     uberRemoveAllocation, uberStagedAllocationsGetter,
                     uberSkippedStagedAllocationsGetter, stagedEntryCallbackGetter,
-                    meshUncompiled, meshEmpty);
+                    meshUncompiled, meshEmpty).registerCompletionListener();
         }
 
         Class<?> compiledCls = loadClassOpt(symbols, cl, CLS_COMPILED_SECTION, diag);
@@ -1169,7 +1198,8 @@ public final class VesselSectionCompileDelegate
                 toBatchHighGetter, toBatchLowGetter,
                 regionSetter, compiledUncompiled, compiledEmpty,
                 null, null, null, null, null, null, null, null, null, null, null, null, null,
-                null, null, null, null, null, null, null, null, null, null, null, null, null);
+                null, null, null, null, null, null, null, null, null, null, null, null, null)
+                .registerCompletionListener();
     }
 
     private static VesselSectionCompileDelegate unbound(
@@ -1853,8 +1883,14 @@ public final class VesselSectionCompileDelegate
             AtomicBoolean cancelled,
             AtomicBoolean completed) {
         if (completionHandler != null || renderSection == null || compileTask == null || closed
-                || cancelled == null || cancelled.get()
-                || (completed != null && completed.get())) {
+                || cancelled == null) {
+            return;
+        }
+        // Publish hasTrackedTasks before re-checking cancelled so a concurrent cancel() tail
+        // (which sets isCancelled before reading hasTrackedTasks) cannot skip this entry.
+        hasTrackedTasks = true;
+        if (cancelled.get() || (completed != null && completed.get())) {
+            hasTrackedTasks = !sectionFlights.isEmpty();
             return;
         }
         SectionFlightState state = sectionFlights.get(renderSection);
@@ -1903,6 +1939,7 @@ public final class VesselSectionCompileDelegate
         if (state.tasks.isEmpty() && !state.hasUnverifiedUpload) {
             sectionFlights.remove(renderSection);
         }
+        hasTrackedTasks = !sectionFlights.isEmpty();
         return removed;
     }
 
@@ -1946,6 +1983,7 @@ public final class VesselSectionCompileDelegate
         if (state.tasks.isEmpty() && !state.hasUnverifiedUpload) {
             sectionFlights.remove(renderSection);
         }
+        hasTrackedTasks = !sectionFlights.isEmpty();
         return blocked;
     }
 
@@ -2612,23 +2650,14 @@ public final class VesselSectionCompileDelegate
      * allocations remain inspected under {@code copyLock} until their upload callbacks finish.
      */
     public void notifyTaskCompleted(Object compileTask) {
-        if (compileTask == null || renderSectionGetter == null || completionHandler != null) {
-            return;
-        }
-        if (rebuildTaskClass != null && !rebuildTaskClass.isInstance(compileTask)) {
-            return;
-        }
-        final Object renderSection;
-        try {
-            renderSection = renderSectionGetter.invokeExact(compileTask);
-        } catch (Throwable t) {
-            rethrowFatal(t);
-            return;
-        }
+        final Object renderSection = resolveTrackedRenderSection(compileTask);
         if (renderSection == null) {
             return;
         }
         synchronized (commitLock) {
+            if (closed) {
+                return;
+            }
             boolean removed = removeTrackedTaskLocked(renderSection, compileTask);
             if (removed && layout == Layout.SECTION_MESH && !hasStagedUploadHandles()) {
                 SectionFlightState state = sectionFlights.get(renderSection);
@@ -2638,6 +2667,93 @@ public final class VesselSectionCompileDelegate
                 }
                 state.hasUnverifiedUpload = true;
             }
+            hasTrackedTasks = !sectionFlights.isEmpty();
+        }
+    }
+
+    void notifyTaskStarted(Object compileTask) {
+        final Object renderSection = resolveTrackedRenderSection(compileTask);
+        if (renderSection == null) {
+            return;
+        }
+        synchronized (commitLock) {
+            if (closed) {
+                return;
+            }
+            SectionFlightState state = sectionFlights.get(renderSection);
+            if (state == null) {
+                return;
+            }
+            for (int i = state.tasks.size() - 1; i >= 0; i--) {
+                TrackedVanillaTask entry = state.tasks.get(i);
+                Object ref = entry.taskRef.get();
+                if (ref == null) {
+                    state.tasks.remove(i);
+                    if (layout == Layout.SECTION_MESH && !hasStagedUploadHandles()) {
+                        state.hasUnverifiedUpload = true;
+                    }
+                } else if (ref == compileTask) {
+                    entry.started = true;
+                    break;
+                }
+            }
+            if (state.tasks.isEmpty() && !state.hasUnverifiedUpload) {
+                sectionFlights.remove(renderSection);
+            }
+            hasTrackedTasks = !sectionFlights.isEmpty();
+        }
+    }
+
+    void notifyTaskCancelled(Object compileTask) {
+        final Object renderSection = resolveTrackedRenderSection(compileTask);
+        if (renderSection == null) {
+            return;
+        }
+        synchronized (commitLock) {
+            if (closed) {
+                return;
+            }
+            SectionFlightState state = sectionFlights.get(renderSection);
+            if (state == null) {
+                return;
+            }
+            for (int i = state.tasks.size() - 1; i >= 0; i--) {
+                TrackedVanillaTask entry = state.tasks.get(i);
+                Object ref = entry.taskRef.get();
+                if (ref == null) {
+                    state.tasks.remove(i);
+                    if (layout == Layout.SECTION_MESH && !hasStagedUploadHandles()) {
+                        state.hasUnverifiedUpload = true;
+                    }
+                } else if (ref == compileTask) {
+                    // Only retire on cancel when doTask has not started (paired with started-before-
+                    // isCancelled ordering at doTask entry so an active worker is never unblocked early).
+                    if (entry.cancelled.get() && !entry.started) {
+                        state.tasks.remove(i);
+                    }
+                    break;
+                }
+            }
+            if (state.tasks.isEmpty() && !state.hasUnverifiedUpload) {
+                sectionFlights.remove(renderSection);
+            }
+            hasTrackedTasks = !sectionFlights.isEmpty();
+        }
+    }
+
+    private Object resolveTrackedRenderSection(Object compileTask) {
+        if (!hasTrackedTasks || compileTask == null || renderSectionGetter == null
+                || completionHandler != null || closed) {
+            return null;
+        }
+        if (rebuildTaskClass != null && !rebuildTaskClass.isInstance(compileTask)) {
+            return null;
+        }
+        try {
+            return renderSectionGetter.invokeExact(compileTask);
+        } catch (Throwable t) {
+            rethrowFatal(t);
+            return null;
         }
     }
 
@@ -2650,6 +2766,7 @@ public final class VesselSectionCompileDelegate
             closed = false;
             lastError = null;
             sectionFlights.clear();
+            hasTrackedTasks = false;
             acceptedCount.set(0L);
             passedThroughCount.set(0L);
             resortPassThroughCount.set(0L);
@@ -2661,6 +2778,7 @@ public final class VesselSectionCompileDelegate
                 pendingReleaseCount.set(0);
             }
         }
+        registerCompletionListener();
     }
 
     /**
@@ -2669,9 +2787,13 @@ public final class VesselSectionCompileDelegate
      */
     @Override
     public void close() {
+        if (taskCompletionListener != null) {
+            VesselRuntime.unregisterSectionTaskCompletionListener(taskCompletionListener);
+        }
         synchronized (commitLock) {
             closed = true;
             sectionFlights.clear();
+            hasTrackedTasks = false;
         }
         drainPendingReleases();
     }

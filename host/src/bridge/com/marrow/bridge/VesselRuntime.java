@@ -21,6 +21,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
 /**
@@ -286,6 +287,14 @@ public final class VesselRuntime {
      */
     public static volatile HotLoopGateAdapter hotLoopGate;
 
+    private static final WeakReference<?>[] EMPTY_SECTION_TASK_LISTENERS = new WeakReference<?>[0];
+    private static final Object SECTION_TASK_LISTENERS_LOCK = new Object();
+    private static volatile WeakReference<?>[] sectionTaskListeners = EMPTY_SECTION_TASK_LISTENERS;
+
+    private static final int SECTION_TASK_EVENT_COMPLETED = 0;
+    private static final int SECTION_TASK_EVENT_STARTED = 1;
+    private static final int SECTION_TASK_EVENT_CANCELLED = 2;
+
     // Bounded error telemetry (mirrors MarrowBridge).
     private static final AtomicLong ERROR_COUNT = new AtomicLong();
     private static volatile Throwable lastError;
@@ -413,6 +422,26 @@ public final class VesselRuntime {
 
         /** Returns {@code true} to skip vanilla block-entity rendering for {@code blockEntity}. */
         boolean shouldSkipBlockEntityRender(Object blockEntity, double camX, double camY, double camZ);
+    }
+
+    /**
+     * Listener notified of chunk section rebuild task lifecycle transitions emitted by patched
+     * Minecraft 1.21.x {@code SectionRenderDispatcher$RenderSection$RebuildTask} methods.
+     *
+     * <p>Listeners are held weakly via {@link #registerSectionTaskCompletionListener} so
+     * unreachable delegates are reclaimed automatically on GC, and all registrations are cleared
+     * by {@link #onShutdown()} and {@link #reset()}.
+     */
+    @FunctionalInterface
+    public interface SectionTaskCompletionListener {
+        /** Called when {@code task} reaches terminal completion after its last section write. */
+        void onSectionTaskCompleted(Object task);
+
+        /** Called at {@code RebuildTask.doTask} entry before its first cancellation check. */
+        default void onSectionTaskStarted(Object task) {}
+
+        /** Called when {@code RebuildTask.cancel} exits after marking the task cancelled. */
+        default void onSectionTaskCancelled(Object task) {}
     }
 
     /**
@@ -1481,6 +1510,9 @@ public final class VesselRuntime {
     public static void onShutdown() {
         renderGateAdapter = null;
         hotLoopGate = null;
+        synchronized (SECTION_TASK_LISTENERS_LOCK) {
+            sectionTaskListeners = EMPTY_SECTION_TASK_LISTENERS;
+        }
         endReload();
         clearInstalledStateFallbackForTest();
         synchronized (DFU_LOCK) {
@@ -2619,6 +2651,128 @@ public final class VesselRuntime {
     }
 
     /**
+     * Weakly registers a {@link SectionTaskCompletionListener} (deduplicated by identity).
+     * No-op when {@code listener} is {@code null}. Cleared by {@link #onShutdown()} and
+     * {@link #reset()}.
+     */
+    public static void registerSectionTaskCompletionListener(SectionTaskCompletionListener listener) {
+        if (listener == null) {
+            return;
+        }
+        synchronized (SECTION_TASK_LISTENERS_LOCK) {
+            WeakReference<?>[] cur = sectionTaskListeners;
+            WeakReference<?>[] kept = new WeakReference<?>[cur.length + 1];
+            int count = 0;
+            boolean present = false;
+            boolean pruned = false;
+            for (int i = 0; i < cur.length; i++) {
+                Object existing = cur[i].get();
+                if (existing == null) {
+                    pruned = true;
+                    continue;
+                }
+                if (existing == listener) {
+                    present = true;
+                }
+                kept[count++] = cur[i];
+            }
+            if (present) {
+                if (pruned) {
+                    sectionTaskListeners = count == 0
+                        ? EMPTY_SECTION_TASK_LISTENERS
+                        : Arrays.copyOf(kept, count);
+                }
+                return;
+            }
+            kept[count++] = new WeakReference<SectionTaskCompletionListener>(listener);
+            sectionTaskListeners = count == kept.length ? kept : Arrays.copyOf(kept, count);
+        }
+    }
+
+    /**
+     * Removes a previously registered {@link SectionTaskCompletionListener} by identity.
+     * No-op when {@code listener} is {@code null} or absent.
+     */
+    public static void unregisterSectionTaskCompletionListener(SectionTaskCompletionListener listener) {
+        if (listener == null) {
+            return;
+        }
+        synchronized (SECTION_TASK_LISTENERS_LOCK) {
+            WeakReference<?>[] cur = sectionTaskListeners;
+            if (cur.length == 0) {
+                return;
+            }
+            WeakReference<?>[] kept = new WeakReference<?>[cur.length];
+            int count = 0;
+            boolean changed = false;
+            for (int i = 0; i < cur.length; i++) {
+                Object existing = cur[i].get();
+                if (existing == null || existing == listener) {
+                    changed = true;
+                    continue;
+                }
+                kept[count++] = cur[i];
+            }
+            if (changed) {
+                sectionTaskListeners = count == 0
+                    ? EMPTY_SECTION_TASK_LISTENERS
+                    : Arrays.copyOf(kept, count);
+            }
+        }
+    }
+
+    /**
+     * Bootstrap hook invoked at {@code RebuildTask.doTask} entry before its cancellation check.
+     * Descriptor: {@code (Ljava/lang/Object;)V}.
+     */
+    public static void notifySectionTaskStarted(Object task) {
+        final WeakReference<?>[] ls = sectionTaskListeners;
+        if (ls.length == 0 || task == null) {
+            return;
+        }
+        dispatchSectionTaskEvent(ls, task, SECTION_TASK_EVENT_STARTED);
+    }
+
+    /**
+     * Bootstrap hook invoked when {@code RebuildTask.cancel} exits after setting cancellation.
+     * Descriptor: {@code (Ljava/lang/Object;)V}.
+     */
+    public static void notifySectionTaskCancelled(Object task) {
+        final WeakReference<?>[] ls = sectionTaskListeners;
+        if (ls.length == 0 || task == null) {
+            return;
+        }
+        dispatchSectionTaskEvent(ls, task, SECTION_TASK_EVENT_CANCELLED);
+    }
+
+    /**
+     * Bootstrap hook invoked when a section rebuild task finishes execution after its last
+     * possible section write (including synchronous failure).
+     * Descriptor: {@code (Ljava/lang/Object;)V}.
+     */
+    public static void notifySectionTaskCompleted(Object task) {
+        final WeakReference<?>[] ls = sectionTaskListeners;
+        if (ls.length == 0 || task == null) {
+            return;
+        }
+        dispatchSectionTaskEvent(ls, task, SECTION_TASK_EVENT_COMPLETED);
+    }
+
+    /**
+     * Bootstrap hook invoked immediately before each {@code areturn} of {@code RebuildTask.doTask}.
+     * Notifies listeners immediately when {@code future} is {@code null} or already done, or when
+     * {@code future} completes (normally or exceptionally) after pending upload callbacks finish.
+     * Descriptor: {@code (Ljava/util/concurrent/CompletableFuture;Ljava/lang/Object;)Ljava/util/concurrent/CompletableFuture;}.
+     */
+    public static CompletableFuture<?> onSectionTaskReturn(CompletableFuture<?> future, Object task) {
+        final WeakReference<?>[] ls = sectionTaskListeners;
+        if (ls.length == 0 || task == null) {
+            return future;
+        }
+        return onSectionTaskReturnSlow(ls, future, task);
+    }
+
+    /**
      * Bootstrap hook fired on immediate buffer source {@code endBatch}. No-op when
      * {@link #hotLoopGate} is {@code null}. Descriptor: {@code (Ljava/lang/Object;)V}.
      */
@@ -2754,6 +2908,97 @@ public final class VesselRuntime {
                 throw (VirtualMachineError) t;
             }
             return false;
+        }
+    }
+
+    private static CompletableFuture<?> onSectionTaskReturnSlow(
+        WeakReference<?>[] ls,
+        CompletableFuture<?> future,
+        final Object task
+    ) {
+        if (future == null || future.isDone()) {
+            dispatchSectionTaskEvent(ls, task, SECTION_TASK_EVENT_COMPLETED);
+            return future;
+        }
+        if (!hasLiveSectionTaskListener(ls)) {
+            return future;
+        }
+        return future.whenComplete(new BiConsumer<Object, Throwable>() {
+            @Override
+            public void accept(Object result, Throwable err) {
+                notifySectionTaskCompleted(task);
+            }
+        });
+    }
+
+    private static boolean hasLiveSectionTaskListener(WeakReference<?>[] ls) {
+        boolean sawCleared = false;
+        for (int i = 0; i < ls.length; i++) {
+            if (ls[i].get() != null) {
+                return true;
+            }
+            sawCleared = true;
+        }
+        if (sawCleared) {
+            pruneClearedSectionTaskListeners();
+        }
+        return false;
+    }
+
+    private static void dispatchSectionTaskEvent(WeakReference<?>[] ls, Object task, int kind) {
+        boolean sawCleared = false;
+        for (int i = 0; i < ls.length; i++) {
+            SectionTaskCompletionListener listener = (SectionTaskCompletionListener) ls[i].get();
+            if (listener == null) {
+                sawCleared = true;
+                continue;
+            }
+            try {
+                if (kind == SECTION_TASK_EVENT_COMPLETED) {
+                    listener.onSectionTaskCompleted(task);
+                } else if (kind == SECTION_TASK_EVENT_STARTED) {
+                    listener.onSectionTaskStarted(task);
+                } else {
+                    listener.onSectionTaskCancelled(task);
+                }
+            } catch (Throwable t) {
+                String hook = kind == SECTION_TASK_EVENT_COMPLETED
+                    ? "notifySectionTaskCompleted"
+                    : (kind == SECTION_TASK_EVENT_STARTED
+                        ? "notifySectionTaskStarted"
+                        : "notifySectionTaskCancelled");
+                reportError(hook, t);
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+            }
+        }
+        if (sawCleared) {
+            pruneClearedSectionTaskListeners();
+        }
+    }
+
+    private static void pruneClearedSectionTaskListeners() {
+        synchronized (SECTION_TASK_LISTENERS_LOCK) {
+            WeakReference<?>[] cur = sectionTaskListeners;
+            if (cur.length == 0) {
+                return;
+            }
+            WeakReference<?>[] kept = new WeakReference<?>[cur.length];
+            int count = 0;
+            boolean changed = false;
+            for (int i = 0; i < cur.length; i++) {
+                if (cur[i].get() == null) {
+                    changed = true;
+                    continue;
+                }
+                kept[count++] = cur[i];
+            }
+            if (changed) {
+                sectionTaskListeners = count == 0
+                    ? EMPTY_SECTION_TASK_LISTENERS
+                    : Arrays.copyOf(kept, count);
+            }
         }
     }
 

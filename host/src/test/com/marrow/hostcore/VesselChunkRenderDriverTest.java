@@ -19,6 +19,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Queue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -86,6 +87,7 @@ public final class VesselChunkRenderDriverTest {
         testSectionCompileDelegateReleaseFailurePerAllocationRetryAndCommit();
         testSectionCompileDelegate26DeclinesWhilePriorUploadOrWorkerPending();
         testSectionCompileDelegate121DeclinesWhilePriorWorkerCanWriteGlobals();
+        testSectionCompileDelegate121RuntimeLifecycleUnblocksWithoutGc();
         testSectionCompileDelegate26DefersMeshCloseUntilAllRemovalsSucceed();
         testSectionCompileDelegate121DeclinesExplicitGlobalsWithoutUpdater();
 
@@ -1858,6 +1860,137 @@ public final class VesselChunkRenderDriverTest {
         Fake21RebuildTask taskC = new Fake21RebuildTask(sec, new Object());
         check(del.vetoSectionCompile(taskC), "vsc21 flight C accepted after A exits and B cancelled in queue");
         check(sec.globalBe != null && sec.globalBe.isEmpty(), "vsc21 flight C cleared global block entities");
+    }
+
+    private static void testSectionCompileDelegate121RuntimeLifecycleUnblocksWithoutGc() {
+        ClassLoader cl = VesselChunkRenderDriverTest.class.getClassLoader();
+        HostDiagRing diag = new HostDiagRing();
+        SymbolTable sym21 = buildFake21SymbolTable(true);
+        AtomicReference<VesselSectionCompileDelegate.SectionMetadata> metaRef =
+                new AtomicReference<VesselSectionCompileDelegate.SectionMetadata>(null);
+        VesselSectionCompileDelegate del = VesselSectionCompileDelegate.bind(
+                sym21,
+                cl,
+                null,
+                (sx, sy, sz) -> true,
+                (task, section, sx, sy, sz, existing) -> metaRef.get(),
+                diag);
+        // Keep strong references to every task so GC cannot retire them.
+        List<Fake21RebuildTask> pinned = new ArrayList<Fake21RebuildTask>();
+        try {
+            check(del.isBound(), "vsc21 rt lifecycle bound");
+            Fake21RenderSection sec = new Fake21RenderSection(1, 2, 3);
+            sec.c.set(new Fake21Compiled());
+            sec.dirty = false;
+
+            // 1. Declined task starts, gets cancelled mid-flight, and returns an incomplete upload future.
+            Fake21RebuildTask taskA = new Fake21RebuildTask(sec, new Object());
+            pinned.add(taskA);
+            check(!del.vetoSectionCompile(taskA), "vsc21 rt taskA declined");
+            VesselRuntime.notifySectionTaskStarted(taskA);
+            taskA.b.set(true);
+            VesselRuntime.notifySectionTaskCancelled(taskA);
+
+            CompletableFuture<String> futA = new CompletableFuture<String>();
+            CompletableFuture<?> wrappedA = VesselRuntime.onSectionTaskReturn(futA, taskA);
+            check(wrappedA != futA, "vsc21 rt pending future wrapped while delegate is active");
+
+            // While futA is incomplete (async setCompiled still pending), taskA remains blocking.
+            metaRef.set(VesselSectionCompileDelegate.SectionMetadata.of(Collections.emptyList(), null));
+            Fake21RebuildTask probeA = new Fake21RebuildTask(sec, new Object());
+            pinned.add(probeA);
+            check(!del.vetoSectionCompile(probeA),
+                    "vsc21 rt started task cancelled mid-flight still blocks while future is pending");
+            probeA.b.set(true);
+            VesselRuntime.notifySectionTaskCancelled(probeA);
+
+            // Completing futA unblocks taskA immediately without GC.
+            futA.complete("SUCCESSFUL");
+            Fake21RebuildTask cleanAfterA = new Fake21RebuildTask(sec, new Object());
+            pinned.add(cleanAfterA);
+            check(del.vetoSectionCompile(cleanAfterA),
+                    "vsc21 rt future completion unblocks rebuild without GC");
+
+            // 2. Exceptional future completion unblocks immediately without GC.
+            metaRef.set(null);
+            Fake21RebuildTask taskE = new Fake21RebuildTask(sec, new Object());
+            pinned.add(taskE);
+            check(!del.vetoSectionCompile(taskE), "vsc21 rt taskE declined");
+            VesselRuntime.notifySectionTaskStarted(taskE);
+            CompletableFuture<String> futE = new CompletableFuture<String>();
+            VesselRuntime.onSectionTaskReturn(futE, taskE);
+            futE.completeExceptionally(new IllegalStateException("upload-err"));
+            metaRef.set(VesselSectionCompileDelegate.SectionMetadata.of(Collections.emptyList(), null));
+            Fake21RebuildTask cleanAfterE = new Fake21RebuildTask(sec, new Object());
+            pinned.add(cleanAfterE);
+            check(del.vetoSectionCompile(cleanAfterE),
+                    "vsc21 rt exceptional future completion unblocks rebuild without GC");
+
+            // 3. Synchronous exception (catch-all calling notifySectionTaskCompleted) unblocks without GC.
+            metaRef.set(null);
+            Fake21RebuildTask taskX = new Fake21RebuildTask(sec, new Object());
+            pinned.add(taskX);
+            check(!del.vetoSectionCompile(taskX), "vsc21 rt taskX declined");
+            VesselRuntime.notifySectionTaskStarted(taskX);
+            VesselRuntime.notifySectionTaskCompleted(taskX);
+            metaRef.set(VesselSectionCompileDelegate.SectionMetadata.of(Collections.emptyList(), null));
+            Fake21RebuildTask cleanAfterX = new Fake21RebuildTask(sec, new Object());
+            pinned.add(cleanAfterX);
+            check(del.vetoSectionCompile(cleanAfterX),
+                    "vsc21 rt synchronous exception notification unblocks rebuild without GC");
+
+            // 4. Already-done future returns the same instance and unblocks immediately.
+            metaRef.set(null);
+            Fake21RebuildTask taskD = new Fake21RebuildTask(sec, new Object());
+            pinned.add(taskD);
+            check(!del.vetoSectionCompile(taskD), "vsc21 rt taskD declined");
+            VesselRuntime.notifySectionTaskStarted(taskD);
+            CompletableFuture<String> doneD = CompletableFuture.completedFuture("CANCELLED");
+            check(VesselRuntime.onSectionTaskReturn(doneD, taskD) == doneD,
+                    "vsc21 rt already-done future returned directly");
+            metaRef.set(VesselSectionCompileDelegate.SectionMetadata.of(Collections.emptyList(), null));
+            Fake21RebuildTask cleanAfterD = new Fake21RebuildTask(sec, new Object());
+            pinned.add(cleanAfterD);
+            check(del.vetoSectionCompile(cleanAfterD),
+                    "vsc21 rt already-done future unblocks rebuild without GC");
+
+            // 5. Pre-start cancel unblocks even when dispatcher queues are empty, only when isCancelled is true.
+            metaRef.set(null);
+            Fake21RebuildTask taskQ = new Fake21RebuildTask(sec, new Object());
+            pinned.add(taskQ);
+            check(!del.vetoSectionCompile(taskQ), "vsc21 rt taskQ declined");
+            VesselRuntime.notifySectionTaskCancelled(taskQ); // isCancelled still false -> ignored.
+            metaRef.set(VesselSectionCompileDelegate.SectionMetadata.of(Collections.emptyList(), null));
+            Fake21RebuildTask probeQ = new Fake21RebuildTask(sec, new Object());
+            pinned.add(probeQ);
+            check(!del.vetoSectionCompile(probeQ),
+                    "vsc21 rt cancel notification ignored while isCancelled is false");
+            probeQ.b.set(true);
+            VesselRuntime.notifySectionTaskCancelled(probeQ);
+            taskQ.b.set(true);
+            VesselRuntime.notifySectionTaskCancelled(taskQ);
+            Fake21RebuildTask cleanAfterQ = new Fake21RebuildTask(sec, new Object());
+            pinned.add(cleanAfterQ);
+            check(del.vetoSectionCompile(cleanAfterQ),
+                    "vsc21 rt pre-start cancel unblocks without GC or queue lookup");
+
+            // 6. close() unregisters from VesselRuntime; resetForTest() re-registers.
+            del.close();
+            del.resetForTest();
+            metaRef.set(null);
+            Fake21RebuildTask taskR = new Fake21RebuildTask(sec, new Object());
+            pinned.add(taskR);
+            check(!del.vetoSectionCompile(taskR), "vsc21 rt taskR declined after resetForTest");
+            VesselRuntime.notifySectionTaskCompleted(taskR);
+            metaRef.set(VesselSectionCompileDelegate.SectionMetadata.of(Collections.emptyList(), null));
+            Fake21RebuildTask cleanAfterR = new Fake21RebuildTask(sec, new Object());
+            pinned.add(cleanAfterR);
+            check(del.vetoSectionCompile(cleanAfterR),
+                    "vsc21 rt resetForTest re-registers VesselRuntime completion listener");
+        } finally {
+            del.close();
+            check(!pinned.isEmpty(), "vsc21 rt pinned task list retained until test end");
+        }
     }
 
     private static void testSectionCompileDelegate26DefersMeshCloseUntilAllRemovalsSucceed() {
