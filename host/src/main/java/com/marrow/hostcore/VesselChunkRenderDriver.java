@@ -594,8 +594,12 @@ public final class VesselChunkRenderDriver {
     private int programCacheCursor;
 
     // Primitive-keyed dimension table (typically 1..3 entries; zero boxing on renderPass).
-    private DimensionState[] dimensions = new DimensionState[4];
-    private int dimensionCount;
+    // Volatile release/acquire publishing lets concurrent telemetry readers snapshot
+    // dimensionCount before indexing dimensions without observing an unfilled slot.
+    private volatile DimensionState[] dimensions = new DimensionState[4];
+    private volatile int dimensionCount;
+    // Monotonic per-dimension load epochs (retained across onWorldUnload so retired jobs are rejected).
+    private final LongLongMap dimensionLoadEpochs = new LongLongMap(8);
 
     // Reusable zero-allocation scratch buffers for renderPass and staged uploads.
     private final ByteBuffer indirectBuf =
@@ -725,7 +729,13 @@ public final class VesselChunkRenderDriver {
         return maxUnloadTombstones;
     }
 
-    /** Configures the maximum unload-generation tombstones kept per dimension (clamped to {@code >= 0}). */
+    /**
+     * Configures the maximum unload-generation tombstones kept per dimension (clamped to {@code >= 0}).
+     *
+     * <p>Whenever an entry is evicted to stay within the bound, that map's monotonic
+     * {@link #evictedWatermarkFloor(int)} rises to {@code max(floor, evictedGen)} so stale uploads
+     * for evicted sections or columns at or below the floor remain rejected.
+     */
     public void setMaxUnloadTombstones(int maxUnloadTombstones) {
         int clamped = Math.max(0, maxUnloadTombstones);
         this.maxUnloadTombstones = clamped;
@@ -733,6 +743,48 @@ public final class VesselChunkRenderDriver {
             dimensions[i].unloadedSectionGenerations.setMaxEntries(clamped);
             dimensions[i].unloadedColumnGenerations.setMaxEntries(clamped);
         }
+    }
+
+    /** Returns the current monotonic load epoch for dimension {@code dim} (starts at {@code 0}). */
+    public long loadEpoch(int dim) {
+        return dimensionLoadEpochs.get(dim, 0L);
+    }
+
+    /**
+     * Advances and returns the monotonic load epoch for dimension {@code dim}, retiring all prior
+     * epochs so in-flight {@link #uploadSectionWithEpoch} calls scheduled before this point are
+     * rejected (including uploads for sections unloaded before their first upload).
+     */
+    public long advanceLoadEpoch(int dim) {
+        long cur = dimensionLoadEpochs.get(dim, 0L);
+        long next = cur == Long.MAX_VALUE ? Long.MAX_VALUE : cur + 1L;
+        dimensionLoadEpochs.put(dim, next);
+        return next;
+    }
+
+    /**
+     * Returns the highest unload-generation watermark evicted from dimension {@code dim}'s bounded
+     * section or column tombstone map, or {@link Long#MIN_VALUE} when no entry has been evicted.
+     */
+    public long evictedWatermarkFloor(int dim) {
+        DimensionState state = findDimension(dim);
+        if (state == null) {
+            return Long.MIN_VALUE;
+        }
+        boolean hasSec = state.unloadedSectionGenerations.hasEvictedFloor();
+        boolean hasCol = state.unloadedColumnGenerations.hasEvictedFloor();
+        if (!hasSec && !hasCol) {
+            return Long.MIN_VALUE;
+        }
+        if (!hasCol) {
+            return state.unloadedSectionGenerations.evictedFloor();
+        }
+        if (!hasSec) {
+            return state.unloadedColumnGenerations.evictedFloor();
+        }
+        return Math.max(
+                state.unloadedSectionGenerations.evictedFloor(),
+                state.unloadedColumnGenerations.evictedFloor());
     }
 
     /** Configures the initial vertex capacity for newly allocated region VBOs (rounded up to a quad multiple). */
@@ -814,29 +866,52 @@ public final class VesselChunkRenderDriver {
 
     /** Returns the total number of active {@link GpuRegion} arenas across all dimensions. */
     public int activeRegionCount() {
+        int count = dimensionCount;
+        DimensionState[] arr = dimensions;
+        int limit = Math.min(count, arr.length);
         int total = 0;
-        for (int i = 0; i < dimensionCount; i++) {
-            total += dimensions[i].activeRegionCount;
+        for (int i = 0; i < limit; i++) {
+            DimensionState state = arr[i];
+            if (state != null) {
+                total += state.activeRegionCount;
+            }
         }
         return total;
     }
 
     /** Returns the total number of active geometry-bearing sections across all dimensions. */
     public int activeSectionCount() {
+        int count = dimensionCount;
+        DimensionState[] arr = dimensions;
+        int limit = Math.min(count, arr.length);
         int total = 0;
-        for (int i = 0; i < dimensionCount; i++) {
-            total += dimensions[i].activeSectionCount;
+        for (int i = 0; i < limit; i++) {
+            DimensionState state = arr[i];
+            if (state != null) {
+                total += state.activeSectionCount;
+            }
         }
         return total;
     }
 
     /** Returns total live vertex bytes allocated inside active region VBOs across all dimensions. */
     public long vramBytesUsed() {
+        int count = dimensionCount;
+        DimensionState[] arr = dimensions;
+        int limit = Math.min(count, arr.length);
         long total = 0L;
-        for (int i = 0; i < dimensionCount; i++) {
-            DimensionState state = dimensions[i];
-            for (int r = 0; r < state.activeRegionCount; r++) {
-                total += (long) state.activeRegions[r].usedVertices * VERTEX_BYTES;
+        for (int i = 0; i < limit; i++) {
+            DimensionState state = arr[i];
+            if (state == null) {
+                continue;
+            }
+            GpuRegion[] regs = state.activeRegions;
+            int rLimit = Math.min(state.activeRegionCount, regs.length);
+            for (int r = 0; r < rLimit; r++) {
+                GpuRegion reg = regs[r];
+                if (reg != null) {
+                    total += (long) reg.usedVertices * VERTEX_BYTES;
+                }
             }
         }
         return total;
@@ -844,11 +919,22 @@ public final class VesselChunkRenderDriver {
 
     /** Returns total region VBO capacity bytes across all dimensions. */
     public long vramBytesCapacity() {
+        int count = dimensionCount;
+        DimensionState[] arr = dimensions;
+        int limit = Math.min(count, arr.length);
         long total = 0L;
-        for (int i = 0; i < dimensionCount; i++) {
-            DimensionState state = dimensions[i];
-            for (int r = 0; r < state.activeRegionCount; r++) {
-                total += (long) state.activeRegions[r].capacityVertices * VERTEX_BYTES;
+        for (int i = 0; i < limit; i++) {
+            DimensionState state = arr[i];
+            if (state == null) {
+                continue;
+            }
+            GpuRegion[] regs = state.activeRegions;
+            int rLimit = Math.min(state.activeRegionCount, regs.length);
+            for (int r = 0; r < rLimit; r++) {
+                GpuRegion reg = regs[r];
+                if (reg != null) {
+                    total += (long) reg.capacityVertices * VERTEX_BYTES;
+                }
             }
         }
         return total;
@@ -907,6 +993,101 @@ public final class VesselChunkRenderDriver {
             int[] bucketFirstVertex,
             int[] bucketVertexCount,
             long caveVisMask36) {
+        return uploadSectionInternal(
+                targetGl,
+                dim,
+                sx,
+                sy,
+                sz,
+                generation,
+                packedVertices20B,
+                bucketFirstVertex,
+                bucketVertexCount,
+                caveVisMask36,
+                false,
+                0L);
+    }
+
+    /**
+     * Uploads or replaces one packed {@code 16x16x16} chunk section bound to {@code epoch}.
+     *
+     * <p>Rejects uploads whose {@code epoch != loadEpoch(dim)} (incrementing
+     * {@link #staleUploadsRejected()} and returning {@code false}) without modifying GPU buffers
+     * or creating dimension state.
+     *
+     * @return {@code true} when accepted and applied, or {@code false} when rejected or unattached.
+     */
+    public boolean uploadSectionWithEpoch(
+            int dim,
+            int sx,
+            int sy,
+            int sz,
+            long generation,
+            ByteBuffer packedVertices20B,
+            int[] bucketFirstVertex,
+            int[] bucketVertexCount,
+            long caveVisMask36,
+            long epoch) {
+        return uploadSectionWithEpoch(
+                this.gl,
+                dim,
+                sx,
+                sy,
+                sz,
+                generation,
+                packedVertices20B,
+                bucketFirstVertex,
+                bucketVertexCount,
+                caveVisMask36,
+                epoch);
+    }
+
+    /**
+     * Uploads or replaces one packed {@code 16x16x16} chunk section using an explicit
+     * {@link TerrainGl}, rejecting uploads whose {@code epoch != loadEpoch(dim)}.
+     *
+     * @return {@code true} when accepted and applied, or {@code false} when rejected or {@code targetGl == null}.
+     */
+    public boolean uploadSectionWithEpoch(
+            TerrainGl targetGl,
+            int dim,
+            int sx,
+            int sy,
+            int sz,
+            long generation,
+            ByteBuffer packedVertices20B,
+            int[] bucketFirstVertex,
+            int[] bucketVertexCount,
+            long caveVisMask36,
+            long epoch) {
+        return uploadSectionInternal(
+                targetGl,
+                dim,
+                sx,
+                sy,
+                sz,
+                generation,
+                packedVertices20B,
+                bucketFirstVertex,
+                bucketVertexCount,
+                caveVisMask36,
+                true,
+                epoch);
+    }
+
+    private boolean uploadSectionInternal(
+            TerrainGl targetGl,
+            int dim,
+            int sx,
+            int sy,
+            int sz,
+            long generation,
+            ByteBuffer packedVertices20B,
+            int[] bucketFirstVertex,
+            int[] bucketVertexCount,
+            long caveVisMask36,
+            boolean checkEpoch,
+            long epoch) {
         if (bucketFirstVertex == null
                 || (bucketFirstVertex.length != BUCKET_COUNT
                         && bucketFirstVertex.length != LEGACY_BUCKET_COUNT_24)) {
@@ -964,18 +1145,24 @@ public final class VesselChunkRenderDriver {
             return false;
         }
 
+        if (checkEpoch && epoch != loadEpoch(dim)) {
+            staleUploadsRejected++;
+            return false;
+        }
+
         long secKey = VesselAotRuntime.packSectionKey(sx, sy, sz);
         long maskedCave = caveVisMask36 & CAVE_VIS_ALL;
         DimensionState state = getOrCreateDimension(dim);
 
-        if (state.sectionGenerations.containsKey(secKey)) {
+        boolean isLive = state.sectionGenerations.containsKey(secKey);
+        if (isLive) {
             long currentGen = state.sectionGenerations.get(secKey, Long.MIN_VALUE);
             if (generation < currentGen) {
                 staleUploadsRejected++;
                 return false;
             }
         }
-        if (isStaleAgainstUnloadWatermarks(state, secKey, sx, sz, generation)) {
+        if (isStaleAgainstUnloadWatermarks(state, secKey, sx, sz, generation, isLive)) {
             staleUploadsRejected++;
             return false;
         }
@@ -1387,15 +1574,17 @@ public final class VesselChunkRenderDriver {
      * every region VBO and VAO owned by that dimension without leaking handles.
      */
     public void onWorldUnload(int dim, TerrainGl targetGl) {
+        advanceLoadEpoch(dim);
         int idx = findDimensionIndex(dim);
         if (idx < 0) {
             return;
         }
-        DimensionState state = dimensions[idx];
+        DimensionState[] arr = dimensions;
+        DimensionState state = arr[idx];
         int last = dimensionCount - 1;
-        dimensions[idx] = dimensions[last];
-        dimensions[last] = null;
+        arr[idx] = arr[last];
         dimensionCount = last;
+        arr[last] = null;
 
         Throwable failure = null;
         for (int i = 0; i < state.activeRegionCount; i++) {
@@ -2403,20 +2592,26 @@ public final class VesselChunkRenderDriver {
         int indexBytes = useU32 ? 4 : 2;
         long totalBytes = (long) newCap * INDICES_PER_QUAD * indexBytes;
 
-        boolean created = false;
-        int ebo = sharedEboId;
-        if (ebo == 0) {
-            ebo = targetGl.genBuffers();
-            created = true;
-        }
+        int oldEbo = sharedEboId;
+        int newEbo = 0;
+        int reboundCount = 0;
+        int currentRebindVao = 0;
         int savedArrayBuf = targetGl.getInteger(GL_ARRAY_BUFFER_BINDING);
         Throwable primary = null;
         Throwable restore = null;
         try {
+            // Allocate and fully populate a separate replacement buffer before touching sharedEboId
+            // or any live region VAO, so any bufferData/bufferSubData failure leaves the old EBO
+            // store, capacity, index type, and region VAO bindings completely intact.
+            newEbo = targetGl.genBuffers();
+            if (newEbo <= 0) {
+                newEbo = 0;
+                throw new IllegalStateException("genBuffers returned invalid handle for shared quad EBO");
+            }
             // Upload via GL_ARRAY_BUFFER (never GL_ELEMENT_ARRAY_BUFFER) so initialization and
             // growth remain valid when VAO 0 is bound on strict OpenGL Core contexts without
             // mutating any caller VAO's element array buffer binding.
-            targetGl.bindBuffer(GL_ARRAY_BUFFER, ebo);
+            targetGl.bindBuffer(GL_ARRAY_BUFFER, newEbo);
             if (eboStageBuf == null) {
                 eboStageBuf = ByteBuffer.allocateDirect(EBO_STAGE_QUADS * INDICES_PER_QUAD * 4)
                         .order(ByteOrder.nativeOrder());
@@ -2435,17 +2630,44 @@ public final class VesselChunkRenderDriver {
                     quadOffset += batch;
                 }
             }
-            sharedEboId = ebo;
+            // Rebind every live region VAO (strictly > 0, never VAO 0) from oldEbo to newEbo
+            // before publishing newEbo and retiring oldEbo.
+            if (oldEbo > 0) {
+                for (int d = 0; d < dimensionCount; d++) {
+                    DimensionState state = dimensions[d];
+                    for (int i = 0; i < state.activeRegionCount; i++) {
+                        int vao = state.activeRegions[i].vaoId;
+                        if (vao > 0) {
+                            targetGl.bindVertexArray(vao);
+                            currentRebindVao = vao;
+                            targetGl.bindBuffer(GL_ELEMENT_ARRAY_BUFFER, newEbo);
+                            currentRebindVao = 0;
+                            reboundCount++;
+                        }
+                    }
+                }
+            }
+            // Publish new EBO ownership before deleting oldEbo so a deleteBuffers failure neither
+            // deletes the live newEbo nor rolls VAOs back to oldEbo.
+            sharedEboId = newEbo;
             sharedEboQuadCapacity = newCap;
             sharedEboIsU32 = useU32;
             this.owningGl = targetGl;
+            newEbo = 0;
+            reboundCount = 0;
+            if (oldEbo > 0) {
+                targetGl.deleteBuffers(oldEbo);
+            }
         } catch (Throwable t) {
             primary = t;
-            if (created) {
+            if (oldEbo > 0 && (reboundCount > 0 || currentRebindVao > 0)) {
+                rollbackRegionVaoEbos(targetGl, oldEbo, reboundCount, currentRebindVao, t);
+            }
+            if (newEbo > 0) {
                 try {
-                    targetGl.deleteBuffers(ebo);
+                    targetGl.deleteBuffers(newEbo);
                 } catch (Throwable suppressed) {
-                    t.addSuppressed(suppressed);
+                    recordRestoreFailure(diag, "sharedEbo.deleteFailedNew", t, null, suppressed);
                 }
             }
             throw rethrowUnchecked(t);
@@ -2458,6 +2680,34 @@ public final class VesselChunkRenderDriver {
         }
         if (primary == null && restore != null) {
             throw rethrowUnchecked(restore);
+        }
+    }
+
+    private void rollbackRegionVaoEbos(
+            TerrainGl targetGl, int oldEbo, int reboundCount, int currentRebindVao, Throwable primary) {
+        if (currentRebindVao > 0) {
+            try {
+                targetGl.bindVertexArray(currentRebindVao);
+                targetGl.bindBuffer(GL_ELEMENT_ARRAY_BUFFER, oldEbo);
+            } catch (Throwable suppressed) {
+                recordRestoreFailure(diag, "sharedEbo.rollbackCurrentVao", primary, null, suppressed);
+            }
+        }
+        int remaining = reboundCount;
+        for (int d = 0; d < dimensionCount && remaining > 0; d++) {
+            DimensionState state = dimensions[d];
+            for (int i = 0; i < state.activeRegionCount && remaining > 0; i++) {
+                int vao = state.activeRegions[i].vaoId;
+                if (vao > 0) {
+                    remaining--;
+                    try {
+                        targetGl.bindVertexArray(vao);
+                        targetGl.bindBuffer(GL_ELEMENT_ARRAY_BUFFER, oldEbo);
+                    } catch (Throwable suppressed) {
+                        recordRestoreFailure(diag, "sharedEbo.rollbackVao", primary, null, suppressed);
+                    }
+                }
+            }
         }
     }
 
@@ -2813,12 +3063,14 @@ public final class VesselChunkRenderDriver {
     }
 
     private static boolean isStaleAgainstUnloadWatermarks(
-            DimensionState state, long secKey, int sx, int sz, long generation) {
+            DimensionState state, long secKey, int sx, int sz, long generation, boolean isLive) {
         if (state.unloadedSectionGenerations.containsKey(secKey)) {
             long wm = state.unloadedSectionGenerations.get(secKey, Long.MIN_VALUE);
             if (generation <= wm) {
                 return true;
             }
+        } else if (!isLive && state.unloadedSectionGenerations.isAtOrBelowEvictedFloor(generation)) {
+            return true;
         }
         long colKey = packColumnKey(sx, sz);
         if (state.unloadedColumnGenerations.containsKey(colKey)) {
@@ -2826,6 +3078,8 @@ public final class VesselChunkRenderDriver {
             if (generation <= cwm) {
                 return true;
             }
+        } else if (!isLive && state.unloadedColumnGenerations.isAtOrBelowEvictedFloor(generation)) {
+            return true;
         }
         return false;
     }
@@ -2964,11 +3218,15 @@ public final class VesselChunkRenderDriver {
         if (idx >= 0) {
             return dimensions[idx];
         }
-        if (dimensionCount == dimensions.length) {
-            dimensions = Arrays.copyOf(dimensions, dimensions.length * 2);
+        int count = dimensionCount;
+        DimensionState[] arr = dimensions;
+        if (count == arr.length) {
+            arr = Arrays.copyOf(arr, arr.length * 2);
+            dimensions = arr;
         }
         DimensionState created = new DimensionState(dim, maxUnloadTombstones);
-        dimensions[dimensionCount++] = created;
+        arr[count] = created;
+        dimensionCount = count + 1;
         return created;
     }
 
@@ -5143,10 +5401,15 @@ public final class VesselChunkRenderDriver {
 
     private static final class BoundedLongWatermarkMap {
         private final LongLongMap map = new LongLongMap(16);
-        private long[] ring = new long[16];
+        private final LongLongMap seqMap = new LongLongMap(16);
+        private long[] ringKeys = new long[16];
+        private long[] ringSeqs = new long[16];
         private int ringHead;
         private int ringCount;
+        private long nextSeq;
         private int maxEntries;
+        private boolean hasEvictedFloor;
+        private long evictedWatermarkFloor = Long.MIN_VALUE;
 
         BoundedLongWatermarkMap(int maxEntries) {
             this.maxEntries = Math.max(0, maxEntries);
@@ -5164,8 +5427,28 @@ public final class VesselChunkRenderDriver {
             return map.size > 0 ? map.get(key, defaultValue) : defaultValue;
         }
 
+        boolean hasEvictedFloor() {
+            return hasEvictedFloor;
+        }
+
+        long evictedFloor() {
+            return evictedWatermarkFloor;
+        }
+
+        boolean isAtOrBelowEvictedFloor(long generation) {
+            return hasEvictedFloor && generation <= evictedWatermarkFloor;
+        }
+
+        private void recordEvicted(long watermark) {
+            if (!hasEvictedFloor || watermark > evictedWatermarkFloor) {
+                hasEvictedFloor = true;
+                evictedWatermarkFloor = watermark;
+            }
+        }
+
         void putMax(long key, long watermark) {
             if (maxEntries <= 0) {
+                recordEvicted(watermark);
                 return;
             }
             if (map.containsKey(key)) {
@@ -5173,20 +5456,36 @@ public final class VesselChunkRenderDriver {
                 if (watermark > prev) {
                     map.put(key, watermark);
                 }
+                long seq = ++nextSeq;
+                seqMap.put(key, seq);
+                appendRing(key, seq);
                 return;
             }
             evictTo(maxEntries - 1);
-            if (ringCount == ring.length) {
+            // Clamp newly inserted untracked keys up to evictedWatermarkFloor so an unstamped
+            // removal of a previously evicted key cannot lower its effective watermark below floor.
+            long effective = hasEvictedFloor && evictedWatermarkFloor > watermark
+                    ? evictedWatermarkFloor
+                    : watermark;
+            long seq = ++nextSeq;
+            map.put(key, effective);
+            seqMap.put(key, seq);
+            appendRing(key, seq);
+        }
+
+        private void appendRing(long key, long seq) {
+            if (ringCount == ringKeys.length) {
                 compactOrGrowRing();
             }
-            map.put(key, watermark);
-            ring[(ringHead + ringCount) % ring.length] = key;
+            int tail = (ringHead + ringCount) % ringKeys.length;
+            ringKeys[tail] = key;
+            ringSeqs[tail] = seq;
             ringCount++;
         }
 
         void remove(long key) {
-            if (map.size > 0) {
-                map.remove(key);
+            if (map.size > 0 && map.remove(key)) {
+                seqMap.remove(key);
                 if (map.size == 0) {
                     ringHead = 0;
                     ringCount = 0;
@@ -5196,41 +5495,64 @@ public final class VesselChunkRenderDriver {
 
         void setMaxEntries(int newMax) {
             this.maxEntries = Math.max(0, newMax);
+            evictTo(this.maxEntries);
             if (this.maxEntries == 0) {
                 map.clear();
+                seqMap.clear();
                 ringHead = 0;
                 ringCount = 0;
-                return;
             }
-            evictTo(this.maxEntries);
         }
 
         private void evictTo(int targetSize) {
             while (map.size > targetSize && ringCount > 0) {
-                long oldest = ring[ringHead];
+                long oldestKey = ringKeys[ringHead];
+                long oldestSeq = ringSeqs[ringHead];
                 ringHead++;
-                if (ringHead == ring.length) {
+                if (ringHead == ringKeys.length) {
                     ringHead = 0;
                 }
                 ringCount--;
-                map.remove(oldest);
+                if (seqMap.size > 0
+                        && seqMap.containsKey(oldestKey)
+                        && seqMap.get(oldestKey, 0L) == oldestSeq) {
+                    long evictedWm = map.get(oldestKey, Long.MIN_VALUE);
+                    map.remove(oldestKey);
+                    seqMap.remove(oldestKey);
+                    recordEvicted(evictedWm);
+                }
             }
         }
 
         private void compactOrGrowRing() {
-            int newCap = ring.length;
-            if (map.size >= newCap) {
-                newCap = Math.min(Math.max(16, maxEntries), Math.max(newCap * 2, map.size + 1));
+            int needed = map.size + 1;
+            int newCap = ringKeys.length;
+            if (needed > newCap) {
+                int capLimit = maxEntries > Integer.MAX_VALUE / 2 ? Integer.MAX_VALUE : maxEntries * 2;
+                if (capLimit < 16) {
+                    capLimit = 16;
+                }
+                if (needed > capLimit) {
+                    capLimit = needed;
+                }
+                int doubled = newCap > Integer.MAX_VALUE / 2 ? Integer.MAX_VALUE : newCap * 2;
+                newCap = Math.min(capLimit, Math.max(doubled, needed));
             }
-            long[] next = new long[newCap];
+            long[] nextKeys = new long[newCap];
+            long[] nextSeqs = new long[newCap];
             int written = 0;
             for (int i = 0; i < ringCount; i++) {
-                long k = ring[(ringHead + i) % ring.length];
-                if (map.containsKey(k)) {
-                    next[written++] = k;
+                int pos = (ringHead + i) % ringKeys.length;
+                long k = ringKeys[pos];
+                long s = ringSeqs[pos];
+                if (seqMap.size > 0 && seqMap.containsKey(k) && seqMap.get(k, 0L) == s) {
+                    nextKeys[written] = k;
+                    nextSeqs[written] = s;
+                    written++;
                 }
             }
-            ring = next;
+            ringKeys = nextKeys;
+            ringSeqs = nextSeqs;
             ringHead = 0;
             ringCount = written;
         }

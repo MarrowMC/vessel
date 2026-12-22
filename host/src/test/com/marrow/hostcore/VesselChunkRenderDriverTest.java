@@ -13,6 +13,9 @@ import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -52,6 +55,9 @@ public final class VesselChunkRenderDriverTest {
         testExplicitUploadOwningBackendDestroyNullZeroLeaks();
         testTextureCaptureThrowRestoresActiveTextureUnit();
         testUnassignedSlot6VisibleFromAllSixCardinalDirections();
+        testWatermarkEvictionFloorRingRefreshAndLoadEpoch();
+        testSharedEboAtomicGrowthAndVaoRollback();
+        testDimensionTablePublishVisibleWithoutNullSlot();
 
         System.out.println(
                 "[VesselChunkRenderDriverTest] passed=" + passed + " failed=" + failed);
@@ -165,7 +171,7 @@ public final class VesselChunkRenderDriverTest {
         checkEq(eboId, gl.vaos.get(Integer.valueOf(r1.vaoId())).boundEbo, "second region shares EBO");
         checkEq(eboId, driver.sharedEboId(), "shared EBO handle unchanged");
 
-        // Growing to MAX_U16_QUADS stays u16.
+        // Growing to MAX_U16_QUADS stays u16 and swaps atomically to a fresh EBO handle.
         int u16Quads = VesselChunkRenderDriver.MAX_U16_QUADS;
         int[] bigCount = new int[VesselChunkRenderDriver.BUCKET_COUNT];
         bigCount[0] = u16Quads * 4;
@@ -174,8 +180,13 @@ public final class VesselChunkRenderDriverTest {
                 VesselChunkRenderDriver.CAVE_VIS_ALL), "upload 16383 quads");
         check(!driver.isSharedEboU32(), "16383 quads stays u16");
         checkEq(u16Quads, driver.sharedEboQuadCapacity(), "EBO cap matches 16383");
+        int u16EboId = driver.sharedEboId();
+        check(u16EboId != eboId, "u16 growth allocates a fresh shared EBO handle");
+        check(!gl.buffers.containsKey(Integer.valueOf(eboId)), "initial EBO deleted after atomic u16 growth");
+        checkEq(u16EboId, gl.vaos.get(Integer.valueOf(r0.vaoId())).boundEbo, "r0 VAO rebound to u16 EBO");
+        checkEq(u16EboId, gl.vaos.get(Integer.valueOf(r1.vaoId())).boundEbo, "r1 VAO rebound to u16 EBO");
 
-        // Exceeding MAX_U16_QUADS promotes to u32 keeping the same EBO handle.
+        // Exceeding MAX_U16_QUADS promotes to u32 by swapping atomically to a fresh EBO handle.
         int u32Quads = VesselChunkRenderDriver.MAX_U16_QUADS + 1;
         bigCount[0] = u32Quads * 4;
         ByteBuffer u32Buf = ByteBuffer.allocateDirect(bigCount[0] * 20).order(ByteOrder.LITTLE_ENDIAN);
@@ -183,8 +194,12 @@ public final class VesselChunkRenderDriverTest {
                 VesselChunkRenderDriver.CAVE_VIS_ALL), "upload 16384 quads");
         check(driver.isSharedEboU32(), "16384 quads promotes to u32");
         checkEq(VesselChunkRenderDriver.GL_UNSIGNED_INT, driver.sharedEboIndexType(), "EBO index type u32");
-        checkEq(eboId, driver.sharedEboId(), "u32 promotion reuses shared EBO handle");
-        byte[] eboBytes32 = gl.buffers.get(Integer.valueOf(eboId));
+        int u32EboId = driver.sharedEboId();
+        check(u32EboId != u16EboId, "u32 promotion allocates a fresh shared EBO handle");
+        check(!gl.buffers.containsKey(Integer.valueOf(u16EboId)), "u16 EBO deleted after atomic u32 promotion");
+        checkEq(u32EboId, gl.vaos.get(Integer.valueOf(r0.vaoId())).boundEbo, "r0 VAO rebound to u32 EBO");
+        checkEq(u32EboId, gl.vaos.get(Integer.valueOf(r1.vaoId())).boundEbo, "r1 VAO rebound to u32 EBO");
+        byte[] eboBytes32 = gl.buffers.get(Integer.valueOf(u32EboId));
         ByteBuffer view32 = ByteBuffer.wrap(eboBytes32).order(ByteOrder.nativeOrder());
         int lastQuad = u32Quads - 1;
         int baseV = lastQuad * 4;
@@ -1055,11 +1070,296 @@ public final class VesselChunkRenderDriverTest {
         checkEq(4, driver.unloadTombstoneCount(3), "tombstone map bounded at 4 entries");
         check(!driver.uploadSection(3, 9, 0, 0, 49L, makePackedVertices(4, (byte) 0x49, 0),
                 first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "most recent tombstone retained");
-        check(driver.uploadSection(3, 0, 0, 0, 49L, makePackedVertices(4, (byte) 0x49, 0),
-                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "oldest tombstone evicted cleanly");
+        checkEq(50L, driver.evictedWatermarkFloor(3), "evicted watermark floor raised to 50");
+        check(!driver.uploadSection(3, 0, 0, 0, 49L, makePackedVertices(4, (byte) 0x49, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "evicted tombstone floor rejects stale gen 49");
+        check(!driver.uploadSection(3, 0, 0, 0, 50L, makePackedVertices(4, (byte) 0x50, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "evicted tombstone floor rejects equal gen 50");
+        check(driver.uploadSection(3, 0, 0, 0, 51L, makePackedVertices(4, (byte) 0x51, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "gen 51 above evicted watermark floor accepted");
 
         driver.destroy(gl);
         assertZeroGlLeaks(gl, "testUnloadGenerationWatermarksAndBoundedTombstones");
+    }
+
+    private static void testWatermarkEvictionFloorRingRefreshAndLoadEpoch() {
+        FakeTerrainGl gl = new FakeTerrainGl(true, true);
+        VesselChunkRenderDriver driver = new VesselChunkRenderDriver(gl);
+        int[] first = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        int[] count = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        count[0] = 4;
+
+        // 1. Cap 2: remove A:100, B:1, C:2 -> A:100 is evicted, raising floor to 100.
+        //    A:99 and A:100 must be rejected; A:101 accepted.
+        driver.setMaxUnloadTombstones(2);
+        // Live section D (gen 5) uploaded before eviction must remain updatable to gen 6.
+        check(driver.uploadSection(10, 99, 0, 0, 5L, makePackedVertices(4, (byte) 0x05, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "live D gen 5 accepted");
+        driver.removeSection(10, 0, 0, 0, gl, 100L);
+        driver.removeSection(10, 1, 0, 0, gl, 1L);
+        checkEq(Long.MIN_VALUE, driver.evictedWatermarkFloor(10), "no floor before eviction");
+        driver.removeSection(10, 2, 0, 0, gl, 2L);
+        checkEq(2, driver.unloadTombstoneCount(10), "tombstone map stays capped at 2");
+        checkEq(100L, driver.evictedWatermarkFloor(10), "evicting A:100 sets floor to 100");
+        check(!driver.uploadSection(10, 0, 0, 0, 99L, makePackedVertices(4, (byte) 0x63, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "A:99 rejected after A:100 evicted");
+        check(!driver.uploadSection(10, 0, 0, 0, 100L, makePackedVertices(4, (byte) 0x64, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "A:100 rejected after A:100 evicted");
+        // Unstamped remove of a forgotten/evicted section must not lower its watermark below floor.
+        driver.removeSection(10, 0, 0, 0);
+        check(!driver.uploadSection(10, 0, 0, 0, 50L, makePackedVertices(4, (byte) 0x32, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "unstamped remove cannot reset floor for A");
+        check(driver.uploadSection(10, 0, 0, 0, 101L, makePackedVertices(4, (byte) 0x65, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "A:101 accepted above floor");
+        check(driver.uploadSection(10, 99, 0, 0, 6L, makePackedVertices(4, (byte) 0x06, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "live D still updatable to gen 6");
+
+        // 2. Updating A refreshes its ring position: A:100, B:1, A:105, C:2 -> evicts B:1, keeps A:105.
+        driver.removeSection(11, 0, 0, 0, gl, 100L);
+        driver.removeSection(11, 1, 0, 0, gl, 1L);
+        driver.removeSection(11, 0, 0, 0, gl, 105L);
+        driver.removeSection(11, 2, 0, 0, gl, 2L);
+        checkEq(1L, driver.evictedWatermarkFloor(11), "refreshing A caused B:1 (not A:105) to evict");
+        check(!driver.uploadSection(11, 0, 0, 0, 104L, makePackedVertices(4, (byte) 0x68, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "A:104 rejected by retained A:105");
+        check(!driver.uploadSection(11, 0, 0, 0, 105L, makePackedVertices(4, (byte) 0x69, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "A:105 rejected by retained A:105");
+        check(!driver.uploadSection(11, 1, 0, 0, 1L, makePackedVertices(4, (byte) 0x01, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "B:1 rejected by floor 1");
+        check(driver.uploadSection(11, 0, 0, 0, 106L, makePackedVertices(4, (byte) 0x6A, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "A:106 accepted");
+
+        // 3. Removing and reinserting A leaves a stale ring entry that must NOT evict the new A.
+        driver.removeSection(12, 0, 0, 0, gl, 100L);
+        driver.removeSection(12, 1, 0, 0, gl, 1L);
+        check(driver.uploadSection(12, 0, 0, 0, 101L, makePackedVertices(4, (byte) 0x65, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "re-upload A:101 clears A tombstone");
+        check(driver.removeSection(12, 0, 0, 0, gl, 101L), "re-remove A:101 inserts fresh sequence");
+        driver.removeSection(12, 2, 0, 0, gl, 2L);
+        checkEq(1L, driver.evictedWatermarkFloor(12), "stale (A, seq1) skipped so B:1 evicted instead of A:101");
+        check(!driver.uploadSection(12, 0, 0, 0, 101L, makePackedVertices(4, (byte) 0x65, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "new A:101 tombstone preserved");
+        check(driver.uploadSection(12, 0, 0, 0, 102L, makePackedVertices(4, (byte) 0x66, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "A:102 accepted after A:101");
+
+        // 4. Repeated updates trigger ring compaction cleanly without exceeding capacity.
+        for (int i = 0; i < 64; i++) {
+            driver.removeSection(13, 0, 0, 0, gl, 10L + i);
+            driver.removeSection(13, 1, 0, 0, gl, 10L + i);
+        }
+        checkEq(2, driver.unloadTombstoneCount(13), "repeated updates keep map size at cap 2");
+        checkEq(Long.MIN_VALUE, driver.evictedWatermarkFloor(13), "updating existing keys causes zero evictions");
+        driver.removeSection(13, 2, 0, 0, gl, 1L);
+        checkEq(73L, driver.evictedWatermarkFloor(13), "evicting after 64 updates raises floor to 73");
+
+        // 5. Load epoch rejects retired pre-upload and post-world-unload uploads without creating state.
+        checkEq(0L, driver.loadEpoch(14), "initial loadEpoch is 0");
+        long ep1 = driver.advanceLoadEpoch(14);
+        checkEq(1L, ep1, "advanceLoadEpoch returns 1");
+        long rejectedBefore = driver.staleUploadsRejected();
+        int regionsBefore = driver.activeRegionCount();
+        check(!driver.uploadSectionWithEpoch(14, 0, 0, 0, 1L, makePackedVertices(4, (byte) 0x01, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL, 0L), "retired epoch 0 rejected");
+        check(!driver.uploadSectionWithEpoch(14, 0, 0, 0, 1L, makePackedVertices(4, (byte) 0x01, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL, 99L), "unissued epoch 99 rejected");
+        checkEq(rejectedBefore + 2L, driver.staleUploadsRejected(), "stale counter incremented for bad epochs");
+        checkEq(regionsBefore, driver.activeRegionCount(), "rejected epoch did not create region");
+        check(driver.uploadSectionWithEpoch(14, 0, 0, 0, 1L, makePackedVertices(4, (byte) 0x01, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL, ep1), "current epoch 1 accepted");
+        driver.onWorldUnload(14, gl);
+        long ep2 = driver.loadEpoch(14);
+        check(ep2 > ep1, "onWorldUnload advances loadEpoch");
+        check(!driver.uploadSectionWithEpoch(14, 0, 0, 0, 2L, makePackedVertices(4, (byte) 0x02, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL, ep1), "pre-unload epoch 1 rejected");
+        check(driver.uploadSectionWithEpoch(14, 0, 0, 0, 2L, makePackedVertices(4, (byte) 0x02, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL, ep2), "post-unload epoch 2 accepted");
+
+        // 6. Shrinking maxUnloadTombstones to 0 records floor for evicted entries.
+        driver.setMaxUnloadTombstones(0);
+        checkEq(0, driver.unloadTombstoneCount(13), "shrinking cap to 0 empties map");
+        check(!driver.uploadSection(13, 2, 0, 0, 73L, makePackedVertices(4, (byte) 0x49, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "floor retained after shrinking cap to 0");
+
+        driver.destroy(gl);
+        assertZeroGlLeaks(gl, "testWatermarkEvictionFloorRingRefreshAndLoadEpoch");
+    }
+
+    private static void testSharedEboAtomicGrowthAndVaoRollback() {
+        FakeTerrainGl gl = new FakeTerrainGl(true, true);
+        gl.forbidEboBindWithVaoZero = true;
+        VesselChunkRenderDriver driver = new VesselChunkRenderDriver(gl);
+
+        int[] first = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        int[] smallCount = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        smallCount[0] = 4;
+        ByteBuffer smallBuf = makePackedVertices(4, (byte) 0x33, 0);
+        check(driver.uploadSection(0, 0, 0, 0, 1L, smallBuf, first, smallCount,
+                VesselChunkRenderDriver.CAVE_VIS_ALL), "upload region 0 in dim 0");
+        check(driver.uploadSection(1, 0, 0, 0, 1L, smallBuf, first, smallCount,
+                VesselChunkRenderDriver.CAVE_VIS_ALL), "upload region 1 in dim 1");
+
+        GpuRegion r0 = driver.region(0, 0, 0, 0);
+        GpuRegion r1 = driver.region(1, 0, 0, 0);
+        int oldEbo = driver.sharedEboId();
+        checkEq(VesselChunkRenderDriver.INITIAL_EBO_QUADS, driver.sharedEboQuadCapacity(), "initial 1024-quad EBO");
+        check(!driver.isSharedEboU32(), "initial EBO is u16");
+        byte[] oldEboBytes = Arrays.copyOf(gl.buffers.get(Integer.valueOf(oldEbo)),
+                gl.buffers.get(Integer.valueOf(oldEbo)).length);
+        int bufCountBefore = gl.buffers.size();
+
+        FakeVao callerVao = new FakeVao();
+        callerVao.boundEbo = 777;
+        gl.vaos.put(Integer.valueOf(50), callerVao);
+        gl.boundVao = 50;
+        gl.boundElementArrayBuffer = 777;
+        gl.boundArrayBuffer = 88;
+
+        int growQuads = 2049;
+        int[] growCount = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+        growCount[0] = growQuads * 4;
+        ByteBuffer growBuf = ByteBuffer.allocateDirect(growCount[0] * 20).order(ByteOrder.LITTLE_ENDIAN);
+
+        // (a) Fail first bufferSubData during 1024 -> 4096 growth.
+        gl.throwOnNextBufferSubData = true;
+        boolean threw = false;
+        try {
+            driver.uploadSection(0, 0, 0, 1, 1L, growBuf, first, growCount, VesselChunkRenderDriver.CAVE_VIS_ALL);
+        } catch (RuntimeException expected) {
+            threw = true;
+        }
+        check(threw, "EBO bufferSubData failure propagated");
+        checkEq(oldEbo, driver.sharedEboId(), "old EBO handle kept after bufferSubData throw");
+        checkEq(VesselChunkRenderDriver.INITIAL_EBO_QUADS, driver.sharedEboQuadCapacity(),
+                "old 1024 capacity kept after bufferSubData throw");
+        check(!driver.isSharedEboU32(), "old u16 index type kept after bufferSubData throw");
+        check(Arrays.equals(oldEboBytes, gl.buffers.get(Integer.valueOf(oldEbo))),
+                "old 1024-quad EBO bytes completely intact after bufferSubData throw");
+        checkEq(oldEbo, gl.vaos.get(Integer.valueOf(r0.vaoId())).boundEbo, "r0 VAO still binds old EBO");
+        checkEq(oldEbo, gl.vaos.get(Integer.valueOf(r1.vaoId())).boundEbo, "r1 VAO still binds old EBO");
+        checkEq(bufCountBefore, gl.buffers.size(), "failed new EBO deleted without leak");
+        checkEq(50, gl.boundVao, "caller VAO 50 restored");
+        checkEq(777, callerVao.boundEbo, "caller VAO 50 EBO untouched");
+        checkEq(88, gl.boundArrayBuffer, "caller GL_ARRAY_BUFFER restored");
+
+        // (b) Fail bufferData during EBO growth.
+        gl.throwOnNextBufferData = true;
+        threw = false;
+        try {
+            driver.uploadSection(0, 0, 0, 1, 1L, growBuf, first, growCount, VesselChunkRenderDriver.CAVE_VIS_ALL);
+        } catch (RuntimeException expected) {
+            threw = true;
+        }
+        check(threw, "EBO bufferData failure propagated");
+        checkEq(oldEbo, driver.sharedEboId(), "old EBO handle kept after bufferData throw");
+        check(Arrays.equals(oldEboBytes, gl.buffers.get(Integer.valueOf(oldEbo))),
+                "old EBO bytes intact after bufferData throw");
+        checkEq(bufCountBefore, gl.buffers.size(), "failed new EBO deleted after bufferData throw");
+
+        // (c) genBuffers returning 0 during EBO growth.
+        gl.returnZeroOnNextGenBuffers = true;
+        threw = false;
+        try {
+            driver.uploadSection(0, 0, 0, 1, 1L, growBuf, first, growCount, VesselChunkRenderDriver.CAVE_VIS_ALL);
+        } catch (RuntimeException expected) {
+            threw = true;
+        }
+        check(threw, "EBO genBuffers=0 failure propagated");
+        checkEq(oldEbo, driver.sharedEboId(), "old EBO handle kept after genBuffers=0");
+        checkEq(bufCountBefore, gl.buffers.size(), "no leaked buffer after genBuffers=0");
+
+        // (d) Add a 3rd region; fail binding newEbo on the 2nd region VAO -> rollback all VAOs to oldEbo.
+        check(driver.uploadSection(0, 8, 0, 0, 1L, smallBuf, first, smallCount,
+                VesselChunkRenderDriver.CAVE_VIS_ALL), "upload region 2 in dim 0");
+        GpuRegion r2 = driver.region(0, 1, 0, 0);
+        int bufCountWithR2 = gl.buffers.size();
+        gl.throwOnElementBufferBindVao = r1.vaoId();
+        gl.throwOnElementBufferBindSkipBuf = oldEbo;
+        threw = false;
+        try {
+            driver.uploadSection(0, 0, 0, 1, 1L, growBuf, first, growCount, VesselChunkRenderDriver.CAVE_VIS_ALL);
+        } catch (RuntimeException expected) {
+            threw = true;
+        }
+        gl.throwOnElementBufferBindVao = 0;
+        check(threw, "VAO rebind failure propagated");
+        checkEq(oldEbo, driver.sharedEboId(), "old EBO handle kept after VAO rebind throw");
+        checkEq(VesselChunkRenderDriver.INITIAL_EBO_QUADS, driver.sharedEboQuadCapacity(),
+                "old capacity kept after VAO rebind throw");
+        checkEq(oldEbo, gl.vaos.get(Integer.valueOf(r0.vaoId())).boundEbo, "r0 VAO rolled back to old EBO");
+        checkEq(oldEbo, gl.vaos.get(Integer.valueOf(r1.vaoId())).boundEbo, "r1 VAO remains on old EBO");
+        checkEq(oldEbo, gl.vaos.get(Integer.valueOf(r2.vaoId())).boundEbo, "r2 VAO remains on old EBO");
+        checkEq(bufCountWithR2, gl.buffers.size(), "new EBO deleted after VAO rebind rollback");
+        checkEq(50, gl.boundVao, "caller VAO 50 restored after rollback");
+        checkEq(777, callerVao.boundEbo, "caller VAO 50 EBO untouched after rollback");
+
+        // (e) Retry with no faults (also with VAO 0 bound) -> succeeds, all VAOs rebound, old EBO deleted.
+        gl.boundVao = 0;
+        gl.boundElementArrayBuffer = 0;
+        check(driver.uploadSection(0, 0, 0, 1, 1L, growBuf, first, growCount,
+                VesselChunkRenderDriver.CAVE_VIS_ALL), "retry 2049-quad upload succeeds");
+        int newEbo = driver.sharedEboId();
+        check(newEbo != oldEbo, "successful growth switched to new EBO handle");
+        checkEq(4096, driver.sharedEboQuadCapacity(), "grown EBO capacity is 4096");
+        check(!gl.buffers.containsKey(Integer.valueOf(oldEbo)), "old EBO deleted after successful swap");
+        checkEq(newEbo, gl.vaos.get(Integer.valueOf(r0.vaoId())).boundEbo, "r0 VAO bound to new EBO");
+        checkEq(newEbo, gl.vaos.get(Integer.valueOf(r1.vaoId())).boundEbo, "r1 VAO bound to new EBO");
+        checkEq(newEbo, gl.vaos.get(Integer.valueOf(r2.vaoId())).boundEbo, "r2 VAO bound to new EBO");
+        checkEq(0, gl.eboBindWithVaoZeroCount, "zero EBO binds with VAO 0 across growth and rollback");
+
+        gl.vaos.remove(Integer.valueOf(50));
+        driver.destroy(gl);
+        assertZeroGlLeaks(gl, "testSharedEboAtomicGrowthAndVaoRollback");
+    }
+
+    private static void testDimensionTablePublishVisibleWithoutNullSlot() {
+        FakeTerrainGl gl = new FakeTerrainGl(true, true);
+        final VesselChunkRenderDriver driver = new VesselChunkRenderDriver(gl);
+        final AtomicBoolean running = new AtomicBoolean(true);
+        final AtomicReference<Throwable> readerErr = new AtomicReference<Throwable>();
+        Thread reader = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    while (running.get()) {
+                        int rc = driver.activeRegionCount();
+                        int sc = driver.activeSectionCount();
+                        long used = driver.vramBytesUsed();
+                        long cap = driver.vramBytesCapacity();
+                        if (rc < 0 || sc < 0 || used < 0L || cap < 0L) {
+                            throw new AssertionError("negative telemetry");
+                        }
+                    }
+                } catch (Throwable t) {
+                    readerErr.set(t);
+                }
+            }
+        });
+        reader.setDaemon(true);
+        reader.start();
+        try {
+            int[] first = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+            int[] count = new int[VesselChunkRenderDriver.BUCKET_COUNT];
+            count[0] = 4;
+            ByteBuffer buf = makePackedVertices(4, (byte) 0x44, 0);
+            for (int round = 0; round < 32; round++) {
+                for (int d = 0; d < 10; d++) {
+                    driver.uploadSection(d, 0, 0, 0, 1L + round, buf, first, count,
+                            VesselChunkRenderDriver.CAVE_VIS_ALL);
+                }
+                for (int d = 0; d < 10; d++) {
+                    driver.onWorldUnload(d, gl);
+                }
+            }
+        } finally {
+            running.set(false);
+            try {
+                reader.join(2000L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        check(readerErr.get() == null, "concurrent telemetry reader threw: " + readerErr.get());
+        driver.destroy(gl);
+        assertZeroGlLeaks(gl, "testDimensionTablePublishVisibleWithoutNullSlot");
     }
 
     private static void testFailedReplacementUploadPreservesExistingMesh() {
@@ -1448,6 +1748,10 @@ public final class VesselChunkRenderDriverTest {
         boolean throwOnDraw;
         boolean throwOnRestoreArrayBuffer;
         boolean throwOnNextBufferSubData;
+        boolean throwOnNextBufferData;
+        boolean returnZeroOnNextGenBuffers;
+        int throwOnElementBufferBindVao;
+        int throwOnElementBufferBindSkipBuf;
         boolean throwOnNextGetTexBinding2D;
         boolean forbidEboBindWithVaoZero;
         int eboBindWithVaoZeroCount;
@@ -1525,6 +1829,10 @@ public final class VesselChunkRenderDriverTest {
 
         @Override public int genBuffers() {
             totalCalls++;
+            if (returnZeroOnNextGenBuffers) {
+                returnZeroOnNextGenBuffers = false;
+                return 0;
+            }
             int id = nextBuf++;
             buffers.put(Integer.valueOf(id), new byte[0]);
             return id;
@@ -1553,6 +1861,12 @@ public final class VesselChunkRenderDriverTest {
                             throw new IllegalStateException("GL_INVALID_OPERATION: EBO bind while VAO 0");
                         }
                     }
+                    if (throwOnElementBufferBindVao > 0
+                            && boundVao == throwOnElementBufferBindVao
+                            && buffer != throwOnElementBufferBindSkipBuf) {
+                        throwOnElementBufferBindVao = 0;
+                        throw new RuntimeException("simulated EBO bind failure on VAO " + boundVao);
+                    }
                     boundElementArrayBuffer = buffer;
                     FakeVao v = vaos.get(Integer.valueOf(boundVao));
                     if (v != null) {
@@ -1575,12 +1889,20 @@ public final class VesselChunkRenderDriverTest {
 
         @Override public void bufferData(int target, long sizeBytes, int usage) {
             totalCalls++;
+            if (throwOnNextBufferData) {
+                throwOnNextBufferData = false;
+                throw new RuntimeException("simulated bufferData failure");
+            }
             int id = bufferForTarget(target);
             buffers.put(Integer.valueOf(id), new byte[(int) sizeBytes]);
         }
 
         @Override public void bufferData(int target, ByteBuffer data, int usage) {
             totalCalls++;
+            if (throwOnNextBufferData) {
+                throwOnNextBufferData = false;
+                throw new RuntimeException("simulated bufferData failure");
+            }
             int id = bufferForTarget(target);
             byte[] arr = new byte[data.remaining()];
             int pos = data.position();
