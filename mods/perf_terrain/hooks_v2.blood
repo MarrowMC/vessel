@@ -2546,22 +2546,37 @@ pub fn on_vessel_terrain_rebuild() -> u32 needs { marrow.Core, marrow.WorldRead 
     }
 }
 
+priv fn prk_dispatch_terrain_host_pass(pass_id: u8) -> u32 needs { marrow.Core, marrow.GpuV2 } {
+    if pass_id > marrow.GPU_TERRAIN_MAX_PASS_ID {
+        return 0u32
+    }
+    let drawn: u32 = marrow.GpuV2.terrain_host_pass(pass_id)
+    if drawn > 0u32 {
+        marrow.Core.cancel_event()
+    }
+    drawn
+}
+
 /// Standalone 0-argument `.VesselTerrainDraw` (hook bit 41) entrypoint for fused `.bmod` dispatch.
 ///
 /// Immediately returns `0` with zero heap allocations when uninitialized, busy, disabled, or
 /// when canonical `vessel.mdi_terrain` (or fallback `vessel.terrain_mdi` /
-/// `vessel.terrain_region_arena`) is off. Emits each of the four render passes (`Solid`,
-/// `Cutout`, `Translucent`, `Tripwire`) into its own retained pre-reserved `MultiDrawBatch`
-/// so later passes never clear earlier ones before inspection or submission. Does not call
-/// `Core.cancel_event()` because `marrow.GpuV2` does not yet expose a terrain-region MDI
-/// upload or draw primitive, leaving vanilla terrain rendering intact.
-pub fn on_vessel_terrain_draw() -> u32 needs { marrow.Core } {
+/// `vessel.terrain_region_arena`) is off, without calling `marrow.GpuV2.terrain_host_pass` or
+/// `marrow.Core.cancel_event`. Emits each of the four render passes (`Solid`, `Cutout`,
+/// `Translucent`, `Tripwire`) into its own retained pre-reserved `MultiDrawBatch` so later
+/// passes never clear earlier ones before inspection or submission, then requests the host's
+/// canonical `VesselTerrainPipeline` pass via `marrow.GpuV2.terrain_host_pass` (pass `0` /
+/// `Solid`, guarded by `marrow.GPU_TERRAIN_MAX_PASS_ID`, while `.VesselTerrainDraw` carries
+/// no per-pass selector on `marrow.Core`). Calls `marrow.Core.cancel_event()` and returns the
+/// host-pass draw count only when `terrain_host_pass` returns `> 0`; when it returns `0`,
+/// leaves the event uncancelled so vanilla terrain rendering continues intact.
+pub fn on_vessel_terrain_draw() -> u32 needs { marrow.Core, marrow.GpuV2 } {
     match prk_try_claim_existing() {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfTerrainLiveBox = move slot
-            let out: u32 = if box_val.enabled && box_val.mdi_enabled {
+            let (out, run_host_pass): (u32, bool) = if box_val.enabled && box_val.mdi_enabled {
                 box_val.terrain_draws_seen = std.u64.saturating_add(box_val.terrain_draws_seen, 1u64)
-                if prk_sync_world_seed(mut box_val) || box_val.state.origin_table.active_count == 0u32 {
+                let emitted: u32 = if prk_sync_world_seed(mut box_val) || box_val.state.origin_table.active_count == 0u32 {
                     prk_clear_draw_batches(mut box_val)
                     0u32
                 } else {
@@ -2576,10 +2591,17 @@ pub fn on_vessel_terrain_draw() -> u32 needs { marrow.Core } {
                     box_val.last_pass_draws[3u64] = n_trip
                     n_solid + n_cutout + n_trans + n_trip
                 }
+                (emitted, true)
             } else {
-                0u32
+                (0u32, false)
             }
             prk_release_live_box(handle, persisted, move box_val)
+            if run_host_pass {
+                let drawn: u32 = prk_dispatch_terrain_host_pass(RenderPass.Solid.to_u8())
+                if drawn > 0u32 {
+                    return drawn
+                }
+            }
             out
         }
         .Busy => 0u32,

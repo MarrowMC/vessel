@@ -286,12 +286,17 @@ test "perf_terrain_hooks_v2_28_bucket_origin_table_and_tripwire_emit" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn pt_budget_terrain_hooks() -> (u32, u32) needs { marrow.Core, marrow.WorldRead } {
+priv fn pt_budget_terrain_draw() -> u32 needs { marrow.Core, marrow.GpuV2 } {
+    on_vessel_terrain_draw()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_budget_terrain_hooks() -> (u32, u32) needs { marrow.Core, marrow.GpuV2, marrow.WorldRead } {
     (on_vessel_terrain_rebuild(), on_vessel_terrain_draw())
 }
 
 @budget(max_heap_allocs: 0)
-priv fn pt_budget_all_hot_hooks() -> (u32, u32, u32, u32) needs { marrow.Core, marrow.WorldRead } {
+priv fn pt_budget_all_hot_hooks() -> (u32, u32, u32, u32) needs { marrow.Core, marrow.GpuV2, marrow.WorldRead } {
     (on_vessel_terrain_rebuild(), on_vessel_terrain_draw(), on_frame_begin(), on_client_tick())
 }
 
@@ -1067,5 +1072,109 @@ test "perf_terrain_hooks_v2_slot_collision_keeps_existing_on_failed_upsert" {
         }
         assert on_shutdown()
     }
+}
+
+test "perf_terrain_hooks_v2_terrain_host_pass_cancel_and_arm_b_budget" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // Uninitialized fast path skips terrain_host_pass and cancel_event with zero heap allocs.
+    marrow.sim_set_terrain_host_pass_active(sim, true)
+    provide { marrow.SimHostV2(sim) } {
+        assert pt_budget_terrain_draw() == 0u32
+    }
+    assert marrow.sim_terrain_host_pass_calls(sim) == 0u32
+    assert !marrow.sim_event_cancelled(sim)
+
+    // Inactive host pass returns 0 and leaves vanilla rendering uncancelled.
+    marrow.sim_set_terrain_host_pass_active(sim, false)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert pt_budget_terrain_draw() == 0u32
+    }
+    assert marrow.sim_terrain_host_pass_calls(sim) == 0u32
+    assert !marrow.sim_event_cancelled(sim)
+
+    // Active host pass returns > 0 and cancels vanilla rendering for that pass with zero heap allocs.
+    marrow.sim_set_terrain_host_pass_active(sim, true)
+    let active_drawn: u32 = provide { marrow.SimHostV2(sim) } {
+        pt_budget_terrain_draw()
+    }
+    assert active_drawn > 0u32
+    assert marrow.sim_terrain_host_pass_calls(sim) == 1u32
+    assert marrow.sim_terrain_host_pass_mask(sim) == 1u8
+    assert marrow.sim_event_cancelled(sim)
+
+    // Toggling host pass back to inactive preserves vanilla rendering and returns 0.
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_terrain_host_pass_active(sim, false)
+    provide { marrow.SimHostV2(sim) } {
+        assert pt_budget_terrain_draw() == 0u32
+    }
+    assert marrow.sim_terrain_host_pass_calls(sim) == 0u32
+    assert !marrow.sim_event_cancelled(sim)
+
+    // Out-of-range pass_id is rejected before calling GpuV2.terrain_host_pass or cancel_event.
+    marrow.sim_set_terrain_host_pass_active(sim, true)
+    provide { marrow.SimHostV2(sim) } {
+        assert prk_dispatch_terrain_host_pass(marrow.GPU_TERRAIN_MAX_PASS_ID + 1u8) == 0u32
+    }
+    assert marrow.sim_terrain_host_pass_calls(sim) == 0u32
+    assert !marrow.sim_event_cancelled(sim)
+
+    // Valid pass_id at the upper inclusive bound (GPU_TERRAIN_MAX_PASS_ID) records bit and cancels.
+    provide { marrow.SimHostV2(sim) } {
+        assert prk_dispatch_terrain_host_pass(marrow.GPU_TERRAIN_MAX_PASS_ID) > 0u32
+    }
+    assert marrow.sim_terrain_host_pass_calls(sim) == 1u32
+    assert marrow.sim_terrain_host_pass_mask(sim) == (1u8 << marrow.GPU_TERRAIN_MAX_PASS_ID)
+    assert marrow.sim_event_cancelled(sim)
+
+    // Populated local batches do not cancel vanilla while host pass is inactive, and do once active.
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_terrain_host_pass_active(sim, false)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 2i32, 66i32, 2i32, 1u32)
+        assert on_client_tick() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert on_vessel_terrain_draw() == 3u32
+    }
+    assert !marrow.sim_event_cancelled(sim)
+    marrow.sim_set_terrain_host_pass_active(sim, true)
+    let populated_drawn: u32 = provide { marrow.SimHostV2(sim) } {
+        on_vessel_terrain_draw()
+    }
+    assert populated_drawn > 0u32
+    assert marrow.sim_terrain_host_pass_calls(sim) == 1u32
+    assert marrow.sim_event_cancelled(sim)
+
+    // Arm B (vessel.enabled = false) stays zero-alloc and skips terrain_host_pass and cancel_event.
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_event_cancelled(sim, false)
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        assert !on_config_reload()
+        assert !live_enabled()
+        assert pt_budget_terrain_draw() == 0u32
+    }
+    assert marrow.sim_terrain_host_pass_calls(sim) == 0u32
+    assert !marrow.sim_event_cancelled(sim)
+
+    // Disabling MDI alone also stays zero-alloc and skips terrain_host_pass and cancel_event.
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set("perf_terrain.enabled", "true")
+        marrow.Save.cfg_set("vessel.mdi_terrain", "false")
+        assert on_config_reload()
+        assert live_enabled()
+        assert !live_mdi_enabled()
+        assert pt_budget_terrain_draw() == 0u32
+        assert on_shutdown()
+    }
+    assert marrow.sim_terrain_host_pass_calls(sim) == 0u32
+    assert !marrow.sim_event_cancelled(sim)
 }
 
