@@ -217,36 +217,13 @@ public final class VesselRuntime {
                 return LayoutInspector.inspectDoubleList(type);
             }
         };
-    private static final ClassValue<ObjectHandleAccessor> ENTITY_TYPE_ACCESSORS =
-        new ClassValue<ObjectHandleAccessor>() {
-            @Override
-            protected ObjectHandleAccessor computeValue(Class<?> type) {
-                return LayoutInspector.inspectRendererTypeAccessor(type, true);
-            }
-        };
-    private static final ClassValue<ObjectHandleAccessor> BLOCK_ENTITY_TYPE_ACCESSORS =
-        new ClassValue<ObjectHandleAccessor>() {
-            @Override
-            protected ObjectHandleAccessor computeValue(Class<?> type) {
-                return LayoutInspector.inspectRendererTypeAccessor(type, false);
-            }
-        };
-    private static final ClassValue<ObjectHandleAccessor> ENTITY_DISPATCHER_ACCESSORS =
-        new ClassValue<ObjectHandleAccessor>() {
-            @Override
-            protected ObjectHandleAccessor computeValue(Class<?> type) {
-                return LayoutInspector.inspectDispatcherRenderers(type, true);
-            }
-        };
-    private static final ClassValue<ObjectHandleAccessor> BLOCK_ENTITY_DISPATCHER_ACCESSORS =
-        new ClassValue<ObjectHandleAccessor>() {
-            @Override
-            protected ObjectHandleAccessor computeValue(Class<?> type) {
-                return LayoutInspector.inspectDispatcherRenderers(type, false);
-            }
-        };
+    // Immutable renderer member-name snapshot paired with its own ClassValue caches so
+    // registerRendererMemberNames(...) replaces lookups atomically without stale cache entries.
+    private static volatile RendererMemberConfig rendererMembers = RendererMemberConfig.DEFAULT;
 
     // Reusable per-thread lookup probes (all cleared in finally blocks so zero referents leak).
+    private static final int SHAPE_BUFFER_TRIM_THRESHOLD = 4096;
+    private static final AtomicLong SHAPE_BUFFER_GENERATION = new AtomicLong();
     private static final ThreadLocal<IdentityProbe> IDENTITY_PROBE =
         new ThreadLocal<IdentityProbe>() {
             @Override
@@ -289,6 +266,9 @@ public final class VesselRuntime {
     private static final Object EPOCH_LOCK = new Object();
     private static volatile EpochFallbackCache entityFallbackCache;
     private static volatile EpochFallbackCache blockEntityFallbackCache;
+
+    // Bootstrap render-gate delegate for HEAD_VETO hooks (null fast path returns false).
+    private static volatile RenderGateAdapter renderGateAdapter;
 
     // Bounded error telemetry (mirrors MarrowBridge).
     private static final AtomicLong ERROR_COUNT = new AtomicLong();
@@ -368,6 +348,25 @@ public final class VesselRuntime {
     }
 
     /**
+     * Bootstrap render-gate delegate consulted by {@code MCPT1} {@code HEAD_VETO} hooks on
+     * {@code LightTexture.updateLightTexture}, {@code EntityRenderDispatcher.shouldRender}, and
+     * {@code BlockEntityRenderDispatcher.render}.
+     *
+     * <p>Uses inverted {@code HEAD_VETO} polarity: returning {@code true} skips vanilla work and
+     * returning {@code false} allows vanilla execution to proceed normally.
+     */
+    public interface RenderGateAdapter {
+        /** Returns {@code true} to skip vanilla {@code LightTexture.updateLightTexture}. */
+        boolean shouldSkipLightmapUpdate(float partialTick);
+
+        /** Returns {@code true} to skip vanilla entity rendering for {@code entity}. */
+        boolean shouldSkipEntityRender(Object entity, double camX, double camY, double camZ);
+
+        /** Returns {@code true} to skip vanilla block-entity rendering for {@code blockEntity}. */
+        boolean shouldSkipBlockEntityRender(Object blockEntity, double camX, double camY, double camZ);
+    }
+
+    /**
      * Compact mixed-radix state array shared across every state of a single block or fluid.
      *
      * <p>For standard Cartesian state definitions ({@code P_0 x P_1 x ... x P_{K-1}} with
@@ -389,14 +388,21 @@ public final class VesselRuntime {
             0
         );
 
-        final Object[] states;
+        final int stateCount;
+        // Normal (field-injected) matrices store strong references in states/fallbackFlat with zero
+        // WeakReference overhead. Matrices stored inside stateFallbackCache switch once to
+        // weakStates/weakFallbackFlat (published before clearing strong arrays) so a cache value
+        // never retains its own weak holder key.
+        private volatile Object[] states;
+        private volatile WeakReference<Object>[] weakStates;
         final Object[] props;
         final Object[][] propValues;
         final int[] radices;
         final int[] strides;
         final int[] fallbackOffsets;
         final int fallbackRowStride;
-        volatile Object[] fallbackFlat;
+        private volatile Object[] fallbackFlat;
+        private volatile WeakReference<Object>[] weakFallbackFlat;
 
         SharedStateMatrix(
             Object[] states,
@@ -408,6 +414,7 @@ public final class VesselRuntime {
             int[] fallbackOffsets,
             int fallbackRowStride
         ) {
+            this.stateCount = states.length;
             this.states = states;
             this.props = props;
             this.propValues = propValues;
@@ -699,12 +706,15 @@ public final class VesselRuntime {
 
         /** Returns the total number of states stored in this matrix. */
         public int stateCount() {
-            return states.length;
+            return stateCount;
         }
 
         /** Returns {@code true} when lookups use pure mixed-radix arithmetic with no fallback table. */
         public boolean isCartesian() {
-            return fallbackFlat == null;
+            if (this.fallbackFlat != null) {
+                return false;
+            }
+            return this.weakFallbackFlat == null;
         }
 
         /** Returns the number of values for property {@code propIdx}. */
@@ -716,7 +726,7 @@ public final class VesselRuntime {
         /** Returns the mixed-radix stride for property {@code propIdx}. */
         public int stride(int propIdx) {
             checkPropIndex(propIdx);
-            if (fallbackFlat != null || strides.length == 0) {
+            if (!isCartesian() || strides.length == 0) {
                 throw new UnsupportedOperationException("Non-Cartesian matrix has no mixed-radix strides");
             }
             return strides[propIdx];
@@ -735,14 +745,14 @@ public final class VesselRuntime {
         /** Returns the canonical state at flat index {@code stateIdx}. */
         public Object state(int stateIdx) {
             checkStateIndex(stateIdx);
-            return states[stateIdx];
+            return readState(stateIdx);
         }
 
         /** Returns the value index of property {@code propIdx} encoded inside {@code stateIdx}. */
         public int valueIndex(int stateIdx, int propIdx) {
             checkStateIndex(stateIdx);
             checkPropIndex(propIdx);
-            if (fallbackFlat != null) {
+            if (!isCartesian()) {
                 throw new UnsupportedOperationException("valueIndex requires a Cartesian SharedStateMatrix");
             }
             return (stateIdx / strides[propIdx]) % radices[propIdx];
@@ -755,7 +765,7 @@ public final class VesselRuntime {
         public int neighborIndex(int stateIdx, int propIdx, int newValIdx) {
             checkStateIndex(stateIdx);
             checkPropIndex(propIdx);
-            if (fallbackFlat != null) {
+            if (!isCartesian()) {
                 throw new UnsupportedOperationException("neighborIndex requires a Cartesian SharedStateMatrix");
             }
             int card = radices[propIdx];
@@ -772,7 +782,7 @@ public final class VesselRuntime {
         /** Encodes a full tuple of property value indices into a flat Cartesian state index. */
         public int indexOf(int... valueIndices) {
             Objects.requireNonNull(valueIndices, "valueIndices");
-            if (fallbackFlat != null) {
+            if (!isCartesian()) {
                 throw new UnsupportedOperationException("indexOf requires a Cartesian SharedStateMatrix");
             }
             if (valueIndices.length != radices.length) {
@@ -797,7 +807,7 @@ public final class VesselRuntime {
         /** Decodes a flat Cartesian {@code stateIdx} into its property value indices. */
         public int[] decode(int stateIdx) {
             checkStateIndex(stateIdx);
-            if (fallbackFlat != null) {
+            if (!isCartesian()) {
                 throw new UnsupportedOperationException("decode requires a Cartesian SharedStateMatrix");
             }
             int[] out = new int[radices.length];
@@ -812,9 +822,9 @@ public final class VesselRuntime {
          * allocation.
          */
         public Object getNeighbor(int stateIdx, int propIdx, int newValIdx) {
-            if (stateIdx < 0 || stateIdx >= states.length) {
+            if (stateIdx < 0 || stateIdx >= stateCount) {
                 throw new IndexOutOfBoundsException(
-                    "stateIdx=" + stateIdx + " out of bounds for stateCount " + states.length
+                    "stateIdx=" + stateIdx + " out of bounds for stateCount " + stateCount
                 );
             }
             if (propIdx < 0 || propIdx >= radices.length) {
@@ -832,9 +842,14 @@ public final class VesselRuntime {
             if (fb != null) {
                 return fb[stateIdx * fallbackRowStride + fallbackOffsets[propIdx] + newValIdx];
             }
+            WeakReference<Object>[] wfb = this.weakFallbackFlat;
+            if (wfb != null) {
+                WeakReference<Object> ref = wfb[stateIdx * fallbackRowStride + fallbackOffsets[propIdx] + newValIdx];
+                return ref == null ? null : ref.get();
+            }
             int stride = strides[propIdx];
             int curV = (stateIdx / stride) % card;
-            return states[stateIdx + (newValIdx - curV) * stride];
+            return readState(stateIdx + (newValIdx - curV) * stride);
         }
 
         /**
@@ -843,7 +858,7 @@ public final class VesselRuntime {
          * {@code val} is absent or {@code null}).
          */
         public Object getNeighborByProperty(int stateIdx, Object prop, Object val) {
-            if (prop == null || val == null || stateIdx < 0 || stateIdx >= states.length) {
+            if (prop == null || val == null || stateIdx < 0 || stateIdx >= stateCount) {
                 return null;
             }
             int propIdx = findInArray(props, prop);
@@ -858,9 +873,14 @@ public final class VesselRuntime {
             if (fb != null) {
                 return fb[stateIdx * fallbackRowStride + fallbackOffsets[propIdx] + valIdx];
             }
+            WeakReference<Object>[] wfb = this.weakFallbackFlat;
+            if (wfb != null) {
+                WeakReference<Object> ref = wfb[stateIdx * fallbackRowStride + fallbackOffsets[propIdx] + valIdx];
+                return ref == null ? null : ref.get();
+            }
             int stride = strides[propIdx];
             int curV = (stateIdx / stride) % radices[propIdx];
-            return states[stateIdx + (valIdx - curV) * stride];
+            return readState(stateIdx + (valIdx - curV) * stride);
         }
 
         /** Returns the index of {@code prop} (identity first, then {@code equals}), or {@code -1}. */
@@ -882,18 +902,107 @@ public final class VesselRuntime {
             if (state == null) {
                 return -1;
             }
-            for (int i = 0; i < states.length; i++) {
-                if (states[i] == state) {
+            for (int i = 0; i < stateCount; i++) {
+                if (readState(i) == state) {
                     return i;
                 }
             }
             return -1;
         }
 
+        boolean isWeakBacked() {
+            return this.states == null;
+        }
+
+        boolean isNeighborCleared(int stateIdx, int propIdx, int valIdx) {
+            if (stateIdx < 0 || stateIdx >= stateCount || this.fallbackFlat != null) {
+                return false;
+            }
+            WeakReference<Object>[] wfb = this.weakFallbackFlat;
+            if (wfb != null) {
+                WeakReference<Object> ref = wfb[stateIdx * fallbackRowStride + fallbackOffsets[propIdx] + valIdx];
+                return ref != null && ref.get() == null;
+            }
+            if (this.states != null) {
+                return false;
+            }
+            int stride = strides[propIdx];
+            int curV = (stateIdx / stride) % radices[propIdx];
+            WeakReference<Object> ref = this.weakStates[stateIdx + (valIdx - curV) * stride];
+            return ref != null && ref.get() == null;
+        }
+
+        Object readState(int idx) {
+            Object[] strong = this.states;
+            if (strong != null) {
+                return strong[idx];
+            }
+            WeakReference<Object> ref = this.weakStates[idx];
+            return ref == null ? null : ref.get();
+        }
+
+        synchronized void writeState(int idx, Object value) {
+            Object[] strong = this.states;
+            if (strong != null) {
+                strong[idx] = value;
+                return;
+            }
+            this.weakStates[idx] = value == null ? null : new WeakReference<Object>(value);
+        }
+
+        synchronized void installFallbackFlat(Object[] fb) {
+            if (this.weakStates != null) {
+                this.weakFallbackFlat = toWeakArray(fb);
+                this.fallbackFlat = null;
+            } else {
+                this.fallbackFlat = fb;
+            }
+        }
+
+        synchronized void writeFallback(int slot, Object value) {
+            WeakReference<Object>[] wfb = this.weakFallbackFlat;
+            if (wfb != null) {
+                wfb[slot] = value == null ? null : new WeakReference<Object>(value);
+                return;
+            }
+            this.fallbackFlat[slot] = value;
+        }
+
+        void makeWeakBacked() {
+            if (this.states == null || this.stateCount == 0) {
+                return;
+            }
+            synchronized (this) {
+                Object[] strong = this.states;
+                if (strong == null) {
+                    return;
+                }
+                Object[] strongFb = this.fallbackFlat;
+                if (strongFb != null) {
+                    this.weakFallbackFlat = toWeakArray(strongFb);
+                    this.fallbackFlat = null;
+                }
+                this.weakStates = toWeakArray(strong);
+                this.states = null;
+            }
+        }
+
+        private static WeakReference<Object>[] toWeakArray(Object[] src) {
+            @SuppressWarnings("unchecked")
+            WeakReference<Object>[] out = (WeakReference<Object>[]) new WeakReference<?>[src.length];
+            for (int i = 0; i < src.length; i++) {
+                Object v = src[i];
+                if (v != null) {
+                    out[i] = new WeakReference<Object>(v);
+                }
+            }
+            return out;
+        }
+
         private void checkStateIndex(int stateIdx) {
-            if (stateIdx < 0 || stateIdx >= states.length) {
+            if (stateIdx < 0 || stateIdx >= stateCount) {
                 throw new IndexOutOfBoundsException(
-                    "stateIdx=" + stateIdx + " out of bounds for stateCount " + states.length
+                    "stateIdx=" + stateIdx + " out of bounds for stateCount " + stateCount
                 );
             }
         }
@@ -1052,7 +1161,14 @@ public final class VesselRuntime {
         if (neighbor != null) {
             return neighbor;
         }
-        if (matrix.propertyIndex(prop) >= 0) {
+        int propIdx = matrix.propertyIndex(prop);
+        if (propIdx >= 0) {
+            if (val != null && matrix.isWeakBacked()) {
+                int valIdx = matrix.propertyValueIndex(propIdx, val);
+                if (valIdx >= 0 && matrix.isNeighborCleared(stateIdx, propIdx, valIdx)) {
+                    return null;
+                }
+            }
             throw new IllegalArgumentException(
                 "Cannot set property " + prop + " to " + val + " on " + self
             );
@@ -1135,6 +1251,11 @@ public final class VesselRuntime {
 
     private static void putFallbackStateSlot(Object self, SharedStateMatrix matrix, int stateIdx) {
         WEAK_KEY_FALLBACKS.incrementAndGet();
+        if (matrix != null) {
+            // Break the value -> matrix -> states -> key cycle so un-injected holders (including
+            // singletons) remain eligible for GC without waiting for explicit shutdown cleanup.
+            matrix.makeWeakBacked();
+        }
         WeakIdentityCache<StateSlot> cache = stateFallbackCache;
         if (cache == null) {
             synchronized (STATE_FALLBACK_LOCK) {
@@ -1146,6 +1267,13 @@ public final class VesselRuntime {
             }
         }
         cache.put(self, new StateSlot(matrix, stateIdx));
+    }
+
+    private static void expungeStateFallbackCache() {
+        WeakIdentityCache<StateSlot> cache = stateFallbackCache;
+        if (cache != null) {
+            cache.expunge();
+        }
     }
 
     private static StateSlot getFallbackStateSlot(Object stateHolder) {
@@ -1199,8 +1327,11 @@ public final class VesselRuntime {
             SHAPE_POOL = null;
             VERTEX_INTERN_POOL = null;
         }
+        SHAPE_BUFFER_GENERATION.incrementAndGet();
+        SHAPE_BUFFER.remove();
         STATE_BUILDER_121.remove();
         STATE_BUILDER_26.remove();
+        expungeStateFallbackCache();
         bumpRendererEpoch();
     }
 
@@ -1223,14 +1354,16 @@ public final class VesselRuntime {
         }
         STATE_BUILDER_121.remove();
         STATE_BUILDER_26.remove();
+        expungeStateFallbackCache();
     }
 
     /**
      * Shutdown cleanup hook. Clears all reload-scoped deduplication pools, the weak-identity state
-     * fallback cache, renderer fallback caches (via epoch bump), thread-local assembly builders,
-     * and any pending deferred {@code DataFixers} optimize types.
+     * fallback cache, renderer fallback caches (via epoch bump), the bootstrap render-gate adapter,
+     * thread-local assembly builders, and any pending deferred {@code DataFixers} optimize types.
      */
     public static void onShutdown() {
+        renderGateAdapter = null;
         endReload();
         clearInstalledStateFallbackForTest();
         synchronized (DFU_LOCK) {
@@ -1240,11 +1373,12 @@ public final class VesselRuntime {
 
     /**
      * Full runtime reset for isolated host restarts or tests. Performs {@link #onShutdown()},
-     * restores all six adapter hooks to their built-in defaults, and resets telemetry counters,
-     * error state, and lazy {@code DataFixers} state.
+     * restores all six adapter hooks and renderer member names to their built-in defaults, and
+     * resets telemetry counters, error state, and lazy {@code DataFixers} state.
      */
     public static void reset() {
         onShutdown();
+        rendererMembers = RendererMemberConfig.DEFAULT;
         installDefaultHooks();
         resetDedupCounters();
         resetErrorsForTest();
@@ -1921,17 +2055,79 @@ public final class VesselRuntime {
         return getRendererCached(dispatcher, be, false);
     }
 
+    /**
+     * Registers resolved member and class names used by {@link #getEntityRendererCached} and
+     * {@link #getBlockEntityRendererCached} (typically supplied from {@code SymbolTable} during
+     * host adapter initialization).
+     *
+     * <p>Any {@code null} or empty method/field argument defaults to its Mojang name
+     * ({@code getType} / {@code renderers}); {@code null} or empty descriptor arguments accept any
+     * zero-argument reference return type; {@code null} or empty {@code playerClass} /
+     * {@code mannequinClass} arguments fall back to matching simple class names ending in
+     * {@code Player} / {@code Mannequin}. Internal JVM class names ({@code a/b/C}) are normalized
+     * to binary names ({@code a.b.C}). Passing all {@code null}/default values restores the
+     * built-in default configuration (which also retains the {@code javap}-verified 1.21.1
+     * fallback names inside {@code LayoutInspector}).
+     */
+    public static void registerRendererMemberNames(
+        String entityGetType,
+        String entityGetTypeDesc,
+        String beGetType,
+        String beGetTypeDesc,
+        String entityRenderersField,
+        String beRenderersField,
+        String playerClass,
+        String mannequinClass
+    ) {
+        String eMethod = normalizeMember(entityGetType, "getType");
+        String eDesc = normalizeOptional(entityGetTypeDesc);
+        String bMethod = normalizeMember(beGetType, "getType");
+        String bDesc = normalizeOptional(beGetTypeDesc);
+        String eField = normalizeMember(entityRenderersField, "renderers");
+        String bField = normalizeMember(beRenderersField, "renderers");
+        String pClass = normalizeClassName(playerClass);
+        String mClass = normalizeClassName(mannequinClass);
+
+        if (RendererMemberConfig.DEFAULT.matches(
+            eMethod, eDesc, bMethod, bDesc, eField, bField, pClass, mClass
+        )) {
+            rendererMembers = RendererMemberConfig.DEFAULT;
+            return;
+        }
+        RendererMemberConfig current = rendererMembers;
+        if (current.matches(eMethod, eDesc, bMethod, bDesc, eField, bField, pClass, mClass)) {
+            return;
+        }
+        rendererMembers = new RendererMemberConfig(
+            eMethod, eDesc, bMethod, bDesc, eField, bField, pClass, mClass, false
+        );
+    }
+
+    private static String normalizeMember(String raw, String fallback) {
+        return (raw == null || raw.isEmpty()) ? fallback : raw;
+    }
+
+    private static String normalizeOptional(String raw) {
+        return (raw == null || raw.isEmpty()) ? null : raw;
+    }
+
+    private static String normalizeClassName(String raw) {
+        return (raw == null || raw.isEmpty()) ? null : raw.replace('/', '.');
+    }
+
     private static Object getRendererCached(Object dispatcher, Object target, boolean isEntity) {
         if (dispatcher == null || target == null) {
             return null;
         }
+        RendererMemberConfig config = rendererMembers;
         ObjectHandleAccessor typeAccessor =
-            (isEntity ? ENTITY_TYPE_ACCESSORS : BLOCK_ENTITY_TYPE_ACCESSORS).get(target.getClass());
+            (isEntity ? config.entityTypeAccessors : config.blockEntityTypeAccessors)
+                .get(target.getClass());
         if (!typeAccessor.isAvailable()) {
             return null;
         }
         ObjectHandleAccessor dispAccessor =
-            (isEntity ? ENTITY_DISPATCHER_ACCESSORS : BLOCK_ENTITY_DISPATCHER_ACCESSORS)
+            (isEntity ? config.entityDispatcherAccessors : config.blockEntityDispatcherAccessors)
                 .get(dispatcher.getClass());
         if (!dispAccessor.isAvailable()) {
             return null;
@@ -2112,6 +2308,110 @@ public final class VesselRuntime {
         }
     }
 
+    /**
+     * Registers (or clears when {@code null}) the bootstrap {@link RenderGateAdapter} consulted by
+     * {@link #shouldSkipLightmapUpdate}, {@link #shouldSkipEntityRender}, and
+     * {@link #shouldSkipBlockEntityRender}. Cleared automatically by {@link #onShutdown()} and
+     * {@link #reset()}.
+     */
+    public static void registerRenderGateAdapter(RenderGateAdapter adapter) {
+        renderGateAdapter = adapter;
+    }
+
+    /**
+     * Bootstrap {@code HEAD_VETO} entrypoint for {@code LightTexture.updateLightTexture}.
+     * Returns {@code true} to skip vanilla execution, or {@code false} to proceed (always
+     * {@code false} when no {@link RenderGateAdapter} is registered). Descriptor: {@code (F)Z}.
+     */
+    public static boolean shouldSkipLightmapUpdate(float partialTick) {
+        final RenderGateAdapter a = renderGateAdapter;
+        if (a == null) {
+            return false;
+        }
+        return shouldSkipLightmapUpdateSlow(a, partialTick);
+    }
+
+    /**
+     * Bootstrap {@code HEAD_VETO} entrypoint for {@code EntityRenderDispatcher.shouldRender}.
+     * Returns {@code true} to skip vanilla execution, or {@code false} to proceed (always
+     * {@code false} when no {@link RenderGateAdapter} is registered).
+     * Descriptor: {@code (Ljava/lang/Object;DDD)Z}.
+     */
+    public static boolean shouldSkipEntityRender(Object entity, double camX, double camY, double camZ) {
+        final RenderGateAdapter a = renderGateAdapter;
+        if (a == null) {
+            return false;
+        }
+        return shouldSkipEntityRenderSlow(a, entity, camX, camY, camZ);
+    }
+
+    /**
+     * Bootstrap {@code HEAD_VETO} entrypoint for {@code BlockEntityRenderDispatcher.render}.
+     * Returns {@code true} to skip vanilla execution, or {@code false} to proceed (always
+     * {@code false} when no {@link RenderGateAdapter} is registered).
+     * Descriptor: {@code (Ljava/lang/Object;DDD)Z}.
+     */
+    public static boolean shouldSkipBlockEntityRender(
+        Object blockEntity,
+        double camX,
+        double camY,
+        double camZ
+    ) {
+        final RenderGateAdapter a = renderGateAdapter;
+        if (a == null) {
+            return false;
+        }
+        return shouldSkipBlockEntityRenderSlow(a, blockEntity, camX, camY, camZ);
+    }
+
+    private static boolean shouldSkipLightmapUpdateSlow(RenderGateAdapter adapter, float partialTick) {
+        try {
+            return adapter.shouldSkipLightmapUpdate(partialTick);
+        } catch (Throwable t) {
+            reportError("shouldSkipLightmapUpdate", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            return false;
+        }
+    }
+
+    private static boolean shouldSkipEntityRenderSlow(
+        RenderGateAdapter adapter,
+        Object entity,
+        double camX,
+        double camY,
+        double camZ
+    ) {
+        try {
+            return adapter.shouldSkipEntityRender(entity, camX, camY, camZ);
+        } catch (Throwable t) {
+            reportError("shouldSkipEntityRender", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            return false;
+        }
+    }
+
+    private static boolean shouldSkipBlockEntityRenderSlow(
+        RenderGateAdapter adapter,
+        Object blockEntity,
+        double camX,
+        double camY,
+        double camZ
+    ) {
+        try {
+            return adapter.shouldSkipBlockEntityRender(blockEntity, camX, camY, camZ);
+        } catch (Throwable t) {
+            reportError("shouldSkipBlockEntityRender", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            return false;
+        }
+    }
+
     /** Returns the total number of callback errors caught by {@link VesselRuntime}. */
     public static long errorCount() {
         return ERROR_COUNT.get();
@@ -2264,10 +2564,10 @@ public final class VesselRuntime {
         Builder121(Map<?, ?> fullMap) {
             this.fullMapRef = new WeakReference<Map<?, ?>>(fullMap);
             this.matrix = SharedStateMatrix.fromStateMap(fullMap);
-            int n = matrix.states.length;
+            int n = matrix.stateCount;
             this.indexByState = new IdentityHashMap<Object, Integer>(n * 2);
             for (int i = 0; i < n; i++) {
-                this.indexByState.put(matrix.states[i], Integer.valueOf(i));
+                this.indexByState.put(matrix.readState(i), Integer.valueOf(i));
             }
             this.assigned = new boolean[n];
         }
@@ -2359,7 +2659,7 @@ public final class VesselRuntime {
             if (prevSelf != null && prevSelf.intValue() != stateIdx) {
                 return -1;
             }
-            Object existingSelf = matrix.states[stateIdx];
+            Object existingSelf = matrix.readState(stateIdx);
             if (existingSelf != null && existingSelf != self) {
                 return -1;
             }
@@ -2376,7 +2676,7 @@ public final class VesselRuntime {
                         return -1;
                     }
                     int nbrIdx = stateIdx + (v - curV) * stride;
-                    Object existingNbr = matrix.states[nbrIdx];
+                    Object existingNbr = matrix.readState(nbrIdx);
                     if (existingNbr != null && existingNbr != nbr) {
                         return -1;
                     }
@@ -2386,7 +2686,7 @@ public final class VesselRuntime {
                     }
                 }
             }
-            matrix.states[stateIdx] = self;
+            matrix.writeState(stateIdx, self);
             seenStates.put(self, Integer.valueOf(stateIdx));
             for (int p = 0; p < k; p++) {
                 Object[] row = neighbors[p];
@@ -2398,7 +2698,7 @@ public final class VesselRuntime {
                     }
                     Object nbr = row[v];
                     int nbrIdx = stateIdx + (v - curV) * stride;
-                    matrix.states[nbrIdx] = nbr;
+                    matrix.writeState(nbrIdx, nbr);
                     seenStates.put(nbr, Integer.valueOf(nbrIdx));
                 }
             }
@@ -2429,12 +2729,12 @@ public final class VesselRuntime {
                     int curV = (s / stride) % card;
                     int off = base + propOffsets[p];
                     for (int v = 0; v < card; v++) {
-                        fb[off + v] = matrix.states[s + (v - curV) * stride];
+                        fb[off + v] = matrix.readState(s + (v - curV) * stride);
                     }
                 }
             }
             cartesian = false;
-            matrix.fallbackFlat = fb;
+            matrix.installFallbackFlat(fb);
         }
 
         private int acceptFallback(Object self, Object[][] neighbors) {
@@ -2445,7 +2745,7 @@ public final class VesselRuntime {
             } else {
                 idx = -1;
                 for (int s = 0; s < totalStates; s++) {
-                    if (matrix.states[s] == null) {
+                    if (matrix.readState(s) == null) {
                         idx = s;
                         break;
                     }
@@ -2456,9 +2756,8 @@ public final class VesselRuntime {
                     );
                 }
             }
-            matrix.states[idx] = self;
+            matrix.writeState(idx, self);
             seenStates.put(self, Integer.valueOf(idx));
-            Object[] fb = matrix.fallbackFlat;
             int base = idx * rowStride;
             reachableStates.put(self, Boolean.TRUE);
             for (int p = 0; p < radices.length; p++) {
@@ -2466,7 +2765,7 @@ public final class VesselRuntime {
                 int off = base + propOffsets[p];
                 for (int v = 0; v < row.length; v++) {
                     Object nbr = row[v];
-                    fb[off + v] = nbr;
+                    matrix.writeFallback(off + v, nbr);
                     if (nbr != null) {
                         reachableStates.put(nbr, Boolean.TRUE);
                     }
@@ -2532,7 +2831,7 @@ public final class VesselRuntime {
             map.put(new WeakIdentityKey(key, queue), value);
         }
 
-        private void expunge() {
+        void expunge() {
             Reference<?> ref;
             while ((ref = queue.poll()) != null) {
                 map.remove(ref);
@@ -3037,6 +3336,103 @@ public final class VesselRuntime {
                 if (t instanceof VirtualMachineError) {
                     throw (VirtualMachineError) t;
                 }
+            }
+        }
+    }
+
+    private static final class RendererMemberConfig {
+        static final RendererMemberConfig DEFAULT = new RendererMemberConfig(
+            "getType", null, "getType", null, "renderers", "renderers", null, null, true
+        );
+
+        final String entityGetType;
+        final String entityGetTypeDesc;
+        final String beGetType;
+        final String beGetTypeDesc;
+        final String entityRenderersField;
+        final String beRenderersField;
+        final String playerClass;
+        final String mannequinClass;
+        final boolean allowLegacy121Fallback;
+        final AccessorClassValue entityTypeAccessors;
+        final AccessorClassValue blockEntityTypeAccessors;
+        final AccessorClassValue entityDispatcherAccessors;
+        final AccessorClassValue blockEntityDispatcherAccessors;
+
+        RendererMemberConfig(
+            String entityGetType,
+            String entityGetTypeDesc,
+            String beGetType,
+            String beGetTypeDesc,
+            String entityRenderersField,
+            String beRenderersField,
+            String playerClass,
+            String mannequinClass,
+            boolean allowLegacy121Fallback
+        ) {
+            this.entityGetType = entityGetType;
+            this.entityGetTypeDesc = entityGetTypeDesc;
+            this.beGetType = beGetType;
+            this.beGetTypeDesc = beGetTypeDesc;
+            this.entityRenderersField = entityRenderersField;
+            this.beRenderersField = beRenderersField;
+            this.playerClass = playerClass;
+            this.mannequinClass = mannequinClass;
+            this.allowLegacy121Fallback = allowLegacy121Fallback;
+            this.entityTypeAccessors = new AccessorClassValue(AccessorClassValue.KIND_ENTITY_TYPE, this);
+            this.blockEntityTypeAccessors = new AccessorClassValue(AccessorClassValue.KIND_BE_TYPE, this);
+            this.entityDispatcherAccessors = new AccessorClassValue(AccessorClassValue.KIND_ENTITY_DISP, this);
+            this.blockEntityDispatcherAccessors = new AccessorClassValue(AccessorClassValue.KIND_BE_DISP, this);
+        }
+
+        boolean matches(
+            String eMethod,
+            String eDesc,
+            String bMethod,
+            String bDesc,
+            String eField,
+            String bField,
+            String pClass,
+            String mClass
+        ) {
+            return entityGetType.equals(eMethod)
+                && Objects.equals(entityGetTypeDesc, eDesc)
+                && beGetType.equals(bMethod)
+                && Objects.equals(beGetTypeDesc, bDesc)
+                && entityRenderersField.equals(eField)
+                && beRenderersField.equals(bField)
+                && Objects.equals(playerClass, pClass)
+                && Objects.equals(mannequinClass, mClass);
+        }
+    }
+
+    private static final class AccessorClassValue extends ClassValue<ObjectHandleAccessor> {
+        static final int KIND_ENTITY_TYPE = 0;
+        static final int KIND_BE_TYPE = 1;
+        static final int KIND_ENTITY_DISP = 2;
+        static final int KIND_BE_DISP = 3;
+
+        private final int kind;
+        private final RendererMemberConfig config;
+
+        AccessorClassValue(int kind, RendererMemberConfig config) {
+            this.kind = kind;
+            this.config = config;
+        }
+
+        @Override
+        protected ObjectHandleAccessor computeValue(Class<?> type) {
+            switch (kind) {
+                case KIND_ENTITY_TYPE:
+                    return LayoutInspector.inspectRendererTypeAccessor(type, true, config);
+                case KIND_BE_TYPE:
+                    return LayoutInspector.inspectRendererTypeAccessor(type, false, config);
+                case KIND_ENTITY_DISP:
+                    return LayoutInspector.inspectDispatcherRenderers(type, true, config);
+                case KIND_BE_DISP:
+                    return LayoutInspector.inspectDispatcherRenderers(type, false, config);
+                default:
+                    return ObjectHandleAccessor.NONE;
             }
         }
     }
@@ -3652,10 +4048,15 @@ public final class VesselRuntime {
         static final long TAG_REF = 0x100CL;
         static final long TAG_NESTED = 0x100DL;
 
+        static final int INITIAL_DATA_CAPACITY = 64;
+        static final int INITIAL_REF_CAPACITY = 8;
+        static final int MAX_RETAINED_CAPACITY = SHAPE_BUFFER_TRIM_THRESHOLD;
+
+        long generation = SHAPE_BUFFER_GENERATION.get();
         Class<?> type;
-        long[] data = new long[64];
+        long[] data = new long[INITIAL_DATA_CAPACITY];
         int dataLen;
-        Object[] refs = new Object[8];
+        Object[] refs = new Object[INITIAL_REF_CAPACITY];
         int refLen;
         Object[] stack = new Object[MAX_DEPTH + 1];
         int stackDepth;
@@ -3664,12 +4065,26 @@ public final class VesselRuntime {
         int hash32;
 
         void begin(Class<?> rootType) {
+            long currentGen = SHAPE_BUFFER_GENERATION.get();
+            if (this.generation != currentGen) {
+                this.generation = currentGen;
+                trimOversized();
+            }
             this.type = rootType;
             this.dataLen = 0;
             this.refLen = 0;
             this.stackDepth = 0;
             this.sawShapeSignal = false;
             this.hash64 = mix64(0xA4093822299F31D0L, System.identityHashCode(rootType));
+        }
+
+        void trimOversized() {
+            if (data.length > MAX_RETAINED_CAPACITY) {
+                data = new long[INITIAL_DATA_CAPACITY];
+            }
+            if (refs.length > MAX_RETAINED_CAPACITY) {
+                refs = new Object[INITIAL_REF_CAPACITY];
+            }
         }
 
         void appendLong(long v) {
@@ -3925,6 +4340,13 @@ public final class VesselRuntime {
                 stackDepth = 0;
             }
             dataLen = 0;
+            if (data.length > MAX_RETAINED_CAPACITY || refs.length > MAX_RETAINED_CAPACITY) {
+                long currentGen = SHAPE_BUFFER_GENERATION.get();
+                if (this.generation != currentGen) {
+                    this.generation = currentGen;
+                    trimOversized();
+                }
+            }
         }
 
         boolean matchesKey(VoxelShapeKey key) {
@@ -4021,6 +4443,20 @@ public final class VesselRuntime {
         };
         private static final String RENDERER_CACHE_FIELD = "marrow$cachedRenderer";
         private static final String RENDERER_EPOCH_FIELD = "marrow$rendererEpoch";
+        // Verified via javap -p -s against minecraft-1.21.1-client.jar and
+        // client-1.21.1-20240808.144430-mappings.txt; used only before
+        // registerRendererMemberNames supplies explicit SymbolTable overrides.
+        private static final String OBF_121_ENTITY_CLASS = "bsr";
+        private static final String OBF_121_ENTITY_GET_TYPE = "am";
+        private static final String OBF_121_ENTITY_GET_TYPE_DESC = "()Lbsx;";
+        private static final String OBF_121_BE_CLASS = "dqh";
+        private static final String OBF_121_BE_GET_TYPE = "r";
+        private static final String OBF_121_BE_GET_TYPE_DESC = "()Ldqj;";
+        private static final String OBF_121_ENTITY_DISPATCHER_CLASS = "gkh";
+        private static final String OBF_121_ENTITY_RENDERERS_FIELD = "h";
+        private static final String OBF_121_BE_DISPATCHER_CLASS = "ggy";
+        private static final String OBF_121_BE_RENDERERS_FIELD = "d";
+        private static final String OBF_121_PLAYER_CLASS = "cmx";
         private static final MethodHandle[] EMPTY_HANDLES = new MethodHandle[0];
 
         private static final MethodType OBJ_TO_OBJ = MethodType.methodType(Object.class, Object.class);
@@ -4086,36 +4522,47 @@ public final class VesselRuntime {
             return new RendererFieldBinding(rg, rs, eg, es);
         }
 
-        static ObjectHandleAccessor inspectRendererTypeAccessor(Class<?> cls, boolean isEntity) {
+        static ObjectHandleAccessor inspectRendererTypeAccessor(
+            Class<?> cls,
+            boolean isEntity,
+            RendererMemberConfig config
+        ) {
             if (cls == null || cls == Object.class || cls.isInterface() || cls.isArray()
                 || cls.isPrimitive() || isJdkInternalOrCore(cls)) {
                 return ObjectHandleAccessor.NONE;
             }
-            if (isEntity && isSkippedEntityClass(cls)) {
+            if (isEntity && isSkippedEntityClass(cls, config)) {
                 return ObjectHandleAccessor.NONE;
             }
-            MethodHandle getter = findZeroArgRefMethod(cls, "getType", null);
-            if (getter == null) {
-                if (isEntity && hasSuperclassNamed(cls, "bsr")) {
-                    getter = findZeroArgRefMethod(cls, "am", "bsx");
-                } else if (!isEntity && hasSuperclassNamed(cls, "dqh")) {
-                    getter = findZeroArgRefMethod(cls, "r", "dqj");
+            String methodName = isEntity ? config.entityGetType : config.beGetType;
+            String methodDesc = isEntity ? config.entityGetTypeDesc : config.beGetTypeDesc;
+            MethodHandle getter = findZeroArgRefMethod(cls, methodName, methodDesc);
+            if (getter == null && config.allowLegacy121Fallback) {
+                if (isEntity && hasSuperclassNamed(cls, OBF_121_ENTITY_CLASS)) {
+                    getter = findZeroArgRefMethod(cls, OBF_121_ENTITY_GET_TYPE, OBF_121_ENTITY_GET_TYPE_DESC);
+                } else if (!isEntity && hasSuperclassNamed(cls, OBF_121_BE_CLASS)) {
+                    getter = findZeroArgRefMethod(cls, OBF_121_BE_GET_TYPE, OBF_121_BE_GET_TYPE_DESC);
                 }
             }
             return getter != null ? new ObjectHandleAccessor(getter) : ObjectHandleAccessor.NONE;
         }
 
-        static ObjectHandleAccessor inspectDispatcherRenderers(Class<?> cls, boolean isEntity) {
+        static ObjectHandleAccessor inspectDispatcherRenderers(
+            Class<?> cls,
+            boolean isEntity,
+            RendererMemberConfig config
+        ) {
             if (cls == null || cls == Object.class || cls.isInterface() || cls.isArray()
                 || cls.isPrimitive() || isJdkInternalOrCore(cls)) {
                 return ObjectHandleAccessor.NONE;
             }
-            java.lang.reflect.Field field = findMapInstanceField(cls, "renderers");
-            if (field == null) {
-                if (isEntity && hasSuperclassNamed(cls, "gkh")) {
-                    field = findMapInstanceField(cls, "h");
-                } else if (!isEntity && hasSuperclassNamed(cls, "ggy")) {
-                    field = findMapInstanceField(cls, "d");
+            String fieldName = isEntity ? config.entityRenderersField : config.beRenderersField;
+            java.lang.reflect.Field field = findMapInstanceField(cls, fieldName);
+            if (field == null && config.allowLegacy121Fallback) {
+                if (isEntity && hasSuperclassNamed(cls, OBF_121_ENTITY_DISPATCHER_CLASS)) {
+                    field = findMapInstanceField(cls, OBF_121_ENTITY_RENDERERS_FIELD);
+                } else if (!isEntity && hasSuperclassNamed(cls, OBF_121_BE_DISPATCHER_CLASS)) {
+                    field = findMapInstanceField(cls, OBF_121_BE_RENDERERS_FIELD);
                 }
             }
             if (field == null) {
@@ -4136,11 +4583,11 @@ public final class VesselRuntime {
         private static MethodHandle findZeroArgRefMethod(
             Class<?> cls,
             String name,
-            String requiredReturnName
+            String requiredDesc
         ) {
             try {
                 java.lang.reflect.Method m = cls.getMethod(name);
-                if (isMatchingRefMethod(m, requiredReturnName)) {
+                if (isMatchingRefMethod(m, requiredDesc)) {
                     MethodHandle h = unreflectMethod(m, OBJ_TO_OBJ);
                     if (h != null) {
                         return h;
@@ -4152,7 +4599,7 @@ public final class VesselRuntime {
             for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
                 try {
                     java.lang.reflect.Method m = c.getDeclaredMethod(name);
-                    if (isMatchingRefMethod(m, requiredReturnName)) {
+                    if (isMatchingRefMethod(m, requiredDesc)) {
                         return unreflectMethod(m, OBJ_TO_OBJ);
                     }
                 } catch (NoSuchMethodException ignored) {
@@ -4162,7 +4609,7 @@ public final class VesselRuntime {
             return null;
         }
 
-        private static boolean isMatchingRefMethod(java.lang.reflect.Method m, String requiredReturnName) {
+        private static boolean isMatchingRefMethod(java.lang.reflect.Method m, String requiredDesc) {
             if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) {
                 return false;
             }
@@ -4170,7 +4617,17 @@ public final class VesselRuntime {
             if (ret.isPrimitive() || ret == void.class) {
                 return false;
             }
-            return requiredReturnName == null || requiredReturnName.equals(ret.getName());
+            if (requiredDesc == null) {
+                return true;
+            }
+            return requiredDesc.equals("()" + toFieldDescriptor(ret));
+        }
+
+        private static String toFieldDescriptor(Class<?> type) {
+            if (type.isArray()) {
+                return type.getName().replace('.', '/');
+            }
+            return "L" + type.getName().replace('.', '/') + ";";
         }
 
         private static boolean hasSuperclassNamed(Class<?> cls, String binaryName) {
@@ -4182,17 +4639,29 @@ public final class VesselRuntime {
             return false;
         }
 
-        private static boolean isSkippedEntityClass(Class<?> cls) {
-            boolean obfEntity = hasSuperclassNamed(cls, "bsr");
+        private static boolean isSkippedEntityClass(Class<?> cls, RendererMemberConfig config) {
+            boolean obfEntity = config.allowLegacy121Fallback
+                && hasSuperclassNamed(cls, OBF_121_ENTITY_CLASS);
             for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
                 String name = c.getName();
-                if (obfEntity && "cmx".equals(name)) {
+                if (obfEntity && OBF_121_PLAYER_CLASS.equals(name)) {
                     return true;
                 }
-                int sep = Math.max(name.lastIndexOf('.'), name.lastIndexOf('$'));
-                String simple = sep >= 0 ? name.substring(sep + 1) : name;
-                if (simple.endsWith("Player") || simple.endsWith("Mannequin")) {
+                if (config.playerClass != null && config.playerClass.equals(name)) {
                     return true;
+                }
+                if (config.mannequinClass != null && config.mannequinClass.equals(name)) {
+                    return true;
+                }
+                if (config.playerClass == null || config.mannequinClass == null) {
+                    int sep = Math.max(name.lastIndexOf('.'), name.lastIndexOf('$'));
+                    String simple = sep >= 0 ? name.substring(sep + 1) : name;
+                    if (config.playerClass == null && simple.endsWith("Player")) {
+                        return true;
+                    }
+                    if (config.mannequinClass == null && simple.endsWith("Mannequin")) {
+                        return true;
+                    }
                 }
             }
             return false;

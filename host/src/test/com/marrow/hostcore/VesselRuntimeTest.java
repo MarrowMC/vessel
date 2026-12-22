@@ -2,6 +2,7 @@ package com.marrow.hostcore;
 
 import com.marrow.bridge.MarrowBridge;
 import com.marrow.bridge.VesselRuntime;
+import com.marrow.bridge.VesselRuntime.RenderGateAdapter;
 import com.marrow.bridge.VesselRuntime.RendererCacheAdapter;
 import com.marrow.bridge.VesselRuntime.SharedStateMatrix;
 import com.marrow.bridge.VesselRuntime.StateFieldBinder;
@@ -9,8 +10,11 @@ import com.marrow.bridge.VesselRuntime.StructuralKeyExtractor;
 import com.marrow.bridge.VesselRuntime.TerrainDrawHandler;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -80,7 +84,10 @@ public final class VesselRuntimeTest {
         testRendererEpochAndCaching();
         testDefaultRendererCacheZeroWeakKeyFallback();
         testGetEntityAndBlockEntityRendererCached();
+        testRegisterRendererMemberNames();
+        testStateFallbackCacheGcAndShapeBufferTrim();
         testOnTerrainDrawDelegates();
+        testRenderGateAdapterLifecycle();
         testResetRestoresDefaultsAndClearsState();
 
         System.out.println("[VesselRuntimeTest] passed=" + passed + " failed=" + failed);
@@ -2372,6 +2379,637 @@ public final class VesselRuntimeTest {
         }
     }
 
+    private static void testRegisterRendererMemberNames() throws Exception {
+        RendererCacheAdapter prevEntity = VesselRuntime.entityRendererCache;
+        RendererCacheAdapter prevBlock = VesselRuntime.blockEntityRendererCache;
+        VesselRuntime.reset();
+        try {
+            Set<String> methods = collectPublicStaticDescriptors(VesselRuntime.class);
+            check(
+                methods.contains(
+                    "registerRendererMemberNames("
+                        + "Ljava/lang/String;Ljava/lang/String;"
+                        + "Ljava/lang/String;Ljava/lang/String;"
+                        + "Ljava/lang/String;Ljava/lang/String;"
+                        + "Ljava/lang/String;Ljava/lang/String;)V"
+                ),
+                "VesselRuntime exposes registerRendererMemberNames"
+            );
+
+            MappedEntityType entityType = new MappedEntityType();
+            MappedEntityType playerType = new MappedEntityType();
+            MappedEntityType mannequinType = new MappedEntityType();
+            MappedEntityType namedPlayerType = new MappedEntityType();
+            MappedBeType beType = new MappedBeType();
+            Object rEntity = new Object();
+            Object rPlayer = new Object();
+            Object rMannequin = new Object();
+            Object rNamedPlayer = new Object();
+            Object rBe = new Object();
+
+            CountingMap eMap = new CountingMap();
+            eMap.put(entityType, rEntity);
+            eMap.put(playerType, rPlayer);
+            eMap.put(mannequinType, rMannequin);
+            eMap.put(namedPlayerType, rNamedPlayer);
+            CountingMap bMap = new CountingMap();
+            bMap.put(beType, rBe);
+
+            MappedEntityDispatcher eDisp = new MappedEntityDispatcher(eMap);
+            MappedBeDispatcher bDisp = new MappedBeDispatcher(bMap);
+            MappedEntity entity = new MappedEntity(entityType);
+            MappedEntityWrongRet wrongRet = new MappedEntityWrongRet(entityType);
+            MappedAvatar avatar = new MappedAvatar(playerType);
+            MappedAvatarSub avatarSub = new MappedAvatarSub(playerType);
+            MappedDummy dummy = new MappedDummy(mannequinType);
+            MappedEntityNamedPlayer namedPlayer = new MappedEntityNamedPlayer(namedPlayerType);
+            MappedBe be = new MappedBe(beType);
+
+            // Before registration, custom-named classes return null (and warm DEFAULT ClassValues).
+            check(VesselRuntime.getEntityRendererCached(eDisp, entity) == null, "mapped entity null before register");
+            check(VesselRuntime.getBlockEntityRendererCached(bDisp, be) == null, "mapped be null before register");
+
+            // Load isolated default-package 1.21.1-named stubs (bsr/bsx/btn/cmx/dqh/dqj/gkh/ggy).
+            Obf121Stubs obf = Obf121Stubs.create();
+            Object obfZombieRenderer = new Object();
+            Object obfPlayerRenderer = new Object();
+            Object obfBeRenderer = new Object();
+            CountingMap obfEMap = new CountingMap();
+            obfEMap.put(obf.zombieType, obfZombieRenderer);
+            obfEMap.put(obf.playerType, obfPlayerRenderer);
+            CountingMap obfBMap = new CountingMap();
+            obfBMap.put(obf.beType, obfBeRenderer);
+            Object obfEDisp = obf.newEntityDispatcher(obfEMap);
+            Object obfBDisp = obf.newBeDispatcher(obfBMap);
+
+            // Default config supports javap-verified 1.21.1 names before registration.
+            check(
+                VesselRuntime.getEntityRendererCached(obfEDisp, obf.zombie) == obfZombieRenderer,
+                "1.21.1 bsr.am()Lbsx; + gkh.h works before register"
+            );
+            check(
+                VesselRuntime.getEntityRendererCached(obfEDisp, obf.player) == null,
+                "1.21.1 cmx extends btn extends bsr skipped before register"
+            );
+            check(
+                VesselRuntime.getBlockEntityRendererCached(obfBDisp, obf.blockEntity) == obfBeRenderer,
+                "1.21.1 dqh.r()Ldqj; + ggy.d works before register"
+            );
+            checkEq(Integer.valueOf(1), Integer.valueOf(obfEMap.gets), "1.21.1 cmx did not query map");
+
+            // Register custom mapped names using internal JVM slash names and exact descriptors.
+            String eTypeDesc = "()L" + MappedEntityType.class.getName().replace('.', '/') + ";";
+            String bTypeDesc = "()L" + MappedBeType.class.getName().replace('.', '/') + ";";
+            String avatarInternal = MappedAvatar.class.getName().replace('.', '/');
+            String dummyBinary = MappedDummy.class.getName();
+            VesselRuntime.registerRendererMemberNames(
+                "fetchKind",
+                eTypeDesc,
+                "readBeKind",
+                bTypeDesc,
+                "customEntityRenderers",
+                "customBeRenderers",
+                avatarInternal,
+                dummyBinary
+            );
+
+            check(VesselRuntime.getEntityRendererCached(eDisp, entity) == rEntity, "mapped entity resolves after register");
+            check(VesselRuntime.getEntityRendererCached(eDisp, entity) == rEntity, "mapped entity hits cache");
+            checkEq(Integer.valueOf(1), Integer.valueOf(eMap.gets), "mapped entity 1 map get");
+            check(VesselRuntime.getEntityRendererCached(eDisp, wrongRet) == null, "wrong return descriptor rejected");
+            check(VesselRuntime.getEntityRendererCached(eDisp, avatar) == null, "registered playerClass skipped");
+            check(VesselRuntime.getEntityRendererCached(eDisp, avatarSub) == null, "registered playerClass subclass skipped");
+            check(VesselRuntime.getEntityRendererCached(eDisp, dummy) == null, "registered mannequinClass skipped");
+            // Explicit playerClass overrides suffix heuristic so unrelated *Player is not falsely skipped.
+            check(
+                VesselRuntime.getEntityRendererCached(eDisp, namedPlayer) == rNamedPlayer,
+                "explicit playerClass does not skip unrelated *Player suffix"
+            );
+            check(VesselRuntime.getBlockEntityRendererCached(bDisp, be) == rBe, "mapped be resolves after register");
+            checkEq(Integer.valueOf(1), Integer.valueOf(bMap.gets), "mapped be 1 map get");
+
+            // Explicit custom registration disables implicit 1.21.1 fallback literals.
+            check(
+                VesselRuntime.getEntityRendererCached(obfEDisp, obf.zombie) == null,
+                "1.21.1 fallback disabled when explicit custom names registered"
+            );
+            check(
+                VesselRuntime.getBlockEntityRendererCached(obfBDisp, obf.blockEntity) == null,
+                "1.21.1 be fallback disabled when explicit custom names registered"
+            );
+
+            // Explicit registration of verified 1.21.1 names works cleanly.
+            VesselRuntime.bumpRendererEpoch();
+            VesselRuntime.registerRendererMemberNames(
+                "am", "()Lbsx;", "r", "()Ldqj;", "h", "d", "cmx", null
+            );
+            check(
+                VesselRuntime.getEntityRendererCached(obfEDisp, obf.zombie) == obfZombieRenderer,
+                "1.21.1 bsr.am()Lbsx; resolves with explicit registration"
+            );
+            check(
+                VesselRuntime.getEntityRendererCached(obfEDisp, obf.player) == null,
+                "1.21.1 cmx skipped with explicit registration"
+            );
+            check(
+                VesselRuntime.getBlockEntityRendererCached(obfBDisp, obf.blockEntity) == obfBeRenderer,
+                "1.21.1 dqh.r()Ldqj; resolves with explicit registration"
+            );
+
+            // Invalid descriptor (wrong arity or primitive) safely resolves to null without errors.
+            VesselRuntime.registerRendererMemberNames(
+                "fetchKind", "(I)Ljava/lang/Object;", "readBeKind", "()I",
+                "customEntityRenderers", "customBeRenderers", null, null
+            );
+            check(VesselRuntime.getEntityRendererCached(eDisp, entity) == null, "non-zero-arg descriptor rejected");
+            check(VesselRuntime.getBlockEntityRendererCached(bDisp, be) == null, "primitive return descriptor rejected");
+
+            // All-null restores DEFAULT config (Mojang names + verified 1.21.1 fallback).
+            VesselRuntime.registerRendererMemberNames(null, null, null, null, null, null, null, null);
+            check(VesselRuntime.getEntityRendererCached(eDisp, entity) == null, "null reset clears custom names");
+            check(
+                VesselRuntime.getEntityRendererCached(obfEDisp, obf.zombie) == obfZombieRenderer,
+                "null reset restores 1.21.1 fallback"
+            );
+
+            // reset() also restores DEFAULT config.
+            VesselRuntime.registerRendererMemberNames(
+                "fetchKind", eTypeDesc, "readBeKind", bTypeDesc,
+                "customEntityRenderers", "customBeRenderers", avatarInternal, dummyBinary
+            );
+            check(VesselRuntime.getEntityRendererCached(eDisp, entity) == rEntity, "custom names active before reset");
+            VesselRuntime.reset();
+            check(VesselRuntime.getEntityRendererCached(eDisp, entity) == null, "reset restores default renderer names");
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.errorCount()), "0 errors in registerRendererMemberNames");
+        } finally {
+            VesselRuntime.entityRendererCache = prevEntity;
+            VesselRuntime.blockEntityRendererCache = prevBlock;
+            VesselRuntime.reset();
+        }
+    }
+
+    private static volatile Object gcKeepAlive;
+
+    private static void testStateFallbackCacheGcAndShapeBufferTrim() throws Exception {
+        VesselRuntime.reset();
+        try {
+            // 1. Singleton 1.21.1 holder survives GC while reachable, then collects without endReload/onShutdown.
+            VesselRuntime.stateFieldBinder = null;
+            Object[] liveHolder = new Object[] { new FakeState("singleton-121") };
+            VesselRuntime.installCompactNeighbours(
+                liveHolder[0],
+                Collections.singletonMap(Collections.<Object, Object>emptyMap(), liveHolder[0])
+            );
+            WeakReference<Object> single121Ref = new WeakReference<Object>(liveHolder[0]);
+            SharedStateMatrix single121Mat = VesselRuntime.installedMatrixOf(liveHolder[0]);
+            WeakReference<SharedStateMatrix> single121MatRef = new WeakReference<SharedStateMatrix>(single121Mat);
+            single121Mat = null;
+            triggerGcCycles(3);
+            gcKeepAlive = liveHolder[0];
+            check(single121Ref.get() == liveHolder[0], "singleton 1.21.1 stays alive while referenced");
+            SharedStateMatrix afterLiveGc = VesselRuntime.installedMatrixOf(liveHolder[0]);
+            check(afterLiveGc != null && afterLiveGc.state(0) == liveHolder[0], "singleton 1.21.1 matrix survives GC while live");
+            afterLiveGc = null;
+            liveHolder[0] = null;
+            gcKeepAlive = null;
+            check(awaitCleared(single121Ref), "singleton 1.21.1 holder collected without endReload/onShutdown");
+            VesselRuntime.endReload();
+            check(awaitCleared(single121MatRef), "singleton 1.21.1 matrix collected after expunge");
+            checkEq(Integer.valueOf(0), Integer.valueOf(stateFallbackCacheSize()), "stateFallbackCache expunged to 0");
+
+            // 2. Singleton 26.1.2 holder via DEFAULT_STATE_FIELD_BINDER on un-injected class.
+            VesselRuntime.stateFieldBinder = VesselRuntime.DEFAULT_STATE_FIELD_BINDER;
+            Object[] live26 = new Object[] { new FakeState("singleton-26") };
+            VesselRuntime.installCompactNeighborMatrix(live26[0], new Object[0][]);
+            WeakReference<Object> single26Ref = new WeakReference<Object>(live26[0]);
+            triggerGcCycles(3);
+            gcKeepAlive = live26[0];
+            check(VesselRuntime.installedMatrixOf(live26[0]) != null, "singleton 26.1.2 matrix survives GC while live");
+            live26[0] = null;
+            gcKeepAlive = null;
+            check(awaitCleared(single26Ref), "singleton 26.1.2 holder collected without endReload/onShutdown");
+            VesselRuntime.onWorldUnload();
+            checkEq(Integer.valueOf(0), Integer.valueOf(stateFallbackCacheSize()), "stateFallbackCache expunged on world unload");
+
+            // 3. Multi-state 1.21.1 matrix: stays intact while states are held, falls through if neighbor is
+            //    collected, still throws on invalid value, and collects completely once all states are dropped.
+            Object[] pair = new Object[] { new FakeState("p0"), new FakeState("p1") };
+            Map<Map<String, Object>, Object> pairMap = new LinkedHashMap<Map<String, Object>, Object>();
+            pairMap.put(Collections.<String, Object>singletonMap("lit", Boolean.FALSE), pair[0]);
+            pairMap.put(Collections.<String, Object>singletonMap("lit", Boolean.TRUE), pair[1]);
+            VesselRuntime.installCompactNeighbours(pair[0], pairMap);
+            VesselRuntime.installCompactNeighbours(pair[1], pairMap);
+            pairMap = null;
+            WeakReference<Object> p1Ref = new WeakReference<Object>(pair[1]);
+            triggerGcCycles(3);
+            gcKeepAlive = pair;
+            check(VesselRuntime.lookupNeighbour(pair[0], "lit", Boolean.TRUE) == pair[1], "multi-state lookup survives GC while live");
+            check(VesselRuntime.installedMatrixOf(pair[0]) == VesselRuntime.installedMatrixOf(pair[1]), "multi-state shares matrix");
+            final Object p0ForThrow = pair[0];
+            expectThrows(IllegalArgumentException.class, "weak-backed invalid value still throws", new Action() {
+                @Override
+                public void run() {
+                    VesselRuntime.lookupNeighbour(p0ForThrow, "lit", "invalid");
+                }
+            });
+            pair[1] = null;
+            check(awaitCleared(p1Ref), "dropped neighbor collected");
+            check(VesselRuntime.lookupNeighbour(pair[0], "lit", Boolean.TRUE) == null, "cleared weak neighbor returns null");
+            pair[0] = null;
+            gcKeepAlive = null;
+            // Clear lambda-captured reference via end of scope in helper-free check: allocate another pair in helper.
+            WeakReference<Object>[] pairRefs = installAndDropPair();
+            check(awaitCleared(pairRefs[0]) && awaitCleared(pairRefs[1]), "dropped multi-state pair fully collected");
+
+            // 4. Non-Cartesian 26.1.2 fallback matrix switches to weak-backed flat table without retaining keys.
+            WeakReference<Object>[] ncRefs = installAndVerifyNonCartesian26();
+            for (int i = 0; i < ncRefs.length; i++) {
+                check(awaitCleared(ncRefs[i]), "non-Cartesian fallback state " + i + " collected");
+            }
+            VesselRuntime.endReload();
+
+            // 5. ShapeBuffer generation trim on calling thread and worker thread.
+            double[] bigAxis = new double[5000];
+            for (int i = 0; i < bigAxis.length; i++) {
+                bigAxis[i] = i;
+            }
+            double[] smallAxis = new double[] { 0.0, 1.0 };
+            final RawDoubleArrayShape bigShape = new RawDoubleArrayShape(bigAxis, smallAxis, smallAxis);
+            final RawDoubleArrayShape smallShape = new RawDoubleArrayShape(smallAxis, smallAxis, smallAxis);
+
+            VesselRuntime.beginReload();
+            VesselRuntime.dedupShape(bigShape);
+            int mainPeak = currentThreadShapeBufferDataLength();
+            check(mainPeak > 4096, "main ShapeBuffer grew past 4096 (got " + mainPeak + ")");
+            VesselRuntime.dedupShape(smallShape);
+            checkEq(Integer.valueOf(mainPeak), Integer.valueOf(currentThreadShapeBufferDataLength()), "ShapeBuffer reused within reload");
+            VesselRuntime.endReload();
+            check(currentThreadShapeBufferDataLength() <= 4096, "main ShapeBuffer dropped on endReload");
+
+            final CountDownLatch workerGrew = new CountDownLatch(1);
+            final CountDownLatch afterEndReload = new CountDownLatch(1);
+            final CountDownLatch workerTrimmed1 = new CountDownLatch(1);
+            final CountDownLatch afterShutdown = new CountDownLatch(1);
+            final int[] observed = new int[4];
+            final AtomicReference<Throwable> workerErr = new AtomicReference<Throwable>();
+            Thread worker = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        VesselRuntime.DEFAULT_SHAPE_KEY_EXTRACTOR.extractKey(bigShape);
+                        observed[0] = currentThreadShapeBufferDataLength();
+                        workerGrew.countDown();
+                        if (!afterEndReload.await(10L, TimeUnit.SECONDS)) {
+                            throw new AssertionError("timed out waiting for endReload");
+                        }
+                        VesselRuntime.DEFAULT_SHAPE_KEY_EXTRACTOR.extractKey(smallShape);
+                        observed[1] = currentThreadShapeBufferDataLength();
+
+                        VesselRuntime.DEFAULT_SHAPE_KEY_EXTRACTOR.extractKey(bigShape);
+                        observed[2] = currentThreadShapeBufferDataLength();
+                        workerTrimmed1.countDown();
+                        if (!afterShutdown.await(10L, TimeUnit.SECONDS)) {
+                            throw new AssertionError("timed out waiting for onShutdown");
+                        }
+                        VesselRuntime.DEFAULT_SHAPE_KEY_EXTRACTOR.extractKey(smallShape);
+                        observed[3] = currentThreadShapeBufferDataLength();
+                    } catch (Throwable t) {
+                        workerErr.set(t);
+                        workerGrew.countDown();
+                        workerTrimmed1.countDown();
+                    }
+                }
+            }, "shape-buffer-trim-test");
+            worker.setDaemon(true);
+            worker.start();
+
+            check(workerGrew.await(10L, TimeUnit.SECONDS), "worker grew ShapeBuffer");
+            check(observed[0] > 4096, "worker ShapeBuffer grew past 4096 (got " + observed[0] + ")");
+            VesselRuntime.endReload();
+            afterEndReload.countDown();
+            check(workerTrimmed1.await(10L, TimeUnit.SECONDS), "worker trimmed after endReload");
+            check(observed[1] <= 4096, "worker ShapeBuffer trimmed after endReload (got " + observed[1] + ")");
+            check(observed[2] > 4096, "worker ShapeBuffer regrew past 4096 (got " + observed[2] + ")");
+            VesselRuntime.onShutdown();
+            afterShutdown.countDown();
+            worker.join(10_000L);
+            check(!worker.isAlive(), "worker exited cleanly");
+            check(workerErr.get() == null, "worker had no error: " + workerErr.get());
+            check(observed[3] <= 4096, "worker ShapeBuffer trimmed after onShutdown (got " + observed[3] + ")");
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.errorCount()), "0 errors in fallback GC and ShapeBuffer test");
+        } finally {
+            gcKeepAlive = null;
+            VesselRuntime.reset();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static WeakReference<Object>[] installAndDropPair() {
+        Object a = new FakeState("drop-a");
+        Object b = new FakeState("drop-b");
+        Map<Map<String, Object>, Object> map = new LinkedHashMap<Map<String, Object>, Object>();
+        map.put(Collections.<String, Object>singletonMap("lit", Boolean.FALSE), a);
+        map.put(Collections.<String, Object>singletonMap("lit", Boolean.TRUE), b);
+        VesselRuntime.installCompactNeighbours(a, map);
+        VesselRuntime.installCompactNeighbours(b, map);
+        return (WeakReference<Object>[]) new WeakReference<?>[] {
+            new WeakReference<Object>(a),
+            new WeakReference<Object>(b)
+        };
+    }
+
+    @SuppressWarnings("unchecked")
+    private static WeakReference<Object>[] installAndVerifyNonCartesian26() {
+        Object owner = new Object();
+        FakeState n0 = new FakeState("wnc0");
+        FakeState n1 = new FakeState("wnc1");
+        FakeState n2 = new FakeState("wnc2");
+        FakeState n3 = new FakeState("wnc3");
+        VesselRuntime.installCompactNeighborMatrix(n0, owner, new Object[][] { { n0, n2 }, { n0, n1 } });
+        VesselRuntime.installCompactNeighborMatrix(n1, owner, new Object[][] { { n1, n3 }, { n0, n1 } });
+        VesselRuntime.installCompactNeighborMatrix(n2, owner, new Object[][] { { n0, n2 }, { n2, n0 } });
+        VesselRuntime.installCompactNeighborMatrix(n3, owner, new Object[][] { { n1, n3 }, { n2, n3 } });
+        SharedStateMatrix m = VesselRuntime.installedMatrixOf(n0);
+        check(m != null && !m.isCartesian(), "weak non-Cartesian matrix installed");
+        check(VesselRuntime.lookupNeighborMatrix(m, VesselRuntime.installedStateIndexOf(n0), 0, 1) == n2, "weak nc n0->n2");
+        check(VesselRuntime.lookupNeighborMatrix(m, VesselRuntime.installedStateIndexOf(n2), 1, 1) == n0, "weak nc n2->n0");
+        return (WeakReference<Object>[]) new WeakReference<?>[] {
+            new WeakReference<Object>(n0),
+            new WeakReference<Object>(n1),
+            new WeakReference<Object>(n2),
+            new WeakReference<Object>(n3)
+        };
+    }
+
+    private static int stateFallbackCacheSize() throws Exception {
+        Field cacheField = VesselRuntime.class.getDeclaredField("stateFallbackCache");
+        cacheField.setAccessible(true);
+        Object cache = cacheField.get(null);
+        if (cache == null) {
+            return 0;
+        }
+        Field mapField = cache.getClass().getDeclaredField("map");
+        mapField.setAccessible(true);
+        return ((Map<?, ?>) mapField.get(cache)).size();
+    }
+
+    private static int currentThreadShapeBufferDataLength() throws Exception {
+        Field tlField = VesselRuntime.class.getDeclaredField("SHAPE_BUFFER");
+        tlField.setAccessible(true);
+        ThreadLocal<?> tl = (ThreadLocal<?>) tlField.get(null);
+        Object buf = tl.get();
+        Field dataField = buf.getClass().getDeclaredField("data");
+        dataField.setAccessible(true);
+        return ((long[]) dataField.get(buf)).length;
+    }
+
+    private static void triggerGcCycles(int count) {
+        for (int i = 0; i < count; i++) {
+            System.gc();
+            try {
+                Thread.sleep(10L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+    }
+
+    private static boolean awaitCleared(WeakReference<?> ref) {
+        for (int i = 0; i < 60; i++) {
+            if (ref.get() == null) {
+                return true;
+            }
+            byte[] pressure = new byte[64 * 1024];
+            gcKeepAlive = pressure;
+            gcKeepAlive = null;
+            System.gc();
+            try {
+                Thread.sleep(15L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        return ref.get() == null;
+    }
+
+    private static void testRenderGateAdapterLifecycle() throws Exception {
+        MarrowBridge.ErrorSink prevSink = MarrowBridge.errorSink;
+        VesselRuntime.reset();
+        try {
+            Set<String> methods = collectPublicStaticDescriptors(VesselRuntime.class);
+            check(
+                methods.contains(
+                    "registerRenderGateAdapter(Lcom/marrow/bridge/VesselRuntime$RenderGateAdapter;)V"
+                ),
+                "VesselRuntime exposes registerRenderGateAdapter"
+            );
+            check(methods.contains("shouldSkipLightmapUpdate(F)Z"), "VesselRuntime exposes shouldSkipLightmapUpdate");
+            check(
+                methods.contains("shouldSkipEntityRender(Ljava/lang/Object;DDD)Z"),
+                "VesselRuntime exposes shouldSkipEntityRender"
+            );
+            check(
+                methods.contains("shouldSkipBlockEntityRender(Ljava/lang/Object;DDD)Z"),
+                "VesselRuntime exposes shouldSkipBlockEntityRender"
+            );
+
+            // Null default returns false (proceed with vanilla work).
+            check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f), "lightmap default false");
+            check(!VesselRuntime.shouldSkipEntityRender(new Object(), 1.0, 2.0, 3.0), "entity default false");
+            check(!VesselRuntime.shouldSkipBlockEntityRender(new Object(), 4.0, 5.0, 6.0), "be default false");
+
+            final boolean[] skip = new boolean[] { true };
+            final boolean[] shouldThrow = new boolean[] { false };
+            final AtomicInteger calls = new AtomicInteger();
+            final float[] lastTick = new float[1];
+            final Object[] lastObjs = new Object[2];
+            final double[] lastCoords = new double[6];
+
+            RenderGateAdapter adapter = new RenderGateAdapter() {
+                @Override
+                public boolean shouldSkipLightmapUpdate(float partialTick) {
+                    calls.incrementAndGet();
+                    lastTick[0] = partialTick;
+                    if (shouldThrow[0]) {
+                        throw new IllegalStateException("lightmap boom");
+                    }
+                    return skip[0];
+                }
+
+                @Override
+                public boolean shouldSkipEntityRender(Object entity, double camX, double camY, double camZ) {
+                    calls.incrementAndGet();
+                    lastObjs[0] = entity;
+                    lastCoords[0] = camX;
+                    lastCoords[1] = camY;
+                    lastCoords[2] = camZ;
+                    if (shouldThrow[0]) {
+                        throw new IllegalStateException("entity boom");
+                    }
+                    return skip[0];
+                }
+
+                @Override
+                public boolean shouldSkipBlockEntityRender(Object blockEntity, double camX, double camY, double camZ) {
+                    calls.incrementAndGet();
+                    lastObjs[1] = blockEntity;
+                    lastCoords[3] = camX;
+                    lastCoords[4] = camY;
+                    lastCoords[5] = camZ;
+                    if (shouldThrow[0]) {
+                        throw new IllegalStateException("be boom");
+                    }
+                    return skip[0];
+                }
+            };
+
+            Object ent = new Object();
+            Object be = new Object();
+            VesselRuntime.registerRenderGateAdapter(adapter);
+            check(VesselRuntime.shouldSkipLightmapUpdate(0.75f), "lightmap skip true");
+            check(lastTick[0] == 0.75f, "lightmap partialTick forwarded");
+            check(VesselRuntime.shouldSkipEntityRender(ent, 1.5, 64.25, -9.5), "entity skip true");
+            check(lastObjs[0] == ent && lastCoords[0] == 1.5 && lastCoords[1] == 64.25 && lastCoords[2] == -9.5, "entity args forwarded");
+            check(VesselRuntime.shouldSkipBlockEntityRender(be, -2.0, 12.0, 33.75), "be skip true");
+            check(lastObjs[1] == be && lastCoords[3] == -2.0 && lastCoords[4] == 12.0 && lastCoords[5] == 33.75, "be args forwarded");
+
+            skip[0] = false;
+            check(!VesselRuntime.shouldSkipLightmapUpdate(0.25f), "lightmap proceed false");
+            check(!VesselRuntime.shouldSkipEntityRender(ent, 0.0, 0.0, 0.0), "entity proceed false");
+            check(!VesselRuntime.shouldSkipBlockEntityRender(be, 0.0, 0.0, 0.0), "be proceed false");
+            checkEq(Integer.valueOf(6), Integer.valueOf(calls.get()), "adapter invoked 6 times");
+
+            // Throwing adapter fails open and reports errors (never silent).
+            final AtomicInteger sinkCalls = new AtomicInteger();
+            MarrowBridge.errorSink = new MarrowBridge.ErrorSink() {
+                @Override
+                public void onHookError(String hook, Throwable error) {
+                    sinkCalls.incrementAndGet();
+                }
+            };
+            shouldThrow[0] = true;
+            check(!VesselRuntime.shouldSkipLightmapUpdate(0.1f), "lightmap throw fails open");
+            check(!VesselRuntime.shouldSkipEntityRender(ent, 0.0, 0.0, 0.0), "entity throw fails open");
+            check(!VesselRuntime.shouldSkipBlockEntityRender(be, 0.0, 0.0, 0.0), "be throw fails open");
+            checkEq(Long.valueOf(3L), Long.valueOf(VesselRuntime.errorCount()), "3 render-gate errors recorded");
+            checkEq(Integer.valueOf(3), Integer.valueOf(sinkCalls.get()), "errorSink notified 3 times");
+            shouldThrow[0] = false;
+            skip[0] = true;
+
+            // Explicit null clears adapter.
+            int beforeNull = calls.get();
+            VesselRuntime.registerRenderGateAdapter(null);
+            check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f), "null adapter lightmap false");
+            check(!VesselRuntime.shouldSkipEntityRender(ent, 0.0, 0.0, 0.0), "null adapter entity false");
+            check(!VesselRuntime.shouldSkipBlockEntityRender(be, 0.0, 0.0, 0.0), "null adapter be false");
+            checkEq(Integer.valueOf(beforeNull), Integer.valueOf(calls.get()), "cleared adapter not invoked");
+
+            // onShutdown() clears adapter.
+            VesselRuntime.registerRenderGateAdapter(adapter);
+            check(VesselRuntime.shouldSkipLightmapUpdate(0.5f), "re-registered before onShutdown");
+            VesselRuntime.onShutdown();
+            check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f), "onShutdown clears lightmap gate");
+            check(!VesselRuntime.shouldSkipEntityRender(ent, 0.0, 0.0, 0.0), "onShutdown clears entity gate");
+            check(!VesselRuntime.shouldSkipBlockEntityRender(be, 0.0, 0.0, 0.0), "onShutdown clears be gate");
+
+            // reset() clears adapter.
+            VesselRuntime.registerRenderGateAdapter(adapter);
+            check(VesselRuntime.shouldSkipEntityRender(ent, 0.0, 0.0, 0.0), "re-registered before reset");
+            VesselRuntime.reset();
+            check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f), "reset clears lightmap gate");
+            check(!VesselRuntime.shouldSkipEntityRender(ent, 0.0, 0.0, 0.0), "reset clears entity gate");
+            check(!VesselRuntime.shouldSkipBlockEntityRender(be, 0.0, 0.0, 0.0), "reset clears be gate");
+
+            // Disabled wrappers must stay <= 35 bytes for HotSpot MaxInlineSize.
+            byte[] classBytes = readClassBytes(VesselRuntime.class);
+            check(codeLengthOf(classBytes, "shouldSkipLightmapUpdate", "(F)Z") <= 35, "shouldSkipLightmapUpdate <= 35 B");
+            check(
+                codeLengthOf(classBytes, "shouldSkipEntityRender", "(Ljava/lang/Object;DDD)Z") <= 35,
+                "shouldSkipEntityRender <= 35 B"
+            );
+            check(
+                codeLengthOf(classBytes, "shouldSkipBlockEntityRender", "(Ljava/lang/Object;DDD)Z") <= 35,
+                "shouldSkipBlockEntityRender <= 35 B"
+            );
+        } finally {
+            MarrowBridge.errorSink = prevSink;
+            VesselRuntime.reset();
+        }
+    }
+
+    private static int codeLengthOf(byte[] classBytes, String methodName, String methodDesc) throws IOException {
+        DataInputStream in = new DataInputStream(new java.io.ByteArrayInputStream(classBytes));
+        in.readInt(); // magic
+        in.readUnsignedShort(); // minor
+        in.readUnsignedShort(); // major
+        int cpCount = in.readUnsignedShort();
+        String[] utf8 = new String[cpCount];
+        for (int i = 1; i < cpCount; i++) {
+            int tag = in.readUnsignedByte();
+            switch (tag) {
+                case 1:
+                    utf8[i] = in.readUTF();
+                    break;
+                case 3:
+                case 4:
+                case 9:
+                case 10:
+                case 11:
+                case 12:
+                case 18:
+                    in.skipBytes(4);
+                    break;
+                case 5:
+                case 6:
+                    in.skipBytes(8);
+                    i++;
+                    break;
+                case 7:
+                case 8:
+                case 16:
+                    in.skipBytes(2);
+                    break;
+                case 15:
+                    in.skipBytes(3);
+                    break;
+                default:
+                    throw new IOException("Unsupported constant pool tag: " + tag);
+            }
+        }
+        in.skipBytes(6); // access, this, super
+        int ifaces = in.readUnsignedShort();
+        in.skipBytes(ifaces * 2);
+        int fields = in.readUnsignedShort();
+        for (int i = 0; i < fields; i++) {
+            in.skipBytes(6);
+            int attrs = in.readUnsignedShort();
+            for (int a = 0; a < attrs; a++) {
+                in.skipBytes(2);
+                int len = in.readInt();
+                in.skipBytes(len);
+            }
+        }
+        int methods = in.readUnsignedShort();
+        for (int i = 0; i < methods; i++) {
+            in.skipBytes(2);
+            String name = utf8[in.readUnsignedShort()];
+            String desc = utf8[in.readUnsignedShort()];
+            int attrs = in.readUnsignedShort();
+            for (int a = 0; a < attrs; a++) {
+                String attrName = utf8[in.readUnsignedShort()];
+                int len = in.readInt();
+                if (methodName.equals(name) && methodDesc.equals(desc) && "Code".equals(attrName)) {
+                    in.skipBytes(4); // max_stack, max_locals
+                    return in.readInt(); // code_length
+                }
+                in.skipBytes(len);
+            }
+        }
+        return -1;
+    }
+
     private static void testResetRestoresDefaultsAndClearsState() throws Exception {
         VesselRuntime.stateFieldBinder = null;
         VesselRuntime.quadKeyExtractor = null;
@@ -2797,6 +3435,368 @@ public final class VesselRuntimeTest {
     private static final class FakeBadDispatcher {
         @SuppressWarnings("unused")
         private final String renderers = "not-a-map";
+    }
+
+    private static final class MappedEntityType {
+        Object marrow$cachedRenderer;
+        int marrow$rendererEpoch;
+    }
+
+    private static final class MappedBeType {
+        Object marrow$cachedRenderer;
+        int marrow$rendererEpoch;
+    }
+
+    private static class MappedEntity {
+        private final MappedEntityType kind;
+
+        MappedEntity(MappedEntityType kind) {
+            this.kind = kind;
+        }
+
+        @SuppressWarnings("unused")
+        MappedEntityType fetchKind() {
+            return kind;
+        }
+    }
+
+    private static final class MappedEntityWrongRet {
+        private final Object kind;
+
+        MappedEntityWrongRet(Object kind) {
+            this.kind = kind;
+        }
+
+        @SuppressWarnings("unused")
+        Object fetchKind() {
+            return kind;
+        }
+    }
+
+    private static class MappedAvatar extends MappedEntity {
+        MappedAvatar(MappedEntityType kind) {
+            super(kind);
+        }
+    }
+
+    private static final class MappedAvatarSub extends MappedAvatar {
+        MappedAvatarSub(MappedEntityType kind) {
+            super(kind);
+        }
+    }
+
+    private static final class MappedDummy extends MappedEntity {
+        MappedDummy(MappedEntityType kind) {
+            super(kind);
+        }
+    }
+
+    private static final class MappedEntityNamedPlayer extends MappedEntity {
+        MappedEntityNamedPlayer(MappedEntityType kind) {
+            super(kind);
+        }
+    }
+
+    private static final class MappedBe {
+        private final MappedBeType kind;
+
+        MappedBe(MappedBeType kind) {
+            this.kind = kind;
+        }
+
+        @SuppressWarnings("unused")
+        MappedBeType readBeKind() {
+            return kind;
+        }
+    }
+
+    private static final class MappedEntityDispatcher {
+        @SuppressWarnings("unused")
+        private final Map<Object, Object> customEntityRenderers;
+
+        MappedEntityDispatcher(Map<Object, Object> map) {
+            this.customEntityRenderers = map;
+        }
+    }
+
+    private static final class MappedBeDispatcher {
+        @SuppressWarnings("unused")
+        private final Map<Object, Object> customBeRenderers;
+
+        MappedBeDispatcher(Map<Object, Object> map) {
+            this.customBeRenderers = map;
+        }
+    }
+
+    /** Defines minimal default-package 1.21.1-named stub classes in an isolated ClassLoader. */
+    private static final class Obf121Stubs {
+        final Object zombieType;
+        final Object playerType;
+        final Object beType;
+        final Object zombie;
+        final Object player;
+        final Object blockEntity;
+        private final Constructor<?> entityDispCtor;
+        private final Constructor<?> beDispCtor;
+
+        private Obf121Stubs(
+            Object zombieType,
+            Object playerType,
+            Object beType,
+            Object zombie,
+            Object player,
+            Object blockEntity,
+            Constructor<?> entityDispCtor,
+            Constructor<?> beDispCtor
+        ) {
+            this.zombieType = zombieType;
+            this.playerType = playerType;
+            this.beType = beType;
+            this.zombie = zombie;
+            this.player = player;
+            this.blockEntity = blockEntity;
+            this.entityDispCtor = entityDispCtor;
+            this.beDispCtor = beDispCtor;
+        }
+
+        Object newEntityDispatcher(Map<?, ?> map) throws Exception {
+            return entityDispCtor.newInstance(map);
+        }
+
+        Object newBeDispatcher(Map<?, ?> map) throws Exception {
+            return beDispCtor.newInstance(map);
+        }
+
+        static Obf121Stubs create() throws Exception {
+            Obf121Loader loader = new Obf121Loader();
+            Class<?> bsx = loader.define("bsx", buildEmptyClass("bsx", "java/lang/Object"));
+            Class<?> bsr = loader.define("bsr", buildHolderClass("bsr", "java/lang/Object", "n", "Lbsx;", "am"));
+            loader.define("btn", buildSubClass("btn", "bsr", "(Lbsx;)V"));
+            Class<?> cmx = loader.define("cmx", buildSubClass("cmx", "btn", "(Lbsx;)V"));
+            Class<?> dqj = loader.define("dqj", buildEmptyClass("dqj", "java/lang/Object"));
+            Class<?> dqh = loader.define("dqh", buildHolderClass("dqh", "java/lang/Object", "e", "Ldqj;", "r"));
+            Class<?> gkh = loader.define("gkh", buildHolderClass("gkh", "java/lang/Object", "h", "Ljava/util/Map;", null));
+            Class<?> ggy = loader.define("ggy", buildHolderClass("ggy", "java/lang/Object", "d", "Ljava/util/Map;", null));
+            Object zt = bsx.getDeclaredConstructor().newInstance();
+            Object pt = bsx.getDeclaredConstructor().newInstance();
+            Object bt = dqj.getDeclaredConstructor().newInstance();
+            Object z = bsr.getDeclaredConstructor(bsx).newInstance(zt);
+            Object p = cmx.getDeclaredConstructor(bsx).newInstance(pt);
+            Object b = dqh.getDeclaredConstructor(dqj).newInstance(bt);
+            return new Obf121Stubs(
+                zt, pt, bt, z, p, b,
+                gkh.getDeclaredConstructor(Map.class),
+                ggy.getDeclaredConstructor(Map.class)
+            );
+        }
+
+        private static final class Obf121Loader extends ClassLoader {
+            Obf121Loader() {
+                super(VesselRuntimeTest.class.getClassLoader());
+            }
+
+            Class<?> define(String name, byte[] bytes) {
+                return defineClass(name, bytes, 0, bytes.length);
+            }
+        }
+
+        private static byte[] buildEmptyClass(String name, String superName) throws IOException {
+            MiniCp cp = new MiniCp();
+            int thisCls = cp.cls(name);
+            int superCls = cp.cls(superName);
+            int initName = cp.utf8("<init>");
+            int voidDesc = cp.utf8("()V");
+            int superInit = cp.methodRef(superName, "<init>", "()V");
+            int codeName = cp.utf8("Code");
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            DataOutputStream d = new DataOutputStream(out);
+            cp.writeHeader(d, thisCls, superCls);
+            d.writeShort(0); // fields
+            d.writeShort(1); // methods
+            d.writeShort(0x0001); // public
+            d.writeShort(initName);
+            d.writeShort(voidDesc);
+            d.writeShort(1);
+            writeCode(d, codeName, 1, 1, new byte[] {
+                0x2A, (byte) 0xB7, (byte) (superInit >> 8), (byte) superInit, (byte) 0xB1
+            });
+            d.writeShort(0); // class attrs
+            return out.toByteArray();
+        }
+
+        private static byte[] buildSubClass(String name, String superName, String ctorDesc) throws IOException {
+            MiniCp cp = new MiniCp();
+            int thisCls = cp.cls(name);
+            int superCls = cp.cls(superName);
+            int initName = cp.utf8("<init>");
+            int descIdx = cp.utf8(ctorDesc);
+            int superInit = cp.methodRef(superName, "<init>", ctorDesc);
+            int codeName = cp.utf8("Code");
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            DataOutputStream d = new DataOutputStream(out);
+            cp.writeHeader(d, thisCls, superCls);
+            d.writeShort(0); // fields
+            d.writeShort(1); // methods
+            d.writeShort(0x0001);
+            d.writeShort(initName);
+            d.writeShort(descIdx);
+            d.writeShort(1);
+            writeCode(d, codeName, 2, 2, new byte[] {
+                0x2A, 0x2B, (byte) 0xB7, (byte) (superInit >> 8), (byte) superInit, (byte) 0xB1
+            });
+            d.writeShort(0);
+            return out.toByteArray();
+        }
+
+        private static byte[] buildHolderClass(
+            String name,
+            String superName,
+            String fieldName,
+            String fieldDesc,
+            String getterName
+        ) throws IOException {
+            MiniCp cp = new MiniCp();
+            int thisCls = cp.cls(name);
+            int superCls = cp.cls(superName);
+            int fName = cp.utf8(fieldName);
+            int fDesc = cp.utf8(fieldDesc);
+            int fRef = cp.fieldRef(name, fieldName, fieldDesc);
+            int initName = cp.utf8("<init>");
+            int ctorDesc = cp.utf8("(" + fieldDesc + ")V");
+            int superInit = cp.methodRef(superName, "<init>", "()V");
+            int gName = getterName != null ? cp.utf8(getterName) : 0;
+            int gDesc = getterName != null ? cp.utf8("()" + fieldDesc) : 0;
+            int codeName = cp.utf8("Code");
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            DataOutputStream d = new DataOutputStream(out);
+            cp.writeHeader(d, thisCls, superCls);
+            d.writeShort(1); // fields
+            d.writeShort(0x0012); // private final
+            d.writeShort(fName);
+            d.writeShort(fDesc);
+            d.writeShort(0);
+            d.writeShort(getterName != null ? 2 : 1); // methods
+            // ctor
+            d.writeShort(0x0001);
+            d.writeShort(initName);
+            d.writeShort(ctorDesc);
+            d.writeShort(1);
+            writeCode(d, codeName, 2, 2, new byte[] {
+                0x2A, (byte) 0xB7, (byte) (superInit >> 8), (byte) superInit,
+                0x2A, 0x2B, (byte) 0xB5, (byte) (fRef >> 8), (byte) fRef,
+                (byte) 0xB1
+            });
+            if (getterName != null) {
+                d.writeShort(0x0001);
+                d.writeShort(gName);
+                d.writeShort(gDesc);
+                d.writeShort(1);
+                writeCode(d, codeName, 1, 1, new byte[] {
+                    0x2A, (byte) 0xB4, (byte) (fRef >> 8), (byte) fRef, (byte) 0xB0
+                });
+            }
+            d.writeShort(0);
+            return out.toByteArray();
+        }
+
+        private static void writeCode(DataOutputStream d, int codeName, int maxStack, int maxLocals, byte[] code)
+            throws IOException {
+            d.writeShort(codeName);
+            d.writeInt(12 + code.length);
+            d.writeShort(maxStack);
+            d.writeShort(maxLocals);
+            d.writeInt(code.length);
+            d.write(code);
+            d.writeShort(0); // exception table
+            d.writeShort(0); // attrs
+        }
+
+        private static final class MiniCp {
+            private final ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            private final DataOutputStream out = new DataOutputStream(buf);
+            private final Map<String, Integer> dedup = new HashMap<String, Integer>();
+            private int next = 1;
+
+            int utf8(String s) throws IOException {
+                String k = "U:" + s;
+                Integer e = dedup.get(k);
+                if (e != null) {
+                    return e.intValue();
+                }
+                int idx = next++;
+                out.writeByte(1);
+                out.writeUTF(s);
+                dedup.put(k, Integer.valueOf(idx));
+                return idx;
+            }
+
+            int cls(String internal) throws IOException {
+                String k = "C:" + internal;
+                Integer e = dedup.get(k);
+                if (e != null) {
+                    return e.intValue();
+                }
+                int u = utf8(internal);
+                int idx = next++;
+                out.writeByte(7);
+                out.writeShort(u);
+                dedup.put(k, Integer.valueOf(idx));
+                return idx;
+            }
+
+            int nat(String name, String desc) throws IOException {
+                String k = "N:" + name + ":" + desc;
+                Integer e = dedup.get(k);
+                if (e != null) {
+                    return e.intValue();
+                }
+                int n = utf8(name);
+                int ds = utf8(desc);
+                int idx = next++;
+                out.writeByte(12);
+                out.writeShort(n);
+                out.writeShort(ds);
+                dedup.put(k, Integer.valueOf(idx));
+                return idx;
+            }
+
+            int fieldRef(String owner, String name, String desc) throws IOException {
+                return memberRef(9, owner, name, desc);
+            }
+
+            int methodRef(String owner, String name, String desc) throws IOException {
+                return memberRef(10, owner, name, desc);
+            }
+
+            private int memberRef(int tag, String owner, String name, String desc) throws IOException {
+                String k = tag + ":" + owner + ":" + name + ":" + desc;
+                Integer e = dedup.get(k);
+                if (e != null) {
+                    return e.intValue();
+                }
+                int c = cls(owner);
+                int nt = nat(name, desc);
+                int idx = next++;
+                out.writeByte(tag);
+                out.writeShort(c);
+                out.writeShort(nt);
+                dedup.put(k, Integer.valueOf(idx));
+                return idx;
+            }
+
+            void writeHeader(DataOutputStream d, int thisCls, int superCls) throws IOException {
+                out.flush();
+                d.writeInt(0xCAFEBABE);
+                d.writeShort(0);
+                d.writeShort(52);
+                d.writeShort(next);
+                d.write(buf.toByteArray());
+                d.writeShort(0x0021); // public super
+                d.writeShort(thisCls);
+                d.writeShort(superCls);
+                d.writeShort(0); // interfaces
+            }
+        }
     }
 
     private static class FakeShape {
