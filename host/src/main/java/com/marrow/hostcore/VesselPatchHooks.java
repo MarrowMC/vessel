@@ -86,8 +86,14 @@ public final class VesselPatchHooks {
     public static final int CULL_FLAG_TRANSPARENT = VesselAotRuntime.CULL_FLAG_TRANSPARENT;
     /** Cull flag alias matching {@link VesselAotRuntime#CULL_FLAG_CHUNK_BORDER_LEAF}. */
     public static final int CULL_FLAG_CHUNK_BORDER_LEAF = VesselAotRuntime.CULL_FLAG_CHUNK_BORDER_LEAF;
-    /** Combined exempt-flag mask matching {@link VesselAotRuntime#CULL_FLAG_EXEMPT_MASK}. */
-    public static final int CULL_FLAG_EXEMPT_MASK = VesselAotRuntime.CULL_FLAG_EXEMPT_MASK;
+    /** Cull flag bit for targets with {@code shouldRenderOffScreen} or {@code noCulling} set. */
+    public static final int CULL_FLAG_SHOULD_RENDER_OFF_SCREEN = 1 << 7;
+    /** Cull flag bit for leashed entities or entities holding a leash. */
+    public static final int CULL_FLAG_LEASHED = 1 << 8;
+    /** Combined exempt-flag mask including {@link VesselAotRuntime#CULL_FLAG_EXEMPT_MASK}, off-screen, and leashed bits. */
+    public static final int CULL_FLAG_EXEMPT_MASK = VesselAotRuntime.CULL_FLAG_EXEMPT_MASK
+        | CULL_FLAG_SHOULD_RENDER_OFF_SCREEN
+        | CULL_FLAG_LEASHED;
 
     /**
      * Maximum number of chunk sections accepted in a CaveGraph visibility snapshot
@@ -689,7 +695,7 @@ public final class VesselPatchHooks {
             return true;
         }
         ENTITIES_TESTED.incrementAndGet();
-        if (VesselAotRuntime.isCullExempt(cullFlags)) {
+        if ((cullFlags & CULL_FLAG_EXEMPT_MASK) != 0) {
             return true;
         }
         if (!Double.isFinite(minX) || !Double.isFinite(minY) || !Double.isFinite(minZ)
@@ -764,7 +770,7 @@ public final class VesselPatchHooks {
             return true;
         }
         BLOCK_ENTITIES_TESTED.incrementAndGet();
-        if (VesselAotRuntime.isCullExempt(cullFlags)) {
+        if ((cullFlags & CULL_FLAG_EXEMPT_MASK) != 0) {
             return true;
         }
         FrameState state = FRAME_STATE.get();
@@ -1233,10 +1239,13 @@ public final class VesselPatchHooks {
         visibleSectionGrid = null;
         quadInterner = null;
         framePacer = null;
-        invalidateRenderFactorCaches();
-        renderFactorCache = null;
-        FRAME_STATE.remove();
-        VesselAotRuntime.onShutdown();
+        try {
+            invalidateRenderFactorCaches();
+        } finally {
+            renderFactorCache = null;
+            FRAME_STATE.remove();
+            VesselAotRuntime.onShutdown();
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1451,6 +1460,9 @@ public final class VesselPatchHooks {
             try {
                 sink.onHookError("VesselPatchHooks." + hook, t);
             } catch (Throwable sinkErr) {
+                if (sinkErr instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) sinkErr;
+                }
                 System.err.println(
                     "[Marrow] errorSink failed in VesselPatchHooks." + hook + ": " + sinkErr
                 );
@@ -1464,6 +1476,9 @@ public final class VesselPatchHooks {
             System.err.println(
                 "[Marrow] further VesselPatchHooks errors suppressed on stderr (see errorCount/errorSink)"
             );
+        }
+        if (t instanceof VirtualMachineError) {
+            throw (VirtualMachineError) t;
         }
     }
 }

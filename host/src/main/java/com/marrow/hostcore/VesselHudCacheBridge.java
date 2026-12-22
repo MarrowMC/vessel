@@ -1700,6 +1700,7 @@ public final class VesselHudCacheBridge {
             int prog = 0;
             int vao = 0;
             boolean ok = false;
+            Throwable primary = null;
             try {
                 vs = compileShader(GL_VERTEX_SHADER, FULLSCREEN_VERT_SRC);
                 fs = compileShader(GL_FRAGMENT_SHADER, FULLSCREEN_FRAG_SRC);
@@ -1734,7 +1735,10 @@ public final class VesselHudCacheBridge {
                 this.compositeVao = vao;
                 ok = true;
             } catch (Throwable t) {
-                throw wrapGlFailure(diag, "LWJGL3.ensureCompositeResources", t);
+                primary = t;
+                RuntimeException wrapped = wrapGlFailure(diag, "LWJGL3.ensureCompositeResources", t);
+                primary = wrapped;
+                throw wrapped;
             } finally {
                 deleteShaderQuietly(vs);
                 deleteShaderQuietly(fs);
@@ -1743,14 +1747,14 @@ public final class VesselHudCacheBridge {
                         try {
                             glDeleteVertexArrays.invokeExact(vao);
                         } catch (Throwable t) {
-                            logWarn(diag, "HUD_CLEANUP_FAIL", "glDeleteVertexArrays failed: " + t);
+                            recordRestoreFailure(diag, "LWJGL3.glDeleteVertexArrays", primary, null, t);
                         }
                     }
                     if (prog > 0) {
                         try {
                             glDeleteProgram.invokeExact(prog);
                         } catch (Throwable t) {
-                            logWarn(diag, "HUD_CLEANUP_FAIL", "glDeleteProgram failed: " + t);
+                            recordRestoreFailure(diag, "LWJGL3.glDeleteProgram", primary, null, t);
                         }
                     }
                 }
@@ -2456,6 +2460,7 @@ public final class VesselHudCacheBridge {
                     glEnd.invokeExact();
                 }
             } catch (Throwable t) {
+                primary = t;
                 RuntimeException wrapped = wrapGlFailure(diag, "LWJGL2.blitOrCompositeQuad", t);
                 primary = wrapped;
                 throw wrapped;

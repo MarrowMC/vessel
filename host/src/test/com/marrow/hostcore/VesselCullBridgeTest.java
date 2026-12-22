@@ -41,6 +41,7 @@ public final class VesselCullBridgeTest {
             testAsyncOcclusionLookupExceptionAndEviction();
             testShutdownLeavesZeroDaemonThreads();
             testEnqueueReloadsTailOnCasFailure();
+            testAwaitDrainOverflowDeadWorkerAndConcurrentEnqueue();
         } finally {
             VesselPatchHooks.resetForTest();
         }
@@ -52,6 +53,189 @@ public final class VesselCullBridgeTest {
             System.exit(1);
         }
         System.out.println("[VesselCullBridgeTest] PASS: " + passed + " checks");
+    }
+
+    private static void testAwaitDrainOverflowDeadWorkerAndConcurrentEnqueue() throws Exception {
+        // 1. Long.MAX_VALUE timeout does not overflow into immediate false timeout.
+        final CountDownLatch job1Entered = new CountDownLatch(1);
+        final CountDownLatch releaseJob1 = new CountDownLatch(1);
+        VesselCullBridge bridge = new VesselCullBridge();
+        try {
+            bridge.setOpacityLookup(new ChunkOpacityLookup() {
+                @Override
+                public int isOpaque(int x, int y, int z) {
+                    job1Entered.countDown();
+                    try {
+                        releaseJob1.await(2L, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return 0;
+                }
+            });
+            bridge.updateCamera(0, 8.0, 72.0, 8.0);
+            bridge.isEntityVisibleFast(1, 0, 40.0, 72.0, 8.0, 41.0, 73.0, 9.0, 0, 1L);
+            check(job1Entered.await(2L, TimeUnit.SECONDS), "overflow test job entered");
+            Thread releaser = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Thread.sleep(25L);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    releaseJob1.countDown();
+                }
+            });
+            releaser.start();
+            check(bridge.awaitDrain(Long.MAX_VALUE), "awaitDrain(Long.MAX_VALUE) does not overflow");
+            releaser.join(2_000L);
+        } finally {
+            releaseJob1.countDown();
+            bridge.shutdown(2_000L);
+        }
+
+        // 2. awaitDrain wakes as soon as its target completes even while a newer job is blocked.
+        final CountDownLatch firstStarted = new CountDownLatch(1);
+        final CountDownLatch releaseFirst = new CountDownLatch(1);
+        final CountDownLatch secondStarted = new CountDownLatch(1);
+        final CountDownLatch releaseSecond = new CountDownLatch(1);
+        VesselCullBridge concurrent = new VesselCullBridge();
+        try {
+            concurrent.setOpacityLookup(new ChunkOpacityLookup() {
+                @Override
+                public int isOpaque(int x, int y, int z) {
+                    if (z >= 25) {
+                        secondStarted.countDown();
+                        try {
+                            releaseSecond.await(5L, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        return 0;
+                    }
+                    firstStarted.countDown();
+                    try {
+                        releaseFirst.await(5L, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return 0;
+                }
+            });
+            concurrent.updateCamera(0, 8.0, 72.0, 8.0);
+            concurrent.isEntityVisibleFast(10, 0, 40.0, 72.0, 8.0, 41.0, 73.0, 9.0, 0, 1L);
+            check(firstStarted.await(2L, TimeUnit.SECONDS), "first job started");
+
+            final AtomicBoolean drained = new AtomicBoolean(false);
+            final CountDownLatch waiterDone = new CountDownLatch(1);
+            Thread waiter = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        drained.set(concurrent.awaitDrain(5_000L));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        waiterDone.countDown();
+                    }
+                }
+            });
+            waiter.start();
+            Thread.sleep(25L);
+
+            // Enqueue a second job that will block before releasing the first job.
+            concurrent.isEntityVisibleFast(11, 0, 8.0, 72.0, 40.0, 9.0, 73.0, 41.0, 0, 1L);
+            releaseFirst.countDown();
+            check(secondStarted.await(2L, TimeUnit.SECONDS), "second job started");
+            check(waiterDone.await(1_000L, TimeUnit.MILLISECONDS), "awaitDrain woke while second job blocked");
+            check(drained.get(), "awaitDrain returned true for its captured target");
+            waiter.join(2_000L);
+        } finally {
+            releaseFirst.countDown();
+            releaseSecond.countDown();
+            concurrent.shutdown(2_000L);
+        }
+
+        // 3. awaitDrain returns false promptly if the worker dies from an Error, without hanging.
+        final CountDownLatch crashStarted = new CountDownLatch(1);
+        final CountDownLatch allowCrash = new CountDownLatch(1);
+        VesselCullBridge crashing = new VesselCullBridge();
+        Thread.UncaughtExceptionHandler prevUeh = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            @Override
+            public void uncaughtException(Thread t, Throwable e) {
+                if (!"synthetic-worker-error".equals(e.getMessage()) && prevUeh != null) {
+                    prevUeh.uncaughtException(t, e);
+                }
+            }
+        });
+        try {
+            crashing.setOpacityLookup(new ChunkOpacityLookup() {
+                @Override
+                public int isOpaque(int x, int y, int z) {
+                    crashStarted.countDown();
+                    try {
+                        allowCrash.await(2L, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    if (x == 12) {
+                        throw new AssertionError("synthetic-worker-error");
+                    }
+                    return 0;
+                }
+            });
+            crashing.updateCamera(0, 8.0, 72.0, 8.0);
+            crashing.isEntityVisibleFast(20, 0, 40.0, 72.0, 8.0, 41.0, 73.0, 9.0, 0, 1L);
+            check(crashStarted.await(2L, TimeUnit.SECONDS), "crash job started");
+            crashing.isEntityVisibleFast(21, 0, 44.0, 72.0, 8.0, 45.0, 73.0, 9.0, 0, 1L);
+            long startNs = System.nanoTime();
+            allowCrash.countDown();
+            boolean ok = crashing.awaitDrain(10_000L);
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+            check(!ok, "awaitDrain returns false when worker died before draining second job");
+            check(elapsedMs < 3_000L, "awaitDrain exited promptly after worker death: " + elapsedMs + "ms");
+        } finally {
+            allowCrash.countDown();
+            crashing.shutdown(2_000L);
+            Thread.setDefaultUncaughtExceptionHandler(prevUeh);
+        }
+
+        // 4. shutdown interrupts blocked worker even when the calling thread is interrupted.
+        final CountDownLatch blockEntered = new CountDownLatch(1);
+        final AtomicBoolean workerInterrupted = new AtomicBoolean(false);
+        final CountDownLatch releaseBlock = new CountDownLatch(1);
+        VesselCullBridge blocking = new VesselCullBridge();
+        try {
+            blocking.setOpacityLookup(new ChunkOpacityLookup() {
+                @Override
+                public int isOpaque(int x, int y, int z) {
+                    blockEntered.countDown();
+                    try {
+                        releaseBlock.await(5L, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        workerInterrupted.set(true);
+                        Thread.currentThread().interrupt();
+                    }
+                    return 0;
+                }
+            });
+            blocking.updateCamera(0, 8.0, 72.0, 8.0);
+            blocking.isEntityVisibleFast(30, 0, 40.0, 72.0, 8.0, 41.0, 73.0, 9.0, 0, 1L);
+            check(blockEntered.await(2L, TimeUnit.SECONDS), "blocking job entered");
+            Thread.currentThread().interrupt();
+            blocking.shutdown(5_000L);
+            check(Thread.interrupted(), "shutdown preserved caller interrupt status");
+            long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2L);
+            while (!workerInterrupted.get() && System.nanoTime() < waitDeadline) {
+                Thread.sleep(5L);
+            }
+            check(workerInterrupted.get(), "interrupted shutdown still interrupted worker thread");
+        } finally {
+            releaseBlock.countDown();
+            blocking.shutdown(2_000L);
+        }
     }
 
     private static void testClassfileJava8() throws Exception {

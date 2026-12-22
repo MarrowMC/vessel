@@ -51,6 +51,7 @@ public final class VesselStartupAccelTest {
         testStartupPhaseTimerRoundingAndOverlap();
         testStartupPhaseTimerJsonEscapingAndLocale();
         testStartupPhaseTimerErrorsAndRealClock();
+        testStartupPhaseTimerScopeClosedAfterReset();
 
         System.out.println("[VesselStartupAccelTest] passed=" + passed + " failed=" + failed);
         if (failed != 0) {
@@ -1043,6 +1044,26 @@ public final class VesselStartupAccelTest {
             }
             pos++;
         }
+    }
+
+    private static void testStartupPhaseTimerScopeClosedAfterReset() {
+        final AtomicLong clock = new AtomicLong(1_000L);
+        VesselStartupAccel.StartupPhaseTimer timer = new VesselStartupAccel.StartupPhaseTimer(clock::get);
+        VesselStartupAccel.StartupPhaseTimer.PhaseScope stale = timer.open("before_reset");
+        clock.set(5_000L);
+        timer.reset();
+        clock.set(9_000L);
+        stale.close();
+        checkEq(Integer.valueOf(0), Integer.valueOf(timer.phaseCount()), "stale scope does not add phase after reset");
+        checkEq(Long.valueOf(0L), Long.valueOf(timer.phaseNanos("before_reset")), "stale scope does not add duration");
+        check(timer.formatJson().contains("\"active\":0"), "active count stays 0 after stale close");
+
+        VesselStartupAccel.StartupPhaseTimer.PhaseScope fresh = timer.open("after_reset");
+        clock.set(12_000L);
+        check(timer.formatJson().contains("\"active\":1"), "active count is 1 for fresh scope");
+        fresh.close();
+        checkEq(Long.valueOf(3_000L), Long.valueOf(timer.phaseNanos("after_reset")), "fresh scope records 3000ns");
+        check(timer.formatJson().contains("\"active\":0"), "active count returns to 0 after fresh close");
     }
 
     private static void check(boolean cond, String msg) {

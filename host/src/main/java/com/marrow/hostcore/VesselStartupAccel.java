@@ -918,6 +918,7 @@ public final class VesselStartupAccel {
         private long finishedElapsedNanos;
         private boolean finished;
         private int activeScopes;
+        private long generation;
 
         private static final class PhaseStats {
             long durationNanos;
@@ -961,11 +962,13 @@ public final class VesselStartupAccel {
         public final class PhaseScope implements AutoCloseable {
             private final String phase;
             private final long startNanos;
+            private final long scopeGeneration;
             private final AtomicBoolean closed = new AtomicBoolean();
 
-            PhaseScope(String phase, long startNanos) {
+            PhaseScope(String phase, long startNanos, long scopeGeneration) {
                 this.phase = phase;
                 this.startNanos = startNanos;
+                this.scopeGeneration = scopeGeneration;
             }
 
             /** Name of the phase tracked by this scope. */
@@ -977,7 +980,9 @@ public final class VesselStartupAccel {
             public void close() {
                 if (this.closed.compareAndSet(false, true)) {
                     long endNanos = StartupPhaseTimer.this.nanoClock.getAsLong();
-                    StartupPhaseTimer.this.finishScope(this.phase, this.startNanos, endNanos);
+                    StartupPhaseTimer.this.finishScope(
+                        this.phase, this.startNanos, endNanos, this.scopeGeneration
+                    );
                 }
             }
         }
@@ -1044,16 +1049,21 @@ public final class VesselStartupAccel {
         public PhaseScope open(String phase) {
             validatePhase(phase);
             long now = this.nanoClock.getAsLong();
+            long gen;
             synchronized (this.lock) {
                 advanceElapsedLocked(now);
                 this.activeScopes++;
+                gen = this.generation;
                 ensureStatsLocked(phase);
             }
-            return new PhaseScope(phase, now);
+            return new PhaseScope(phase, now, gen);
         }
 
-        void finishScope(String phase, long startNanos, long endNanos) {
+        void finishScope(String phase, long startNanos, long endNanos, long scopeGeneration) {
             synchronized (this.lock) {
+                if (scopeGeneration != this.generation) {
+                    return;
+                }
                 this.activeScopes--;
                 long duration = clampDelta(startNanos, endNanos);
                 advanceElapsedLocked(endNanos);
@@ -1111,6 +1121,7 @@ public final class VesselStartupAccel {
                 this.finishedElapsedNanos = 0L;
                 this.finished = false;
                 this.activeScopes = 0;
+                this.generation++;
             }
         }
 

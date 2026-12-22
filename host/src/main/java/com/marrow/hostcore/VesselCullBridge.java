@@ -1,6 +1,7 @@
 package com.marrow.hostcore;
 
 import java.util.Arrays;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
@@ -2141,12 +2142,13 @@ public final class VesselCullBridge implements AutoCloseable {
             if (jobsCompleted.get() >= target) {
                 return true;
             }
-            long deadlineNs = System.nanoTime() + timeoutMs * 1_000_000L;
+            long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
             drainWaiters.incrementAndGet();
             try {
                 synchronized (drainLock) {
                     while (jobsCompleted.get() < target) {
-                        if (shutdownRequested.get() && !isWorkerAlive()) {
+                        if ((shutdownRequested.get() && !isWorkerAlive())
+                            || (workerStarted.get() && workerThread == null)) {
                             return false;
                         }
                         long remNs = deadlineNs - System.nanoTime();
@@ -2253,6 +2255,8 @@ public final class VesselCullBridge implements AutoCloseable {
                 terminated = !t.isAlive();
             } catch (InterruptedException e) {
                 interrupted = true;
+                t.interrupt();
+                LockSupport.unpark(t);
             } finally {
                 if (!t.isAlive()) {
                     synchronized (workerLifecycleLock) {
@@ -2297,8 +2301,13 @@ public final class VesselCullBridge implements AutoCloseable {
                 t.setDaemon(true);
                 t.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 2));
                 workerThread = t;
+                try {
+                    t.start();
+                } catch (Throwable ex) {
+                    workerThread = null;
+                    throw ex;
+                }
                 workerStarted.set(true);
-                t.start();
             }
         }
 
@@ -2425,8 +2434,8 @@ public final class VesselCullBridge implements AutoCloseable {
                 }
             } finally {
                 inFlightStamps.compareAndSet(bucket, stamp, 0L);
-                long done = jobsCompleted.incrementAndGet();
-                if (drainWaiters.get() > 0 && done >= jobsEnqueued.get()) {
+                jobsCompleted.incrementAndGet();
+                if (drainWaiters.get() > 0) {
                     notifyDrainWaiters();
                 }
             }

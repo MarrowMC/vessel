@@ -463,10 +463,22 @@ public final class VesselChunkIoPool implements AutoCloseable {
         this.threadNamePrefix = threadNamePrefix;
         this.runningTasks = new ArrayList<PendingTask>(workerCount);
         this.workers = new WorkerThread[workerCount];
-        for (int i = 0; i < workerCount; i++) {
-            WorkerThread worker = new WorkerThread(this, threadNamePrefix + i);
-            this.workers[i] = worker;
-            worker.start();
+        try {
+            for (int i = 0; i < workerCount; i++) {
+                WorkerThread worker = new WorkerThread(this, threadNamePrefix + i);
+                this.workers[i] = worker;
+                worker.start();
+            }
+        } catch (Throwable t) {
+            try {
+                shutdown(DEFAULT_SHUTDOWN_TIMEOUT_MS);
+            } catch (Throwable cleanupErr) {
+                if (cleanupErr instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) cleanupErr;
+                }
+                t.addSuppressed(cleanupErr);
+            }
+            throw t;
         }
     }
 
@@ -509,7 +521,7 @@ public final class VesselChunkIoPool implements AutoCloseable {
             return false;
         }
         for (int i = 0; i < workers.length; i++) {
-            if (workers[i].isAlive()) {
+            if (workers[i] != null && workers[i].isAlive()) {
                 return false;
             }
         }
@@ -1058,7 +1070,7 @@ public final class VesselChunkIoPool implements AutoCloseable {
 
         for (int i = 0; i < workers.length; i++) {
             WorkerThread worker = workers[i];
-            if (worker == current || !worker.isAlive()) {
+            if (worker == null || worker == current || !worker.isAlive()) {
                 continue;
             }
             long remainingNs = deadlineNs - System.nanoTime();
@@ -1076,7 +1088,7 @@ public final class VesselChunkIoPool implements AutoCloseable {
         boolean allStopped = true;
         for (int i = 0; i < workers.length; i++) {
             WorkerThread worker = workers[i];
-            if (worker.isAlive()) {
+            if (worker != null && worker.isAlive()) {
                 allStopped = false;
                 if (worker != current) {
                     worker.interrupt();

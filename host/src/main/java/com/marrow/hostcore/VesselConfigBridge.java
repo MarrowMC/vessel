@@ -16,8 +16,9 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * <p>Every optimization subsystem can be toggled and A/B-bisected at runtime through
  * {@link #applyConfig(String, String)} (backed by {@code POST /config}) or at startup through
- * {@link #applySystemProperties()} (reading {@code -Dvessel.*} JVM properties and the optional
- * {@code MARROW_BENCH_AB=1} environment variable).
+ * {@link #applySystemProperties()} (reading {@code -Dvessel.*}, {@code -Dmarrow.perf.enabled},
+ * and {@code -Dmarrow.perf.idle} JVM properties plus the optional {@code MARROW_BENCH_AB=1}
+ * environment variable).
  *
  * <p>All parsing is strict and side-effect-free on failure: invalid values and unknown
  * {@code vessel.*} keys return {@code false} and increment {@link #rejectedConfigs()} without
@@ -30,6 +31,19 @@ public final class VesselConfigBridge {
 
     /** Environment variable that forces {@link #isBenchmarkMode()} to {@code true} when truthy. */
     public static final String ENV_BENCH_AB = "MARROW_BENCH_AB";
+
+    /**
+     * JVM system property controlling the baseline Vessel optimization suite (used by
+     * {@code bench-ab}). Truthy applies {@link #PROFILE_BALANCED} with server acceleration
+     * enabled; falsy applies {@link #PROFILE_OFF} (all optimizations disabled).
+     */
+    public static final String PROP_PERF_ENABLED = "marrow.perf.enabled";
+
+    /**
+     * JVM system property controlling the idle/unfocused frame pacer hook
+     * ({@link VesselPatchHooks#MASK_FRAME_PACER}) during {@link #applySystemProperties()}.
+     */
+    public static final String PROP_PERF_IDLE = "marrow.perf.idle";
 
     /** Profile name representing all Vessel optimizations disabled. */
     public static final String PROFILE_OFF = "off";
@@ -235,14 +249,17 @@ public final class VesselConfigBridge {
     }
 
     /**
-     * Applies all {@code -Dvessel.*} JVM system properties in deterministic precedence order,
-     * followed by the optional {@value #ENV_BENCH_AB} environment variable (which forces
-     * {@link #isBenchmarkMode()} to {@code true} when set to a truthy boolean such as {@code "1"}).
+     * Applies {@code -Dmarrow.perf.enabled}, {@code -Dmarrow.perf.idle}, and all
+     * {@code -Dvessel.*} JVM system properties in deterministic precedence order, followed by the
+     * optional {@value #ENV_BENCH_AB} environment variable (which forces {@link #isBenchmarkMode()}
+     * to {@code true} when set to a truthy boolean such as {@code "1"}).
      *
-     * <p>Precedence order (later entries override earlier ones): {@code vessel.profile},
-     * {@code vessel.feature_mask}, individual subsystem/engine toggles (alphabetical),
-     * {@code vessel.enabled}, {@code vessel.invalidate_all}, {@code vessel.reset_counters},
-     * and any remaining {@code vessel.*} keys (alphabetical, recorded as rejected).
+     * <p>Precedence order (later entries override earlier ones): {@code marrow.perf.enabled},
+     * {@code vessel.profile}, {@code vessel.feature_mask}, {@code marrow.perf.idle} and individual
+     * subsystem/engine toggles (alphabetical, so explicit {@code vessel.frame_pacer} overrides
+     * {@code marrow.perf.idle}), {@code vessel.enabled}, {@code vessel.invalidate_all},
+     * {@code vessel.reset_counters}, and any remaining {@code vessel.*} keys (alphabetical,
+     * recorded as rejected).
      *
      * @return total number of valid configuration updates applied (including {@value #ENV_BENCH_AB}
      *     when it transitions benchmark mode from {@code false} to {@code true})
@@ -256,7 +273,10 @@ public final class VesselConfigBridge {
         if (props != null) {
             Set<String> names = props.stringPropertyNames();
             for (String name : names) {
-                if (name != null && name.startsWith(PREFIX)) {
+                if (name != null
+                    && (name.startsWith(PREFIX)
+                        || PROP_PERF_ENABLED.equals(name)
+                        || PROP_PERF_IDLE.equals(name))) {
                     keys.add(name);
                 }
             }
@@ -270,7 +290,7 @@ public final class VesselConfigBridge {
             PendingUpdate draft = new PendingUpdate(readSettingsSnapshot());
             for (int i = 0; i < keys.size(); i++) {
                 String key = keys.get(i);
-                if (stageConfig(draft, key, props.getProperty(key))) {
+                if (stageSystemProperty(draft, key, props.getProperty(key))) {
                     applied++;
                 }
             }
@@ -454,6 +474,51 @@ public final class VesselConfigBridge {
             VesselPatchHooks.resetForTest();
             settings = initialSettings();
         }
+    }
+
+    private static boolean stageSystemProperty(PendingUpdate draft, String key, String value) {
+        if (PROP_PERF_ENABLED.equals(key)) {
+            return stagePerfEnabled(draft, value);
+        }
+        if (PROP_PERF_IDLE.equals(key)) {
+            if (value == null) {
+                return reject();
+            }
+            String trimmed = value.trim();
+            if (trimmed.isEmpty()) {
+                return reject();
+            }
+            return stageFeatureBit(draft, VesselPatchHooks.MASK_FRAME_PACER, trimmed);
+        }
+        return stageConfig(draft, key, value);
+    }
+
+    private static boolean stagePerfEnabled(PendingUpdate draft, String value) {
+        if (value == null) {
+            return reject();
+        }
+        String trimmed = value.trim();
+        if (trimmed.isEmpty()) {
+            return reject();
+        }
+        int parsed = parseBoolean(trimmed);
+        if (parsed == BOOL_INVALID) {
+            return reject();
+        }
+        if (parsed == BOOL_TRUE) {
+            draft.enabled = true;
+            draft.featureMask = MASK_BALANCED;
+            draft.mdiTerrain = false;
+            draft.serverAccel = true;
+            draft.gateDirty = true;
+        } else {
+            draft.enabled = false;
+            draft.featureMask = MASK_OFF;
+            draft.mdiTerrain = false;
+            draft.serverAccel = false;
+            draft.gateDirty = true;
+        }
+        return accept();
     }
 
     private static boolean stageConfig(PendingUpdate draft, String key, String value) {
@@ -686,10 +751,13 @@ public final class VesselConfigBridge {
 
     private static int propertyPriority(String key) {
         switch (key) {
+            case PROP_PERF_ENABLED:
+                return -1;
             case KEY_PROFILE:
                 return 0;
             case KEY_FEATURE_MASK:
                 return 1;
+            case PROP_PERF_IDLE:
             case KEY_ENTITY_CULL:
             case KEY_BE_CULL:
             case KEY_SECTION_CULL:

@@ -47,6 +47,7 @@ public final class VesselConfigBridgeTest {
             testInvalidValueRejectionNoMutation();
             testResetCountersAndInvalidateAll();
             testApplySystemPropertiesAndPrecedence();
+            testPerfSystemPropertiesAndBenchAbArms();
             testBenchAbEnvSubprocess();
             testExactTelemetryJsonAndRfc8259();
             testAtomicSettingsSnapshotAndUnlockedCallbacks();
@@ -548,6 +549,139 @@ public final class VesselConfigBridgeTest {
                     System.setProperty(propKeys[i], prev);
                 }
             }
+        }
+    }
+
+    private static void testPerfSystemPropertiesAndBenchAbArms() {
+        reset();
+        // applyConfig remains strictly vessel.*-only.
+        check(!VesselConfigBridge.applyConfig("marrow.perf.enabled", "true"), "applyConfig ignores marrow.perf.enabled");
+        check(!VesselConfigBridge.applyConfig("marrow.perf.idle", "false"), "applyConfig ignores marrow.perf.idle");
+        checkEq(0L, VesselConfigBridge.appliedConfigs(), "applyConfig perf ignored applied=0");
+        checkEq(0L, VesselConfigBridge.rejectedConfigs(), "applyConfig perf ignored rejected=0");
+
+        // Arm C (bench-ab): marrow.perf.enabled=true, marrow.perf.idle=false, MARROW_BENCH_AB=1.
+        Properties armC = new Properties();
+        armC.setProperty("marrow.perf.enabled", "true");
+        armC.setProperty("marrow.perf.idle", "false");
+        armC.setProperty("marrow.perf.fps", "60");
+        int appliedC = VesselConfigBridge.applyProperties(armC, "1");
+        checkEq(3, appliedC, "Arm C applied perf.enabled + perf.idle + MARROW_BENCH_AB");
+        checkEq(0L, VesselConfigBridge.rejectedConfigs(), "Arm C rejected=0 (marrow.perf.fps ignored)");
+        check(VesselPatchHooks.isEnabled(), "Arm C enables VesselPatchHooks");
+        int expectedArmCMask = VesselConfigBridge.MASK_BALANCED & ~VesselPatchHooks.MASK_FRAME_PACER;
+        checkEq(expectedArmCMask, VesselPatchHooks.featureMask(), "Arm C enables balanced minus frame_pacer");
+        check(VesselPatchHooks.isFeatureEnabled(VesselPatchHooks.MASK_ENTITY_CULL), "Arm C entityCull on");
+        check(VesselPatchHooks.isFeatureEnabled(VesselPatchHooks.MASK_BE_CULL), "Arm C beCull on");
+        check(VesselPatchHooks.isFeatureEnabled(VesselPatchHooks.MASK_LIGHTMAP_CACHE), "Arm C lightmapCache on");
+        check(!VesselPatchHooks.isFeatureEnabled(VesselPatchHooks.MASK_CAVE_GRAPH), "Arm C caveGraph off");
+        check(!VesselPatchHooks.isFeatureEnabled(VesselPatchHooks.MASK_FRAME_PACER), "Arm C framePacer off");
+        check(VesselConfigBridge.isServerAccelEnabled(), "Arm C serverAccel on");
+        check(!VesselConfigBridge.isMdiTerrainEnabled(), "Arm C mdiTerrain off");
+        check(VesselConfigBridge.isBenchmarkMode(), "Arm C benchmarkMode on");
+        checkStr("custom", VesselConfigBridge.activeProfile(), "Arm C profile custom");
+
+        // marrow.perf.enabled=true alone yields balanced + serverAccel.
+        reset();
+        Properties perfOn = new Properties();
+        perfOn.setProperty("marrow.perf.enabled", "true");
+        checkEq(1, VesselConfigBridge.applyProperties(perfOn, null), "perfOn applied=1");
+        check(VesselPatchHooks.isEnabled(), "perfOn enabled");
+        checkEq(VesselConfigBridge.MASK_BALANCED, VesselPatchHooks.featureMask(), "perfOn MASK_BALANCED");
+        check(VesselConfigBridge.isServerAccelEnabled(), "perfOn serverAccel on");
+        check(!VesselConfigBridge.isMdiTerrainEnabled(), "perfOn mdiTerrain off");
+        check(!VesselConfigBridge.isBenchmarkMode(), "perfOn benchmarkMode off");
+        checkStr("balanced", VesselConfigBridge.activeProfile(), "perfOn profile balanced");
+
+        // Arm B (bench-ab): starting from enabled max + serverAccel, disables everything cleanly.
+        check(VesselConfigBridge.applyConfig("vessel.profile", "max"), "prime max before Arm B");
+        check(VesselConfigBridge.applyConfig("vessel.server_accel", "true"), "prime serverAccel before Arm B");
+        Properties armB = new Properties();
+        armB.setProperty("marrow.perf.enabled", "false");
+        armB.setProperty("marrow.perf.idle", "false");
+        int appliedB = VesselConfigBridge.applyProperties(armB, "1");
+        checkEq(3, appliedB, "Arm B applied perf.enabled + perf.idle + MARROW_BENCH_AB");
+        check(!VesselPatchHooks.isEnabled(), "Arm B disables VesselPatchHooks");
+        checkEq(0, VesselPatchHooks.featureMask(), "Arm B clears featureMask");
+        check(!VesselConfigBridge.isServerAccelEnabled(), "Arm B disables serverAccel");
+        check(!VesselConfigBridge.isMdiTerrainEnabled(), "Arm B disables mdiTerrain");
+        check(VesselConfigBridge.isBenchmarkMode(), "Arm B keeps benchmarkMode from env");
+        checkStr("off", VesselConfigBridge.activeProfile(), "Arm B profile off");
+
+        // Explicit vessel.* overrides marrow.perf.enabled and marrow.perf.idle.
+        reset();
+        Properties overrideOff = new Properties();
+        overrideOff.setProperty("marrow.perf.enabled", "true");
+        overrideOff.setProperty("vessel.profile", "off");
+        checkEq(2, VesselConfigBridge.applyProperties(overrideOff, null), "overrideOff applied=2");
+        check(!VesselPatchHooks.isEnabled(), "vessel.profile=off overrides marrow.perf.enabled=true");
+        check(!VesselConfigBridge.isServerAccelEnabled(), "vessel.profile=off clears serverAccel");
+
+        reset();
+        Properties overrideMax = new Properties();
+        overrideMax.setProperty("marrow.perf.enabled", "false");
+        overrideMax.setProperty("vessel.profile", "max");
+        checkEq(2, VesselConfigBridge.applyProperties(overrideMax, null), "overrideMax applied=2");
+        check(VesselPatchHooks.isEnabled(), "vessel.profile=max overrides marrow.perf.enabled=false");
+        check(VesselConfigBridge.isMdiTerrainEnabled(), "vessel.profile=max enables mdi");
+
+        reset();
+        Properties overrideSrv = new Properties();
+        overrideSrv.setProperty("marrow.perf.enabled", "true");
+        overrideSrv.setProperty("vessel.server_accel", "false");
+        checkEq(2, VesselConfigBridge.applyProperties(overrideSrv, null), "overrideSrv applied=2");
+        check(VesselPatchHooks.isEnabled(), "overrideSrv stays enabled");
+        check(!VesselConfigBridge.isServerAccelEnabled(), "vessel.server_accel=false overrides perf.enabled=true");
+
+        reset();
+        Properties idleWithProfile = new Properties();
+        idleWithProfile.setProperty("vessel.profile", "balanced");
+        idleWithProfile.setProperty("marrow.perf.idle", "false");
+        checkEq(2, VesselConfigBridge.applyProperties(idleWithProfile, null), "idleWithProfile applied=2");
+        check(!VesselPatchHooks.isFeatureEnabled(VesselPatchHooks.MASK_FRAME_PACER), "perf.idle=false overrides profile");
+
+        reset();
+        Properties idleOverridden = new Properties();
+        idleOverridden.setProperty("vessel.profile", "balanced");
+        idleOverridden.setProperty("marrow.perf.idle", "false");
+        idleOverridden.setProperty("vessel.frame_pacer", "true");
+        checkEq(3, VesselConfigBridge.applyProperties(idleOverridden, null), "idleOverridden applied=3");
+        check(VesselPatchHooks.isFeatureEnabled(VesselPatchHooks.MASK_FRAME_PACER), "vessel.frame_pacer overrides perf.idle");
+
+        // Invalid / blank values are rejected without mutating state.
+        reset();
+        Properties bad = new Properties();
+        bad.setProperty("marrow.perf.enabled", "maybe");
+        bad.setProperty("marrow.perf.idle", "   ");
+        checkEq(0, VesselConfigBridge.applyProperties(bad, null), "bad perf props applied=0");
+        checkEq(2L, VesselConfigBridge.rejectedConfigs(), "bad perf props rejected=2");
+        check(!VesselPatchHooks.isEnabled(), "bad perf props leave enabled=false");
+        checkEq(VesselPatchHooks.MASK_ALL, VesselPatchHooks.featureMask(), "bad perf props leave mask untouched");
+
+        // Live System.getProperties() path with save/restore.
+        reset();
+        String prevEn = System.getProperty("marrow.perf.enabled");
+        String prevIdle = System.getProperty("marrow.perf.idle");
+        try {
+            System.setProperty("marrow.perf.enabled", "true");
+            System.setProperty("marrow.perf.idle", "false");
+            int count = VesselConfigBridge.applySystemProperties();
+            check(count >= 2, "live applySystemProperties applied >= 2: " + count);
+            check(VesselPatchHooks.isEnabled(), "live perf.enabled=true active");
+            check(!VesselPatchHooks.isFeatureEnabled(VesselPatchHooks.MASK_FRAME_PACER), "live perf.idle=false active");
+            check(VesselConfigBridge.isServerAccelEnabled(), "live serverAccel active");
+        } finally {
+            if (prevEn == null) {
+                System.clearProperty("marrow.perf.enabled");
+            } else {
+                System.setProperty("marrow.perf.enabled", prevEn);
+            }
+            if (prevIdle == null) {
+                System.clearProperty("marrow.perf.idle");
+            } else {
+                System.setProperty("marrow.perf.idle", prevIdle);
+            }
+            reset();
         }
     }
 

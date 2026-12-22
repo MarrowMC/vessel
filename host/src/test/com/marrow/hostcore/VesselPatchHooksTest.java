@@ -36,6 +36,7 @@ public final class VesselPatchHooksTest {
             testFeatureMaskIsolation();
             testDelegatesBenchmarkModeAndRandomTick();
             testDelegateErrorReportingAndFailOpen();
+            testOffScreenLeashedFlagsAndVirtualMachineError();
             testLifecycleForwardingAndShutdown();
             testStaleFrustumEpochAcrossDisableUnloadAndInvalidate();
             testCrossThreadTelemetrySnapshotAndReset();
@@ -654,6 +655,99 @@ public final class VesselPatchHooksTest {
         } finally {
             MarrowBridge.errorSink = previousSink;
             VesselPatchHooks.resetForTest();
+        }
+    }
+
+    private static void testOffScreenLeashedFlagsAndVirtualMachineError() {
+        VesselPatchHooks.resetForTest();
+        VesselAotRuntime.onShutdown();
+        checkEq(
+            VesselCullBridge.CULL_FLAG_SHOULD_RENDER_OFF_SCREEN,
+            VesselPatchHooks.CULL_FLAG_SHOULD_RENDER_OFF_SCREEN,
+            "off-screen flag matches VesselCullBridge"
+        );
+        checkEq(
+            VesselCullBridge.CULL_FLAG_LEASHED,
+            VesselPatchHooks.CULL_FLAG_LEASHED,
+            "leashed flag matches VesselCullBridge"
+        );
+        checkEq(
+            VesselCullBridge.CULL_FLAG_EXEMPT_MASK,
+            VesselPatchHooks.CULL_FLAG_EXEMPT_MASK,
+            "exempt mask matches VesselCullBridge"
+        );
+
+        VesselPatchHooks.setEnabled(true);
+        VesselPatchHooks.beginFrame(0, 8.0, 72.0, 8.0, 0.0f, 0.0f, 70.0f, 1.5f, 0.05f, 256.0f, 1L);
+        check(!VesselPatchHooks.shouldRenderEntity(7.5, 71.0, -40.0, 8.5, 73.0, -39.0, 0), "entity behind culled");
+        check(
+            VesselPatchHooks.shouldRenderEntity(
+                7.5, 71.0, -40.0, 8.5, 73.0, -39.0, VesselPatchHooks.CULL_FLAG_SHOULD_RENDER_OFF_SCREEN
+            ),
+            "entity with off-screen/noCulling flag exempt"
+        );
+        check(
+            VesselPatchHooks.shouldRenderEntity(
+                7.5, 71.0, -40.0, 8.5, 73.0, -39.0, VesselPatchHooks.CULL_FLAG_LEASHED
+            ),
+            "leashed entity exempt"
+        );
+        check(!VesselPatchHooks.shouldRenderBlockEntity(8, 72, -40, 0), "block entity behind culled");
+        check(
+            VesselPatchHooks.shouldRenderBlockEntity(8, 72, -40, VesselPatchHooks.CULL_FLAG_SHOULD_RENDER_OFF_SCREEN),
+            "block entity with off-screen flag exempt"
+        );
+        check(
+            VesselPatchHooks.shouldRenderBlockEntity(8, 72, -40, VesselPatchHooks.CULL_FLAG_LEASHED),
+            "block entity with leashed flag exempt"
+        );
+
+        MarrowBridge.ErrorSink prevSink = MarrowBridge.errorSink;
+        try {
+            MarrowBridge.errorSink = null;
+            final VirtualMachineError synthetic = new VirtualMachineError("synthetic-vme") {
+                private static final long serialVersionUID = 1L;
+            };
+            VesselPatchHooks.registerQuadInterner(new QuadInterner() {
+                @Override
+                public int[] intern(int[] vertices) {
+                    throw synthetic;
+                }
+            });
+            boolean caughtIntern = false;
+            try {
+                VesselPatchHooks.internQuadVertices(new int[] { 1 });
+            } catch (VirtualMachineError err) {
+                caughtIntern = err == synthetic;
+            }
+            check(caughtIntern, "internQuadVertices rethrows VirtualMachineError");
+
+            // onShutdown must still clear renderFactorCache and VesselAotRuntime if invalidateAll throws VME.
+            VesselAotRuntime.drawStateCache().putSection(0, 2, 3, 4, "batch", 1L);
+            VesselPatchHooks.registerRenderFactorCache(new RenderFactorCache() {
+                @Override
+                public boolean shouldRecomputeLightmap(long envKey) { return true; }
+                @Override
+                public boolean shouldRecomputeFog(long envKey) { return true; }
+                @Override
+                public boolean shouldRecomputeSky(long envKey) { return true; }
+                @Override
+                public void invalidateAll() { throw synthetic; }
+            });
+            boolean caughtShutdown = false;
+            try {
+                VesselPatchHooks.onShutdown();
+            } catch (VirtualMachineError err) {
+                caughtShutdown = err == synthetic;
+            }
+            check(caughtShutdown, "onShutdown rethrows VirtualMachineError from invalidateAll");
+            check(!VesselPatchHooks.ENABLED, "onShutdown disabled gate despite VME");
+            check(VesselPatchHooks.renderFactorCache() == null, "onShutdown cleared renderFactorCache despite VME");
+            checkEq(0L, VesselAotRuntime.totalRetainedEntries(), "onShutdown cleared VesselAotRuntime despite VME");
+        } finally {
+            MarrowBridge.errorSink = prevSink;
+            VesselPatchHooks.resetForTest();
+            VesselAotRuntime.onShutdown();
         }
     }
 

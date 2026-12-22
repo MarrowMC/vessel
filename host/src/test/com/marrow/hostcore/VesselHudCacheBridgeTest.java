@@ -51,6 +51,7 @@ public final class VesselHudCacheBridgeTest {
         testReflectiveLwjgl3ShaderFailureCleanup();
         testReflectiveLwjgl2HudGlCoreAndExt();
         testScissorColorMaskClearAndLwjgl2CurrentColor();
+        testLwjgl2ErrorPreservationAndLwjgl3CleanupVme();
         System.out.println("[VesselHudCacheBridgeTest] PASS (" + passed + " checks)");
     }
 
@@ -1031,6 +1032,71 @@ public final class VesselHudCacheBridgeTest {
         b2.destroy(gl2);
     }
 
+    private static void testLwjgl2ErrorPreservationAndLwjgl3CleanupVme() {
+        HostDiagRing diag = new HostDiagRing();
+        HudStateKey key = sampleKey();
+
+        // Lwjgl2HudGl: primary Error from glBegin must not be overwritten by restore failure in finally.
+        FakeGlState.reset();
+        Lwjgl2HudGl gl2 = Lwjgl2HudGl.bindFromClasses(
+                FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class,
+                FakeLwjgl2.class, FakeLwjgl2Gl30.class, null, diag);
+        check(gl2 != null, "L2 bound for error preservation");
+        VesselHudCacheBridge b2 = new VesselHudCacheBridge(diag);
+        AssertionError primaryErr = new AssertionError("primary-begin-error");
+        FakeGlState.errorOnBegin = primaryErr;
+        try {
+            Throwable caught = null;
+            try {
+                b2.executeHud(key, gl2, () -> {});
+            } catch (Throwable t) {
+                caught = t;
+            }
+            check(caught == primaryErr, "L2 primary Error preserved over restore failure");
+            check(caught.getSuppressed().length == 1, "L2 restore failure attached as suppressed");
+        } finally {
+            FakeGlState.errorOnBegin = null;
+            FakeGlState.throwOnColor4f = false;
+            b2.destroy(gl2);
+        }
+
+        // Lwjgl3HudGl: cleanup RuntimeException attached as suppressed; VirtualMachineError propagated.
+        FakeGlState.reset();
+        FakeGlState.linkSuccess = false;
+        FakeGlState.throwOnDeleteProgram = new IllegalStateException("delete-program-fail");
+        Lwjgl3HudGl gl3 = Lwjgl3HudGl.bindFromClasses(
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class,
+                FakeLwjgl3.class, FakeLwjgl3.class, null, diag);
+        check(gl3 != null, "L3 bound for cleanup test");
+        VesselHudCacheBridge b3 = new VesselHudCacheBridge(diag);
+        try {
+            Throwable caught = null;
+            try {
+                b3.executeHud(key, gl3, () -> {});
+            } catch (Throwable t) {
+                caught = t;
+            }
+            check(caught instanceof IllegalStateException, "L3 primary link failure propagated");
+            check(caught.getSuppressed().length == 1, "L3 delete-program failure attached as suppressed");
+
+            VirtualMachineError vme = new VirtualMachineError("synthetic-cleanup-vme") {
+                private static final long serialVersionUID = 1L;
+            };
+            FakeGlState.throwOnDeleteProgram = vme;
+            Throwable caughtVme = null;
+            try {
+                b3.executeHud(key, gl3, () -> {});
+            } catch (Throwable t) {
+                caughtVme = t;
+            }
+            check(caughtVme == vme, "L3 cleanup VirtualMachineError propagated");
+        } finally {
+            FakeGlState.throwOnDeleteProgram = null;
+            FakeGlState.linkSuccess = true;
+            b3.destroy(gl3);
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Helpers & test doubles
     // -----------------------------------------------------------------------
@@ -1360,6 +1426,9 @@ public final class VesselHudCacheBridgeTest {
         static boolean scissorAtLastClear;
         static boolean[] colorMaskAtLastClear;
         static boolean throwOnBegin;
+        static Error errorOnBegin;
+        static boolean throwOnColor4f;
+        static Throwable throwOnDeleteProgram;
         static boolean compileSuccess;
         static boolean linkSuccess;
         static int drawArraysCalls;
@@ -1404,6 +1473,9 @@ public final class VesselHudCacheBridgeTest {
             scissorAtLastClear = false;
             colorMaskAtLastClear = new boolean[] { false, false, false, false };
             throwOnBegin = false;
+            errorOnBegin = null;
+            throwOnColor4f = false;
+            throwOnDeleteProgram = null;
             compileSuccess = true;
             linkSuccess = true;
             drawArraysCalls = 0;
@@ -1684,6 +1756,13 @@ public final class VesselHudCacheBridgeTest {
             if (!FakeGlState.livePrograms.remove(prog)) {
                 throw new AssertionError("bad program delete " + prog);
             }
+            if (FakeGlState.throwOnDeleteProgram != null) {
+                Throwable t = FakeGlState.throwOnDeleteProgram;
+                if (t instanceof Error) {
+                    throw (Error) t;
+                }
+                throw (RuntimeException) t;
+            }
         }
 
         public static void glUseProgram(int prog) {
@@ -1841,6 +1920,9 @@ public final class VesselHudCacheBridgeTest {
         }
 
         public static void glColor4f(float r, float g, float b, float a) {
+            if (FakeGlState.throwOnColor4f) {
+                throw new IllegalStateException("Injected glColor4f restore failure");
+            }
             FakeGlState.currentColor[0] = r;
             FakeGlState.currentColor[1] = g;
             FakeGlState.currentColor[2] = b;
@@ -1849,6 +1931,10 @@ public final class VesselHudCacheBridgeTest {
 
         public static void glBegin(int mode) {
             System.arraycopy(FakeGlState.currentColor, 0, FakeGlState.colorAtLastBegin, 0, 4);
+            if (FakeGlState.errorOnBegin != null) {
+                FakeGlState.throwOnColor4f = true;
+                throw FakeGlState.errorOnBegin;
+            }
             if (FakeGlState.throwOnBegin) {
                 throw new IllegalStateException("Injected glBegin failure");
             }
