@@ -161,8 +161,11 @@ public final class VesselRuntime {
      */
     public static volatile TerrainDrawHandler terrainDrawHandler = DEFAULT_TERRAIN_DRAW_HANDLER;
 
-    // Reload-scoped deduplication pools. All four are strictly null outside beginReload..endReload.
+    // Reload-scoped deduplication pools. All four are null after endReload; SHAPE_POOL may also
+    // open lazily during initial boot (bounded by BOOT_SHAPE_CAP) until beginReload/endReload.
+    private static final int BOOT_SHAPE_CAP = 65_536;
     private static final Object RELOAD_LOCK = new Object();
+    private static volatile boolean bootShapePoolOpen = true;
     private static volatile ConcurrentHashMap<IntArrayKey, int[]> QUAD_POOL;
     private static volatile ConcurrentHashMap<Object, Object> BAKED_QUAD_POOL;
     private static volatile ConcurrentHashMap<Object, Object> SHAPE_POOL;
@@ -212,6 +215,34 @@ public final class VesselRuntime {
             @Override
             protected DoubleListAccessor computeValue(Class<?> type) {
                 return LayoutInspector.inspectDoubleList(type);
+            }
+        };
+    private static final ClassValue<ObjectHandleAccessor> ENTITY_TYPE_ACCESSORS =
+        new ClassValue<ObjectHandleAccessor>() {
+            @Override
+            protected ObjectHandleAccessor computeValue(Class<?> type) {
+                return LayoutInspector.inspectRendererTypeAccessor(type, true);
+            }
+        };
+    private static final ClassValue<ObjectHandleAccessor> BLOCK_ENTITY_TYPE_ACCESSORS =
+        new ClassValue<ObjectHandleAccessor>() {
+            @Override
+            protected ObjectHandleAccessor computeValue(Class<?> type) {
+                return LayoutInspector.inspectRendererTypeAccessor(type, false);
+            }
+        };
+    private static final ClassValue<ObjectHandleAccessor> ENTITY_DISPATCHER_ACCESSORS =
+        new ClassValue<ObjectHandleAccessor>() {
+            @Override
+            protected ObjectHandleAccessor computeValue(Class<?> type) {
+                return LayoutInspector.inspectDispatcherRenderers(type, true);
+            }
+        };
+    private static final ClassValue<ObjectHandleAccessor> BLOCK_ENTITY_DISPATCHER_ACCESSORS =
+        new ClassValue<ObjectHandleAccessor>() {
+            @Override
+            protected ObjectHandleAccessor computeValue(Class<?> type) {
+                return LayoutInspector.inspectDispatcherRenderers(type, false);
             }
         };
 
@@ -1139,23 +1170,30 @@ public final class VesselRuntime {
      */
     public static void beginReload() {
         synchronized (RELOAD_LOCK) {
+            // Publish pools before clearing bootShapePoolOpen so lock-free SHAPE_POOL reads in
+            // internVoxelShape never observe both null SHAPE_POOL and false bootShapePoolOpen.
             QUAD_POOL = new ConcurrentHashMap<IntArrayKey, int[]>();
             BAKED_QUAD_POOL = new ConcurrentHashMap<Object, Object>();
             SHAPE_POOL = new ConcurrentHashMap<Object, Object>();
             VERTEX_INTERN_POOL = new WeakIntArrayPool();
+            bootShapePoolOpen = false;
         }
     }
 
     /**
-     * Closes the active reload-scoped deduplication window by setting {@code QUAD_POOL},
-     * {@code BAKED_QUAD_POOL}, {@code SHAPE_POOL}, and the weak vertex intern pool to {@code null}
-     * so zero bytes are retained during gameplay, clears calling-thread builders, and bumps the
-     * renderer cache epoch. Atomic counters remain readable. Safe to call repeatedly.
+     * Closes the active reload-scoped (and initial boot) deduplication window by setting
+     * {@code QUAD_POOL}, {@code BAKED_QUAD_POOL}, {@code SHAPE_POOL}, and the weak vertex intern
+     * pool to {@code null} so zero bytes are retained during gameplay, clears calling-thread
+     * builders, and bumps the renderer cache epoch. Atomic counters remain readable. Safe to call
+     * repeatedly.
      *
      * <p>Exact {@code spec.blood} descriptor: {@code ()V}.
      */
     public static void endReload() {
         synchronized (RELOAD_LOCK) {
+            // Clear bootShapePoolOpen before nulling SHAPE_POOL so concurrent internVoxelShape
+            // calls cannot observe a null SHAPE_POOL and lazily re-open the boot pool.
+            bootShapePoolOpen = false;
             QUAD_POOL = null;
             BAKED_QUAD_POOL = null;
             SHAPE_POOL = null;
@@ -1294,30 +1332,57 @@ public final class VesselRuntime {
      * caller {@code CHECKCAST} instructions cannot fail.
      */
     public static Object dedupShape(Object shape) {
+        return dedupShapeInternal(shape, false);
+    }
+
+    private static Object dedupShapeInternal(Object shape, boolean allowBootOpen) {
         if (shape == null) {
             return null;
         }
-        ConcurrentHashMap<Object, Object> pool = SHAPE_POOL;
+        ConcurrentHashMap<Object, Object> pool = getOrOpenShapePool(allowBootOpen);
         if (pool == null) {
             return shape;
         }
+        int maxEntries = (allowBootOpen && QUAD_POOL == null) ? BOOT_SHAPE_CAP : 0;
         StructuralKeyExtractor extractor = shapeKeyExtractor;
         if (extractor == DEFAULT_SHAPE_KEY_EXTRACTOR) {
-            return dedupShapeDefault(pool, shape);
+            return dedupShapeDefault(pool, shape, maxEntries);
         }
         Object key = extractStructuralKey(extractor, shape, "dedupShape");
         if (key == null) {
             SHAPE_DEDUP_MISSES.incrementAndGet();
             return shape;
         }
-        return internInPool(pool, key, shape, SHAPE_DEDUP_HITS, SHAPE_DEDUP_MISSES);
+        return internInPool(pool, key, shape, SHAPE_DEDUP_HITS, SHAPE_DEDUP_MISSES, maxEntries);
     }
 
-    private static Object dedupShapeDefault(ConcurrentHashMap<Object, Object> pool, Object shape) {
+    private static ConcurrentHashMap<Object, Object> getOrOpenShapePool(boolean allowBootOpen) {
+        if (!allowBootOpen) {
+            return QUAD_POOL != null ? SHAPE_POOL : null;
+        }
+        ConcurrentHashMap<Object, Object> pool = SHAPE_POOL;
+        if (pool != null || !bootShapePoolOpen) {
+            return pool;
+        }
+        synchronized (RELOAD_LOCK) {
+            pool = SHAPE_POOL;
+            if (pool == null && bootShapePoolOpen) {
+                pool = new ConcurrentHashMap<Object, Object>();
+                SHAPE_POOL = pool;
+            }
+            return pool;
+        }
+    }
+
+    private static Object dedupShapeDefault(
+        ConcurrentHashMap<Object, Object> pool,
+        Object shape,
+        int maxEntries
+    ) {
         Class<?> cls = shape.getClass();
         ShapeClassLayout layout = SHAPE_LAYOUTS.get(cls);
         if (layout.mode == ShapeClassLayout.MODE_VALUE) {
-            return internInPool(pool, shape, shape, SHAPE_DEDUP_HITS, SHAPE_DEDUP_MISSES);
+            return internInPool(pool, shape, shape, SHAPE_DEDUP_HITS, SHAPE_DEDUP_MISSES, maxEntries);
         }
         if (layout.mode == ShapeClassLayout.MODE_UNSUPPORTED) {
             SHAPE_DEDUP_MISSES.incrementAndGet();
@@ -1333,6 +1398,10 @@ public final class VesselRuntime {
             buf.finishHash();
             Object existing = pool.get(buf);
             if (existing == null) {
+                if (maxEntries > 0 && pool.mappingCount() >= maxEntries) {
+                    SHAPE_DEDUP_MISSES.incrementAndGet();
+                    return shape;
+                }
                 VoxelShapeKey key = buf.snapshot();
                 existing = pool.putIfAbsent(key, shape);
                 if (existing == null) {
@@ -1383,16 +1452,19 @@ public final class VesselRuntime {
             QUAD_DEDUP_MISSES.incrementAndGet();
             return quad;
         }
-        return internInPool(pool, key, quad, QUAD_DEDUP_HITS, QUAD_DEDUP_MISSES);
+        return internInPool(pool, key, quad, QUAD_DEDUP_HITS, QUAD_DEDUP_MISSES, 0);
     }
 
     /**
      * Canonicalizes a {@code VoxelShape} returned by {@code Shapes.create} or
-     * {@code VoxelShape.optimize} during reload. Exact {@code spec.blood} descriptor:
+     * {@code VoxelShape.optimize} during initial boot (lazily opening a bounded pool capped at
+     * {@value #BOOT_SHAPE_CAP} entries until {@link #beginReload()} or {@link #endReload()}) and
+     * during active reload windows. Returns {@code shape} untouched once {@link #endReload()}
+     * closes the pool. Exact {@code spec.blood} descriptor:
      * {@code (Ljava/lang/Object;)Ljava/lang/Object;}.
      */
     public static Object internVoxelShape(Object shape) {
-        return dedupShape(shape);
+        return dedupShapeInternal(shape, true);
     }
 
     /** Returns the cumulative number of distinct canonical entries inserted across reloads. */
@@ -1517,10 +1589,15 @@ public final class VesselRuntime {
         Object key,
         Object value,
         AtomicLong kindHits,
-        AtomicLong kindMisses
+        AtomicLong kindMisses,
+        int maxEntries
     ) {
         Object existing = pool.get(key);
         if (existing == null) {
+            if (maxEntries > 0 && pool.mappingCount() >= maxEntries) {
+                kindMisses.incrementAndGet();
+                return value;
+            }
             existing = pool.putIfAbsent(key, value);
             if (existing == null) {
                 INTERNED_COUNT.incrementAndGet();
@@ -1818,6 +1895,62 @@ public final class VesselRuntime {
      */
     public static Object cacheBlockEntityRenderer(Object type, Object rendererMap, int epoch) {
         return cacheRenderer(type, rendererMap, epoch, false);
+    }
+
+    /**
+     * Resolves and caches the renderer for an {@code Entity} from {@code dispatcher.renderers}
+     * via {@link #entityRendererCache} and {@code entity.getType()}. Returns {@code null} for
+     * {@code Player} or {@code Mannequin} entities, {@code null} inputs, or absent accessors and
+     * maps so {@code EntityRenderDispatcher.getRenderer} falls through to vanilla lookup.
+     *
+     * <p>Descriptor: {@code (Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;}.
+     */
+    public static Object getEntityRendererCached(Object dispatcher, Object entity) {
+        return getRendererCached(dispatcher, entity, true);
+    }
+
+    /**
+     * Resolves and caches the renderer for a {@code BlockEntity} from {@code dispatcher.renderers}
+     * via {@link #blockEntityRendererCache} and {@code be.getType()}. Returns {@code null} when
+     * no renderer is registered, inputs are {@code null}, or accessors and maps are absent so
+     * {@code BlockEntityRenderDispatcher.getRenderer} falls through cleanly to vanilla lookup.
+     *
+     * <p>Descriptor: {@code (Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;}.
+     */
+    public static Object getBlockEntityRendererCached(Object dispatcher, Object be) {
+        return getRendererCached(dispatcher, be, false);
+    }
+
+    private static Object getRendererCached(Object dispatcher, Object target, boolean isEntity) {
+        if (dispatcher == null || target == null) {
+            return null;
+        }
+        ObjectHandleAccessor typeAccessor =
+            (isEntity ? ENTITY_TYPE_ACCESSORS : BLOCK_ENTITY_TYPE_ACCESSORS).get(target.getClass());
+        if (!typeAccessor.isAvailable()) {
+            return null;
+        }
+        ObjectHandleAccessor dispAccessor =
+            (isEntity ? ENTITY_DISPATCHER_ACCESSORS : BLOCK_ENTITY_DISPATCHER_ACCESSORS)
+                .get(dispatcher.getClass());
+        if (!dispAccessor.isAvailable()) {
+            return null;
+        }
+        Object renderers = dispAccessor.get(
+            dispatcher,
+            isEntity ? "getEntityRendererCached.renderers" : "getBlockEntityRendererCached.renderers"
+        );
+        if (!(renderers instanceof Map<?, ?>)) {
+            return null;
+        }
+        Object type = typeAccessor.get(
+            target,
+            isEntity ? "getEntityRendererCached.type" : "getBlockEntityRendererCached.type"
+        );
+        if (type == null) {
+            return null;
+        }
+        return resolveRenderer(type, renderers, isEntity);
     }
 
     private static Object resolveRenderer(Object type, Object rendererMap, boolean isEntity) {
@@ -2908,6 +3041,32 @@ public final class VesselRuntime {
         }
     }
 
+    private static final class ObjectHandleAccessor {
+        static final ObjectHandleAccessor NONE = new ObjectHandleAccessor(null);
+
+        private final MethodHandle getter;
+
+        ObjectHandleAccessor(MethodHandle getter) {
+            this.getter = getter;
+        }
+
+        boolean isAvailable() {
+            return getter != null;
+        }
+
+        Object get(Object target, String hook) {
+            try {
+                return getter.invokeExact(target);
+            } catch (Throwable t) {
+                reportError(hook, t);
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                return null;
+            }
+        }
+    }
+
     private static final class DefaultQuadKeyExtractor implements StructuralKeyExtractor {
         @Override
         public Object extractKey(Object quad) {
@@ -3925,6 +4084,118 @@ public final class VesselRuntime {
                 return RendererFieldBinding.NONE;
             }
             return new RendererFieldBinding(rg, rs, eg, es);
+        }
+
+        static ObjectHandleAccessor inspectRendererTypeAccessor(Class<?> cls, boolean isEntity) {
+            if (cls == null || cls == Object.class || cls.isInterface() || cls.isArray()
+                || cls.isPrimitive() || isJdkInternalOrCore(cls)) {
+                return ObjectHandleAccessor.NONE;
+            }
+            if (isEntity && isSkippedEntityClass(cls)) {
+                return ObjectHandleAccessor.NONE;
+            }
+            MethodHandle getter = findZeroArgRefMethod(cls, "getType", null);
+            if (getter == null) {
+                if (isEntity && hasSuperclassNamed(cls, "bsr")) {
+                    getter = findZeroArgRefMethod(cls, "am", "bsx");
+                } else if (!isEntity && hasSuperclassNamed(cls, "dqh")) {
+                    getter = findZeroArgRefMethod(cls, "r", "dqj");
+                }
+            }
+            return getter != null ? new ObjectHandleAccessor(getter) : ObjectHandleAccessor.NONE;
+        }
+
+        static ObjectHandleAccessor inspectDispatcherRenderers(Class<?> cls, boolean isEntity) {
+            if (cls == null || cls == Object.class || cls.isInterface() || cls.isArray()
+                || cls.isPrimitive() || isJdkInternalOrCore(cls)) {
+                return ObjectHandleAccessor.NONE;
+            }
+            java.lang.reflect.Field field = findMapInstanceField(cls, "renderers");
+            if (field == null) {
+                if (isEntity && hasSuperclassNamed(cls, "gkh")) {
+                    field = findMapInstanceField(cls, "h");
+                } else if (!isEntity && hasSuperclassNamed(cls, "ggy")) {
+                    field = findMapInstanceField(cls, "d");
+                }
+            }
+            if (field == null) {
+                return ObjectHandleAccessor.NONE;
+            }
+            MethodHandle getter = unreflectGetter(field, OBJ_TO_OBJ);
+            return getter != null ? new ObjectHandleAccessor(getter) : ObjectHandleAccessor.NONE;
+        }
+
+        private static java.lang.reflect.Field findMapInstanceField(Class<?> cls, String name) {
+            java.lang.reflect.Field f = findDeclaredInstanceField(cls, name);
+            if (f != null && Map.class.isAssignableFrom(f.getType())) {
+                return f;
+            }
+            return null;
+        }
+
+        private static MethodHandle findZeroArgRefMethod(
+            Class<?> cls,
+            String name,
+            String requiredReturnName
+        ) {
+            try {
+                java.lang.reflect.Method m = cls.getMethod(name);
+                if (isMatchingRefMethod(m, requiredReturnName)) {
+                    MethodHandle h = unreflectMethod(m, OBJ_TO_OBJ);
+                    if (h != null) {
+                        return h;
+                    }
+                }
+            } catch (NoSuchMethodException ignored) {
+                // Check declared hierarchy below.
+            }
+            for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+                try {
+                    java.lang.reflect.Method m = c.getDeclaredMethod(name);
+                    if (isMatchingRefMethod(m, requiredReturnName)) {
+                        return unreflectMethod(m, OBJ_TO_OBJ);
+                    }
+                } catch (NoSuchMethodException ignored) {
+                    // Continue searching superclass hierarchy.
+                }
+            }
+            return null;
+        }
+
+        private static boolean isMatchingRefMethod(java.lang.reflect.Method m, String requiredReturnName) {
+            if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) {
+                return false;
+            }
+            Class<?> ret = m.getReturnType();
+            if (ret.isPrimitive() || ret == void.class) {
+                return false;
+            }
+            return requiredReturnName == null || requiredReturnName.equals(ret.getName());
+        }
+
+        private static boolean hasSuperclassNamed(Class<?> cls, String binaryName) {
+            for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+                if (binaryName.equals(c.getName())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static boolean isSkippedEntityClass(Class<?> cls) {
+            boolean obfEntity = hasSuperclassNamed(cls, "bsr");
+            for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+                String name = c.getName();
+                if (obfEntity && "cmx".equals(name)) {
+                    return true;
+                }
+                int sep = Math.max(name.lastIndexOf('.'), name.lastIndexOf('$'));
+                String simple = sep >= 0 ? name.substring(sep + 1) : name;
+                if (simple.endsWith("Player") || simple.endsWith("Mannequin")) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         static QuadClassLayout inspectBakedQuad(Class<?> cls) {

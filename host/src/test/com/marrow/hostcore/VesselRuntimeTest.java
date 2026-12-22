@@ -65,6 +65,7 @@ public final class VesselRuntimeTest {
         testDefaultHooksNonNullAndInstall();
         testSpecBloodDescriptorsExact();
         testClassfileConstraints();
+        testBootShapePoolLifecycle();
         testSharedStateMatrixExhaustive();
         testSharedStateMatrixFromStateMapAndFallback();
         testSharedStateMatrixValidationAndCopies();
@@ -78,6 +79,7 @@ public final class VesselRuntimeTest {
         testLazyDataFixerAndDeferOptimize();
         testRendererEpochAndCaching();
         testDefaultRendererCacheZeroWeakKeyFallback();
+        testGetEntityAndBlockEntityRendererCached();
         testOnTerrainDrawDelegates();
         testResetRestoresDefaultsAndClearsState();
 
@@ -2130,6 +2132,246 @@ public final class VesselRuntimeTest {
         }
     }
 
+    private static void testBootShapePoolLifecycle() throws Exception {
+        Field bootOpenField = VesselRuntime.class.getDeclaredField("bootShapePoolOpen");
+        bootOpenField.setAccessible(true);
+        VesselRuntime.resetDedupCounters();
+        VesselRuntime.resetErrorsForTest();
+        try {
+            // Fresh JVM boot state: flag is open, pool stays null until first internVoxelShape call.
+            check(Boolean.TRUE.equals(bootOpenField.get(null)), "bootShapePoolOpen initially true");
+            check(!VesselRuntime.isReloadActive(), "boot: isReloadActive false");
+            check(!VesselRuntime.hasRetainedPools(), "boot: no retained pools before first intern");
+            assertPoolsNull("boot before first intern");
+
+            check(VesselRuntime.internVoxelShape(null) == null, "boot: internVoxelShape(null)");
+            assertPoolsNull("boot: null input does not open SHAPE_POOL");
+
+            FakeShape preA = new FakeShape(1);
+            FakeShape preB = new FakeShape(1);
+            check(VesselRuntime.dedupShape(preA) == preA, "boot: dedupShape untouched outside reload");
+            check(VesselRuntime.dedupShape(preB) == preB, "boot: dedupShape does not open boot pool");
+            assertPoolsNull("boot: dedupShape keeps SHAPE_POOL null");
+
+            // First internVoxelShape lazily opens SHAPE_POOL and deduplicates before beginReload().
+            FakeShape b1 = new FakeShape(10);
+            FakeShape b2 = new FakeShape(10);
+            FakeShape b3 = new FakeShape(20);
+            check(VesselRuntime.internVoxelShape(b1) == b1, "boot: first b1 canonical");
+            check(!VesselRuntime.isReloadActive(), "boot: reload still inactive after boot open");
+            check(VesselRuntime.hasRetainedPools(), "boot: hasRetainedPools true after boot open");
+            checkEq(Long.valueOf(1L), Long.valueOf(VesselRuntime.retainedShapeCount()), "boot: 1 retained shape");
+            check(VesselRuntime.internVoxelShape(b2) == b1, "boot: duplicate b2 returns b1");
+            check(VesselRuntime.internVoxelShape(b3) == b3, "boot: distinct b3 canonical");
+            checkEq(Long.valueOf(2L), Long.valueOf(VesselRuntime.retainedShapeCount()), "boot: 2 retained shapes");
+
+            // Bounded at BOOT_SHAPE_CAP (65,536): existing entries still hit, new entries skip insert.
+            for (int i = 0; i < 65_534; i++) {
+                VesselRuntime.internVoxelShape(new FakeShape(1000 + i));
+            }
+            checkEq(Long.valueOf(65_536L), Long.valueOf(VesselRuntime.retainedShapeCount()), "boot: capped at 65536");
+            FakeShape overflow1 = new FakeShape(999_999);
+            FakeShape overflow2 = new FakeShape(999_999);
+            check(VesselRuntime.internVoxelShape(overflow1) == overflow1, "boot: overflow1 returned untouched");
+            check(VesselRuntime.internVoxelShape(overflow2) == overflow2, "boot: overflow2 not cached past cap");
+            checkEq(Long.valueOf(65_536L), Long.valueOf(VesselRuntime.retainedShapeCount()), "boot: size remains 65536");
+            check(VesselRuntime.internVoxelShape(new FakeShape(10)) == b1, "boot: existing entry still hits at cap");
+
+            // endReload clears SHAPE_POOL and closes boot window permanently.
+            VesselRuntime.endReload();
+            check(Boolean.FALSE.equals(bootOpenField.get(null)), "endReload clears bootShapePoolOpen");
+            check(!VesselRuntime.hasRetainedPools(), "endReload clears retained boot pool");
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.retainedShapeCount()), "endReload retainedShapeCount 0");
+            assertPoolsNull("after boot endReload");
+
+            FakeShape post1 = new FakeShape(10);
+            FakeShape post2 = new FakeShape(10);
+            check(VesselRuntime.internVoxelShape(post1) == post1, "post-endReload post1 untouched");
+            check(VesselRuntime.internVoxelShape(post2) == post2, "post-endReload post2 not deduplicated");
+            assertPoolsNull("post-endReload SHAPE_POOL stays null");
+
+            // Verify beginReload, onShutdown, and reset also clear bootShapePoolOpen.
+            bootOpenField.set(null, Boolean.TRUE);
+            VesselRuntime.beginReload();
+            check(Boolean.FALSE.equals(bootOpenField.get(null)), "beginReload clears bootShapePoolOpen");
+            VesselRuntime.endReload();
+            assertPoolsNull("after beginReload+endReload");
+
+            bootOpenField.set(null, Boolean.TRUE);
+            VesselRuntime.internVoxelShape(new FakeShape(77));
+            checkEq(Long.valueOf(1L), Long.valueOf(VesselRuntime.retainedShapeCount()), "re-armed boot pool opened");
+            VesselRuntime.onShutdown();
+            check(Boolean.FALSE.equals(bootOpenField.get(null)), "onShutdown clears bootShapePoolOpen");
+            assertPoolsNull("after boot onShutdown");
+
+            bootOpenField.set(null, Boolean.TRUE);
+            VesselRuntime.internVoxelShape(new FakeShape(88));
+            VesselRuntime.reset();
+            check(Boolean.FALSE.equals(bootOpenField.get(null)), "reset clears bootShapePoolOpen");
+            assertPoolsNull("after boot reset");
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.errorCount()), "boot shape pool 0 errors");
+        } finally {
+            bootOpenField.set(null, Boolean.FALSE);
+            VesselRuntime.endReload();
+            VesselRuntime.resetDedupCounters();
+            VesselRuntime.resetErrorsForTest();
+        }
+    }
+
+    private static void testGetEntityAndBlockEntityRendererCached() throws Exception {
+        RendererCacheAdapter prevEntity = VesselRuntime.entityRendererCache;
+        RendererCacheAdapter prevBlock = VesselRuntime.blockEntityRendererCache;
+        VesselRuntime.installDefaultHooks();
+        VesselRuntime.bumpRendererEpoch();
+        VesselRuntime.resetDedupCounters();
+        VesselRuntime.resetErrorsForTest();
+        try {
+            Set<String> methods = collectPublicStaticDescriptors(VesselRuntime.class);
+            check(
+                methods.contains("getEntityRendererCached(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+                "VesselRuntime exposes getEntityRendererCached"
+            );
+            check(
+                methods.contains("getBlockEntityRendererCached(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+                "VesselRuntime exposes getBlockEntityRendererCached"
+            );
+
+            int ep1 = VesselRuntime.currentRendererEpoch();
+            FakeType zombieType = new FakeType("zombie-wrap");
+            FakeType playerType = new FakeType("player-wrap");
+            FakeType mannequinType = new FakeType("mannequin-wrap");
+            Object zr1 = new Object();
+            Object zr2 = new Object();
+            Object pr = new Object();
+            Object mr = new Object();
+
+            CountingMap eMap = new CountingMap();
+            eMap.put(zombieType, zr1);
+            eMap.put(playerType, pr);
+            eMap.put(mannequinType, mr);
+            FakeEntityDispatcher eDisp = new FakeEntityDispatcher(eMap);
+            FakeEntity zombie = new FakeEntity(zombieType);
+
+            // Cache miss then hit on second call with zero weak-key fallbacks.
+            check(VesselRuntime.getEntityRendererCached(eDisp, zombie) == zr1, "entity wrapper miss -> zr1");
+            checkEq(Integer.valueOf(1), Integer.valueOf(eMap.gets), "entity wrapper 1 map get");
+            check(zombieType.marrow$cachedRenderer == zr1, "entity wrapper wrote cachedRenderer");
+            checkEq(Integer.valueOf(ep1), Integer.valueOf(zombieType.marrow$rendererEpoch), "entity wrapper stamped epoch");
+
+            eMap.put(zombieType, zr2);
+            check(VesselRuntime.getEntityRendererCached(eDisp, zombie) == zr1, "entity wrapper hit before bump");
+            checkEq(Integer.valueOf(1), Integer.valueOf(eMap.gets), "entity wrapper hit skips map get");
+
+            // Epoch bump invalidates cache and picks up zr2.
+            int ep2 = VesselRuntime.bumpRendererEpoch();
+            check(ep2 != ep1, "bumpRendererEpoch changed epoch");
+            check(VesselRuntime.getEntityRendererCached(eDisp, zombie) == zr2, "entity wrapper refreshed -> zr2");
+            checkEq(Integer.valueOf(2), Integer.valueOf(eMap.gets), "entity wrapper 2 map gets after bump");
+            checkEq(Integer.valueOf(ep2), Integer.valueOf(zombieType.marrow$rendererEpoch), "entity wrapper updated epoch");
+
+            // Player and Mannequin (and subclasses) return null for vanilla fallthrough without touching map.
+            check(VesselRuntime.getEntityRendererCached(eDisp, new FakePlayer(playerType)) == null, "Player falls through");
+            check(VesselRuntime.getEntityRendererCached(eDisp, new FakePlayerSub(playerType)) == null, "Player subclass falls through");
+            check(VesselRuntime.getEntityRendererCached(eDisp, new FakeMannequin(mannequinType)) == null, "Mannequin falls through");
+            checkEq(Integer.valueOf(2), Integer.valueOf(eMap.gets), "Player/Mannequin did not query renderers map");
+            checkEq(Integer.valueOf(0), Integer.valueOf(playerType.marrow$rendererEpoch), "Player type epoch untouched");
+            checkEq(Integer.valueOf(0), Integer.valueOf(mannequinType.marrow$rendererEpoch), "Mannequin type epoch untouched");
+
+            // BlockEntity wrapper: hit, cached null renderer, and epoch invalidation.
+            FakeType chestType = new FakeType("chest-wrap");
+            FakeType furnaceType = new FakeType("furnace-wrap");
+            Object br1 = new Object();
+            Object br2 = new Object();
+            CountingMap bMap = new CountingMap();
+            bMap.put(chestType, br1);
+            bMap.put(furnaceType, null);
+            FakeBlockEntityDispatcher bDisp = new FakeBlockEntityDispatcher(bMap);
+            FakeBlockEntity chest = new FakeBlockEntity(chestType);
+            FakeBlockEntity furnace = new FakeBlockEntity(furnaceType);
+
+            check(VesselRuntime.getBlockEntityRendererCached(bDisp, chest) == br1, "be wrapper chest miss -> br1");
+            check(VesselRuntime.getBlockEntityRendererCached(bDisp, chest) == br1, "be wrapper chest hit -> br1");
+            checkEq(Integer.valueOf(1), Integer.valueOf(bMap.gets), "be wrapper chest 1 map get");
+
+            check(VesselRuntime.getBlockEntityRendererCached(bDisp, furnace) == null, "be wrapper furnace null miss");
+            check(VesselRuntime.getBlockEntityRendererCached(bDisp, furnace) == null, "be wrapper furnace null hit");
+            checkEq(Integer.valueOf(2), Integer.valueOf(bMap.gets), "be wrapper furnace cached null");
+
+            bMap.put(chestType, br2);
+            VesselRuntime.bumpRendererEpoch();
+            check(VesselRuntime.getBlockEntityRendererCached(bDisp, chest) == br2, "be wrapper chest refreshed -> br2");
+            checkEq(Integer.valueOf(3), Integer.valueOf(bMap.gets), "be wrapper chest 3 map gets after bump");
+
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.weakKeyFallbacks()), "0 weakKeyFallbacks for injected wrapper types");
+
+            // Null inputs and missing/non-Map fields fall through cleanly without poisoning cache.
+            FakeType uncachedType = new FakeType("uncached-wrap");
+            FakeEntity uncachedEntity = new FakeEntity(uncachedType);
+            check(VesselRuntime.getEntityRendererCached(null, zombie) == null, "null entity dispatcher");
+            check(VesselRuntime.getEntityRendererCached(eDisp, null) == null, "null entity");
+            check(VesselRuntime.getBlockEntityRendererCached(null, chest) == null, "null be dispatcher");
+            check(VesselRuntime.getBlockEntityRendererCached(bDisp, null) == null, "null be");
+            check(VesselRuntime.getEntityRendererCached(new Object(), uncachedEntity) == null, "missing renderers field");
+            check(VesselRuntime.getEntityRendererCached(new FakeBadDispatcher(), uncachedEntity) == null, "non-Map renderers field");
+            check(VesselRuntime.getEntityRendererCached(new FakeEntityDispatcher(null), uncachedEntity) == null, "null renderers map");
+            check(VesselRuntime.getBlockEntityRendererCached(new Object(), new FakeBlockEntity(uncachedType)) == null, "be missing renderers field");
+            check(VesselRuntime.getBlockEntityRendererCached(new FakeBlockEntityDispatcher(null), new FakeBlockEntity(uncachedType)) == null, "be null renderers map");
+            checkEq(Integer.valueOf(0), Integer.valueOf(uncachedType.marrow$rendererEpoch), "missing/null map does not poison epoch");
+
+            check(VesselRuntime.getEntityRendererCached(eDisp, new Object()) == null, "entity missing getType()");
+            check(VesselRuntime.getBlockEntityRendererCached(bDisp, new Object()) == null, "be missing getType()");
+            check(VesselRuntime.getEntityRendererCached(eDisp, new FakeEntity(null)) == null, "entity null getType()");
+            check(VesselRuntime.getBlockEntityRendererCached(bDisp, new FakeBlockEntity(null)) == null, "be null getType()");
+            checkEq(Integer.valueOf(2), Integer.valueOf(eMap.gets), "missing/null entity getType skips map");
+            checkEq(Integer.valueOf(3), Integer.valueOf(bMap.gets), "missing/null be getType skips map");
+
+            // Fallback path for un-injected type object (no marrow$cachedRenderer field).
+            Object plainType = new Object();
+            Object plainRenderer = new Object();
+            eMap.put(plainType, plainRenderer);
+            FakeEntity plainEntity = new FakeEntity(plainType);
+            check(VesselRuntime.getEntityRendererCached(eDisp, plainEntity) == plainRenderer, "plain type fallback miss");
+            check(VesselRuntime.getEntityRendererCached(eDisp, plainEntity) == plainRenderer, "plain type fallback hit");
+            checkEq(Integer.valueOf(3), Integer.valueOf(eMap.gets), "plain type fallback cached");
+            check(VesselRuntime.weakKeyFallbacks() > 0L, "plain type used fallback cache");
+            VesselRuntime.bumpRendererEpoch();
+            Object plainRenderer2 = new Object();
+            eMap.put(plainType, plainRenderer2);
+            check(VesselRuntime.getEntityRendererCached(eDisp, plainEntity) == plainRenderer2, "plain type fallback refreshed after bump");
+
+            // Custom RendererCacheAdapter integration.
+            final AtomicInteger customGets = new AtomicInteger();
+            VesselRuntime.entityRendererCache = new RendererCacheAdapter() {
+                @Override
+                public int getEpoch(Object type) {
+                    customGets.incrementAndGet();
+                    return ((FakeType) type).marrow$rendererEpoch;
+                }
+
+                @Override
+                public Object getRenderer(Object type) {
+                    return ((FakeType) type).marrow$cachedRenderer;
+                }
+
+                @Override
+                public void set(Object type, Object renderer, int epoch) {
+                    FakeType ft = (FakeType) type;
+                    ft.marrow$cachedRenderer = renderer;
+                    ft.marrow$rendererEpoch = epoch;
+                }
+            };
+            check(VesselRuntime.getEntityRendererCached(eDisp, zombie) == zr2, "custom adapter entity lookup");
+            check(customGets.get() == 1, "custom adapter consulted");
+            checkEq(Long.valueOf(0L), Long.valueOf(VesselRuntime.errorCount()), "0 errors in wrapper renderer cache");
+        } finally {
+            VesselRuntime.entityRendererCache = prevEntity;
+            VesselRuntime.blockEntityRendererCache = prevBlock;
+            VesselRuntime.onShutdown();
+            VesselRuntime.resetDedupCounters();
+            VesselRuntime.resetErrorsForTest();
+        }
+    }
+
     private static void testResetRestoresDefaultsAndClearsState() throws Exception {
         VesselRuntime.stateFieldBinder = null;
         VesselRuntime.quadKeyExtractor = null;
@@ -2490,6 +2732,71 @@ public final class VesselRuntimeTest {
         public String toString() {
             return name;
         }
+    }
+
+    private static class FakeEntity {
+        private final Object type;
+
+        FakeEntity(Object type) {
+            this.type = type;
+        }
+
+        public Object getType() {
+            return type;
+        }
+    }
+
+    private static class FakePlayer extends FakeEntity {
+        FakePlayer(Object type) {
+            super(type);
+        }
+    }
+
+    private static final class FakePlayerSub extends FakePlayer {
+        FakePlayerSub(Object type) {
+            super(type);
+        }
+    }
+
+    private static final class FakeMannequin extends FakeEntity {
+        FakeMannequin(Object type) {
+            super(type);
+        }
+    }
+
+    private static final class FakeBlockEntity {
+        private final Object type;
+
+        FakeBlockEntity(Object type) {
+            this.type = type;
+        }
+
+        Object getType() {
+            return type;
+        }
+    }
+
+    private static final class FakeEntityDispatcher {
+        @SuppressWarnings("unused")
+        private final Map<Object, Object> renderers;
+
+        FakeEntityDispatcher(Map<Object, Object> renderers) {
+            this.renderers = renderers;
+        }
+    }
+
+    private static final class FakeBlockEntityDispatcher {
+        @SuppressWarnings("unused")
+        final Map<Object, Object> renderers;
+
+        FakeBlockEntityDispatcher(Map<Object, Object> renderers) {
+            this.renderers = renderers;
+        }
+    }
+
+    private static final class FakeBadDispatcher {
+        @SuppressWarnings("unused")
+        private final String renderers = "not-a-map";
     }
 
     private static class FakeShape {
