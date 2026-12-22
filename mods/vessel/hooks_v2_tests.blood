@@ -892,3 +892,35 @@ test "vessel_hooks_v2_dormant_bmod_core_single_cfg_probe_and_budget" {
     })
     assert z_calls_anc == 2u32
 }
+
+test "vessel_hooks_v2_profile_off_dormant_and_bisect" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.config.insert("vessel.profile", "  OFF\t")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert v2_budget_dormant_init_and_reload() == (true, 0u32)
+        assert marrow.Core.state_handle_get() == 0u64
+        assert snapshot().is_none()
+        assert on_shutdown()
+    }
+    let logs_off: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_off == 0u64
+
+    // Explicit vessel.enabled=true with vessel.profile=off + vessel.entity_cull=true keeps only entity_cull on.
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set("vessel.profile", "off")
+        marrow.Save.cfg_set("vessel.entity_cull", "true")
+        assert on_init()
+        let .Some(bc) = effective_bridge_config() else {
+            assert false
+            return
+        }
+        assert bc.enabled && bc.entity_cull && !bc.badopt_caches && !bc.mdi_terrain
+        assert on_shutdown()
+    }
+}

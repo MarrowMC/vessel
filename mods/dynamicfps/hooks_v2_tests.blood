@@ -302,3 +302,27 @@ test "dynamicfps_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
     let logs_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
     assert logs_after == 1u64
 }
+
+test "dynamicfps_hooks_v2_profile_off_dormant_and_bisect" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.time_ns = 1_000_000u64
+        s.config.insert("vessel.profile", "\tVanilla_Parity ")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let (i0, r0, t0, f0, in0, s0): (bool, u32, u32, bool, bool, bool) = df_budget_dormant_cycle()
+        assert i0 && r0 == NO_FRAME_RATE_LIMIT && t0 == NO_FRAME_RATE_LIMIT && f0 && !in0 && s0
+        assert marrow.Core.state_handle_get() == 0u64
+
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set("vessel.profile", "off")
+        assert on_init()
+        assert !live_enabled()
+        marrow.Save.cfg_set("vessel.frame_pacer", "true")
+        let _ = on_config_reload()
+        assert live_enabled()
+        assert on_shutdown()
+    }
+}

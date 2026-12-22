@@ -625,8 +625,17 @@ priv fn eck_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
     }
 }
 
+priv fn eck_is_profile_off() -> bool needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str("vessel.profile", "")
+    let trimmed: str = raw.trim()
+    eck_eq_ascii_lower(trimmed, "off") || eck_eq_ascii_lower(trimmed, "vanilla_parity")
+}
+
 priv fn eck_is_master_enabled() -> bool needs { marrow.Core } {
-    eck_cfg_bool("vessel.enabled", true)
+    match eck_cfg_opt_bool("vessel.enabled") {
+        .Some(v) => v,
+        .None => !eck_is_profile_off(),
+    }
 }
 
 priv fn eck_cfg_opt_u64(key: str) -> Option<u64> needs { marrow.Core } {
@@ -771,12 +780,17 @@ pub fn live_enabled() -> bool needs { marrow.Core } {
 }
 
 priv fn eck_apply_cfg(mut st: EntityCullV2State) -> bool needs { marrow.Core } {
-    let master_on: bool = eck_cfg_bool("vessel.enabled", true)
+    let master_opt: Option<bool> = eck_cfg_opt_bool("vessel.enabled")
+    let profile_off: bool = eck_is_profile_off()
+    let master_on: bool = match master_opt {
+        .Some(v) => v,
+        .None => !profile_off,
+    }
     let mod_on: bool = match eck_cfg_opt_bool("entitycull.enabled") {
         .Some(v) => v,
         .None => match eck_cfg_opt_bool("vessel.entity_cull_bfs") {
             .Some(v) => v,
-            .None => eck_cfg_bool("vessel.entity_cull", true),
+            .None => eck_cfg_bool("vessel.entity_cull", !profile_off),
         },
     }
     let enabled: bool = master_on && mod_on

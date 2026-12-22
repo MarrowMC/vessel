@@ -314,3 +314,41 @@ test "perf_batch_hooks_v2_disabled_arm_b_and_hud_hidden_case_insensitive" {
     let logs_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
     assert logs_after == 1u64
 }
+
+test "perf_batch_hooks_v2_profile_off_dormant_bisect_and_reload_flush" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.config.insert("vessel.profile", "off")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let (i0, r0, a0, sl0, b0, f0, s0): (bool, bool, u64, u32, u64, u64, bool) = pb_budget_dormant_cycle()
+        assert i0 && !r0 && a0 == 0u64 && sl0 == 0u32 && b0 == 0u64 && f0 == 0u64 && s0
+        assert marrow.Core.state_handle_get() == 0u64
+
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert on_init()
+        assert !live_enabled()
+        marrow.Save.cfg_set("vessel.immediate_batch", "true")
+        assert on_config_reload()
+        assert live_enabled()
+        let _ = on_frame_begin()
+        let _ = on_hud_2d()
+
+        // Sub-mod disable flushes/clears pending multi-bucket state and resets in_frame/has_viewport.
+        marrow.Save.cfg_set("vessel.immediate_batch", "false")
+        assert !on_config_reload()
+        assert !live_enabled()
+        match pbk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                assert !slot.in_frame && !slot.has_viewport
+                pbk_release_live_box(handle, persisted, move slot)
+            }
+            _ => assert false,
+        }
+        assert on_shutdown()
+    }
+}

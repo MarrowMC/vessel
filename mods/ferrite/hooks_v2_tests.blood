@@ -136,3 +136,94 @@ test "ferrite_hooks_v2_cross_version_and_budget" {
     }
     assert i == 3u64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn fe_budget_dormant_cycle() -> (bool, bool, bool) needs { marrow.Core } {
+    let init_ok: bool = on_init()
+    let rel_ok: bool = on_config_reload()
+    let shut_ok: bool = on_shutdown()
+    (init_ok, rel_ok, shut_ok)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fe_budget_dormant_anchored() -> (bool, bool) needs { marrow.Core } {
+    let rel_ok: bool = on_config_reload()
+    let init_ok: bool = on_init()
+    (rel_ok, init_ok)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fe_budget_holder_dormant(h: FerriteV2Holder) -> (bool, bool) needs { marrow.Core } {
+    let init_ok: bool = h.on_init()
+    let rel_ok: bool = h.on_config_reload()
+    (init_ok, rel_ok)
+}
+
+test "ferrite_hooks_v2_disabled_arm_b_and_profile_off_dormant_zero_alloc" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.frame = 9u64
+        s.config.insert("vessel.enabled", "false")
+        s.config.insert("ferrite.enabled", "true")
+    })
+
+    let holder: FerriteV2Holder = FerriteV2Holder.new()
+    defer holder.release()
+
+    provide { marrow.SimHostV2(sim) } {
+        let (i0, r0, s0): (bool, bool, bool) = fe_budget_dormant_cycle()
+        assert i0 && !r0 && s0
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_generation() == 0u64
+        assert live_snapshot().is_none()
+        assert !live_enabled()
+
+        marrow.Save.cfg_set("vessel.enabled", "")
+        marrow.Save.cfg_set("vessel.profile", "  OFF\t")
+        let (i1, r1, s1): (bool, bool, bool) = fe_budget_dormant_cycle()
+        assert i1 && !r1 && s1
+        assert marrow.Core.state_handle_get() == 0u64
+
+        let (hi, hr): (bool, bool) = fe_budget_holder_dormant(holder)
+        assert hi && !hr
+    }
+
+    let logs_off: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_off == 0u64
+
+    // Single-feature bisect: vessel.enabled=true + vessel.profile=off defaults ferrite off unless explicitly enabled.
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set("vessel.profile", "off")
+        marrow.Save.cfg_set("ferrite.enabled", "")
+        assert on_init()
+        assert !live_enabled()
+        marrow.Save.cfg_set("ferrite.enabled", "true")
+        assert on_config_reload()
+        assert live_enabled()
+    }
+
+    let logs_on: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_on == 1u64
+
+    // Anchored box transitions dormant in place with 0 allocs and no extra logs.
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        let (rel_off, init_off): (bool, bool) = fe_budget_dormant_anchored()
+        assert !rel_off && init_off
+        assert !live_enabled()
+        assert live_generation() == 4u64
+        if live_config() is .Some(cfg) {
+            assert cfg == FerriteConfig.disabled()
+        } else {
+            assert false
+        }
+        assert on_shutdown()
+    }
+
+    let logs_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_after == 1u64
+}

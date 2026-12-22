@@ -407,8 +407,17 @@ priv fn dfk_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
     }
 }
 
+priv fn dfk_is_profile_off() -> bool needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str("vessel.profile", "")
+    let trimmed: str = raw.trim()
+    dfk_eq_ascii_lower(trimmed, "off") || dfk_eq_ascii_lower(trimmed, "vanilla_parity")
+}
+
 priv fn dfk_is_master_enabled() -> bool needs { marrow.Core } {
-    dfk_cfg_bool("vessel.enabled", true)
+    match dfk_cfg_opt_bool("vessel.enabled") {
+        .Some(v) => v,
+        .None => !dfk_is_profile_off(),
+    }
 }
 
 priv fn dfk_fresh_box(gen: u64) -> DynamicFpsLiveBox {
@@ -533,12 +542,17 @@ pub fn live_enabled() -> bool needs { marrow.Core } {
 }
 
 priv fn dfk_apply_cfg(mut st: DynamicFpsV2State) -> bool needs { marrow.Core } {
-    let master_on: bool = dfk_cfg_bool("vessel.enabled", true)
+    let master_opt: Option<bool> = dfk_cfg_opt_bool("vessel.enabled")
+    let profile_off: bool = dfk_is_profile_off()
+    let master_on: bool = match master_opt {
+        .Some(v) => v,
+        .None => !profile_off,
+    }
     let mod_on: bool = match dfk_cfg_opt_bool("dynamicfps.enabled") {
         .Some(v) => v,
         .None => match dfk_cfg_opt_bool("vessel.dynamic_fps") {
             .Some(v) => v,
-            .None => dfk_cfg_bool("vessel.frame_pacer", true),
+            .None => dfk_cfg_bool("vessel.frame_pacer", !profile_off),
         },
     }
     let enabled: bool = master_on && mod_on

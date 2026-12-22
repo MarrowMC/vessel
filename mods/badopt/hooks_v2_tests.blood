@@ -282,3 +282,30 @@ test "badopt_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
     let logs_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
     assert logs_after == 2u64
 }
+
+test "badopt_hooks_v2_profile_off_dormant_and_bisect" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.config.insert("vessel.profile", "  OFF\t")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let (i0, r0, t0, f0, s0): (bool, bool, i64, bool, bool) = bd_budget_dormant_cycle()
+        assert i0 && !r0 && t0 == 0i64 && f0 && s0
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // vessel.enabled=true + vessel.profile=off defaults badopt off unless explicitly opted in.
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set("vessel.profile", "vanilla_parity")
+        assert on_init()
+        assert !live_enabled()
+        marrow.Save.cfg_set("vessel.badopt", "true")
+        assert on_config_reload()
+        assert live_enabled()
+        assert on_shutdown()
+    }
+    let logs: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs == 2u64
+}

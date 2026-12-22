@@ -290,8 +290,17 @@ priv fn pbk_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
     }
 }
 
+priv fn pbk_is_profile_off() -> bool needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str("vessel.profile", "")
+    let trimmed: str = raw.trim()
+    pbk_eq_ascii_lower(trimmed, "off") || pbk_eq_ascii_lower(trimmed, "vanilla_parity")
+}
+
 priv fn pbk_is_master_enabled() -> bool needs { marrow.Core } {
-    pbk_cfg_bool("vessel.enabled", true)
+    match pbk_cfg_opt_bool("vessel.enabled") {
+        .Some(v) => v,
+        .None => !pbk_is_profile_off(),
+    }
 }
 
 priv fn pbk_is_hud_hidden() -> bool needs { marrow.Core } {
@@ -422,12 +431,17 @@ pub fn live_enabled() -> bool needs { marrow.Core } {
 }
 
 priv fn pbk_apply_cfg(mut st: PerfBatchV2State) -> bool needs { marrow.Core } {
-    let master_on: bool = pbk_cfg_bool("vessel.enabled", true)
+    let master_opt: Option<bool> = pbk_cfg_opt_bool("vessel.enabled")
+    let profile_off: bool = pbk_is_profile_off()
+    let master_on: bool = match master_opt {
+        .Some(v) => v,
+        .None => !profile_off,
+    }
     let mod_on: bool = match pbk_cfg_opt_bool("perf_batch.enabled") {
         .Some(v) => v,
         .None => match pbk_cfg_opt_bool("vessel.perf_batch") {
             .Some(v) => v,
-            .None => pbk_cfg_bool("vessel.immediate_batch", true),
+            .None => pbk_cfg_bool("vessel.immediate_batch", !profile_off),
         },
     }
     let enabled: bool = master_on && mod_on
@@ -501,6 +515,8 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
                 box_val.has_viewport = false
                 box_val.in_frame = false
                 box_val.state.ctx.enabled = false
+                let _ = box_val.state.multi.flush()
+                let _ = box_val.state.multi.clear_emitted()
                 box_val.state.ctx.on_vanilla_boundary()
                 pbk_release_live_box(handle, persisted, move box_val)
                 false
@@ -516,6 +532,12 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
                 box_val.generation = pbk_next_gen(box_val.generation)
             }
             box_val.enabled = pbk_apply_cfg(mut box_val.state)
+            if !box_val.enabled {
+                box_val.has_viewport = false
+                box_val.in_frame = false
+                let _ = box_val.state.multi.flush()
+                let _ = box_val.state.multi.clear_emitted()
+            }
             box_val.state.ctx.on_vanilla_boundary()
             let on: bool = box_val.enabled
             pbk_release_live_box(handle, persisted, move box_val)

@@ -304,3 +304,40 @@ test "c2me_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
     let logs_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
     assert logs_after == 1u64
 }
+
+test "c2me_hooks_v2_profile_off_dormant_bisect_and_reload_cancel" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.config.insert("vessel.profile", " OFF ")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let (i0, r0, p0, g0, c0): (bool, bool, u32, bool, u32) = c2_budget_dormant_cycle()
+        assert i0 && !r0 && p0 == 0u32 && !g0 && c0 == 0u32
+        assert marrow.Core.state_handle_get() == 0u64
+
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set("vessel.profile", "off")
+        assert on_init()
+        assert !live_enabled()
+        marrow.Save.cfg_set("vessel.c2me_workers", "true")
+        assert on_config_reload()
+        assert live_enabled()
+
+        // Enqueue a pending ticket inside the live box, then transition dormant via on_config_reload.
+        match cmk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let b: C2meLiveBox = move slot
+                assert b.state.scheduler.enqueue(V2_OVERWORLD_ID, 2i32, 3i32, ChunkStatus.Noise, FULL_CHUNK_LEVEL).is_some()
+                cmk_release_live_box(handle, persisted, move b)
+            }
+            _ => assert false,
+        }
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        assert !on_config_reload()
+        assert on_server_tick() == 0u32
+        assert on_shutdown() == 0u32
+    }
+}

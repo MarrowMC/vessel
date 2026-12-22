@@ -422,8 +422,17 @@ priv fn cmk_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
     }
 }
 
+priv fn cmk_is_profile_off() -> bool needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str("vessel.profile", "")
+    let trimmed: str = raw.trim()
+    cmk_eq_ascii_lower(trimmed, "off") || cmk_eq_ascii_lower(trimmed, "vanilla_parity")
+}
+
 priv fn cmk_is_master_enabled() -> bool needs { marrow.Core } {
-    cmk_cfg_bool("vessel.enabled", true)
+    match cmk_cfg_opt_bool("vessel.enabled") {
+        .Some(v) => v,
+        .None => !cmk_is_profile_off(),
+    }
 }
 
 priv fn cmk_cfg_opt_u64(key: str) -> Option<u64> needs { marrow.Core } {
@@ -562,10 +571,15 @@ pub fn live_enabled() -> bool needs { marrow.Core } {
 }
 
 priv fn cmk_apply_cfg(mut st: C2meV2State) -> bool needs { marrow.Core } {
-    let master_on: bool = cmk_cfg_bool("vessel.enabled", true)
+    let master_opt: Option<bool> = cmk_cfg_opt_bool("vessel.enabled")
+    let profile_off: bool = cmk_is_profile_off()
+    let master_on: bool = match master_opt {
+        .Some(v) => v,
+        .None => !profile_off,
+    }
     let mod_on: bool = match cmk_cfg_opt_bool("c2me.enabled") {
         .Some(v) => v,
-        .None => cmk_cfg_bool("vessel.c2me_workers", true),
+        .None => cmk_cfg_bool("vessel.c2me_workers", !profile_off),
     }
     let enabled: bool = master_on && mod_on
     let cfg: C2meConfig = C2meConfig.for_env(HostEnv {
@@ -660,6 +674,7 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
                 let box_val: C2meLiveBox = move slot
                 box_val.generation = cmk_next_gen(box_val.generation)
                 box_val.enabled = false
+                let _ = box_val.state.scheduler.cancel_all()
                 box_val.state.mc_code = marrow.Core.mc_code()
                 box_val.state.last_tick = marrow.Core.tick()
                 cmk_release_live_box(handle, persisted, move box_val)

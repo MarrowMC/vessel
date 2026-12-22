@@ -14,13 +14,14 @@ namespace vessel
 // (`publish_bridge_config`, `publish_effective_config`, `sync_effective_config`)
 // for callers that hold `marrow.Save`.
 //
-// When `vessel.enabled` is false (Arm B), `on_init()` and `on_config_reload()`
-// take a dormant fast path: uninitialized slots avoid box allocation, mod-slot
-// scanning, alias config reads, and logging; already anchored slots transition
-// to `enabled = false` without scanning or logging. Each hook reads
-// `vessel.enabled` once (zero vessel-side allocations; live `.bmod`
-// `BmodCoreLayer.cfg_get_str` still allocates across the SDK/runtime boundary
-// until `marrow.Core` exposes a fixed-buffer boolean lookup).
+// When `vessel.enabled` is false (Arm B), or `vessel.enabled` is unset and
+// `vessel.profile` is `"off"` / `"vanilla_parity"`, `on_init()` and
+// `on_config_reload()` take a dormant fast path: uninitialized slots avoid box
+// allocation, mod-slot scanning, alias config reads, and logging; already
+// anchored slots transition to `enabled = false` without scanning or logging.
+// When `vessel.enabled` is explicitly false, each hook reads `vessel.enabled`
+// once without probing `vessel.profile` (zero heap allocations on the stack-
+// buffered `""`/`"0"`/`"1"`/`"true"`/`"false"` `BmodCoreLayer.cfg_get_str` path).
 
 priv const V2_MAX_MOD_SLOTS_SCAN: u32 = 64u32
 priv const V2_CFG_ENABLED_KEY: str = "vessel.enabled"
@@ -185,13 +186,36 @@ pub fn format_bridge_config_summary(b: VesselBridgeConfig) -> str {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn v2_parse_master_enabled(raw: str) -> bool {
-    bcfg.parse_bool_scalar(raw) ?? true
+priv fn v2_eq_ascii_lower(a: str, lower_b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = lower_b
+    if ba.len() != bb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ba.len() {
+        let ca: u8 = ba[i]
+        let la: u8 = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        if la != bb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn v2_is_profile_off() -> bool needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str(V2_CFG_PROFILE_KEY, "")
+    let trimmed: str = raw.trim()
+    v2_eq_ascii_lower(trimmed, "off") || v2_eq_ascii_lower(trimmed, "vanilla_parity")
 }
 
 priv fn v2_is_master_enabled() -> bool needs { marrow.Core } {
     let raw: str = marrow.Core.cfg_get_str(V2_CFG_ENABLED_KEY, "")
-    v2_parse_master_enabled(raw)
+    match bcfg.parse_bool_scalar(raw) {
+        .Some(v) => v,
+        .None => !v2_is_profile_off(),
+    }
 }
 
 priv fn v2_apply_core_cfg_as(mut cfg: VesselControlConfig, read_key: str, target_key: str) needs { marrow.Core } {

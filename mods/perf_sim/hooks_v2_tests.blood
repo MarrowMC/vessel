@@ -163,3 +163,25 @@ test "perf_sim_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
     let logs_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
     assert logs_after == 1u64
 }
+
+test "perf_sim_hooks_v2_profile_off_dormant_and_bisect" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert("vessel.profile", "off")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let (i0, r0, t0, s0): (bool, bool, u64, bool) = ps_budget_dormant_cycle()
+        assert i0 && !r0 && t0 == 0u64 && s0
+        assert marrow.Core.state_handle_get() == 0u64
+
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert on_init()
+        assert !live_enabled()
+        marrow.Save.cfg_set("perf_sim.enabled", "true")
+        assert on_config_reload()
+        assert live_enabled()
+        assert on_shutdown()
+    }
+}
