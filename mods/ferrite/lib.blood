@@ -957,7 +957,7 @@ priv fn ferrite_entry_matches_target(raw: [u8], e: patch.PatchEntry, t: patch.Pa
 /// `StateHolder.initializeNeighbors` entry, ungated from `0x003D` to `0x0031` in
 /// `c9e8044`).
 ///
-/// Accepts Ferrite-only (`8`), full Vessel (`15`), and extended (`>= 15`) tables
+/// Accepts Ferrite-only (`8`), full Vessel (`20`), and extended (`>= 20`) tables
 /// while rejecting malformed buffers, missing baseline targets, or altered metadata.
 pub fn verify_ferrite_mcpt_superset(raw: [u8]) -> bool {
     if !patch.mcpt_verify(raw) {

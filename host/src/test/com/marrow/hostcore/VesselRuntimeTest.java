@@ -109,7 +109,7 @@ public final class VesselRuntimeTest {
             return;
         }
         List<Map<String, String>> targets = extractPatchTargets(fnBody);
-        checkEq(Integer.valueOf(15), Integer.valueOf(targets.size()), "vessel_aot_patch_set() target count");
+        checkEq(Integer.valueOf(20), Integer.valueOf(targets.size()), "vessel_aot_patch_set() target count");
 
         Set<String> vesselMethods = collectPublicStaticDescriptors(VesselRuntime.class);
         int vesselCount = 0;
@@ -137,7 +137,7 @@ public final class VesselRuntimeTest {
                 fail("Unexpected helper_class in vessel_aot_patch_set(): " + cls + "." + key);
             }
         }
-        checkEq(Integer.valueOf(13), Integer.valueOf(vesselCount), "13 VesselRuntime targets in spec.blood");
+        checkEq(Integer.valueOf(18), Integer.valueOf(vesselCount), "18 VesselRuntime targets in spec.blood");
         checkEq(Integer.valueOf(2), Integer.valueOf(terrainCount), "2 onTerrainDraw targets in spec.blood");
 
         // Verify companion Track 5A and bootstrap API descriptors.
@@ -2807,8 +2807,16 @@ public final class VesselRuntimeTest {
             );
             check(methods.contains("shouldSkipLightmapUpdate(F)Z"), "VesselRuntime exposes shouldSkipLightmapUpdate");
             check(
+                methods.contains("shouldSkipLightmapRender(Ljava/lang/Object;)Z"),
+                "VesselRuntime exposes shouldSkipLightmapRender"
+            );
+            check(
                 methods.contains("shouldSkipEntityRender(Ljava/lang/Object;DDD)Z"),
                 "VesselRuntime exposes shouldSkipEntityRender"
+            );
+            check(
+                methods.contains("shouldSkipEntityRender(Ljava/lang/Object;Ljava/lang/Object;DDD)Z"),
+                "VesselRuntime exposes 5-arg shouldSkipEntityRender"
             );
             check(
                 methods.contains("shouldSkipBlockEntityRender(Ljava/lang/Object;DDD)Z"),
@@ -2817,7 +2825,13 @@ public final class VesselRuntimeTest {
 
             // Null default returns false (proceed with vanilla work).
             check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f), "lightmap default false");
+            check(!VesselRuntime.shouldSkipLightmapRender(new Object()), "lightmap render default false");
+            check(!VesselRuntime.shouldSkipLightmapRender(null), "lightmap render null default false");
             check(!VesselRuntime.shouldSkipEntityRender(new Object(), 1.0, 2.0, 3.0), "entity default false");
+            check(
+                !VesselRuntime.shouldSkipEntityRender(new Object(), new Object(), 1.0, 2.0, 3.0),
+                "entity 5-arg default false"
+            );
             check(!VesselRuntime.shouldSkipBlockEntityRender(new Object(), 4.0, 5.0, 6.0), "be default false");
 
             final boolean[] skip = new boolean[] { true };
@@ -2868,18 +2882,26 @@ public final class VesselRuntimeTest {
             Object ent = new Object();
             Object be = new Object();
             VesselRuntime.registerRenderGateAdapter(adapter);
+            Object frustum = new Object();
+            Object lmState = new Object();
             check(VesselRuntime.shouldSkipLightmapUpdate(0.75f), "lightmap skip true");
             check(lastTick[0] == 0.75f, "lightmap partialTick forwarded");
+            check(VesselRuntime.shouldSkipLightmapRender(lmState), "lightmap render default delegates skip true");
+            check(lastTick[0] == 0.0f, "lightmap render default passes 0.0f partialTick");
             check(VesselRuntime.shouldSkipEntityRender(ent, 1.5, 64.25, -9.5), "entity skip true");
             check(lastObjs[0] == ent && lastCoords[0] == 1.5 && lastCoords[1] == 64.25 && lastCoords[2] == -9.5, "entity args forwarded");
+            check(VesselRuntime.shouldSkipEntityRender(ent, frustum, 3.25, 12.5, -4.75), "entity 5-arg skip true");
+            check(lastObjs[0] == ent && lastCoords[0] == 3.25 && lastCoords[1] == 12.5 && lastCoords[2] == -4.75, "entity 5-arg args forwarded");
             check(VesselRuntime.shouldSkipBlockEntityRender(be, -2.0, 12.0, 33.75), "be skip true");
             check(lastObjs[1] == be && lastCoords[3] == -2.0 && lastCoords[4] == 12.0 && lastCoords[5] == 33.75, "be args forwarded");
 
             skip[0] = false;
             check(!VesselRuntime.shouldSkipLightmapUpdate(0.25f), "lightmap proceed false");
+            check(!VesselRuntime.shouldSkipLightmapRender(lmState), "lightmap render proceed false");
             check(!VesselRuntime.shouldSkipEntityRender(ent, 0.0, 0.0, 0.0), "entity proceed false");
+            check(!VesselRuntime.shouldSkipEntityRender(ent, frustum, 0.0, 0.0, 0.0), "entity 5-arg proceed false");
             check(!VesselRuntime.shouldSkipBlockEntityRender(be, 0.0, 0.0, 0.0), "be proceed false");
-            checkEq(Integer.valueOf(6), Integer.valueOf(calls.get()), "adapter invoked 6 times");
+            checkEq(Integer.valueOf(10), Integer.valueOf(calls.get()), "adapter invoked 10 times");
 
             // Throwing adapter fails open and reports errors (never silent).
             final AtomicInteger sinkCalls = new AtomicInteger();
@@ -2891,18 +2913,54 @@ public final class VesselRuntimeTest {
             };
             shouldThrow[0] = true;
             check(!VesselRuntime.shouldSkipLightmapUpdate(0.1f), "lightmap throw fails open");
+            check(!VesselRuntime.shouldSkipLightmapRender(lmState), "lightmap render throw fails open");
             check(!VesselRuntime.shouldSkipEntityRender(ent, 0.0, 0.0, 0.0), "entity throw fails open");
+            check(!VesselRuntime.shouldSkipEntityRender(ent, frustum, 0.0, 0.0, 0.0), "entity 5-arg throw fails open");
             check(!VesselRuntime.shouldSkipBlockEntityRender(be, 0.0, 0.0, 0.0), "be throw fails open");
-            checkEq(Long.valueOf(3L), Long.valueOf(VesselRuntime.errorCount()), "3 render-gate errors recorded");
-            checkEq(Integer.valueOf(3), Integer.valueOf(sinkCalls.get()), "errorSink notified 3 times");
+            checkEq(Long.valueOf(5L), Long.valueOf(VesselRuntime.errorCount()), "5 render-gate errors recorded");
+            checkEq(Integer.valueOf(5), Integer.valueOf(sinkCalls.get()), "errorSink notified 5 times");
             shouldThrow[0] = false;
             skip[0] = true;
+
+            // Custom override of shouldSkipLightmapRender receives exact renderState without calling float overload.
+            final Object[] seenState = new Object[1];
+            final AtomicInteger floatCalls = new AtomicInteger();
+            VesselRuntime.registerRenderGateAdapter(new RenderGateAdapter() {
+                @Override
+                public boolean shouldSkipLightmapUpdate(float partialTick) {
+                    floatCalls.incrementAndGet();
+                    return false;
+                }
+
+                @Override
+                public boolean shouldSkipLightmapRender(Object renderState) {
+                    seenState[0] = renderState;
+                    return renderState == lmState;
+                }
+
+                @Override
+                public boolean shouldSkipEntityRender(Object entity, double camX, double camY, double camZ) {
+                    return false;
+                }
+
+                @Override
+                public boolean shouldSkipBlockEntityRender(Object blockEntity, double camX, double camY, double camZ) {
+                    return false;
+                }
+            });
+            check(VesselRuntime.shouldSkipLightmapRender(lmState), "custom lightmap render override skips matching state");
+            check(seenState[0] == lmState, "custom lightmap render receives exact renderState");
+            check(!VesselRuntime.shouldSkipLightmapRender(new Object()), "custom lightmap render returns false for other state");
+            checkEq(Integer.valueOf(0), Integer.valueOf(floatCalls.get()), "custom override bypasses float overload");
+            VesselRuntime.registerRenderGateAdapter(adapter);
 
             // Explicit null clears adapter.
             int beforeNull = calls.get();
             VesselRuntime.registerRenderGateAdapter(null);
             check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f), "null adapter lightmap false");
+            check(!VesselRuntime.shouldSkipLightmapRender(lmState), "null adapter lightmap render false");
             check(!VesselRuntime.shouldSkipEntityRender(ent, 0.0, 0.0, 0.0), "null adapter entity false");
+            check(!VesselRuntime.shouldSkipEntityRender(ent, frustum, 0.0, 0.0, 0.0), "null adapter entity 5-arg false");
             check(!VesselRuntime.shouldSkipBlockEntityRender(be, 0.0, 0.0, 0.0), "null adapter be false");
             checkEq(Integer.valueOf(beforeNull), Integer.valueOf(calls.get()), "cleared adapter not invoked");
 
@@ -2911,23 +2969,35 @@ public final class VesselRuntimeTest {
             check(VesselRuntime.shouldSkipLightmapUpdate(0.5f), "re-registered before onShutdown");
             VesselRuntime.onShutdown();
             check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f), "onShutdown clears lightmap gate");
+            check(!VesselRuntime.shouldSkipLightmapRender(lmState), "onShutdown clears lightmap render gate");
             check(!VesselRuntime.shouldSkipEntityRender(ent, 0.0, 0.0, 0.0), "onShutdown clears entity gate");
+            check(!VesselRuntime.shouldSkipEntityRender(ent, frustum, 0.0, 0.0, 0.0), "onShutdown clears entity 5-arg gate");
             check(!VesselRuntime.shouldSkipBlockEntityRender(be, 0.0, 0.0, 0.0), "onShutdown clears be gate");
 
             // reset() clears adapter.
             VesselRuntime.registerRenderGateAdapter(adapter);
-            check(VesselRuntime.shouldSkipEntityRender(ent, 0.0, 0.0, 0.0), "re-registered before reset");
+            check(VesselRuntime.shouldSkipEntityRender(ent, frustum, 0.0, 0.0, 0.0), "re-registered before reset");
             VesselRuntime.reset();
             check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f), "reset clears lightmap gate");
+            check(!VesselRuntime.shouldSkipLightmapRender(lmState), "reset clears lightmap render gate");
             check(!VesselRuntime.shouldSkipEntityRender(ent, 0.0, 0.0, 0.0), "reset clears entity gate");
+            check(!VesselRuntime.shouldSkipEntityRender(ent, frustum, 0.0, 0.0, 0.0), "reset clears entity 5-arg gate");
             check(!VesselRuntime.shouldSkipBlockEntityRender(be, 0.0, 0.0, 0.0), "reset clears be gate");
 
             // Disabled wrappers must stay <= 35 bytes for HotSpot MaxInlineSize.
             byte[] classBytes = readClassBytes(VesselRuntime.class);
             check(codeLengthOf(classBytes, "shouldSkipLightmapUpdate", "(F)Z") <= 35, "shouldSkipLightmapUpdate <= 35 B");
             check(
+                codeLengthOf(classBytes, "shouldSkipLightmapRender", "(Ljava/lang/Object;)Z") <= 35,
+                "shouldSkipLightmapRender <= 35 B"
+            );
+            check(
                 codeLengthOf(classBytes, "shouldSkipEntityRender", "(Ljava/lang/Object;DDD)Z") <= 35,
                 "shouldSkipEntityRender <= 35 B"
+            );
+            check(
+                codeLengthOf(classBytes, "shouldSkipEntityRender", "(Ljava/lang/Object;Ljava/lang/Object;DDD)Z") <= 35,
+                "shouldSkipEntityRender 5-arg <= 35 B"
             );
             check(
                 codeLengthOf(classBytes, "shouldSkipBlockEntityRender", "(Ljava/lang/Object;DDD)Z") <= 35,

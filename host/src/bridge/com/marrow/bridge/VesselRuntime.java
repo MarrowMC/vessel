@@ -349,7 +349,8 @@ public final class VesselRuntime {
 
     /**
      * Bootstrap render-gate delegate consulted by {@code MCPT1} {@code HEAD_VETO} hooks on
-     * {@code LightTexture.updateLightTexture}, {@code EntityRenderDispatcher.shouldRender}, and
+     * {@code LightTexture.updateLightTexture}, {@code Lightmap.render},
+     * {@code EntityRenderDispatcher.shouldRender}, and
      * {@code BlockEntityRenderDispatcher.render}.
      *
      * <p>Uses inverted {@code HEAD_VETO} polarity: returning {@code true} skips vanilla work and
@@ -358,6 +359,14 @@ public final class VesselRuntime {
     public interface RenderGateAdapter {
         /** Returns {@code true} to skip vanilla {@code LightTexture.updateLightTexture}. */
         boolean shouldSkipLightmapUpdate(float partialTick);
+
+        /**
+         * Returns {@code true} to skip vanilla {@code Lightmap.render} (Minecraft 26.1.2+).
+         * Defaults to delegating to {@link #shouldSkipLightmapUpdate(float)} with {@code 0.0f}.
+         */
+        default boolean shouldSkipLightmapRender(Object renderState) {
+            return shouldSkipLightmapUpdate(0.0f);
+        }
 
         /** Returns {@code true} to skip vanilla entity rendering for {@code entity}. */
         boolean shouldSkipEntityRender(Object entity, double camX, double camY, double camZ);
@@ -2310,7 +2319,8 @@ public final class VesselRuntime {
 
     /**
      * Registers (or clears when {@code null}) the bootstrap {@link RenderGateAdapter} consulted by
-     * {@link #shouldSkipLightmapUpdate}, {@link #shouldSkipEntityRender}, and
+     * {@link #shouldSkipLightmapUpdate}, {@link #shouldSkipLightmapRender},
+     * {@link #shouldSkipEntityRender}, and
      * {@link #shouldSkipBlockEntityRender}. Cleared automatically by {@link #onShutdown()} and
      * {@link #reset()}.
      */
@@ -2332,12 +2342,47 @@ public final class VesselRuntime {
     }
 
     /**
+     * Bootstrap {@code HEAD_VETO} entrypoint for {@code Lightmap.render} (Minecraft 26.1.2+).
+     * Returns {@code true} to skip vanilla execution, or {@code false} to proceed (always
+     * {@code false} when no {@link RenderGateAdapter} is registered).
+     * Descriptor: {@code (Ljava/lang/Object;)Z}.
+     */
+    public static boolean shouldSkipLightmapRender(Object renderState) {
+        final RenderGateAdapter a = renderGateAdapter;
+        if (a == null) {
+            return false;
+        }
+        return shouldSkipLightmapRenderSlow(a, renderState);
+    }
+
+    /**
      * Bootstrap {@code HEAD_VETO} entrypoint for {@code EntityRenderDispatcher.shouldRender}.
      * Returns {@code true} to skip vanilla execution, or {@code false} to proceed (always
      * {@code false} when no {@link RenderGateAdapter} is registered).
      * Descriptor: {@code (Ljava/lang/Object;DDD)Z}.
      */
     public static boolean shouldSkipEntityRender(Object entity, double camX, double camY, double camZ) {
+        final RenderGateAdapter a = renderGateAdapter;
+        if (a == null) {
+            return false;
+        }
+        return shouldSkipEntityRenderSlow(a, entity, camX, camY, camZ);
+    }
+
+    /**
+     * Bootstrap {@code HEAD_VETO} entrypoint matching Minecraft's 5-argument
+     * {@code EntityRenderDispatcher.shouldRender(Entity, Frustum, double, double, double)}.
+     * Returns {@code true} to skip vanilla execution, or {@code false} to proceed (always
+     * {@code false} when no {@link RenderGateAdapter} is registered).
+     * Descriptor: {@code (Ljava/lang/Object;Ljava/lang/Object;DDD)Z}.
+     */
+    public static boolean shouldSkipEntityRender(
+        Object entity,
+        Object frustum,
+        double camX,
+        double camY,
+        double camZ
+    ) {
         final RenderGateAdapter a = renderGateAdapter;
         if (a == null) {
             return false;
@@ -2369,6 +2414,18 @@ public final class VesselRuntime {
             return adapter.shouldSkipLightmapUpdate(partialTick);
         } catch (Throwable t) {
             reportError("shouldSkipLightmapUpdate", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            return false;
+        }
+    }
+
+    private static boolean shouldSkipLightmapRenderSlow(RenderGateAdapter adapter, Object renderState) {
+        try {
+            return adapter.shouldSkipLightmapRender(renderState);
+        } catch (Throwable t) {
+            reportError("shouldSkipLightmapRender", t);
             if (t instanceof VirtualMachineError) {
                 throw (VirtualMachineError) t;
             }

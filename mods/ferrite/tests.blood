@@ -247,16 +247,25 @@ test "startup_deduplicator_reload_lifecycle_and_sim_host" {
 }
 
 test "ferrite_mcpt_superset_and_malformed_matrix_guards" {
-    // Full 15-target Vessel table and 16-target superset both satisfy verify_ferrite_mcpt_superset.
-    let all: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
-    let pb15: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
-    pb15.add_all(all.view_of())
-    let raw15: Vec<u8> = patch.PatchSetBuilder.finish(move pb15)?
-    assert verify_ferrite_mcpt_superset(raw15.view_of())
+    // Ferrite-only 8-target table, full 20-target Vessel table, and 21-target superset all pass.
+    let f_only: Vec<patch.PatchTarget> = ferrite_mcpt_targets(FerriteConfig.default())
+    let pb8: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
+    pb8.add_all(f_only.view_of())
+    let raw8: Vec<u8> = patch.PatchSetBuilder.finish(move pb8)?
+    assert patch.mcpt_count(raw8.view_of()) == 8u32
+    assert verify_ferrite_mcpt_superset(raw8.view_of())
 
-    let pb16: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
-    pb16.add_all(all.view_of())
-    pb16.add(patch.PatchTarget {
+    let all: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
+    assert all.len() == 20u64
+    let pb20: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
+    pb20.add_all(all.view_of())
+    let raw20: Vec<u8> = patch.PatchSetBuilder.finish(move pb20)?
+    assert patch.mcpt_count(raw20.view_of()) == 20u32
+    assert verify_ferrite_mcpt_superset(raw20.view_of())
+
+    let pb21: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
+    pb21.add_all(all.view_of())
+    pb21.add(patch.PatchTarget {
         owner_mojang: "net/minecraft/world/entity/Entity",
         member_mojang: "tick",
         desc_mojang: "()V",
@@ -269,9 +278,9 @@ test "ferrite_mcpt_superset_and_malformed_matrix_guards" {
         helper_desc: "()V",
         flags: patch.PATCH_FLAG_OPTIONAL,
     })
-    let raw16: Vec<u8> = patch.PatchSetBuilder.finish(move pb16)?
-    assert patch.mcpt_count(raw16.view_of()) == 16u32
-    assert verify_ferrite_mcpt_superset(raw16.view_of())
+    let raw21: Vec<u8> = patch.PatchSetBuilder.finish(move pb21)?
+    assert patch.mcpt_count(raw21.view_of()) == 21u32
+    assert verify_ferrite_mcpt_superset(raw21.view_of())
 
     // Mutating 26.1.2 StateHolder.initializeNeighbors flags (0x0031) fails superset check.
     let pb_bad: patch.PatchSetBuilder = patch.PatchSetBuilder.new()

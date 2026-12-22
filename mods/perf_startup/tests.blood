@@ -1038,28 +1038,43 @@ test "zero_alloc_hot_paths" {
     assert c.miss_count == 16u64
 }
 
-test "perf_startup_mcpt1_15_target_config_toggles_and_build" {
+test "perf_startup_mcpt1_20_target_config_toggles_and_build" {
     assert verify_vessel_mcpt_contract()
     let def_m: McptToggleConfig = McptToggleConfig.default()
-    assert def_m.enabled_count() == 15u32
+    assert def_m.enabled_count() == 20u32
     assert def_m.effective_mask() == VESSEL_MCPT1_ALL_MASK
     assert (PATCH_GROUP_STATE_TABLE
         | PATCH_GROUP_QUAD_DEDUP
         | PATCH_GROUP_LAZY_DFU
         | PATCH_GROUP_RENDERER_CACHE
-        | PATCH_GROUP_TERRAIN_VETO) == VESSEL_MCPT1_ALL_MASK
+        | PATCH_GROUP_TERRAIN_VETO
+        | PATCH_GROUP_RENDER_GATE) == VESSEL_MCPT1_ALL_MASK
+    assert (PATCH_GROUP_RENDERER_CACHE & PATCH_GROUP_RENDER_GATE) == 0u32
+    assert (PATCH_GROUP_RENDER_GATE & PATCH_GROUP_TERRAIN_VETO) == 0u32
+    assert McptPatchGroup.RenderGate.name() == "render_gate"
+    assert McptPatchGroup.RenderGate.mask() == PATCH_GROUP_RENDER_GATE
 
-    assert select_mcpt_targets(def_m, 0u32).len() == 15u64
+    assert select_mcpt_targets(def_m, 0u32).len() == 20u64
     assert select_mcpt_targets(def_m, wire.MC_1_7_10).len() == 0u64
-    assert select_mcpt_targets(def_m, wire.MC_1_21_1).len() == 10u64
-    assert select_mcpt_targets(def_m, wire.MC_26_1_2).len() == 10u64
+    assert select_mcpt_targets(def_m, wire.MC_1_21_1).len() == 14u64
+    assert select_mcpt_targets(def_m, wire.MC_26_1_2).len() == 14u64
 
-    // Group toggles isolate each of the 5 groups cleanly.
+    // Group toggles isolate each of the 6 groups cleanly.
     let only_dfu: McptToggleConfig = McptToggleConfig.from_group_mask(PATCH_GROUP_LAZY_DFU)
     assert only_dfu.enabled_count() == 3u32
     assert select_mcpt_targets(only_dfu, 0u32).len() == 3u64
     assert select_mcpt_targets(only_dfu, wire.MC_1_21_1).len() == 2u64
     assert select_mcpt_targets(only_dfu, wire.MC_26_1_2).len() == 2u64
+
+    let only_rc: McptToggleConfig = McptToggleConfig.from_group_mask(PATCH_GROUP_RENDERER_CACHE)
+    assert only_rc.enabled_count() == 4u32
+    assert select_mcpt_targets(only_rc, wire.MC_1_21_1).len() == 4u64
+    assert select_mcpt_targets(only_rc, wire.MC_26_1_2).len() == 4u64
+
+    let only_rg: McptToggleConfig = McptToggleConfig.from_group_mask(PATCH_GROUP_RENDER_GATE)
+    assert only_rg.enabled_count() == 3u32
+    assert select_mcpt_targets(only_rg, wire.MC_1_21_1).len() == 2u64
+    assert select_mcpt_targets(only_rg, wire.MC_26_1_2).len() == 2u64
 
     // Per-target fine-grained disable bit.
     only_dfu.set_target_enabled(PATCH_BIT_DFU_OPTIMIZE, false)
@@ -1068,7 +1083,7 @@ test "perf_startup_mcpt1_15_target_config_toggles_and_build" {
 
     let blob_all: Vec<u8> = build_mcpt_table(def_m, 0u32)?
     assert patch.mcpt_verify(blob_all.view_of())
-    assert patch.mcpt_count(blob_all.view_of()) == 15u32
+    assert patch.mcpt_count(blob_all.view_of()) == 20u32
 
     let blob_empty: Vec<u8> = build_mcpt_table(McptToggleConfig.all_disabled(), 0u32)?
     assert patch.mcpt_verify(blob_empty.view_of())
@@ -1076,10 +1091,10 @@ test "perf_startup_mcpt1_15_target_config_toggles_and_build" {
 
     let st: StartupState = StartupState.new()
     assert st.aot_lazy_dfu_enabled()
-    assert st.report().mcpt_enabled_targets == 15u32
+    assert st.report().mcpt_enabled_targets == 20u32
     let active_blob: Vec<u8> = st.build_active_mcpt_table(wire.MC_26_1_2)?
     assert patch.mcpt_verify(active_blob.view_of())
-    assert patch.mcpt_count(active_blob.view_of()) == 10u32
+    assert patch.mcpt_count(active_blob.view_of()) == 14u32
     assert verify_vessel_mcpt_superset(blob_all.view_of())
     assert !verify_vessel_mcpt_superset(active_blob.view_of())
     assert !verify_vessel_mcpt_superset(blob_empty.view_of())
@@ -1089,10 +1104,10 @@ test "perf_startup_mcpt_superset_accepts_extra_and_rejects_mutated_gate" {
     assert PATCH_FLAGS_STATE_MATRIX_2612_GATED == 0x003Du16
     let all: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
 
-    // 16-target superset with all 15 baseline entries intact passes.
-    let pb16: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
-    pb16.add_all(all.view_of())
-    pb16.add(patch.PatchTarget {
+    // 21-target superset with all 20 baseline entries intact passes.
+    let pb21: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
+    pb21.add_all(all.view_of())
+    pb21.add(patch.PatchTarget {
         owner_mojang: "net/minecraft/world/level/Level",
         member_mojang: "tickBlockEntities",
         desc_mojang: "()V",
@@ -1105,16 +1120,16 @@ test "perf_startup_mcpt_superset_accepts_extra_and_rejects_mutated_gate" {
         helper_desc: "()V",
         flags: patch.PATCH_FLAG_OPTIONAL,
     })
-    let raw16: Vec<u8> = patch.PatchSetBuilder.finish(move pb16)?
-    assert patch.mcpt_count(raw16.view_of()) == 16u32
-    assert verify_vessel_mcpt_superset(raw16.view_of())
+    let raw21: Vec<u8> = patch.PatchSetBuilder.finish(move pb21)?
+    assert patch.mcpt_count(raw21.view_of()) == 21u32
+    assert verify_vessel_mcpt_superset(raw21.view_of())
 
     // Corrupting CRC-32 fails.
-    let corrupt: Vec<u8> = raw16.clone()
+    let corrupt: Vec<u8> = raw21.clone()
     corrupt[0x14u64] = corrupt[0x14u64] ^ 0xFFu8
     assert !verify_vessel_mcpt_superset(corrupt.view_of())
 
-    // Dropping a baseline entry fails (14 targets, even if replaced by an extra to stay 15).
+    // Dropping a baseline entry fails (19 targets, even if replaced by an extra to stay 20).
     let pb_drop: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
     let pb_gate: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
     let i: u64 = 0u64
