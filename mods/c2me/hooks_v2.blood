@@ -3,7 +3,7 @@ namespace c2me
 // SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `c2me`.
 //
 // Declared manifest capabilities: `[.Gen]` (grants `marrow.Core`, `marrow.DataV2`).
-// Declared manifest hooks: `[.Init, .Shutdown, .ServerTick, .ConfigReload]`.
+// Declared manifest hooks: `[.Init, .Shutdown, .ServerTick, .ChunkGen, .ConfigReload]`.
 //
 // `C2meV2Holder` persists state for explicit host drivers and `SimHostV2`
 // tests. The 0-arg `on_*()` entrypoints persist `C2meV2State` in a type- and
