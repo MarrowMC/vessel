@@ -2707,6 +2707,19 @@ public final class VesselSuite implements AutoCloseable {
         }
     }
 
+    boolean setServerTickKeyReaderIfAbsent(ServerTickKeyReader reader) {
+        if (reader == null) {
+            return false;
+        }
+        synchronized (lock) {
+            if (this.serverTickKeyReader != null) {
+                return false;
+            }
+            this.serverTickKeyReader = reader;
+            return true;
+        }
+    }
+
     /** Returns the currently attached {@link ServerTickKeyReader}, or {@code null}. */
     public ServerTickKeyReader serverTickKeyReader() {
         return serverTickKeyReader;
@@ -2723,6 +2736,19 @@ public final class VesselSuite implements AutoCloseable {
         }
     }
 
+    boolean setEntityAabbReaderIfAbsent(EntityAabbReader reader) {
+        if (reader == null) {
+            return false;
+        }
+        synchronized (lock) {
+            if (this.entityAabbReader != null) {
+                return false;
+            }
+            this.entityAabbReader = reader;
+            return true;
+        }
+    }
+
     /** Returns the currently attached {@link EntityAabbReader}, or {@code null}. */
     public EntityAabbReader entityAabbReader() {
         return entityAabbReader;
@@ -2736,6 +2762,19 @@ public final class VesselSuite implements AutoCloseable {
     public void setBlockEntityPosReader(BlockEntityPosReader reader) {
         synchronized (lock) {
             this.blockEntityPosReader = reader;
+        }
+    }
+
+    boolean setBlockEntityPosReaderIfAbsent(BlockEntityPosReader reader) {
+        if (reader == null) {
+            return false;
+        }
+        synchronized (lock) {
+            if (this.blockEntityPosReader != null) {
+                return false;
+            }
+            this.blockEntityPosReader = reader;
+            return true;
         }
     }
 
@@ -2774,6 +2813,19 @@ public final class VesselSuite implements AutoCloseable {
     public void setLightmapRenderStateKeyProvider(ToLongFunction<Object> provider) {
         synchronized (lock) {
             this.lightmapRenderStateKeyProvider = provider;
+        }
+    }
+
+    boolean setLightmapRenderStateKeyProviderIfAbsent(ToLongFunction<Object> provider) {
+        if (provider == null) {
+            return false;
+        }
+        synchronized (lock) {
+            if (this.lightmapRenderStateKeyProvider != null) {
+                return false;
+            }
+            this.lightmapRenderStateKeyProvider = provider;
+            return true;
         }
     }
 

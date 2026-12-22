@@ -191,6 +191,7 @@ public final class VesselConfigBridge {
     private static final AtomicLong APPLIED_CONFIGS = new AtomicLong();
     private static final AtomicLong REJECTED_CONFIGS = new AtomicLong();
     private static final AtomicLong SERVER_ACCEL_DISABLE_GEN = new AtomicLong();
+    static volatile Runnable beforeDisableGenIncrementHookForTest;
 
     private static SettingsSnapshot initialSettings() {
         VesselPatchHooks.GateState gate = VesselPatchHooks.readGateState();
@@ -397,9 +398,10 @@ public final class VesselConfigBridge {
         if (draft.resetCounters) {
             VesselPatchHooks.resetCounters();
         }
-        if (!draft.serverAccel && (settings.serverAccel || draft.serverAccelDirty)) {
-            SERVER_ACCEL_DISABLE_GEN.incrementAndGet();
-        }
+        boolean incrementDisableGen =
+            !draft.serverAccel && (settings.serverAccel || draft.serverAccelDirty);
+        // Publish disabled settings before advancing the generation while still holding LOCK so
+        // lock-free readers never pair the new generation with stale enabled settings.
         settings = new SettingsSnapshot(
             draft.enabled,
             draft.featureMask,
@@ -408,6 +410,13 @@ public final class VesselConfigBridge {
             draft.serverAccel,
             directVer
         );
+        if (incrementDisableGen) {
+            Runnable hook = beforeDisableGenIncrementHookForTest;
+            if (hook != null) {
+                hook.run();
+            }
+            SERVER_ACCEL_DISABLE_GEN.incrementAndGet();
+        }
         return notifyCache;
     }
 
@@ -487,6 +496,7 @@ public final class VesselConfigBridge {
             APPLIED_CONFIGS.set(0L);
             REJECTED_CONFIGS.set(0L);
             SERVER_ACCEL_DISABLE_GEN.set(0L);
+            beforeDisableGenIncrementHookForTest = null;
             VesselPatchHooks.resetForTest();
             settings = initialSettings();
         }

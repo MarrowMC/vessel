@@ -18,8 +18,12 @@ import com.marrow.hostcore.VesselMmdl2Exporter.TintChannelResolver;
 import com.marrow.hostcore.VesselMmdl2Exporter.VariantEntry;
 import com.marrow.hostcore.VesselMmdl2Exporter.VariantSpec;
 import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.lang.invoke.MethodHandles;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -31,9 +35,11 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -69,6 +75,7 @@ public final class VesselMmdl2ExporterTest {
         testNestedWeightedMultiPartWeightNormalization();
         testReflectiveModernErrorReporting();
         testReflectiveLegacy1710();
+        testReflectiveLegacy1710RealMappings();
         testExportIntoOffHeapIfReady1211AndReloadGenDedup();
         testExportIntoOffHeapIfReady2612AndLegacy17();
         testExportIntoOffHeapIfReadyPerOffsetReloadGuard();
@@ -1998,6 +2005,343 @@ public final class VesselMmdl2ExporterTest {
 
         expectIae("legacy meta -1", () -> new LegacyBlockEntry(wool, -1));
         expectIae("legacy meta 16", () -> new LegacyBlockEntry(wool, 16));
+    }
+
+    private static void testReflectiveLegacy1710RealMappings() throws IOException {
+        SymbolTable real17 = loadReal17SymbolTable();
+        if (real17 == null) {
+            System.out.println("[VesselMmdl2ExporterTest] note: 1.7.10 mappings not found; skipping real IIcon check");
+            return;
+        }
+        final String clsBlock = "net/minecraft/block/Block";
+        final String clsIcon = "net/minecraft/util/IIcon";
+        final String blockObf = real17.findClass(clsBlock);
+        final String iconObf = real17.findClass(clsIcon);
+        check(blockObf != null && !blockObf.isEmpty(), "real 1.7.10 Block class mapped");
+        check(iconObf != null && !iconObf.isEmpty(), "real 1.7.10 IIcon class mapped");
+
+        final SymbolTable.Entry getIcon = real17.findMethod(clsBlock, "getIcon", "(II)L" + clsIcon + ";");
+        final SymbolTable.Entry minU = real17.findMethod(clsIcon, "getMinU", "()F");
+        final SymbolTable.Entry maxU = real17.findMethod(clsIcon, "getMaxU", "()F");
+        final SymbolTable.Entry minV = real17.findMethod(clsIcon, "getMinV", "()F");
+        final SymbolTable.Entry maxV = real17.findMethod(clsIcon, "getMaxV", "()F");
+        check(getIcon != null && !getIcon.isStatic(), "real 1.7.10 Block.getIcon mapped non-static");
+        check(minU != null && !minU.isStatic(), "real 1.7.10 IIcon.getMinU mapped non-static");
+        check(maxU != null && !maxU.isStatic(), "real 1.7.10 IIcon.getMaxU mapped non-static");
+        check(minV != null && !minV.isStatic(), "real 1.7.10 IIcon.getMinV mapped non-static");
+        check(maxV != null && !maxV.isStatic(), "real 1.7.10 IIcon.getMaxV mapped non-static");
+        if (blockObf == null || iconObf == null || getIcon == null
+            || minU == null || maxU == null || minV == null || maxV == null) {
+            return;
+        }
+        checkEq("(II)L" + iconObf + ";", getIcon.desc(), "real 1.7.10 Block.getIcon descriptor matches IIcon");
+        checkEq("()F", minU.desc(), "real 1.7.10 IIcon.getMinU descriptor");
+        checkEq("()F", maxU.desc(), "real 1.7.10 IIcon.getMaxU descriptor");
+        checkEq("()F", minV.desc(), "real 1.7.10 IIcon.getMinV descriptor");
+        checkEq("()F", maxV.desc(), "real 1.7.10 IIcon.getMaxV descriptor");
+        Set<String> iconMethods = new HashSet<String>(
+            Arrays.asList(minU.name(), maxU.name(), minV.name(), maxV.name()));
+        checkEq(4, iconMethods.size(), "real 1.7.10 IIcon UV getter names are distinct");
+
+        final SymbolTable.Entry isOpaque = real17.findMethod(clsBlock, "isOpaqueCube", "()Z");
+        final SymbolTable.Entry isNormal = real17.findMethod(clsBlock, "renderAsNormalBlock", "()Z");
+        final SymbolTable.Entry renderPass = real17.findMethod(clsBlock, "getRenderBlockPass", "()I");
+        final SymbolTable.Entry renderType = real17.findMethod(clsBlock, "getRenderType", "()I");
+
+        List<String[]> blockMethodDefs = new ArrayList<String[]>();
+        blockMethodDefs.add(new String[] { getIcon.name(), getIcon.desc() });
+        if (isOpaque != null) {
+            blockMethodDefs.add(new String[] { isOpaque.name(), isOpaque.desc() });
+        }
+        if (isNormal != null) {
+            blockMethodDefs.add(new String[] { isNormal.name(), isNormal.desc() });
+        }
+        if (renderPass != null) {
+            blockMethodDefs.add(new String[] { renderPass.name(), renderPass.desc() });
+        }
+        if (renderType != null) {
+            blockMethodDefs.add(new String[] { renderType.name(), renderType.desc() });
+        }
+
+        final Map<String, byte[]> defs = new HashMap<String, byte[]>();
+        defs.put(iconObf.replace('/', '.'), buildPublicInterface(iconObf, new String[][] {
+            { minU.name(), "()F" },
+            { maxU.name(), "()F" },
+            { minV.name(), "()F" },
+            { maxV.name(), "()F" }
+        }));
+        defs.put(blockObf.replace('/', '.'), buildPublicInterface(
+            blockObf, blockMethodDefs.toArray(new String[0][])));
+
+        final ClassLoader dynLoader = new ClassLoader(VesselMmdl2ExporterTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                byte[] bytes = defs.get(name);
+                if (bytes == null) {
+                    throw new ClassNotFoundException(name);
+                }
+                return defineClass(name, bytes, 0, bytes.length);
+            }
+        };
+        final Class<?> iconCls;
+        final Class<?> blockCls;
+        try {
+            iconCls = Class.forName(iconObf.replace('/', '.'), false, dynLoader);
+            blockCls = Class.forName(blockObf.replace('/', '.'), false, dynLoader);
+        } catch (ClassNotFoundException e) {
+            throw new AssertionError("failed loading dynamic 1.7.10 interfaces", e);
+        }
+
+        final String minUName = minU.name();
+        final String maxUName = maxU.name();
+        final String minVName = minV.name();
+        final String maxVName = maxV.name();
+        final String getIconName = getIcon.name();
+        final String opaqueName = isOpaque != null ? isOpaque.name() : null;
+        final String normalName = isNormal != null ? isNormal.name() : null;
+        final String passName = renderPass != null ? renderPass.name() : null;
+        final String typeName = renderType != null ? renderType.name() : null;
+
+        Object blockProxy = Proxy.newProxyInstance(
+            dynLoader,
+            new Class<?>[] { blockCls },
+            new InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    String n = method.getName();
+                    if (getIconName.equals(n) && method.getParameterCount() == 2) {
+                        final int side = ((Integer) args[0]).intValue();
+                        final int meta = ((Integer) args[1]).intValue();
+                        final float u0 = 0.0625f * side;
+                        final float u1 = 0.0625f * (side + 1);
+                        final float v0 = 0.25f + 0.0625f * meta;
+                        final float v1 = 0.3125f + 0.0625f * meta;
+                        return Proxy.newProxyInstance(
+                            dynLoader,
+                            new Class<?>[] { iconCls },
+                            new InvocationHandler() {
+                                @Override
+                                public Object invoke(Object ip, Method im, Object[] ia) {
+                                    String in = im.getName();
+                                    if (minUName.equals(in)) {
+                                        return Float.valueOf(u0);
+                                    }
+                                    if (maxUName.equals(in)) {
+                                        return Float.valueOf(u1);
+                                    }
+                                    if (minVName.equals(in)) {
+                                        return Float.valueOf(v0);
+                                    }
+                                    if (maxVName.equals(in)) {
+                                        return Float.valueOf(v1);
+                                    }
+                                    throw new UnsupportedOperationException(in);
+                                }
+                            }
+                        );
+                    }
+                    if (opaqueName != null && opaqueName.equals(n) && method.getParameterCount() == 0) {
+                        return Boolean.TRUE;
+                    }
+                    if (normalName != null && normalName.equals(n) && method.getParameterCount() == 0) {
+                        return Boolean.TRUE;
+                    }
+                    if (passName != null && passName.equals(n) && method.getParameterCount() == 0) {
+                        return Integer.valueOf(0);
+                    }
+                    if (typeName != null && typeName.equals(n) && method.getParameterCount() == 0) {
+                        return Integer.valueOf(0);
+                    }
+                    throw new UnsupportedOperationException(n);
+                }
+            }
+        );
+
+        HostDiagRing diag = new HostDiagRing();
+        List<LegacyBlockEntry> entries = Arrays.asList(
+            new LegacyBlockEntry(blockProxy, 0),
+            new LegacyBlockEntry(blockProxy, 2)
+        );
+        ReflectiveModelExportSource src = ReflectiveModelExportSource.forLegacy17(
+            real17, dynLoader, MethodHandles.publicLookup(), entries, Collections.emptyList(), null, diag);
+        Mmdl2Image img = VesselMmdl2Exporter.decode(VesselMmdl2Exporter.export(src).bytes());
+        checkEq(0, src.errorCount(), "real 1.7.10 mappings export 0 errors");
+        List<HostDiagRing.Entry> diagEntries = diag.snapshot();
+        for (int i = 0; i < diagEntries.size(); i++) {
+            String msg = diagEntries.get(i).message();
+            check(!msg.contains("Block.getIcon") && !msg.contains("IIcon."),
+                "real 1.7.10 mappings bind Block.getIcon and IIcon without diagnostics: " + msg);
+        }
+        checkEq(2, img.stateCount(), "real 1.7.10 mappings exported 2 states");
+        int[] metas = new int[] { 0, 2 };
+        for (int si = 0; si < metas.length; si++) {
+            int meta = metas[si];
+            StateEntry st = img.state(si);
+            checkEq(VesselMmdl2Exporter.PASS_SOLID, st.renderPass(), "real 1.7.10 state " + si + " solid");
+            checkEq(VesselMmdl2Exporter.STATE_FLAG_OPAQUE_FULL, st.flags(),
+                "real 1.7.10 state " + si + " opaque full");
+            VariantEntry var = img.variant((int) st.firstVariant());
+            checkEq(6, var.quadCount(), "real 1.7.10 state " + si + " 6 quads");
+            checkEq(0x3F, var.cullFaceMask(), "real 1.7.10 state " + si + " cull mask 0x3F");
+            for (int side = 0; side < 6; side++) {
+                QuadEntry q = img.quad((int) var.firstQuad() + side);
+                float qMinU = Float.POSITIVE_INFINITY;
+                float qMaxU = Float.NEGATIVE_INFINITY;
+                float qMinV = Float.POSITIVE_INFINITY;
+                float qMaxV = Float.NEGATIVE_INFINITY;
+                for (int vi = 0; vi < 4; vi++) {
+                    QuadVertex v = q.vertex(vi);
+                    qMinU = Math.min(qMinU, v.texU());
+                    qMaxU = Math.max(qMaxU, v.texU());
+                    qMinV = Math.min(qMinV, v.texV());
+                    qMaxV = Math.max(qMaxV, v.texV());
+                }
+                int f = q.cullFace();
+                check(f >= 0 && f < 6, "real 1.7.10 quad cullFace in range");
+                check(Math.abs(qMinU - (0.0625f * f)) < 1e-4f, "real 1.7.10 meta=" + meta + " f=" + f + " minU");
+                check(Math.abs(qMaxU - (0.0625f * (f + 1))) < 1e-4f,
+                    "real 1.7.10 meta=" + meta + " f=" + f + " maxU");
+                check(Math.abs(qMinV - (0.25f + 0.0625f * meta)) < 1e-4f,
+                    "real 1.7.10 meta=" + meta + " f=" + f + " minV");
+                check(Math.abs(qMaxV - (0.3125f + 0.0625f * meta)) < 1e-4f,
+                    "real 1.7.10 meta=" + meta + " f=" + f + " maxV");
+            }
+        }
+    }
+
+    private static SymbolTable loadReal17SymbolTable() throws IOException {
+        String prop = System.getProperty("marrow.mvmap.1710");
+        if (prop == null || prop.trim().isEmpty()) {
+            prop = System.getenv("MARROW_MVMAP_1710");
+        }
+        if (prop != null && !prop.trim().isEmpty()) {
+            Path p = Paths.get(prop.trim());
+            if (Files.isRegularFile(p)) {
+                return SymbolTable.parse(Files.readAllBytes(p));
+            }
+        }
+        String dir = System.getProperty("marrow.mvmap.dir");
+        if (dir == null || dir.trim().isEmpty()) {
+            dir = System.getenv("MARROW_MVMAP_DIR");
+        }
+        if (dir != null && !dir.trim().isEmpty()) {
+            Path p = Paths.get(dir.trim()).resolve("1.7.10.mvmap");
+            if (Files.isRegularFile(p)) {
+                return SymbolTable.parse(Files.readAllBytes(p));
+            }
+        }
+        Path cur = Paths.get("").toAbsolutePath().normalize();
+        Path builtin = null;
+        for (int depth = 0; depth < 6 && cur != null; depth++) {
+            Path cand = cur.resolve("packages").resolve("core").resolve("mappings").resolve("builtin.blood");
+            if (Files.isRegularFile(cand)) {
+                builtin = cand;
+                break;
+            }
+            cur = cur.getParent();
+        }
+        if (builtin == null) {
+            return null;
+        }
+        MvmapGen gen = new MvmapGen(SymbolTable.MC_1_7_10);
+        boolean in17 = false;
+        List<String> lines = Files.readAllLines(builtin, StandardCharsets.UTF_8);
+        for (int i = 0; i < lines.size(); i++) {
+            String line = lines.get(i).trim();
+            if (!in17) {
+                if (line.startsWith("pub fn builtin_builder_1_7_10(")) {
+                    in17 = true;
+                }
+                continue;
+            }
+            if ("}".equals(line)) {
+                break;
+            }
+            if (line.startsWith("rc(mut b,")) {
+                String[] parts = extractBloodStrings(line);
+                if (parts.length == 2) {
+                    gen.cls(parts[0], parts[1]);
+                }
+            } else if (line.startsWith("rf(mut b,")) {
+                String[] parts = extractBloodStrings(line);
+                if (parts.length == 4) {
+                    gen.f(parts[0], parts[1], parts[2], parts[3], false);
+                }
+            } else if (line.startsWith("rm(mut b,")) {
+                String[] parts = extractBloodStrings(line);
+                if (parts.length == 5) {
+                    gen.m(parts[0], parts[1], parts[2], parts[3], parts[4], false);
+                }
+            }
+        }
+        return gen.build();
+    }
+
+    private static String[] extractBloodStrings(String line) {
+        List<String> out = new ArrayList<String>(6);
+        int n = line.length();
+        int i = 0;
+        while (i < n) {
+            if (line.charAt(i) != '"') {
+                i++;
+                continue;
+            }
+            i++;
+            StringBuilder sb = new StringBuilder();
+            while (i < n && line.charAt(i) != '"') {
+                char c = line.charAt(i);
+                if (c == '\\' && i + 1 < n) {
+                    sb.append(line.charAt(i + 1));
+                    i += 2;
+                } else {
+                    sb.append(c);
+                    i++;
+                }
+            }
+            if (i < n && line.charAt(i) == '"') {
+                i++;
+                out.add(sb.toString().replace("$$", "$"));
+            }
+        }
+        return out.toArray(new String[0]);
+    }
+
+    private static byte[] buildPublicInterface(String internalName, String[][] methods) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(128 + methods.length * 32);
+        DataOutputStream out = new DataOutputStream(baos);
+        out.writeInt(0xCAFEBABE);
+        out.writeShort(0);
+        out.writeShort(52);
+        out.writeShort(5 + methods.length * 2);
+        out.writeByte(1);
+        out.writeUTF(internalName);
+        out.writeByte(7);
+        out.writeShort(1);
+        out.writeByte(1);
+        out.writeUTF("java/lang/Object");
+        out.writeByte(7);
+        out.writeShort(3);
+        for (int i = 0; i < methods.length; i++) {
+            out.writeByte(1);
+            out.writeUTF(methods[i][0]);
+            out.writeByte(1);
+            out.writeUTF(methods[i][1]);
+        }
+        out.writeShort(0x0601); // ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT
+        out.writeShort(2);
+        out.writeShort(4);
+        out.writeShort(0); // interfaces_count
+        out.writeShort(0); // fields_count
+        out.writeShort(methods.length);
+        for (int i = 0; i < methods.length; i++) {
+            out.writeShort(0x0401); // ACC_PUBLIC | ACC_ABSTRACT
+            out.writeShort(5 + i * 2);
+            out.writeShort(6 + i * 2);
+            out.writeShort(0); // attributes_count
+        }
+        out.writeShort(0); // attributes_count
+        out.flush();
+        return baos.toByteArray();
     }
 
     // -------------------------------------------------------------------------

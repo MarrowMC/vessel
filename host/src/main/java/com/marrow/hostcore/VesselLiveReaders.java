@@ -4,6 +4,8 @@ import com.marrow.bridge.MarrowBridge;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -11,9 +13,15 @@ import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.IntConsumer;
 import java.util.function.LongSupplier;
+import java.util.function.ToIntFunction;
 import java.util.function.ToLongFunction;
 
 /**
@@ -142,15 +150,149 @@ public final class VesselLiveReaders {
         }
     };
 
+    private static final Object SELECTOR_ID_LOCK = new Object();
+    private static final Map<WeakSelectorKey, Integer> SELECTOR_IDS =
+        new HashMap<WeakSelectorKey, Integer>();
+    private static final Set<Integer> ACTIVE_SELECTOR_IDS = new HashSet<Integer>();
+    private static final ReferenceQueue<Object> SELECTOR_ID_QUEUE = new ReferenceQueue<Object>();
+    private static final SelectorLookupKey SELECTOR_LOOKUP_KEY = new SelectorLookupKey();
+    private static int nextSelectorId = 1;
+    static volatile ToIntFunction<Object> selectorIdentityHashForTest;
+    static volatile IntConsumer beforeAttachSlotHookForTest;
+
+    private static final class WeakSelectorKey extends WeakReference<Object> {
+        final int identityHash;
+
+        WeakSelectorKey(Object selector, int identityHash, ReferenceQueue<Object> queue) {
+            super(selector, queue);
+            this.identityHash = identityHash;
+        }
+
+        @Override
+        public int hashCode() {
+            return identityHash;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            Object mine = get();
+            if (mine == null) {
+                return false;
+            }
+            if (obj instanceof WeakSelectorKey) {
+                WeakSelectorKey other = (WeakSelectorKey) obj;
+                return identityHash == other.identityHash && mine == other.get();
+            }
+            if (obj instanceof SelectorLookupKey) {
+                SelectorLookupKey other = (SelectorLookupKey) obj;
+                return identityHash == other.identityHash && mine == other.referent;
+            }
+            return false;
+        }
+    }
+
+    private static final class SelectorLookupKey {
+        Object referent;
+        int identityHash;
+
+        @Override
+        public int hashCode() {
+            return identityHash;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (obj instanceof WeakSelectorKey) {
+                WeakSelectorKey other = (WeakSelectorKey) obj;
+                return identityHash == other.identityHash && referent == other.get();
+            }
+            if (obj instanceof SelectorLookupKey) {
+                SelectorLookupKey other = (SelectorLookupKey) obj;
+                return identityHash == other.identityHash && referent == other.referent;
+            }
+            return false;
+        }
+    }
+
+    private static void expungeStaleSelectorIdsLocked() {
+        Reference<?> ref;
+        while ((ref = SELECTOR_ID_QUEUE.poll()) != null) {
+            Integer removed = SELECTOR_IDS.remove(ref);
+            if (removed != null) {
+                ACTIVE_SELECTOR_IDS.remove(removed);
+            }
+        }
+    }
+
+    static int trackedGoalSelectorIdCountForTest() {
+        synchronized (SELECTOR_ID_LOCK) {
+            expungeStaleSelectorIdsLocked();
+            return SELECTOR_IDS.size();
+        }
+    }
+
+    private static void runBeforeAttachSlotHookForTest(int slot) {
+        IntConsumer hook = beforeAttachSlotHookForTest;
+        if (hook != null) {
+            hook.accept(slot);
+        }
+    }
+
     private VesselLiveReaders() {
     }
 
     /**
-     * Returns the selector identity identifier written to
-     * {@link VesselSuite.GoalTickKey#goalOrSelectorId} by {@link #bindServerTickKeyReader}.
+     * Returns a stable, non-zero, collision-free identity identifier for a live
+     * {@code GoalSelector} instance (or {@code 0} when {@code selector} is {@code null}), matching
+     * the value written to {@link VesselSuite.GoalTickKey#goalOrSelectorId} by
+     * {@link #bindServerTickKeyReader}.
+     *
+     * <p>Instances are keyed by weak reference identity ({@code ==}) rather than
+     * {@code equals}/{@code hashCode} or bare {@link System#identityHashCode}, so distinct live
+     * selectors with identical identity hash codes never collide and collected selectors are
+     * reclaimed without pinning.
      */
     public static int goalSelectorId(Object selector) {
-        return selector == null ? 0 : System.identityHashCode(selector);
+        if (selector == null) {
+            return 0;
+        }
+        ToIntFunction<Object> hashOverride = selectorIdentityHashForTest;
+        int idHash = hashOverride != null
+            ? hashOverride.applyAsInt(selector)
+            : System.identityHashCode(selector);
+        synchronized (SELECTOR_ID_LOCK) {
+            expungeStaleSelectorIdsLocked();
+            SELECTOR_LOOKUP_KEY.referent = selector;
+            SELECTOR_LOOKUP_KEY.identityHash = idHash;
+            Integer existing;
+            try {
+                existing = SELECTOR_IDS.get(SELECTOR_LOOKUP_KEY);
+            } finally {
+                SELECTOR_LOOKUP_KEY.referent = null;
+            }
+            if (existing != null) {
+                return existing.intValue();
+            }
+            int start = nextSelectorId;
+            int id = start;
+            while (id == 0 || ACTIVE_SELECTOR_IDS.contains(Integer.valueOf(id))) {
+                id++;
+                if (id == start) {
+                    throw new IllegalStateException("Exhausted unique GoalSelector identity IDs");
+                }
+            }
+            nextSelectorId = (id + 1 == 0) ? 1 : id + 1;
+            Integer boxed = Integer.valueOf(id);
+            SELECTOR_IDS.put(new WeakSelectorKey(selector, idHash, SELECTOR_ID_QUEUE), boxed);
+            ACTIVE_SELECTOR_IDS.add(boxed);
+            return id;
+        }
     }
 
     /**
@@ -486,8 +628,9 @@ public final class VesselLiveReaders {
      * {@link VesselSuite#setBlockEntityPosReader},
      * {@link VesselSuite#setLightmapRenderStateKeyProvider} (on {@code 26.1.2}), and
      * {@link VesselSuite#setServerTickKeyReader} whenever the bound reader is non-null and the
-     * corresponding suite slot is currently {@code null}. Returns the count of newly attached
-     * readers ({@code 0..4}).
+     * corresponding suite slot is still {@code null} (binding outside the suite lock and installing
+     * atomically under the suite setter lock). Returns the count of newly attached readers
+     * ({@code 0..4}).
      */
     public static int attachAllIfReady(
         int mcVersion,
@@ -510,32 +653,40 @@ public final class VesselLiveReaders {
         if (suite.entityAabbReader() == null) {
             VesselSuite.EntityAabbReader er = bindEntityAabbReader(mcVersion, sym, loader, diag);
             if (er != null) {
-                suite.setEntityAabbReader(er);
-                attached++;
+                runBeforeAttachSlotHookForTest(0);
+                if (suite.setEntityAabbReaderIfAbsent(er)) {
+                    attached++;
+                }
             }
         }
         if (suite.blockEntityPosReader() == null) {
             VesselSuite.BlockEntityPosReader ber =
                 bindBlockEntityPosReader(mcVersion, sym, loader, diag);
             if (ber != null) {
-                suite.setBlockEntityPosReader(ber);
-                attached++;
+                runBeforeAttachSlotHookForTest(1);
+                if (suite.setBlockEntityPosReaderIfAbsent(ber)) {
+                    attached++;
+                }
             }
         }
         if (mcVersion == HostAbi.MC_26_1_2 && suite.lightmapRenderStateKeyProvider() == null) {
             ToLongFunction<Object> lmp =
                 bindLightmapRenderStateKeyProvider26(sym, loader, envKeySupplier, diag);
             if (lmp != null) {
-                suite.setLightmapRenderStateKeyProvider(lmp);
-                attached++;
+                runBeforeAttachSlotHookForTest(2);
+                if (suite.setLightmapRenderStateKeyProviderIfAbsent(lmp)) {
+                    attached++;
+                }
             }
         }
         if (tickSupplier != null && suite.serverTickKeyReader() == null) {
             VesselSuite.ServerTickKeyReader str =
                 bindServerTickKeyReader(mcVersion, sym, loader, tickSupplier, diag);
             if (str != null) {
-                suite.setServerTickKeyReader(str);
-                attached++;
+                runBeforeAttachSlotHookForTest(3);
+                if (suite.setServerTickKeyReaderIfAbsent(str)) {
+                    attached++;
+                }
             }
         }
         return attached;
@@ -1319,7 +1470,7 @@ public final class VesselLiveReaders {
             }
             try {
                 out.entityId = GOAL_SELECTOR_IDENTITY_ENTITY_ID;
-                out.goalOrSelectorId = System.identityHashCode(selector);
+                out.goalOrSelectorId = goalSelectorId(selector);
                 out.currentTick = tickSupplier.getAsLong();
                 return true;
             } catch (Throwable t) {

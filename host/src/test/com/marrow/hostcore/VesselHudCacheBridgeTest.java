@@ -22,8 +22,15 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntConsumer;
+import java.util.function.ToIntFunction;
 import java.util.function.LongSupplier;
 import java.util.function.ToLongFunction;
 
@@ -66,6 +73,8 @@ public final class VesselHudCacheBridgeTest {
         testVesselLiveReadersLightmapRenderState26();
         testVesselLiveReadersServerTickKeyReader();
         testVesselLiveReadersAttachAllIfReady();
+        testVesselLiveReadersGoalSelectorIdentityNoCollision();
+        testVesselLiveReadersAttachAllIfReadyConcurrency();
         System.out.println("[VesselHudCacheBridgeTest] PASS (" + passed + " checks)");
     }
 
@@ -3405,5 +3414,300 @@ public final class VesselHudCacheBridgeTest {
         } finally {
             emptySuite.resetForTest();
         }
+    }
+
+    private static WeakReference<Object> registerEphemeralGoalSelector(ReferenceQueue<Object> queue) {
+        Object ephemeral = new Object();
+        int id = VesselLiveReaders.goalSelectorId(ephemeral);
+        check(id != 0, "ephemeral goal selector gets non-zero id");
+        return new WeakReference<Object>(ephemeral, queue);
+    }
+
+    private static void testVesselLiveReadersGoalSelectorIdentityNoCollision() {
+        ClassLoader cl = VesselHudCacheBridgeTest.class.getClassLoader();
+        checkEq(0, VesselLiveReaders.goalSelectorId(null), "vlr goalSelectorId(null) is 0");
+
+        VlrMvmapBuilder b = new VlrMvmapBuilder(SymbolTable.MC_1_21_1);
+        addGoalMappings(b);
+        final AtomicLong tick = new AtomicLong(100L);
+        VesselSuite.ServerTickKeyReader reader = VesselLiveReaders.bindServerTickKeyReader(
+            HostAbi.MC_1_21_1,
+            b.build(),
+            cl,
+            new LongSupplier() {
+                @Override
+                public long getAsLong() {
+                    return tick.get();
+                }
+            }
+        );
+        check(reader != null, "vlr goal reader bound for collision test");
+
+        FakeGoalSelector gsA = new FakeGoalSelector();
+        FakeGoalSelector gsB = new FakeGoalSelector();
+        Object throwingA = new Object() {
+            @Override
+            public int hashCode() {
+                throw new AssertionError("hashCode must not be called");
+            }
+
+            @Override
+            public boolean equals(Object obj) {
+                throw new AssertionError("equals must not be called");
+            }
+        };
+        Object throwingB = new Object() {
+            @Override
+            public int hashCode() {
+                throw new AssertionError("hashCode must not be called");
+            }
+
+            @Override
+            public boolean equals(Object obj) {
+                return true;
+            }
+        };
+
+        VesselLiveReaders.selectorIdentityHashForTest = new ToIntFunction<Object>() {
+            @Override
+            public int applyAsInt(Object value) {
+                return 0x1234567;
+            }
+        };
+        try {
+            int idA = VesselLiveReaders.goalSelectorId(gsA);
+            int idB = VesselLiveReaders.goalSelectorId(gsB);
+            check(idA != 0 && idB != 0, "colliding-hash selectors receive non-zero ids");
+            check(idA != idB, "distinct selectors with identical identityHashCode get distinct ids");
+            checkEq(idA, VesselLiveReaders.goalSelectorId(gsA), "selector A id is stable");
+            checkEq(idB, VesselLiveReaders.goalSelectorId(gsB), "selector B id is stable");
+
+            VesselSuite.GoalTickKey keyA = new VesselSuite.GoalTickKey();
+            VesselSuite.GoalTickKey keyB = new VesselSuite.GoalTickKey();
+            check(reader.readGoalTick(gsA, keyA), "readGoalTick A");
+            check(reader.readGoalTick(gsB, keyB), "readGoalTick B");
+            checkEq(VesselLiveReaders.GOAL_SELECTOR_IDENTITY_ENTITY_ID, keyA.entityId, "keyA entityId");
+            checkEq(VesselLiveReaders.GOAL_SELECTOR_IDENTITY_ENTITY_ID, keyB.entityId, "keyB entityId");
+            checkEq(idA, keyA.goalOrSelectorId, "keyA uses unique goalSelectorId");
+            checkEq(idB, keyB.goalOrSelectorId, "keyB uses unique goalSelectorId");
+
+            VesselServerAccel.GoalCooldownTable table = new VesselServerAccel.GoalCooldownTable();
+            table.setEnabled(true);
+            check(table.setCooldown(keyA.entityId, keyA.goalOrSelectorId, 100L, 5L), "arm cooldown for A");
+            check(!table.shouldRunGoal(keyA.entityId, keyA.goalOrSelectorId, 101L),
+                "selector A is suppressed at tick 101");
+            check(table.shouldRunGoal(keyB.entityId, keyB.goalOrSelectorId, 101L),
+                "selector B is not suppressed by selector A's cooldown at tick 101");
+
+            int tIdA = VesselLiveReaders.goalSelectorId(throwingA);
+            int tIdB = VesselLiveReaders.goalSelectorId(throwingB);
+            check(tIdA != 0 && tIdB != 0 && tIdA != tIdB && tIdA != idA && tIdB != idB,
+                "equals/hashCode-throwing selectors stay distinct by identity");
+        } finally {
+            VesselLiveReaders.selectorIdentityHashForTest = null;
+        }
+
+        // Verify collected selectors are expunged via ReferenceQueue without pinning.
+        Object liveSentinel = new Object();
+        int liveId = VesselLiveReaders.goalSelectorId(liveSentinel);
+        Object[] pinned = new Object[] { gsA, gsB, throwingA, throwingB, liveSentinel };
+        int baseline = VesselLiveReaders.trackedGoalSelectorIdCountForTest();
+        ReferenceQueue<Object> probeQueue = new ReferenceQueue<Object>();
+        WeakReference<Object> ephemRef = registerEphemeralGoalSelector(probeQueue);
+        boolean expunged = false;
+        for (int attempt = 0; attempt < 80; attempt++) {
+            System.gc();
+            try {
+                if (probeQueue.remove(20L) != null || ephemRef.get() == null) {
+                    if (VesselLiveReaders.trackedGoalSelectorIdCountForTest() <= baseline) {
+                        expunged = true;
+                        break;
+                    }
+                    Thread.yield();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError("interrupted waiting for selector GC", e);
+            }
+        }
+        check(expunged, "collected ephemeral goal selector expunged without pinning");
+        checkEq(liveId, VesselLiveReaders.goalSelectorId(liveSentinel), "live sentinel id preserved after GC");
+        checkEq(5, pinned.length, "keep test selectors reachable until GC check completes");
+    }
+
+    private static void testVesselLiveReadersAttachAllIfReadyConcurrency() {
+        final ClassLoader cl = VesselHudCacheBridgeTest.class.getClassLoader();
+        final LongSupplier zero = new LongSupplier() {
+            @Override
+            public long getAsLong() {
+                return 0L;
+            }
+        };
+        VlrMvmapBuilder b26 = new VlrMvmapBuilder(SymbolTable.MC_26_1_2);
+        addModernEntityMappings(b26, false);
+        addModernBeMappings(b26);
+        b26.cls(VesselLiveReaders.CLS_LIGHTMAP_RENDER_STATE, FakeLmAllPrims.class);
+        addHopperMappings(b26, true, false, false);
+        addGoalMappings(b26);
+        final SymbolTable sym26 = b26.build();
+
+        final VesselSuite.EntityAabbReader customEr = new VesselSuite.EntityAabbReader() {
+            @Override
+            public boolean readEntityAabb(Object entity, double[] outMinMax6) {
+                return false;
+            }
+        };
+        final VesselSuite.BlockEntityPosReader customBer = new VesselSuite.BlockEntityPosReader() {
+            @Override
+            public boolean readBlockEntityPos(Object blockEntity, int[] outXyz3) {
+                return false;
+            }
+        };
+        final ToLongFunction<Object> customLmp = new ToLongFunction<Object>() {
+            @Override
+            public long applyAsLong(Object value) {
+                return 99L;
+            }
+        };
+        final VesselSuite.ServerTickKeyReader customStr = new VesselSuite.ServerTickKeyReader() {};
+
+        // 1. All 4 slots raced with custom readers -> count 0, every custom reader survives.
+        VesselSuite suiteAll = new VesselSuite(1, "vlr-race-all");
+        try {
+            check(!suiteAll.setEntityAabbReaderIfAbsent(null), "setEntityAabbReaderIfAbsent(null) false");
+            check(!suiteAll.setBlockEntityPosReaderIfAbsent(null), "setBlockEntityPosReaderIfAbsent(null) false");
+            check(!suiteAll.setLightmapRenderStateKeyProviderIfAbsent(null),
+                "setLightmapRenderStateKeyProviderIfAbsent(null) false");
+            check(!suiteAll.setServerTickKeyReaderIfAbsent(null), "setServerTickKeyReaderIfAbsent(null) false");
+
+            int attachedAll = runAttachRace(
+                sym26, cl, suiteAll, zero,
+                new boolean[] { true, true, true, true },
+                customEr, customBer, customLmp, customStr
+            );
+            checkEq(0, attachedAll, "attachAllIfReady counts 0 when all 4 slots are won concurrently");
+            check(suiteAll.entityAabbReader() == customEr, "custom entityAabbReader survives race");
+            check(suiteAll.blockEntityPosReader() == customBer, "custom blockEntityPosReader survives race");
+            check(suiteAll.lightmapRenderStateKeyProvider() == customLmp,
+                "custom lightmapRenderStateKeyProvider survives race");
+            check(suiteAll.serverTickKeyReader() == customStr, "custom serverTickKeyReader survives race");
+        } finally {
+            VesselLiveReaders.beforeAttachSlotHookForTest = null;
+            suiteAll.resetForTest();
+        }
+
+        // 2. Partial race (slots 0 and 2 contested, slots 1 and 3 empty) -> count 2.
+        VesselSuite suitePartial = new VesselSuite(1, "vlr-race-partial");
+        try {
+            int attachedPartial = runAttachRace(
+                sym26, cl, suitePartial, zero,
+                new boolean[] { true, false, true, false },
+                customEr, customBer, customLmp, customStr
+            );
+            checkEq(2, attachedPartial, "attachAllIfReady counts only 2 uncontested slots");
+            check(suitePartial.entityAabbReader() == customEr, "partial race keeps custom entityAabbReader");
+            check(suitePartial.blockEntityPosReader() != null
+                && suitePartial.blockEntityPosReader() != customBer,
+                "partial race installs bound blockEntityPosReader");
+            check(suitePartial.lightmapRenderStateKeyProvider() == customLmp,
+                "partial race keeps custom lightmapRenderStateKeyProvider");
+            check(suitePartial.serverTickKeyReader() != null
+                && suitePartial.serverTickKeyReader() != customStr,
+                "partial race installs bound serverTickKeyReader");
+        } finally {
+            VesselLiveReaders.beforeAttachSlotHookForTest = null;
+            suitePartial.resetForTest();
+        }
+    }
+
+    private static int runAttachRace(
+        final SymbolTable sym26,
+        final ClassLoader cl,
+        final VesselSuite suite,
+        final LongSupplier zero,
+        boolean[] installCustom,
+        VesselSuite.EntityAabbReader customEr,
+        VesselSuite.BlockEntityPosReader customBer,
+        ToLongFunction<Object> customLmp,
+        VesselSuite.ServerTickKeyReader customStr
+    ) {
+        final CountDownLatch[] bound = new CountDownLatch[4];
+        final CountDownLatch[] resume = new CountDownLatch[4];
+        for (int i = 0; i < 4; i++) {
+            bound[i] = new CountDownLatch(1);
+            resume[i] = new CountDownLatch(1);
+        }
+        final AtomicInteger attached = new AtomicInteger(-1);
+        final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+        VesselLiveReaders.beforeAttachSlotHookForTest = new IntConsumer() {
+            @Override
+            public void accept(int slot) {
+                bound[slot].countDown();
+                try {
+                    if (!resume[slot].await(5L, TimeUnit.SECONDS)) {
+                        err.set(new AssertionError("timed out waiting to resume attach slot " + slot));
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    err.set(e);
+                }
+            }
+        };
+        Thread worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    attached.set(VesselLiveReaders.attachAllIfReady(
+                        HostAbi.MC_26_1_2, sym26, cl, suite, zero, zero));
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        err.set(t);
+                        throw (VirtualMachineError) t;
+                    }
+                    err.set(t);
+                } finally {
+                    for (int i = 0; i < 4; i++) {
+                        bound[i].countDown();
+                    }
+                }
+            }
+        }, "vlr-attach-race");
+        worker.start();
+        try {
+            for (int s = 0; s < 4; s++) {
+                try {
+                    check(bound[s].await(5L, TimeUnit.SECONDS), "worker bound slot " + s);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("interrupted waiting for slot " + s, e);
+                }
+                if (installCustom[s]) {
+                    if (s == 0) {
+                        suite.setEntityAabbReader(customEr);
+                    } else if (s == 1) {
+                        suite.setBlockEntityPosReader(customBer);
+                    } else if (s == 2) {
+                        suite.setLightmapRenderStateKeyProvider(customLmp);
+                    } else {
+                        suite.setServerTickKeyReader(customStr);
+                    }
+                }
+                resume[s].countDown();
+            }
+        } finally {
+            for (int s = 0; s < 4; s++) {
+                resume[s].countDown();
+            }
+            VesselLiveReaders.beforeAttachSlotHookForTest = null;
+        }
+        try {
+            worker.join(5000L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("interrupted joining attach race worker", e);
+        }
+        check(!worker.isAlive(), "attach race worker exited");
+        check(err.get() == null, "attach race worker error: " + err.get());
+        return attached.get();
     }
 }

@@ -119,6 +119,7 @@ public final class VesselSuiteTest {
             testUnloadAfterMatchReleasePreservesReattachedBridgeQueue();
             testServerTickBridgeDirectFallbackAndIsolation();
             testDirectConfigToggleClearsServerAccelCachesAndVetoes();
+            testDirectDisablePublishesSettingsBeforeGeneration();
             testAllEngineSettersClearedWithoutClosingCallerBridges();
             testConstructorAndArgumentValidation();
         } finally {
@@ -7370,6 +7371,115 @@ public final class VesselSuiteTest {
             suite.resetForTest();
         }
     }
+    private static void testDirectDisablePublishesSettingsBeforeGeneration() throws Exception {
+        resetGlobals();
+        final VesselSuite suite = newTestSuite(1, "direct-disable-order");
+        ServerTickBridge boundBridge = null;
+        try {
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"), "enable server_accel");
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init suite for disable ordering test");
+            check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_BALANCED),
+                "apply balanced profile");
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"), "re-enable server_accel");
+            final VesselServerAccel accel = suite.serverAccel();
+            check(accel != null, "suite.serverAccel() active before disable");
+
+            boundBridge = bindSyntheticServerTickBridge(accel);
+            final PatchedFakeGoalSelector goal = new PatchedFakeGoalSelector();
+            suite.setServerTickBridge(boundBridge);
+            suite.setServerTickKeyReader(new ServerTickKeyReader() {
+                @Override
+                public boolean readGoalTick(Object selector, GoalTickKey out) {
+                    out.entityId = 7;
+                    out.goalOrSelectorId = 2;
+                    out.currentTick = 104L;
+                    return true;
+                }
+            });
+
+            check(accel.goalCooldownTable().setCooldown(7, 2, 100L, 5L), "arm initial goal cooldown");
+            check(VesselRuntime.onGoalSelectorTick(goal), "initial cooldown veto active");
+
+            final long genBefore = VesselConfigBridge.serverAccelDisableGeneration();
+            final CountDownLatch paused = new CountDownLatch(1);
+            final CountDownLatch resume = new CountDownLatch(1);
+            final AtomicBoolean writerApplied = new AtomicBoolean(false);
+            final AtomicReference<Throwable> writerErr = new AtomicReference<Throwable>();
+
+            VesselConfigBridge.beforeDisableGenIncrementHookForTest = new Runnable() {
+                @Override
+                public void run() {
+                    paused.countDown();
+                    try {
+                        if (!resume.await(5L, TimeUnit.SECONDS)) {
+                            writerErr.set(new AssertionError("timed out waiting to resume config disable"));
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        writerErr.set(e);
+                    }
+                }
+            };
+
+            Thread writer = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        writerApplied.set(
+                            VesselConfigBridge.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "false"));
+                    } catch (Throwable t) {
+                        if (t instanceof VirtualMachineError) {
+                            writerErr.set(t);
+                            throw (VirtualMachineError) t;
+                        }
+                        writerErr.set(t);
+                    } finally {
+                        paused.countDown();
+                    }
+                }
+            }, "vcb-disable-order");
+            writer.start();
+
+            try {
+                check(paused.await(5L, TimeUnit.SECONDS), "writer paused before disable generation increment");
+                check(!VesselConfigBridge.isServerAccelEnabled(),
+                    "disabled settings are published before serverAccelDisableGeneration increments");
+                checkEq(genBefore, VesselConfigBridge.serverAccelDisableGeneration(),
+                    "disable generation has not incremented yet while paused");
+                check(suite.serverAccel() == null,
+                    "concurrent serverAccel() returns null once disabled settings are published");
+                check(!VesselRuntime.onGoalSelectorTick(goal),
+                    "goal fallback fails open while disable is in progress");
+                // Arm a cooldown before the generation increments to verify re-enable cannot skip clearing it.
+                accel.goalCooldownTable().setCooldown(7, 2, 100L, 5L);
+            } finally {
+                resume.countDown();
+            }
+            writer.join(5000L);
+            check(!writer.isAlive(), "disable writer finished");
+            check(writerErr.get() == null, "no writer error during disable: " + writerErr.get());
+            check(writerApplied.get(), "direct disable applied");
+            checkEq(genBefore + 1L, VesselConfigBridge.serverAccelDisableGeneration(),
+                "disable generation incremented after disabled settings published");
+
+            // Directly re-enable without querying the suite in between: stale veto must be cleared.
+            check(VesselConfigBridge.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"),
+                "direct re-enable applied");
+            check(!VesselRuntime.onGoalSelectorTick(goal),
+                "stale goal veto does not survive direct disable/re-enable");
+            VesselServerAccel after = suite.serverAccel();
+            check(after == accel, "suite.serverAccel() resumes same instance after sync");
+            check(after.goalCooldownTable().shouldRunGoal(7, 2, 104L),
+                "goal cooldown cleared on sync after direct re-enable");
+        } finally {
+            VesselConfigBridge.beforeDisableGenIncrementHookForTest = null;
+            if (boundBridge != null) {
+                boundBridge.close();
+            }
+            suite.resetForTest();
+        }
+    }
+
     private static void testAllEngineSettersClearedWithoutClosingCallerBridges() {
         resetGlobals();
         final VesselSuite suite = newTestSuite(1, "setter-parity");
