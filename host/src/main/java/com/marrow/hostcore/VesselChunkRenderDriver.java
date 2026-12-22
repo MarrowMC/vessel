@@ -565,7 +565,7 @@ public final class VesselChunkRenderDriver {
 
     private final HostDiagRing diag;
     private TerrainGl gl;
-    private TerrainGl owningGl;
+    private volatile TerrainGl owningGl;
     private boolean enabled = true;
     private boolean caveCullingEnabled = true;
     private boolean backfaceCullingEnabled = true;
@@ -657,13 +657,47 @@ public final class VesselChunkRenderDriver {
         return gl;
     }
 
+    /**
+     * Returns the {@link TerrainGl} backend currently owning live GL handles allocated by this
+     * driver (including when {@link #gl()} is {@code null} after an explicit-backend upload or
+     * detach), or {@code null} when no live handles are held.
+     */
+    public TerrainGl owningGl() {
+        TerrainGl owner = this.owningGl;
+        return (owner != null && hasLiveGlHandles()) ? owner : null;
+    }
+
     /** Attaches or replaces the {@link TerrainGl} backend used by default overloads. */
     public void setGl(TerrainGl gl) {
-        this.gl = gl;
-        if (gl != null) {
+        if (gl != null && (this.owningGl == null || !hasLiveGlHandles())) {
             this.owningGl = gl;
         }
+        this.gl = gl;
         this.shaderCompileFailed = false;
+    }
+
+    private boolean hasLiveGlHandles() {
+        if (sharedEboId > 0 || indirectBufferId > 0 || builtInProgramId > 0) {
+            return true;
+        }
+        int count = dimensionCount;
+        DimensionState[] arr = dimensions;
+        int limit = Math.min(count, arr.length);
+        for (int i = 0; i < limit; i++) {
+            DimensionState state = arr[i];
+            if (state == null) {
+                continue;
+            }
+            GpuRegion[] regs = state.activeRegions;
+            int rLimit = Math.min(state.activeRegionCount, regs.length);
+            for (int r = 0; r < rLimit; r++) {
+                GpuRegion reg = regs[r];
+                if (reg != null && (reg.vboId > 0 || reg.vaoId > 0)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /** Returns whether 36-bit CaveGraph BFS occlusion culling is enabled. */
@@ -1138,6 +1172,12 @@ public final class VesselChunkRenderDriver {
         if (targetGl == null) {
             return false;
         }
+        TerrainGl liveOwner = owningGl();
+        if (liveOwner != null && targetGl != liveOwner) {
+            throw new IllegalStateException(
+                    "Cannot upload on a different TerrainGl while live GL handles are owned by"
+                            + " another backend; destroy the driver on its owning backend first");
+        }
         if (totalVertices > MAX_REGION_VERTICES) {
             logWarn(diag, "VESSEL_SECTION_TOO_LARGE",
                     "Section (" + sx + "," + sy + "," + sz + ") has " + totalVertices
@@ -1199,6 +1239,7 @@ public final class VesselChunkRenderDriver {
         int savedVao = targetGl.getInteger(GL_VERTEX_ARRAY_BINDING);
         int savedArrayBuf = targetGl.getInteger(GL_ARRAY_BUFFER_BINDING);
         int savedElemBuf = savedVao != 0 ? targetGl.getInteger(GL_ELEMENT_ARRAY_BUFFER_BINDING) : 0;
+        int savedSharedEbo = sharedEboId;
         int savedPos = packedVertices20B.position();
         int savedLimit = packedVertices20B.limit();
         boolean createdRegion = false;
@@ -1329,8 +1370,14 @@ public final class VesselChunkRenderDriver {
         } finally {
             packedVertices20B.limit(savedLimit);
             packedVertices20B.position(savedPos);
+            int elemToRestore = (savedVao != 0
+                    && savedSharedEbo > 0
+                    && savedElemBuf == savedSharedEbo
+                    && sharedEboId != savedSharedEbo)
+                    ? sharedEboId
+                    : savedElemBuf;
             restoreFailure = restoreBufferAndVaoState(
-                    targetGl, savedVao, savedArrayBuf, savedElemBuf, primaryFailure, restoreFailure);
+                    targetGl, savedVao, savedArrayBuf, elemToRestore, primaryFailure, restoreFailure);
         }
         if (primaryFailure == null && restoreFailure != null) {
             throw rethrowUnchecked(restoreFailure);
@@ -1612,6 +1659,14 @@ public final class VesselChunkRenderDriver {
      * shader program owned by this driver across all dimensions, leaving zero leaked handles.
      */
     public void destroy(TerrainGl targetGl) {
+        if (targetGl != null) {
+            TerrainGl liveOwner = owningGl();
+            if (liveOwner != null && targetGl != liveOwner) {
+                throw new IllegalStateException(
+                        "Cannot destroy live GL handles on a different TerrainGl backend than"
+                                + " their recorded owner");
+            }
+        }
         TerrainGl effectiveGl = resolveCleanupGl(targetGl, null);
         Throwable failure = null;
         while (dimensionCount > 0) {
@@ -1661,9 +1716,7 @@ public final class VesselChunkRenderDriver {
             builtInProgramId = 0;
             activeGlslVersion = 0;
         }
-        if (this.gl == null) {
-            this.owningGl = null;
-        }
+        this.owningGl = this.gl;
         Arrays.fill(programCache, null);
         programCacheCursor = 0;
         shaderCompileFailed = false;
@@ -3049,13 +3102,17 @@ public final class VesselChunkRenderDriver {
     }
 
     private TerrainGl resolveCleanupGl(TerrainGl targetGl, GpuRegion region) {
-        if (targetGl != null) {
-            return targetGl;
-        }
         if (region != null && region.owningGl != null) {
             return region.owningGl;
         }
-        return this.gl != null ? this.gl : this.owningGl;
+        TerrainGl owner = this.owningGl;
+        if (owner != null) {
+            return owner;
+        }
+        if (targetGl != null) {
+            return targetGl;
+        }
+        return this.gl;
     }
 
     private static long packColumnKey(int cx, int cz) {
@@ -3200,8 +3257,12 @@ public final class VesselChunkRenderDriver {
     }
 
     private int findDimensionIndex(int dim) {
-        for (int i = 0; i < dimensionCount; i++) {
-            if (dimensions[i].dim == dim) {
+        int count = dimensionCount;
+        DimensionState[] arr = dimensions;
+        int limit = Math.min(count, arr.length);
+        for (int i = 0; i < limit; i++) {
+            DimensionState state = arr[i];
+            if (state != null && state.dim == dim) {
                 return i;
             }
         }
@@ -3209,8 +3270,16 @@ public final class VesselChunkRenderDriver {
     }
 
     private DimensionState findDimension(int dim) {
-        int idx = findDimensionIndex(dim);
-        return idx >= 0 ? dimensions[idx] : null;
+        int count = dimensionCount;
+        DimensionState[] arr = dimensions;
+        int limit = Math.min(count, arr.length);
+        for (int i = 0; i < limit; i++) {
+            DimensionState state = arr[i];
+            if (state != null && state.dim == dim) {
+                return state;
+            }
+        }
+        return null;
     }
 
     private DimensionState getOrCreateDimension(int dim) {
@@ -5408,8 +5477,8 @@ public final class VesselChunkRenderDriver {
         private int ringCount;
         private long nextSeq;
         private int maxEntries;
-        private boolean hasEvictedFloor;
-        private long evictedWatermarkFloor = Long.MIN_VALUE;
+        private volatile boolean hasEvictedFloor;
+        private volatile long evictedWatermarkFloor = Long.MIN_VALUE;
 
         BoundedLongWatermarkMap(int maxEntries) {
             this.maxEntries = Math.max(0, maxEntries);
@@ -5441,8 +5510,8 @@ public final class VesselChunkRenderDriver {
 
         private void recordEvicted(long watermark) {
             if (!hasEvictedFloor || watermark > evictedWatermarkFloor) {
-                hasEvictedFloor = true;
                 evictedWatermarkFloor = watermark;
+                hasEvictedFloor = true;
             }
         }
 
