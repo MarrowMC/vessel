@@ -306,6 +306,11 @@ pub fn C2meV2Holder.on_shutdown(h: C2meV2Holder) -> u32 needs { marrow.Core } {
 
 /// Runs the stateful `.ServerTick` hook against `h` using `marrow.Core`.
 pub fn C2meV2Holder.on_server_tick(h: C2meV2Holder) -> u32 needs { marrow.Core } {
+    if !cmk_is_master_enabled() {
+        return std.sync.Shared.with_mutex(h.inner) { mut st =>
+            st.scheduler.pending_count()
+        }
+    }
     let tick: u64 = marrow.Core.tick()
     let focus: Option<(i32, i32, i32)> = cmk_resolve_focus()
     std.sync.Shared.with_mutex(h.inner) { mut st =>
@@ -318,6 +323,9 @@ pub fn C2meV2Holder.on_server_tick(h: C2meV2Holder) -> u32 needs { marrow.Core }
 
 /// Runs the stateful `.ChunkGen` hook against `h` using `marrow.Core` and `marrow.DataV2`.
 pub fn C2meV2Holder.on_chunk_gen(h: C2meV2Holder) -> bool needs { marrow.Core, marrow.DataV2 } {
+    if !cmk_is_master_enabled() {
+        return false
+    }
     let tick: u64 = marrow.Core.tick()
     let seed: u64 = marrow.Core.rng_seed()
     let recipes: u32 = marrow.DataV2.recipe_count()

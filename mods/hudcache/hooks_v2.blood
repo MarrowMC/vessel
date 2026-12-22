@@ -272,6 +272,9 @@ pub fn HudCacheV2Holder.on_shutdown(h: HudCacheV2Holder) -> bool needs { marrow.
 
 /// Runs the stateful `.Resize` hook against `h` using `marrow.Core` and `marrow.UiV2`.
 pub fn HudCacheV2Holder.on_resize(h: HudCacheV2Holder) -> u64 needs { marrow.Core, marrow.UiV2 } {
+    if !hck_is_master_enabled() {
+        return 0u64
+    }
     let now_ns: u64 = marrow.Core.wall_time_ns()
     let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
     let w: u32 = clamp_viewport_dim(vw)
@@ -283,6 +286,9 @@ pub fn HudCacheV2Holder.on_resize(h: HudCacheV2Holder) -> u64 needs { marrow.Cor
 
 /// Runs the stateful `.Hud2d` hook against `h` using `marrow.Core` and `marrow.UiV2`.
 pub fn HudCacheV2Holder.on_hud_2d(h: HudCacheV2Holder) -> u8 needs { marrow.Core, marrow.UiV2 } {
+    if !hck_is_master_enabled() {
+        return HUD_ACTION_BYPASS
+    }
     if hck_is_hud_hidden() {
         return std.sync.Shared.with_mutex(h.inner) { mut st =>
             hck_record_hidden_bypass(mut st)

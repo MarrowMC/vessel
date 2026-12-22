@@ -27,6 +27,12 @@ priv const V2_DEFAULT_CAM_SY: i32 = 4i32
 priv const V2_MAX_COORD: f64 = 1_000_000_000.0f64
 priv const V2_I32_MIN_I64: i64 = -2147483648i64
 priv const V2_I32_MAX_I64: i64 = 2147483647i64
+priv const V2_ACTIVE_WINDOW_RADIUS: u64 = 16u64
+priv const V2_DIGEST_TABLE_LEN: u64 = 256u64
+priv const V2_DIGEST_MASK: u32 = 255u32
+priv const V2_DIGEST_CAP: u32 = 128u32
+priv const V2_OUTSIDE_COL_CAP: u64 = 128u64
+priv const V2_RING_DIGEST_CAP: u64 = 27u64
 
 @budget(max_heap_allocs: 0)
 priv fn prk_clamp_block(v: f64) -> i32 {
@@ -174,6 +180,416 @@ priv fn prk_remove_origin_section(
     prk_remove_origin_slot_only(mut tbl, sx, sy, sz)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn prk_i32_add_checked(base: i32, delta: i32) -> Option<i32> {
+    let v: i64 = base.to_i64() + delta.to_i64()
+    if v >= V2_I32_MIN_I64 && v <= V2_I32_MAX_I64 {
+        .Some(v.to_i32())
+    } else {
+        .None
+    }
+}
+
+priv fn prk_evict_section(mut st: PerfTerrainV2State, sx: i32, sy: i32, sz: i32) -> bool {
+    let forgot: bool = st.queue.forget_section(sx, sy, sz)
+    let removed: bool = prk_remove_origin_section(mut st.grid, mut st.origin_table, sx, sy, sz)
+    forgot || removed
+}
+
+priv fn prk_evict_column(mut st: PerfTerrainV2State, cx: i32, cz: i32) -> u32 {
+    if st.queue.gen_len == 0u32 && st.origin_table.active_count == 0u32 {
+        return 0u32
+    }
+    let evicted: u32 = 0u32
+    if st.queue.cap > 0u32 && st.queue.gen_len > 0u32 {
+        let n: u64 = st.queue.gen_occ.len()
+        let i: u64 = 0u64
+        while i < n && st.queue.gen_len > 0u32 {
+            if st.queue.gen_occ[i] != 0u8 && st.queue.gen_sx[i] == cx && st.queue.gen_sz[i] == cz {
+                let gy: i32 = st.queue.gen_sy[i]
+                if prk_evict_section(mut st, cx, gy, cz) {
+                    evicted += 1u32
+                }
+            } else {
+                i += 1u64
+            }
+        }
+    }
+    if st.origin_table.active_count > 0u32 {
+        let olen: u64 = st.origin_table.entries.len()
+        let slot: u64 = 0u64
+        while slot < REGION_ORIGIN_SLOTS && slot < olen && st.origin_table.active_count > 0u32 {
+            let e: chunk.RegionSectionEntry = st.origin_table.entries[slot]
+            if e.occupied && e.sx == cx && e.sz == cz {
+                st.grid.clear_section(e.sx, e.sy, e.sz)
+                if chunk.region_origin_table_remove(mut st.origin_table, slot.to_u16()) {
+                    evicted += 1u32
+                }
+            }
+            slot += 1u64
+        }
+    }
+    evicted
+}
+
+priv fn prk_prune_outside_window(
+    mut st: PerfTerrainV2State,
+    cam_sx: i32,
+    cam_sy: i32,
+    cam_sz: i32,
+) -> u32 {
+    if st.queue.gen_len == 0u32 && st.origin_table.active_count == 0u32 {
+        return 0u32
+    }
+    let evicted: u32 = 0u32
+    if st.queue.cap > 0u32 && st.queue.gen_len > 0u32 {
+        let n: u64 = st.queue.gen_occ.len()
+        let i: u64 = 0u64
+        while i < n && st.queue.gen_len > 0u32 {
+            if st.queue.gen_occ[i] != 0u8 {
+                let gx: i32 = st.queue.gen_sx[i]
+                let gy: i32 = st.queue.gen_sy[i]
+                let gz: i32 = st.queue.gen_sz[i]
+                if section_chebyshev(gx, gy, gz, cam_sx, cam_sy, cam_sz) > V2_ACTIVE_WINDOW_RADIUS {
+                    if prk_evict_section(mut st, gx, gy, gz) {
+                        evicted += 1u32
+                    }
+                } else {
+                    i += 1u64
+                }
+            } else {
+                i += 1u64
+            }
+        }
+    }
+    if st.origin_table.active_count > 0u32 {
+        let olen: u64 = st.origin_table.entries.len()
+        let slot: u64 = 0u64
+        while slot < REGION_ORIGIN_SLOTS && slot < olen && st.origin_table.active_count > 0u32 {
+            let e: chunk.RegionSectionEntry = st.origin_table.entries[slot]
+            if e.occupied && section_chebyshev(e.sx, e.sy, e.sz, cam_sx, cam_sy, cam_sz) > V2_ACTIVE_WINDOW_RADIUS {
+                st.grid.clear_section(e.sx, e.sy, e.sz)
+                if chunk.region_origin_table_remove(mut st.origin_table, slot.to_u16()) {
+                    evicted += 1u32
+                }
+            }
+            slot += 1u64
+        }
+    }
+    evicted
+}
+
+priv fn prk_ensure_gen_slot(
+    mut st: PerfTerrainV2State,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    cam_sx: i32,
+    cam_sy: i32,
+    cam_sz: i32,
+) {
+    if st.queue.gen_cap == 0u32
+        || st.queue.gen_len < st.queue.gen_cap
+        || st.queue.current_generation(sx, sy, sz) != BUILD_GEN_NONE
+    {
+        return
+    }
+    let found: bool = false
+    let best_pending: bool = true
+    let best_dist: u64 = 0u64
+    let best_gen: u64 = std.u64.MAX
+    let vx: i32 = 0i32
+    let vy: i32 = 0i32
+    let vz: i32 = 0i32
+    let n: u64 = st.queue.gen_occ.len()
+    let i: u64 = 0u64
+    while i < n {
+        if st.queue.gen_occ[i] != 0u8 {
+            let gx: i32 = st.queue.gen_sx[i]
+            let gy: i32 = st.queue.gen_sy[i]
+            let gz: i32 = st.queue.gen_sz[i]
+            let gval: u64 = st.queue.gen_val[i]
+            let pend: bool = st.queue.contains(gx, gy, gz)
+            let d2: u64 = section_dist_sq(gx, gy, gz, cam_sx, cam_sy, cam_sz)
+            let better: bool = if !found {
+                true
+            } else if !pend && best_pending {
+                true
+            } else if pend && !best_pending {
+                false
+            } else if d2 > best_dist {
+                true
+            } else {
+                d2 == best_dist && gval < best_gen
+            }
+            if better {
+                found = true
+                best_pending = pend
+                best_dist = d2
+                best_gen = gval
+                vx = gx
+                vy = gy
+                vz = gz
+            }
+        }
+        i += 1u64
+    }
+    if found {
+        let _ = prk_evict_section(mut st, vx, vy, vz)
+    }
+}
+
+priv fn prk_forget_drained_generations(mut st: PerfTerrainV2State) {
+    if st.queue.cap > 0u32 && st.queue.gen_len > 0u32 {
+        let n: u64 = st.queue.gen_occ.len()
+        let i: u64 = 0u64
+        while i < n && st.queue.gen_len > 0u32 {
+            if st.queue.gen_occ[i] != 0u8 {
+                let gx: i32 = st.queue.gen_sx[i]
+                let gy: i32 = st.queue.gen_sy[i]
+                let gz: i32 = st.queue.gen_sz[i]
+                if !st.queue.contains(gx, gy, gz) {
+                    let _ = prk_evict_section(mut st, gx, gy, gz)
+                } else {
+                    i += 1u64
+                }
+            } else {
+                i += 1u64
+            }
+        }
+    }
+    if st.origin_table.active_count > 0u32 {
+        let olen: u64 = st.origin_table.entries.len()
+        let slot: u64 = 0u64
+        while slot < REGION_ORIGIN_SLOTS && slot < olen && st.origin_table.active_count > 0u32 {
+            let e: chunk.RegionSectionEntry = st.origin_table.entries[slot]
+            if e.occupied && !st.queue.contains(e.sx, e.sy, e.sz) {
+                st.grid.clear_section(e.sx, e.sy, e.sz)
+                let _ = chunk.region_origin_table_remove(mut st.origin_table, slot.to_u16())
+            }
+            slot += 1u64
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn prk_col_seen(xs: [i32; 128], zs: [i32; 128], n: u64, cx: i32, cz: i32) -> bool {
+    let i: u64 = 0u64
+    while i < n {
+        if xs[i] == cx && zs[i] == cz {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn prk_collect_outside_ring_cols(
+    st: PerfTerrainV2State,
+    dim: i32,
+    cam_sx: i32,
+    cam_sz: i32,
+    mut out_cx: [i32; 128],
+    mut out_cz: [i32; 128],
+) -> u64 {
+    if !st.has_camera || dim != st.last_dim {
+        return 0u64
+    }
+    if st.queue.gen_len == 0u32 && st.origin_table.active_count == 0u32 {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    if st.queue.gen_len > 0u32 {
+        let n: u64 = st.queue.gen_occ.len()
+        let i: u64 = 0u64
+        while i < n && count < V2_OUTSIDE_COL_CAP {
+            if st.queue.gen_occ[i] != 0u8 {
+                let gx: i32 = st.queue.gen_sx[i]
+                let gz: i32 = st.queue.gen_sz[i]
+                if (abs_diff_i32(gx, cam_sx) > 1u64 || abs_diff_i32(gz, cam_sz) > 1u64)
+                    && !prk_col_seen(out_cx, out_cz, count, gx, gz)
+                {
+                    out_cx[count] = gx
+                    out_cz[count] = gz
+                    count += 1u64
+                }
+            }
+            i += 1u64
+        }
+    }
+    if st.origin_table.active_count > 0u32 && count < V2_OUTSIDE_COL_CAP {
+        let olen: u64 = st.origin_table.entries.len()
+        let slot: u64 = 0u64
+        while slot < REGION_ORIGIN_SLOTS && slot < olen && count < V2_OUTSIDE_COL_CAP {
+            let e: chunk.RegionSectionEntry = st.origin_table.entries[slot]
+            if e.occupied
+                && (abs_diff_i32(e.sx, cam_sx) > 1u64 || abs_diff_i32(e.sz, cam_sz) > 1u64)
+                && !prk_col_seen(out_cx, out_cz, count, e.sx, e.sz)
+            {
+                out_cx[count] = e.sx
+                out_cz[count] = e.sz
+                count += 1u64
+            }
+            slot += 1u64
+        }
+    }
+    count
+}
+
+priv fn prk_prune_unloaded_outside_ring(
+    mut st: PerfTerrainV2State,
+    dim: i32,
+    cam_sx: i32,
+    cam_sz: i32,
+) -> u32 needs { marrow.WorldRead } {
+    if !st.has_camera || dim != st.last_dim {
+        return 0u32
+    }
+    if st.queue.gen_len == 0u32 && st.origin_table.active_count == 0u32 {
+        return 0u32
+    }
+    let evicted: u32 = 0u32
+    let seen_cx: [i32; 128] = [0i32; 128]
+    let seen_cz: [i32; 128] = [0i32; 128]
+    let seen_n: u64 = 0u64
+    if st.queue.cap > 0u32 && st.queue.gen_len > 0u32 {
+        let n: u64 = st.queue.gen_occ.len()
+        let i: u64 = 0u64
+        while i < n && st.queue.gen_len > 0u32 {
+            if st.queue.gen_occ[i] != 0u8 {
+                let gx: i32 = st.queue.gen_sx[i]
+                let gz: i32 = st.queue.gen_sz[i]
+                if (abs_diff_i32(gx, cam_sx) > 1u64 || abs_diff_i32(gz, cam_sz) > 1u64)
+                    && !prk_col_seen(seen_cx, seen_cz, seen_n, gx, gz)
+                {
+                    if !marrow.WorldRead.is_loaded(dim, gx, gz) {
+                        evicted += prk_evict_column(mut st, gx, gz)
+                    } else {
+                        if seen_n < V2_OUTSIDE_COL_CAP {
+                            seen_cx[seen_n] = gx
+                            seen_cz[seen_n] = gz
+                            seen_n += 1u64
+                        }
+                        i += 1u64
+                    }
+                } else {
+                    i += 1u64
+                }
+            } else {
+                i += 1u64
+            }
+        }
+    }
+    if st.origin_table.active_count > 0u32 {
+        let olen: u64 = st.origin_table.entries.len()
+        let slot: u64 = 0u64
+        while slot < REGION_ORIGIN_SLOTS && slot < olen && st.origin_table.active_count > 0u32 {
+            let e: chunk.RegionSectionEntry = st.origin_table.entries[slot]
+            if e.occupied
+                && (abs_diff_i32(e.sx, cam_sx) > 1u64 || abs_diff_i32(e.sz, cam_sz) > 1u64)
+                && !prk_col_seen(seen_cx, seen_cz, seen_n, e.sx, e.sz)
+            {
+                if !marrow.WorldRead.is_loaded(dim, e.sx, e.sz) {
+                    evicted += prk_evict_column(mut st, e.sx, e.sz)
+                } else if seen_n < V2_OUTSIDE_COL_CAP {
+                    seen_cx[seen_n] = e.sx
+                    seen_cz[seen_n] = e.sz
+                    seen_n += 1u64
+                }
+            }
+            slot += 1u64
+        }
+    }
+    evicted
+}
+
+priv fn prk_block_neighbor_bounds(x: i32, y: i32, z: i32) -> (i32, i32, i32, i32, i32, i32, i32, i32, i32) {
+    let sx: i32 = floor_div_pow2(x, 4u32)
+    let sy: i32 = floor_div_pow2(y, 4u32)
+    let sz: i32 = floor_div_pow2(z, 4u32)
+    let lx: u32 = floor_mod_pow2(x, 15u32)
+    let ly: u32 = floor_mod_pow2(y, 15u32)
+    let lz: u32 = floor_mod_pow2(z, 15u32)
+    let dx0: i32 = if lx == 0u32 { -1i32 } else { 0i32 }
+    let dx1: i32 = if lx == 15u32 { 1i32 } else { 0i32 }
+    let dy0: i32 = if ly == 0u32 { -1i32 } else { 0i32 }
+    let dy1: i32 = if ly == 15u32 { 1i32 } else { 0i32 }
+    let dz0: i32 = if lz == 0u32 { -1i32 } else { 0i32 }
+    let dz1: i32 = if lz == 15u32 { 1i32 } else { 0i32 }
+    (sx, sy, sz, dx0, dx1, dy0, dy1, dz0, dz1)
+}
+
+priv fn prk_apply_block_change_masked(
+    mut st: PerfTerrainV2State,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    loaded_mask: u8,
+) -> u32 {
+    if !st.has_camera || dim != st.last_dim {
+        return 0u32
+    }
+    let (sx, sy, sz, dx0, dx1, dy0, dy1, dz0, dz1): (i32, i32, i32, i32, i32, i32, i32, i32, i32) = prk_block_neighbor_bounds(x, y, z)
+    let queued: u32 = 0u32
+    let bit: u8 = 0u8
+    let dy: i32 = dy0
+    while dy <= dy1 {
+        let dz: i32 = dz0
+        while dz <= dz1 {
+            let dx: i32 = dx0
+            while dx <= dx1 {
+                let is_loaded: bool = (loaded_mask & (1u8 << bit)) != 0u8
+                bit += 1u8
+                if is_loaded
+                    && prk_i32_add_checked(sx, dx) is .Some(nsx)
+                    && prk_i32_add_checked(sy, dy) is .Some(nsy)
+                    && prk_i32_add_checked(sz, dz) is .Some(nsz)
+                {
+                    let is_primary: bool = dx == 0i32 && dy == 0i32 && dz == 0i32
+                    if is_primary || st.queue.current_generation(nsx, nsy, nsz) != BUILD_GEN_NONE {
+                        prk_ensure_gen_slot(mut st, nsx, nsy, nsz, st.last_cam_sx, st.last_cam_sy, st.last_cam_sz)
+                        let flags: u8 = if is_primary { DIRTY_FLAG_PLAYER_EDIT } else { DIRTY_FLAG_NEIGHBOR_BORDER }
+                        if st.queue.enqueue(nsx, nsy, nsz, flags, st.last_cam_sx, st.last_cam_sy, st.last_cam_sz).is_some() {
+                            queued += 1u32
+                        }
+                    }
+                }
+                dx += 1i32
+            }
+            dz += 1i32
+        }
+        dy += 1i32
+    }
+    queued
+}
+
+priv fn prk_probe_block_neighbor_loaded(dim: i32, x: i32, y: i32, z: i32) -> u8 needs { marrow.WorldRead } {
+    let (sx, _sy, sz, dx0, dx1, dy0, dy1, dz0, dz1): (i32, i32, i32, i32, i32, i32, i32, i32, i32) = prk_block_neighbor_bounds(x, y, z)
+    let mask: u8 = 0u8
+    let bit: u8 = 0u8
+    let dy: i32 = dy0
+    while dy <= dy1 {
+        let dz: i32 = dz0
+        while dz <= dz1 {
+            let dx: i32 = dx0
+            while dx <= dx1 {
+                if prk_i32_add_checked(sx, dx) is .Some(nsx)
+                    && prk_i32_add_checked(sz, dz) is .Some(nsz)
+                    && marrow.WorldRead.is_loaded(dim, nsx, nsz)
+                {
+                    mask = mask | (1u8 << bit)
+                }
+                bit += 1u8
+                dx += 1i32
+            }
+            dz += 1i32
+        }
+        dy += 1i32
+    }
+    mask
+}
+
 /// Cancels all queued terrain rebuilds and clears tracked section generations on world unload.
 @budget(max_heap_allocs: 0)
 pub fn PerfTerrainV2State.apply_world_unload(mut st: PerfTerrainV2State) {
@@ -181,9 +597,36 @@ pub fn PerfTerrainV2State.apply_world_unload(mut st: PerfTerrainV2State) {
     st.grid.clear()
     prk_clear_origin_table(mut st.origin_table)
     st.loaded_chunks_seen = 0u32
+    st.last_face_mask = 0u8
+    st.last_origin_block = 0u32
     st.last_frustum_visible = 0u32
     st.last_frustum_culled = 0u32
     st.has_camera = false
+}
+
+/// Evicts every tracked generation, visibility-grid entry, and origin-table slot in
+/// chunk column `(cx, cz)` across all Y levels when `dim` matches the active dimension.
+/// Returns the number of evicted section records.
+@budget(max_heap_allocs: 0)
+pub fn PerfTerrainV2State.apply_chunk_unload(mut st: PerfTerrainV2State, dim: i32, cx: i32, cz: i32) -> u32 {
+    if !st.has_camera || dim != st.last_dim {
+        return 0u32
+    }
+    prk_evict_column(mut st, cx, cz)
+}
+
+/// Re-enqueues a new generation for the section containing block `(x, y, z)` in `dim`
+/// together with any tracked sections whose 1-voxel padded halo includes `(x, y, z)`.
+/// Returns the number of sections enqueued.
+@budget(max_heap_allocs: 0)
+pub fn PerfTerrainV2State.apply_block_change(
+    mut st: PerfTerrainV2State,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> u32 {
+    prk_apply_block_change_masked(mut st, dim, x, y, z, 0xFFu8)
 }
 
 /// Enqueues the origin section when loaded and drains up to 12 tasks at the default camera.
@@ -219,6 +662,9 @@ priv fn prk_apply_frame_begin_at(
     let prev_z: f64 = st.last_cam_z
     let prev_yaw: f32 = st.last_yaw
     let prev_pitch: f32 = st.last_pitch
+    let prev_cam_sx: i32 = st.last_cam_sx
+    let prev_cam_sy: i32 = st.last_cam_sy
+    let prev_cam_sz: i32 = st.last_cam_sz
     let prev_frames: u64 = st.frames_seen
     st.last_tick = tick
     if prev_has_cam && dim != prev_dim {
@@ -248,6 +694,9 @@ priv fn prk_apply_frame_begin_at(
     st.last_cam_sx = cam_sx
     st.last_cam_sy = cam_sy
     st.last_cam_sz = cam_sz
+    if !prev_has_cam || dim != prev_dim || cam_sx != prev_cam_sx || cam_sy != prev_cam_sy || cam_sz != prev_cam_sz {
+        let _ = prk_prune_outside_window(mut st, cam_sx, cam_sy, cam_sz)
+    }
     if !same_pose {
         st.last_face_mask = section_visible_face_mask(cam_sx, cam_sy, cam_sz, cam_x, cam_y, cam_z)
         let fr: math.Frustum = frustum_from_camera_pose(syaw, spitch, 70.0f32, 16.0f32 / 9.0f32, 0.05f32, 512.0f32)
@@ -275,6 +724,7 @@ priv fn prk_apply_frame_begin_at(
     }
 
     if center_loaded && st.queue.current_generation(cam_sx, cam_sy, cam_sz) == BUILD_GEN_NONE {
+        prk_ensure_gen_slot(mut st, cam_sx, cam_sy, cam_sz, cam_sx, cam_sy, cam_sz)
         let _ = st.queue.enqueue(
             cam_sx,
             cam_sy,
@@ -346,8 +796,13 @@ pub fn PerfTerrainV2State.apply_client_tick_at(
     ring_loaded_mask: u32,
     center_block: u32,
 ) -> u32 {
+    let prev_has_cam: bool = st.has_camera
+    let prev_dim: i32 = st.last_dim
+    let prev_sx: i32 = st.last_cam_sx
+    let prev_sy: i32 = st.last_cam_sy
+    let prev_sz: i32 = st.last_cam_sz
     st.last_tick = tick
-    if st.has_camera && dim != st.last_dim {
+    if prev_has_cam && dim != prev_dim {
         st.queue.cancel_all()
         st.grid.clear()
         prk_clear_origin_table(mut st.origin_table)
@@ -358,6 +813,9 @@ pub fn PerfTerrainV2State.apply_client_tick_at(
     st.last_cam_sy = cam_sy
     st.last_cam_sz = cam_sz
     st.last_origin_block = center_block
+    if !prev_has_cam || dim != prev_dim || cam_sx != prev_sx || cam_sy != prev_sy || cam_sz != prev_sz {
+        let _ = prk_prune_outside_window(mut st, cam_sx, cam_sy, cam_sz)
+    }
     let loaded: u32 = 0u32
     let idx: u32 = 0u32
     let dz: i32 = -1i32
@@ -373,6 +831,7 @@ pub fn PerfTerrainV2State.apply_client_tick_at(
             } else if (ring_loaded_mask & (1u32 << idx)) != 0u32 {
                 loaded += 1u32
                 if st.queue.current_generation(sx, cam_sy, sz) == BUILD_GEN_NONE {
+                    prk_ensure_gen_slot(mut st, sx, cam_sy, sz, cam_sx, cam_sy, cam_sz)
                     let _ = st.queue.enqueue(
                         sx,
                         cam_sy,
@@ -383,9 +842,8 @@ pub fn PerfTerrainV2State.apply_client_tick_at(
                         cam_sz,
                     )
                 }
-            } else if st.queue.current_generation(sx, cam_sy, sz) != BUILD_GEN_NONE {
-                let _ = st.queue.forget_section(sx, cam_sy, sz)
-                let _ = prk_remove_origin_section(mut st.grid, mut st.origin_table, sx, cam_sy, sz)
+            } else {
+                let _ = prk_evict_column(mut st, sx, sz)
             }
             idx += 1u32
             dx += 1i32
@@ -537,19 +995,131 @@ pub fn PerfTerrainV2Holder.on_client_tick(h: PerfTerrainV2Holder) -> u32 needs {
     let cam_sz: i32 = world_to_section_f64(cz)
     let mask: u32 = probe_ring_mask(dim, cam_sx, cam_sz)
     let blk: u32 = marrow.WorldRead.get_block(dim, prk_clamp_block(cx), prk_clamp_block(cy), prk_clamp_block(cz))
+    let cand_cx: [i32; 128] = [0i32; 128]
+    let cand_cz: [i32; 128] = [0i32; 128]
+    let cand_n: u64 = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        prk_collect_outside_ring_cols(st, dim, cam_sx, cam_sz, mut cand_cx, mut cand_cz)
+    }
+    let drop_lo: u64 = 0u64
+    let drop_hi: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < cand_n {
+        if !marrow.WorldRead.is_loaded(dim, cand_cx[ci], cand_cz[ci]) {
+            if ci < 64u64 {
+                drop_lo = drop_lo | (1u64 << ci)
+            } else {
+                drop_hi = drop_hi | (1u64 << (ci - 64u64))
+            }
+        }
+        ci += 1u64
+    }
     std.sync.Shared.with_mutex(h.inner) { mut st =>
+        if (drop_lo != 0u64 || drop_hi != 0u64) && st.has_camera && dim == st.last_dim {
+            let ui: u64 = 0u64
+            while ui < cand_n {
+                let do_drop: bool = if ui < 64u64 {
+                    (drop_lo & (1u64 << ui)) != 0u64
+                } else {
+                    (drop_hi & (1u64 << (ui - 64u64))) != 0u64
+                }
+                if do_drop {
+                    let _ = prk_evict_column(mut st, cand_cx[ui], cand_cz[ui])
+                }
+                ui += 1u64
+            }
+        }
         st.apply_client_tick_at(tick, dim, cam_sx, cam_sy, cam_sz, mask, blk)
+    }
+}
+
+/// Runs the stateful `.ChunkUnload` hook against `h`, evicting all tracked Y sections in the unloaded column.
+pub fn PerfTerrainV2Holder.on_chunk_unload(h: PerfTerrainV2Holder) -> u32 needs { marrow.Core } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.hook_id == 0u16 {
+        return 0u32
+    }
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_chunk_unload(ev.dim, ev.cx, ev.cz)
+    }
+}
+
+priv fn prk_holder_block_change(h: PerfTerrainV2Holder) -> u32 needs { marrow.Core, marrow.WorldRead } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.hook_id == 0u16 {
+        return 0u32
+    }
+    let loaded_mask: u8 = prk_probe_block_neighbor_loaded(ev.dim, ev.x, ev.y, ev.z)
+    if loaded_mask == 0u8 {
+        return 0u32
+    }
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        prk_apply_block_change_masked(mut st, ev.dim, ev.x, ev.y, ev.z, loaded_mask)
+    }
+}
+
+/// Runs the stateful `.BlockPlace` hook against `h`, re-enqueueing the edited section and tracked halo neighbors.
+pub fn PerfTerrainV2Holder.on_block_place(h: PerfTerrainV2Holder) -> u32 needs { marrow.Core, marrow.WorldRead } {
+    prk_holder_block_change(h)
+}
+
+/// Runs the stateful `.BlockBreak` hook against `h`, re-enqueueing the edited section and tracked halo neighbors.
+pub fn PerfTerrainV2Holder.on_block_break(h: PerfTerrainV2Holder) -> u32 needs { marrow.Core, marrow.WorldRead } {
+    prk_holder_block_change(h)
+}
+
+/// Runs the stateful `.WorldLoad` hook against `h`, resetting all tracked terrain state.
+pub fn PerfTerrainV2Holder.on_world_load(h: PerfTerrainV2Holder) -> bool {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_world_unload()
+        true
     }
 }
 
 /// Distinct 64-bit type-integrity tag (`VSPTER01`) guarding `PerfTerrainLiveBox` in `std.hot`.
 pub const PERF_TERRAIN_LIVE_BOX_TAG: u64 = 0x5653_5054_4552_3031u64
 
+@derive(Copy, Eq)
+priv struct PrkSectionDigest {
+    pub body: u64
+    pub halo: u64
+    pub sx: i32
+    pub sy: i32
+    pub sz: i32
+    pub face_neg_x: u32
+    pub face_pos_x: u32
+    pub face_neg_y: u32
+    pub face_pos_y: u32
+    pub face_neg_z: u32
+    pub face_pos_z: u32
+    pub non_air: u16
+    pub occ: u8
+}
+
+priv fn prk_empty_digest() -> PrkSectionDigest {
+    PrkSectionDigest {
+        body: 0u64,
+        halo: 0u64,
+        sx: 0i32,
+        sy: 0i32,
+        sz: 0i32,
+        face_neg_x: 0u32,
+        face_pos_x: 0u32,
+        face_neg_y: 0u32,
+        face_pos_y: 0u32,
+        face_neg_z: 0u32,
+        face_pos_z: 0u32,
+        non_air: 0u16,
+        occ: 0u8,
+    }
+}
+
 priv struct PerfTerrainLiveBox {
     pub tag: u64
     pub generation: u64
     pub enabled: bool
     pub mdi_enabled: bool
+    pub has_world_seed: bool
+    pub world_seed: u64
     pub has_center_probe: bool
     pub center_loaded: bool
     pub center_tick: u64
@@ -567,6 +1137,8 @@ priv struct PerfTerrainLiveBox {
     pub draw_batch_translucent: chunk.MultiDrawBatch
     pub draw_batch_tripwire: chunk.MultiDrawBatch
     pub staged_tasks: Vec<SectionBuildTask>
+    pub digest_len: u32
+    pub digests: Vec<PrkSectionDigest>
     pub mesher: chunk.BakedModelChunkMesher
     pub padded: chunk.PaddedSection
     pub mesh_scratch: chunk.BakedSectionMesh
@@ -678,12 +1250,149 @@ priv fn prk_copy_draw_batch(src: chunk.MultiDrawBatch, mut dst: chunk.MultiDrawB
     n.to_u32()
 }
 
+@overflow(wrap)
+priv fn prk_digest_add_interior(mut d: PrkSectionDigest, x: u32, y: u32, z: u32, raw: u32) {
+    let key: u64 = (1u64 << 44u64)
+        | (raw.to_u64() << 12u64)
+        | (y.to_u64() << 8u64)
+        | (z.to_u64() << 4u64)
+        | x.to_u64()
+    let h: u64 = splitmix64(key)
+    let fh: u32 = ((h ^ (h >> 32u64)) & 0xFFFF_FFFFu64).to_u32()
+    d.non_air += 1u16
+    d.body = d.body + h
+    if x == 0u32 { d.face_neg_x = d.face_neg_x + fh }
+    if x == 15u32 { d.face_pos_x = d.face_pos_x + fh }
+    if y == 0u32 { d.face_neg_y = d.face_neg_y + fh }
+    if y == 15u32 { d.face_pos_y = d.face_pos_y + fh }
+    if z == 0u32 { d.face_neg_z = d.face_neg_z + fh }
+    if z == 15u32 { d.face_pos_z = d.face_pos_z + fh }
+}
+
+@overflow(wrap)
+priv fn prk_digest_add_halo(mut d: PrkSectionDigest, px: u32, py: u32, pz: u32, raw: u32) {
+    let idx: u32 = chunk.padded_idx(px, py, pz)
+    let key: u64 = (1u64 << 45u64) | (raw.to_u64() << 13u64) | idx.to_u64()
+    d.halo = d.halo + splitmix64(key)
+}
+
+priv fn prk_digest_find(digests: Vec<PrkSectionDigest>, sx: i32, sy: i32, sz: i32) -> (bool, u32) {
+    let pos: u32 = (hash_section_coord(sx, sy, sz) & V2_DIGEST_MASK.to_u64()).to_u32()
+    loop {
+        let e: PrkSectionDigest = digests[pos.to_u64()]
+        if e.occ == 0u8 {
+            return (false, pos)
+        }
+        if e.sx == sx && e.sy == sy && e.sz == sz {
+            return (true, pos)
+        }
+        pos = (pos + 1u32) & V2_DIGEST_MASK
+    }
+}
+
+priv fn prk_digest_set(mut box_val: PerfTerrainLiveBox, sx: i32, sy: i32, sz: i32, val: PrkSectionDigest) {
+    if box_val.digests.len() != V2_DIGEST_TABLE_LEN {
+        return
+    }
+    let (found, pos): (bool, u32) = prk_digest_find(box_val.digests, sx, sy, sz)
+    if !found && box_val.digest_len >= V2_DIGEST_CAP {
+        return
+    }
+    let entry: PrkSectionDigest = val
+    entry.occ = 1u8
+    entry.sx = sx
+    entry.sy = sy
+    entry.sz = sz
+    box_val.digests[pos.to_u64()] = entry
+    if !found {
+        box_val.digest_len += 1u32
+    }
+}
+
+priv fn prk_digest_erase(mut box_val: PerfTerrainLiveBox, sx: i32, sy: i32, sz: i32) {
+    if box_val.digest_len == 0u32 || box_val.digests.len() != V2_DIGEST_TABLE_LEN {
+        return
+    }
+    let (found, start_pos): (bool, u32) = prk_digest_find(box_val.digests, sx, sy, sz)
+    if !found {
+        return
+    }
+    let hole: u32 = start_pos
+    let cur: u32 = (hole + 1u32) & V2_DIGEST_MASK
+    loop {
+        let ce: PrkSectionDigest = box_val.digests[cur.to_u64()]
+        if ce.occ == 0u8 {
+            box_val.digests[hole.to_u64()] = prk_empty_digest()
+            box_val.digest_len -= 1u32
+            return
+        }
+        let home: u32 = (hash_section_coord(ce.sx, ce.sy, ce.sz) & V2_DIGEST_MASK.to_u64()).to_u32()
+        let dist_cur: u32 = (cur + 256u32 - home) & V2_DIGEST_MASK
+        let dist_hole: u32 = (hole + 256u32 - home) & V2_DIGEST_MASK
+        if dist_hole < dist_cur {
+            box_val.digests[hole.to_u64()] = ce
+            hole = cur
+        }
+        cur = (cur + 1u32) & V2_DIGEST_MASK
+    }
+}
+
+priv fn prk_clear_digests(mut box_val: PerfTerrainLiveBox) {
+    if box_val.digest_len == 0u32 {
+        return
+    }
+    let n: u64 = box_val.digests.len()
+    let i: u64 = 0u64
+    while i < n {
+        box_val.digests[i] = prk_empty_digest()
+        i += 1u64
+    }
+    box_val.digest_len = 0u32
+}
+
+priv fn prk_prune_digests_untracked(mut box_val: PerfTerrainLiveBox) {
+    if box_val.digest_len == 0u32 || box_val.digests.len() != V2_DIGEST_TABLE_LEN {
+        return
+    }
+    let i: u64 = 0u64
+    while i < V2_DIGEST_TABLE_LEN && box_val.digest_len > 0u32 {
+        let e: PrkSectionDigest = box_val.digests[i]
+        if e.occ != 0u8 && box_val.state.queue.current_generation(e.sx, e.sy, e.sz) == BUILD_GEN_NONE {
+            prk_digest_erase(mut box_val, e.sx, e.sy, e.sz)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn prk_reset_live_world(mut box_val: PerfTerrainLiveBox) {
+    box_val.state.apply_world_unload()
+    box_val.staged_tasks.clear()
+    box_val.has_center_probe = false
+    box_val.center_loaded = false
+    prk_clear_draw_batches(mut box_val)
+    prk_clear_digests(mut box_val)
+}
+
+priv fn prk_sync_world_seed(mut box_val: PerfTerrainLiveBox) -> bool needs { marrow.Core } {
+    let seed: u64 = marrow.Core.rng_seed()
+    let changed: bool = box_val.has_world_seed && seed != box_val.world_seed
+    if changed {
+        prk_reset_live_world(mut box_val)
+    }
+    box_val.has_world_seed = true
+    box_val.world_seed = seed
+    changed
+}
+
 priv fn prk_fresh_box(gen: u64) -> PerfTerrainLiveBox {
     PerfTerrainLiveBox {
         tag: PERF_TERRAIN_LIVE_BOX_TAG,
         generation: gen,
         enabled: true,
         mdi_enabled: true,
+        has_world_seed: false,
+        world_seed: 0u64,
         has_center_probe: false,
         center_loaded: false,
         center_tick: 0u64,
@@ -701,6 +1410,8 @@ priv fn prk_fresh_box(gen: u64) -> PerfTerrainLiveBox {
         draw_batch_translucent: chunk.multi_draw_batch_new(V2_PASS_BATCH_CAP),
         draw_batch_tripwire: chunk.multi_draw_batch_new(V2_PASS_BATCH_CAP),
         staged_tasks: Vec.with_capacity<SectionBuildTask>(V2_STAGED_TASK_CAP),
+        digest_len: 0u32,
+        digests: Vec.filled<PrkSectionDigest>(V2_DIGEST_TABLE_LEN, prk_empty_digest()),
         mesher: prk_build_default_mesher(),
         padded: chunk.padded_section_new(),
         mesh_scratch: chunk.baked_section_mesh_with_capacity(V2_MESH_SCRATCH_QUADS),
@@ -971,7 +1682,8 @@ priv fn prk_mark_light_bit(mut bits: [u64; 92], px: u32, py: u32, pz: u32) {
     bits[w] = bits[w] | (1u64 << (idx & 63u32).to_u64())
 }
 
-// Samples the 16x16x16 section plus 1-voxel halo and local 26-neighborhood light into `pad`.
+// Samples the 16x16x16 section plus 1-voxel halo and local 26-neighborhood light into `pad`,
+// recording the matching block-content digest into `digest`.
 // Returns `false` immediately after scanning the interior when all 4,096 voxels are air.
 priv fn prk_sample_padded_section(
     dim: i32,
@@ -980,10 +1692,11 @@ priv fn prk_sample_padded_section(
     sz: i32,
     models: chunk.BakedModelTable,
     mut pad: chunk.PaddedSection,
-) -> bool needs { marrow.WorldRead } {
+) -> (bool, PrkSectionDigest) needs { marrow.WorldRead } {
     chunk.padded_section_clear(mut pad)
+    let digest: PrkSectionDigest = prk_empty_digest()
     if !prk_section_in_i32_bounds(sx, sy, sz) {
-        return false
+        return (false, digest)
     }
     let bx0: i32 = sx * 16i32
     let by0: i32 = sy * 16i32
@@ -999,6 +1712,7 @@ priv fn prk_sample_padded_section(
             while x < 16u32 {
                 let raw: u32 = marrow.WorldRead.get_block(dim, bx0 + x.to_i32(), wy, wz)
                 if raw != 0u32 {
+                    prk_digest_add_interior(mut digest, x, y, z, raw)
                     chunk.padded_section_set(mut pad, x, y, z, prk_map_block_state(models, raw))
                     let dy: u32 = 0u32
                     while dy < 3u32 {
@@ -1021,7 +1735,7 @@ priv fn prk_sample_padded_section(
         y += 1u32
     }
     if pad.non_air_count == 0u16 {
-        return false
+        return (false, digest)
     }
     let py: u32 = 0u32
     while py < 18u32 {
@@ -1036,6 +1750,7 @@ priv fn prk_sample_padded_section(
                 if y_edge || z_edge || px == 0u32 || px == 17u32 {
                     let raw: u32 = marrow.WorldRead.get_block(dim, bx0 + px.to_i32() - 1i32, wy, wz)
                     if raw != 0u32 {
+                        prk_digest_add_halo(mut digest, px, py, pz, raw)
                         chunk.padded_section_set_padded(mut pad, px, py, pz, prk_map_block_state(models, raw))
                     }
                 }
@@ -1065,7 +1780,61 @@ priv fn prk_sample_padded_section(
         }
         ly += 1u32
     }
-    true
+    (true, digest)
+}
+
+priv fn prk_compute_section_digest(dim: i32, sx: i32, sy: i32, sz: i32) -> PrkSectionDigest needs { marrow.WorldRead } {
+    let digest: PrkSectionDigest = prk_empty_digest()
+    if !prk_section_in_i32_bounds(sx, sy, sz) {
+        return digest
+    }
+    let bx0: i32 = sx * 16i32
+    let by0: i32 = sy * 16i32
+    let bz0: i32 = sz * 16i32
+    let y: u32 = 0u32
+    while y < 16u32 {
+        let wy: i32 = by0 + y.to_i32()
+        let z: u32 = 0u32
+        while z < 16u32 {
+            let wz: i32 = bz0 + z.to_i32()
+            let x: u32 = 0u32
+            while x < 16u32 {
+                let raw: u32 = marrow.WorldRead.get_block(dim, bx0 + x.to_i32(), wy, wz)
+                if raw != 0u32 {
+                    prk_digest_add_interior(mut digest, x, y, z, raw)
+                }
+                x += 1u32
+            }
+            z += 1u32
+        }
+        y += 1u32
+    }
+    if digest.non_air == 0u16 {
+        return digest
+    }
+    let py: u32 = 0u32
+    while py < 18u32 {
+        let wy: i32 = by0 + py.to_i32() - 1i32
+        let y_edge: bool = py == 0u32 || py == 17u32
+        let pz: u32 = 0u32
+        while pz < 18u32 {
+            let wz: i32 = bz0 + pz.to_i32() - 1i32
+            let z_edge: bool = pz == 0u32 || pz == 17u32
+            let px: u32 = 0u32
+            while px < 18u32 {
+                if y_edge || z_edge || px == 0u32 || px == 17u32 {
+                    let raw: u32 = marrow.WorldRead.get_block(dim, bx0 + px.to_i32() - 1i32, wy, wz)
+                    if raw != 0u32 {
+                        prk_digest_add_halo(mut digest, px, py, pz, raw)
+                    }
+                }
+                px += 1u32
+            }
+            pz += 1u32
+        }
+        py += 1u32
+    }
+    digest
 }
 
 priv fn prk_stage_task(mut staged: Vec<SectionBuildTask>, queue: SectionBuildQueue, task: SectionBuildTask) {
@@ -1119,6 +1888,235 @@ priv fn prk_pop_staged_tasks(mut staged: Vec<SectionBuildTask>, mut out: [Sectio
     take.to_u32()
 }
 
+priv fn prk_trim_staged_tail(mut staged: Vec<SectionBuildTask>, keep: u64) {
+    while staged.len() > keep {
+        let _: Option<SectionBuildTask> = try { .Some(staged.pop()?) } catch { std.NotFound { .. } => .None }
+    }
+}
+
+priv fn prk_has_staged_section(staged: Vec<SectionBuildTask>, sx: i32, sy: i32, sz: i32) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = staged.len()
+    while i < n {
+        let t: SectionBuildTask = staged[i]
+        if t.sx == sx && t.sy == sy && t.sz == sz {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn prk_remove_staged_section(mut staged: Vec<SectionBuildTask>, sx: i32, sy: i32, sz: i32) {
+    let n: u64 = staged.len()
+    let dst: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let t: SectionBuildTask = staged[i]
+        if !(t.sx == sx && t.sy == sy && t.sz == sz) {
+            if dst != i {
+                staged[dst] = t
+            }
+            dst += 1u64
+        }
+        i += 1u64
+    }
+    if dst < n {
+        prk_trim_staged_tail(mut staged, dst)
+    }
+}
+
+priv fn prk_prune_staged_forgotten(mut staged: Vec<SectionBuildTask>, queue: SectionBuildQueue) {
+    let n: u64 = staged.len()
+    let dst: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let t: SectionBuildTask = staged[i]
+        if t.epoch == queue.global_epoch && queue.current_generation(t.sx, t.sy, t.sz) != BUILD_GEN_NONE {
+            if dst != i {
+                staged[dst] = t
+            }
+            dst += 1u64
+        }
+        i += 1u64
+    }
+    if dst < n {
+        prk_trim_staged_tail(mut staged, dst)
+    }
+}
+
+priv fn prk_dirty_section_live(mut box_val: PerfTerrainLiveBox, sx: i32, sy: i32, sz: i32, flags: u8) -> bool {
+    prk_ensure_gen_slot(
+        mut box_val.state,
+        sx,
+        sy,
+        sz,
+        box_val.state.last_cam_sx,
+        box_val.state.last_cam_sy,
+        box_val.state.last_cam_sz,
+    )
+    if box_val.state.queue.enqueue(
+        sx,
+        sy,
+        sz,
+        flags,
+        box_val.state.last_cam_sx,
+        box_val.state.last_cam_sy,
+        box_val.state.last_cam_sz,
+    ).is_some() {
+        prk_digest_erase(mut box_val, sx, sy, sz)
+        prk_remove_staged_section(mut box_val.staged_tasks, sx, sy, sz)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn prk_check_ring_digests(
+    mut box_val: PerfTerrainLiveBox,
+    dim: i32,
+    cam_sx: i32,
+    cam_sy: i32,
+    cam_sz: i32,
+) needs { marrow.WorldRead } {
+    if box_val.digest_len == 0u32 || box_val.digests.len() != V2_DIGEST_TABLE_LEN {
+        return
+    }
+    let dirty_sx: [i32; 27] = [0i32; 27]
+    let dirty_sy: [i32; 27] = [0i32; 27]
+    let dirty_sz: [i32; 27] = [0i32; 27]
+    let dirty_faces: [u8; 27] = [0u8; 27]
+    let dirty_n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < V2_DIGEST_TABLE_LEN && dirty_n < V2_RING_DIGEST_CAP {
+        let old_d: PrkSectionDigest = box_val.digests[i]
+        if old_d.occ != 0u8
+            && abs_diff_i32(old_d.sx, cam_sx) <= 1u64
+            && abs_diff_i32(old_d.sy, cam_sy) <= 1u64
+            && abs_diff_i32(old_d.sz, cam_sz) <= 1u64
+            && !box_val.state.queue.contains(old_d.sx, old_d.sy, old_d.sz)
+            && !prk_has_staged_section(box_val.staged_tasks, old_d.sx, old_d.sy, old_d.sz)
+        {
+            let new_d: PrkSectionDigest = prk_compute_section_digest(dim, old_d.sx, old_d.sy, old_d.sz)
+            let body_changed: bool = new_d.body != old_d.body || new_d.non_air != old_d.non_air
+            let halo_changed: bool = new_d.halo != old_d.halo
+            if body_changed || halo_changed {
+                let fmask: u8 = 0u8
+                if new_d.face_neg_x != old_d.face_neg_x { fmask = fmask | 1u8 }
+                if new_d.face_pos_x != old_d.face_pos_x { fmask = fmask | 2u8 }
+                if new_d.face_neg_y != old_d.face_neg_y { fmask = fmask | 4u8 }
+                if new_d.face_pos_y != old_d.face_pos_y { fmask = fmask | 8u8 }
+                if new_d.face_neg_z != old_d.face_neg_z { fmask = fmask | 16u8 }
+                if new_d.face_pos_z != old_d.face_pos_z { fmask = fmask | 32u8 }
+                dirty_sx[dirty_n] = old_d.sx
+                dirty_sy[dirty_n] = old_d.sy
+                dirty_sz[dirty_n] = old_d.sz
+                dirty_faces[dirty_n] = fmask
+                dirty_n += 1u64
+            }
+        }
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < dirty_n {
+        let dsx: i32 = dirty_sx[k]
+        let dsy: i32 = dirty_sy[k]
+        let dsz: i32 = dirty_sz[k]
+        let _ = prk_dirty_section_live(mut box_val, dsx, dsy, dsz, DIRTY_FLAG_PLAYER_EDIT)
+        let fmask: u8 = dirty_faces[k]
+        if fmask != 0u8 {
+            let dx0: i32 = if (fmask & 1u8) != 0u8 { -1i32 } else { 0i32 }
+            let dx1: i32 = if (fmask & 2u8) != 0u8 { 1i32 } else { 0i32 }
+            let dy0: i32 = if (fmask & 4u8) != 0u8 { -1i32 } else { 0i32 }
+            let dy1: i32 = if (fmask & 8u8) != 0u8 { 1i32 } else { 0i32 }
+            let dz0: i32 = if (fmask & 16u8) != 0u8 { -1i32 } else { 0i32 }
+            let dz1: i32 = if (fmask & 32u8) != 0u8 { 1i32 } else { 0i32 }
+            let dy: i32 = dy0
+            while dy <= dy1 {
+                let dz: i32 = dz0
+                while dz <= dz1 {
+                    let dx: i32 = dx0
+                    while dx <= dx1 {
+                        if !(dx == 0i32 && dy == 0i32 && dz == 0i32)
+                            && prk_i32_add_checked(dsx, dx) is .Some(nsx)
+                            && prk_i32_add_checked(dsy, dy) is .Some(nsy)
+                            && prk_i32_add_checked(dsz, dz) is .Some(nsz)
+                            && box_val.state.queue.current_generation(nsx, nsy, nsz) != BUILD_GEN_NONE
+                            && !box_val.state.queue.contains(nsx, nsy, nsz)
+                            && marrow.WorldRead.is_loaded(dim, nsx, nsz)
+                        {
+                            let _ = prk_dirty_section_live(mut box_val, nsx, nsy, nsz, DIRTY_FLAG_NEIGHBOR_BORDER)
+                        }
+                        dx += 1i32
+                    }
+                    dz += 1i32
+                }
+                dy += 1i32
+            }
+        }
+        k += 1u64
+    }
+    prk_prune_digests_untracked(mut box_val)
+    prk_prune_staged_forgotten(mut box_val.staged_tasks, box_val.state.queue)
+}
+
+priv fn prk_live_block_change() -> u32 needs { marrow.Core, marrow.WorldRead } {
+    match prk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: PerfTerrainLiveBox = move slot
+            let out: u32 = if box_val.enabled {
+                let ev: marrow.EventContext = marrow.Core.event_context()
+                if ev.hook_id == 0u16 || !box_val.state.has_camera || ev.dim != box_val.state.last_dim {
+                    0u32
+                } else {
+                    let loaded_mask: u8 = prk_probe_block_neighbor_loaded(ev.dim, ev.x, ev.y, ev.z)
+                    let (sx, sy, sz, dx0, dx1, dy0, dy1, dz0, dz1): (i32, i32, i32, i32, i32, i32, i32, i32, i32) = prk_block_neighbor_bounds(ev.x, ev.y, ev.z)
+                    let queued: u32 = 0u32
+                    let bit: u8 = 0u8
+                    let dy: i32 = dy0
+                    while dy <= dy1 {
+                        let dz: i32 = dz0
+                        while dz <= dz1 {
+                            let dx: i32 = dx0
+                            while dx <= dx1 {
+                                let is_loaded: bool = (loaded_mask & (1u8 << bit)) != 0u8
+                                bit += 1u8
+                                if is_loaded
+                                    && prk_i32_add_checked(sx, dx) is .Some(nsx)
+                                    && prk_i32_add_checked(sy, dy) is .Some(nsy)
+                                    && prk_i32_add_checked(sz, dz) is .Some(nsz)
+                                {
+                                    let is_primary: bool = dx == 0i32 && dy == 0i32 && dz == 0i32
+                                    if is_primary || box_val.state.queue.current_generation(nsx, nsy, nsz) != BUILD_GEN_NONE {
+                                        let flags: u8 = if is_primary { DIRTY_FLAG_PLAYER_EDIT } else { DIRTY_FLAG_NEIGHBOR_BORDER }
+                                        if prk_dirty_section_live(mut box_val, nsx, nsy, nsz, flags) {
+                                            queued += 1u32
+                                        }
+                                    }
+                                }
+                                dx += 1i32
+                            }
+                            dz += 1i32
+                        }
+                        dy += 1i32
+                    }
+                    if queued > 0u32 {
+                        prk_prune_digests_untracked(mut box_val)
+                        prk_prune_staged_forgotten(mut box_val.staged_tasks, box_val.state.queue)
+                    }
+                    queued
+                }
+            } else {
+                0u32
+            }
+            prk_release_live_box(handle, persisted, move box_val)
+            out
+        }
+        .Busy => 0u32,
+        .Missing => 0u32,
+    }
+}
+
 priv fn prk_rebuild_live_box(mut box_val: PerfTerrainLiveBox) -> u32 needs { marrow.WorldRead } {
     if box_val.staged_tasks.len() == 0u64 && box_val.state.queue.pending_count() == 0u32 {
         return 0u32
@@ -1158,11 +2156,12 @@ priv fn prk_rebuild_live_box(mut box_val: PerfTerrainLiveBox) -> u32 needs { mar
             || !marrow.WorldRead.is_loaded(dim, task.sx, task.sz)
         {
             let _: bool = box_val.state.queue.forget_section(task.sx, task.sy, task.sz)
+            prk_digest_erase(mut box_val, task.sx, task.sy, task.sz)
             if prk_remove_origin_section(mut box_val.state.grid, mut box_val.state.origin_table, task.sx, task.sy, task.sz) {
                 box_val.terrain_sections_removed = std.u64.saturating_add(box_val.terrain_sections_removed, 1u64)
             }
         } else {
-            let nonempty: bool = prk_sample_padded_section(
+            let (nonempty, digest): (bool, PrkSectionDigest) = prk_sample_padded_section(
                 dim,
                 task.sx,
                 task.sy,
@@ -1171,11 +2170,28 @@ priv fn prk_rebuild_live_box(mut box_val: PerfTerrainLiveBox) -> u32 needs { mar
                 mut box_val.padded,
             )
             if !nonempty {
-                let _: bool = box_val.state.queue.try_accept_completed(task)
+                let accepted: bool = box_val.state.queue.try_accept_completed(task)
                 if prk_remove_origin_section(mut box_val.state.grid, mut box_val.state.origin_table, task.sx, task.sy, task.sz) {
                     box_val.terrain_sections_removed = std.u64.saturating_add(box_val.terrain_sections_removed, 1u64)
                 }
+                if accepted {
+                    prk_digest_set(mut box_val, task.sx, task.sy, task.sz, digest)
+                }
             } else {
+                let slot_i: u64 = chunk.region_section_slot(task.sx, task.sy, task.sz).to_u64()
+                let had_displaced: bool = false
+                let disp_sx: i32 = 0i32
+                let disp_sy: i32 = 0i32
+                let disp_sz: i32 = 0i32
+                if slot_i < box_val.state.origin_table.entries.len() {
+                    let prev_e: chunk.RegionSectionEntry = box_val.state.origin_table.entries[slot_i]
+                    if prev_e.occupied && (prev_e.sx != task.sx || prev_e.sy != task.sy || prev_e.sz != task.sz) {
+                        had_displaced = true
+                        disp_sx = prev_e.sx
+                        disp_sy = prev_e.sy
+                        disp_sz = prev_e.sz
+                    }
+                }
                 let vis_queue: [u16; 4096] = [0u16; 4096]
                 let vis_visited: [u64; 64] = [0u64; 64]
                 let res: BakedRemeshResult = mesh_baked_section_for_task(
@@ -1193,6 +2209,13 @@ priv fn prk_rebuild_live_box(mut box_val: PerfTerrainLiveBox) -> u32 needs { mar
                     mut box_val.state.origin_table,
                 )
                 if res.ok {
+                    if had_displaced {
+                        let _ = box_val.state.queue.forget_section(disp_sx, disp_sy, disp_sz)
+                        box_val.state.grid.clear_section(disp_sx, disp_sy, disp_sz)
+                        prk_remove_staged_section(mut box_val.staged_tasks, disp_sx, disp_sy, disp_sz)
+                        prk_digest_erase(mut box_val, disp_sx, disp_sy, disp_sz)
+                    }
+                    prk_digest_set(mut box_val, task.sx, task.sy, task.sz, digest)
                     if res.index_count == 0u32 {
                         if prk_remove_origin_slot_only(mut box_val.state.origin_table, task.sx, task.sy, task.sz) {
                             box_val.terrain_sections_removed = std.u64.saturating_add(box_val.terrain_sections_removed, 1u64)
@@ -1204,6 +2227,16 @@ priv fn prk_rebuild_live_box(mut box_val: PerfTerrainLiveBox) -> u32 needs { mar
                     box_val.terrain_sections_stale = std.u64.saturating_add(box_val.terrain_sections_stale, 1u64)
                 } else {
                     // Origin table VBO/EBO spans were full; re-enqueue so the section retries later.
+                    prk_digest_erase(mut box_val, task.sx, task.sy, task.sz)
+                    prk_ensure_gen_slot(
+                        mut box_val.state,
+                        task.sx,
+                        task.sy,
+                        task.sz,
+                        box_val.state.last_cam_sx,
+                        box_val.state.last_cam_sy,
+                        box_val.state.last_cam_sz,
+                    )
                     let _ = box_val.state.queue.enqueue(
                         task.sx,
                         task.sy,
@@ -1232,7 +2265,10 @@ pub fn on_init() -> bool needs { marrow.Core } {
             box_val.state = PerfTerrainV2State.new()
             box_val.mesher = prk_build_default_mesher()
             box_val.staged_tasks.clear()
+            prk_clear_digests(mut box_val)
             prk_clear_draw_batches(mut box_val)
+            box_val.has_world_seed = false
+            box_val.world_seed = 0u64
             box_val.has_center_probe = false
             box_val.terrain_rebuilds_seen = 0u64
             box_val.terrain_draws_seen = 0u64
@@ -1255,13 +2291,88 @@ pub fn on_shutdown() -> bool needs { marrow.Core } {
     match prk_try_claim_existing() {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfTerrainLiveBox = move slot
-            box_val.state.apply_world_unload()
+            prk_reset_live_world(mut box_val)
+            box_val.has_world_seed = false
+            box_val.world_seed = 0u64
             prk_drop_claimed_box(handle, persisted, move box_val)
             true
         }
         .Busy => false,
         .Missing => true,
     }
+}
+
+/// Standalone 0-argument `.WorldLoad` entrypoint resetting all resident terrain state,
+/// staged tasks, cached center probes, content digests, and retained pass batches before
+/// sampling a newly loaded world (even when the dimension and coordinates match).
+pub fn on_world_load() -> bool needs { marrow.Core } {
+    match prk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: PerfTerrainLiveBox = move slot
+            prk_reset_live_world(mut box_val)
+            if box_val.enabled {
+                box_val.world_seed = marrow.Core.rng_seed()
+                box_val.has_world_seed = true
+            } else {
+                box_val.has_world_seed = false
+                box_val.world_seed = 0u64
+            }
+            prk_release_live_box(handle, persisted, move box_val)
+            true
+        }
+        .Busy => false,
+        .Missing => true,
+    }
+}
+
+/// Standalone 0-argument `.ChunkUnload` entrypoint evicting every tracked Y section,
+/// staged task, content digest, grid entry, and origin-table slot for the event column
+/// in the active dimension.
+pub fn on_chunk_unload() -> u32 needs { marrow.Core } {
+    match prk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: PerfTerrainLiveBox = move slot
+            let out: u32 = if box_val.enabled {
+                let ev: marrow.EventContext = marrow.Core.event_context()
+                if ev.hook_id == 0u16 {
+                    0u32
+                } else {
+                    let evicted: u32 = box_val.state.apply_chunk_unload(ev.dim, ev.cx, ev.cz)
+                    if box_val.has_center_probe
+                        && box_val.center_dim == ev.dim
+                        && box_val.center_sx == ev.cx
+                        && box_val.center_sz == ev.cz
+                    {
+                        box_val.has_center_probe = false
+                        box_val.center_loaded = false
+                    }
+                    if evicted > 0u32 {
+                        prk_prune_staged_forgotten(mut box_val.staged_tasks, box_val.state.queue)
+                        prk_prune_digests_untracked(mut box_val)
+                    }
+                    evicted
+                }
+            } else {
+                0u32
+            }
+            prk_release_live_box(handle, persisted, move box_val)
+            out
+        }
+        .Busy => 0u32,
+        .Missing => 0u32,
+    }
+}
+
+/// Standalone 0-argument `.BlockPlace` entrypoint re-enqueueing the edited section and
+/// any tracked loaded halo neighbors sharing its border.
+pub fn on_block_place() -> u32 needs { marrow.Core, marrow.WorldRead } {
+    prk_live_block_change()
+}
+
+/// Standalone 0-argument `.BlockBreak` entrypoint re-enqueueing the edited section and
+/// any tracked loaded halo neighbors sharing its border.
+pub fn on_block_break() -> u32 needs { marrow.Core, marrow.WorldRead } {
+    prk_live_block_change()
 }
 
 /// Standalone 0-argument config-reload entrypoint updating resident `PerfTerrainV2State` toggles.
@@ -1272,8 +2383,18 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
             if !fresh {
                 box_val.generation = prk_next_gen(box_val.generation)
             }
+            let prev_mdi_active: bool = box_val.enabled && box_val.mdi_enabled
             box_val.enabled = prk_apply_cfg(mut box_val.state)
             box_val.mdi_enabled = prk_cfg_mdi_enabled(box_val.enabled)
+            let new_mdi_active: bool = box_val.enabled && box_val.mdi_enabled
+            if !fresh && prev_mdi_active != new_mdi_active {
+                box_val.staged_tasks.clear()
+                prk_clear_draw_batches(mut box_val)
+                if new_mdi_active {
+                    prk_forget_drained_generations(mut box_val.state)
+                    prk_clear_digests(mut box_val)
+                }
+            }
             box_val.has_center_probe = false
             let on: bool = box_val.enabled
             prk_release_live_box(handle, persisted, move box_val)
@@ -1290,11 +2411,15 @@ pub fn on_frame_begin() -> u32 needs { marrow.Core, marrow.WorldRead } {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfTerrainLiveBox = move slot
             let out: u32 = if box_val.enabled {
+                let _ = prk_sync_world_seed(mut box_val)
                 let tick: u64 = marrow.Core.tick()
                 let (dim, cx, cy, cz, yaw, pitch): (i32, f64, f64, f64, f32, f32) = prk_resolve_camera()
                 let cam_sx: i32 = world_to_section_f64(cx)
                 let cam_sy: i32 = world_to_section_f64(cy)
                 let cam_sz: i32 = world_to_section_f64(cz)
+                if box_val.state.has_camera && dim != box_val.state.last_dim {
+                    prk_reset_live_world(mut box_val)
+                }
                 let same_dim: bool = box_val.state.has_camera && dim == box_val.state.last_dim
                 let loaded: bool = if same_dim && box_val.state.queue.current_generation(cam_sx, cam_sy, cam_sz) != BUILD_GEN_NONE {
                     false
@@ -1314,10 +2439,6 @@ pub fn on_frame_begin() -> u32 needs { marrow.Core, marrow.WorldRead } {
                     box_val.center_sx = cam_sx
                     box_val.center_sz = cam_sz
                     probed
-                }
-                if box_val.state.has_camera && dim != box_val.state.last_dim {
-                    box_val.staged_tasks.clear()
-                    prk_clear_draw_batches(mut box_val)
                 }
                 let popped: [SectionBuildTask; 12] = [SectionBuildTask.empty(); 12]
                 let drained: u32 = prk_apply_frame_begin_at(
@@ -1339,6 +2460,8 @@ pub fn on_frame_begin() -> u32 needs { marrow.Core, marrow.WorldRead } {
                         pi += 1u32
                     }
                 }
+                prk_prune_staged_forgotten(mut box_val.staged_tasks, box_val.state.queue)
+                prk_prune_digests_untracked(mut box_val)
                 drained
             } else {
                 0u32
@@ -1357,24 +2480,32 @@ pub fn on_client_tick() -> u32 needs { marrow.Core, marrow.WorldRead } {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfTerrainLiveBox = move slot
             let out: u32 = if box_val.enabled {
+                let _ = prk_sync_world_seed(mut box_val)
                 let tick: u64 = marrow.Core.tick()
                 let (dim, cx, cy, cz, _yaw, _pitch): (i32, f64, f64, f64, f32, f32) = prk_resolve_camera()
                 let cam_sx: i32 = world_to_section_f64(cx)
                 let cam_sy: i32 = world_to_section_f64(cy)
                 let cam_sz: i32 = world_to_section_f64(cz)
                 let mask: u32 = probe_ring_mask(dim, cam_sx, cam_sz)
+                if box_val.state.has_camera && dim != box_val.state.last_dim {
+                    prk_reset_live_world(mut box_val)
+                } else {
+                    let _ = prk_prune_unloaded_outside_ring(mut box_val.state, dim, cam_sx, cam_sz)
+                }
                 box_val.has_center_probe = true
                 box_val.center_loaded = (mask & (1u32 << 4u32)) != 0u32
                 box_val.center_tick = tick
                 box_val.center_dim = dim
                 box_val.center_sx = cam_sx
                 box_val.center_sz = cam_sz
-                if box_val.state.has_camera && dim != box_val.state.last_dim {
-                    box_val.staged_tasks.clear()
-                    prk_clear_draw_batches(mut box_val)
-                }
                 let blk: u32 = marrow.WorldRead.get_block(dim, prk_clamp_block(cx), prk_clamp_block(cy), prk_clamp_block(cz))
-                box_val.state.apply_client_tick_at(tick, dim, cam_sx, cam_sy, cam_sz, mask, blk)
+                let loaded: u32 = box_val.state.apply_client_tick_at(tick, dim, cam_sx, cam_sy, cam_sz, mask, blk)
+                prk_prune_staged_forgotten(mut box_val.staged_tasks, box_val.state.queue)
+                prk_prune_digests_untracked(mut box_val)
+                if box_val.mdi_enabled && box_val.digest_len > 0u32 {
+                    prk_check_ring_digests(mut box_val, dim, cam_sx, cam_sy, cam_sz)
+                }
+                loaded
             } else {
                 0u32
             }
@@ -1399,7 +2530,11 @@ pub fn on_vessel_terrain_rebuild() -> u32 needs { marrow.Core, marrow.WorldRead 
             let box_val: PerfTerrainLiveBox = move slot
             let out: u32 = if box_val.enabled && box_val.mdi_enabled {
                 box_val.terrain_rebuilds_seen = std.u64.saturating_add(box_val.terrain_rebuilds_seen, 1u64)
-                prk_rebuild_live_box(mut box_val)
+                if prk_sync_world_seed(mut box_val) {
+                    0u32
+                } else {
+                    prk_rebuild_live_box(mut box_val)
+                }
             } else {
                 0u32
             }
@@ -1426,7 +2561,7 @@ pub fn on_vessel_terrain_draw() -> u32 needs { marrow.Core } {
             let box_val: PerfTerrainLiveBox = move slot
             let out: u32 = if box_val.enabled && box_val.mdi_enabled {
                 box_val.terrain_draws_seen = std.u64.saturating_add(box_val.terrain_draws_seen, 1u64)
-                if box_val.state.origin_table.active_count == 0u32 {
+                if prk_sync_world_seed(mut box_val) || box_val.state.origin_table.active_count == 0u32 {
                     prk_clear_draw_batches(mut box_val)
                     0u32
                 } else {

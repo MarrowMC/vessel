@@ -250,6 +250,13 @@ priv fn hc_budget_holder_dormant_init(h: HudCacheV2Holder) -> bool needs { marro
 }
 
 @budget(max_heap_allocs: 0)
+priv fn hc_budget_holder_dormant_step(h: HudCacheV2Holder) -> (u64, u8) needs { marrow.Core, marrow.UiV2 } {
+    let area: u64 = h.on_resize()
+    let act: u8 = h.on_hud_2d()
+    (area, act)
+}
+
+@budget(max_heap_allocs: 0)
 priv fn hc_budget_holder_hud_2d(h: HudCacheV2Holder) -> u8 needs { marrow.Core, marrow.UiV2 } {
     h.on_hud_2d()
 }
@@ -281,6 +288,13 @@ test "hudcache_hooks_v2_disabled_arm_b_and_hud_hidden_case_insensitive" {
         assert live_generation() == 0u64
         assert !live_enabled()
         assert hc_budget_holder_dormant_init(holder)
+        let (h_area0, h_act0): (u64, u8) = hc_budget_holder_dormant_step(holder)
+        assert h_area0 == 0u64
+        assert h_act0 == HUD_ACTION_BYPASS
+        let h_snap0: HudCacheV2Snapshot = holder.snapshot()
+        assert h_snap0.last_w == 0u32 && h_snap0.last_h == 0u32
+        assert h_snap0.frames_evaluated == 0u64
+        assert h_snap0.cache_hits == 0u64 && h_snap0.cache_misses == 0u64
     }
 
     let logs_off: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
@@ -326,13 +340,39 @@ test "hudcache_hooks_v2_disabled_arm_b_and_hud_hidden_case_insensitive" {
     let logs_on: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
     assert logs_on == 2u64
 
+    let holder_before_off: HudCacheV2Snapshot = holder.snapshot()
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 640i32
+        s.viewport_h = 480i32
+        s.frame = 99u64
+    })
+    marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+        x: 16.0f64,
+        y: 64.0f64,
+        z: -16.0f64,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        partial_tick: 0.0f32,
+        dim: -1i32,
+        pad: 0u64,
+    })
+
     provide { marrow.SimHostV2(sim) } {
         marrow.Save.cfg_set("vessel.enabled", "false")
+        marrow.Save.cfg_set(HUD_HIDDEN_CFG_KEY, "1")
         let (rel_off, init_off, area_off, act_off): (bool, bool, u64, u8) = hc_budget_dormant_anchored()
         assert !rel_off
         assert init_off
         assert area_off == 0u64
         assert act_off == HUD_ACTION_BYPASS
+        let (h_area_off, h_act_off): (u64, u8) = hc_budget_holder_dormant_step(holder)
+        assert h_area_off == 0u64
+        assert h_act_off == HUD_ACTION_BYPASS
+        marrow.Save.cfg_set(HUD_HIDDEN_CFG_KEY, "0")
+        let (h_area_off2, h_act_off2): (u64, u8) = hc_budget_holder_dormant_step(holder)
+        assert h_area_off2 == 0u64
+        assert h_act_off2 == HUD_ACTION_BYPASS
+        assert holder.snapshot() == holder_before_off
         assert live_generation() == 3u64
         assert !live_enabled()
         assert on_shutdown()

@@ -554,3 +554,518 @@ test "perf_terrain_hooks_v2_mdi_key_precedence_both_conflict_directions" {
     }
 }
 
+priv fn pt_cam_at_section(dim: i32, sx: i32, sy: i32, sz: i32) -> marrow.CameraPose {
+    marrow.CameraPose {
+        x: sx.to_f64() * 16.0f64 + 8.5f64,
+        y: sy.to_f64() * 16.0f64 + 8.5f64,
+        z: sz.to_f64() * 16.0f64 + 8.5f64,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        partial_tick: 0.0f32,
+        dim: dim,
+        pad: 0u64,
+    }
+}
+
+priv fn pt_sum_batch_indices(batch: chunk.MultiDrawBatch) -> i32 {
+    let total: i32 = 0i32
+    let i: u64 = 0u64
+    while i < batch.counts.len() {
+        total += batch.counts[i]
+        i += 1u64
+    }
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_budget_lifecycle_hooks() -> (bool, u32, u32, u32) needs { marrow.Core, marrow.WorldRead } {
+    (on_world_load(), on_chunk_unload(), on_block_place(), on_block_break())
+}
+
+test "perf_terrain_hooks_v2_unloaded_columns_retire_and_never_exhaust_generations" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        let step: i32 = 0i32
+        while step < 135i32 {
+            let sx: i32 = step * 3i32
+            marrow.sim_set_chunk_loaded(sim, 0i32, sx, 0i32, true)
+            if step > 0i32 {
+                marrow.sim_set_chunk_loaded(sim, 0i32, (step - 1i32) * 3i32, 0i32, false)
+            }
+            marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, sx, 4i32, 0i32))
+            assert on_client_tick() == 1u32
+            assert on_frame_begin() == 1u32
+            assert on_vessel_terrain_rebuild() == 1u32
+            step += 1i32
+        }
+        let h: u64 = marrow.Core.state_handle_get()
+        match std.hot.try_box_claim<PerfTerrainLiveBox>(h) {
+            .Claimed { value } => {
+                let box_val: PerfTerrainLiveBox = move value
+                assert box_val.state.queue.tracked_generations() == 1u32
+                assert box_val.state.queue.current_generation(134i32 * 3i32, 4i32, 0i32) != BUILD_GEN_NONE
+                assert box_val.digest_len == 1u32
+                let _: Option<PerfTerrainLiveBox> = std.hot.try_box_put<PerfTerrainLiveBox>(h, move box_val)
+            }
+            .Busy => assert false,
+            .Invalid => assert false,
+        }
+        marrow.sim_set_chunk_loaded(sim, 0i32, 134i32 * 3i32, 0i32, false)
+
+        // Nonempty unloaded section outside the 3x3 ring is removed from draws.
+        marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 1u32)
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 0i32, 4i32, 0i32))
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 1u32
+        assert on_vessel_terrain_draw() == 6u32
+
+        marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, false)
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 3i32, 4i32, 0i32))
+        assert on_client_tick() == 0u32
+        assert live_resident_section_count() == 0u32
+        assert on_vessel_terrain_draw() == 0u32
+
+        // Multi-Y tracked sections in one column all evict on on_chunk_unload in matching dim.
+        marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, true)
+        marrow.WorldWrite.set_block(0i32, 18i32, 68i32, 2i32, 1u32)
+        marrow.WorldWrite.set_block(0i32, 18i32, 84i32, 2i32, 1u32)
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 1i32, 4i32, 0i32))
+        assert on_client_tick() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 1i32, 5i32, 0i32))
+        assert on_client_tick() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 2u32
+
+        // Empty hook_id and wrong-dimension unload leave tracked sections untouched.
+        marrow.sim_set_event_context(sim, marrow.event_context_empty())
+        assert on_chunk_unload() == 0u32
+        let wrong_ev: marrow.EventContext = marrow.event_context_empty()
+        wrong_ev.hook_id = 24u16
+        wrong_ev.dim = -1i32
+        wrong_ev.cx = 1i32
+        wrong_ev.cz = 0i32
+        marrow.sim_set_event_context(sim, wrong_ev)
+        assert on_chunk_unload() == 0u32
+        assert live_resident_section_count() == 2u32
+
+        let unload_ev: marrow.EventContext = marrow.event_context_empty()
+        unload_ev.hook_id = 24u16
+        unload_ev.dim = 0i32
+        unload_ev.cx = 1i32
+        unload_ev.cz = 0i32
+        marrow.sim_set_event_context(sim, unload_ev)
+        assert on_chunk_unload() == 2u32
+        assert live_resident_section_count() == 0u32
+
+        // Unloading inside the 3x3 ring while camera is on a different Y also evicts all Y.
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 1i32, 4i32, 0i32))
+        assert on_client_tick() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 1i32, 5i32, 0i32))
+        assert on_client_tick() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, false)
+        assert on_client_tick() == 0u32
+        assert live_resident_section_count() == 0u32
+        assert on_shutdown()
+    }
+
+    // Even when 135 distinct sections remain loaded inside the active window, gen tracking stays bounded.
+    let st: PerfTerrainV2State = PerfTerrainV2State.new()
+    let tick: u64 = 1u64
+    let sy: i32 = 0i32
+    while sy < 9i32 {
+        let sx: i32 = 0i32
+        while sx < 15i32 {
+            let _ = st.apply_frame_begin_at(
+                tick,
+                0i32,
+                sx.to_f64() * 16.0f64 + 8.0f64,
+                sy.to_f64() * 16.0f64 + 8.0f64,
+                8.0f64,
+                0.0f32,
+                0.0f32,
+                true,
+            )
+            assert st.queue.tracked_generations() <= 128u32
+            assert st.queue.current_generation(sx, sy, 0i32) != BUILD_GEN_NONE
+            tick += 1u64
+            sx += 1i32
+        }
+        sy += 1i32
+    }
+}
+
+test "perf_terrain_hooks_v2_block_change_rebuilds_without_unload_and_halo_neighbors" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 42u32)
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 0i32, 4i32, 0i32))
+        assert on_init()
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 1u32
+        assert on_vessel_terrain_draw() == 6u32
+
+        // Steady-state tick + frame stays zero-alloc and does not re-enqueue unchanged sections.
+        let (lt0, df0): (u32, u32) = pt_budget_frame_and_tick()
+        assert lt0 == 1u32 && df0 == 0u32
+
+        // Breaking the only block without unloading triggers a rebuild and removes the batch.
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 0u32)
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 0u32
+        assert on_vessel_terrain_draw() == 0u32
+        assert live_last_pass_draw_counts() == [0u32, 0u32, 0u32, 0u32]
+
+        let batch: chunk.MultiDrawBatch = chunk.multi_draw_batch_new(16u64)
+        assert live_copy_pass_batch(RenderPass.Solid, mut batch) == 0u32
+
+        // Placing a block back without unloading triggers a rebuild and restores the batch.
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 7u32)
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 1u32
+        assert on_vessel_terrain_draw() == 6u32
+
+        // Cross-border edit without unloading re-enqueues the neighbor section sharing the halo face.
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 0u32)
+        marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, true)
+        marrow.WorldWrite.set_block(0i32, 15i32, 68i32, 4i32, 1u32)
+        marrow.WorldWrite.set_block(0i32, 16i32, 68i32, 4i32, 1u32)
+        assert on_client_tick() == 2u32
+        assert on_frame_begin() == 2u32
+        assert on_vessel_terrain_rebuild() == 2u32
+        assert live_resident_section_count() == 2u32
+        let _ = on_vessel_terrain_draw()
+        let _ = live_copy_pass_batch(RenderPass.Solid, mut batch)
+        // Camera in (0,4,0) sees 5 faces of (15,68,4) and 4 faces of (16,68,4) (East culled) -> 54 indices.
+        assert pt_sum_batch_indices(batch) == 54i32
+
+        marrow.WorldWrite.set_block(0i32, 16i32, 68i32, 4i32, 0u32)
+        assert on_client_tick() == 2u32
+        assert on_frame_begin() == 2u32
+        assert on_vessel_terrain_rebuild() == 2u32
+        assert live_resident_section_count() == 1u32
+        assert on_vessel_terrain_draw() == 6u32
+        let _ = live_copy_pass_batch(RenderPass.Solid, mut batch)
+        // Remaining cube at (15, 68, 4) now exposes all 6 faces -> 36 indices.
+        assert pt_sum_batch_indices(batch) == 36i32
+
+        // Explicit on_block_break / on_block_place re-enqueue primary + tracked negative-coord halo neighbor.
+        marrow.sim_set_chunk_loaded(sim, 0i32, -1i32, 0i32, true)
+        assert on_client_tick() == 3u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+
+        let ev_border: marrow.EventContext = marrow.event_context_empty()
+        ev_border.hook_id = 21u16
+        ev_border.dim = 0i32
+        ev_border.x = 0i32
+        ev_border.y = 66i32
+        ev_border.z = 2i32
+        marrow.sim_set_event_context(sim, ev_border)
+        assert on_block_break() == 2u32
+        assert on_frame_begin() == 2u32
+        assert on_vessel_terrain_rebuild() == 2u32
+
+        let ev_neg: marrow.EventContext = marrow.event_context_empty()
+        ev_neg.hook_id = 20u16
+        ev_neg.dim = 0i32
+        ev_neg.x = -1i32
+        ev_neg.y = 66i32
+        ev_neg.z = 2i32
+        marrow.sim_set_event_context(sim, ev_neg)
+        assert on_block_place() == 2u32
+
+        let ev_dim: marrow.EventContext = ev_neg
+        ev_dim.dim = -1i32
+        marrow.sim_set_event_context(sim, ev_dim)
+        assert on_block_place() == 0u32
+
+        marrow.sim_set_event_context(sim, marrow.event_context_empty())
+        assert on_block_break() == 0u32
+        assert on_shutdown()
+    }
+}
+
+test "perf_terrain_hooks_v2_slot_collision_forgets_displaced_and_rebuilds_on_return" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    assert chunk.region_section_slot(0i32, 4i32, 0i32) == chunk.region_section_slot(8i32, 4i32, 0i32)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 8i32, 0i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 1u32)
+        marrow.WorldWrite.set_block(0i32, 132i32, 68i32, 4i32, 1u32)
+        assert on_init()
+
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 0i32, 4i32, 0i32))
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 1u32
+
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 8i32, 4i32, 0i32))
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 1u32
+
+        let h: u64 = marrow.Core.state_handle_get()
+        match std.hot.try_box_claim<PerfTerrainLiveBox>(h) {
+            .Claimed { value } => {
+                let box_val: PerfTerrainLiveBox = move value
+                let slot_i: u64 = chunk.region_section_slot(8i32, 4i32, 0i32).to_u64()
+                assert box_val.state.origin_table.entries[slot_i].occupied
+                assert box_val.state.origin_table.entries[slot_i].sx == 8i32
+                assert box_val.state.queue.current_generation(0i32, 4i32, 0i32) == BUILD_GEN_NONE
+                assert box_val.state.grid.loaded_count == 0u32
+                let _: Option<PerfTerrainLiveBox> = std.hot.try_box_put<PerfTerrainLiveBox>(h, move box_val)
+            }
+            .Busy => assert false,
+            .Invalid => assert false,
+        }
+
+        // Returning to (0, 4, 0) rebuilds it because its displaced generation was forgotten.
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 0i32, 4i32, 0i32))
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 1u32
+
+        match std.hot.try_box_claim<PerfTerrainLiveBox>(h) {
+            .Claimed { value } => {
+                let box_val: PerfTerrainLiveBox = move value
+                let slot_i: u64 = chunk.region_section_slot(0i32, 4i32, 0i32).to_u64()
+                assert box_val.state.origin_table.entries[slot_i].occupied
+                assert box_val.state.origin_table.entries[slot_i].sx == 0i32
+                assert box_val.state.queue.current_generation(8i32, 4i32, 0i32) == BUILD_GEN_NONE
+                assert box_val.state.grid.loaded_count == 1u32
+                let _: Option<PerfTerrainLiveBox> = std.hot.try_box_put<PerfTerrainLiveBox>(h, move box_val)
+            }
+            .Busy => assert false,
+            .Invalid => assert false,
+        }
+        assert on_shutdown()
+    }
+}
+
+test "perf_terrain_hooks_v2_enabling_mdi_by_reload_rebuilds_drained_sections" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 1u32)
+        marrow.Save.cfg_set("perf_terrain.enabled", "true")
+        marrow.Save.cfg_set("vessel.mdi_terrain", "false")
+        assert on_init()
+        assert live_enabled()
+        assert !live_mdi_enabled()
+
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 0u32
+        assert live_resident_section_count() == 0u32
+
+        // Enabling MDI via reload invalidates drained generations so the next tick repopulates and builds.
+        marrow.Save.cfg_set("vessel.mdi_terrain", "true")
+        assert on_config_reload()
+        assert live_mdi_enabled()
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 1u32
+        assert on_vessel_terrain_draw() == 3u32
+        assert on_shutdown()
+    }
+}
+
+test "perf_terrain_hooks_v2_world_load_and_seed_change_reset_same_dimension" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    provide { marrow.SimHostV2(sim) } {
+        // Uninitialized lifecycle hooks are strictly zero-alloc and allocate no resident box.
+        let (wl0, cu0, bp0, bb0): (bool, u32, u32, u32) = pt_budget_lifecycle_hooks()
+        assert wl0 && cu0 == 0u32 && bp0 == 0u32 && bb0 == 0u32
+        assert marrow.Core.state_handle_get() == 0u64
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.rng_seed = 100u64
+        })
+        marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 1u32)
+        assert on_init()
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert on_vessel_terrain_draw() == 3u32
+        assert live_resident_section_count() == 1u32
+
+        // Also stage a second section from world A without rebuilding it yet.
+        marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, true)
+        assert on_client_tick() == 2u32
+        assert on_frame_begin() == 1u32
+
+        // World load in the same dimension and seed clears resident, staged, probe, and draw state.
+        assert on_world_load()
+        assert live_resident_section_count() == 0u32
+        assert live_last_pass_draw_counts() == [0u32, 0u32, 0u32, 0u32]
+        let h: u64 = marrow.Core.state_handle_get()
+        match std.hot.try_box_claim<PerfTerrainLiveBox>(h) {
+            .Claimed { value } => {
+                let box_val: PerfTerrainLiveBox = move value
+                assert box_val.staged_tasks.len() == 0u64
+                assert !box_val.has_center_probe
+                assert box_val.digest_len == 0u32
+                assert box_val.state.queue.tracked_generations() == 0u32
+                assert box_val.state.grid.loaded_count == 0u32
+                let _: Option<PerfTerrainLiveBox> = std.hot.try_box_put<PerfTerrainLiveBox>(h, move box_val)
+            }
+            .Busy => assert false,
+            .Invalid => assert false,
+        }
+
+        // Rebuild in world B (empty) and verify a world seed change also resets without on_world_load.
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 1u32)
+        marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, false)
+        assert on_client_tick() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 1u32
+
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 0u32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.rng_seed = 200u64
+        })
+        assert on_vessel_terrain_draw() == 0u32
+        assert live_resident_section_count() == 0u32
+        assert on_client_tick() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 0u32
+        assert on_shutdown()
+    }
+}
+
+test "perf_terrain_hooks_v2_holder_lifecycle_and_outside_ring_prune" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let h: PerfTerrainV2Holder = PerfTerrainV2Holder.new()
+    defer h.release()
+
+    provide { marrow.SimHostV2(sim) } {
+        // Use nonzero chunk coords so copy-vs-ref bugs on cand_cx/cand_cz cannot hide behind zeroes.
+        marrow.sim_set_chunk_loaded(sim, 0i32, 5i32, -4i32, true)
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 5i32, 4i32, -4i32))
+        assert h.on_client_tick() == 1u32
+        assert h.on_frame_begin() == 1u32
+
+        // Leave the 3x3 ring and unload (5, -4); holder tick must prune (5, 4, -4).
+        marrow.sim_set_chunk_loaded(sim, 0i32, 5i32, -4i32, false)
+        marrow.sim_set_chunk_loaded(sim, 0i32, 8i32, -4i32, true)
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 8i32, 4i32, -4i32))
+        assert h.on_client_tick() == 1u32
+        assert h.on_frame_begin() == 1u32
+        let tracked_after_prune: u32 = std.sync.Shared.with_mutex(h.inner) { mut st =>
+            assert st.queue.current_generation(5i32, 4i32, -4i32) == BUILD_GEN_NONE
+            st.queue.tracked_generations()
+        }
+        assert tracked_after_prune == 1u32
+
+        // Holder on_block_place / on_block_break / on_chunk_unload / on_world_load.
+        let ev_bp: marrow.EventContext = marrow.event_context_empty()
+        ev_bp.hook_id = 20u16
+        ev_bp.dim = 0i32
+        ev_bp.x = 130i32
+        ev_bp.y = 68i32
+        ev_bp.z = -62i32
+        marrow.sim_set_event_context(sim, ev_bp)
+        assert h.on_block_place() == 1u32
+        assert h.on_frame_begin() == 1u32
+
+        let ev_cu: marrow.EventContext = marrow.event_context_empty()
+        ev_cu.hook_id = 24u16
+        ev_cu.dim = 0i32
+        ev_cu.cx = 8i32
+        ev_cu.cz = -4i32
+        marrow.sim_set_event_context(sim, ev_cu)
+        assert h.on_chunk_unload() == 1u32
+
+        assert h.on_client_tick() == 1u32
+        assert h.on_world_load()
+        assert h.snapshot().pending_count == 0u32
+    }
+}
+
+test "perf_terrain_hooks_v2_slot_collision_keeps_existing_on_failed_upsert" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 8i32, 0i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        // 1 isolated block in (0,4,0) -> 6 quads (24 verts, 36 indices).
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 1u32)
+        // 2 separated blocks in (8,4,0) -> 12 quads (48 verts, 72 indices).
+        marrow.WorldWrite.set_block(0i32, 132i32, 68i32, 4i32, 1u32)
+        marrow.WorldWrite.set_block(0i32, 135i32, 68i32, 4i32, 1u32)
+        assert on_init()
+
+        // Cap origin_table so (0,4,0) fits (24v/36i) but (8,4,0) cannot fit (48v/72i).
+        let h: u64 = marrow.Core.state_handle_get()
+        match std.hot.try_box_claim<PerfTerrainLiveBox>(h) {
+            .Claimed { value } => {
+                let box_val: PerfTerrainLiveBox = move value
+                box_val.state.origin_table = chunk.region_origin_table_new(24u32, 36u32)
+                let _: Option<PerfTerrainLiveBox> = std.hot.try_box_put<PerfTerrainLiveBox>(h, move box_val)
+            }
+            .Busy => assert false,
+            .Invalid => assert false,
+        }
+
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 0i32, 4i32, 0i32))
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 8i32, 4i32, 0i32))
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+
+        // Failed upsert must keep (0,4,0) resident, its grid entry intact, and its generation tracked.
+        match std.hot.try_box_claim<PerfTerrainLiveBox>(h) {
+            .Claimed { value } => {
+                let box_val: PerfTerrainLiveBox = move value
+                let slot_i: u64 = chunk.region_section_slot(0i32, 4i32, 0i32).to_u64()
+                assert box_val.state.origin_table.entries[slot_i].occupied
+                assert box_val.state.origin_table.entries[slot_i].sx == 0i32
+                assert box_val.state.queue.current_generation(0i32, 4i32, 0i32) != BUILD_GEN_NONE
+                assert box_val.state.grid.loaded_count == 1u32
+                assert box_val.state.queue.contains(8i32, 4i32, 0i32)
+                let _: Option<PerfTerrainLiveBox> = std.hot.try_box_put<PerfTerrainLiveBox>(h, move box_val)
+            }
+            .Busy => assert false,
+            .Invalid => assert false,
+        }
+        assert on_shutdown()
+    }
+}
+
