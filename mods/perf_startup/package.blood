@@ -1,0 +1,6 @@
+Package {
+    name: "perf_startup"
+    caps: []
+    unloaded: ["mods/perf_startup/marrow.blood"]
+    deps: []
+}

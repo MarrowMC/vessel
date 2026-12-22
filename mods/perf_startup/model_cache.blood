@@ -1,0 +1,914 @@
+namespace perf_startup
+
+// Clean-room fixed-capacity CLOCK-eviction cache of lazily baked model quad spans
+// keyed by `state_id: u32`.
+//
+// Features:
+// - Flat SoA slot storage with zero-allocation `cache_get` lookup (hits and misses).
+// - Open-addressed `xxh64` index with Knuth Algorithm R backward-shift deletion
+//   (no tombstones, so probe length remains bounded under heavy eviction churn).
+// - Second-chance CLOCK eviction honoring per-entry pin bits for hot vanilla blocks.
+// - Contiguous `quad_arena` with in-place span reuse, free-span recycling, and
+//   automatic dead-space compaction.
+// - Canonical fallback missing model with `model_id == 0` (`MISSING_MODEL_ID`) and
+//   6 immutable unit-cube quads returned whenever a lookup misses or a handle is stale.
+
+/// Reserved `model_id` for the canonical fallback missing model.
+pub const MISSING_MODEL_ID: u32 = 0u32
+
+/// Standard pre-flattened `BakedQuad` stride in bytes (matches Marrow `MMDL` v1).
+pub const QUAD_STRIDE_BYTES: u16 = 32u16
+
+/// Compact `BakedQuad` stride in bytes when `compact_quads` is enabled.
+pub const COMPACT_QUAD_BYTES: u16 = 24u16
+
+/// Number of axis-aligned cube faces emitted for the fallback missing model.
+pub const MISSING_QUAD_COUNT: u32 = 6u32
+
+/// Default maximum resident model count for `DynamicModelCache`.
+pub const DEFAULT_CACHE_CAP: u32 = 4096u32
+
+/// Maximum supported cache slot capacity (keeps index power-of-two within `u32`).
+pub const MAX_CACHE_CAP: u32 = 0x0400_0000u32
+
+/// Empty `BakedModel.flags` bitmask.
+pub const MODEL_FLAG_NONE: u16 = 0u16
+
+/// `BakedModel.flags` bit marking the canonical fallback missing model.
+pub const MODEL_FLAG_MISSING: u16 = 1u16 << 0u16
+
+/// `BakedModel.flags` bit pinning a model so CLOCK eviction skips it.
+pub const MODEL_FLAG_PINNED: u16 = 1u16 << 1u16
+
+/// `BakedModel.flags` bit indicating the 24-byte compact quad layout.
+pub const MODEL_FLAG_COMPACT: u16 = 1u16 << 2u16
+
+/// `BakedModel.flags` bit requesting smooth ambient occlusion when rendered.
+pub const MODEL_FLAG_AMBIENT_OCCLUSION: u16 = 1u16 << 3u16
+
+/// `BakedModel.flags` bit indicating 3D shaded lighting in inventory GUI slots.
+pub const MODEL_FLAG_GUI_3D: u16 = 1u16 << 4u16
+
+/// Empty marker stored in the `state_id -> slot` index (`0` = empty, else `slot + 1`).
+priv const CACHE_EMPTY_SLOT: u32 = 0u32
+
+/// Independent `xxh64` seed for hashing `state_id: u32`.
+priv const CACHE_HASH_SEED: u64 = 0x4D52_574D_4330_3034u64
+
+/// Minimum `quad_arena` byte size before automatic compaction triggers.
+priv const MIN_COMPACT_ARENA_BYTES: u64 = 4096u64
+
+/// Lightweight descriptor for a lazily baked model's contiguous quad span.
+@derive(Copy, Eq)
+pub struct BakedModel {
+    /// Non-zero cached model identifier, or `MISSING_MODEL_ID` (`0`) for the fallback model.
+    pub model_id: u32
+    /// Blockstate identifier keyed into `DynamicModelCache` (`0` for the fallback model).
+    pub state_id: u32
+    /// Byte offset of the first quad inside `DynamicModelCache`'s contiguous quad arena.
+    pub quad_offset: u32
+    /// Number of baked quads in this model span.
+    pub quad_count: u32
+    /// Byte stride per quad (`COMPACT_QUAD_BYTES` or `QUAD_STRIDE_BYTES`).
+    pub quad_stride: u16
+    /// Bitmask of `MODEL_FLAG_*` properties (including `MODEL_FLAG_PINNED`).
+    pub flags: u16
+    /// Reload generation during which this model was baked (used to reject stale handles).
+    pub generation: u32
+}
+
+/// Returns the total quad payload size in bytes for `m`.
+pub fn BakedModel.byte_len(m: BakedModel) -> u64 {
+    m.quad_count.to_u64() * m.quad_stride.to_u64()
+}
+
+/// Returns `true` when `m` is the canonical fallback missing model (`model_id == 0`).
+pub fn BakedModel.is_missing(m: BakedModel) -> bool {
+    m.model_id == MISSING_MODEL_ID
+}
+
+/// Returns `true` when `m` has `MODEL_FLAG_PINNED` set.
+pub fn BakedModel.is_pinned(m: BakedModel) -> bool {
+    (m.flags & MODEL_FLAG_PINNED) != 0u16
+}
+
+/// Returns the canonical fallback missing model descriptor (`model_id == 0`).
+pub fn missing_model() -> BakedModel {
+    BakedModel {
+        model_id: MISSING_MODEL_ID,
+        state_id: 0u32,
+        quad_offset: 0u32,
+        quad_count: MISSING_QUAD_COUNT,
+        quad_stride: QUAD_STRIDE_BYTES,
+        flags: MODEL_FLAG_MISSING,
+        generation: 0u32,
+    }
+}
+
+/// Read-only telemetry snapshot for `DynamicModelCache`.
+@derive(Eq)
+pub struct ModelCacheStats {
+    /// Fixed maximum number of resident models (`0` disables caching).
+    pub cap: u32
+    /// Current number of occupied resident model slots.
+    pub len: u32
+    /// Current number of pinned resident slots immune to capacity eviction.
+    pub pinned: u32
+    /// Current resource-reload generation.
+    pub generation: u32
+    /// Cumulative number of `invalidate_all` calls.
+    pub reload_count: u64
+    /// Cumulative cache hits served by `cache_get` / `try_get`.
+    pub hit_count: u64
+    /// Cumulative cache misses returning `MISSING_MODEL_ID` / `.None`.
+    pub miss_count: u64
+    /// Cumulative unpinned entries evicted by the CLOCK hand to make room.
+    pub eviction_count: u64
+    /// Cumulative inserts declined because every slot in the cache was pinned.
+    pub pin_reject_count: u64
+    /// Exact sum of active quad payload bytes across all resident cached models.
+    pub quad_bytes_resident: u64
+    /// Total allocated byte span of the backing quad arena (including free gaps).
+    pub arena_bytes: u64
+}
+
+/// Fixed-capacity CLOCK-eviction cache of lazily baked model quad spans keyed by `state_id`.
+pub struct DynamicModelCache {
+    /// Cumulative cache hits.
+    pub hit_count: u64
+    /// Cumulative cache misses.
+    pub miss_count: u64
+    /// Cumulative CLOCK-evicted entries.
+    pub eviction_count: u64
+    /// Exact sum of active resident quad payload bytes across all cached models.
+    pub quad_bytes_resident: u64
+    /// Cumulative inserts rejected because all slots were pinned (or `cap == 0`).
+    pub pin_reject_count: u64
+    /// Cumulative `invalidate_all` resource reloads performed.
+    pub reload_count: u64
+    /// Monotonic resource-reload generation counter (starts at `1`).
+    pub generation: u32
+    /// Fixed slot capacity.
+    priv cap: u32
+    /// Number of currently occupied slots.
+    priv live_count: u32
+    /// Number of currently pinned occupied slots.
+    priv pinned_count: u32
+    /// Current CLOCK eviction sweep cursor (`0..cap`).
+    priv clock_hand: u32
+    /// Next non-zero `model_id` handed out on insert/update.
+    priv next_model_id: u32
+    /// Reclaimable bytes sitting in free-list gaps inside `quad_arena`.
+    priv dead_bytes: u64
+    /// Open-addressed `state_id -> slot + 1` table (power-of-two size >= `2 * cap`).
+    priv index_slots: Vec<u32>
+    /// SoA slot column: blockstate key.
+    priv slot_state_id: Vec<u32>
+    /// SoA slot column: assigned non-zero model ID.
+    priv slot_model_id: Vec<u32>
+    /// SoA slot column: byte offset into `quad_arena`.
+    priv slot_quad_off: Vec<u32>
+    /// SoA slot column: reserved byte span length inside `quad_arena` for reuse.
+    priv slot_quad_cap: Vec<u32>
+    /// SoA slot column: active quad count.
+    priv slot_quad_count: Vec<u32>
+    /// SoA slot column: quad byte stride.
+    priv slot_quad_stride: Vec<u16>
+    /// SoA slot column: `MODEL_FLAG_*` bitmask.
+    priv slot_flags: Vec<u16>
+    /// SoA slot column: reload generation when written.
+    priv slot_gen: Vec<u32>
+    /// SoA slot column: CLOCK second-chance reference bit (`0` or `1`).
+    priv slot_ref: Vec<u8>
+    /// SoA slot column: occupancy marker (`0` = free, `1` = occupied).
+    priv slot_used: Vec<u8>
+    /// Free-span offsets inside `quad_arena`.
+    priv free_off: Vec<u32>
+    /// Free-span byte lengths inside `quad_arena`.
+    priv free_len: Vec<u32>
+    /// Contiguous backing byte slab storing resident cached model quads.
+    priv quad_arena: std.bytes.Bytes
+    /// Immutable 6-quad fallback payload returned for `MISSING_MODEL_ID` and stale handles.
+    priv missing_quads: std.bytes.Bytes
+}
+
+/// Hashes a `state_id: u32` with `xxh64` on the stack with zero heap allocations.
+priv fn hash_state_id(state_id: u32) -> u64 {
+    let buf: [u8; 4] = [
+        (state_id & 0xFFu32).to_u8(),
+        ((state_id >> 8u32) & 0xFFu32).to_u8(),
+        ((state_id >> 16u32) & 0xFFu32).to_u8(),
+        ((state_id >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    std.hash.xxh64(buf, CACHE_HASH_SEED)
+}
+
+/// Returns the smallest power of two at least `max(16, cap * 2)` so index load stays <= 50%.
+priv fn index_cap_for(cap: u32) -> u64 {
+    if cap == 0u32 {
+        return 0u64
+    }
+    let want: u64 = cap.to_u64() * 2u64
+    let n: u64 = 16u64
+    while n < want {
+        n = n << 1u64
+    }
+    n
+}
+
+/// Builds the deterministic 6-quad (`192 B`) magenta/black missing-model cube payload.
+priv fn build_missing_quads() -> std.bytes.Bytes {
+    let total: u64 = MISSING_QUAD_COUNT.to_u64() * QUAD_STRIDE_BYTES.to_u64()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    let face: u32 = 0u32
+    while face < MISSING_QUAD_COUNT {
+        // Canonical deterministic placeholder quad: face tag, magenta tint (0xFFFF00FF),
+        // and unit UV sentinel markers so callers receive valid 32-byte quad records.
+        b.push_u32_le(face)
+        b.push_u32_le(0xFFFF_00FFu32)
+        b.push_u32_le(0u32)
+        b.push_u32_le(0x0000_FFFFu32)
+        b.push_u32_le(0x0000_FFFFu32)
+        b.push_u32_le(0u32)
+        b.push_u32_le(0x0000_00F0u32)
+        b.push_u32_le(0u32)
+        face += 1u32
+    }
+    b
+}
+
+/// Advances a non-zero `model_id` counter, skipping `MISSING_MODEL_ID` (`0`).
+priv fn alloc_model_id(mut c: DynamicModelCache) -> u32 {
+    let id: u32 = c.next_model_id
+    let next: u32 = std.u32.wrapping_add(id, 1u32)
+    c.next_model_id = if next == MISSING_MODEL_ID { 1u32 } else { next }
+    id
+}
+
+/// Creates a `DynamicModelCache` with fixed capacity `cap` (clamped to `MAX_CACHE_CAP`).
+/// A capacity of `0` disables caching; every lookup returns `missing_model()`.
+pub fn DynamicModelCache.new(cap: u32) -> DynamicModelCache {
+    let bounded: u32 = if cap > MAX_CACHE_CAP { MAX_CACHE_CAP } else { cap }
+    let n: u64 = bounded.to_u64()
+    let idx_cap: u64 = index_cap_for(bounded)
+    DynamicModelCache {
+        hit_count: 0u64,
+        miss_count: 0u64,
+        eviction_count: 0u64,
+        quad_bytes_resident: 0u64,
+        pin_reject_count: 0u64,
+        reload_count: 0u64,
+        generation: 1u32,
+        cap: bounded,
+        live_count: 0u32,
+        pinned_count: 0u32,
+        clock_hand: 0u32,
+        next_model_id: 1u32,
+        dead_bytes: 0u64,
+        index_slots: Vec.filled<u32>(idx_cap, CACHE_EMPTY_SLOT),
+        slot_state_id: Vec.filled<u32>(n, 0u32),
+        slot_model_id: Vec.filled<u32>(n, MISSING_MODEL_ID),
+        slot_quad_off: Vec.filled<u32>(n, 0u32),
+        slot_quad_cap: Vec.filled<u32>(n, 0u32),
+        slot_quad_count: Vec.filled<u32>(n, 0u32),
+        slot_quad_stride: Vec.filled<u16>(n, 0u16),
+        slot_flags: Vec.filled<u16>(n, MODEL_FLAG_NONE),
+        slot_gen: Vec.filled<u32>(n, 0u32),
+        slot_ref: Vec.filled<u8>(n, 0u8),
+        slot_used: Vec.filled<u8>(n, 0u8),
+        free_off: Vec.new<u32>(),
+        free_len: Vec.new<u32>(),
+        quad_arena: std.bytes.Bytes.new(),
+        missing_quads: build_missing_quads(),
+    }
+}
+
+/// Returns the fixed slot capacity of `c`.
+pub fn DynamicModelCache.capacity(c: DynamicModelCache) -> u32 {
+    c.cap
+}
+
+/// Returns the current number of cached models in `c`.
+pub fn DynamicModelCache.len(c: DynamicModelCache) -> u32 {
+    c.live_count
+}
+
+/// Returns the current number of pinned cached models in `c`.
+pub fn DynamicModelCache.pinned_len(c: DynamicModelCache) -> u32 {
+    c.pinned_count
+}
+
+/// Returns `true` when zero models are currently resident.
+pub fn DynamicModelCache.is_empty(c: DynamicModelCache) -> bool {
+    c.live_count == 0u32
+}
+
+/// Probes the open-addressed index for `state_id`, returning `.Some(slot_idx)` with zero allocs.
+priv fn find_slot(c: DynamicModelCache, state_id: u32) -> Option<u32> {
+    let idx_cap: u64 = c.index_slots.len()
+    if idx_cap == 0u64 || c.live_count == 0u32 {
+        return .None
+    }
+    let mask: u64 = idx_cap - 1u64
+    let pos: u64 = hash_state_id(state_id) & mask
+    let probes: u64 = 0u64
+    while probes < idx_cap {
+        let raw: u32 = c.index_slots[pos]
+        if raw == CACHE_EMPTY_SLOT {
+            return .None
+        }
+        let slot: u32 = raw - 1u32
+        if c.slot_state_id[slot.to_u64()] == state_id {
+            return .Some(slot)
+        }
+        pos = (pos + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+/// Inserts `(state_id -> slot)` into the open-addressed index (caller guarantees absent).
+priv fn index_insert(mut c: DynamicModelCache, state_id: u32, slot: u32) {
+    let mask: u64 = c.index_slots.len() - 1u64
+    let pos: u64 = hash_state_id(state_id) & mask
+    while c.index_slots[pos] != CACHE_EMPTY_SLOT {
+        pos = (pos + 1u64) & mask
+    }
+    c.index_slots[pos] = slot + 1u32
+}
+
+/// Removes `state_id` from the open-addressed index using Knuth Algorithm R
+/// backward-shift deletion so no tombstones accumulate across evictions.
+priv fn index_remove(mut c: DynamicModelCache, state_id: u32) {
+    let idx_cap: u64 = c.index_slots.len()
+    if idx_cap == 0u64 {
+        return
+    }
+    let mask: u64 = idx_cap - 1u64
+    let pos: u64 = hash_state_id(state_id) & mask
+    let found: bool = false
+    let probes: u64 = 0u64
+    while probes < idx_cap {
+        let raw: u32 = c.index_slots[pos]
+        if raw == CACHE_EMPTY_SLOT {
+            break
+        }
+        let slot: u32 = raw - 1u32
+        if c.slot_state_id[slot.to_u64()] == state_id {
+            found = true
+            break
+        }
+        pos = (pos + 1u64) & mask
+        probes += 1u64
+    }
+    if !found {
+        return
+    }
+    let hole: u64 = pos
+    let scan: u64 = (pos + 1u64) & mask
+    let steps: u64 = 0u64
+    while steps < mask {
+        let val: u32 = c.index_slots[scan]
+        if val == CACHE_EMPTY_SLOT {
+            break
+        }
+        let home: u64 = hash_state_id(c.slot_state_id[(val - 1u32).to_u64()]) & mask
+        let dist_hole: u64 = std.u64.wrapping_sub(hole, home) & mask
+        let dist_scan: u64 = std.u64.wrapping_sub(scan, home) & mask
+        if dist_hole < dist_scan {
+            c.index_slots[hole] = val
+            hole = scan
+        }
+        scan = (scan + 1u64) & mask
+        steps += 1u64
+    }
+    c.index_slots[hole] = CACHE_EMPTY_SLOT
+}
+
+/// Materializes the `BakedModel` value descriptor stored in occupied slot `slot`.
+priv fn read_slot_model(c: DynamicModelCache, slot: u32) -> BakedModel {
+    let i: u64 = slot.to_u64()
+    BakedModel {
+        model_id: c.slot_model_id[i],
+        state_id: c.slot_state_id[i],
+        quad_offset: c.slot_quad_off[i],
+        quad_count: c.slot_quad_count[i],
+        quad_stride: c.slot_quad_stride[i],
+        flags: c.slot_flags[i],
+        generation: c.slot_gen[i],
+    }
+}
+
+/// Looks up `state_id` in `c` with zero heap allocations.
+///
+/// On a hit, sets the slot's CLOCK reference bit, increments `hit_count`, and returns
+/// its `BakedModel`. On a miss, increments `miss_count` and returns `missing_model()`
+/// (`model_id == 0`).
+pub fn cache_get(mut c: DynamicModelCache, state_id: u32) -> BakedModel {
+    if find_slot(c, state_id) is .Some(slot) {
+        c.slot_ref[slot.to_u64()] = 1u8
+        c.hit_count = std.u64.saturating_add(c.hit_count, 1u64)
+        return read_slot_model(c, slot)
+    }
+    c.miss_count = std.u64.saturating_add(c.miss_count, 1u64)
+    missing_model()
+}
+
+/// Method alias for `cache_get`.
+pub fn DynamicModelCache.get(mut c: DynamicModelCache, state_id: u32) -> BakedModel {
+    cache_get(mut c, state_id)
+}
+
+/// Looks up `state_id` with zero heap allocations, returning `.None` on miss instead
+/// of the fallback missing model. Updates `hit_count`, `miss_count`, and the CLOCK bit.
+pub fn DynamicModelCache.try_get(mut c: DynamicModelCache, state_id: u32) -> Option<BakedModel> {
+    if find_slot(c, state_id) is .Some(slot) {
+        c.slot_ref[slot.to_u64()] = 1u8
+        c.hit_count = std.u64.saturating_add(c.hit_count, 1u64)
+        return .Some(read_slot_model(c, slot))
+    }
+    c.miss_count = std.u64.saturating_add(c.miss_count, 1u64)
+    .None
+}
+
+/// Performs a read-only probe of `state_id` without modifying counters or CLOCK bits.
+pub fn DynamicModelCache.peek(c: DynamicModelCache, state_id: u32) -> Option<BakedModel> {
+    if find_slot(c, state_id) is .Some(slot) {
+        return .Some(read_slot_model(c, slot))
+    }
+    .None
+}
+
+/// Returns the resident quad payload slice for `model`, or the fallback missing-model
+/// quads whenever `model` is missing, evicted, replaced, or from an older reload generation.
+///
+/// Looks up `model.state_id` and matches both `model_id` and `generation` so handles remain
+/// valid across `compact()` and never alias a replacement entry after eviction.
+pub fn DynamicModelCache.quads(c: DynamicModelCache, model: BakedModel) -> [u8] {
+    if model.model_id == MISSING_MODEL_ID || model.generation != c.generation {
+        return c.missing_quads.view_of()
+    }
+    let slot: u32 = match find_slot(c, model.state_id) {
+        .Some(s) => s,
+        .None => return c.missing_quads.view_of(),
+    }
+    let i: u64 = slot.to_u64()
+    if c.slot_model_id[i] != model.model_id || c.slot_gen[i] != model.generation {
+        return c.missing_quads.view_of()
+    }
+    let off: u64 = c.slot_quad_off[i].to_u64()
+    let len: u64 = c.slot_quad_count[i].to_u64() * c.slot_quad_stride[i].to_u64()
+    let total: u64 = c.quad_arena.len()
+    if off > total || len > total - off {
+        return c.missing_quads.view_of()
+    }
+    c.quad_arena.view_range(off, off + len)
+}
+
+/// Records a freed `(off, span_cap)` range into the free list.
+priv fn release_span(mut c: DynamicModelCache, off: u32, span_cap: u32) {
+    if span_cap == 0u32 {
+        return
+    }
+    c.free_off.push(off)
+    c.free_len.push(span_cap)
+    c.dead_bytes = std.u64.saturating_add(c.dead_bytes, span_cap.to_u64())
+}
+
+/// Removes entry `idx` from `free_off`/`free_len` via swap-remove.
+priv fn remove_free_entry(mut c: DynamicModelCache, idx: u64) {
+    let last: u64 = c.free_off.len() - 1u64
+    if idx < last {
+        c.free_off[idx] = c.free_off[last]
+        c.free_len[idx] = c.free_len[last]
+    }
+    c.free_off.truncate(last)
+    c.free_len.truncate(last)
+}
+
+/// Compacts all live resident quad spans tightly from offset `0` of `quad_arena`,
+/// eliminating dead gaps left by unequal-sized evictions.
+pub fn DynamicModelCache.compact(mut c: DynamicModelCache) {
+    if c.live_count == 0u32 {
+        c.quad_arena.clear()
+        c.free_off.clear()
+        c.free_len.clear()
+        c.dead_bytes = 0u64
+        return
+    }
+    let fresh: std.bytes.Bytes = std.bytes.Bytes.with_capacity(c.quad_bytes_resident)
+    let n: u64 = c.cap.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        if c.slot_used[i] != 0u8 {
+            let blen: u64 = c.slot_quad_count[i].to_u64() * c.slot_quad_stride[i].to_u64()
+            let old_off: u64 = c.slot_quad_off[i].to_u64()
+            let new_off: u32 = fresh.len().to_u32()
+            if blen > 0u64 {
+                fresh.push_bytes(c.quad_arena.view_range(old_off, old_off + blen))
+            }
+            c.slot_quad_off[i] = new_off
+            c.slot_quad_cap[i] = blen.to_u32()
+        }
+        i += 1u64
+    }
+    c.quad_arena = move fresh
+    c.free_off.clear()
+    c.free_len.clear()
+    c.dead_bytes = 0u64
+}
+
+/// Allocates a span inside `quad_arena` of at least `need` bytes and copies `data` into it.
+/// Reuses a free-list hole (first-fit) before bumping `quad_arena`.
+/// Returns `.None` if `quad_arena` would overflow `u32` addressing.
+priv fn write_quad_span(mut c: DynamicModelCache, data: [u8]) -> Option<(u32, u32)> {
+    let need: u64 = data.len()
+    if need == 0u64 {
+        return .Some((0u32, 0u32))
+    }
+    if need > MAX_ARENA_BYTES {
+        return .None
+    }
+    let need_u32: u32 = need.to_u32()
+    // First-fit lookup in the free list.
+    let fi: u64 = 0u64
+    let flen: u64 = c.free_len.len()
+    while fi < flen {
+        let avail: u32 = c.free_len[fi]
+        if avail >= need_u32 {
+            let off: u32 = c.free_off[fi]
+            c.quad_arena.copy_from_slice(off.to_u64(), data, 0u64, need)
+            let rem: u32 = avail - need_u32
+            if rem >= COMPACT_QUAD_BYTES.to_u32() {
+                c.free_off[fi] = off + need_u32
+                c.free_len[fi] = rem
+                c.dead_bytes = std.u64.saturating_sub(c.dead_bytes, need)
+                return .Some((off, need_u32))
+            }
+            remove_free_entry(mut c, fi)
+            c.dead_bytes = std.u64.saturating_sub(c.dead_bytes, avail.to_u64())
+            return .Some((off, avail))
+        }
+        fi += 1u64
+    }
+    // Compact dead gaps before growing past the threshold or hitting the u32 ceiling.
+    let cur: u64 = c.quad_arena.len()
+    if (cur >= MIN_COMPACT_ARENA_BYTES && c.dead_bytes * 2u64 >= cur)
+        || (cur > MAX_ARENA_BYTES - need && c.dead_bytes > 0u64)
+    {
+        c.compact()
+        cur = c.quad_arena.len()
+    }
+    if cur > MAX_ARENA_BYTES - need {
+        return .None
+    }
+    let off: u32 = cur.to_u32()
+    c.quad_arena.push_bytes(data)
+    .Some((off, need_u32))
+}
+
+/// Finds an empty slot if available, or selects and evicts an unpinned victim using
+/// the second-chance CLOCK algorithm. Returns `.None` if all slots are pinned.
+priv fn acquire_slot(mut c: DynamicModelCache) -> Option<(u32, bool)> {
+    let cap: u32 = c.cap
+    if cap == 0u32 {
+        return .None
+    }
+    if c.live_count < cap {
+        let hand: u32 = c.clock_hand
+        let step: u32 = 0u32
+        while step < cap {
+            if c.slot_used[hand.to_u64()] == 0u8 {
+                let next: u32 = hand + 1u32
+                c.clock_hand = if next >= cap { 0u32 } else { next }
+                return .Some((hand, false))
+            }
+            hand += 1u32
+            if hand >= cap {
+                hand = 0u32
+            }
+            step += 1u32
+        }
+    }
+    if c.pinned_count >= cap {
+        return .None
+    }
+    // At most two full sweeps: sweep 1 clears ref bits on unpinned slots; sweep 2 evicts.
+    let max_steps: u64 = cap.to_u64() * 2u64
+    let hand: u32 = c.clock_hand
+    let step: u64 = 0u64
+    while step < max_steps {
+        let i: u64 = hand.to_u64()
+        let next: u32 = hand + 1u32
+        let wrapped: u32 = if next >= cap { 0u32 } else { next }
+        if c.slot_used[i] == 0u8 {
+            c.clock_hand = wrapped
+            return .Some((hand, false))
+        }
+        let is_pinned: bool = (c.slot_flags[i] & MODEL_FLAG_PINNED) != 0u16
+        if !is_pinned {
+            if c.slot_ref[i] == 0u8 {
+                c.clock_hand = wrapped
+                return .Some((hand, true))
+            }
+            c.slot_ref[i] = 0u8
+        }
+        hand = wrapped
+        step += 1u64
+    }
+    .None
+}
+
+/// Inserts or replaces the baked quad payload for `state_id`.
+///
+/// `quad_stride` must be non-zero and evenly divide `quad_bytes.len()`. `MODEL_FLAG_MISSING`
+/// is cleared on cached entries; set `MODEL_FLAG_PINNED` to mark a hot vanilla block immune
+/// to capacity eviction. Returns `missing_model()` if validation fails, `cap == 0`, the
+/// quad arena cannot fit `quad_bytes`, or every slot is pinned when inserting a new key.
+pub fn DynamicModelCache.insert(
+    mut c: DynamicModelCache,
+    state_id: u32,
+    quad_bytes: [u8],
+    quad_stride: u16,
+    flags: u16,
+) -> BakedModel {
+    if c.cap == 0u32 {
+        c.pin_reject_count = std.u64.saturating_add(c.pin_reject_count, 1u64)
+        return missing_model()
+    }
+    let stride_u64: u64 = quad_stride.to_u64()
+    if stride_u64 == 0u64 || (quad_bytes.len() % stride_u64) != 0u64 {
+        return missing_model()
+    }
+    let qcount_u64: u64 = quad_bytes.len() / stride_u64
+    if qcount_u64 > std.u32.MAX_U64 || quad_bytes.len() > MAX_ARENA_BYTES {
+        return missing_model()
+    }
+    let clean_flags: u16 = flags & (~MODEL_FLAG_MISSING)
+    let want_pin: bool = (clean_flags & MODEL_FLAG_PINNED) != 0u16
+    let need_u32: u32 = quad_bytes.len().to_u32()
+
+    // In-place update when `state_id` is already resident.
+    if find_slot(c, state_id) is .Some(slot) {
+        let i: u64 = slot.to_u64()
+        let old_bytes: u64 = c.slot_quad_count[i].to_u64() * c.slot_quad_stride[i].to_u64()
+        let old_off: u32 = c.slot_quad_off[i]
+        let old_cap: u32 = c.slot_quad_cap[i]
+        let new_off: u32 = old_off
+        let new_cap: u32 = old_cap
+        if need_u32 == 0u32 {
+            release_span(mut c, old_off, old_cap)
+            new_off = 0u32
+            new_cap = 0u32
+        } else if need_u32 <= old_cap {
+            c.quad_arena.copy_from_slice(old_off.to_u64(), quad_bytes, 0u64, quad_bytes.len())
+            let leftover: u32 = old_cap - need_u32
+            if leftover >= COMPACT_QUAD_BYTES.to_u32() {
+                release_span(mut c, old_off + need_u32, leftover)
+                new_cap = need_u32
+            }
+        } else {
+            // Allocate the replacement span before releasing the old one so failed
+            // allocations leave the existing resident entry intact.
+            match write_quad_span(mut c, quad_bytes) {
+                .Some((off, scap)) => {
+                    release_span(mut c, c.slot_quad_off[i], c.slot_quad_cap[i])
+                    new_off = off
+                    new_cap = scap
+                },
+                .None => return missing_model(),
+            }
+        }
+        let was_pin: bool = (c.slot_flags[i] & MODEL_FLAG_PINNED) != 0u16
+        if !was_pin && want_pin {
+            c.pinned_count += 1u32
+        } else if was_pin && !want_pin {
+            c.pinned_count -= 1u32
+        }
+        c.quad_bytes_resident = std.u64.saturating_add(
+            std.u64.saturating_sub(c.quad_bytes_resident, old_bytes),
+            quad_bytes.len(),
+        )
+        c.slot_model_id[i] = alloc_model_id(mut c)
+        c.slot_quad_off[i] = new_off
+        c.slot_quad_cap[i] = new_cap
+        c.slot_quad_count[i] = qcount_u64.to_u32()
+        c.slot_quad_stride[i] = quad_stride
+        c.slot_flags[i] = clean_flags
+        c.slot_gen[i] = c.generation
+        c.slot_ref[i] = 1u8
+        return read_slot_model(c, slot)
+    }
+
+    // Reserve a free slot or pick a CLOCK victim.
+    let (slot, evicted) = match acquire_slot(mut c) {
+        .Some(pair) => pair,
+        .None => {
+            c.pin_reject_count = std.u64.saturating_add(c.pin_reject_count, 1u64)
+            return missing_model()
+        },
+    }
+    let i: u64 = slot.to_u64()
+    if evicted {
+        let old_state: u32 = c.slot_state_id[i]
+        let old_bytes: u64 = c.slot_quad_count[i].to_u64() * c.slot_quad_stride[i].to_u64()
+        let old_off: u32 = c.slot_quad_off[i]
+        let old_cap: u32 = c.slot_quad_cap[i]
+        // Reuse the victim's span in place when it fits the new payload.
+        let new_off: u32 = 0u32
+        let new_cap: u32 = 0u32
+        if need_u32 > 0u32 && need_u32 <= old_cap {
+            c.quad_arena.copy_from_slice(old_off.to_u64(), quad_bytes, 0u64, quad_bytes.len())
+            new_off = old_off
+            new_cap = old_cap
+            let leftover: u32 = old_cap - need_u32
+            if leftover >= COMPACT_QUAD_BYTES.to_u32() {
+                release_span(mut c, old_off + need_u32, leftover)
+                new_cap = need_u32
+            }
+            index_remove(mut c, old_state)
+        } else {
+            // Allocate after retiring the victim's span into the free list.
+            index_remove(mut c, old_state)
+            c.slot_used[i] = 0u8
+            c.live_count -= 1u32
+            c.quad_bytes_resident = std.u64.saturating_sub(c.quad_bytes_resident, old_bytes)
+            release_span(mut c, old_off, old_cap)
+            c.eviction_count = std.u64.saturating_add(c.eviction_count, 1u64)
+            let (off, scap) = match write_quad_span(mut c, quad_bytes) {
+                .Some(pair) => pair,
+                .None => return missing_model(),
+            }
+            c.slot_state_id[i] = state_id
+            c.slot_model_id[i] = alloc_model_id(mut c)
+            c.slot_quad_off[i] = off
+            c.slot_quad_cap[i] = scap
+            c.slot_quad_count[i] = qcount_u64.to_u32()
+            c.slot_quad_stride[i] = quad_stride
+            c.slot_flags[i] = clean_flags
+            c.slot_gen[i] = c.generation
+            c.slot_ref[i] = 1u8
+            c.slot_used[i] = 1u8
+            c.live_count += 1u32
+            if want_pin {
+                c.pinned_count += 1u32
+            }
+            c.quad_bytes_resident = std.u64.saturating_add(c.quad_bytes_resident, quad_bytes.len())
+            index_insert(mut c, state_id, slot)
+            return read_slot_model(c, slot)
+        }
+        c.quad_bytes_resident = std.u64.saturating_add(
+            std.u64.saturating_sub(c.quad_bytes_resident, old_bytes),
+            quad_bytes.len(),
+        )
+        c.eviction_count = std.u64.saturating_add(c.eviction_count, 1u64)
+        c.slot_state_id[i] = state_id
+        c.slot_model_id[i] = alloc_model_id(mut c)
+        c.slot_quad_off[i] = new_off
+        c.slot_quad_cap[i] = new_cap
+        c.slot_quad_count[i] = qcount_u64.to_u32()
+        c.slot_quad_stride[i] = quad_stride
+        c.slot_flags[i] = clean_flags
+        c.slot_gen[i] = c.generation
+        c.slot_ref[i] = 1u8
+        c.slot_used[i] = 1u8
+        if want_pin {
+            c.pinned_count += 1u32
+        }
+        index_insert(mut c, state_id, slot)
+        return read_slot_model(c, slot)
+    }
+
+    // Fresh empty slot.
+    let (off, scap) = match write_quad_span(mut c, quad_bytes) {
+        .Some(pair) => pair,
+        .None => return missing_model(),
+    }
+    c.slot_state_id[i] = state_id
+    c.slot_model_id[i] = alloc_model_id(mut c)
+    c.slot_quad_off[i] = off
+    c.slot_quad_cap[i] = scap
+    c.slot_quad_count[i] = qcount_u64.to_u32()
+    c.slot_quad_stride[i] = quad_stride
+    c.slot_flags[i] = clean_flags
+    c.slot_gen[i] = c.generation
+    c.slot_ref[i] = 1u8
+    c.slot_used[i] = 1u8
+    c.live_count += 1u32
+    if want_pin {
+        c.pinned_count += 1u32
+    }
+    c.quad_bytes_resident = std.u64.saturating_add(c.quad_bytes_resident, quad_bytes.len())
+    index_insert(mut c, state_id, slot)
+    read_slot_model(c, slot)
+}
+
+/// Inserts or updates a cached model with `MODEL_FLAG_PINNED` set.
+pub fn DynamicModelCache.insert_pinned(
+    mut c: DynamicModelCache,
+    state_id: u32,
+    quad_bytes: [u8],
+    quad_stride: u16,
+    flags: u16,
+) -> BakedModel {
+    c.insert(state_id, quad_bytes, quad_stride, flags | MODEL_FLAG_PINNED)
+}
+
+/// Sets or clears the eviction-pin bit on a currently resident `state_id`.
+/// Returns `true` if `state_id` was found, or `false` if not cached.
+pub fn DynamicModelCache.set_pinned(mut c: DynamicModelCache, state_id: u32, pinned: bool) -> bool {
+    let slot: u32 = match find_slot(c, state_id) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let i: u64 = slot.to_u64()
+    let was_pin: bool = (c.slot_flags[i] & MODEL_FLAG_PINNED) != 0u16
+    if pinned && !was_pin {
+        c.slot_flags[i] = c.slot_flags[i] | MODEL_FLAG_PINNED
+        c.pinned_count += 1u32
+    } else if !pinned && was_pin {
+        c.slot_flags[i] = c.slot_flags[i] & (~MODEL_FLAG_PINNED)
+        c.pinned_count -= 1u32
+    }
+    true
+}
+
+/// Removes a single `state_id` from the cache (including pinned entries).
+/// Returns `true` if it was present. Does not increment `eviction_count`.
+pub fn DynamicModelCache.invalidate_state(mut c: DynamicModelCache, state_id: u32) -> bool {
+    let slot: u32 = match find_slot(c, state_id) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let i: u64 = slot.to_u64()
+    let old_bytes: u64 = c.slot_quad_count[i].to_u64() * c.slot_quad_stride[i].to_u64()
+    let old_off: u32 = c.slot_quad_off[i]
+    let old_cap: u32 = c.slot_quad_cap[i]
+    if (c.slot_flags[i] & MODEL_FLAG_PINNED) != 0u16 {
+        c.pinned_count -= 1u32
+    }
+    index_remove(mut c, state_id)
+    c.slot_used[i] = 0u8
+    c.slot_ref[i] = 0u8
+    c.slot_flags[i] = MODEL_FLAG_NONE
+    c.slot_model_id[i] = MISSING_MODEL_ID
+    c.slot_quad_count[i] = 0u32
+    c.slot_quad_cap[i] = 0u32
+    c.live_count -= 1u32
+    c.quad_bytes_resident = std.u64.saturating_sub(c.quad_bytes_resident, old_bytes)
+    release_span(mut c, old_off, old_cap)
+    true
+}
+
+/// Invalidates every resident model (including pinned entries) on resource reload.
+///
+/// Advances `generation` (skipping `0`) and increments `reload_count` so previously
+/// handed-out `BakedModel` descriptors resolve to `missing_quads` via `quads()`.
+/// Retains existing slot and arena allocations and does not increment `eviction_count`.
+pub fn DynamicModelCache.invalidate_all(mut c: DynamicModelCache) {
+    let n: u64 = c.cap.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        c.slot_used[i] = 0u8
+        c.slot_ref[i] = 0u8
+        c.slot_flags[i] = MODEL_FLAG_NONE
+        c.slot_model_id[i] = MISSING_MODEL_ID
+        c.slot_quad_count[i] = 0u32
+        c.slot_quad_cap[i] = 0u32
+        i += 1u64
+    }
+    let idx_cap: u64 = c.index_slots.len()
+    i = 0u64
+    while i < idx_cap {
+        c.index_slots[i] = CACHE_EMPTY_SLOT
+        i += 1u64
+    }
+    c.quad_arena.clear()
+    c.free_off.clear()
+    c.free_len.clear()
+    c.dead_bytes = 0u64
+    c.live_count = 0u32
+    c.pinned_count = 0u32
+    c.clock_hand = 0u32
+    c.quad_bytes_resident = 0u64
+    let next_gen: u32 = std.u32.wrapping_add(c.generation, 1u32)
+    c.generation = if next_gen == 0u32 { 1u32 } else { next_gen }
+    c.reload_count = std.u64.saturating_add(c.reload_count, 1u64)
+}
+
+/// Returns a telemetry snapshot for `c`.
+pub fn DynamicModelCache.stats(c: DynamicModelCache) -> ModelCacheStats {
+    ModelCacheStats {
+        cap: c.cap,
+        len: c.live_count,
+        pinned: c.pinned_count,
+        generation: c.generation,
+        reload_count: c.reload_count,
+        hit_count: c.hit_count,
+        miss_count: c.miss_count,
+        eviction_count: c.eviction_count,
+        pin_reject_count: c.pin_reject_count,
+        quad_bytes_resident: c.quad_bytes_resident,
+        arena_bytes: c.quad_arena.len(),
+    }
+}

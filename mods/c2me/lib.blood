@@ -1,0 +1,542 @@
+namespace c2me
+
+// Direct 1:1 MIT Blood port of RelativityMC/C2ME-fabric (0.4.0+beta.1, commit
+// 3adfe25441e07cda2612f8a7ee2dedd6b65a8cbc) thread-pool sizing, configuration,
+// and chunk coordinate helpers. Uses `packages/core/bcfg` instead of NightConfig.
+
+/// Canonical mod identifier matching `C2MEConstants.MODID`.
+pub const MOD_ID: str = "c2me"
+
+/// Minimum valid worker thread count (`ConfigSystem.LongChecks.THREAD_COUNT`).
+pub const MIN_THREAD_COUNT: u32 = 1u32
+
+/// Maximum valid worker thread count (`ConfigSystem.LongChecks.THREAD_COUNT`, `0x7FFF`).
+pub const MAX_THREAD_COUNT: u32 = 0x7FFFu32
+
+/// Minimum valid worker thread priority (`Thread.MIN_PRIORITY`).
+pub const MIN_THREAD_PRIORITY: u8 = 1u8
+
+/// Maximum valid worker thread priority (`Thread.MAX_PRIORITY`).
+pub const MAX_THREAD_PRIORITY: u8 = 10u8
+
+/// Default worker thread priority (`Thread.NORM_PRIORITY - 1` in `ModuleEntryPoint`).
+pub const DEFAULT_THREAD_PRIORITY: u8 = 4u8
+
+/// Default number of priority buckets (`FlowSched` `ExecutorManager`).
+pub const DEFAULT_PRIORITY_BUCKETS: u32 = 64u32
+
+/// Minimum allowed lock-stripe count (power of two).
+pub const MIN_LOCK_STRIPES: u32 = 16u32
+
+/// Default lock-stripe count for `ChunkRadiusLockTable`.
+pub const DEFAULT_LOCK_STRIPES: u32 = 256u32
+
+/// Maximum allowed lock-stripe count (power of two).
+pub const MAX_LOCK_STRIPES: u32 = 1048576u32
+
+/// Maximum allowed chunk lock halo radius (`16` covers up to `33x33`, including `17x17`).
+pub const MAX_LOCK_RADIUS: u32 = 16u32
+
+/// Default maximum simultaneously locked chunk tokens in `ChunkRadiusLockTable`.
+pub const DEFAULT_LOCK_TABLE_CAP: u32 = 4096u32
+
+/// Default maximum queued tickets in `ChunkGenScheduler`.
+pub const DEFAULT_SCHEDULER_CAP: u32 = 2048u32
+
+/// Chebyshev radius around a synchronous chunk load receiving boosted priority
+/// (`SchedulingManager.getPriority`).
+pub const SYNC_LOAD_BOOST_RADIUS: u32 = 8u32
+
+/// Ticket level for entity-ticking chunks (`ChunkLevel.ENTITY_TICKING_LEVEL`).
+pub const ENTITY_TICKING_LEVEL: i32 = 31i32
+
+/// Ticket level for block-ticking chunks (`ChunkLevel.BLOCK_TICKING_LEVEL`).
+pub const BLOCK_TICKING_LEVEL: i32 = 32i32
+
+/// Ticket level for full accessible chunks (`ChunkLevel.FULL_CHUNK_LEVEL`).
+pub const FULL_CHUNK_LEVEL: i32 = 33i32
+
+/// Highest accessible-pyramid level (`ChunkLevels.INACCESSIBLE = 33 + 11`).
+pub const INACCESSIBLE_CHUNK_LEVEL: i32 = 44i32
+
+/// Sentinel level for unloaded or unprioritized chunks (`SchedulingManager.MAX_LEVEL`).
+pub const MAX_SCHEDULING_LEVEL: i32 = 45i32
+
+/// Priority passed to `GlobalExecutors.prioritizedScheduler.executor(15)` by
+/// `ChunkSystemExecutors`.
+pub const BACKGROUND_EXECUTOR_PRIORITY: i32 = 15i32
+
+/// Default interval between mid-tick chunk tasks in nanoseconds (`-1` disables).
+pub const DEFAULT_MID_TICK_INTERVAL_NS: i64 = 100_000i64
+
+/// Default soft limit for the I/O worker chunk NBT cache (`c2me-opts-chunkio`).
+pub const DEFAULT_CHUNK_DATA_CACHE_SOFT_LIMIT: u32 = 8192u32
+
+/// Default hard limit for the I/O worker chunk NBT cache (matches upstream literal `32678`
+/// in `c2me-opts-chunkio/common/Config.java`).
+pub const DEFAULT_CHUNK_DATA_CACHE_LIMIT: u32 = 32678u32
+
+/// Auto-save scheduling mode matching `c2me-opts-scheduling` `Config.AutoSaveMode`.
+@derive(Copy, Eq)
+pub enum AutoSaveMode {
+    /// Vanilla auto-save behavior performed every tick during ticking.
+    Vanilla,
+    /// C2ME enhanced auto-save performed when the server has spare time after ticking.
+    Enhanced,
+    /// Pre-1.18 periodic auto-save performed every 6000 ticks during ticking.
+    Periodic,
+}
+
+/// Returns the canonical uppercase string name of an `AutoSaveMode`.
+pub fn AutoSaveMode.name(mode: AutoSaveMode) -> str {
+    match mode {
+        .Vanilla => "VANILLA",
+        .Enhanced => "ENHANCED",
+        .Periodic => "PERIODIC",
+    }
+}
+
+/// Parses an `AutoSaveMode` from its canonical name, returning `fallback` on unknown text.
+pub fn parse_auto_save_mode(raw: str, fallback: AutoSaveMode) -> AutoSaveMode {
+    if raw == "VANILLA" || raw == "vanilla" {
+        .Vanilla
+    } else if raw == "ENHANCED" || raw == "enhanced" {
+        .Enhanced
+    } else if raw == "PERIODIC" || raw == "periodic" {
+        .Periodic
+    } else {
+        fallback
+    }
+}
+
+/// Configuration for C2ME thread-pool sizing, lock striping, and chunk-gen scheduling.
+@derive(Copy, Eq)
+pub struct C2meConfig {
+    /// Number of worker slots in the prioritized global executor (`1..=32767`).
+    pub global_executor_parallelism: u32
+    /// Worker thread priority (`1..=10`, default `4`).
+    pub thread_pool_priority: u8
+    /// Power-of-two lock-stripe count for `ChunkRadiusLockTable`.
+    pub lock_stripes: u32
+    /// Maximum simultaneously locked chunk entries in `ChunkRadiusLockTable`.
+    pub lock_table_capacity: u32
+    /// Maximum number of queued tickets in `ChunkGenScheduler`.
+    pub max_pending_tickets: u32
+    /// Number of priority buckets mapped by `priority_bucket` (`1..=256`, default `64`).
+    pub priority_buckets: u32
+    /// Maximum concurrent in-flight tickets permitted per worker (`>= 1`, default `1`).
+    pub per_worker_concurrency: u32
+    /// Chebyshev radius around a synchronous load receiving priority boost (default `8`).
+    pub sync_load_boost_radius: u32
+    /// Whether async chunk serialization is enabled (default `true`).
+    pub async_serialization: bool
+    /// Whether to regenerate errored chunks on load failure (default `false`).
+    pub recover_from_errors: bool
+    /// Whether to allow unloading POIs when chunks unload (default `true`).
+    pub allow_poi_unloading: bool
+    /// Whether to synchronize player ticket management (default `true`).
+    pub sync_player_tickets: bool
+    /// Whether to aggressively unload unused chunks (default `false`).
+    pub low_memory_mode: bool
+    /// Whether to restore legacy neighbor chunk loading behavior (default `false`).
+    pub use_legacy_scheduling: bool
+    /// Interval between mid-tick chunk tasks in nanoseconds (`-1` disables, default `100_000`).
+    pub mid_tick_chunk_tasks_interval_ns: i64
+    /// Auto-save scheduling mode (default `.Enhanced`).
+    pub auto_save_mode: AutoSaveMode
+    /// Soft limit for the chunk NBT I/O cache (default `8192`).
+    pub chunk_data_cache_soft_limit: u32
+    /// Hard limit for the chunk NBT I/O cache (default `32678`).
+    pub chunk_data_cache_limit: u32
+}
+
+/// Clamps a raw thread count into `[MIN_THREAD_COUNT, MAX_THREAD_COUNT]`.
+pub fn clamp_thread_count(value: i64) -> u32 {
+    if value <= MIN_THREAD_COUNT.to_i64() {
+        MIN_THREAD_COUNT
+    } else if value >= MAX_THREAD_COUNT.to_i64() {
+        MAX_THREAD_COUNT
+    } else {
+        value.to_u32()
+    }
+}
+
+/// Clamps a raw worker thread priority into `[MIN_THREAD_PRIORITY, MAX_THREAD_PRIORITY]`.
+pub fn clamp_thread_priority(value: i64) -> u8 {
+    if value <= MIN_THREAD_PRIORITY.to_i64() {
+        MIN_THREAD_PRIORITY
+    } else if value >= MAX_THREAD_PRIORITY.to_i64() {
+        MAX_THREAD_PRIORITY
+    } else {
+        value.to_u8()
+    }
+}
+
+/// Rounds `n` up to the next power of two, clamped to `[min_val, max_val]`.
+pub fn next_pow2_u32(n: u32, min_val: u32, max_val: u32) -> u32 {
+    let target: u32 = if n < min_val { min_val } else { n }
+    if target >= max_val {
+        return max_val
+    }
+    let cap: u32 = 1u32
+    while cap < target && cap < 0x4000_0000u32 {
+        cap = cap << 1u32
+    }
+    if cap > max_val { max_val } else if cap < min_val { min_val } else { cap }
+}
+
+priv fn clamp_parallelism_f64(raw: f64) -> u32 {
+    if std.f64.is_nan(raw) || raw <= 1.0f64 {
+        return MIN_THREAD_COUNT
+    }
+    let max_f: f64 = MAX_THREAD_COUNT.to_f64()
+    if raw >= max_f {
+        return MAX_THREAD_COUNT
+    }
+    let floored: f64 = std.f64.floor(raw)
+    if floored <= 1.0f64 {
+        MIN_THREAD_COUNT
+    } else {
+        floored.to_u32()
+    }
+}
+
+/// Host hardware and runtime inputs for C2ME's `ModuleEntryPoint.DEFAULT_EXPRESSION`.
+/// Pure value type so callers pass explicit named fields without OS capabilities.
+@derive(Copy, Eq)
+pub struct HostEnv {
+    /// Available logical CPU core count (`cpus`).
+    pub cpu_cores: u32
+    /// Maximum heap memory in GiB (`mem_gb`).
+    pub mem_gb: f64
+    /// Whether the host runs Windows (`is_windows`, uses divisor `1.6` instead of `1.3`).
+    pub is_windows: bool
+    /// Whether running on a client (`is_client`, subtracts 1 worker and raises heap reserve).
+    pub is_client: bool
+}
+
+/// Computes C2ME's CPU-only parallelism term from `ModuleEntryPoint.DEFAULT_EXPRESSION`:
+/// `max(1, floor((cpu_cores / (is_windows ? 1.6 : 1.3)) - (is_client ? 1 : 0)))`.
+pub fn default_global_exec_parallelism_cpu(env: HostEnv) -> u32 {
+    let div: f64 = if env.is_windows { 1.6f64 } else { 1.3f64 }
+    let client_sub: f64 = if env.is_client { 1.0f64 } else { 0.0f64 }
+    let cpu_term: f64 = (env.cpu_cores.to_f64() / div) - client_sub
+    clamp_parallelism_f64(cpu_term)
+}
+
+/// Computes C2ME's core-count-only default global executor parallelism heuristic
+/// (`max(1, floor(cpu_cores / 1.3))`, clamped to `[1, 32767]`), matching the
+/// non-Windows, server, unbounded-heap branch of `ModuleEntryPoint.DEFAULT_EXPRESSION`.
+pub fn default_global_exec_parallelism(cpu_cores: u32) -> u32 {
+    clamp_parallelism_f64(cpu_cores.to_f64() / 1.3f64)
+}
+
+priv fn eval_parallelism_with_reserve(
+    env: HostEnv,
+    client_reserve_gb: f64,
+    server_reserve_gb: f64,
+) -> u32 {
+    if std.f64.is_nan(env.mem_gb) {
+        return MIN_THREAD_COUNT
+    }
+    let div: f64 = if env.is_windows { 1.6f64 } else { 1.3f64 }
+    let client_sub: f64 = if env.is_client { 1.0f64 } else { 0.0f64 }
+    let cpu_term: f64 = (env.cpu_cores.to_f64() / div) - client_sub
+    let mem_reserve: f64 = if env.is_client { client_reserve_gb } else { server_reserve_gb }
+    let mem_term: f64 = (env.mem_gb - mem_reserve) / 0.6f64
+    let chosen: f64 = if cpu_term < mem_term { cpu_term } else { mem_term }
+    clamp_parallelism_f64(chosen)
+}
+
+/// Computes C2ME `0.4.0+beta.1` (`26.1.2`) `ModuleEntryPoint.DEFAULT_EXPRESSION` directly:
+/// `max(1, min((is_windows ? cpus / 1.6 : cpus / 1.3) - (is_client ? 1 : 0),
+///             (mem_gb - (is_client ? 1.0 : 0.5)) / 0.6))`,
+/// truncated to an integer and clamped to `[1, 32767]`.
+pub fn default_global_exec_parallelism_for(env: HostEnv) -> u32 {
+    eval_parallelism_with_reserve(env, 1.0f64, 0.5f64)
+}
+
+/// Computes C2ME `ver/1.21.1` `ModuleEntryPoint.DEFAULT_EXPRESSION` directly
+/// (same CPU heuristic, with heap reserve `1.2` GiB on client and `0.6` GiB on server).
+pub fn default_global_exec_parallelism_1211(env: HostEnv) -> u32 {
+    eval_parallelism_with_reserve(env, 1.2f64, 0.6f64)
+}
+
+/// Builds a `C2meConfig` with C2ME's upstream defaults sized from `cpu_cores`.
+pub fn C2meConfig.default(cpu_cores: u32) -> C2meConfig {
+    C2meConfig {
+        global_executor_parallelism: default_global_exec_parallelism(cpu_cores),
+        thread_pool_priority: DEFAULT_THREAD_PRIORITY,
+        lock_stripes: DEFAULT_LOCK_STRIPES,
+        lock_table_capacity: DEFAULT_LOCK_TABLE_CAP,
+        max_pending_tickets: DEFAULT_SCHEDULER_CAP,
+        priority_buckets: DEFAULT_PRIORITY_BUCKETS,
+        per_worker_concurrency: 1u32,
+        sync_load_boost_radius: SYNC_LOAD_BOOST_RADIUS,
+        async_serialization: true,
+        recover_from_errors: false,
+        allow_poi_unloading: true,
+        sync_player_tickets: true,
+        low_memory_mode: false,
+        use_legacy_scheduling: false,
+        mid_tick_chunk_tasks_interval_ns: DEFAULT_MID_TICK_INTERVAL_NS,
+        auto_save_mode: .Enhanced,
+        chunk_data_cache_soft_limit: DEFAULT_CHUNK_DATA_CACHE_SOFT_LIMIT,
+        chunk_data_cache_limit: DEFAULT_CHUNK_DATA_CACHE_LIMIT,
+    }
+}
+
+/// Builds a `C2meConfig` sized from full host environment parameters (`26.1.2` formula).
+pub fn C2meConfig.for_env(env: HostEnv) -> C2meConfig {
+    let cfg: C2meConfig = C2meConfig.default(env.cpu_cores)
+    cfg.global_executor_parallelism = default_global_exec_parallelism_for(env)
+    cfg
+}
+
+/// Returns a copy of `cfg` with every numeric bound normalized to safe limits.
+pub fn C2meConfig.normalized(cfg: C2meConfig) -> C2meConfig {
+    let out: C2meConfig = cfg
+    out.global_executor_parallelism = clamp_thread_count(cfg.global_executor_parallelism.to_i64())
+    out.thread_pool_priority = clamp_thread_priority(cfg.thread_pool_priority.to_i64())
+    out.lock_stripes = next_pow2_u32(cfg.lock_stripes, MIN_LOCK_STRIPES, MAX_LOCK_STRIPES)
+    out.lock_table_capacity = if cfg.lock_table_capacity == 0u32 {
+        DEFAULT_LOCK_TABLE_CAP
+    } else if cfg.lock_table_capacity > 1048576u32 {
+        1048576u32
+    } else {
+        cfg.lock_table_capacity
+    }
+    out.max_pending_tickets = if cfg.max_pending_tickets == 0u32 {
+        DEFAULT_SCHEDULER_CAP
+    } else if cfg.max_pending_tickets > 1048576u32 {
+        1048576u32
+    } else {
+        cfg.max_pending_tickets
+    }
+    out.priority_buckets = if cfg.priority_buckets == 0u32 {
+        1u32
+    } else if cfg.priority_buckets > 256u32 {
+        256u32
+    } else {
+        cfg.priority_buckets
+    }
+    out.per_worker_concurrency = if cfg.per_worker_concurrency == 0u32 {
+        1u32
+    } else if cfg.per_worker_concurrency > 1024u32 {
+        1024u32
+    } else {
+        cfg.per_worker_concurrency
+    }
+    out.sync_load_boost_radius = if cfg.sync_load_boost_radius > MAX_LOCK_RADIUS {
+        MAX_LOCK_RADIUS
+    } else {
+        cfg.sync_load_boost_radius
+    }
+    out.mid_tick_chunk_tasks_interval_ns = if cfg.mid_tick_chunk_tasks_interval_ns < -1i64 {
+        -1i64
+    } else {
+        cfg.mid_tick_chunk_tasks_interval_ns
+    }
+    out.chunk_data_cache_soft_limit = if cfg.chunk_data_cache_soft_limit == 0u32 {
+        1u32
+    } else {
+        cfg.chunk_data_cache_soft_limit
+    }
+    out.chunk_data_cache_limit = if cfg.chunk_data_cache_limit < out.chunk_data_cache_soft_limit {
+        out.chunk_data_cache_soft_limit
+    } else {
+        cfg.chunk_data_cache_limit
+    }
+    out
+}
+
+/// Returns the total concurrent in-flight ticket cap across all workers.
+pub fn C2meConfig.max_in_flight(cfg: C2meConfig) -> u32 {
+    let w: u64 = clamp_thread_count(cfg.global_executor_parallelism.to_i64()).to_u64()
+    let p: u64 = if cfg.per_worker_concurrency == 0u32 { 1u64 } else { cfg.per_worker_concurrency.to_u64() }
+    let prod: u64 = w * p
+    if prod > 1048576u64 { 1048576u32 } else { prod.to_u32() }
+}
+
+/// Loads a `C2meConfig` from a parsed `bcfg.BcfgDoc` (replacing NightConfig).
+/// Missing keys fall back to `C2meConfig.for_env(env)`.
+pub fn C2meConfig.from_bcfg(doc: bcfg.BcfgDoc, env: HostEnv) -> C2meConfig {
+    let base: C2meConfig = C2meConfig.for_env(env)
+    let raw_par: str = doc.get_or("globalExecutorParallelism", "default")
+    let par_i64: i64 = if raw_par == "default" {
+        base.global_executor_parallelism.to_i64()
+    } else {
+        doc.get_i64_or("globalExecutorParallelism", base.global_executor_parallelism.to_i64())
+    }
+    let out: C2meConfig = base
+    out.global_executor_parallelism = clamp_thread_count(par_i64)
+    out.thread_pool_priority = clamp_thread_priority(
+        doc.get_i64_or("threadPoolPriority", base.thread_pool_priority.to_i64()),
+    )
+    out.lock_stripes = doc.get_i64_clamped(
+        "lockStripes",
+        base.lock_stripes.to_i64(),
+        MIN_LOCK_STRIPES.to_i64(),
+        MAX_LOCK_STRIPES.to_i64(),
+    ).to_u32()
+    out.lock_table_capacity = doc.get_i64_clamped(
+        "lockTableCapacity",
+        base.lock_table_capacity.to_i64(),
+        1i64,
+        1048576i64,
+    ).to_u32()
+    out.max_pending_tickets = doc.get_i64_clamped(
+        "maxPendingTickets",
+        base.max_pending_tickets.to_i64(),
+        1i64,
+        1048576i64,
+    ).to_u32()
+    out.priority_buckets = doc.get_i64_clamped(
+        "priorityBuckets",
+        base.priority_buckets.to_i64(),
+        1i64,
+        256i64,
+    ).to_u32()
+    out.per_worker_concurrency = doc.get_i64_clamped(
+        "perWorkerConcurrency",
+        base.per_worker_concurrency.to_i64(),
+        1i64,
+        1024i64,
+    ).to_u32()
+    out.sync_load_boost_radius = doc.get_i64_clamped(
+        "syncLoadBoostRadius",
+        base.sync_load_boost_radius.to_i64(),
+        0i64,
+        MAX_LOCK_RADIUS.to_i64(),
+    ).to_u32()
+    out.async_serialization = doc.get_bool_or("chunkSystem.asyncSerialization", base.async_serialization)
+    out.recover_from_errors = doc.get_bool_or("chunkSystem.recoverFromErrors", base.recover_from_errors)
+    out.allow_poi_unloading = doc.get_bool_or("chunkSystem.allowPOIUnloading", base.allow_poi_unloading)
+    out.sync_player_tickets = doc.get_bool_or("chunkSystem.syncPlayerTickets", base.sync_player_tickets)
+    out.low_memory_mode = doc.get_bool_or("chunkSystem.lowMemoryMode", base.low_memory_mode)
+    out.use_legacy_scheduling = doc.get_bool_or("chunkSystem.useLegacyScheduling", base.use_legacy_scheduling)
+    out.mid_tick_chunk_tasks_interval_ns = doc.get_i64_or(
+        "generalOptimizations.midTickChunkTasksInterval",
+        base.mid_tick_chunk_tasks_interval_ns,
+    )
+    out.auto_save_mode = parse_auto_save_mode(
+        doc.get_or("generalOptimizations.autoSave.mode", base.auto_save_mode.name()),
+        base.auto_save_mode,
+    )
+    out.chunk_data_cache_soft_limit = doc.get_i64_clamped(
+        "ioSystem.chunkDataCacheSoftLimit",
+        base.chunk_data_cache_soft_limit.to_i64(),
+        1i64,
+        10485760i64,
+    ).to_u32()
+    out.chunk_data_cache_limit = doc.get_i64_clamped(
+        "ioSystem.chunkDataCacheLimit",
+        base.chunk_data_cache_limit.to_i64(),
+        1i64,
+        10485760i64,
+    ).to_u32()
+    out.normalized()
+}
+
+/// Parses a `c2me.toml` / `.bcfg` text snippet using `bcfg` (zero NightConfig dependency).
+pub fn C2meConfig.parse_bcfg(src: str, env: HostEnv) -> C2meConfig {
+    let doc: bcfg.BcfgDoc = bcfg.parse(src)
+    C2meConfig.from_bcfg(doc, env)
+}
+
+/// Serializes `cfg` into a `bcfg.BcfgDoc` using C2ME's canonical dotted key names.
+pub fn C2meConfig.to_bcfg(cfg: C2meConfig) -> bcfg.BcfgDoc {
+    let n: C2meConfig = cfg.normalized()
+    let doc: bcfg.BcfgDoc = bcfg.BcfgDoc.new()
+    doc.set_i64("globalExecutorParallelism", n.global_executor_parallelism.to_i64())
+    doc.set_i64("threadPoolPriority", n.thread_pool_priority.to_i64())
+    doc.set_i64("lockStripes", n.lock_stripes.to_i64())
+    doc.set_i64("lockTableCapacity", n.lock_table_capacity.to_i64())
+    doc.set_i64("maxPendingTickets", n.max_pending_tickets.to_i64())
+    doc.set_i64("priorityBuckets", n.priority_buckets.to_i64())
+    doc.set_i64("perWorkerConcurrency", n.per_worker_concurrency.to_i64())
+    doc.set_i64("syncLoadBoostRadius", n.sync_load_boost_radius.to_i64())
+    doc.set_bool("chunkSystem.asyncSerialization", n.async_serialization)
+    doc.set_bool("chunkSystem.recoverFromErrors", n.recover_from_errors)
+    doc.set_bool("chunkSystem.allowPOIUnloading", n.allow_poi_unloading)
+    doc.set_bool("chunkSystem.syncPlayerTickets", n.sync_player_tickets)
+    doc.set_bool("chunkSystem.lowMemoryMode", n.low_memory_mode)
+    doc.set_bool("chunkSystem.useLegacyScheduling", n.use_legacy_scheduling)
+    doc.set_i64("generalOptimizations.midTickChunkTasksInterval", n.mid_tick_chunk_tasks_interval_ns)
+    doc.set("generalOptimizations.autoSave.mode", n.auto_save_mode.name())
+    doc.set_i64("ioSystem.chunkDataCacheSoftLimit", n.chunk_data_cache_soft_limit.to_i64())
+    doc.set_i64("ioSystem.chunkDataCacheLimit", n.chunk_data_cache_limit.to_i64())
+    doc
+}
+
+priv fn i32_to_u32_bits(x: i32) -> u32 {
+    if x >= 0i32 {
+        x.to_u32()
+    } else {
+        (x.to_i64() + 4294967296i64).to_u32()
+    }
+}
+
+priv fn u32_bits_to_i32(bits: u32) -> i32 {
+    let v: i64 = bits.to_i64()
+    if v >= 2147483648i64 {
+        (v - 4294967296i64).to_i32()
+    } else {
+        v.to_i32()
+    }
+}
+
+/// Packs chunk coordinates `(cx, cz)` matching Minecraft's `ChunkPos.toLong(x, z)`.
+pub fn pack_chunk_pos(cx: i32, cz: i32) -> u64 {
+    let lo: u64 = i32_to_u32_bits(cx).to_u64()
+    let hi: u64 = i32_to_u32_bits(cz).to_u64()
+    lo | (hi << 32u64)
+}
+
+/// Unpacks the chunk X coordinate from a packed `ChunkPos` word.
+pub fn unpack_chunk_x(packed: u64) -> i32 {
+    u32_bits_to_i32((packed & 0xFFFF_FFFFu64).to_u32())
+}
+
+/// Unpacks the chunk Z coordinate from a packed `ChunkPos` word.
+pub fn unpack_chunk_z(packed: u64) -> i32 {
+    u32_bits_to_i32(((packed >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+/// Computes overflow-free Chebyshev distance `max(|ax - bx|, |az - bz|)` between two chunks.
+pub fn chebyshev_dist(ax: i32, az: i32, bx: i32, bz: i32) -> u32 {
+    let dx: i64 = ax.to_i64() - bx.to_i64()
+    let dz: i64 = az.to_i64() - bz.to_i64()
+    let adx: u64 = if dx < 0i64 { (-dx).to_u64() } else { dx.to_u64() }
+    let adz: u64 = if dz < 0i64 { (-dz).to_u64() } else { dz.to_u64() }
+    let m: u64 = if adx > adz { adx } else { adz }
+    if m > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { m.to_u32() }
+}
+
+/// Returns `true` when `(ax, az)` precedes `(bx, bz)` in canonical `(cz, cx)` order.
+pub fn chunk_coords_canonical_less(ax: i32, az: i32, bx: i32, bz: i32) -> bool {
+    if az != bz { az < bz } else { ax < bx }
+}
+
+@overflow(wrap)
+priv fn mix_u64(x: u64) -> u64 {
+    let z: u64 = x
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+@overflow(wrap)
+priv fn hash_chunk_token(world_id: u32, usage_tag: u8, cx: i32, cz: i32) -> u64 {
+    let pos: u64 = pack_chunk_pos(cx, cz)
+    let meta: u64 = (world_id.to_u64() << 8u64) | usage_tag.to_u64()
+    mix_u64(pos ^ (meta * 0x9E37_79B9_7F4A_7C15u64))
+}
+
+priv fn next_pow2_u64(n: u64, min_val: u64) -> u64 {
+    let cap: u64 = min_val
+    while cap < n && cap < 0x4000_0000_0000_0000u64 {
+        cap = cap << 1u64
+    }
+    cap
+}

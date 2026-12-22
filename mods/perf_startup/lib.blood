@@ -1,0 +1,854 @@
+namespace perf_startup
+
+// Clean-room startup optimizer mod state, configuration toggles, reporting, and
+// parallel-safe lazy asset index.
+//
+// `LazyAssetIndex` defers parsing and indexing of registered resource-pack manifests
+// (including Marrow's NUL-delimited `QUERY_ASSET_LIST` format) until the first lookup.
+// Once built, its sorted-by-`xxh64("ns:path", 0)` entry vector is read-only and
+// allocation-free to query (`O(log N)` binary search plus collision-safe bucket scan).
+// `SharedAssetIndex` wraps the index and interner behind `std.sync.Shared<std.sync.Mutex>`
+// so multiple worker threads can trigger lazy initialization and resolve assets safely.
+
+/// Asset entry originated from a `QUERY_ASSET_LIST` NUL-delimited manifest blob.
+pub const ASSET_FLAG_MANIFEST: u16 = 1u16 << 0u16
+
+/// Asset entry originated from a direct `(ns, path, offset, len)` registration.
+pub const ASSET_FLAG_DIRECT: u16 = 1u16 << 1u16
+
+/// Maximum supported pending or indexed entries in `LazyAssetIndex`.
+pub const MAX_ASSET_ENTRIES: u64 = 0x0400_0000u64
+
+/// Basis-point denominator (`100.00% = 10_000`).
+pub const RATIO_BPS_SCALE: u64 = 10_000u64
+
+/// Resolved asset descriptor stored inside `LazyAssetIndex`, sorted by `loc_hash`.
+@derive(Copy, Eq)
+pub struct AssetEntry {
+    /// Canonical `xxh64("ns:path", 0)` digest matching Marrow's VFS convention.
+    pub loc_hash: u64
+    /// Interned location ID inside `ResourceInterner`, or `INVALID_ID` when disabled.
+    pub loc_id: u32
+    /// Owning resource-pack or `.clot` slot index (higher slots override lower slots).
+    pub pack_slot: u16
+    /// Bitmask of `ASSET_FLAG_*` metadata bits.
+    pub flags: u16
+    /// Byte offset inside the backing pack archive (`0` for manifest-only entries).
+    pub byte_offset: u32
+    /// Byte length inside the backing pack archive (`0` for manifest-only entries).
+    pub byte_len: u32
+    /// Monotonic insertion sequence used to break ties within the same `pack_slot`.
+    pub seq: u32
+}
+
+/// Deferred, collision-safe lazy asset index backed by a sorted `AssetEntry` table.
+///
+/// After `ensure_built` returns, `lookup_hash` and `lookup` mutate no state and perform
+/// zero heap allocations, making them safe for concurrent read-only queries.
+pub struct LazyAssetIndex {
+    /// Sorted, deduplicated asset entries (populated lazily on `ensure_built`).
+    priv entries: Vec<AssetEntry>
+    /// Raw UTF-8 bytes of deferred NUL-delimited `QUERY_ASSET_LIST` manifests.
+    priv source_bytes: std.bytes.Bytes
+    /// Pack slot for each registered manifest blob.
+    priv source_slot: Vec<u16>
+    /// Start byte offset into `source_bytes` for each manifest blob.
+    priv source_off: Vec<u32>
+    /// Byte length into `source_bytes` for each manifest blob.
+    priv source_len: Vec<u32>
+    /// Raw namespace/path bytes of deferred direct asset registrations.
+    priv direct_bytes: std.bytes.Bytes
+    /// Namespace offset inside `direct_bytes` per direct registration.
+    priv direct_ns_off: Vec<u32>
+    /// Namespace length inside `direct_bytes` per direct registration.
+    priv direct_ns_len: Vec<u32>
+    /// Path offset inside `direct_bytes` per direct registration.
+    priv direct_path_off: Vec<u32>
+    /// Path length inside `direct_bytes` per direct registration.
+    priv direct_path_len: Vec<u32>
+    /// Pack slot per direct registration.
+    priv direct_slot: Vec<u16>
+    /// Archive byte offset per direct registration.
+    priv direct_byte_off: Vec<u32>
+    /// Archive byte length per direct registration.
+    priv direct_byte_len: Vec<u32>
+    /// `true` once `entries` reflects all currently registered sources.
+    priv built: bool
+    /// Number of times `ensure_built` has constructed or rebuilt `entries`.
+    priv build_count: u64
+}
+
+/// Creates an empty, unbuilt `LazyAssetIndex`.
+pub fn LazyAssetIndex.new() -> LazyAssetIndex {
+    LazyAssetIndex {
+        entries: Vec.new<AssetEntry>(),
+        source_bytes: std.bytes.Bytes.new(),
+        source_slot: Vec.new<u16>(),
+        source_off: Vec.new<u32>(),
+        source_len: Vec.new<u32>(),
+        direct_bytes: std.bytes.Bytes.new(),
+        direct_ns_off: Vec.new<u32>(),
+        direct_ns_len: Vec.new<u32>(),
+        direct_path_off: Vec.new<u32>(),
+        direct_path_len: Vec.new<u32>(),
+        direct_slot: Vec.new<u16>(),
+        direct_byte_off: Vec.new<u32>(),
+        direct_byte_len: Vec.new<u32>(),
+        built: false,
+        build_count: 0u64,
+    }
+}
+
+/// Returns `true` when the sorted lookup table is currently built and up to date.
+pub fn LazyAssetIndex.is_built(idx: LazyAssetIndex) -> bool {
+    idx.built
+}
+
+/// Returns the number of times `ensure_built` materialized the sorted table.
+pub fn LazyAssetIndex.build_count(idx: LazyAssetIndex) -> u64 {
+    idx.build_count
+}
+
+/// Returns the number of registered manifest blobs and direct deferred entries.
+pub fn LazyAssetIndex.source_count(idx: LazyAssetIndex) -> u32 {
+    (idx.source_slot.len() + idx.direct_slot.len()).to_u32()
+}
+
+/// Returns the number of deduplicated entries in the built table (`0` before build).
+pub fn LazyAssetIndex.len(idx: LazyAssetIndex) -> u32 {
+    idx.entries.len().to_u32()
+}
+
+/// Queues a NUL-delimited `QUERY_ASSET_LIST` manifest blob for deferred indexing
+/// under `pack_slot`. Does not parse or hash entries until `ensure_built` runs.
+/// Returns `false` if appending would exceed the `u32` buffer ceiling.
+pub fn LazyAssetIndex.register_nul_list(mut idx: LazyAssetIndex, pack_slot: u16, raw: [u8]) -> bool {
+    let cur: u64 = idx.source_bytes.len()
+    let n: u64 = raw.len()
+    if n > MAX_ARENA_BYTES || cur > MAX_ARENA_BYTES - n {
+        return false
+    }
+    idx.source_bytes.push_bytes(raw)
+    idx.source_slot.push(pack_slot)
+    idx.source_off.push(cur.to_u32())
+    idx.source_len.push(n.to_u32())
+    idx.built = false
+    true
+}
+
+/// Queues a single direct `(ns, path, byte_offset, byte_len)` asset record for
+/// deferred indexing under `pack_slot`. Returns `false` if buffers overflow `u32`.
+pub fn LazyAssetIndex.register_entry(
+    mut idx: LazyAssetIndex,
+    pack_slot: u16,
+    ns: [u8],
+    path: [u8],
+    byte_offset: u32,
+    byte_len: u32,
+) -> bool {
+    let cur: u64 = idx.direct_bytes.len()
+    let nlen: u64 = ns.len()
+    let plen: u64 = path.len()
+    if nlen > MAX_ARENA_BYTES || plen > MAX_ARENA_BYTES || cur > MAX_ARENA_BYTES - nlen {
+        return false
+    }
+    let after_ns: u64 = cur + nlen
+    if after_ns > MAX_ARENA_BYTES - plen {
+        return false
+    }
+    idx.direct_bytes.push_bytes(ns)
+    idx.direct_bytes.push_bytes(path)
+    idx.direct_ns_off.push(cur.to_u32())
+    idx.direct_ns_len.push(nlen.to_u32())
+    idx.direct_path_off.push(after_ns.to_u32())
+    idx.direct_path_len.push(plen.to_u32())
+    idx.direct_slot.push(pack_slot)
+    idx.direct_byte_off.push(byte_offset)
+    idx.direct_byte_len.push(byte_len)
+    idx.built = false
+    true
+}
+
+/// Checks whether `raw` starts with `prefix`.
+priv fn starts_with_bytes(raw: [u8], prefix: [u8]) -> bool {
+    let plen: u64 = prefix.len()
+    if raw.len() < plen {
+        return false
+    }
+    std.bytes.eq(raw[0u64..plen], prefix)
+}
+
+/// Parses `assets/<ns>/<path>`, `data/<ns>/<path>`, `<ns>:<path>`, or `<path>` into
+/// `(ns_start, ns_end, path_start, path_end)` indices within `raw`.
+/// `ns_start == ns_end` signals the caller to substitute `DEFAULT_NAMESPACE`.
+priv fn split_asset_key(raw: [u8]) -> (u64, u64, u64, u64) {
+    let n: u64 = raw.len()
+    let assets_pfx: [u8] = "assets/"
+    if starts_with_bytes(raw, assets_pfx) {
+        let i: u64 = 7u64
+        while i < n {
+            if raw[i] == '/' {
+                if i > 7u64 && i + 1u64 <= n {
+                    return (7u64, i, i + 1u64, n)
+                }
+                break
+            }
+            i += 1u64
+        }
+    }
+    let data_pfx: [u8] = "data/"
+    if starts_with_bytes(raw, data_pfx) {
+        let i: u64 = 5u64
+        while i < n {
+            if raw[i] == '/' {
+                if i > 5u64 && i + 1u64 <= n {
+                    return (5u64, i, i + 1u64, n)
+                }
+                break
+            }
+            i += 1u64
+        }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == ':' {
+            return (0u64, i, i + 1u64, n)
+        }
+        i += 1u64
+    }
+    (0u64, 0u64, 0u64, n)
+}
+
+/// Orders `AssetEntry` records by `(loc_hash, loc_id, pack_slot, seq)` ascending.
+priv fn entry_less(a: AssetEntry, b: AssetEntry) -> bool {
+    if a.loc_hash != b.loc_hash {
+        return a.loc_hash < b.loc_hash
+    }
+    if a.loc_id != b.loc_id {
+        return a.loc_id < b.loc_id
+    }
+    if a.pack_slot != b.pack_slot {
+        return a.pack_slot < b.pack_slot
+    }
+    a.seq < b.seq
+}
+
+/// Restores the max-heap invariant for `entries[root..heap_len]`.
+priv fn sift_down_entries(mut entries: Vec<AssetEntry>, start: u64, heap_len: u64) {
+    let root: u64 = start
+    while root * 2u64 + 1u64 < heap_len {
+        let child: u64 = root * 2u64 + 1u64
+        let best: u64 = root
+        if entry_less(entries[best], entries[child]) {
+            best = child
+        }
+        if child + 1u64 < heap_len && entry_less(entries[best], entries[child + 1u64]) {
+            best = child + 1u64
+        }
+        if best == root {
+            return
+        }
+        let tmp: AssetEntry = entries[root]
+        entries[root] = entries[best]
+        entries[best] = tmp
+        root = best
+    }
+}
+
+/// Deterministic, zero-allocation, `O(N log N)` worst-case in-place heapsort over `entries`.
+priv fn sort_entries(mut entries: Vec<AssetEntry>) {
+    let n: u64 = entries.len()
+    if n < 2u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_entries(mut entries, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp: AssetEntry = entries[0u64]
+        entries[0u64] = entries[end]
+        entries[end] = tmp
+        sift_down_entries(mut entries, 0u64, end)
+    }
+}
+
+/// Materializes the sorted, deduplicated asset index if it is not already built.
+///
+/// Higher `pack_slot` entries override lower `pack_slot` entries (last-writer-wins
+/// when slots tie). When `intern_enabled` is `true`, every unique `(namespace, path)`
+/// is interned into `interner` for collision-safe equality verification.
+pub fn LazyAssetIndex.ensure_built(
+    mut idx: LazyAssetIndex,
+    mut interner: ResourceInterner,
+    intern_enabled: bool,
+) {
+    if idx.built {
+        return
+    }
+    idx.entries.clear()
+    let def_ns: [u8] = DEFAULT_NAMESPACE
+    let seq: u32 = 0u32
+    let src_blob: [u8] = idx.source_bytes.view_of()
+
+    // Parse deferred NUL-delimited manifest blobs.
+    let si: u64 = 0u64
+    let scount: u64 = idx.source_slot.len()
+    while si < scount {
+        let slot: u16 = idx.source_slot[si]
+        let off: u64 = idx.source_off[si].to_u64()
+        let end: u64 = off + idx.source_len[si].to_u64()
+        let cur: u64 = off
+        while cur < end {
+            if src_blob[cur] == 0u8 {
+                cur += 1u64
+            } else {
+                let start: u64 = cur
+                while cur < end && src_blob[cur] != 0u8 {
+                    cur += 1u64
+                }
+                let item: [u8] = src_blob[start..cur]
+                if item.len() > 0u64 && idx.entries.len() < MAX_ASSET_ENTRIES {
+                    let (ns_s, ns_e, p_s, p_e) = split_asset_key(item)
+                    let ns: [u8] = if ns_s == ns_e { def_ns } else { item[ns_s..ns_e] }
+                    let path: [u8] = item[p_s..p_e]
+                    let h: u64 = location_hash(ns, path)
+                    let lid: u32 = if intern_enabled {
+                        interner.intern_bytes(ns, path)
+                    } else {
+                        INVALID_ID
+                    }
+                    idx.entries.push(AssetEntry {
+                        loc_hash: h,
+                        loc_id: lid,
+                        pack_slot: slot,
+                        flags: ASSET_FLAG_MANIFEST,
+                        byte_offset: 0u32,
+                        byte_len: 0u32,
+                        seq: seq,
+                    })
+                    seq = std.u32.wrapping_add(seq, 1u32)
+                }
+            }
+        }
+        si += 1u64
+    }
+
+    // Ingest deferred direct asset registrations.
+    let dir_blob: [u8] = idx.direct_bytes.view_of()
+    let di: u64 = 0u64
+    let dcount: u64 = idx.direct_slot.len()
+    while di < dcount {
+        if idx.entries.len() >= MAX_ASSET_ENTRIES {
+            break
+        }
+        let ns_s: u64 = idx.direct_ns_off[di].to_u64()
+        let ns_e: u64 = ns_s + idx.direct_ns_len[di].to_u64()
+        let p_s: u64 = idx.direct_path_off[di].to_u64()
+        let p_e: u64 = p_s + idx.direct_path_len[di].to_u64()
+        let ns: [u8] = dir_blob[ns_s..ns_e]
+        let path: [u8] = dir_blob[p_s..p_e]
+        let h: u64 = location_hash(ns, path)
+        let lid: u32 = if intern_enabled {
+            interner.intern_bytes(ns, path)
+        } else {
+            INVALID_ID
+        }
+        idx.entries.push(AssetEntry {
+            loc_hash: h,
+            loc_id: lid,
+            pack_slot: idx.direct_slot[di],
+            flags: ASSET_FLAG_DIRECT,
+            byte_offset: idx.direct_byte_off[di],
+            byte_len: idx.direct_byte_len[di],
+            seq: seq,
+        })
+        seq = std.u32.wrapping_add(seq, 1u32)
+        di += 1u64
+    }
+
+    // Sort and collapse duplicates, keeping the highest `(pack_slot, seq)` entry.
+    sort_entries(mut idx.entries)
+    let total: u64 = idx.entries.len()
+    if total > 1u64 {
+        let write: u64 = 0u64
+        let read: u64 = 1u64
+        while read < total {
+            let prev: AssetEntry = idx.entries[write]
+            let cur_e: AssetEntry = idx.entries[read]
+            let same_key: bool = prev.loc_hash == cur_e.loc_hash && prev.loc_id == cur_e.loc_id
+            if same_key {
+                // Because entries are sorted ascending by `(pack_slot, seq)`, `cur_e` wins.
+                idx.entries[write] = cur_e
+            } else {
+                write += 1u64
+                if write != read {
+                    idx.entries[write] = cur_e
+                }
+            }
+            read += 1u64
+        }
+        idx.entries.truncate(write + 1u64)
+    }
+
+    idx.built = true
+    idx.build_count = std.u64.saturating_add(idx.build_count, 1u64)
+}
+
+/// Returns the lowest index in `entries` with `loc_hash >= target`.
+priv fn lower_bound_hash(entries: [AssetEntry], target: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if entries[mid].loc_hash < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Wait-free, read-only `O(log N)` lookup by precomputed `xxh64("ns:path", 0)` hash.
+/// Returns `.None` if the index is not yet built or `loc_hash` is absent.
+pub fn LazyAssetIndex.lookup_hash(idx: LazyAssetIndex, target_hash: u64) -> Option<AssetEntry> {
+    if !idx.built {
+        return .None
+    }
+    let slice: [AssetEntry] = idx.entries.view_of()
+    let pos: u64 = lower_bound_hash(slice, target_hash)
+    if pos < slice.len() && slice[pos].loc_hash == target_hash {
+        return .Some(slice[pos])
+    }
+    .None
+}
+
+/// Wait-free, read-only, zero-allocation lookup by `(ns, path)`.
+///
+/// When the index was built with `intern_enabled == true`, verifies an exact
+/// `loc_id` match within equal-hash buckets so hash collisions cannot alias entries.
+pub fn asset_lookup(
+    idx: LazyAssetIndex,
+    interner: ResourceInterner,
+    ns: [u8],
+    path: [u8],
+) -> Option<AssetEntry> {
+    if !idx.built {
+        return .None
+    }
+    let target_hash: u64 = location_hash(ns, path)
+    let slice: [AssetEntry] = idx.entries.view_of()
+    let pos: u64 = lower_bound_hash(slice, target_hash)
+    let n: u64 = slice.len()
+    if pos >= n || slice[pos].loc_hash != target_hash {
+        return .None
+    }
+    let want_id: Option<u32> = intern_lookup_bytes(interner, ns, path)
+    let i: u64 = pos
+    while i < n && slice[i].loc_hash == target_hash {
+        let e: AssetEntry = slice[i]
+        if e.loc_id == INVALID_ID {
+            return .Some(e)
+        }
+        if want_id is .Some(id) {
+            if e.loc_id == id {
+                return .Some(e)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Clears all built entries and deferred source registrations on resource reload.
+pub fn LazyAssetIndex.invalidate(mut idx: LazyAssetIndex) {
+    idx.entries.clear()
+    idx.source_bytes.clear()
+    idx.source_slot.clear()
+    idx.source_off.clear()
+    idx.source_len.clear()
+    idx.direct_bytes.clear()
+    idx.direct_ns_off.clear()
+    idx.direct_ns_len.clear()
+    idx.direct_path_off.clear()
+    idx.direct_path_len.clear()
+    idx.direct_slot.clear()
+    idx.direct_byte_off.clear()
+    idx.direct_byte_len.clear()
+    idx.built = false
+}
+
+/// Internal bundle guarded by `SharedAssetIndex` for thread-safe lazy initialization.
+priv struct SharedAssetInner {
+    /// Deferred asset index.
+    pub index: LazyAssetIndex
+    /// Companion `ResourceInterner` shared across worker lookups.
+    pub interner: ResourceInterner
+    /// Whether `ensure_built` interns keys into `interner`.
+    pub intern_enabled: bool
+}
+
+/// Parallel-safe linear handle to a lazily built asset index and companion interner.
+///
+/// Multiple worker threads may hold cloned handles via `share()`, concurrently register
+/// or resolve assets (triggering `ensure_built` at most once), and release each handle
+/// via `release()`.
+pub linear struct SharedAssetIndex {
+    /// Reference-counted mutex protecting lazy build and interner insertion.
+    priv inner: std.sync.Shared<std.sync.Mutex<SharedAssetInner>>
+}
+
+/// Creates a new `SharedAssetIndex`. Set `intern_enabled` to `true` for collision-safe
+/// canonical `ResourceLocation` interning during lazy builds.
+pub fn SharedAssetIndex.new(intern_enabled: bool) -> SharedAssetIndex {
+    SharedAssetIndex {
+        inner: std.sync.Shared.new_mutex<SharedAssetInner>(SharedAssetInner {
+            index: LazyAssetIndex.new(),
+            interner: ResourceInterner.new(),
+            intern_enabled: intern_enabled,
+        }),
+    }
+}
+
+/// Clones the `SharedAssetIndex` handle for another worker thread or task.
+pub fn SharedAssetIndex.share(s: SharedAssetIndex) -> SharedAssetIndex {
+    SharedAssetIndex { inner: std.sync.Shared.share(s.inner) }
+}
+
+/// Releases one `SharedAssetIndex` handle, freeing the inner index on the last release.
+pub fn SharedAssetIndex.release(move s: SharedAssetIndex) {
+    let SharedAssetIndex { inner } = move s
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Registers a NUL-delimited manifest blob under the lock (deferred until first lookup).
+pub fn SharedAssetIndex.register_nul_list(s: SharedAssetIndex, pack_slot: u16, raw: [u8]) -> bool {
+    std.sync.Shared.with_mutex(s.inner) { mut st =>
+        st.index.register_nul_list(pack_slot, raw)
+    }
+}
+
+/// Registers a direct asset entry under the lock (deferred until first lookup).
+pub fn SharedAssetIndex.register_entry(
+    s: SharedAssetIndex,
+    pack_slot: u16,
+    ns: [u8],
+    path: [u8],
+    byte_offset: u32,
+    byte_len: u32,
+) -> bool {
+    std.sync.Shared.with_mutex(s.inner) { mut st =>
+        st.index.register_entry(pack_slot, ns, path, byte_offset, byte_len)
+    }
+}
+
+/// Resolves `(ns, path)` under the lock, lazily building the sorted index once if needed.
+pub fn SharedAssetIndex.resolve(s: SharedAssetIndex, ns: [u8], path: [u8]) -> Option<AssetEntry> {
+    std.sync.Shared.with_mutex(s.inner) { mut st =>
+        st.index.ensure_built(mut st.interner, st.intern_enabled)
+        asset_lookup(st.index, st.interner, ns, path)
+    }
+}
+
+/// Returns the number of times the shared index was materialized under the lock.
+pub fn SharedAssetIndex.build_count(s: SharedAssetIndex) -> u64 {
+    std.sync.Shared.with_mutex(s.inner) { mut st =>
+        st.index.build_count()
+    }
+}
+
+/// Returns the number of deduplicated entries currently built under the lock.
+pub fn SharedAssetIndex.len(s: SharedAssetIndex) -> u32 {
+    std.sync.Shared.with_mutex(s.inner) { mut st =>
+        st.index.len()
+    }
+}
+
+/// Clears all entries and deferred sources under the lock on resource reload.
+pub fn SharedAssetIndex.invalidate(s: SharedAssetIndex) {
+    std.sync.Shared.with_mutex(s.inner) { mut st =>
+        st.index.invalidate()
+    }
+}
+
+/// Configuration record for initializing or reconfiguring `StartupState`.
+@derive(Copy, Eq)
+pub struct StartupConfig {
+    /// Enables lazy dynamic model caching and deferred asset index construction.
+    pub dynamic_resources: bool
+    /// Enables canonical `ResourceLocation` string interning.
+    pub intern_locations: bool
+    /// Uses compact 24-byte `BakedQuad` stride instead of standard 32-byte stride.
+    pub compact_quads: bool
+    /// Fixed slot capacity for `DynamicModelCache`.
+    pub cache_cap: u32
+}
+
+/// Returns the default `StartupConfig` (`dynamic_resources`, `intern_locations`,
+/// `compact_quads` enabled; `cache_cap = DEFAULT_CACHE_CAP`).
+pub fn StartupConfig.default() -> StartupConfig {
+    StartupConfig {
+        dynamic_resources: true,
+        intern_locations: true,
+        compact_quads: true,
+        cache_cap: DEFAULT_CACHE_CAP,
+    }
+}
+
+/// Combined telemetry report emitted by `StartupState.report`.
+@derive(Eq)
+pub struct StartupReport {
+    /// Whether `dynamic_resources` is enabled.
+    pub dynamic_resources: bool
+    /// Whether `intern_locations` is enabled.
+    pub intern_locations: bool
+    /// Whether `compact_quads` is enabled.
+    pub compact_quads: bool
+    /// Configured `DynamicModelCache` slot capacity.
+    pub cache_cap: u32
+    /// Number of distinct `(namespace, path)` locations interned.
+    pub interned_locations: u32
+    /// Number of distinct namespace strings in the interner arena.
+    pub unique_namespaces: u32
+    /// Number of distinct path strings in the interner arena.
+    pub unique_paths: u32
+    /// Total active bytes stored in the interner arena.
+    pub intern_arena_bytes: u64
+    /// Cumulative interner hits.
+    pub intern_hits: u64
+    /// Cumulative interner misses.
+    pub intern_misses: u64
+    /// Cumulative bytes saved by interner deduplication.
+    pub intern_bytes_saved: u64
+    /// Current resident models in `DynamicModelCache`.
+    pub cached_models: u32
+    /// Current pinned models in `DynamicModelCache`.
+    pub pinned_models: u32
+    /// Cumulative model cache hits.
+    pub model_hits: u64
+    /// Cumulative model cache misses.
+    pub model_misses: u64
+    /// Cumulative model cache CLOCK evictions.
+    pub model_evictions: u64
+    /// Exact active quad bytes resident in `DynamicModelCache`.
+    pub quad_bytes_resident: u64
+    /// Current model cache reload generation.
+    pub model_generation: u32
+    /// Active quad byte stride (`24` when `compact_quads` is `true`, else `32`).
+    pub active_quad_stride: u16
+    /// Whether `LazyAssetIndex` has materialized its sorted entry table.
+    pub assets_built: bool
+    /// Number of deduplicated entries in `LazyAssetIndex`.
+    pub asset_entries: u32
+    /// Number of registered manifest/direct asset sources.
+    pub asset_sources: u32
+    /// Cumulative asset lookup hits via `StartupState.resolve_asset`.
+    pub asset_hits: u64
+    /// Cumulative asset lookup misses via `StartupState.resolve_asset`.
+    pub asset_misses: u64
+    /// Cumulative resource-reload invalidations processed.
+    pub reload_count: u64
+}
+
+/// Computes `hits / (hits + misses)` in integer basis points (`0..10_000`).
+priv fn ratio_bps(hits: u64, misses: u64) -> u32 {
+    let total: u64 = std.u64.saturating_add(hits, misses)
+    if total == 0u64 {
+        return 0u32
+    }
+    if hits > std.u64.MAX / RATIO_BPS_SCALE {
+        let scaled: u64 = hits / (total / RATIO_BPS_SCALE + 1u64)
+        return if scaled > RATIO_BPS_SCALE { RATIO_BPS_SCALE.to_u32() } else { scaled.to_u32() }
+    }
+    ((hits * RATIO_BPS_SCALE) / total).to_u32()
+}
+
+/// Returns the model cache hit rate in basis points (`0..10_000`).
+pub fn StartupReport.cache_hit_ratio_bps(rep: StartupReport) -> u32 {
+    ratio_bps(rep.model_hits, rep.model_misses)
+}
+
+/// Returns the interner hit rate in basis points (`0..10_000`).
+pub fn StartupReport.intern_hit_ratio_bps(rep: StartupReport) -> u32 {
+    ratio_bps(rep.intern_hits, rep.intern_misses)
+}
+
+/// Top-level runtime state for the `perf_startup` mod.
+pub struct StartupState {
+    /// Toggle: enables lazy dynamic resource indexing and on-demand model caching.
+    pub dynamic_resources: bool
+    /// Toggle: enables canonical `ResourceLocation` string interning.
+    pub intern_locations: bool
+    /// Toggle: enables compact 24-byte `BakedQuad` storage (else 32-byte stride).
+    pub compact_quads: bool
+    /// Configured fixed slot capacity for `DynamicModelCache`.
+    pub cache_cap: u32
+    /// Canonical `(namespace, path)` interner.
+    pub interner: ResourceInterner
+    /// Fixed-capacity CLOCK-eviction dynamic model cache.
+    pub models: DynamicModelCache
+    /// Parallel-read-safe lazy asset index.
+    pub assets: LazyAssetIndex
+    /// Cumulative number of resource reloads processed via `on_reload`.
+    pub reload_count: u64
+    /// Cumulative asset lookup hits via `resolve_asset`.
+    pub asset_hits: u64
+    /// Cumulative asset lookup misses via `resolve_asset`.
+    pub asset_misses: u64
+    /// Whether `on_init` has been executed and not yet shut down.
+    pub initialized: bool
+}
+
+/// Creates a `StartupState` with default configuration toggles.
+pub fn StartupState.new() -> StartupState {
+    StartupState.with_config(StartupConfig.default())
+}
+
+/// Creates a `StartupState` initialized from `cfg`.
+pub fn StartupState.with_config(cfg: StartupConfig) -> StartupState {
+    let models: DynamicModelCache = DynamicModelCache.new(cfg.cache_cap)
+    StartupState {
+        dynamic_resources: cfg.dynamic_resources,
+        intern_locations: cfg.intern_locations,
+        compact_quads: cfg.compact_quads,
+        cache_cap: models.capacity(),
+        interner: ResourceInterner.new(),
+        models: move models,
+        assets: LazyAssetIndex.new(),
+        reload_count: 0u64,
+        asset_hits: 0u64,
+        asset_misses: 0u64,
+        initialized: false,
+    }
+}
+
+/// Applies `cfg` to `st`, recreating `models` if `cache_cap` changed and clamping
+/// `st.cache_cap` to the validated `DynamicModelCache` capacity.
+pub fn StartupState.apply_config(mut st: StartupState, cfg: StartupConfig) {
+    let clamped_cap: u32 = if cfg.cache_cap > MAX_CACHE_CAP { MAX_CACHE_CAP } else { cfg.cache_cap }
+    st.dynamic_resources = cfg.dynamic_resources
+    st.intern_locations = cfg.intern_locations
+    st.compact_quads = cfg.compact_quads
+    if clamped_cap != st.cache_cap {
+        st.models = DynamicModelCache.new(clamped_cap)
+        st.cache_cap = st.models.capacity()
+    }
+    if !st.dynamic_resources {
+        st.assets.ensure_built(mut st.interner, st.intern_locations)
+    }
+}
+
+/// Returns the active quad stride (`24` if `compact_quads` is `true`, else `32`).
+pub fn StartupState.quad_stride(st: StartupState) -> u16 {
+    if st.compact_quads { COMPACT_QUAD_BYTES } else { QUAD_STRIDE_BYTES }
+}
+
+/// Marks `st` initialized and eagerly builds `assets` only when `dynamic_resources` is `false`.
+pub fn StartupState.on_init(mut st: StartupState) {
+    st.initialized = true
+    if !st.dynamic_resources {
+        st.assets.ensure_built(mut st.interner, st.intern_locations)
+    }
+}
+
+/// Invalidates cached models and the asset index on a resource reload.
+///
+/// Retains `interner` entries so canonical `ResourceLocation` IDs remain stable across reloads.
+pub fn StartupState.on_reload(mut st: StartupState) {
+    st.models.invalidate_all()
+    st.assets.invalidate()
+    st.reload_count = std.u64.saturating_add(st.reload_count, 1u64)
+}
+
+/// Releases transient cached state and marks `st` shut down.
+pub fn StartupState.on_shutdown(mut st: StartupState) {
+    st.models.invalidate_all()
+    st.assets.invalidate()
+    st.initialized = false
+}
+
+/// Interns `(ns, path)` when `st.intern_locations` is enabled, or returns `.None`.
+pub fn StartupState.intern_location(mut st: StartupState, ns: str, path: str) -> Option<u32> {
+    if !st.intern_locations {
+        return .None
+    }
+    let nb: [u8] = ns
+    let pb: [u8] = path
+    st.interner.intern_bytes_checked(nb, pb)
+}
+
+/// Inserts a baked model into `st.models` using the active `quad_stride` and attaching
+/// `MODEL_FLAG_COMPACT` automatically when `st.compact_quads` is enabled.
+/// Returns `missing_model()` if `st.dynamic_resources` is disabled.
+pub fn StartupState.cache_model(
+    mut st: StartupState,
+    state_id: u32,
+    quad_bytes: [u8],
+    flags: u16,
+) -> BakedModel {
+    if !st.dynamic_resources {
+        return missing_model()
+    }
+    let stride: u16 = st.quad_stride()
+    let eff_flags: u16 = if st.compact_quads { flags | MODEL_FLAG_COMPACT } else { flags }
+    st.models.insert(state_id, quad_bytes, stride, eff_flags)
+}
+
+/// Looks up `state_id` in `st.models`, returning `missing_model()` when absent or when
+/// `st.dynamic_resources` is disabled.
+pub fn StartupState.get_model(mut st: StartupState, state_id: u32) -> BakedModel {
+    if !st.dynamic_resources {
+        return missing_model()
+    }
+    cache_get(mut st.models, state_id)
+}
+
+/// Resolves `(ns, path)` against `st.assets`, triggering lazy build on first touch,
+/// and updates `asset_hits` / `asset_misses`.
+pub fn StartupState.resolve_asset(mut st: StartupState, ns: [u8], path: [u8]) -> Option<AssetEntry> {
+    st.assets.ensure_built(mut st.interner, st.intern_locations)
+    let res: Option<AssetEntry> = asset_lookup(st.assets, st.interner, ns, path)
+    if res is .Some(_) {
+        st.asset_hits = std.u64.saturating_add(st.asset_hits, 1u64)
+    } else {
+        st.asset_misses = std.u64.saturating_add(st.asset_misses, 1u64)
+    }
+    res
+}
+
+/// Captures a consistent `StartupReport` snapshot of all counters and configuration toggles.
+pub fn StartupState.report(st: StartupState) -> StartupReport {
+    let ist: InternStats = st.interner.stats()
+    let mst: ModelCacheStats = st.models.stats()
+    StartupReport {
+        dynamic_resources: st.dynamic_resources,
+        intern_locations: st.intern_locations,
+        compact_quads: st.compact_quads,
+        cache_cap: st.cache_cap,
+        interned_locations: ist.locations,
+        unique_namespaces: ist.namespaces,
+        unique_paths: ist.paths,
+        intern_arena_bytes: ist.arena_bytes,
+        intern_hits: ist.intern_hits,
+        intern_misses: ist.intern_misses,
+        intern_bytes_saved: ist.bytes_saved,
+        cached_models: mst.len,
+        pinned_models: mst.pinned,
+        model_hits: mst.hit_count,
+        model_misses: mst.miss_count,
+        model_evictions: mst.eviction_count,
+        quad_bytes_resident: mst.quad_bytes_resident,
+        model_generation: mst.generation,
+        active_quad_stride: st.quad_stride(),
+        assets_built: st.assets.is_built(),
+        asset_entries: st.assets.len(),
+        asset_sources: st.assets.source_count(),
+        asset_hits: st.asset_hits,
+        asset_misses: st.asset_misses,
+        reload_count: st.reload_count,
+    }
+}

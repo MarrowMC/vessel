@@ -1,0 +1,14 @@
+// Unofficial clean-room Marrow port of juliand665/Dynamic-FPS (MIT).
+Mod {
+    id: "dynamicfps"
+    name: "Dynamic FPS (Unofficial Marrow Port)"
+    version: "0.1.0"
+    side: .Client
+    mc: ["1.7.10", "1.21.1", "26.1.2"]
+    caps: [.Render, .Input, .Hud]
+    hooks: [.Init, .Shutdown, .ClientTick, .FrameBegin, .Input, .ConfigReload]
+    deps: []
+    license: "MIT"
+    authors: ["Julian Dunskus", "LostLuma", "Marrow Contributors"]
+    repo: "https://github.com/juliand665/Dynamic-FPS"
+}

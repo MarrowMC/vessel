@@ -1,0 +1,851 @@
+namespace badopt
+
+// Unit tests, 256-case seeded fuzz suite (`0x6D6172726F77u64`), `marrow.SimHost`
+// hook tests, and `@budget(max_heap_allocs: 0)` probes for `marrow/mods/badopt`.
+
+priv const FUZZ_SEED: u64 = 0x6D6172726F77u64
+
+priv fn near_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn base_lightmap(tick: i64, day_time: i64) -> LightmapSample {
+    LightmapSample {
+        player_tick: tick
+        day_time: day_time
+        rain_gradient: 0.0f32
+        thunder_gradient: 0.0f32
+        lightning_ticks: 0i32
+        submerged_in_water: false
+        underwater_visibility_ticks: 0i32
+        has_night_vision: false
+        night_vision_duration_ticks: -1i32
+        has_darkness: false
+        has_conduit_power: false
+        dimension_id: 0i32
+        sky_darkness: 0.0f32
+        gamma: 0.5f64
+        cache_hook_dirty: false
+    }
+}
+
+priv fn base_sky(tick: i64, day_time: i64, color: u32) -> SkyColorSample {
+    SkyColorSample {
+        player_tick: tick
+        day_time: day_time
+        rain_gradient: 0.0f32
+        thunder_gradient: 0.0f32
+        lightning_ticks: 0i32
+        biome_corners: [color; 8]
+        cache_hook_dirty: false
+    }
+}
+
+priv fn base_fps(fps: u32) -> FpsStringSample {
+    FpsStringSample {
+        fps: fps
+        max_fps: 260u32
+        vsync: false
+        graphics_mode: 1u8
+        clouds_mode: 2u8
+        render_distance: 12u32
+        biome_blend_radius: 2u8
+    }
+}
+
+priv fn empty_debug() -> DebugRendererSample {
+    DebugRendererSample {
+        bee_hives: 0u32
+        bee_infos: 0u32
+        village_pois: 0u32
+        village_brains: 0u32
+        game_events: 0u32
+        game_test_markers: 0u32
+    }
+}
+
+priv fn empty_toast() -> ToastSample {
+    ToastSample {
+        hud_hidden: false
+        visible_count: 0u32
+        queued_count: 0u32
+        played_sound_count: 0u32
+        has_now_playing: false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation `@budget(max_heap_allocs: 0)` wrappers for all hot checks
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn budget_recompute_lightmap(mut st: BadOptState, cfg: BadOptConfig, s: LightmapSample) -> bool {
+    should_recompute_lightmap(mut st, cfg, s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_recompute_sky_color(mut st: BadOptState, cfg: BadOptConfig, s: SkyColorSample) -> bool {
+    should_recompute_sky_color(mut st, cfg, s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_recompute_fov(mut st: BadOptState, cfg: BadOptConfig, s: FovSample) -> bool {
+    should_recompute_fov(mut st, cfg, s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_recompute_fps_string(mut st: BadOptState, cfg: BadOptConfig, s: FpsStringSample) -> bool {
+    should_recompute_fps_string(mut st, cfg, s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_recompute_sky_angle(mut st: BadOptState, cfg: BadOptConfig, day_time: i64) -> bool {
+    should_recompute_sky_angle(mut st, cfg, day_time)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_all_micro_checks(mut st: BadOptState, cfg: BadOptConfig) -> u32 {
+    let acc: u32 = 0u32
+    if should_tick_toasts(mut st, cfg, empty_toast()) { acc += 1u32 }
+    if should_render_debug(mut st, cfg, empty_debug()) { acc += 2u32 }
+    if should_render_debug_kind(mut st, cfg, .Bee, empty_debug()) { acc += 4u32 }
+    if should_render_particles(mut st, cfg, 0u32) { acc += 8u32 }
+    if should_tick_tutorial(mut st, cfg, false) { acc += 16u32 }
+    if should_lookup_entity_renderer(mut st, cfg, .Wide, true) { acc += 32u32 }
+    if should_lookup_block_entity_renderer(mut st, cfg, true) { acc += 64u32 }
+    if should_check_block_entity(mut st, cfg, 0u32, true) { acc += 128u32 }
+    if should_refresh_entity_flags(mut st, cfg, 7u32, 7u32) { acc += 256u32 }
+    let _ = calc_fast_sky_color(st, 0.0f32, 0.5f32)
+    let _ = biome_sample_origin(12.5f64, 64.0f64, -30.25f64)
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_sdk_hooks(mut st: BadOptState, cfg: BadOptConfig) needs { marrow.Host, marrow.World } {
+    on_client_tick(mut st)
+    on_frame_begin(mut st, cfg)
+}
+
+// ---------------------------------------------------------------------------
+// Config defaults, `.bcfg` round-trip, upstream `v2.2.3` parser, and incompats
+// ---------------------------------------------------------------------------
+
+test "badopt_config_defaults_and_roundtrip" {
+    let def: BadOptConfig = BadOptConfig.new()
+    assert def.config_version == 4u32
+    assert def.lightmap_time_change_needed_for_update == 80u32
+    assert def.skycolor_time_change_needed_for_update == 3u32
+    assert def.enable_lightmap_caching
+    assert def.enable_sky_color_caching
+    assert def.enable_fps_string_caching
+    assert def.enable_debug_renderer_disable_if_not_needed
+    assert def.enable_entity_renderer_caching
+    assert def.enable_block_entity_renderer_caching
+    assert def.enable_toast_optimizations
+    assert def.enable_sky_angle_caching_in_worldrenderer
+    assert def.enable_particle_manager_optimization
+    assert def.enable_remove_redundant_fov_calculations
+    assert def.enable_remove_tutorial_if_not_demo
+    assert def.enable_remove_redundant_block_entity_checks
+    assert def.enable_entity_flag_caching
+    assert def.show_f3_text
+    assert !def.ignore_mod_incompatibilities
+    assert def.log_config
+    assert effective_lightmap_caching(def)
+
+    let encoded: str = encode_config(def)
+    assert decode_config(encoded) == def
+    let strict_ok: BadOptConfig = decode_config_strict(encoded)?
+    assert strict_ok == def
+
+    // Threshold < 2 disables lightmap caching (matches upstream Config.java).
+    let low_src: str = "enable_lightmap_caching = true\nlightmap_time_change_needed_for_update = 1\n"
+    let low_cfg: BadOptConfig = decode_config(low_src)
+    assert !low_cfg.enable_lightmap_caching
+    assert low_cfg.lightmap_time_change_needed_for_update == 1u32
+    assert !effective_lightmap_caching(low_cfg)
+
+    // Direct struct construction with threshold 0 or 1 also reports ineffective.
+    let direct: BadOptConfig = BadOptConfig {
+        enable_lightmap_caching: true
+        lightmap_time_change_needed_for_update: 0u32
+    }
+    assert !effective_lightmap_caching(direct)
+    assert !normalize_config(direct).enable_lightmap_caching
+    let edge2: BadOptConfig = BadOptConfig {
+        enable_lightmap_caching: true
+        lightmap_time_change_needed_for_update: 2u32
+    }
+    assert effective_lightmap_caching(edge2)
+}
+
+test "badopt_config_upstream_v223_colon_format_and_v1_migration" {
+    // Stock upstream v2.2.3 badoptimizations.txt omits the two Marrow extension keys.
+    let upstream: str = "# BadOptimizations configuration\nenable_lightmap_caching: true\nlightmap_time_change_needed_for_update: 40\nenable_sky_color_caching: false\nskycolor_time_change_needed_for_update: 5\nenable_debug_renderer_disable_if_not_needed: true\nenable_particle_manager_optimization: false\nenable_toast_optimizations: true\nenable_sky_angle_caching_in_worldrenderer: false\nenable_entity_renderer_caching: true\nenable_block_entity_renderer_caching: false\nenable_entity_flag_caching: false\nenable_remove_redundant_fov_calculations: true\nenable_remove_tutorial_if_not_demo: false\nshow_f3_text: false\nignore_mod_incompatibilities: true\nlog_config: false\nconfig_version: 4\n"
+    let parsed: BadOptConfig = decode_config_strict(upstream)?
+    assert parsed.enable_lightmap_caching
+    assert parsed.lightmap_time_change_needed_for_update == 40u32
+    assert !parsed.enable_sky_color_caching
+    assert parsed.skycolor_time_change_needed_for_update == 5u32
+    assert parsed.enable_fps_string_caching
+    assert parsed.enable_remove_redundant_block_entity_checks
+    assert !parsed.enable_particle_manager_optimization
+    assert !parsed.enable_sky_angle_caching_in_worldrenderer
+    assert !parsed.enable_block_entity_renderer_caching
+    assert !parsed.enable_entity_flag_caching
+    assert !parsed.enable_remove_tutorial_if_not_demo
+    assert !parsed.show_f3_text
+    assert parsed.ignore_mod_incompatibilities
+    assert !parsed.log_config
+
+    // Config v1 omits ignore_mod_incompatibilities and log_config (defaults applied).
+    let v1: str = "enable_lightmap_caching: true\nlightmap_time_change_needed_for_update: 80\nenable_sky_color_caching: true\nskycolor_time_change_needed_for_update: 3\nenable_debug_renderer_disable_if_not_needed: true\nenable_particle_manager_optimization: true\nenable_toast_optimizations: true\nenable_sky_angle_caching_in_worldrenderer: true\nenable_entity_renderer_caching: true\nenable_block_entity_renderer_caching: true\nenable_entity_flag_caching: true\nenable_remove_redundant_fov_calculations: true\nenable_remove_tutorial_if_not_demo: true\nshow_f3_text: true\nignore_mod_incompatibilities: true\nlog_config: false\nconfig_version: 1\n"
+    let pv1: BadOptConfig = decode_config_strict(v1)?
+    assert pv1.config_version == 1u32
+    assert !pv1.ignore_mod_incompatibilities
+    assert pv1.log_config
+}
+
+test "badopt_config_strict_rejections" {
+    // Missing config_version.
+    let miss: Result<BadOptConfig, BadOptConfigError> = try { decode_config_strict("enable_lightmap_caching = true")? }
+    assert miss == .Err(.MissingKey { key: "config_version" })
+
+    // Strict mode accepts only "true"/"false" (not "yes").
+    let bad_bool_src: str = "config_version = 4\nignore_mod_incompatibilities = yes\n"
+    let bad_bool: Result<BadOptConfig, BadOptConfigError> = try { decode_config_strict(bad_bool_src)? }
+    assert bad_bool == .Err(.InvalidBool { key: "ignore_mod_incompatibilities", value: "yes" })
+
+    // Negative numbers rejected.
+    let neg_src: str = "config_version = 4\nignore_mod_incompatibilities = false\nlog_config = true\nlightmap_time_change_needed_for_update = -5\n"
+    let neg: Result<BadOptConfig, BadOptConfigError> = try { decode_config_strict(neg_src)? }
+    assert neg == .Err(.NegativeNumber { key: "lightmap_time_change_needed_for_update", value: -5i64 })
+
+    // Non-numeric and syntax error rejected.
+    let nan_num: Result<BadOptConfig, BadOptConfigError> = try { decode_config_strict("config_version = abc")? }
+    assert nan_num == .Err(.InvalidNumber { key: "config_version", value: "abc" })
+
+    let syn: Result<BadOptConfig, BadOptConfigError> = try { decode_config_strict("not_a_kv_line")? }
+    assert syn is .Err(.Syntax { .. })
+}
+
+test "badopt_mod_incompatibilities" {
+    let base: BadOptConfig = BadOptConfig.new()
+    let mods_a: [str; 4] = ["polytone", "twilightforest", "performant", "camera_lock_on"]
+    let filtered: BadOptConfig = apply_incompatibilities(base, mods_a)
+    assert !filtered.enable_lightmap_caching
+    assert !filtered.enable_sky_color_caching
+    assert !filtered.enable_entity_renderer_caching
+    assert filtered.enable_block_entity_renderer_caching
+    assert !filtered.enable_entity_flag_caching
+    assert !filtered.enable_remove_redundant_fov_calculations
+    assert filtered.enable_toast_optimizations
+
+    let mods_lazy: [str; 1] = ["lazyyyyy"]
+    let lazy_cfg: BadOptConfig = apply_incompatibilities(base, mods_lazy)
+    assert !lazy_cfg.enable_entity_renderer_caching
+    assert !lazy_cfg.enable_block_entity_renderer_caching
+
+    let ignored: BadOptConfig = BadOptConfig { ignore_mod_incompatibilities: true }
+    let kept: BadOptConfig = apply_incompatibilities(ignored, mods_a)
+    assert kept.enable_lightmap_caching && kept.enable_sky_color_caching
+    assert kept.enable_entity_renderer_caching && kept.enable_remove_redundant_fov_calculations
+
+    let reloaded: BadOptConfig = on_config_reload("enable_toast_optimizations = false", mods_a)
+    assert !reloaded.enable_toast_optimizations && !reloaded.enable_lightmap_caching
+}
+
+// ---------------------------------------------------------------------------
+// Lightmap invalidation thresholds
+// ---------------------------------------------------------------------------
+
+test "badopt_lightmap_thresholds_and_effects" {
+    let cfg: BadOptConfig = BadOptConfig.new()
+    let st: BadOptState = BadOptState.new()
+
+    // Initial call always recomputes.
+    assert should_recompute_lightmap(mut st, cfg, base_lightmap(10i64, 1000i64))
+    assert st.stats.lightmap_misses == 1u64 && st.stats.lightmap_hits == 0u64
+
+    // Same tick hits cache even if sample fields are perturbed.
+    let same_tick: LightmapSample = base_lightmap(10i64, 2000i64)
+    assert !should_recompute_lightmap(mut st, cfg, same_tick)
+    assert st.stats.lightmap_hits == 1u64
+
+    // 79 ticks later stays cached; 80 ticks later recomputes (default threshold = 80).
+    assert !should_recompute_lightmap(mut st, cfg, base_lightmap(11i64, 1079i64))
+    assert should_recompute_lightmap(mut st, cfg, base_lightmap(12i64, 1080i64))
+
+    // Backward time jump of 80 ticks also recomputes (absolute delta).
+    assert !should_recompute_lightmap(mut st, cfg, base_lightmap(13i64, 1001i64))
+    assert should_recompute_lightmap(mut st, cfg, base_lightmap(14i64, 1000i64))
+
+    // Underwater visibility fading: < 600 recomputes, >= 600 hits cache.
+    let uw_fade: LightmapSample = base_lightmap(15i64, 1000i64)
+    uw_fade.submerged_in_water = true
+    uw_fade.underwater_visibility_ticks = 599i32
+    assert should_recompute_lightmap(mut st, cfg, uw_fade)
+
+    let uw_done: LightmapSample = base_lightmap(16i64, 1000i64)
+    uw_done.submerged_in_water = true
+    uw_done.underwater_visibility_ticks = 600i32
+    assert !should_recompute_lightmap(mut st, cfg, uw_done)
+
+    // Night vision toggle, infinite duration (-1), 201 (steady), and 200 (flicker).
+    let nv_on: LightmapSample = base_lightmap(17i64, 1000i64)
+    nv_on.has_night_vision = true
+    nv_on.night_vision_duration_ticks = 201i32
+    assert should_recompute_lightmap(mut st, cfg, nv_on)
+
+    nv_on.player_tick = 18i64
+    assert !should_recompute_lightmap(mut st, cfg, nv_on)
+
+    nv_on.player_tick = 19i64
+    nv_on.night_vision_duration_ticks = -1i32
+    assert !should_recompute_lightmap(mut st, cfg, nv_on)
+
+    nv_on.player_tick = 20i64
+    nv_on.night_vision_duration_ticks = 200i32
+    assert should_recompute_lightmap(mut st, cfg, nv_on)
+
+    // Darkness always recomputes while active.
+    let dark: LightmapSample = base_lightmap(21i64, 1000i64)
+    dark.has_darkness = true
+    assert should_recompute_lightmap(mut st, cfg, dark)
+    dark.player_tick = 22i64
+    assert should_recompute_lightmap(mut st, cfg, dark)
+
+    // Clear darkness, then test conduit power, dimension, sky darkness, gamma, and hook.
+    let clean: LightmapSample = base_lightmap(23i64, 1000i64)
+    assert !should_recompute_lightmap(mut st, cfg, clean)
+
+    let cp: LightmapSample = base_lightmap(24i64, 1000i64)
+    cp.has_conduit_power = true
+    assert should_recompute_lightmap(mut st, cfg, cp)
+    cp.player_tick = 25i64
+    assert !should_recompute_lightmap(mut st, cfg, cp)
+
+    cp.player_tick = 26i64
+    cp.dimension_id = -1i32
+    assert should_recompute_lightmap(mut st, cfg, cp)
+
+    cp.player_tick = 27i64
+    cp.sky_darkness = 0.25f32
+    assert should_recompute_lightmap(mut st, cfg, cp)
+
+    cp.player_tick = 28i64
+    cp.gamma = 1.0f64
+    assert should_recompute_lightmap(mut st, cfg, cp)
+
+    cp.player_tick = 29i64
+    cp.cache_hook_dirty = true
+    assert should_recompute_lightmap(mut st, cfg, cp)
+
+    cp.player_tick = 30i64
+    cp.cache_hook_dirty = false
+    assert !should_recompute_lightmap(mut st, cfg, cp)
+
+    // Explicit invalidation forces recompute on the very same tick.
+    invalidate_lightmap(mut st)
+    assert should_recompute_lightmap(mut st, cfg, cp)
+
+    // Disabled config always recomputes.
+    let off: BadOptConfig = BadOptConfig { enable_lightmap_caching: false }
+    assert should_recompute_lightmap(mut st, off, cp)
+}
+
+// ---------------------------------------------------------------------------
+// Shared CommonColorFactors and sky color 3-way caching
+// ---------------------------------------------------------------------------
+
+test "badopt_common_factors_and_sky_color" {
+    let cfg: BadOptConfig = BadOptConfig.new()
+    let st: BadOptState = BadOptState.new()
+    let plains: u32 = 0x0078_A7FFu32
+    let desert: u32 = 0x0090_90FFu32
+
+    // Initialize both caches on tick 1.
+    assert should_recompute_lightmap(mut st, cfg, base_lightmap(1i64, 100i64))
+    assert evaluate_sky_color(mut st, cfg, base_sky(1i64, 100i64, plains)) == .VanillaBlend
+    store_sky_color(mut st, 0xFF78_A7FFu32)
+
+    // Same tick hits cache for both consumers.
+    assert !should_recompute_sky_color(mut st, cfg, base_sky(1i64, 100i64, plains))
+    assert !should_recompute_lightmap(mut st, cfg, base_lightmap(1i64, 100i64))
+
+    // Day time delta 2 < 3 stays cached; delta 3 triggers FastRecompute.
+    assert evaluate_sky_color(mut st, cfg, base_sky(2i64, 102i64, plains)) == .UseCached
+    assert evaluate_sky_color(mut st, cfg, base_sky(3i64, 103i64, plains)) == .FastRecompute
+    assert st.stats.sky_color_fast_recomputes == 1u64
+
+    // Rain starts on tick 4 via lightmap call; sky color STILL sees the shared dirty latch on tick 4.
+    let lm_rain: LightmapSample = base_lightmap(4i64, 104i64)
+    lm_rain.rain_gradient = 0.8f32
+    assert should_recompute_lightmap(mut st, cfg, lm_rain)
+    assert near_f32(st.common.rain_gradient_multiplier, 1.0f32 - 0.8f32 * 0.75f32, 1.0e-5f32)
+
+    let sky_rain: SkyColorSample = base_sky(4i64, 104i64, plains)
+    sky_rain.rain_gradient = 0.8f32
+    assert evaluate_sky_color(mut st, cfg, sky_rain) == .FastRecompute
+    // Second query in the same tick hits cache.
+    assert evaluate_sky_color(mut st, cfg, sky_rain) == .UseCached
+
+    // Rain stops -> multiplier resets to 0.0.
+    let sky_clear: SkyColorSample = base_sky(5i64, 105i64, plains)
+    assert evaluate_sky_color(mut st, cfg, sky_clear) == .FastRecompute
+    assert st.common.rain_gradient_multiplier == 0.0f32
+    assert should_recompute_lightmap(mut st, cfg, base_lightmap(5i64, 105i64))
+
+    // Biome border on corner 5 triggers VanillaBlend.
+    let border: SkyColorSample = base_sky(6i64, 106i64, plains)
+    border.biome_corners[5u64] = desert
+    assert evaluate_sky_color(mut st, cfg, border) == .VanillaBlend
+    assert st.sky_color.last_biome_color == desert
+
+    // Verify fast sky color calculation: noon (angle 0.0 -> cos=1 -> clamped 1.0) equals biome RGB.
+    let st_noon: BadOptState = BadOptState.new()
+    st_noon.sky_color.last_biome_color = 0x0080_4020u32
+    let noon_argb: u32 = calc_fast_sky_color(st_noon, 0.0f32, 0.0f32)
+    assert noon_argb == 0xFF80_4020u32
+    // Midnight (angle 0.5 -> cos=-1 -> clamped 0.0) is opaque black without lightning.
+    assert calc_fast_sky_color(st_noon, 0.5f32, 0.0f32) == 0xFF00_0000u32
+    // Lightning brightens midnight toward (0.8, 0.8, 1.0) * 0.45.
+    st_noon.common.last_lightning_ticks = 2i32
+    let flash_argb: u32 = calc_fast_sky_color(st_noon, 0.5f32, 0.0f32)
+    assert flash_argb == 0xFF5B_5B72u32
+
+    // Quart biome origin matches floor((cam - 2.0) * 0.25).
+    assert biome_sample_origin(2.0f64, 6.0f64, 1.0f64) == (0i32, 1i32, -1i32)
+    assert biome_sample_origin(std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY) == (0i32, 0i32, 0i32)
+
+    // Overflow-free i64 absolute difference.
+    let i64_min: i64 = -9223372036854775807i64 - 1i64
+    let i64_max: i64 = 9223372036854775807i64
+    assert abs_diff_i64(i64_max, i64_min) == 18446744073709551615u64
+    assert abs_diff_i64(i64_min, i64_max) == 18446744073709551615u64
+    assert abs_diff_i64(-1i64, i64_min) == 9223372036854775807u64
+    assert abs_diff_i64(i64_min, i64_min) == 0u64
+
+    // Disabled sky color caching always returns VanillaBlend.
+    let off: BadOptConfig = BadOptConfig { enable_sky_color_caching: false }
+    assert evaluate_sky_color(mut st, off, base_sky(6i64, 106i64, desert)) == .VanillaBlend
+    assert st.stats.sky_color_misses() == st.stats.sky_color_fast_recomputes + st.stats.sky_color_vanilla_recomputes
+}
+
+// ---------------------------------------------------------------------------
+// FOV, FPS string, toasts, and remaining micro-optimizations
+// ---------------------------------------------------------------------------
+
+test "badopt_fov_fps_toast_and_micro_optimizations" {
+    let cfg: BadOptConfig = BadOptConfig.new()
+    let st: BadOptState = BadOptState.new()
+
+    // FOV fast path: fov_effect_scale == 0.0 -> 0.1 if first-person spyglass else 1.0.
+    assert !should_recompute_fov(mut st, cfg, FovSample { fov_effect_scale: 0.0f32, first_person: true, using_spyglass: true })
+    assert st.fov.cached_modifier == 0.1f32
+    assert !should_recompute_fov(mut st, cfg, FovSample { fov_effect_scale: -0.0f32, first_person: false, using_spyglass: true })
+    assert st.fov.cached_modifier == 1.0f32
+    assert should_recompute_fov(mut st, cfg, FovSample { fov_effect_scale: 0.5f32, first_person: true, using_spyglass: true })
+    assert should_recompute_fov(mut st, cfg, FovSample { fov_effect_scale: std.f32.NAN, first_person: true, using_spyglass: false })
+    store_fov_modifier(mut st, 1.15f32)
+    assert st.fov.cached_modifier == 1.15f32
+    assert st.stats.fov_skips == 2u64 && st.stats.fov_misses == 2u64
+
+    // FPS string cache.
+    let f60: FpsStringSample = base_fps(60u32)
+    assert should_recompute_fps_string(mut st, cfg, f60)
+    assert !should_recompute_fps_string(mut st, cfg, f60)
+    assert should_recompute_fps_string(mut st, cfg, base_fps(61u32))
+    let f61_vsync: FpsStringSample = base_fps(61u32)
+    f61_vsync.vsync = true
+    assert should_recompute_fps_string(mut st, cfg, f61_vsync)
+    assert st.stats.fps_string_hits == 1u64 && st.stats.fps_string_misses == 3u64
+
+    // Toasts.
+    assert !should_tick_toasts(mut st, cfg, empty_toast())
+    let hidden: ToastSample = ToastSample { hud_hidden: true, visible_count: 3u32, queued_count: 2u32, played_sound_count: 1u32, has_now_playing: true }
+    assert !should_tick_toasts(mut st, cfg, hidden)
+    let vis: ToastSample = empty_toast()
+    vis.visible_count = 1u32
+    assert should_tick_toasts(mut st, cfg, vis)
+    let q: ToastSample = empty_toast()
+    q.queued_count = 1u32
+    assert should_tick_toasts(mut st, cfg, q)
+    let np: ToastSample = empty_toast()
+    np.has_now_playing = true
+    assert should_tick_toasts(mut st, cfg, np)
+    let snd: ToastSample = empty_toast()
+    snd.played_sound_count = 1u32
+    assert should_tick_toasts(mut st, cfg, snd)
+    assert st.stats.toast_skips == 2u64 && st.stats.toast_ticks == 4u64
+
+    // Debug renderers.
+    assert !should_render_debug(mut st, cfg, empty_debug())
+    let d: DebugRendererSample = empty_debug()
+    d.game_test_markers = 1u32
+    assert should_render_debug(mut st, cfg, d)
+    assert !should_render_debug_kind(mut st, cfg, .Bee, d)
+    assert should_render_debug_kind(mut st, cfg, .GameTest, d)
+
+    // Particles and tutorial.
+    assert !should_render_particles(mut st, cfg, 0u32)
+    assert should_render_particles(mut st, cfg, 2u32)
+    assert !should_tick_tutorial(mut st, cfg, false)
+    assert should_tick_tutorial(mut st, cfg, true)
+
+    // Sky angle caching.
+    assert should_recompute_sky_angle(mut st, cfg, 500i64)
+    store_sky_angle(mut st, 0.25f32)
+    assert near_f32(st.sky_angle.cached_radians, 0.25f32 * SKY_ANGLE_TAU, 1.0e-6f32)
+    assert !should_recompute_sky_angle(mut st, cfg, 500i64)
+    assert should_recompute_sky_angle(mut st, cfg, 501i64)
+
+    // Entity and block entity renderer caches (inactive until first resource reload).
+    assert should_lookup_entity_renderer(mut st, cfg, .None, true)
+    assert should_lookup_block_entity_renderer(mut st, cfg, true)
+    on_resource_reload(mut st, 11u32, 0u32)
+    assert st.renderers.resource_gen == 1u64
+    assert !should_lookup_entity_renderer(mut st, cfg, .None, true)
+    assert should_lookup_entity_renderer(mut st, cfg, .None, false)
+    assert !should_lookup_entity_renderer(mut st, cfg, .Wide, false)
+    assert should_lookup_entity_renderer(mut st, cfg, .Slim, false)
+    assert should_lookup_entity_renderer(mut st, cfg, .Custom, true)
+    assert !should_lookup_block_entity_renderer(mut st, cfg, true)
+    assert should_lookup_block_entity_renderer(mut st, cfg, false)
+
+    // Redundant block entity checks.
+    assert !should_check_block_entity(mut st, cfg, 0u32, true)
+    assert !should_check_block_entity(mut st, cfg, 4u32, false)
+    assert should_check_block_entity(mut st, cfg, 4u32, true)
+
+    // Entity flags cache and bit unpacking (bit 2 unused, bit 6 client-only).
+    assert !should_refresh_entity_flags(mut st, cfg, 9u32, 9u32)
+    assert should_refresh_entity_flags(mut st, cfg, 9u32, 10u32)
+    let client_flags: EntityFlags = EntityFlags.from_byte(0b0111_1111u8, true)
+    assert client_flags.on_fire && client_flags.sneaking && client_flags.sprinting
+    assert client_flags.swimming && client_flags.invisible && client_flags.glowing_client
+    let server_flags: EntityFlags = EntityFlags.from_byte(0b0100_0001u8, false)
+    assert server_flags.on_fire && !server_flags.glowing_client
+
+    // Invalidate all preserves stats and renderer generation, then reset_stats clears counters.
+    let hits_before: u64 = st.stats.total_hits()
+    let misses_before: u64 = st.stats.total_misses()
+    assert hits_before > 0u64 && misses_before > 0u64
+    invalidate_all(mut st)
+    assert st.stats.total_hits() == hits_before
+    assert st.stats.total_misses() == misses_before
+    assert st.renderers.resource_gen == 1u64
+    assert !st.lightmap.initialized && !st.sky_color.initialized && !st.fps_string.initialized
+    reset_stats(mut st)
+    assert st.stats.total_hits() == 0u64 && st.stats.total_misses() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation budget and `marrow.SimHost` hook verification
+// ---------------------------------------------------------------------------
+
+test "badopt_zero_alloc_hot_paths_and_simhost" {
+    let cfg: BadOptConfig = BadOptConfig.new()
+    let st: BadOptState = BadOptState.new()
+    on_resource_reload(mut st, 1u32, 2u32)
+
+    let lm: LightmapSample = base_lightmap(1i64, 100i64)
+    assert budget_recompute_lightmap(mut st, cfg, lm)
+    assert !budget_recompute_lightmap(mut st, cfg, lm)
+
+    let sky: SkyColorSample = base_sky(1i64, 100i64, 0x0078_A7FFu32)
+    assert budget_recompute_sky_color(mut st, cfg, sky)
+    assert !budget_recompute_sky_color(mut st, cfg, sky)
+
+    let fov: FovSample = FovSample { fov_effect_scale: 0.0f32, first_person: true, using_spyglass: true }
+    assert !budget_recompute_fov(mut st, cfg, fov)
+    let fov_miss: FovSample = FovSample { fov_effect_scale: 1.0f32, first_person: true, using_spyglass: false }
+    assert budget_recompute_fov(mut st, cfg, fov_miss)
+
+    let fps: FpsStringSample = base_fps(120u32)
+    assert budget_recompute_fps_string(mut st, cfg, fps)
+    assert !budget_recompute_fps_string(mut st, cfg, fps)
+
+    assert budget_recompute_sky_angle(mut st, cfg, 100i64)
+    assert !budget_recompute_sky_angle(mut st, cfg, 100i64)
+
+    assert budget_all_micro_checks(mut st, cfg) == 0u32
+
+    // Exercise SDK hooks under marrow.SimHost with zero heap allocations.
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let st_sim: BadOptState = BadOptState.new()
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.world_time = 6000i64
+    })
+    provide { marrow.SimHost(sim) } {
+        budget_sdk_hooks(mut st_sim, cfg)
+        on_frame_begin(mut st_sim, cfg)
+    }
+    assert st_sim.client_tick == 1i64
+    assert st_sim.sky_angle.initialized && st_sim.sky_angle.last_day_time == 6000i64
+    assert st_sim.stats.sky_angle_misses == 1u64 && st_sim.stats.sky_angle_hits == 1u64
+    marrow.sim_close(move sim)
+}
+
+// ---------------------------------------------------------------------------
+// 256-case seeded fuzz suite (`0x6D6172726F77u64`)
+// ---------------------------------------------------------------------------
+
+test "badopt_fuzz_256_config_and_state_machine" {
+    let rng: std.rand.Rng = std.rand.seeded(FUZZ_SEED)
+    let st: BadOptState = BadOptState.new()
+    let tick: i64 = 0i64
+    let day_time: i64 = 0i64
+    let expected_calls: u64 = 0u64
+
+    let trial: u64 = 0u64
+    while trial < 256u64 {
+        let bits: u64 = rng.next()
+        let cfg: BadOptConfig = BadOptConfig {
+            enable_lightmap_caching: (bits & (1u64 << 0u32)) != 0u64
+            lightmap_time_change_needed_for_update: rng.below(160u64).to_u32()
+            enable_sky_color_caching: (bits & (1u64 << 1u32)) != 0u64
+            skycolor_time_change_needed_for_update: rng.below(16u64).to_u32()
+            enable_fps_string_caching: (bits & (1u64 << 2u32)) != 0u64
+            enable_debug_renderer_disable_if_not_needed: (bits & (1u64 << 3u32)) != 0u64
+            enable_entity_renderer_caching: (bits & (1u64 << 4u32)) != 0u64
+            enable_block_entity_renderer_caching: (bits & (1u64 << 5u32)) != 0u64
+            enable_toast_optimizations: (bits & (1u64 << 6u32)) != 0u64
+            enable_sky_angle_caching_in_worldrenderer: (bits & (1u64 << 7u32)) != 0u64
+            enable_particle_manager_optimization: (bits & (1u64 << 8u32)) != 0u64
+            enable_remove_redundant_fov_calculations: (bits & (1u64 << 9u32)) != 0u64
+            enable_remove_tutorial_if_not_demo: (bits & (1u64 << 10u32)) != 0u64
+            enable_remove_redundant_block_entity_checks: (bits & (1u64 << 11u32)) != 0u64
+            enable_entity_flag_caching: (bits & (1u64 << 12u32)) != 0u64
+            show_f3_text: (bits & (1u64 << 13u32)) != 0u64
+            ignore_mod_incompatibilities: (bits & (1u64 << 14u32)) != 0u64
+            log_config: (bits & (1u64 << 15u32)) != 0u64
+            config_version: (2u64 + rng.below(6u64)).to_u32()
+        }
+
+        // Config codec round-trip invariance (normalized for lightmap threshold < 2).
+        let norm: BadOptConfig = normalize_config(cfg)
+        let enc: str = encode_config(cfg)
+        assert decode_config(enc) == norm
+        let strict_rt: BadOptConfig = decode_config_strict(enc)?
+        assert strict_rt == norm
+
+        // Incompatibility filter is monotonic (never turns a disabled option back on).
+        let loaded: [str; 3] = ["polytone", "lazyyyyy", "camera_lock_on"]
+        let filt: BadOptConfig = apply_incompatibilities(cfg, loaded)
+        if !norm.enable_lightmap_caching { assert !filt.enable_lightmap_caching }
+        if !norm.enable_sky_color_caching { assert !filt.enable_sky_color_caching }
+        if !norm.enable_entity_renderer_caching { assert !filt.enable_entity_renderer_caching }
+        if !norm.enable_block_entity_renderer_caching { assert !filt.enable_block_entity_renderer_caching }
+
+        // Advance tick ~75% of trials; occasionally jump day_time backward.
+        if rng.below(4u64) != 0u64 {
+            tick += 1i64
+        }
+        let step: i64 = rng.below(120u64).to_i64() - 30i64
+        day_time += step
+        if rng.below(32u64) == 0u64 {
+            invalidate_all(mut st)
+        }
+        if rng.below(16u64) == 0u64 {
+            on_resource_reload(mut st, rng.below(4u64).to_u32(), rng.below(4u64).to_u32())
+        }
+
+        let rain: f32 = rng.below(5u64).to_f32() * 0.25f32
+        let thunder: f32 = rng.below(5u64).to_f32() * 0.25f32
+        let lightning: i32 = rng.below(4u64).to_i32()
+        let lm: LightmapSample = LightmapSample {
+            player_tick: tick
+            day_time: day_time
+            rain_gradient: rain
+            thunder_gradient: thunder
+            lightning_ticks: lightning
+            submerged_in_water: rng.below(4u64) == 0u64
+            underwater_visibility_ticks: rng.below(700u64).to_i32()
+            has_night_vision: rng.below(4u64) == 0u64
+            night_vision_duration_ticks: rng.below(400u64).to_i32() - 1i32
+            has_darkness: rng.below(8u64) == 0u64
+            has_conduit_power: rng.below(8u64) == 0u64
+            dimension_id: rng.below(3u64).to_i32() - 1i32
+            sky_darkness: rng.below(4u64).to_f32() * 0.25f32
+            gamma: rng.below(5u64).to_f64() * 0.25f64
+            cache_hook_dirty: rng.below(16u64) == 0u64
+        }
+        let lm_dirty: bool = should_recompute_lightmap(mut st, cfg, lm)
+        if !effective_lightmap_caching(cfg) {
+            assert lm_dirty
+        }
+        // An immediate duplicate call on the same tick must hit cache when caching is active.
+        if effective_lightmap_caching(cfg) {
+            assert !should_recompute_lightmap(mut st, cfg, lm)
+            expected_calls += 1u64
+        }
+
+        let base_col: u32 = if rng.below(2u64) == 0u64 { 0x0078_A7FFu32 } else { 0x0090_90FFu32 }
+        let sky: SkyColorSample = base_sky(tick, day_time, base_col)
+        sky.rain_gradient = rain
+        sky.thunder_gradient = thunder
+        sky.lightning_ticks = lightning
+        if rng.below(5u64) == 0u64 {
+            sky.biome_corners[rng.below(8u64)] = 0x00AA_BBCCu32
+        }
+        let sky_mode: SkyColorMode = evaluate_sky_color(mut st, cfg, sky)
+        if !cfg.enable_sky_color_caching {
+            assert sky_mode == .VanillaBlend
+        }
+        if cfg.enable_sky_color_caching {
+            assert !should_recompute_sky_color(mut st, cfg, sky)
+            expected_calls += 1u64
+        }
+        let fast_argb: u32 = calc_fast_sky_color(st, rng.below(10u64).to_f32() * 0.1f32, rng.below(4u64).to_f32() * 0.25f32)
+        assert (fast_argb >> 24u32) == 0xFFu32
+
+        let fov_scale: f32 = if rng.below(3u64) == 0u64 { 0.0f32 } else { 0.5f32 }
+        let fp: bool = rng.below(2u64) == 0u64
+        let spy: bool = rng.below(2u64) == 0u64
+        let fov_recomp: bool = should_recompute_fov(mut st, cfg, FovSample { fov_effect_scale: fov_scale, first_person: fp, using_spyglass: spy })
+        if cfg.enable_remove_redundant_fov_calculations && fov_scale == 0.0f32 {
+            assert !fov_recomp
+            assert st.fov.cached_modifier == (if fp && spy { 0.1f32 } else { 1.0f32 })
+        } else {
+            assert fov_recomp
+        }
+
+        let fps_s: FpsStringSample = FpsStringSample {
+            fps: rng.below(5u64).to_u32() * 30u32
+            max_fps: 260u32
+            vsync: rng.below(2u64) == 0u64
+            graphics_mode: rng.below(3u64).to_u8()
+            clouds_mode: rng.below(3u64).to_u8()
+            render_distance: 8u32 + rng.below(4u64).to_u32()
+            biome_blend_radius: rng.below(4u64).to_u8()
+        }
+        let _ = should_recompute_fps_string(mut st, cfg, fps_s)
+        if cfg.enable_fps_string_caching {
+            assert !should_recompute_fps_string(mut st, cfg, fps_s)
+            expected_calls += 1u64
+        }
+
+        let toast_s: ToastSample = ToastSample {
+            hud_hidden: rng.below(3u64) == 0u64
+            visible_count: rng.below(3u64).to_u32()
+            queued_count: rng.below(3u64).to_u32()
+            played_sound_count: rng.below(2u64).to_u32()
+            has_now_playing: rng.below(4u64) == 0u64
+        }
+        let _ = should_tick_toasts(mut st, cfg, toast_s)
+        let _ = should_render_debug(mut st, cfg, DebugRendererSample {
+            bee_hives: rng.below(2u64).to_u32()
+            bee_infos: rng.below(2u64).to_u32()
+            village_pois: rng.below(2u64).to_u32()
+            village_brains: rng.below(2u64).to_u32()
+            game_events: rng.below(2u64).to_u32()
+            game_test_markers: rng.below(2u64).to_u32()
+        })
+        let _ = should_render_particles(mut st, cfg, rng.below(3u64).to_u32())
+        let _ = should_tick_tutorial(mut st, cfg, rng.below(4u64) == 0u64)
+        let _ = should_recompute_sky_angle(mut st, cfg, day_time)
+        let skin: PlayerSkinModel = match rng.below(4u64) {
+            0u64 => .None,
+            1u64 => .Wide,
+            2u64 => .Slim,
+            _ => .Custom,
+        }
+        let _ = should_lookup_entity_renderer(mut st, cfg, skin, rng.below(2u64) == 0u64)
+        let _ = should_lookup_block_entity_renderer(mut st, cfg, rng.below(2u64) == 0u64)
+        let _ = should_check_block_entity(mut st, cfg, rng.below(3u64).to_u32(), rng.below(2u64) == 0u64)
+        let _ = should_refresh_entity_flags(mut st, cfg, rng.below(3u64).to_u32(), rng.below(3u64).to_u32())
+
+        expected_calls += 13u64
+        trial += 1u64
+    }
+
+    assert st.stats.total_hits() + st.stats.total_misses() == expected_calls
+    assert st.stats.total_hits() > 0u64
+    assert st.stats.total_misses() > 0u64
+}
+
+test "badopt_all_disabled_toggles_and_edge_cases" {
+    let off: BadOptConfig = BadOptConfig {
+        enable_lightmap_caching: false
+        lightmap_time_change_needed_for_update: 80u32
+        enable_sky_color_caching: false
+        skycolor_time_change_needed_for_update: 3u32
+        enable_fps_string_caching: false
+        enable_debug_renderer_disable_if_not_needed: false
+        enable_entity_renderer_caching: false
+        enable_block_entity_renderer_caching: false
+        enable_toast_optimizations: false
+        enable_sky_angle_caching_in_worldrenderer: false
+        enable_particle_manager_optimization: false
+        enable_remove_redundant_fov_calculations: false
+        enable_remove_tutorial_if_not_demo: false
+        enable_remove_redundant_block_entity_checks: false
+        enable_entity_flag_caching: false
+    }
+    let st: BadOptState = BadOptState.new()
+    on_resource_reload(mut st, 1u32, 2u32)
+    assert should_recompute_lightmap(mut st, off, base_lightmap(1i64, 1i64))
+    assert should_recompute_lightmap(mut st, off, base_lightmap(1i64, 1i64))
+    assert should_recompute_sky_color(mut st, off, base_sky(1i64, 1i64, 0x0011_2233u32))
+    assert should_recompute_sky_color(mut st, off, base_sky(1i64, 1i64, 0x0011_2233u32))
+    assert should_recompute_fps_string(mut st, off, base_fps(60u32))
+    assert should_recompute_fps_string(mut st, off, base_fps(60u32))
+    assert should_render_debug(mut st, off, empty_debug())
+    assert should_render_debug_kind(mut st, off, .Village, empty_debug())
+    assert should_lookup_entity_renderer(mut st, off, .None, true)
+    assert should_lookup_block_entity_renderer(mut st, off, true)
+    assert should_tick_toasts(mut st, off, empty_toast())
+    assert should_recompute_sky_angle(mut st, off, 10i64)
+    assert should_recompute_sky_angle(mut st, off, 10i64)
+    assert should_render_particles(mut st, off, 0u32)
+    assert should_recompute_fov(mut st, off, FovSample { fov_effect_scale: 0.0f32, first_person: true, using_spyglass: true })
+    assert should_tick_tutorial(mut st, off, false)
+    assert should_check_block_entity(mut st, off, 0u32, false)
+    assert should_refresh_entity_flags(mut st, off, 1u32, 1u32)
+    assert st.stats.total_hits() == 0u64
+
+    // Sky color threshold 0 and 1 both recompute on every new tick while caching within a tick.
+    let sky0: BadOptConfig = BadOptConfig { skycolor_time_change_needed_for_update: 0u32 }
+    let sky1: BadOptConfig = BadOptConfig { skycolor_time_change_needed_for_update: 1u32 }
+    let s0: BadOptState = BadOptState.new()
+    let s1: BadOptState = BadOptState.new()
+    assert evaluate_sky_color(mut s0, sky0, base_sky(1i64, 10i64, 1u32)) == .VanillaBlend
+    assert evaluate_sky_color(mut s1, sky1, base_sky(1i64, 10i64, 1u32)) == .VanillaBlend
+    assert evaluate_sky_color(mut s0, sky0, base_sky(1i64, 10i64, 1u32)) == .UseCached
+    assert evaluate_sky_color(mut s1, sky1, base_sky(1i64, 10i64, 1u32)) == .UseCached
+    assert evaluate_sky_color(mut s0, sky0, base_sky(2i64, 11i64, 1u32)) == .FastRecompute
+    assert evaluate_sky_color(mut s1, sky1, base_sky(2i64, 11i64, 1u32)) == .FastRecompute
+
+    // Non-finite floats in fast sky color and rain/thunder never trap.
+    let bad_f: BadOptState = BadOptState.new()
+    bad_f.sky_color.last_biome_color = 0x00FF_FFFFu32
+    tick_common_color_factors(mut bad_f.common, 1i64, std.f32.NAN, std.f32.INFINITY, 3i32, true)
+    assert bad_f.common.rain_gradient_multiplier == 0.0f32
+    let argb_nan: u32 = calc_fast_sky_color(bad_f, std.f32.NAN, std.f32.NAN)
+    assert (argb_nan >> 24u32) == 0xFFu32
+
+    // Lenient config clamps negative and overflowing numbers and ignores bad booleans.
+    let clamped: BadOptConfig = decode_config("lightmap_time_change_needed_for_update = -99\nskycolor_time_change_needed_for_update = 999999999999\nenable_toast_optimizations = maybe\n")
+    assert clamped.lightmap_time_change_needed_for_update == 0u32
+    assert !clamped.enable_lightmap_caching
+    assert clamped.skycolor_time_change_needed_for_update == 4294967295u32
+    assert clamped.enable_toast_optimizations
+
+    // Strict mode rejects u32 overflow and invalid extension booleans.
+    let ovf: Result<BadOptConfig, BadOptConfigError> = try { decode_config_strict("config_version = 4294967296")? }
+    assert ovf is .Err(.InvalidNumber { .. })
+}
+
+test "badopt_fuzz_256_raw_config_bytes" {
+    let rng: std.rand.Rng = std.rand.seeded(FUZZ_SEED ^ 0xA5A5u64)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let len: u64 = rng.below(192u64)
+        let raw: Vec<u8> = std.rand.stream_bytes(FUZZ_SEED ^ i, len)
+        let cfg: BadOptConfig = decode_config_doc(bcfg.parse_bytes(raw.view_of()))
+        assert cfg == normalize_config(cfg)
+        i += 1u64
+    }
+    assert i == 256u64
+}

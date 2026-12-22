@@ -1,0 +1,1138 @@
+namespace ferrite
+
+// Clean-room Blood port of FerriteCore's `fastmap` package (`1.21.1`, `v7.0.3`):
+// `FastMap`, `FastMapKey`, `BinaryFastMapKey`, `CompactFastMapKey`,
+// `PropertyIndexer`, `FastMapStateHolder`, `FastmapNeighborTable`,
+// `CrashNeighborTable`, and `StateHolderImpl`.
+//
+// Each block definition shares a single `FastMap` describing its property schema
+// and indexing strides. Individual blockstates store only a flat `u32` state ID
+// and optional `u32` sparse map index instead of allocating per-state
+// `ImmutableMap` property maps and 2D `ImmutableTable` neighbor tables.
+//
+// Private helpers in this file use the `nt_` prefix to avoid collisions within
+// `namespace ferrite`.
+
+/// Sentinel returned by scalar lookup helpers when a state ID or neighbor is invalid.
+pub const INVALID_STATE_ID: u32 = 0xFFFF_FFFFu32
+
+/// Maximum bit width supported by `Binary` (`BinaryFastMapKey`) indexing, matching
+/// upstream FerriteCore's signed 31-bit constraint (`<= 31`).
+pub const MAX_FAST_MAP_BITS: u32 = 31u32
+
+/// Maximum number of slots supported by `FastMap` (`1 << 31`).
+pub const MAX_FAST_MAP_STATES: u64 = 1u64 << 31u32
+
+/// Property count threshold below which `find_property` performs a linear array
+/// scan instead of probing `prop_buckets` (matches `FastMap.useArrayMapForSize`).
+pub const INLINE_PROP_THRESHOLD: u64 = 5u64
+
+/// Maximum sparse `Binary` matrix length for which dense-to-sparse lookup tables
+/// (`slot_to_state` and `state_to_slot`) are materialized for `O(1)` conversion.
+/// Larger sparse binary schemas convert via `O(num_properties)` radix arithmetic.
+pub const MAX_BINARY_LUT_SLOTS: u32 = 65536u32
+
+/// Analytical byte width of one reference/pointer entry in a naive 2D neighbor table.
+pub const EST_PTR_BYTES: u64 = 8u64
+
+/// Analytical per-state overhead in bytes for a vanilla `ImmutableMap` property map.
+pub const EST_VANILLA_STATE_MAP_OVERHEAD: u64 = 48u64
+
+/// Analytical per-state overhead in bytes for a vanilla `ImmutableTable` neighbor table.
+pub const EST_VANILLA_TABLE_OVERHEAD: u64 = 64u64
+
+/// Analytical byte size of one `FastMapKey` descriptor.
+pub const EST_FAST_MAP_KEY_BYTES: u64 = 40u64
+
+/// Analytical fixed header size in bytes of a `FastMap` / `NeighborTable` shell.
+pub const EST_FAST_MAP_HEADER_BYTES: u64 = 128u64
+
+/// Indexing strategy used by `FastMapKey` and `FastMap`.
+///
+/// Upstream FerriteCore `1.21.1` defines `Binary` (`BinaryFastMapKey`, default)
+/// and `Compact` (`CompactFastMapKey`, opt-in via `compactFastMap`). `Linear`
+/// provides an explicit dense delta-stride variant with zero wasted matrix slots.
+@derive(Copy, Eq)
+pub enum KeyMode {
+    /// Dense mixed-radix indexing (`CompactFastMapKey`): `matrix_len == state_count`.
+    Compact
+    /// Power-of-two bitmask/shift indexing (`BinaryFastMapKey`): division-free
+    /// bitwise replacement on sparse power-of-two `map_index` values.
+    Binary
+    /// Dense linear delta-stride indexing (`LinearFastMapKey`): `matrix_len == state_count`,
+    /// replacing a property via `state_id + new_val * stride - old_val * stride`.
+    Linear
+}
+
+/// Property domain classification mirroring FerriteCore's `PropertyIndexer`.
+@derive(Copy, Eq)
+pub enum PropertyKind {
+    /// Two-value boolean property (`true = 0`, `false = 1`, matching vanilla/FerriteCore).
+    Bool
+    /// Contiguous integer range `[min_val, min_val + num_values - 1]`.
+    Int
+    /// Contiguous enum ordinal range starting at `min_val`.
+    Enum
+    /// Vanilla `BlockStateProperties.FACING` order: `NORTH, EAST, SOUTH, WEST, UP, DOWN`.
+    VanillaDirection
+    /// Generic dense index domain `0..num_values`.
+    Generic
+}
+
+/// Errors produced when constructing a `PropertyDef`, `FastMapKey`, or `FastMap`.
+@derive(Copy, Eq)
+pub enum FastMapError {
+    /// A property declared zero legal values.
+    EmptyProperty
+    /// Total state count or binary bit width exceeds `MAX_FAST_MAP_STATES` (`2^31 - 1`).
+    StateSpaceOverflow
+    /// An integer property range had `max_val < min_val`.
+    InvalidRange
+    /// A `Binary` key received a base factor that is not a positive power of two.
+    NonPowerOfTwoFactor
+}
+
+/// Direct neighbor-table query behavior mirroring `POPULATE_NEIGHBOR_TABLE`.
+@derive(Copy, Eq)
+pub enum NeighborPolicy {
+    /// Computes neighbor queries on demand (`FastmapNeighborTable`).
+    Virtual
+    /// Rejects direct table reads (`CrashNeighborTable`), returning `.None` from
+    /// `get_neighbor` and `contains_neighbor` while keeping `with_property` active.
+    CrashOnDirect
+}
+
+/// Declarative definition of one block-state property in a shared `FastMap` schema.
+@derive(Copy, Eq)
+pub struct PropertyDef {
+    /// `xxh64(name, 0)` hash identifying the property without storing strings in hot keys.
+    pub name_hash: u64
+    /// Domain kind governing raw-value-to-index conversion.
+    pub kind: PropertyKind
+    /// Number of distinct legal values (`>= 1`).
+    pub num_values: u32
+    /// Minimum value for `Int` or ordinal offset for `Enum` (`0` otherwise).
+    pub min_val: i32
+}
+
+/// Single-property indexing descriptor inside a `FastMap`.
+@derive(Copy, Eq)
+pub struct FastMapKey {
+    /// `xxh64(name, 0)` hash copied from `PropertyDef`.
+    pub name_hash: u64
+    /// Domain kind copied from `PropertyDef`.
+    pub kind: PropertyKind
+    /// Active indexing strategy (`Compact`, `Binary`, or `Linear`).
+    pub mode: KeyMode
+    /// Number of legal values (`>= 1`).
+    pub num_values: u32
+    /// Minimum value for `Int` or ordinal offset for `Enum`.
+    pub min_val: i32
+    /// Stride multiplier (`mapFactor` in `Compact`/`Linear`, `1 << first_bit` in `Binary`).
+    pub factor: u32
+    /// Lowest bit offset in `Binary` mode (`0` in `Compact`/`Linear`).
+    pub first_bit: u8
+    /// Bit width `ceil(log2(num_values))` in `Binary` mode (`0` in `Compact`/`Linear`).
+    pub bit_width: u8
+    /// Unshifted bitmask `(1 << bit_width) - 1` in `Binary` mode.
+    pub value_mask: u32
+    /// Precomputed keep mask `~(value_mask << first_bit)` in `Binary` mode.
+    pub keep_mask: u32
+}
+
+/// Shared per-block mapping between property-value assignments, sparse `map_index`
+/// slots, and dense `0..state_count` state IDs.
+pub struct FastMap {
+    /// Indexing strategy shared by all keys in this map.
+    pub mode: KeyMode
+    /// Per-property indexing keys in declaration order.
+    pub keys: Vec<FastMapKey>
+    /// Exact total number of legal states (`product(num_values)`, `>= 1`).
+    pub state_count: u32
+    /// Total matrix slots (`== state_count` for `Compact`/`Linear`; power of two for `Binary`).
+    pub matrix_len: u32
+    /// Parallel property `name_hash` array for cache-friendly lookup.
+    pub prop_hashes: Vec<u64>
+    /// Open-addressing bucket table (`prop_idx + 1`, `0` = empty) used when
+    /// `keys.len() >= INLINE_PROP_THRESHOLD`.
+    pub prop_buckets: Vec<u32>
+    /// Sparse `Binary` `map_index` -> dense `state_id` table (`INVALID_STATE_ID` for holes).
+    /// Empty whenever `matrix_len == state_count` or `matrix_len > MAX_BINARY_LUT_SLOTS`.
+    pub slot_to_state: Vec<u32>
+    /// Dense `state_id` -> sparse `Binary` `map_index` table.
+    /// Empty whenever `matrix_len == state_count` or `matrix_len > MAX_BINARY_LUT_SLOTS`.
+    pub state_to_slot: Vec<u32>
+    /// Sum of `num_values` across all properties (cached for savings reporting).
+    pub total_values_sum: u32
+    /// Sum of `num_values - 1` across all properties (distinct neighbors per state).
+    pub neighbors_per_state: u32
+}
+
+/// Compact per-state handle mirroring `FastMapStateHolder`.
+@derive(Copy, Eq)
+pub struct StateHolder {
+    /// Index of the owning `NeighborTable` inside `FerriteState.tables`.
+    pub schema_id: u32
+    /// Dense blockstate index in `0..map.state_count`.
+    pub state_id: u32
+    /// Backing slot index in `0..map.matrix_len` (`== state_id` when dense).
+    pub map_index: u32
+}
+
+/// Zero-allocation virtual neighbor table backed by a shared `FastMap`.
+///
+/// Computes neighbor transitions directly from packed strides or bitmasks instead
+/// of storing an `N_states * N_props * N_vals` pointer matrix.
+pub struct NeighborTable {
+    /// Shared per-block `FastMap` schema and keys.
+    pub map: FastMap
+    /// Direct table access policy (`Virtual` or `CrashOnDirect`).
+    pub policy: NeighborPolicy
+}
+
+priv fn nt_is_pow2_u32(v: u32) -> bool {
+    v != 0u32 && (v & (v - 1u32)) == 0u32
+}
+
+priv fn nt_next_pow2_u64(v: u64) -> u64 {
+    if v <= 1u64 {
+        return 1u64
+    }
+    let p: u64 = 1u64
+    while p < v {
+        p = p << 1u32
+    }
+    p
+}
+
+priv fn nt_log2_pow2_u32(v: u32) -> u8 {
+    let bits: u8 = 0u8
+    let cur: u32 = v
+    while cur > 1u32 {
+        cur = cur >> 1u32
+        bits += 1u8
+    }
+    bits
+}
+
+priv fn nt_bits_for_count(num_values: u32) -> u8 {
+    if num_values <= 1u32 {
+        return 0u8
+    }
+    let p: u64 = nt_next_pow2_u64(num_values.to_u64())
+    let bits: u8 = 0u8
+    let cur: u64 = p
+    while cur > 1u64 {
+        cur = cur >> 1u32
+        bits += 1u8
+    }
+    bits
+}
+
+priv fn nt_lowest_n_bits_u32(n: u8) -> u32 {
+    if n == 0u8 {
+        return 0u32
+    }
+    if n >= 32u8 {
+        return 0xFFFF_FFFFu32
+    }
+    (1u32 << n.to_u32()) - 1u32
+}
+
+/// Computes the canonical property name hash (`xxh64(name, 0)`).
+pub fn property_hash(name: str) -> u64 {
+    std.hash.xxh64(name, 0u64)
+}
+
+/// Creates a boolean `PropertyDef` (`true = 0`, `false = 1`).
+pub fn PropertyDef.bool_prop(name_hash: u64) -> PropertyDef {
+    PropertyDef {
+        name_hash: name_hash
+        kind: PropertyKind.Bool
+        num_values: 2u32
+        min_val: 0i32
+    }
+}
+
+/// Creates an integer-range `PropertyDef` covering `min_val..=max_val`.
+pub fn PropertyDef.int_prop(name_hash: u64, min_val: i32, max_val: i32) -> PropertyDef fails { FastMapError } {
+    if max_val < min_val {
+        fail .InvalidRange
+    }
+    let span: i64 = max_val.to_i64() - min_val.to_i64() + 1i64
+    if span <= 0i64 || span.to_u64() >= MAX_FAST_MAP_STATES {
+        fail .StateSpaceOverflow
+    }
+    PropertyDef {
+        name_hash: name_hash
+        kind: PropertyKind.Int
+        num_values: span.to_u32()
+        min_val: min_val
+    }
+}
+
+/// Creates a contiguous enum `PropertyDef` with `num_values` starting at `ordinal_offset`.
+pub fn PropertyDef.enum_prop(
+    name_hash: u64,
+    num_values: u32,
+    ordinal_offset: i32,
+) -> PropertyDef fails { FastMapError } {
+    if num_values == 0u32 {
+        fail .EmptyProperty
+    }
+    if num_values.to_u64() >= MAX_FAST_MAP_STATES {
+        fail .StateSpaceOverflow
+    }
+    PropertyDef {
+        name_hash: name_hash
+        kind: PropertyKind.Enum
+        num_values: num_values
+        min_val: ordinal_offset
+    }
+}
+
+/// Creates a `PropertyDef` for vanilla `BlockStateProperties.FACING`
+/// (`NORTH=0, EAST=1, SOUTH=2, WEST=3, UP=4, DOWN=5`).
+pub fn PropertyDef.vanilla_direction(name_hash: u64) -> PropertyDef {
+    PropertyDef {
+        name_hash: name_hash
+        kind: PropertyKind.VanillaDirection
+        num_values: 6u32
+        min_val: 0i32
+    }
+}
+
+/// Creates a generic dense `PropertyDef` with `num_values` legal indices (`0..num_values`).
+pub fn PropertyDef.generic(name_hash: u64, num_values: u32) -> PropertyDef fails { FastMapError } {
+    if num_values == 0u32 {
+        fail .EmptyProperty
+    }
+    if num_values.to_u64() >= MAX_FAST_MAP_STATES {
+        fail .StateSpaceOverflow
+    }
+    PropertyDef {
+        name_hash: name_hash
+        kind: PropertyKind.Generic
+        num_values: num_values
+        min_val: 0i32
+    }
+}
+
+/// Converts a Marrow `content.StatePropSpec` into a `PropertyDef`.
+pub fn PropertyDef.from_state_prop(spec: content.StatePropSpec) -> PropertyDef fails { FastMapError } {
+    if spec.value_count == 0u16 {
+        fail .EmptyProperty
+    }
+    let kind: PropertyKind = if spec.kind == content.PROP_BOOL {
+        PropertyKind.Bool
+    } else if spec.kind == content.PROP_INT {
+        PropertyKind.Int
+    } else if spec.kind == content.PROP_ENUM {
+        PropertyKind.Enum
+    } else if spec.kind == content.PROP_DIR && spec.value_count == 6u16 {
+        PropertyKind.VanillaDirection
+    } else {
+        PropertyKind.Generic
+    }
+    PropertyDef {
+        name_hash: spec.id_hash
+        kind: kind
+        num_values: spec.value_count.to_u32()
+        min_val: spec.min_val.to_i32()
+    }
+}
+
+/// Maps a canonical Marrow `mesh.FACE_*` index (`DOWN=0..EAST=5`) to FerriteCore's
+/// `WeirdVanillaDirectionIndexer` order (`NORTH=0, EAST=1, SOUTH=2, WEST=3, UP=4, DOWN=5`).
+pub fn direction_face_to_index(face: u8) -> Option<u32> {
+    if face == mesh.FACE_NORTH {
+        .Some(0u32)
+    } else if face == mesh.FACE_EAST {
+        .Some(1u32)
+    } else if face == mesh.FACE_SOUTH {
+        .Some(2u32)
+    } else if face == mesh.FACE_WEST {
+        .Some(3u32)
+    } else if face == mesh.FACE_UP {
+        .Some(4u32)
+    } else if face == mesh.FACE_DOWN {
+        .Some(5u32)
+    } else {
+        .None
+    }
+}
+
+/// Maps a `VanillaDirection` property index (`0..6`) back to a canonical `mesh.FACE_*` index.
+pub fn direction_index_to_face(idx: u32) -> Option<u8> {
+    match idx {
+        0u32 => .Some(mesh.FACE_NORTH),
+        1u32 => .Some(mesh.FACE_EAST),
+        2u32 => .Some(mesh.FACE_SOUTH),
+        3u32 => .Some(mesh.FACE_WEST),
+        4u32 => .Some(mesh.FACE_UP),
+        5u32 => .Some(mesh.FACE_DOWN),
+        _ => .None,
+    }
+}
+
+/// Maps a boolean value to its `BoolIndexer` index (`true -> 0`, `false -> 1`).
+pub fn PropertyDef.index_of_bool(def: PropertyDef, v: bool) -> Option<u32> {
+    match def.kind {
+        PropertyKind.Bool => if v { .Some(0u32) } else { .Some(1u32) },
+        _ => .None,
+    }
+}
+
+/// Maps a `BoolIndexer` index (`0 -> true`, `1 -> false`) back to a boolean value.
+pub fn PropertyDef.bool_of_index(def: PropertyDef, idx: u32) -> Option<bool> {
+    match def.kind {
+        PropertyKind.Bool => {
+            if idx == 0u32 {
+                .Some(true)
+            } else if idx == 1u32 {
+                .Some(false)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Maps a raw signed integer or enum ordinal to its dense index in `0..def.num_values`.
+pub fn PropertyDef.index_of_i32(def: PropertyDef, raw: i32) -> Option<u32> {
+    match def.kind {
+        PropertyKind.Int => {
+            let delta: i64 = raw.to_i64() - def.min_val.to_i64()
+            if delta >= 0i64 && delta.to_u64() < def.num_values.to_u64() {
+                .Some(delta.to_u32())
+            } else {
+                .None
+            }
+        },
+        PropertyKind.Enum => {
+            let delta: i64 = raw.to_i64() - def.min_val.to_i64()
+            if delta >= 0i64 && delta.to_u64() < def.num_values.to_u64() {
+                .Some(delta.to_u32())
+            } else {
+                .None
+            }
+        },
+        PropertyKind.Generic => {
+            if raw >= 0i32 && raw.to_u32() < def.num_values {
+                .Some(raw.to_u32())
+            } else {
+                .None
+            }
+        },
+        PropertyKind.Bool => {
+            if raw == 1i32 {
+                .Some(0u32)
+            } else if raw == 0i32 {
+                .Some(1u32)
+            } else {
+                .None
+            }
+        },
+        PropertyKind.VanillaDirection => {
+            if raw >= 0i32 && raw <= 5i32 {
+                direction_face_to_index(raw.to_u8())
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+/// Maps a dense index in `0..def.num_values` back to its raw integer or enum ordinal.
+pub fn PropertyDef.value_of_i32(def: PropertyDef, idx: u32) -> Option<i32> {
+    if idx >= def.num_values {
+        return .None
+    }
+    match def.kind {
+        PropertyKind.Int => .Some((def.min_val.to_i64() + idx.to_i64()).to_i32()),
+        PropertyKind.Enum => .Some((def.min_val.to_i64() + idx.to_i64()).to_i32()),
+        PropertyKind.Generic => .Some(idx.to_i32()),
+        PropertyKind.Bool => if idx == 0u32 { .Some(1i32) } else { .Some(0i32) },
+        PropertyKind.VanillaDirection => {
+            match direction_index_to_face(idx) {
+                .Some(f) => .Some(f.to_i32()),
+                .None => .None,
+            }
+        },
+    }
+}
+
+/// Constructs a single `FastMapKey` for `def` starting at cumulative `map_factor`.
+pub fn FastMapKey.new(def: PropertyDef, map_factor: u32, mode: KeyMode) -> FastMapKey fails { FastMapError } {
+    if def.num_values == 0u32 || map_factor == 0u32 {
+        fail .EmptyProperty
+    }
+    match mode {
+        KeyMode.Binary => {
+            if !nt_is_pow2_u32(map_factor) {
+                fail .NonPowerOfTwoFactor
+            }
+            let first_bit: u8 = nt_log2_pow2_u32(map_factor)
+            let bit_width: u8 = nt_bits_for_count(def.num_values)
+            if first_bit.to_u32() + bit_width.to_u32() > MAX_FAST_MAP_BITS {
+                fail .StateSpaceOverflow
+            }
+            let value_mask: u32 = nt_lowest_n_bits_u32(bit_width)
+            let shifted_mask: u32 = if bit_width == 0u8 { 0u32 } else { value_mask << first_bit.to_u32() }
+            let keep_mask: u32 = shifted_mask ^ 0xFFFF_FFFFu32
+            FastMapKey {
+                name_hash: def.name_hash
+                kind: def.kind
+                mode: KeyMode.Binary
+                num_values: def.num_values
+                min_val: def.min_val
+                factor: map_factor
+                first_bit: first_bit
+                bit_width: bit_width
+                value_mask: value_mask
+                keep_mask: keep_mask
+            }
+        },
+        KeyMode.Compact => {
+            let next: u64 = map_factor.to_u64() * def.num_values.to_u64()
+            if next > MAX_FAST_MAP_STATES {
+                fail .StateSpaceOverflow
+            }
+            FastMapKey {
+                name_hash: def.name_hash
+                kind: def.kind
+                mode: KeyMode.Compact
+                num_values: def.num_values
+                min_val: def.min_val
+                factor: map_factor
+                first_bit: 0u8
+                bit_width: 0u8
+                value_mask: 0u32
+                keep_mask: 0u32
+            }
+        },
+        KeyMode.Linear => {
+            let next: u64 = map_factor.to_u64() * def.num_values.to_u64()
+            if next > MAX_FAST_MAP_STATES {
+                fail .StateSpaceOverflow
+            }
+            FastMapKey {
+                name_hash: def.name_hash
+                kind: def.kind
+                mode: KeyMode.Linear
+                num_values: def.num_values
+                min_val: def.min_val
+                factor: map_factor
+                first_bit: 0u8
+                bit_width: 0u8
+                value_mask: 0u32
+                keep_mask: 0u32
+            }
+        },
+    }
+}
+
+/// Returns the multiplicative stride factor consumed by this key.
+pub fn FastMapKey.factor_to_next(k: FastMapKey) -> u64 {
+    match k.mode {
+        KeyMode.Binary => 1u64 << k.bit_width.to_u32(),
+        KeyMode.Compact => k.num_values.to_u64(),
+        KeyMode.Linear => k.num_values.to_u64(),
+    }
+}
+
+/// Extracts the raw value index assigned to this key inside `map_index`.
+pub fn FastMapKey.get_value_index(k: FastMapKey, map_index: u32) -> u32 {
+    match k.mode {
+        KeyMode.Binary => {
+            if k.bit_width == 0u8 {
+                0u32
+            } else {
+                (map_index >> k.first_bit.to_u32()) & k.value_mask
+            }
+        },
+        KeyMode.Compact => (map_index / k.factor) % k.num_values,
+        KeyMode.Linear => {
+            if k.num_values == 1u32 {
+                0u32
+            } else {
+                (map_index / k.factor) % k.num_values
+            }
+        },
+    }
+}
+
+/// Returns the partial additive contribution of `val_idx` to a `map_index`,
+/// or `.None` when `val_idx >= k.num_values`.
+pub fn FastMapKey.to_partial_index(k: FastMapKey, val_idx: u32) -> Option<u32> {
+    if val_idx >= k.num_values {
+        return .None
+    }
+    match k.mode {
+        KeyMode.Binary => .Some(val_idx << k.first_bit.to_u32()),
+        KeyMode.Compact => .Some(k.factor * val_idx),
+        KeyMode.Linear => .Some(k.factor * val_idx),
+    }
+}
+
+/// Replaces this key's value inside `map_index` with `new_val_idx`, returning
+/// `.None` when `new_val_idx >= k.num_values`.
+pub fn FastMapKey.replace_in(k: FastMapKey, map_index: u32, new_val_idx: u32) -> Option<u32> {
+    if new_val_idx >= k.num_values {
+        return .None
+    }
+    match k.mode {
+        KeyMode.Binary => {
+            let partial: u32 = new_val_idx << k.first_bit.to_u32()
+            .Some((k.keep_mask & map_index) | partial)
+        },
+        KeyMode.Compact => {
+            let f: u64 = k.factor.to_u64()
+            let idx: u64 = map_index.to_u64()
+            let lower: u64 = idx % f
+            let upper_factor: u64 = f * k.num_values.to_u64()
+            let upper: u64 = idx - (idx % upper_factor)
+            .Some((lower + f * new_val_idx.to_u64() + upper).to_u32())
+        },
+        KeyMode.Linear => {
+            if k.num_values == 1u32 {
+                return .Some(map_index)
+            }
+            let f: u64 = k.factor.to_u64()
+            let idx: u64 = map_index.to_u64()
+            let old_val: u64 = (idx / f) % k.num_values.to_u64()
+            let updated: u64 = idx - old_val * f + new_val_idx.to_u64() * f
+            .Some(updated.to_u32())
+        },
+    }
+}
+
+priv fn nt_build_prop_buckets(hashes: Vec<u64>) -> Vec<u32> {
+    let n: u64 = hashes.len()
+    if n < INLINE_PROP_THRESHOLD {
+        return Vec.new<u32>()
+    }
+    let cap: u64 = nt_next_pow2_u64(n * 2u64)
+    let mask: u64 = cap - 1u64
+    let buckets: Vec<u32> = Vec.filled<u32>(cap, 0u32)
+    let i: u64 = 0u64
+    while i < n {
+        let slot: u64 = hashes[i] & mask
+        while buckets[slot] != 0u32 {
+            slot = (slot + 1u64) & mask
+        }
+        buckets[slot] = (i + 1u64).to_u32()
+        i += 1u64
+    }
+    buckets
+}
+
+priv fn nt_dense_to_binary_slot(keys: Vec<FastMapKey>, state_id: u32) -> u32 {
+    let rem: u32 = state_id
+    let slot: u32 = 0u32
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k: FastMapKey = keys[i]
+        let v: u32 = rem % k.num_values
+        rem = rem / k.num_values
+        slot = slot | (v << k.first_bit.to_u32())
+        i += 1u64
+    }
+    slot
+}
+
+priv fn nt_binary_slot_to_dense(keys: Vec<FastMapKey>, map_index: u32) -> Option<u32> {
+    let state_id: u64 = 0u64
+    let stride: u64 = 1u64
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k: FastMapKey = keys[i]
+        let v: u32 = FastMapKey.get_value_index(k, map_index)
+        if v >= k.num_values {
+            return .None
+        }
+        state_id += v.to_u64() * stride
+        stride = stride * k.num_values.to_u64()
+        i += 1u64
+    }
+    .Some(state_id.to_u32())
+}
+
+/// Builds a shared `FastMap` for the ordered property schema `props`.
+///
+/// An empty property slice yields a valid single-state map (`state_count == 1`),
+/// matching vanilla blocks such as `minecraft:stone`.
+pub fn FastMap.new(props: [PropertyDef], mode: KeyMode) -> FastMap fails { FastMapError } {
+    let n: u64 = props.len()
+    let keys: Vec<FastMapKey> = Vec.with_capacity<FastMapKey>(n)
+    let prop_hashes: Vec<u64> = Vec.with_capacity<u64>(n)
+    let factor_up_to: u64 = 1u64
+    let state_count: u64 = 1u64
+    let values_sum: u64 = 0u64
+    let neighbors_sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let def: PropertyDef = props[i]
+        if def.num_values == 0u32 {
+            fail .EmptyProperty
+        }
+        if factor_up_to >= MAX_FAST_MAP_STATES {
+            fail .StateSpaceOverflow
+        }
+        let key: FastMapKey = FastMapKey.new(def, factor_up_to.to_u32(), mode)?
+        let step: u64 = FastMapKey.factor_to_next(key)
+        if factor_up_to > (MAX_FAST_MAP_STATES - 1u64) / step {
+            fail .StateSpaceOverflow
+        }
+        factor_up_to = factor_up_to * step
+        let nv: u64 = def.num_values.to_u64()
+        if state_count > (MAX_FAST_MAP_STATES - 1u64) / nv {
+            fail .StateSpaceOverflow
+        }
+        state_count = state_count * nv
+        values_sum += nv
+        neighbors_sum += nv - 1u64
+        keys.push(key)
+        prop_hashes.push(def.name_hash)
+        i += 1u64
+    }
+    let sc_u32: u32 = state_count.to_u32()
+    let ml_u32: u32 = factor_up_to.to_u32()
+    let slot_to_state: Vec<u32> = Vec.new<u32>()
+    let state_to_slot: Vec<u32> = Vec.new<u32>()
+    let is_sparse_binary: bool = (mode is .Binary) && ml_u32 != sc_u32 && ml_u32 <= MAX_BINARY_LUT_SLOTS
+    if is_sparse_binary {
+        slot_to_state = Vec.filled<u32>(ml_u32.to_u64(), INVALID_STATE_ID)
+        state_to_slot = Vec.with_capacity<u32>(sc_u32.to_u64())
+        let sid: u32 = 0u32
+        while sid < sc_u32 {
+            let slot: u32 = nt_dense_to_binary_slot(keys, sid)
+            slot_to_state[slot.to_u64()] = sid
+            state_to_slot.push(slot)
+            sid += 1u32
+        }
+    }
+    let prop_buckets: Vec<u32> = nt_build_prop_buckets(prop_hashes)
+    FastMap {
+        mode: mode
+        keys: move keys
+        state_count: sc_u32
+        matrix_len: ml_u32
+        prop_hashes: move prop_hashes
+        prop_buckets: move prop_buckets
+        slot_to_state: move slot_to_state
+        state_to_slot: move state_to_slot
+        total_values_sum: values_sum.to_u32()
+        neighbors_per_state: neighbors_sum.to_u32()
+    }
+}
+
+/// Builds a `FastMap` from raw per-property value counts (for example
+/// `[3, 3, 3, 3, 16]` for Redstone Wire or `[2, 2, 2, 2, 2, 16]` for Fire).
+pub fn FastMap.from_counts(counts: [u32], mode: KeyMode) -> FastMap fails { FastMapError } {
+    let defs: Vec<PropertyDef> = Vec.with_capacity<PropertyDef>(counts.len())
+    let i: u64 = 0u64
+    while i < counts.len() {
+        // Distinct deterministic hash per positional slot.
+        let h: u64 = mix_hash_u64(i + 1u64)
+        defs.push(PropertyDef.generic(h, counts[i])?)
+        i += 1u64
+    }
+    let m: FastMap = FastMap.new(defs.view_of(), mode)?
+    m
+}
+
+/// Returns the number of properties in `m`.
+pub fn FastMap.num_properties(m: FastMap) -> u32 {
+    m.keys.len().to_u32()
+}
+
+/// Returns `true` when `m` represents a single-state block (`state_count == 1`).
+pub fn FastMap.is_single_state(m: FastMap) -> bool {
+    m.state_count == 1u32
+}
+
+/// Looks up the property index for `name_hash`, or `.None` if absent.
+pub fn FastMap.find_property(m: FastMap, name_hash: u64) -> Option<u32> {
+    let n: u64 = m.prop_hashes.len()
+    if n < INLINE_PROP_THRESHOLD {
+        let i: u64 = 0u64
+        while i < n {
+            if m.prop_hashes[i] == name_hash {
+                return .Some(i.to_u32())
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    let bcap: u64 = m.prop_buckets.len()
+    if bcap == 0u64 {
+        return .None
+    }
+    let mask: u64 = bcap - 1u64
+    let slot: u64 = name_hash & mask
+    let probes: u64 = 0u64
+    while probes < bcap {
+        let entry: u32 = m.prop_buckets[slot]
+        if entry == 0u32 {
+            return .None
+        }
+        let idx: u64 = (entry - 1u32).to_u64()
+        if m.prop_hashes[idx] == name_hash {
+            return .Some(idx.to_u32())
+        }
+        slot = (slot + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+/// Converts a dense `state_id` in `0..m.state_count` to its backing `map_index`.
+pub fn FastMap.state_id_to_map_index(m: FastMap, state_id: u32) -> Option<u32> {
+    if state_id >= m.state_count {
+        return .None
+    }
+    if m.matrix_len == m.state_count {
+        return .Some(state_id)
+    }
+    if m.state_to_slot.len() > 0u64 {
+        return .Some(m.state_to_slot[state_id.to_u64()])
+    }
+    .Some(nt_dense_to_binary_slot(m.keys, state_id))
+}
+
+/// Converts a backing `map_index` in `0..m.matrix_len` to its dense `state_id`,
+/// returning `.None` for out-of-range indices or unused sparse `Binary` holes.
+pub fn FastMap.map_index_to_state_id(m: FastMap, map_index: u32) -> Option<u32> {
+    if map_index >= m.matrix_len {
+        return .None
+    }
+    if m.matrix_len == m.state_count {
+        return .Some(map_index)
+    }
+    if m.slot_to_state.len() > 0u64 {
+        let sid: u32 = m.slot_to_state[map_index.to_u64()]
+        if sid == INVALID_STATE_ID {
+            return .None
+        }
+        return .Some(sid)
+    }
+    nt_binary_slot_to_dense(m.keys, map_index)
+}
+
+/// Encodes a full slice of property value indices into a backing `map_index`.
+pub fn FastMap.encode_map_index(m: FastMap, values: [u32]) -> Option<u32> {
+    if values.len() != m.keys.len() {
+        return .None
+    }
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < m.keys.len() {
+        let partial: u32 = match FastMapKey.to_partial_index(m.keys[i], values[i]) {
+            .Some(p) => p,
+            .None => return .None,
+        }
+        acc += partial
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+/// Encodes a full slice of property value indices into a dense `state_id` in `0..m.state_count`.
+pub fn FastMap.encode_state_id(m: FastMap, values: [u32]) -> Option<u32> {
+    if values.len() != m.keys.len() {
+        return .None
+    }
+    let state_id: u64 = 0u64
+    let stride: u64 = 1u64
+    let i: u64 = 0u64
+    while i < m.keys.len() {
+        let k: FastMapKey = m.keys[i]
+        let v: u32 = values[i]
+        if v >= k.num_values {
+            return .None
+        }
+        state_id += v.to_u64() * stride
+        stride = stride * k.num_values.to_u64()
+        i += 1u64
+    }
+    .Some(state_id.to_u32())
+}
+
+/// Returns the value index of `prop_idx` in dense `state_id`, or `.None` if out of range.
+pub fn FastMap.get_value_index(m: FastMap, state_id: u32, prop_idx: u32) -> Option<u32> {
+    if prop_idx.to_u64() >= m.keys.len() {
+        return .None
+    }
+    let map_index: u32 = match FastMap.state_id_to_map_index(m, state_id) {
+        .Some(mi) => mi,
+        .None => return .None,
+    }
+    let k: FastMapKey = m.keys[prop_idx.to_u64()]
+    let v: u32 = FastMapKey.get_value_index(k, map_index)
+    if v >= k.num_values {
+        .None
+    } else {
+        .Some(v)
+    }
+}
+
+/// Returns the value index of the property matching `name_hash` in `state_id`.
+pub fn FastMap.get_value_by_hash(m: FastMap, state_id: u32, name_hash: u64) -> Option<u32> {
+    let pidx: u32 = match FastMap.find_property(m, name_hash) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    FastMap.get_value_index(m, state_id, pidx)
+}
+
+/// Computes the neighbor `map_index` after replacing `prop_idx` with `val_idx`.
+pub fn FastMap.with_map_index(m: FastMap, map_index: u32, prop_idx: u32, val_idx: u32) -> Option<u32> {
+    if map_index >= m.matrix_len || prop_idx.to_u64() >= m.keys.len() {
+        return .None
+    }
+    if m.slot_to_state.len() > 0u64 && m.slot_to_state[map_index.to_u64()] == INVALID_STATE_ID {
+        return .None
+    }
+    FastMapKey.replace_in(m.keys[prop_idx.to_u64()], map_index, val_idx)
+}
+
+/// Computes the dense neighbor `state_id` after replacing `prop_idx` with `val_idx`.
+pub fn FastMap.with_property(m: FastMap, state_id: u32, prop_idx: u32, val_idx: u32) -> Option<u32> {
+    if state_id >= m.state_count || prop_idx.to_u64() >= m.keys.len() {
+        return .None
+    }
+    let k: FastMapKey = m.keys[prop_idx.to_u64()]
+    if val_idx >= k.num_values {
+        return .None
+    }
+    if m.matrix_len == m.state_count {
+        return FastMapKey.replace_in(k, state_id, val_idx)
+    }
+    if m.state_to_slot.len() > 0u64 {
+        let old_slot: u32 = m.state_to_slot[state_id.to_u64()]
+        let new_slot: u32 = (k.keep_mask & old_slot) | (val_idx << k.first_bit.to_u32())
+        let next_sid: u32 = m.slot_to_state[new_slot.to_u64()]
+        if next_sid == INVALID_STATE_ID {
+            return .None
+        }
+        return .Some(next_sid)
+    }
+    let old_slot: u32 = nt_dense_to_binary_slot(m.keys, state_id)
+    let new_slot: u32 = (k.keep_mask & old_slot) | (val_idx << k.first_bit.to_u32())
+    nt_binary_slot_to_dense(m.keys, new_slot)
+}
+
+/// Computes the dense neighbor `state_id` by property `name_hash`.
+pub fn FastMap.with_property_by_hash(
+    m: FastMap,
+    state_id: u32,
+    name_hash: u64,
+    val_idx: u32,
+) -> Option<u32> {
+    let pidx: u32 = match FastMap.find_property(m, name_hash) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    FastMap.with_property(m, state_id, pidx, val_idx)
+}
+
+/// Returns the estimated heap and descriptor memory footprint in bytes of `m`.
+pub fn FastMap.memory_bytes(m: FastMap) -> u64 {
+    if m.state_count <= 1u32 {
+        return 0u64
+    }
+    let keys_b: u64 = m.keys.len() * EST_FAST_MAP_KEY_BYTES
+    let hashes_b: u64 = m.prop_hashes.len() * 8u64
+    let buckets_b: u64 = m.prop_buckets.len() * 4u64
+    let lut_b: u64 = (m.slot_to_state.len() + m.state_to_slot.len()) * 4u64
+    EST_FAST_MAP_HEADER_BYTES + keys_b + hashes_b + buckets_b + lut_b
+}
+
+/// Returns the estimated byte footprint of a naive per-state vanilla neighbor
+/// `Table` and `ImmutableMap` layout (`N_states * (sum(V) * 8 + map_hdr + table_hdr)`).
+///
+/// Single-state blocks return `0` because vanilla shares singleton empty collections.
+pub fn FastMap.naive_dense_table_bytes(m: FastMap) -> u64 {
+    if m.state_count <= 1u32 {
+        return 0u64
+    }
+    let n: u64 = m.state_count.to_u64()
+    let ptr_bytes: u64 = n * m.total_values_sum.to_u64() * EST_PTR_BYTES
+    let hdr_bytes: u64 = n * (EST_VANILLA_STATE_MAP_OVERHEAD + EST_VANILLA_TABLE_OVERHEAD)
+    ptr_bytes + hdr_bytes
+}
+
+/// Constructs a `NeighborTable` from property definitions, indexing mode, and policy.
+pub fn NeighborTable.new(
+    props: [PropertyDef],
+    mode: KeyMode,
+    policy: NeighborPolicy,
+) -> NeighborTable fails { FastMapError } {
+    let map: FastMap = FastMap.new(props, mode)?
+    NeighborTable { map: move map, policy: policy }
+}
+
+/// Wraps an existing `FastMap` in a `NeighborTable`.
+pub fn NeighborTable.from_map(move map: FastMap, policy: NeighborPolicy) -> NeighborTable {
+    NeighborTable { map: move map, policy: policy }
+}
+
+/// Constructs a `Virtual` `NeighborTable` from raw per-property value counts.
+pub fn NeighborTable.from_counts(counts: [u32], mode: KeyMode) -> NeighborTable fails { FastMapError } {
+    let map: FastMap = FastMap.from_counts(counts, mode)?
+    NeighborTable { map: move map, policy: NeighborPolicy.Virtual }
+}
+
+/// Returns the dense neighbor `state_id` for `(state_id, prop_idx -> val_idx)`.
+///
+/// Executes in zero-allocation `O(1)` time for `Compact`, `Linear`, dense `Binary`,
+/// and sparse `Binary` schemas up to `MAX_BINARY_LUT_SLOTS` slots.
+pub fn NeighborTable.with_property(
+    t: NeighborTable,
+    state_id: u32,
+    prop_idx: u32,
+    val_idx: u32,
+) -> Option<u32> {
+    FastMap.with_property(t.map, state_id, prop_idx, val_idx)
+}
+
+/// Scalar variant of `with_property` returning `INVALID_STATE_ID` on invalid input.
+pub fn NeighborTable.with_property_id(
+    t: NeighborTable,
+    state_id: u32,
+    prop_idx: u32,
+    val_idx: u32,
+) -> u32 {
+    match FastMap.with_property(t.map, state_id, prop_idx, val_idx) {
+        .Some(next_id) => next_id,
+        .None => INVALID_STATE_ID,
+    }
+}
+
+/// Computes the neighbor backing `map_index` directly without dense translation.
+pub fn NeighborTable.with_map_index(
+    t: NeighborTable,
+    map_index: u32,
+    prop_idx: u32,
+    val_idx: u32,
+) -> Option<u32> {
+    FastMap.with_map_index(t.map, map_index, prop_idx, val_idx)
+}
+
+/// Direct neighbor-table cell read mirroring `FastmapNeighborTable.get` /
+/// `CrashNeighborTable.get`.
+///
+/// Returns `.None` under `NeighborPolicy.CrashOnDirect`, on invalid indices, or
+/// when `val_idx` equals the property's current value (self-transitions are not
+/// stored in vanilla neighbor tables).
+pub fn NeighborTable.get_neighbor(
+    t: NeighborTable,
+    state_id: u32,
+    prop_idx: u32,
+    val_idx: u32,
+) -> Option<u32> {
+    if t.policy is .CrashOnDirect {
+        return .None
+    }
+    let cur: u32 = match FastMap.get_value_index(t.map, state_id, prop_idx) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if cur == val_idx {
+        return .None
+    }
+    FastMap.with_property(t.map, state_id, prop_idx, val_idx)
+}
+
+/// Returns `true` when `(prop_idx, val_idx)` is a present, non-self neighbor cell
+/// for `state_id` under `t.policy`.
+pub fn NeighborTable.contains_neighbor(
+    t: NeighborTable,
+    state_id: u32,
+    prop_idx: u32,
+    val_idx: u32,
+) -> bool {
+    NeighborTable.get_neighbor(t, state_id, prop_idx, val_idx) is .Some(_)
+}
+
+/// Returns `true` when `candidate_id` differs from `state_id` in exactly one property.
+pub fn NeighborTable.is_neighbor(t: NeighborTable, state_id: u32, candidate_id: u32) -> bool {
+    if state_id >= t.map.state_count || candidate_id >= t.map.state_count || state_id == candidate_id {
+        return false
+    }
+    let n: u64 = t.map.keys.len()
+    let mi_a: u32 = match FastMap.state_id_to_map_index(t.map, state_id) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let mi_b: u32 = match FastMap.state_id_to_map_index(t.map, candidate_id) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let diffs: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let k: FastMapKey = t.map.keys[i]
+        if FastMapKey.get_value_index(k, mi_a) != FastMapKey.get_value_index(k, mi_b) {
+            diffs += 1u32
+            if diffs > 1u32 {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    diffs == 1u32
+}
+
+/// Returns the value index of `prop_idx` in `state_id`.
+pub fn NeighborTable.get_value(t: NeighborTable, state_id: u32, prop_idx: u32) -> Option<u32> {
+    FastMap.get_value_index(t.map, state_id, prop_idx)
+}
+
+/// Encodes a full property-value assignment into its dense `state_id`.
+pub fn NeighborTable.encode(t: NeighborTable, values: [u32]) -> Option<u32> {
+    FastMap.encode_state_id(t.map, values)
+}
+
+/// Creates a compact `StateHolder` handle for `schema_id` and `state_id`.
+pub fn NeighborTable.holder(t: NeighborTable, schema_id: u32, state_id: u32) -> Option<StateHolder> {
+    let mi: u32 = match FastMap.state_id_to_map_index(t.map, state_id) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(StateHolder { schema_id: schema_id, state_id: state_id, map_index: mi })
+}
+
+/// Returns the number of distinct neighbor cells per state (`sum(num_values - 1)`).
+pub fn NeighborTable.neighbor_count_per_state(t: NeighborTable) -> u32 {
+    t.map.neighbors_per_state
+}
+
+/// Returns the total distinct neighbor cells across all states (`N * sum(V - 1)`).
+pub fn NeighborTable.total_cells(t: NeighborTable) -> u64 {
+    t.map.state_count.to_u64() * t.map.neighbors_per_state.to_u64()
+}
+
+/// Returns `true` when the owning block has only a single state.
+pub fn NeighborTable.is_empty(t: NeighborTable) -> bool {
+    FastMap.is_single_state(t.map)
+}
+
+/// Returns the estimated memory footprint in bytes of `t`.
+pub fn NeighborTable.memory_bytes(t: NeighborTable) -> u64 {
+    FastMap.memory_bytes(t.map)
+}
+
+/// Returns the estimated byte footprint of the naive vanilla neighbor table + property map.
+pub fn NeighborTable.naive_table_bytes(t: NeighborTable) -> u64 {
+    FastMap.naive_dense_table_bytes(t.map)
+}
+
+/// Returns the estimated bytes saved by `t` relative to the naive vanilla layout.
+pub fn NeighborTable.estimated_bytes_saved(t: NeighborTable) -> u64 {
+    let naive: u64 = FastMap.naive_dense_table_bytes(t.map)
+    let compact: u64 = FastMap.memory_bytes(t.map)
+    if naive > compact { naive - compact } else { 0u64 }
+}

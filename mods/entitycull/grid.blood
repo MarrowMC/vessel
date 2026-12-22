@@ -1,0 +1,400 @@
+namespace entitycull
+
+// Flat bit-packed 1-bit-per-voxel opaque-block cache (`OpacityGrid`).
+//
+// Each 16x16x16 Minecraft chunk section stores 4,096 occupancy bits across
+// 64 contiguous `u64` words (512 bytes) inside a single flat backing buffer.
+// Sections live in a fixed-size, 8-way set-associative hash table indexed by
+// exact `(sx, sy, sz)` section coordinates, guaranteeing O(1) lookups with
+// zero heap allocations after creation and zero tombstone degradation.
+// Unloaded sections are treated conservatively as transparent so entities
+// never falsely pop out.
+
+/// Side length of a single cubic chunk section in blocks (`16`).
+pub const SECTION_SIZE: i32 = 16i32
+
+/// Total voxel count inside one 16x16x16 chunk section (`4,096`).
+pub const SECTION_VOXELS: u64 = 4096u64
+
+/// Number of `u64` bitset words stored per chunk section (`64` words = `512` bytes).
+pub const SECTION_WORDS: u64 = 64u64
+
+/// Byte footprint of one chunk section's packed opacity bitset (`512` bytes).
+pub const SECTION_BYTES: u64 = 512u64
+
+/// Number of associative ways per hash bucket (bounds probe length to 8 slots).
+pub const SECTION_WAYS: u64 = 8u64
+
+/// Default number of cached chunk-section slots (`4,096` slots = `2 MiB` bitsets).
+pub const DEFAULT_SECTION_SLOTS: u64 = 4096u64
+
+/// Maximum number of cached chunk-section slots (`65,536` slots = `32 MiB` bitsets).
+pub const MAX_SECTION_SLOTS: u64 = 65536u64
+
+@derive(Copy, Eq)
+priv struct SectionSlot {
+    /// Section X coordinate (`world_x >> 4`).
+    pub sx: i32
+    /// Section Y coordinate (`world_y >> 4`).
+    pub sy: i32
+    /// Section Z coordinate (`world_z >> 4`).
+    pub sz: i32
+    /// Occupancy flag (`0` empty, `1` occupied).
+    pub occupied: u8
+    /// Grid generation epoch recorded when this slot was populated.
+    pub epoch: u64
+    /// Monotonic insertion sequence number used for FIFO set eviction.
+    pub insert_seq: u64
+}
+
+priv fn empty_section_slot() -> SectionSlot {
+    SectionSlot {
+        sx: 0i32
+        sy: 0i32
+        sz: 0i32
+        occupied: 0u8
+        epoch: 0u64
+        insert_seq: 0u64
+    }
+}
+
+priv fn next_pow2_clamped(val: u64, lo: u64, hi: u64) -> u64 {
+    if val <= lo {
+        return lo
+    }
+    if val >= hi {
+        return hi
+    }
+    let p: u64 = lo
+    while p < val && p < hi {
+        p = p << 1u32
+    }
+    if p > hi { hi } else { p }
+}
+
+priv fn hash_section(sx: i32, sy: i32, sz: i32) -> u64 {
+    let hx: u64 = std.rand.splitmix_mix(sx.to_u32().to_u64() ^ 0x9E37_79B9_7F4A_7C15u64)
+    let hy: u64 = std.rand.splitmix_mix(sy.to_u32().to_u64() ^ hx)
+    std.rand.splitmix_mix(sz.to_u32().to_u64() ^ hy)
+}
+
+/// Converts a signed world voxel coordinate `v` to its 16-block chunk-section index
+/// using floor division (`-1` maps to section `-1`, `-16` to `-1`, `-17` to `-2`).
+pub fn section_coord(v: i32) -> i32 {
+    v >> 4i32
+}
+
+/// Returns the local voxel offset `0..16` within its enclosing chunk section.
+pub fn local_coord(v: i32) -> u32 {
+    v.to_u32() & 15u32
+}
+
+/// Computes the canonical bit index `(ly << 8) | (lz << 4) | lx` (`0..4096`) for
+/// local section coordinates `lx`, `ly`, and `lz` (masked to `0..16`).
+pub fn voxel_bit_index(lx: u32, ly: u32, lz: u32) -> u32 {
+    ((ly & 15u32) << 8u32) | ((lz & 15u32) << 4u32) | (lx & 15u32)
+}
+
+/// Computes the `u64` word index (`0..64`) for a `voxel_bit_index`.
+pub fn voxel_word_index(bit_index: u32) -> u64 {
+    ((bit_index >> 6u32) & 63u32).to_u64()
+}
+
+/// Fixed-capacity, bit-packed opaque-block cache for nearby 16x16x16 chunk sections.
+///
+/// Backed by a single flat `Vec<u64>` of `capacity * 64` words (512 bytes per section)
+/// and an 8-way set-associative descriptor table with FIFO eviction inside each set.
+/// Missing or unloaded sections always read as transparent (`false`).
+pub struct OpacityGrid {
+    /// Set-associative section slot metadata (`len == slot_cap`).
+    priv slots: Vec<SectionSlot>
+    /// Flat packed bitsets (`len == slot_cap * SECTION_WORDS`, 512 bytes per slot).
+    priv words: Vec<u64>
+    /// Total number of section slots (power of two, multiple of `SECTION_WAYS`).
+    priv slot_cap: u64
+    /// Bitmask `set_count - 1` selecting one 8-way set (`set_count = slot_cap / 8`).
+    priv set_mask: u64
+    /// Active generation epoch; incremented by `clear` for O(1) invalidation.
+    priv epoch: u64
+    /// Monotonic insertion sequence number used for FIFO eviction within a full set.
+    priv next_seq: u64
+    /// Number of currently occupied sections in the cache.
+    priv live_count: u64
+    /// Cumulative count of live sections evicted to make room for newer sections.
+    priv eviction_total: u64
+}
+
+/// Creates an `OpacityGrid` with `DEFAULT_SECTION_SLOTS` (`4,096`) section slots.
+pub fn OpacityGrid.new() -> OpacityGrid {
+    OpacityGrid.with_capacity(DEFAULT_SECTION_SLOTS)
+}
+
+/// Creates an `OpacityGrid` rounded up to a power-of-two slot count clamped to
+/// `[SECTION_WAYS, MAX_SECTION_SLOTS]`.
+pub fn OpacityGrid.with_capacity(min_slots: u64) -> OpacityGrid {
+    let cap: u64 = next_pow2_clamped(min_slots, SECTION_WAYS, MAX_SECTION_SLOTS)
+    let set_count: u64 = cap >> 3u32
+    let slots: Vec<SectionSlot> = Vec.filled<SectionSlot>(cap, empty_section_slot())
+    let words: Vec<u64> = Vec.filled<u64>(cap * SECTION_WORDS, 0u64)
+    OpacityGrid {
+        slots: slots
+        words: words
+        slot_cap: cap
+        set_mask: set_count - 1u64
+        epoch: 1u64
+        next_seq: 1u64
+        live_count: 0u64
+        eviction_total: 0u64
+    }
+}
+
+/// Returns the total number of section slots allocated in `grid`.
+pub fn OpacityGrid.capacity(grid: OpacityGrid) -> u64 {
+    grid.slot_cap
+}
+
+/// Returns the number of currently resident chunk sections in `grid`.
+pub fn OpacityGrid.section_count(grid: OpacityGrid) -> u64 {
+    grid.live_count
+}
+
+/// Returns the cumulative number of resident sections evicted due to set pressure.
+pub fn OpacityGrid.evictions(grid: OpacityGrid) -> u64 {
+    grid.eviction_total
+}
+
+/// Removes all resident sections in O(1) without freeing backing storage.
+pub fn OpacityGrid.clear(mut grid: OpacityGrid) {
+    grid.live_count = 0u64
+    grid.next_seq = 1u64
+    let next_ep: u64 = grid.epoch.wrapping_add(1u64)
+    if next_ep == 0u64 {
+        let i: u64 = 0u64
+        while i < grid.slot_cap {
+            grid.slots[i] = empty_section_slot()
+            i += 1u64
+        }
+        grid.epoch = 1u64
+    } else {
+        grid.epoch = next_ep
+    }
+}
+
+priv fn slot_is_live(slot: SectionSlot, epoch: u64) -> bool {
+    slot.occupied != 0u8 && slot.epoch == epoch
+}
+
+priv fn zero_slot_words(mut grid: OpacityGrid, slot_idx: u64) {
+    let base: u64 = slot_idx * SECTION_WORDS
+    let i: u64 = 0u64
+    while i < SECTION_WORDS {
+        grid.words[base + i] = 0u64
+        i += 1u64
+    }
+}
+
+priv fn bump_insert_seq(mut grid: OpacityGrid) -> u64 {
+    let seq: u64 = grid.next_seq
+    let nxt: u64 = seq.wrapping_add(1u64)
+    if nxt == 0u64 {
+        grid.next_seq = 1u64
+    } else {
+        grid.next_seq = nxt
+    }
+    seq
+}
+
+/// Looks up the slot index for section `(sx, sy, sz)` in O(1), or `.None` if unloaded.
+pub fn OpacityGrid.find_section(grid: OpacityGrid, sx: i32, sy: i32, sz: i32) -> Option<u64> {
+    let base: u64 = (hash_section(sx, sy, sz) & grid.set_mask) << 3u32
+    let ep: u64 = grid.epoch
+    let w: u64 = 0u64
+    while w < SECTION_WAYS {
+        let idx: u64 = base + w
+        let s: SectionSlot = grid.slots[idx]
+        if slot_is_live(s, ep) && s.sx == sx && s.sy == sy && s.sz == sz {
+            return .Some(idx)
+        }
+        w += 1u64
+    }
+    .None
+}
+
+/// Returns `true` when chunk section `(sx, sy, sz)` is currently resident in `grid`.
+pub fn OpacityGrid.has_section(grid: OpacityGrid, sx: i32, sy: i32, sz: i32) -> bool {
+    grid.find_section(sx, sy, sz) is .Some(_)
+}
+
+priv fn acquire_slot(mut grid: OpacityGrid, sx: i32, sy: i32, sz: i32) -> (u64, bool) {
+    let base: u64 = (hash_section(sx, sy, sz) & grid.set_mask) << 3u32
+    let ep: u64 = grid.epoch
+    let free_found: bool = false
+    let free_idx: u64 = base
+    let victim_idx: u64 = base
+    let victim_seq: u64 = std.u64.MAX
+    let w: u64 = 0u64
+    while w < SECTION_WAYS {
+        let idx: u64 = base + w
+        let s: SectionSlot = grid.slots[idx]
+        if slot_is_live(s, ep) {
+            if s.sx == sx && s.sy == sy && s.sz == sz {
+                return (idx, false)
+            }
+            if s.insert_seq < victim_seq {
+                victim_seq = s.insert_seq
+                victim_idx = idx
+            }
+        } else if !free_found {
+            free_found = true
+            free_idx = idx
+        }
+        w += 1u64
+    }
+    let chosen: u64 = if free_found { free_idx } else { victim_idx }
+    let seq: u64 = bump_insert_seq(mut grid)
+    grid.slots[chosen] = SectionSlot {
+        sx: sx
+        sy: sy
+        sz: sz
+        occupied: 1u8
+        epoch: ep
+        insert_seq: seq
+    }
+    if free_found {
+        grid.live_count += 1u64
+    } else {
+        grid.eviction_total += 1u64
+    }
+    (chosen, true)
+}
+
+/// Inserts or replaces chunk section `(sx, sy, sz)` with `bitset` (`64` `u64` words).
+///
+/// Returns `true` on success, or `false` without mutating `grid` when `bitset.len() != 64`.
+/// If the target 8-way set is full, the oldest section in that set is evicted.
+pub fn OpacityGrid.load_section(
+    mut grid: OpacityGrid,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    bitset: [u64],
+) -> bool {
+    if bitset.len() != SECTION_WORDS {
+        return false
+    }
+    let (slot_idx, _is_new): (u64, bool) = acquire_slot(mut grid, sx, sy, sz)
+    let base: u64 = slot_idx * SECTION_WORDS
+    let i: u64 = 0u64
+    while i < SECTION_WORDS {
+        grid.words[base + i] = bitset[i]
+        i += 1u64
+    }
+    true
+}
+
+/// Removes chunk section `(sx, sy, sz)` from `grid`.
+///
+/// Returns `true` if the section was resident, or `false` if it was already absent.
+pub fn OpacityGrid.unload_section(mut grid: OpacityGrid, sx: i32, sy: i32, sz: i32) -> bool {
+    if grid.find_section(sx, sy, sz) is .Some(idx) {
+        grid.slots[idx].occupied = 0u8
+        if grid.live_count > 0u64 {
+            grid.live_count -= 1u64
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Sets the opacity bit for world voxel `(x, y, z)`.
+///
+/// Setting a voxel to `true` creates a zero-initialized resident section on demand
+/// (evicting the oldest entry in that 8-way set if full). Setting a voxel to `false`
+/// inside an unloaded section is a no-op so unloaded regions never evict live data.
+pub fn OpacityGrid.set_opaque(mut grid: OpacityGrid, x: i32, y: i32, z: i32, opaque: bool) {
+    let sx: i32 = section_coord(x)
+    let sy: i32 = section_coord(y)
+    let sz: i32 = section_coord(z)
+    let slot_idx: u64 = if opaque {
+        let (idx, is_new): (u64, bool) = acquire_slot(mut grid, sx, sy, sz)
+        if is_new {
+            zero_slot_words(mut grid, idx)
+        }
+        idx
+    } else {
+        let .Some(idx) = grid.find_section(sx, sy, sz) else {
+            return
+        }
+        idx
+    }
+    let bit_idx: u32 = voxel_bit_index(local_coord(x), local_coord(y), local_coord(z))
+    let w_idx: u64 = slot_idx * SECTION_WORDS + voxel_word_index(bit_idx)
+    let mask: u64 = 1u64 << (bit_idx & 63u32)
+    if opaque {
+        grid.words[w_idx] = grid.words[w_idx] | mask
+    } else {
+        grid.words[w_idx] = grid.words[w_idx] & (~mask)
+    }
+}
+
+/// Fills every voxel inside the inclusive integer box `[min, max]` with `opaque`.
+///
+/// Does nothing when any minimum bound exceeds its matching maximum bound.
+pub fn OpacityGrid.fill_box(
+    mut grid: OpacityGrid,
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    max_x: i32,
+    max_y: i32,
+    max_z: i32,
+    opaque: bool,
+) {
+    if min_x > max_x || min_y > max_y || min_z > max_z {
+        return
+    }
+    let y: i64 = min_y.to_i64()
+    let y_end: i64 = max_y.to_i64()
+    while y <= y_end {
+        let z: i64 = min_z.to_i64()
+        let z_end: i64 = max_z.to_i64()
+        while z <= z_end {
+            let x: i64 = min_x.to_i64()
+            let x_end: i64 = max_x.to_i64()
+            while x <= x_end {
+                grid.set_opaque(x.to_i32(), y.to_i32(), z.to_i32(), opaque)
+                x += 1i64
+            }
+            z += 1i64
+        }
+        y += 1i64
+    }
+}
+
+/// Reads the opacity bit for local coordinates `(lx, ly, lz)` inside a known resident
+/// slot index `slot_idx`. Returns `false` if `slot_idx >= grid.capacity()`.
+pub fn OpacityGrid.is_opaque_in_slot(
+    grid: OpacityGrid,
+    slot_idx: u64,
+    lx: u32,
+    ly: u32,
+    lz: u32,
+) -> bool {
+    if slot_idx >= grid.slot_cap {
+        return false
+    }
+    let bit_idx: u32 = voxel_bit_index(lx, ly, lz)
+    let w_idx: u64 = slot_idx * SECTION_WORDS + voxel_word_index(bit_idx)
+    (grid.words[w_idx] & (1u64 << (bit_idx & 63u32))) != 0u64
+}
+
+/// Returns `true` if world voxel `(x, y, z)` is marked opaque in a resident section.
+///
+/// Unloaded sections return `false` (conservatively transparent) in O(1) time.
+pub fn OpacityGrid.is_opaque(grid: OpacityGrid, x: i32, y: i32, z: i32) -> bool {
+    let .Some(slot_idx) = grid.find_section(section_coord(x), section_coord(y), section_coord(z)) else {
+        return false
+    }
+    grid.is_opaque_in_slot(slot_idx, local_coord(x), local_coord(y), local_coord(z))
+}

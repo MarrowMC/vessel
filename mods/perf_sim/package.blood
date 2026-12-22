@@ -1,0 +1,6 @@
+Package {
+    name: "perf_sim"
+    caps: []
+    unloaded: ["mods/perf_sim/marrow.blood"]
+    deps: []
+}

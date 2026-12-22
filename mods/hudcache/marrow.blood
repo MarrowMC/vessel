@@ -1,0 +1,12 @@
+// Clean-room offscreen HUD compositor and dirty-state tracker for Marrow.
+// Inspired by the public HUDCaching technique (original implementation, zero upstream code).
+Mod {
+    id: "hudcache"
+    name: "HUD Cache"
+    version: "0.1.0"
+    side: .Client
+    mc: ["1.7.10", "1.21.1", "26.1.2"]
+    caps: [.Render, .Hud]
+    hooks: [.Init, .Shutdown, .Resize, .Hud2d]
+    deps: []
+}

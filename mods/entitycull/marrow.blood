@@ -1,0 +1,12 @@
+// Clean-room native Blood 3D DDA entity and block-entity occlusion culler.
+// Uses the public Amanatides-Woo (1987) fast voxel traversal algorithm.
+Mod {
+    id: "entitycull"
+    name: "Entity Cull"
+    version: "0.1.0"
+    side: .Client
+    mc: ["1.21.1", "26.1.2"]
+    caps: [.Render, .WorldRead]
+    hooks: [.FrameBegin, .ChunkLoad, .ChunkUnload, .BlockPlace, .BlockBreak]
+    deps: []
+}

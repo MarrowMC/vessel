@@ -1,0 +1,8 @@
+Package {
+    name: "dynamicfps"
+    caps: []
+    unloaded: ["mods/dynamicfps/marrow.blood"]
+    deps: [
+        Dep { name: "bcfg", caps: [] },
+    ]
+}

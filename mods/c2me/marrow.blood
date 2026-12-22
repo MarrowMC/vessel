@@ -1,0 +1,13 @@
+// Direct 1:1 MIT Blood port of RelativityMC/C2ME-fabric core chunk-gen
+// scheduling, thread-pool sizing, and lock-striping configuration
+// (pinned to MIT tag 0.4.0+beta.1, commit 3adfe25441e07cda2612f8a7ee2dedd6b65a8cbc).
+Mod {
+    id: "c2me"
+    name: "C2ME (Unofficial Marrow Port)"
+    version: "0.1.0"
+    side: .Both
+    mc: ["1.21.1", "26.1.2"]
+    caps: [.Gen]
+    hooks: [.Init, .Shutdown, .ServerTick, .ChunkGen]
+    deps: []
+}

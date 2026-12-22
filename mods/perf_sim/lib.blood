@@ -1,0 +1,96 @@
+namespace perf_sim
+
+// Clean-room native Blood simulation fast-path module for Marrow.
+// Covers full-cube AABB voxel sweep collision, a flat open-addressed
+// chunk-section POI spatial hash, and a 64-slot hashed tick timing wheel.
+
+/// Canonical Marrow mod identifier for this package.
+pub const MOD_ID: str = "perf_sim"
+
+/// Semantic version string for this package.
+pub const MOD_VERSION: str = "0.1.0"
+
+/// Sentinel `u32` node index indicating an empty link or absent pool slot.
+priv const NONE_IDX: u32 = 0xFFFF_FFFFu32
+
+/// Converts a block coordinate `v` into its 16-block chunk section coordinate (`floor(v / 16)`).
+pub fn floor_div_16(v: i32) -> i32 {
+    let vi: i64 = v.to_i64()
+    if vi >= 0i64 {
+        (vi / 16i64).to_i32()
+    } else {
+        ((vi - 15i64) / 16i64).to_i32()
+    }
+}
+
+/// Returns a `u64` bitmask with bits `lo_bit..=hi_bit` set (inclusive, both in `0..=63`).
+@overflow(wrap)
+priv fn u64_span_mask(lo_bit: u64, hi_bit: u64) -> u64 {
+    let lo_mask: u64 = 0xFFFF_FFFF_FFFF_FFFFu64 << lo_bit
+    let hi_mask: u64 = 0xFFFF_FFFF_FFFF_FFFFu64 >> (63u64 - hi_bit)
+    lo_mask & hi_mask
+}
+
+/// Combined per-world simulation fast-path state holding the POI spatial index
+/// and the scheduled block/fluid tick timing wheel.
+pub struct PerfSimState {
+    /// Section-keyed spatial hash index for points of interest.
+    pub poi: PoiSpatialIndex
+    /// Hashed 64-slot timing wheel for scheduled block and fluid ticks.
+    pub ticks: TickWheel
+    /// Reusable buffer populated with ticks drained on the latest server tick.
+    pub drained: Vec<ScheduledTick>
+    /// Total number of server ticks processed by `step_server_tick`.
+    pub ticks_processed: u64
+    /// Total number of scheduled ticks drained across all processed server ticks.
+    pub scheduled_drained: u64
+}
+
+/// Creates an empty `PerfSimState` starting at tick `0`.
+pub fn PerfSimState.new() -> PerfSimState {
+    PerfSimState {
+        poi: PoiSpatialIndex.new()
+        ticks: TickWheel.new()
+        drained: Vec.new<ScheduledTick>()
+        ticks_processed: 0u64
+        scheduled_drained: 0u64
+    }
+}
+
+/// Creates an empty `PerfSimState` starting at `start_tick` with preallocated capacities
+/// so steady-state updates can run without heap allocations.
+pub fn PerfSimState.with_capacity(
+    start_tick: u64,
+    poi_sections: u64,
+    poi_entries: u64,
+    tick_nodes: u64,
+    drain_cap: u64,
+) -> PerfSimState {
+    PerfSimState {
+        poi: PoiSpatialIndex.with_capacity(poi_sections, poi_entries)
+        ticks: TickWheel.with_capacity(start_tick, tick_nodes)
+        drained: Vec.with_capacity<ScheduledTick>(drain_cap)
+        ticks_processed: 0u64
+        scheduled_drained: 0u64
+    }
+}
+
+/// Clears all stored POIs, scheduled ticks, drained buffer entries, and counters,
+/// retaining allocated backing buffers.
+pub fn PerfSimState.clear(mut st: PerfSimState) {
+    PoiSpatialIndex.clear(mut st.poi)
+    TickWheel.clear(mut st.ticks)
+    st.drained.clear()
+    st.ticks_processed = 0u64
+    st.scheduled_drained = 0u64
+}
+
+/// Advances `st` by one server tick, replacing `st.drained` with all due ticks in
+/// exact `(trigger_tick, priority, sub_order)` order, and returns the drained count.
+pub fn step_server_tick(mut st: PerfSimState) -> u64 {
+    st.drained.clear()
+    let count: u64 = TickWheel.drain_current_into(mut st.ticks, mut st.drained)
+    st.ticks_processed = std.u64.saturating_add(st.ticks_processed, 1u64)
+    st.scheduled_drained = std.u64.saturating_add(st.scheduled_drained, count)
+    count
+}

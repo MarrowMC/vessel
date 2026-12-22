@@ -1,0 +1,426 @@
+namespace ferrite
+
+// Unofficial, clean-room Marrow port of `malte0811/FerriteCore` (`MIT`, `1.21.1`, `v7.0.3`).
+//
+// Provides `FerriteConfig`, `MemorySavingsReport`, and `FerriteState` coordinating:
+// - `FastMap` and `NeighborTable` (`neighbor_table.blood`)
+// - `StringInterner`, `ResourceKeyPool`, and `QuadDeduplicator` (`dedup_map.blood`)
+// - `ShapeCache` and `FaceSturdyCache` (`shape_cache.blood`)
+
+/// Upstream repository identifier for attribution and diagnostics.
+pub const UPSTREAM_NAME: str = "malte0811/FerriteCore"
+
+/// Upstream FerriteCore release version inspected for this port.
+pub const UPSTREAM_VERSION: str = "7.0.3"
+
+/// Upstream Minecraft target branch inspected for this port.
+pub const UPSTREAM_MC_VERSION: str = "1.21.1"
+
+/// Pinned upstream Git commit SHA on branch `1.21.1`.
+pub const UPSTREAM_COMMIT: str = "fa7e105e8f21578765c94d9a07e45ddbc606b0db"
+
+/// Configuration key for `FerriteConfig.enable_neighbor_table`.
+pub const CFG_ENABLE_NEIGHBOR_TABLE: str = "ferrite.enable_neighbor_table"
+
+/// Configuration key for `FerriteConfig.enable_fast_map`.
+pub const CFG_ENABLE_FAST_MAP: str = "ferrite.enable_fast_map"
+
+/// Configuration key for `FerriteConfig.enable_string_dedup`.
+pub const CFG_ENABLE_STRING_DEDUP: str = "ferrite.enable_string_dedup"
+
+/// Configuration key for `FerriteConfig.enable_shape_cache`.
+pub const CFG_ENABLE_SHAPE_CACHE: str = "ferrite.enable_shape_cache"
+
+/// Configuration key for `FerriteConfig.compact_fast_map`.
+pub const CFG_COMPACT_FAST_MAP: str = "ferrite.compact_fast_map"
+
+/// Configuration key for `FerriteConfig.populate_neighbor_table`.
+pub const CFG_POPULATE_NEIGHBOR_TABLE: str = "ferrite.populate_neighbor_table"
+
+/// Runtime feature toggles mirroring `FerriteConfig.java`.
+@derive(Copy, Eq)
+pub struct FerriteConfig {
+    /// Replace per-state neighbor tables with shared `NeighborTable` lookups (`replaceNeighborLookup`).
+    pub enable_neighbor_table: bool
+    /// Read blockstate properties directly from the shared `FastMap` (`replacePropertyMap`).
+    /// Mirrors upstream FerriteCore's dependency on `enable_neighbor_table`.
+    pub enable_fast_map: bool
+    /// Deduplicate strings, `ResourceLocation` keys, and model variant strings (`modelResourceLocations`).
+    pub enable_string_dedup: bool
+    /// Deduplicate `BlockShapeBox` arrays, `VoxelShape` values, and baked quads
+    /// (`blockstateCacheDeduplication` and `bakedQuadDeduplication`).
+    pub enable_shape_cache: bool
+    /// Use `KeyMode.Compact` instead of `KeyMode.Binary` for `FastMap` schemas (`compactFastMap`).
+    pub compact_fast_map: bool
+    /// Expose virtual direct neighbor-table reads (`populateNeighborTable`).
+    /// When `false`, `NeighborTable.get_neighbor` enforces `NeighborPolicy.CrashOnDirect`.
+    pub populate_neighbor_table: bool
+}
+
+/// Aggregated live memory-savings snapshot across all `FerriteState` subsystems.
+@derive(Eq)
+pub struct MemorySavingsReport {
+    /// Number of registered shared blockstate schemas.
+    pub block_schemas: u32
+    /// Total distinct blockstates across all registered schemas.
+    pub total_block_states: u64
+    /// Estimated byte footprint of all `FastMap` / `NeighborTable` schemas.
+    pub fast_map_bytes: u64
+    /// Estimated byte footprint of the equivalent naive per-state vanilla tables.
+    pub naive_neighbor_table_bytes: u64
+    /// Estimated bytes saved by shared `FastMap` / `NeighborTable` storage.
+    pub neighbor_table_bytes_saved: u64
+    /// Neighbor-table RAM reduction in basis points (`0..=10000`).
+    pub reduction_bps: u32
+    /// Distinct entries in `FerriteState.strings`.
+    pub string_unique: u32
+    /// Deduplication hits in `FerriteState.strings`.
+    pub string_hits: u64
+    /// Estimated bytes saved in `FerriteState.strings`.
+    pub string_bytes_saved: u64
+    /// Distinct canonical tuples in `FerriteState.resource_keys`.
+    pub resource_key_unique: u32
+    /// Tuple-level deduplication hits in `FerriteState.resource_keys`.
+    pub resource_key_hits: u64
+    /// Estimated bytes saved in `FerriteState.resource_keys` (tuples plus shared components).
+    pub resource_key_bytes_saved: u64
+    /// Distinct baked quad vertex arrays in `FerriteState.quads`.
+    pub quad_unique: u32
+    /// Deduplication hits in `FerriteState.quads`.
+    pub quad_hits: u64
+    /// Estimated bytes saved in `FerriteState.quads`.
+    pub quad_bytes_saved: u64
+    /// Distinct entries across `FerriteState.shapes` (boxes, voxel shapes, and `faceSturdy`).
+    pub shape_unique: u32
+    /// Deduplication hits across `FerriteState.shapes`.
+    pub shape_hits: u64
+    /// Estimated bytes saved across `FerriteState.shapes`.
+    pub shape_bytes_saved: u64
+    /// Sum of deduplication hits across strings, resource keys, quads, and shapes.
+    pub total_dedup_hits: u64
+    /// Sum of unique entries across strings, resource keys, quads, and shapes.
+    pub total_unique_entries: u64
+    /// Total estimated bytes saved across neighbor tables and all deduplication pools.
+    pub total_bytes_saved: u64
+}
+
+/// Top-level FerriteCore state container owned by a Marrow host or mod session.
+pub struct FerriteState {
+    /// Active feature configuration.
+    pub config: FerriteConfig
+    /// Registered per-block `NeighborTable` instances indexed by `schema_id`.
+    pub tables: Vec<NeighborTable>
+    /// General-purpose string interner.
+    pub strings: StringInterner
+    /// Canonical `ResourceLocation` and `ModelResourceLocation` pool.
+    pub resource_keys: ResourceKeyPool
+    /// Canonical baked quad vertex-word deduplicator.
+    pub quads: QuadDeduplicator
+    /// Canonical `BlockShapeBox`, `VoxelShape`, projection, and `faceSturdy` cache.
+    pub shapes: ShapeCache
+    /// `true` after `on_init` and before `on_shutdown`.
+    pub initialized: bool
+    /// Number of completed `on_resource_reload` cache clears.
+    pub reload_count: u32
+}
+
+/// Returns Marrow's recommended `FerriteConfig` (all optimizations enabled, virtual
+/// direct neighbor-table reads allowed, `Binary` keys).
+pub fn FerriteConfig.default() -> FerriteConfig {
+    FerriteConfig {
+        enable_neighbor_table: true
+        enable_fast_map: true
+        enable_string_dedup: true
+        enable_shape_cache: true
+        compact_fast_map: false
+        populate_neighbor_table: true
+    }
+}
+
+/// Returns exact upstream FerriteCore `1.21.1` default flags (`compact_fast_map` and
+/// `populate_neighbor_table` disabled).
+pub fn FerriteConfig.upstream_defaults() -> FerriteConfig {
+    FerriteConfig {
+        enable_neighbor_table: true
+        enable_fast_map: true
+        enable_string_dedup: true
+        enable_shape_cache: true
+        compact_fast_map: false
+        populate_neighbor_table: false
+    }
+}
+
+/// Returns a `FerriteConfig` with every optimization toggle turned off.
+pub fn FerriteConfig.disabled() -> FerriteConfig {
+    FerriteConfig {
+        enable_neighbor_table: false
+        enable_fast_map: false
+        enable_string_dedup: false
+        enable_shape_cache: false
+        compact_fast_map: false
+        populate_neighbor_table: false
+    }
+}
+
+/// Returns `true` when `cfg` satisfies upstream FerriteCore's flag dependencies
+/// (`enable_fast_map` requires `enable_neighbor_table`).
+pub fn FerriteConfig.is_valid(cfg: FerriteConfig) -> bool {
+    !cfg.enable_fast_map || cfg.enable_neighbor_table
+}
+
+/// Returns a copy of `cfg` with `enable_fast_map` cleared whenever
+/// `enable_neighbor_table` is `false`.
+pub fn FerriteConfig.normalized(cfg: FerriteConfig) -> FerriteConfig {
+    FerriteConfig {
+        enable_neighbor_table: cfg.enable_neighbor_table
+        enable_fast_map: cfg.enable_fast_map && cfg.enable_neighbor_table
+        enable_string_dedup: cfg.enable_string_dedup
+        enable_shape_cache: cfg.enable_shape_cache
+        compact_fast_map: cfg.compact_fast_map
+        populate_neighbor_table: cfg.populate_neighbor_table
+    }
+}
+
+/// Selects the `KeyMode` implied by `cfg.compact_fast_map`.
+pub fn FerriteConfig.key_mode(cfg: FerriteConfig) -> KeyMode {
+    if cfg.compact_fast_map { KeyMode.Compact } else { KeyMode.Binary }
+}
+
+/// Selects the `NeighborPolicy` implied by `cfg.populate_neighbor_table`.
+pub fn FerriteConfig.neighbor_policy(cfg: FerriteConfig) -> NeighborPolicy {
+    if cfg.populate_neighbor_table {
+        NeighborPolicy.Virtual
+    } else {
+        NeighborPolicy.CrashOnDirect
+    }
+}
+
+/// Loads `FerriteConfig` from `marrow.Host` configuration keys, normalizing flag
+/// dependencies against `FerriteConfig.default()`.
+pub fn FerriteConfig.load() -> FerriteConfig needs { marrow.Host } {
+    let base: FerriteConfig = FerriteConfig.default()
+    let raw: FerriteConfig = FerriteConfig {
+        enable_neighbor_table: marrow.cfg_bool(CFG_ENABLE_NEIGHBOR_TABLE, base.enable_neighbor_table)
+        enable_fast_map: marrow.cfg_bool(CFG_ENABLE_FAST_MAP, base.enable_fast_map)
+        enable_string_dedup: marrow.cfg_bool(CFG_ENABLE_STRING_DEDUP, base.enable_string_dedup)
+        enable_shape_cache: marrow.cfg_bool(CFG_ENABLE_SHAPE_CACHE, base.enable_shape_cache)
+        compact_fast_map: marrow.cfg_bool(CFG_COMPACT_FAST_MAP, base.compact_fast_map)
+        populate_neighbor_table: marrow.cfg_bool(CFG_POPULATE_NEIGHBOR_TABLE, base.populate_neighbor_table)
+    }
+    FerriteConfig.normalized(raw)
+}
+
+/// Creates a new `FerriteState` using `FerriteConfig.default()`.
+pub fn FerriteState.new() -> FerriteState {
+    FerriteState.with_config(FerriteConfig.default())
+}
+
+/// Creates a new `FerriteState` using normalized `cfg`.
+pub fn FerriteState.with_config(cfg: FerriteConfig) -> FerriteState {
+    FerriteState {
+        config: FerriteConfig.normalized(cfg)
+        tables: Vec.new<NeighborTable>()
+        strings: StringInterner.new()
+        resource_keys: ResourceKeyPool.new()
+        quads: QuadDeduplicator.new()
+        shapes: ShapeCache.new()
+        initialized: false
+        reload_count: 0u32
+    }
+}
+
+/// Marrow `.Init` lifecycle hook: loads host config and marks `st` initialized.
+pub fn FerriteState.on_init(mut st: FerriteState) needs { marrow.Host } {
+    st.config = FerriteConfig.load()
+    st.initialized = true
+}
+
+/// Marrow `.ConfigReload` lifecycle hook: reloads and normalizes host config.
+pub fn FerriteState.on_config_reload(mut st: FerriteState) needs { marrow.Host } {
+    st.config = FerriteConfig.load()
+}
+
+/// Evicts transient model/resource deduplication caches after a resource reload,
+/// mirroring `Deduplicator.registerReloadListener()`, while keeping block schemas.
+pub fn FerriteState.on_resource_reload(mut st: FerriteState) {
+    StringInterner.clear(mut st.strings)
+    ResourceKeyPool.clear(mut st.resource_keys)
+    QuadDeduplicator.clear(mut st.quads)
+    ShapeCache.clear(mut st.shapes)
+    st.reload_count += 1u32
+}
+
+/// Marrow `.Shutdown` lifecycle hook: releases all tables and deduplication pools.
+pub fn FerriteState.on_shutdown(mut st: FerriteState) {
+    st.tables.clear()
+    StringInterner.clear(mut st.strings)
+    ResourceKeyPool.clear(mut st.resource_keys)
+    QuadDeduplicator.clear(mut st.quads)
+    ShapeCache.clear(mut st.shapes)
+    st.initialized = false
+}
+
+/// Registers a shared per-block `NeighborTable` for `props` and returns its `schema_id`.
+pub fn FerriteState.register_block_schema(
+    mut st: FerriteState,
+    props: [PropertyDef],
+) -> u32 fails { FastMapError } {
+    let mode: KeyMode = FerriteConfig.key_mode(st.config)
+    let policy: NeighborPolicy = FerriteConfig.neighbor_policy(st.config)
+    let table: NeighborTable = NeighborTable.new(props, mode, policy)?
+    let id: u32 = st.tables.len().to_u32()
+    st.tables.push(move table)
+    id
+}
+
+/// Registers a shared per-block `NeighborTable` from raw per-property value counts.
+pub fn FerriteState.register_block_counts(
+    mut st: FerriteState,
+    counts: [u32],
+) -> u32 fails { FastMapError } {
+    let mode: KeyMode = FerriteConfig.key_mode(st.config)
+    let policy: NeighborPolicy = FerriteConfig.neighbor_policy(st.config)
+    let map: FastMap = FastMap.from_counts(counts, mode)?
+    let table: NeighborTable = NeighborTable.from_map(move map, policy)
+    let id: u32 = st.tables.len().to_u32()
+    st.tables.push(move table)
+    id
+}
+
+/// Looks up the neighbor dense `state_id` for `schema_id` with zero heap allocations.
+pub fn FerriteState.with_property(
+    st: FerriteState,
+    schema_id: u32,
+    state_id: u32,
+    prop_idx: u32,
+    val_idx: u32,
+) -> Option<u32> {
+    let idx: u64 = schema_id.to_u64()
+    if idx >= st.tables.len() {
+        return .None
+    }
+    NeighborTable.with_property(st.tables[idx], state_id, prop_idx, val_idx)
+}
+
+/// Reads the property value index of `prop_idx` for `schema_id` and `state_id`.
+pub fn FerriteState.get_value(
+    st: FerriteState,
+    schema_id: u32,
+    state_id: u32,
+    prop_idx: u32,
+) -> Option<u32> {
+    let idx: u64 = schema_id.to_u64()
+    if idx >= st.tables.len() {
+        return .None
+    }
+    NeighborTable.get_value(st.tables[idx], state_id, prop_idx)
+}
+
+/// Interns a string, or appends an unshared copy when `enable_string_dedup` is `false`.
+pub fn FerriteState.intern_string(mut st: FerriteState, s: str) -> u32 {
+    if st.config.enable_string_dedup {
+        StringInterner.intern(mut st.strings, s)
+    } else {
+        let raw: [u8] = s
+        StringInterner.push_unshared_bytes(mut st.strings, raw)
+    }
+}
+
+/// Interns `[namespace:]path[#variant]`, or appends an unshared entry when
+/// `enable_string_dedup` is `false`.
+pub fn FerriteState.intern_resource(mut st: FerriteState, spec: str) -> ResourceLocationId {
+    if st.config.enable_string_dedup {
+        ResourceKeyPool.intern_str(mut st.resource_keys, spec)
+    } else {
+        ResourceKeyPool.push_unshared_str(mut st.resource_keys, spec)
+    }
+}
+
+/// Interns baked quad `u32` words, or appends an unshared copy when
+/// `enable_shape_cache` is `false`.
+pub fn FerriteState.intern_quad(mut st: FerriteState, words: [u32]) -> u32 {
+    if st.config.enable_shape_cache {
+        QuadDeduplicator.intern_words(mut st.quads, words)
+    } else {
+        QuadDeduplicator.push_unshared_words(mut st.quads, words)
+    }
+}
+
+/// Interns a `content.BlockShapeBox` slice, or appends an unshared copy when
+/// `enable_shape_cache` is `false`.
+pub fn FerriteState.intern_shape(mut st: FerriteState, boxes: [content.BlockShapeBox]) -> u32 {
+    if st.config.enable_shape_cache {
+        ShapeCache.intern_boxes(mut st.shapes, boxes)
+    } else {
+        ShapeCache.push_unshared_boxes(mut st.shapes, boxes)
+    }
+}
+
+/// Interns a `mesh.VoxelShape`, or appends an unshared copy when
+/// `enable_shape_cache` is `false`.
+pub fn FerriteState.intern_voxel_shape(mut st: FerriteState, shape: mesh.VoxelShape) -> u32 {
+    if st.config.enable_shape_cache {
+        ShapeCache.intern_voxel_shape(mut st.shapes, shape)
+    } else {
+        ShapeCache.push_unshared_voxel_shape(mut st.shapes, shape)
+    }
+}
+
+/// Computes a live `MemorySavingsReport` across all tables and deduplication pools.
+pub fn FerriteState.report(st: FerriteState) -> MemorySavingsReport {
+    let total_states: u64 = 0u64
+    let fm_bytes: u64 = 0u64
+    let naive_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < st.tables.len() {
+        total_states += st.tables[i].map.state_count.to_u64()
+        fm_bytes += NeighborTable.memory_bytes(st.tables[i])
+        naive_bytes += NeighborTable.naive_table_bytes(st.tables[i])
+        i += 1u64
+    }
+    let nt_saved: u64 = if st.config.enable_neighbor_table && naive_bytes > fm_bytes {
+        naive_bytes - fm_bytes
+    } else {
+        0u64
+    }
+    let reduction_bps: u32 = if naive_bytes > 0u64 {
+        ((nt_saved * 10000u64) / naive_bytes).to_u32()
+    } else {
+        0u32
+    }
+    let ss: PoolStats = StringInterner.stats(st.strings)
+    let rs: PoolStats = ResourceKeyPool.stats(st.resource_keys)
+    let qs: PoolStats = QuadDeduplicator.stats(st.quads)
+    let sh: PoolStats = ShapeCache.stats(st.shapes)
+    let total_hits: u64 = ss.dedup_hits + rs.dedup_hits + qs.dedup_hits + sh.dedup_hits
+    let total_unique: u64 = ss.unique_entries.to_u64()
+        + rs.unique_entries.to_u64()
+        + qs.unique_entries.to_u64()
+        + sh.unique_entries.to_u64()
+    let total_saved: u64 =
+        nt_saved + ss.estimated_bytes_saved + rs.estimated_bytes_saved
+            + qs.estimated_bytes_saved + sh.estimated_bytes_saved
+    MemorySavingsReport {
+        block_schemas: st.tables.len().to_u32()
+        total_block_states: total_states
+        fast_map_bytes: fm_bytes
+        naive_neighbor_table_bytes: naive_bytes
+        neighbor_table_bytes_saved: nt_saved
+        reduction_bps: reduction_bps
+        string_unique: ss.unique_entries
+        string_hits: ss.dedup_hits
+        string_bytes_saved: ss.estimated_bytes_saved
+        resource_key_unique: rs.unique_entries
+        resource_key_hits: rs.dedup_hits
+        resource_key_bytes_saved: rs.estimated_bytes_saved
+        quad_unique: qs.unique_entries
+        quad_hits: qs.dedup_hits
+        quad_bytes_saved: qs.estimated_bytes_saved
+        shape_unique: sh.unique_entries
+        shape_hits: sh.dedup_hits
+        shape_bytes_saved: sh.estimated_bytes_saved
+        total_dedup_hits: total_hits
+        total_unique_entries: total_unique
+        total_bytes_saved: total_saved
+    }
+}

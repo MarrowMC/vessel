@@ -1,0 +1,201 @@
+namespace perf_batch
+
+// Clean-room native Blood draw-call batcher and GL state-diff elision mod
+// for Marrow (`mods/perf_batch`).
+//
+// Combines `GlStateCache`, `RingBufferAlloc`, and `DrawBatcher` into a single
+// zero-capability `BatchContext` with vanilla-boundary invalidation and exact
+// per-frame telemetry.
+
+/// Contract version for the `perf_batch` package.
+pub const PERF_BATCH_VERSION: u32 = 1u32
+
+/// Snapshot of state-cache, streaming-ring, and draw-batcher telemetry.
+@derive(Eq)
+pub struct FrameStats {
+    /// Zero-based frame counter captured when the snapshot was taken.
+    pub frame_index: u64
+    /// Redundant GL state calls elided by `GlStateCache`.
+    pub gl_calls_saved: u64
+    /// GL state calls issued through `GlStateCache`.
+    pub gl_calls_issued: u64
+    /// State-cache elision rate in basis points (`0..10000`).
+    pub gl_elision_bps: u32
+    /// Number of `invalidate_all` boundary resets executed.
+    pub gl_invalidations: u64
+    /// Total streaming ring sub-allocations.
+    pub ring_allocs: u64
+    /// Total streaming ring wrap-arounds to offset `0`.
+    pub ring_wraps: u64
+    /// Total streaming ring buffer orphans.
+    pub ring_orphans: u64
+    /// Total payload bytes allocated from the streaming ring.
+    pub ring_bytes_allocated: u64
+    /// Total accepted draw submissions.
+    pub draws_submitted: u64
+    /// Total merged draw commands emitted.
+    pub draws_emitted: u64
+    /// Total draw calls eliminated by adjacent coalescing.
+    pub draws_saved: u64
+    /// Total non-empty batcher flushes executed.
+    pub flushes: u64
+}
+
+/// Summary returned by `BatchContext.flush_and_apply`.
+@derive(Copy, Eq)
+pub struct FlushSummary {
+    /// Number of merged `DrawCmd` entries dispatched and cleared.
+    pub cmds_flushed: u32
+    /// Total original `DrawRequest` submissions covered by the flushed commands.
+    pub draws_covered: u64
+    /// Total GL state calls required across all flushed commands.
+    pub gl_calls_issued: u32
+}
+
+/// Result returned by `BatchContext.end_frame`.
+@derive(Eq)
+pub struct FrameEnd {
+    /// Fence token sealing the frame's streaming ring allocations (`0` if all 3 busy).
+    pub fence_id: u64
+    /// Number of unflushed commands that were cleared at frame end.
+    pub pending_cleared: u32
+    /// Telemetry snapshot captured immediately before closing the frame.
+    pub stats: FrameStats
+}
+
+/// Unified client frame context combining GL state caching, triple-buffered
+/// streaming vertex allocation, and adjacent draw-call batching.
+pub struct BatchContext {
+    /// OpenGL state-diff elision cache.
+    pub state: GlStateCache
+    /// Triple-buffered persistent-mapped streaming vertex ring allocator.
+    pub ring: RingBufferAlloc
+    /// Pre-allocated adjacent draw-call batcher.
+    pub batcher: DrawBatcher
+    /// Monotonic frame counter incremented by `end_frame`.
+    pub frame_index: u64
+    /// Whether adjacent batch coalescing is active (when `false`, a barrier follows each draw).
+    pub enabled: bool
+}
+
+/// Creates a `BatchContext` using default ring (`12 MiB`) and batch (`256`) capacities.
+pub fn BatchContext.new() -> BatchContext {
+    BatchContext.with_config(DEFAULT_RING_TOTAL_BYTES, DEFAULT_BATCH_CAPACITY)
+}
+
+/// Creates a `BatchContext` with explicit ring byte capacity and command slot count.
+pub fn BatchContext.with_config(ring_capacity: u64, batch_capacity: u32) -> BatchContext {
+    BatchContext {
+        state: GlStateCache.new()
+        ring: RingBufferAlloc.new(ring_capacity)
+        batcher: DrawBatcher.with_capacity(batch_capacity)
+        frame_index: 0u64
+        enabled: true
+    }
+}
+
+/// Prepares `ctx` for a new render frame.
+///
+/// Clears any leftover queued commands, resets per-frame counters, invalidates
+/// cached GL state across the frame boundary, and opens the next ring fence slot.
+pub fn BatchContext.begin_frame(mut ctx: BatchContext) -> FrameBegin {
+    let _ = ctx.batcher.flush()
+    ctx.state.reset_stats()
+    ctx.ring.reset_stats()
+    ctx.batcher.reset_stats()
+    ctx.state.invalidate_all()
+    ctx.ring.begin_frame()
+}
+
+/// Marks a transition to or from untracked vanilla OpenGL rendering.
+///
+/// Inserts a draw barrier so later draws do not merge across vanilla geometry,
+/// and invalidates every cached GL state slot.
+pub fn BatchContext.on_vanilla_boundary(mut ctx: BatchContext) {
+    ctx.batcher.barrier()
+    ctx.state.invalidate_all()
+}
+
+/// Applies `cmd`'s key state (`program`, unit-0 `tex_id`, `blend_mode`, `depth_write`)
+/// through `ctx.state` and returns the number of GL calls that must be issued.
+pub fn BatchContext.apply_cmd_state(mut ctx: BatchContext, cmd: DrawCmd, program: u32) -> u32 {
+    let issued: u32 = 0u32
+    if ctx.state.use_program(program) {
+        issued += 1u32
+    }
+    let tex_delta: TexBindDelta = ctx.state.bind_tex_2d_unit(0u32, cmd.key.tex_id)
+    issued += tex_delta.issued_count()
+    issued += ctx.state.apply_blend_mode(cmd.key.blend_mode)
+    if ctx.state.set_depth_mask(cmd.key.depth_write) {
+        issued += 1u32
+    }
+    issued
+}
+
+/// Applies cached GL state diffs for all queued commands using `program` and flushes them.
+pub fn BatchContext.flush_and_apply(mut ctx: BatchContext, program: u32) -> FlushSummary {
+    let n: u32 = ctx.batcher.pending_count()
+    let covered: u64 = 0u64
+    let issued: u32 = 0u32
+    let i: u32 = 0u32
+    while i < n {
+        let cmd: DrawCmd = ctx.batcher.cmds[i.to_u64()]
+        covered += cmd.merged_count.to_u64()
+        issued += ctx.apply_cmd_state(cmd, program)
+        i += 1u32
+    }
+    let flushed: u32 = ctx.batcher.flush()
+    FlushSummary {
+        cmds_flushed: flushed
+        draws_covered: covered
+        gl_calls_issued: issued
+    }
+}
+
+/// Submits `req` to `ctx.batcher`, inserting a trailing barrier when `ctx.enabled` is `false`.
+pub fn BatchContext.submit(mut ctx: BatchContext, req: DrawRequest) -> SubmitResult {
+    let res: SubmitResult = ctx.batcher.submit(req)
+    if !ctx.enabled {
+        match res {
+            SubmitResult.Started { .. } => ctx.batcher.barrier(),
+            SubmitResult.Merged { .. } => ctx.batcher.barrier(),
+            SubmitResult.SkippedEmpty => {},
+            SubmitResult.FlushRequired => {},
+            SubmitResult.Invalid => {},
+        }
+    }
+    res
+}
+
+/// Captures a snapshot of the current telemetry counters in `ctx`.
+pub fn BatchContext.stats(ctx: BatchContext) -> FrameStats {
+    FrameStats {
+        frame_index: ctx.frame_index
+        gl_calls_saved: ctx.state.calls_saved
+        gl_calls_issued: ctx.state.calls_issued
+        gl_elision_bps: ctx.state.elision_ratio_bps()
+        gl_invalidations: ctx.state.invalidations
+        ring_allocs: ctx.ring.alloc_count
+        ring_wraps: ctx.ring.wrap_count
+        ring_orphans: ctx.ring.orphan_count
+        ring_bytes_allocated: ctx.ring.bytes_allocated
+        draws_submitted: ctx.batcher.draws_submitted
+        draws_emitted: ctx.batcher.draws_emitted
+        draws_saved: ctx.batcher.draws_saved()
+        flushes: ctx.batcher.flushes
+    }
+}
+
+/// Finishes the current render frame, sealing its ring fence and invalidating GL state.
+pub fn BatchContext.end_frame(mut ctx: BatchContext) -> FrameEnd {
+    let pending: u32 = ctx.batcher.flush()
+    let snap: FrameStats = ctx.stats()
+    let fid: u64 = ctx.ring.end_frame()
+    ctx.state.invalidate_all()
+    ctx.frame_index += 1u64
+    FrameEnd {
+        fence_id: fid
+        pending_cleared: pending
+        stats: snap
+    }
+}

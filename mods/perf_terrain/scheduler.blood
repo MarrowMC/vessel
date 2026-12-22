@@ -1,0 +1,1320 @@
+namespace perf_terrain
+
+// Distance-prioritized fixed-capacity SoA `DirtyQueue` (3 priority buckets with
+// open-addressed deduplication and player-edit promotion) and `RegionArena`
+// (`8x4x8 = 256` chunk sections sharing one contiguous GPU vertex/quad buffer
+// with coalescing best-fit free-list sub-allocation and compaction stats).
+
+/// Priority bucket `0`: player block edits or sections adjacent to the camera (`chebyshev <= 1`).
+pub const BUCKET_IMMEDIATE: u8 = 0u8
+
+/// Priority bucket `1`: sections within `NEAR_RADIUS_CHUNKS` (`dist_sq <= 16`).
+pub const BUCKET_NEAR: u8 = 1u8
+
+/// Priority bucket `2`: distant sections (`dist_sq > 16`).
+pub const BUCKET_FAR: u8 = 2u8
+
+priv const BUCKET_POPPED: u8 = 255u8
+
+/// `DirtyTask.flags` bit `0`: section dirtied by a direct player block edit.
+pub const DIRTY_FLAG_PLAYER_EDIT: u8 = 1u8 << 0u8
+
+/// `DirtyTask.flags` bit `1`: section dirtied by a cross-border neighbor update.
+pub const DIRTY_FLAG_NEIGHBOR_BORDER: u8 = 1u8 << 1u8
+
+/// Maximum Chebyshev distance in sections classified as `BUCKET_IMMEDIATE`.
+pub const IMMEDIATE_CHEBYSHEV: u64 = 1u64
+
+/// Maximum Euclidean radius in sections classified as `BUCKET_NEAR`.
+pub const NEAR_RADIUS_CHUNKS: u64 = 4u64
+
+/// Squared Euclidean radius (`4 * 4 = 16`) classified as `BUCKET_NEAR`.
+pub const NEAR_RADIUS_SQ: u64 = 16u64
+
+/// Chunk region width in sections along X (`8`).
+pub const REGION_SIZE_X: u32 = 8u32
+
+/// Chunk region height in sections along Y (`4`).
+pub const REGION_SIZE_Y: u32 = 4u32
+
+/// Chunk region depth in sections along Z (`8`).
+pub const REGION_SIZE_Z: u32 = 8u32
+
+/// Log2 of `REGION_SIZE_X` (`3`).
+pub const REGION_SHIFT_X: u32 = 3u32
+
+/// Log2 of `REGION_SIZE_Y` (`2`).
+pub const REGION_SHIFT_Y: u32 = 2u32
+
+/// Log2 of `REGION_SIZE_Z` (`3`).
+pub const REGION_SHIFT_Z: u32 = 3u32
+
+/// Total chunk sections grouped in one `RegionArena` (`8 * 4 * 8 = 256`).
+pub const REGION_SECTION_COUNT: u32 = 256u32
+
+/// Total `(section, pass)` sub-slots managed by one `RegionArena` (`256 * 3 = 768`).
+pub const REGION_SUBSLOT_COUNT: u32 = 768u32
+
+/// Maximum possible disjoint non-adjacent free spans (`REGION_SUBSLOT_COUNT + 1 = 769`).
+priv const REGION_MAX_FREE_SPANS: u64 = 769u64
+
+/// Maximum `DirtyQueue` capacity to keep open-addressed table sizing overflow-safe.
+pub const MAX_DIRTY_QUEUE_CAP: u32 = 1_048_576u32
+
+/// Per-frame section rebuild budget passed to `DirtyQueue.drain_frame`.
+@derive(Copy, Eq)
+pub struct RebuildBudget {
+    /// Maximum `BUCKET_IMMEDIATE` sections dispatched on the main thread this frame.
+    pub max_immediate: u32,
+    /// Maximum `BUCKET_NEAR` + `BUCKET_FAR` sections dispatched to async workers this frame.
+    pub max_async: u32,
+}
+
+/// One scheduled dirty chunk section dequeued by `DirtyQueue.drain_frame`.
+@derive(Copy, Eq)
+pub struct DirtyTask {
+    /// World section X coordinate.
+    pub sx: i32,
+    /// World section Y coordinate.
+    pub sy: i32,
+    /// World section Z coordinate.
+    pub sz: i32,
+    /// Assigned bucket (`BUCKET_IMMEDIATE`, `BUCKET_NEAR`, or `BUCKET_FAR`).
+    pub bucket: u8,
+    /// `DIRTY_FLAG_*` bitmask (`DIRTY_FLAG_PLAYER_EDIT`, `DIRTY_FLAG_NEIGHBOR_BORDER`).
+    pub flags: u8,
+    /// Squared Euclidean section distance from the camera section.
+    pub dist_sq: u64,
+}
+
+/// Returns a zero-initialized `DirtyTask` for pre-sizing output buffers.
+pub fn DirtyTask.empty() -> DirtyTask {
+    DirtyTask { sx: 0i32, sy: 0i32, sz: 0i32, bucket: BUCKET_FAR, flags: 0u8, dist_sq: 0u64 }
+}
+
+/// Counts returned by `DirtyQueue.drain_frame`.
+@derive(Copy, Eq)
+pub struct DrainStats {
+    /// Number of `BUCKET_IMMEDIATE` tasks emitted.
+    pub immediate_popped: u32,
+    /// Number of `BUCKET_NEAR` tasks emitted.
+    pub near_popped: u32,
+    /// Number of `BUCKET_FAR` tasks emitted.
+    pub far_popped: u32,
+    /// Total tasks remaining queued after draining.
+    pub remaining: u32,
+}
+
+/// Returns zeroed `DrainStats`.
+pub fn DrainStats.empty() -> DrainStats {
+    DrainStats { immediate_popped: 0u32, near_popped: 0u32, far_popped: 0u32, remaining: 0u32 }
+}
+
+/// Fixed-capacity Structure-of-Arrays dirty-section queue with O(1) coordinate
+/// deduplication, priority promotion, and zero-allocation per-frame draining.
+pub struct DirtyQueue {
+    /// World section X coordinates (`0..len` live).
+    pub sx: Vec<i32>,
+    /// World section Y coordinates (`0..len` live).
+    pub sy: Vec<i32>,
+    /// World section Z coordinates (`0..len` live).
+    pub sz: Vec<i32>,
+    /// Per-entry `DIRTY_FLAG_*` bitmask (`0..len` live).
+    pub flags: Vec<u8>,
+    /// Per-entry priority bucket (`0..len` live).
+    pub bucket: Vec<u8>,
+    /// Per-entry monotonic insertion sequence for deterministic FIFO tie-breaking.
+    pub seq: Vec<u64>,
+    /// Per-entry cached squared distance from the last camera section.
+    pub dist_sq: Vec<u64>,
+    /// Fixed entry capacity.
+    pub cap: u32,
+    /// Current number of pending unique dirty sections.
+    pub len: u32,
+    /// Next monotonic enqueue sequence number.
+    pub next_seq: u64,
+    /// Count of enqueue attempts dropped because the queue was full.
+    pub dropped_full: u64,
+    /// Last camera section X coordinate used for classification.
+    pub last_cam_sx: i32,
+    /// Last camera section Y coordinate used for classification.
+    pub last_cam_sy: i32,
+    /// Last camera section Z coordinate used for classification.
+    pub last_cam_sz: i32,
+    /// Whether `last_cam_*` has been initialized.
+    priv has_cam: bool,
+    /// Open-addressed hash table storing `entry_index + 1` (`0` = empty).
+    priv hash_slots: Vec<u32>,
+    /// `hash_slots.len() - 1` (always power of two minus one).
+    priv hash_mask: u32,
+    /// Pre-allocated index permutation scratch for zero-allocation bucket sorting.
+    priv order: Vec<u32>,
+}
+
+priv fn next_pow2_u32(v: u32) -> u32 {
+    let p: u32 = 8u32
+    while p < v && p < 0x8000_0000u32 {
+        p = p << 1u32
+    }
+    p
+}
+
+/// Allocates a fixed-capacity `DirtyQueue` (capped at `MAX_DIRTY_QUEUE_CAP`).
+/// Subsequent `enqueue`, `remove`, `reprioritize`, and `drain_frame` calls do not allocate.
+pub fn DirtyQueue.new(capacity: u32) -> DirtyQueue {
+    let cap: u32 = if capacity > MAX_DIRTY_QUEUE_CAP { MAX_DIRTY_QUEUE_CAP } else { capacity }
+    let cap64: u64 = cap.to_u64()
+    let table_len: u32 = if cap == 0u32 { 0u32 } else { next_pow2_u32(cap * 2u32) }
+    DirtyQueue {
+        sx: Vec.filled<i32>(cap64, 0i32),
+        sy: Vec.filled<i32>(cap64, 0i32),
+        sz: Vec.filled<i32>(cap64, 0i32),
+        flags: Vec.filled<u8>(cap64, 0u8),
+        bucket: Vec.filled<u8>(cap64, 0u8),
+        seq: Vec.filled<u64>(cap64, 0u64),
+        dist_sq: Vec.filled<u64>(cap64, 0u64),
+        cap: cap,
+        len: 0u32,
+        next_seq: 1u64,
+        dropped_full: 0u64,
+        last_cam_sx: 0i32,
+        last_cam_sy: 0i32,
+        last_cam_sz: 0i32,
+        has_cam: false,
+        hash_slots: Vec.filled<u32>(table_len.to_u64(), 0u32),
+        hash_mask: if table_len > 0u32 { table_len - 1u32 } else { 0u32 },
+        order: Vec.filled<u32>(cap64, 0u32),
+    }
+}
+
+/// Classifies a section relative to `(cam_sx, cam_sy, cam_sz)` and `flags` into
+/// `(bucket, dist_sq)`.
+pub fn classify_dirty_section(
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    flags: u8,
+    cam_sx: i32,
+    cam_sy: i32,
+    cam_sz: i32,
+) -> (u8, u64) {
+    let d2: u64 = section_dist_sq(sx, sy, sz, cam_sx, cam_sy, cam_sz)
+    if (flags & DIRTY_FLAG_PLAYER_EDIT) != 0u8 {
+        return (BUCKET_IMMEDIATE, d2)
+    }
+    let cheb: u64 = section_chebyshev(sx, sy, sz, cam_sx, cam_sy, cam_sz)
+    if cheb <= IMMEDIATE_CHEBYSHEV {
+        (BUCKET_IMMEDIATE, d2)
+    } else if d2 <= NEAR_RADIUS_SQ {
+        (BUCKET_NEAR, d2)
+    } else {
+        (BUCKET_FAR, d2)
+    }
+}
+
+priv fn dirty_find_slot(q: DirtyQueue, sx: i32, sy: i32, sz: i32) -> (bool, u32) {
+    let mask: u32 = q.hash_mask
+    let pos: u32 = (hash_section_coord(sx, sy, sz) & mask.to_u64()).to_u32()
+    loop {
+        let cur: u32 = q.hash_slots[pos.to_u64()]
+        if cur == 0u32 {
+            return (false, pos)
+        }
+        let idx: u64 = (cur - 1u32).to_u64()
+        if q.sx[idx] == sx && q.sy[idx] == sy && q.sz[idx] == sz {
+            return (true, pos)
+        }
+        pos = (pos + 1u32) & mask
+    }
+}
+
+priv fn dirty_hash_remove_at(mut q: DirtyQueue, start_pos: u32) {
+    let mask: u32 = q.hash_mask
+    let hole: u32 = start_pos
+    let cur: u32 = (hole + 1u32) & mask
+    loop {
+        let entry: u32 = q.hash_slots[cur.to_u64()]
+        if entry == 0u32 {
+            q.hash_slots[hole.to_u64()] = 0u32
+            return
+        }
+        let idx: u64 = (entry - 1u32).to_u64()
+        let home: u32 = (hash_section_coord(q.sx[idx], q.sy[idx], q.sz[idx]) & mask.to_u64()).to_u32()
+        let m64: u64 = mask.to_u64()
+        let span: u64 = m64 + 1u64
+        let dist_cur: u64 = (cur.to_u64() + span - home.to_u64()) & m64
+        let dist_hole: u64 = (hole.to_u64() + span - home.to_u64()) & m64
+        if dist_hole < dist_cur {
+            q.hash_slots[hole.to_u64()] = entry
+            hole = cur
+        }
+        cur = (cur + 1u32) & mask
+    }
+}
+
+priv fn dirty_swap_remove(mut q: DirtyQueue, idx: u32) {
+    let last: u32 = q.len - 1u32
+    let i64v: u64 = idx.to_u64()
+    let (found, hpos): (bool, u32) = dirty_find_slot(q, q.sx[i64v], q.sy[i64v], q.sz[i64v])
+    if found {
+        dirty_hash_remove_at(mut q, hpos)
+    }
+    if idx != last {
+        let l64: u64 = last.to_u64()
+        let (lfound, lhpos): (bool, u32) = dirty_find_slot(q, q.sx[l64], q.sy[l64], q.sz[l64])
+        q.sx[i64v] = q.sx[l64]
+        q.sy[i64v] = q.sy[l64]
+        q.sz[i64v] = q.sz[l64]
+        q.flags[i64v] = q.flags[l64]
+        q.bucket[i64v] = q.bucket[l64]
+        q.seq[i64v] = q.seq[l64]
+        q.dist_sq[i64v] = q.dist_sq[l64]
+        if lfound {
+            q.hash_slots[lhpos.to_u64()] = idx + 1u32
+        }
+    }
+    q.len = last
+}
+
+/// Returns the number of queued dirty sections.
+pub fn DirtyQueue.len(q: DirtyQueue) -> u32 {
+    q.len
+}
+
+/// Returns `true` when `(sx, sy, sz)` is currently queued.
+pub fn DirtyQueue.contains(q: DirtyQueue, sx: i32, sy: i32, sz: i32) -> bool {
+    if q.cap == 0u32 || q.len == 0u32 {
+        return false
+    }
+    dirty_find_slot(q, sx, sy, sz).0
+}
+
+/// Clears all queued entries without releasing backing memory.
+pub fn DirtyQueue.clear(mut q: DirtyQueue) {
+    let i: u64 = 0u64
+    let n: u64 = q.hash_slots.len()
+    while i < n {
+        q.hash_slots[i] = 0u32
+        i += 1u64
+    }
+    q.len = 0u32
+}
+
+/// Removes `(sx, sy, sz)` from `q` if present, returning `true` when removed.
+pub fn DirtyQueue.remove(mut q: DirtyQueue, sx: i32, sy: i32, sz: i32) -> bool {
+    if q.cap == 0u32 || q.len == 0u32 {
+        return false
+    }
+    let (found, hpos): (bool, u32) = dirty_find_slot(q, sx, sy, sz)
+    if !found {
+        return false
+    }
+    let idx: u32 = q.hash_slots[hpos.to_u64()] - 1u32
+    dirty_swap_remove(mut q, idx)
+    true
+}
+
+/// Recomputes `dist_sq` and priority buckets for every queued entry when the camera moves.
+pub fn DirtyQueue.reprioritize(mut q: DirtyQueue, cam_sx: i32, cam_sy: i32, cam_sz: i32) {
+    q.last_cam_sx = cam_sx
+    q.last_cam_sy = cam_sy
+    q.last_cam_sz = cam_sz
+    q.has_cam = true
+    let i: u64 = 0u64
+    let n: u64 = q.len.to_u64()
+    while i < n {
+        let (b, d2): (u8, u64) = classify_dirty_section(q.sx[i], q.sy[i], q.sz[i], q.flags[i], cam_sx, cam_sy, cam_sz)
+        q.bucket[i] = b
+        q.dist_sq[i] = d2
+        i += 1u64
+    }
+}
+
+priv fn dirty_find_farthest_non_immediate(q: DirtyQueue) -> Option<u32> {
+    let best_idx: u32 = 0u32
+    let best_bucket: u8 = BUCKET_IMMEDIATE
+    let best_d2: u64 = 0u64
+    let found: bool = false
+    let i: u32 = 0u32
+    while i < q.len {
+        let i64v: u64 = i.to_u64()
+        let b: u8 = q.bucket[i64v]
+        if b != BUCKET_IMMEDIATE {
+            let d2: u64 = q.dist_sq[i64v]
+            if !found || b > best_bucket || (b == best_bucket && d2 >= best_d2) {
+                best_idx = i
+                best_bucket = b
+                best_d2 = d2
+                found = true
+            }
+        }
+        i += 1u32
+    }
+    if found { .Some(best_idx) } else { .None }
+}
+
+/// Inserts or updates `(sx, sy, sz)` in `q`. Duplicate entries merge `flags` (so a player
+/// block edit promotes an existing `Near`/`Far` section into `BUCKET_IMMEDIATE`).
+/// When full, a player edit evicts the farthest non-immediate section; other inserts drop
+/// and increment `dropped_full`. Returns `true` if queued/updated, `false` if dropped.
+pub fn DirtyQueue.enqueue(
+    mut q: DirtyQueue,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    flags: u8,
+    cam_sx: i32,
+    cam_sy: i32,
+    cam_sz: i32,
+) -> bool {
+    if q.cap == 0u32 {
+        q.dropped_full += 1u64
+        return false
+    }
+    let (found, hpos): (bool, u32) = dirty_find_slot(q, sx, sy, sz)
+    if found {
+        let idx: u64 = (q.hash_slots[hpos.to_u64()] - 1u32).to_u64()
+        let merged: u8 = q.flags[idx] | flags
+        q.flags[idx] = merged
+        let (b, d2): (u8, u64) = classify_dirty_section(sx, sy, sz, merged, cam_sx, cam_sy, cam_sz)
+        q.bucket[idx] = b
+        q.dist_sq[idx] = d2
+        return true
+    }
+
+    let insert_pos: u32 = hpos
+    if q.len >= q.cap {
+        if (flags & DIRTY_FLAG_PLAYER_EDIT) != 0u8 {
+            if dirty_find_farthest_non_immediate(q) is .Some(victim) {
+                dirty_swap_remove(mut q, victim)
+                q.dropped_full += 1u64
+                insert_pos = dirty_find_slot(q, sx, sy, sz).1
+            } else {
+                q.dropped_full += 1u64
+                return false
+            }
+        } else {
+            q.dropped_full += 1u64
+            return false
+        }
+    }
+
+    let idx: u32 = q.len
+    let i64v: u64 = idx.to_u64()
+    let (b, d2): (u8, u64) = classify_dirty_section(sx, sy, sz, flags, cam_sx, cam_sy, cam_sz)
+    q.sx[i64v] = sx
+    q.sy[i64v] = sy
+    q.sz[i64v] = sz
+    q.flags[i64v] = flags
+    q.bucket[i64v] = b
+    q.seq[i64v] = q.next_seq
+    q.dist_sq[i64v] = d2
+    q.next_seq = sat_add_u64(q.next_seq, 1u64)
+    q.hash_slots[insert_pos.to_u64()] = idx + 1u32
+    q.len = idx + 1u32
+    if !q.has_cam {
+        q.last_cam_sx = cam_sx
+        q.last_cam_sy = cam_sy
+        q.last_cam_sz = cam_sz
+        q.has_cam = true
+    }
+    true
+}
+
+/// Returns `(immediate_count, near_count, far_count)` for currently queued entries.
+pub fn DirtyQueue.bucket_counts(q: DirtyQueue) -> (u32, u32, u32) {
+    let imm: u32 = 0u32
+    let near: u32 = 0u32
+    let far: u32 = 0u32
+    let i: u64 = 0u64
+    let n: u64 = q.len.to_u64()
+    while i < n {
+        let b: u8 = q.bucket[i]
+        if b == BUCKET_IMMEDIATE {
+            imm += 1u32
+        } else if b == BUCKET_NEAR {
+            near += 1u32
+        } else {
+            far += 1u32
+        }
+        i += 1u64
+    }
+    (imm, near, far)
+}
+
+/// Returns `true` when entry `a` should be dispatched strictly before entry `b`.
+priv fn dirty_less(q: DirtyQueue, a: u32, b: u32) -> bool {
+    let ai: u64 = a.to_u64()
+    let bi: u64 = b.to_u64()
+    let ba: u8 = q.bucket[ai]
+    let bb: u8 = q.bucket[bi]
+    if ba != bb {
+        return ba < bb
+    }
+    if ba == BUCKET_IMMEDIATE {
+        let ea: bool = (q.flags[ai] & DIRTY_FLAG_PLAYER_EDIT) != 0u8
+        let eb: bool = (q.flags[bi] & DIRTY_FLAG_PLAYER_EDIT) != 0u8
+        if ea != eb {
+            return ea
+        }
+    }
+    let da: u64 = q.dist_sq[ai]
+    let db: u64 = q.dist_sq[bi]
+    if da != db {
+        return da < db
+    }
+    q.seq[ai] < q.seq[bi]
+}
+
+priv fn dirty_sift_down(mut q: DirtyQueue, start: u64, end: u64, base: u64) {
+    let root: u64 = start
+    loop {
+        let child: u64 = root * 2u64 + 1u64
+        if child >= end {
+            return
+        }
+        let swap_i: u64 = root
+        if dirty_less(q, q.order[base + swap_i], q.order[base + child]) {
+            swap_i = child
+        }
+        let right: u64 = child + 1u64
+        if right < end && dirty_less(q, q.order[base + swap_i], q.order[base + right]) {
+            swap_i = right
+        }
+        if swap_i == root {
+            return
+        }
+        let tmp: u32 = q.order[base + root]
+        q.order[base + root] = q.order[base + swap_i]
+        q.order[base + swap_i] = tmp
+        root = swap_i
+    }
+}
+
+priv fn dirty_heapsort_range(mut q: DirtyQueue, base: u64, count: u64) {
+    if count <= 1u64 {
+        return
+    }
+    let start: u64 = count / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        dirty_sift_down(mut q, start, count, base)
+    }
+    let end: u64 = count
+    while end > 1u64 {
+        end -= 1u64
+        let tmp: u32 = q.order[base]
+        q.order[base] = q.order[base + end]
+        q.order[base + end] = tmp
+        dirty_sift_down(mut q, 0u64, end, base)
+    }
+}
+
+/// Drains up to `budget.max_immediate` immediate sections and up to `budget.max_async`
+/// near-then-far sections into `out` (in strict priority order), reprioritizing first
+/// if the camera moved to a different section. Strictly zero heap allocations.
+pub fn DirtyQueue.drain_frame(
+    mut q: DirtyQueue,
+    cam_sx: i32,
+    cam_sy: i32,
+    cam_sz: i32,
+    budget: RebuildBudget,
+    mut out: [DirtyTask],
+) -> DrainStats {
+    if q.len == 0u32 {
+        q.last_cam_sx = cam_sx
+        q.last_cam_sy = cam_sy
+        q.last_cam_sz = cam_sz
+        q.has_cam = true
+        return DrainStats.empty()
+    }
+    if !q.has_cam || q.last_cam_sx != cam_sx || q.last_cam_sy != cam_sy || q.last_cam_sz != cam_sz {
+        q.reprioritize(cam_sx, cam_sy, cam_sz)
+    }
+    let out_cap: u32 = if out.len() > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { out.len().to_u32() }
+    if out_cap == 0u32 || (budget.max_immediate == 0u32 && budget.max_async == 0u32) {
+        return DrainStats {
+            immediate_popped: 0u32,
+            near_popped: 0u32,
+            far_popped: 0u32,
+            remaining: q.len,
+        }
+    }
+
+    let n: u64 = q.len.to_u64()
+    let c_imm: u64 = 0u64
+    let c_near: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = q.bucket[i]
+        if b == BUCKET_IMMEDIATE { c_imm += 1u64 }
+        else if b == BUCKET_NEAR { c_near += 1u64 }
+        i += 1u64
+    }
+    let c_far: u64 = n - c_imm - c_near
+
+    let p_imm: u64 = 0u64
+    let p_near: u64 = c_imm
+    let p_far: u64 = c_imm + c_near
+    let k: u32 = 0u32
+    while k < q.len {
+        let b: u8 = q.bucket[k.to_u64()]
+        if b == BUCKET_IMMEDIATE {
+            q.order[p_imm] = k
+            p_imm += 1u64
+        } else if b == BUCKET_NEAR {
+            q.order[p_near] = k
+            p_near += 1u64
+        } else {
+            q.order[p_far] = k
+            p_far += 1u64
+        }
+        k += 1u32
+    }
+
+    let written: u32 = 0u32
+    let imm_pop: u32 = 0u32
+    let near_pop: u32 = 0u32
+    let far_pop: u32 = 0u32
+
+    if c_imm > 0u64 && budget.max_immediate > 0u32 && written < out_cap {
+        dirty_heapsort_range(mut q, 0u64, c_imm)
+        let take: u32 = c_imm.to_u32()
+        if take > budget.max_immediate { take = budget.max_immediate }
+        if take > out_cap - written { take = out_cap - written }
+        let t: u32 = 0u32
+        while t < take {
+            let idx: u64 = q.order[t.to_u64()].to_u64()
+            out[written.to_u64()] = DirtyTask {
+                sx: q.sx[idx],
+                sy: q.sy[idx],
+                sz: q.sz[idx],
+                bucket: BUCKET_IMMEDIATE,
+                flags: q.flags[idx],
+                dist_sq: q.dist_sq[idx],
+            }
+            q.bucket[idx] = BUCKET_POPPED
+            written += 1u32
+            imm_pop += 1u32
+            t += 1u32
+        }
+    }
+
+    let async_rem: u32 = budget.max_async
+    if c_near > 0u64 && async_rem > 0u32 && written < out_cap {
+        dirty_heapsort_range(mut q, c_imm, c_near)
+        let take: u32 = c_near.to_u32()
+        if take > async_rem { take = async_rem }
+        if take > out_cap - written { take = out_cap - written }
+        let t: u32 = 0u32
+        while t < take {
+            let idx: u64 = q.order[c_imm + t.to_u64()].to_u64()
+            out[written.to_u64()] = DirtyTask {
+                sx: q.sx[idx],
+                sy: q.sy[idx],
+                sz: q.sz[idx],
+                bucket: BUCKET_NEAR,
+                flags: q.flags[idx],
+                dist_sq: q.dist_sq[idx],
+            }
+            q.bucket[idx] = BUCKET_POPPED
+            written += 1u32
+            near_pop += 1u32
+            t += 1u32
+        }
+        async_rem -= take
+    }
+
+    if c_far > 0u64 && async_rem > 0u32 && written < out_cap {
+        dirty_heapsort_range(mut q, c_imm + c_near, c_far)
+        let take: u32 = c_far.to_u32()
+        if take > async_rem { take = async_rem }
+        if take > out_cap - written { take = out_cap - written }
+        let t: u32 = 0u32
+        while t < take {
+            let idx: u64 = q.order[c_imm + c_near + t.to_u64()].to_u64()
+            out[written.to_u64()] = DirtyTask {
+                sx: q.sx[idx],
+                sy: q.sy[idx],
+                sz: q.sz[idx],
+                bucket: BUCKET_FAR,
+                flags: q.flags[idx],
+                dist_sq: q.dist_sq[idx],
+            }
+            q.bucket[idx] = BUCKET_POPPED
+            written += 1u32
+            far_pop += 1u32
+            t += 1u32
+        }
+    }
+
+    // Single linear compaction pass using swap-remove on marked entries.
+    if written > 0u32 {
+        let ci: u32 = 0u32
+        while ci < q.len {
+            if q.bucket[ci.to_u64()] == BUCKET_POPPED {
+                dirty_swap_remove(mut q, ci)
+            } else {
+                ci += 1u32
+            }
+        }
+    }
+
+    DrainStats {
+        immediate_popped: imm_pop,
+        near_popped: near_pop,
+        far_popped: far_pop,
+        remaining: q.len,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `RegionArena`: 8x4x8 = 256 sections sharing one contiguous GPU buffer arena
+// ---------------------------------------------------------------------------
+
+/// Maps world section coordinate `(sx, sy, sz)` to its owning `8x4x8` region coordinate
+/// using floor division (so negative sections align cleanly on 8/4/8 boundaries).
+pub fn region_coord(sx: i32, sy: i32, sz: i32) -> (i32, i32, i32) {
+    (
+        floor_div_pow2(sx, REGION_SHIFT_X),
+        floor_div_pow2(sy, REGION_SHIFT_Y),
+        floor_div_pow2(sz, REGION_SHIFT_Z),
+    )
+}
+
+/// Maps world section coordinate `(sx, sy, sz)` to its dense slot in `0..256` inside
+/// its owning `8x4x8` region: `(ly << 6) | (lz << 3) | lx`.
+pub fn region_local_slot(sx: i32, sy: i32, sz: i32) -> u16 {
+    let lx: u32 = floor_mod_pow2(sx, REGION_SIZE_X - 1u32)
+    let ly: u32 = floor_mod_pow2(sy, REGION_SIZE_Y - 1u32)
+    let lz: u32 = floor_mod_pow2(sz, REGION_SIZE_Z - 1u32)
+    ((ly << 6u32) | (lz << 3u32) | lx).to_u16()
+}
+
+/// Packs a signed `8x4x8` region coordinate `(rx, ry, rz)` into a deterministic `u64` ID
+/// (`[rx:24 | rz:24 | ry:16]` in offset-binary/two's-complement bit layout, covering the
+/// full `+/-30M` block Minecraft world without collision).
+pub fn pack_region_id(rx: i32, ry: i32, rz: i32) -> u64 {
+    let ux: u64 = (rx.to_i64().to_u64()) & 0x00FF_FFFFu64
+    let uy: u64 = (ry.to_i64().to_u64()) & 0x0000_FFFFu64
+    let uz: u64 = (rz.to_i64().to_u64()) & 0x00FF_FFFFu64
+    (ux << 40u64) | (uz << 16u64) | uy
+}
+
+/// Computes the packed owning `region_id` directly from world section `(sx, sy, sz)`.
+pub fn section_region_id(sx: i32, sy: i32, sz: i32) -> u64 {
+    let rc: (i32, i32, i32) = region_coord(sx, sy, sz)
+    pack_region_id(rc.0, rc.1, rc.2)
+}
+
+/// Contiguous sub-allocation span `[offset, offset + len)` inside a `RegionArena`.
+@derive(Copy, Eq)
+pub struct ArenaSpan {
+    /// Start element offset inside the region's GPU buffer.
+    pub offset: u32,
+    /// Number of allocated elements (`0` when unallocated).
+    pub len: u32,
+}
+
+/// Returns an empty `ArenaSpan`.
+pub fn ArenaSpan.empty() -> ArenaSpan {
+    ArenaSpan { offset: 0u32, len: 0u32 }
+}
+
+/// Single lower-offset buffer copy produced by `RegionArena.compact` (`dst_offset < src_offset`).
+@derive(Copy, Eq)
+pub struct ArenaMove {
+    /// Local section slot (`0..255`).
+    pub slot: u16,
+    /// Render pass (`0` = Solid, `1` = Cutout, `2` = Translucent).
+    pub pass: u8,
+    /// Reserved padding byte (zero).
+    pub pad: u8,
+    /// Previous start offset inside the GPU buffer.
+    pub src_offset: u32,
+    /// New compacted start offset (`dst_offset < src_offset`).
+    pub dst_offset: u32,
+    /// Element length to copy.
+    pub len: u32,
+}
+
+/// Returns a zero-initialized `ArenaMove` for pre-sizing output slices.
+pub fn ArenaMove.empty() -> ArenaMove {
+    ArenaMove { slot: 0u16, pass: 0u8, pad: 0u8, src_offset: 0u32, dst_offset: 0u32, len: 0u32 }
+}
+
+/// Snapshot of utilization, free-list fragmentation, and lifetime allocation counters
+/// for a `RegionArena`.
+@derive(Eq)
+pub struct ArenaStats {
+    /// Total element capacity of the region buffer.
+    pub capacity: u32,
+    /// Currently allocated elements across all `(slot, pass)` sub-slots.
+    pub used_units: u32,
+    /// Currently free elements (`capacity - used_units`).
+    pub free_units: u32,
+    /// Peak `used_units` observed over the arena's lifetime.
+    pub peak_used_units: u32,
+    /// Number of distinct section slots (`0..=256`) holding at least one live span.
+    pub live_sections: u32,
+    /// Number of live `(slot, pass)` sub-allocations (`0..=768`).
+    pub live_allocs: u32,
+    /// Number of disjoint coalesced free spans in the free list.
+    pub free_spans: u32,
+    /// Largest single contiguous free span (in elements).
+    pub largest_free_span: u32,
+    /// External fragmentation in basis points (`0..=10000`):
+    /// `(free_units - largest_free_span) * 10000 / free_units` (or `0` when `free_units == 0`).
+    pub fragmentation_bps: u32,
+    /// Lifetime successful non-empty allocations.
+    pub alloc_count: u64,
+    /// Lifetime frees.
+    pub free_count: u64,
+    /// Lifetime failed allocation attempts (due to exhaustion or fragmentation).
+    pub failed_allocs: u64,
+    /// Lifetime completed compaction passes.
+    pub compactions_run: u64,
+    /// Lifetime elements relocated during compaction.
+    pub units_moved_total: u64,
+}
+
+/// Result of calling `RegionArena.compact`.
+@derive(Copy, Eq)
+pub struct CompactStats {
+    /// Number of live spans relocated (and written into `out_moves`).
+    pub moved_spans: u32,
+    /// Total live spans that required relocation.
+    pub needed_moves: u32,
+    /// Total elements moved during this compaction.
+    pub units_moved: u64,
+    /// Free-span count immediately before compaction.
+    pub free_spans_before: u32,
+    /// Free-span count immediately after compaction.
+    pub free_spans_after: u32,
+    /// `true` if compaction completed; `false` if `out_moves` was too small (arena untouched).
+    pub completed: bool,
+}
+
+/// Contiguous GPU vertex/quad buffer allocator shared by an `8x4x8 = 256` block of
+/// chunk sections (across all 3 render passes = `768` sub-slots).
+///
+/// Maintains a strictly offset-sorted, fully coalesced free list of up to `769` spans
+/// with best-fit allocation, in-place shrink/grow, rollback on failed reallocation,
+/// and deterministic sliding compaction. Zero heap allocations after `RegionArena.new`.
+pub struct RegionArena {
+    /// Packed owning region identifier.
+    pub region_id: u64,
+    /// Total buffer capacity in elements (quads or vertices).
+    pub capacity: u32,
+    /// Currently allocated elements.
+    pub used_units: u32,
+    /// Peak allocated elements.
+    pub peak_used_units: u32,
+    /// Currently live `(slot, pass)` spans (`len > 0`).
+    pub live_allocs: u32,
+    /// Currently active free-list entries (`0..free_len` valid, sorted by offset).
+    pub free_len: u32,
+    /// Lifetime successful allocations.
+    pub alloc_count: u64,
+    /// Lifetime frees.
+    pub free_count: u64,
+    /// Lifetime failed allocations.
+    pub failed_allocs: u64,
+    /// Lifetime compaction runs.
+    pub compactions_run: u64,
+    /// Lifetime elements relocated by compaction.
+    pub units_moved_total: u64,
+    /// Per-`(slot * 3 + pass)` allocated span offsets (`0..768`).
+    priv slot_off: Vec<u32>,
+    /// Per-`(slot * 3 + pass)` allocated span lengths (`0..768`, `0` = free).
+    priv slot_len: Vec<u32>,
+    /// Sorted, disjoint, non-adjacent free spans (`0..free_len` valid).
+    priv free_list: Vec<ArenaSpan>,
+}
+
+/// Allocates a `RegionArena` for `region_id` with total `capacity` elements.
+pub fn RegionArena.new(region_id: u64, capacity: u32) -> RegionArena {
+    let fl: Vec<ArenaSpan> = Vec.filled<ArenaSpan>(REGION_MAX_FREE_SPANS, ArenaSpan.empty())
+    let flen: u32 = if capacity > 0u32 {
+        fl[0u64] = ArenaSpan { offset: 0u32, len: capacity }
+        1u32
+    } else {
+        0u32
+    }
+    RegionArena {
+        region_id: region_id,
+        capacity: capacity,
+        used_units: 0u32,
+        peak_used_units: 0u32,
+        live_allocs: 0u32,
+        free_len: flen,
+        alloc_count: 0u64,
+        free_count: 0u64,
+        failed_allocs: 0u64,
+        compactions_run: 0u64,
+        units_moved_total: 0u64,
+        slot_off: Vec.filled<u32>(REGION_SUBSLOT_COUNT.to_u64(), 0u32),
+        slot_len: Vec.filled<u32>(REGION_SUBSLOT_COUNT.to_u64(), 0u32),
+        free_list: move fl,
+    }
+}
+
+priv fn subslot_index(slot: u16, pass: RenderPass) -> Option<u64> {
+    if slot >= REGION_SECTION_COUNT.to_u16() {
+        return .None
+    }
+    .Some(slot.to_u64() * 3u64 + pass.to_u8().to_u64())
+}
+
+/// Inserts `[offset, offset + len)` into `a.free_list`, keeping it sorted and coalesced.
+priv fn arena_free_insert(mut a: RegionArena, offset: u32, len: u32) {
+    if len == 0u32 {
+        return
+    }
+    let end: u32 = offset + len
+    let n: u32 = a.free_len
+    let pos: u32 = 0u32
+    while pos < n && a.free_list[pos.to_u64()].offset < offset {
+        pos += 1u32
+    }
+    let merge_left: bool = pos > 0u32
+        && (a.free_list[(pos - 1u32).to_u64()].offset + a.free_list[(pos - 1u32).to_u64()].len) == offset
+    let merge_right: bool = pos < n && end == a.free_list[pos.to_u64()].offset
+
+    if merge_left && merge_right {
+        let l_idx: u64 = (pos - 1u32).to_u64()
+        let r_idx: u64 = pos.to_u64()
+        a.free_list[l_idx].len = a.free_list[l_idx].len + len + a.free_list[r_idx].len
+        let k: u32 = pos
+        while k + 1u32 < n {
+            a.free_list[k.to_u64()] = a.free_list[(k + 1u32).to_u64()]
+            k += 1u32
+        }
+        a.free_len = n - 1u32
+    } else if merge_left {
+        let l_idx: u64 = (pos - 1u32).to_u64()
+        a.free_list[l_idx].len = a.free_list[l_idx].len + len
+    } else if merge_right {
+        let r_idx: u64 = pos.to_u64()
+        a.free_list[r_idx].offset = offset
+        a.free_list[r_idx].len = a.free_list[r_idx].len + len
+    } else if n.to_u64() < REGION_MAX_FREE_SPANS {
+        let k: u32 = n
+        while k > pos {
+            a.free_list[k.to_u64()] = a.free_list[(k - 1u32).to_u64()]
+            k -= 1u32
+        }
+        a.free_list[pos.to_u64()] = ArenaSpan { offset: offset, len: len }
+        a.free_len = n + 1u32
+    }
+}
+
+priv fn arena_free_remove_at(mut a: RegionArena, pos: u32) {
+    let k: u32 = pos
+    while k + 1u32 < a.free_len {
+        a.free_list[k.to_u64()] = a.free_list[(k + 1u32).to_u64()]
+        k += 1u32
+    }
+    a.free_len -= 1u32
+}
+
+/// Carves an exact sub-range `[offset, offset + len)` back out of whichever free span
+/// contains it (used for exact rollback when a growing reallocation fails due to fragmentation).
+priv fn arena_free_carve_exact(mut a: RegionArena, offset: u32, len: u32) {
+    let end: u32 = offset + len
+    let i: u32 = 0u32
+    while i < a.free_len {
+        let sp: ArenaSpan = a.free_list[i.to_u64()]
+        let sp_end: u32 = sp.offset + sp.len
+        if offset >= sp.offset && end <= sp_end {
+            let left_len: u32 = offset - sp.offset
+            let right_len: u32 = sp_end - end
+            if left_len == 0u32 && right_len == 0u32 {
+                arena_free_remove_at(mut a, i)
+            } else if left_len == 0u32 {
+                a.free_list[i.to_u64()] = ArenaSpan { offset: end, len: right_len }
+            } else if right_len == 0u32 {
+                a.free_list[i.to_u64()] = ArenaSpan { offset: sp.offset, len: left_len }
+            } else {
+                a.free_list[i.to_u64()] = ArenaSpan { offset: sp.offset, len: left_len }
+                let k: u32 = a.free_len
+                while k > i + 1u32 {
+                    a.free_list[k.to_u64()] = a.free_list[(k - 1u32).to_u64()]
+                    k -= 1u32
+                }
+                a.free_list[(i + 1u32).to_u64()] = ArenaSpan { offset: end, len: right_len }
+                a.free_len += 1u32
+            }
+            return
+        }
+        i += 1u32
+    }
+}
+
+/// Best-fit allocation from `a.free_list`. Returns `.Some(offset)` on success.
+priv fn arena_free_take_best_fit(mut a: RegionArena, len: u32) -> Option<u32> {
+    let best_i: u32 = 0u32
+    let best_len: u32 = 0u32
+    let found: bool = false
+    let i: u32 = 0u32
+    while i < a.free_len {
+        let sp: ArenaSpan = a.free_list[i.to_u64()]
+        if sp.len >= len && (!found || sp.len < best_len) {
+            best_i = i
+            best_len = sp.len
+            found = true
+            if sp.len == len {
+                break
+            }
+        }
+        i += 1u32
+    }
+    if !found {
+        return .None
+    }
+    let chosen: ArenaSpan = a.free_list[best_i.to_u64()]
+    if chosen.len == len {
+        arena_free_remove_at(mut a, best_i)
+    } else {
+        a.free_list[best_i.to_u64()] = ArenaSpan { offset: chosen.offset + len, len: chosen.len - len }
+    }
+    .Some(chosen.offset)
+}
+
+/// Returns the current `ArenaSpan` for `(slot, pass)`, or `.None` if invalid or empty.
+pub fn RegionArena.get_pass(a: RegionArena, slot: u16, pass: RenderPass) -> Option<ArenaSpan> {
+    let sub: u64 = match subslot_index(slot, pass) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let l: u32 = a.slot_len[sub]
+    if l == 0u32 {
+        .None
+    } else {
+        .Some(ArenaSpan { offset: a.slot_off[sub], len: l })
+    }
+}
+
+/// Returns the current `ArenaSpan` for `slot` in `RenderPass.Solid`.
+pub fn RegionArena.get(a: RegionArena, slot: u16) -> Option<ArenaSpan> {
+    a.get_pass(slot, RenderPass.Solid)
+}
+
+/// Frees `(slot, pass)` and coalesces its span into the free list.
+/// Returns `true` when an active allocation was freed.
+pub fn RegionArena.free_pass(mut a: RegionArena, slot: u16, pass: RenderPass) -> bool {
+    let sub: u64 = match subslot_index(slot, pass) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let l: u32 = a.slot_len[sub]
+    if l == 0u32 {
+        return false
+    }
+    let off: u32 = a.slot_off[sub]
+    a.slot_off[sub] = 0u32
+    a.slot_len[sub] = 0u32
+    a.used_units -= l
+    a.live_allocs -= 1u32
+    a.free_count += 1u64
+    arena_free_insert(mut a, off, l)
+    true
+}
+
+/// Frees `slot` in `RenderPass.Solid`.
+pub fn RegionArena.free(mut a: RegionArena, slot: u16) -> bool {
+    a.free_pass(slot, RenderPass.Solid)
+}
+
+/// Allocates or replaces `(slot, pass)` with a contiguous span of `count` elements.
+///
+/// - `count == 0` frees any existing span and returns `.Some(ArenaSpan.empty())`.
+/// - Shrinking returns the trailing tail directly to the free list.
+/// - Growing extends in place when the right-adjacent free span suffices; otherwise
+///   relocates using best-fit and rolls back untouched if allocation fails.
+/// - Returns `.None` if `slot >= 256` or the arena lacks a contiguous span of `count`.
+pub fn RegionArena.alloc_pass(mut a: RegionArena, slot: u16, pass: RenderPass, count: u32) -> Option<ArenaSpan> {
+    let sub: u64 = match subslot_index(slot, pass) {
+        .Some(i) => i,
+        .None => {
+            a.failed_allocs += 1u64
+            return .None
+        }
+    }
+    if count == 0u32 {
+        let _ = a.free_pass(slot, pass)
+        return .Some(ArenaSpan.empty())
+    }
+    let old_off: u32 = a.slot_off[sub]
+    let old_len: u32 = a.slot_len[sub]
+
+    if old_len == 0u32 {
+        if count > a.capacity - a.used_units {
+            a.failed_allocs += 1u64
+            return .None
+        }
+        match arena_free_take_best_fit(mut a, count) {
+            .Some(off) => {
+                a.slot_off[sub] = off
+                a.slot_len[sub] = count
+                a.used_units += count
+                if a.used_units > a.peak_used_units { a.peak_used_units = a.used_units }
+                a.live_allocs += 1u32
+                a.alloc_count += 1u64
+                return .Some(ArenaSpan { offset: off, len: count })
+            }
+            .None => {
+                a.failed_allocs += 1u64
+                return .None
+            }
+        }
+    }
+
+    if count == old_len {
+        return .Some(ArenaSpan { offset: old_off, len: old_len })
+    }
+    if count < old_len {
+        let tail_len: u32 = old_len - count
+        a.slot_len[sub] = count
+        a.used_units -= tail_len
+        arena_free_insert(mut a, old_off + count, tail_len)
+        a.alloc_count += 1u64
+        return .Some(ArenaSpan { offset: old_off, len: count })
+    }
+
+    // Growing: check total free budget first.
+    let extra: u32 = count - old_len
+    if extra > a.capacity - a.used_units {
+        a.failed_allocs += 1u64
+        return .None
+    }
+
+    // Fast path: extend into an immediately adjacent right free span.
+    let old_end: u32 = old_off + old_len
+    let fi: u32 = 0u32
+    while fi < a.free_len {
+        let sp: ArenaSpan = a.free_list[fi.to_u64()]
+        if sp.offset == old_end {
+            if sp.len >= extra {
+                if sp.len == extra {
+                    arena_free_remove_at(mut a, fi)
+                } else {
+                    a.free_list[fi.to_u64()] = ArenaSpan { offset: sp.offset + extra, len: sp.len - extra }
+                }
+                a.slot_len[sub] = count
+                a.used_units += extra
+                if a.used_units > a.peak_used_units { a.peak_used_units = a.used_units }
+                a.alloc_count += 1u64
+                return .Some(ArenaSpan { offset: old_off, len: count })
+            }
+            break
+        } else if sp.offset > old_end {
+            break
+        }
+        fi += 1u32
+    }
+
+    // Release `old` temporarily so left+old+right can coalesce, then roll back if still fragmented.
+    arena_free_insert(mut a, old_off, old_len)
+    match arena_free_take_best_fit(mut a, count) {
+        .Some(new_off) => {
+            a.slot_off[sub] = new_off
+            a.slot_len[sub] = count
+            a.used_units += extra
+            if a.used_units > a.peak_used_units { a.peak_used_units = a.used_units }
+            a.alloc_count += 1u64
+            .Some(ArenaSpan { offset: new_off, len: count })
+        }
+        .None => {
+            arena_free_carve_exact(mut a, old_off, old_len)
+            a.failed_allocs += 1u64
+            .None
+        }
+    }
+}
+
+/// Allocates or replaces `slot` (`0..256`) in `RenderPass.Solid`.
+pub fn RegionArena.alloc(mut a: RegionArena, slot: u16, count: u32) -> Option<ArenaSpan> {
+    a.alloc_pass(slot, RenderPass.Solid, count)
+}
+
+/// Returns current utilization, fragmentation, and lifetime counters for `a`.
+pub fn RegionArena.stats(a: RegionArena) -> ArenaStats {
+    let live_sec: u32 = 0u32
+    let s: u64 = 0u64
+    while s < REGION_SECTION_COUNT.to_u64() {
+        let base: u64 = s * 3u64
+        if a.slot_len[base] > 0u32 || a.slot_len[base + 1u64] > 0u32 || a.slot_len[base + 2u64] > 0u32 {
+            live_sec += 1u32
+        }
+        s += 1u64
+    }
+    let free_units: u32 = a.capacity - a.used_units
+    let largest: u32 = 0u32
+    let fi: u32 = 0u32
+    while fi < a.free_len {
+        let l: u32 = a.free_list[fi.to_u64()].len
+        if l > largest { largest = l }
+        fi += 1u32
+    }
+    let frag_bps: u32 = if free_units == 0u32 {
+        0u32
+    } else {
+        (((free_units - largest).to_u64() * 10000u64) / free_units.to_u64()).to_u32()
+    }
+    ArenaStats {
+        capacity: a.capacity,
+        used_units: a.used_units,
+        free_units: free_units,
+        peak_used_units: a.peak_used_units,
+        live_sections: live_sec,
+        live_allocs: a.live_allocs,
+        free_spans: a.free_len,
+        largest_free_span: largest,
+        fragmentation_bps: frag_bps,
+        alloc_count: a.alloc_count,
+        free_count: a.free_count,
+        failed_allocs: a.failed_allocs,
+        compactions_run: a.compactions_run,
+        units_moved_total: a.units_moved_total,
+    }
+}
+
+/// Returns the `i`-th free span (`0..free_len`), or `.None` if out of range.
+pub fn RegionArena.free_span(a: RegionArena, i: u32) -> Option<ArenaSpan> {
+    if i >= a.free_len {
+        .None
+    } else {
+        .Some(a.free_list[i.to_u64()])
+    }
+}
+
+priv fn arena_sift_down(a: RegionArena, mut order: [u16; 768], start: u64, end: u64) {
+    let root: u64 = start
+    loop {
+        let child: u64 = root * 2u64 + 1u64
+        if child >= end {
+            return
+        }
+        let swap_i: u64 = root
+        if a.slot_off[order[swap_i].to_u64()] < a.slot_off[order[child].to_u64()] {
+            swap_i = child
+        }
+        let right: u64 = child + 1u64
+        if right < end && a.slot_off[order[swap_i].to_u64()] < a.slot_off[order[right].to_u64()] {
+            swap_i = right
+        }
+        if swap_i == root {
+            return
+        }
+        let tmp: u16 = order[root]
+        order[root] = order[swap_i]
+        order[swap_i] = tmp
+        root = swap_i
+    }
+}
+
+/// Sliding-compacts all live allocations toward offset `0` in ascending-offset order so
+/// every emitted `ArenaMove` has `dst_offset < src_offset` and can be executed sequentially
+/// without overwriting later unread spans.
+///
+/// If `out_moves` is smaller than the number of spans needing relocation, returns
+/// `completed: false` and leaves the arena completely untouched. Zero heap allocations.
+pub fn RegionArena.compact(mut a: RegionArena, mut out_moves: [ArenaMove]) -> CompactStats {
+    let before_spans: u32 = a.free_len
+    let order: [u16; 768] = [0u16; 768]
+    let live_n: u64 = 0u64
+    let sub: u32 = 0u32
+    while sub < REGION_SUBSLOT_COUNT {
+        if a.slot_len[sub.to_u64()] > 0u32 {
+            order[live_n] = sub.to_u16()
+            live_n += 1u64
+        }
+        sub += 1u32
+    }
+    if live_n > 1u64 {
+        let st: u64 = live_n / 2u64
+        while st > 0u64 {
+            st -= 1u64
+            arena_sift_down(a, mut order, st, live_n)
+        }
+        let en: u64 = live_n
+        while en > 1u64 {
+            en -= 1u64
+            let tmp: u16 = order[0u64]
+            order[0u64] = order[en]
+            order[en] = tmp
+            arena_sift_down(a, mut order, 0u64, en)
+        }
+    }
+
+    // Pre-check how many spans must move so an undersized output buffer never desyncs GPU memory.
+    let cursor: u32 = 0u32
+    let needed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < live_n {
+        let idx: u64 = order[i].to_u64()
+        let off: u32 = a.slot_off[idx]
+        let l: u32 = a.slot_len[idx]
+        if off != cursor {
+            needed += 1u32
+        }
+        cursor += l
+        i += 1u64
+    }
+    if needed.to_u64() > out_moves.len() {
+        return CompactStats {
+            moved_spans: 0u32,
+            needed_moves: needed,
+            units_moved: 0u64,
+            free_spans_before: before_spans,
+            free_spans_after: before_spans,
+            completed: false,
+        }
+    }
+
+    let write_cur: u32 = 0u32
+    let moved: u32 = 0u32
+    let moved_units: u64 = 0u64
+    let j: u64 = 0u64
+    while j < live_n {
+        let sub_i: u32 = order[j].to_u32()
+        let idx: u64 = sub_i.to_u64()
+        let off: u32 = a.slot_off[idx]
+        let l: u32 = a.slot_len[idx]
+        if off != write_cur {
+            out_moves[moved.to_u64()] = ArenaMove {
+                slot: (sub_i / 3u32).to_u16(),
+                pass: (sub_i % 3u32).to_u8(),
+                pad: 0u8,
+                src_offset: off,
+                dst_offset: write_cur,
+                len: l,
+            }
+            a.slot_off[idx] = write_cur
+            moved += 1u32
+            moved_units += l.to_u64()
+        }
+        write_cur += l
+        j += 1u64
+    }
+
+    let rem: u32 = a.capacity - a.used_units
+    if rem > 0u32 {
+        a.free_list[0u64] = ArenaSpan { offset: a.used_units, len: rem }
+        a.free_len = 1u32
+    } else {
+        a.free_len = 0u32
+    }
+    a.compactions_run += 1u64
+    a.units_moved_total = sat_add_u64(a.units_moved_total, moved_units)
+
+    CompactStats {
+        moved_spans: moved,
+        needed_moves: needed,
+        units_moved: moved_units,
+        free_spans_before: before_spans,
+        free_spans_after: a.free_len,
+        completed: true,
+    }
+}

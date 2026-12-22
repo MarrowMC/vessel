@@ -1,0 +1,5 @@
+Package {
+    name: "hudcache"
+    caps: []
+    unloaded: ["mods/hudcache/marrow.blood"]
+}

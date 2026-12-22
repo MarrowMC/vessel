@@ -1,0 +1,1175 @@
+namespace perf_batch
+
+// Unit tests, 256-case deterministic seeded fuzz tests (seed 0x6D6172726F77u64),
+// and `@budget(max_heap_allocs: 0)` verification wrappers for `perf_batch`.
+
+priv const FUZZ_SEED: u64 = 0x6D6172726F77u64
+priv const FUZZ_CASES: u64 = 256u64
+
+priv fn make_key(pipe: u64, tex: u32, mode: BlendMode, depth_write: bool) -> BatchKey {
+    BatchKey {
+        pipeline_hash: pipe
+        tex_id: tex
+        blend_mode: mode
+        depth_write: depth_write
+    }
+}
+
+priv fn make_req(
+    key: BatchKey,
+    domain: DrawDomain,
+    topology: Primitive,
+    gen: u64,
+    byte_off: u64,
+    byte_len: u64,
+    first_v: u32,
+    v_count: u32,
+    first_i: u32,
+    i_count: u32,
+) -> DrawRequest {
+    DrawRequest {
+        key: key
+        domain: domain
+        topology: topology
+        buf_generation: gen
+        byte_offset: byte_off
+        byte_len: byte_len
+        first_vertex: first_v
+        vertex_count: v_count
+        first_index: first_i
+        index_count: i_count
+    }
+}
+
+priv fn rand_blend(v: u64) -> BlendMode {
+    match blend_mode_from_code((v % 6u64).to_u8()) {
+        .Some(m) => m,
+        .None => BlendMode.Opaque,
+    }
+}
+
+priv fn rand_domain(v: u64) -> DrawDomain {
+    match v % 6u64 {
+        0u64 => DrawDomain.Hud,
+        1u64 => DrawDomain.Entity,
+        2u64 => DrawDomain.Sign,
+        3u64 => DrawDomain.Chest,
+        4u64 => DrawDomain.Font,
+        _ => DrawDomain.Other,
+    }
+}
+
+priv fn rand_prim(v: u64) -> Primitive {
+    match v % 7u64 {
+        0u64 => Primitive.Triangles,
+        1u64 => Primitive.Quads,
+        2u64 => Primitive.Lines,
+        3u64 => Primitive.Points,
+        4u64 => Primitive.TriangleStrip,
+        5u64 => Primitive.LineStrip,
+        _ => Primitive.TriangleFan,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. GlStateCache unit tests
+// ---------------------------------------------------------------------------
+
+test "state_cache cold starts invalid and issues even zero or false defaults" {
+    let c: GlStateCache = GlStateCache.new()
+    assert c.valid_mask == 0u32
+    assert c.tex_2d_valid_mask == 0u16
+    assert c.calls_issued == 0u64
+    assert c.calls_saved == 0u64
+    assert c.total_calls() == 0u64
+    assert c.elision_ratio_bps() == 0u32
+    assert !c.is_valid(VALID_PROGRAM)
+    assert !c.is_tex_2d_valid(0u32)
+
+    // First write must issue even when matching initial struct defaults.
+    assert c.use_program(0u32)
+    assert c.bind_vao(0u32)
+    assert c.bind_vbo(0u32)
+    assert c.set_active_tex_unit(0u32)
+    assert c.bind_tex_2d(0u32)
+    assert c.set_blend_enabled(false)
+    assert c.set_blend_func_separate(GL_ONE, GL_ZERO, GL_ONE, GL_ZERO)
+    assert c.set_depth_test(false)
+    assert c.set_depth_mask(true)
+    assert c.set_cull_face(false)
+    assert c.set_scissor_enabled(false)
+    assert c.set_viewport(0i32, 0i32, 0i32, 0i32)
+    assert c.set_color_mask(COLOR_MASK_ALL)
+    assert c.bind_fbo(0u32)
+    assert c.calls_issued == 14u64
+    assert c.calls_saved == 0u64
+
+    // Repeating every single call is completely elided.
+    assert !c.use_program(0u32)
+    assert !c.bind_vao(0u32)
+    assert !c.bind_vbo(0u32)
+    assert !c.set_active_tex_unit(0u32)
+    assert !c.bind_tex_2d(0u32)
+    assert !c.set_blend_enabled(false)
+    assert !c.set_blend_func(GL_ONE, GL_ZERO)
+    assert !c.set_depth_test(false)
+    assert !c.set_depth_mask(true)
+    assert !c.set_cull_face(false)
+    assert !c.set_scissor_enabled(false)
+    assert !c.set_viewport(0i32, 0i32, 0i32, 0i32)
+    assert !c.set_color_mask(0xFFu8)
+    assert !c.bind_fbo(0u32)
+    assert c.calls_issued == 14u64
+    assert c.calls_saved == 14u64
+    assert c.total_calls() == 28u64
+    assert c.elision_ratio_bps() == 5000u32
+}
+
+test "state_cache tracks 16 texture units, unknown active unit, and deletions" {
+    let c: GlStateCache = GlStateCache.new()
+    let u: u32 = 0u32
+    while u < MAX_TEX_UNITS {
+        assert c.set_active_tex_unit(u)
+        assert c.bind_tex_2d(100u32 + u)
+        assert !c.bind_tex_2d(100u32 + u)
+        u += 1u32
+    }
+    assert c.active_tex_unit == 15u32
+
+    // bind_tex_2d_unit hit on unit 3 skips both calls and preserves active_tex_unit 15.
+    let before_saved: u64 = c.calls_saved
+    let hit: TexBindDelta = c.bind_tex_2d_unit(3u32, 103u32)
+    assert !hit.issue_active && !hit.issue_bind
+    assert hit.issued_count() == 0u32
+    assert c.active_tex_unit == 15u32
+    assert c.calls_saved == before_saved + 2u64
+
+    // bind_tex_2d_unit miss on unit 3 changes active_tex_unit and binds new handle.
+    let miss: TexBindDelta = c.bind_tex_2d_unit(3u32, 999u32)
+    assert miss.issue_active && miss.issue_bind
+    assert miss.issued_count() == 2u32
+    assert c.active_tex_unit == 3u32
+    assert c.tex_2d[3u64] == 999u32
+
+    // Bind 999 on unit 7 too, then delete 999: both units invalidate, unit 4 stays valid.
+    let _ = c.bind_tex_2d_unit(7u32, 999u32)
+    c.on_delete_tex_2d(0u32)
+    assert c.is_tex_2d_valid(3u32) && c.is_tex_2d_valid(7u32)
+    c.on_delete_tex_2d(999u32)
+    assert !c.is_tex_2d_valid(3u32)
+    assert !c.is_tex_2d_valid(7u32)
+    assert c.is_tex_2d_valid(4u32)
+
+    // Out-of-range texture unit invalidates active_tex_unit; bind_tex_2d then clears all 16.
+    assert c.set_active_tex_unit(16u32)
+    assert !c.is_valid(VALID_ACTIVE_TEX_UNIT)
+    assert c.bind_tex_2d(55u32)
+    assert c.tex_2d_valid_mask == 0u16
+    assert !c.is_tex_2d_valid(16u32)
+}
+
+test "state_cache invalidate_all, viewport guard, blend modes, and object delete" {
+    let c: GlStateCache = GlStateCache.new()
+    assert c.use_program(10u32)
+    assert c.bind_vao(20u32)
+    assert c.bind_vbo(30u32)
+    assert c.bind_fbo(40u32)
+    assert c.set_viewport(1i32, 2i32, 1280i32, 720i32)
+
+    // Negative viewport dimensions are ignored without changing state or counters.
+    let snap_issued: u64 = c.calls_issued
+    let snap_saved: u64 = c.calls_saved
+    assert !c.set_viewport(0i32, 0i32, -1i32, 720i32)
+    assert !c.set_viewport(0i32, 0i32, 1280i32, -5i32)
+    assert c.calls_issued == snap_issued && c.calls_saved == snap_saved
+    assert c.viewport[2u64] == 1280i32 && c.viewport[3u64] == 720i32
+
+    // Deleting non-matching handles keeps slots valid; matching handles clear them.
+    c.on_delete_program(99u32)
+    assert c.is_valid(VALID_PROGRAM)
+    c.on_delete_program(10u32)
+    assert !c.is_valid(VALID_PROGRAM)
+    c.on_delete_vao(20u32)
+    c.on_delete_vbo(30u32)
+    c.on_delete_fbo(40u32)
+    assert !c.is_valid(VALID_VAO) && !c.is_valid(VALID_VBO) && !c.is_valid(VALID_FBO)
+
+    // BlendMode application.
+    assert c.apply_blend_mode(BlendMode.Opaque) == 1u32
+    assert c.apply_blend_mode(BlendMode.Cutout) == 0u32
+    assert c.apply_blend_mode(BlendMode.Alpha) == 2u32
+    assert c.apply_blend_mode(BlendMode.Alpha) == 0u32
+    assert c.apply_blend_mode(BlendMode.Premultiplied) == 1u32
+    assert c.apply_blend_mode(BlendMode.Additive) == 1u32
+    assert c.apply_blend_mode(BlendMode.Multiply) == 1u32
+
+    // invalidate_all preserves counters and forces subsequent re-issue.
+    let saved_before: u64 = c.calls_saved
+    let issued_before: u64 = c.calls_issued
+    c.invalidate_all()
+    assert c.invalidations == 1u64
+    assert c.valid_mask == 0u32 && c.tex_2d_valid_mask == 0u16
+    assert c.calls_saved == saved_before && c.calls_issued == issued_before
+    assert c.set_viewport(1i32, 2i32, 1280i32, 720i32)
+
+    // reset_stats clears counters while keeping cached state valid.
+    c.reset_stats()
+    assert c.calls_issued == 0u64 && c.calls_saved == 0u64 && c.invalidations == 0u64
+    assert !c.set_viewport(1i32, 2i32, 1280i32, 720i32)
+    assert c.calls_saved == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. RingBufferAlloc unit tests
+// ---------------------------------------------------------------------------
+
+test "ring_buffer validates alignment, size, zero-capacity, and wrap-around" {
+    assert is_valid_ring_align(1u64)
+    assert is_valid_ring_align(16u64)
+    assert is_valid_ring_align(4096u64)
+    assert !is_valid_ring_align(0u64)
+    assert !is_valid_ring_align(3u64)
+    assert !is_valid_ring_align(8192u64)
+
+    let zero: RingBufferAlloc = RingBufferAlloc.new(0u64)
+    assert zero.alloc(1u64, 1u64) == RingAlloc.TooLarge { requested: 1u64, capacity: 0u64 }
+    assert zero.alloc(0u64, 16u64) == RingAlloc.Ok {
+        slice: RingSlice { offset: 0u64, size: 0u64, frame_slot: 0u32, generation: 0u64, wrapped: false, orphaned: false }
+    }
+
+    let r: RingBufferAlloc = RingBufferAlloc.new(128u64)
+    assert r.alloc(10u64, 0u64) == RingAlloc.InvalidAlign
+    assert r.alloc(10u64, 6u64) == RingAlloc.InvalidAlign
+    assert r.alloc(129u64, 16u64) == RingAlloc.TooLarge { requested: 129u64, capacity: 128u64 }
+    assert r.alloc(0xFFFF_FFFF_FFFF_FFFFu64, 16u64) == RingAlloc.TooLarge {
+        requested: 0xFFFF_FFFF_FFFF_FFFFu64
+        capacity: 128u64
+    }
+
+    // Frame 0: allocate 48 bytes at 0, then end frame and retire it after another alloc.
+    let s0: RingSlice = match r.alloc(48u64, 16u64) {
+        RingAlloc.Ok { slice } => slice,
+        _ => RingSlice { offset: 999u64, size: 0u64, frame_slot: 0u32, generation: 0u64, wrapped: false, orphaned: false },
+    }
+    assert s0.offset == 0u64 && s0.size == 48u64 && !s0.wrapped && !s0.orphaned
+    let f0: u64 = r.end_frame()
+    assert f0 == 1u64
+
+    // Frame 1: allocate 50 bytes -> [48..98), then 3 bytes at align 16 -> pad 14 -> [112..115).
+    let b1: FrameBegin = r.begin_frame()
+    assert b1.slot == 1u32 && b1.waited_fence == 0u64
+    assert r.alloc(50u64, 16u64) is RingAlloc.Ok { .. }
+    let s2: RingSlice = match r.alloc(3u64, 16u64) {
+        RingAlloc.Ok { slice } => slice,
+        _ => RingSlice { offset: 999u64, size: 0u64, frame_slot: 0u32, generation: 0u64, wrapped: false, orphaned: false },
+    }
+    assert s2.offset == 112u64 && s2.size == 3u64 && r.bytes_wasted == 14u64
+
+    // Retire f0 so [0..48) is free; next 32-byte alloc must wrap cleanly to offset 0.
+    assert r.retire_fence(f0)
+    assert !r.retire_fence(f0)
+    let s3: RingSlice = match r.alloc(32u64, 16u64) {
+        RingAlloc.Ok { slice } => slice,
+        _ => RingSlice { offset: 999u64, size: 0u64, frame_slot: 0u32, generation: 0u64, wrapped: false, orphaned: false },
+    }
+    assert s3.offset == 0u64 && s3.size == 32u64 && s3.wrapped && !s3.orphaned
+    assert r.wrap_count == 1u64
+    assert r.bytes_wasted == 14u64 + 13u64
+    assert r.used_bytes() == 112u64
+    assert r.free_bytes() == 16u64
+}
+
+test "ring_buffer triple fences, orphan on exhaustion, and stale fence rejection" {
+    let r: RingBufferAlloc = RingBufferAlloc.triple_buffered(64u64)
+    assert r.capacity == 192u64
+
+    // Fill 3 frames without retiring any.
+    assert r.alloc(32u64, 16u64) is RingAlloc.Ok { .. }
+    let f1: u64 = r.end_frame()
+    assert r.try_begin_frame() == .Some(1u32)
+    assert r.alloc(32u64, 16u64) is RingAlloc.Ok { .. }
+    let f2: u64 = r.end_frame()
+    assert r.try_begin_frame() == .Some(2u32)
+    assert r.alloc(32u64, 16u64) is RingAlloc.Ok { .. }
+    let f3: u64 = r.end_frame()
+    assert f1 == 1u64 && f2 == 2u64 && f3 == 3u64
+    assert r.in_flight_frames() == 3u32
+    assert r.try_begin_frame() is .None
+    assert r.end_frame() == 0u64
+    assert r.try_alloc(16u64, 16u64) == RingAlloc.FenceBusy
+
+    // Retiring f2 retires both f1 and f2 in FIFO order.
+    assert r.retire_fence(f2)
+    assert r.in_flight_frames() == 1u32
+    assert r.retired_pos == 64u64
+
+    // Exhaust capacity with try_alloc (no state mutation), then alloc triggers orphan.
+    assert r.try_begin_frame() == .Some(0u32)
+    assert r.try_alloc(128u64, 16u64) == RingAlloc.Full
+    assert r.orphan_count == 0u64 && r.generation == 0u64
+
+    let orph: RingSlice = match r.alloc(128u64, 16u64) {
+        RingAlloc.Ok { slice } => slice,
+        _ => RingSlice { offset: 999u64, size: 0u64, frame_slot: 0u32, generation: 0u64, wrapped: false, orphaned: false },
+    }
+    assert orph.offset == 0u64 && orph.orphaned && orph.generation == 1u64
+    assert r.orphan_count == 1u64
+    assert r.in_flight_frames() == 0u32
+
+    // Stale f3 from generation 0 must be ignored.
+    assert !r.retire_fence(f3)
+    assert r.retired_pos == 0u64
+
+    // Verify begin_frame retires oldest busy slot and increments fence_waits.
+    let g1: u64 = r.end_frame()
+    let _ = r.end_frame()
+    let _ = r.end_frame()
+    let waited: FrameBegin = r.begin_frame()
+    assert waited.waited_fence == g1
+    assert r.fence_waits == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 3. DrawBatcher and BatchContext unit tests
+// ---------------------------------------------------------------------------
+
+test "draw_batcher coalesces adjacent matching draws and preserves painter order" {
+    let b: DrawBatcher = DrawBatcher.with_capacity(16u32)
+    let k_hud: BatchKey = make_key(10u64, 7u32, BlendMode.Opaque, true)
+    let k_alpha: BatchKey = make_key(10u64, 7u32, BlendMode.Alpha, false)
+
+    // Adjacent contiguous draws across all 5 domains sharing BatchKey coalesce into 1 command.
+    assert b.submit(make_req(k_hud, DrawDomain.Hud, Primitive.Quads, 0u64, 0u64, 64u64, 0u32, 4u32, 0u32, 0u32))
+        == SubmitResult.Started { cmd_index: 0u32 }
+    assert b.submit(make_req(k_hud, DrawDomain.Entity, Primitive.Quads, 0u64, 64u64, 64u64, 4u32, 4u32, 0u32, 0u32))
+        == SubmitResult.Merged { cmd_index: 0u32 }
+    assert b.submit(make_req(k_hud, DrawDomain.Sign, Primitive.Quads, 0u64, 128u64, 64u64, 8u32, 4u32, 0u32, 0u32))
+        == SubmitResult.Merged { cmd_index: 0u32 }
+    assert b.submit(make_req(k_hud, DrawDomain.Chest, Primitive.Quads, 0u64, 192u64, 64u64, 12u32, 4u32, 0u32, 0u32))
+        == SubmitResult.Merged { cmd_index: 0u32 }
+    assert b.submit(make_req(k_hud, DrawDomain.Font, Primitive.Quads, 0u64, 256u64, 64u64, 16u32, 4u32, 0u32, 0u32))
+        == SubmitResult.Merged { cmd_index: 0u32 }
+
+    assert b.pending_count() == 1u32
+    assert b.draws_saved() == 4u64
+    let c0: DrawCmd = match b.get_cmd(0u32) { .Some(v) => v, .None => DrawCmd.empty() }
+    assert c0.merged_count == 5u32 && c0.vertex_count == 20u32 && c0.byte_len == 320u64
+
+    // Interleaved translucent draw breaks batching; returning to k_hud must NOT reorder into cmd 0.
+    assert b.submit(make_req(k_alpha, DrawDomain.Font, Primitive.Quads, 0u64, 320u64, 64u64, 20u32, 4u32, 0u32, 0u32))
+        == SubmitResult.Started { cmd_index: 1u32 }
+    assert b.submit(make_req(k_hud, DrawDomain.Hud, Primitive.Quads, 0u64, 384u64, 64u64, 24u32, 4u32, 0u32, 0u32))
+        == SubmitResult.Started { cmd_index: 2u32 }
+    assert b.pending_count() == 3u32
+    assert b.transparency_breaks == 2u64
+
+    // Explicit barrier plus an empty draw still blocks merging into cmd 2.
+    b.barrier()
+    assert b.submit(make_req(k_hud, DrawDomain.Hud, Primitive.Quads, 0u64, 448u64, 0u64, 28u32, 0u32, 0u32, 0u32))
+        == SubmitResult.SkippedEmpty
+    assert b.submit(make_req(k_hud, DrawDomain.Hud, Primitive.Quads, 0u64, 448u64, 64u64, 28u32, 4u32, 0u32, 0u32))
+        == SubmitResult.Started { cmd_index: 3u32 }
+    assert b.barrier_breaks == 1u64
+    assert b.empty_skipped == 1u64
+
+    // Non-contiguous byte offset (ring wrap) splits and counts non_contiguous_breaks.
+    assert b.submit(make_req(k_hud, DrawDomain.Hud, Primitive.Quads, 0u64, 0u64, 64u64, 32u32, 4u32, 0u32, 0u32))
+        == SubmitResult.Started { cmd_index: 4u32 }
+    assert b.non_contiguous_breaks == 1u64
+
+    // Buffer generation change (orphan) splits cleanly.
+    assert b.submit(make_req(k_hud, DrawDomain.Hud, Primitive.Quads, 1u64, 64u64, 64u64, 36u32, 4u32, 0u32, 0u32))
+        == SubmitResult.Started { cmd_index: 5u32 }
+
+    // Non-list strip topology never coalesces.
+    assert b.submit(make_req(k_hud, DrawDomain.Entity, Primitive.TriangleStrip, 1u64, 128u64, 48u64, 40u32, 3u32, 0u32, 0u32))
+        == SubmitResult.Started { cmd_index: 6u32 }
+    assert b.submit(make_req(k_hud, DrawDomain.Entity, Primitive.TriangleStrip, 1u64, 176u64, 48u64, 43u32, 3u32, 0u32, 0u32))
+        == SubmitResult.Started { cmd_index: 7u32 }
+
+    assert b.flush() == 8u32
+    assert b.is_empty()
+    assert b.flush() == 0u32
+    assert b.flushes == 1u64
+}
+
+test "draw_batcher indexed draws, overflow guards, and capacity flush_required" {
+    let b: DrawBatcher = DrawBatcher.with_capacity(2u32)
+    let k1: BatchKey = make_key(1u64, 1u32, BlendMode.Opaque, true)
+    let k2: BatchKey = make_key(2u64, 1u32, BlendMode.Opaque, true)
+    let k3: BatchKey = make_key(3u64, 1u32, BlendMode.Opaque, true)
+
+    // Overflowing request fields are rejected cleanly.
+    assert b.submit(make_req(k1, DrawDomain.Hud, Primitive.Triangles, 0u64, 0xFFFF_FFFF_FFFF_FFF0u64, 32u64, 0u32, 3u32, 0u32, 0u32))
+        == SubmitResult.Invalid
+    assert b.submit(make_req(k1, DrawDomain.Hud, Primitive.Triangles, 0u64, 0u64, 48u64, 0xFFFF_FFFEu32, 4u32, 0u32, 0u32))
+        == SubmitResult.Invalid
+    assert b.submit(make_req(k1, DrawDomain.Hud, Primitive.Triangles, 0u64, 0u64, 48u64, 0u32, 3u32, 0xFFFF_FFFEu32, 4u32))
+        == SubmitResult.Invalid
+    assert b.invalid_skipped == 3u64
+    assert b.draws_submitted == 0u64
+
+    // Contiguous indexed draws merge; mixing non-indexed splits.
+    assert b.submit(make_req(k1, DrawDomain.Chest, Primitive.Triangles, 0u64, 0u64, 64u64, 0u32, 4u32, 0u32, 6u32))
+        == SubmitResult.Started { cmd_index: 0u32 }
+    assert b.submit(make_req(k1, DrawDomain.Chest, Primitive.Triangles, 0u64, 64u64, 64u64, 4u32, 4u32, 6u32, 6u32))
+        == SubmitResult.Merged { cmd_index: 0u32 }
+    let idx_cmd: DrawCmd = match b.get_cmd(0u32) { .Some(v) => v, .None => DrawCmd.empty() }
+    assert idx_cmd.index_count == 12u32 && idx_cmd.vertex_count == 8u32
+
+    assert b.submit(make_req(k2, DrawDomain.Hud, Primitive.Triangles, 0u64, 128u64, 48u64, 8u32, 3u32, 0u32, 0u32))
+        == SubmitResult.Started { cmd_index: 1u32 }
+    assert b.is_full()
+
+    // Full batcher still accepts a merge into the tail slot.
+    assert b.submit(make_req(k2, DrawDomain.Hud, Primitive.Triangles, 0u64, 176u64, 48u64, 11u32, 3u32, 0u32, 0u32))
+        == SubmitResult.Merged { cmd_index: 1u32 }
+
+    // Starting a third distinct key returns FlushRequired without double counting.
+    let sub_before: u64 = b.draws_submitted
+    assert b.submit(make_req(k3, DrawDomain.Sign, Primitive.Triangles, 0u64, 224u64, 48u64, 14u32, 3u32, 0u32, 0u32))
+        == SubmitResult.FlushRequired
+    assert b.draws_submitted == sub_before
+    assert b.flush_required_count == 1u64
+    assert b.flush() == 2u32
+    assert b.submit(make_req(k3, DrawDomain.Sign, Primitive.Triangles, 0u64, 224u64, 48u64, 14u32, 3u32, 0u32, 0u32))
+        == SubmitResult.Started { cmd_index: 0u32 }
+
+    // Saturated merged_count splits into a new command instead of overflowing u32.
+    let tail: DrawCmd = b.cmds[0u64]
+    b.cmds[0u64] = DrawCmd {
+        key: tail.key
+        buf_generation: tail.buf_generation
+        byte_offset: tail.byte_offset
+        byte_len: tail.byte_len
+        first_vertex: tail.first_vertex
+        vertex_count: tail.vertex_count
+        first_index: tail.first_index
+        index_count: tail.index_count
+        merged_count: 0xFFFF_FFFFu32
+        domain: tail.domain
+        topology: tail.topology
+    }
+    assert b.submit(make_req(k3, DrawDomain.Sign, Primitive.Triangles, 0u64, 272u64, 48u64, 17u32, 3u32, 0u32, 0u32))
+        == SubmitResult.Started { cmd_index: 1u32 }
+}
+
+test "batch_context end-to-end frame lifecycle and vanilla boundary" {
+    let ctx: BatchContext = BatchContext.with_config(4096u64, 16u32)
+    let _ = ctx.begin_frame()
+    let k: BatchKey = make_key(42u64, 9u32, BlendMode.Alpha, false)
+
+    let s0: RingSlice = match ctx.ring.alloc(64u64, 16u64) {
+        RingAlloc.Ok { slice } => slice,
+        _ => RingSlice { offset: 0u64, size: 0u64, frame_slot: 0u32, generation: 0u64, wrapped: false, orphaned: false },
+    }
+    let s1: RingSlice = match ctx.ring.alloc(64u64, 16u64) {
+        RingAlloc.Ok { slice } => slice,
+        _ => RingSlice { offset: 0u64, size: 0u64, frame_slot: 0u32, generation: 0u64, wrapped: false, orphaned: false },
+    }
+    assert ctx.submit(DrawRequest.from_slice(k, DrawDomain.Font, Primitive.Quads, s0, 0u32, 4u32))
+        == SubmitResult.Started { cmd_index: 0u32 }
+    assert ctx.submit(DrawRequest.from_slice(k, DrawDomain.Font, Primitive.Quads, s1, 4u32, 4u32))
+        == SubmitResult.Merged { cmd_index: 0u32 }
+
+    let sum: FlushSummary = ctx.flush_and_apply(5u32)
+    assert sum.cmds_flushed == 1u32 && sum.draws_covered == 2u64
+    // program(1) + active(1) + bind(1) + blend_en(1) + blend_func(1) + depth_mask(1) = 6.
+    assert sum.gl_calls_issued == 6u32
+
+    ctx.on_vanilla_boundary()
+    assert ctx.state.valid_mask == 0u32
+    let fin: FrameEnd = ctx.end_frame()
+    assert fin.fence_id == 1u64
+    assert fin.pending_cleared == 0u32
+    assert fin.stats.draws_submitted == 2u64 && fin.stats.draws_saved == 1u64
+    assert ctx.frame_index == 1u64
+
+    // Disabled mode forces a trailing barrier after every submitted draw.
+    ctx.enabled = false
+    let _ = ctx.begin_frame()
+    assert ctx.submit(make_req(k, DrawDomain.Hud, Primitive.Quads, 0u64, 0u64, 64u64, 0u32, 4u32, 0u32, 0u32))
+        == SubmitResult.Started { cmd_index: 0u32 }
+    assert ctx.submit(make_req(k, DrawDomain.Hud, Primitive.Quads, 0u64, 64u64, 64u64, 4u32, 4u32, 0u32, 0u32))
+        == SubmitResult.Started { cmd_index: 1u32 }
+    assert ctx.batcher.draws_saved() == 0u64
+    let fin2: FrameEnd = ctx.end_frame()
+    assert fin2.pending_cleared == 2u32
+
+    // triple_buffered saturates cleanly on overflow and zero-capacity batcher demands flush.
+    let sat: RingBufferAlloc = RingBufferAlloc.triple_buffered(0xFFFF_FFFF_FFFF_FFFFu64)
+    assert sat.capacity == 0xFFFF_FFFF_FFFF_FFFFu64
+    let empty_b: DrawBatcher = DrawBatcher.with_capacity(0u32)
+    assert empty_b.capacity() == 0u32
+    assert empty_b.submit(make_req(k, DrawDomain.Hud, Primitive.Quads, 0u64, 0u64, 64u64, 0u32, 4u32, 0u32, 0u32))
+        == SubmitResult.FlushRequired
+}
+
+// ---------------------------------------------------------------------------
+// 4. 256-case seeded fuzz tests (seed 0x6D6172726F77u64)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+priv struct ShadowGl {
+    /// Ground-truth shader program.
+    pub program: u32
+    /// Ground-truth VAO handle.
+    pub vao: u32
+    /// Ground-truth VBO handle.
+    pub vbo: u32
+    /// Ground-truth active texture unit.
+    pub active_tex: u32
+    /// Ground-truth texture bindings for units `0..15`.
+    pub tex_2d: [u32; 16]
+    /// Ground-truth `GL_BLEND` enable flag.
+    pub blend_en: bool
+    /// Ground-truth source RGB blend factor.
+    pub src_rgb: u32
+    /// Ground-truth destination RGB blend factor.
+    pub dst_rgb: u32
+    /// Ground-truth source alpha blend factor.
+    pub src_a: u32
+    /// Ground-truth destination alpha blend factor.
+    pub dst_a: u32
+    /// Ground-truth `GL_DEPTH_TEST` enable flag.
+    pub depth_test: bool
+    /// Ground-truth `glDepthMask` flag.
+    pub depth_mask: bool
+    /// Ground-truth `GL_CULL_FACE` enable flag.
+    pub cull_face: bool
+    /// Ground-truth `GL_SCISSOR_TEST` enable flag.
+    pub scissor: bool
+    /// Ground-truth viewport rectangle.
+    pub viewport: [i32; 4]
+    /// Ground-truth 4-bit RGBA color mask.
+    pub color_mask: u8
+    /// Ground-truth framebuffer handle.
+    pub fbo: u32
+}
+
+priv fn assert_cache_matches_shadow(c: GlStateCache, s: ShadowGl) {
+    if c.is_valid(VALID_PROGRAM) { assert c.program == s.program }
+    if c.is_valid(VALID_VAO) { assert c.vao == s.vao }
+    if c.is_valid(VALID_VBO) { assert c.vbo == s.vbo }
+    if c.is_valid(VALID_ACTIVE_TEX_UNIT) {
+        assert c.active_tex_unit < MAX_TEX_UNITS
+        assert c.active_tex_unit == s.active_tex
+    }
+    let u: u32 = 0u32
+    while u < MAX_TEX_UNITS {
+        if c.is_tex_2d_valid(u) {
+            assert c.tex_2d[u.to_u64()] == s.tex_2d[u.to_u64()]
+        }
+        u += 1u32
+    }
+    if c.is_valid(VALID_BLEND_ENABLED) { assert c.blend_enabled == s.blend_en }
+    if c.is_valid(VALID_BLEND_FUNC) {
+        assert c.blend_src_rgb == s.src_rgb
+        assert c.blend_dst_rgb == s.dst_rgb
+        assert c.blend_src_a == s.src_a
+        assert c.blend_dst_a == s.dst_a
+    }
+    if c.is_valid(VALID_DEPTH_TEST) { assert c.depth_test == s.depth_test }
+    if c.is_valid(VALID_DEPTH_MASK) { assert c.depth_mask == s.depth_mask }
+    if c.is_valid(VALID_CULL_FACE) { assert c.cull_face == s.cull_face }
+    if c.is_valid(VALID_SCISSOR_ENABLED) { assert c.scissor_enabled == s.scissor }
+    if c.is_valid(VALID_VIEWPORT) {
+        assert c.viewport[0u64] == s.viewport[0u64]
+        assert c.viewport[1u64] == s.viewport[1u64]
+        assert c.viewport[2u64] == s.viewport[2u64]
+        assert c.viewport[3u64] == s.viewport[3u64]
+    }
+    if c.is_valid(VALID_COLOR_MASK) { assert c.color_mask == (s.color_mask & COLOR_MASK_ALL) }
+    if c.is_valid(VALID_FBO) { assert c.fbo == s.fbo }
+}
+
+test "fuzz_256 state_cache matches shadow GL oracle" {
+    let rng: std.rand.Rng = std.rand.seeded(FUZZ_SEED)
+    let total_saved: u64 = 0u64
+    let total_issued: u64 = 0u64
+    let case_i: u64 = 0u64
+    while case_i < FUZZ_CASES {
+        let c: GlStateCache = GlStateCache.new()
+        let s: ShadowGl = ShadowGl {
+            program: rng.below(16u64).to_u32()
+            vao: rng.below(16u64).to_u32()
+            vbo: rng.below(16u64).to_u32()
+            active_tex: rng.below(20u64).to_u32()
+            tex_2d: [0u32; 16]
+            blend_en: (rng.next() & 1u64) != 0u64
+            src_rgb: rng.below(8u64).to_u32()
+            dst_rgb: rng.below(8u64).to_u32()
+            src_a: rng.below(8u64).to_u32()
+            dst_a: rng.below(8u64).to_u32()
+            depth_test: (rng.next() & 1u64) != 0u64
+            depth_mask: (rng.next() & 1u64) != 0u64
+            cull_face: (rng.next() & 1u64) != 0u64
+            scissor: (rng.next() & 1u64) != 0u64
+            viewport: [0i32, 0i32, 640i32, 480i32]
+            color_mask: (rng.next() & 0x0Fu64).to_u8()
+            fbo: rng.below(8u64).to_u32()
+        }
+        let logical_calls: u64 = 0u64
+        let step: u64 = 0u64
+        while step < 64u64 {
+            let op: u64 = rng.below(20u64)
+            if op == 0u64 {
+                let v: u32 = rng.below(6u64).to_u32()
+                if c.use_program(v) { s.program = v }
+                logical_calls += 1u64
+            } else if op == 1u64 {
+                let v: u32 = rng.below(6u64).to_u32()
+                if c.bind_vao(v) { s.vao = v }
+                logical_calls += 1u64
+            } else if op == 2u64 {
+                let v: u32 = rng.below(6u64).to_u32()
+                if c.bind_vbo(v) { s.vbo = v }
+                logical_calls += 1u64
+            } else if op == 3u64 {
+                let u: u32 = rng.below(19u64).to_u32()
+                if c.set_active_tex_unit(u) { s.active_tex = u }
+                logical_calls += 1u64
+            } else if op == 4u64 {
+                let t: u32 = rng.below(8u64).to_u32()
+                if c.bind_tex_2d(t) && s.active_tex < MAX_TEX_UNITS {
+                    s.tex_2d[s.active_tex.to_u64()] = t
+                }
+                logical_calls += 1u64
+            } else if op == 5u64 {
+                let u: u32 = rng.below(18u64).to_u32()
+                let t: u32 = rng.below(8u64).to_u32()
+                let d: TexBindDelta = c.bind_tex_2d_unit(u, t)
+                if d.issue_active { s.active_tex = u }
+                if d.issue_bind && s.active_tex < MAX_TEX_UNITS {
+                    s.tex_2d[s.active_tex.to_u64()] = t
+                }
+                if u < MAX_TEX_UNITS {
+                    assert s.tex_2d[u.to_u64()] == t
+                }
+                logical_calls += 2u64
+            } else if op == 6u64 {
+                let v: bool = (rng.next() & 1u64) != 0u64
+                if c.set_blend_enabled(v) { s.blend_en = v }
+                logical_calls += 1u64
+            } else if op == 7u64 {
+                let a: u32 = rng.below(4u64).to_u32()
+                let b: u32 = rng.below(4u64).to_u32()
+                let e: u32 = rng.below(4u64).to_u32()
+                let f: u32 = rng.below(4u64).to_u32()
+                if c.set_blend_func_separate(a, b, e, f) {
+                    s.src_rgb = a
+                    s.dst_rgb = b
+                    s.src_a = e
+                    s.dst_a = f
+                }
+                logical_calls += 1u64
+            } else if op == 8u64 {
+                let v: bool = (rng.next() & 1u64) != 0u64
+                if c.set_depth_test(v) { s.depth_test = v }
+                logical_calls += 1u64
+            } else if op == 9u64 {
+                let v: bool = (rng.next() & 1u64) != 0u64
+                if c.set_depth_mask(v) { s.depth_mask = v }
+                logical_calls += 1u64
+            } else if op == 10u64 {
+                let v: bool = (rng.next() & 1u64) != 0u64
+                if c.set_cull_face(v) { s.cull_face = v }
+                logical_calls += 1u64
+            } else if op == 11u64 {
+                let v: bool = (rng.next() & 1u64) != 0u64
+                if c.set_scissor_enabled(v) { s.scissor = v }
+                logical_calls += 1u64
+            } else if op == 12u64 {
+                let x: i32 = rng.below(8u64).to_i32() - 2i32
+                let y: i32 = rng.below(8u64).to_i32() - 2i32
+                let w: i32 = rng.below(6u64).to_i32() - 1i32
+                let h: i32 = rng.below(6u64).to_i32() - 1i32
+                if c.set_viewport(x, y, w, h) {
+                    s.viewport = [x, y, w, h]
+                }
+                if w >= 0i32 && h >= 0i32 {
+                    logical_calls += 1u64
+                }
+            } else if op == 13u64 {
+                let m: u8 = rng.below(256u64).to_u8()
+                if c.set_color_mask(m) { s.color_mask = m & COLOR_MASK_ALL }
+                logical_calls += 1u64
+            } else if op == 14u64 {
+                let v: u32 = rng.below(6u64).to_u32()
+                if c.bind_fbo(v) { s.fbo = v }
+                logical_calls += 1u64
+            } else if op == 15u64 {
+                // Simulate vanilla GPU mutations followed by invalidate_all.
+                s.program = rng.below(32u64).to_u32()
+                s.active_tex = rng.below(16u64).to_u32()
+                s.tex_2d[s.active_tex.to_u64()] = rng.below(32u64).to_u32()
+                s.blend_en = !s.blend_en
+                s.fbo = rng.below(16u64).to_u32()
+                c.invalidate_all()
+            } else if op == 16u64 {
+                let t: u32 = rng.below(8u64).to_u32()
+                c.on_delete_tex_2d(t)
+                if t != 0u32 {
+                    let u: u64 = 0u64
+                    while u < 16u64 {
+                        if s.tex_2d[u] == t { s.tex_2d[u] = 0u32 }
+                        u += 1u64
+                    }
+                }
+            } else if op == 17u64 {
+                let p: u32 = rng.below(6u64).to_u32()
+                c.on_delete_program(p)
+                if p != 0u32 && s.program == p { s.program = 0u32 }
+            } else if op == 18u64 {
+                let v: u32 = rng.below(6u64).to_u32()
+                c.on_delete_vbo(v)
+                if v != 0u32 && s.vbo == v { s.vbo = 0u32 }
+            } else {
+                let f: u32 = rng.below(6u64).to_u32()
+                c.on_delete_fbo(f)
+                if f != 0u32 && s.fbo == f { s.fbo = 0u32 }
+            }
+            assert c.total_calls() == logical_calls
+            assert c.elision_ratio_bps() <= 10000u32
+            assert_cache_matches_shadow(c, s)
+            step += 1u64
+        }
+        total_saved += c.calls_saved
+        total_issued += c.calls_issued
+        case_i += 1u64
+    }
+    assert case_i == FUZZ_CASES
+    assert total_saved > 0u64 && total_issued > 0u64
+}
+
+@derive(Copy, Eq)
+priv struct LiveSpan {
+    /// Starting byte offset of the unretired slice.
+    pub offset: u64
+    /// Length in bytes of the unretired slice.
+    pub size: u64
+    /// Backing buffer generation owning the slice.
+    pub generation: u64
+    /// Fence token sealing the slice, or `0` while still recording.
+    pub fence_id: u64
+}
+
+priv fn assert_ring_invariants(r: RingBufferAlloc) {
+    assert r.active_slot < RING_FRAMES
+    assert r.retired_pos <= r.frame_start_pos
+    assert r.frame_start_pos <= r.write_pos
+    assert r.write_pos - r.retired_pos <= r.capacity
+    assert r.in_flight_frames() <= RING_FRAMES
+    let i: u64 = 0u64
+    while i < 3u64 {
+        if r.fence_states[i] == FENCE_IN_FLIGHT {
+            assert r.fence_ids[i] > 0u64
+            assert r.fence_end_pos[i] >= r.retired_pos
+            assert r.fence_end_pos[i] <= r.frame_start_pos
+        }
+        i += 1u64
+    }
+}
+
+priv fn prune_retired_spans(mut spans: Vec<LiveSpan>, r: RingBufferAlloc) -> Vec<LiveSpan> {
+    let kept: Vec<LiveSpan> = Vec.with_capacity<LiveSpan>(spans.len())
+    let i: u64 = 0u64
+    while i < spans.len() {
+        let sp: LiveSpan = spans[i]
+        if sp.generation == r.generation {
+            let alive: bool = if sp.fence_id == 0u64 {
+                true
+            } else {
+                let found: bool = false
+                let f: u64 = 0u64
+                while f < 3u64 {
+                    if r.fence_states[f] == FENCE_IN_FLIGHT && r.fence_ids[f] == sp.fence_id {
+                        found = true
+                    }
+                    f += 1u64
+                }
+                found
+            }
+            if alive {
+                kept.push(sp)
+            }
+        }
+        i += 1u64
+    }
+    kept
+}
+
+test "fuzz_256 ring_buffer slices are aligned and strictly disjoint while live" {
+    let rng: std.rand.Rng = std.rand.seeded(FUZZ_SEED ^ 0x1111u64)
+    let aligns: [u64; 10] = [0u64, 1u64, 2u64, 3u64, 4u64, 16u64, 32u64, 64u64, 256u64, 4096u64]
+    let total_allocs: u64 = 0u64
+    let total_wraps: u64 = 0u64
+    let total_orphans: u64 = 0u64
+    let case_i: u64 = 0u64
+    while case_i < FUZZ_CASES {
+        let cap: u64 = rng.below(513u64)
+        let r: RingBufferAlloc = RingBufferAlloc.new(cap)
+        let spans: Vec<LiveSpan> = Vec.new<LiveSpan>()
+        let step: u64 = 0u64
+        while step < 64u64 {
+            let op: u64 = rng.below(10u64)
+            if op < 4u64 {
+                let sz: u64 = rng.below(cap + 24u64)
+                let al: u64 = aligns[rng.below(10u64)]
+                let res: RingAlloc = if op < 3u64 {
+                    r.alloc(sz, al)
+                } else {
+                    r.try_alloc(sz, al)
+                }
+                match res {
+                    RingAlloc.Ok { slice } => {
+                        assert slice.size == sz
+                        assert slice.generation == r.generation
+                        assert is_valid_ring_align(al)
+                        assert (slice.offset & (al - 1u64)) == 0u64
+                        assert slice.offset + slice.size <= r.capacity
+                        spans = prune_retired_spans(mut spans, r)
+                        if slice.size > 0u64 {
+                            let j: u64 = 0u64
+                            while j < spans.len() {
+                                let other: LiveSpan = spans[j]
+                                let disj: bool = slice.offset + slice.size <= other.offset
+                                    || other.offset + other.size <= slice.offset
+                                assert disj
+                                j += 1u64
+                            }
+                            spans.push(LiveSpan {
+                                offset: slice.offset
+                                size: slice.size
+                                generation: slice.generation
+                                fence_id: 0u64
+                            })
+                        }
+                    },
+                    RingAlloc.InvalidAlign => assert !is_valid_ring_align(al),
+                    RingAlloc.TooLarge { .. } => assert sz > r.capacity,
+                    RingAlloc.Full => assert op == 3u64,
+                    RingAlloc.FenceBusy => assert op == 3u64,
+                }
+            } else if op == 4u64 {
+                let _ = r.begin_frame()
+                spans = prune_retired_spans(mut spans, r)
+            } else if op == 5u64 {
+                let _ = r.try_begin_frame()
+            } else if op == 6u64 {
+                let fid: u64 = r.end_frame()
+                if fid != 0u64 {
+                    let j: u64 = 0u64
+                    while j < spans.len() {
+                        let sp: LiveSpan = spans[j]
+                        if sp.fence_id == 0u64 && sp.generation == r.generation {
+                            spans[j] = LiveSpan {
+                                offset: sp.offset
+                                size: sp.size
+                                generation: sp.generation
+                                fence_id: fid
+                            }
+                        }
+                        j += 1u64
+                    }
+                }
+            } else if op == 7u64 {
+                let slot: u64 = rng.below(3u64)
+                let fid: u64 = r.fence_ids[slot]
+                let _ = r.retire_fence(fid)
+                spans = prune_retired_spans(mut spans, r)
+            } else if op == 8u64 {
+                let max_id: u64 = if r.next_fence_id > 0u64 { rng.below(r.next_fence_id + 2u64) } else { 0u64 }
+                let _ = r.retire_up_to(max_id)
+                spans = prune_retired_spans(mut spans, r)
+            } else {
+                r.orphan_now()
+                spans = prune_retired_spans(mut spans, r)
+            }
+            assert_ring_invariants(r)
+            step += 1u64
+        }
+        total_allocs += r.alloc_count
+        total_wraps += r.wrap_count
+        total_orphans += r.orphan_count
+        case_i += 1u64
+    }
+    assert case_i == FUZZ_CASES
+    assert total_allocs > 0u64 && total_wraps > 0u64 && total_orphans > 0u64
+}
+
+test "fuzz_256 draw_batcher preserves exact order, barriers, and vertex conservation" {
+    let rng: std.rand.Rng = std.rand.seeded(FUZZ_SEED ^ 0x2222u64)
+    let total_submitted: u64 = 0u64
+    let total_merged: u64 = 0u64
+    let total_barrier_breaks: u64 = 0u64
+    let total_transparency_breaks: u64 = 0u64
+    let total_non_contig: u64 = 0u64
+    let case_i: u64 = 0u64
+    while case_i < FUZZ_CASES {
+        let cap: u32 = 1u32 + rng.below(12u64).to_u32()
+        let b: DrawBatcher = DrawBatcher.with_capacity(cap)
+        let log_reqs: Vec<DrawRequest> = Vec.new<DrawRequest>()
+        let log_groups: Vec<u32> = Vec.new<u32>()
+        let flushed: Vec<DrawCmd> = Vec.new<DrawCmd>()
+        let group_id: u32 = 0u32
+        let cur_off: u64 = 0u64
+        let cur_v: u32 = 0u32
+        let cur_i: u32 = 0u32
+        let cur_gen: u64 = 0u64
+        let prev_key: BatchKey = make_key(0u64, 0u32, BlendMode.Opaque, true)
+        let prev_prim: Primitive = Primitive.Quads
+        let prev_indexed: bool = false
+
+        let step: u64 = 0u64
+        while step < 64u64 {
+            let op: u64 = rng.below(10u64)
+            if op == 0u64 {
+                b.barrier()
+                group_id += 1u32
+            } else if op == 1u64 {
+                let n: u32 = b.pending_count()
+                let k: u32 = 0u32
+                while k < n {
+                    flushed.push(b.cmds[k.to_u64()])
+                    k += 1u32
+                }
+                let _ = b.flush()
+                group_id += 1u32
+            } else {
+                let repeat: bool = rng.below(10u64) < 5u64
+                let key: BatchKey = if repeat {
+                    prev_key
+                } else {
+                    make_key(
+                        rng.below(3u64),
+                        rng.below(3u64).to_u32(),
+                        rand_blend(rng.next()),
+                        (rng.next() & 1u64) != 0u64,
+                    )
+                }
+                let dom: DrawDomain = rand_domain(rng.next())
+                let prim: Primitive = if repeat { prev_prim } else { rand_prim(rng.next()) }
+                let vcnt: u32 = rng.below(10u64).to_u32()
+                let indexed: bool = if repeat { prev_indexed } else { (rng.next() & 3u64) == 0u64 } && vcnt > 0u32
+                prev_key = key
+                prev_prim = prim
+                if vcnt > 0u32 {
+                    prev_indexed = indexed
+                }
+                let icnt: u32 = if indexed { vcnt + 2u32 } else { 0u32 }
+                let blen: u64 = vcnt.to_u64() * 16u64
+
+                // Sometimes jump offset or generation to simulate wrap/orphan.
+                if (rng.next() & 7u64) == 0u64 {
+                    cur_off = 0u64
+                }
+                if (rng.next() & 15u64) == 0u64 {
+                    cur_gen += 1u64
+                }
+
+                let req: DrawRequest = make_req(key, dom, prim, cur_gen, cur_off, blen, cur_v, vcnt, cur_i, icnt)
+                let res: SubmitResult = b.submit(req)
+                if res == SubmitResult.FlushRequired {
+                    let n: u32 = b.pending_count()
+                    let k: u32 = 0u32
+                    while k < n {
+                        flushed.push(b.cmds[k.to_u64()])
+                        k += 1u32
+                    }
+                    let _ = b.flush()
+                    group_id += 1u32
+                    res = b.submit(req)
+                }
+                match res {
+                    SubmitResult.Merged { .. } => {
+                        log_reqs.push(req)
+                        log_groups.push(group_id)
+                        cur_off += blen
+                        cur_v += vcnt
+                        cur_i += icnt
+                    },
+                    SubmitResult.Started { .. } => {
+                        log_reqs.push(req)
+                        log_groups.push(group_id)
+                        cur_off += blen
+                        cur_v += vcnt
+                        cur_i += icnt
+                    },
+                    SubmitResult.SkippedEmpty => assert vcnt == 0u32 && icnt == 0u32,
+                    SubmitResult.FlushRequired => assert false,
+                    SubmitResult.Invalid => assert false,
+                }
+            }
+            assert b.draws_submitted == b.draws_emitted + b.draws_merged
+            assert b.draws_submitted == log_reqs.len()
+            step += 1u64
+        }
+
+        // Drain remaining pending commands.
+        let rem: u32 = b.pending_count()
+        let r_i: u32 = 0u32
+        while r_i < rem {
+            flushed.push(b.cmds[r_i.to_u64()])
+            r_i += 1u32
+        }
+        let _ = b.flush()
+        assert flushed.len() == b.draws_emitted
+
+        // Replay flushed commands 1:1 against the exact flat log.
+        let cursor: u64 = 0u64
+        let ci: u64 = 0u64
+        while ci < flushed.len() {
+            let cmd: DrawCmd = flushed[ci]
+            assert cmd.merged_count >= 1u32
+            let sum_v: u32 = 0u32
+            let sum_i: u32 = 0u32
+            let sum_b: u64 = 0u64
+            let expected_group: u32 = log_groups[cursor]
+            let mi: u32 = 0u32
+            while mi < cmd.merged_count {
+                let ereq: DrawRequest = log_reqs[cursor]
+                assert log_groups[cursor] == expected_group
+                assert ereq.key == cmd.key
+                assert ereq.topology == cmd.topology
+                assert ereq.buf_generation == cmd.buf_generation
+                assert ereq.byte_offset == cmd.byte_offset + sum_b
+                assert ereq.first_vertex == cmd.first_vertex + sum_v
+                if cmd.index_count > 0u32 {
+                    assert ereq.index_count > 0u32
+                    assert ereq.first_index == cmd.first_index + sum_i
+                } else {
+                    assert ereq.index_count == 0u32
+                }
+                if mi > 0u32 {
+                    assert cmd.topology.is_mergeable()
+                }
+                sum_b += ereq.byte_len
+                sum_v += ereq.vertex_count
+                sum_i += ereq.index_count
+                cursor += 1u64
+                mi += 1u32
+            }
+            assert sum_b == cmd.byte_len
+            assert sum_v == cmd.vertex_count
+            assert sum_i == cmd.index_count
+            ci += 1u64
+        }
+        assert cursor == log_reqs.len()
+        total_submitted += b.draws_submitted
+        total_merged += b.draws_merged
+        total_barrier_breaks += b.barrier_breaks
+        total_transparency_breaks += b.transparency_breaks
+        total_non_contig += b.non_contiguous_breaks
+        case_i += 1u64
+    }
+    assert case_i == FUZZ_CASES
+    assert total_submitted > 0u64 && total_merged > 100u64
+    assert total_barrier_breaks > 0u64
+    assert total_transparency_breaks > 0u64
+    assert total_non_contig > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 5. Zero-allocation @budget(max_heap_allocs: 0) verification wrappers
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn budget_state_cache_transitions() -> u64 {
+    let c: GlStateCache = GlStateCache.new()
+    let i: u32 = 0u32
+    while i < 64u32 {
+        let _ = c.use_program(i & 3u32)
+        let _ = c.bind_vao(i & 3u32)
+        let _ = c.bind_vbo(i & 1u32)
+        let _ = c.bind_fbo(i & 1u32)
+        let _ = c.bind_tex_2d_unit(i & 15u32, i & 7u32)
+        let _ = c.apply_blend_mode(if (i & 1u32) == 0u32 { BlendMode.Opaque } else { BlendMode.Alpha })
+        let _ = c.set_depth_test((i & 2u32) == 0u32)
+        let _ = c.set_depth_mask((i & 2u32) == 0u32)
+        let _ = c.set_cull_face((i & 4u32) == 0u32)
+        let _ = c.set_scissor_enabled(false)
+        let _ = c.set_viewport(0i32, 0i32, 1280i32, 720i32)
+        let _ = c.set_color_mask(COLOR_MASK_ALL)
+        if (i & 15u32) == 15u32 {
+            c.on_delete_tex_2d(3u32)
+            c.invalidate_all()
+        }
+        i += 1u32
+    }
+    c.total_calls()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_ring_buffer_alloc() -> u64 {
+    let r: RingBufferAlloc = RingBufferAlloc.triple_buffered(1024u64)
+    let i: u32 = 0u32
+    while i < 48u32 {
+        let _ = r.alloc(256u64, 32u64)
+        let _ = r.try_alloc(128u64, 16u64)
+        if (i & 3u32) == 3u32 {
+            let fid: u64 = r.end_frame()
+            if fid > 1u64 {
+                let _ = r.retire_fence(fid - 1u64)
+            }
+            let _ = r.begin_frame()
+        }
+        i += 1u32
+    }
+    r.alloc_count + r.wrap_count + r.orphan_count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_draw_batcher_submit(mut b: DrawBatcher) -> u64 {
+    let k0: BatchKey = make_key(1u64, 2u32, BlendMode.Opaque, true)
+    let k1: BatchKey = make_key(1u64, 2u32, BlendMode.Alpha, false)
+    let off: u64 = 0u64
+    let v: u32 = 0u32
+    let i: u32 = 0u32
+    while i < 128u32 {
+        let key: BatchKey = if (i & 8u32) == 0u32 { k0 } else { k1 }
+        let req: DrawRequest = make_req(key, DrawDomain.Hud, Primitive.Quads, 0u64, off, 64u64, v, 4u32, 0u32, 0u32)
+        if b.submit(req) == SubmitResult.FlushRequired {
+            let _ = b.flush()
+            let _ = b.submit(req)
+        }
+        if (i & 31u32) == 31u32 {
+            b.barrier()
+        }
+        off += 64u64
+        v += 4u32
+        i += 1u32
+    }
+    let _ = b.flush()
+    b.draws_submitted
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_batch_context_frame(mut ctx: BatchContext) -> u64 {
+    let _ = ctx.begin_frame()
+    let k: BatchKey = make_key(7u64, 3u32, BlendMode.Alpha, false)
+    let i: u32 = 0u32
+    while i < 16u32 {
+        match ctx.ring.alloc(64u64, 16u64) {
+            RingAlloc.Ok { slice } => {
+                let _ = ctx.submit(DrawRequest.from_slice(k, DrawDomain.Font, Primitive.Quads, slice, i * 4u32, 4u32))
+            },
+            _ => {},
+        }
+        i += 1u32
+    }
+    let sum: FlushSummary = ctx.flush_and_apply(1u32)
+    ctx.on_vanilla_boundary()
+    let fin: FrameEnd = ctx.end_frame()
+    sum.draws_covered + fin.stats.gl_calls_issued
+}
+
+test "hot paths perform zero heap allocations" {
+    assert PERF_BATCH_VERSION == 1u32
+    assert budget_state_cache_transitions() > 0u64
+    assert budget_ring_buffer_alloc() >= 96u64
+    let b: DrawBatcher = DrawBatcher.with_capacity(64u32)
+    assert budget_draw_batcher_submit(mut b) == 128u64
+    let ctx: BatchContext = BatchContext.with_config(4096u64, 32u32)
+    assert budget_batch_context_frame(mut ctx) == 22u64
+}

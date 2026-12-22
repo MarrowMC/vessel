@@ -1,0 +1,1039 @@
+namespace perf_startup
+
+// Unit tests, 256-case seeded differential fuzz suites (seed 0x6D6172726F77u64),
+// concurrent SharedAssetIndex checks, and `@budget(max_heap_allocs: 0)` hot-path
+// probes for `mods/perf_startup`.
+
+priv const FUZZ_SEED: u64 = 0x6D6172726F77u64
+priv const FUZZ_CASES: u64 = 256u64
+
+/// Builds a deterministic quad byte buffer tagged by `seed` and `stride`.
+priv fn make_quads(quad_count: u32, stride: u16, seed: u32) -> Vec<u8> {
+    let total: u64 = quad_count.to_u64() * stride.to_u64()
+    let out: Vec<u8> = Vec.with_capacity<u8>(total)
+    let i: u64 = 0u64
+    while i < total {
+        let v: u64 = std.u64.wrapping_add(
+            std.u64.wrapping_mul(i + 1u64, 131u64),
+            std.u64.wrapping_mul(seed.to_u64() + 7u64, 17u64),
+        )
+        out.push(((v ^ (v >> 8u64)) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+/// Checks whether two byte slices are byte-for-byte equal.
+priv fn slice_eq(a: [u8], b: [u8]) -> bool {
+    std.bytes.eq(a, b)
+}
+
+/// Returns `true` when `opt` contains a slice equal to `expected`.
+priv fn opt_slice_eq(opt: Option<[u8]>, expected: [u8]) -> bool {
+    match opt {
+        .Some(s) => std.bytes.eq(s, expected),
+        .None => false,
+    }
+}
+
+/// Builds a small deterministic identifier token into `out` from `rng`.
+priv fn gen_token(mut rng: std.rand.Rng, max_len: u64, allow_colon: bool) -> std.bytes.Bytes {
+    let n: u64 = rng.below(max_len + 1u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let alphabet_plain: [u8] = "abc012_/"
+    let alphabet_colon: [u8] = "ab01_:"
+    let alpha: [u8] = if allow_colon { alphabet_colon } else { alphabet_plain }
+    let alen: u64 = alpha.len()
+    let i: u64 = 0u64
+    while i < n {
+        b.push_byte(alpha[rng.below(alen)])
+        i += 1u64
+    }
+    b
+}
+
+/// Builds an ASCII decimal suffix string like `"block/item_42"` into `Bytes`.
+priv fn make_numbered_path(prefix: str, idx: u64) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(prefix)
+    b.push_u64(idx)
+    b
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation `@budget(max_heap_allocs: 0)` hot-path probes (`BLD-010`)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn probe_intern_lookup_zero_alloc(
+    r: ResourceInterner,
+    mut r_hit: ResourceInterner,
+    long_path: [u8],
+) -> u64 {
+    let acc: u64 = 0u64
+    let i: u32 = 0u32
+    while i < 16u32 {
+        if intern_lookup(r, "minecraft", "stone") is .Some(id) {
+            acc = std.u64.wrapping_add(acc, id.to_u64() + 1u64)
+        }
+        if intern_lookup(r, "minecraft", "does_not_exist").is_none() {
+            acc = std.u64.wrapping_add(acc, 100u64)
+        }
+        if intern_lookup(r, "unknown_ns", "stone").is_none() {
+            acc = std.u64.wrapping_add(acc, 200u64)
+        }
+        if intern_lookup_bytes(r, "bloodstream", long_path) is .Some(id2) {
+            acc = std.u64.wrapping_add(acc, id2.to_u64() + 3u64)
+        }
+        let hit_id: u32 = r_hit.intern("minecraft", "stone")
+        acc = std.u64.wrapping_add(acc, hit_id.to_u64())
+        let hit_long: u32 = r_hit.intern_bytes("bloodstream", long_path)
+        acc = std.u64.wrapping_add(acc, hit_long.to_u64())
+        let lh: u64 = location_hash("bloodstream", long_path)
+        acc = acc ^ lh
+        i += 1u32
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn probe_cache_get_zero_alloc(
+    mut c: DynamicModelCache,
+    stale: BakedModel,
+    idx: LazyAssetIndex,
+    r: ResourceInterner,
+) -> u64 {
+    let acc: u64 = 0u64
+    let i: u32 = 0u32
+    while i < 16u32 {
+        let hit: BakedModel = cache_get(mut c, 10u32)
+        if !hit.is_missing() {
+            acc = std.u64.wrapping_add(acc, hit.model_id.to_u64())
+            let q: [u8] = c.quads(hit)
+            acc = std.u64.wrapping_add(acc, q.len())
+            if q.len() > 0u64 {
+                acc = std.u64.wrapping_add(acc, q[0u64].to_u64())
+            }
+        }
+        let miss: BakedModel = cache_get(mut c, 999_999u32)
+        if miss.is_missing() {
+            acc = std.u64.wrapping_add(acc, c.quads(miss).len())
+        }
+        if c.try_get(20u32) is .Some(m2) {
+            acc = std.u64.wrapping_add(acc, m2.quad_count.to_u64())
+        }
+        if c.peek(10u32) is .Some(p) {
+            acc = std.u64.wrapping_add(acc, p.state_id.to_u64())
+        }
+        acc = std.u64.wrapping_add(acc, c.quads(stale).len())
+        if asset_lookup(idx, r, "minecraft", "stone") is .Some(ae) {
+            acc = std.u64.wrapping_add(acc, ae.pack_slot.to_u64() + 1u64)
+        }
+        if idx.lookup_hash(location_hash("minecraft", "stone")) is .Some(ae2) {
+            acc = std.u64.wrapping_add(acc, ae2.byte_len.to_u64())
+        }
+        i += 1u32
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// 1. ResourceInterner unit tests
+// ---------------------------------------------------------------------------
+
+test "interner_basic_namespace_sharing_and_savings" {
+    let r: ResourceInterner = ResourceInterner.new()
+    assert r.is_empty()
+    assert r.len() == 0u32
+    assert r.namespace_count() == 0u32
+    assert r.path_count() == 0u32
+    assert r.arena_bytes() == 0u64
+    assert intern_lookup(r, "minecraft", "stone").is_none()
+
+    // First insert: both namespace and path are new.
+    let id_stone: u32 = r.intern("minecraft", "stone")
+    assert id_stone == 0u32
+    assert r.intern_misses == 1u64
+    assert r.intern_hits == 0u64
+    assert r.bytes_saved == 0u64
+    assert r.arena_bytes() == 14u64
+    assert r.namespace_count() == 1u32
+    assert r.path_count() == 1u32
+
+    // Exact hit: avoids both strings plus LOC_HEAP_OVERHEAD.
+    let id_stone_2: u32 = r.intern("minecraft", "stone")
+    assert id_stone_2 == id_stone
+    assert r.intern_misses == 1u64
+    assert r.intern_hits == 1u64
+    assert r.bytes_saved == 9u64 + 5u64 + LOC_HEAP_OVERHEAD
+    assert r.arena_bytes() == 14u64
+
+    // New path under shared "minecraft" namespace: "minecraft" is not duplicated.
+    let id_dirt: u32 = r.intern("minecraft", "dirt")
+    assert id_dirt == 1u32
+    assert r.intern_misses == 2u64
+    assert r.intern_hits == 1u64
+    assert r.namespace_count() == 1u32
+    assert r.path_count() == 2u32
+    assert r.arena_bytes() == 18u64
+    let expected_saved: u64 = (9u64 + 5u64 + LOC_HEAP_OVERHEAD) + (9u64 + STR_HEAP_OVERHEAD)
+    assert r.bytes_saved == expected_saved
+
+    // Shared path across a different namespace: "stone" is not duplicated either.
+    let id_mod_stone: u32 = r.intern("bloodstream", "stone")
+    assert id_mod_stone == 2u32
+    assert r.namespace_count() == 2u32
+    assert r.path_count() == 2u32
+    assert r.arena_bytes() == 29u64
+    assert r.bytes_saved == expected_saved + (5u64 + STR_HEAP_OVERHEAD)
+
+    // parse_and_intern defaults missing or empty namespace to "minecraft".
+    assert r.parse_and_intern("stone") == id_stone
+    assert r.parse_and_intern(":stone") == id_stone
+    assert r.parse_and_intern("minecraft:stone") == id_stone
+    assert r.parse_and_intern("bloodstream:stone") == id_mod_stone
+    let id_nested: u32 = r.parse_and_intern("mekanism:block/a:b")
+    assert opt_slice_eq(r.namespace_bytes(id_nested), "mekanism")
+    assert opt_slice_eq(r.path_bytes(id_nested), "block/a:b")
+
+    // write_location and canonical_hash.
+    let formatted: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert r.write_location(id_stone, mut formatted)
+    assert slice_eq(formatted.view_of(), "minecraft:stone")
+    assert !r.write_location(9999u32, mut formatted)
+    assert r.canonical_hash(id_stone) == .Some(std.hash.xxh64("minecraft:stone", 0u64))
+    assert r.canonical_hash(9999u32).is_none()
+
+    // Scale check: 1,000 vanilla blocks store "minecraft" exactly once.
+    let bulk: ResourceInterner = ResourceInterner.with_capacity(1024u64)
+    let path_bytes_total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 1000u64 {
+        let p: std.bytes.Bytes = make_numbered_path("block/vanilla_", i)
+        path_bytes_total += p.len()
+        let id: u32 = bulk.intern_bytes("minecraft", p.view_of())
+        assert id == i.to_u32()
+        i += 1u64
+    }
+    assert bulk.len() == 1000u32
+    assert bulk.namespace_count() == 1u32
+    assert bulk.path_count() == 1000u32
+    assert bulk.arena_bytes() == 9u64 + path_bytes_total
+    assert bulk.bytes_saved == 999u64 * (9u64 + STR_HEAP_OVERHEAD)
+
+    // Clear resets all tables and counters.
+    bulk.clear()
+    assert bulk.is_empty()
+    assert bulk.namespace_count() == 0u32
+    assert bulk.arena_bytes() == 0u64
+    assert bulk.intern_hits == 0u64
+    assert bulk.intern_misses == 0u64
+    assert bulk.bytes_saved == 0u64
+    assert intern_lookup(bulk, "minecraft", "block/vanilla_0").is_none()
+}
+
+test "interner_colon_empty_and_long_boundaries" {
+    let r: ResourceInterner = ResourceInterner.new()
+    // Separate (ns, path) hashing avoids "a:b"+"c" vs "a"+"b:c" aliasing.
+    let id1: u32 = r.intern("a:b", "c")
+    let id2: u32 = r.intern("a", "b:c")
+    assert id1 != id2
+    assert intern_lookup(r, "a:b", "c") == .Some(id1)
+    assert intern_lookup(r, "a", "b:c") == .Some(id2)
+    assert opt_slice_eq(r.namespace_bytes(id1), "a:b")
+    assert opt_slice_eq(r.path_bytes(id1), "c")
+    assert opt_slice_eq(r.namespace_bytes(id2), "a")
+    assert opt_slice_eq(r.path_bytes(id2), "b:c")
+
+    // Empty namespace and empty path.
+    let e0: u32 = r.intern("", "")
+    let e1: u32 = r.intern("", "x")
+    let e2: u32 = r.intern("x", "")
+    assert e0 != e1 && e1 != e2 && e0 != e2
+    assert r.intern("", "") == e0
+    assert opt_slice_eq(r.namespace_bytes(e0), "")
+    assert opt_slice_eq(r.path_bytes(e0), "")
+
+    // Long strings (> 1024 bytes) match canonical xxh64("ns:path", 0).
+    let long_ns_vec: Vec<u8> = Vec.filled<u8>(600u64, 'n')
+    let long_path_vec: Vec<u8> = Vec.filled<u8>(1400u64, 'p')
+    let lid: u32 = r.intern_bytes(long_ns_vec.view_of(), long_path_vec.view_of())
+    assert intern_lookup_bytes(r, long_ns_vec.view_of(), long_path_vec.view_of()) == .Some(lid)
+    let joined: std.bytes.Bytes = std.bytes.Bytes.new()
+    joined.push_bytes(long_ns_vec.view_of())
+    joined.push_byte(':')
+    joined.push_bytes(long_path_vec.view_of())
+    assert location_hash(long_ns_vec.view_of(), long_path_vec.view_of())
+        == std.hash.xxh64(joined.view_of(), 0u64)
+    assert !r.contains_id(INVALID_ID)
+    assert r.namespace_bytes(INVALID_ID).is_none()
+    assert r.path_bytes(INVALID_ID).is_none()
+}
+
+// ---------------------------------------------------------------------------
+// 2. ResourceInterner 256-case seeded differential fuzz suite
+// ---------------------------------------------------------------------------
+
+test "interner_fuzz_256_cases" {
+    let rng: std.rand.Rng = std.rand.seeded(FUZZ_SEED)
+    let case_i: u64 = 0u64
+    while case_i < FUZZ_CASES {
+        let init_cap: u64 = if rng.below(2u64) == 0u64 { 0u64 } else { rng.below(32u64) }
+        let r: ResourceInterner = ResourceInterner.with_capacity(init_cap)
+        // Reference oracle storing exact raw bytes of every inserted (ns, path).
+        let o_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let o_ns_off: Vec<u32> = Vec.new<u32>()
+        let o_ns_len: Vec<u32> = Vec.new<u32>()
+        let o_p_off: Vec<u32> = Vec.new<u32>()
+        let o_p_len: Vec<u32> = Vec.new<u32>()
+        let exp_hits: u64 = 0u64
+        let exp_misses: u64 = 0u64
+        let prev_saved: u64 = 0u64
+
+        let ops: u64 = 16u64 + rng.below(64u64)
+        let op_i: u64 = 0u64
+        while op_i < ops {
+            let ns_colon: bool = rng.below(4u64) == 0u64
+            let p_colon: bool = rng.below(4u64) == 0u64
+            let ns_b: std.bytes.Bytes = gen_token(mut rng, 4u64, ns_colon)
+            let p_b: std.bytes.Bytes = gen_token(mut rng, 6u64, p_colon)
+            let ns: [u8] = ns_b.view_of()
+            let path: [u8] = p_b.view_of()
+
+            // Search oracle linearly.
+            let found_idx: Option<u32> = .None
+            let oi: u64 = 0u64
+            let on: u64 = o_ns_off.len()
+            let ob: [u8] = o_buf.view_of()
+            while oi < on {
+                let no: u64 = o_ns_off[oi].to_u64()
+                let nl: u64 = o_ns_len[oi].to_u64()
+                let po: u64 = o_p_off[oi].to_u64()
+                let pl: u64 = o_p_len[oi].to_u64()
+                if slice_eq(ob[no..(no + nl)], ns) && slice_eq(ob[po..(po + pl)], path) {
+                    found_idx = .Some(oi.to_u32())
+                    break
+                }
+                oi += 1u64
+            }
+
+            let action: u64 = rng.below(10u64)
+            if action < 3u64 {
+                // Read-only lookup must match oracle and leave counters unchanged.
+                assert intern_lookup_bytes(r, ns, path) == found_idx
+                assert r.intern_hits == exp_hits
+                assert r.intern_misses == exp_misses
+            } else if action == 9u64 && rng.below(8u64) == 0u64 {
+                // Occasional clear and restart inside the same case.
+                r.clear()
+                o_buf.clear()
+                o_ns_off.clear()
+                o_ns_len.clear()
+                o_p_off.clear()
+                o_p_len.clear()
+                exp_hits = 0u64
+                exp_misses = 0u64
+                prev_saved = 0u64
+                assert r.is_empty()
+            } else {
+                let got_id: u32 = r.intern_bytes(ns, path)
+                match found_idx {
+                    .Some(exp_id) => {
+                        assert got_id == exp_id
+                        exp_hits += 1u64
+                        assert r.bytes_saved >= prev_saved + ns.len() + path.len() + LOC_HEAP_OVERHEAD
+                    },
+                    .None => {
+                        assert got_id == on.to_u32()
+                        let no: u32 = o_buf.len().to_u32()
+                        o_buf.push_bytes(ns)
+                        let po: u32 = o_buf.len().to_u32()
+                        o_buf.push_bytes(path)
+                        o_ns_off.push(no)
+                        o_ns_len.push(ns.len().to_u32())
+                        o_p_off.push(po)
+                        o_p_len.push(path.len().to_u32())
+                        exp_misses += 1u64
+                        assert r.bytes_saved >= prev_saved
+                    },
+                }
+                prev_saved = r.bytes_saved
+                assert opt_slice_eq(r.namespace_bytes(got_id), ns)
+                assert opt_slice_eq(r.path_bytes(got_id), path)
+                assert r.canonical_hash(got_id) == .Some(location_hash(ns, path))
+            }
+            assert r.len() == o_ns_off.len().to_u32()
+            assert r.intern_hits == exp_hits
+            assert r.intern_misses == exp_misses
+            op_i += 1u64
+        }
+
+        // Verify every single oracle entry remains reachable after all rehashes.
+        let ob_final: [u8] = o_buf.view_of()
+        let vi: u64 = 0u64
+        while vi < o_ns_off.len() {
+            let no: u64 = o_ns_off[vi].to_u64()
+            let nl: u64 = o_ns_len[vi].to_u64()
+            let po: u64 = o_p_off[vi].to_u64()
+            let pl: u64 = o_p_len[vi].to_u64()
+            assert intern_lookup_bytes(r, ob_final[no..(no + nl)], ob_final[po..(po + pl)])
+                == .Some(vi.to_u32())
+            vi += 1u64
+        }
+        case_i += 1u64
+    }
+    assert case_i == FUZZ_CASES
+}
+
+// ---------------------------------------------------------------------------
+// 3. DynamicModelCache unit tests
+// ---------------------------------------------------------------------------
+
+test "model_cache_basic_clock_pin_and_reload" {
+    // Capacity 0 disables caching cleanly.
+    let zero_c: DynamicModelCache = DynamicModelCache.new(0u32)
+    assert zero_c.capacity() == 0u32
+    assert cache_get(mut zero_c, 1u32).is_missing()
+    assert zero_c.miss_count == 1u64
+    let q0: Vec<u8> = make_quads(2u32, QUAD_STRIDE_BYTES, 1u32)
+    assert zero_c.insert(1u32, q0.view_of(), QUAD_STRIDE_BYTES, MODEL_FLAG_NONE).is_missing()
+    assert zero_c.pin_reject_count == 1u64
+    assert zero_c.len() == 0u32
+
+    // Invalid stride and misaligned byte length are rejected without mutating state.
+    let c: DynamicModelCache = DynamicModelCache.new(3u32)
+    let bad_bytes: [u8] = [1u8, 2u8, 3u8]
+    assert c.insert(1u32, bad_bytes, 0u16, MODEL_FLAG_NONE).is_missing()
+    assert c.insert(1u32, bad_bytes, QUAD_STRIDE_BYTES, MODEL_FLAG_NONE).is_missing()
+    assert c.len() == 0u32
+    assert c.quad_bytes_resident == 0u64
+
+    // Fill 3 slots: state 10 (slot 0), state 20 (slot 1), state 30 (slot 2).
+    // All start with ref = 1, clock_hand wraps back to 0.
+    let qa: Vec<u8> = make_quads(2u32, QUAD_STRIDE_BYTES, 10u32)
+    let qb: Vec<u8> = make_quads(4u32, QUAD_STRIDE_BYTES, 20u32)
+    let qc: Vec<u8> = make_quads(1u32, COMPACT_QUAD_BYTES, 30u32)
+    let ma: BakedModel = c.insert(10u32, qa.view_of(), QUAD_STRIDE_BYTES, MODEL_FLAG_MISSING | MODEL_FLAG_GUI_3D)
+    let mb: BakedModel = c.insert_pinned(20u32, qb.view_of(), QUAD_STRIDE_BYTES, MODEL_FLAG_AMBIENT_OCCLUSION)
+    let mc: BakedModel = c.insert(30u32, qc.view_of(), COMPACT_QUAD_BYTES, MODEL_FLAG_COMPACT)
+    assert !ma.is_missing() && !mb.is_missing() && !mc.is_missing()
+    assert (ma.flags & MODEL_FLAG_MISSING) == 0u16
+    assert (ma.flags & MODEL_FLAG_GUI_3D) != 0u16
+    assert mb.is_pinned()
+    assert c.len() == 3u32
+    assert c.pinned_len() == 1u32
+    assert c.quad_bytes_resident == 64u64 + 128u64 + 24u64
+
+    // Insert 40: hand sweeps 0 (clear ref), skips pinned 1, clears 2, evicts 0 (state 10).
+    let qd: Vec<u8> = make_quads(3u32, QUAD_STRIDE_BYTES, 40u32)
+    let md: BakedModel = c.insert(40u32, qd.view_of(), QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    assert !md.is_missing()
+    assert c.eviction_count == 1u64
+    assert c.peek(10u32).is_none()
+    assert c.peek(20u32).is_some()
+    assert c.peek(30u32).is_some()
+    assert c.peek(40u32).is_some()
+    assert c.quad_bytes_resident == 96u64 + 128u64 + 24u64
+    assert slice_eq(c.quads(md), qd.view_of())
+
+    // Touch 30 so it gains ref = 1 (second chance), then insert 50:
+    // hand starts at 1 (pinned, skip), clears 2 (30, ref 1->0), clears 0 (40, ref 1->0),
+    // skips 1 (pinned), evicts 2 (30).
+    assert !cache_get(mut c, 30u32).is_missing()
+    assert c.hit_count == 1u64
+    let qe: Vec<u8> = make_quads(2u32, QUAD_STRIDE_BYTES, 50u32)
+    let _me: BakedModel = c.insert(50u32, qe.view_of(), QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    assert c.eviction_count == 2u64
+    assert c.peek(20u32).is_some()
+    assert c.peek(40u32).is_some()
+    assert c.peek(50u32).is_some()
+    assert c.peek(30u32).is_none()
+
+    // Now test second-chance preservation: touch 50? Instead insert 60 after clearing 40:
+    // Pin all 3 slots and verify new insert is rejected without evicting.
+    assert c.set_pinned(40u32, true)
+    assert c.set_pinned(50u32, true)
+    assert !c.set_pinned(999u32, true)
+    assert c.pinned_len() == 3u32
+    let ev_before: u64 = c.eviction_count
+    let rejected: BakedModel = c.insert(60u32, qa.view_of(), QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    assert rejected.is_missing()
+    assert rejected.model_id == MISSING_MODEL_ID
+    assert c.eviction_count == ev_before
+    assert c.pin_reject_count == 1u64
+    assert c.peek(20u32).is_some() && c.peek(40u32).is_some() && c.peek(50u32).is_some()
+
+    // Unpin 40, then insert 60 succeeds by evicting 40 while 20 and 50 survive.
+    assert c.set_pinned(40u32, false)
+    assert c.pinned_len() == 2u32
+    let m60: BakedModel = c.insert(60u32, qa.view_of(), QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    assert !m60.is_missing()
+    assert c.peek(40u32).is_none()
+    assert c.peek(20u32).is_some() && c.peek(50u32).is_some() && c.peek(60u32).is_some()
+
+    // Targeted invalidation removes pinned 20 without bumping eviction_count.
+    let ev_before_inv: u64 = c.eviction_count
+    assert c.invalidate_state(20u32)
+    assert !c.invalidate_state(20u32)
+    assert c.eviction_count == ev_before_inv
+    assert c.pinned_len() == 1u32
+    assert c.len() == 2u32
+
+    // Resource reload invalidates all remaining entries (including pinned 50)
+    // and turns previously captured descriptors stale.
+    let gen_before: u32 = c.generation
+    let miss_quads_len: u64 = MISSING_QUAD_COUNT.to_u64() * QUAD_STRIDE_BYTES.to_u64()
+    c.invalidate_all()
+    assert c.is_empty()
+    assert c.pinned_len() == 0u32
+    assert c.quad_bytes_resident == 0u64
+    assert c.generation == gen_before + 1u32
+    assert c.reload_count == 1u64
+    assert c.eviction_count == ev_before_inv
+    assert c.quads(m60).len() == miss_quads_len
+    assert cache_get(mut c, 60u32).is_missing()
+}
+
+test "model_cache_second_chance_and_handle_safety" {
+    // 3 slots: insert 1 (0), 2 (1), 3 (2). Insert 4 clears all ref bits and evicts 1,
+    // leaving [4(ref=1), 2(ref=0), 3(ref=0)] with hand = 1.
+    // Touching 2 sets ref=1, so inserting 5 skips 2 (clearing ref) and evicts 3 instead!
+    let c: DynamicModelCache = DynamicModelCache.new(3u32)
+    let q1: Vec<u8> = make_quads(2u32, QUAD_STRIDE_BYTES, 1u32)
+    let q2: Vec<u8> = make_quads(3u32, QUAD_STRIDE_BYTES, 2u32)
+    let q3: Vec<u8> = make_quads(1u32, QUAD_STRIDE_BYTES, 3u32)
+    let m1: BakedModel = c.insert(1u32, q1.view_of(), QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    let m2: BakedModel = c.insert(2u32, q2.view_of(), QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    let m3: BakedModel = c.insert(3u32, q3.view_of(), QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    let q4: Vec<u8> = make_quads(2u32, QUAD_STRIDE_BYTES, 4u32)
+    let _ = c.insert(4u32, q4.view_of(), QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    assert c.peek(1u32).is_none()
+    // Evicted m1 handle in the same generation must fall back to missing quads (never q4).
+    let miss_len: u64 = MISSING_QUAD_COUNT.to_u64() * QUAD_STRIDE_BYTES.to_u64()
+    assert c.quads(m1).len() == miss_len
+
+    // Touch 2 so it survives the next eviction over untouched 3.
+    assert !cache_get(mut c, 2u32).is_missing()
+    let q5: Vec<u8> = make_quads(1u32, QUAD_STRIDE_BYTES, 5u32)
+    let _ = c.insert(5u32, q5.view_of(), QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    assert c.peek(2u32).is_some()
+    assert c.peek(4u32).is_some()
+    assert c.peek(5u32).is_some()
+    assert c.peek(3u32).is_none()
+    assert c.quads(m3).len() == miss_len
+
+    // Invalidate 4 and compact: earlier handle m2 still resolves to exact q2 bytes.
+    assert c.invalidate_state(4u32)
+    c.compact()
+    assert slice_eq(c.quads(m2), q2.view_of())
+
+    // Updating state 2 produces a new model_id and turns old m2 stale.
+    let q2_new: Vec<u8> = make_quads(1u32, QUAD_STRIDE_BYTES, 22u32)
+    let m2_new: BakedModel = c.insert(2u32, q2_new.view_of(), QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    assert m2_new.model_id != m2.model_id
+    assert c.quads(m2).len() == miss_len
+    assert slice_eq(c.quads(m2_new), q2_new.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 4. DynamicModelCache 256-case seeded differential fuzz suite
+// ---------------------------------------------------------------------------
+
+test "model_cache_fuzz_256_cases" {
+    let rng: std.rand.Rng = std.rand.seeded(FUZZ_SEED ^ 0xA5A5_5A5A_1234_5678u64)
+    let caps: [u32; 9] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 8u32, 16u32, 32u32]
+    let case_i: u64 = 0u64
+    while case_i < FUZZ_CASES {
+        let cap: u32 = caps[rng.below(9u64)]
+        let key_space: u64 = if cap == 0u32 { 4u64 } else { (cap.to_u64() * 3u64) + 2u64 }
+        let c: DynamicModelCache = DynamicModelCache.new(cap)
+
+        // Exact oracle indexed by `state_id` in `0..key_space`.
+        let o_live: Vec<u8> = Vec.filled<u8>(key_space, 0u8)
+        let o_pin: Vec<u8> = Vec.filled<u8>(key_space, 0u8)
+        let o_qcount: Vec<u32> = Vec.filled<u32>(key_space, 0u32)
+        let o_stride: Vec<u16> = Vec.filled<u16>(key_space, 0u16)
+        let o_seed: Vec<u32> = Vec.filled<u32>(key_space, 0u32)
+        let exp_hits: u64 = 0u64
+        let exp_misses: u64 = 0u64
+        let exp_reloads: u64 = 0u64
+
+        let ops: u64 = 24u64 + rng.below(72u64)
+        let op_i: u64 = 0u64
+        while op_i < ops {
+            let sid_u64: u64 = rng.below(key_space)
+            let sid: u32 = sid_u64.to_u32()
+            let op: u64 = rng.below(20u64)
+
+            if op < 5u64 {
+                // cache_get
+                let m: BakedModel = cache_get(mut c, sid)
+                if o_live[sid_u64] != 0u8 {
+                    assert !m.is_missing()
+                    assert m.state_id == sid
+                    assert m.quad_count == o_qcount[sid_u64]
+                    assert m.quad_stride == o_stride[sid_u64]
+                    assert m.is_pinned() == (o_pin[sid_u64] != 0u8)
+                    let exp_q: Vec<u8> = make_quads(o_qcount[sid_u64], o_stride[sid_u64], o_seed[sid_u64])
+                    assert slice_eq(c.quads(m), exp_q.view_of())
+                    exp_hits += 1u64
+                } else {
+                    assert m.is_missing()
+                    assert m.model_id == MISSING_MODEL_ID
+                    exp_misses += 1u64
+                }
+            } else if op < 13u64 {
+                // insert (variable quad counts 0..8, compact or full stride, optional pin)
+                let qc: u32 = rng.below(9u64).to_u32()
+                let stride: u16 = if rng.below(2u64) == 0u64 { COMPACT_QUAD_BYTES } else { QUAD_STRIDE_BYTES }
+                let pin: bool = rng.below(5u64) == 0u64
+                let flags: u16 = if pin { MODEL_FLAG_PINNED } else { MODEL_FLAG_NONE }
+                let seed: u32 = rng.next().to_u32()
+                let qbytes: Vec<u8> = make_quads(qc, stride, seed)
+                let was_live: bool = o_live[sid_u64] != 0u8
+                let ev_before: u64 = c.eviction_count
+                let m: BakedModel = c.insert(sid, qbytes.view_of(), stride, flags)
+
+                if cap == 0u32 {
+                    assert m.is_missing()
+                } else if was_live {
+                    assert !m.is_missing()
+                    assert c.eviction_count == ev_before
+                    o_pin[sid_u64] = if pin { 1u8 } else { 0u8 }
+                    o_qcount[sid_u64] = qc
+                    o_stride[sid_u64] = stride
+                    o_seed[sid_u64] = seed
+                } else {
+                    if m.is_missing() {
+                        // Must only happen when every slot is pinned.
+                        assert c.pinned_len() == cap
+                        assert c.eviction_count == ev_before
+                    } else {
+                        // If an eviction occurred, find the single evicted key in the oracle.
+                        let evicted_count: u32 = 0u32
+                        let k: u64 = 0u64
+                        while k < key_space {
+                            if o_live[k] != 0u8 && k != sid_u64 {
+                                if c.peek(k.to_u32()).is_none() {
+                                    // Evicted key must never have been pinned.
+                                    assert o_pin[k] == 0u8
+                                    o_live[k] = 0u8
+                                    o_pin[k] = 0u8
+                                    o_qcount[k] = 0u32
+                                    o_stride[k] = 0u16
+                                    evicted_count += 1u32
+                                }
+                            }
+                            k += 1u64
+                        }
+                        assert c.eviction_count == ev_before + evicted_count.to_u64()
+                        assert evicted_count <= 1u32
+                        o_live[sid_u64] = 1u8
+                        o_pin[sid_u64] = if pin { 1u8 } else { 0u8 }
+                        o_qcount[sid_u64] = qc
+                        o_stride[sid_u64] = stride
+                        o_seed[sid_u64] = seed
+                    }
+                }
+            } else if op < 16u64 {
+                // set_pinned
+                let want: bool = rng.below(2u64) == 0u64
+                let ok: bool = c.set_pinned(sid, want)
+                assert ok == (o_live[sid_u64] != 0u8)
+                if ok {
+                    o_pin[sid_u64] = if want { 1u8 } else { 0u8 }
+                }
+            } else if op < 18u64 {
+                // invalidate_state
+                let ok: bool = c.invalidate_state(sid)
+                assert ok == (o_live[sid_u64] != 0u8)
+                o_live[sid_u64] = 0u8
+                o_pin[sid_u64] = 0u8
+                o_qcount[sid_u64] = 0u32
+                o_stride[sid_u64] = 0u16
+            } else if op == 18u64 {
+                // explicit compact
+                c.compact()
+            } else {
+                // invalidate_all
+                c.invalidate_all()
+                let k: u64 = 0u64
+                while k < key_space {
+                    o_live[k] = 0u8
+                    o_pin[k] = 0u8
+                    o_qcount[k] = 0u32
+                    o_stride[k] = 0u16
+                    k += 1u64
+                }
+                exp_reloads += 1u64
+            }
+
+            // Full invariant check against oracle (also verifies backward-shift deletion!).
+            let sum_live: u32 = 0u32
+            let sum_pin: u32 = 0u32
+            let sum_bytes: u64 = 0u64
+            let k: u64 = 0u64
+            while k < key_space {
+                let p: Option<BakedModel> = c.peek(k.to_u32())
+                if o_live[k] != 0u8 {
+                    let pm: BakedModel = match p {
+                        .Some(v) => v,
+                        .None => {
+                            assert false
+                            missing_model()
+                        },
+                    }
+                    assert pm.model_id != MISSING_MODEL_ID
+                    assert pm.generation == c.generation
+                    assert pm.quad_count == o_qcount[k]
+                    assert pm.quad_stride == o_stride[k]
+                    assert pm.is_pinned() == (o_pin[k] != 0u8)
+                    let exp_q: Vec<u8> = make_quads(o_qcount[k], o_stride[k], o_seed[k])
+                    assert slice_eq(c.quads(pm), exp_q.view_of())
+                    sum_live += 1u32
+                    if o_pin[k] != 0u8 {
+                        sum_pin += 1u32
+                    }
+                    sum_bytes += o_qcount[k].to_u64() * o_stride[k].to_u64()
+                } else {
+                    assert p.is_none()
+                }
+                k += 1u64
+            }
+            assert c.len() == sum_live
+            assert c.pinned_len() == sum_pin
+            assert c.quad_bytes_resident == sum_bytes
+            assert c.hit_count == exp_hits
+            assert c.miss_count == exp_misses
+            assert c.reload_count == exp_reloads
+            op_i += 1u64
+        }
+        case_i += 1u64
+    }
+    assert case_i == FUZZ_CASES
+}
+
+test "model_cache_auto_compaction_bounds_arena" {
+    let c: DynamicModelCache = DynamicModelCache.new(16u32)
+    let i: u32 = 0u32
+    while i < 600u32 {
+        let qc: u32 = 1u32 + (i % 7u32)
+        let q: Vec<u8> = make_quads(qc, QUAD_STRIDE_BYTES, i)
+        let _ = c.insert(i, q.view_of(), QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+        i += 1u32
+    }
+    let st: ModelCacheStats = c.stats()
+    assert st.len == 16u32
+    assert st.eviction_count == 584u64
+    // Without compaction/reuse, 600 * ~4 * 32 = ~76 KB; arena must stay compact (< 16 KB).
+    assert st.arena_bytes < 16_384u64
+    assert st.arena_bytes >= st.quad_bytes_resident
+}
+
+// ---------------------------------------------------------------------------
+// 5. LazyAssetIndex, SharedAssetIndex, and StartupState tests
+// ---------------------------------------------------------------------------
+
+test "lazy_asset_index_deferred_build_and_overrides" {
+    let idx: LazyAssetIndex = LazyAssetIndex.new()
+    let r: ResourceInterner = ResourceInterner.new()
+    assert !idx.is_built()
+    assert idx.build_count() == 0u64
+
+    // Build a NUL-delimited QUERY_ASSET_LIST blob for base pack (slot 0) with extra NULs.
+    let blob0: std.bytes.Bytes = std.bytes.Bytes.new()
+    blob0.push_byte(0u8)
+    blob0.push_str("assets/minecraft/models/block/stone.json")
+    blob0.push_byte(0u8)
+    blob0.push_byte(0u8)
+    blob0.push_str("data/minecraft/recipes/stick.json")
+    blob0.push_byte(0u8)
+    blob0.push_str("mekanism:textures/item/osmium.png")
+    blob0.push_byte(0u8)
+    blob0.push_str("bare_model.json")
+    blob0.push_byte(0u8)
+    assert idx.register_nul_list(0u16, blob0.view_of())
+
+    // Override pack (slot 2) overrides stone.json with direct offset/length metadata.
+    assert idx.register_entry(2u16, "minecraft", "models/block/stone.json", 4096u32, 512u32)
+    // Lower slot (slot 1) registered later must still lose to slot 2.
+    assert idx.register_entry(1u16, "minecraft", "models/block/stone.json", 128u32, 64u32)
+    // Same slot (slot 2) registered later wins (last-writer-wins).
+    assert idx.register_entry(2u16, "minecraft", "models/block/stone.json", 8192u32, 777u32)
+
+    // Still completely unbuilt until first lookup / ensure_built!
+    assert !idx.is_built()
+    assert idx.len() == 0u32
+    assert r.is_empty()
+    assert asset_lookup(idx, r, "minecraft", "models/block/stone.json").is_none()
+
+    idx.ensure_built(mut r, true)
+    assert idx.is_built()
+    assert idx.build_count() == 1u64
+    assert idx.len() == 4u32
+
+    // Idempotent second call does not rebuild.
+    idx.ensure_built(mut r, true)
+    assert idx.build_count() == 1u64
+
+    if asset_lookup(idx, r, "minecraft", "models/block/stone.json") is .Some(e) {
+        assert e.pack_slot == 2u16
+        assert e.byte_offset == 8192u32
+        assert e.byte_len == 777u32
+        assert e.flags == ASSET_FLAG_DIRECT
+        assert e.loc_id != INVALID_ID
+    } else {
+        assert false
+    }
+    assert asset_lookup(idx, r, "minecraft", "recipes/stick.json").is_some()
+    assert asset_lookup(idx, r, "mekanism", "textures/item/osmium.png").is_some()
+    assert asset_lookup(idx, r, "minecraft", "bare_model.json").is_some()
+    assert asset_lookup(idx, r, "minecraft", "missing.json").is_none()
+
+    // Invalidate resets built state and sources.
+    idx.invalidate()
+    assert !idx.is_built()
+    assert idx.len() == 0u32
+    assert idx.source_count() == 0u32
+
+    // Verify intern_enabled == false works without populating interner.
+    let r2: ResourceInterner = ResourceInterner.new()
+    assert idx.register_entry(0u16, "minecraft", "dirt", 10u32, 20u32)
+    idx.ensure_built(mut r2, false)
+    assert r2.is_empty()
+    if asset_lookup(idx, r2, "minecraft", "dirt") is .Some(ed) {
+        assert ed.loc_id == INVALID_ID
+        assert ed.byte_len == 20u32
+    } else {
+        assert false
+    }
+}
+
+test "lazy_asset_index_fuzz_256_cases" {
+    let rng: std.rand.Rng = std.rand.seeded(FUZZ_SEED ^ 0x55AA_33CC_9911_77EEu64)
+    let case_i: u64 = 0u64
+    while case_i < FUZZ_CASES {
+        let idx: LazyAssetIndex = LazyAssetIndex.new()
+        let r: ResourceInterner = ResourceInterner.new()
+        let key_count: u64 = 4u64 + rng.below(20u64)
+        let best_seen: Vec<u8> = Vec.filled<u8>(key_count, 0u8)
+        let best_slot: Vec<u16> = Vec.filled<u16>(key_count, 0u16)
+        let best_len: Vec<u32> = Vec.filled<u32>(key_count, 0u32)
+
+        // Also seed a randomized NUL-delimited manifest blob at slot 0.
+        let blob: std.bytes.Bytes = std.bytes.Bytes.new()
+        let blob_items: u64 = rng.below(12u64)
+        let bi: u64 = 0u64
+        while bi < blob_items {
+            if rng.below(4u64) == 0u64 {
+                blob.push_byte(0u8)
+            }
+            let k: u64 = rng.below(key_count)
+            let form: u64 = rng.below(3u64)
+            if form == 0u64 {
+                blob.push_str("assets/minecraft/models/m_")
+            } else if form == 1u64 {
+                blob.push_str("minecraft:models/m_")
+            } else {
+                blob.push_str("models/m_")
+            }
+            blob.push_u64(k)
+            blob.push_byte(0u8)
+            best_seen[k] = 1u8
+            best_slot[k] = 0u16
+            best_len[k] = 0u32
+            bi += 1u64
+        }
+        assert idx.register_nul_list(0u16, blob.view_of())
+
+        let inserts: u64 = rng.below(60u64)
+        let i: u64 = 0u64
+        while i < inserts {
+            let k: u64 = rng.below(key_count)
+            let slot: u16 = rng.below(6u64).to_u16()
+            let blen: u32 = rng.below(4096u64).to_u32()
+            let p: std.bytes.Bytes = make_numbered_path("models/m_", k)
+            assert idx.register_entry(slot, "minecraft", p.view_of(), (i * 16u64).to_u32(), blen)
+            if best_seen[k] == 0u8 || slot >= best_slot[k] {
+                best_seen[k] = 1u8
+                best_slot[k] = slot
+                best_len[k] = blen
+            }
+            i += 1u64
+        }
+        assert !idx.is_built()
+        let use_intern: bool = rng.below(2u64) == 0u64
+        idx.ensure_built(mut r, use_intern)
+        assert idx.is_built()
+        let expected_total: u32 = 0u32
+        let k: u64 = 0u64
+        while k < key_count {
+            let p: std.bytes.Bytes = make_numbered_path("models/m_", k)
+            let got: Option<AssetEntry> = asset_lookup(idx, r, "minecraft", p.view_of())
+            if best_seen[k] != 0u8 {
+                expected_total += 1u32
+                if got is .Some(e) {
+                    assert e.pack_slot == best_slot[k]
+                    assert e.byte_len == best_len[k]
+                    assert e.loc_hash == location_hash("minecraft", p.view_of())
+                } else {
+                    assert false
+                }
+            } else {
+                assert got.is_none()
+            }
+            k += 1u64
+        }
+        assert idx.len() == expected_total
+        case_i += 1u64
+    }
+    assert case_i == FUZZ_CASES
+}
+
+priv fn shared_worker_resolve(h: SharedAssetIndex, count: u64) -> u64 {
+    let found: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let p: std.bytes.Bytes = make_numbered_path("block/s_", i)
+        if h.resolve("minecraft", p.view_of()) is .Some(e) {
+            if e.byte_len == (i + 1u64).to_u32() {
+                found += 1u64
+            }
+        }
+        i += 1u64
+    }
+    found
+}
+
+test "shared_asset_index_parallel_lazy_build" {
+    let shared: SharedAssetIndex = SharedAssetIndex.new(true)
+    defer shared.release()
+
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let p: std.bytes.Bytes = make_numbered_path("block/s_", i)
+        assert shared.register_entry(0u16, "minecraft", p.view_of(), 0u32, (i + 1u64).to_u32())
+        i += 1u64
+    }
+    assert shared.build_count() == 0u64
+
+    let h1: SharedAssetIndex = shared.share()
+    let h2: SharedAssetIndex = shared.share()
+    let h3: SharedAssetIndex = shared.share()
+    assert shared_worker_resolve(h1, 64u64) == 64u64
+    assert shared_worker_resolve(h2, 64u64) == 64u64
+    assert shared_worker_resolve(h3, 64u64) == 64u64
+    h1.release()
+    h2.release()
+    h3.release()
+
+    assert shared.build_count() == 1u64
+    assert shared.len() == 64u32
+    shared.invalidate()
+    assert shared.len() == 0u32
+}
+
+test "startup_state_toggles_lifecycle_and_report" {
+    let st: StartupState = StartupState.new()
+    assert st.dynamic_resources
+    assert st.intern_locations
+    assert st.compact_quads
+    assert st.cache_cap == DEFAULT_CACHE_CAP
+    assert st.quad_stride() == COMPACT_QUAD_BYTES
+    assert !st.initialized
+
+    assert st.assets.register_entry(0u16, "minecraft", "models/block/oak.json", 0u32, 300u32)
+    st.on_init()
+    assert st.initialized
+    assert !st.assets.is_built()
+
+    // First resolve builds lazily.
+    assert st.resolve_asset("minecraft", "models/block/oak.json").is_some()
+    assert st.resolve_asset("minecraft", "models/block/none.json").is_none()
+    assert st.assets.is_built()
+    assert st.asset_hits == 1u64
+    assert st.asset_misses == 1u64
+
+    // Compact quad mode uses 24-byte stride and tags MODEL_FLAG_COMPACT.
+    let q24: Vec<u8> = make_quads(2u32, COMPACT_QUAD_BYTES, 7u32)
+    let m: BakedModel = st.cache_model(42u32, q24.view_of(), MODEL_FLAG_PINNED)
+    assert !m.is_missing()
+    assert m.quad_stride == COMPACT_QUAD_BYTES
+    assert (m.flags & MODEL_FLAG_COMPACT) != 0u16
+    assert !st.get_model(42u32).is_missing()
+    assert st.get_model(99u32).is_missing()
+
+    let id_oak: Option<u32> = st.intern_location("minecraft", "oak_planks")
+    assert id_oak.is_some()
+    assert st.intern_location("minecraft", "oak_planks") == id_oak
+
+    let rep: StartupReport = st.report()
+    assert rep.cached_models == 1u32
+    assert rep.pinned_models == 1u32
+    assert rep.model_hits == 1u64
+    assert rep.model_misses == 1u64
+    assert rep.quad_bytes_resident == 48u64
+    assert rep.cache_hit_ratio_bps() == 5000u32
+    assert rep.active_quad_stride == COMPACT_QUAD_BYTES
+    assert rep.assets_built
+    assert rep.asset_entries == 1u32
+    assert rep.reload_count == 0u64
+
+    // Reload invalidates models & assets while keeping interner IDs intact.
+    st.on_reload()
+    assert st.reload_count == 1u64
+    assert st.models.is_empty()
+    assert !st.assets.is_built()
+    assert intern_lookup(st.interner, "minecraft", "oak_planks") == id_oak
+
+    // Apply config with dynamic_resources=false, intern_locations=false, compact_quads=false.
+    st.apply_config(StartupConfig {
+        dynamic_resources: false,
+        intern_locations: false,
+        compact_quads: false,
+        cache_cap: 16u32,
+    })
+    assert st.cache_cap == 16u32
+    assert st.quad_stride() == QUAD_STRIDE_BYTES
+    assert st.intern_location("minecraft", "disabled").is_none()
+    assert st.cache_model(1u32, make_quads(1u32, QUAD_STRIDE_BYTES, 1u32).view_of(), 0u16).is_missing()
+    assert st.get_model(1u32).is_missing()
+    assert st.assets.is_built()
+
+    st.on_shutdown()
+    assert !st.initialized
+}
+
+// ---------------------------------------------------------------------------
+// 6. Zero-allocation `@budget` hot-path verification
+// ---------------------------------------------------------------------------
+
+test "zero_alloc_hot_paths" {
+    let r: ResourceInterner = ResourceInterner.new()
+    let r_hit: ResourceInterner = ResourceInterner.new()
+    let long_vec: Vec<u8> = Vec.filled<u8>(1024u64, 'a')
+    let _ = r.intern("minecraft", "stone")
+    let _ = r.intern_bytes("bloodstream", long_vec.view_of())
+    let _ = r_hit.intern("minecraft", "stone")
+    let _ = r_hit.intern_bytes("bloodstream", long_vec.view_of())
+    let acc1: u64 = probe_intern_lookup_zero_alloc(r, mut r_hit, long_vec.view_of())
+    assert acc1 != 0u64
+    assert r_hit.intern_hits == 32u64
+    assert r_hit.intern_misses == 2u64
+
+    let c: DynamicModelCache = DynamicModelCache.new(16u32)
+    let q: Vec<u8> = make_quads(4u32, QUAD_STRIDE_BYTES, 55u32)
+    let stale: BakedModel = c.insert(10u32, q.view_of(), QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    c.invalidate_all()
+    let _ = c.insert(10u32, q.view_of(), QUAD_STRIDE_BYTES, MODEL_FLAG_PINNED)
+    let _ = c.insert(20u32, q.view_of(), QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+
+    let idx: LazyAssetIndex = LazyAssetIndex.new()
+    assert idx.register_entry(0u16, "minecraft", "stone", 0u32, 128u32)
+    idx.ensure_built(mut r, true)
+
+    let acc2: u64 = probe_cache_get_zero_alloc(mut c, stale, idx, r)
+    assert acc2 != 0u64
+    assert c.hit_count == 32u64
+    assert c.miss_count == 16u64
+}

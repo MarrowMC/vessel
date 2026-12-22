@@ -1,0 +1,872 @@
+namespace dynamicfps
+
+// Unit tests, `bcfg` round-trip/migration tests, `@budget(max_heap_allocs: 0)`
+// hot-path checks, and 256-case seeded state-transition fuzz (`0x6D6172726F77u64`).
+
+/// Canonical Marrow fuzz seed (ASCII "marrow").
+priv const FUZZ_SEED: u64 = 0x6D6172726F77u64
+
+@overflow(wrap)
+priv fn splitmix_next(mut state: u64) -> u64 {
+    state += 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = state
+    z = (z ^ (z >> 30u32)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u32)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u32)
+}
+
+priv fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_evaluate_power_state(cfg: DynamicFpsConfig, base: PowerStateInput, iters: u32) -> u64 {
+    let acc: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let inp: PowerStateInput = PowerStateInput {
+            window: WindowFlags {
+                focused: (i & 1u32) != 0u32,
+                hovered: (i & 2u32) != 0u32,
+                iconified: (i & 4u32) != 0u32,
+            },
+            keybind_disabled: base.keybind_disabled,
+            external_disabled: base.external_disabled,
+            force_low_fps: (i & 8u32) != 0u32,
+            is_idle: (i & 16u32) != 0u32,
+            battery: if (i & 32u32) != 0u32 { .Discharging } else { .Charging },
+        }
+        acc += evaluate_power_state(cfg, inp).index()
+        i += 1u32
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_should_render_frame(
+    mut st: DynamicFpsState,
+    start_ns: u64,
+    step_ns: u64,
+    iters: u32,
+) -> u32 {
+    let rendered: u32 = 0u32
+    let t: u64 = start_ns
+    let i: u32 = 0u32
+    while i < iters {
+        if st.should_render_frame(t) {
+            rendered += 1u32
+        }
+        let _sleep: u64 = st.frame_sleep_ns(t)
+        let _fps: u32 = st.target_fps()
+        t += step_ns
+        i += 1u32
+    }
+    rendered
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_tick_and_wake(
+    mut st: DynamicFpsState,
+    cfg: DynamicFpsConfig,
+    start_ns: u64,
+    iters: u32,
+) -> u64 {
+    let acc: u64 = 0u64
+    let t: u64 = start_ns
+    let i: u32 = 0u32
+    while i < iters {
+        let _t1: Option<StateTransition> = st.on_client_tick(cfg, t)
+        if (i & 7u32) == 0u32 {
+            let _t2: Option<StateTransition> = st.on_window_event(cfg, .FocusLost, t)
+        } else if (i & 7u32) == 4u32 {
+            let _t3: Option<StateTransition> = st.on_window_event(cfg, .FocusGained, t)
+        } else if (i & 7u32) == 2u32 {
+            let _t4: Option<StateTransition> = st.on_window_event(cfg, .KeyDown, t)
+        }
+        let mv: f32 = st.smoothed_volume_multiplier(cfg, .Master)
+        if mv >= 0.0f32 {
+            acc += st.power_state.index()
+        }
+        t += 50_000_000u64
+        i += 1u32
+    }
+    acc
+}
+
+test "upstream_default_config_values" {
+    let cfg: DynamicFpsConfig = DynamicFpsConfig.default()
+    assert cfg.enabled
+    assert !cfg.uncap_menu_frame_rate
+    assert cfg.ignore_initial_click == .Disabled
+    assert cfg.idle.abandoned_after_sec == 300u32
+    assert cfg.idle.condition == .Vanilla
+    assert !cfg.battery_tracker.enabled
+    assert cfg.battery_tracker.critical_level == 10u8
+    assert !cfg.battery_tracker.switch_states
+    assert cfg.battery_tracker.notifications
+    assert !cfg.battery_tracker.show_when_debug
+    assert approx_f32(cfg.volume_transition.up_rate(), 1.0f32, 0.0001f32)
+    assert approx_f32(cfg.volume_transition.down_rate(), 0.5f32, 0.0001f32)
+    assert cfg.volume_transition.is_active()
+
+    // Focused (ACTIVE)
+    let foc: StateConfig = cfg.state_config(.Focused)
+    assert foc.frame_rate_target() == NO_FRAME_RATE_LIMIT
+    assert !foc.enable_vsync
+    assert approx_f32(foc.volume_multiplier(.Master), 1.0f32, 0.0001f32)
+    assert foc.graphics_state == .Default
+    assert foc.show_toasts
+    assert !foc.run_garbage_collector
+
+    // Hovered
+    assert cfg.hovered.frame_rate_target() == 60u32
+    assert !cfg.hovered.enable_vsync
+    assert approx_f32(cfg.hovered.volume_multiplier(.Master), 1.0f32, 0.0001f32)
+    assert cfg.hovered.show_toasts
+    assert !cfg.hovered.run_garbage_collector
+
+    // Unfocused
+    assert cfg.unfocused.frame_rate_target() == 1u32
+    assert approx_f32(cfg.unfocused.volume_multiplier(.Master), 0.25f32, 0.0001f32)
+    assert approx_f32(cfg.unfocused.volume_multiplier(.Music), 1.0f32, 0.0001f32)
+    assert !cfg.unfocused.show_toasts
+    assert !cfg.run_gc_on_unfocus()
+
+    // Invisible
+    assert cfg.invisible.frame_rate_target() == 0u32
+    assert approx_f32(cfg.invisible.volume_multiplier(.Master), 0.0f32, 0.0001f32)
+    assert approx_f32(cfg.invisible.volume_multiplier(.Hostile), 0.0f32, 0.0001f32)
+    assert !cfg.invisible.show_toasts
+
+    // OnBattery (upstream UNPLUGGED)
+    assert cfg.on_battery.frame_rate_target() == NO_FRAME_RATE_LIMIT
+    assert cfg.on_battery.enable_vsync
+    assert cfg.on_battery.show_toasts
+
+    // Abandoned
+    assert cfg.abandoned.frame_rate_target() == 10u32
+    assert !cfg.abandoned.show_toasts
+}
+
+test "power_state_indices_names_and_configurability" {
+    let i: u64 = 0u64
+    while i < POWER_STATE_COUNT {
+        let .Some(s) = PowerState.from_index(i) else { assert false; return }
+        assert s.index() == i
+        assert s.name().len() > 0u64
+        i += 1u64
+    }
+    assert PowerState.from_index(POWER_STATE_COUNT) is .None
+    assert PowerState.Focused.configurability() == .Locked
+    assert PowerState.OnBattery.configurability() == .Partial
+    assert PowerState.Hovered.configurability() == .Full
+    assert PowerState.Unfocused.configurability() == .Full
+    assert PowerState.Invisible.configurability() == .Full
+    assert PowerState.Abandoned.configurability() == .Full
+
+    // Focused config cannot be mutated via set_state_config.
+    let cfg: DynamicFpsConfig = DynamicFpsConfig.default()
+    let custom: StateConfig = cfg.invisible
+    cfg.set_state_config(.Focused, custom)
+    assert cfg.state_config(.Focused).frame_rate_target() == NO_FRAME_RATE_LIMIT
+}
+
+test "evaluate_power_state_priority_matches_upstream" {
+    let cfg: DynamicFpsConfig = DynamicFpsConfig.default()
+    cfg.battery_tracker.enabled = true
+    cfg.battery_tracker.switch_states = true
+
+    // Disabled overrides force_low_fps, iconified, idle, and battery.
+    let disabled_inp: PowerStateInput = PowerStateInput {
+        window: WindowFlags { focused: false, hovered: false, iconified: true },
+        keybind_disabled: true,
+        external_disabled: false,
+        force_low_fps: true,
+        is_idle: true,
+        battery: .Discharging,
+    }
+    assert evaluate_power_state(cfg, disabled_inp) == .Focused
+
+    // Config disabled overrides too.
+    let cfg_off: DynamicFpsConfig = cfg.clone()
+    cfg_off.enabled = false
+    let active_unfoc: PowerStateInput = PowerStateInput {
+        window: WindowFlags { focused: false, hovered: false, iconified: true },
+        keybind_disabled: false,
+        external_disabled: false,
+        force_low_fps: true,
+        is_idle: true,
+        battery: .Discharging,
+    }
+    assert evaluate_power_state(cfg_off, active_unfoc) == .Focused
+
+    // External mod disable overrides too.
+    let ext_off: PowerStateInput = active_unfoc
+    ext_off.external_disabled = true
+    assert evaluate_power_state(cfg, ext_off) == .Focused
+
+    // force_low_fps maps to Unfocused regardless of focus/hover/iconified.
+    let forced: PowerStateInput = PowerStateInput {
+        window: WindowFlags { focused: true, hovered: true, iconified: false },
+        keybind_disabled: false,
+        external_disabled: false,
+        force_low_fps: true,
+        is_idle: false,
+        battery: .Charging,
+    }
+    assert evaluate_power_state(cfg, forced) == .Unfocused
+
+    // Focused + idle -> Abandoned (beats OnBattery).
+    let idle_bat: PowerStateInput = PowerStateInput {
+        window: WindowFlags.focused_default(),
+        keybind_disabled: false,
+        external_disabled: false,
+        force_low_fps: false,
+        is_idle: true,
+        battery: .Discharging,
+    }
+    assert evaluate_power_state(cfg, idle_bat) == .Abandoned
+
+    // Focused + not idle + discharging + switch_states -> OnBattery.
+    let on_bat: PowerStateInput = idle_bat
+    on_bat.is_idle = false
+    assert evaluate_power_state(cfg, on_bat) == .OnBattery
+
+    // switch_states = false stays Focused on battery.
+    let cfg_no_sw: DynamicFpsConfig = cfg.clone()
+    cfg_no_sw.battery_tracker.switch_states = false
+    assert evaluate_power_state(cfg_no_sw, on_bat) == .Focused
+
+    // Unfocused + hovered -> Hovered.
+    let hov: PowerStateInput = PowerStateInput {
+        window: WindowFlags { focused: false, hovered: true, iconified: false },
+        keybind_disabled: false,
+        external_disabled: false,
+        force_low_fps: false,
+        is_idle: true,
+        battery: .Discharging,
+    }
+    assert evaluate_power_state(cfg, hov) == .Hovered
+
+    // Unfocused + not hovered + visible -> Unfocused.
+    let unfoc: PowerStateInput = hov
+    unfoc.window.hovered = false
+    assert evaluate_power_state(cfg, unfoc) == .Unfocused
+
+    // Unfocused + not hovered + iconified -> Invisible.
+    let inv: PowerStateInput = unfoc
+    inv.window.iconified = true
+    assert evaluate_power_state(cfg, inv) == .Invisible
+}
+
+test "fps_cap_should_render_frame_and_sleep_intervals" {
+    let cfg: DynamicFpsConfig = DynamicFpsConfig.default()
+    let st: DynamicFpsState = DynamicFpsState.new(10_000u64)
+
+    // Focused: unlimited FPS, always renders, 0 sleep.
+    assert target_fps(st) == NO_FRAME_RATE_LIMIT
+    assert frame_interval_ns(NO_FRAME_RATE_LIMIT) == 0u64
+    assert st.should_render_frame(10_000u64)
+    assert st.frame_sleep_ns(10_000u64) == 0u64
+
+    // Lose focus -> Unfocused (1 FPS): renders ONE immediate transition frame.
+    let tr1: Option<StateTransition> = st.on_window_event(cfg, .FocusLost, 20_000u64)
+    assert tr1 is .Some(_)
+    assert st.power_state == .Unfocused
+    assert st.target_fps() == 1u32
+    assert st.frame_sleep_ns(20_000u64) == 0u64
+    assert st.should_render_frame(20_000u64)
+
+    // Immediately after transition frame: skipped, sleep capped at 1/15 s poll interval.
+    assert !st.should_render_frame(20_000u64 + 500_000_000u64)
+    assert !st.rendered_current_frame
+    assert st.next_frame_wait_ns(20_000u64 + 500_000_000u64) == 500_000_000u64
+    assert st.frame_sleep_ns(20_000u64 + 500_000_000u64) == POLL_SLEEP_INTERVAL_NS
+
+    // 1 ns short of 1 second: still skipped.
+    assert !st.should_render_frame(20_000u64 + NS_PER_SEC - 1u64)
+    assert st.frame_sleep_ns(20_000u64 + NS_PER_SEC - 1u64) == 1u64
+
+    // Exactly 1 second: renders.
+    assert st.should_render_frame(20_000u64 + NS_PER_SEC)
+    assert st.rendered_current_frame
+
+    // Backwards clock jump does not underflow or render early.
+    assert !st.should_render_frame(5u64)
+
+    // Iconify -> Invisible (0 FPS): never renders, even on first frame after transition.
+    let _tr2: Option<StateTransition> = st.on_window_event(cfg, .Iconified, 2_000_000_000u64)
+    assert st.power_state == .Invisible
+    assert st.target_fps() == 0u32
+    assert frame_interval_ns(0u32) == std.u64.MAX
+    assert !st.should_render_frame(2_000_000_000u64)
+    assert !st.should_render_frame(99_000_000_000u64)
+    assert st.next_frame_wait_ns(2_000_000_000u64) == std.u64.MAX
+    assert st.frame_sleep_ns(2_000_000_000u64) == POLL_SLEEP_INTERVAL_NS
+
+    // Hover while unfocused -> 60 FPS (>= 15): always renders (delegated to display limiter).
+    let _tr3: Option<StateTransition> = st.on_window_event(cfg, .Restored, 3_000_000_000u64)
+    let _tr4: Option<StateTransition> = st.on_window_event(cfg, .MouseEnter, 3_000_000_000u64)
+    assert st.power_state == .Hovered
+    assert st.should_render_frame(3_000_000_000u64)
+    assert st.should_render_frame(3_000_001_000u64)
+    assert frame_interval_ns(60u32) == 16_666_666u64
+}
+
+test "effective_display_fps_and_menu_uncap" {
+    let cfg: DynamicFpsConfig = DynamicFpsConfig.default()
+    let st: DynamicFpsState = DynamicFpsState.new(0u64)
+
+    let q_menu: DisplayFpsQuery = DisplayFpsQuery {
+        user_fps_limit: NO_FRAME_RATE_LIMIT,
+        user_vsync: false,
+        in_level: false,
+        vanilla_idle: false,
+    }
+    assert st.effective_display_fps(cfg, q_menu) == TITLE_FRAME_RATE_LIMIT
+
+    cfg.uncap_menu_frame_rate = true
+    assert st.effective_display_fps(cfg, q_menu) == UNCAP_MENU_FRAME_RATE_CAP
+
+    let q_vsync: DisplayFpsQuery = q_menu
+    q_vsync.user_vsync = true
+    assert st.effective_display_fps(cfg, q_vsync) == NO_FRAME_RATE_LIMIT
+
+    let q_low: DisplayFpsQuery = q_menu
+    q_low.user_fps_limit = 144u32
+    assert st.effective_display_fps(cfg, q_low) == 144u32
+
+    // Vanilla idle caps focused display FPS to 60 only when IdleCondition.Vanilla.
+    let q_idle: DisplayFpsQuery = DisplayFpsQuery {
+        user_fps_limit: 144u32,
+        user_vsync: false,
+        in_level: true,
+        vanilla_idle: true,
+    }
+    assert st.effective_display_fps(cfg, q_idle) == TITLE_FRAME_RATE_LIMIT
+    cfg.idle.condition = .Off
+    assert st.effective_display_fps(cfg, q_idle) == 144u32
+
+    // Unfocused (1 FPS) clamps display limiter up to MIN_FRAME_RATE_LIMIT (15).
+    let _tr: Option<StateTransition> = st.on_window_event(cfg, .FocusLost, 100u64)
+    assert st.effective_display_fps(cfg, q_menu) == MIN_FRAME_RATE_LIMIT
+
+    // Invisible (0 FPS) also clamps display limiter up to 15.
+    let _tr2: Option<StateTransition> = st.on_window_event(cfg, .Iconified, 200u64)
+    assert st.effective_display_fps(cfg, q_menu) == MIN_FRAME_RATE_LIMIT
+
+    // Hovered (60 FPS) returns 60.
+    let _tr3: Option<StateTransition> = st.on_window_event(cfg, .MouseEnter, 300u64)
+    assert st.effective_display_fps(cfg, q_menu) == 60u32
+}
+
+test "idle_timeout_and_instant_wake_on_mouse_key_focus" {
+    let cfg: DynamicFpsConfig = DynamicFpsConfig.default()
+    cfg.idle.abandoned_after_sec = 5u32
+    let t0: u64 = 1_000_000_000u64
+    let st: DynamicFpsState = DynamicFpsState.new(t0)
+
+    // 4.999... s -> still Focused.
+    assert st.on_client_tick(cfg, t0 + 5u64 * NS_PER_SEC - 1u64) is .None
+    assert st.power_state == .Focused
+    assert idle_time_sec(st, t0 + 5u64 * NS_PER_SEC - 1u64) == 4u64
+
+    // Exactly 5 s -> Abandoned (10 FPS).
+    let .Some(tr_idle) = st.on_client_tick(cfg, t0 + 5u64 * NS_PER_SEC) else { assert false; return }
+    assert tr_idle.previous == .Focused
+    assert tr_idle.current == .Abandoned
+    assert st.target_fps() == 10u32
+
+    // Instant wake on KeyDown.
+    let .Some(tr_key) = st.on_window_event(cfg, .KeyDown, t0 + 6u64 * NS_PER_SEC) else { assert false; return }
+    assert tr_key.current == .Focused
+    assert st.should_render_frame(t0 + 6u64 * NS_PER_SEC)
+
+    // Go idle again, wake on MouseMove.
+    assert st.on_client_tick(cfg, t0 + 11u64 * NS_PER_SEC) is .Some(_)
+    assert st.power_state == .Abandoned
+    assert st.on_window_event(cfg, .MouseMove, t0 + 12u64 * NS_PER_SEC) is .Some(_)
+    assert st.power_state == .Focused
+
+    // Go idle again, wake on MouseButtonDown.
+    assert st.on_client_tick(cfg, t0 + 17u64 * NS_PER_SEC) is .Some(_)
+    assert st.on_window_event(cfg, .MouseButtonDown, t0 + 18u64 * NS_PER_SEC) is .Some(_)
+    assert st.power_state == .Focused
+
+    // Go idle again, wake on MouseWheel.
+    assert st.on_client_tick(cfg, t0 + 23u64 * NS_PER_SEC) is .Some(_)
+    assert st.on_window_event(cfg, .MouseWheel, t0 + 24u64 * NS_PER_SEC) is .Some(_)
+    assert st.power_state == .Focused
+
+    // Go idle again, wake on FocusGained.
+    assert st.on_client_tick(cfg, t0 + 29u64 * NS_PER_SEC) is .Some(_)
+    assert st.on_window_event(cfg, .FocusGained, t0 + 30u64 * NS_PER_SEC) is .Some(_)
+    assert st.power_state == .Focused
+
+    // IdleCondition.OnBattery skips idle while charging.
+    cfg.idle.condition = .OnBattery
+    let _b1: BatteryStatusUpdate = st.on_battery_status_changed(cfg, .Charging, t0 + 30u64 * NS_PER_SEC)
+    assert st.on_client_tick(cfg, t0 + 40u64 * NS_PER_SEC) is .None
+    assert st.power_state == .Focused
+    let b2: BatteryStatusUpdate = st.on_battery_status_changed(cfg, .Discharging, t0 + 41u64 * NS_PER_SEC)
+    assert b2.alert == .Draining
+    assert st.power_state == .Abandoned
+
+    // abandoned_after_sec = 0 disables idle detection.
+    cfg.idle.abandoned_after_sec = 0u32
+    assert st.on_config_changed(cfg, t0 + 42u64 * NS_PER_SEC) is .Some(_)
+    assert st.power_state == .Focused
+}
+
+test "all_ten_volume_channels_and_smooth_transitions" {
+    let expected_names: [str; 10] = [
+        "master", "music", "weather", "hostile", "neutral",
+        "players", "blocks", "ambient", "records", "voice",
+    ]
+    let vols: VolumeMultipliers = VolumeMultipliers.unity()
+    let i: u64 = 0u64
+    while i < SOUND_CHANNEL_COUNT {
+        let .Some(ch) = SoundChannel.from_index(i) else { assert false; return }
+        assert ch.index() == i
+        assert ch.name() == expected_names[i]
+        vols.set(ch, 0.1f32 * (i + 1u64).to_f32())
+        i += 1u64
+    }
+    assert SoundChannel.from_index(SOUND_CHANNEL_COUNT) is .None
+
+    // Master > 0 preserves individual raw values.
+    assert approx_f32(vols.effective(.Master), 0.1f32, 0.0001f32)
+    assert approx_f32(vols.effective(.Voice), 1.0f32, 0.0001f32)
+    assert approx_f32(vols.effective(.Records), 0.9f32, 0.0001f32)
+
+    // Master == 0 mutes effective multiplier on every channel while preserving raw.
+    vols.set(.Master, 0.0f32)
+    assert approx_f32(vols.effective(.Music), 0.0f32, 0.0001f32)
+    assert approx_f32(vols.effective(.Voice), 0.0f32, 0.0001f32)
+    assert approx_f32(vols.raw(.Voice), 1.0f32, 0.0001f32)
+
+    // Out-of-range clamping.
+    vols.set(.Blocks, -5.0f32)
+    assert vols.raw(.Blocks) == 0.0f32
+    vols.set(.Blocks, 9.0f32)
+    assert vols.raw(.Blocks) == 1.0f32
+
+    // Smooth volume transition: down_rate = 0.5/s -> 0.025/tick (20 Hz).
+    let cfg: DynamicFpsConfig = DynamicFpsConfig.default()
+    let st: DynamicFpsState = DynamicFpsState.new(0u64)
+    let _tr: Option<StateTransition> = st.on_window_event(cfg, .FocusLost, 100u64)
+    assert st.smoothed_volume_multiplier(cfg, .Master) == 1.0f32
+    let _t1: Option<StateTransition> = st.on_client_tick(cfg, 50_000_100u64)
+    assert approx_f32(st.smoothed_volume_multiplier(cfg, .Master), 0.975f32, 0.0001f32)
+    assert !st.should_cancel_sound(cfg, .Master)
+
+    // After 30 ticks total (0.75 / 0.025), reaches 0.25 and stops updating.
+    let k: u32 = 1u32
+    while k < 35u32 {
+        let _tk: Option<StateTransition> = st.on_client_tick(cfg, (k.to_u64() + 1u64) * 50_000_000u64)
+        k += 1u32
+    }
+    assert approx_f32(st.smoothed_volume_multiplier(cfg, .Master), 0.25f32, 0.0001f32)
+    assert !st.smooth_volume.needs_updating
+
+    // Immediate transition snaps straight to 0.0 on Invisible.
+    cfg.volume_transition = VolumeTransitionConfig.immediate()
+    assert !cfg.volume_transition.is_active()
+    let _tr2: Option<StateTransition> = st.on_window_event(cfg, .Iconified, 2_000_000_000u64)
+    assert st.smoothed_volume_multiplier(cfg, .Master) == 0.0f32
+    assert st.should_cancel_sound(cfg, .Music)
+}
+
+test "transition_side_effects_gc_graphics_vsync_and_click_ignore" {
+    let cfg: DynamicFpsConfig = DynamicFpsConfig.default()
+    cfg.set_run_gc_on_unfocus(true)
+    cfg.unfocused.graphics_state = .Reduced
+    cfg.unfocused.enable_vsync = true
+    cfg.invisible.graphics_state = .Minimal
+    cfg.ignore_initial_click = .InWorld
+
+    let st: DynamicFpsState = DynamicFpsState.new(0u64)
+    let before_cfg: StateConfig = st.active_config
+    let .Some(tr1) = st.on_window_event(cfg, .FocusLost, 1_000u64) else { assert false; return }
+    assert tr1.run_gc
+    assert tr1.graphics_changed
+    assert tr1.save_user_graphics
+    assert tr1.graphics_state == .Reduced
+    assert tr1.effective_vsync_changed(before_cfg, false)
+    assert !tr1.effective_vsync_changed(before_cfg, true)
+    assert st.should_restore_graphics_for_save()
+
+    // Reduced -> Minimal: graphics_changed is true, save_user_graphics is false.
+    let .Some(tr2) = st.on_window_event(cfg, .Iconified, 2_000u64) else { assert false; return }
+    assert !tr2.run_gc
+    assert tr2.graphics_changed
+    assert !tr2.save_user_graphics
+    assert tr2.graphics_state == .Minimal
+
+    // Refocus ignores initial click in world once, not in menus.
+    let _tr3: Option<StateTransition> = st.on_window_event(cfg, .FocusGained, 3_000u64)
+    assert !st.should_restore_graphics_for_save()
+    assert st.consume_initial_click(.InWorld, true)
+    assert !st.consume_initial_click(.InWorld, true)
+
+    let _tr4: Option<StateTransition> = st.on_window_event(cfg, .FocusGained, 4_000u64)
+    assert !st.consume_initial_click(.InWorld, false)
+    let _tr5: Option<StateTransition> = st.on_window_event(cfg, .FocusGained, 5_000u64)
+    assert st.consume_initial_click(.Constant, false)
+
+    // Battery critical alert crosses threshold once.
+    assert evaluate_battery_charge_alert(cfg, 11u8, 10u8) == .Critical
+    assert evaluate_battery_charge_alert(cfg, 10u8, 9u8) == .Silent
+    assert evaluate_battery_charge_alert(cfg, 15u8, 12u8) == .Silent
+    cfg.battery_tracker.notifications = false
+    assert evaluate_battery_charge_alert(cfg, 11u8, 10u8) == .Silent
+}
+
+test "bcfg_encode_decode_roundtrip_and_legacy_aliases" {
+    let cfg: DynamicFpsConfig = DynamicFpsConfig.default()
+    cfg.enabled = false
+    cfg.uncap_menu_frame_rate = true
+    cfg.ignore_initial_click = .Constant
+    cfg.idle.abandoned_after_sec = 420u32
+    cfg.idle.condition = .OnBattery
+    cfg.battery_tracker.enabled = true
+    cfg.battery_tracker.critical_level = 15u8
+    cfg.battery_tracker.switch_states = true
+    cfg.battery_tracker.notifications = false
+    cfg.battery_tracker.show_when_debug = true
+    cfg.volume_transition.set_up(2.5f32)
+    cfg.volume_transition.set_down(12.0f32) // normalizes to immediate (-1.0)
+    assert cfg.volume_transition.down_raw == VOLUME_TRANSITION_IMMEDIATE_RAW
+
+    cfg.hovered.set_frame_rate_target(30u32)
+    cfg.hovered.graphics_state = .Reduced
+    cfg.unfocused.set_frame_rate_target(2u32)
+    cfg.unfocused.run_garbage_collector = true
+    cfg.unfocused.volumes.set(.Music, 0.0f32)
+    cfg.unfocused.volumes.set(.Weather, 0.5f32)
+    cfg.unfocused.volumes.set(.Voice, 0.75f32)
+    cfg.invisible.set_frame_rate_target(0u32)
+    cfg.invisible.graphics_state = .Minimal
+    cfg.on_battery.set_frame_rate_target(60u32)
+    cfg.on_battery.enable_vsync = false
+    cfg.abandoned.set_frame_rate_target(NO_FRAME_RATE_LIMIT)
+    cfg.abandoned.show_toasts = true
+
+    let encoded: str = encode_config(cfg)
+    let decoded: DynamicFpsConfig = try {
+        decode_config_strict(encoded)?
+    } catch {
+        bcfg.BcfgError { .. } => {
+            assert false
+            return
+        },
+    }
+    assert DynamicFpsConfig.eq(cfg, decoded)
+    // Idempotent canonical encoding.
+    assert encode_config(decoded) == encoded
+
+    // Legacy & upstream aliases (unplugged, idle_time, volume_multiplier, run_gc_on_unfocus).
+    let legacy_src: str = """
+        idle_time = 180
+        run_gc_on_unfocus = true
+        [states.unfocused]
+        volume_multiplier = 0.125
+        [states.unplugged]
+        frame_rate_target = 45
+        enable_vsync = false
+        [volume_transition_speed]
+        up = 2.0
+    """
+    let leg: DynamicFpsConfig = decode_config(legacy_src)
+    assert leg.idle.abandoned_after_sec == 180u32
+    assert leg.run_gc_on_unfocus()
+    assert approx_f32(leg.unfocused.volume_multiplier(.Master), 0.125f32, 0.0001f32)
+    assert leg.on_battery.frame_rate_target() == 45u32
+    assert !leg.on_battery.enable_vsync
+    assert approx_f32(leg.volume_transition.up_rate(), 2.0f32, 0.0001f32)
+
+    // Legacy idle_time = 0 preserves default (matches upstream Serialization.upgradeIdleConfig).
+    let leg_zero: DynamicFpsConfig = decode_config("idle_time = 0\n")
+    assert leg_zero.idle.abandoned_after_sec == DEFAULT_ABANDONED_AFTER_SEC
+
+    // Malformed & out-of-range values never panic and clamp/fall back cleanly.
+    let bad: DynamicFpsConfig = decode_config("""
+        not a valid line
+        [battery_tracker]
+        critical_level = 999
+        [states.hovered]
+        frame_rate_target = 9999
+        graphics_state = bogus
+        [states.hovered.volume]
+        master = NaN
+        music = -3.5
+        voice = 42.0
+        [volume_transition]
+        up = inf
+    """)
+    assert bad.battery_tracker.critical_level == 100u8
+    assert bad.hovered.frame_rate_target() == NO_FRAME_RATE_LIMIT
+    assert bad.hovered.graphics_state == .Default
+    assert bad.hovered.raw_volume_multiplier(.Master) == 1.0f32
+    assert bad.hovered.raw_volume_multiplier(.Music) == 0.0f32
+    assert bad.hovered.raw_volume_multiplier(.Voice) == 1.0f32
+    assert approx_f32(bad.volume_transition.up_rate(), DEFAULT_VOLUME_TRANSITION_UP, 0.0001f32)
+}
+
+test "budget_zero_alloc_hot_paths" {
+    let cfg: DynamicFpsConfig = DynamicFpsConfig.default()
+    cfg.battery_tracker.enabled = true
+    cfg.battery_tracker.switch_states = true
+    let base: PowerStateInput = PowerStateInput {
+        window: WindowFlags.focused_default(),
+        keybind_disabled: false,
+        external_disabled: false,
+        force_low_fps: false,
+        is_idle: false,
+        battery: .Unknown,
+    }
+    let _eval_acc: u64 = budget_evaluate_power_state(cfg, base, 512u32)
+
+    let st: DynamicFpsState = DynamicFpsState.new(1_000_000u64)
+    let _tr: Option<StateTransition> = st.on_window_event(cfg, .FocusLost, 1_000_000u64)
+    let rendered: u32 = budget_should_render_frame(mut st, 1_000_000u64, 50_000_000u64, 200u32)
+    assert rendered >= 10u32 && rendered <= 12u32
+
+    let _tick_acc: u64 = budget_tick_and_wake(mut st, cfg, 20_000_000_000u64, 256u32)
+}
+
+priv fn fuzz_window_event(tag: u64) -> WindowEvent {
+    match tag % 11u64 {
+        0u64 => .FocusGained,
+        1u64 => .FocusLost,
+        2u64 => .MouseEnter,
+        3u64 => .MouseLeave,
+        4u64 => .Iconified,
+        5u64 => .Restored,
+        6u64 => .MouseMove,
+        7u64 => .MouseButtonDown,
+        8u64 => .MouseWheel,
+        9u64 => .KeyDown,
+        _ => .GamepadOrJoystick,
+    }
+}
+
+priv fn fuzz_battery(tag: u64) -> BatteryStatus {
+    match tag % 4u64 {
+        0u64 => .Unknown,
+        1u64 => .Discharging,
+        2u64 => .Charging,
+        _ => .Full,
+    }
+}
+
+test "toggles_config_reload_strict_bcfg_and_helpers" {
+    let cfg: DynamicFpsConfig = DynamicFpsConfig.default()
+    cfg.volume_transition = VolumeTransitionConfig.immediate()
+    let st: DynamicFpsState = DynamicFpsState.new(100u64)
+
+    // Overlay optimization follows DynamicFPSMod.shouldShowLevels.
+    assert st.should_show_levels(cfg, false)
+    assert !st.should_show_levels(cfg, true)
+
+    // Toggle disabled forces Focused and lets level show through overlay.
+    let _f1: Option<StateTransition> = st.on_window_event(cfg, .FocusLost, 200u64)
+    assert st.power_state == .Unfocused
+    let .Some(td) = st.toggle_disabled(cfg, 300u64) else { assert false; return }
+    assert td.current == .Focused
+    assert st.is_disabled(cfg)
+    assert st.should_show_levels(cfg, true)
+
+    // Re-enabling returns to Unfocused.
+    assert st.toggle_disabled(cfg, 400u64) is .Some(_)
+    assert st.power_state == .Unfocused
+
+    // Toggle force_low_fps while focused switches to Unfocused and back.
+    assert st.on_window_event(cfg, .FocusGained, 500u64) is .Some(_)
+    assert st.toggle_force_low_fps(cfg, 600u64) is .Some(_)
+    assert st.power_state == .Unfocused
+    assert st.toggle_force_low_fps(cfg, 700u64) is .Some(_)
+    assert st.power_state == .Focused
+
+    // External mod disable overrides unfocused state.
+    assert st.on_window_event(cfg, .FocusLost, 800u64) is .Some(_)
+    assert st.set_external_disabled(cfg, true, 900u64) is .Some(_)
+    assert st.power_state == .Focused
+    assert st.set_external_disabled(cfg, false, 1_000u64) is .Some(_)
+    assert st.power_state == .Unfocused
+
+    // Live on_config_changed refreshes cached FPS and volume and resets transition frame.
+    assert st.should_render_frame(1_000u64)
+    assert st.has_rendered_last_frame
+    cfg.unfocused.set_frame_rate_target(5u32)
+    cfg.unfocused.volumes.set(.Master, 0.5f32)
+    assert st.on_config_changed(cfg, 1_100u64) is .None
+    assert st.target_fps() == 5u32
+    assert approx_f32(st.volume_multiplier(.Master), 0.5f32, 0.0001f32)
+    assert approx_f32(st.smoothed_volume_multiplier(cfg, .Master), 0.5f32, 0.0001f32)
+    assert !st.has_rendered_last_frame
+
+    // Effective vsync and battery helpers.
+    assert !st.effective_vsync(true)
+    assert st.on_window_event(cfg, .FocusGained, 1_200u64) is .Some(_)
+    assert st.effective_vsync(true)
+    assert !st.effective_vsync(false)
+    assert is_battery_charging(.Charging)
+    assert is_battery_charging(.Full)
+    assert !is_battery_charging(.Discharging)
+    assert !is_battery_charging(.Unknown)
+    assert cfg.abandoned_after_sec() == DEFAULT_ABANDONED_AFTER_SEC
+    assert st.graphics_state() == .Default
+    assert st.should_show_toasts()
+
+    // Strict bcfg rejects broken syntax.
+    let strict_failed: bool = try {
+        let _ok: DynamicFpsConfig = decode_config_strict("[unclosed
+")?
+        false
+    } catch {
+        bcfg.BcfgError { .. } => true,
+    }
+    assert strict_failed
+
+    // Additional idle key aliases and upstream volume_multipliers section.
+    assert decode_config("[idle]
+timeout = 77
+").idle.abandoned_after_sec == 77u32
+    assert decode_config("[idle]
+idle_time_sec = 88
+").idle.abandoned_after_sec == 88u32
+    assert decode_config("idle_time_sec = 99
+").idle.abandoned_after_sec == 99u32
+    let vm_cfg: DynamicFpsConfig = decode_config("[states.unplugged.volume_multipliers]
+ambient = 0.25
+")
+    assert approx_f32(vm_cfg.on_battery.volume_multiplier(.Ambient), 0.25f32, 0.0001f32)
+    assert IdleCondition.parse("none") == .Some(.Off)
+    assert IdleCondition.parse("OFF") == .Some(.Off)
+    assert IdleCondition.parse("vanilla") == .Some(.Vanilla)
+    assert IdleCondition.parse("on_battery") == .Some(.OnBattery)
+    assert IdleCondition.parse("wat") is .None
+}
+
+test "seeded_256_case_state_transition_fuzz" {
+    let rng: u64 = FUZZ_SEED
+    let total_steps: u32 = 0u32
+    let transitions: u32 = 0u32
+    let wakes: u32 = 0u32
+    let seen_states_mask: u32 = 0u32
+    let case_idx: u32 = 0u32
+    while case_idx < 256u32 {
+        let cfg: DynamicFpsConfig = DynamicFpsConfig.default()
+        let r0: u64 = splitmix_next(mut rng)
+        cfg.enabled = (r0 & 1u64) != 0u64 || (case_idx & 3u32) != 0u32
+        cfg.battery_tracker.enabled = (r0 & 2u64) != 0u64
+        cfg.battery_tracker.switch_states = (r0 & 4u64) != 0u64
+        cfg.idle.abandoned_after_sec = ((r0 >> 8u32) % 10u64).to_u32()
+        cfg.idle.condition = match (r0 >> 16u32) % 3u64 {
+            0u64 => .Off,
+            1u64 => .Vanilla,
+            _ => .OnBattery,
+        }
+        if (r0 & (1u64 << 20u32)) != 0u64 {
+            cfg.volume_transition = VolumeTransitionConfig.immediate()
+        }
+        cfg.unfocused.run_garbage_collector = (r0 & (1u64 << 21u32)) != 0u64
+
+        let now_ns: u64 = 100u64 * NS_PER_SEC
+        let st: DynamicFpsState = DynamicFpsState.new(now_ns)
+
+        let step: u32 = 0u32
+        while step < 32u32 {
+            let r: u64 = splitmix_next(mut rng)
+            let dt_mode: u64 = r & 7u64
+            if dt_mode == 0u64 && now_ns > 1_000_000u64 {
+                // Rare small backwards clock skew.
+                now_ns -= (r >> 3u32) % 1_000_000u64
+            } else {
+                now_ns += ((r >> 3u32) % 4_000_000_000u64)
+            }
+
+            let op: u64 = (r >> 36u32) % 7u64
+            let tr: Option<StateTransition> = match op {
+                0u64 => st.on_window_event(cfg, fuzz_window_event(r >> 40u32), now_ns),
+                1u64 => st.on_client_tick(cfg, now_ns),
+                2u64 => st.toggle_disabled(cfg, now_ns),
+                3u64 => st.toggle_force_low_fps(cfg, now_ns),
+                4u64 => st.on_battery_status_changed(cfg, fuzz_battery(r >> 40u32), now_ns).transition,
+                5u64 => st.set_external_disabled(cfg, ((r >> 40u32) & 1u64) != 0u64, now_ns),
+                _ => st.on_activity(cfg, now_ns),
+            }
+
+            total_steps += 1u32
+            seen_states_mask = seen_states_mask | (1u32 << st.power_state.index().to_u32())
+
+            // Transition integrity.
+            if tr is .Some(t) {
+                transitions += 1u32
+                assert t.previous != t.current
+                assert t.current == st.power_state
+                assert !st.has_rendered_last_frame
+            }
+
+            // State matches pure evaluator on every synchronized step (except op 1 if no idle edge
+            // occurred, since on_client_tick matches IdleHandler edge semantics; still sync here
+            // only via invariant checks on op != 1).
+            if op != 1u64 {
+                let expected: PowerState = evaluate_power_state(cfg, st.snapshot_input(cfg, now_ns))
+                assert st.power_state == expected
+            }
+
+            // Disabled always resolves to Focused after update.
+            let fps: u32 = st.target_fps()
+            assert fps == cfg.state_config(st.power_state).frame_rate_target()
+            assert fps <= NO_FRAME_RATE_LIMIT
+
+            let sleep_ns: u64 = st.frame_sleep_ns(now_ns)
+            if fps >= NO_FRAME_RATE_LIMIT {
+                assert sleep_ns == 0u64
+            } else if fps < MIN_FRAME_RATE_LIMIT {
+                assert sleep_ns <= POLL_SLEEP_INTERVAL_NS
+            }
+
+            let rendered: bool = st.should_render_frame(now_ns)
+            if fps == 0u32 {
+                assert !rendered
+            } else if fps >= MIN_FRAME_RATE_LIMIT {
+                assert rendered
+            }
+
+            // All 10 channels remain finite and within [0.0, 1.0].
+            let master_zero: bool = st.volume_multiplier(.Master) == 0.0f32
+            let ch_i: u64 = 0u64
+            while ch_i < SOUND_CHANNEL_COUNT {
+                if SoundChannel.from_index(ch_i) is .Some(ch) {
+                    let vm: f32 = st.volume_multiplier(ch)
+                    let sm: f32 = st.smoothed_volume_multiplier(cfg, ch)
+                    assert std.f32.is_finite(vm) && vm >= 0.0f32 && vm <= 1.0f32
+                    assert std.f32.is_finite(sm) && sm >= 0.0f32 && sm <= 1.0f32
+                    if master_zero {
+                        assert vm == 0.0f32
+                    }
+                }
+                ch_i += 1u64
+            }
+
+            // Instant wake from Abandoned on KeyDown.
+            if st.power_state == .Abandoned {
+                now_ns += 1_000_000u64
+                let _wake: Option<StateTransition> = st.on_window_event(cfg, .KeyDown, now_ns)
+                assert st.power_state != .Abandoned
+                wakes += 1u32
+                seen_states_mask = seen_states_mask | (1u32 << st.power_state.index().to_u32())
+            }
+
+            step += 1u32
+        }
+        case_idx += 1u32
+    }
+    assert total_steps == 256u32 * 32u32
+    assert transitions > 0u32
+    assert wakes > 0u32
+    assert seen_states_mask == 0x3Fu32
+}

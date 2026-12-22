@@ -1,0 +1,824 @@
+namespace ferrite
+
+// Comprehensive unit, 256-case seeded equivalence (`0x6D6172726F77u64`),
+// `SimHost` lifecycle, and `@budget(max_heap_allocs: 0)` tests for `mods/ferrite`.
+
+priv const EQUIV_SEED: u64 = 0x6D61_7272_6F77u64
+priv const EQUIV_CASES: u64 = 256u64
+
+priv struct NaiveDenseTable {
+    priv counts: Vec<u32>
+    priv prop_offsets: Vec<u32>
+    priv row_stride: u32
+    priv state_count: u32
+    priv cells: Vec<u32>
+}
+
+priv fn build_naive_dense_table(counts: [u32]) -> NaiveDenseTable {
+    let p_count: u64 = counts.len()
+    let counts_v: Vec<u32> = Vec.with_capacity<u32>(p_count)
+    let prop_offsets: Vec<u32> = Vec.with_capacity<u32>(p_count)
+    let strides: Vec<u32> = Vec.with_capacity<u32>(p_count)
+    let state_count: u32 = 1u32
+    let row_stride: u32 = 0u32
+    let i: u64 = 0u64
+    while i < p_count {
+        let c: u32 = counts[i]
+        counts_v.push(c)
+        prop_offsets.push(row_stride)
+        strides.push(state_count)
+        row_stride += c
+        state_count = state_count * c
+        i += 1u64
+    }
+    let total: u64 = state_count.to_u64() * row_stride.to_u64()
+    let cells: Vec<u32> = Vec.filled<u32>(total, INVALID_STATE_ID)
+    let sid: u32 = 0u32
+    while sid < state_count {
+        let base_row: u64 = sid.to_u64() * row_stride.to_u64()
+        let p: u64 = 0u64
+        while p < p_count {
+            let c: u32 = counts_v[p]
+            let s: u32 = strides[p]
+            let cur_v: u32 = (sid / s) % c
+            let po: u64 = prop_offsets[p].to_u64()
+            let v: u32 = 0u32
+            while v < c {
+                let target: u32 = sid - cur_v * s + v * s
+                cells[base_row + po + v.to_u64()] = target
+                v += 1u32
+            }
+            p += 1u64
+        }
+        sid += 1u32
+    }
+    NaiveDenseTable {
+        counts: move counts_v
+        prop_offsets: move prop_offsets
+        row_stride: row_stride
+        state_count: state_count
+        cells: move cells
+    }
+}
+
+priv fn naive_lookup(nt: NaiveDenseTable, state_id: u32, prop_idx: u32, val_idx: u32) -> u32 {
+    let idx: u64 = state_id.to_u64() * nt.row_stride.to_u64()
+        + nt.prop_offsets[prop_idx.to_u64()].to_u64()
+        + val_idx.to_u64()
+    nt.cells[idx]
+}
+
+priv fn verify_mode_against_naive(
+    counts: [u32],
+    naive: NaiveDenseTable,
+    mode: KeyMode,
+    full_sweep: bool,
+) fails { FastMapError } {
+    let tbl: NeighborTable = NeighborTable.from_counts(counts, mode)?
+    assert tbl.map.state_count == naive.state_count
+    assert FastMap.num_properties(tbl.map) == counts.len().to_u32()
+    match mode {
+        KeyMode.Compact => assert tbl.map.matrix_len == naive.state_count,
+        KeyMode.Linear => assert tbl.map.matrix_len == naive.state_count,
+        KeyMode.Binary => assert tbl.map.matrix_len >= naive.state_count,
+    }
+    let p_count: u64 = counts.len()
+    let vals: Vec<u32> = Vec.filled<u32>(p_count, 0u32)
+    let sid: u32 = 0u32
+    while sid < naive.state_count {
+        // Round-trip encode / decode.
+        let p: u64 = 0u64
+        while p < p_count {
+            let v_opt: Option<u32> = NeighborTable.get_value(tbl, sid, p.to_u32())
+            assert v_opt is .Some(_)
+            let v: u32 = match v_opt {
+                .Some(x) => x,
+                .None => 0u32,
+            }
+            assert v < counts[p]
+            vals[p] = v
+            p += 1u64
+        }
+        assert NeighborTable.encode(tbl, vals.view_of()) == .Some(sid)
+        let mi_opt: Option<u32> = FastMap.state_id_to_map_index(tbl.map, sid)
+        assert mi_opt is .Some(_)
+        let mi: u32 = match mi_opt {
+            .Some(x) => x,
+            .None => 0u32,
+        }
+        assert FastMap.encode_map_index(tbl.map, vals.view_of()) == .Some(mi)
+        assert FastMap.map_index_to_state_id(tbl.map, mi) == .Some(sid)
+
+        if full_sweep {
+            let pi: u64 = 0u64
+            while pi < p_count {
+                let c: u32 = counts[pi]
+                let cur_v: u32 = vals[pi]
+                let vi: u32 = 0u32
+                while vi < c {
+                    let expected: u32 = naive_lookup(naive, sid, pi.to_u32(), vi)
+                    assert NeighborTable.with_property(tbl, sid, pi.to_u32(), vi) == .Some(expected)
+                    assert NeighborTable.with_property_id(tbl, sid, pi.to_u32(), vi) == expected
+                    let by_hash: Option<u32> =
+                        FastMap.with_property_by_hash(tbl.map, sid, tbl.map.prop_hashes[pi], vi)
+                    assert by_hash == .Some(expected)
+                    if vi == cur_v {
+                        assert NeighborTable.get_neighbor(tbl, sid, pi.to_u32(), vi) is .None
+                        assert !NeighborTable.contains_neighbor(tbl, sid, pi.to_u32(), vi)
+                        assert !NeighborTable.is_neighbor(tbl, sid, expected)
+                    } else {
+                        assert NeighborTable.get_neighbor(tbl, sid, pi.to_u32(), vi) == .Some(expected)
+                        assert NeighborTable.contains_neighbor(tbl, sid, pi.to_u32(), vi)
+                        assert NeighborTable.is_neighbor(tbl, sid, expected)
+                    }
+                    vi += 1u32
+                }
+                // Out-of-range value index must return .None.
+                assert NeighborTable.with_property(tbl, sid, pi.to_u32(), c) is .None
+                assert NeighborTable.with_property_id(tbl, sid, pi.to_u32(), c) == INVALID_STATE_ID
+                pi += 1u64
+            }
+        }
+        sid += 1u32
+    }
+    // Out-of-range state and property indices.
+    assert NeighborTable.with_property(tbl, naive.state_count, 0u32, 0u32) is .None
+    assert NeighborTable.with_property(tbl, INVALID_STATE_ID, 0u32, 0u32) is .None
+    assert NeighborTable.with_property(tbl, 0u32, p_count.to_u32(), 0u32) is .None
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation `@budget` hot-path wrappers (`BLD-010`)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn bench_with_property_no_alloc(tbl: NeighborTable, rounds: u32) -> u64 {
+    let acc: u64 = 0u64
+    let n_states: u32 = tbl.map.state_count
+    let n_props: u32 = FastMap.num_properties(tbl.map)
+    let r: u32 = 0u32
+    while r < rounds {
+        let sid: u32 = (r * 37u32 + 13u32) % n_states
+        let pi: u32 = r % n_props
+        let nv: u32 = tbl.map.keys[pi.to_u64()].num_values
+        let vi: u32 = (r * 11u32 + 3u32) % nv
+        acc += NeighborTable.with_property_id(tbl, sid, pi, vi).to_u64()
+        r += 1u32
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bench_dedup_hits_no_alloc(
+    mut strings: StringInterner,
+    mut quads: QuadDeduplicator,
+    mut shapes: ShapeCache,
+    st: FerriteState,
+    schema_id: u32,
+    sample_quad: [u32],
+    sample_boxes: [content.BlockShapeBox],
+    iters: u32,
+) -> u64 {
+    let acc: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        acc += StringInterner.intern(mut strings, "minecraft:textures/block/redstone_dust_dot.png").to_u64()
+        if StringInterner.lookup(strings, "minecraft:missing_key_never_inserted") is .Some(v) {
+            acc += v.to_u64()
+        }
+        acc += QuadDeduplicator.intern_words(mut quads, sample_quad).to_u64()
+        acc += ShapeCache.intern_boxes(mut shapes, sample_boxes).to_u64()
+        if FerriteState.with_property(st, schema_id, i % 512u32, 5u32, i % 16u32) is .Some(ns) {
+            acc += ns.to_u64()
+        }
+        i += 1u32
+    }
+    acc
+}
+
+priv fn assert_binary_factor(num_values: u32, expected: u64) fails { FastMapError } {
+    let def: PropertyDef = PropertyDef.generic(1u64, num_values)?
+    let key: FastMapKey = FastMapKey.new(def, 1u32, KeyMode.Binary)?
+    assert FastMapKey.factor_to_next(key) == expected
+}
+
+test "fastmap_binary_key_sizes_and_overflow" {
+    assert_binary_factor(1u32, 1u64)?
+    assert_binary_factor(2u32, 2u64)?
+    assert_binary_factor(3u32, 4u64)?
+    assert_binary_factor(15u32, 16u64)?
+    assert_binary_factor(16u32, 16u64)?
+    assert_binary_factor(17u32, 32u64)?
+
+    let four: PropertyDef = PropertyDef.generic(7u64, 4u32)?
+    let ok_key: FastMapKey = FastMapKey.new(four, 1u32 << 29u32, KeyMode.Binary)?
+    assert ok_key.first_bit == 29u8
+    assert ok_key.bit_width == 2u8
+
+    let overflowed: bool = try {
+        let _bad: FastMapKey = FastMapKey.new(four, 1u32 << 30u32, KeyMode.Binary)?
+        false
+    } catch {
+        e => e is .StateSpaceOverflow,
+    }
+    assert overflowed
+
+    let non_pow2: bool = try {
+        let _bad2: FastMapKey = FastMapKey.new(four, 3u32, KeyMode.Binary)?
+        false
+    } catch {
+        e => e is .NonPowerOfTwoFactor,
+    }
+    assert non_pow2
+
+    let empty_err: bool = try {
+        let _bad3: PropertyDef = PropertyDef.generic(9u64, 0u32)?
+        false
+    } catch {
+        e => e is .EmptyProperty,
+    }
+    assert empty_err
+
+    // Mirror upstream FastMapTest.testBinaryKey32Bits across all 31 single-bit shifts.
+    let bp: PropertyDef = PropertyDef.bool_prop(property_hash("flag"))
+    let bit: u32 = 0u32
+    while bit < 31u32 {
+        let factor: u32 = 1u32 << bit
+        let k: FastMapKey = FastMapKey.new(bp, factor, KeyMode.Binary)?
+        assert FastMapKey.get_value_index(k, factor / 2u32) == 0u32
+        assert FastMapKey.get_value_index(k, factor) == 1u32
+        assert FastMapKey.replace_in(k, 0u32, 1u32) == .Some(factor)
+        assert FastMapKey.replace_in(k, factor, 0u32) == .Some(0u32)
+        assert FastMapKey.replace_in(k, factor, 2u32) is .None
+        bit += 1u32
+    }
+}
+
+test "fastmap_redstone_wire_1296_and_fire_512" {
+    // Redstone Wire: north, east, south, west (3 values each) + power (0..=15) = 1,296 states.
+    let rw_counts: [u32; 5] = [3u32, 3u32, 3u32, 3u32, 16u32]
+    let rw_naive: NaiveDenseTable = build_naive_dense_table(rw_counts)
+    assert rw_naive.state_count == 1296u32
+
+    verify_mode_against_naive(rw_counts, rw_naive, KeyMode.Compact, true)?
+    verify_mode_against_naive(rw_counts, rw_naive, KeyMode.Binary, true)?
+    verify_mode_against_naive(rw_counts, rw_naive, KeyMode.Linear, true)?
+
+    let rw_bin: NeighborTable = NeighborTable.from_counts(rw_counts, KeyMode.Binary)?
+    assert rw_bin.map.matrix_len == 4096u32
+    assert NeighborTable.neighbor_count_per_state(rw_bin) == 23u32
+    assert NeighborTable.total_cells(rw_bin) == 1296u64 * 23u64
+    // Binary slot 3 (north=3, invalid for 3-value side property) is a sparse hole.
+    assert FastMap.map_index_to_state_id(rw_bin.map, 3u32) is .None
+    assert NeighborTable.with_map_index(rw_bin, 3u32, 0u32, 1u32) is .None
+    assert NeighborTable.with_map_index(rw_bin, 0u32, 0u32, 3u32) is .None
+    let rw_saved: u64 = NeighborTable.estimated_bytes_saved(rw_bin)
+    let rw_naive_b: u64 = NeighborTable.naive_table_bytes(rw_bin)
+    assert rw_saved * 100u64 >= rw_naive_b * 90u64
+
+    let rw_cmp: NeighborTable = NeighborTable.from_counts(rw_counts, KeyMode.Compact)?
+    assert rw_cmp.map.matrix_len == 1296u32
+    assert NeighborTable.estimated_bytes_saved(rw_cmp) * 100u64 >= rw_naive_b * 99u64
+
+    // Fire: east, north, south, up, west (5 booleans) + age (0..=15) = 512 states.
+    let fire_counts: [u32; 6] = [2u32, 2u32, 2u32, 2u32, 2u32, 16u32]
+    let fire_naive: NaiveDenseTable = build_naive_dense_table(fire_counts)
+    assert fire_naive.state_count == 512u32
+
+    verify_mode_against_naive(fire_counts, fire_naive, KeyMode.Compact, true)?
+    verify_mode_against_naive(fire_counts, fire_naive, KeyMode.Binary, true)?
+    verify_mode_against_naive(fire_counts, fire_naive, KeyMode.Linear, true)?
+
+    let fire_bin: NeighborTable = NeighborTable.from_counts(fire_counts, KeyMode.Binary)?
+    assert fire_bin.map.matrix_len == 512u32
+    assert fire_bin.map.slot_to_state.len() == 0u64
+    assert fire_bin.map.prop_buckets.len() > 0u64
+    assert NeighborTable.neighbor_count_per_state(fire_bin) == 20u32
+    let fire_saved: u64 = NeighborTable.estimated_bytes_saved(fire_bin)
+    let fire_naive_b: u64 = NeighborTable.naive_table_bytes(fire_bin)
+    assert fire_saved * 100u64 >= fire_naive_b * 99u64
+}
+
+test "fastmap_seeded_256_case_equivalence" {
+    let rng: std.rand.Rng = std.rand.seeded(EQUIV_SEED)
+    let case_idx: u64 = 0u64
+    let transitions_checked: u64 = 0u64
+    while case_idx < EQUIV_CASES {
+        let counts: Vec<u32> = Vec.new<u32>()
+        if case_idx == 0u64 {
+            // Redstone Wire (1,296 states).
+            counts.push(3u32)
+            counts.push(3u32)
+            counts.push(3u32)
+            counts.push(3u32)
+            counts.push(16u32)
+        } else if case_idx == 1u64 {
+            // Fire (512 states).
+            counts.push(2u32)
+            counts.push(2u32)
+            counts.push(2u32)
+            counts.push(2u32)
+            counts.push(2u32)
+            counts.push(16u32)
+        } else {
+            let n_props: u64 = 1u64 + rng.below(6u64)
+            let prod: u64 = 1u64
+            let p: u64 = 0u64
+            while p < n_props {
+                let raw_c: u64 = 1u64 + rng.below(16u64)
+                let c: u64 = if prod * raw_c > 1296u64 {
+                    let cap: u64 = 1296u64 / prod
+                    if cap < 1u64 { 1u64 } else { 1u64 + (raw_c % cap) }
+                } else {
+                    raw_c
+                }
+                counts.push(c.to_u32())
+                prod = prod * c
+                p += 1u64
+            }
+        }
+        let naive: NaiveDenseTable = build_naive_dense_table(counts.view_of())
+        let full: bool = naive.state_count <= 256u32 || case_idx < 2u64
+        verify_mode_against_naive(counts.view_of(), naive, KeyMode.Compact, full)?
+        verify_mode_against_naive(counts.view_of(), naive, KeyMode.Binary, full)?
+        verify_mode_against_naive(counts.view_of(), naive, KeyMode.Linear, full)?
+
+        // For larger randomized schemas, also verify 128 seeded random transitions.
+        if !full {
+            let tc: NeighborTable = NeighborTable.from_counts(counts.view_of(), KeyMode.Compact)?
+            let tb: NeighborTable = NeighborTable.from_counts(counts.view_of(), KeyMode.Binary)?
+            let tl: NeighborTable = NeighborTable.from_counts(counts.view_of(), KeyMode.Linear)?
+            let k: u64 = 0u64
+            while k < 128u64 {
+                let sid: u32 = rng.below(naive.state_count.to_u64()).to_u32()
+                let pi: u32 = rng.below(counts.len()).to_u32()
+                let vi: u32 = rng.below(counts[pi.to_u64()].to_u64()).to_u32()
+                let exp: u32 = naive_lookup(naive, sid, pi, vi)
+                assert NeighborTable.with_property(tc, sid, pi, vi) == .Some(exp)
+                assert NeighborTable.with_property(tb, sid, pi, vi) == .Some(exp)
+                assert NeighborTable.with_property(tl, sid, pi, vi) == .Some(exp)
+                transitions_checked += 1u64
+                k += 1u64
+            }
+        } else {
+            transitions_checked += naive.state_count.to_u64()
+        }
+        case_idx += 1u64
+    }
+    assert case_idx == EQUIV_CASES
+    assert transitions_checked > 0u64
+}
+
+test "fastmap_single_state_indexers_and_policies" {
+    // Empty property slice -> single-state block (like minecraft:stone).
+    let empty_counts: Vec<u32> = Vec.new<u32>()
+    let stone: NeighborTable = NeighborTable.from_counts(empty_counts.view_of(), KeyMode.Binary)?
+    assert stone.map.state_count == 1u32
+    assert stone.map.matrix_len == 1u32
+    assert FastMap.is_single_state(stone.map)
+    assert NeighborTable.is_empty(stone)
+    assert NeighborTable.neighbor_count_per_state(stone) == 0u32
+    assert NeighborTable.total_cells(stone) == 0u64
+    assert NeighborTable.memory_bytes(stone) == 0u64
+    assert NeighborTable.naive_table_bytes(stone) == 0u64
+    assert NeighborTable.estimated_bytes_saved(stone) == 0u64
+    assert NeighborTable.encode(stone, empty_counts.view_of()) == .Some(0u32)
+    assert NeighborTable.with_property(stone, 0u32, 0u32, 0u32) is .None
+
+    // PropertyIndexer round-trips.
+    let bp: PropertyDef = PropertyDef.bool_prop(property_hash("lit"))
+    assert PropertyDef.index_of_bool(bp, true) == .Some(0u32)
+    assert PropertyDef.index_of_bool(bp, false) == .Some(1u32)
+    assert PropertyDef.bool_of_index(bp, 0u32) == .Some(true)
+    assert PropertyDef.bool_of_index(bp, 1u32) == .Some(false)
+    assert PropertyDef.bool_of_index(bp, 2u32) is .None
+
+    let ip: PropertyDef = PropertyDef.int_prop(property_hash("level"), -4i32, 4i32)?
+    assert ip.num_values == 9u32
+    assert PropertyDef.index_of_i32(ip, -4i32) == .Some(0u32)
+    assert PropertyDef.index_of_i32(ip, 0i32) == .Some(4u32)
+    assert PropertyDef.index_of_i32(ip, 4i32) == .Some(8u32)
+    assert PropertyDef.index_of_i32(ip, 5i32) is .None
+    assert PropertyDef.value_of_i32(ip, 4u32) == .Some(0i32)
+
+    let bad_range: bool = try {
+        let _r: PropertyDef = PropertyDef.int_prop(1u64, 5i32, 2i32)?
+        false
+    } catch {
+        e => e is .InvalidRange,
+    }
+    assert bad_range
+
+    let ep: PropertyDef = PropertyDef.enum_prop(property_hash("half"), 2u32, 10i32)?
+    assert PropertyDef.index_of_i32(ep, 10i32) == .Some(0u32)
+    assert PropertyDef.index_of_i32(ep, 11i32) == .Some(1u32)
+    assert PropertyDef.index_of_i32(ep, 9i32) is .None
+    assert PropertyDef.value_of_i32(ep, 1u32) == .Some(11i32)
+
+    // VanillaDirection order: NORTH=0, EAST=1, SOUTH=2, WEST=3, UP=4, DOWN=5.
+    assert direction_face_to_index(mesh.FACE_NORTH) == .Some(0u32)
+    assert direction_face_to_index(mesh.FACE_EAST) == .Some(1u32)
+    assert direction_face_to_index(mesh.FACE_SOUTH) == .Some(2u32)
+    assert direction_face_to_index(mesh.FACE_WEST) == .Some(3u32)
+    assert direction_face_to_index(mesh.FACE_UP) == .Some(4u32)
+    assert direction_face_to_index(mesh.FACE_DOWN) == .Some(5u32)
+    assert direction_face_to_index(mesh.FACE_NONE) is .None
+    assert direction_index_to_face(0u32) == .Some(mesh.FACE_NORTH)
+    assert direction_index_to_face(5u32) == .Some(mesh.FACE_DOWN)
+    assert direction_index_to_face(6u32) is .None
+
+    // Content StatePropSpec conversion.
+    let spec: content.StatePropSpec = content.StatePropSpec {
+        id_hash: property_hash("facing")
+        name_off: 0u32
+        name_len: 6u32
+        values_off: 0u32
+        values_len: 0u32
+        kind: content.PROP_DIR
+        bit_width: 3u8
+        value_count: 6u16
+        min_val: 0i16
+        default_val: 0u16
+    }
+    let from_spec: PropertyDef = PropertyDef.from_state_prop(spec)?
+    assert from_spec.kind is .VanillaDirection
+    assert from_spec.num_values == 6u32
+
+    // CrashOnDirect policy suppresses get_neighbor / contains_neighbor while keeping with_property.
+    let props: [PropertyDef; 2] = [bp, PropertyDef.vanilla_direction(property_hash("facing"))]
+    let crash_tbl: NeighborTable =
+        NeighborTable.new(props, KeyMode.Binary, NeighborPolicy.CrashOnDirect)?
+    assert NeighborTable.with_property(crash_tbl, 0u32, 0u32, 1u32) is .Some(_)
+    assert NeighborTable.get_neighbor(crash_tbl, 0u32, 0u32, 1u32) is .None
+    assert !NeighborTable.contains_neighbor(crash_tbl, 0u32, 0u32, 1u32)
+    assert FastMap.find_property(crash_tbl.map, property_hash("facing")) == .Some(1u32)
+    assert FastMap.find_property(crash_tbl.map, property_hash("missing")) is .None
+
+    // > 65,536 sparse binary states skips LUT materialization and still computes accurately.
+    let big_counts: [u32; 9] = [3u32, 3u32, 3u32, 3u32, 3u32, 3u32, 3u32, 3u32, 3u32]
+    let big_bin: NeighborTable = NeighborTable.from_counts(big_counts, KeyMode.Binary)?
+    let big_cmp: NeighborTable = NeighborTable.from_counts(big_counts, KeyMode.Compact)?
+    assert big_bin.map.state_count == 19683u32
+    assert big_bin.map.matrix_len == 262144u32
+    assert big_bin.map.slot_to_state.len() == 0u64
+    let test_sid: u32 = 12345u32
+    let pi: u32 = 0u32
+    while pi < 9u32 {
+        assert NeighborTable.with_property(big_bin, test_sid, pi, 2u32)
+            == NeighborTable.with_property(big_cmp, test_sid, pi, 2u32)
+        pi += 1u32
+    }
+    let h_opt: Option<StateHolder> = NeighborTable.holder(big_bin, 4u32, test_sid)
+    assert h_opt is .Some(_)
+}
+
+test "string_interner_and_resource_key_pool" {
+    let pool: StringInterner = StringInterner.new()
+    assert pool.unique_entries == 0u32
+    assert pool.dedup_hits == 0u64
+
+    let id_empty: u32 = StringInterner.intern(mut pool, "")
+    assert StringInterner.intern(mut pool, "") == id_empty
+    let id_a: u32 = StringInterner.intern(mut pool, "minecraft:stone")
+    let id_b: u32 = StringInterner.intern(mut pool, "minecraft:block/redstone_wire_long_name_01")
+    assert id_a != id_b
+    assert StringInterner.intern(mut pool, "minecraft:stone") == id_a
+    assert StringInterner.lookup(pool, "minecraft:stone") == .Some(id_a)
+    assert StringInterner.lookup(pool, "minecraft:air") is .None
+    assert StringInterner.get_str_copy(pool, id_a) == .Some("minecraft:stone")
+    assert StringInterner.get_len(pool, id_b) == .Some(42u32)
+    if StringInterner.get_bytes(pool, id_a) is .Some(raw_a) {
+        assert raw_a.len() == 15u64
+    } else {
+        assert false
+    }
+    let pre: StringInterner = StringInterner.with_capacity(8u32, 128u64)
+    let pid: u32 = StringInterner.intern(mut pre, "prealloc")
+    assert StringInterner.lookup(pre, "prealloc") == .Some(pid)
+    assert StringInterner.hash_of(pre, pid) is .Some(_)
+    assert StringInterner.get_str_copy(pool, 999u32) is .None
+    assert pool.unique_entries == 3u32
+    assert pool.dedup_hits == 2u64
+    assert pool.total_requests == 5u64
+    assert pool.estimated_bytes_saved == (STRING_ENTRY_OVERHEAD_BYTES + 0u64) + (STRING_ENTRY_OVERHEAD_BYTES + 15u64)
+
+    // Resize stress across 400 unique strings + 400 hits.
+    let i: u32 = 0u32
+    while i < 400u32 {
+        let s: str = "minecraft:block/variant_${i}"
+        let id1: u32 = StringInterner.intern(mut pool, s)
+        let id2: u32 = StringInterner.intern(mut pool, s)
+        assert id1 == id2
+        i += 1u32
+    }
+    assert pool.unique_entries == 403u32
+    assert pool.dedup_hits == 402u64
+    assert PoolStats.hit_ratio_bps(StringInterner.stats(pool)) > 4900u32
+
+    StringInterner.clear(mut pool)
+    assert pool.unique_entries == 0u32
+    assert pool.dedup_hits == 0u64
+    assert StringInterner.lookup(pool, "minecraft:stone") is .None
+
+    // ResourceKeyPool: default namespace, shared namespace/variant, format round-trip.
+    let rkp: ResourceKeyPool = ResourceKeyPool.new()
+    let r1: ResourceLocationId = ResourceKeyPool.intern_str(mut rkp, "stone")
+    let r2: ResourceLocationId = ResourceKeyPool.intern_parts(mut rkp, "minecraft", "stone")
+    assert r1 == r2
+    assert r1.variant_id == NO_VARIANT_ID
+    assert ResourceKeyPool.format_id(rkp, r1.id) == .Some("minecraft:stone")
+
+    let m1: ResourceLocationId =
+        ResourceKeyPool.intern_str(mut rkp, "minecraft:furnace#facing=north,lit=true")
+    let m2: ResourceLocationId =
+        ResourceKeyPool.intern_model(mut rkp, "minecraft", "furnace", "facing=north,lit=true")
+    let m3: ResourceLocationId =
+        ResourceKeyPool.intern_model(mut rkp, "minecraft", "blast_furnace", "facing=north,lit=true")
+    assert m1 == m2
+    assert m1.id != m3.id
+    assert m1.ns_id == m3.ns_id
+    assert m1.variant_id == m3.variant_id
+    assert ResourceKeyPool.format_id(rkp, m1.id) == .Some("minecraft:furnace#facing=north,lit=true")
+    assert ResourceKeyPool.lookup_parts(rkp, "minecraft", "stone") == .Some(r1)
+    assert ResourceKeyPool.lookup_model(rkp, "minecraft", "furnace", "facing=north,lit=true") == .Some(m1)
+    assert ResourceKeyPool.lookup_model(rkp, "minecraft", "furnace", "inventory") is .None
+    assert rkp.namespaces.unique_entries == 1u32
+    assert rkp.variants.unique_entries == 1u32
+    assert rkp.unique_entries == 3u32
+    assert rkp.dedup_hits == 2u64
+    assert rkp.estimated_bytes_saved > 0u64
+
+    let v_id: u32 = ResourceKeyPool.intern_variant(mut rkp, "facing=north,lit=true")
+    assert v_id == m1.variant_id
+    ResourceKeyPool.clear(mut rkp)
+    assert rkp.unique_entries == 0u32
+    assert rkp.namespaces.unique_entries == 0u32
+}
+
+test "quad_deduplicator_and_shape_cache" {
+    let qd: QuadDeduplicator = QuadDeduplicator.new()
+    let q1: [u32; 8] = [1u32, 2u32, 3u32, 4u32, 0x3F80_0000u32, 0u32, 0xFFFF_FFFFu32, 7u32]
+    let q2: [u32; 8] = [1u32, 2u32, 3u32, 4u32, 0x3F80_0000u32, 0u32, 0xFFFF_FFFFu32, 8u32]
+    let id1: u32 = QuadDeduplicator.intern_words(mut qd, q1)
+    let id1_dup: u32 = QuadDeduplicator.intern_words(mut qd, q1)
+    let id2: u32 = QuadDeduplicator.intern_words(mut qd, q2)
+    assert id1 == id1_dup
+    assert id1 != id2
+    assert QuadDeduplicator.get_len(qd, id1) == .Some(8u32)
+    assert QuadDeduplicator.get_len(qd, 42u32) is .None
+    assert qd.unique_entries == 2u32
+    assert qd.dedup_hits == 1u64
+    assert qd.estimated_bytes_saved == QUAD_ENTRY_OVERHEAD_BYTES + 32u64
+
+    // Little-endian raw byte form matches q1 and rejects unaligned lengths.
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let wi: u64 = 0u64
+    while wi < 8u64 {
+        raw.push_u32_le(q1[wi])
+        wi += 1u64
+    }
+    assert QuadDeduplicator.intern_bytes_le(mut qd, raw.view_of()) == .Some(id1)
+    raw.push_byte(0u8)
+    assert QuadDeduplicator.intern_bytes_le(mut qd, raw.view_of()) is .None
+    if QuadDeduplicator.get_words(qd, id1) is .Some(ws) {
+        assert ws.len() == 8u64 && ws[7u64] == 7u32
+    } else {
+        assert false
+    }
+    QuadDeduplicator.clear(mut qd)
+    assert qd.unique_entries == 0u32
+
+    // ShapeCache: normalized BlockShapeBox, canonical order-independent insert, LAST_CACHE, projections.
+    let sc: ShapeCache = ShapeCache.new()
+    let full: [content.BlockShapeBox; 1] = [content.BlockShapeBox.full_cube()]
+    let s_full_1: u32 = ShapeCache.intern_boxes(mut sc, full)
+    let s_full_2: u32 = ShapeCache.intern_boxes(mut sc, full)
+    assert s_full_1 == s_full_2
+    assert sc.last_cache_hits == 1u64
+
+    // Unnormalized box (20, 12, 5)..(2, 4, 255) packs identically to (2, 4, 5)..(16, 12, 16).
+    let b_raw: [content.BlockShapeBox; 1] = [content.BlockShapeBox.new(20u8, 12u8, 5u8, 2u8, 4u8, 255u8)]
+    let b_norm: [content.BlockShapeBox; 1] = [content.BlockShapeBox.new(2u8, 4u8, 5u8, 16u8, 12u8, 16u8)]
+    let s_raw: u32 = ShapeCache.intern_boxes(mut sc, b_raw)
+    let s_norm: u32 = ShapeCache.intern_boxes(mut sc, b_norm)
+    assert s_raw == s_norm
+    assert sc.last_cache_hits == 2u64
+    assert ShapeCache.get_box_len(sc, s_raw) == .Some(1u32)
+    let unpacked_opt: Option<Vec<content.BlockShapeBox>> = ShapeCache.get_boxes(sc, s_raw)
+    assert unpacked_opt is .Some(_)
+
+    // Canonical order-independent + duplicate-box removal.
+    let slab: content.BlockShapeBox = content.BlockShapeBox.new(0u8, 0u8, 0u8, 16u8, 8u8, 16u8)
+    let top: content.BlockShapeBox = content.BlockShapeBox.new(0u8, 8u8, 0u8, 16u8, 16u8, 8u8)
+    let stair_a: [content.BlockShapeBox; 2] = [slab, top]
+    let stair_b: [content.BlockShapeBox; 3] = [top, slab, slab]
+    let s_sa: u32 = ShapeCache.intern_boxes_canonical(mut sc, stair_a)
+    let s_sb: u32 = ShapeCache.intern_boxes_canonical(mut sc, stair_b)
+    assert s_sa == s_sb
+    assert ShapeCache.get_box_len(sc, s_sa) == .Some(2u32)
+
+    // Face projections (CACHE_PROJECT).
+    let proj: [u32; 6] = [s_full_1, s_raw, s_sa, s_sa, INVALID_SHAPE_ID, INVALID_SHAPE_ID]
+    assert ShapeCache.set_face_projections(mut sc, s_sa, proj)
+    assert !ShapeCache.set_face_projections(mut sc, 999u32, proj)
+    assert ShapeCache.get_face_projections(sc, s_sa) == .Some(proj)
+
+    // FaceSturdyCache (18-bit mask).
+    let fs1: u32 = FaceSturdyCache.intern(mut sc.face_sturdy, 0xFFFF_FFFFu32)
+    let fs2: u32 = FaceSturdyCache.intern(mut sc.face_sturdy, FACE_STURDY_MASK)
+    assert fs1 == fs2
+    assert FaceSturdyCache.get(sc.face_sturdy, fs1) == .Some(FACE_STURDY_MASK)
+    assert sc.face_sturdy.dedup_hits == 1u64
+
+    // mesh.VoxelShape deduplication (-0.0 == +0.0, tag preserved).
+    let z: mesh.Aabb = mesh.zero_aabb()
+    let boxes_a: [mesh.Aabb; 64] = [z; 64]
+    boxes_a[0u64] = mesh.Aabb {
+        min_x: -0.0f32,
+        min_y: 0.0f32,
+        min_z: 0.0f32,
+        max_x: 1.0f32,
+        max_y: 0.5f32,
+        max_z: 1.0f32,
+        tag: 1u16,
+    }
+    let boxes_b: [mesh.Aabb; 64] = [z; 64]
+    boxes_b[0u64] = mesh.Aabb {
+        min_x: 0.0f32,
+        min_y: 0.0f32,
+        min_z: 0.0f32,
+        max_x: 1.0f32,
+        max_y: 0.5f32,
+        max_z: 1.0f32,
+        tag: 1u16,
+    }
+    let boxes_c: [mesh.Aabb; 64] = [z; 64]
+    boxes_c[0u64] = mesh.Aabb {
+        min_x: 0.0f32,
+        min_y: 0.0f32,
+        min_z: 0.0f32,
+        max_x: 1.0f32,
+        max_y: 0.5f32,
+        max_z: 1.0f32,
+        tag: 2u16,
+    }
+    let va: u32 = ShapeCache.intern_voxel_shape(mut sc, mesh.VoxelShape { boxes: boxes_a, count: 1u32 })
+    let vb: u32 = ShapeCache.intern_voxel_shape(mut sc, mesh.VoxelShape { boxes: boxes_b, count: 1u32 })
+    let vc: u32 = ShapeCache.intern_voxel_shape(mut sc, mesh.VoxelShape { boxes: boxes_c, count: 1u32 })
+    assert va == vb
+    assert va != vc
+    assert ShapeCache.get_packed_boxes(sc, s_sa) is .Some(_)
+    assert ShapeCache.lookup_boxes(sc, full) == .Some(s_full_1)
+    assert ShapeCache.voxel_stats(sc).dedup_hits == 1u64
+    assert ShapeCache.stats(sc).dedup_hits >= 5u64
+    ShapeCache.hint_last(mut sc, .None)
+    ShapeCache.clear(mut sc)
+    assert sc.unique_entries == 0u32
+    assert sc.face_sturdy.unique_entries == 0u32
+}
+
+test "ferrite_state_config_toggles_and_sim_host" {
+    let invalid_cfg: FerriteConfig = FerriteConfig {
+        enable_neighbor_table: false
+        enable_fast_map: true
+        enable_string_dedup: true
+        enable_shape_cache: true
+        compact_fast_map: false
+        populate_neighbor_table: true
+    }
+    assert !FerriteConfig.is_valid(invalid_cfg)
+    let norm_cfg: FerriteConfig = FerriteConfig.normalized(invalid_cfg)
+    assert FerriteConfig.is_valid(norm_cfg)
+    assert !norm_cfg.enable_fast_map
+
+    let up: FerriteConfig = FerriteConfig.upstream_defaults()
+    assert up.enable_neighbor_table && up.enable_fast_map && !up.compact_fast_map && !up.populate_neighbor_table
+    let dis: FerriteConfig = FerriteConfig.disabled()
+    assert !dis.enable_neighbor_table && !dis.enable_string_dedup && !dis.enable_shape_cache
+
+    // SimHost integration: load config overrides via marrow.Host.
+    let sim = marrow.sim_new()
+    let st: FerriteState = FerriteState.new()
+    provide { marrow.SimHost(sim) } {
+        marrow.Host.set_cfg(CFG_COMPACT_FAST_MAP, "true")
+        marrow.Host.set_cfg(CFG_ENABLE_STRING_DEDUP, "false")
+        marrow.Host.set_cfg(CFG_ENABLE_SHAPE_CACHE, "false")
+        FerriteState.on_init(mut st)
+    }
+    marrow.sim_close(move sim)
+
+    assert st.initialized
+    assert st.config.compact_fast_map
+    assert !st.config.enable_string_dedup
+    assert !st.config.enable_shape_cache
+
+    // With dedup toggles disabled, duplicate inserts allocate distinct IDs with 0 hits.
+    let u0: u32 = FerriteState.intern_string(mut st, "minecraft:stone")
+    let u1: u32 = FerriteState.intern_string(mut st, "minecraft:stone")
+    assert u0 != u1
+    assert st.strings.dedup_hits == 0u64
+
+    let rk0: ResourceLocationId = FerriteState.intern_resource(mut st, "minecraft:stone")
+    let rk1: ResourceLocationId = FerriteState.intern_resource(mut st, "minecraft:stone")
+    assert rk0.id != rk1.id
+    assert st.resource_keys.dedup_hits == 0u64
+
+    let box_arr: [content.BlockShapeBox; 1] = [content.BlockShapeBox.full_cube()]
+    let sh0: u32 = FerriteState.intern_shape(mut st, box_arr)
+    let sh1: u32 = FerriteState.intern_shape(mut st, box_arr)
+    assert sh0 != sh1
+    assert st.shapes.dedup_hits == 0u64
+    let q_dis: [u32; 2] = [1u32, 2u32]
+    assert FerriteState.intern_quad(mut st, q_dis) != FerriteState.intern_quad(mut st, q_dis)
+    assert st.quads.dedup_hits == 0u64
+    let sim2 = marrow.sim_new()
+    provide { marrow.SimHost(sim2) } {
+        marrow.Host.set_cfg(CFG_ENABLE_STRING_DEDUP, "true")
+        FerriteState.on_config_reload(mut st)
+    }
+    marrow.sim_close(move sim2)
+    assert st.config.enable_string_dedup
+    st.config.compact_fast_map = true
+
+    // Compact mode schema registration + live report.
+    let rw_counts: [u32; 5] = [3u32, 3u32, 3u32, 3u32, 16u32]
+    let sid: u32 = FerriteState.register_block_counts(mut st, rw_counts)?
+    assert st.tables[sid.to_u64()].map.mode is .Compact
+    assert FerriteState.with_property(st, sid, 0u32, 4u32, 15u32) == .Some(15u32 * 81u32)
+    assert FerriteState.get_value(st, sid, 15u32 * 81u32, 4u32) == .Some(15u32)
+
+    // Resource reload clears transient pools while retaining block schemas.
+    FerriteState.on_resource_reload(mut st)
+    assert st.reload_count == 1u32
+    assert st.strings.unique_entries == 0u32
+    assert st.shapes.unique_entries == 0u32
+    assert st.tables.len() == 1u64
+
+    // Enable all toggles and inspect aggregated MemorySavingsReport.
+    let st_on: FerriteState = FerriteState.new()
+    let fire_counts: [u32; 6] = [2u32, 2u32, 2u32, 2u32, 2u32, 16u32]
+    let _s0: u32 = FerriteState.register_block_counts(mut st_on, rw_counts)?
+    let _s1: u32 = FerriteState.register_block_counts(mut st_on, fire_counts)?
+    let _a: u32 = FerriteState.intern_string(mut st_on, "shared")
+    let _b: u32 = FerriteState.intern_string(mut st_on, "shared")
+    let _c: ResourceLocationId = FerriteState.intern_resource(mut st_on, "minecraft:dirt")
+    let _d: ResourceLocationId = FerriteState.intern_resource(mut st_on, "minecraft:dirt")
+    let q: [u32; 4] = [10u32, 20u32, 30u32, 40u32]
+    let _e: u32 = FerriteState.intern_quad(mut st_on, q)
+    let _f: u32 = FerriteState.intern_quad(mut st_on, q)
+    let _g: u32 = FerriteState.intern_shape(mut st_on, box_arr)
+    let _h: u32 = FerriteState.intern_shape(mut st_on, box_arr)
+    let rep: MemorySavingsReport = FerriteState.report(st_on)
+    assert rep.block_schemas == 2u32
+    assert rep.total_block_states == 1296u64 + 512u64
+    assert rep.reduction_bps >= 9000u32
+    assert rep.total_dedup_hits == 4u64
+    assert rep.total_unique_entries == 4u64
+    assert rep.total_bytes_saved > rep.neighbor_table_bytes_saved
+
+    FerriteState.on_shutdown(mut st_on)
+    assert !st_on.initialized
+    assert st_on.tables.len() == 0u64
+}
+
+test "budget_zero_alloc_hot_paths" {
+    let rw_counts: [u32; 5] = [3u32, 3u32, 3u32, 3u32, 16u32]
+    let fire_counts: [u32; 6] = [2u32, 2u32, 2u32, 2u32, 2u32, 16u32]
+    let rw_cmp: NeighborTable = NeighborTable.from_counts(rw_counts, KeyMode.Compact)?
+    let rw_bin: NeighborTable = NeighborTable.from_counts(rw_counts, KeyMode.Binary)?
+    let rw_lin: NeighborTable = NeighborTable.from_counts(rw_counts, KeyMode.Linear)?
+    let fire_bin: NeighborTable = NeighborTable.from_counts(fire_counts, KeyMode.Binary)?
+
+    let a_cmp: u64 = bench_with_property_no_alloc(rw_cmp, 4096u32)
+    let a_bin: u64 = bench_with_property_no_alloc(rw_bin, 4096u32)
+    let a_lin: u64 = bench_with_property_no_alloc(rw_lin, 4096u32)
+    assert a_cmp == a_bin
+    assert a_cmp == a_lin
+    assert bench_with_property_no_alloc(fire_bin, 2048u32) > 0u64
+
+    let strings: StringInterner = StringInterner.new()
+    let _si: u32 = StringInterner.intern(mut strings, "minecraft:textures/block/redstone_dust_dot.png")
+    let quads: QuadDeduplicator = QuadDeduplicator.new()
+    let sample_quad: [u32; 8] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32]
+    let _qi: u32 = QuadDeduplicator.intern_words(mut quads, sample_quad)
+    let shapes: ShapeCache = ShapeCache.new()
+    let sample_boxes: [content.BlockShapeBox; 1] = [content.BlockShapeBox.full_cube()]
+    let _bi: u32 = ShapeCache.intern_boxes(mut shapes, sample_boxes)
+    let st: FerriteState = FerriteState.new()
+    let schema_id: u32 = FerriteState.register_block_counts(mut st, fire_counts)?
+
+    let sum: u64 = bench_dedup_hits_no_alloc(
+        mut strings,
+        mut quads,
+        mut shapes,
+        st,
+        schema_id,
+        sample_quad,
+        sample_boxes,
+        512u32,
+    )
+    assert sum > 0u64
+    assert strings.dedup_hits == 512u64
+    assert quads.dedup_hits == 512u64
+    assert shapes.last_cache_hits == 512u64
+}

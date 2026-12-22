@@ -1,0 +1,772 @@
+namespace perf_sim
+
+// Flat open-addressed chunk-section POI spatial hash with backward-shift deletion,
+// per-section kind-union masks, an intrusive free-listed entry pool, and exact
+// nearest-neighbor queries expanding in concentric Chebyshev section shells.
+
+/// POI kind bit for villager beds.
+pub const POI_BED: u32 = 1u32 << 0u32
+
+/// POI kind bit for villager job-site workstations.
+pub const POI_WORKSTATION: u32 = 1u32 << 1u32
+
+/// POI kind bit for active Nether portal blocks.
+pub const POI_NETHER_PORTAL: u32 = 1u32 << 2u32
+
+/// POI kind bit for village meeting-point bells.
+pub const POI_BELL: u32 = 1u32 << 3u32
+
+/// Bitmask covering all four built-in POI categories.
+pub const POI_ALL: u32 = POI_BED | POI_WORKSTATION | POI_NETHER_PORTAL | POI_BELL
+
+/// Minimum non-empty power-of-two capacity for the open-addressed section table.
+priv const MIN_SECTION_BUCKETS: u64 = 16u64
+
+/// Minimum valid section coordinate representable by an `i32` block coordinate (`-2^31 / 16`).
+priv const MIN_SECTION_COORD: i64 = -134_217_728i64
+
+/// Maximum valid section coordinate representable by an `i32` block coordinate (`(2^31 - 1) / 16`).
+priv const MAX_SECTION_COORD: i64 = 134_217_727i64
+
+/// Point-of-interest record indexed by exact world block position `(x, y, z)`.
+@derive(Copy, Eq)
+pub struct PoiEntry {
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// POI kind bitmask (for example `POI_BED`, `POI_WORKSTATION`, `POI_NETHER_PORTAL`, `POI_BELL`).
+    pub kind: u32
+    /// Caller-defined metadata (for example workstation subtype or free ticket count).
+    pub payload: u32
+}
+
+/// Constructs a `PoiEntry` at `(x, y, z)` with `kind` and `payload`.
+pub fn PoiEntry.new(x: i32, y: i32, z: i32, kind: u32, payload: u32) -> PoiEntry {
+    PoiEntry { x: x, y: y, z: z, kind: kind, payload: payload }
+}
+
+/// Nearest-neighbor match returned by `PoiSpatialIndex.find_nearest_in_range`.
+@derive(Copy, Eq)
+pub struct PoiMatch {
+    /// Winning POI record (ties broken deterministically by ascending `(x, y, z)`).
+    pub entry: PoiEntry
+    /// Exact squared Euclidean distance in blocks from the query origin to `entry`.
+    pub dist_sq: u64
+}
+
+/// Diagnostic counters returned by `PoiSpatialIndex.find_nearest_in_range_stats`.
+@derive(Copy, Eq)
+pub struct PoiQueryStats {
+    /// Number of concentric Chebyshev shells started during the query.
+    pub shells_checked: u32
+    /// Number of section coordinates probed or occupied buckets inspected.
+    pub sections_probed: u32
+    /// Number of individual POI entries evaluated for distance and kind match.
+    pub entries_checked: u32
+    /// `true` if a sparse huge-radius query switched to scanning occupied buckets directly.
+    pub used_bucket_scan: bool
+}
+
+/// Intrusive pool node storing one POI record or linking into the free list.
+@derive(Copy, Eq)
+priv struct PoiNode {
+    /// Stored POI record when `alive` is `true`.
+    pub entry: PoiEntry
+    /// Next pool index in the section chain or free list (`NONE_IDX` at tail).
+    pub next: u32
+    /// `true` while this pool slot holds a live POI.
+    pub alive: bool
+}
+
+/// Open-addressed hash table slot indexing all POIs in one `16x16x16` chunk section.
+@derive(Copy, Eq)
+priv struct SectionBucket {
+    /// `true` while this slot holds a non-empty chunk section.
+    pub occupied: bool
+    /// Chunk section X coordinate (`floor(x / 16)`).
+    pub sx: i32
+    /// Chunk section Y coordinate (`floor(y / 16)`).
+    pub sy: i32
+    /// Chunk section Z coordinate (`floor(z / 16)`).
+    pub sz: i32
+    /// Bitwise OR of `entry.kind` for every live POI in this section.
+    pub kind_union: u32
+    /// Count of live POIs stored in this section.
+    pub len: u32
+    /// Head index into `PoiSpatialIndex.entries` (`NONE_IDX` when empty).
+    pub head: u32
+}
+
+/// Mutable search accumulator threaded through shell probing without heap allocation.
+@derive(Copy, Eq)
+priv struct PoiSearchState {
+    /// `true` once at least one matching POI within `radius` has been found.
+    pub found: bool
+    /// Best squared Euclidean distance observed so far (initialized to `radius * radius`).
+    pub best_sq: u64
+    /// Best matching POI observed so far.
+    pub best: PoiEntry
+    /// Count of section lookups performed.
+    pub sections_probed: u32
+    /// Count of individual POI entries tested.
+    pub entries_checked: u32
+}
+
+priv fn empty_poi_entry() -> PoiEntry {
+    PoiEntry { x: 0i32, y: 0i32, z: 0i32, kind: 0u32, payload: 0u32 }
+}
+
+priv fn empty_section_bucket() -> SectionBucket {
+    SectionBucket {
+        occupied: false
+        sx: 0i32
+        sy: 0i32
+        sz: 0i32
+        kind_union: 0u32
+        len: 0u32
+        head: NONE_IDX
+    }
+}
+
+/// Mixes a chunk section coordinate triple `(sx, sy, sz)` into a uniform 64-bit hash.
+@overflow(wrap)
+priv fn hash_section(sx: i32, sy: i32, sz: i32) -> u64 {
+    let h: u64 = (sx.to_i64().to_u64() * 0x9E37_79B9_7F4A_7C15u64)
+        ^ (sy.to_i64().to_u64() * 0xBF58_476D_1CE4_E5B9u64)
+        ^ (sz.to_i64().to_u64() * 0x94D0_49BB_1331_11EBu64)
+    let z: u64 = h + 0x9E37_79B9_7F4A_7C15u64
+    let z1: u64 = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z2: u64 = (z1 ^ (z1 >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z2 ^ (z2 >> 31u64)
+}
+
+/// Rounds `min_cap` up to a power of two at least `MIN_SECTION_BUCKETS`.
+priv fn next_pow2_buckets(min_cap: u64) -> u64 {
+    let cap: u64 = MIN_SECTION_BUCKETS
+    while cap < min_cap && cap < (1u64 << 60u64) {
+        cap = cap << 1u64
+    }
+    cap
+}
+
+/// Computes the bucket capacity required to hold `section_cap` sections at `<= 70%` load.
+priv fn buckets_for_sections(section_cap: u64) -> u64 {
+    if section_cap == 0u64 {
+        return 0u64
+    }
+    let min_slots: u64 = (section_cap * 10u64 + 6u64) / 7u64 + 1u64
+    next_pow2_buckets(min_slots)
+}
+
+/// Flat open-addressed spatial hash indexing points of interest by `16x16x16` chunk section.
+pub struct PoiSpatialIndex {
+    /// Power-of-two open-addressed section table (empty until first insert or `with_capacity`).
+    priv buckets: Vec<SectionBucket>
+    /// Flat node pool holding all live POI chains and the intrusive free list.
+    priv entries: Vec<PoiNode>
+    /// Head index of the recycled node free list (`NONE_IDX` when empty).
+    priv free_head: u32
+    /// Number of live POIs currently stored.
+    priv count: u64
+    /// Number of currently occupied non-empty sections in `buckets`.
+    priv active_sections: u64
+}
+
+/// Creates an empty `PoiSpatialIndex` with zero initial heap allocations.
+pub fn PoiSpatialIndex.new() -> PoiSpatialIndex {
+    PoiSpatialIndex {
+        buckets: Vec.new<SectionBucket>()
+        entries: Vec.new<PoiNode>()
+        free_head: NONE_IDX
+        count: 0u64
+        active_sections: 0u64
+    }
+}
+
+/// Creates an empty `PoiSpatialIndex` preallocated for `section_cap` sections and `entry_cap` POIs.
+pub fn PoiSpatialIndex.with_capacity(section_cap: u64, entry_cap: u64) -> PoiSpatialIndex {
+    let bcap: u64 = buckets_for_sections(section_cap)
+    PoiSpatialIndex {
+        buckets: Vec.filled<SectionBucket>(bcap, empty_section_bucket())
+        entries: Vec.with_capacity<PoiNode>(entry_cap)
+        free_head: NONE_IDX
+        count: 0u64
+        active_sections: 0u64
+    }
+}
+
+/// Returns the total number of live POIs stored in `idx`.
+pub fn PoiSpatialIndex.len(idx: PoiSpatialIndex) -> u64 {
+    idx.count
+}
+
+/// Returns `true` when `idx` holds zero live POIs.
+pub fn PoiSpatialIndex.is_empty(idx: PoiSpatialIndex) -> bool {
+    idx.count == 0u64
+}
+
+/// Returns the number of non-empty chunk sections currently indexed in `idx`.
+pub fn PoiSpatialIndex.section_count(idx: PoiSpatialIndex) -> u64 {
+    idx.active_sections
+}
+
+/// Removes all POIs and clears all section buckets while keeping allocated capacity.
+pub fn PoiSpatialIndex.clear(mut idx: PoiSpatialIndex) {
+    if idx.count == 0u64 && idx.active_sections == 0u64 {
+        return
+    }
+    let bn: u64 = idx.buckets.len()
+    let bi: u64 = 0u64
+    while bi < bn {
+        idx.buckets[bi] = empty_section_bucket()
+        bi += 1u64
+    }
+    idx.entries.clear()
+    idx.free_head = NONE_IDX
+    idx.count = 0u64
+    idx.active_sections = 0u64
+}
+
+/// Returns `(found, slot_idx)` for section `(sx, sy, sz)` in a non-empty `buckets` table.
+priv fn find_section_slot(buckets: [SectionBucket], sx: i32, sy: i32, sz: i32) -> (bool, u64) {
+    let mask: u64 = buckets.len() - 1u64
+    let slot: u64 = hash_section(sx, sy, sz) & mask
+    loop {
+        let b: SectionBucket = buckets[slot]
+        if !b.occupied {
+            return (false, slot)
+        }
+        if b.sx == sx && b.sy == sy && b.sz == sz {
+            return (true, slot)
+        }
+        slot = (slot + 1u64) & mask
+    }
+}
+
+/// Rehashes `idx.buckets` to `new_cap` (a power of two).
+priv fn rehash_sections(mut idx: PoiSpatialIndex, new_cap: u64) {
+    let next_buckets: Vec<SectionBucket> = Vec.filled<SectionBucket>(new_cap, empty_section_bucket())
+    let mask: u64 = new_cap - 1u64
+    let old_n: u64 = idx.buckets.len()
+    let i: u64 = 0u64
+    while i < old_n {
+        let b: SectionBucket = idx.buckets[i]
+        if b.occupied {
+            let slot: u64 = hash_section(b.sx, b.sy, b.sz) & mask
+            while next_buckets[slot].occupied {
+                slot = (slot + 1u64) & mask
+            }
+            next_buckets[slot] = b
+        }
+        i += 1u64
+    }
+    idx.buckets = move next_buckets
+}
+
+/// Ensures `idx.buckets` can accommodate one additional section at `<= 70%` load.
+priv fn ensure_section_space(mut idx: PoiSpatialIndex) {
+    let cur_cap: u64 = idx.buckets.len()
+    if cur_cap == 0u64 {
+        rehash_sections(mut idx, MIN_SECTION_BUCKETS)
+        return
+    }
+    if (idx.active_sections + 1u64) * 10u64 > cur_cap * 7u64 {
+        rehash_sections(mut idx, cur_cap << 1u64)
+    }
+}
+
+/// Allocates a pool slot for `entry` with link `next`, reusing the free list first.
+priv fn alloc_poi_node(mut idx: PoiSpatialIndex, entry: PoiEntry, next: u32) -> u32 {
+    if idx.free_head != NONE_IDX {
+        let ni: u32 = idx.free_head
+        let ni_u: u64 = ni.to_u64()
+        idx.free_head = idx.entries[ni_u].next
+        idx.entries[ni_u] = PoiNode { entry: entry, next: next, alive: true }
+        return ni
+    }
+    let ni: u32 = idx.entries.len().to_u32()
+    idx.entries.push(PoiNode { entry: entry, next: next, alive: true })
+    ni
+}
+
+/// Recomputes the bitwise-OR `kind_union` of all nodes linked from `head`.
+priv fn recompute_kind_union(entries: [PoiNode], head: u32) -> u32 {
+    let acc: u32 = 0u32
+    let cur: u32 = head
+    while cur != NONE_IDX {
+        let node: PoiNode = entries[cur.to_u64()]
+        acc = acc | node.entry.kind
+        cur = node.next
+    }
+    acc
+}
+
+/// Removes the occupied bucket at `erase_slot` using backward-shift deletion (no tombstones).
+@overflow(wrap)
+priv fn erase_section_bucket(mut buckets: [SectionBucket], erase_slot: u64) {
+    let mask: u64 = buckets.len() - 1u64
+    let gap: u64 = erase_slot
+    let cur: u64 = (erase_slot + 1u64) & mask
+    while buckets[cur].occupied {
+        let b: SectionBucket = buckets[cur]
+        let home: u64 = hash_section(b.sx, b.sy, b.sz) & mask
+        let dist_cur: u64 = (cur - home) & mask
+        let dist_gap: u64 = (cur - gap) & mask
+        if dist_cur >= dist_gap {
+            buckets[gap] = b
+            gap = cur
+        }
+        cur = (cur + 1u64) & mask
+    }
+    buckets[gap] = empty_section_bucket()
+}
+
+/// Inserts `entry` at `(entry.x, entry.y, entry.z)`, updating the existing record in place
+/// if a POI already occupies that exact block coordinate.
+/// Returns `true` when a new POI was added and `false` when an existing entry was replaced
+/// (or if the `u32` pool index capacity is exhausted).
+pub fn PoiSpatialIndex.insert(mut idx: PoiSpatialIndex, entry: PoiEntry) -> bool {
+    let sx: i32 = floor_div_16(entry.x)
+    let sy: i32 = floor_div_16(entry.y)
+    let sz: i32 = floor_div_16(entry.z)
+    if idx.buckets.len() > 0u64 {
+        let (found, slot) = find_section_slot(idx.buckets.view_of(), sx, sy, sz)
+        if found {
+            let b: SectionBucket = idx.buckets[slot]
+            let cur: u32 = b.head
+            while cur != NONE_IDX {
+                let ci: u64 = cur.to_u64()
+                let prev: PoiEntry = idx.entries[ci].entry
+                if prev.x == entry.x && prev.y == entry.y && prev.z == entry.z {
+                    idx.entries[ci].entry = entry
+                    if prev.kind != entry.kind {
+                        idx.buckets[slot].kind_union = recompute_kind_union(idx.entries.view_of(), b.head)
+                    }
+                    return false
+                }
+                cur = idx.entries[ci].next
+            }
+            if idx.free_head == NONE_IDX && idx.entries.len() >= 0xFFFF_FFFEu64 {
+                return false
+            }
+            let ni: u32 = alloc_poi_node(mut idx, entry, b.head)
+            idx.buckets[slot].head = ni
+            idx.buckets[slot].len = b.len + 1u32
+            idx.buckets[slot].kind_union = b.kind_union | entry.kind
+            idx.count = idx.count + 1u64
+            return true
+        }
+    }
+    if idx.free_head == NONE_IDX && idx.entries.len() >= 0xFFFF_FFFEu64 {
+        return false
+    }
+    ensure_section_space(mut idx)
+    let (_, slot) = find_section_slot(idx.buckets.view_of(), sx, sy, sz)
+    let ni: u32 = alloc_poi_node(mut idx, entry, NONE_IDX)
+    idx.buckets[slot] = SectionBucket {
+        occupied: true
+        sx: sx
+        sy: sy
+        sz: sz
+        kind_union: entry.kind
+        len: 1u32
+        head: ni
+    }
+    idx.active_sections = idx.active_sections + 1u64
+    idx.count = idx.count + 1u64
+    true
+}
+
+/// Removes the POI stored at exact block coordinate `(x, y, z)`, if any.
+/// Deletes empty sections via backward-shift deletion and recycles the node slot.
+/// Returns `true` if a POI was removed.
+pub fn PoiSpatialIndex.remove(mut idx: PoiSpatialIndex, x: i32, y: i32, z: i32) -> bool {
+    if idx.count == 0u64 || idx.buckets.len() == 0u64 {
+        return false
+    }
+    let sx: i32 = floor_div_16(x)
+    let sy: i32 = floor_div_16(y)
+    let sz: i32 = floor_div_16(z)
+    let (found, slot) = find_section_slot(idx.buckets.view_of(), sx, sy, sz)
+    if !found {
+        return false
+    }
+    let b: SectionBucket = idx.buckets[slot]
+    let prev_idx: u32 = NONE_IDX
+    let cur: u32 = b.head
+    while cur != NONE_IDX {
+        let ci: u64 = cur.to_u64()
+        let node: PoiNode = idx.entries[ci]
+        if node.entry.x == x && node.entry.y == y && node.entry.z == z {
+            let new_head: u32 = if prev_idx == NONE_IDX {
+                node.next
+            } else {
+                idx.entries[prev_idx.to_u64()].next = node.next
+                b.head
+            }
+            idx.entries[ci] = PoiNode { entry: empty_poi_entry(), next: idx.free_head, alive: false }
+            idx.free_head = cur
+            idx.count = idx.count - 1u64
+            if new_head == NONE_IDX {
+                erase_section_bucket(mut idx.buckets.view_of_mut(), slot)
+                idx.active_sections = idx.active_sections - 1u64
+            } else {
+                idx.buckets[slot].head = new_head
+                idx.buckets[slot].len = b.len - 1u32
+                idx.buckets[slot].kind_union = recompute_kind_union(idx.entries.view_of(), new_head)
+            }
+            return true
+        }
+        prev_idx = cur
+        cur = node.next
+    }
+    false
+}
+
+/// Returns the POI stored at exact block coordinate `(x, y, z)`, or `.None`.
+pub fn PoiSpatialIndex.get(idx: PoiSpatialIndex, x: i32, y: i32, z: i32) -> Option<PoiEntry> {
+    if idx.count == 0u64 || idx.buckets.len() == 0u64 {
+        return .None
+    }
+    let (found, slot) = find_section_slot(
+        idx.buckets.view_of(),
+        floor_div_16(x),
+        floor_div_16(y),
+        floor_div_16(z),
+    )
+    if !found {
+        return .None
+    }
+    let cur: u32 = idx.buckets[slot].head
+    while cur != NONE_IDX {
+        let node: PoiNode = idx.entries[cur.to_u64()]
+        if node.entry.x == x && node.entry.y == y && node.entry.z == z {
+            return .Some(node.entry)
+        }
+        cur = node.next
+    }
+    .None
+}
+
+/// Returns the number of live POIs stored inside chunk section `(sx, sy, sz)`.
+pub fn PoiSpatialIndex.section_len(idx: PoiSpatialIndex, sx: i32, sy: i32, sz: i32) -> u32 {
+    if idx.active_sections == 0u64 || idx.buckets.len() == 0u64 {
+        return 0u32
+    }
+    let (found, slot) = find_section_slot(idx.buckets.view_of(), sx, sy, sz)
+    if found { idx.buckets[slot].len } else { 0u32 }
+}
+
+/// Returns `|a - b|` as `u64` without signed overflow.
+priv fn abs_diff_i32(a: i32, b: i32) -> u64 {
+    let ai: i64 = a.to_i64()
+    let bi: i64 = b.to_i64()
+    if ai >= bi { (ai - bi).to_u64() } else { (bi - ai).to_u64() }
+}
+
+/// Returns the minimum 1D block distance from coordinate `q` to the closed section interval `[s*16, s*16+15]`.
+priv fn min_dist_to_section_1d(q: i32, s: i32) -> u64 {
+    let qi: i64 = q.to_i64()
+    let lo: i64 = s.to_i64() * 16i64
+    let hi: i64 = lo + 15i64
+    if qi < lo {
+        (lo - qi).to_u64()
+    } else if qi > hi {
+        (qi - hi).to_u64()
+    } else {
+        0u64
+    }
+}
+
+/// Returns the minimum 1D distance from local offset `local` (`0..=15`) to Chebyshev shell `k >= 1`.
+priv fn min_axis_dist_to_shell(local: u64, k: u64) -> u64 {
+    let pos_edge: u64 = 16u64 - local
+    let neg_edge: u64 = local + 1u64
+    let edge: u64 = if pos_edge < neg_edge { pos_edge } else { neg_edge }
+    (k - 1u64) * 16u64 + edge
+}
+
+/// Returns the number of surface cells in Chebyshev shell `k >= 1`, saturating to `std.u64.MAX` for huge `k`.
+priv fn shell_surface_cells(k: u64) -> u64 {
+    if k > 65_535u64 {
+        return std.u64.MAX
+    }
+    24u64 * k * k + 2u64
+}
+
+/// Returns `true` if candidate `(d_sq, e)` strictly beats `(best_sq, best)` under deterministic tie-breaking.
+priv fn poi_is_better(d_sq: u64, e: PoiEntry, found: bool, best_sq: u64, best: PoiEntry) -> bool {
+    if !found {
+        return true
+    }
+    if d_sq != best_sq {
+        return d_sq < best_sq
+    }
+    if e.x != best.x {
+        return e.x < best.x
+    }
+    if e.y != best.y {
+        return e.y < best.y
+    }
+    e.z < best.z
+}
+
+/// Evaluates all POI entries inside bucket `b` against the current best match in `st`.
+priv fn scan_section_bucket(
+    entries: [PoiNode],
+    b: SectionBucket,
+    qx: i32,
+    qy: i32,
+    qz: i32,
+    r_u64: u64,
+    kind_mask: u32,
+    mut st: PoiSearchState,
+) {
+    if (b.kind_union & kind_mask) == 0u32 {
+        return
+    }
+    let cur: u32 = b.head
+    while cur != NONE_IDX {
+        let node: PoiNode = entries[cur.to_u64()]
+        st.entries_checked = st.entries_checked + 1u32
+        let e: PoiEntry = node.entry
+        if (e.kind & kind_mask) != 0u32 {
+            let dx: u64 = abs_diff_i32(e.x, qx)
+            let dy: u64 = abs_diff_i32(e.y, qy)
+            let dz: u64 = abs_diff_i32(e.z, qz)
+            if dx <= r_u64 && dy <= r_u64 && dz <= r_u64 {
+                // Since dx, dy, dz <= r_u64 <= 2^31 - 1, sum of squares <= 3 * (2^31 - 1)^2 < 2^64.
+                let d_sq: u64 = dx * dx + dy * dy + dz * dz
+                if d_sq <= st.best_sq && poi_is_better(d_sq, e, st.found, st.best_sq, st.best) {
+                    st.found = true
+                    st.best_sq = d_sq
+                    st.best = e
+                }
+            }
+        }
+        cur = node.next
+    }
+}
+
+/// Looks up and scans section `(sx, sy, sz)` when its exact minimum distance to `(qx, qy, qz)`
+/// does not exceed `st.best_sq`.
+priv fn probe_section_at(
+    buckets: [SectionBucket],
+    entries: [PoiNode],
+    sx_i: i64,
+    sy_i: i64,
+    sz_i: i64,
+    qx: i32,
+    qy: i32,
+    qz: i32,
+    r_u64: u64,
+    kind_mask: u32,
+    mut st: PoiSearchState,
+) {
+    if sx_i < MIN_SECTION_COORD
+        || sx_i > MAX_SECTION_COORD
+        || sy_i < MIN_SECTION_COORD
+        || sy_i > MAX_SECTION_COORD
+        || sz_i < MIN_SECTION_COORD
+        || sz_i > MAX_SECTION_COORD
+    {
+        return
+    }
+    let sx: i32 = sx_i.to_i32()
+    let sy: i32 = sy_i.to_i32()
+    let sz: i32 = sz_i.to_i32()
+    let mdx: u64 = min_dist_to_section_1d(qx, sx)
+    if mdx > r_u64 {
+        return
+    }
+    let mdy: u64 = min_dist_to_section_1d(qy, sy)
+    if mdy > r_u64 {
+        return
+    }
+    let mdz: u64 = min_dist_to_section_1d(qz, sz)
+    if mdz > r_u64 {
+        return
+    }
+    let min_sq: u64 = mdx * mdx + mdy * mdy + mdz * mdz
+    if min_sq > st.best_sq {
+        return
+    }
+    st.sections_probed = st.sections_probed + 1u32
+    let (found, slot) = find_section_slot(buckets, sx, sy, sz)
+    if !found {
+        return
+    }
+    scan_section_bucket(entries, buckets[slot], qx, qy, qz, r_u64, kind_mask, mut st)
+}
+
+/// Probes the six non-overlapping boundary faces of Chebyshev shell `k >= 1` centered at `(qxs, qys, qzs)`.
+priv fn probe_chebyshev_shell(
+    buckets: [SectionBucket],
+    entries: [PoiNode],
+    qxs: i64,
+    qys: i64,
+    qzs: i64,
+    ki: i64,
+    qx: i32,
+    qy: i32,
+    qz: i32,
+    r_u64: u64,
+    kind_mask: u32,
+    mut st: PoiSearchState,
+) {
+    // 1. X faces: dx in {-k, +k}, dy in [-k, +k], dz in [-k, +k].
+    let dy: i64 = -ki
+    while dy <= ki {
+        let dz: i64 = -ki
+        while dz <= ki {
+            probe_section_at(buckets, entries, qxs - ki, qys + dy, qzs + dz, qx, qy, qz, r_u64, kind_mask, mut st)
+            probe_section_at(buckets, entries, qxs + ki, qys + dy, qzs + dz, qx, qy, qz, r_u64, kind_mask, mut st)
+            dz += 1i64
+        }
+        dy += 1i64
+    }
+    // 2. Y faces (excluding X edges): dy in {-k, +k}, dx in [-(k-1), +(k-1)], dz in [-k, +k].
+    let inner: i64 = ki - 1i64
+    let dx: i64 = -inner
+    while dx <= inner {
+        let dz: i64 = -ki
+        while dz <= ki {
+            probe_section_at(buckets, entries, qxs + dx, qys - ki, qzs + dz, qx, qy, qz, r_u64, kind_mask, mut st)
+            probe_section_at(buckets, entries, qxs + dx, qys + ki, qzs + dz, qx, qy, qz, r_u64, kind_mask, mut st)
+            dz += 1i64
+        }
+        dx += 1i64
+    }
+    // 3. Z faces (excluding X and Y edges): dz in {-k, +k}, dx in [-(k-1), +(k-1)], dy in [-(k-1), +(k-1)].
+    let dx2: i64 = -inner
+    while dx2 <= inner {
+        let dy2: i64 = -inner
+        while dy2 <= inner {
+            probe_section_at(buckets, entries, qxs + dx2, qys + dy2, qzs - ki, qx, qy, qz, r_u64, kind_mask, mut st)
+            probe_section_at(buckets, entries, qxs + dx2, qys + dy2, qzs + ki, qx, qy, qz, r_u64, kind_mask, mut st)
+            dy2 += 1i64
+        }
+        dx2 += 1i64
+    }
+}
+
+/// Finds the exact nearest POI within Euclidean distance `radius` (inclusive) of `(x, y, z)`
+/// matching `(entry.kind & kind_mask) != 0`, along with query traversal statistics.
+/// Expands in concentric Chebyshev section shells and stops as soon as the current shell's
+/// minimum possible squared distance exceeds the best match found so far. Ties break
+/// deterministically by ascending `(x, y, z)`.
+pub fn PoiSpatialIndex.find_nearest_in_range_stats(
+    idx: PoiSpatialIndex,
+    x: i32,
+    y: i32,
+    z: i32,
+    radius: i32,
+    kind_mask: u32,
+) -> (Option<PoiMatch>, PoiQueryStats) {
+    let stats: PoiQueryStats = PoiQueryStats {
+        shells_checked: 0u32
+        sections_probed: 0u32
+        entries_checked: 0u32
+        used_bucket_scan: false
+    }
+    if radius < 0i32 || kind_mask == 0u32 || idx.count == 0u64 || idx.buckets.len() == 0u64 {
+        return (.None, stats)
+    }
+    let r_u64: u64 = radius.to_u64()
+    let r_sq: u64 = r_u64 * r_u64
+    let qxs_i32: i32 = floor_div_16(x)
+    let qys_i32: i32 = floor_div_16(y)
+    let qzs_i32: i32 = floor_div_16(z)
+    let qxs: i64 = qxs_i32.to_i64()
+    let qys: i64 = qys_i32.to_i64()
+    let qzs: i64 = qzs_i32.to_i64()
+    let lx: u64 = (x.to_i64() - qxs * 16i64).to_u64()
+    let ly: u64 = (y.to_i64() - qys * 16i64).to_u64()
+    let lz: u64 = (z.to_i64() - qzs * 16i64).to_u64()
+    let buckets: [SectionBucket] = idx.buckets.view_of()
+    let entries: [PoiNode] = idx.entries.view_of()
+    let st: PoiSearchState = PoiSearchState {
+        found: false
+        best_sq: r_sq
+        best: empty_poi_entry()
+        sections_probed: 0u32
+        entries_checked: 0u32
+    }
+    // Shell 0: the origin section itself.
+    stats.shells_checked = 1u32
+    probe_section_at(buckets, entries, qxs, qys, qzs, x, y, z, r_u64, kind_mask, mut st)
+    let k: u64 = 1u64
+    loop {
+        let dx_s: u64 = min_axis_dist_to_shell(lx, k)
+        let dy_s: u64 = min_axis_dist_to_shell(ly, k)
+        let dz_s: u64 = min_axis_dist_to_shell(lz, k)
+        let min_xy: u64 = if dx_s < dy_s { dx_s } else { dy_s }
+        let shell_min_d: u64 = if min_xy < dz_s { min_xy } else { dz_s }
+        if shell_min_d > r_u64 {
+            break
+        }
+        let shell_min_sq: u64 = shell_min_d * shell_min_d
+        if st.found && shell_min_sq > st.best_sq {
+            break
+        }
+        // For very sparse worlds queried with a huge radius, avoid enumerating millions of empty
+        // shell coordinates once a single shell's surface exceeds the flat bucket table length.
+        if shell_surface_cells(k) > buckets.len() {
+            stats.used_bucket_scan = true
+            let bn: u64 = buckets.len()
+            let bi: u64 = 0u64
+            while bi < bn {
+                let b: SectionBucket = buckets[bi]
+                if b.occupied && (b.kind_union & kind_mask) != 0u32 {
+                    let cdx: u64 = abs_diff_i32(b.sx, qxs_i32)
+                    let cdy: u64 = abs_diff_i32(b.sy, qys_i32)
+                    let cdz: u64 = abs_diff_i32(b.sz, qzs_i32)
+                    let cxy: u64 = if cdx > cdy { cdx } else { cdy }
+                    let cheb: u64 = if cxy > cdz { cxy } else { cdz }
+                    if cheb >= k {
+                        let mdx: u64 = min_dist_to_section_1d(x, b.sx)
+                        let mdy: u64 = min_dist_to_section_1d(y, b.sy)
+                        let mdz: u64 = min_dist_to_section_1d(z, b.sz)
+                        if mdx <= r_u64 && mdy <= r_u64 && mdz <= r_u64 {
+                            let min_sq: u64 = mdx * mdx + mdy * mdy + mdz * mdz
+                            if min_sq <= st.best_sq {
+                                st.sections_probed = st.sections_probed + 1u32
+                                scan_section_bucket(entries, b, x, y, z, r_u64, kind_mask, mut st)
+                            }
+                        }
+                    }
+                }
+                bi += 1u64
+            }
+            break
+        }
+        stats.shells_checked = stats.shells_checked + 1u32
+        probe_chebyshev_shell(buckets, entries, qxs, qys, qzs, k.to_i64(), x, y, z, r_u64, kind_mask, mut st)
+        k += 1u64
+    }
+    stats.sections_probed = st.sections_probed
+    stats.entries_checked = st.entries_checked
+    if st.found {
+        (.Some(PoiMatch { entry: st.best, dist_sq: st.best_sq }), stats)
+    } else {
+        (.None, stats)
+    }
+}
+
+/// Finds the exact nearest POI within Euclidean distance `radius` (inclusive) of `(x, y, z)`
+/// whose `kind` shares at least one bit with `kind_mask`.
+/// Returns `.None` when no matching POI exists, `radius < 0`, or `kind_mask == 0`.
+pub fn PoiSpatialIndex.find_nearest_in_range(
+    idx: PoiSpatialIndex,
+    x: i32,
+    y: i32,
+    z: i32,
+    radius: i32,
+    kind_mask: u32,
+) -> Option<PoiMatch> {
+    let (res, _) = PoiSpatialIndex.find_nearest_in_range_stats(idx, x, y, z, radius, kind_mask)
+    res
+}

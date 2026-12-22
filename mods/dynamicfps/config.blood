@@ -1,0 +1,1080 @@
+namespace dynamicfps
+
+// Configuration model, defaults, and `bcfg` codec for the Dynamic FPS port.
+//
+// Upstream reference: `juliand665/Dynamic-FPS` (`v3.11.10`, MIT,
+// `fa09373b4112c324468f32177dbaeafb5f469278`).
+
+/// Number of `PowerState` variants.
+pub const POWER_STATE_COUNT: u64 = 6u64
+
+/// Number of Minecraft `SoundSource` channels tracked per state.
+pub const SOUND_CHANNEL_COUNT: u64 = 10u64
+
+/// Nanoseconds per second (`1e9`).
+pub const NS_PER_SEC: u64 = 1_000_000_000u64
+
+/// Nanoseconds per millisecond (`1e6`).
+pub const NS_PER_MS: u64 = 1_000_000u64
+
+/// Fixed client tick rate used by smooth volume transitions (`20` ticks/s).
+pub const CLIENT_TICKS_PER_SEC: f32 = 20.0f32
+
+/// Minimum display-limiter FPS kept for responsive wakeup (`15` FPS).
+///
+/// Targets strictly below this limit cancel intermediate frames while polling
+/// the display loop at `MIN_FRAME_RATE_LIMIT`.
+pub const MIN_FRAME_RATE_LIMIT: u32 = 15u32
+
+/// Frame rate target treated as unlimited by Minecraft (`260` FPS).
+pub const NO_FRAME_RATE_LIMIT: u32 = 260u32
+
+/// Sentinel stored in `StateConfig.frame_rate_target_raw` for unlimited FPS.
+pub const FRAME_RATE_UNLIMITED_RAW: i32 = -1i32
+
+/// Default frame rate limit applied on title screens when not uncapped (`60` FPS).
+pub const TITLE_FRAME_RATE_LIMIT: u32 = 60u32
+
+/// Cap applied to uncapped menus without vsync to avoid coil whine (`250` FPS).
+pub const UNCAP_MENU_FRAME_RATE_CAP: u32 = 250u32
+
+/// Default idle timeout before entering `PowerState.Abandoned` (`300` seconds).
+pub const DEFAULT_ABANDONED_AFTER_SEC: u32 = 300u32
+
+/// Default critical battery percentage threshold (`10`%).
+pub const DEFAULT_CRITICAL_BATTERY_LEVEL: u8 = 10u8
+
+/// Default volume ramp-up speed (`1.0` per second).
+pub const DEFAULT_VOLUME_TRANSITION_UP: f32 = 1.0f32
+
+/// Default volume ramp-down speed (`0.5` per second).
+pub const DEFAULT_VOLUME_TRANSITION_DOWN: f32 = 0.5f32
+
+/// Sentinel stored in `VolumeTransitionConfig` for immediate volume changes.
+pub const VOLUME_TRANSITION_IMMEDIATE_RAW: f32 = -1.0f32
+
+/// Speed returned by `VolumeTransitionConfig.up_rate`/`down_rate` when immediate.
+pub const VOLUME_TRANSITION_IMMEDIATE: f32 = 10.0f32
+
+/// Maximum poll-sleep interval when canceling frames (`NS_PER_SEC / 15`).
+pub const POLL_SLEEP_INTERVAL_NS: u64 = 66_666_666u64
+
+/// Canonical `bcfg` header written by `encode_config`.
+priv const BCFG_HEADER: str = "Dynamic FPS configuration (dynamicfps.bcfg)"
+
+/// Device and window power state applied to the Minecraft client.
+///
+/// `OnBattery` maps 1:1 to upstream `PowerState.UNPLUGGED`.
+@derive(Copy, Eq)
+pub enum PowerState {
+    /// Window is focused and active.
+    Focused
+    /// Pointer is positioned over an unfocused window.
+    Hovered
+    /// Another application holds focus while the window stays visible.
+    Unfocused
+    /// Window is focused, but the user has sent no input for `abandoned_after_sec`.
+    Abandoned
+    /// Window is minimized, occluded, or otherwise hidden.
+    Invisible
+    /// Window is focused and the device is discharging on battery power.
+    OnBattery
+}
+
+/// Degree to which a `PowerState` exposes configurable settings.
+@derive(Copy, Eq)
+pub enum ConfigurabilityLevel {
+    /// Not user-configurable (`Focused` always uses `StateConfig.active()`).
+    Locked
+    /// Partially configurable (`OnBattery` / upstream `UNPLUGGED`).
+    Partial
+    /// Fully configurable (`Hovered`, `Unfocused`, `Invisible`, `Abandoned`).
+    Full
+}
+
+/// Graphics quality preset applied while a power state is active.
+@derive(Copy, Eq)
+pub enum GraphicsState {
+    /// Keep the player's configured graphics options.
+    Default
+    /// Lower graphics options that do not require reloading the world.
+    Reduced
+    /// Lower graphics options to minimal values (may reload the world).
+    Minimal
+}
+
+/// Condition controlling how `PowerState.Abandoned` and idle limiting interact.
+@derive(Copy, Eq)
+pub enum IdleCondition {
+    /// Disable vanilla idle frame limiting; only Dynamic FPS idle checks apply.
+    Off
+    /// Keep vanilla idle frame limiting alongside Dynamic FPS idle checks.
+    Vanilla
+    /// Trigger Dynamic FPS idle detection only while discharging on battery.
+    OnBattery
+}
+
+/// Policy for ignoring the first mouse click after regaining window focus.
+@derive(Copy, Eq)
+pub enum IgnoreInitialClick {
+    /// Never swallow the refocus click.
+    Disabled
+    /// Swallow the refocus click only while inside a loaded world.
+    InWorld
+    /// Always swallow the refocus click.
+    Constant
+}
+
+/// Minecraft audio channel matching `net.minecraft.sounds.SoundSource`.
+@derive(Copy, Eq)
+pub enum SoundChannel {
+    /// Global master volume channel (`"master"`).
+    Master
+    /// Background music channel (`"music"`).
+    Music
+    /// Rain, thunder, and weather channel (`"weather"`).
+    Weather
+    /// Hostile mob sound channel (`"hostile"`).
+    Hostile
+    /// Passive and neutral mob sound channel (`"neutral"`).
+    Neutral
+    /// Player action sound channel (`"players"`).
+    Players
+    /// Block sound channel (`"blocks"`).
+    Blocks
+    /// Ambient environment sound channel (`"ambient"`).
+    Ambient
+    /// Jukebox and note block channel (`"records"`).
+    Records
+    /// Voice chat and narrator channel (`"voice"`).
+    Voice
+}
+
+/// Returns the dense zero-based index (`0..6`) for `state`.
+pub fn PowerState.index(state: PowerState) -> u64 {
+    match state {
+        .Focused => 0u64,
+        .Hovered => 1u64,
+        .Unfocused => 2u64,
+        .Invisible => 3u64,
+        .OnBattery => 4u64,
+        .Abandoned => 5u64,
+    }
+}
+
+/// Returns the `PowerState` for dense index `idx` (`0..6`), or `.None`.
+pub fn PowerState.from_index(idx: u64) -> Option<PowerState> {
+    match idx {
+        0u64 => .Some(.Focused),
+        1u64 => .Some(.Hovered),
+        2u64 => .Some(.Unfocused),
+        3u64 => .Some(.Invisible),
+        4u64 => .Some(.OnBattery),
+        5u64 => .Some(.Abandoned),
+        _ => .None,
+    }
+}
+
+/// Returns the canonical lowercase key name for `state`.
+pub fn PowerState.name(state: PowerState) -> str {
+    match state {
+        .Focused => "focused",
+        .Hovered => "hovered",
+        .Unfocused => "unfocused",
+        .Invisible => "invisible",
+        .OnBattery => "on_battery",
+        .Abandoned => "abandoned",
+    }
+}
+
+/// Returns the configurability level matching upstream `PowerState.ConfigurabilityLevel`.
+pub fn PowerState.configurability(state: PowerState) -> ConfigurabilityLevel {
+    match state {
+        .Focused => .Locked,
+        .OnBattery => .Partial,
+        .Hovered => .Full,
+        .Unfocused => .Full,
+        .Invisible => .Full,
+        .Abandoned => .Full,
+    }
+}
+
+/// Returns the canonical lowercase name for `gs`.
+pub fn GraphicsState.name(gs: GraphicsState) -> str {
+    match gs {
+        .Default => "default",
+        .Reduced => "reduced",
+        .Minimal => "minimal",
+    }
+}
+
+/// Parses a `GraphicsState` from its ASCII name, returning `.None` if unknown.
+pub fn GraphicsState.parse(raw: str) -> Option<GraphicsState> {
+    if eq_ascii_ci(raw, "default") {
+        .Some(.Default)
+    } else if eq_ascii_ci(raw, "reduced") {
+        .Some(.Reduced)
+    } else if eq_ascii_ci(raw, "minimal") {
+        .Some(.Minimal)
+    } else {
+        .None
+    }
+}
+
+/// Returns the canonical lowercase name for `cond`.
+pub fn IdleCondition.name(cond: IdleCondition) -> str {
+    match cond {
+        .Off => "none",
+        .Vanilla => "vanilla",
+        .OnBattery => "on_battery",
+    }
+}
+
+/// Parses an `IdleCondition` from its ASCII name, returning `.None` if unknown.
+pub fn IdleCondition.parse(raw: str) -> Option<IdleCondition> {
+    if eq_ascii_ci(raw, "none") || eq_ascii_ci(raw, "off") {
+        .Some(.Off)
+    } else if eq_ascii_ci(raw, "vanilla") {
+        .Some(.Vanilla)
+    } else if eq_ascii_ci(raw, "on_battery") {
+        .Some(.OnBattery)
+    } else {
+        .None
+    }
+}
+
+/// Returns the canonical lowercase name for `mode`.
+pub fn IgnoreInitialClick.name(mode: IgnoreInitialClick) -> str {
+    match mode {
+        .Disabled => "disabled",
+        .InWorld => "in_world",
+        .Constant => "constant",
+    }
+}
+
+/// Parses an `IgnoreInitialClick` from its ASCII name, returning `.None` if unknown.
+pub fn IgnoreInitialClick.parse(raw: str) -> Option<IgnoreInitialClick> {
+    if eq_ascii_ci(raw, "disabled") {
+        .Some(.Disabled)
+    } else if eq_ascii_ci(raw, "in_world") {
+        .Some(.InWorld)
+    } else if eq_ascii_ci(raw, "constant") {
+        .Some(.Constant)
+    } else {
+        .None
+    }
+}
+
+/// Returns the dense zero-based index (`0..10`) for `channel`.
+pub fn SoundChannel.index(channel: SoundChannel) -> u64 {
+    match channel {
+        .Master => 0u64,
+        .Music => 1u64,
+        .Weather => 2u64,
+        .Hostile => 3u64,
+        .Neutral => 4u64,
+        .Players => 5u64,
+        .Blocks => 6u64,
+        .Ambient => 7u64,
+        .Records => 8u64,
+        .Voice => 9u64,
+    }
+}
+
+/// Returns the `SoundChannel` for index `idx` (`0..10`), or `.None`.
+pub fn SoundChannel.from_index(idx: u64) -> Option<SoundChannel> {
+    match idx {
+        0u64 => .Some(.Master),
+        1u64 => .Some(.Music),
+        2u64 => .Some(.Weather),
+        3u64 => .Some(.Hostile),
+        4u64 => .Some(.Neutral),
+        5u64 => .Some(.Players),
+        6u64 => .Some(.Blocks),
+        7u64 => .Some(.Ambient),
+        8u64 => .Some(.Records),
+        9u64 => .Some(.Voice),
+        _ => .None,
+    }
+}
+
+/// Returns the canonical lowercase Minecraft channel key for `channel`.
+pub fn SoundChannel.name(channel: SoundChannel) -> str {
+    match channel {
+        .Master => "master",
+        .Music => "music",
+        .Weather => "weather",
+        .Hostile => "hostile",
+        .Neutral => "neutral",
+        .Players => "players",
+        .Blocks => "blocks",
+        .Ambient => "ambient",
+        .Records => "records",
+        .Voice => "voice",
+    }
+}
+
+/// Inline, zero-allocation volume multipliers for all 10 Minecraft sound channels.
+@derive(Copy)
+pub struct VolumeMultipliers {
+    /// Per-channel multipliers in `[0.0, 1.0]`, indexed by `SoundChannel.index()`.
+    pub channels: [f32; 10]
+}
+
+/// Returns unity volume multipliers (`1.0` on every channel).
+pub fn VolumeMultipliers.unity() -> VolumeMultipliers {
+    VolumeMultipliers {
+        channels: [
+            1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32,
+            1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32,
+        ]
+    }
+}
+
+/// Returns unity multipliers with `master` overridden and clamped to `[0.0, 1.0]`.
+pub fn VolumeMultipliers.with_master(master: f32) -> VolumeMultipliers {
+    let v: VolumeMultipliers = VolumeMultipliers.unity()
+    v.set(.Master, master)
+    v
+}
+
+/// Returns the raw stored multiplier for `channel` without applying master mute.
+pub fn VolumeMultipliers.raw(vols: VolumeMultipliers, channel: SoundChannel) -> f32 {
+    vols.channels[channel.index()]
+}
+
+/// Returns the effective multiplier for `channel` (`0.0` when `Master` is `0.0`).
+///
+/// Matches upstream `Config.volumeMultiplier(SoundSource)` 1:1.
+pub fn VolumeMultipliers.effective(vols: VolumeMultipliers, channel: SoundChannel) -> f32 {
+    if vols.channels[0u64] == 0.0f32 {
+        0.0f32
+    } else {
+        vols.channels[channel.index()]
+    }
+}
+
+/// Sets `channel` to `value`, clamping finite values to `[0.0, 1.0]` and mapping
+/// non-finite values to `1.0`.
+pub fn VolumeMultipliers.set(mut vols: VolumeMultipliers, channel: SoundChannel, value: f32) {
+    vols.channels[channel.index()] = sanitize_unit_f32(value, 1.0f32)
+}
+
+/// Returns `true` when every channel in `a` equals `b` exactly.
+pub fn VolumeMultipliers.eq(a: VolumeMultipliers, b: VolumeMultipliers) -> bool {
+    let i: u64 = 0u64
+    while i < SOUND_CHANNEL_COUNT {
+        if a.channels[i] != b.channels[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Per-power-state settings matching upstream `dynamic_fps.impl.config.Config`.
+@derive(Copy)
+pub struct StateConfig {
+    /// Raw FPS target (`-1` or `>= 260` means unlimited; `0` disables rendering).
+    pub frame_rate_target_raw: i32
+    /// Whether to force vertical sync while this state is active.
+    pub enable_vsync: bool
+    /// Per-channel volume multipliers applied while this state is active.
+    pub volumes: VolumeMultipliers
+    /// Graphics preset applied while this state is active.
+    pub graphics_state: GraphicsState
+    /// Whether toast notifications remain visible in this state.
+    pub show_toasts: bool
+    /// Whether to request garbage collection upon entering this state.
+    pub run_garbage_collector: bool
+}
+
+/// Returns the immutable active config used when `PowerState.Focused`.
+pub fn StateConfig.active() -> StateConfig {
+    StateConfig {
+        frame_rate_target_raw: FRAME_RATE_UNLIMITED_RAW,
+        enable_vsync: false,
+        volumes: VolumeMultipliers.unity(),
+        graphics_state: .Default,
+        show_toasts: true,
+        run_garbage_collector: false,
+    }
+}
+
+/// Returns the default upstream configuration for `state`.
+pub fn StateConfig.default_for(state: PowerState) -> StateConfig {
+    match state {
+        .Focused => StateConfig.active(),
+        .Hovered => StateConfig {
+            frame_rate_target_raw: 60i32,
+            enable_vsync: false,
+            volumes: VolumeMultipliers.unity(),
+            graphics_state: .Default,
+            show_toasts: true,
+            run_garbage_collector: false,
+        },
+        .Unfocused => StateConfig {
+            frame_rate_target_raw: 1i32,
+            enable_vsync: false,
+            volumes: VolumeMultipliers.with_master(0.25f32),
+            graphics_state: .Default,
+            show_toasts: false,
+            run_garbage_collector: false,
+        },
+        .Invisible => StateConfig {
+            frame_rate_target_raw: 0i32,
+            enable_vsync: false,
+            volumes: VolumeMultipliers.with_master(0.0f32),
+            graphics_state: .Default,
+            show_toasts: false,
+            run_garbage_collector: false,
+        },
+        .OnBattery => StateConfig {
+            frame_rate_target_raw: FRAME_RATE_UNLIMITED_RAW,
+            enable_vsync: true,
+            volumes: VolumeMultipliers.unity(),
+            graphics_state: .Default,
+            show_toasts: true,
+            run_garbage_collector: false,
+        },
+        .Abandoned => StateConfig {
+            frame_rate_target_raw: 10i32,
+            enable_vsync: false,
+            volumes: VolumeMultipliers.unity(),
+            graphics_state: .Default,
+            show_toasts: false,
+            run_garbage_collector: false,
+        },
+    }
+}
+
+/// Returns the effective FPS target (`NO_FRAME_RATE_LIMIT` when unlimited).
+pub fn StateConfig.frame_rate_target(sc: StateConfig) -> u32 {
+    if sc.frame_rate_target_raw < 0i32 || sc.frame_rate_target_raw >= NO_FRAME_RATE_LIMIT.to_i32() {
+        NO_FRAME_RATE_LIMIT
+    } else {
+        sc.frame_rate_target_raw.to_u32()
+    }
+}
+
+/// Sets the FPS target, normalizing values `>= NO_FRAME_RATE_LIMIT` to `-1`.
+pub fn StateConfig.set_frame_rate_target(mut sc: StateConfig, fps: u32) {
+    if fps >= NO_FRAME_RATE_LIMIT {
+        sc.frame_rate_target_raw = FRAME_RATE_UNLIMITED_RAW
+    } else {
+        sc.frame_rate_target_raw = fps.to_i32()
+    }
+}
+
+/// Returns the effective volume multiplier for `channel` in `sc`.
+pub fn StateConfig.volume_multiplier(sc: StateConfig, channel: SoundChannel) -> f32 {
+    sc.volumes.effective(channel)
+}
+
+/// Returns the raw volume multiplier for `channel` in `sc`.
+pub fn StateConfig.raw_volume_multiplier(sc: StateConfig, channel: SoundChannel) -> f32 {
+    sc.volumes.raw(channel)
+}
+
+/// Returns `true` when `a` and `b` have identical normalized settings.
+pub fn StateConfig.eq(a: StateConfig, b: StateConfig) -> bool {
+    a.frame_rate_target() == b.frame_rate_target()
+        && a.enable_vsync == b.enable_vsync
+        && VolumeMultipliers.eq(a.volumes, b.volumes)
+        && a.graphics_state == b.graphics_state
+        && a.show_toasts == b.show_toasts
+        && a.run_garbage_collector == b.run_garbage_collector
+}
+
+/// Idle timeout settings matching upstream `IdleConfig`.
+@derive(Copy, Eq)
+pub struct IdleConfig {
+    /// Seconds without user input before entering `Abandoned` (`0` disables idle).
+    pub abandoned_after_sec: u32
+    /// Condition governing idle tracking and vanilla idle interaction.
+    pub condition: IdleCondition
+}
+
+/// Returns upstream default idle settings (`300` seconds, `.Vanilla`).
+pub fn IdleConfig.default() -> IdleConfig {
+    IdleConfig {
+        abandoned_after_sec: DEFAULT_ABANDONED_AFTER_SEC,
+        condition: .Vanilla,
+    }
+}
+
+/// Battery tracking settings matching upstream `BatteryTrackerConfig`.
+@derive(Copy, Eq)
+pub struct BatteryTrackerConfig {
+    /// Whether battery status monitoring is enabled.
+    pub enabled: bool
+    /// Charge percentage at or below which a critical battery alert fires (`0..=100`).
+    pub critical_level: u8
+    /// Whether discharging while focused switches to `PowerState.OnBattery`.
+    pub switch_states: bool
+    /// Whether battery state and critical-level alerts are emitted.
+    pub notifications: bool
+    /// Whether the battery indicator remains visible when the debug screen is open.
+    pub show_when_debug: bool
+}
+
+/// Returns upstream default battery tracker settings.
+pub fn BatteryTrackerConfig.default() -> BatteryTrackerConfig {
+    BatteryTrackerConfig {
+        enabled: false,
+        critical_level: DEFAULT_CRITICAL_BATTERY_LEVEL,
+        switch_states: false,
+        notifications: true,
+        show_when_debug: false,
+    }
+}
+
+/// Volume ramp speeds matching upstream `VolumeTransitionConfig`.
+@derive(Copy)
+pub struct VolumeTransitionConfig {
+    /// Ramp-up speed in volume units/sec (`-1.0` means immediate).
+    pub up_raw: f32
+    /// Ramp-down speed in volume units/sec (`-1.0` means immediate).
+    pub down_raw: f32
+}
+
+/// Returns upstream default volume transition speeds (`1.0` up, `0.5` down).
+pub fn VolumeTransitionConfig.default() -> VolumeTransitionConfig {
+    VolumeTransitionConfig {
+        up_raw: DEFAULT_VOLUME_TRANSITION_UP,
+        down_raw: DEFAULT_VOLUME_TRANSITION_DOWN,
+    }
+}
+
+/// Returns an immediate (zero-ramp) volume transition config.
+pub fn VolumeTransitionConfig.immediate() -> VolumeTransitionConfig {
+    VolumeTransitionConfig {
+        up_raw: VOLUME_TRANSITION_IMMEDIATE_RAW,
+        down_raw: VOLUME_TRANSITION_IMMEDIATE_RAW,
+    }
+}
+
+/// Returns the effective ramp-up speed (`VOLUME_TRANSITION_IMMEDIATE` when `-1.0`).
+pub fn VolumeTransitionConfig.up_rate(vt: VolumeTransitionConfig) -> f32 {
+    if vt.up_raw < 0.0f32 {
+        VOLUME_TRANSITION_IMMEDIATE
+    } else {
+        vt.up_raw
+    }
+}
+
+/// Returns the effective ramp-down speed (`VOLUME_TRANSITION_IMMEDIATE` when `-1.0`).
+pub fn VolumeTransitionConfig.down_rate(vt: VolumeTransitionConfig) -> f32 {
+    if vt.down_raw < 0.0f32 {
+        VOLUME_TRANSITION_IMMEDIATE
+    } else {
+        vt.down_raw
+    }
+}
+
+/// Sets the ramp-up speed, normalizing values `>= 10.0` (or `< 0.0`) to immediate.
+pub fn VolumeTransitionConfig.set_up(mut vt: VolumeTransitionConfig, rate: f32) {
+    vt.up_raw = normalize_transition_rate(rate, DEFAULT_VOLUME_TRANSITION_UP)
+}
+
+/// Sets the ramp-down speed, normalizing values `>= 10.0` (or `< 0.0`) to immediate.
+pub fn VolumeTransitionConfig.set_down(mut vt: VolumeTransitionConfig, rate: f32) {
+    vt.down_raw = normalize_transition_rate(rate, DEFAULT_VOLUME_TRANSITION_DOWN)
+}
+
+/// Returns `true` when either ramp direction is non-immediate.
+pub fn VolumeTransitionConfig.is_active(vt: VolumeTransitionConfig) -> bool {
+    vt.up_raw >= 0.0f32 || vt.down_raw >= 0.0f32
+}
+
+/// Returns `true` when `a` and `b` have identical transition settings.
+pub fn VolumeTransitionConfig.eq(a: VolumeTransitionConfig, b: VolumeTransitionConfig) -> bool {
+    a.up_raw == b.up_raw && a.down_raw == b.down_raw
+}
+
+/// Root Dynamic FPS configuration matching upstream `DynamicFPSConfig`.
+pub struct DynamicFpsConfig {
+    /// Master enable switch (when `false`, the active state is always `Focused`).
+    pub enabled: bool
+    /// Whether to lift the `60` FPS title-screen cap while focused.
+    pub uncap_menu_frame_rate: bool
+    /// Policy for swallowing the first click after regaining focus.
+    pub ignore_initial_click: IgnoreInitialClick
+    /// Idle timeout configuration.
+    pub idle: IdleConfig
+    /// Battery tracking configuration.
+    pub battery_tracker: BatteryTrackerConfig
+    /// Smooth volume transition configuration.
+    pub volume_transition: VolumeTransitionConfig
+    /// Settings applied in `PowerState.Hovered`.
+    pub hovered: StateConfig
+    /// Settings applied in `PowerState.Unfocused`.
+    pub unfocused: StateConfig
+    /// Settings applied in `PowerState.Invisible`.
+    pub invisible: StateConfig
+    /// Settings applied in `PowerState.OnBattery`.
+    pub on_battery: StateConfig
+    /// Settings applied in `PowerState.Abandoned`.
+    pub abandoned: StateConfig
+}
+
+/// Returns the default configuration matching upstream `default_config.json`.
+pub fn DynamicFpsConfig.default() -> DynamicFpsConfig {
+    DynamicFpsConfig {
+        enabled: true,
+        uncap_menu_frame_rate: false,
+        ignore_initial_click: .Disabled,
+        idle: IdleConfig.default(),
+        battery_tracker: BatteryTrackerConfig.default(),
+        volume_transition: VolumeTransitionConfig.default(),
+        hovered: StateConfig.default_for(.Hovered),
+        unfocused: StateConfig.default_for(.Unfocused),
+        invisible: StateConfig.default_for(.Invisible),
+        on_battery: StateConfig.default_for(.OnBattery),
+        abandoned: StateConfig.default_for(.Abandoned),
+    }
+}
+
+/// Returns the `StateConfig` for `state` (`Focused` always returns `StateConfig.active()`).
+pub fn DynamicFpsConfig.state_config(cfg: DynamicFpsConfig, state: PowerState) -> StateConfig {
+    match state {
+        .Focused => StateConfig.active(),
+        .Hovered => cfg.hovered,
+        .Unfocused => cfg.unfocused,
+        .Invisible => cfg.invisible,
+        .OnBattery => cfg.on_battery,
+        .Abandoned => cfg.abandoned,
+    }
+}
+
+/// Replaces the configurable `StateConfig` for `state` (no-op for `.Focused`).
+pub fn DynamicFpsConfig.set_state_config(mut cfg: DynamicFpsConfig, state: PowerState, sc: StateConfig) {
+    match state {
+        .Focused => {},
+        .Hovered => { cfg.hovered = sc },
+        .Unfocused => { cfg.unfocused = sc },
+        .Invisible => { cfg.invisible = sc },
+        .OnBattery => { cfg.on_battery = sc },
+        .Abandoned => { cfg.abandoned = sc },
+    }
+}
+
+/// Returns whether GC runs on entering `Unfocused` (`unfocused.run_garbage_collector`).
+pub fn DynamicFpsConfig.run_gc_on_unfocus(cfg: DynamicFpsConfig) -> bool {
+    cfg.unfocused.run_garbage_collector
+}
+
+/// Sets whether GC runs on entering `Unfocused` (`unfocused.run_garbage_collector`).
+pub fn DynamicFpsConfig.set_run_gc_on_unfocus(mut cfg: DynamicFpsConfig, enabled: bool) {
+    cfg.unfocused.run_garbage_collector = enabled
+}
+
+/// Returns the idle timeout in seconds (`cfg.idle.abandoned_after_sec`).
+pub fn DynamicFpsConfig.abandoned_after_sec(cfg: DynamicFpsConfig) -> u32 {
+    cfg.idle.abandoned_after_sec
+}
+
+/// Returns `true` when `a` and `b` represent identical normalized configurations.
+pub fn DynamicFpsConfig.eq(a: DynamicFpsConfig, b: DynamicFpsConfig) -> bool {
+    a.enabled == b.enabled
+        && a.uncap_menu_frame_rate == b.uncap_menu_frame_rate
+        && a.ignore_initial_click == b.ignore_initial_click
+        && a.idle == b.idle
+        && a.battery_tracker == b.battery_tracker
+        && VolumeTransitionConfig.eq(a.volume_transition, b.volume_transition)
+        && StateConfig.eq(a.hovered, b.hovered)
+        && StateConfig.eq(a.unfocused, b.unfocused)
+        && StateConfig.eq(a.invisible, b.invisible)
+        && StateConfig.eq(a.on_battery, b.on_battery)
+        && StateConfig.eq(a.abandoned, b.abandoned)
+}
+
+/// Encodes `cfg` into a canonical `bcfg.BcfgDoc` with sorted section keys.
+pub fn encode_config_doc(cfg: DynamicFpsConfig) -> bcfg.BcfgDoc {
+    let doc: bcfg.BcfgDoc = bcfg.BcfgDoc.new()
+    doc.set_header(BCFG_HEADER)
+    doc.set_bool("enabled", cfg.enabled)
+    doc.set_bool("uncap_menu_frame_rate", cfg.uncap_menu_frame_rate)
+    doc.set("ignore_initial_click", cfg.ignore_initial_click.name())
+
+    doc.set_i64("idle.abandoned_after_sec", cfg.idle.abandoned_after_sec.to_i64())
+    doc.set("idle.condition", cfg.idle.condition.name())
+
+    let crit: u8 = if cfg.battery_tracker.critical_level > 100u8 {
+        100u8
+    } else {
+        cfg.battery_tracker.critical_level
+    }
+    doc.set_bool("battery_tracker.enabled", cfg.battery_tracker.enabled)
+    doc.set_i64("battery_tracker.critical_level", crit.to_i64())
+    doc.set_bool("battery_tracker.switch_states", cfg.battery_tracker.switch_states)
+    doc.set_bool("battery_tracker.notifications", cfg.battery_tracker.notifications)
+    doc.set_bool("battery_tracker.show_when_debug", cfg.battery_tracker.show_when_debug)
+
+    let up_clean: f32 = normalize_transition_rate(cfg.volume_transition.up_raw, DEFAULT_VOLUME_TRANSITION_UP)
+    let down_clean: f32 = normalize_transition_rate(cfg.volume_transition.down_raw, DEFAULT_VOLUME_TRANSITION_DOWN)
+    doc.set_f64("volume_transition.up", up_clean.to_f64())
+    doc.set_f64("volume_transition.down", down_clean.to_f64())
+
+    encode_state_into(mut doc, "hovered", cfg.hovered)
+    encode_state_into(mut doc, "unfocused", cfg.unfocused)
+    encode_state_into(mut doc, "invisible", cfg.invisible)
+    encode_state_into(mut doc, "on_battery", cfg.on_battery)
+    encode_state_into(mut doc, "abandoned", cfg.abandoned)
+    doc
+}
+
+/// Encodes `cfg` into canonical `.bcfg` text using `marrow/bcfg`.
+pub fn encode_config(cfg: DynamicFpsConfig) -> str {
+    bcfg.encode(encode_config_doc(cfg))
+}
+
+/// Decodes a `DynamicFpsConfig` from `doc`, clamping invalid values and falling
+/// back to defaults for absent keys.
+///
+/// Accepts upstream and legacy aliases: `states.unplugged.*`, `idle.timeout`,
+/// `idle.idle_time_sec`, root `idle_time` (when `> 0`), `idle_time_sec`,
+/// `run_gc_on_unfocus`, and `states.<name>.volume_multiplier`.
+pub fn decode_config_doc(doc: bcfg.BcfgDoc) -> DynamicFpsConfig {
+    let def: DynamicFpsConfig = DynamicFpsConfig.default()
+    let enabled: bool = doc.get_bool_or("enabled", def.enabled)
+    let uncap_menu: bool = doc.get_bool_or("uncap_menu_frame_rate", def.uncap_menu_frame_rate)
+    let ignore_click: IgnoreInitialClick = match doc.get("ignore_initial_click") {
+        .Some(raw) => IgnoreInitialClick.parse(raw) ?? def.ignore_initial_click,
+        .None => def.ignore_initial_click,
+    }
+
+    let abandoned_sec: u32 = decode_idle_timeout(doc, def.idle.abandoned_after_sec)
+    let idle_cond: IdleCondition = match doc.get("idle.condition") {
+        .Some(raw) => IdleCondition.parse(raw) ?? def.idle.condition,
+        .None => def.idle.condition,
+    }
+
+    let bat: BatteryTrackerConfig = BatteryTrackerConfig {
+        enabled: doc.get_bool_or("battery_tracker.enabled", def.battery_tracker.enabled),
+        critical_level: doc.get_i64_clamped(
+            "battery_tracker.critical_level",
+            def.battery_tracker.critical_level.to_i64(),
+            0i64,
+            100i64,
+        ).to_u8(),
+        switch_states: doc.get_bool_or("battery_tracker.switch_states", def.battery_tracker.switch_states),
+        notifications: doc.get_bool_or("battery_tracker.notifications", def.battery_tracker.notifications),
+        show_when_debug: doc.get_bool_or("battery_tracker.show_when_debug", def.battery_tracker.show_when_debug),
+    }
+
+    let up_raw: f32 = decode_transition_rate(
+        doc,
+        "volume_transition.up",
+        "volume_transition_speed.up",
+        def.volume_transition.up_raw,
+    )
+    let down_raw: f32 = decode_transition_rate(
+        doc,
+        "volume_transition.down",
+        "volume_transition_speed.down",
+        def.volume_transition.down_raw,
+    )
+
+    let unfocused: StateConfig = decode_state_from(doc, "unfocused", "", def.unfocused)
+    if !doc.has("states.unfocused.run_garbage_collector") && doc.has("run_gc_on_unfocus") {
+        unfocused.run_garbage_collector = doc.get_bool_or("run_gc_on_unfocus", unfocused.run_garbage_collector)
+    }
+
+    DynamicFpsConfig {
+        enabled: enabled,
+        uncap_menu_frame_rate: uncap_menu,
+        ignore_initial_click: ignore_click,
+        idle: IdleConfig {
+            abandoned_after_sec: abandoned_sec,
+            condition: idle_cond,
+        },
+        battery_tracker: bat,
+        volume_transition: VolumeTransitionConfig {
+            up_raw: up_raw,
+            down_raw: down_raw,
+        },
+        hovered: decode_state_from(doc, "hovered", "", def.hovered),
+        unfocused: unfocused,
+        invisible: decode_state_from(doc, "invisible", "", def.invisible),
+        on_battery: decode_state_from(doc, "on_battery", "unplugged", def.on_battery),
+        abandoned: decode_state_from(doc, "abandoned", "", def.abandoned),
+    }
+}
+
+/// Leniently parses `.bcfg` text into a `DynamicFpsConfig` (never panics).
+pub fn decode_config(src: str) -> DynamicFpsConfig {
+    decode_config_doc(bcfg.parse(src))
+}
+
+/// Strictly parses `.bcfg` text into a `DynamicFpsConfig`, failing on syntax errors.
+pub fn decode_config_strict(src: str) -> DynamicFpsConfig fails { bcfg.BcfgError } {
+    let doc: bcfg.BcfgDoc = bcfg.parse_strict(src)?
+    decode_config_doc(doc)
+}
+
+priv fn encode_state_into(mut doc: bcfg.BcfgDoc, state_key: str, sc: StateConfig) {
+    let prefix: str = "states.$state_key"
+    let fps_raw: i64 = if sc.frame_rate_target() >= NO_FRAME_RATE_LIMIT {
+        FRAME_RATE_UNLIMITED_RAW.to_i64()
+    } else {
+        sc.frame_rate_target().to_i64()
+    }
+    doc.set_i64("$prefix.frame_rate_target", fps_raw)
+    doc.set_bool("$prefix.enable_vsync", sc.enable_vsync)
+    doc.set("$prefix.graphics_state", sc.graphics_state.name())
+    doc.set_bool("$prefix.show_toasts", sc.show_toasts)
+    doc.set_bool("$prefix.run_garbage_collector", sc.run_garbage_collector)
+
+    let i: u64 = 0u64
+    while i < SOUND_CHANNEL_COUNT {
+        if SoundChannel.from_index(i) is .Some(ch) {
+            let cname: str = ch.name()
+            let clean: f32 = sanitize_unit_f32(sc.volumes.channels[i], 1.0f32)
+            doc.set_f64("$prefix.volume.$cname", clean.to_f64())
+        }
+        i += 1u64
+    }
+}
+
+priv fn decode_state_from(
+    doc: bcfg.BcfgDoc,
+    primary: str,
+    alias: str,
+    def: StateConfig,
+) -> StateConfig {
+    let p_prefix: str = "states.$primary"
+    let a_prefix: str = if alias.len() > 0u64 { "states.$alias" } else { "" }
+
+    let fps_raw_i64: i64 = get_i64_alias(
+        doc,
+        "$p_prefix.frame_rate_target",
+        alias_key(a_prefix, "frame_rate_target"),
+        def.frame_rate_target_raw.to_i64(),
+    )
+    let fps_raw: i32 = if fps_raw_i64 < 0i64 || fps_raw_i64 >= NO_FRAME_RATE_LIMIT.to_i64() {
+        FRAME_RATE_UNLIMITED_RAW
+    } else {
+        fps_raw_i64.to_i32()
+    }
+
+    let enable_vsync: bool = get_bool_alias(
+        doc,
+        "$p_prefix.enable_vsync",
+        alias_key(a_prefix, "enable_vsync"),
+        def.enable_vsync,
+    )
+    let gs_raw: Option<str> = get_str_alias(
+        doc,
+        "$p_prefix.graphics_state",
+        alias_key(a_prefix, "graphics_state"),
+    )
+    let gs: GraphicsState = match gs_raw {
+        .Some(raw) => GraphicsState.parse(raw) ?? def.graphics_state,
+        .None => def.graphics_state,
+    }
+    let show_toasts: bool = get_bool_alias(
+        doc,
+        "$p_prefix.show_toasts",
+        alias_key(a_prefix, "show_toasts"),
+        def.show_toasts,
+    )
+    let run_gc: bool = get_bool_alias(
+        doc,
+        "$p_prefix.run_garbage_collector",
+        alias_key(a_prefix, "run_garbage_collector"),
+        def.run_garbage_collector,
+    )
+
+    let vols: VolumeMultipliers = def.volumes
+    // Upstream v3.3.0 migration: scalar `volume_multiplier` -> `volume.master`.
+    if !has_any_volume_key(doc, p_prefix, a_prefix, "master") {
+        let legacy_p: str = "$p_prefix.volume_multiplier"
+        let legacy_a: str = alias_key(a_prefix, "volume_multiplier")
+        if doc.has(legacy_p) {
+            let mv: f64 = doc.get_f64_or(legacy_p, vols.channels[0u64].to_f64())
+            vols.set(.Master, mv.to_f32())
+        } else if legacy_a.len() > 0u64 && doc.has(legacy_a) {
+            let mv: f64 = doc.get_f64_or(legacy_a, vols.channels[0u64].to_f64())
+            vols.set(.Master, mv.to_f32())
+        }
+    }
+
+    let i: u64 = 0u64
+    while i < SOUND_CHANNEL_COUNT {
+        if SoundChannel.from_index(i) is .Some(ch) {
+            let cname: str = ch.name()
+            let cur_def: f64 = vols.channels[i].to_f64()
+            let v: f64 = get_volume_channel(doc, p_prefix, a_prefix, cname, cur_def)
+            vols.set(ch, v.to_f32())
+        }
+        i += 1u64
+    }
+
+    StateConfig {
+        frame_rate_target_raw: fps_raw,
+        enable_vsync: enable_vsync,
+        volumes: vols,
+        graphics_state: gs,
+        show_toasts: show_toasts,
+        run_garbage_collector: run_gc,
+    }
+}
+
+priv fn has_any_volume_key(doc: bcfg.BcfgDoc, p_prefix: str, a_prefix: str, cname: str) -> bool {
+    if doc.has("$p_prefix.volume.$cname") || doc.has("$p_prefix.volume_multipliers.$cname") {
+        return true
+    }
+    if a_prefix.len() > 0u64 {
+        return doc.has("$a_prefix.volume.$cname") || doc.has("$a_prefix.volume_multipliers.$cname")
+    }
+    false
+}
+
+priv fn get_volume_channel(
+    doc: bcfg.BcfgDoc,
+    p_prefix: str,
+    a_prefix: str,
+    cname: str,
+    fallback: f64,
+) -> f64 {
+    let k1: str = "$p_prefix.volume.$cname"
+    if doc.has(k1) {
+        return doc.get_f64_or(k1, fallback)
+    }
+    let k2: str = "$p_prefix.volume_multipliers.$cname"
+    if doc.has(k2) {
+        return doc.get_f64_or(k2, fallback)
+    }
+    if a_prefix.len() > 0u64 {
+        let k3: str = "$a_prefix.volume.$cname"
+        if doc.has(k3) {
+            return doc.get_f64_or(k3, fallback)
+        }
+        let k4: str = "$a_prefix.volume_multipliers.$cname"
+        if doc.has(k4) {
+            return doc.get_f64_or(k4, fallback)
+        }
+    }
+    fallback
+}
+
+priv fn decode_idle_timeout(doc: bcfg.BcfgDoc, fallback: u32) -> u32 {
+    let max_u32_i64: i64 = std.u32.MAX.to_i64()
+    if doc.has("idle.abandoned_after_sec") {
+        return doc.get_i64_clamped("idle.abandoned_after_sec", fallback.to_i64(), 0i64, max_u32_i64).to_u32()
+    }
+    if doc.has("idle.timeout") {
+        return doc.get_i64_clamped("idle.timeout", fallback.to_i64(), 0i64, max_u32_i64).to_u32()
+    }
+    if doc.has("idle.idle_time_sec") {
+        return doc.get_i64_clamped("idle.idle_time_sec", fallback.to_i64(), 0i64, max_u32_i64).to_u32()
+    }
+    if doc.has("idle_time_sec") {
+        return doc.get_i64_clamped("idle_time_sec", fallback.to_i64(), 0i64, max_u32_i64).to_u32()
+    }
+    // Upstream v3.5.0 migration: legacy `idle_time` only migrates when > 0.
+    if doc.has("idle_time") {
+        let legacy: i64 = doc.get_i64_or("idle_time", 0i64)
+        if legacy > 0i64 {
+            let clamped: i64 = if legacy > max_u32_i64 { max_u32_i64 } else { legacy }
+            return clamped.to_u32()
+        }
+    }
+    fallback
+}
+
+priv fn decode_transition_rate(doc: bcfg.BcfgDoc, primary: str, alias: str, fallback: f32) -> f32 {
+    if doc.has(primary) {
+        let v: f64 = doc.get_f64_or(primary, fallback.to_f64())
+        return normalize_transition_rate(v.to_f32(), fallback)
+    }
+    if doc.has(alias) {
+        let v: f64 = doc.get_f64_or(alias, fallback.to_f64())
+        return normalize_transition_rate(v.to_f32(), fallback)
+    }
+    fallback
+}
+
+priv fn alias_key(prefix: str, suffix: str) -> str {
+    if prefix.len() > 0u64 {
+        "$prefix.$suffix"
+    } else {
+        ""
+    }
+}
+
+priv fn get_i64_alias(doc: bcfg.BcfgDoc, primary: str, alias: str, fallback: i64) -> i64 {
+    if doc.has(primary) {
+        doc.get_i64_or(primary, fallback)
+    } else if alias.len() > 0u64 && doc.has(alias) {
+        doc.get_i64_or(alias, fallback)
+    } else {
+        fallback
+    }
+}
+
+priv fn get_bool_alias(doc: bcfg.BcfgDoc, primary: str, alias: str, fallback: bool) -> bool {
+    if doc.has(primary) {
+        doc.get_bool_or(primary, fallback)
+    } else if alias.len() > 0u64 && doc.has(alias) {
+        doc.get_bool_or(alias, fallback)
+    } else {
+        fallback
+    }
+}
+
+priv fn get_str_alias(doc: bcfg.BcfgDoc, primary: str, alias: str) -> Option<str> {
+    if doc.get(primary) is .Some(v) {
+        .Some(v)
+    } else if alias.len() > 0u64 {
+        doc.get(alias)
+    } else {
+        .None
+    }
+}
+
+priv fn sanitize_unit_f32(value: f32, fallback: f32) -> f32 {
+    if !std.f32.is_finite(value) {
+        return fallback
+    }
+    if value <= 0.0f32 {
+        0.0f32
+    } else if value >= 1.0f32 {
+        1.0f32
+    } else {
+        value
+    }
+}
+
+priv fn normalize_transition_rate(rate: f32, fallback: f32) -> f32 {
+    if !std.f32.is_finite(rate) {
+        return fallback
+    }
+    if rate < 0.0f32 || rate >= VOLUME_TRANSITION_IMMEDIATE {
+        VOLUME_TRANSITION_IMMEDIATE_RAW
+    } else if rate == 0.0f32 {
+        0.0f32
+    } else {
+        rate
+    }
+}
+
+priv fn lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn eq_ascii_ci(raw: str, lit: [u8]) -> bool {
+    let bytes: [u8] = raw
+    if bytes.len() != lit.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if lower_ascii(bytes[i]) != lit[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}

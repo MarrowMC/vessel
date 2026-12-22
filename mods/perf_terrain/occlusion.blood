@@ -1,0 +1,951 @@
+namespace perf_terrain
+
+// Tomcc-style 6-face chunk-section visibility graph and monotonic BFS traversal.
+//
+// `SectionVisMatrix` packs the symmetric 6x6 face-connectivity graph into 21 bits
+// of a single `u32`:
+//   - Bits `0..14`  (15 bits): unordered off-diagonal face pairs `(a, b)` with `0 <= a < b < 6`.
+//   - Bits `16..21` (6 bits):  diagonal bits `(f, f)` set when face `f` has >= 1 passable voxel.
+//
+// Faces follow `chunk.FACE_*`:
+//   0 = Down (-Y), 1 = Up (+Y), 2 = North (-Z), 3 = South (+Z), 4 = West (-X), 5 = East (+X).
+
+/// Bitmask covering the 15 unordered off-diagonal face-pair bits (`0..14`).
+pub const VIS_PAIR_MASK: u32 = 0x0000_7FFFu32
+
+/// Bit shift of the 6 diagonal face-open bits (`16 + face`).
+pub const VIS_DIAG_SHIFT: u32 = 16u32
+
+/// Bitmask covering the 6 diagonal face-open bits (`16..21`).
+pub const VIS_OPEN_MASK: u32 = 0x003F_0000u32
+
+/// Packed visibility bitmask for a completely opaque section (no open faces).
+pub const VIS_NONE: u32 = 0u32
+
+/// Packed visibility bitmask for a fully transparent section (all 6 faces open and connected).
+pub const VIS_ALL: u32 = 0x003F_7FFFu32
+
+/// Maximum voxel grid volume supported by `SectionGrid.new` (`1,048,576` sections).
+pub const MAX_GRID_SECTIONS: u64 = 1_048_576u64
+
+/// Minimum number of opaque blocks required to disconnect any pair of faces in a `16x16x16`
+/// cube (256 vertex-disjoint face-to-face paths exist between every pair of faces).
+priv const MIN_CUT_OPAQUE: u32 = 256u32
+
+priv const NODE_FRUSTUM_CULLED: u8 = 0u8
+priv const NODE_VISIBLE: u8 = 1u8
+
+/// Symmetric `6x6` face-to-face visibility matrix packed into a single `u32`.
+@derive(Copy, Eq)
+pub struct SectionVisMatrix {
+    /// Packed visibility bits: bits `0..14` hold unordered pairs, bits `16..21` hold open faces.
+    pub bits: u32,
+}
+
+/// Returns the bit mask inside `SectionVisMatrix.bits` for face pair `(a, b)`, or `0` if invalid.
+pub fn vis_pair_bit(a: u8, b: u8) -> u32 {
+    if a >= chunk.FACE_COUNT || b >= chunk.FACE_COUNT {
+        return 0u32
+    }
+    if a == b {
+        return 1u32 << (VIS_DIAG_SHIFT + a.to_u32())
+    }
+    let lo: u32 = if a < b { a.to_u32() } else { b.to_u32() }
+    let hi: u32 = if a < b { b.to_u32() } else { a.to_u32() }
+    let row_off: u32 = if lo == 0u32 {
+        0u32
+    } else if lo == 1u32 {
+        5u32
+    } else if lo == 2u32 {
+        9u32
+    } else if lo == 3u32 {
+        12u32
+    } else {
+        14u32
+    }
+    1u32 << (row_off + (hi - lo - 1u32))
+}
+
+/// Creates an empty `SectionVisMatrix` where no faces are open or visible to each other.
+pub fn SectionVisMatrix.none() -> SectionVisMatrix {
+    SectionVisMatrix { bits: VIS_NONE }
+}
+
+/// Creates a fully open `SectionVisMatrix` where all six faces can see one another.
+pub fn SectionVisMatrix.all() -> SectionVisMatrix {
+    SectionVisMatrix { bits: VIS_ALL }
+}
+
+/// Constructs a `SectionVisMatrix` from raw packed bits (masking off reserved bits).
+pub fn SectionVisMatrix.from_bits(raw: u32) -> SectionVisMatrix {
+    SectionVisMatrix { bits: raw & VIS_ALL }
+}
+
+/// Marks faces `a` and `b` mutually visible (and both open when distinct).
+pub fn SectionVisMatrix.set(mut m: SectionVisMatrix, a: u8, b: u8) {
+    if a >= chunk.FACE_COUNT || b >= chunk.FACE_COUNT {
+        return
+    }
+    m.bits = m.bits | vis_pair_bit(a, b) | vis_pair_bit(a, a) | vis_pair_bit(b, b)
+}
+
+/// Marks every face whose bit is set in `face_mask` (bits `0..5`) open and pairwise connected.
+pub fn SectionVisMatrix.connect_mask(mut m: SectionVisMatrix, face_mask: u8) {
+    let fm: u8 = face_mask & 0x3Fu8
+    if fm == 0u8 {
+        return
+    }
+    m.bits = m.bits | (fm.to_u32() << VIS_DIAG_SHIFT)
+    let a: u8 = 0u8
+    while a < chunk.FACE_COUNT {
+        if (fm & (1u8 << a)) != 0u8 {
+            let b: u8 = a + 1u8
+            while b < chunk.FACE_COUNT {
+                if (fm & (1u8 << b)) != 0u8 {
+                    m.bits = m.bits | vis_pair_bit(a, b)
+                }
+                b += 1u8
+            }
+        }
+        a += 1u8
+    }
+}
+
+/// Returns `true` when visibility can travel between `from` and `to` (symmetric).
+pub fn SectionVisMatrix.can_see(m: SectionVisMatrix, from: u8, to: u8) -> bool {
+    let bit: u32 = vis_pair_bit(from, to)
+    bit != 0u32 && (m.bits & bit) != 0u32
+}
+
+/// Returns the 6-bit mask of faces with at least one passable voxel.
+pub fn SectionVisMatrix.open_faces(m: SectionVisMatrix) -> u8 {
+    ((m.bits >> VIS_DIAG_SHIFT) & 0x3Fu32).to_u8()
+}
+
+/// Returns `true` when no faces are open (`bits == VIS_NONE`).
+pub fn SectionVisMatrix.is_empty(m: SectionVisMatrix) -> bool {
+    (m.bits & VIS_ALL) == VIS_NONE
+}
+
+/// Returns `true` when all six faces are open and mutually connected (`bits == VIS_ALL`).
+pub fn SectionVisMatrix.is_all(m: SectionVisMatrix) -> bool {
+    (m.bits & VIS_ALL) == VIS_ALL
+}
+
+/// Returns the number of connected unordered distinct face pairs (`0..=15`).
+pub fn SectionVisMatrix.pair_count(m: SectionVisMatrix) -> u32 {
+    popcount_u64((m.bits & VIS_PAIR_MASK).to_u64())
+}
+
+/// Returns the 6-bit mask of exit faces reachable from a single `entry_face`.
+/// When `entry_face == FACE_NONE`, returns all 6 faces (`0x3F`).
+pub fn vis_exit_mask(bits: u32, entry_face: u8) -> u8 {
+    if entry_face == FACE_NONE {
+        return 0x3Fu8
+    }
+    if entry_face >= chunk.FACE_COUNT {
+        return 0u8
+    }
+    let out: u8 = 0u8
+    let exit: u8 = 0u8
+    while exit < chunk.FACE_COUNT {
+        if (bits & vis_pair_bit(entry_face, exit)) != 0u32 {
+            out = out | (1u8 << exit)
+        }
+        exit += 1u8
+    }
+    out
+}
+
+/// Returns the union of reachable exit faces across every entry face set in `entry_mask`.
+pub fn vis_exit_mask_for_entries(bits: u32, entry_mask: u8) -> u8 {
+    let em: u8 = entry_mask & 0x3Fu8
+    if em == 0u8 {
+        return 0u8
+    }
+    if (bits & VIS_ALL) == VIS_ALL {
+        return 0x3Fu8
+    }
+    if (bits & VIS_ALL) == VIS_NONE {
+        return 0u8
+    }
+    let out: u8 = 0u8
+    let e: u8 = 0u8
+    while e < chunk.FACE_COUNT {
+        if (em & (1u8 << e)) != 0u8 {
+            out = out | vis_exit_mask(bits, e)
+            if out == 0x3Fu8 {
+                return 0x3Fu8
+            }
+        }
+        e += 1u8
+    }
+    out
+}
+
+/// Runs a single iterative 6-connected flood-fill starting at unvisited voxel `start_idx`,
+/// returning the 6-bit mask of section boundary faces touched by this connected component.
+priv fn flood_component(
+    start_idx: u32,
+    mut queue: [u16; 4096],
+    mut visited: [u64; 64],
+) -> u8 {
+    let sw: u64 = (start_idx >> 6u32).to_u64()
+    let sb: u64 = 1u64 << (start_idx & 63u32).to_u64()
+    if (visited[sw] & sb) != 0u64 {
+        return 0u8
+    }
+    visited[sw] = visited[sw] | sb
+    queue[0u64] = start_idx.to_u16()
+    let head: u64 = 0u64
+    let tail: u64 = 1u64
+    let faces: u8 = 0u8
+
+    while head < tail {
+        let cur: u32 = queue[head].to_u32()
+        head += 1u64
+        let x: u32 = cur & 15u32
+        let z: u32 = (cur >> 4u32) & 15u32
+        let y: u32 = cur >> 8u32
+
+        if y == 0u32 {
+            faces = faces | (1u8 << chunk.FACE_DOWN)
+        } else {
+            let nb: u32 = cur - 256u32
+            let w: u64 = (nb >> 6u32).to_u64()
+            let bit: u64 = 1u64 << (nb & 63u32).to_u64()
+            if (visited[w] & bit) == 0u64 {
+                visited[w] = visited[w] | bit
+                queue[tail] = nb.to_u16()
+                tail += 1u64
+            }
+        }
+
+        if y == 15u32 {
+            faces = faces | (1u8 << chunk.FACE_UP)
+        } else {
+            let nb: u32 = cur + 256u32
+            let w: u64 = (nb >> 6u32).to_u64()
+            let bit: u64 = 1u64 << (nb & 63u32).to_u64()
+            if (visited[w] & bit) == 0u64 {
+                visited[w] = visited[w] | bit
+                queue[tail] = nb.to_u16()
+                tail += 1u64
+            }
+        }
+
+        if z == 0u32 {
+            faces = faces | (1u8 << chunk.FACE_NORTH)
+        } else {
+            let nb: u32 = cur - 16u32
+            let w: u64 = (nb >> 6u32).to_u64()
+            let bit: u64 = 1u64 << (nb & 63u32).to_u64()
+            if (visited[w] & bit) == 0u64 {
+                visited[w] = visited[w] | bit
+                queue[tail] = nb.to_u16()
+                tail += 1u64
+            }
+        }
+
+        if z == 15u32 {
+            faces = faces | (1u8 << chunk.FACE_SOUTH)
+        } else {
+            let nb: u32 = cur + 16u32
+            let w: u64 = (nb >> 6u32).to_u64()
+            let bit: u64 = 1u64 << (nb & 63u32).to_u64()
+            if (visited[w] & bit) == 0u64 {
+                visited[w] = visited[w] | bit
+                queue[tail] = nb.to_u16()
+                tail += 1u64
+            }
+        }
+
+        if x == 0u32 {
+            faces = faces | (1u8 << chunk.FACE_WEST)
+        } else {
+            let nb: u32 = cur - 1u32
+            let w: u64 = (nb >> 6u32).to_u64()
+            let bit: u64 = 1u64 << (nb & 63u32).to_u64()
+            if (visited[w] & bit) == 0u64 {
+                visited[w] = visited[w] | bit
+                queue[tail] = nb.to_u16()
+                tail += 1u64
+            }
+        }
+
+        if x == 15u32 {
+            faces = faces | (1u8 << chunk.FACE_EAST)
+        } else {
+            let nb: u32 = cur + 1u32
+            let w: u64 = (nb >> 6u32).to_u64()
+            let bit: u64 = 1u64 << (nb & 63u32).to_u64()
+            if (visited[w] & bit) == 0u64 {
+                visited[w] = visited[w] | bit
+                queue[tail] = nb.to_u16()
+                tail += 1u64
+            }
+        }
+
+        if faces == 0x3Fu8 {
+            return 0x3Fu8
+        }
+    }
+    faces
+}
+
+/// Computes the packed `SectionVisMatrix` `u32` bitmask for a `16x16x16` chunk section
+/// using a caller-owned `[u16; 4096]` BFS queue and `[u64; 64]` visited bitset
+/// (strictly zero heap allocations, no queue re-zeroing needed between calls).
+///
+/// Bit `idx = chunk.section_idx(x, y, z)` in `opaque_bits` is `1` when the voxel is an
+/// opaque full cube and `0` when passable (air, glass, leaves, or partial blocks).
+pub fn compute_section_visibility_into(
+    opaque_bits: [u64; 64],
+    mut queue: [u16; 4096],
+    mut visited: [u64; 64],
+) -> u32 {
+    let opaque_count: u32 = 0u32
+    let w: u64 = 0u64
+    while w < 64u64 {
+        let word: u64 = opaque_bits[w]
+        visited[w] = word
+        opaque_count += popcount_u64(word)
+        w += 1u64
+    }
+    if opaque_count < MIN_CUT_OPAQUE {
+        return VIS_ALL
+    }
+    if opaque_count >= chunk.SECTION_VOL {
+        return VIS_NONE
+    }
+
+    let vis: SectionVisMatrix = SectionVisMatrix.none()
+    // Only boundary voxels can start a component touching any section face.
+    // Scan y = 0 and y = 15 (full 16x16 slices).
+    let a: u32 = 0u32
+    while a < 16u32 {
+        let b: u32 = 0u32
+        while b < 16u32 {
+            let fm_d: u8 = flood_component(chunk.section_idx(b, 0u32, a), mut queue, mut visited)
+            if fm_d != 0u8 {
+                if fm_d == 0x3Fu8 { return VIS_ALL }
+                vis.connect_mask(fm_d)
+                if vis.bits == VIS_ALL { return VIS_ALL }
+            }
+            let fm_u: u8 = flood_component(chunk.section_idx(b, 15u32, a), mut queue, mut visited)
+            if fm_u != 0u8 {
+                if fm_u == 0x3Fu8 { return VIS_ALL }
+                vis.connect_mask(fm_u)
+                if vis.bits == VIS_ALL { return VIS_ALL }
+            }
+            b += 1u32
+        }
+        a += 1u32
+    }
+
+    // Scan remaining interior-Y rings: z = 0, z = 15, x = 0, x = 15 for y in 1..15.
+    let y: u32 = 1u32
+    while y < 15u32 {
+        let x: u32 = 0u32
+        while x < 16u32 {
+            let fm_n: u8 = flood_component(chunk.section_idx(x, y, 0u32), mut queue, mut visited)
+            if fm_n != 0u8 {
+                if fm_n == 0x3Fu8 { return VIS_ALL }
+                vis.connect_mask(fm_n)
+                if vis.bits == VIS_ALL { return VIS_ALL }
+            }
+            let fm_s: u8 = flood_component(chunk.section_idx(x, y, 15u32), mut queue, mut visited)
+            if fm_s != 0u8 {
+                if fm_s == 0x3Fu8 { return VIS_ALL }
+                vis.connect_mask(fm_s)
+                if vis.bits == VIS_ALL { return VIS_ALL }
+            }
+            x += 1u32
+        }
+        let z: u32 = 1u32
+        while z < 15u32 {
+            let fm_w: u8 = flood_component(chunk.section_idx(0u32, y, z), mut queue, mut visited)
+            if fm_w != 0u8 {
+                if fm_w == 0x3Fu8 { return VIS_ALL }
+                vis.connect_mask(fm_w)
+                if vis.bits == VIS_ALL { return VIS_ALL }
+            }
+            let fm_e: u8 = flood_component(chunk.section_idx(15u32, y, z), mut queue, mut visited)
+            if fm_e != 0u8 {
+                if fm_e == 0x3Fu8 { return VIS_ALL }
+                vis.connect_mask(fm_e)
+                if vis.bits == VIS_ALL { return VIS_ALL }
+            }
+            z += 1u32
+        }
+        y += 1u32
+    }
+    vis.bits
+}
+
+/// Computes the packed `SectionVisMatrix` `u32` bitmask for a `16x16x16` chunk section
+/// using stack-local `[u16; 4096]` queue and `[u64; 64]` visited bitset (zero heap allocs).
+pub fn compute_section_visibility(opaque_bits: [u64; 64]) -> u32 {
+    let queue: [u16; 4096] = [0u16; 4096]
+    let visited: [u64; 64] = [0u64; 64]
+    compute_section_visibility_into(opaque_bits, mut queue, mut visited)
+}
+
+priv fn state_is_occluder(info: [chunk.BlockRenderInfo], state: u16) -> bool {
+    let idx: u64 = state.to_u64()
+    if idx >= info.len() {
+        return false
+    }
+    let flags: u8 = info[idx].flags
+    if (flags & chunk.BLOCK_AIR) != 0u8 {
+        return false
+    }
+    let solid_full: u8 = chunk.BLOCK_OPAQUE | chunk.BLOCK_FULL_CUBE
+    (flags & solid_full) == solid_full
+}
+
+/// Extracts the `4,096`-bit occluder bitset from a `chunk.PaddedSection` using `info`.
+/// Only non-air blocks with both `BLOCK_OPAQUE` and `BLOCK_FULL_CUBE` set occlude visibility.
+pub fn build_opaque_bits_from_padded(sec: chunk.PaddedSection, info: [chunk.BlockRenderInfo]) -> [u64; 64] {
+    let bits: [u64; 64] = [0u64; 64]
+    if sec.non_air_count == 0u16 || info.len() == 0u64 || !chunk.padded_section_is_valid(sec) {
+        return bits
+    }
+    let states: [u16] = sec.states.view_of()
+    let y: u32 = 0u32
+    while y < chunk.SECTION_SIZE {
+        let z: u32 = 0u32
+        while z < chunk.SECTION_SIZE {
+            let p_row: u64 = chunk.padded_idx(1u32, y + 1u32, z + 1u32).to_u64()
+            let s_row: u32 = chunk.section_idx(0u32, y, z)
+            let w: u64 = (s_row >> 6u32).to_u64()
+            let base_bit: u32 = s_row & 63u32
+            let acc: u64 = bits[w]
+            let x: u32 = 0u32
+            while x < chunk.SECTION_SIZE {
+                if state_is_occluder(info, states[p_row + x.to_u64()]) {
+                    acc = acc | (1u64 << (base_bit + x).to_u64())
+                }
+                x += 1u32
+            }
+            bits[w] = acc
+            z += 1u32
+        }
+        y += 1u32
+    }
+    bits
+}
+
+/// Extracts the `4,096`-bit occluder bitset from a `chunk.ChunkSection` using `info`.
+pub fn build_opaque_bits(sec: chunk.ChunkSection, info: [chunk.BlockRenderInfo]) -> [u64; 64] {
+    let bits: [u64; 64] = [0u64; 64]
+    if sec.non_air_count == 0u16 || info.len() == 0u64 || !chunk.section_is_valid(sec) {
+        return bits
+    }
+    if sec.bits_per_entry == 0u8 {
+        if sec.palette.len() > 0u64 && state_is_occluder(info, sec.palette[0u64]) {
+            return [0xFFFF_FFFF_FFFF_FFFFu64; 64]
+        }
+        return bits
+    }
+    let y: u32 = 0u32
+    while y < chunk.SECTION_SIZE {
+        let z: u32 = 0u32
+        while z < chunk.SECTION_SIZE {
+            let s_row: u32 = chunk.section_idx(0u32, y, z)
+            let w: u64 = (s_row >> 6u32).to_u64()
+            let base_bit: u32 = s_row & 63u32
+            let acc: u64 = bits[w]
+            let x: u32 = 0u32
+            while x < chunk.SECTION_SIZE {
+                if state_is_occluder(info, chunk.section_get(sec, x, y, z)) {
+                    acc = acc | (1u64 << (base_bit + x).to_u64())
+                }
+                x += 1u32
+            }
+            bits[w] = acc
+            z += 1u32
+        }
+        y += 1u32
+    }
+    bits
+}
+
+/// Dense 3D section visibility grid storing loaded `SectionVisMatrix` bitmasks
+/// over `[origin_x .. origin_x + size_x) x [origin_y .. origin_y + size_y) x [origin_z .. origin_z + size_z)`.
+pub struct SectionGrid {
+    /// Minimum world section X coordinate covered by the grid.
+    pub origin_x: i32,
+    /// Minimum world section Y coordinate covered by the grid.
+    pub origin_y: i32,
+    /// Minimum world section Z coordinate covered by the grid.
+    pub origin_z: i32,
+    /// Grid extent in sections along X.
+    pub size_x: u32,
+    /// Grid extent in sections along Y.
+    pub size_y: u32,
+    /// Grid extent in sections along Z.
+    pub size_z: u32,
+    /// Number of currently loaded sections (`present[slot] != 0`).
+    pub loaded_count: u32,
+    /// Packed `SectionVisMatrix.bits` indexed by `(ly * size_z + lz) * size_x + lx`.
+    pub vis_bits: Vec<u32>,
+    /// Occupancy byte per slot (`1` = loaded, `0` = unloaded).
+    pub present: Vec<u8>,
+}
+
+priv fn grid_volume_checked(sx: u32, sy: u32, sz: u32) -> u64 {
+    let xy: u64 = sx.to_u64() * sy.to_u64()
+    if xy == 0u64 || sz == 0u32 {
+        return 0u64
+    }
+    let vol: u64 = sat_mul_u64(xy, sz.to_u64())
+    if vol > MAX_GRID_SECTIONS {
+        0u64
+    } else {
+        vol
+    }
+}
+
+/// Allocates a new `SectionGrid` with every slot initially unloaded.
+/// Returns an empty (`0x0x0`) grid if any dimension is zero or volume exceeds `MAX_GRID_SECTIONS`.
+pub fn SectionGrid.new(origin_x: i32, origin_y: i32, origin_z: i32, size_x: u32, size_y: u32, size_z: u32) -> SectionGrid {
+    let vol: u64 = grid_volume_checked(size_x, size_y, size_z)
+    if vol == 0u64 {
+        return SectionGrid {
+            origin_x: origin_x,
+            origin_y: origin_y,
+            origin_z: origin_z,
+            size_x: 0u32,
+            size_y: 0u32,
+            size_z: 0u32,
+            loaded_count: 0u32,
+            vis_bits: Vec.new<u32>(),
+            present: Vec.new<u8>(),
+        }
+    }
+    SectionGrid {
+        origin_x: origin_x,
+        origin_y: origin_y,
+        origin_z: origin_z,
+        size_x: size_x,
+        size_y: size_y,
+        size_z: size_z,
+        loaded_count: 0u32,
+        vis_bits: Vec.filled<u32>(vol, VIS_NONE),
+        present: Vec.filled<u8>(vol, 0u8),
+    }
+}
+
+/// Allocates a `SectionGrid` with every slot marked loaded and initialized to `vis_bits`.
+pub fn SectionGrid.new_filled(
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+    size_x: u32,
+    size_y: u32,
+    size_z: u32,
+    vis_bits: u32,
+) -> SectionGrid {
+    let g: SectionGrid = SectionGrid.new(origin_x, origin_y, origin_z, size_x, size_y, size_z)
+    let vol: u64 = g.present.len()
+    let masked: u32 = vis_bits & VIS_ALL
+    let i: u64 = 0u64
+    while i < vol {
+        g.vis_bits[i] = masked
+        g.present[i] = 1u8
+        i += 1u64
+    }
+    g.loaded_count = vol.to_u32()
+    g
+}
+
+/// Returns the total number of slots (`size_x * size_y * size_z`) in `g`.
+pub fn SectionGrid.volume(g: SectionGrid) -> u64 {
+    g.size_x.to_u64() * g.size_y.to_u64() * g.size_z.to_u64()
+}
+
+/// Returns the dense slot index for world section `(sx, sy, sz)`, or `.None` if out of bounds.
+pub fn SectionGrid.slot_of(g: SectionGrid, sx: i32, sy: i32, sz: i32) -> Option<u32> {
+    if g.size_x == 0u32 || g.size_y == 0u32 || g.size_z == 0u32 {
+        return .None
+    }
+    let dx: i64 = sx.to_i64() - g.origin_x.to_i64()
+    let dy: i64 = sy.to_i64() - g.origin_y.to_i64()
+    let dz: i64 = sz.to_i64() - g.origin_z.to_i64()
+    if dx < 0i64 || dy < 0i64 || dz < 0i64 {
+        return .None
+    }
+    if dx >= g.size_x.to_i64() || dy >= g.size_y.to_i64() || dz >= g.size_z.to_i64() {
+        return .None
+    }
+    let slot: u64 = (dy.to_u64() * g.size_z.to_u64() + dz.to_u64()) * g.size_x.to_u64() + dx.to_u64()
+    if slot >= g.vis_bits.len() || slot >= g.present.len() {
+        return .None
+    }
+    .Some(slot.to_u32())
+}
+
+/// Marks world section `(sx, sy, sz)` loaded with packed visibility mask `vis_bits`.
+/// Out-of-bounds coordinates are ignored.
+pub fn SectionGrid.set_section(mut g: SectionGrid, sx: i32, sy: i32, sz: i32, vis_bits: u32) {
+    if g.slot_of(sx, sy, sz) is .Some(slot) {
+        let idx: u64 = slot.to_u64()
+        if g.present[idx] == 0u8 {
+            g.present[idx] = 1u8
+            g.loaded_count += 1u32
+        }
+        g.vis_bits[idx] = vis_bits & VIS_ALL
+    }
+}
+
+/// Unloads world section `(sx, sy, sz)` and resets its visibility mask to `VIS_NONE`.
+pub fn SectionGrid.clear_section(mut g: SectionGrid, sx: i32, sy: i32, sz: i32) {
+    if g.slot_of(sx, sy, sz) is .Some(slot) {
+        let idx: u64 = slot.to_u64()
+        if g.present[idx] != 0u8 {
+            g.present[idx] = 0u8
+            if g.loaded_count > 0u32 {
+                g.loaded_count -= 1u32
+            }
+        }
+        g.vis_bits[idx] = VIS_NONE
+    }
+}
+
+/// One queued node inside `TraversalScratch`.
+@derive(Copy, Eq)
+pub struct BfsNode {
+    /// Dense slot index inside `SectionGrid`.
+    pub slot: u32,
+    /// Local X index in `0..size_x`.
+    pub lx: u32,
+    /// Local Y index in `0..size_y`.
+    pub ly: u32,
+    /// Local Z index in `0..size_z`.
+    pub lz: u32,
+    /// Manhattan step count from the camera root section.
+    pub steps: u16,
+    /// Monotonic 6-bit mask of travel directions used to reach this section.
+    pub dir_mask: u8,
+    /// Reserved padding byte (zero).
+    pub pad: u8,
+}
+
+priv fn empty_bfs_node() -> BfsNode {
+    BfsNode { slot: 0u32, lx: 0u32, ly: 0u32, lz: 0u32, steps: 0u16, dir_mask: 0u8, pad: 0u8 }
+}
+
+/// Reusable, generation-stamped scratch buffer for zero-allocation `traverse_visible_sections`.
+pub struct TraversalScratch {
+    /// Fixed-capacity BFS node queue (at least `SectionGrid.volume()`).
+    pub queue: Vec<BfsNode>,
+    /// Per-slot generation stamp avoiding O(V) zeroing between frames.
+    pub seen_stamp: Vec<u32>,
+    /// Per-slot classification (`NODE_FRUSTUM_CULLED` or `NODE_VISIBLE`) for the active stamp.
+    pub node_state: Vec<u8>,
+    /// Per-slot 6-bit union of entry faces reached by all shortest-path predecessors.
+    pub entry_mask: Vec<u8>,
+    /// Active generation stamp (`1..=0xFFFF_FFFF`).
+    pub stamp: u32,
+}
+
+/// Allocates a `TraversalScratch` sized for grids up to `capacity` sections.
+pub fn TraversalScratch.new(capacity: u64) -> TraversalScratch {
+    let cap: u64 = if capacity > MAX_GRID_SECTIONS { MAX_GRID_SECTIONS } else { capacity }
+    TraversalScratch {
+        queue: Vec.filled<BfsNode>(cap, empty_bfs_node()),
+        seen_stamp: Vec.filled<u32>(cap, 0u32),
+        node_state: Vec.filled<u8>(cap, 0u8),
+        entry_mask: Vec.filled<u8>(cap, 0u8),
+        stamp: 0u32,
+    }
+}
+
+/// One loaded chunk section surviving both 6-plane frustum culling and graph occlusion.
+@derive(Copy, Eq)
+pub struct VisibleSection {
+    /// Dense slot index inside `SectionGrid`.
+    pub slot: u32,
+    /// World section X coordinate.
+    pub sx: i32,
+    /// World section Y coordinate.
+    pub sy: i32,
+    /// World section Z coordinate.
+    pub sz: i32,
+    /// Manhattan step distance from the camera section.
+    pub steps: u16,
+    /// 6-bit mask of entry faces through which this section was entered (`0` for camera root).
+    pub entry_mask: u8,
+    /// 6-bit mask of monotonic travel directions taken from the camera section.
+    pub dir_mask: u8,
+}
+
+/// Returns a zero-initialized `VisibleSection` for pre-sizing output buffers.
+pub fn VisibleSection.empty() -> VisibleSection {
+    VisibleSection { slot: 0u32, sx: 0i32, sy: 0i32, sz: 0i32, steps: 0u16, entry_mask: 0u8, dir_mask: 0u8 }
+}
+
+/// Exact visibility-traversal counters returned by `traverse_visible_sections`.
+/// Invariant: `sections_visible + sections_frustum_culled + sections_graph_culled == sections_total`.
+@derive(Copy, Eq)
+pub struct TraverseStats {
+    /// Total loaded sections present in the `SectionGrid`.
+    pub sections_total: u32,
+    /// Reached loaded sections rejected by `chunk.section_in_frustum`.
+    pub sections_frustum_culled: u32,
+    /// Loaded sections unreachable due to `SectionVisMatrix`, anti-backtrack, or pruned frustum branches.
+    pub sections_graph_culled: u32,
+    /// Loaded sections surviving both graph traversal and frustum culling.
+    pub sections_visible: u32,
+    /// Number of `VisibleSection` entries actually written into the caller's output slice.
+    pub sections_written: u32,
+}
+
+/// Returns zeroed `TraverseStats`.
+pub fn TraverseStats.empty() -> TraverseStats {
+    TraverseStats {
+        sections_total: 0u32,
+        sections_frustum_culled: 0u32,
+        sections_graph_culled: 0u32,
+        sections_visible: 0u32,
+        sections_written: 0u32,
+    }
+}
+
+/// Returns `TraverseStats` representing `count` loaded sections that are all visible.
+pub fn TraverseStats.all_visible(count: u32) -> TraverseStats {
+    TraverseStats {
+        sections_total: count,
+        sections_frustum_culled: 0u32,
+        sections_graph_culled: 0u32,
+        sections_visible: count,
+        sections_written: count,
+    }
+}
+
+priv fn advance_stamp(mut scratch: TraversalScratch, vol: u64) -> u32 {
+    if scratch.stamp == 0xFFFF_FFFFu32 {
+        let i: u64 = 0u64
+        while i < vol {
+            scratch.seen_stamp[i] = 0u32
+            i += 1u64
+        }
+        scratch.stamp = 1u32
+    } else {
+        scratch.stamp += 1u32
+    }
+    scratch.stamp
+}
+
+/// Runs monotonic 6-face BFS visibility traversal starting from the camera's section at
+/// `(cam_x, cam_y, cam_z)` with 6-plane camera-relative `frustum` culling
+/// (`chunk.section_in_frustum`), `SectionVisMatrix` entry-to-exit face gating, and an
+/// anti-backtrack direction bitmask (a path that stepped along direction `d` may never
+/// later step along `opposite_face(d)`).
+///
+/// Because anti-backtrack makes every path strictly monotonic in Manhattan distance, all
+/// predecessors of a section share depth `L - 1`, so their entry faces are unioned into
+/// `scratch.entry_mask[slot]` before that section is dequeued. Each visible section is
+/// enqueued and frustum-tested at most once. Strictly zero heap allocations.
+pub fn traverse_visible_sections(
+    grid: SectionGrid,
+    frustum: math.Frustum,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    mut scratch: TraversalScratch,
+    mut out_visible: [VisibleSection],
+) -> TraverseStats {
+    let total: u32 = grid.loaded_count
+    let vol: u64 = grid.volume()
+    if vol == 0u64 || total == 0u32 {
+        return TraverseStats.empty()
+    }
+    if grid.vis_bits.len() < vol || grid.present.len() < vol {
+        return TraverseStats.empty()
+    }
+    if scratch.queue.len() < vol || scratch.seen_stamp.len() < vol
+        || scratch.node_state.len() < vol || scratch.entry_mask.len() < vol
+    {
+        return TraverseStats {
+            sections_total: total,
+            sections_frustum_culled: 0u32,
+            sections_graph_culled: total,
+            sections_visible: 0u32,
+            sections_written: 0u32,
+        }
+    }
+
+    let cam_sx: i32 = world_to_section_f64(cam_x)
+    let cam_sy: i32 = world_to_section_f64(cam_y)
+    let cam_sz: i32 = world_to_section_f64(cam_z)
+    let start_slot: u32 = match grid.slot_of(cam_sx, cam_sy, cam_sz) {
+        .Some(s) => s,
+        .None => {
+            return TraverseStats {
+                sections_total: total,
+                sections_frustum_culled: 0u32,
+                sections_graph_culled: total,
+                sections_visible: 0u32,
+                sections_written: 0u32,
+            }
+        }
+    }
+    if grid.present[start_slot.to_u64()] == 0u8 {
+        return TraverseStats {
+            sections_total: total,
+            sections_frustum_culled: 0u32,
+            sections_graph_culled: total,
+            sections_visible: 0u32,
+            sections_written: 0u32,
+        }
+    }
+
+    let stamp: u32 = advance_stamp(mut scratch, vol)
+    let out_cap: u64 = out_visible.len()
+    let frustum_culled: u32 = 0u32
+    let visible: u32 = 0u32
+    let written: u64 = 0u64
+
+    let start_lx: u32 = (cam_sx.to_i64() - grid.origin_x.to_i64()).to_u32()
+    let start_ly: u32 = (cam_sy.to_i64() - grid.origin_y.to_i64()).to_u32()
+    let start_lz: u32 = (cam_sz.to_i64() - grid.origin_z.to_i64()).to_u32()
+
+    let root_in_frustum: bool = chunk.section_in_frustum(frustum, cam_sx, cam_sy, cam_sz, cam_x, cam_y, cam_z)
+    scratch.seen_stamp[start_slot.to_u64()] = stamp
+    scratch.entry_mask[start_slot.to_u64()] = 0u8
+    // Always enqueue the camera's own section for traversal even if the near plane clips it
+    // (for example when the camera stands 0.05 blocks inside the front face looking outward).
+    if root_in_frustum {
+        scratch.node_state[start_slot.to_u64()] = NODE_VISIBLE
+        visible += 1u32
+    } else {
+        scratch.node_state[start_slot.to_u64()] = NODE_FRUSTUM_CULLED
+        frustum_culled += 1u32
+    }
+    scratch.queue[0u64] = BfsNode {
+        slot: start_slot,
+        lx: start_lx,
+        ly: start_ly,
+        lz: start_lz,
+        steps: 0u16,
+        dir_mask: 0u8,
+        pad: 0u8,
+    }
+
+    let stride_x: u32 = 1u32
+    let stride_z: u32 = grid.size_x
+    let stride_y: u32 = grid.size_x * grid.size_z
+    let sx_lim: u32 = grid.size_x
+    let sy_lim: u32 = grid.size_y
+    let sz_lim: u32 = grid.size_z
+
+    let head: u64 = 0u64
+    let tail: u64 = 1u64
+    while head < tail {
+        let cur: BfsNode = scratch.queue[head]
+        head += 1u64
+        let c_idx: u64 = cur.slot.to_u64()
+        let is_root: bool = cur.steps == 0u16
+        let em: u8 = scratch.entry_mask[c_idx]
+        let cur_wx: i32 = (grid.origin_x.to_i64() + cur.lx.to_i64()).to_i32()
+        let cur_wy: i32 = (grid.origin_y.to_i64() + cur.ly.to_i64()).to_i32()
+        let cur_wz: i32 = (grid.origin_z.to_i64() + cur.lz.to_i64()).to_i32()
+
+        if scratch.node_state[c_idx] == NODE_VISIBLE && written < out_cap {
+            out_visible[written] = VisibleSection {
+                slot: cur.slot,
+                sx: cur_wx,
+                sy: cur_wy,
+                sz: cur_wz,
+                steps: cur.steps,
+                entry_mask: em,
+                dir_mask: cur.dir_mask,
+            }
+            written += 1u64
+        }
+
+        let allowed_exits: u8 = if is_root {
+            0x3Fu8
+        } else {
+            vis_exit_mask_for_entries(grid.vis_bits[c_idx], em)
+        }
+        if allowed_exits == 0u8 {
+            continue
+        }
+
+        let next_steps: u16 = if cur.steps < 65535u16 { cur.steps + 1u16 } else { 65535u16 }
+        let d: u8 = 0u8
+        while d < chunk.FACE_COUNT {
+            let d_bit: u8 = 1u8 << d
+            let opp: u8 = d ^ 1u8
+            let opp_bit: u8 = 1u8 << opp
+            if (allowed_exits & d_bit) != 0u8 && (cur.dir_mask & opp_bit) == 0u8 {
+                let in_bounds: bool = false
+                let nlx: u32 = cur.lx
+                let nly: u32 = cur.ly
+                let nlz: u32 = cur.lz
+                let nslot: u32 = cur.slot
+                if d == chunk.FACE_DOWN {
+                    if cur.ly > 0u32 { nly = cur.ly - 1u32; nslot = cur.slot - stride_y; in_bounds = true }
+                } else if d == chunk.FACE_UP {
+                    if cur.ly + 1u32 < sy_lim { nly = cur.ly + 1u32; nslot = cur.slot + stride_y; in_bounds = true }
+                } else if d == chunk.FACE_NORTH {
+                    if cur.lz > 0u32 { nlz = cur.lz - 1u32; nslot = cur.slot - stride_z; in_bounds = true }
+                } else if d == chunk.FACE_SOUTH {
+                    if cur.lz + 1u32 < sz_lim { nlz = cur.lz + 1u32; nslot = cur.slot + stride_z; in_bounds = true }
+                } else if d == chunk.FACE_WEST {
+                    if cur.lx > 0u32 { nlx = cur.lx - 1u32; nslot = cur.slot - stride_x; in_bounds = true }
+                } else {
+                    if cur.lx + 1u32 < sx_lim { nlx = cur.lx + 1u32; nslot = cur.slot + stride_x; in_bounds = true }
+                }
+
+                if in_bounds {
+                    let n_idx: u64 = nslot.to_u64()
+                    if grid.present[n_idx] != 0u8 {
+                        if scratch.seen_stamp[n_idx] != stamp {
+                            scratch.seen_stamp[n_idx] = stamp
+                            let nwx: i32 = (grid.origin_x.to_i64() + nlx.to_i64()).to_i32()
+                            let nwy: i32 = (grid.origin_y.to_i64() + nly.to_i64()).to_i32()
+                            let nwz: i32 = (grid.origin_z.to_i64() + nlz.to_i64()).to_i32()
+                            if chunk.section_in_frustum(frustum, nwx, nwy, nwz, cam_x, cam_y, cam_z) {
+                                scratch.node_state[n_idx] = NODE_VISIBLE
+                                scratch.entry_mask[n_idx] = opp_bit
+                                scratch.queue[tail] = BfsNode {
+                                    slot: nslot,
+                                    lx: nlx,
+                                    ly: nly,
+                                    lz: nlz,
+                                    steps: next_steps,
+                                    dir_mask: cur.dir_mask | d_bit,
+                                    pad: 0u8,
+                                }
+                                tail += 1u64
+                                visible += 1u32
+                            } else {
+                                scratch.node_state[n_idx] = NODE_FRUSTUM_CULLED
+                                scratch.entry_mask[n_idx] = 0u8
+                                frustum_culled += 1u32
+                            }
+                        } else if scratch.node_state[n_idx] == NODE_VISIBLE {
+                            // Merge this predecessor's entry face before `nslot` is popped.
+                            scratch.entry_mask[n_idx] = scratch.entry_mask[n_idx] | opp_bit
+                        }
+                    }
+                }
+            }
+            d += 1u8
+        }
+    }
+
+    let accounted: u32 = sat_add_u32(visible, frustum_culled)
+    let graph_culled: u32 = if total >= accounted { total - accounted } else { 0u32 }
+    TraverseStats {
+        sections_total: total,
+        sections_frustum_culled: frustum_culled,
+        sections_graph_culled: graph_culled,
+        sections_visible: visible,
+        sections_written: written.to_u32(),
+    }
+}

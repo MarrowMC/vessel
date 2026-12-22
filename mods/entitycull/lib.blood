@@ -1,0 +1,353 @@
+namespace entitycull
+
+// Tick-stamped open-addressed occlusion cache (`CullCache`) and batch culler
+// (`cull_batch`) for Marrow entities and block entities.
+
+/// Default number of entity slots in a `CullCache` (`4,096`).
+pub const DEFAULT_CACHE_SLOTS: u64 = 4096u64
+
+/// Maximum number of entity slots in a `CullCache` (`65,536`).
+pub const MAX_CACHE_SLOTS: u64 = 65536u64
+
+/// Bounded linear-probe window scanned on every `CullCache` lookup and store (`8`).
+pub const CACHE_PROBE_WINDOW: u64 = 8u64
+
+/// Default cache lifetime in game ticks (`1` tick = reuse within the same tick only).
+pub const DEFAULT_CACHE_TTL_TICKS: u64 = 1u64
+
+priv const STATE_EMPTY: u8 = 0u8
+priv const STATE_VISIBLE: u8 = 1u8
+priv const STATE_CULLED: u8 = 2u8
+priv const STATE_SKIPPED: u8 = 3u8
+
+/// Per-target occlusion classification produced by `entitycull`.
+@derive(Copy, Eq)
+pub enum CullResult {
+    /// At least one ray reached the target AABB without hitting an opaque voxel.
+    Visible
+    /// The center and all tested corners were blocked by opaque voxels.
+    Culled
+    /// Ray traversal was bypassed (inside AABB, within skip distance, oversized, or invalid).
+    Skipped
+}
+
+/// Returns `true` when `result` means the target should be rendered (`Visible` or `Skipped`).
+pub fn CullResult.is_visible(result: CullResult) -> bool {
+    match result {
+        .Visible => true
+        .Skipped => true
+        .Culled => false
+    }
+}
+
+priv fn result_to_state(result: CullResult) -> u8 {
+    match result {
+        .Visible => STATE_VISIBLE
+        .Culled => STATE_CULLED
+        .Skipped => STATE_SKIPPED
+    }
+}
+
+priv fn state_to_result(state: u8) -> CullResult {
+    if state == STATE_CULLED {
+        CullResult.Culled
+    } else if state == STATE_SKIPPED {
+        CullResult.Skipped
+    } else {
+        CullResult.Visible
+    }
+}
+
+/// Tuning parameters governing `cull_batch` traversal and cache reuse.
+@derive(Copy)
+pub struct CullConfig {
+    /// Maximum DDA voxel-traversal steps per ray (`DEFAULT_MAX_STEPS = 128`).
+    pub max_steps: u32 = DEFAULT_MAX_STEPS
+    /// Closest-point distance in blocks at or below which targets are skipped (`2.0`).
+    pub skip_dist: f64 = DEFAULT_SKIP_DIST
+    /// Maximum AABB side length in blocks before a target is skipped (`16.0`).
+    pub max_box_size: f64 = DEFAULT_MAX_BOX_SIZE
+    /// Number of ticks a cached entry stays valid (`0` disables cache hits).
+    pub ttl_ticks: u64 = DEFAULT_CACHE_TTL_TICKS
+}
+
+/// Returns a `CullConfig` populated with canonical defaults.
+pub fn CullConfig.new() -> CullConfig {
+    CullConfig {}
+}
+
+/// Single entity or block-entity candidate submitted to `cull_batch`.
+@derive(Copy)
+pub struct CullTarget {
+    /// Unique entity or block-entity identifier used as the `CullCache` key.
+    pub id: u64
+    /// Minimum world-space corner of the target axis-aligned bounding box.
+    pub min_p: Vec3d
+    /// Maximum world-space corner of the target axis-aligned bounding box.
+    pub max_p: Vec3d
+}
+
+/// Exact outcome counts reported by `cull_batch`.
+///
+/// Invariants: `visible_count + culled_count + skipped_count == targets.len()`, and
+/// `cache_hits + cache_misses == visible_count + culled_count`.
+@derive(Copy, Eq)
+pub struct CullStats {
+    /// Targets classified as `CullResult.Visible` (fresh or cached).
+    pub visible_count: u64
+    /// Targets classified as `CullResult.Culled` (fresh or cached).
+    pub culled_count: u64
+    /// Targets bypassed by `aabb_should_skip` without casting rays.
+    pub skipped_count: u64
+    /// Non-skipped targets answered directly from `CullCache`.
+    pub cache_hits: u64
+    /// Non-skipped targets evaluated with fresh DDA raycasts.
+    pub cache_misses: u64
+}
+
+/// Returns a zero-initialized `CullStats`.
+pub fn CullStats.zero() -> CullStats {
+    CullStats {
+        visible_count: 0u64
+        culled_count: 0u64
+        skipped_count: 0u64
+        cache_hits: 0u64
+        cache_misses: 0u64
+    }
+}
+
+@derive(Copy, Eq)
+priv struct CacheEntry {
+    /// Entity or block-entity identifier stored in this slot.
+    pub entity_id: u64
+    /// Game tick when this entry was recorded.
+    pub tick: u64
+    /// Cache generation epoch when this entry was recorded.
+    pub epoch: u64
+    /// Encoded `STATE_*` occupancy and classification tag.
+    pub state: u8
+}
+
+priv fn empty_cache_entry() -> CacheEntry {
+    CacheEntry {
+        entity_id: 0u64
+        tick: 0u64
+        epoch: 0u64
+        state: STATE_EMPTY
+    }
+}
+
+/// Fixed-size, tick-stamped open-addressed cache keyed by `u64` entity ID.
+///
+/// Uses a bounded linear-probe window of `CACHE_PROBE_WINDOW` (`8`) slots with
+/// oldest-tick replacement on conflict, so lookup, store, invalidate, and `clear`
+/// all run in O(1) time with zero heap allocations after construction.
+pub struct CullCache {
+    /// Flat open-addressed table (`len == slot_cap`).
+    priv entries: Vec<CacheEntry>
+    /// Power-of-two slot capacity.
+    priv slot_cap: u64
+    /// Bitmask `slot_cap - 1` used to wrap probe indices.
+    priv slot_mask: u64
+    /// Active generation epoch; incremented by `clear` for O(1) invalidation.
+    priv epoch: u64
+}
+
+/// Creates a `CullCache` with `DEFAULT_CACHE_SLOTS` (`4,096`) entries.
+pub fn CullCache.new() -> CullCache {
+    CullCache.with_capacity(DEFAULT_CACHE_SLOTS)
+}
+
+/// Creates a `CullCache` rounded up to a power-of-two slot count clamped to
+/// `[CACHE_PROBE_WINDOW, MAX_CACHE_SLOTS]`.
+pub fn CullCache.with_capacity(min_slots: u64) -> CullCache {
+    let cap: u64 = next_pow2_clamped(min_slots, CACHE_PROBE_WINDOW, MAX_CACHE_SLOTS)
+    let entries: Vec<CacheEntry> = Vec.filled<CacheEntry>(cap, empty_cache_entry())
+    CullCache {
+        entries: entries
+        slot_cap: cap
+        slot_mask: cap - 1u64
+        epoch: 1u64
+    }
+}
+
+/// Returns the total number of slots allocated in `cache`.
+pub fn CullCache.capacity(cache: CullCache) -> u64 {
+    cache.slot_cap
+}
+
+/// Invalidates all entries in `cache` in O(1) without freeing backing storage.
+pub fn CullCache.clear(mut cache: CullCache) {
+    let next_ep: u64 = cache.epoch.wrapping_add(1u64)
+    if next_ep == 0u64 {
+        let i: u64 = 0u64
+        while i < cache.slot_cap {
+            cache.entries[i] = empty_cache_entry()
+            i += 1u64
+        }
+        cache.epoch = 1u64
+    } else {
+        cache.epoch = next_ep
+    }
+}
+
+/// Looks up a fresh cached result for `entity_id` at `tick` under lifetime `ttl_ticks`.
+///
+/// Returns `.None` when `ttl_ticks == 0`, the entity is absent, `tick < entry.tick`
+/// (tick rollback), or `tick - entry.tick >= ttl_ticks`.
+pub fn CullCache.lookup(
+    cache: CullCache,
+    entity_id: u64,
+    tick: u64,
+    ttl_ticks: u64,
+) -> Option<CullResult> {
+    if ttl_ticks == 0u64 {
+        return .None
+    }
+    let base: u64 = std.rand.splitmix_mix(entity_id)
+    let mask: u64 = cache.slot_mask
+    let ep: u64 = cache.epoch
+    let p: u64 = 0u64
+    while p < CACHE_PROBE_WINDOW {
+        let idx: u64 = (base + p) & mask
+        let e: CacheEntry = cache.entries[idx]
+        if e.epoch == ep && e.state != STATE_EMPTY && e.entity_id == entity_id {
+            if tick >= e.tick && (tick - e.tick) < ttl_ticks {
+                return .Some(state_to_result(e.state))
+            }
+            return .None
+        }
+        p += 1u64
+    }
+    .None
+}
+
+/// Inserts or updates the cached result for `entity_id` stamped with `tick`.
+///
+/// Overwrites an existing entry for `entity_id` if present; otherwise fills the first
+/// empty slot in the probe window, or evicts the oldest-tick slot when the window is full.
+pub fn CullCache.store(mut cache: CullCache, entity_id: u64, tick: u64, result: CullResult) {
+    let base: u64 = std.rand.splitmix_mix(entity_id)
+    let mask: u64 = cache.slot_mask
+    let ep: u64 = cache.epoch
+    let st: u8 = result_to_state(result)
+
+    let free_found: bool = false
+    let free_idx: u64 = base & mask
+    let victim_idx: u64 = base & mask
+    let victim_tick: u64 = std.u64.MAX
+
+    let p: u64 = 0u64
+    while p < CACHE_PROBE_WINDOW {
+        let idx: u64 = (base + p) & mask
+        let e: CacheEntry = cache.entries[idx]
+        if e.epoch == ep && e.state != STATE_EMPTY {
+            if e.entity_id == entity_id {
+                cache.entries[idx] = CacheEntry {
+                    entity_id: entity_id
+                    tick: tick
+                    epoch: ep
+                    state: st
+                }
+                return
+            }
+            if e.tick < victim_tick {
+                victim_tick = e.tick
+                victim_idx = idx
+            }
+        } else if !free_found {
+            free_found = true
+            free_idx = idx
+        }
+        p += 1u64
+    }
+
+    let chosen: u64 = if free_found { free_idx } else { victim_idx }
+    cache.entries[chosen] = CacheEntry {
+        entity_id: entity_id
+        tick: tick
+        epoch: ep
+        state: st
+    }
+}
+
+/// Removes `entity_id` from `cache` if currently present.
+///
+/// Returns `true` if a live entry was cleared, or `false` otherwise.
+pub fn CullCache.invalidate(mut cache: CullCache, entity_id: u64) -> bool {
+    let base: u64 = std.rand.splitmix_mix(entity_id)
+    let mask: u64 = cache.slot_mask
+    let ep: u64 = cache.epoch
+    let p: u64 = 0u64
+    while p < CACHE_PROBE_WINDOW {
+        let idx: u64 = (base + p) & mask
+        let e: CacheEntry = cache.entries[idx]
+        if e.epoch == ep && e.state != STATE_EMPTY && e.entity_id == entity_id {
+            cache.entries[idx].state = STATE_EMPTY
+            return true
+        }
+        p += 1u64
+    }
+    false
+}
+
+/// Evaluates occlusion for every target in `targets` from camera `cam` at `tick`.
+///
+/// Runs the O(1) `aabb_should_skip` guard before checking `cache` so an entity that
+/// moves close to the camera or grows past `max_box_size` is never hidden by a stale
+/// multi-tick cache entry. Writes `true` (render) or `false` (culled) to
+/// `out_visible[i]` whenever `i < out_visible.len()`, and returns exact counts across
+/// all `targets` with zero heap allocations.
+pub fn cull_batch(
+    grid: OpacityGrid,
+    mut cache: CullCache,
+    cam: Vec3d,
+    tick: u64,
+    config: CullConfig,
+    targets: [CullTarget],
+    mut out_visible: [bool],
+) -> CullStats {
+    let stats: CullStats = CullStats.zero()
+    let out_len: u64 = out_visible.len()
+    let i: u64 = 0u64
+    while i < targets.len() {
+        let t: CullTarget = targets[i]
+        let render: bool = if aabb_should_skip(cam, t.min_p, t.max_p, config.skip_dist, config.max_box_size) {
+            stats.skipped_count += 1u64
+            true
+        } else if cache.lookup(t.id, tick, config.ttl_ticks) is .Some(cached) {
+            stats.cache_hits += 1u64
+            match cached {
+                .Culled => {
+                    stats.culled_count += 1u64
+                    false
+                }
+                .Visible => {
+                    stats.visible_count += 1u64
+                    true
+                }
+                .Skipped => {
+                    stats.visible_count += 1u64
+                    true
+                }
+            }
+        } else {
+            stats.cache_misses += 1u64
+            let vis: bool = aabb_rays_visible(grid, cam, t.min_p, t.max_p, config.max_steps)
+            if vis {
+                cache.store(t.id, tick, CullResult.Visible)
+                stats.visible_count += 1u64
+                true
+            } else {
+                cache.store(t.id, tick, CullResult.Culled)
+                stats.culled_count += 1u64
+                false
+            }
+        }
+        if i < out_len {
+            out_visible[i] = render
+        }
+        i += 1u64
+    }
+    stats
+}

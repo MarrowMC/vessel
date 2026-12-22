@@ -1,0 +1,1099 @@
+namespace perf_terrain
+
+// OpenGL `DrawArraysIndirectCommand` (`16 B` little-endian), 7 per-section facing
+// buckets (`Down`, `Up`, `North`, `South`, `West`, `East`, `Unassigned`) for exact
+// pre-vertex-shader backface culling, compact `16 B` / `8 B` quad emitters over
+// `chunk.ChunkQuad`, and `MdiBatchBuilder` for zero-allocation grouped indirect draws.
+
+/// Exact byte size of one OpenGL `DrawArraysIndirectCommand` (`16` bytes).
+pub const MDI_COMMAND_BYTES: u64 = 16u64
+
+/// Exact byte size of one `CompactQuad8` record (`8` bytes).
+pub const COMPACT_QUAD8_BYTES: u64 = 8u64
+
+/// Number of per-section facing buckets (`6` cardinal faces plus `Unassigned`).
+pub const FACE_BUCKET_COUNT: u32 = 7u32
+
+/// Facing bucket index `0`: downward (`-Y`), matching `chunk.FACE_DOWN`.
+pub const FACE_BUCKET_DOWN: u8 = 0u8
+
+/// Facing bucket index `1`: upward (`+Y`), matching `chunk.FACE_UP`.
+pub const FACE_BUCKET_UP: u8 = 1u8
+
+/// Facing bucket index `2`: northward (`-Z`), matching `chunk.FACE_NORTH`.
+pub const FACE_BUCKET_NORTH: u8 = 2u8
+
+/// Facing bucket index `3`: southward (`+Z`), matching `chunk.FACE_SOUTH`.
+pub const FACE_BUCKET_SOUTH: u8 = 3u8
+
+/// Facing bucket index `4`: westward (`-X`), matching `chunk.FACE_WEST`.
+pub const FACE_BUCKET_WEST: u8 = 4u8
+
+/// Facing bucket index `5`: eastward (`+X`), matching `chunk.FACE_EAST`.
+pub const FACE_BUCKET_EAST: u8 = 5u8
+
+/// Facing bucket index `6`: non-axis-aligned or double-sided quads (always emitted).
+pub const FACE_BUCKET_UNASSIGNED: u8 = 6u8
+
+/// Bitmask with all 7 facing buckets enabled (`0x7F`).
+pub const FACE_MASK_ALL: u8 = 0x7Fu8
+
+/// Per-section terrain render pass matching `chunk.LAYER_*`.
+@derive(Copy, Eq)
+pub enum RenderPass {
+    /// Opaque solid pass (sorted front-to-back for GPU Early-Z).
+    Solid
+    /// Alpha-tested cutout pass (sorted front-to-back for GPU Early-Z).
+    Cutout
+    /// Alpha-blended translucent pass (sorted back-to-front for blending).
+    Translucent
+}
+
+/// Converts a `RenderPass` into its canonical index (`0`, `1`, or `2`).
+pub fn RenderPass.to_u8(p: RenderPass) -> u8 {
+    match p {
+        .Solid => chunk.LAYER_SOLID,
+        .Cutout => chunk.LAYER_CUTOUT,
+        .Translucent => chunk.LAYER_TRANSLUCENT,
+    }
+}
+
+/// Converts a `chunk.LAYER_*` byte (`0..=2`) into a `RenderPass`, or `.None` if invalid.
+pub fn RenderPass.from_u8(v: u8) -> Option<RenderPass> {
+    if v == chunk.LAYER_SOLID {
+        .Some(RenderPass.Solid)
+    } else if v == chunk.LAYER_CUTOUT {
+        .Some(RenderPass.Cutout)
+    } else if v == chunk.LAYER_TRANSLUCENT {
+        .Some(RenderPass.Translucent)
+    } else {
+        .None
+    }
+}
+
+/// Seven per-section quad facing buckets for whole-bucket backface culling prior to shading.
+@derive(Copy, Eq)
+pub enum FacingBucket {
+    /// Quads facing `-Y` (skipped when `cam_y >= y0 + 16`).
+    Down
+    /// Quads facing `+Y` (skipped when `cam_y <= y0`).
+    Up
+    /// Quads facing `-Z` (skipped when `cam_z >= z0 + 16`).
+    North
+    /// Quads facing `+Z` (skipped when `cam_z <= z0`).
+    South
+    /// Quads facing `-X` (skipped when `cam_x >= x0 + 16`).
+    West
+    /// Quads facing `+X` (skipped when `cam_x <= x0`).
+    East
+    /// Non-axis-aligned or double-sided quads (never skipped).
+    Unassigned
+}
+
+/// Converts a `FacingBucket` into its index (`0..=6`).
+pub fn FacingBucket.to_u8(f: FacingBucket) -> u8 {
+    match f {
+        .Down => FACE_BUCKET_DOWN,
+        .Up => FACE_BUCKET_UP,
+        .North => FACE_BUCKET_NORTH,
+        .South => FACE_BUCKET_SOUTH,
+        .West => FACE_BUCKET_WEST,
+        .East => FACE_BUCKET_EAST,
+        .Unassigned => FACE_BUCKET_UNASSIGNED,
+    }
+}
+
+/// Converts a face index (`0..=5`) into its cardinal `FacingBucket`; any other value maps to `Unassigned`.
+pub fn FacingBucket.from_u8(v: u8) -> FacingBucket {
+    if v == FACE_BUCKET_DOWN {
+        FacingBucket.Down
+    } else if v == FACE_BUCKET_UP {
+        FacingBucket.Up
+    } else if v == FACE_BUCKET_NORTH {
+        FacingBucket.North
+    } else if v == FACE_BUCKET_SOUTH {
+        FacingBucket.South
+    } else if v == FACE_BUCKET_WEST {
+        FacingBucket.West
+    } else if v == FACE_BUCKET_EAST {
+        FacingBucket.East
+    } else {
+        FacingBucket.Unassigned
+    }
+}
+
+/// Computes the 7-bit mask of potentially visible `FacingBucket`s for the `16x16x16`
+/// chunk section `(sx, sy, sz)` viewed from world-space camera `(cam_x, cam_y, cam_z)`.
+///
+/// With section bounds `[x0, x0 + 16] x [y0, y0 + 16] x [z0, z0 + 16]` in `f64`:
+///   - Skip `Down`  (`-Y`) iff `cam_y >= y0 + 16`
+///   - Skip `Up`    (`+Y`) iff `cam_y <= y0`
+///   - Skip `North` (`-Z`) iff `cam_z >= z0 + 16`
+///   - Skip `South` (`+Z`) iff `cam_z <= z0`
+///   - Skip `West`  (`-X`) iff `cam_x >= x0 + 16`
+///   - Skip `East`  (`+X`) iff `cam_x <= x0`
+///   - Always keep `Unassigned` (bit `6`).
+///
+/// Non-finite (`NaN`) camera coordinates fail open and keep the corresponding axis visible.
+pub fn section_visible_face_mask(sx: i32, sy: i32, sz: i32, cam_x: f64, cam_y: f64, cam_z: f64) -> u8 {
+    let x0: f64 = sx.to_f64() * SECTION_EXTENT_F64
+    let y0: f64 = sy.to_f64() * SECTION_EXTENT_F64
+    let z0: f64 = sz.to_f64() * SECTION_EXTENT_F64
+    let x1: f64 = x0 + SECTION_EXTENT_F64
+    let y1: f64 = y0 + SECTION_EXTENT_F64
+    let z1: f64 = z0 + SECTION_EXTENT_F64
+    let mask: u8 = 1u8 << FACE_BUCKET_UNASSIGNED
+    if !(cam_y >= y1) { mask = mask | (1u8 << FACE_BUCKET_DOWN) }
+    if !(cam_y <= y0) { mask = mask | (1u8 << FACE_BUCKET_UP) }
+    if !(cam_z >= z1) { mask = mask | (1u8 << FACE_BUCKET_NORTH) }
+    if !(cam_z <= z0) { mask = mask | (1u8 << FACE_BUCKET_SOUTH) }
+    if !(cam_x >= x1) { mask = mask | (1u8 << FACE_BUCKET_WEST) }
+    if !(cam_x <= x0) { mask = mask | (1u8 << FACE_BUCKET_EAST) }
+    mask
+}
+
+/// Returns `true` when `facing` is enabled in `mask` (from `section_visible_face_mask`).
+pub fn face_mask_allows(mask: u8, facing: FacingBucket) -> bool {
+    (mask & (1u8 << facing.to_u8())) != 0u8
+}
+
+/// Contiguous quad-offset and quad-count slices for all 7 `FacingBucket`s of one `(section, pass)`.
+@derive(Copy, Eq)
+pub struct SectionFacingRanges {
+    /// Start quad offset inside the owning `RegionArena` for each bucket (`0..7`).
+    pub first: [u32; 7],
+    /// Number of quads in each bucket (`0..7`).
+    pub count: [u32; 7],
+}
+
+/// Returns an all-zero `SectionFacingRanges`.
+pub fn SectionFacingRanges.empty() -> SectionFacingRanges {
+    SectionFacingRanges { first: [0u32; 7], count: [0u32; 7] }
+}
+
+/// Returns the total quad count across all 7 facing buckets.
+pub fn SectionFacingRanges.total_quads(r: SectionFacingRanges) -> u32 {
+    let sum: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 7u64 {
+        sum = sat_add_u32(sum, r.count[i])
+        i += 1u64
+    }
+    sum
+}
+
+/// OpenGL vertex submission convention used when encoding `MdiCommand` fields.
+@derive(Copy, Eq)
+pub enum DrawMode {
+    /// Instanced 4-vertex quad strip (`count = 4, instance_count = quads, first = 0, base_instance = first_quad`).
+    /// Matches Marrow's `chunk.ChunkQuad` divisor-1 GPU pipeline.
+    InstancedQuadStrip
+    /// Direct expanded triangle vertices (`count = quads * 6, instance_count = 1, first = first_quad * 6, base_instance = 0`).
+    TriangleVertices
+}
+
+/// Exact OpenGL `DrawArraysIndirectCommand` (`16` bytes, `@repr(C)`, little-endian)
+/// consumed by `glMultiDrawArraysIndirect`.
+@repr(C)
+@derive(Copy, Eq)
+pub struct MdiCommand {
+    /// Vertices drawn per instance.
+    pub count: u32,
+    /// Number of instances to draw.
+    pub instance_count: u32,
+    /// First vertex index in the bound vertex buffer.
+    pub first: u32,
+    /// Base instance index for divisor-1 instanced attributes.
+    pub base_instance: u32,
+}
+
+/// Returns an all-zero `MdiCommand`.
+pub fn MdiCommand.empty() -> MdiCommand {
+    MdiCommand { count: 0u32, instance_count: 0u32, first: 0u32, base_instance: 0u32 }
+}
+
+priv fn sat_mul6_u32(v: u32) -> u32 {
+    let p: u64 = v.to_u64() * 6u64
+    if p > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { p.to_u32() }
+}
+
+/// Builds an `MdiCommand` for `[first_quad, first_quad + quad_count)` using `mode`.
+pub fn MdiCommand.from_quads(first_quad: u32, quad_count: u32, mode: DrawMode) -> MdiCommand {
+    match mode {
+        .InstancedQuadStrip => MdiCommand {
+            count: 4u32,
+            instance_count: quad_count,
+            first: 0u32,
+            base_instance: first_quad,
+        },
+        .TriangleVertices => MdiCommand {
+            count: sat_mul6_u32(quad_count),
+            instance_count: 1u32,
+            first: sat_mul6_u32(first_quad),
+            base_instance: 0u32,
+        },
+    }
+}
+
+/// Serializes `cmd` into `out[at .. at + 16]` in little-endian OpenGL layout.
+/// Returns `false` if `out` does not have 16 bytes available starting at `at`.
+pub fn MdiCommand.encode_le(cmd: MdiCommand, mut out: [u8], at: u64) -> bool {
+    if at > out.len() || out.len() - at < MDI_COMMAND_BYTES {
+        return false
+    }
+    std.bytes.store_u32_le_slice(mut out, at, cmd.count)
+    std.bytes.store_u32_le_slice(mut out, at + 4u64, cmd.instance_count)
+    std.bytes.store_u32_le_slice(mut out, at + 8u64, cmd.first)
+    std.bytes.store_u32_le_slice(mut out, at + 12u64, cmd.base_instance)
+    true
+}
+
+/// Deserializes an `MdiCommand` from `data[at .. at + 16]` in little-endian layout.
+pub fn MdiCommand.decode_le(data: [u8], at: u64) -> Option<MdiCommand> {
+    if at > data.len() || data.len() - at < MDI_COMMAND_BYTES {
+        return .None
+    }
+    .Some(MdiCommand {
+        count: std.bytes.load_u32_le(data, at),
+        instance_count: std.bytes.load_u32_le(data, at + 4u64),
+        first: std.bytes.load_u32_le(data, at + 8u64),
+        base_instance: std.bytes.load_u32_le(data, at + 12u64),
+    })
+}
+
+/// Encodes as many `MdiCommand` records as fit into `out`, returning total bytes written.
+pub fn encode_mdi_commands_le(cmds: [MdiCommand], mut out: [u8]) -> u64 {
+    let written: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cmds.len() {
+        if !cmds[i].encode_le(mut out, written) {
+            break
+        }
+        written += MDI_COMMAND_BYTES
+        i += 1u64
+    }
+    written
+}
+
+// ---------------------------------------------------------------------------
+// Compact 16-byte (`chunk.ChunkQuad`) and 8-byte (`CompactQuad8`) quad emitters
+// ---------------------------------------------------------------------------
+
+/// Compact 8-byte (`@repr(C)`) terrain quad for untinted, uniform-light, or depth passes.
+///
+/// Layout (64 bits total, little-endian):
+///   - `geom`   (`u32`): identical to `chunk.ChunkQuad.pos_face`.
+///   - `attrib` (`u32`): `[tex_id:16 | ao_bits:8 | block_light:4 | sky_light:4]`.
+@repr(C)
+@derive(Copy, Eq)
+pub struct CompactQuad8 {
+    /// Packed `[x:5 | y:5 | z:5 | face:3 | w:5 | h:5 | flip_ao:1 | layer:2 | emissive:1]`.
+    pub geom: u32,
+    /// Packed `[tex_id:16 | ao_bits:8 | block_light:4 | sky_light:4]`.
+    pub attrib: u32,
+}
+
+/// Returns `true` when `q` packs into `CompactQuad8` with zero information loss
+/// (untinted `chunk.TINT_WHITE`, equal 4-corner block-light nibbles, and `light_sky <= 15`).
+pub fn quad_can_pack_8(q: chunk.ChunkQuad) -> bool {
+    if q.tint_rgba != chunk.TINT_WHITE || q.light_sky > 15u8 || (q.light_blk >> 16u32) != 0u32 {
+        return false
+    }
+    let b0: u8 = chunk.quad_light_blk(q, 0u8)
+    let b1: u8 = chunk.quad_light_blk(q, 1u8)
+    let b2: u8 = chunk.quad_light_blk(q, 2u8)
+    let b3: u8 = chunk.quad_light_blk(q, 3u8)
+    b0 == b1 && b1 == b2 && b2 == b3
+}
+
+/// Packs a `16 B` `chunk.ChunkQuad` into an `8 B` `CompactQuad8`.
+/// When the 4 corner block-light nibbles differ, stores their rounded mean `(sum + 2) >> 2`.
+pub fn pack_quad8(q: chunk.ChunkQuad) -> CompactQuad8 {
+    let sum: u32 = chunk.quad_light_blk(q, 0u8).to_u32()
+        + chunk.quad_light_blk(q, 1u8).to_u32()
+        + chunk.quad_light_blk(q, 2u8).to_u32()
+        + chunk.quad_light_blk(q, 3u8).to_u32()
+    let blk: u32 = ((sum + 2u32) >> 2u32) & 15u32
+    let sky: u32 = (q.light_sky & 15u8).to_u32()
+    let attrib: u32 = q.tex_id.to_u32()
+        | (q.ao_bits.to_u32() << 16u32)
+        | (blk << 24u32)
+        | (sky << 28u32)
+    CompactQuad8 { geom: q.pos_face, attrib: attrib }
+}
+
+/// Expands an `8 B` `CompactQuad8` back into a `16 B` `chunk.ChunkQuad` (`TINT_WHITE`,
+/// uniform 4-corner block light). Lossless whenever `quad_can_pack_8` was `true`.
+pub fn unpack_quad8(q: CompactQuad8) -> chunk.ChunkQuad {
+    let tex_id: u16 = (q.attrib & 0xFFFFu32).to_u16()
+    let ao_bits: u8 = ((q.attrib >> 16u32) & 0xFFu32).to_u8()
+    let blk: u8 = ((q.attrib >> 24u32) & 15u32).to_u8()
+    let sky: u8 = ((q.attrib >> 28u32) & 15u32).to_u8()
+    chunk.ChunkQuad {
+        pos_face: q.geom,
+        tex_id: tex_id,
+        ao_bits: ao_bits,
+        light_sky: sky,
+        light_blk: chunk.pack_light_blk(blk, blk, blk, blk),
+        tint_rgba: chunk.TINT_WHITE,
+    }
+}
+
+/// Writes `q` as `16` little-endian bytes into `out[at .. at + 16]`.
+pub fn emit_quad16_le(q: chunk.ChunkQuad, mut out: [u8], at: u64) -> bool {
+    if at > out.len() || out.len() - at < chunk.CHUNK_QUAD_BYTES {
+        return false
+    }
+    std.bytes.store_u32_le_slice(mut out, at, q.pos_face)
+    out[at + 4u64] = (q.tex_id & 0xFFu16).to_u8()
+    out[at + 5u64] = ((q.tex_id >> 8u16) & 0xFFu16).to_u8()
+    out[at + 6u64] = q.ao_bits
+    out[at + 7u64] = q.light_sky
+    std.bytes.store_u32_le_slice(mut out, at + 8u64, q.light_blk)
+    std.bytes.store_u32_le_slice(mut out, at + 12u64, q.tint_rgba)
+    true
+}
+
+/// Reads a `16 B` little-endian `chunk.ChunkQuad` from `data[at .. at + 16]`.
+pub fn decode_quad16_le(data: [u8], at: u64) -> Option<chunk.ChunkQuad> {
+    if at > data.len() || data.len() - at < chunk.CHUNK_QUAD_BYTES {
+        return .None
+    }
+    let tex_lo: u16 = data[at + 4u64].to_u16()
+    let tex_hi: u16 = data[at + 5u64].to_u16()
+    .Some(chunk.ChunkQuad {
+        pos_face: std.bytes.load_u32_le(data, at),
+        tex_id: tex_lo | (tex_hi << 8u16),
+        ao_bits: data[at + 6u64],
+        light_sky: data[at + 7u64],
+        light_blk: std.bytes.load_u32_le(data, at + 8u64),
+        tint_rgba: std.bytes.load_u32_le(data, at + 12u64),
+    })
+}
+
+/// Writes `q` as `8` little-endian bytes into `out[at .. at + 8]`.
+pub fn emit_quad8_le(q: CompactQuad8, mut out: [u8], at: u64) -> bool {
+    if at > out.len() || out.len() - at < COMPACT_QUAD8_BYTES {
+        return false
+    }
+    std.bytes.store_u32_le_slice(mut out, at, q.geom)
+    std.bytes.store_u32_le_slice(mut out, at + 4u64, q.attrib)
+    true
+}
+
+/// Reads an `8 B` little-endian `CompactQuad8` from `data[at .. at + 8]`.
+pub fn decode_quad8_le(data: [u8], at: u64) -> Option<CompactQuad8> {
+    if at > data.len() || data.len() - at < COMPACT_QUAD8_BYTES {
+        return .None
+    }
+    .Some(CompactQuad8 {
+        geom: std.bytes.load_u32_le(data, at),
+        attrib: std.bytes.load_u32_le(data, at + 4u64),
+    })
+}
+
+/// Writes all `quads` matching `pass` into `out16` (`16 B` each), returning quads emitted.
+pub fn emit_quads_by_pass(quads: [chunk.ChunkQuad], pass: RenderPass, mut out16: [u8]) -> u32 {
+    let want: u8 = pass.to_u8()
+    let written: u32 = 0u32
+    let i: u64 = 0u64
+    while i < quads.len() {
+        let q: chunk.ChunkQuad = quads[i]
+        if chunk.quad_layer(q) == want {
+            let off: u64 = written.to_u64() * chunk.CHUNK_QUAD_BYTES
+            if !emit_quad16_le(q, mut out16, off) {
+                break
+            }
+            written += 1u32
+        }
+        i += 1u64
+    }
+    written
+}
+
+/// Writes all `quads` matching `pass` into `out8` (`8 B` `CompactQuad8` each), returning quads emitted.
+pub fn emit_quads8_by_pass(quads: [chunk.ChunkQuad], pass: RenderPass, mut out8: [u8]) -> u32 {
+    let want: u8 = pass.to_u8()
+    let written: u32 = 0u32
+    let i: u64 = 0u64
+    while i < quads.len() {
+        let q: chunk.ChunkQuad = quads[i]
+        if chunk.quad_layer(q) == want {
+            let off: u64 = written.to_u64() * COMPACT_QUAD8_BYTES
+            if !emit_quad8_le(pack_quad8(q), mut out8, off) {
+                break
+            }
+            written += 1u32
+        }
+        i += 1u64
+    }
+    written
+}
+
+priv fn quad_bucket_index(q: chunk.ChunkQuad) -> u64 {
+    let f: u8 = chunk.quad_face(q)
+    if f < chunk.FACE_COUNT { f.to_u64() } else { FACE_BUCKET_UNASSIGNED.to_u64() }
+}
+
+/// Groups all `quads` matching `pass` into the 7 contiguous facing buckets
+/// (`Down`, `Up`, `North`, `South`, `West`, `East`, `Unassigned`) and writes them as
+/// `16 B` little-endian `chunk.ChunkQuad` records into `out16`.
+///
+/// Returned `SectionFacingRanges.first` offsets are shifted by `base_quad` (the section's
+/// allocated span offset inside its `RegionArena`). Returns empty ranges if `out16` cannot
+/// hold all matching quads. Zero heap allocations.
+pub fn emit_quads_by_pass_facing(
+    quads: [chunk.ChunkQuad],
+    pass: RenderPass,
+    base_quad: u32,
+    mut out16: [u8],
+) -> SectionFacingRanges {
+    let want: u8 = pass.to_u8()
+    let counts: [u32; 7] = [0u32; 7]
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < quads.len() {
+        let q: chunk.ChunkQuad = quads[i]
+        if chunk.quad_layer(q) == want {
+            let bi: u64 = quad_bucket_index(q)
+            counts[bi] = counts[bi] + 1u32
+            total += 1u64
+        }
+        i += 1u64
+    }
+    if total == 0u64 || out16.len() / chunk.CHUNK_QUAD_BYTES < total {
+        return SectionFacingRanges.empty()
+    }
+    let firsts: [u32; 7] = [0u32; 7]
+    let cursors: [u32; 7] = [0u32; 7]
+    let acc: u32 = 0u32
+    let b: u64 = 0u64
+    while b < 7u64 {
+        firsts[b] = sat_add_u32(base_quad, acc)
+        cursors[b] = acc
+        acc += counts[b]
+        b += 1u64
+    }
+    let j: u64 = 0u64
+    while j < quads.len() {
+        let q: chunk.ChunkQuad = quads[j]
+        if chunk.quad_layer(q) == want {
+            let bi: u64 = quad_bucket_index(q)
+            let slot: u32 = cursors[bi]
+            cursors[bi] = slot + 1u32
+            let _ = emit_quad16_le(q, mut out16, slot.to_u64() * chunk.CHUNK_QUAD_BYTES)
+        }
+        j += 1u64
+    }
+    SectionFacingRanges { first: firsts, count: counts }
+}
+
+/// Same as `emit_quads_by_pass_facing`, emitting `8 B` `CompactQuad8` records into `out8`.
+pub fn emit_quads8_by_pass_facing(
+    quads: [chunk.ChunkQuad],
+    pass: RenderPass,
+    base_quad: u32,
+    mut out8: [u8],
+) -> SectionFacingRanges {
+    let want: u8 = pass.to_u8()
+    let counts: [u32; 7] = [0u32; 7]
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < quads.len() {
+        let q: chunk.ChunkQuad = quads[i]
+        if chunk.quad_layer(q) == want {
+            let bi: u64 = quad_bucket_index(q)
+            counts[bi] = counts[bi] + 1u32
+            total += 1u64
+        }
+        i += 1u64
+    }
+    if total == 0u64 || out8.len() / COMPACT_QUAD8_BYTES < total {
+        return SectionFacingRanges.empty()
+    }
+    let firsts: [u32; 7] = [0u32; 7]
+    let cursors: [u32; 7] = [0u32; 7]
+    let acc: u32 = 0u32
+    let b: u64 = 0u64
+    while b < 7u64 {
+        firsts[b] = sat_add_u32(base_quad, acc)
+        cursors[b] = acc
+        acc += counts[b]
+        b += 1u64
+    }
+    let j: u64 = 0u64
+    while j < quads.len() {
+        let q: chunk.ChunkQuad = quads[j]
+        if chunk.quad_layer(q) == want {
+            let bi: u64 = quad_bucket_index(q)
+            let slot: u32 = cursors[bi]
+            cursors[bi] = slot + 1u32
+            let _ = emit_quad8_le(pack_quad8(q), mut out8, slot.to_u64() * COMPACT_QUAD8_BYTES)
+        }
+        j += 1u64
+    }
+    SectionFacingRanges { first: firsts, count: counts }
+}
+
+// ---------------------------------------------------------------------------
+// `MdiBatchBuilder`: grouped, sorted, facing-culled indirect command builder
+// ---------------------------------------------------------------------------
+
+/// One visible section's GPU quad slice (for a single render pass and facing bucket)
+/// submitted to `MdiBatchBuilder.build`.
+@derive(Copy, Eq)
+pub struct SectionDrawInput {
+    /// Packed owning `8x4x8` region identifier (from `pack_region_id` / `section_region_id`).
+    pub region_id: u64,
+    /// World section X coordinate.
+    pub sx: i32,
+    /// World section Y coordinate.
+    pub sy: i32,
+    /// World section Z coordinate.
+    pub sz: i32,
+    /// Render pass (`Solid`, `Cutout`, or `Translucent`).
+    pub pass: RenderPass,
+    /// Facing bucket of the quads in this slice (`Unassigned` disables backface culling).
+    pub facing: FacingBucket,
+    /// First quad offset inside the owning `RegionArena`.
+    pub first_quad: u32,
+    /// Number of quads in this slice (`0` entries are skipped).
+    pub quad_count: u32,
+}
+
+/// Compact input carrying all 7 facing-bucket ranges for one visible `(section, pass)`
+/// submitted to `MdiBatchBuilder.build_faced`.
+@derive(Eq)
+pub struct SectionFacingInput {
+    /// Packed owning `8x4x8` region identifier.
+    pub region_id: u64,
+    /// World section X coordinate.
+    pub sx: i32,
+    /// World section Y coordinate.
+    pub sy: i32,
+    /// World section Z coordinate.
+    pub sz: i32,
+    /// Render pass (`Solid`, `Cutout`, or `Translucent`).
+    pub pass: RenderPass,
+    /// Seven facing-bucket quad ranges inside the owning `RegionArena`.
+    pub ranges: SectionFacingRanges,
+}
+
+/// One contiguous range of `MdiCommand` entries executed in a single
+/// `glMultiDrawArraysIndirect` call (one VAO/VBO bind for `region_id`).
+@derive(Copy, Eq)
+pub struct MdiRegionBatch {
+    /// Packed owning region identifier.
+    pub region_id: u64,
+    /// Render pass shared by every command in this batch.
+    pub pass: RenderPass,
+    /// First index inside `MdiBatchBuilder.commands`.
+    pub cmd_offset: u32,
+    /// Number of contiguous `MdiCommand` entries in this batch.
+    pub cmd_count: u32,
+    /// Total quads submitted across this batch.
+    pub quad_count: u64,
+    /// Representative squared section distance (min for `Solid`/`Cutout`, max for `Translucent`).
+    pub sort_dist_sq: u64,
+}
+
+/// Returns an empty `MdiRegionBatch` for buffer initialization.
+pub fn MdiRegionBatch.empty() -> MdiRegionBatch {
+    MdiRegionBatch {
+        region_id: 0u64,
+        pass: RenderPass.Solid,
+        cmd_offset: 0u32,
+        cmd_count: 0u32,
+        quad_count: 0u64,
+        sort_dist_sq: 0u64,
+    }
+}
+
+/// Per-frame visibility, facing-cull, and indirect draw-call statistics.
+@derive(Eq)
+pub struct MdiStats {
+    /// Total loaded sections in the visibility grid.
+    pub sections_total: u32,
+    /// Sections rejected by 6-plane frustum culling.
+    pub sections_frustum_culled: u32,
+    /// Sections rejected by graph occlusion / anti-backtrack traversal.
+    pub sections_graph_culled: u32,
+    /// Sections surviving visibility traversal.
+    pub sections_visible: u32,
+    /// Total `glMultiDrawArraysIndirect` draw calls issued (one per non-empty `(pass, region_id)`).
+    pub draw_calls_issued: u32,
+    /// Total `MdiCommand` entries emitted across all batches.
+    pub commands_emitted: u32,
+    /// Total non-empty commands skipped because `MdiBatchBuilder.cap` was reached.
+    pub commands_dropped: u32,
+    /// Total terrain quads submitted across all emitted commands.
+    pub quads_submitted: u64,
+    /// Non-empty facing buckets skipped strictly because they faced away from the camera.
+    pub buckets_backface_culled: u32,
+    /// Terrain quads skipped strictly by per-section facing-bucket culling.
+    pub quads_backface_culled: u64,
+    /// Emitted commands in `RenderPass.Solid`.
+    pub solid_commands: u32,
+    /// Emitted commands in `RenderPass.Cutout`.
+    pub cutout_commands: u32,
+    /// Emitted commands in `RenderPass.Translucent`.
+    pub translucent_commands: u32,
+}
+
+/// Returns zeroed `MdiStats`.
+pub fn MdiStats.empty() -> MdiStats {
+    MdiStats {
+        sections_total: 0u32,
+        sections_frustum_culled: 0u32,
+        sections_graph_culled: 0u32,
+        sections_visible: 0u32,
+        draw_calls_issued: 0u32,
+        commands_emitted: 0u32,
+        commands_dropped: 0u32,
+        quads_submitted: 0u64,
+        buckets_backface_culled: 0u32,
+        quads_backface_culled: 0u64,
+        solid_commands: 0u32,
+        cutout_commands: 0u32,
+        translucent_commands: 0u32,
+    }
+}
+
+/// Reusable, zero-allocation indirect draw batch builder.
+///
+/// Groups surviving visible slices by `(pass, region_id)`, sorts `Solid` and `Cutout`
+/// front-to-back (both inter-region and intra-region for GPU Early-Z), sorts `Translucent`
+/// back-to-front (for alpha blending), and lays out both `batches` and `commands` in exact
+/// GPU submission order.
+pub struct MdiBatchBuilder {
+    /// Emitted `MdiCommand` entries (`0..cmd_len` valid).
+    pub commands: Vec<MdiCommand>,
+    /// Number of valid entries in `commands`.
+    pub cmd_len: u32,
+    /// Emitted `MdiRegionBatch` headers (`0..batch_len` valid).
+    pub batches: Vec<MdiRegionBatch>,
+    /// Number of valid entries in `batches`.
+    pub batch_len: u32,
+    /// Maximum number of indirect commands accepted per `build` call.
+    pub cap: u32,
+    /// Counters from the most recent `build` or `build_faced` call.
+    pub stats: MdiStats,
+    /// Starting batch index per pass (`0` = Solid, `1` = Cutout, `2` = Translucent).
+    priv pass_start: [u32; 3],
+    /// Batch count per pass.
+    priv pass_count: [u32; 3],
+    /// SoA scratch: packed region IDs.
+    priv work_region: Vec<u64>,
+    /// SoA scratch: squared section distances from the camera section.
+    priv work_dist: Vec<u64>,
+    /// SoA scratch: first quad offsets.
+    priv work_first: Vec<u32>,
+    /// SoA scratch: quad counts.
+    priv work_count: Vec<u32>,
+    /// SoA scratch: render pass byte (`0..2`).
+    priv work_pass: Vec<u8>,
+    /// SoA scratch: facing bucket byte (`0..6`).
+    priv work_facing: Vec<u8>,
+    /// Permutation indices sorted in place via iterative heapsort.
+    priv work_order: Vec<u32>,
+}
+
+/// Allocates an `MdiBatchBuilder` holding up to `max_commands` indirect commands per frame.
+/// Subsequent `build` and `build_faced` calls perform zero heap allocations.
+pub fn MdiBatchBuilder.new(max_commands: u32) -> MdiBatchBuilder {
+    let cap: u32 = if max_commands > MAX_DIRTY_QUEUE_CAP { MAX_DIRTY_QUEUE_CAP } else { max_commands }
+    let c64: u64 = cap.to_u64()
+    MdiBatchBuilder {
+        commands: Vec.filled<MdiCommand>(c64, MdiCommand.empty()),
+        cmd_len: 0u32,
+        batches: Vec.filled<MdiRegionBatch>(c64, MdiRegionBatch.empty()),
+        batch_len: 0u32,
+        cap: cap,
+        stats: MdiStats.empty(),
+        pass_start: [0u32; 3],
+        pass_count: [0u32; 3],
+        work_region: Vec.filled<u64>(c64, 0u64),
+        work_dist: Vec.filled<u64>(c64, 0u64),
+        work_first: Vec.filled<u32>(c64, 0u32),
+        work_count: Vec.filled<u32>(c64, 0u32),
+        work_pass: Vec.filled<u8>(c64, 0u8),
+        work_facing: Vec.filled<u8>(c64, 0u8),
+        work_order: Vec.filled<u32>(c64, 0u32),
+    }
+}
+
+/// Returns `(batch_offset, batch_count)` inside `b.batches` for `pass`.
+pub fn MdiBatchBuilder.pass_batch_range(b: MdiBatchBuilder, pass: RenderPass) -> (u32, u32) {
+    let pi: u64 = pass.to_u8().to_u64()
+    (b.pass_start[pi], b.pass_count[pi])
+}
+
+priv fn work_less(b: MdiBatchBuilder, ia: u32, ib: u32) -> bool {
+    let a: u64 = ia.to_u64()
+    let c: u64 = ib.to_u64()
+    let pa: u8 = b.work_pass[a]
+    let pc: u8 = b.work_pass[c]
+    if pa != pc {
+        return pa < pc
+    }
+    let ra: u64 = b.work_region[a]
+    let rc: u64 = b.work_region[c]
+    if ra != rc {
+        return ra < rc
+    }
+    let da: u64 = b.work_dist[a]
+    let dc: u64 = b.work_dist[c]
+    if da != dc {
+        if pa == chunk.LAYER_TRANSLUCENT {
+            return da > dc
+        }
+        return da < dc
+    }
+    let fa: u8 = b.work_facing[a]
+    let fc: u8 = b.work_facing[c]
+    if fa != fc {
+        return fa < fc
+    }
+    let oa: u32 = b.work_first[a]
+    let oc: u32 = b.work_first[c]
+    if oa != oc {
+        return oa < oc
+    }
+    ia < ib
+}
+
+priv fn work_sift_down(mut b: MdiBatchBuilder, start: u64, end: u64) {
+    let root: u64 = start
+    loop {
+        let child: u64 = root * 2u64 + 1u64
+        if child >= end {
+            return
+        }
+        let swap_i: u64 = root
+        if work_less(b, b.work_order[swap_i], b.work_order[child]) {
+            swap_i = child
+        }
+        let right: u64 = child + 1u64
+        if right < end && work_less(b, b.work_order[swap_i], b.work_order[right]) {
+            swap_i = right
+        }
+        if swap_i == root {
+            return
+        }
+        let tmp: u32 = b.work_order[root]
+        b.work_order[root] = b.work_order[swap_i]
+        b.work_order[swap_i] = tmp
+        root = swap_i
+    }
+}
+
+priv fn batch_less(a: MdiRegionBatch, c: MdiRegionBatch, is_translucent: bool) -> bool {
+    if a.sort_dist_sq != c.sort_dist_sq {
+        if is_translucent {
+            return a.sort_dist_sq > c.sort_dist_sq
+        }
+        return a.sort_dist_sq < c.sort_dist_sq
+    }
+    a.region_id < c.region_id
+}
+
+priv fn batch_sift_down(mut b: MdiBatchBuilder, base: u64, start: u64, end: u64, is_translucent: bool) {
+    let root: u64 = start
+    loop {
+        let child: u64 = root * 2u64 + 1u64
+        if child >= end {
+            return
+        }
+        let swap_i: u64 = root
+        if batch_less(b.batches[base + swap_i], b.batches[base + child], is_translucent) {
+            swap_i = child
+        }
+        let right: u64 = child + 1u64
+        if right < end && batch_less(b.batches[base + swap_i], b.batches[base + right], is_translucent) {
+            swap_i = right
+        }
+        if swap_i == root {
+            return
+        }
+        let tmp: MdiRegionBatch = b.batches[base + root]
+        b.batches[base + root] = b.batches[base + swap_i]
+        b.batches[base + swap_i] = tmp
+        root = swap_i
+    }
+}
+
+priv fn batch_heapsort_range(mut b: MdiBatchBuilder, base: u64, count: u64, is_translucent: bool) {
+    if count <= 1u64 {
+        return
+    }
+    let start: u64 = count / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        batch_sift_down(mut b, base, start, count, is_translucent)
+    }
+    let end: u64 = count
+    while end > 1u64 {
+        end -= 1u64
+        let tmp: MdiRegionBatch = b.batches[base]
+        b.batches[base] = b.batches[base + end]
+        b.batches[base + end] = tmp
+        batch_sift_down(mut b, base, 0u64, end, is_translucent)
+    }
+}
+
+priv fn mdi_finalize(
+    mut b: MdiBatchBuilder,
+    n: u32,
+    dropped: u32,
+    buckets_culled: u32,
+    quads_culled: u64,
+    mode: DrawMode,
+    cull: TraverseStats,
+) -> MdiStats {
+    b.cmd_len = 0u32
+    b.batch_len = 0u32
+    b.pass_start[0u64] = 0u32
+    b.pass_start[1u64] = 0u32
+    b.pass_start[2u64] = 0u32
+    b.pass_count[0u64] = 0u32
+    b.pass_count[1u64] = 0u32
+    b.pass_count[2u64] = 0u32
+
+    let n64: u64 = n.to_u64()
+    if n64 > 1u64 {
+        let st: u64 = n64 / 2u64
+        while st > 0u64 {
+            st -= 1u64
+            work_sift_down(mut b, st, n64)
+        }
+        let en: u64 = n64
+        while en > 1u64 {
+            en -= 1u64
+            let tmp: u32 = b.work_order[0u64]
+            b.work_order[0u64] = b.work_order[en]
+            b.work_order[en] = tmp
+            work_sift_down(mut b, 0u64, en)
+        }
+    }
+
+    // Group contiguous `(pass, region_id)` runs; `cmd_offset` temporarily stores `run_start`
+    // in `work_order` while batches are sorted per pass.
+    let i: u64 = 0u64
+    let bn: u32 = 0u32
+    let total_quads: u64 = 0u64
+    let solid_c: u32 = 0u32
+    let cutout_c: u32 = 0u32
+    let trans_c: u32 = 0u32
+
+    while i < n64 {
+        let first_idx: u64 = b.work_order[i].to_u64()
+        let cur_pass_u8: u8 = b.work_pass[first_idx]
+        let cur_region: u64 = b.work_region[first_idx]
+        let cur_pass: RenderPass = match RenderPass.from_u8(cur_pass_u8) {
+            .Some(p) => p,
+            .None => RenderPass.Solid,
+        }
+        // `work_order` is already sorted asc (Solid/Cutout) or desc (Translucent) within each run,
+        // so the first element carries the exact representative min (or max) squared distance.
+        let rep_dist: u64 = b.work_dist[first_idx]
+        let run_start: u32 = i.to_u32()
+        let run_quads: u64 = 0u64
+        while i < n64 {
+            let wi: u64 = b.work_order[i].to_u64()
+            if b.work_pass[wi] != cur_pass_u8 || b.work_region[wi] != cur_region {
+                break
+            }
+            run_quads = sat_add_u64(run_quads, b.work_count[wi].to_u64())
+            i += 1u64
+        }
+        let run_len: u32 = i.to_u32() - run_start
+        b.batches[bn.to_u64()] = MdiRegionBatch {
+            region_id: cur_region,
+            pass: cur_pass,
+            cmd_offset: run_start,
+            cmd_count: run_len,
+            quad_count: run_quads,
+            sort_dist_sq: rep_dist,
+        }
+        let pi: u64 = cur_pass_u8.to_u64()
+        if b.pass_count[pi] == 0u32 {
+            b.pass_start[pi] = bn
+        }
+        b.pass_count[pi] = b.pass_count[pi] + 1u32
+        bn += 1u32
+        total_quads = sat_add_u64(total_quads, run_quads)
+        if cur_pass_u8 == chunk.LAYER_SOLID {
+            solid_c += run_len
+        } else if cur_pass_u8 == chunk.LAYER_CUTOUT {
+            cutout_c += run_len
+        } else {
+            trans_c += run_len
+        }
+    }
+    b.batch_len = bn
+
+    // Sort region batches within each pass (front-to-back for Solid/Cutout, back-to-front for Translucent).
+    batch_heapsort_range(mut b, b.pass_start[0u64].to_u64(), b.pass_count[0u64].to_u64(), false)
+    batch_heapsort_range(mut b, b.pass_start[1u64].to_u64(), b.pass_count[1u64].to_u64(), false)
+    batch_heapsort_range(mut b, b.pass_start[2u64].to_u64(), b.pass_count[2u64].to_u64(), true)
+
+    // Materialize `MdiCommand` entries in final sorted batch execution order.
+    let out_pos: u32 = 0u32
+    let bi: u32 = 0u32
+    while bi < bn {
+        let run_start: u64 = b.batches[bi.to_u64()].cmd_offset.to_u64()
+        let run_len: u32 = b.batches[bi.to_u64()].cmd_count
+        b.batches[bi.to_u64()].cmd_offset = out_pos
+        let k: u32 = 0u32
+        while k < run_len {
+            let wi: u64 = b.work_order[run_start + k.to_u64()].to_u64()
+            b.commands[out_pos.to_u64()] = MdiCommand.from_quads(b.work_first[wi], b.work_count[wi], mode)
+            out_pos += 1u32
+            k += 1u32
+        }
+        bi += 1u32
+    }
+    b.cmd_len = out_pos
+
+    b.stats = MdiStats {
+        sections_total: cull.sections_total,
+        sections_frustum_culled: cull.sections_frustum_culled,
+        sections_graph_culled: cull.sections_graph_culled,
+        sections_visible: cull.sections_visible,
+        draw_calls_issued: bn,
+        commands_emitted: out_pos,
+        commands_dropped: dropped,
+        quads_submitted: total_quads,
+        buckets_backface_culled: buckets_culled,
+        quads_backface_culled: quads_culled,
+        solid_commands: solid_c,
+        cutout_commands: cutout_c,
+        translucent_commands: trans_c,
+    }
+    MdiStats {
+        sections_total: cull.sections_total,
+        sections_frustum_culled: cull.sections_frustum_culled,
+        sections_graph_culled: cull.sections_graph_culled,
+        sections_visible: cull.sections_visible,
+        draw_calls_issued: bn,
+        commands_emitted: out_pos,
+        commands_dropped: dropped,
+        quads_submitted: total_quads,
+        buckets_backface_culled: buckets_culled,
+        quads_backface_culled: quads_culled,
+        solid_commands: solid_c,
+        cutout_commands: cutout_c,
+        translucent_commands: trans_c,
+    }
+}
+
+/// Builds grouped, distance-sorted, facing-culled `MdiCommand` batches from `inputs`.
+///
+/// Back-facing `SectionDrawInput.facing` buckets are skipped using
+/// `section_visible_face_mask(sx, sy, sz, cam_x, cam_y, cam_z)` before sorting.
+/// Strictly zero heap allocations.
+pub fn MdiBatchBuilder.build(
+    mut b: MdiBatchBuilder,
+    inputs: [SectionDrawInput],
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    mode: DrawMode,
+    cull: TraverseStats,
+) -> MdiStats {
+    let cam_sx: i32 = world_to_section_f64(cam_x)
+    let cam_sy: i32 = world_to_section_f64(cam_y)
+    let cam_sz: i32 = world_to_section_f64(cam_z)
+    let n: u32 = 0u32
+    let dropped: u32 = 0u32
+    let buckets_culled: u32 = 0u32
+    let quads_culled: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < inputs.len() {
+        let inp: SectionDrawInput = inputs[i]
+        if inp.quad_count > 0u32 {
+            let mask: u8 = section_visible_face_mask(inp.sx, inp.sy, inp.sz, cam_x, cam_y, cam_z)
+            if !face_mask_allows(mask, inp.facing) {
+                buckets_culled += 1u32
+                quads_culled = sat_add_u64(quads_culled, inp.quad_count.to_u64())
+            } else if n < b.cap {
+                let w: u64 = n.to_u64()
+                b.work_region[w] = inp.region_id
+                b.work_dist[w] = section_dist_sq(inp.sx, inp.sy, inp.sz, cam_sx, cam_sy, cam_sz)
+                b.work_first[w] = inp.first_quad
+                b.work_count[w] = inp.quad_count
+                b.work_pass[w] = inp.pass.to_u8()
+                b.work_facing[w] = inp.facing.to_u8()
+                b.work_order[w] = n
+                n += 1u32
+            } else {
+                dropped += 1u32
+            }
+        }
+        i += 1u64
+    }
+    mdi_finalize(mut b, n, dropped, buckets_culled, quads_culled, mode, cull)
+}
+
+/// Builds grouped, distance-sorted, facing-culled `MdiCommand` batches directly from
+/// compact 7-bucket `SectionFacingInput` entries.
+///
+/// Computes `section_visible_face_mask` once per `(section, pass)`, skips back-facing
+/// buckets strictly, and emits one `MdiCommand` per surviving non-empty bucket.
+/// Strictly zero heap allocations.
+pub fn MdiBatchBuilder.build_faced(
+    mut b: MdiBatchBuilder,
+    sections: [SectionFacingInput],
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    mode: DrawMode,
+    cull: TraverseStats,
+) -> MdiStats {
+    let cam_sx: i32 = world_to_section_f64(cam_x)
+    let cam_sy: i32 = world_to_section_f64(cam_y)
+    let cam_sz: i32 = world_to_section_f64(cam_z)
+    let n: u32 = 0u32
+    let dropped: u32 = 0u32
+    let buckets_culled: u32 = 0u32
+    let quads_culled: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < sections.len() {
+        let sec_sx: i32 = sections[i].sx
+        let sec_sy: i32 = sections[i].sy
+        let sec_sz: i32 = sections[i].sz
+        let sec_rid: u64 = sections[i].region_id
+        let sec_ranges: SectionFacingRanges = sections[i].ranges
+        let mask: u8 = section_visible_face_mask(sec_sx, sec_sy, sec_sz, cam_x, cam_y, cam_z)
+        let d2: u64 = section_dist_sq(sec_sx, sec_sy, sec_sz, cam_sx, cam_sy, cam_sz)
+        let p_u8: u8 = sections[i].pass.to_u8()
+        let f: u8 = 0u8
+        while f < 7u8 {
+            let fi: u64 = f.to_u64()
+            let qc: u32 = sec_ranges.count[fi]
+            if qc > 0u32 {
+                if (mask & (1u8 << f)) == 0u8 {
+                    buckets_culled += 1u32
+                    quads_culled = sat_add_u64(quads_culled, qc.to_u64())
+                } else if n < b.cap {
+                    let w: u64 = n.to_u64()
+                    b.work_region[w] = sec_rid
+                    b.work_dist[w] = d2
+                    b.work_first[w] = sec_ranges.first[fi]
+                    b.work_count[w] = qc
+                    b.work_pass[w] = p_u8
+                    b.work_facing[w] = f
+                    b.work_order[w] = n
+                    n += 1u32
+                } else {
+                    dropped += 1u32
+                }
+            }
+            f += 1u8
+        }
+        i += 1u64
+    }
+    mdi_finalize(mut b, n, dropped, buckets_culled, quads_culled, mode, cull)
+}

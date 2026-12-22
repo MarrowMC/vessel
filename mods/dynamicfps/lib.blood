@@ -1,0 +1,850 @@
+namespace dynamicfps
+
+// Direct 1:1 pure-Blood port of `juliand665/Dynamic-FPS` (`v3.11.10`, MIT,
+// commit `fa09373b4112c324468f32177dbaeafb5f469278`).
+//
+// Zero host capabilities (`caps: []`), zero heap allocations on hot paths, and
+// deterministic nanosecond frame-pacing with instant wake on user input.
+
+/// Device battery state matching upstream `net.lostluma.battery.api.State`.
+@derive(Copy, Eq)
+pub enum BatteryStatus {
+    /// No battery detected or status unavailable.
+    Unknown
+    /// Discharging on battery power.
+    Discharging
+    /// Actively charging on external power.
+    Charging
+    /// Connected to external power and full.
+    Full
+}
+
+/// Battery notification emitted when charge or charging status crosses a threshold.
+@derive(Copy, Eq)
+pub enum BatteryAlert {
+    /// No notification triggered.
+    Silent
+    /// Battery dropped to or below `battery_tracker.critical_level`.
+    Critical
+    /// Battery transitioned from discharging to charging/full.
+    Charging
+    /// Battery transitioned from charging/full to discharging.
+    Draining
+}
+
+/// Window and user-input events matching upstream `WindowObserver` plus keyboard input.
+@derive(Copy, Eq)
+pub enum WindowEvent {
+    /// Window gained keyboard/input focus.
+    FocusGained
+    /// Window lost keyboard/input focus.
+    FocusLost
+    /// Mouse pointer entered the window bounds.
+    MouseEnter
+    /// Mouse pointer left the window bounds.
+    MouseLeave
+    /// Window was minimized, occluded, or hidden.
+    Iconified
+    /// Window was restored, exposed, or shown.
+    Restored
+    /// Mouse cursor moved.
+    MouseMove
+    /// Mouse button was pressed.
+    MouseButtonDown
+    /// Mouse scroll wheel moved.
+    MouseWheel
+    /// Keyboard key was pressed.
+    KeyDown
+    /// Gamepad or joystick button/axis/touchpad event fired.
+    GamepadOrJoystick
+}
+
+/// Observable window focus, hover, and visibility flags.
+@derive(Copy, Eq)
+pub struct WindowFlags {
+    /// Whether the window currently holds input focus.
+    pub focused: bool
+    /// Whether the mouse pointer is over the window.
+    pub hovered: bool
+    /// Whether the window is minimized, occluded, or hidden.
+    pub iconified: bool
+}
+
+/// Returns default focused, visible, unhovered window flags.
+pub fn WindowFlags.focused_default() -> WindowFlags {
+    WindowFlags {
+        focused: true,
+        hovered: false,
+        iconified: false,
+    }
+}
+
+/// Snapshot of inputs consumed by `evaluate_power_state`.
+@derive(Copy, Eq)
+pub struct PowerStateInput {
+    /// Current window focus, hover, and visibility flags.
+    pub window: WindowFlags
+    /// Whether the user toggled the mod off via keybind.
+    pub keybind_disabled: bool
+    /// Whether another mod disabled Dynamic FPS via compatibility hook.
+    pub external_disabled: bool
+    /// Whether the user toggled the force-low-FPS keybind.
+    pub force_low_fps: bool
+    /// Whether the user is currently idle according to `is_idle`.
+    pub is_idle: bool
+    /// Current battery charging status.
+    pub battery: BatteryStatus
+}
+
+/// Query passed to `effective_display_fps` (mirrors `FramerateLimitTrackerMixin`).
+@derive(Copy, Eq)
+pub struct DisplayFpsQuery {
+    /// Player's configured FPS limit (`NO_FRAME_RATE_LIMIT` for unlimited).
+    pub user_fps_limit: u32
+    /// Player's configured vertical sync preference.
+    pub user_vsync: bool
+    /// Whether the client is in a loaded world (or has no open screen/overlay).
+    pub in_level: bool
+    /// Whether Minecraft's own vanilla idle detector currently reports idle.
+    pub vanilla_idle: bool
+}
+
+/// Side-effect summary returned whenever `DynamicFpsState` changes `PowerState`.
+@derive(Copy, Eq)
+pub struct StateTransition {
+    /// State active prior to the transition.
+    pub previous: PowerState
+    /// Newly active power state.
+    pub current: PowerState
+    /// Whether the newly active state requests garbage collection (`run_garbage_collector`).
+    pub run_gc: bool
+    /// Whether `graphics_state` changed across the transition.
+    pub graphics_changed: bool
+    /// Whether the host should snapshot user graphics options before lowering them.
+    pub save_user_graphics: bool
+    /// Graphics state that should now be active.
+    pub graphics_state: GraphicsState
+    /// Whether the raw state-config vsync flag changed across the transition.
+    pub vsync_changed: bool
+    /// Whether the newly active state asks for vsync (ignored when `current == .Focused`).
+    pub enable_vsync: bool
+    /// Whether volume multipliers need to be re-applied or ramped by the audio engine.
+    pub volume_update_needed: bool
+}
+
+/// Combined result returned by `DynamicFpsState.on_battery_status_changed`.
+@derive(Copy, Eq)
+pub struct BatteryStatusUpdate {
+    /// Notification emitted by the transition (`.Silent` when suppressed).
+    pub alert: BatteryAlert
+    /// Power-state transition caused by the battery change, if any.
+    pub transition: Option<StateTransition>
+}
+
+/// Per-channel smooth volume interpolation state (mirrors `SmoothVolumeHandler`).
+@derive(Copy)
+pub struct SmoothVolumeState {
+    /// Current interpolated multipliers in `[0.0, 1.0]` per `SoundChannel`.
+    pub current: VolumeMultipliers
+    /// Whether at least one channel may still differ from the target multiplier.
+    pub needs_updating: bool
+}
+
+/// Creates a fresh `SmoothVolumeState` initialized to `1.0` on every channel.
+pub fn SmoothVolumeState.new() -> SmoothVolumeState {
+    SmoothVolumeState {
+        current: VolumeMultipliers.unity(),
+        needs_updating: false,
+    }
+}
+
+/// Immediately snaps every channel to `sc.volume_multiplier(ch)` and clears `needs_updating`.
+pub fn SmoothVolumeState.snap_to(mut sv: SmoothVolumeState, sc: StateConfig) {
+    let i: u64 = 0u64
+    while i < SOUND_CHANNEL_COUNT {
+        if SoundChannel.from_index(i) is .Some(ch) {
+            sv.current.channels[i] = sc.volume_multiplier(ch)
+        }
+        i += 1u64
+    }
+    sv.needs_updating = false
+}
+
+/// Advances smooth volume interpolation by one client tick (`1/20` s).
+///
+/// Returns a 10-bit bitmask of channels whose multiplier changed on this tick.
+pub fn SmoothVolumeState.tick(
+    mut sv: SmoothVolumeState,
+    target: StateConfig,
+    vt: VolumeTransitionConfig,
+) -> u32 {
+    if !sv.needs_updating {
+        return 0u32
+    }
+    if !vt.is_active() {
+        let mask: u32 = 0u32
+        let i: u64 = 0u64
+        while i < SOUND_CHANNEL_COUNT {
+            if SoundChannel.from_index(i) is .Some(ch) {
+                let desired: f32 = target.volume_multiplier(ch)
+                if sv.current.channels[i] != desired {
+                    sv.current.channels[i] = desired
+                    mask = mask | (1u32 << i.to_u32())
+                }
+            }
+            i += 1u64
+        }
+        sv.needs_updating = false
+        return mask
+    }
+
+    let step_up: f32 = vt.up_rate() / CLIENT_TICKS_PER_SEC
+    let step_down: f32 = vt.down_rate() / CLIENT_TICKS_PER_SEC
+    let changed_mask: u32 = 0u32
+    let still_moving: bool = false
+
+    let i: u64 = 0u64
+    while i < SOUND_CHANNEL_COUNT {
+        if SoundChannel.from_index(i) is .Some(ch) {
+            let desired: f32 = target.volume_multiplier(ch)
+            let cur: f32 = sv.current.channels[i]
+            if cur != desired {
+                let next: f32 = if cur < desired {
+                    if step_up <= 0.0f32 {
+                        cur
+                    } else {
+                        let cand: f32 = cur + step_up
+                        if cand > desired { desired } else { cand }
+                    }
+                } else {
+                    if step_down <= 0.0f32 {
+                        cur
+                    } else {
+                        let cand: f32 = cur - step_down
+                        if cand < desired { desired } else { cand }
+                    }
+                }
+                if next != cur {
+                    sv.current.channels[i] = next
+                    changed_mask = changed_mask | (1u32 << i.to_u32())
+                }
+                if next != desired {
+                    still_moving = true
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    sv.needs_updating = still_moving
+    changed_mask
+}
+
+/// Complete, stack-allocated runtime state for Dynamic FPS (mirrors `DynamicFPSMod`).
+pub struct DynamicFpsState {
+    /// Currently active power state.
+    pub power_state: PowerState
+    /// Cached `StateConfig` for `power_state`.
+    pub active_config: StateConfig
+    /// Latest observed window focus, hover, and visibility flags.
+    pub window: WindowFlags
+    /// Whether the user disabled the mod via keybind.
+    pub keybind_disabled: bool
+    /// Whether another mod disabled Dynamic FPS.
+    pub external_disabled: bool
+    /// Whether the user toggled the force-low-FPS keybind.
+    pub force_low_fps: bool
+    /// Latest known battery status.
+    pub battery: BatteryStatus
+    /// Whether the most recent `should_render_frame` call permitted rendering.
+    pub rendered_current_frame: bool
+    /// Whether at least one transition frame has been rendered since the last state change.
+    pub has_rendered_last_frame: bool
+    /// Whether any frame has ever been rendered (`last_render_ns` is valid).
+    pub has_rendered_any: bool
+    /// Monotonic timestamp (nanoseconds) of the last permitted render frame.
+    pub last_render_ns: u64
+    /// Monotonic timestamp (nanoseconds) of the last recorded user activity.
+    pub last_activity_ns: u64
+    /// Cached idle edge state used by `on_client_tick` (mirrors `IdleHandler.wasIdle`).
+    pub was_idle: bool
+    /// Whether the next mouse click should be ignored after regaining focus.
+    pub ignore_next_click: bool
+    /// Smooth per-channel volume interpolation state.
+    pub smooth_volume: SmoothVolumeState
+}
+
+/// Creates a new `DynamicFpsState` starting focused at timestamp `now_ns`.
+pub fn DynamicFpsState.new(now_ns: u64) -> DynamicFpsState {
+    DynamicFpsState {
+        power_state: .Focused,
+        active_config: StateConfig.active(),
+        window: WindowFlags.focused_default(),
+        keybind_disabled: false,
+        external_disabled: false,
+        force_low_fps: false,
+        battery: .Unknown,
+        rendered_current_frame: true,
+        has_rendered_last_frame: false,
+        has_rendered_any: false,
+        last_render_ns: now_ns,
+        last_activity_ns: now_ns,
+        was_idle: false,
+        ignore_next_click: false,
+        smooth_volume: SmoothVolumeState.new(),
+    }
+}
+
+/// Returns `true` when `status` represents charging or full power (`BatteryUtil.isCharging`).
+pub fn is_battery_charging(status: BatteryStatus) -> bool {
+    status == .Charging || status == .Full
+}
+
+/// Returns elapsed whole seconds since `last_activity_ns` (`0` if `now_ns` moved backward).
+pub fn elapsed_idle_sec(last_activity_ns: u64, now_ns: u64) -> u64 {
+    if now_ns <= last_activity_ns {
+        0u64
+    } else {
+        (now_ns - last_activity_ns) / NS_PER_SEC
+    }
+}
+
+/// Returns elapsed whole idle seconds for `st` at `now_ns`.
+pub fn idle_time_sec(st: DynamicFpsState, now_ns: u64) -> u64 {
+    elapsed_idle_sec(st.last_activity_ns, now_ns)
+}
+
+/// Evaluates whether the client is idle at `now_ns` (mirrors `IdleHandler.isIdle`).
+pub fn is_idle_at(
+    idle: IdleConfig,
+    battery: BatteryStatus,
+    last_activity_ns: u64,
+    now_ns: u64,
+) -> bool {
+    if idle.abandoned_after_sec == 0u32 {
+        return false
+    }
+    if idle.condition == .OnBattery && battery != .Discharging {
+        return false
+    }
+    let elapsed_ns: u64 = if now_ns >= last_activity_ns {
+        now_ns - last_activity_ns
+    } else {
+        0u64
+    }
+    let timeout_ns: u64 = idle.abandoned_after_sec.to_u64() * NS_PER_SEC
+    elapsed_ns >= timeout_ns
+}
+
+/// Pure, zero-allocation power-state evaluator matching upstream
+/// `DynamicFPSMod.checkForStateChanges0()` branch-for-branch.
+pub fn evaluate_power_state(cfg: DynamicFpsConfig, input: PowerStateInput) -> PowerState {
+    if input.keybind_disabled || !cfg.enabled || input.external_disabled {
+        return .Focused
+    }
+    if input.force_low_fps {
+        return .Unfocused
+    }
+    if input.window.focused {
+        if input.is_idle {
+            .Abandoned
+        } else if cfg.battery_tracker.enabled
+            && cfg.battery_tracker.switch_states
+            && input.battery == .Discharging
+        {
+            .OnBattery
+        } else {
+            .Focused
+        }
+    } else if input.window.hovered {
+        .Hovered
+    } else if !input.window.iconified {
+        .Unfocused
+    } else {
+        .Invisible
+    }
+}
+
+/// Computes the ideal frame interval in nanoseconds for `fps`.
+///
+/// Returns `0` when `fps >= NO_FRAME_RATE_LIMIT` (unlimited) and `std.u64.MAX`
+/// when `fps == 0` (rendering disabled).
+pub fn frame_interval_ns(fps: u32) -> u64 {
+    if fps == 0u32 {
+        std.u64.MAX
+    } else if fps >= NO_FRAME_RATE_LIMIT {
+        0u64
+    } else {
+        NS_PER_SEC / fps.to_u64()
+    }
+}
+
+/// Returns `true` when Dynamic FPS is disabled by keybind, config, or another mod.
+pub fn DynamicFpsState.is_disabled(st: DynamicFpsState, cfg: DynamicFpsConfig) -> bool {
+    st.keybind_disabled || !cfg.enabled || st.external_disabled
+}
+
+/// Builds a `PowerStateInput` snapshot from `st`, `cfg`, and `now_ns`.
+pub fn DynamicFpsState.snapshot_input(
+    st: DynamicFpsState,
+    cfg: DynamicFpsConfig,
+    now_ns: u64,
+) -> PowerStateInput {
+    PowerStateInput {
+        window: st.window,
+        keybind_disabled: st.keybind_disabled,
+        external_disabled: st.external_disabled,
+        force_low_fps: st.force_low_fps,
+        is_idle: is_idle_at(cfg.idle, st.battery, st.last_activity_ns, now_ns),
+        battery: st.battery,
+    }
+}
+
+/// Returns the target FPS for `st`'s active power state (`NO_FRAME_RATE_LIMIT` if unlimited).
+pub fn DynamicFpsState.target_fps(st: DynamicFpsState) -> u32 {
+    st.active_config.frame_rate_target()
+}
+
+/// Returns the display-limiter FPS reported to Minecraft (`FramerateLimitTrackerMixin`).
+///
+/// When not `.Focused`, clamps upward to `MIN_FRAME_RATE_LIMIT` (`15`) so resuming
+/// stays responsive while `should_render_frame` cancels skipped frames. When `.Focused`
+/// and `cfg.idle.condition == .Vanilla` with `query.vanilla_idle`, respects vanilla's
+/// `TITLE_FRAME_RATE_LIMIT` (`60`) cap; otherwise returns `user_fps_limit` in a level,
+/// `menu_frame_rate_limit` when uncapped, or `TITLE_FRAME_RATE_LIMIT`.
+pub fn DynamicFpsState.effective_display_fps(
+    st: DynamicFpsState,
+    cfg: DynamicFpsConfig,
+    query: DisplayFpsQuery,
+) -> u32 {
+    if st.power_state != .Focused {
+        let tgt: u32 = st.target_fps()
+        if tgt < MIN_FRAME_RATE_LIMIT { MIN_FRAME_RATE_LIMIT } else { tgt }
+    } else if cfg.idle.condition == .Vanilla && query.vanilla_idle {
+        if query.user_fps_limit < TITLE_FRAME_RATE_LIMIT {
+            query.user_fps_limit
+        } else {
+            TITLE_FRAME_RATE_LIMIT
+        }
+    } else if query.in_level {
+        query.user_fps_limit
+    } else if cfg.uncap_menu_frame_rate {
+        menu_frame_rate_limit(query)
+    } else {
+        TITLE_FRAME_RATE_LIMIT
+    }
+}
+
+/// Returns the target FPS for `st` (free-function alias matching `DynamicFpsState.target_fps`).
+pub fn target_fps(st: DynamicFpsState) -> u32 {
+    st.active_config.frame_rate_target()
+}
+
+/// Returns whether the client should render the frame at monotonic `now_ns`.
+///
+/// Matches upstream `DynamicFPSMod.checkForRender()` 1:1 with nanosecond precision:
+/// - `fps == 0`: always returns `false`.
+/// - `fps >= 15`: always returns `true` (delegated to display limiter).
+/// - `1 <= fps < 15`: renders one immediate frame after any state transition so
+///   HUD changes appear right away, then enforces `elapsed >= NS_PER_SEC / fps`.
+pub fn DynamicFpsState.should_render_frame(mut st: DynamicFpsState, now_ns: u64) -> bool {
+    let fps: u32 = st.active_config.frame_rate_target()
+    if fps == 0u32 {
+        st.rendered_current_frame = false
+        return false
+    }
+    if fps >= MIN_FRAME_RATE_LIMIT {
+        st.last_render_ns = now_ns
+        st.has_rendered_any = true
+        st.rendered_current_frame = true
+        return true
+    }
+    if !st.has_rendered_last_frame {
+        st.has_rendered_last_frame = true
+        st.last_render_ns = now_ns
+        st.has_rendered_any = true
+        st.rendered_current_frame = true
+        return true
+    }
+    let elapsed_ns: u64 = if now_ns >= st.last_render_ns {
+        now_ns - st.last_render_ns
+    } else {
+        0u64
+    }
+    let interval_ns: u64 = NS_PER_SEC / fps.to_u64()
+    if elapsed_ns < interval_ns {
+        st.rendered_current_frame = false
+        return false
+    }
+    st.last_render_ns = now_ns
+    st.has_rendered_any = true
+    st.rendered_current_frame = true
+    true
+}
+
+/// Returns the exact nanoseconds remaining until the next frame is allowed to render.
+///
+/// Returns `0` when a frame can render immediately, and `std.u64.MAX` when `target_fps == 0`.
+pub fn DynamicFpsState.next_frame_wait_ns(st: DynamicFpsState, now_ns: u64) -> u64 {
+    let fps: u32 = st.active_config.frame_rate_target()
+    if fps == 0u32 {
+        return std.u64.MAX
+    }
+    if fps >= NO_FRAME_RATE_LIMIT {
+        return 0u64
+    }
+    if fps < MIN_FRAME_RATE_LIMIT && !st.has_rendered_last_frame {
+        return 0u64
+    }
+    if !st.has_rendered_any {
+        return 0u64
+    }
+    let interval_ns: u64 = NS_PER_SEC / fps.to_u64()
+    let elapsed_ns: u64 = if now_ns >= st.last_render_ns {
+        now_ns - st.last_render_ns
+    } else {
+        0u64
+    }
+    if elapsed_ns >= interval_ns {
+        0u64
+    } else {
+        interval_ns - elapsed_ns
+    }
+}
+
+/// Returns the recommended sleep duration in nanoseconds before the next loop poll.
+///
+/// Caps sleep at `POLL_SLEEP_INTERVAL_NS` (`1/15` s) whenever `target_fps < 15`
+/// (including `0`) so the loop still polls window and input events promptly,
+/// matching `MinecraftMixin`'s `limitDisplayFPS(MIN_FRAME_RATE_LIMIT)`.
+pub fn DynamicFpsState.frame_sleep_ns(st: DynamicFpsState, now_ns: u64) -> u64 {
+    let fps: u32 = st.active_config.frame_rate_target()
+    let wait_ns: u64 = st.next_frame_wait_ns(now_ns)
+    if fps < MIN_FRAME_RATE_LIMIT && wait_ns > POLL_SLEEP_INTERVAL_NS {
+        POLL_SLEEP_INTERVAL_NS
+    } else {
+        wait_ns
+    }
+}
+
+/// Returns the raw state volume multiplier for `channel` (with master-zero mute).
+pub fn DynamicFpsState.volume_multiplier(st: DynamicFpsState, channel: SoundChannel) -> f32 {
+    st.active_config.volume_multiplier(channel)
+}
+
+/// Returns the active smoothed volume multiplier for `channel` (`SmoothVolumeHandler`).
+pub fn DynamicFpsState.smoothed_volume_multiplier(
+    st: DynamicFpsState,
+    cfg: DynamicFpsConfig,
+    channel: SoundChannel,
+) -> f32 {
+    if cfg.volume_transition.is_active() {
+        st.smooth_volume.current.raw(channel)
+    } else {
+        st.active_config.volume_multiplier(channel)
+    }
+}
+
+/// Returns `true` when `channel` playback should be skipped because its multiplier is `0.0`.
+pub fn DynamicFpsState.should_cancel_sound(
+    st: DynamicFpsState,
+    cfg: DynamicFpsConfig,
+    channel: SoundChannel,
+) -> bool {
+    st.smoothed_volume_multiplier(cfg, channel) == 0.0f32
+}
+
+/// Returns the active `GraphicsState`.
+pub fn DynamicFpsState.graphics_state(st: DynamicFpsState) -> GraphicsState {
+    st.active_config.graphics_state
+}
+
+/// Returns whether toast notifications should be displayed in the active state.
+pub fn DynamicFpsState.should_show_toasts(st: DynamicFpsState) -> bool {
+    st.active_config.show_toasts
+}
+
+/// Returns the active vsync setting (resolving `user_vsync` when `.Focused`).
+pub fn DynamicFpsState.effective_vsync(st: DynamicFpsState, user_vsync: bool) -> bool {
+    if st.power_state == .Focused {
+        user_vsync
+    } else {
+        st.active_config.enable_vsync
+    }
+}
+
+/// Returns whether level rendering should proceed (`DynamicFPSMod.shouldShowLevels`).
+pub fn DynamicFpsState.should_show_levels(
+    st: DynamicFpsState,
+    cfg: DynamicFpsConfig,
+    covered_by_overlay: bool,
+) -> bool {
+    st.is_disabled(cfg) || !covered_by_overlay
+}
+
+/// Returns `true` when `OptionsMixin.save` should temporarily restore default graphics.
+pub fn DynamicFpsState.should_restore_graphics_for_save(st: DynamicFpsState) -> bool {
+    st.active_config.graphics_state != .Default
+}
+
+/// Consumes a pending refocus click under `policy`, returning `true` to ignore it.
+pub fn DynamicFpsState.consume_initial_click(
+    mut st: DynamicFpsState,
+    policy: IgnoreInitialClick,
+    in_level: bool,
+) -> bool {
+    if !st.ignore_next_click {
+        return false
+    }
+    st.ignore_next_click = false
+    match policy {
+        .Disabled => false,
+        .InWorld => in_level,
+        .Constant => true,
+    }
+}
+
+/// Re-evaluates the power state and applies any transition (mirrors `checkForStateChanges0`).
+pub fn DynamicFpsState.update(
+    mut st: DynamicFpsState,
+    cfg: DynamicFpsConfig,
+    now_ns: u64,
+) -> Option<StateTransition> {
+    let input: PowerStateInput = st.snapshot_input(cfg, now_ns)
+    st.was_idle = input.is_idle
+    let next: PowerState = evaluate_power_state(cfg, input)
+    if next == st.power_state {
+        return .None
+    }
+    let prev: PowerState = st.power_state
+    .Some(apply_state_change(mut st, cfg, prev, next))
+}
+
+/// Refreshes `active_config` after `cfg` edits and re-evaluates the power state.
+pub fn DynamicFpsState.on_config_changed(
+    mut st: DynamicFpsState,
+    cfg: DynamicFpsConfig,
+    now_ns: u64,
+) -> Option<StateTransition> {
+    if st.update(cfg, now_ns) is .Some(tr) {
+        return .Some(tr)
+    }
+    let updated: StateConfig = cfg.state_config(st.power_state)
+    if !VolumeMultipliers.eq(st.active_config.volumes, updated.volumes)
+        || st.active_config.frame_rate_target() != updated.frame_rate_target()
+    {
+        st.has_rendered_last_frame = false
+        if cfg.volume_transition.is_active() {
+            st.smooth_volume.needs_updating = true
+        } else {
+            st.smooth_volume.snap_to(updated)
+        }
+    }
+    st.active_config = updated
+    .None
+}
+
+/// Records user activity at `now_ns` and immediately wakes from `Abandoned` if needed.
+pub fn DynamicFpsState.on_activity(
+    mut st: DynamicFpsState,
+    cfg: DynamicFpsConfig,
+    now_ns: u64,
+) -> Option<StateTransition> {
+    if now_ns > st.last_activity_ns {
+        st.last_activity_ns = now_ns
+    }
+    st.was_idle = false
+    st.update(cfg, now_ns)
+}
+
+/// Handles a window or input event (mirrors `WindowObserver.onEvent` + instant wake).
+pub fn DynamicFpsState.on_window_event(
+    mut st: DynamicFpsState,
+    cfg: DynamicFpsConfig,
+    ev: WindowEvent,
+    now_ns: u64,
+) -> Option<StateTransition> {
+    match ev {
+        .FocusGained => {
+            st.window.focused = true
+            st.ignore_next_click = cfg.ignore_initial_click != .Disabled
+            st.on_activity(cfg, now_ns)
+        },
+        .FocusLost => {
+            st.window.focused = false
+            st.ignore_next_click = false
+            st.on_activity(cfg, now_ns)
+        },
+        .MouseEnter => {
+            st.window.hovered = true
+            st.on_activity(cfg, now_ns)
+        },
+        .MouseLeave => {
+            st.window.hovered = false
+            st.on_activity(cfg, now_ns)
+        },
+        .Iconified => {
+            st.window.iconified = true
+            st.on_activity(cfg, now_ns)
+        },
+        .Restored => {
+            st.window.iconified = false
+            st.on_activity(cfg, now_ns)
+        },
+        .MouseMove => st.on_activity(cfg, now_ns),
+        .MouseButtonDown => st.on_activity(cfg, now_ns),
+        .MouseWheel => st.on_activity(cfg, now_ns),
+        .KeyDown => st.on_activity(cfg, now_ns),
+        .GamepadOrJoystick => st.on_activity(cfg, now_ns),
+    }
+}
+
+/// Toggles the user keybind disable flag and updates state (mirrors `toggleDisabled`).
+pub fn DynamicFpsState.toggle_disabled(
+    mut st: DynamicFpsState,
+    cfg: DynamicFpsConfig,
+    now_ns: u64,
+) -> Option<StateTransition> {
+    st.keybind_disabled = !st.keybind_disabled
+    st.on_activity(cfg, now_ns)
+}
+
+/// Toggles the force-low-FPS flag and updates state (mirrors `toggleForceLowFPS`).
+pub fn DynamicFpsState.toggle_force_low_fps(
+    mut st: DynamicFpsState,
+    cfg: DynamicFpsConfig,
+    now_ns: u64,
+) -> Option<StateTransition> {
+    st.force_low_fps = !st.force_low_fps
+    st.on_activity(cfg, now_ns)
+}
+
+/// Sets the external-mod compatibility disable flag and re-evaluates state.
+pub fn DynamicFpsState.set_external_disabled(
+    mut st: DynamicFpsState,
+    cfg: DynamicFpsConfig,
+    disabled: bool,
+    now_ns: u64,
+) -> Option<StateTransition> {
+    st.external_disabled = disabled
+    st.update(cfg, now_ns)
+}
+
+/// Steps idle detection and smooth volume interpolation by one client tick (`1/20` s).
+pub fn DynamicFpsState.on_client_tick(
+    mut st: DynamicFpsState,
+    cfg: DynamicFpsConfig,
+    now_ns: u64,
+) -> Option<StateTransition> {
+    let idle: bool = is_idle_at(cfg.idle, st.battery, st.last_activity_ns, now_ns)
+    let transition: Option<StateTransition> = if idle != st.was_idle {
+        st.was_idle = idle
+        if !idle {
+            st.on_activity(cfg, now_ns)
+        } else {
+            st.update(cfg, now_ns)
+        }
+    } else {
+        .None
+    }
+    let _mask: u32 = st.smooth_volume.tick(st.active_config, cfg.volume_transition)
+    transition
+}
+
+/// Evaluates a battery charge percentage change (`DynamicFPSMod.onBatteryChargeChanged`).
+pub fn evaluate_battery_charge_alert(
+    cfg: DynamicFpsConfig,
+    before_pct: u8,
+    after_pct: u8,
+) -> BatteryAlert {
+    if !cfg.battery_tracker.notifications {
+        return .Silent
+    }
+    let crit: u8 = cfg.battery_tracker.critical_level
+    if before_pct > crit && after_pct <= crit {
+        .Critical
+    } else {
+        .Silent
+    }
+}
+
+/// Updates battery status, emits any status-change alert, and re-evaluates state.
+pub fn DynamicFpsState.on_battery_status_changed(
+    mut st: DynamicFpsState,
+    cfg: DynamicFpsConfig,
+    after: BatteryStatus,
+    now_ns: u64,
+) -> BatteryStatusUpdate {
+    let before: BatteryStatus = st.battery
+    st.battery = after
+    let alert: BatteryAlert = if !cfg.battery_tracker.notifications {
+        .Silent
+    } else if before == .Discharging && is_battery_charging(after) {
+        .Charging
+    } else if is_battery_charging(before) && after == .Discharging {
+        .Draining
+    } else {
+        .Silent
+    }
+    let tr: Option<StateTransition> = st.update(cfg, now_ns)
+    BatteryStatusUpdate {
+        alert: alert,
+        transition: tr,
+    }
+}
+
+/// Computes whether the effective vsync flag changed when transitioning `prev -> next`
+/// given the player's own `user_vsync` setting (used for `.Focused`).
+pub fn StateTransition.effective_vsync_changed(
+    tr: StateTransition,
+    before_cfg: StateConfig,
+    user_vsync: bool,
+) -> bool {
+    let before_v: bool = if tr.previous == .Focused { user_vsync } else { before_cfg.enable_vsync }
+    let after_v: bool = if tr.current == .Focused { user_vsync } else { tr.enable_vsync }
+    before_v != after_v
+}
+
+priv fn apply_state_change(
+    mut st: DynamicFpsState,
+    cfg: DynamicFpsConfig,
+    previous: PowerState,
+    current: PowerState,
+) -> StateTransition {
+    let before: StateConfig = st.active_config
+    let after: StateConfig = cfg.state_config(current)
+    st.active_config = after
+    st.power_state = current
+    st.has_rendered_last_frame = false
+
+    let volume_changed: bool = !VolumeMultipliers.eq(before.volumes, after.volumes)
+    if cfg.volume_transition.is_active() {
+        st.smooth_volume.needs_updating = true
+    } else {
+        st.smooth_volume.snap_to(after)
+    }
+
+    let graphics_changed: bool = before.graphics_state != after.graphics_state
+    let save_user_graphics: bool = graphics_changed && before.graphics_state == .Default
+    StateTransition {
+        previous: previous,
+        current: current,
+        run_gc: after.run_garbage_collector,
+        graphics_changed: graphics_changed,
+        save_user_graphics: save_user_graphics,
+        graphics_state: after.graphics_state,
+        vsync_changed: before.enable_vsync != after.enable_vsync,
+        enable_vsync: after.enable_vsync,
+        volume_update_needed: volume_changed || st.smooth_volume.needs_updating,
+    }
+}
+
+priv fn menu_frame_rate_limit(query: DisplayFpsQuery) -> u32 {
+    if query.user_vsync {
+        NO_FRAME_RATE_LIMIT
+    } else if query.user_fps_limit < UNCAP_MENU_FRAME_RATE_CAP {
+        query.user_fps_limit
+    } else {
+        UNCAP_MENU_FRAME_RATE_CAP
+    }
+}
