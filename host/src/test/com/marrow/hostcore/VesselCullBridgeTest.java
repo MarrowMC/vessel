@@ -1,0 +1,1127 @@
+package com.marrow.hostcore;
+
+import com.marrow.hostcore.VesselCullBridge.AsyncOcclusionCache;
+import com.marrow.hostcore.VesselCullBridge.ChunkOpacityLookup;
+import com.marrow.hostcore.VesselCullBridge.CullBridgeStats;
+import com.marrow.hostcore.VesselCullBridge.DdaRaycaster;
+import com.marrow.hostcore.VesselCullBridge.SectionVisBitset;
+import java.io.DataInputStream;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * Pure Java 8 verification suite for {@link VesselCullBridge}.
+ */
+public final class VesselCullBridgeTest {
+    private static int passed;
+    private static int failed;
+
+    private VesselCullBridgeTest() {
+    }
+
+    /** Entry point; exits with code {@code 0} when all checks pass, {@code 1} otherwise. */
+    public static void main(String[] args) throws Exception {
+        try {
+            testClassfileJava8();
+            testConstantsAndKeyDisjointness();
+            testSectionVisBitsetStrideAndFailOpen();
+            testSectionVisBitsetOffHeapAndPatchHooksSync();
+            testDdaRaycasterCoreCases();
+            testDdaRaycasterPinholePadAndNegativeCoords();
+            testDdaRaycasterFailureAndEdgeCases();
+            testAsyncOcclusionExemptAndProximityAndSize();
+            testAsyncOcclusionStage1BitsetAndOverlap();
+            testAsyncOcclusionLifecycleTtlMoveAndDirty();
+            testAsyncOcclusionStaleInFlightAndWorldUnload();
+            testAsyncOcclusionLookupExceptionAndEviction();
+            testShutdownLeavesZeroDaemonThreads();
+        } finally {
+            VesselPatchHooks.resetForTest();
+        }
+
+        if (failed != 0) {
+            System.err.println(
+                "[VesselCullBridgeTest] FAIL: " + failed + " failed, " + passed + " passed"
+            );
+            System.exit(1);
+        }
+        System.out.println("[VesselCullBridgeTest] PASS: " + passed + " checks");
+    }
+
+    private static void testClassfileJava8() throws Exception {
+        String[] classes = new String[] {
+            "com/marrow/hostcore/VesselCullBridge.class",
+            "com/marrow/hostcore/VesselCullBridge$SectionVisBitset.class",
+            "com/marrow/hostcore/VesselCullBridge$ChunkOpacityLookup.class",
+            "com/marrow/hostcore/VesselCullBridge$DdaRaycaster.class",
+            "com/marrow/hostcore/VesselCullBridge$AsyncOcclusionCache.class",
+            "com/marrow/hostcore/VesselCullBridge$CullBridgeStats.class"
+        };
+        ClassLoader cl = VesselCullBridge.class.getClassLoader();
+        for (int i = 0; i < classes.length; i++) {
+            String res = classes[i];
+            try (InputStream in = cl.getResourceAsStream(res)) {
+                check(in != null, "class resource present: " + res);
+                if (in == null) {
+                    continue;
+                }
+                DataInputStream dis = new DataInputStream(in);
+                int magic = dis.readInt();
+                dis.readUnsignedShort(); // minor
+                int major = dis.readUnsignedShort();
+                checkEq(Integer.valueOf(0xCAFEBABE), Integer.valueOf(magic), "CAFEBABE: " + res);
+                checkEq(Integer.valueOf(52), Integer.valueOf(major), "Java 8 major 52: " + res);
+            }
+        }
+    }
+
+    private static void testConstantsAndKeyDisjointness() {
+        checkEq(
+            Integer.valueOf(VesselPatchHooks.CULL_FLAG_GLOWING),
+            Integer.valueOf(VesselCullBridge.CULL_FLAG_GLOWING),
+            "CULL_FLAG_GLOWING parity"
+        );
+        checkEq(
+            Integer.valueOf(VesselPatchHooks.CULL_FLAG_BEACON),
+            Integer.valueOf(VesselCullBridge.CULL_FLAG_BEACON),
+            "CULL_FLAG_BEACON parity"
+        );
+        checkEq(
+            Integer.valueOf(VesselPatchHooks.CULL_FLAG_BOSS),
+            Integer.valueOf(VesselCullBridge.CULL_FLAG_BOSS),
+            "CULL_FLAG_BOSS parity"
+        );
+        checkEq(
+            Integer.valueOf(VesselPatchHooks.CULL_FLAG_ALWAYS_VISIBLE),
+            Integer.valueOf(VesselCullBridge.CULL_FLAG_ALWAYS_VISIBLE),
+            "CULL_FLAG_ALWAYS_VISIBLE parity"
+        );
+        checkEq(
+            Integer.valueOf(VesselPatchHooks.CULL_FLAG_END_PORTAL),
+            Integer.valueOf(VesselCullBridge.CULL_FLAG_END_PORTAL),
+            "CULL_FLAG_END_PORTAL parity"
+        );
+        check(
+            (VesselCullBridge.entityKey(-1) & 0x8000_0000_0000_0000L) == 0L,
+            "entityKey clears bit 63 for negative int"
+        );
+        check(
+            (VesselCullBridge.blockEntityKey(0, 0, 0) & 0x8000_0000_0000_0000L) != 0L,
+            "blockEntityKey sets bit 63"
+        );
+        check(
+            VesselCullBridge.entityKey(0) != VesselCullBridge.blockEntityKey(0, 0, 0),
+            "entityKey and blockEntityKey disjoint at origin"
+        );
+        check(
+            VesselCullBridge.blockEntityKey(-123456, -64, 987654)
+                != VesselCullBridge.blockEntityKey(-123456, -63, 987654),
+            "blockEntityKey distinguishes adjacent negative Y"
+        );
+    }
+
+    private static void testSectionVisBitsetStrideAndFailOpen() {
+        SectionVisBitset vis = new SectionVisBitset();
+        check(!vis.hasSnapshot(), "initially empty");
+        check(vis.isSectionVisible(0, 0, 0, 0), "empty bitset fails open");
+        check(vis.isAnySectionVisible(0, -1, -1, -1, 1, 1, 1), "empty AABB query fails open");
+
+        int ox = -3;
+        int oy = -4;
+        int oz = 5;
+        int sxSize = 7;
+        int sySize = 5;
+        int szSize = 6;
+        int words = SectionVisBitset.requiredWords(sxSize, sySize, szSize);
+        checkEq(
+            Integer.valueOf(VesselPatchHooks.requiredVisibleGridWords(sxSize, sySize, szSize)),
+            Integer.valueOf(words),
+            "requiredWords parity with VesselPatchHooks"
+        );
+
+        long[] bits = new long[words];
+        for (int ly = 0; ly < sySize; ly++) {
+            for (int lz = 0; lz < szSize; lz++) {
+                for (int lx = 0; lx < sxSize; lx++) {
+                    int wx = ox + lx;
+                    int wy = oy + ly;
+                    int wz = oz + lz;
+                    int expectedSlot = (ly * szSize + lz) * sxSize + lx;
+                    int bridgeSlot = SectionVisBitset.slot(
+                        ox, oy, oz, sxSize, sySize, szSize, wx, wy, wz
+                    );
+                    int hookSlot = VesselPatchHooks.sectionGridSlot(
+                        ox, oy, oz, sxSize, sySize, szSize, wx, wy, wz
+                    );
+                    checkEq(Integer.valueOf(expectedSlot), Integer.valueOf(bridgeSlot), "slot formula");
+                    checkEq(Integer.valueOf(hookSlot), Integer.valueOf(bridgeSlot), "slot parity");
+                    if (((lx * 3 + ly * 5 + lz * 7) & 1) == 0) {
+                        bits[bridgeSlot >>> 6] |= 1L << (bridgeSlot & 63);
+                    }
+                }
+            }
+        }
+
+        check(vis.publish(0, ox, oy, oz, sxSize, sySize, szSize, bits), "publish succeeds");
+        check(vis.hasSnapshot(), "hasSnapshot true after publish");
+
+        // Mutating caller's array after publish must not affect the published snapshot.
+        bits[0] = ~bits[0];
+
+        for (int ly = 0; ly < sySize; ly++) {
+            for (int lz = 0; lz < szSize; lz++) {
+                for (int lx = 0; lx < sxSize; lx++) {
+                    boolean expected = ((lx * 3 + ly * 5 + lz * 7) & 1) == 0;
+                    boolean actual = vis.isSectionVisible(0, ox + lx, oy + ly, oz + lz);
+                    if (expected != actual) {
+                        fail("bit mismatch at local (" + lx + "," + ly + "," + lz + ")");
+                    }
+                }
+            }
+        }
+        passed++;
+
+        // Dim mismatch fails open.
+        check(vis.isSectionVisible(1, ox, oy, oz), "dim mismatch fails open");
+        check(vis.isSectionVisible(-1, ox + 1, oy, oz), "negative dim mismatch fails open");
+
+        // Out-of-bounds fails open, including int extremes.
+        check(vis.isSectionVisible(0, ox - 1, oy, oz), "OOB minX-1 fails open");
+        check(vis.isSectionVisible(0, ox + sxSize, oy, oz), "OOB maxX fails open");
+        check(vis.isSectionVisible(0, ox, oy - 1, oz), "OOB minY-1 fails open");
+        check(vis.isSectionVisible(0, ox, oy + sySize, oz), "OOB maxY fails open");
+        check(vis.isSectionVisible(0, ox, oy, oz - 1), "OOB minZ-1 fails open");
+        check(vis.isSectionVisible(0, ox, oy, oz + szSize), "OOB maxZ fails open");
+        check(
+            vis.isSectionVisible(0, Integer.MIN_VALUE, Integer.MAX_VALUE, Integer.MIN_VALUE),
+            "OOB int extremes fail open"
+        );
+
+        // Oversized (> 8 sections) and inverted box fail open.
+        long[] allZero = new long[words];
+        check(vis.publish(0, ox, oy, oz, sxSize, sySize, szSize, allZero), "publish allZero");
+        check(!vis.isAnySectionVisible(0, ox, oy, oz, ox + 1, oy + 1, oz + 1), "2x2x2=8 hidden");
+        check(vis.isAnySectionVisible(0, ox, oy, oz, ox + 2, oy + 1, oz + 1), "3x2x2=12 fails open");
+        check(vis.isAnySectionVisible(0, ox + 1, oy, oz, ox, oy, oz), "inverted fails open");
+
+        // Invalid publish clears snapshot and fails open.
+        check(!vis.publish(0, ox, oy, oz, sxSize, sySize, szSize, null), "null bits rejected");
+        check(!vis.hasSnapshot(), "cleared after null publish");
+        check(vis.isSectionVisible(0, ox, oy, oz), "fails open after invalid publish");
+        check(!vis.publish(0, 0, 0, 0, 0, 1, 1, allZero), "zero size rejected");
+        check(!vis.publish(0, 0, 0, 0, 200, 200, 200, allZero), "overflow volume rejected");
+        check(!vis.publish(0, ox, oy, oz, sxSize, sySize, szSize, new long[1]), "short array rejected");
+    }
+
+    private static void testSectionVisBitsetOffHeapAndPatchHooksSync() {
+        VesselPatchHooks.resetForTest();
+        VesselCullBridge bridge = new VesselCullBridge();
+        try {
+            int ox = 0;
+            int oy = 0;
+            int oz = 0;
+            int dx = 4;
+            int dy = 4;
+            int dz = 4;
+            int words = SectionVisBitset.requiredWords(dx, dy, dz);
+            checkEq(Integer.valueOf(1), Integer.valueOf(words), "4x4x4 fits in 1 word");
+
+            // Make only section (0, 2, 0) visible; section (2, 2, 0) is hidden.
+            int visSlot = SectionVisBitset.slot(ox, oy, oz, dx, dy, dz, 0, 2, 0);
+            int hidSlot = SectionVisBitset.slot(ox, oy, oz, dx, dy, dz, 2, 2, 0);
+            long packed = 1L << visSlot;
+
+            ByteBufferOffHeapRegion region = new ByteBufferOffHeapRegion(
+                VesselCullBridge.OFFHEAP_HEADER_BYTES + words * 8 + 16
+            );
+            long base = 8L; // 8-byte aligned for loadLongAcquire path
+            region.putInt(base + VesselCullBridge.OFFHEAP_OFF_FRAME_EPOCH, 42);
+            region.putInt(base + VesselCullBridge.OFFHEAP_OFF_MIN_SX, ox);
+            region.putInt(base + VesselCullBridge.OFFHEAP_OFF_MIN_SY, oy);
+            region.putInt(base + VesselCullBridge.OFFHEAP_OFF_MIN_SZ, oz);
+            region.putInt(base + VesselCullBridge.OFFHEAP_OFF_DIM_X, dx);
+            region.putInt(base + VesselCullBridge.OFFHEAP_OFF_DIM_Y, dy);
+            region.putInt(base + VesselCullBridge.OFFHEAP_OFF_DIM_Z, dz);
+            region.putInt(base + VesselCullBridge.OFFHEAP_OFF_WORLD_EDIT_GEN, 7);
+            region.putLong(base + VesselCullBridge.OFFHEAP_OFF_BITS, packed);
+
+            check(bridge.sectionVis().publishFromOffHeap(0, region, base), "off-heap aligned publish");
+            checkEq(Integer.valueOf(42), Integer.valueOf(bridge.sectionVis().frameEpoch()), "epoch");
+            checkEq(Integer.valueOf(7), Integer.valueOf(bridge.sectionVis().worldEditGen()), "editGen");
+            check(bridge.isSectionVisible(0, 0, 2, 0), "visible section bit=1");
+            check(!bridge.isSectionVisible(0, 2, 2, 0), "hidden section bit=0");
+
+            // Sync into VesselPatchHooks and verify end-to-end entity culling parity.
+            check(bridge.syncToPatchHooks(), "syncToPatchHooks returns true");
+            check(VesselPatchHooks.hasVisibleSectionGrid(), "VesselPatchHooks grid populated");
+            VesselPatchHooks.setEnabled(true);
+            VesselPatchHooks.setFeatureMask(
+                VesselPatchHooks.MASK_ENTITY_CULL | VesselPatchHooks.MASK_CAVE_GRAPH
+            );
+            // Look toward +X (yaw = -90 deg in Minecraft coords).
+            VesselPatchHooks.beginFrame(
+                0, 4.0d, 36.0d, 4.0d, -90.0f, 0.0f, 90.0f, 1.0f, 0.05f, 256.0f, 1L
+            );
+            check(
+                !VesselPatchHooks.shouldRenderEntity(
+                    34.0d, 35.0d, 3.0d, 35.0d, 37.0d, 5.0d, VesselPatchHooks.CULL_FLAG_NONE
+                ),
+                "VesselPatchHooks culls entity in hidden section (2,2,0)"
+            );
+
+            // Subsequent double-buffer flips on bridge must NOT mutate VesselPatchHooks' copy.
+            long allVis = ~0L;
+            long[] allVisArr = new long[] { allVis };
+            check(bridge.sectionVis().publish(0, ox, oy, oz, dx, dy, dz, allVisArr), "flip 1");
+            check(bridge.sectionVis().publish(0, ox, oy, oz, dx, dy, dz, allVisArr), "flip 2");
+            check(bridge.isSectionVisible(0, 2, 2, 0), "bridge updated to visible");
+            check(
+                !VesselPatchHooks.shouldRenderEntity(
+                    34.0d, 35.0d, 3.0d, 35.0d, 37.0d, 5.0d, VesselPatchHooks.CULL_FLAG_NONE
+                ),
+                "VesselPatchHooks retains immutable snapshot across 2 flips"
+            );
+
+            // Re-sync makes it visible again in VesselPatchHooks.
+            check(bridge.syncToPatchHooks(), "re-sync succeeds");
+            check(
+                VesselPatchHooks.shouldRenderEntity(
+                    34.0d, 35.0d, 3.0d, 35.0d, 37.0d, 5.0d, VesselPatchHooks.CULL_FLAG_NONE
+                ),
+                "VesselPatchHooks sees updated snapshot after sync"
+            );
+
+            // Unaligned off-heap base offset (4 bytes) also succeeds cleanly.
+            long unaligned = 4L;
+            region.putInt(unaligned + VesselCullBridge.OFFHEAP_OFF_FRAME_EPOCH, 99);
+            region.putInt(unaligned + VesselCullBridge.OFFHEAP_OFF_MIN_SX, ox);
+            region.putInt(unaligned + VesselCullBridge.OFFHEAP_OFF_MIN_SY, oy);
+            region.putInt(unaligned + VesselCullBridge.OFFHEAP_OFF_MIN_SZ, oz);
+            region.putInt(unaligned + VesselCullBridge.OFFHEAP_OFF_DIM_X, dx);
+            region.putInt(unaligned + VesselCullBridge.OFFHEAP_OFF_DIM_Y, dy);
+            region.putInt(unaligned + VesselCullBridge.OFFHEAP_OFF_DIM_Z, dz);
+            region.putInt(unaligned + VesselCullBridge.OFFHEAP_OFF_WORLD_EDIT_GEN, 11);
+            region.putLong(unaligned + VesselCullBridge.OFFHEAP_OFF_BITS, 1L << hidSlot);
+            check(
+                bridge.sectionVis().publishFromOffHeap(0, region, unaligned),
+                "off-heap unaligned publish"
+            );
+            check(bridge.isSectionVisible(0, 2, 2, 0), "unaligned hidSlot visible");
+            check(!bridge.isSectionVisible(0, 0, 2, 0), "unaligned visSlot hidden");
+
+            // Truncated off-heap region fails open and clears snapshot.
+            check(
+                !bridge.sectionVis().publishFromOffHeap(0, region, region.byteSize() - 16L),
+                "truncated header rejected"
+            );
+            check(!bridge.sectionVis().hasSnapshot(), "truncated header clears snapshot");
+            check(!bridge.syncToPatchHooks(), "sync clears VesselPatchHooks when empty");
+            check(!VesselPatchHooks.hasVisibleSectionGrid(), "VesselPatchHooks grid cleared");
+        } finally {
+            bridge.shutdown();
+            VesselPatchHooks.resetForTest();
+        }
+    }
+
+    private static void testDdaRaycasterCoreCases() {
+        double camX = 0.5d;
+        double camY = 65.5d;
+        double camZ = 0.5d;
+        double minX = 10.0d;
+        double minY = 64.0d;
+        double minZ = 0.2d;
+        double maxX = 10.6d;
+        double maxY = 65.8d;
+        double maxZ = 0.8d;
+
+        // Open air -> visible with 1-ray early-out!
+        ChunkOpacityLookup air = (bx, by, bz) -> VesselCullBridge.OPACITY_TRANSPARENT;
+        int openPacked = DdaRaycaster.traceAabbPacked(
+            air, camX, camY, camZ, minX, minY, minZ, maxX, maxY, maxZ,
+            VesselCullBridge.DEFAULT_AABB_PAD, 128
+        );
+        check(DdaRaycaster.isVisibleResult(openPacked), "open air visible");
+        checkEq(
+            Integer.valueOf(1),
+            Integer.valueOf(DdaRaycaster.raysCastFromResult(openPacked)),
+            "open air exits on 1st ray"
+        );
+
+        // Solid stone wall at x = 5 completely blocking entity -> occluded with all 9 rays!
+        ChunkOpacityLookup stoneWall = (bx, by, bz) ->
+            bx == 5 ? VesselCullBridge.OPACITY_OPAQUE : VesselCullBridge.OPACITY_TRANSPARENT;
+        int wallPacked = DdaRaycaster.traceAabbPacked(
+            stoneWall, camX, camY, camZ, minX, minY, minZ, maxX, maxY, maxZ,
+            VesselCullBridge.DEFAULT_AABB_PAD, 128
+        );
+        check(!DdaRaycaster.isVisibleResult(wallPacked), "solid stone wall occluded");
+        checkEq(
+            Integer.valueOf(9),
+            Integer.valueOf(DdaRaycaster.raysCastFromResult(wallPacked)),
+            "solid stone wall casts all 9 rays"
+        );
+
+        // Glass wall (0) -> visible on 1st ray.
+        ChunkOpacityLookup glassWall = (bx, by, bz) ->
+            bx == 5 ? VesselCullBridge.OPACITY_TRANSPARENT : VesselCullBridge.OPACITY_TRANSPARENT;
+        int glassPacked = DdaRaycaster.traceAabbPacked(
+            glassWall, camX, camY, camZ, minX, minY, minZ, maxX, maxY, maxZ,
+            VesselCullBridge.DEFAULT_AABB_PAD, 128
+        );
+        check(DdaRaycaster.isVisibleResult(glassPacked), "glass wall visible");
+        checkEq(Integer.valueOf(1), Integer.valueOf(glassPacked), "glass wall 1 ray");
+
+        // Unloaded chunk (-1) at x = 5 -> fail-open visible.
+        ChunkOpacityLookup unloadedWall = (bx, by, bz) ->
+            bx == 5 ? VesselCullBridge.OPACITY_UNKNOWN : VesselCullBridge.OPACITY_TRANSPARENT;
+        check(
+            DdaRaycaster.isAabbVisible(
+                unloadedWall, camX, camY, camZ, minX, minY, minZ, maxX, maxY, maxZ, 128
+            ),
+            "unloaded chunk wall (-1) fails open visible"
+        );
+
+        // Unloaded voxel (-1) in front of solid stone wall (1) -> still fail-open visible!
+        ChunkOpacityLookup unloadedThenWall = (bx, by, bz) -> {
+            if (bx == 3) {
+                return VesselCullBridge.OPACITY_UNKNOWN;
+            }
+            if (bx == 5) {
+                return VesselCullBridge.OPACITY_OPAQUE;
+            }
+            return VesselCullBridge.OPACITY_TRANSPARENT;
+        };
+        check(
+            DdaRaycaster.isAabbVisible(
+                unloadedThenWall, camX, camY, camZ, minX, minY, minZ, maxX, maxY, maxZ, 128
+            ),
+            "unloaded voxel ahead of stone wall fails open visible"
+        );
+
+        // Standalone DdaRaycaster instance counter tracks rays accurately.
+        DdaRaycaster rc = new DdaRaycaster();
+        check(!rc.isAabbVisible(stoneWall, camX, camY, camZ, minX, minY, minZ, maxX, maxY, maxZ),
+            "instance stoneWall occluded");
+        check(rc.isAabbVisible(air, camX, camY, camZ, minX, minY, minZ, maxX, maxY, maxZ),
+            "instance air visible");
+        checkEq(Long.valueOf(10L), Long.valueOf(rc.totalRaysCast()), "instance totalRaysCast = 9+1");
+    }
+
+    private static void testDdaRaycasterPinholePadAndNegativeCoords() {
+        // Camera at (0.5, 64.5, 0.5), entity [10.0, 64.0, 0.0]..[10.8, 72.0, 8.0].
+        // Center ray crosses x=5 at (5, 66, 2) (blocked).
+        // Near-top-right corner (9.9375, 72.0625, 8.0625) crosses x=5 strictly inside (5, 68, 4).
+        double camX = 0.5d;
+        double camY = 64.5d;
+        double camZ = 0.5d;
+        double minX = 10.0d;
+        double minY = 64.0d;
+        double minZ = 0.0d;
+        double maxX = 10.8d;
+        double maxY = 72.0d;
+        double maxZ = 8.0d;
+
+        ChunkOpacityLookup solid = (bx, by, bz) ->
+            bx == 5 ? VesselCullBridge.OPACITY_OPAQUE : VesselCullBridge.OPACITY_TRANSPARENT;
+        checkEq(
+            Integer.valueOf(-9),
+            Integer.valueOf(DdaRaycaster.traceAabbPacked(
+                solid, camX, camY, camZ, minX, minY, minZ, maxX, maxY, maxZ,
+                VesselCullBridge.DEFAULT_AABB_PAD, 128
+            )),
+            "solid wall blocks wide/tall entity (all 9 rays)"
+        );
+
+        ChunkOpacityLookup pinhole = (bx, by, bz) -> {
+            if (bx != 5) {
+                return VesselCullBridge.OPACITY_TRANSPARENT;
+            }
+            if (by == 68 && bz == 4) {
+                return VesselCullBridge.OPACITY_TRANSPARENT;
+            }
+            return VesselCullBridge.OPACITY_OPAQUE;
+        };
+        int pinholePacked = DdaRaycaster.traceAabbPacked(
+            pinhole, camX, camY, camZ, minX, minY, minZ, maxX, maxY, maxZ,
+            VesselCullBridge.DEFAULT_AABB_PAD, 128
+        );
+        check(DdaRaycaster.isVisibleResult(pinholePacked), "1-block corner pinhole visible");
+        check(
+            pinholePacked > 1 && pinholePacked <= 9,
+            "1-block corner pinhole missed center ray and succeeded on corner ray: " + pinholePacked
+        );
+
+        // 0.0625 pad expands flush box just past an integer boundary to catch a pinhole.
+        // Camera at (0.5, 64.5, 0.5), entity flush [9.95, 64.1, 0.1]..[10.5, 64.99, 0.9].
+        // With pad=0.0625, pMaxY = 65.0525 so near-top corner hits voxel y=65 while unpadded stays y=64.
+        ChunkOpacityLookup upperSlit = (bx, by, bz) -> {
+            if (bx == 9) {
+                return by >= 65 ? VesselCullBridge.OPACITY_TRANSPARENT : VesselCullBridge.OPACITY_OPAQUE;
+            }
+            return VesselCullBridge.OPACITY_TRANSPARENT;
+        };
+        check(
+            DdaRaycaster.traceAabbPacked(
+                upperSlit, 0.5d, 64.5d, 0.5d, 11.0d, 64.1d, 0.1d, 11.5d, 64.99d, 0.9d, 0.0625d, 128
+            ) < 0,
+            "pad=0.0625 still occluded when slit is above trajectory at x=9"
+        );
+        // Move pinhole to x=10 where corner ray to (10.9375, 65.0525, 0.9625) is already in y=65
+        // while unpadded (11.0, 64.99, 0.9) is strictly below y=65.
+        ChunkOpacityLookup slitAt10 = (bx, by, bz) -> {
+            if (bx == 10) {
+                return by == 65 ? VesselCullBridge.OPACITY_TRANSPARENT : VesselCullBridge.OPACITY_OPAQUE;
+            }
+            return VesselCullBridge.OPACITY_TRANSPARENT;
+        };
+        check(
+            !DdaRaycaster.isVisibleResult(DdaRaycaster.traceAabbPacked(
+                slitAt10, 0.5d, 64.95d, 0.5d, 12.0d, 64.1d, 0.1d, 12.5d, 64.99d, 0.9d, 0.0d, 128
+            )),
+            "unpadded box blocked at x=10"
+        );
+        check(
+            DdaRaycaster.isVisibleResult(DdaRaycaster.traceAabbPacked(
+                slitAt10, 0.5d, 64.95d, 0.5d, 12.0d, 64.1d, 0.1d, 12.5d, 64.99d, 0.9d, 0.0625d, 128
+            )),
+            "0.0625 padded box catches slit at x=10"
+        );
+
+        // Negative world coordinates.
+        ChunkOpacityLookup negWall = (bx, by, bz) ->
+            bx == -18 ? VesselCullBridge.OPACITY_OPAQUE : VesselCullBridge.OPACITY_TRANSPARENT;
+        checkEq(
+            Integer.valueOf(-9),
+            Integer.valueOf(DdaRaycaster.traceAabbPacked(
+                negWall, -10.5d, -32.5d, -10.5d, -25.8d, -33.0d, -10.8d, -25.2d, -31.2d, -10.2d,
+                0.0625d, 128
+            )),
+            "negative coordinates occluded by wall at x=-18"
+        );
+
+        // Simultaneous diagonal edge tie skips axis-order false cull.
+        ChunkOpacityLookup diagonalChecker = (bx, by, bz) ->
+            ((bx == 1 && by == 0 && bz == 0) || (bx == 0 && by == 1 && bz == 0))
+                ? VesselCullBridge.OPACITY_OPAQUE
+                : VesselCullBridge.OPACITY_TRANSPARENT;
+        check(
+            DdaRaycaster.isRayVisible(diagonalChecker, 0.5d, 0.5d, 0.5d, 3.5d, 3.5d, 0.5d, 128),
+            "diagonal tie fails open"
+        );
+    }
+
+    private static void testDdaRaycasterFailureAndEdgeCases() {
+        ChunkOpacityLookup wall = (bx, by, bz) ->
+            bx == 20 ? VesselCullBridge.OPACITY_OPAQUE : VesselCullBridge.OPACITY_TRANSPARENT;
+
+        // NaN / Infinity / inverted bounds / null lookup / maxSteps <= 0 fail open with 0 rays.
+        checkEq(Integer.valueOf(0), Integer.valueOf(DdaRaycaster.traceAabbPacked(
+            wall, Double.NaN, 65.0d, 0.5d, 30.0d, 64.0d, 0.0d, 31.0d, 66.0d, 1.0d, 0.0625d, 128
+        )), "NaN camX fails open");
+        checkEq(Integer.valueOf(0), Integer.valueOf(DdaRaycaster.traceAabbPacked(
+            wall, 0.5d, 65.0d, 0.5d, 30.0d, Double.POSITIVE_INFINITY, 0.0d, 31.0d, 66.0d, 1.0d, 0.0625d, 128
+        )), "+Inf minY fails open");
+        checkEq(Integer.valueOf(0), Integer.valueOf(DdaRaycaster.traceAabbPacked(
+            wall, 0.5d, 65.0d, 0.5d, 31.0d, 64.0d, 0.0d, 30.0d, 66.0d, 1.0d, 0.0625d, 128
+        )), "inverted AABB fails open");
+        checkEq(Integer.valueOf(0), Integer.valueOf(DdaRaycaster.traceAabbPacked(
+            null, 0.5d, 65.0d, 0.5d, 30.0d, 64.0d, 0.0d, 31.0d, 66.0d, 1.0d, 0.0625d, 128
+        )), "null lookup fails open");
+        checkEq(Integer.valueOf(0), Integer.valueOf(DdaRaycaster.traceAabbPacked(
+            wall, 0.5d, 65.0d, 0.5d, 30.0d, 64.0d, 0.0d, 31.0d, 66.0d, 1.0d, 0.0625d, 0
+        )), "maxSteps=0 fails open");
+
+        // maxSteps exceeded before reaching wall at x=20 -> fail-open visible.
+        check(
+            DdaRaycaster.isAabbVisible(
+                wall, 0.5d, 65.0d, 0.5d, 30.0d, 64.0d, 0.0d, 31.0d, 66.0d, 1.0d, 5
+            ),
+            "maxSteps=5 exceeded before wall fails open"
+        );
+        check(
+            !DdaRaycaster.isAabbVisible(
+                wall, 0.5d, 65.0d, 0.5d, 30.0d, 64.0d, 0.0d, 31.0d, 66.0d, 1.0d, 30
+            ),
+            "maxSteps=30 reaches wall at x=20 and occludes"
+        );
+
+        // Hard cap at 128 steps: wall at x=200 must fail open even when caller passes 500.
+        ChunkOpacityLookup farWall = (bx, by, bz) ->
+            bx == 200 ? VesselCullBridge.OPACITY_OPAQUE : VesselCullBridge.OPACITY_TRANSPARENT;
+        check(
+            DdaRaycaster.isAabbVisible(
+                farWall, 0.5d, 65.0d, 0.5d, 210.0d, 64.0d, 0.0d, 211.0d, 66.0d, 1.0d, 500
+            ),
+            "maxSteps clamped to 128 fails open before wall at x=200"
+        );
+
+        // Camera inside padded AABB returns 0 (visible, 0 rays).
+        checkEq(Integer.valueOf(0), Integer.valueOf(DdaRaycaster.traceAabbPacked(
+            wall, 10.5d, 65.0d, 0.5d, 10.0d, 64.0d, 0.0d, 11.0d, 66.0d, 1.0d, 0.0625d, 128
+        )), "camera inside AABB fails open");
+    }
+
+    private static void testAsyncOcclusionExemptAndProximityAndSize() {
+        ChunkOpacityLookup allSolid = (bx, by, bz) -> VesselCullBridge.OPACITY_OPAQUE;
+        VesselCullBridge bridge = new VesselCullBridge(allSolid);
+        try {
+            bridge.updateCamera(0, 1.5d, 65.0d, 1.5d);
+            // Publish all-hidden SectionVisBitset covering [0..4) x [0..8) x [0..4).
+            bridge.sectionVis().publish(0, 0, 0, 0, 4, 8, 4, new long[2]);
+
+            int[] exemptFlags = new int[] {
+                VesselCullBridge.CULL_FLAG_BEACON,
+                VesselCullBridge.CULL_FLAG_END_PORTAL,
+                VesselCullBridge.CULL_FLAG_BOSS,
+                VesselCullBridge.CULL_FLAG_GLOWING,
+                VesselCullBridge.CULL_FLAG_ALWAYS_VISIBLE,
+                VesselCullBridge.CULL_FLAG_SHOULD_RENDER_OFF_SCREEN,
+                VesselCullBridge.CULL_FLAG_LEASHED
+            };
+            for (int i = 0; i < exemptFlags.length; i++) {
+                check(
+                    bridge.isEntityVisibleFast(
+                        100 + i, 0, 34.0d, 64.0d, 1.0d, 35.0d, 66.0d, 2.0d, exemptFlags[i], 1L
+                    ),
+                    "exempt flag visible behind wall and hidden section: " + exemptFlags[i]
+                );
+            }
+            check(
+                bridge.isBlockEntityVisibleFast(
+                    VesselCullBridge.blockEntityKey(34, 64, 1), 0, 34, 64, 1,
+                    true, VesselCullBridge.CULL_FLAG_NONE, 1L
+                ),
+                "shouldRenderOffScreen=true block entity visible"
+            );
+
+            // Same section (0, 4, 0), distance > 2 blocks -> visible.
+            check(
+                bridge.isEntityVisibleFast(
+                    200, 0, 12.0d, 64.0d, 1.0d, 12.6d, 65.8d, 1.6d, 0, 1L
+                ),
+                "same section entity visible"
+            );
+
+            // Cross-section immediate proximity (<= 2.0 blocks) -> visible.
+            bridge.updateCamera(0, 15.5d, 65.0d, 1.5d);
+            check(
+                bridge.isEntityVisibleFast(
+                    201, 0, 17.0d, 64.5d, 1.0d, 17.6d, 65.5d, 2.0d, 0, 1L
+                ),
+                "cross-section entity at 1.5 blocks visible"
+            );
+            // At exact 2.0 blocks -> visible.
+            check(
+                bridge.isEntityVisibleFast(
+                    202, 0, 17.5d, 64.5d, 1.0d, 18.0d, 65.5d, 2.0d, 0, 1L
+                ),
+                "cross-section entity at 2.0 blocks visible"
+            );
+            // At 2.5 blocks in hidden section (1, 4, 0) -> culled by Stage 1!
+            check(
+                !bridge.isEntityVisibleFast(
+                    203, 0, 18.0d, 64.5d, 1.0d, 18.6d, 65.5d, 2.0d, 0, 1L
+                ),
+                "cross-section entity at 2.5 blocks in hidden section culled"
+            );
+
+            // Huge AABBs (> 16 on width, height, or depth) -> visible.
+            bridge.updateCamera(0, 1.5d, 65.0d, 1.5d);
+            check(
+                bridge.isEntityVisibleFast(
+                    210, 0, 32.0d, 64.0d, 1.0d, 49.0d, 65.0d, 2.0d, 0, 1L
+                ),
+                "width > 16 fails open"
+            );
+            check(
+                bridge.isEntityVisibleFast(
+                    211, 0, 32.0d, 64.0d, 1.0d, 33.0d, 81.0d, 2.0d, 0, 1L
+                ),
+                "height > 16 fails open"
+            );
+            check(
+                bridge.isEntityVisibleFast(
+                    212, 0, 32.0d, 64.0d, 1.0d, 33.0d, 65.0d, 18.0d, 0, 1L
+                ),
+                "depth > 16 fails open"
+            );
+
+            // Invalid camera dim fails open.
+            check(
+                bridge.isEntityVisibleFast(
+                    213, 1, 34.0d, 64.0d, 1.0d, 35.0d, 66.0d, 2.0d, 0, 1L
+                ),
+                "dim mismatch vs camera fails open"
+            );
+
+            // Disabled bridge returns true without touching stats.
+            long before = bridge.stats().fastQueries();
+            bridge.setEnabled(false);
+            check(
+                bridge.isEntityVisibleFast(
+                    214, 0, 34.0d, 64.0d, 1.0d, 35.0d, 66.0d, 2.0d, 0, 1L
+                ),
+                "disabled bridge returns true"
+            );
+            checkEq(Long.valueOf(before), Long.valueOf(bridge.stats().fastQueries()), "disabled no stats");
+
+            CullBridgeStats st = bridge.stats();
+            checkEq(Long.valueOf(1L), Long.valueOf(st.sectionBitsetCulled()), "1 section bitset cull");
+            checkEq(Long.valueOf(0L), Long.valueOf(st.asyncJobsRun()), "0 async jobs run");
+            check(!bridge.isWorkerAlive(), "worker not spawned when no async job queued");
+        } finally {
+            bridge.shutdown();
+        }
+    }
+
+    private static void testAsyncOcclusionStage1BitsetAndOverlap() {
+        VesselCullBridge bridge = new VesselCullBridge(null); // no DDA lookup
+        try {
+            bridge.updateCamera(0, 1.5d, 65.0d, 1.5d);
+            long[] bits = new long[SectionVisBitset.requiredWords(4, 8, 4)];
+            int sVis = SectionVisBitset.slot(0, 0, 0, 4, 8, 4, 2, 4, 0);
+            bits[sVis >>> 6] |= 1L << (sVis & 63);
+            bridge.sectionVis().publish(0, 0, 0, 0, 4, 8, 4, bits);
+
+            // Entirely inside hidden section (1, 4, 0) -> instant false.
+            check(
+                !bridge.isEntityVisibleFast(1, 0, 20.0d, 64.0d, 1.0d, 21.0d, 66.0d, 2.0d, 0, 1L),
+                "hidden section (1,4,0) culled"
+            );
+            // Straddling hidden (1, 4, 0) and visible (2, 4, 0) -> visible!
+            check(
+                bridge.isEntityVisibleFast(2, 0, 31.5d, 64.0d, 1.0d, 32.5d, 66.0d, 2.0d, 0, 1L),
+                "straddling hidden+visible stays visible"
+            );
+            // Straddling two hidden sections (1, 4, 0) and (1, 5, 0) -> culled!
+            check(
+                !bridge.isEntityVisibleFast(3, 0, 20.0d, 79.5d, 1.0d, 21.0d, 80.5d, 2.0d, 0, 1L),
+                "straddling two hidden sections culled"
+            );
+        } finally {
+            bridge.shutdown();
+        }
+    }
+
+    private static void testAsyncOcclusionLifecycleTtlMoveAndDirty() throws Exception {
+        AtomicBoolean wallPresent = new AtomicBoolean(true);
+        ChunkOpacityLookup lookup = (bx, by, bz) ->
+            (wallPresent.get() && bx == 10)
+                ? VesselCullBridge.OPACITY_OPAQUE
+                : VesselCullBridge.OPACITY_TRANSPARENT;
+
+        VesselCullBridge bridge = new VesselCullBridge(lookup);
+        try {
+            bridge.updateCamera(0, 1.5d, 65.0d, 1.5d);
+            // Entity in section (1, 4, 0), behind wall at x = 10 (section 0, 4, 0).
+            int eid = 77;
+            double minX = 20.0d;
+            double minY = 64.0d;
+            double minZ = 1.0d;
+            double maxX = 20.6d;
+            double maxY = 65.8d;
+            double maxZ = 1.6d;
+
+            // First query: cache miss -> fail-open visible, queues async job.
+            check(
+                bridge.isEntityVisibleFast(eid, 0, minX, minY, minZ, maxX, maxY, maxZ, 0, 10L),
+                "initial query fails open true"
+            );
+            check(bridge.awaitDrain(3_000L), "worker drained within timeout");
+            check(bridge.isWorkerAlive(), "daemon worker is alive after enqueue");
+
+            // Within TTL (default 4 ticks: 10, 11, 12, 13): cached occluded!
+            check(
+                !bridge.isEntityVisibleFast(eid, 0, minX, minY, minZ, maxX, maxY, maxZ, 0, 10L),
+                "tick 10 cached occluded"
+            );
+            check(
+                !bridge.isEntityVisibleFast(eid, 0, minX, minY, minZ, maxX, maxY, maxZ, 0, 13L),
+                "tick 13 cached occluded (age 3 < 4)"
+            );
+            CullBridgeStats st = bridge.stats();
+            checkEq(Long.valueOf(1L), Long.valueOf(st.asyncJobsRun()), "1 async job run");
+            checkEq(Long.valueOf(1L), Long.valueOf(st.ddaCulled()), "1 ddaCulled");
+            checkEq(Long.valueOf(9L), Long.valueOf(st.raysCast()), "9 raysCast on occluded");
+            checkEq(Long.valueOf(2L), Long.valueOf(st.cacheHits()), "2 cacheHits");
+
+            // Distant dirty section (0, 4, 20) does NOT invalidate the cached entry.
+            bridge.onSectionDirty(0, 0, 4, 20);
+            check(
+                !bridge.isEntityVisibleFast(eid, 0, minX, minY, minZ, maxX, maxY, maxZ, 0, 13L),
+                "distant onSectionDirty keeps cached occluded"
+            );
+
+            // Different dimension dirty section at wall does NOT invalidate dim 0.
+            bridge.onSectionDirty(1, 0, 4, 0);
+            check(
+                !bridge.isEntityVisibleFast(eid, 0, minX, minY, minZ, maxX, maxY, maxZ, 0, 13L),
+                "other-dim onSectionDirty keeps cached occluded"
+            );
+
+            // Dirty section at the wall (0, 4, 0) immediately invalidates back to visible!
+            wallPresent.set(false);
+            bridge.onSectionDirty(0, 0, 4, 0);
+            check(
+                bridge.isEntityVisibleFast(eid, 0, minX, minY, minZ, maxX, maxY, maxZ, 0, 13L),
+                "nearby onSectionDirty invalidates back to visible immediately"
+            );
+            check(bridge.awaitDrain(3_000L), "worker drained after wall removal");
+            checkEq(Long.valueOf(1L), Long.valueOf(bridge.stats().ddaVisible()), "1 ddaVisible");
+            checkEq(Long.valueOf(10L), Long.valueOf(bridge.stats().raysCast()), "9 + 1 = 10 raysCast");
+
+            // Rebuild wall and verify TTL expiry at tick 13 + 4 = 17 re-evaluates to occluded.
+            wallPresent.set(true);
+            check(
+                bridge.isEntityVisibleFast(eid, 0, minX, minY, minZ, maxX, maxY, maxZ, 0, 17L),
+                "tick 17 expires TTL and fails open"
+            );
+            check(bridge.awaitDrain(3_000L), "worker drained after TTL expiry");
+            check(
+                !bridge.isEntityVisibleFast(eid, 0, minX, minY, minZ, maxX, maxY, maxZ, 0, 18L),
+                "tick 18 cached occluded again"
+            );
+
+            // Moving entity > 0.5 blocks invalidates cached entry immediately.
+            check(
+                bridge.isEntityVisibleFast(
+                    eid, 0, minX + 1.0d, minY, minZ, maxX + 1.0d, maxY, maxZ, 0, 18L
+                ),
+                "entity movement > 0.5 blocks invalidates cache"
+            );
+            check(bridge.awaitDrain(3_000L), "worker drained after move");
+
+            // Small camera nudge (0.1 blocks <= 0.5) keeps cache valid.
+            check(
+                !bridge.isEntityVisibleFast(
+                    eid, 0, minX + 1.0d, minY, minZ, maxX + 1.0d, maxY, maxZ, 0, 18L
+                ),
+                "moved entity re-cached occluded"
+            );
+            bridge.updateCamera(0, 1.6d, 65.0d, 1.5d);
+            check(
+                !bridge.isEntityVisibleFast(
+                    eid, 0, minX + 1.0d, minY, minZ, maxX + 1.0d, maxY, maxZ, 0, 18L
+                ),
+                "small camera nudge preserves cache"
+            );
+
+            // Larger camera move (> 0.5 blocks) bumps generation and invalidates cache.
+            bridge.updateCamera(0, 2.5d, 65.0d, 1.5d);
+            check(
+                bridge.isEntityVisibleFast(
+                    eid, 0, minX + 1.0d, minY, minZ, maxX + 1.0d, maxY, maxZ, 0, 18L
+                ),
+                "camera move > 0.5 bumps generation and invalidates cache"
+            );
+            check(bridge.awaitDrain(3_000L), "worker drained after camera move");
+            check(bridge.stats().toString().contains("fastQueries="), "stats toString readable");
+        } finally {
+            bridge.shutdown();
+        }
+    }
+
+    private static void testAsyncOcclusionStaleInFlightAndWorldUnload() throws Exception {
+        CountDownLatch enteredRay = new CountDownLatch(1);
+        CountDownLatch releaseRay = new CountDownLatch(1);
+        AtomicBoolean pauseOnce = new AtomicBoolean(true);
+
+        ChunkOpacityLookup slowWall = (bx, by, bz) -> {
+            if (pauseOnce.compareAndSet(true, false)) {
+                enteredRay.countDown();
+                try {
+                    releaseRay.await(5L, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return bx == 10 ? VesselCullBridge.OPACITY_OPAQUE : VesselCullBridge.OPACITY_TRANSPARENT;
+        };
+
+        VesselCullBridge bridge = new VesselCullBridge(slowWall);
+        try {
+            bridge.updateCamera(0, 1.5d, 65.0d, 1.5d);
+            check(
+                bridge.isEntityVisibleFast(55, 0, 20.0d, 64.0d, 1.0d, 20.6d, 65.8d, 1.6d, 0, 1L),
+                "first query triggers paused worker job"
+            );
+            check(enteredRay.await(3L, TimeUnit.SECONDS), "worker entered opacity lookup");
+
+            // While worker is mid-ray, dirty the section and bump camera generation.
+            bridge.onSectionDirty(0, 0, 4, 0);
+            releaseRay.countDown();
+            check(bridge.awaitDrain(3_000L), "paused worker finished");
+
+            // Stale occluded result must have been discarded (active entries == 0)!
+            checkEq(
+                Integer.valueOf(0),
+                Integer.valueOf(bridge.cache().activeEntries()),
+                "stale in-flight job discarded after onSectionDirty"
+            );
+
+            // Cache one entry in dim 0 and one in dim 1, then unload dim 0 only.
+            bridge.updateCamera(0, 1.5d, 65.0d, 1.5d);
+            bridge.sectionVis().publish(0, 0, 0, 0, 4, 8, 4, new long[2]);
+            // Make section (1, 4, 0) visible so dim 0 reaches Stage 2 cache.
+            long[] bits = new long[2];
+            int s = SectionVisBitset.slot(0, 0, 0, 4, 8, 4, 1, 4, 0);
+            bits[s >>> 6] |= 1L << (s & 63);
+            bridge.sectionVis().publish(0, 0, 0, 0, 4, 8, 4, bits);
+
+            bridge.isEntityVisibleFast(10, 0, 20.0d, 64.0d, 1.0d, 20.6d, 65.8d, 1.6d, 0, 1L);
+            check(bridge.awaitDrain(3_000L), "dim 0 drained");
+            check(
+                !bridge.isEntityVisibleFast(10, 0, 20.0d, 64.0d, 1.0d, 20.6d, 65.8d, 1.6d, 0, 1L),
+                "dim 0 entry cached occluded"
+            );
+
+            bridge.updateCamera(1, 1.5d, 65.0d, 1.5d);
+            bridge.isEntityVisibleFast(11, 1, 20.0d, 64.0d, 1.0d, 20.6d, 65.8d, 1.6d, 0, 1L);
+            check(bridge.awaitDrain(3_000L), "dim 1 drained");
+            check(
+                !bridge.isEntityVisibleFast(11, 1, 20.0d, 64.0d, 1.0d, 20.6d, 65.8d, 1.6d, 0, 1L),
+                "dim 1 entry cached occluded"
+            );
+
+            bridge.onWorldUnload(0);
+            check(!bridge.sectionVis().hasSnapshot(), "onWorldUnload(0) cleared dim 0 bitset");
+            check(
+                !bridge.isEntityVisibleFast(11, 1, 20.0d, 64.0d, 1.0d, 20.6d, 65.8d, 1.6d, 0, 1L),
+                "onWorldUnload(0) preserved dim 1 cached entry"
+            );
+            checkEq(
+                Integer.valueOf(1),
+                Integer.valueOf(bridge.cache().activeEntries()),
+                "only dim 1 entry remains active"
+            );
+
+            bridge.onWorldUnload(1);
+            checkEq(
+                Integer.valueOf(0),
+                Integer.valueOf(bridge.cache().activeEntries()),
+                "onWorldUnload(1) cleared remaining entry"
+            );
+        } finally {
+            releaseRay.countDown();
+            bridge.shutdown();
+        }
+    }
+
+    private static void testAsyncOcclusionLookupExceptionAndEviction() throws Exception {
+        // Lookup throwing RuntimeException fails open and records error (never silent).
+        ChunkOpacityLookup throwing = (bx, by, bz) -> {
+            throw new IllegalStateException("synthetic lookup fault");
+        };
+        VesselCullBridge errBridge = new VesselCullBridge(throwing);
+        try {
+            errBridge.updateCamera(0, 1.5d, 65.0d, 1.5d);
+            check(
+                errBridge.isEntityVisibleFast(1, 0, 20.0d, 64.0d, 1.0d, 20.6d, 65.8d, 1.6d, 0, 1L),
+                "throwing lookup initial query visible"
+            );
+            check(errBridge.awaitDrain(3_000L), "throwing worker drained");
+            check(
+                errBridge.isEntityVisibleFast(1, 0, 20.0d, 64.0d, 1.0d, 20.6d, 65.8d, 1.6d, 0, 1L),
+                "throwing lookup caches fail-open visible"
+            );
+            checkEq(Long.valueOf(1L), Long.valueOf(errBridge.errorCount()), "errorCount recorded");
+            check(errBridge.lastError() instanceof IllegalStateException, "lastError preserved");
+        } finally {
+            errBridge.shutdown();
+        }
+
+        // Bounded eviction on a small 64-slot table with 256 entities.
+        AtomicInteger rayCounter = new AtomicInteger();
+        ChunkOpacityLookup wall = (bx, by, bz) -> {
+            rayCounter.incrementAndGet();
+            return bx == 10 ? VesselCullBridge.OPACITY_OPAQUE : VesselCullBridge.OPACITY_TRANSPARENT;
+        };
+        VesselCullBridge small = new VesselCullBridge(wall, 64, 4L, 128, 512);
+        try {
+            small.updateCamera(0, 1.5d, 65.0d, 1.5d);
+            for (int i = 0; i < 256; i++) {
+                small.isEntityVisibleFast(i, 0, 20.0d, 64.0d, 1.0d, 20.6d, 65.8d, 1.6d, 0, 1L);
+            }
+            check(small.awaitDrain(5_000L), "small table drained 256 jobs");
+            check(
+                small.cache().activeEntries() <= 64,
+                "activeEntries bounded by capacity: " + small.cache().activeEntries()
+            );
+            check(rayCounter.get() > 0, "worker executed rays");
+        } finally {
+            small.shutdown();
+        }
+    }
+
+    private static void testShutdownLeavesZeroDaemonThreads() throws Exception {
+        ChunkOpacityLookup wall = (bx, by, bz) ->
+            bx == 10 ? VesselCullBridge.OPACITY_OPAQUE : VesselCullBridge.OPACITY_TRANSPARENT;
+        VesselCullBridge bridge = new VesselCullBridge(wall);
+        bridge.updateCamera(0, 1.5d, 65.0d, 1.5d);
+        bridge.isEntityVisibleFast(1, 0, 20.0d, 64.0d, 1.0d, 20.6d, 65.8d, 1.6d, 0, 1L);
+        check(bridge.awaitDrain(3_000L), "drained before shutdown");
+        check(countLiveCullWorkerThreads() >= 1, "at least 1 worker thread alive before shutdown");
+
+        check(bridge.shutdown(), "first shutdown returns true");
+        check(bridge.shutdown(), "second shutdown is idempotent");
+        check(bridge.isShutdown(), "isShutdown true");
+        check(!bridge.isWorkerAlive(), "isWorkerAlive false");
+        checkEq(
+            Integer.valueOf(0),
+            Integer.valueOf(countLiveCullWorkerThreads()),
+            "zero live VesselCull daemon worker threads after shutdown"
+        );
+    }
+
+    private static int countLiveCullWorkerThreads() {
+        int count = 0;
+        for (Thread t : Thread.getAllStackTraces().keySet()) {
+            if (t.isAlive() && t.getName().startsWith(VesselCullBridge.WORKER_THREAD_PREFIX)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static void check(boolean cond, String msg) {
+        if (!cond) {
+            fail(msg);
+        } else {
+            passed++;
+        }
+    }
+
+    private static void checkEq(Object expected, Object actual, String msg) {
+        boolean eq = (expected == null) ? (actual == null) : expected.equals(actual);
+        if (!eq) {
+            fail(msg + " (expected=" + expected + ", actual=" + actual + ")");
+        } else {
+            passed++;
+        }
+    }
+
+    private static void fail(String msg) {
+        failed++;
+        System.err.println("[VesselCullBridgeTest] FAIL: " + msg);
+    }
+
+    /** Minimal direct little-endian {@link OffHeapRegion} used to verify off-heap bitset reads. */
+    private static final class ByteBufferOffHeapRegion implements OffHeapRegion {
+        private final ByteBuffer buf;
+        private final Object orderLock = new Object();
+
+        ByteBufferOffHeapRegion(int size) {
+            this.buf = ByteBuffer.allocateDirect(size).order(ByteOrder.LITTLE_ENDIAN);
+        }
+
+        @Override
+        public long address() {
+            return 0L;
+        }
+
+        @Override
+        public long byteSize() {
+            return buf.capacity();
+        }
+
+        @Override
+        public byte getByte(long offset) {
+            return buf.get((int) offset);
+        }
+
+        @Override
+        public short getShort(long offset) {
+            return buf.getShort((int) offset);
+        }
+
+        @Override
+        public int getInt(long offset) {
+            return buf.getInt((int) offset);
+        }
+
+        @Override
+        public long getLong(long offset) {
+            return buf.getLong((int) offset);
+        }
+
+        @Override
+        public float getFloat(long offset) {
+            return buf.getFloat((int) offset);
+        }
+
+        @Override
+        public double getDouble(long offset) {
+            return buf.getDouble((int) offset);
+        }
+
+        @Override
+        public void putByte(long offset, byte value) {
+            buf.put((int) offset, value);
+        }
+
+        @Override
+        public void putShort(long offset, short value) {
+            buf.putShort((int) offset, value);
+        }
+
+        @Override
+        public void putInt(long offset, int value) {
+            buf.putInt((int) offset, value);
+        }
+
+        @Override
+        public void putLong(long offset, long value) {
+            buf.putLong((int) offset, value);
+        }
+
+        @Override
+        public void putFloat(long offset, float value) {
+            buf.putFloat((int) offset, value);
+        }
+
+        @Override
+        public void putDouble(long offset, double value) {
+            buf.putDouble((int) offset, value);
+        }
+
+        @Override
+        public void getBytes(long offset, byte[] dst, int dstOff, int len) {
+            for (int i = 0; i < len; i++) {
+                dst[dstOff + i] = buf.get((int) offset + i);
+            }
+        }
+
+        @Override
+        public void putBytes(long offset, byte[] src, int srcOff, int len) {
+            for (int i = 0; i < len; i++) {
+                buf.put((int) offset + i, src[srcOff + i]);
+            }
+        }
+
+        @Override
+        public long loadLongAcquire(long offset) {
+            synchronized (orderLock) {
+                return buf.getLong((int) offset);
+            }
+        }
+
+        @Override
+        public void storeLongRelease(long offset, long value) {
+            synchronized (orderLock) {
+                buf.putLong((int) offset, value);
+            }
+        }
+
+        @Override
+        public void fillZero(long offset, long len) {
+            for (long i = 0L; i < len; i++) {
+                buf.put((int) (offset + i), (byte) 0);
+            }
+        }
+    }
+}
