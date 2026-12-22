@@ -331,6 +331,58 @@ pub fn PerfTerrainV2State.apply_client_tick_at(
     loaded
 }
 
+/// Returns the 7-bit visible facing-bucket mask for `(sx, sy, sz)` in `pass` relative
+/// to `st`'s latest synchronized camera pose (`FACE_MASK_ALL` before a camera is synced
+/// or for `RenderPass.Tripwire`).
+@budget(max_heap_allocs: 0)
+pub fn PerfTerrainV2State.visible_face_mask_for(
+    st: PerfTerrainV2State,
+    pass: RenderPass,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+) -> u8 {
+    if !st.has_camera {
+        FACE_MASK_ALL
+    } else {
+        section_visible_face_mask_for_pass(pass, sx, sy, sz, st.last_cam_x, st.last_cam_y, st.last_cam_z)
+    }
+}
+
+/// Emits `glMultiDrawElementsBaseVertex` draw slices from `st.origin_table` for `pass`
+/// (`0..=3`) using `st`'s latest synchronized camera pose (`FACE_MASK_ALL` on occupied
+/// slots before a camera is synced or for `RenderPass.Tripwire`). Strictly zero heap
+/// allocations when `out` is pre-reserved.
+pub fn PerfTerrainV2State.emit_pass_batch(
+    st: PerfTerrainV2State,
+    pass: RenderPass,
+    mut face_masks: [u8; 256],
+    mut out: chunk.MultiDrawBatch,
+) -> u32 {
+    if !st.has_camera {
+        let len: u64 = st.origin_table.entries.len()
+        let slot: u64 = 0u64
+        while slot < REGION_ORIGIN_SLOTS {
+            face_masks[slot] = if slot < len && st.origin_table.entries[slot].occupied {
+                FACE_MASK_ALL
+            } else {
+                0u8
+            }
+            slot += 1u64
+        }
+        return chunk.region_origin_table_emit_pass(st.origin_table, pass.to_u8(), face_masks, mut out)
+    }
+    emit_region_pass_batch(
+        st.origin_table,
+        pass,
+        st.last_cam_x,
+        st.last_cam_y,
+        st.last_cam_z,
+        mut face_masks,
+        mut out,
+    )
+}
+
 /// Captures a copyable counter snapshot of `st`.
 @budget(max_heap_allocs: 0)
 pub fn PerfTerrainV2State.snapshot(st: PerfTerrainV2State) -> PerfTerrainV2Snapshot {

@@ -1190,11 +1190,11 @@ test "fuzz_256_traversal_scheduler_arena_and_mdi" {
             let sx: i32 = (rng_range(mut rng, 24u64).to_i64() - 12i64).to_i32()
             let sy: i32 = (rng_range(mut rng, 8u64).to_i64() - 4i64).to_i32()
             let sz: i32 = (rng_range(mut rng, 24u64).to_i64() - 12i64).to_i32()
-            let pass: RenderPass = match RenderPass.from_u8(rng_range(mut rng, 3u64).to_u8()) { .Some(p) => p, .None => RenderPass.Solid }
+            let pass: RenderPass = match RenderPass.from_u8(rng_range(mut rng, 4u64).to_u8()) { .Some(p) => p, .None => RenderPass.Solid }
             let facing: FacingBucket = FacingBucket.from_u8(rng_range(mut rng, 7u64).to_u8())
             let qc: u32 = rng_range(mut rng, 200u64).to_u32()
             if qc > 0u32 {
-                let fm: u8 = section_visible_face_mask(sx, sy, sz, cam_x, cam_y, cam_z)
+                let fm: u8 = section_visible_face_mask_for_pass(pass, sx, sy, sz, cam_x, cam_y, cam_z)
                 if face_mask_allows(fm, facing) {
                     expect_quads += qc.to_u64()
                 } else {
@@ -1216,7 +1216,7 @@ test "fuzz_256_traversal_scheduler_arena_and_mdi" {
         assert ms.quads_backface_culled == expect_culled
         assert ms.draw_calls_issued == mb.batch_len
         assert ms.commands_emitted == mb.cmd_len
-        assert ms.solid_commands + ms.cutout_commands + ms.translucent_commands == ms.commands_emitted
+        assert ms.solid_commands + ms.cutout_commands + ms.translucent_commands + ms.tripwire_commands == ms.commands_emitted
         assert ms.sections_total == ts.sections_total
         assert ms.sections_frustum_culled == ts.sections_frustum_culled
         assert ms.sections_graph_culled == ts.sections_graph_culled
@@ -1553,4 +1553,188 @@ test "mesh_baked_section_wires_mesher_region_origin_table_and_cancellation" {
     assert origin_tbl.active_count == 0u32
     assert origin_tbl.vertex_used == 0u32
     assert !q.contains(1i32, 0i32, 2i32)
+}
+@budget(max_heap_allocs: 0)
+priv fn probe_buckets28_zero_alloc(
+    mesh: chunk.BakedSectionMesh,
+    origin_tbl: chunk.RegionOriginTable,
+    mut masks: [u8; 256],
+    mut batch: chunk.MultiDrawBatch,
+    mut mb: MdiBatchBuilder,
+    faced: [SectionFacingInput],
+) -> u64 {
+    let r0: SectionFacingRanges = baked_mesh_facing_ranges(mesh, RenderPass.Solid, 0u32)
+    let r3: SectionFacingRanges = baked_mesh_facing_ranges(mesh, RenderPass.Tripwire, 100u32)
+    let d0: u32 = emit_region_pass_batch(origin_tbl, RenderPass.Solid, -100.0f64, 8.0f64, 8.0f64, mut masks, mut batch)
+    let d3: u32 = emit_region_pass_batch(origin_tbl, RenderPass.Tripwire, -100.0f64, 8.0f64, 8.0f64, mut masks, mut batch)
+    let st: MdiStats = mb.build_faced(faced, 80.0f64, 90.0f64, 40.0f64, DrawMode.InstancedQuadStrip, TraverseStats.all_visible(1u32))
+    r0.total_quads().to_u64() + r3.total_quads().to_u64() + d0.to_u64() + d3.to_u64() + st.commands_emitted.to_u64()
+}
+
+test "twenty_eight_buckets_slanted_unculled_and_tripwire_visibility" {
+    assert MDI_PASS_COUNT == 4u32
+    assert FACE_BUCKET_COUNT == 7u32
+    assert MDI_BUCKET_COUNT == 28u32
+
+    assert RenderPass.Solid.to_u8() == 0u8
+    assert RenderPass.Cutout.to_u8() == 1u8
+    assert RenderPass.Translucent.to_u8() == 2u8
+    assert RenderPass.Tripwire.to_u8() == 3u8
+    assert RenderPass.from_u8(3u8) == .Some(RenderPass.Tripwire)
+    assert RenderPass.from_u8(4u8) == .None
+
+    let passes: [RenderPass; 4] = [RenderPass.Solid, RenderPass.Cutout, RenderPass.Translucent, RenderPass.Tripwire]
+    let p_i: u64 = 0u64
+    while p_i < 4u64 {
+        let f_i: u8 = 0u8
+        while f_i < 7u8 {
+            assert bucket_index(passes[p_i], FacingBucket.from_u8(f_i)) == p_i * 7u64 + f_i.to_u64()
+            f_i += 1u8
+        }
+        p_i += 1u64
+    }
+    assert bucket_index(RenderPass.Tripwire, FacingBucket.Unassigned) == 27u64
+
+    // Section (1, 2, -1) spans [16..32] x [32..48] x [-16..0].
+    let sx: i32 = 1i32
+    let sy: i32 = 2i32
+    let sz: i32 = -1i32
+    let side_cams: [(f64, f64, f64); 6] = [
+        (-40.0f64, 40.0f64, -8.0f64),
+        (90.0f64, 40.0f64, -8.0f64),
+        (24.0f64, -20.0f64, -8.0f64),
+        (24.0f64, 90.0f64, -8.0f64),
+        (24.0f64, 40.0f64, -60.0f64),
+        (24.0f64, 40.0f64, 50.0f64),
+    ]
+    let hidden_face: [FacingBucket; 6] = [
+        FacingBucket.East,
+        FacingBucket.West,
+        FacingBucket.Up,
+        FacingBucket.Down,
+        FacingBucket.South,
+        FacingBucket.North,
+    ]
+    let ci: u64 = 0u64
+    while ci < 6u64 {
+        let cam: (f64, f64, f64) = side_cams[ci]
+        let ms: u8 = section_visible_face_mask_for_pass(RenderPass.Solid, sx, sy, sz, cam.0, cam.1, cam.2)
+        assert !face_mask_allows(ms, hidden_face[ci])
+        assert face_mask_allows(ms, FacingBucket.Unassigned)
+        assert section_visible_face_mask_for_pass(RenderPass.Tripwire, sx, sy, sz, cam.0, cam.1, cam.2) == FACE_MASK_ALL
+        ci += 1u64
+    }
+
+    // MdiBatchBuilder.build_faced across all 28 buckets from exterior (+X, +Y, +Z) octant.
+    let rid: u64 = section_region_id(sx, sy, sz)
+    let ranges: SectionFacingRanges = SectionFacingRanges {
+        first: [0u32, 10u32, 20u32, 30u32, 40u32, 50u32, 60u32],
+        count: [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32],
+    }
+    let fin: [SectionFacingInput; 4] = [
+        SectionFacingInput { region_id: rid, sx: sx, sy: sy, sz: sz, pass: RenderPass.Solid, ranges: ranges },
+        SectionFacingInput { region_id: rid, sx: sx, sy: sy, sz: sz, pass: RenderPass.Cutout, ranges: ranges },
+        SectionFacingInput { region_id: rid, sx: sx, sy: sy, sz: sz, pass: RenderPass.Translucent, ranges: ranges },
+        SectionFacingInput { region_id: rid, sx: sx, sy: sy, sz: sz, pass: RenderPass.Tripwire, ranges: ranges },
+    ]
+    let mb: MdiBatchBuilder = MdiBatchBuilder.new(64u32)
+    let st: MdiStats = mb.build_faced(fin, 80.0f64, 90.0f64, 40.0f64, DrawMode.InstancedQuadStrip, TraverseStats.all_visible(1u32))
+    assert st.draw_calls_issued == 4u32
+    assert st.solid_commands == 4u32
+    assert st.cutout_commands == 4u32
+    assert st.translucent_commands == 4u32
+    assert st.tripwire_commands == 7u32
+    assert st.commands_emitted == 19u32
+    assert st.buckets_backface_culled == 9u32
+    assert st.quads_backface_culled == 3u64 * (1u64 + 3u64 + 5u64)
+    assert mb.pass_batch_range(RenderPass.Solid) == (0u32, 1u32)
+    assert mb.pass_batch_range(RenderPass.Cutout) == (1u32, 1u32)
+    assert mb.pass_batch_range(RenderPass.Translucent) == (2u32, 1u32)
+    assert mb.pass_batch_range(RenderPass.Tripwire) == (3u32, 1u32)
+    assert mb.batches[3u64].pass == RenderPass.Tripwire
+    assert mb.batches[3u64].cmd_count == 7u32
+    assert mb.batches[3u64].quad_count == 28u64
+
+    // Tripwire also survives MdiBatchBuilder.build on back-facing cardinal faces and sorts front-to-back.
+    let r_near: u64 = section_region_id(1i32, 0i32, 0i32)
+    let r_far: u64 = section_region_id(10i32, 0i32, 0i32)
+    let tw_in: [SectionDrawInput; 3] = [
+        SectionDrawInput { region_id: r_far, sx: 10i32, sy: 0i32, sz: 0i32, pass: RenderPass.Tripwire, facing: FacingBucket.East, first_quad: 50u32, quad_count: 2u32 },
+        SectionDrawInput { region_id: r_near, sx: 1i32, sy: 0i32, sz: 0i32, pass: RenderPass.Tripwire, facing: FacingBucket.East, first_quad: 10u32, quad_count: 3u32 },
+        SectionDrawInput { region_id: r_near, sx: 1i32, sy: 0i32, sz: 0i32, pass: RenderPass.Solid, facing: FacingBucket.East, first_quad: 0u32, quad_count: 4u32 },
+    ]
+    let st_tw: MdiStats = mb.build(tw_in, -100.0f64, 8.0f64, 8.0f64, DrawMode.InstancedQuadStrip, TraverseStats.all_visible(2u32))
+    assert st_tw.solid_commands == 0u32
+    assert st_tw.tripwire_commands == 2u32
+    assert st_tw.buckets_backface_culled == 1u32
+    assert mb.pass_batch_range(RenderPass.Tripwire) == (0u32, 2u32)
+    assert mb.batches[0u64].region_id == r_near && mb.batches[1u64].region_id == r_far
+
+    // End-to-end baked pipeline across all 28 buckets (including slanted unculled quads + Tripwire).
+    let tbl: chunk.BakedModelTable = chunk.baked_model_table_new(2u32)
+    let sprites: Vec<chunk.SpriteRect> = Vec.new<chunk.SpriteRect>()
+    sprites.push(chunk.sprite_rect_full())
+    let q28: Vec<chunk.BakedModelQuad> = Vec.with_capacity<chunk.BakedModelQuad>(28u64)
+    let pp: u8 = 0u8
+    while pp < 4u8 {
+        let ff: u8 = 0u8
+        while ff < 6u8 {
+            q28.push(chunk.baked_quad_box_face(
+                0i16, 0i16, 0i16, 64i16, 64i16, 64i16, ff, 0u32, chunk.BAKED_CULL_NONE, chunk.BAKED_TINT_NONE, false, pp,
+            ))
+            ff += 1u8
+        }
+        q28.push(chunk.BakedModelQuad {
+            x: [0i16, 64i16, 64i16, 0i16],
+            y: [0i16, 0i16, 64i16, 64i16],
+            z: [0i16, 64i16, 64i16, 0i16],
+            uv: [0u16; 8],
+            sprite_id: 0u32,
+            cull_face: chunk.BAKED_CULL_NONE,
+            normal_face: chunk.FACE_NORTH,
+            tint_index: chunk.BAKED_TINT_NONE,
+            shade: false,
+            render_pass: pp,
+        })
+        pp += 1u8
+    }
+    assert chunk.baked_model_table_set_state(mut tbl, 1u32, q28.view_of(), chunk.BakedOcclusion.None)
+    let mesher: chunk.BakedModelChunkMesher = chunk.baked_mesher_new(move tbl, move sprites)
+    let pad: chunk.PaddedSection = chunk.padded_section_new()
+    chunk.padded_section_fill_light(mut pad, 0u8, 15u8)
+    chunk.padded_section_set(mut pad, 4u32, 4u32, 4u32, 1u16)
+
+    let mesh_out: chunk.BakedSectionMesh = chunk.baked_section_mesh_with_capacity(64u64)
+    let vq: [u16; 4096] = [0u16; 4096]
+    let vv: [u64; 64] = [0u64; 64]
+    let grid: SectionGrid = SectionGrid.new(0i32, 0i32, 0i32, 2u32, 2u32, 2u32)
+    let origin_tbl: chunk.RegionOriginTable = chunk.region_origin_table_new(512u32, 768u32)
+    let empty_tints: Vec<u32> = Vec.new<u32>()
+    let white: [u32; 4] = [chunk.TINT_WHITE; 4]
+
+    let res: BakedRemeshResult = mesh_baked_section(
+        mesher, pad, empty_tints.view_of(), chunk.BakedTintMode.Uniform, white,
+        0i32, 0i32, 0i32, mut mesh_out, mut vq, mut vv, mut grid, mut origin_tbl,
+    )
+    assert res.ok && !res.cancelled
+    assert res.stats.solid == 7u32 && res.stats.cutout == 7u32 && res.stats.translucent == 7u32
+    assert res.tripwire_quads == 7u32
+    assert res.vertex_count == 28u32 * 4u32 && res.index_count == 28u32 * 6u32
+
+    let tw_ranges: SectionFacingRanges = baked_mesh_facing_ranges(mesh_out, RenderPass.Tripwire, 100u32)
+    assert tw_ranges.total_quads() == 7u32
+    assert tw_ranges.first[6u64] == 127u32 && tw_ranges.count[6u64] == 1u32
+
+    let masks: [u8; 256] = [0u8; 256]
+    let batch: chunk.MultiDrawBatch = chunk.multi_draw_batch_new(64u64)
+    assert emit_region_pass_batch(origin_tbl, RenderPass.Solid, -100.0f64, 8.0f64, 8.0f64, mut masks, mut batch) == 6u32
+    assert (masks[0u64] & (1u8 << FACE_BUCKET_UNASSIGNED)) != 0u8
+    assert (masks[0u64] & (1u8 << FACE_BUCKET_EAST)) == 0u8
+    assert emit_region_pass_batch(origin_tbl, RenderPass.Cutout, -100.0f64, 8.0f64, 8.0f64, mut masks, mut batch) == 6u32
+    assert emit_region_pass_batch(origin_tbl, RenderPass.Translucent, -100.0f64, 8.0f64, 8.0f64, mut masks, mut batch) == 6u32
+    assert emit_region_pass_batch(origin_tbl, RenderPass.Tripwire, -100.0f64, 8.0f64, 8.0f64, mut masks, mut batch) == 7u32
+    assert masks[0u64] == FACE_MASK_ALL
+
+    // Zero heap allocations on all 28-bucket steady-state emit and MDI routing helpers.
+    assert probe_buckets28_zero_alloc(mesh_out, origin_tbl, mut masks, mut batch, mut mb, fin) == 7u64 + 7u64 + 6u64 + 7u64 + 19u64
 }

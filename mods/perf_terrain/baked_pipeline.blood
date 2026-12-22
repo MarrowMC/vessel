@@ -5,7 +5,7 @@ namespace perf_terrain
 // Wires directly to `chunk.BakedModelChunkMesher` (`chunk.mesh_section_baked`),
 // `chunk.RegionOriginTable`, `chunk.PaddedSection`, and `chunk.MultiDrawBatch`
 // so arbitrary baked block models (full cubes, slabs, stairs, foliage, fluids)
-// mesh into compact 16-byte `TerrainVertex` streams with 21 `(pass, facing)`
+// mesh into compact 16-byte `TerrainVertex` streams with 28 `(pass, facing)`
 // slices and region-relative multi-draw dispatch.
 //
 // `SectionBuildQueue` separates `BUCKET_IMMEDIATE` (player block edits and
@@ -839,6 +839,8 @@ pub struct BakedRemeshResult {
     pub cancelled: bool,
     /// `true` when meshing and `chunk.region_origin_table_upsert` both succeeded.
     pub ok: bool,
+    /// Emitted quad count in `chunk.BAKED_PASS_TRIPWIRE` (`3`, buckets `21..28`).
+    pub tripwire_quads: u32 = 0u32,
 }
 
 /// Returns a failed/empty `BakedRemeshResult`.
@@ -853,6 +855,7 @@ pub fn BakedRemeshResult.empty() -> BakedRemeshResult {
         index_count: 0u32,
         cancelled: false,
         ok: false,
+        tripwire_quads: 0u32,
     }
 }
 
@@ -924,6 +927,7 @@ pub fn mesh_baked_section(
         uniform_tints: uniform_tints,
     }
     let stats: chunk.MeshStats = mesher.mesh_section(padded, tints, opts, mut mesh_out)
+    let tripwire_q: u32 = chunk.baked_mesh_pass_quad_count(mesh_out, chunk.BAKED_PASS_TRIPWIRE)
     let opaque: [u64; 64] = build_opaque_bits_from_baked_padded(padded, mesher.models.is_full_opaque.view_of())
     let vis_bits: u32 = compute_section_visibility_into(opaque, mut vis_queue, mut vis_visited)
     match chunk.region_origin_table_upsert(mut origin_table, sx, sy, sz, mesh_out) {
@@ -940,12 +944,14 @@ pub fn mesh_baked_section(
                 index_count: entry.index_span_len,
                 cancelled: false,
                 ok: true,
+                tripwire_quads: tripwire_q,
             }
         },
         .None => {
             let res: BakedRemeshResult = BakedRemeshResult.empty()
             res.stats = stats
             res.vis_bits = vis_bits
+            res.tripwire_quads = tripwire_q
             res
         },
     }
@@ -1008,6 +1014,7 @@ pub fn commit_baked_section_if_current(
         res.cancelled = true
         return res
     }
+    let tripwire_q: u32 = chunk.baked_mesh_pass_quad_count(mesh, chunk.BAKED_PASS_TRIPWIRE)
     match chunk.region_origin_table_upsert(mut origin_table, task.sx, task.sy, task.sz, mesh) {
         .Some(assigned_slot) => {
             grid.set_section(task.sx, task.sy, task.sz, vis_bits)
@@ -1022,12 +1029,14 @@ pub fn commit_baked_section_if_current(
                 index_count: entry.index_span_len,
                 cancelled: false,
                 ok: true,
+                tripwire_quads: tripwire_q,
             }
         },
         .None => {
             let res: BakedRemeshResult = BakedRemeshResult.empty()
             res.stats = mesh.stats
             res.vis_bits = vis_bits
+            res.tripwire_quads = tripwire_q
             res
         },
     }
@@ -1050,11 +1059,36 @@ pub fn remove_baked_section(
     chunk.region_origin_table_remove(mut origin_table, slot)
 }
 
-/// Computes per-slot 7-bit facing masks via `section_visible_face_mask` for every
-/// occupied section in `origin_table` and emits `glMultiDrawElementsBaseVertex`
-/// parallel draw slices into `out` via `chunk.region_origin_table_emit_pass`.
+/// Extracts the 7 `SectionFacingRanges` (in quads, `vertex_count / 4`) for `pass`
+/// (`0..=3`) from `mesh.buckets` (28 buckets = `4` passes x `7` faces), shifted by
+/// `base_quad`. Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn baked_mesh_facing_ranges(
+    mesh: chunk.BakedSectionMesh,
+    pass: RenderPass,
+    base_quad: u32,
+) -> SectionFacingRanges {
+    let out: SectionFacingRanges = SectionFacingRanges.empty()
+    let p_u8: u8 = pass.to_u8()
+    let f: u8 = 0u8
+    while f < 7u8 {
+        let r: chunk.BakedBucketRange = mesh.buckets[chunk.baked_mesh_bucket_index(p_u8, f)]
+        let fi: u64 = f.to_u64()
+        out.first[fi] = sat_add_u32(base_quad, r.first_vertex / chunk.TERRAIN_VERTS_PER_QUAD)
+        out.count[fi] = r.vertex_count / chunk.TERRAIN_VERTS_PER_QUAD
+        f += 1u8
+    }
+    out
+}
+
+/// Computes per-slot 7-bit facing masks via `section_visible_face_mask_for_pass` for
+/// every occupied section in `origin_table` across all 4 passes (`0..=3`) and emits
+/// `glMultiDrawElementsBaseVertex` parallel draw slices into `out` via
+/// `chunk.region_origin_table_emit_pass`.
 ///
-/// Strictly zero heap allocations when `out` is pre-reserved. Returns `draw_count`.
+/// `RenderPass.Tripwire` always receives `FACE_MASK_ALL` (`0x7F`) on occupied slots so
+/// tripwire is never backface-culled from side views. Strictly zero heap allocations when
+/// `out` is pre-reserved. Returns `draw_count`.
 pub fn emit_region_pass_batch(
     origin_table: chunk.RegionOriginTable,
     pass: RenderPass,
@@ -1074,7 +1108,7 @@ pub fn emit_region_pass_batch(
     while slot < REGION_ORIGIN_SLOTS {
         let e: chunk.RegionSectionEntry = origin_table.entries[slot]
         if e.occupied {
-            face_masks[slot] = section_visible_face_mask(e.sx, e.sy, e.sz, cam_x, cam_y, cam_z)
+            face_masks[slot] = section_visible_face_mask_for_pass(pass, e.sx, e.sy, e.sz, cam_x, cam_y, cam_z)
         } else {
             face_masks[slot] = 0u8
         }

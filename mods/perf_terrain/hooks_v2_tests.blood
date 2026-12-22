@@ -223,3 +223,65 @@ test "perf_terrain_dim_isolation_clears_grid_and_extreme_coords_and_nan_cam" {
     let ts: TraverseStats = traverse_visible_sections(g, fr, std.f64.NAN, 8.0f64, 8.0f64, mut scratch, mut out)
     assert ts.sections_visible == 8u32 && ts.sections_written == 8u32
 }
+@budget(max_heap_allocs: 0)
+priv fn pt_budget_hooks_emit_28(
+    st: PerfTerrainV2State,
+    mut masks: [u8; 256],
+    mut batch: chunk.MultiDrawBatch,
+) -> (u8, u8, u32, u32) {
+    let m_s: u8 = st.visible_face_mask_for(RenderPass.Solid, 0i32, 0i32, 0i32)
+    let m_t: u8 = st.visible_face_mask_for(RenderPass.Tripwire, 0i32, 0i32, 0i32)
+    let d_s: u32 = st.emit_pass_batch(RenderPass.Solid, mut masks, mut batch)
+    let d_t: u32 = st.emit_pass_batch(RenderPass.Tripwire, mut masks, mut batch)
+    (m_s, m_t, d_s, d_t)
+}
+
+test "perf_terrain_hooks_v2_28_bucket_origin_table_and_tripwire_emit" {
+    let st: PerfTerrainV2State = PerfTerrainV2State.new()
+    assert st.origin_table.buckets.len() == 256u64 * 28u64
+    assert st.visible_face_mask_for(RenderPass.Solid, 0i32, 0i32, 0i32) == FACE_MASK_ALL
+    assert st.visible_face_mask_for(RenderPass.Tripwire, 0i32, 0i32, 0i32) == FACE_MASK_ALL
+
+    let tbl: chunk.BakedModelTable = chunk.baked_model_table_new(2u32)
+    let q28: Vec<chunk.BakedModelQuad> = Vec.with_capacity<chunk.BakedModelQuad>(28u64)
+    let p: u8 = 0u8
+    while p < 4u8 {
+        let f: u8 = 0u8
+        while f < 6u8 {
+            q28.push(chunk.baked_quad_box_face(
+                0i16, 0i16, 0i16, 64i16, 64i16, 64i16, f, 0u32, chunk.BAKED_CULL_NONE, chunk.BAKED_TINT_NONE, false, p,
+            ))
+            f += 1u8
+        }
+        q28.push(chunk.baked_quad_cross(0u8, 0u32, chunk.BAKED_TINT_NONE, p))
+        p += 1u8
+    }
+    assert chunk.baked_model_table_set_state(mut tbl, 1u32, q28.view_of(), chunk.BakedOcclusion.None)
+    let pad: chunk.PaddedSection = chunk.padded_section_new()
+    chunk.padded_section_fill_light(mut pad, 0u8, 15u8)
+    chunk.padded_section_set(mut pad, 2u32, 2u32, 2u32, 1u16)
+    let sprites: [chunk.SpriteRect; 1] = [chunk.sprite_rect_full()]
+    let no_tints: [u32] = []
+    let mesh: chunk.BakedSectionMesh = chunk.baked_section_mesh_with_capacity(32u64)
+    let _ms: chunk.MeshStats = chunk.mesh_section_baked(pad, tbl, sprites, no_tints, chunk.baked_mesh_options_default(0u16), mut mesh)
+
+    st.origin_table = chunk.region_origin_table_new(256u32, 384u32)
+    assert chunk.region_origin_table_upsert(mut st.origin_table, 0i32, 0i32, 0i32, mesh) == .Some(0u16)
+
+    let masks: [u8; 256] = [0u8; 256]
+    let batch: chunk.MultiDrawBatch = chunk.multi_draw_batch_new(64u64)
+    // Before camera sync, every pass emits all 7 buckets.
+    assert st.emit_pass_batch(RenderPass.Solid, mut masks, mut batch) == 7u32
+    assert st.emit_pass_batch(RenderPass.Tripwire, mut masks, mut batch) == 7u32
+
+    // After syncing to side view (-100, 8, 8), Solid culls East (keeps slot 6), Tripwire stays 0x7F.
+    let _dr: u32 = st.apply_frame_begin_at(1u64, 0i32, -100.0f64, 8.0f64, 8.0f64, 0.0f32, 0.0f32, false)
+    assert (st.last_face_mask & (1u8 << FACE_BUCKET_UNASSIGNED)) != 0u8
+    let (m_s, m_t, d_s, d_t): (u8, u8, u32, u32) = pt_budget_hooks_emit_28(st, mut masks, mut batch)
+    assert !face_mask_allows(m_s, FacingBucket.East)
+    assert face_mask_allows(m_s, FacingBucket.Unassigned)
+    assert m_t == FACE_MASK_ALL
+    assert d_s == 6u32
+    assert d_t == 7u32
+}
+

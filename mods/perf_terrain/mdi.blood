@@ -11,8 +11,14 @@ pub const MDI_COMMAND_BYTES: u64 = 16u64
 /// Exact byte size of one `CompactQuad8` record (`8` bytes).
 pub const COMPACT_QUAD8_BYTES: u64 = 8u64
 
+/// Number of per-section terrain render passes (`Solid`, `Cutout`, `Translucent`, `Tripwire`).
+pub const MDI_PASS_COUNT: u32 = chunk.BAKED_PASS_COUNT
+
 /// Number of per-section facing buckets (`6` cardinal faces plus `Unassigned`).
 pub const FACE_BUCKET_COUNT: u32 = 7u32
+
+/// Total `(pass, facing)` buckets per section (`4 * 7 = 28`).
+pub const MDI_BUCKET_COUNT: u32 = chunk.BAKED_TOTAL_BUCKETS
 
 /// Facing bucket index `0`: downward (`-Y`), matching `chunk.FACE_DOWN`.
 pub const FACE_BUCKET_DOWN: u8 = 0u8
@@ -38,7 +44,11 @@ pub const FACE_BUCKET_UNASSIGNED: u8 = 6u8
 /// Bitmask with all 7 facing buckets enabled (`0x7F`).
 pub const FACE_MASK_ALL: u8 = 0x7Fu8
 
-/// Per-section terrain render pass matching `chunk.LAYER_*`.
+/// Per-section terrain render pass matching `chunk.LAYER_*` and `chunk.BAKED_PASS_TRIPWIRE`.
+///
+/// The legacy 3-pass `RegionArena` sub-allocator only indexes `Solid`, `Cutout`, and
+/// `Translucent` (`0..=2`); `Tripwire` (`3`) routes through `chunk.RegionOriginTable` and
+/// `MdiBatchBuilder` across all `28` `(pass, facing)` buckets.
 @derive(Copy, Eq)
 pub enum RenderPass {
     /// Opaque solid pass (sorted front-to-back for GPU Early-Z).
@@ -47,18 +57,23 @@ pub enum RenderPass {
     Cutout
     /// Alpha-blended translucent pass (sorted back-to-front for blending).
     Translucent
+    /// Alpha-tested tripwire pass (`3`, sorted front-to-back, never backface-culled).
+    Tripwire
 }
 
-/// Converts a `RenderPass` into its canonical index (`0`, `1`, or `2`).
+/// Converts a `RenderPass` into its canonical index (`0`, `1`, `2`, or `3`).
+@budget(max_heap_allocs: 0)
 pub fn RenderPass.to_u8(p: RenderPass) -> u8 {
     match p {
         .Solid => chunk.LAYER_SOLID,
         .Cutout => chunk.LAYER_CUTOUT,
         .Translucent => chunk.LAYER_TRANSLUCENT,
+        .Tripwire => chunk.BAKED_PASS_TRIPWIRE,
     }
 }
 
-/// Converts a `chunk.LAYER_*` byte (`0..=2`) into a `RenderPass`, or `.None` if invalid.
+/// Converts a pass byte (`0..=3`) into a `RenderPass`, or `.None` if invalid.
+@budget(max_heap_allocs: 0)
 pub fn RenderPass.from_u8(v: u8) -> Option<RenderPass> {
     if v == chunk.LAYER_SOLID {
         .Some(RenderPass.Solid)
@@ -66,9 +81,18 @@ pub fn RenderPass.from_u8(v: u8) -> Option<RenderPass> {
         .Some(RenderPass.Cutout)
     } else if v == chunk.LAYER_TRANSLUCENT {
         .Some(RenderPass.Translucent)
+    } else if v == chunk.BAKED_PASS_TRIPWIRE {
+        .Some(RenderPass.Tripwire)
     } else {
         .None
     }
+}
+
+/// Returns the flat bucket index `pass * 7 + facing` in `0..28`, matching
+/// `chunk.baked_mesh_bucket_index` (`(Tripwire, Unassigned) == 27`).
+@budget(max_heap_allocs: 0)
+pub fn bucket_index(pass: RenderPass, facing: FacingBucket) -> u64 {
+    chunk.baked_mesh_bucket_index(pass.to_u8(), facing.to_u8())
 }
 
 /// Seven per-section quad facing buckets for whole-bucket backface culling prior to shading.
@@ -153,7 +177,30 @@ pub fn section_visible_face_mask(sx: i32, sy: i32, sz: i32, cam_x: f64, cam_y: f
     mask
 }
 
+/// Computes the 7-bit mask of potentially visible `FacingBucket`s for `(sx, sy, sz)` in `pass`.
+///
+/// Always returns `FACE_MASK_ALL` (`0x7F`) for `RenderPass.Tripwire` so tripwire geometry
+/// is never backface-culled from side views. Other passes delegate to
+/// `section_visible_face_mask`, which always keeps `FacingBucket.Unassigned` (bit `6`).
+@budget(max_heap_allocs: 0)
+pub fn section_visible_face_mask_for_pass(
+    pass: RenderPass,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+) -> u8 {
+    if pass == RenderPass.Tripwire {
+        FACE_MASK_ALL
+    } else {
+        section_visible_face_mask(sx, sy, sz, cam_x, cam_y, cam_z)
+    }
+}
+
 /// Returns `true` when `facing` is enabled in `mask` (from `section_visible_face_mask`).
+@budget(max_heap_allocs: 0)
 pub fn face_mask_allows(mask: u8, facing: FacingBucket) -> bool {
     (mask & (1u8 << facing.to_u8())) != 0u8
 }
@@ -552,7 +599,7 @@ pub struct SectionDrawInput {
     pub sy: i32,
     /// World section Z coordinate.
     pub sz: i32,
-    /// Render pass (`Solid`, `Cutout`, or `Translucent`).
+    /// Render pass (`Solid`, `Cutout`, `Translucent`, or `Tripwire`).
     pub pass: RenderPass,
     /// Facing bucket of the quads in this slice (`Unassigned` disables backface culling).
     pub facing: FacingBucket,
@@ -574,7 +621,7 @@ pub struct SectionFacingInput {
     pub sy: i32,
     /// World section Z coordinate.
     pub sz: i32,
-    /// Render pass (`Solid`, `Cutout`, or `Translucent`).
+    /// Render pass (`Solid`, `Cutout`, `Translucent`, or `Tripwire`).
     pub pass: RenderPass,
     /// Seven facing-bucket quad ranges inside the owning `RegionArena`.
     pub ranges: SectionFacingRanges,
@@ -639,6 +686,8 @@ pub struct MdiStats {
     pub cutout_commands: u32,
     /// Emitted commands in `RenderPass.Translucent`.
     pub translucent_commands: u32,
+    /// Emitted commands in `RenderPass.Tripwire`.
+    pub tripwire_commands: u32 = 0u32,
 }
 
 /// Returns zeroed `MdiStats`.
@@ -657,6 +706,7 @@ pub fn MdiStats.empty() -> MdiStats {
         solid_commands: 0u32,
         cutout_commands: 0u32,
         translucent_commands: 0u32,
+        tripwire_commands: 0u32,
     }
 }
 
@@ -679,10 +729,10 @@ pub struct MdiBatchBuilder {
     pub cap: u32,
     /// Counters from the most recent `build` or `build_faced` call.
     pub stats: MdiStats,
-    /// Starting batch index per pass (`0` = Solid, `1` = Cutout, `2` = Translucent).
-    priv pass_start: [u32; 3],
+    /// Starting batch index per pass (`0` = Solid, `1` = Cutout, `2` = Translucent, `3` = Tripwire).
+    priv pass_start: [u32; 4],
     /// Batch count per pass.
-    priv pass_count: [u32; 3],
+    priv pass_count: [u32; 4],
     /// SoA scratch: packed region IDs.
     priv work_region: Vec<u64>,
     /// SoA scratch: squared section distances from the camera section.
@@ -691,7 +741,7 @@ pub struct MdiBatchBuilder {
     priv work_first: Vec<u32>,
     /// SoA scratch: quad counts.
     priv work_count: Vec<u32>,
-    /// SoA scratch: render pass byte (`0..2`).
+    /// SoA scratch: render pass byte (`0..3`).
     priv work_pass: Vec<u8>,
     /// SoA scratch: facing bucket byte (`0..6`).
     priv work_facing: Vec<u8>,
@@ -711,8 +761,8 @@ pub fn MdiBatchBuilder.new(max_commands: u32) -> MdiBatchBuilder {
         batch_len: 0u32,
         cap: cap,
         stats: MdiStats.empty(),
-        pass_start: [0u32; 3],
-        pass_count: [0u32; 3],
+        pass_start: [0u32; 4],
+        pass_count: [0u32; 4],
         work_region: Vec.filled<u64>(c64, 0u64),
         work_dist: Vec.filled<u64>(c64, 0u64),
         work_first: Vec.filled<u32>(c64, 0u32),
@@ -724,6 +774,7 @@ pub fn MdiBatchBuilder.new(max_commands: u32) -> MdiBatchBuilder {
 }
 
 /// Returns `(batch_offset, batch_count)` inside `b.batches` for `pass`.
+@budget(max_heap_allocs: 0)
 pub fn MdiBatchBuilder.pass_batch_range(b: MdiBatchBuilder, pass: RenderPass) -> (u32, u32) {
     let pi: u64 = pass.to_u8().to_u64()
     (b.pass_start[pi], b.pass_count[pi])
@@ -842,6 +893,7 @@ priv fn batch_heapsort_range(mut b: MdiBatchBuilder, base: u64, count: u64, is_t
     }
 }
 
+@budget(max_heap_allocs: 0)
 priv fn mdi_finalize(
     mut b: MdiBatchBuilder,
     n: u32,
@@ -856,9 +908,11 @@ priv fn mdi_finalize(
     b.pass_start[0u64] = 0u32
     b.pass_start[1u64] = 0u32
     b.pass_start[2u64] = 0u32
+    b.pass_start[3u64] = 0u32
     b.pass_count[0u64] = 0u32
     b.pass_count[1u64] = 0u32
     b.pass_count[2u64] = 0u32
+    b.pass_count[3u64] = 0u32
 
     let n64: u64 = n.to_u64()
     if n64 > 1u64 {
@@ -885,6 +939,7 @@ priv fn mdi_finalize(
     let solid_c: u32 = 0u32
     let cutout_c: u32 = 0u32
     let trans_c: u32 = 0u32
+    let tripwire_c: u32 = 0u32
 
     while i < n64 {
         let first_idx: u64 = b.work_order[i].to_u64()
@@ -927,16 +982,19 @@ priv fn mdi_finalize(
             solid_c += run_len
         } else if cur_pass_u8 == chunk.LAYER_CUTOUT {
             cutout_c += run_len
-        } else {
+        } else if cur_pass_u8 == chunk.LAYER_TRANSLUCENT {
             trans_c += run_len
+        } else {
+            tripwire_c += run_len
         }
     }
     b.batch_len = bn
 
-    // Sort region batches within each pass (front-to-back for Solid/Cutout, back-to-front for Translucent).
+    // Sort region batches within each pass (front-to-back for Solid/Cutout/Tripwire, back-to-front for Translucent).
     batch_heapsort_range(mut b, b.pass_start[0u64].to_u64(), b.pass_count[0u64].to_u64(), false)
     batch_heapsort_range(mut b, b.pass_start[1u64].to_u64(), b.pass_count[1u64].to_u64(), false)
     batch_heapsort_range(mut b, b.pass_start[2u64].to_u64(), b.pass_count[2u64].to_u64(), true)
+    batch_heapsort_range(mut b, b.pass_start[3u64].to_u64(), b.pass_count[3u64].to_u64(), false)
 
     // Materialize `MdiCommand` entries in final sorted batch execution order.
     let out_pos: u32 = 0u32
@@ -970,6 +1028,7 @@ priv fn mdi_finalize(
         solid_commands: solid_c,
         cutout_commands: cutout_c,
         translucent_commands: trans_c,
+        tripwire_commands: tripwire_c,
     }
     MdiStats {
         sections_total: cull.sections_total,
@@ -985,6 +1044,7 @@ priv fn mdi_finalize(
         solid_commands: solid_c,
         cutout_commands: cutout_c,
         translucent_commands: trans_c,
+        tripwire_commands: tripwire_c,
     }
 }
 
@@ -993,6 +1053,7 @@ priv fn mdi_finalize(
 /// Back-facing `SectionDrawInput.facing` buckets are skipped using
 /// `section_visible_face_mask(sx, sy, sz, cam_x, cam_y, cam_z)` before sorting.
 /// Strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
 pub fn MdiBatchBuilder.build(
     mut b: MdiBatchBuilder,
     inputs: [SectionDrawInput],
@@ -1014,7 +1075,7 @@ pub fn MdiBatchBuilder.build(
     while i < inputs.len() {
         let inp: SectionDrawInput = inputs[i]
         if inp.quad_count > 0u32 {
-            let mask: u8 = section_visible_face_mask(inp.sx, inp.sy, inp.sz, cam_x, cam_y, cam_z)
+            let mask: u8 = section_visible_face_mask_for_pass(inp.pass, inp.sx, inp.sy, inp.sz, cam_x, cam_y, cam_z)
             if !face_mask_allows(mask, inp.facing) {
                 buckets_culled += 1u32
                 quads_culled = sat_add_u64(quads_culled, inp.quad_count.to_u64())
@@ -1043,6 +1104,7 @@ pub fn MdiBatchBuilder.build(
 /// Computes `section_visible_face_mask` once per `(section, pass)`, skips back-facing
 /// buckets strictly, and emits one `MdiCommand` per surviving non-empty bucket.
 /// Strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
 pub fn MdiBatchBuilder.build_faced(
     mut b: MdiBatchBuilder,
     sections: [SectionFacingInput],
@@ -1067,7 +1129,7 @@ pub fn MdiBatchBuilder.build_faced(
         let sec_sz: i32 = sections[i].sz
         let sec_rid: u64 = sections[i].region_id
         let sec_ranges: SectionFacingRanges = sections[i].ranges
-        let mask: u8 = section_visible_face_mask(sec_sx, sec_sy, sec_sz, cam_x, cam_y, cam_z)
+        let mask: u8 = section_visible_face_mask_for_pass(sections[i].pass, sec_sx, sec_sy, sec_sz, cam_x, cam_y, cam_z)
         let d2: u64 = section_dist_sq(sec_sx, sec_sy, sec_sz, cam_sx, cam_sy, cam_sz)
         let p_u8: u8 = sections[i].pass.to_u8()
         let f: u8 = 0u8
