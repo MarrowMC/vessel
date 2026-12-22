@@ -224,3 +224,120 @@ test "hudcache_hooks_v2_honors_hud_hidden_config_key" {
         assert on_shutdown()
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn hc_budget_dormant_cycle() -> (bool, bool, u64, u8, bool) needs { marrow.Core, marrow.UiV2 } {
+    let init_ok: bool = on_init()
+    let rel_ok: bool = on_config_reload()
+    let area: u64 = on_resize()
+    let act: u8 = on_hud_2d()
+    let shut_ok: bool = on_shutdown()
+    (init_ok, rel_ok, area, act, shut_ok)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hc_budget_dormant_anchored() -> (bool, bool, u64, u8) needs { marrow.Core, marrow.UiV2 } {
+    let rel_ok: bool = on_config_reload()
+    let init_ok: bool = on_init()
+    let area: u64 = on_resize()
+    let act: u8 = on_hud_2d()
+    (rel_ok, init_ok, area, act)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hc_budget_holder_dormant_init(h: HudCacheV2Holder) -> bool needs { marrow.Core, marrow.UiV2 } {
+    h.on_init()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hc_budget_holder_hud_2d(h: HudCacheV2Holder) -> u8 needs { marrow.Core, marrow.UiV2 } {
+    h.on_hud_2d()
+}
+
+test "hudcache_hooks_v2_disabled_arm_b_and_hud_hidden_case_insensitive" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.time_ns = 10_000_000u64
+        s.frame = 5u64
+        s.config.insert("vessel.enabled", "false")
+        s.config.insert("hudcache.enabled", "true")
+    })
+
+    let holder: HudCacheV2Holder = HudCacheV2Holder.new()
+    defer holder.release()
+
+    provide { marrow.SimHostV2(sim) } {
+        let (init_ok, rel_ok, area, act, shut_ok): (bool, bool, u64, u8, bool) = hc_budget_dormant_cycle()
+        assert init_ok
+        assert !rel_ok
+        assert area == 0u64
+        assert act == HUD_ACTION_BYPASS
+        assert shut_ok
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_generation() == 0u64
+        assert !live_enabled()
+        assert hc_budget_holder_dormant_init(holder)
+    }
+
+    let logs_off: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_off == 0u64
+
+    // Before live state exists, truthy hud.hidden stays zero-alloc and does not allocate a box.
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set(HUD_HIDDEN_CFG_KEY, "  YeS\t ")
+        assert hc_budget_hud_2d() == HUD_ACTION_BYPASS
+        assert marrow.Core.state_handle_get() == 0u64
+        marrow.Save.cfg_set(HUD_HIDDEN_CFG_KEY, "")
+        assert on_init()
+        assert on_hud_2d() == HUD_ACTION_REDRAW
+        assert on_hud_2d() == HUD_ACTION_BLIT
+        assert holder.on_init()
+        assert holder.on_hud_2d() == HUD_ACTION_REDRAW
+
+        let truthy: [str; 5] = ["1", "true", "TRUE", "On", "  YeS\t "]
+        let ti: u64 = 0u64
+        while ti < truthy.len() {
+            marrow.Save.cfg_set(HUD_HIDDEN_CFG_KEY, truthy[ti])
+            assert hc_budget_hud_2d() == HUD_ACTION_BYPASS
+            assert hc_budget_holder_hud_2d(holder) == HUD_ACTION_BYPASS
+            let (sc, gc): (u64, u64) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u64)>(
+                sim,
+                |mut s: marrow.SimState| -> (u64, u64) { (s.surfaces.len(), s.glyphs.len()) },
+            )
+            assert sc == 0u64 && gc == 0u64
+            ti += 1u64
+        }
+
+        let falsy: [str; 5] = ["0", "false", "OFF", "no", ""]
+        let fi: u64 = 0u64
+        while fi < falsy.len() {
+            marrow.Save.cfg_set(HUD_HIDDEN_CFG_KEY, falsy[fi])
+            assert hc_budget_hud_2d() == HUD_ACTION_BLIT
+            assert hc_budget_holder_hud_2d(holder) == HUD_ACTION_BLIT
+            fi += 1u64
+        }
+    }
+
+    let logs_on: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_on == 2u64
+
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        let (rel_off, init_off, area_off, act_off): (bool, bool, u64, u8) = hc_budget_dormant_anchored()
+        assert !rel_off
+        assert init_off
+        assert area_off == 0u64
+        assert act_off == HUD_ACTION_BYPASS
+        assert live_generation() == 3u64
+        assert !live_enabled()
+        assert on_shutdown()
+    }
+
+    let logs_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_after == 2u64
+}

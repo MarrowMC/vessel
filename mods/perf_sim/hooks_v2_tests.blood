@@ -88,3 +88,78 @@ test "perf_sim_hooks_v2_live_camera_anchor_and_budget" {
         assert on_shutdown()
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn ps_budget_dormant_cycle() -> (bool, bool, u64, bool) needs { marrow.Core } {
+    let init_ok: bool = on_init()
+    let rel_ok: bool = on_config_reload()
+    let ticks: u64 = on_server_tick()
+    let shut_ok: bool = on_shutdown()
+    (init_ok, rel_ok, ticks, shut_ok)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ps_budget_dormant_anchored() -> (bool, u64, bool, u64) needs { marrow.Core } {
+    let rel_ok: bool = on_config_reload()
+    let ticks_rel: u64 = on_server_tick()
+    let init_ok: bool = on_init()
+    let ticks_init: u64 = on_server_tick()
+    (rel_ok, ticks_rel, init_ok, ticks_init)
+}
+
+test "perf_sim_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 5u64
+        s.config.insert("vessel.enabled", "false")
+        s.config.insert("perf_sim.enabled", "true")
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        let (init_ok, rel_ok, ticks, shut_ok): (bool, bool, u64, bool) = ps_budget_dormant_cycle()
+        assert init_ok
+        assert !rel_ok
+        assert ticks == 0u64
+        assert shut_ok
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_generation() == 0u64
+        assert live_snapshot().is_none()
+        assert !live_enabled()
+
+        marrow.Save.cfg_set("vessel.enabled", "  Off ")
+        let (i2, r2, t2, s2): (bool, bool, u64, bool) = ps_budget_dormant_cycle()
+        assert i2 && !r2 && t2 == 0u64 && s2
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+
+    let logs_off: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_off == 0u64
+
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert on_init()
+        assert marrow.Core.state_handle_get() != 0u64
+        assert live_enabled()
+        assert on_server_tick() == 1u64
+    }
+
+    let logs_on: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_on == 1u64
+
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        let (rel_off, ticks_rel, init_off, ticks_init): (bool, u64, bool, u64) = ps_budget_dormant_anchored()
+        assert !rel_off
+        assert ticks_rel == 1u64
+        assert init_off
+        assert ticks_init == 0u64
+        assert live_generation() == 3u64
+        assert !live_enabled()
+        assert on_shutdown()
+    }
+
+    let logs_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_after == 1u64
+}

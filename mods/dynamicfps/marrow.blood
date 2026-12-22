@@ -5,7 +5,7 @@ Mod {
     version: "0.1.0"
     side: .Client
     mc: ["1.7.10", "1.21.1", "26.1.2"]
-    caps: [.Render, .Input, .Hud]
+    caps: [.Render, .Input]
     hooks: [.Init, .Shutdown, .ClientTick, .FrameBegin, .Input, .ConfigReload]
     deps: []
     license: "MIT"

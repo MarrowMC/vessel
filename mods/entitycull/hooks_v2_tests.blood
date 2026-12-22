@@ -293,3 +293,94 @@ test "entitycull_hooks_v2_idle_frame_cache_and_invalidation" {
         assert on_shutdown()
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn ec_budget_dormant_hot() -> (u64, u64, bool, u64, u64) needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+    let cl: u64 = on_chunk_load()
+    let fb: u64 = on_frame_begin()
+    let cu: bool = on_chunk_unload()
+    let bp: u64 = on_block_place()
+    let bb: u64 = on_block_break()
+    (cl, fb, cu, bp, bb)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ec_budget_dormant_cycle() -> (bool, bool, bool) needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+    let init_ok: bool = on_init()
+    let rel_ok: bool = on_config_reload()
+    let (cl, fb, cu, bp, bb): (u64, u64, bool, u64, u64) = ec_budget_dormant_hot()
+    let shut_ok: bool = on_shutdown()
+    (init_ok && shut_ok, !rel_ok, cl == 0u64 && fb == 0u64 && !cu && bp == 0u64 && bb == 0u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ec_budget_dormant_anchored() -> (bool, bool, bool) needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+    let rel_ok: bool = on_config_reload()
+    let init_ok: bool = on_init()
+    let (cl, fb, cu, bp, bb): (u64, u64, bool, u64, u64) = ec_budget_dormant_hot()
+    (!rel_ok, init_ok, cl == 0u64 && fb == 0u64 && !cu && bp == 0u64 && bb == 0u64)
+}
+
+test "entitycull_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    let _ = marrow.sim_add_player(sim, 7u32, 0i32, marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 0.0f64 })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert("vessel.enabled", "false")
+        s.config.insert("entitycull.enabled", "true")
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        let (life_ok, rel_off, hot_zero): (bool, bool, bool) = ec_budget_dormant_cycle()
+        assert life_ok
+        assert rel_off
+        assert hot_zero
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_generation() == 0u64
+        assert live_snapshot().is_none()
+        assert !live_enabled()
+
+        marrow.Save.cfg_set("vessel.enabled", "\tFALSE ")
+        let (l2, r2, h2): (bool, bool, bool) = ec_budget_dormant_cycle()
+        assert l2 && r2 && h2
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+
+    let logs_off: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_off == 0u64
+
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert on_init()
+        assert marrow.Core.state_handle_get() != 0u64
+        assert live_enabled()
+        assert on_chunk_load() == 1u64
+        assert on_frame_begin() == 1u64
+        assert on_block_place() == 1u64
+    }
+
+    let logs_on: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_on == 1u64
+
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        let (rel_off, init_off, hot_zero): (bool, bool, bool) = ec_budget_dormant_anchored()
+        assert rel_off
+        assert init_off
+        assert hot_zero
+        assert live_generation() == 3u64
+        assert !live_enabled()
+        let .Some(snap) = live_snapshot() else {
+            assert false
+            return
+        }
+        assert snap.section_count == 0u64
+        assert snap.world_edit_gen == 0u64
+        assert on_shutdown()
+    }
+
+    let logs_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_after == 1u64
+}

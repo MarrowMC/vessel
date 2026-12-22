@@ -245,6 +245,12 @@ pub fn HudCacheV2Holder.snapshot(h: HudCacheV2Holder) -> HudCacheV2Snapshot {
 
 /// Runs the stateful `.Init` hook against `h` using `marrow.Core` and `marrow.UiV2`.
 pub fn HudCacheV2Holder.on_init(h: HudCacheV2Holder) -> bool needs { marrow.Core, marrow.UiV2 } {
+    if !hck_is_master_enabled() {
+        let now_off: u64 = marrow.Core.wall_time_ns()
+        return std.sync.Shared.with_mutex(h.inner) { mut st =>
+            st.apply_init(now_off, 0u32, 0u32)
+        }
+    }
     let now_ns: u64 = marrow.Core.wall_time_ns()
     let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
     let w: u32 = clamp_viewport_dim(vw)
@@ -277,16 +283,20 @@ pub fn HudCacheV2Holder.on_resize(h: HudCacheV2Holder) -> u64 needs { marrow.Cor
 
 /// Runs the stateful `.Hud2d` hook against `h` using `marrow.Core` and `marrow.UiV2`.
 pub fn HudCacheV2Holder.on_hud_2d(h: HudCacheV2Holder) -> u8 needs { marrow.Core, marrow.UiV2 } {
+    if hck_is_hud_hidden() {
+        return std.sync.Shared.with_mutex(h.inner) { mut st =>
+            hck_record_hidden_bypass(mut st)
+        }
+    }
     let now_ns: u64 = marrow.Core.wall_time_ns()
     let tick: u64 = marrow.Core.tick()
     let screen_open: bool = marrow.Core.gui_screen_open()
-    let hide_gui: bool = hck_cfg_bool(HUD_HIDDEN_CFG_KEY, false)
     let cam: marrow.CameraPose = marrow.Core.camera_pose()
     let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
     let w: u32 = clamp_viewport_dim(vw)
     let hh: u32 = clamp_viewport_dim(vh)
     std.sync.Shared.with_mutex(h.inner) { mut st =>
-        st.apply_hud_2d_with_flags(now_ns, w, hh, tick, screen_open, hide_gui, cam.dim)
+        st.apply_hud_2d_with_flags(now_ns, w, hh, tick, screen_open, false, cam.dim)
     }
 }
 
@@ -363,6 +373,25 @@ priv fn hck_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
     }
 }
 
+priv fn hck_is_master_enabled() -> bool needs { marrow.Core } {
+    hck_cfg_bool("vessel.enabled", true)
+}
+
+priv fn hck_is_hud_hidden() -> bool needs { marrow.Core } {
+    hck_cfg_bool(HUD_HIDDEN_CFG_KEY, false)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hck_record_hidden_bypass(mut st: HudCacheV2State) -> u8 {
+    st.last_hud_hidden = true
+    st.last_action = HUD_ACTION_BYPASS
+    st.frames_evaluated = std.u64.saturating_add(st.frames_evaluated, 1u64)
+    st.compositor.state.fbo_needs_recreate = false
+    st.compositor.state.last_action = .BypassDirect
+    st.compositor.state.frames_bypassed = std.u64.saturating_add(st.compositor.state.frames_bypassed, 1u64)
+    HUD_ACTION_BYPASS
+}
+
 priv fn hck_cfg_opt_u64(key: str) -> Option<u64> needs { marrow.Core } {
     let raw: str = marrow.Core.cfg_get_str(key, "")
     let trimmed: str = raw.trim()
@@ -418,6 +447,9 @@ priv fn hck_acquire_live_box(load_cfg: bool) -> HudCacheLiveClaim needs { marrow
         }
         .Busy => return .Busy,
         .Missing => {},
+    }
+    if !hck_is_master_enabled() {
+        return .Missing
     }
     let initial: HudCacheLiveBox = hck_fresh_box(1u64)
     if load_cfg {
@@ -530,6 +562,22 @@ priv fn hck_apply_cfg(mut st: HudCacheV2State) -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument `.Init` entrypoint for fused `.bmod` dispatch.
 pub fn on_init() -> bool needs { marrow.Core, marrow.UiV2 } {
+    if !hck_is_master_enabled() {
+        return match hck_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let now_off: u64 = marrow.Core.wall_time_ns()
+                let box_val: HudCacheLiveBox = move slot
+                box_val.generation = hck_next_gen(box_val.generation)
+                box_val.enabled = false
+                box_val.has_viewport = false
+                let ok: bool = box_val.state.apply_init(now_off, 0u32, 0u32)
+                hck_release_live_box(handle, persisted, move box_val)
+                ok
+            }
+            .Busy => false,
+            .Missing => true,
+        }
+    }
     let now_ns: u64 = marrow.Core.wall_time_ns()
     let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
     let w: u32 = clamp_viewport_dim(vw)
@@ -554,9 +602,9 @@ pub fn on_init() -> bool needs { marrow.Core, marrow.UiV2 } {
 
 /// Standalone 0-argument `.Shutdown` entrypoint for fused `.bmod` dispatch.
 pub fn on_shutdown() -> bool needs { marrow.Core } {
-    let now_ns: u64 = marrow.Core.wall_time_ns()
     match hck_try_claim_existing() {
         .Ready { handle, persisted, fresh: _, slot } => {
+            let now_ns: u64 = marrow.Core.wall_time_ns()
             let box_val: HudCacheLiveBox = move slot
             let ok: bool = box_val.state.apply_shutdown(now_ns)
             hck_drop_claimed_box(handle, persisted, move box_val)
@@ -569,6 +617,21 @@ pub fn on_shutdown() -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument config-reload entrypoint updating resident `HudCacheV2State` toggles.
 pub fn on_config_reload() -> bool needs { marrow.Core } {
+    if !hck_is_master_enabled() {
+        return match hck_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let box_val: HudCacheLiveBox = move slot
+                box_val.generation = hck_next_gen(box_val.generation)
+                box_val.enabled = false
+                box_val.has_viewport = false
+                box_val.state.compositor.invalidate()
+                hck_release_live_box(handle, persisted, move box_val)
+                false
+            }
+            .Busy => false,
+            .Missing => false,
+        }
+    }
     match hck_acquire_live_box(false) {
         .Ready { handle, persisted, fresh, slot } => {
             let box_val: HudCacheLiveBox = move slot
@@ -588,29 +651,52 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument `.Resize` entrypoint for fused `.bmod` dispatch.
 pub fn on_resize() -> u64 needs { marrow.Core, marrow.UiV2 } {
-    let now_ns: u64 = marrow.Core.wall_time_ns()
-    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
-    let w: u32 = clamp_viewport_dim(vw)
-    let hh: u32 = clamp_viewport_dim(vh)
     match hck_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: HudCacheLiveBox = move slot
-            let area: u64 = box_val.state.apply_resize(now_ns, w, hh)
-            box_val.has_viewport = true
+            let area: u64 = if box_val.enabled {
+                let now_ns: u64 = marrow.Core.wall_time_ns()
+                let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+                let w: u32 = clamp_viewport_dim(vw)
+                let hh: u32 = clamp_viewport_dim(vh)
+                box_val.has_viewport = true
+                box_val.state.apply_resize(now_ns, w, hh)
+            } else {
+                box_val.has_viewport = false
+                0u64
+            }
             hck_release_live_box(handle, persisted, move box_val)
             area
         }
-        .Busy => w.to_u64() * hh.to_u64(),
-        .Missing => w.to_u64() * hh.to_u64(),
+        .Busy => 0u64,
+        .Missing => 0u64,
     }
 }
 
 /// Standalone 0-argument `.Hud2d` entrypoint for fused `.bmod` dispatch.
 pub fn on_hud_2d() -> u8 needs { marrow.Core, marrow.UiV2 } {
-    match hck_acquire_live_box(true) {
+    let claim: HudCacheLiveClaim = match hck_try_claim_existing() {
+        .Ready { handle, persisted, fresh, slot } => {
+            .Ready { handle, persisted, fresh, slot: move slot }
+        }
+        .Busy => return HUD_ACTION_BYPASS,
+        .Missing => {
+            if !hck_is_master_enabled() || hck_is_hud_hidden() {
+                return HUD_ACTION_BYPASS
+            }
+            hck_acquire_live_box(true)
+        }
+    }
+    match move claim {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: HudCacheLiveBox = move slot
-            let code: u8 = if box_val.enabled {
+            let code: u8 = if !box_val.enabled {
+                box_val.state.last_action = HUD_ACTION_BYPASS
+                box_val.state.frames_evaluated = std.u64.saturating_add(box_val.state.frames_evaluated, 1u64)
+                HUD_ACTION_BYPASS
+            } else if hck_is_hud_hidden() {
+                hck_record_hidden_bypass(mut box_val.state)
+            } else {
                 let (w, hh): (u32, u32) = if box_val.has_viewport {
                     (box_val.state.last_w, box_val.state.last_h)
                 } else {
@@ -621,13 +707,8 @@ pub fn on_hud_2d() -> u8 needs { marrow.Core, marrow.UiV2 } {
                 let now_ns: u64 = marrow.Core.wall_time_ns()
                 let tick: u64 = marrow.Core.tick()
                 let screen_open: bool = marrow.Core.gui_screen_open()
-                let hide_gui: bool = hck_cfg_bool(HUD_HIDDEN_CFG_KEY, false)
                 let cam: marrow.CameraPose = marrow.Core.camera_pose()
-                box_val.state.apply_hud_2d_with_flags(now_ns, w, hh, tick, screen_open, hide_gui, cam.dim)
-            } else {
-                box_val.state.last_action = HUD_ACTION_BYPASS
-                box_val.state.frames_evaluated = std.u64.saturating_add(box_val.state.frames_evaluated, 1u64)
-                HUD_ACTION_BYPASS
+                box_val.state.apply_hud_2d_with_flags(now_ns, w, hh, tick, screen_open, false, cam.dim)
             }
             hck_release_live_box(handle, persisted, move box_val)
             code

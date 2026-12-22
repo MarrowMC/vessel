@@ -211,3 +211,94 @@ test "dynamicfps_hooks_v2_disabled_fast_path_and_typed_char_activity" {
         assert on_shutdown()
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn df_budget_dormant_cycle() -> (bool, u32, u32, bool, bool, bool) needs { marrow.Core, marrow.Input } {
+    let init_ok: bool = on_init()
+    let rel_fps: u32 = on_config_reload()
+    let tick_fps: u32 = on_client_tick()
+    let frame_ok: bool = on_frame_begin()
+    let input_act: bool = on_input()
+    let shut_ok: bool = on_shutdown()
+    (init_ok, rel_fps, tick_fps, frame_ok, input_act, shut_ok)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn df_budget_dormant_anchored() -> (u32, bool, u32, bool, bool) needs { marrow.Core, marrow.Input } {
+    let rel_fps: u32 = on_config_reload()
+    let init_ok: bool = on_init()
+    let tick_fps: u32 = on_client_tick()
+    let frame_ok: bool = on_frame_begin()
+    let input_act: bool = on_input()
+    (rel_fps, init_ok, tick_fps, frame_ok, input_act)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn df_budget_holder_dormant_init(h: DynamicFpsV2Holder) -> bool needs { marrow.Core } {
+    h.on_init()
+}
+
+test "dynamicfps_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.time_ns = 1_000_000u64
+        s.mouse_buttons = 1u32
+        s.config.insert("vessel.enabled", "false")
+        s.config.insert("dynamicfps.enabled", "true")
+    })
+
+    let holder: DynamicFpsV2Holder = DynamicFpsV2Holder.new()
+    defer holder.release()
+
+    provide { marrow.SimHostV2(sim) } {
+        let (init_ok, rel_fps, tick_fps, frame_ok, input_act, shut_ok): (bool, u32, u32, bool, bool, bool) = df_budget_dormant_cycle()
+        assert init_ok
+        assert rel_fps == NO_FRAME_RATE_LIMIT
+        assert tick_fps == NO_FRAME_RATE_LIMIT
+        assert frame_ok
+        assert !input_act
+        assert shut_ok
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_generation() == 0u64
+        assert live_snapshot().is_none()
+        assert !live_enabled()
+
+        marrow.Save.cfg_set("vessel.enabled", " 0 ")
+        let (i2, r2, t2, f2, in2, s2): (bool, u32, u32, bool, bool, bool) = df_budget_dormant_cycle()
+        assert i2 && r2 == NO_FRAME_RATE_LIMIT && t2 == NO_FRAME_RATE_LIMIT && f2 && !in2 && s2
+        assert marrow.Core.state_handle_get() == 0u64
+        assert df_budget_holder_dormant_init(holder)
+    }
+
+    let logs_off: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_off == 0u64
+
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert on_init()
+        assert marrow.Core.state_handle_get() != 0u64
+        assert live_enabled()
+        assert on_frame_begin()
+    }
+
+    let logs_on: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_on == 1u64
+
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        let (rel_off, init_off, tick_off, frame_off, in_off): (u32, bool, u32, bool, bool) = df_budget_dormant_anchored()
+        assert rel_off == NO_FRAME_RATE_LIMIT
+        assert init_off
+        assert tick_off == NO_FRAME_RATE_LIMIT
+        assert frame_off
+        assert !in_off
+        assert live_generation() == 3u64
+        assert !live_enabled()
+        assert on_shutdown()
+    }
+
+    let logs_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_after == 1u64
+}

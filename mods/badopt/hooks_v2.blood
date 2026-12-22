@@ -320,6 +320,13 @@ pub fn BadOptV2Holder.on_frame_begin(h: BadOptV2Holder) -> bool needs { marrow.C
 
 /// Runs the stateful `.ConfigReload` hook against `h` using `marrow.Core`.
 pub fn BadOptV2Holder.on_config_reload(h: BadOptV2Holder) -> bool needs { marrow.Core } {
+    if !bdk_is_master_enabled() {
+        return std.sync.Shared.with_mutex(h.inner) { mut st =>
+            bdk_disable_in_place(mut st)
+            st.reloads = std.u64.saturating_add(st.reloads, 1u64)
+            false
+        }
+    }
     let _mc: u32 = marrow.Core.mc_code()
     let empty_mods: Vec<str> = Vec.new<str>()
     let ok: bool = std.sync.Shared.with_mutex(h.inner) { mut st =>
@@ -401,6 +408,23 @@ priv fn bdk_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
     }
 }
 
+priv fn bdk_is_master_enabled() -> bool needs { marrow.Core } {
+    bdk_cfg_bool("vessel.enabled", true)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bdk_disable_in_place(mut st: BadOptV2State) {
+    let cfg: BadOptConfig = st.config
+    cfg.enable_sky_angle_caching_in_worldrenderer = false
+    cfg.enable_lightmap_caching = false
+    cfg.enable_sky_color_caching = false
+    cfg.enable_fog_caching = false
+    cfg.enable_fps_string_caching = false
+    st.config = normalize_config(cfg)
+    invalidate_all(mut st.state)
+    st.has_sample = false
+}
+
 priv fn bdk_fresh_box(gen: u64) -> BadOptLiveBox {
     BadOptLiveBox {
         tag: BADOPT_LIVE_BOX_TAG,
@@ -441,6 +465,9 @@ priv fn bdk_acquire_live_box(load_cfg: bool) -> BadOptLiveClaim needs { marrow.C
         }
         .Busy => return .Busy,
         .Missing => {},
+    }
+    if !bdk_is_master_enabled() {
+        return .Missing
     }
     let initial: BadOptLiveBox = bdk_fresh_box(1u64)
     if load_cfg {
@@ -560,6 +587,21 @@ priv fn bdk_apply_cfg(mut st: BadOptV2State) -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument init entrypoint anchoring resident `BadOptV2State` in `std.hot`.
 pub fn on_init() -> bool needs { marrow.Core } {
+    if !bdk_is_master_enabled() {
+        return match bdk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let box_val: BadOptLiveBox = move slot
+                box_val.generation = bdk_next_gen(box_val.generation)
+                box_val.enabled = false
+                bdk_disable_in_place(mut box_val.state)
+                box_val.state.reloads = 0u64
+                bdk_release_live_box(handle, persisted, move box_val)
+                true
+            }
+            .Busy => false,
+            .Missing => true,
+        }
+    }
     match bdk_acquire_live_box(false) {
         .Ready { handle, persisted, fresh, slot } => {
             let box_val: BadOptLiveBox = move slot
@@ -640,6 +682,21 @@ pub fn on_frame_begin() -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument `.ConfigReload` entrypoint for fused `.bmod` dispatch.
 pub fn on_config_reload() -> bool needs { marrow.Core } {
+    if !bdk_is_master_enabled() {
+        return match bdk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let box_val: BadOptLiveBox = move slot
+                box_val.generation = bdk_next_gen(box_val.generation)
+                box_val.enabled = false
+                bdk_disable_in_place(mut box_val.state)
+                box_val.state.reloads = std.u64.saturating_add(box_val.state.reloads, 1u64)
+                bdk_release_live_box(handle, persisted, move box_val)
+                false
+            }
+            .Busy => false,
+            .Missing => false,
+        }
+    }
     let _mc: u32 = marrow.Core.mc_code()
     let raw_bcfg: str = marrow.Core.cfg_get_str("badopt.bcfg", "")
     match bdk_acquire_live_box(false) {

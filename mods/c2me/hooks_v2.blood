@@ -273,6 +273,18 @@ pub fn C2meV2Holder.snapshot(h: C2meV2Holder) -> C2meV2Snapshot {
 
 /// Runs the stateful `.Init` hook against `h` using `marrow.Core` and `marrow.DataV2`.
 pub fn C2meV2Holder.on_init(h: C2meV2Holder) -> bool needs { marrow.Core, marrow.DataV2 } {
+    if !cmk_is_master_enabled() {
+        let mc_off: u32 = marrow.Core.mc_code()
+        let tick_off: u64 = marrow.Core.tick()
+        return std.sync.Shared.with_mutex(h.inner) { mut st =>
+            let _ = st.scheduler.cancel_all()
+            st.mc_code = mc_off
+            st.last_tick = tick_off
+            st.shutdown_canceled = 0u32
+            st.initialized = true
+            true
+        }
+    }
     let mc: u32 = marrow.Core.mc_code()
     let seed: u64 = marrow.Core.rng_seed()
     let tick: u64 = marrow.Core.tick()
@@ -402,6 +414,10 @@ priv fn cmk_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
     }
 }
 
+priv fn cmk_is_master_enabled() -> bool needs { marrow.Core } {
+    cmk_cfg_bool("vessel.enabled", true)
+}
+
 priv fn cmk_cfg_opt_u64(key: str) -> Option<u64> needs { marrow.Core } {
     let raw: str = marrow.Core.cfg_get_str(key, "")
     let trimmed: str = raw.trim()
@@ -456,6 +472,9 @@ priv fn cmk_acquire_live_box(load_cfg: bool) -> C2meLiveClaim needs { marrow.Cor
         }
         .Busy => return .Busy,
         .Missing => {},
+    }
+    if !cmk_is_master_enabled() {
+        return .Missing
     }
     let initial: C2meLiveBox = cmk_fresh_box(1u64)
     if load_cfg {
@@ -570,6 +589,24 @@ priv fn cmk_apply_cfg(mut st: C2meV2State) -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument `.Init` entrypoint for fused `.bmod` dispatch.
 pub fn on_init() -> bool needs { marrow.Core, marrow.DataV2 } {
+    if !cmk_is_master_enabled() {
+        return match cmk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let box_val: C2meLiveBox = move slot
+                box_val.generation = cmk_next_gen(box_val.generation)
+                box_val.enabled = false
+                let _ = box_val.state.scheduler.cancel_all()
+                box_val.state.mc_code = marrow.Core.mc_code()
+                box_val.state.last_tick = marrow.Core.tick()
+                box_val.state.shutdown_canceled = 0u32
+                box_val.state.initialized = true
+                cmk_release_live_box(handle, persisted, move box_val)
+                true
+            }
+            .Busy => false,
+            .Missing => true,
+        }
+    }
     let mc: u32 = marrow.Core.mc_code()
     let seed: u64 = marrow.Core.rng_seed()
     let tick: u64 = marrow.Core.tick()
@@ -594,9 +631,9 @@ pub fn on_init() -> bool needs { marrow.Core, marrow.DataV2 } {
 
 /// Standalone 0-argument `.Shutdown` entrypoint for fused `.bmod` dispatch.
 pub fn on_shutdown() -> u32 needs { marrow.Core } {
-    let tick: u64 = marrow.Core.tick()
     match cmk_try_claim_existing() {
         .Ready { handle, persisted, fresh: _, slot } => {
+            let tick: u64 = marrow.Core.tick()
             let box_val: C2meLiveBox = move slot
             let canceled: u32 = box_val.state.apply_shutdown(tick)
             cmk_drop_claimed_box(handle, persisted, move box_val)
@@ -609,6 +646,21 @@ pub fn on_shutdown() -> u32 needs { marrow.Core } {
 
 /// Standalone 0-argument config-reload entrypoint updating resident `C2meV2State` toggles.
 pub fn on_config_reload() -> bool needs { marrow.Core } {
+    if !cmk_is_master_enabled() {
+        return match cmk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let box_val: C2meLiveBox = move slot
+                box_val.generation = cmk_next_gen(box_val.generation)
+                box_val.enabled = false
+                box_val.state.mc_code = marrow.Core.mc_code()
+                box_val.state.last_tick = marrow.Core.tick()
+                cmk_release_live_box(handle, persisted, move box_val)
+                false
+            }
+            .Busy => false,
+            .Missing => false,
+        }
+    }
     let mc: u32 = marrow.Core.mc_code()
     let tick: u64 = marrow.Core.tick()
     match cmk_acquire_live_box(false) {

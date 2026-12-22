@@ -192,6 +192,11 @@ pub fn PerfBatchV2Holder.on_frame_begin(h: PerfBatchV2Holder) -> u32 needs { mar
 
 /// Runs the stateful `.Hud2d` hook against `h` using `marrow.Core` and `marrow.UiV2`.
 pub fn PerfBatchV2Holder.on_hud_2d(h: PerfBatchV2Holder) -> u64 needs { marrow.Core, marrow.UiV2 } {
+    if pbk_is_hud_hidden() {
+        return std.sync.Shared.with_mutex(h.inner) { mut st =>
+            st.hud_boundaries
+        }
+    }
     let tick: u64 = marrow.Core.tick()
     let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
     let w: u32 = clamp_vp_u32(vw)
@@ -276,11 +281,21 @@ priv fn pbk_cfg_opt_bool(key: str) -> Option<bool> needs { marrow.Core } {
     .None
 }
 
+priv const PBK_HUD_HIDDEN_CFG_KEY: str = "hud.hidden"
+
 priv fn pbk_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
     match pbk_cfg_opt_bool(key) {
         .Some(v) => v,
         .None => fallback,
     }
+}
+
+priv fn pbk_is_master_enabled() -> bool needs { marrow.Core } {
+    pbk_cfg_bool("vessel.enabled", true)
+}
+
+priv fn pbk_is_hud_hidden() -> bool needs { marrow.Core } {
+    pbk_cfg_bool(PBK_HUD_HIDDEN_CFG_KEY, false)
 }
 
 priv fn pbk_fresh_box(gen: u64) -> PerfBatchLiveBox {
@@ -325,6 +340,9 @@ priv fn pbk_acquire_live_box(load_cfg: bool) -> PerfBatchLiveClaim needs { marro
         }
         .Busy => return .Busy,
         .Missing => {},
+    }
+    if !pbk_is_master_enabled() {
+        return .Missing
     }
     let initial: PerfBatchLiveBox = pbk_fresh_box(1u64)
     if load_cfg {
@@ -419,6 +437,25 @@ priv fn pbk_apply_cfg(mut st: PerfBatchV2State) -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument init entrypoint anchoring resident `PerfBatchV2State` in `std.hot`.
 pub fn on_init() -> bool needs { marrow.Core } {
+    if !pbk_is_master_enabled() {
+        return match pbk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let box_val: PerfBatchLiveBox = move slot
+                box_val.generation = pbk_next_gen(box_val.generation)
+                box_val.enabled = false
+                box_val.has_viewport = false
+                box_val.in_frame = false
+                box_val.state.ctx.enabled = false
+                let _ = box_val.state.multi.flush()
+                let _ = box_val.state.multi.clear_emitted()
+                box_val.state.ctx.on_vanilla_boundary()
+                pbk_release_live_box(handle, persisted, move box_val)
+                true
+            }
+            .Busy => false,
+            .Missing => true,
+        }
+    }
     match pbk_acquire_live_box(false) {
         .Ready { handle, persisted, fresh, slot } => {
             let box_val: PerfBatchLiveBox = move slot
@@ -455,6 +492,23 @@ pub fn on_shutdown() -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument config-reload entrypoint updating resident `PerfBatchV2State` toggles.
 pub fn on_config_reload() -> bool needs { marrow.Core } {
+    if !pbk_is_master_enabled() {
+        return match pbk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let box_val: PerfBatchLiveBox = move slot
+                box_val.generation = pbk_next_gen(box_val.generation)
+                box_val.enabled = false
+                box_val.has_viewport = false
+                box_val.in_frame = false
+                box_val.state.ctx.enabled = false
+                box_val.state.ctx.on_vanilla_boundary()
+                pbk_release_live_box(handle, persisted, move box_val)
+                false
+            }
+            .Busy => false,
+            .Missing => false,
+        }
+    }
     match pbk_acquire_live_box(false) {
         .Ready { handle, persisted, fresh, slot } => {
             let box_val: PerfBatchLiveBox = move slot
@@ -474,20 +528,26 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument `.Resize` entrypoint caching logical viewport dimensions for `.Hud2d`.
 pub fn on_resize() -> u64 needs { marrow.Core, marrow.UiV2 } {
-    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
-    let w: u32 = clamp_vp_u32(vw)
-    let hh: u32 = clamp_vp_u32(vh)
     match pbk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfBatchLiveBox = move slot
-            box_val.state.last_viewport_w = w
-            box_val.state.last_viewport_h = hh
-            box_val.has_viewport = true
+            let area: u64 = if box_val.enabled {
+                let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+                let w: u32 = clamp_vp_u32(vw)
+                let hh: u32 = clamp_vp_u32(vh)
+                box_val.state.last_viewport_w = w
+                box_val.state.last_viewport_h = hh
+                box_val.has_viewport = true
+                w.to_u64() * hh.to_u64()
+            } else {
+                box_val.has_viewport = false
+                0u64
+            }
             pbk_release_live_box(handle, persisted, move box_val)
-            w.to_u64() * hh.to_u64()
+            area
         }
-        .Busy => w.to_u64() * hh.to_u64(),
-        .Missing => w.to_u64() * hh.to_u64(),
+        .Busy => 0u64,
+        .Missing => 0u64,
     }
 }
 
@@ -515,10 +575,22 @@ pub fn on_frame_begin() -> u32 needs { marrow.Core } {
 
 /// Standalone 0-argument `.Hud2d` entrypoint for fused `.bmod` dispatch.
 pub fn on_hud_2d() -> u64 needs { marrow.Core, marrow.UiV2 } {
-    match pbk_acquire_live_box(true) {
+    let claim: PerfBatchLiveClaim = match pbk_try_claim_existing() {
+        .Ready { handle, persisted, fresh, slot } => {
+            .Ready { handle, persisted, fresh, slot: move slot }
+        }
+        .Busy => return 0u64,
+        .Missing => {
+            if !pbk_is_master_enabled() || pbk_is_hud_hidden() {
+                return 0u64
+            }
+            pbk_acquire_live_box(true)
+        }
+    }
+    match move claim {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfBatchLiveBox = move slot
-            let out: u64 = if box_val.enabled {
+            let out: u64 = if box_val.enabled && !pbk_is_hud_hidden() {
                 let tick: u64 = if box_val.in_frame {
                     box_val.state.last_tick
                 } else {

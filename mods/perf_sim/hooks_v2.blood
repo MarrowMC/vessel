@@ -247,6 +247,10 @@ priv fn psk_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
     }
 }
 
+priv fn psk_is_master_enabled() -> bool needs { marrow.Core } {
+    psk_cfg_bool("vessel.enabled", true)
+}
+
 priv fn psk_fresh_box(gen: u64) -> PerfSimLiveBox {
     PerfSimLiveBox {
         tag: PERF_SIM_LIVE_BOX_TAG,
@@ -287,6 +291,9 @@ priv fn psk_acquire_live_box(load_cfg: bool) -> PerfSimLiveClaim needs { marrow.
         }
         .Busy => return .Busy,
         .Missing => {},
+    }
+    if !psk_is_master_enabled() {
+        return .Missing
     }
     let initial: PerfSimLiveBox = psk_fresh_box(1u64)
     if load_cfg {
@@ -378,6 +385,23 @@ priv fn psk_apply_cfg(mut st: PerfSimV2State) -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument init entrypoint anchoring resident `PerfSimV2State` in `std.hot`.
 pub fn on_init() -> bool needs { marrow.Core } {
+    if !psk_is_master_enabled() {
+        return match psk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let box_val: PerfSimLiveBox = move slot
+                box_val.generation = psk_next_gen(box_val.generation)
+                box_val.enabled = false
+                box_val.state.throttler.config.enabled = false
+                box_val.state.sim.clear()
+                box_val.state.last_drained = 0u64
+                box_val.state.last_origin_allowed = false
+                psk_release_live_box(handle, persisted, move box_val)
+                true
+            }
+            .Busy => false,
+            .Missing => true,
+        }
+    }
     match psk_acquire_live_box(false) {
         .Ready { handle, persisted, fresh, slot } => {
             let box_val: PerfSimLiveBox = move slot
@@ -411,6 +435,20 @@ pub fn on_shutdown() -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument config-reload entrypoint updating resident `PerfSimV2State` toggles.
 pub fn on_config_reload() -> bool needs { marrow.Core } {
+    if !psk_is_master_enabled() {
+        return match psk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let box_val: PerfSimLiveBox = move slot
+                box_val.generation = psk_next_gen(box_val.generation)
+                box_val.enabled = false
+                box_val.state.throttler.config.enabled = false
+                psk_release_live_box(handle, persisted, move box_val)
+                false
+            }
+            .Busy => false,
+            .Missing => false,
+        }
+    }
     match psk_acquire_live_box(false) {
         .Ready { handle, persisted, fresh, slot } => {
             let box_val: PerfSimLiveBox = move slot
