@@ -5,13 +5,50 @@ namespace vessel
 // `mods/vessel/marrow.blood` is an umbrella `Pack` declaring `caps: []` and
 // `hooks: []` across its 10 sibling modules. This file provides `VesselState`,
 // `VesselV2Holder`, and 0-arg `on_init()` / `on_shutdown()` / `on_config_reload()`
-// entrypoints scoped strictly to `marrow.Core`.
+// entrypoints (plus read-only `snapshot()`, `control_snapshot()`, and
+// `telemetry_snapshot()` queries) scoped strictly to `marrow.Core`.
 //
-// Blood 0.0.12 has no module-scoped mutable globals (`static`, top-level `let`,
-// and `OnceLock` do not exist). `VesselV2Holder` persists `VesselState` across
-// calls for host drivers and `marrow.SimHostV2` tests.
+// The 0-arg entrypoints keep `VesselV2Holder` resident inside a type- and
+// generation-tagged `std.hot` shared box anchored per mod slot via
+// `marrow.Core.state_handle_get()` / `marrow.Core.state_handle_set(h)` (zero
+// `.WorldWrite` or `.Save` capability required). On init and config reload,
+// `vessel.profile`, `vessel.enabled`, canonical subsystem toggles (and their
+// `config_io` compatibility aliases), and numeric tuning knobs are read via
+// `marrow.Core.cfg_get_str(...)` and validated with `apply_marrow_set_config`.
 
 priv const V2_MAX_MOD_SLOTS_SCAN: u32 = 64u32
+priv const V2_CFG_PROFILE_KEY: str = "vessel.profile"
+
+// Applied before `V2_CFG_CONTROL_KEYS` so canonical keys always take precedence.
+priv const V2_CFG_ALIAS_KEYS: [str; 6] = [
+    "vessel.aot_state_table",
+    "vessel.bfs_entity_cull",
+    "vessel.multi_bucket_batch",
+    "vessel.hud_fbo_cache",
+    "vessel.dynamic_fps_idle",
+    "vessel.worker_pool_chunks",
+]
+
+// Canonical `vessel.bcfg` control-plane overrides accepted by `apply_marrow_set_config`.
+priv const V2_CFG_CONTROL_KEYS: [str; 17] = [
+    "vessel.enabled",
+    "vessel.aot_state_matrix",
+    "vessel.aot_quad_dedup",
+    "vessel.aot_shape_dedup",
+    "vessel.aot_lazy_dfu",
+    "vessel.aot_renderer_cache",
+    "vessel.terrain_region_arena",
+    "vessel.entity_cull_bfs",
+    "vessel.perf_batch",
+    "vessel.hud_cache",
+    "vessel.dynamic_fps",
+    "vessel.badopt",
+    "vessel.c2me_workers",
+    "vessel.worker_threads",
+    "vessel.hud_hz",
+    "vessel.idle_fps",
+    "vessel.unfocused_fps",
+]
 
 priv fn count_enabled_mods() -> u32 needs { marrow.Core } {
     let count: u32 = 0u32
@@ -24,6 +61,34 @@ priv fn count_enabled_mods() -> u32 needs { marrow.Core } {
         slot += 1u32
     }
     count
+}
+
+priv fn v2_apply_core_cfg_key(mut cfg: VesselControlConfig, key: str) needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str(key, "")
+    let trimmed: str = raw.trim()
+    if trimmed.len() == 0u64 {
+        return
+    }
+    let rc: i32 = apply_marrow_set_config(mut cfg, key, trimmed)
+    if rc != CONFIG_RC_OK {
+        marrow.Core.log(marrow.LogLevel.Warn, "vessel: ignoring invalid config key ${key}")
+    }
+}
+
+priv fn load_control_config_from_core() -> VesselControlConfig needs { marrow.Core } {
+    let cfg: VesselControlConfig = VesselControlConfig.default().normalized()
+    v2_apply_core_cfg_key(mut cfg, V2_CFG_PROFILE_KEY)
+    let ai: u64 = 0u64
+    while ai < V2_CFG_ALIAS_KEYS.len() {
+        v2_apply_core_cfg_key(mut cfg, V2_CFG_ALIAS_KEYS[ai])
+        ai += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < V2_CFG_CONTROL_KEYS.len() {
+        v2_apply_core_cfg_key(mut cfg, V2_CFG_CONTROL_KEYS[ci])
+        ci += 1u64
+    }
+    cfg.normalized()
 }
 
 /// Owned runtime state for the Vessel umbrella performance suite.
@@ -82,6 +147,45 @@ pub struct VesselV2Snapshot {
     pub reload_count: u64
 }
 
+priv fn VesselState.apply_control_init(
+    mut st: VesselState,
+    mc_code: u32,
+    tick: u64,
+    loaded_mod_count: u32,
+    control: VesselControlConfig,
+) -> bool {
+    let norm: VesselControlConfig = control.normalized()
+    st.control = norm
+    st.config = norm.to_vessel_config().normalized()
+    st.report = VesselReport.empty()
+    st.telemetry = VesselTelemetry.empty()
+    st.telemetry.apply_control_config(norm)
+    st.initialized = true
+    st.mc_code = mc_code
+    st.last_tick = tick
+    st.loaded_mod_count = loaded_mod_count
+    st.reload_count = 0u64
+    st.initialized
+}
+
+priv fn VesselState.apply_control_reload(
+    mut st: VesselState,
+    mc_code: u32,
+    tick: u64,
+    loaded_mod_count: u32,
+    control: VesselControlConfig,
+) -> u32 {
+    let norm: VesselControlConfig = control.normalized()
+    st.mc_code = mc_code
+    st.last_tick = tick
+    st.loaded_mod_count = loaded_mod_count
+    st.control = norm
+    st.config = norm.to_vessel_config().normalized()
+    st.telemetry.apply_control_config(norm)
+    st.reload_count = std.u64.saturating_add(st.reload_count, 1u64)
+    st.control.enabled_count()
+}
+
 /// Initializes `VesselState` with normalized default configs and active module bitmask.
 pub fn VesselState.apply_init(
     mut st: VesselState,
@@ -93,7 +197,7 @@ pub fn VesselState.apply_init(
     st.control = VesselControlConfig.from_vessel_config(st.config).normalized()
     st.report = VesselReport.empty()
     st.telemetry = VesselTelemetry.empty()
-    st.telemetry.active_modules_mask = st.control.active_modules_mask().to_u16()
+    st.telemetry.apply_control_config(st.control)
     st.initialized = true
     st.mc_code = mc_code
     st.last_tick = tick
@@ -123,7 +227,7 @@ pub fn VesselState.apply_config_reload(
     st.loaded_mod_count = loaded_mod_count
     st.config = VesselConfig.default().normalized()
     st.control = VesselControlConfig.from_vessel_config(st.config).normalized()
-    st.telemetry.active_modules_mask = st.control.active_modules_mask().to_u16()
+    st.telemetry.apply_control_config(st.control)
     st.reload_count = std.u64.saturating_add(st.reload_count, 1u64)
     st.control.enabled_count()
 }
@@ -172,13 +276,26 @@ pub fn VesselV2Holder.snapshot(h: VesselV2Holder) -> VesselV2Snapshot {
     }
 }
 
+priv fn VesselV2Holder.control_snapshot(h: VesselV2Holder) -> VesselControlConfig {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.control
+    }
+}
+
+priv fn VesselV2Holder.telemetry_snapshot(h: VesselV2Holder) -> VesselTelemetry {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.telemetry.snapshot()
+    }
+}
+
 /// Runs the stateful init hook against `h` using `marrow.Core`.
 pub fn VesselV2Holder.on_init(h: VesselV2Holder) -> bool needs { marrow.Core } {
     let mc: u32 = marrow.Core.mc_code()
     let tick: u64 = marrow.Core.tick()
     let loaded: u32 = count_enabled_mods()
+    let control: VesselControlConfig = load_control_config_from_core()
     let ok: bool = std.sync.Shared.with_mutex(h.inner) { mut st =>
-        st.apply_init(mc, tick, loaded)
+        st.apply_control_init(mc, tick, loaded, control)
     }
     marrow.Core.log(marrow.LogLevel.Info, "vessel: initialized umbrella suite")
     ok
@@ -197,28 +314,185 @@ pub fn VesselV2Holder.on_config_reload(h: VesselV2Holder) -> u32 needs { marrow.
     let mc: u32 = marrow.Core.mc_code()
     let tick: u64 = marrow.Core.tick()
     let loaded: u32 = count_enabled_mods()
+    let control: VesselControlConfig = load_control_config_from_core()
     std.sync.Shared.with_mutex(h.inner) { mut st =>
-        st.apply_config_reload(mc, tick, loaded)
+        st.apply_control_reload(mc, tick, loaded, control)
     }
 }
 
-/// Standalone 0-argument init entrypoint backed by `marrow.Core`.
+priv linear enum VesselHotSlot {
+    Ready { handle: u64, persisted: bool, holder: VesselV2Holder },
+    Busy,
+}
+
+priv fn v2_release_hot_slot(handle: u64, persisted: bool, move holder: VesselV2Holder) {
+    if persisted && handle != 0u64 {
+        match std.hot.try_box_put<VesselV2Holder>(handle, move holder) {
+            .None => {},
+            .Some(returned) => returned.release(),
+        }
+    } else {
+        holder.release()
+    }
+}
+
+priv fn v2_acquire_hot_slot() -> VesselHotSlot needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h != 0u64 {
+        match std.hot.try_box_claim<VesselV2Holder>(h) {
+            .Claimed { value } => return .Ready { handle: h, persisted: true, holder: move value },
+            .Busy => return .Busy,
+            .Invalid => marrow.Core.state_handle_set(0u64),
+        }
+    }
+    let new_h: u64 = match std.hot.try_box_new_shared<VesselV2Holder>(VesselV2Holder.new()) {
+        .Ok(val) => val,
+        .Err(err_holder) => return .Ready { handle: 0u64, persisted: false, holder: move err_holder },
+    }
+    marrow.Core.state_handle_set(new_h)
+    if marrow.Core.state_handle_get() != new_h {
+        let fallback: VesselV2Holder = match std.hot.try_box_into_inner<VesselV2Holder>(new_h) {
+            .Some(inner) => move inner,
+            .None => VesselV2Holder.new(),
+        }
+        return .Ready { handle: 0u64, persisted: false, holder: move fallback }
+    }
+    match std.hot.try_box_claim<VesselV2Holder>(new_h) {
+        .Claimed { value } => .Ready { handle: new_h, persisted: true, holder: move value },
+        .Busy => .Busy,
+        .Invalid => .Ready { handle: 0u64, persisted: false, holder: VesselV2Holder.new() },
+    }
+}
+
+/// Captures a read-only `VesselV2Snapshot` from the resident `std.hot` holder.
+///
+/// Returns `.None` without mutating `marrow.Core.state_handle_get()` when no
+/// `VesselV2Holder` box is anchored, the handle is stale or foreign, or the box
+/// is currently claimed by another call.
+pub fn snapshot() -> Option<VesselV2Snapshot> needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
+        return .None
+    }
+    match std.hot.try_box_claim<VesselV2Holder>(h) {
+        .Claimed { value } => {
+            let snap: VesselV2Snapshot = value.snapshot()
+            v2_release_hot_slot(h, true, move value)
+            .Some(snap)
+        }
+        .Busy => .None,
+        .Invalid => .None,
+    }
+}
+
+/// Captures a read-only `VesselControlConfig` from the resident `std.hot` holder.
+///
+/// Returns `.None` when no `VesselV2Holder` box is anchored, the handle is
+/// stale or foreign, or the box is currently claimed by another call.
+pub fn control_snapshot() -> Option<VesselControlConfig> needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
+        return .None
+    }
+    match std.hot.try_box_claim<VesselV2Holder>(h) {
+        .Claimed { value } => {
+            let cfg: VesselControlConfig = value.control_snapshot()
+            v2_release_hot_slot(h, true, move value)
+            .Some(cfg)
+        }
+        .Busy => .None,
+        .Invalid => .None,
+    }
+}
+
+/// Captures a read-only `VesselTelemetry` snapshot from the resident `std.hot` holder.
+///
+/// Returns `.None` when no `VesselV2Holder` box is anchored, the handle is
+/// stale or foreign, or the box is currently claimed by another call.
+pub fn telemetry_snapshot() -> Option<VesselTelemetry> needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
+        return .None
+    }
+    match std.hot.try_box_claim<VesselV2Holder>(h) {
+        .Claimed { value } => {
+            let tel: VesselTelemetry = value.telemetry_snapshot()
+            v2_release_hot_slot(h, true, move value)
+            .Some(tel)
+        }
+        .Busy => .None,
+        .Invalid => .None,
+    }
+}
+
+/// Standalone 0-argument init entrypoint backed by a resident `std.hot` `VesselV2Holder`.
+///
+/// Reuses an already-anchored `VesselV2Holder` or allocates a new shared box and
+/// stores its handle via `marrow.Core.state_handle_set`. Returns `false` if the
+/// resident box is currently claimed by another call.
 pub fn on_init() -> bool needs { marrow.Core } {
-    let h: VesselV2Holder = VesselV2Holder.new()
-    defer h.release()
-    h.on_init()
+    match v2_acquire_hot_slot() {
+        .Ready { handle, persisted, holder } => {
+            let ok: bool = holder.on_init()
+            v2_release_hot_slot(handle, persisted, move holder)
+            ok
+        }
+        .Busy => false,
+    }
 }
 
-/// Standalone 0-argument shutdown entrypoint backed by `marrow.Core`.
+/// Standalone 0-argument shutdown entrypoint backed by a resident `std.hot` `VesselV2Holder`.
+///
+/// Shuts down the resident holder, destroys its `std.hot` box, releases the
+/// underlying `Shared` mutex, and clears `marrow.Core.state_handle_set(0)`.
+/// Returns `true` when already shut down or when a stale or foreign handle is
+/// detached without dropping foreign allocations, and `false` while busy.
 pub fn on_shutdown() -> bool needs { marrow.Core } {
-    let h: VesselV2Holder = VesselV2Holder.new()
-    defer h.release()
-    h.on_shutdown()
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
+        return true
+    }
+    match std.hot.try_box_into_inner<VesselV2Holder>(h) {
+        .Some(holder) => {
+            marrow.Core.state_handle_set(0u64)
+            let ok: bool = holder.on_shutdown()
+            holder.release()
+            ok
+        }
+        .None => match std.hot.try_box_claim<VesselV2Holder>(h) {
+            .Claimed { value } => {
+                let ok: bool = value.on_shutdown()
+                v2_release_hot_slot(h, true, move value)
+                match std.hot.try_box_into_inner<VesselV2Holder>(h) {
+                    .Some(inner) => {
+                        marrow.Core.state_handle_set(0u64)
+                        inner.release()
+                        ok
+                    }
+                    .None => false,
+                }
+            }
+            .Busy => false,
+            .Invalid => {
+                marrow.Core.state_handle_set(0u64)
+                true
+            }
+        },
+    }
 }
 
-/// Standalone 0-argument config-reload entrypoint backed by `marrow.Core`.
+/// Standalone 0-argument config-reload entrypoint backed by a resident `std.hot` `VesselV2Holder`.
+///
+/// Reuses the anchored `VesselV2Holder` (or creates one if absent), reloads
+/// `vessel.*` configuration via `marrow.Core.cfg_get_str`, increments
+/// `reload_count`, and returns the enabled subsystem count (`0` while busy).
 pub fn on_config_reload() -> u32 needs { marrow.Core } {
-    let h: VesselV2Holder = VesselV2Holder.new()
-    defer h.release()
-    h.on_config_reload()
+    match v2_acquire_hot_slot() {
+        .Ready { handle, persisted, holder } => {
+            let enabled: u32 = holder.on_config_reload()
+            v2_release_hot_slot(handle, persisted, move holder)
+            enabled
+        }
+        .Busy => 0u32,
+    }
 }

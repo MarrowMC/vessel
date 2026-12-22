@@ -8,8 +8,9 @@ test "vessel_hooks_v2_zero_arg_under_sim_host_v2" {
         (on_init(), on_config_reload(), on_shutdown())
     }
     assert init_ok
-    assert enabled == VesselConfig.default().enabled_count()
+    assert enabled == VesselControlConfig.default().enabled_count()
     assert shut_ok
+    assert provide { marrow.SimHostV2(sim) } { marrow.Core.state_handle_get() } == 0u64
 }
 
 test "vessel_hooks_v2_holder_persists_state_across_calls" {
@@ -45,7 +46,7 @@ test "vessel_hooks_v2_holder_persists_state_across_calls" {
     provide { marrow.SimHostV2(sim) } {
         assert h.on_init()
         let enabled: u32 = peer.on_config_reload()
-        assert enabled == VesselConfig.default().enabled_count()
+        assert enabled == VesselControlConfig.default().enabled_count()
     }
 
     let snap: VesselV2Snapshot = h.snapshot()
@@ -59,4 +60,273 @@ test "vessel_hooks_v2_holder_persists_state_across_calls" {
     let end: VesselV2Snapshot = peer.snapshot()
     assert !end.initialized
     assert end.active_modules_mask == 0u64
+}
+
+test "vessel_hooks_v2_hot_box_handle_stability_and_reload_counter" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.frame = 10u64
+        s.mods.push(marrow.ModInfo {
+            slot: 0u32,
+            caps_mask: 0u64,
+            hooks_mask: 1u64,
+            traps: 0u32,
+            enabled: true,
+            last_us: 3u32,
+        })
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.Core.state_handle_get() == 0u64
+        assert snapshot() is .None
+        assert control_snapshot() is .None
+        assert telemetry_snapshot() is .None
+
+        assert on_init()
+        let h_init: u64 = marrow.Core.state_handle_get()
+        assert h_init != 0u64
+
+        let .Some(s0) = snapshot() else {
+            assert false
+            return
+        }
+        assert s0.initialized
+        assert s0.mc_code == 12101u32
+        assert s0.loaded_mod_count == 1u32
+        assert s0.enabled_modules == 12u32
+        assert s0.reload_count == 0u64
+        assert marrow.Core.state_handle_get() == h_init
+
+        let e1: u32 = on_config_reload()
+        assert e1 == 12u32
+        assert marrow.Core.state_handle_get() == h_init
+        let .Some(s1) = snapshot() else {
+            assert false
+            return
+        }
+        assert s1.reload_count == 1u64
+        assert marrow.Core.state_handle_get() == h_init
+
+        let e2: u32 = on_config_reload()
+        assert e2 == 12u32
+        assert marrow.Core.state_handle_get() == h_init
+        let .Some(s2) = snapshot() else {
+            assert false
+            return
+        }
+        assert s2.reload_count == 2u64
+        assert marrow.Core.state_handle_get() == h_init
+
+        // Repeated on_init reuses the anchored box and resets reload_count to 0.
+        assert on_init()
+        assert marrow.Core.state_handle_get() == h_init
+        let .Some(s_reinit) = snapshot() else {
+            assert false
+            return
+        }
+        assert s_reinit.reload_count == 0u64
+
+        assert on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert snapshot() is .None
+        assert control_snapshot() is .None
+        assert telemetry_snapshot() is .None
+
+        // Idempotent second shutdown and clean re-init after shutdown.
+        assert on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+
+        assert on_init()
+        let h_again: u64 = marrow.Core.state_handle_get()
+        assert h_again != 0u64
+        let .Some(s_again) = snapshot() else {
+            assert false
+            return
+        }
+        assert s_again.initialized
+        assert s_again.reload_count == 0u64
+
+        assert on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+}
+
+test "vessel_hooks_v2_reads_core_cfg_profile_and_toggles" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    provide { marrow.SimHostV2(sim) } {
+        // Low-memory preset disables hud_cache and c2me_workers (10 enabled);
+        // disabling badopt drops to 9.
+        marrow.Save.cfg_set("vessel.profile", "low_memory")
+        marrow.Save.cfg_set("vessel.badopt", "false")
+        marrow.Save.cfg_set("vessel.hud_hz", "45")
+        marrow.Save.cfg_set("vessel.worker_threads", "6")
+
+        assert on_init()
+        let .Some(s0) = snapshot() else {
+            assert false
+            return
+        }
+        assert s0.initialized
+        assert s0.enabled_modules == 9u32
+        assert s0.reload_count == 0u64
+
+        let .Some(c0) = control_snapshot() else {
+            assert false
+            return
+        }
+        assert c0.profile == .LowMemory
+        assert c0.enabled
+        assert !c0.hud_cache
+        assert !c0.c2me_workers
+        assert !c0.badopt
+        assert c0.terrain_region_arena
+        assert c0.hud_hz == 45u32
+        assert c0.worker_threads == 6u32
+
+        let .Some(t0) = telemetry_snapshot() else {
+            assert false
+            return
+        }
+        assert t0.active_profile == VesselProfile.Custom.code()
+        assert t0.active_modules_mask.to_u64() == c0.active_modules_mask()
+        assert t0.active_features_mask.to_u64() == c0.active_features_mask()
+
+        // Switch to safe_mode (only dynamic_fps on), enable hud_cache via legacy
+        // alias, and ensure canonical key beats alias when both are present.
+        marrow.Save.cfg_set("vessel.profile", " safe_mode ")
+        marrow.Save.cfg_set("vessel.hud_fbo_cache", "true")
+        marrow.Save.cfg_set("vessel.worker_pool_chunks", "true")
+        marrow.Save.cfg_set("vessel.c2me_workers", "false")
+        marrow.Save.cfg_set("vessel.badopt", "")
+
+        let e1: u32 = on_config_reload()
+        assert e1 == 2u32
+        let .Some(c1) = control_snapshot() else {
+            assert false
+            return
+        }
+        assert c1.profile == .SafeMode
+        assert c1.dynamic_fps
+        assert c1.hud_cache
+        assert !c1.c2me_workers
+        assert !c1.terrain_region_arena
+        let .Some(s1) = snapshot() else {
+            assert false
+            return
+        }
+        assert s1.reload_count == 1u64
+        assert s1.enabled_modules == 2u32
+
+        // Master disable switch zeroes enabled count and masks without erasing profile.
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        let e2: u32 = on_config_reload()
+        assert e2 == 0u32
+        let .Some(s2) = snapshot() else {
+            assert false
+            return
+        }
+        assert s2.reload_count == 2u64
+        assert s2.active_modules_mask == 0u64
+
+        // Invalid profile falls back cleanly to Balanced instead of trapping.
+        marrow.Save.cfg_set("vessel.profile", "bogus_profile")
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set("vessel.hud_fbo_cache", "")
+        marrow.Save.cfg_set("vessel.worker_pool_chunks", "")
+        marrow.Save.cfg_set("vessel.c2me_workers", "")
+        marrow.Save.cfg_set("vessel.hud_hz", "0")
+        let e3: u32 = on_config_reload()
+        assert e3 == 12u32
+        let .Some(c3) = control_snapshot() else {
+            assert false
+            return
+        }
+        assert c3.profile == .Balanced
+        assert c3.hud_hz == DEFAULT_HUDCACHE_HZ
+
+        assert on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+}
+
+test "vessel_hooks_v2_slot_isolation_foreign_and_busy_handles" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // Foreign std.hot handle of another type is never dropped by snapshot/init/shutdown.
+    let foreign_h: u64 = match std.hot.try_box_new_shared<u64>(0xCAFE_BABEu64) {
+        .Ok(h) => h,
+        .Err(_) => 0u64,
+    }
+    assert foreign_h != 0u64
+    defer {
+        let got: Option<u64> = std.hot.try_box_into_inner<u64>(foreign_h)
+        assert got == .Some(0xCAFE_BABEu64)
+    }
+
+    marrow.sim_set_active_mod_slot(sim, 3u16)
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Core.state_handle_set(foreign_h)
+        assert snapshot() is .None
+        assert marrow.Core.state_handle_get() == foreign_h
+        assert on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+
+        marrow.Core.state_handle_set(foreign_h)
+        assert on_init()
+        let h_slot3: u64 = marrow.Core.state_handle_get()
+        assert h_slot3 != 0u64
+        assert h_slot3 != foreign_h
+        assert on_config_reload() == 12u32
+    }
+
+    // Distinct mod slot owns an independent resident handle.
+    marrow.sim_set_active_mod_slot(sim, 4u16)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.Core.state_handle_get() == 0u64
+        assert on_init()
+        let h_slot4: u64 = marrow.Core.state_handle_get()
+        assert h_slot4 != 0u64
+
+        // While slot 4's box is claimed elsewhere, hooks report busy and keep handle intact.
+        match std.hot.try_box_claim<VesselV2Holder>(h_slot4) {
+            .Claimed { value } => {
+                assert snapshot() is .None
+                assert !on_init()
+                assert on_config_reload() == 0u32
+                assert !on_shutdown()
+                assert marrow.Core.state_handle_get() == h_slot4
+                match std.hot.try_box_put<VesselV2Holder>(h_slot4, move value) {
+                    .None => {},
+                    .Some(returned) => {
+                        returned.release()
+                        assert false
+                    }
+                }
+            }
+            .Busy => assert false,
+            .Invalid => assert false,
+        }
+
+        assert on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+
+    // Slot 3 remained resident with reload_count == 1 across slot 4's shutdown.
+    marrow.sim_set_active_mod_slot(sim, 3u16)
+    provide { marrow.SimHostV2(sim) } {
+        let .Some(s3) = snapshot() else {
+            assert false
+            return
+        }
+        assert s3.reload_count == 1u64
+        assert on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+    marrow.sim_set_active_mod_slot(sim, 0u16)
 }
