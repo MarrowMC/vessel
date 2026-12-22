@@ -1122,11 +1122,11 @@ test "perf_startup_mcpt_superset_accepts_extra_and_rejects_mutated_gate" {
     while i < all.len() {
         let t: patch.PatchTarget = all[i].clone()
         if t.member_mojang == "initializeNeighbors" {
-            assert t.flags == PATCH_FLAGS_STATE_MATRIX_2612_GATED
+            assert t.flags == 0x0031u16
             checked_bit1 = true
-            let ungated: patch.PatchTarget = t.clone()
-            ungated.flags = 0x0031u16
-            pb_gate.add(ungated)
+            let gated: patch.PatchTarget = t.clone()
+            gated.flags = PATCH_FLAGS_STATE_MATRIX_2612_GATED
+            pb_gate.add(gated)
         } else {
             pb_drop.add(t)
             pb_gate.add(t)
