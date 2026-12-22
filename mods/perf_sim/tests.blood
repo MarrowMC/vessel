@@ -852,3 +852,79 @@ test "zero_alloc_hot_path_budgets" {
     assert drained_total == 388u64
     assert TickWheel.pool_len(st.ticks) <= 97u64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn probe_throttle_zero_alloc(
+    mut st: PerfSimState,
+    mut th: ChunkTickThrottler,
+    anchors: [ChunkAnchor],
+    candidates: [ChunkCoord],
+    mut out_idx: [u32],
+) -> u64 {
+    th.begin_tick(10u64)
+    let picked: u32 = th.select_chunks_into(candidates, anchors, mut out_idx)
+    let kept: u64 = step_server_tick_throttled(mut st, mut th, anchors, 2u64)
+    picked.to_u64() + kept
+}
+
+test "perf_sim_spatial_chunk_tick_throttling_and_zero_alloc" {
+    assert chunk_chebyshev_dist(-2_147_483_648i32, 0i32, 2_147_483_647i32, 0i32) == 0xFFFF_FFFFu32
+    let anchors: [ChunkAnchor; 1] = [ChunkAnchor { cx: 0i32, cz: 0i32 }]
+    let empty_a: Vec<ChunkAnchor> = Vec.new<ChunkAnchor>()
+    assert chunk_min_anchor_dist(0i32, 0i32, empty_a.view_of()) == std.u32.MAX
+    assert chunk_min_anchor_dist(3i32, -5i32, anchors) == 5u32
+
+    let cfg: ChunkTickThrottleConfig = ChunkTickThrottleConfig.default()
+    assert chunk_tick_interval(cfg, 0u32) == 1u32
+    assert chunk_tick_interval(cfg, 4u32) == 1u32
+    assert chunk_tick_interval(cfg, 5u32) == 2u32
+    assert chunk_tick_interval(cfg, 8u32) == 2u32
+    assert chunk_tick_interval(cfg, 10u32) == 4u32
+    assert chunk_tick_interval(cfg, 20u32) == 8u32
+    assert chunk_tick_interval(cfg, 33u32) == 0u32
+
+    // Over 8 consecutive ticks, a half-rate chunk ticks 4 times, quarter-rate 2 times, far 1 time.
+    let c_half: u32 = 0u32
+    let c_q: u32 = 0u32
+    let c_far: u32 = 0u32
+    let t: u64 = 0u64
+    while t < 8u64 {
+        if chunk_should_tick_at_dist(cfg, 6i32, 0i32, 6u32, t) { c_half += 1u32 }
+        if chunk_should_tick_at_dist(cfg, 10i32, 0i32, 10u32, t) { c_q += 1u32 }
+        if chunk_should_tick_at_dist(cfg, 20i32, 0i32, 20u32, t) { c_far += 1u32 }
+        t += 1u64
+    }
+    assert c_half == 4u32 && c_q == 2u32 && c_far == 1u32
+
+    // Per-tick chunk budget and suspension accounting.
+    let bcfg: ChunkTickThrottleConfig = cfg
+    bcfg.max_chunks_per_tick = 2u32
+    bcfg.max_scheduled_ticks_per_tick = 1u32
+    let th: ChunkTickThrottler = ChunkTickThrottler.new(bcfg)
+    th.begin_tick(0u64)
+    let cands: [ChunkCoord; 4] = [
+        ChunkCoord { cx: 0i32, cz: 0i32 },
+        ChunkCoord { cx: 1i32, cz: 0i32 },
+        ChunkCoord { cx: 2i32, cz: 0i32 },
+        ChunkCoord { cx: 50i32, cz: 0i32 },
+    ]
+    let out_idx: [u32; 4] = [0u32; 4]
+    assert th.select_chunks_into(cands, anchors, mut out_idx) == 2u32
+    assert th.stats.allowed == 2u64
+    assert th.stats.throttled_budget == 1u64
+    assert th.stats.suspended == 1u64
+
+    // step_server_tick_throttled keeps 1 tick and defers the second without losing it.
+    let st: PerfSimState = PerfSimState.with_capacity(0u64, 4u64, 4u64, 32u64, 32u64)
+    let _ = TickWheel.schedule(mut st.ticks, 0u64, PRIO_NORMAL, 4i32, 64i32, 4i32, 1u32)
+    let _ = TickWheel.schedule(mut st.ticks, 0u64, PRIO_NORMAL, 8i32, 64i32, 8i32, 2u32)
+    let kept0: u64 = step_server_tick_throttled(mut st, mut th, anchors, 1u64)
+    assert kept0 == 1u64 && st.drained.len() == 1u64
+    assert th.stats.ticks_deferred == 1u64
+    let kept1: u64 = step_server_tick_throttled(mut st, mut th, anchors, 1u64)
+    assert kept1 == 1u64 && TickWheel.len(st.ticks) == 0u64
+
+    // Zero-alloc @budget probe.
+    let _ = TickWheel.schedule(mut st.ticks, 2u64, PRIO_NORMAL, 1i32, 64i32, 1i32, 3u32)
+    assert probe_throttle_zero_alloc(mut st, mut th, anchors, cands, mut out_idx) >= 2u64
+}

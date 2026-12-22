@@ -1364,3 +1364,193 @@ test "zero_alloc_hot_paths_budget" {
     let moves: [ArenaMove; 768] = [ArenaMove.empty(); 768]
     assert budget_scheduler_and_arena(mut dq, mut d_out, mut arena, mut moves) == 19u64
 }
+
+// ---------------------------------------------------------------------------
+// 7. `SectionBuildQueue` & `BakedModelChunkMesher` / `RegionOriginTable` tests
+// ---------------------------------------------------------------------------
+
+priv fn make_baked_test_mesher() -> chunk.BakedModelChunkMesher {
+    let tbl: chunk.BakedModelTable = chunk.baked_model_table_new(8u32)
+    let sprites: Vec<chunk.SpriteRect> = Vec.new<chunk.SpriteRect>()
+    sprites.push(chunk.sprite_rect_full())
+    sprites.push(chunk.sprite_rect_full())
+    sprites.push(chunk.sprite_rect_full())
+
+    // State 1: full opaque cube (6 solid faces).
+    let cube: Vec<chunk.BakedModelQuad> = Vec.new<chunk.BakedModelQuad>()
+    let f: u8 = 0u8
+    while f < 6u8 {
+        cube.push(chunk.baked_quad_box_face(
+            0i16, 0i16, 0i16, 64i16, 64i16, 64i16,
+            f, 0u32, f.to_i8(), chunk.BAKED_TINT_NONE, true, chunk.LAYER_SOLID,
+        ))
+        f += 1u8
+    }
+    assert chunk.baked_model_table_set_state(mut tbl, 1u32, cube.view_of(), chunk.BakedOcclusion.FullOpaque)
+
+    // State 2: bottom half-slab (non-opaque, height 32/64, 6 solid faces).
+    let slab: Vec<chunk.BakedModelQuad> = Vec.new<chunk.BakedModelQuad>()
+    let sf: u8 = 0u8
+    while sf < 6u8 {
+        slab.push(chunk.baked_quad_box_face(
+            0i16, 0i16, 0i16, 64i16, 32i16, 64i16,
+            sf, 1u32, chunk.BAKED_CULL_NONE, chunk.BAKED_TINT_NONE, true, chunk.LAYER_SOLID,
+        ))
+        sf += 1u8
+    }
+    assert chunk.baked_model_table_set_state(mut tbl, 2u32, slab.view_of(), chunk.BakedOcclusion.None)
+
+    // State 3: self-culling translucent glass (6 translucent faces).
+    let glass: Vec<chunk.BakedModelQuad> = Vec.new<chunk.BakedModelQuad>()
+    let gf: u8 = 0u8
+    while gf < 6u8 {
+        glass.push(chunk.baked_quad_box_face(
+            0i16, 0i16, 0i16, 64i16, 64i16, 64i16,
+            gf, 2u32, gf.to_i8(), chunk.BAKED_TINT_NONE, false, chunk.LAYER_TRANSLUCENT,
+        ))
+        gf += 1u8
+    }
+    assert chunk.baked_model_table_set_state(mut tbl, 3u32, glass.view_of(), chunk.BakedOcclusion.CullSelf)
+
+    chunk.baked_mesher_new(move tbl, move sprites)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn probe_section_build_queue_zero_alloc(mut q: SectionBuildQueue, mut out: [SectionBuildTask]) -> u64 {
+    let acc: u64 = 0u64
+    let r: i32 = 0i32
+    while r < 8i32 {
+        if q.enqueue(r, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32) is .Some(g) {
+            acc += g
+        }
+        r += 1i32
+    }
+    let _ = q.enqueue(5i32, 0i32, 0i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32)
+    let _ = q.cancel(7i32, 0i32, 0i32)
+    let ds: DrainStats = q.drain_frame(0i32, 0i32, 0i32, RebuildBudget { max_immediate: 4u32, max_async: 4u32 }, mut out)
+    acc += (ds.immediate_popped + ds.near_popped + ds.far_popped).to_u64()
+    if ds.immediate_popped > 0u32 && q.try_accept_completed(out[0u64]) {
+        acc += 1u64
+    }
+    let _ = q.forget_section(5i32, 0i32, 0i32)
+    q.cancel_all()
+    acc
+}
+
+test "section_build_queue_buckets_dist_sort_and_generation_cancellation" {
+    let q: SectionBuildQueue = SectionBuildQueue.new(16u32)
+    let .Some(g_far) = q.enqueue(10i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32) else { assert false; return }
+    let .Some(g_near_b) = q.enqueue(3i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32) else { assert false; return }
+    let .Some(g_near_a) = q.enqueue(2i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32) else { assert false; return }
+    let .Some(g_edit) = q.enqueue(12i32, 0i32, 0i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32) else { assert false; return }
+    assert g_far < g_near_b && g_near_b < g_near_a && g_near_a < g_edit
+    assert q.bucket_counts() == (1u32, 2u32, 1u32)
+
+    // Promote far section via player edit -> generation advances so old gen is stale.
+    let .Some(g_far2) = q.enqueue(10i32, 0i32, 0i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32) else { assert false; return }
+    assert g_far2 > g_far
+    assert !q.is_current(10i32, 0i32, 0i32, g_far)
+    assert q.is_current(10i32, 0i32, 0i32, g_far2)
+    assert q.bucket_counts() == (2u32, 2u32, 0u32)
+
+    let out: [SectionBuildTask; 8] = [SectionBuildTask.empty(); 8]
+    let ds: DrainStats = q.drain_frame(0i32, 0i32, 0i32, RebuildBudget { max_immediate: 2u32, max_async: 1u32 }, mut out)
+    assert ds.immediate_popped == 2u32 && ds.near_popped == 1u32 && ds.far_popped == 0u32
+    // Immediate sorted by dist_sq: (10,0,0) [100] before (12,0,0) [144].
+    assert out[0u64].sx == 10i32 && out[0u64].generation == g_far2
+    assert out[1u64].sx == 12i32 && out[1u64].generation == g_edit
+    // Near sorted by dist_sq: (2,0,0) [4] before (3,0,0) [9].
+    assert out[2u64].sx == 2i32 && out[2u64].generation == g_near_a
+
+    // Cancel in-flight (10,0,0): old task fails try_accept_completed.
+    assert !q.cancel(10i32, 0i32, 0i32)
+    assert !q.is_task_current(out[0u64])
+    assert !q.try_accept_completed(out[0u64])
+    assert q.stale_dropped_count == 1u64
+
+    // Forget (12,0,0) and re-enqueue -> strictly higher generation (zero ABA).
+    assert q.forget_section(12i32, 0i32, 0i32)
+    assert !q.is_task_current(out[1u64])
+    let .Some(g_edit_re) = q.enqueue(12i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32) else { assert false; return }
+    assert g_edit_re > g_edit
+    assert !q.is_task_current(out[1u64])
+
+    // cancel_all bumps epoch and invalidates (2,0,0) too.
+    q.cancel_all()
+    assert q.pending_count() == 0u32
+    assert !q.is_task_current(out[2u64])
+
+    // Player edit evicts farthest non-immediate when queue is full.
+    let small: SectionBuildQueue = SectionBuildQueue.new(2u32)
+    assert small.enqueue(20i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32).is_some()
+    assert small.enqueue(3i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32).is_some()
+    assert small.enqueue(5i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32).is_none()
+    assert small.enqueue(9i32, 0i32, 0i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32).is_some()
+    assert !small.contains(20i32, 0i32, 0i32) && small.contains(9i32, 0i32, 0i32)
+
+    let qz: SectionBuildQueue = SectionBuildQueue.new(32u32)
+    let oz: [SectionBuildTask; 8] = [SectionBuildTask.empty(); 8]
+    assert probe_section_build_queue_zero_alloc(mut qz, mut oz) > 0u64
+}
+
+test "mesh_baked_section_wires_mesher_region_origin_table_and_cancellation" {
+    let mesher: chunk.BakedModelChunkMesher = make_baked_test_mesher()
+    let pad: chunk.PaddedSection = chunk.padded_section_new()
+    chunk.padded_section_fill_light(mut pad, 0u8, 15u8)
+    // Two adjacent full cubes (10 visible faces), one half-slab (6 faces), one glass cube (6 translucent faces).
+    chunk.padded_section_set(mut pad, 2u32, 2u32, 2u32, 1u16)
+    chunk.padded_section_set(mut pad, 3u32, 2u32, 2u32, 1u16)
+    chunk.padded_section_set(mut pad, 6u32, 2u32, 2u32, 2u16)
+    chunk.padded_section_set(mut pad, 10u32, 2u32, 2u32, 3u16)
+
+    let mesh_out: chunk.BakedSectionMesh = chunk.baked_section_mesh_with_capacity(64u64)
+    let vq: [u16; 4096] = [0u16; 4096]
+    let vv: [u64; 64] = [0u64; 64]
+    let grid: SectionGrid = SectionGrid.new(0i32, 0i32, 0i32, 4u32, 2u32, 4u32)
+    let origin_tbl: chunk.RegionOriginTable = chunk.region_origin_table_new(1024u32, 1536u32)
+    let empty_tints: Vec<u32> = Vec.new<u32>()
+    let white: [u32; 4] = [chunk.TINT_WHITE; 4]
+
+    let res: BakedRemeshResult = mesh_baked_section(
+        mesher, pad, empty_tints.view_of(), chunk.BakedTintMode.Uniform, white,
+        1i32, 0i32, 2i32, mut mesh_out, mut vq, mut vv, mut grid, mut origin_tbl,
+    )
+    assert res.ok && !res.cancelled
+    assert res.slot == chunk.region_section_slot(1i32, 0i32, 2i32)
+    assert res.slot == region_local_slot(1i32, 0i32, 2i32)
+    assert res.stats.solid == 16u32
+    assert res.stats.translucent == 6u32
+    assert res.vertex_count == 22u32 * 4u32
+    assert res.index_count == 22u32 * 6u32
+    assert origin_tbl.active_count == 1u32
+    assert grid.loaded_count == 1u32
+
+    // Emit multi-draw batch from far -X/-Y/-Z camera: back-facing buckets are culled.
+    let masks: [u8; 256] = [0u8; 256]
+    let batch: chunk.MultiDrawBatch = chunk.multi_draw_batch_new(64u64)
+    let draws: u32 = emit_region_pass_batch(origin_tbl, RenderPass.Solid, -100.0f64, -100.0f64, -100.0f64, mut masks, mut batch)
+    assert draws == 3u32
+
+    // Stale task rejected cleanly by mesh_baked_section_for_task and commit_baked_section_if_current.
+    let q: SectionBuildQueue = SectionBuildQueue.new(8u32)
+    assert q.enqueue(1i32, 0i32, 2i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32).is_some()
+    let tasks: [SectionBuildTask; 2] = [SectionBuildTask.empty(); 2]
+    let _ = q.drain_frame(0i32, 0i32, 0i32, RebuildBudget { max_immediate: 2u32, max_async: 0u32 }, mut tasks)
+    let _ = q.enqueue(1i32, 0i32, 2i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32)
+    let stale_res: BakedRemeshResult = mesh_baked_section_for_task(
+        mut q, tasks[0u64], mesher, pad, empty_tints.view_of(),
+        chunk.BakedTintMode.Uniform, white, mut mesh_out, mut vq, mut vv, mut grid, mut origin_tbl,
+    )
+    assert stale_res.cancelled && !stale_res.ok
+
+    let stale_commit: BakedRemeshResult = commit_baked_section_if_current(
+        mut q, tasks[0u64], mesh_out, res.vis_bits, mut grid, mut origin_tbl,
+    )
+    assert stale_commit.cancelled && !stale_commit.ok
+
+    // Remove frees arena spans and forgets generation slot.
+    assert remove_baked_section(1i32, 0i32, 2i32, mut q, mut grid, mut origin_tbl)
+    assert origin_tbl.active_count == 0u32
+    assert origin_tbl.vertex_used == 0u32
+    assert !q.contains(1i32, 0i32, 2i32)
+}

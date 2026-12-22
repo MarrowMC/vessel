@@ -272,6 +272,16 @@ pub struct DynamicFpsState {
     pub ignore_next_click: bool
     /// Smooth per-channel volume interpolation state.
     pub smooth_volume: SmoothVolumeState
+    /// Whether hover, focus, restore, or user input requested an immediate `0`-frame wake.
+    pub wake_pending: bool = false
+    /// Whether at least one transition GC request has already been emitted.
+    pub has_run_gc: bool = false
+    /// Monotonic timestamp (nanoseconds) of the most recent emitted GC request.
+    pub last_gc_ns: u64 = 0u64
+    /// Cumulative GC requests permitted by cooldown policy.
+    pub gc_requests_emitted: u64 = 0u64
+    /// Cumulative GC requests suppressed by `gc_cooldown_sec`.
+    pub gc_requests_throttled: u64 = 0u64
 }
 
 /// Creates a new `DynamicFpsState` starting focused at timestamp `now_ns`.
@@ -292,6 +302,11 @@ pub fn DynamicFpsState.new(now_ns: u64) -> DynamicFpsState {
         was_idle: false,
         ignore_next_click: false,
         smooth_volume: SmoothVolumeState.new(),
+        wake_pending: false,
+        has_run_gc: false,
+        last_gc_ns: now_ns,
+        gc_requests_emitted: 0u64,
+        gc_requests_throttled: 0u64,
     }
 }
 
@@ -450,8 +465,17 @@ pub fn target_fps(st: DynamicFpsState) -> u32 {
 pub fn DynamicFpsState.should_render_frame(mut st: DynamicFpsState, now_ns: u64) -> bool {
     let fps: u32 = st.active_config.frame_rate_target()
     if fps == 0u32 {
+        st.wake_pending = false
         st.rendered_current_frame = false
         return false
+    }
+    if st.wake_pending {
+        st.wake_pending = false
+        st.has_rendered_last_frame = true
+        st.last_render_ns = now_ns
+        st.has_rendered_any = true
+        st.rendered_current_frame = true
+        return true
     }
     if fps >= MIN_FRAME_RATE_LIMIT {
         st.last_render_ns = now_ns
@@ -490,7 +514,7 @@ pub fn DynamicFpsState.next_frame_wait_ns(st: DynamicFpsState, now_ns: u64) -> u
     if fps == 0u32 {
         return std.u64.MAX
     }
-    if fps >= NO_FRAME_RATE_LIMIT {
+    if st.wake_pending || fps >= NO_FRAME_RATE_LIMIT {
         return 0u64
     }
     if fps < MIN_FRAME_RATE_LIMIT && !st.has_rendered_last_frame {
@@ -552,6 +576,34 @@ pub fn DynamicFpsState.should_cancel_sound(
     channel: SoundChannel,
 ) -> bool {
     st.smoothed_volume_multiplier(cfg, channel) == 0.0f32
+}
+
+/// Returns the raw per-frame chunk-upload limit for the active power state.
+pub fn DynamicFpsState.chunk_upload_budget(st: DynamicFpsState) -> u32 {
+    st.active_config.max_chunk_uploads_per_frame
+}
+
+/// Returns `min(base_budget, st.chunk_upload_budget())` for throttling chunk uploads.
+pub fn DynamicFpsState.effective_chunk_upload_budget(st: DynamicFpsState, base_budget: u32) -> u32 {
+    let lim: u32 = st.active_config.max_chunk_uploads_per_frame
+    if lim < base_budget { lim } else { base_budget }
+}
+
+/// Returns `true` when a `0`-frame wake is queued for the next render check.
+pub fn DynamicFpsState.is_wake_pending(st: DynamicFpsState) -> bool {
+    st.wake_pending
+}
+
+/// Returns `true` when `cfg.gc_cooldown_sec` permits firing a GC request at `now_ns`.
+pub fn DynamicFpsState.can_run_gc(st: DynamicFpsState, cfg: DynamicFpsConfig, now_ns: u64) -> bool {
+    if !st.has_run_gc || cfg.gc_cooldown_sec == 0u32 {
+        return true
+    }
+    if now_ns < st.last_gc_ns {
+        return false
+    }
+    let cooldown_ns: u64 = cfg.gc_cooldown_sec.to_u64() * NS_PER_SEC
+    (now_ns - st.last_gc_ns) >= cooldown_ns
 }
 
 /// Returns the active `GraphicsState`.
@@ -617,7 +669,7 @@ pub fn DynamicFpsState.update(
         return .None
     }
     let prev: PowerState = st.power_state
-    .Some(apply_state_change(mut st, cfg, prev, next))
+    .Some(apply_state_change(mut st, cfg, prev, next, now_ns))
 }
 
 /// Refreshes `active_config` after `cfg` edits and re-evaluates the power state.
@@ -664,39 +716,46 @@ pub fn DynamicFpsState.on_window_event(
     ev: WindowEvent,
     now_ns: u64,
 ) -> Option<StateTransition> {
-    match ev {
+    let should_wake: bool = match ev {
         .FocusGained => {
             st.window.focused = true
             st.ignore_next_click = cfg.ignore_initial_click != .Disabled
-            st.on_activity(cfg, now_ns)
+            true
         },
         .FocusLost => {
             st.window.focused = false
             st.ignore_next_click = false
-            st.on_activity(cfg, now_ns)
+            false
         },
         .MouseEnter => {
             st.window.hovered = true
-            st.on_activity(cfg, now_ns)
+            true
         },
         .MouseLeave => {
             st.window.hovered = false
-            st.on_activity(cfg, now_ns)
+            false
         },
         .Iconified => {
             st.window.iconified = true
-            st.on_activity(cfg, now_ns)
+            false
         },
         .Restored => {
             st.window.iconified = false
-            st.on_activity(cfg, now_ns)
+            true
         },
-        .MouseMove => st.on_activity(cfg, now_ns),
-        .MouseButtonDown => st.on_activity(cfg, now_ns),
-        .MouseWheel => st.on_activity(cfg, now_ns),
-        .KeyDown => st.on_activity(cfg, now_ns),
-        .GamepadOrJoystick => st.on_activity(cfg, now_ns),
+        .MouseMove => true,
+        .MouseButtonDown => true,
+        .MouseWheel => true,
+        .KeyDown => true,
+        .GamepadOrJoystick => true,
     }
+    let tr: Option<StateTransition> = st.on_activity(cfg, now_ns)
+    if should_wake && st.active_config.frame_rate_target() > 0u32 {
+        st.wake_pending = true
+    } else if !should_wake && st.active_config.frame_rate_target() == 0u32 {
+        st.wake_pending = false
+    }
+    tr
 }
 
 /// Toggles the user keybind disable flag and updates state (mirrors `toggleDisabled`).
@@ -810,12 +869,18 @@ priv fn apply_state_change(
     cfg: DynamicFpsConfig,
     previous: PowerState,
     current: PowerState,
+    now_ns: u64,
 ) -> StateTransition {
     let before: StateConfig = st.active_config
     let after: StateConfig = cfg.state_config(current)
     st.active_config = after
     st.power_state = current
     st.has_rendered_last_frame = false
+    if after.frame_rate_target() == 0u32 {
+        st.wake_pending = false
+    } else if after.frame_rate_target() > before.frame_rate_target() {
+        st.wake_pending = true
+    }
 
     let volume_changed: bool = !VolumeMultipliers.eq(before.volumes, after.volumes)
     if cfg.volume_transition.is_active() {
@@ -824,12 +889,26 @@ priv fn apply_state_change(
         st.smooth_volume.snap_to(after)
     }
 
+    let fire_gc: bool = if after.run_garbage_collector {
+        if st.can_run_gc(cfg, now_ns) {
+            st.has_run_gc = true
+            st.last_gc_ns = now_ns
+            st.gc_requests_emitted = std.u64.saturating_add(st.gc_requests_emitted, 1u64)
+            true
+        } else {
+            st.gc_requests_throttled = std.u64.saturating_add(st.gc_requests_throttled, 1u64)
+            false
+        }
+    } else {
+        false
+    }
+
     let graphics_changed: bool = before.graphics_state != after.graphics_state
     let save_user_graphics: bool = graphics_changed && before.graphics_state == .Default
     StateTransition {
         previous: previous,
         current: current,
-        run_gc: after.run_garbage_collector,
+        run_gc: fire_gc,
         graphics_changed: graphics_changed,
         save_user_graphics: save_user_graphics,
         graphics_state: after.graphics_state,

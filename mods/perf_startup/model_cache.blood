@@ -222,7 +222,7 @@ priv fn build_missing_quads() -> std.bytes.Bytes {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
     let face: u32 = 0u32
     while face < MISSING_QUAD_COUNT {
-        // Canonical deterministic placeholder quad: face tag, magenta tint (0xFFFF00FF),
+        // Canonical deterministic missing-model quad: face tag, magenta tint (0xFFFF00FF),
         // and unit UV sentinel markers so callers receive valid 32-byte quad records.
         b.push_u32_le(face)
         b.push_u32_le(0xFFFF_00FFu32)

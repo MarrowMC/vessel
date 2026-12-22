@@ -849,3 +849,118 @@ test "badopt_fuzz_256_raw_config_bytes" {
     }
     assert i == 256u64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn probe_badopt_fog_and_debug_zero_alloc(
+    mut st: BadOptState,
+    cfg: BadOptConfig,
+    fog_s: FogColorSample,
+    dbg_s: DebugStringSample,
+) -> u64 {
+    let acc: u64 = 0u64
+    let i: u32 = 0u32
+    while i < 16u32 {
+        if should_recompute_fog(mut st, cfg, fog_s) {
+            store_fog(mut st, 0xFF8899AAu32, 16.0f32.to_bits(), 128.0f32.to_bits())
+            acc += 1u64
+        }
+        if should_recompute_debug_string(mut st, cfg, dbg_s) {
+            acc += 1u64
+        }
+        i += 1u32
+    }
+    acc
+}
+
+test "badopt_fog_and_debug_string_caching_exact_invalidation" {
+    let cfg: BadOptConfig = BadOptConfig.new()
+    assert cfg.enable_fog_caching && cfg.enable_debug_string_caching
+    assert !apply_incompatibilities(cfg, ["polytone"]).enable_fog_caching
+
+    let st: BadOptState = BadOptState.new()
+    let fs: FogColorSample = FogColorSample {
+        player_tick: 1i64
+        day_time: 1000i64
+        rain_gradient: 0.0f32
+        thunder_gradient: 0.0f32
+        lightning_ticks: 0i32
+        dimension_id: 0i32
+        submersion_type: FOG_SUBMERSION_NONE
+        has_blindness: false
+        has_darkness: false
+        has_night_vision: false
+        has_fire_resistance: false
+        render_distance: 12u32
+        biome_fog_color: 0x00C0D8FFu32
+        sky_color_argb: 0xFF78A7FFu32
+        camera_y_q: 64i32
+        cache_hook_dirty: false
+    }
+    // Cold miss then exact hit on unchanged sample.
+    assert should_recompute_fog(mut st, cfg, fs)
+    store_fog(mut st, 0xFFC0D8FFu32, 64.0f32.to_bits(), 192.0f32.to_bits())
+    assert !should_recompute_fog(mut st, cfg, fs)
+    assert st.stats.fog_hits == 1u64 && st.stats.fog_misses == 1u64
+
+    // Submersion change invalidates immediately on same tick.
+    fs.submersion_type = FOG_SUBMERSION_WATER
+    assert should_recompute_fog(mut st, cfg, fs)
+    assert !should_recompute_fog(mut st, cfg, fs)
+
+    // Render distance and explicit invalidation.
+    fs.render_distance = 16u32
+    assert should_recompute_fog(mut st, cfg, fs)
+    invalidate_fog(mut st)
+    assert should_recompute_fog(mut st, cfg, fs)
+
+    // Day-time delta threshold invalidates fog.
+    fs.day_time = 1003i64
+    assert should_recompute_fog(mut st, cfg, fs)
+
+    // Debug string exact invalidation.
+    let ds: DebugStringSample = DebugStringSample {
+        fps_sample: FpsStringSample {
+            fps: 120u32
+            max_fps: 260u32
+            vsync: false
+            graphics_mode: 1u8
+            clouds_mode: 2u8
+            render_distance: 12u32
+            biome_blend_radius: 2u8
+        }
+        block_x: 10i32
+        block_y: 64i32
+        block_z: -20i32
+        facing_yaw_q: 900i16
+        facing_pitch_q: -150i16
+        biome_id: 1u32
+        dimension_id: 0i32
+        chunk_light_packed: 0xF0u8
+        entities_visible: 12u32
+        entities_total: 40u32
+        day_count: 3u64
+        extra_lines_hash: 0xABCDu64
+    }
+    assert should_recompute_debug_string(mut st, cfg, ds)
+    assert !should_recompute_debug_string(mut st, cfg, ds)
+    ds.block_x = 11i32
+    assert should_recompute_debug_string(mut st, cfg, ds)
+    ds.extra_lines_hash = 0xABCEu64
+    assert should_recompute_debug_string(mut st, cfg, ds)
+    invalidate_debug_string(mut st)
+    assert should_recompute_debug_string(mut st, cfg, ds)
+
+    // show_f3_text = false skips rebuilding.
+    let hidden: BadOptConfig = BadOptConfig { show_f3_text: false }
+    ds.block_y = 65i32
+    assert !should_recompute_debug_string(mut st, hidden, ds)
+
+    // invalidate_all resets fog and debug_string caches.
+    invalidate_all(mut st)
+    assert !st.fog.initialized && !st.debug_string.initialized
+    assert !st.fps_string.initialized && !st.sky_angle.initialized
+
+    // Zero-alloc @budget probe (1 cold miss each on first iter, 15 hits each after).
+    let stz: BadOptState = BadOptState.new()
+    assert probe_badopt_fog_and_debug_zero_alloc(mut stz, cfg, fs, ds) == 2u64
+}

@@ -59,6 +59,33 @@ pub const VOLUME_TRANSITION_IMMEDIATE: f32 = 10.0f32
 /// Maximum poll-sleep interval when canceling frames (`NS_PER_SEC / 15`).
 pub const POLL_SLEEP_INTERVAL_NS: u64 = 66_666_666u64
 
+/// Sentinel indicating no per-frame chunk-upload cap in `StateConfig.max_chunk_uploads_per_frame`.
+pub const CHUNK_UPLOADS_UNLIMITED: u32 = 0xFFFF_FFFFu32
+
+/// Default per-frame chunk-upload cap while `PowerState.Hovered`.
+pub const DEFAULT_CHUNK_UPLOADS_HOVERED: u32 = 8u32
+
+/// Default per-frame chunk-upload cap while `PowerState.OnBattery`.
+pub const DEFAULT_CHUNK_UPLOADS_ON_BATTERY: u32 = 4u32
+
+/// Default per-frame chunk-upload cap while `PowerState.Abandoned`.
+pub const DEFAULT_CHUNK_UPLOADS_ABANDONED: u32 = 1u32
+
+/// Default per-frame chunk-upload cap while `PowerState.Unfocused`.
+pub const DEFAULT_CHUNK_UPLOADS_UNFOCUSED: u32 = 1u32
+
+/// Default per-frame chunk-upload cap while `PowerState.Invisible` (iconified).
+pub const DEFAULT_CHUNK_UPLOADS_INVISIBLE: u32 = 0u32
+
+/// Default minimum cooldown in seconds between GC requests triggered by state transitions.
+pub const DEFAULT_GC_COOLDOWN_SEC: u32 = 30u32
+
+/// Canonical alias for the iconified/minimized power state (`PowerState.Invisible`, index `4`).
+pub const POWER_STATE_ICONIFIED: PowerState = PowerState.Invisible
+
+/// Canonical alias for the discharging battery power state (`PowerState.OnBattery`, index `5`).
+pub const POWER_STATE_BATTERY: PowerState = PowerState.OnBattery
+
 /// Canonical `bcfg` header written by `encode_config`.
 priv const BCFG_HEADER: str = "Dynamic FPS configuration (dynamicfps.bcfg)"
 
@@ -187,7 +214,17 @@ pub fn PowerState.name(state: PowerState) -> str {
     }
 }
 
-/// Returns the configurability level matching upstream `PowerState.ConfigurabilityLevel`.
+/// Returns `true` when `state` is `PowerState.Invisible` (iconified/minimized).
+pub fn PowerState.is_iconified(state: PowerState) -> bool {
+    state == .Invisible
+}
+
+/// Returns `true` when `state` is `PowerState.OnBattery` (discharging on battery).
+pub fn PowerState.is_battery(state: PowerState) -> bool {
+    state == .OnBattery
+}
+
+/// Returns the configurability level of `state` (matches upstream `PowerState.configurability`).
 pub fn PowerState.configurability(state: PowerState) -> ConfigurabilityLevel {
     match state {
         .Focused => .Locked,
@@ -387,6 +424,8 @@ pub struct StateConfig {
     pub show_toasts: bool
     /// Whether to request garbage collection upon entering this state.
     pub run_garbage_collector: bool
+    /// Maximum chunk section uploads permitted per frame (`CHUNK_UPLOADS_UNLIMITED` = uncapped).
+    pub max_chunk_uploads_per_frame: u32 = CHUNK_UPLOADS_UNLIMITED
 }
 
 /// Returns the immutable active config used when `PowerState.Focused`.
@@ -398,6 +437,7 @@ pub fn StateConfig.active() -> StateConfig {
         graphics_state: .Default,
         show_toasts: true,
         run_garbage_collector: false,
+        max_chunk_uploads_per_frame: CHUNK_UPLOADS_UNLIMITED,
     }
 }
 
@@ -412,6 +452,7 @@ pub fn StateConfig.default_for(state: PowerState) -> StateConfig {
             graphics_state: .Default,
             show_toasts: true,
             run_garbage_collector: false,
+            max_chunk_uploads_per_frame: DEFAULT_CHUNK_UPLOADS_HOVERED,
         },
         .Unfocused => StateConfig {
             frame_rate_target_raw: 1i32,
@@ -420,6 +461,7 @@ pub fn StateConfig.default_for(state: PowerState) -> StateConfig {
             graphics_state: .Default,
             show_toasts: false,
             run_garbage_collector: false,
+            max_chunk_uploads_per_frame: DEFAULT_CHUNK_UPLOADS_UNFOCUSED,
         },
         .Invisible => StateConfig {
             frame_rate_target_raw: 0i32,
@@ -428,6 +470,7 @@ pub fn StateConfig.default_for(state: PowerState) -> StateConfig {
             graphics_state: .Default,
             show_toasts: false,
             run_garbage_collector: false,
+            max_chunk_uploads_per_frame: DEFAULT_CHUNK_UPLOADS_INVISIBLE,
         },
         .OnBattery => StateConfig {
             frame_rate_target_raw: FRAME_RATE_UNLIMITED_RAW,
@@ -436,6 +479,7 @@ pub fn StateConfig.default_for(state: PowerState) -> StateConfig {
             graphics_state: .Default,
             show_toasts: true,
             run_garbage_collector: false,
+            max_chunk_uploads_per_frame: DEFAULT_CHUNK_UPLOADS_ON_BATTERY,
         },
         .Abandoned => StateConfig {
             frame_rate_target_raw: 10i32,
@@ -444,6 +488,7 @@ pub fn StateConfig.default_for(state: PowerState) -> StateConfig {
             graphics_state: .Default,
             show_toasts: false,
             run_garbage_collector: false,
+            max_chunk_uploads_per_frame: DEFAULT_CHUNK_UPLOADS_ABANDONED,
         },
     }
 }
@@ -476,6 +521,16 @@ pub fn StateConfig.raw_volume_multiplier(sc: StateConfig, channel: SoundChannel)
     sc.volumes.raw(channel)
 }
 
+/// Returns the per-frame chunk-upload limit configured on `sc`.
+pub fn StateConfig.chunk_upload_limit(sc: StateConfig) -> u32 {
+    sc.max_chunk_uploads_per_frame
+}
+
+/// Sets the per-frame chunk-upload limit configured on `sc`.
+pub fn StateConfig.set_chunk_upload_limit(mut sc: StateConfig, limit: u32) {
+    sc.max_chunk_uploads_per_frame = limit
+}
+
 /// Returns `true` when `a` and `b` have identical normalized settings.
 pub fn StateConfig.eq(a: StateConfig, b: StateConfig) -> bool {
     a.frame_rate_target() == b.frame_rate_target()
@@ -484,6 +539,7 @@ pub fn StateConfig.eq(a: StateConfig, b: StateConfig) -> bool {
         && a.graphics_state == b.graphics_state
         && a.show_toasts == b.show_toasts
         && a.run_garbage_collector == b.run_garbage_collector
+        && a.max_chunk_uploads_per_frame == b.max_chunk_uploads_per_frame
 }
 
 /// Idle timeout settings matching upstream `IdleConfig`.
@@ -616,6 +672,8 @@ pub struct DynamicFpsConfig {
     pub on_battery: StateConfig
     /// Settings applied in `PowerState.Abandoned`.
     pub abandoned: StateConfig
+    /// Minimum cooldown in seconds between GC requests triggered by transitions (`0` = none).
+    pub gc_cooldown_sec: u32 = DEFAULT_GC_COOLDOWN_SEC
 }
 
 /// Returns the default configuration matching upstream `default_config.json`.
@@ -632,6 +690,7 @@ pub fn DynamicFpsConfig.default() -> DynamicFpsConfig {
         invisible: StateConfig.default_for(.Invisible),
         on_battery: StateConfig.default_for(.OnBattery),
         abandoned: StateConfig.default_for(.Abandoned),
+        gc_cooldown_sec: DEFAULT_GC_COOLDOWN_SEC,
     }
 }
 
@@ -687,6 +746,7 @@ pub fn DynamicFpsConfig.eq(a: DynamicFpsConfig, b: DynamicFpsConfig) -> bool {
         && StateConfig.eq(a.invisible, b.invisible)
         && StateConfig.eq(a.on_battery, b.on_battery)
         && StateConfig.eq(a.abandoned, b.abandoned)
+        && a.gc_cooldown_sec == b.gc_cooldown_sec
 }
 
 /// Encodes `cfg` into a canonical `bcfg.BcfgDoc` with sorted section keys.
@@ -696,6 +756,7 @@ pub fn encode_config_doc(cfg: DynamicFpsConfig) -> bcfg.BcfgDoc {
     doc.set_bool("enabled", cfg.enabled)
     doc.set_bool("uncap_menu_frame_rate", cfg.uncap_menu_frame_rate)
     doc.set("ignore_initial_click", cfg.ignore_initial_click.name())
+    doc.set_i64("gc_cooldown_sec", cfg.gc_cooldown_sec.to_i64())
 
     doc.set_i64("idle.abandoned_after_sec", cfg.idle.abandoned_after_sec.to_i64())
     doc.set("idle.condition", cfg.idle.condition.name())
@@ -799,6 +860,7 @@ pub fn decode_config_doc(doc: bcfg.BcfgDoc) -> DynamicFpsConfig {
         invisible: decode_state_from(doc, "invisible", "", def.invisible),
         on_battery: decode_state_from(doc, "on_battery", "unplugged", def.on_battery),
         abandoned: decode_state_from(doc, "abandoned", "", def.abandoned),
+        gc_cooldown_sec: doc.get_i64_clamped("gc_cooldown_sec", def.gc_cooldown_sec.to_i64(), 0i64, 86400i64).to_u32(),
     }
 }
 
@@ -825,6 +887,12 @@ priv fn encode_state_into(mut doc: bcfg.BcfgDoc, state_key: str, sc: StateConfig
     doc.set("$prefix.graphics_state", sc.graphics_state.name())
     doc.set_bool("$prefix.show_toasts", sc.show_toasts)
     doc.set_bool("$prefix.run_garbage_collector", sc.run_garbage_collector)
+    let upload_raw: i64 = if sc.max_chunk_uploads_per_frame == CHUNK_UPLOADS_UNLIMITED {
+        -1i64
+    } else {
+        sc.max_chunk_uploads_per_frame.to_i64()
+    }
+    doc.set_i64("$prefix.max_chunk_uploads_per_frame", upload_raw)
 
     let i: u64 = 0u64
     while i < SOUND_CHANNEL_COUNT {
@@ -885,6 +953,22 @@ priv fn decode_state_from(
         alias_key(a_prefix, "run_garbage_collector"),
         def.run_garbage_collector,
     )
+    let def_upload_i64: i64 = if def.max_chunk_uploads_per_frame == CHUNK_UPLOADS_UNLIMITED {
+        -1i64
+    } else {
+        def.max_chunk_uploads_per_frame.to_i64()
+    }
+    let upload_i64: i64 = get_i64_alias(
+        doc,
+        "$p_prefix.max_chunk_uploads_per_frame",
+        alias_key(a_prefix, "max_chunk_uploads_per_frame"),
+        def_upload_i64,
+    )
+    let max_uploads: u32 = if upload_i64 < 0i64 || upload_i64 >= CHUNK_UPLOADS_UNLIMITED.to_i64() {
+        CHUNK_UPLOADS_UNLIMITED
+    } else {
+        upload_i64.to_u32()
+    }
 
     let vols: VolumeMultipliers = def.volumes
     // Upstream v3.3.0 migration: scalar `volume_multiplier` -> `volume.master`.
@@ -918,6 +1002,7 @@ priv fn decode_state_from(
         graphics_state: gs,
         show_toasts: show_toasts,
         run_garbage_collector: run_gc,
+        max_chunk_uploads_per_frame: max_uploads,
     }
 }
 

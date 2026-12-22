@@ -76,6 +76,27 @@ pub const DEFAULT_CHUNK_DATA_CACHE_SOFT_LIMIT: u32 = 8192u32
 /// in `c2me-opts-chunkio/common/Config.java`).
 pub const DEFAULT_CHUNK_DATA_CACHE_LIMIT: u32 = 32678u32
 
+/// Minimum worker thread count enforced by `msys_wp_create` (`MSYS_WP_MIN_THREADS`).
+pub const WP_MIN_THREADS: u32 = 1u32
+
+/// Maximum worker thread count enforced by `msys_wp_create` (`MSYS_WP_MAX_THREADS`).
+pub const WP_MAX_THREADS: u32 = 64u32
+
+/// Minimum task ring capacity enforced by `msys_wp_create` (`MSYS_WP_MIN_QUEUE_CAP`).
+pub const WP_MIN_QUEUE_CAP: u32 = 1u32
+
+/// Maximum task ring capacity enforced by `msys_wp_create` (`MSYS_WP_MAX_QUEUE_CAP`).
+pub const WP_MAX_QUEUE_CAP: u32 = 65536u32
+
+/// Status code matching `MSYS_WP_OK` (`0`) from `packages/engine/sys/c/worker_pool.h`.
+pub const WP_STATUS_OK: i32 = 0i32
+
+/// Status code matching `MSYS_WP_ERR_INVALID` (`-1`) from `worker_pool.h`.
+pub const WP_STATUS_ERR_INVALID: i32 = -1i32
+
+/// Status code matching `MSYS_WP_ERR_FULL` (`-2`) from `worker_pool.h`.
+pub const WP_STATUS_ERR_FULL: i32 = -2i32
+
 /// Auto-save scheduling mode matching `c2me-opts-scheduling` `Config.AutoSaveMode`.
 @derive(Copy, Eq)
 pub enum AutoSaveMode {
@@ -513,9 +534,39 @@ pub fn chebyshev_dist(ax: i32, az: i32, bx: i32, bz: i32) -> u32 {
     if m > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { m.to_u32() }
 }
 
-/// Returns `true` when `(ax, az)` precedes `(bx, bz)` in canonical `(cz, cx)` order.
+/// Returns `(thread_count, queue_cap)` clamped to `msys_wp_create` ABI bounds
+/// (`1..=64` threads, `1..=65536` queued tasks) for launching a native worker pool.
+pub fn C2meConfig.worker_pool_params(cfg: C2meConfig) -> (u32, u32) {
+    let n: C2meConfig = cfg.normalized()
+    let threads: u32 = std.num.clamp<u32>(n.global_executor_parallelism, WP_MIN_THREADS, WP_MAX_THREADS)
+    let in_flight: u32 = n.max_in_flight()
+    let want_cap: u32 = if in_flight > n.max_pending_tickets { in_flight } else { n.max_pending_tickets }
+    let qcap: u32 = std.num.clamp<u32>(want_cap, WP_MIN_QUEUE_CAP, WP_MAX_QUEUE_CAP)
+    (threads, qcap)
+}
+
+/// Returns `true` when `(ax, az)` precedes `(bx, bz)` in legacy `(cz, cx)` order.
 pub fn chunk_coords_canonical_less(ax: i32, az: i32, bx: i32, bz: i32) -> bool {
     if az != bz { az < bz } else { ax < bx }
+}
+
+/// Returns `true` when `(dim_a, ax, az)` strictly precedes `(dim_b, bx, bz)` in the
+/// global deadlock-free `(dim, cx, cz)` ascending lock order.
+pub fn chunk_dim_coords_less(
+    dim_a: u32,
+    ax: i32,
+    az: i32,
+    dim_b: u32,
+    bx: i32,
+    bz: i32,
+) -> bool {
+    if dim_a != dim_b {
+        dim_a < dim_b
+    } else if ax != bx {
+        ax < bx
+    } else {
+        az < bz
+    }
 }
 
 @overflow(wrap)

@@ -5,8 +5,9 @@ namespace perf_terrain
 // `glMultiDrawArraysIndirect` batch building for Marrow.
 //
 // Built from first principles on top of `packages/core/math` (`math.Frustum`)
-// and `packages/engine/chunk` (`chunk.ChunkQuad`, `chunk.mesh_section_greedy`,
-// `chunk.section_in_frustum`). Pure package (`caps: []`).
+// and `packages/engine/chunk` (`chunk.BakedModelChunkMesher`,
+// `chunk.RegionOriginTable`, `chunk.PaddedSection`, `chunk.section_in_frustum`).
+// Pure package (`caps: []`).
 
 /// Canonical mod identifier matching `marrow.blood`.
 pub const MOD_ID: str = "perf_terrain"

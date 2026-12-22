@@ -1037,3 +1037,47 @@ test "zero_alloc_hot_paths" {
     assert c.hit_count == 32u64
     assert c.miss_count == 16u64
 }
+
+test "perf_startup_mcpt1_15_target_config_toggles_and_build" {
+    assert verify_vessel_mcpt_contract()
+    let def_m: McptToggleConfig = McptToggleConfig.default()
+    assert def_m.enabled_count() == 15u32
+    assert def_m.effective_mask() == VESSEL_MCPT1_ALL_MASK
+    assert (PATCH_GROUP_STATE_TABLE
+        | PATCH_GROUP_QUAD_DEDUP
+        | PATCH_GROUP_LAZY_DFU
+        | PATCH_GROUP_RENDERER_CACHE
+        | PATCH_GROUP_TERRAIN_VETO) == VESSEL_MCPT1_ALL_MASK
+
+    assert select_mcpt_targets(def_m, 0u32).len() == 15u64
+    assert select_mcpt_targets(def_m, wire.MC_1_7_10).len() == 0u64
+    assert select_mcpt_targets(def_m, wire.MC_1_21_1).len() == 10u64
+    assert select_mcpt_targets(def_m, wire.MC_26_1_2).len() == 10u64
+
+    // Group toggles isolate each of the 5 groups cleanly.
+    let only_dfu: McptToggleConfig = McptToggleConfig.from_group_mask(PATCH_GROUP_LAZY_DFU)
+    assert only_dfu.enabled_count() == 3u32
+    assert select_mcpt_targets(only_dfu, 0u32).len() == 3u64
+    assert select_mcpt_targets(only_dfu, wire.MC_1_21_1).len() == 2u64
+    assert select_mcpt_targets(only_dfu, wire.MC_26_1_2).len() == 2u64
+
+    // Per-target fine-grained disable bit.
+    only_dfu.set_target_enabled(PATCH_BIT_DFU_OPTIMIZE, false)
+    assert !only_dfu.is_target_enabled(PATCH_BIT_DFU_OPTIMIZE)
+    assert only_dfu.enabled_count() == 2u32
+
+    let blob_all: Vec<u8> = build_mcpt_table(def_m, 0u32)?
+    assert patch.mcpt_verify(blob_all.view_of())
+    assert patch.mcpt_count(blob_all.view_of()) == 15u32
+
+    let blob_empty: Vec<u8> = build_mcpt_table(McptToggleConfig.all_disabled(), 0u32)?
+    assert patch.mcpt_verify(blob_empty.view_of())
+    assert patch.mcpt_count(blob_empty.view_of()) == 0u32
+
+    let st: StartupState = StartupState.new()
+    assert st.aot_lazy_dfu_enabled()
+    assert st.report().mcpt_enabled_targets == 15u32
+    let active_blob: Vec<u8> = st.build_active_mcpt_table(wire.MC_26_1_2)?
+    assert patch.mcpt_verify(active_blob.view_of())
+    assert patch.mcpt_count(active_blob.view_of()) == 10u32
+}

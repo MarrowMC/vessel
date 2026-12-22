@@ -632,3 +632,66 @@ test "hudcache_bypass_resize_rollback_dirty_and_saturation" {
     assert st.frames_cached == std.u64.MAX
     assert st.total_frames() == std.u64.MAX
 }
+
+test "hudcache_time_of_day_resize_hash_and_fbo_compositor" {
+    let snap: HudSnapshot = base_snapshot()
+    snap.time_of_day = 1000i64
+    let r0: u64 = snap.effective_resize_hash()
+    assert r0 == compute_resize_hash(1920u32, 1080u32, 3u32, 0u64)
+
+    let comp: HudCacheCompositor = HudCacheCompositor.new()
+    let gl = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(gl) } {
+        // Frame 1 (cold): redraws into HudFbo and blits.
+        let r1: HudFrameBeginResult = comp.begin_frame(0u64, snap, 0u32, 1920i32, 1080i32)
+        assert r1 == .RedrawPrepared
+        assert comp.end_redraw_and_blit(0u32, 1920i32, 1080i32)
+        assert comp.fbo.redraws == 1u64 && comp.fbo.blits == 1u64
+        let tel1: HudCacheTelemetry = comp.telemetry()
+        assert tel1.hud_cache_hits == 0u64 && tel1.hud_cache_misses == 1u64
+
+        // Frame 2 (unchanged within 50 ms): skips full HudFbo redraw!
+        let r2: HudFrameBeginResult = comp.begin_frame(10_000_000u64, snap, 0u32, 1920i32, 1080i32)
+        assert r2 == .CachedBlitDone
+        assert comp.fbo.redraws == 1u64 && comp.fbo.blits == 2u64
+        assert comp.state.hud_cache_hits() == 1u64 && comp.state.hud_cache_misses() == 1u64
+
+        // Frame 3 (time_of_day changed): sets DIRTY_TIME_OF_DAY and redraws.
+        snap.time_of_day = 1020i64
+        let r3: HudFrameBeginResult = comp.begin_frame(20_000_000u64, snap, 0u32, 1920i32, 1080i32)
+        assert r3 == .RedrawPrepared
+        assert comp.state.last_dirty_has(DIRTY_TIME_OF_DAY)
+        assert comp.end_redraw_and_blit(0u32, 1920i32, 1080i32)
+        assert comp.fbo.redraws == 2u64
+
+        // Frame 4 (resize_hash / extent changed): recreates FBO.
+        snap.fb_w = 1280u32
+        snap.fb_h = 720u32
+        snap.resize_hash = 42u64
+        assert snap.effective_resize_hash() != r0
+        let r4: HudFrameBeginResult = comp.begin_frame(25_000_000u64, snap, 0u32, 1280i32, 720i32)
+        assert r4 == .RedrawPrepared
+        assert comp.state.last_dirty_has(DIRTY_FRAMEBUFFER)
+        assert comp.end_redraw_and_blit(0u32, 1280i32, 720i32)
+        assert comp.fbo.recreates == 2u64 && comp.fbo.redraws == 3u64
+
+        // Frame 5 (screen open): bypasses cleanly without modifying FBO redraws.
+        snap.screen_open = true
+        assert comp.begin_frame(30_000_000u64, snap, 0u32, 1280i32, 720i32) == .BypassDirect
+        assert comp.fbo.redraws == 3u64
+
+        // Frame 6 (GL alloc failure on resize): falls back to BypassDirect without leaking handles.
+        snap.screen_open = false
+        snap.fb_w = 800u32
+        snap.fb_h = 600u32
+        gl_api.mock_gl_fail_next_alloc(gl)
+        let misses_before: u64 = comp.state.hud_cache_misses()
+        let r6: HudFrameBeginResult = comp.begin_frame(35_000_000u64, snap, 0u32, 800i32, 600i32)
+        assert r6 == .BypassDirect
+        assert comp.state.hud_cache_misses() == misses_before
+
+        comp.destroy_gpu()
+    }
+    assert gl_api.mock_gl_is_clean(gl)
+    gl_api.mock_gl_close(move gl)
+}

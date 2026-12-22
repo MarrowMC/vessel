@@ -870,3 +870,71 @@ test "seeded_256_case_state_transition_fuzz" {
     assert wakes > 0u32
     assert seen_states_mask == 0x3Fu32
 }
+
+test "dynamicfps_state_machine_chunk_uploads_gc_cooldown_and_zero_frame_wake" {
+    assert POWER_STATE_ICONIFIED.is_iconified() && !POWER_STATE_ICONIFIED.is_battery()
+    assert POWER_STATE_BATTERY.is_battery() && !POWER_STATE_BATTERY.is_iconified()
+
+    let cfg: DynamicFpsConfig = DynamicFpsConfig.default()
+    cfg.battery_tracker.enabled = true
+    cfg.battery_tracker.switch_states = true
+    cfg.set_run_gc_on_unfocus(true)
+    cfg.gc_cooldown_sec = 30u32
+    cfg.hovered.set_chunk_upload_limit(6u32)
+
+    // bcfg roundtrip preserves max_chunk_uploads_per_frame and gc_cooldown_sec.
+    let enc: str = encode_config(cfg)
+    let dec: DynamicFpsConfig = decode_config_strict(enc)?
+    assert DynamicFpsConfig.eq(cfg, dec)
+    assert dec.hovered.chunk_upload_limit() == 6u32
+    assert dec.gc_cooldown_sec == 30u32
+
+    // Full chain: Focused -> Unfocused -> Hovered -> Iconified -> Battery.
+    let st: DynamicFpsState = DynamicFpsState.new(1_000_000_000u64)
+    assert st.effective_chunk_upload_budget(16u32) == 16u32
+
+    let .Some(t1) = st.on_window_event(cfg, .FocusLost, 2_000_000_000u64) else { assert false; return }
+    assert st.power_state == .Unfocused && t1.run_gc
+    assert st.effective_chunk_upload_budget(16u32) == DEFAULT_CHUNK_UPLOADS_UNFOCUSED
+    assert st.should_render_frame(2_000_000_000u64)
+    assert !st.should_render_frame(2_100_000_000u64)
+
+    // Instant 0-frame wake on hover even 1 ns after a rendered frame (with 60 FPS cap).
+    let .Some(t2) = st.on_window_event(cfg, .MouseEnter, 2_000_000_001u64) else { assert false; return }
+    assert t2.current == .Hovered && st.is_wake_pending()
+    assert st.next_frame_wait_ns(2_000_000_001u64) == 0u64
+    assert st.should_render_frame(2_000_000_001u64) && !st.is_wake_pending()
+    assert st.effective_chunk_upload_budget(16u32) == 6u32
+
+    // Leave hover -> Unfocused again within 30s cooldown: GC request is throttled!
+    let .Some(t3) = st.on_window_event(cfg, .MouseLeave, 5_000_000_000u64) else { assert false; return }
+    assert t3.current == .Unfocused && !t3.run_gc && st.gc_requests_throttled == 1u64
+
+    // Instant 0-frame wake on KeyDown while still Unfocused (1 FPS) mid-second.
+    assert st.should_render_frame(5_000_000_000u64)
+    assert !st.should_render_frame(5_200_000_000u64)
+    let _ = st.on_window_event(cfg, .KeyDown, 5_200_000_001u64)
+    assert st.next_frame_wait_ns(5_200_000_001u64) == 0u64
+    assert st.should_render_frame(5_200_000_001u64)
+
+    // Iconify -> Invisible (0 FPS, 0 chunk uploads).
+    let .Some(t4) = st.on_window_event(cfg, .Iconified, 6_000_000_000u64) else { assert false; return }
+    assert t4.current.is_iconified() && st.effective_chunk_upload_budget(16u32) == 0u32
+    assert !st.should_render_frame(6_000_000_000u64)
+
+    // Restore + Focus + Discharging -> OnBattery.
+    // Restoring while unfocused re-enters Unfocused after 38s (>= 30s cooldown), firing GC #2.
+    let .Some(t_rest) = st.on_window_event(cfg, .Restored, 40_000_000_000u64) else { assert false; return }
+    assert t_rest.current == .Unfocused && t_rest.run_gc && st.gc_requests_emitted == 2u64
+    let _ = st.on_window_event(cfg, .FocusGained, 40_000_000_000u64)
+    let bu: BatteryStatusUpdate = st.on_battery_status_changed(cfg, .Discharging, 40_000_000_000u64)
+    assert bu.transition is .Some(_) && st.power_state.is_battery()
+    assert st.effective_chunk_upload_budget(16u32) == DEFAULT_CHUNK_UPLOADS_ON_BATTERY
+
+    // Immediate unfocus 1 ns later is still within cooldown; unfocus after 30s fires GC #3.
+    let .Some(t5_early) = st.on_window_event(cfg, .FocusLost, 40_000_000_001u64) else { assert false; return }
+    assert !t5_early.run_gc && st.gc_requests_throttled == 2u64
+    let _ = st.on_window_event(cfg, .FocusGained, 75_000_000_000u64)
+    let .Some(t5) = st.on_window_event(cfg, .FocusLost, 75_000_000_001u64) else { assert false; return }
+    assert t5.run_gc && st.gc_requests_emitted == 3u64
+}

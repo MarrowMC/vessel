@@ -1,0 +1,336 @@
+namespace perf_startup
+
+// Declarative 15-target `MCPT1` configuration toggles and selector matching
+// `packages/core/patch.vessel_aot_patch_set()` (5 groups across 1.21.1 and 26.1.2).
+
+/// Exact count of built-in Vessel AOT `MCPT1` patch targets in `patch.vessel_aot_patch_set()`.
+pub const VESSEL_MCPT1_TARGET_COUNT: u32 = 15u32
+
+/// Bitmask covering all 15 built-in Vessel `MCPT1` patch targets (`0..=14`).
+pub const VESSEL_MCPT1_ALL_MASK: u32 = (1u32 << 15u32) - 1u32
+
+/// Target bit `0`: `StateHolder.populateNeighbours` (`1.21.1`, `ReplaceFieldTable`).
+pub const PATCH_BIT_STATE_NEIGHBOURS_1211: u32 = 1u32 << 0u32
+
+/// Target bit `1`: `StateHolder.initializeNeighbors` (`26.1.2`, `ReplaceFieldTable`).
+pub const PATCH_BIT_STATE_MATRIX_2612: u32 = 1u32 << 1u32
+
+/// Target bit `2`: `FaceBakery.bakeQuad` (`1.21.1`, `DeduplicateReturn`).
+pub const PATCH_BIT_BAKED_QUAD_1211: u32 = 1u32 << 2u32
+
+/// Target bit `3`: `cuboid/FaceBakery.bakeQuad` (`26.1.2`, `DeduplicateReturn`).
+pub const PATCH_BIT_BAKED_QUAD_2612: u32 = 1u32 << 3u32
+
+/// Target bit `4`: `Shapes.create` (`1.21.1..=26.1.2`, `DeduplicateReturn`).
+pub const PATCH_BIT_SHAPES_CREATE: u32 = 1u32 << 4u32
+
+/// Target bit `5`: `VoxelShape.optimize` (`1.21.1..=26.1.2`, `DeduplicateReturn`).
+pub const PATCH_BIT_VOXEL_SHAPE_OPTIMIZE: u32 = 1u32 << 5u32
+
+/// Target bit `6`: `ModelManager.apply` -> `endReload` (`1.21.1`, `TailHook`).
+pub const PATCH_BIT_MODEL_APPLY_END_RELOAD_1211: u32 = 1u32 << 6u32
+
+/// Target bit `7`: `ModelManager.apply` -> `endReload` (`26.1.2`, `TailHook`).
+pub const PATCH_BIT_MODEL_APPLY_END_RELOAD_2612: u32 = 1u32 << 7u32
+
+/// Target bit `8`: `DataFixers.createFixerUpper` (`1.21.1`, `LazyFieldInit`).
+pub const PATCH_BIT_DFU_CREATE_1211: u32 = 1u32 << 8u32
+
+/// Target bit `9`: `DataFixers.optimize` (`1.21.1..=26.1.2`, `RedirectInvoke`).
+pub const PATCH_BIT_DFU_OPTIMIZE: u32 = 1u32 << 9u32
+
+/// Target bit `10`: `DataFixers.DATA_FIXER` (`26.1.2`, `LazyFieldInit`).
+pub const PATCH_BIT_DFU_FIELD_2612: u32 = 1u32 << 10u32
+
+/// Target bit `11`: `EntityType.marrow$cachedRenderer` (`1.21.1..=26.1.2`, `InjectCachedField`).
+pub const PATCH_BIT_ENTITY_RENDERER_CACHE: u32 = 1u32 << 11u32
+
+/// Target bit `12`: `BlockEntityType.marrow$cachedRenderer` (`1.21.1..=26.1.2`, `InjectCachedField`).
+pub const PATCH_BIT_BLOCK_ENTITY_RENDERER_CACHE: u32 = 1u32 << 12u32
+
+/// Target bit `13`: `LevelRenderer.renderSectionLayer` (`1.21.1`, `HeadVeto`).
+pub const PATCH_BIT_TERRAIN_VETO_1211: u32 = 1u32 << 13u32
+
+/// Target bit `14`: `ChunkSectionsToRender.renderGroup` (`26.1.2`, `HeadVeto`).
+pub const PATCH_BIT_TERRAIN_VETO_2612: u32 = 1u32 << 14u32
+
+/// Group mask: compact `StateHolder` neighbor tables (`2` targets, bits `0..=1`).
+pub const PATCH_GROUP_STATE_TABLE: u32 = PATCH_BIT_STATE_NEIGHBOURS_1211 | PATCH_BIT_STATE_MATRIX_2612
+
+/// Group mask: `BakedQuad` / `VoxelShape` dedup + reload purge (`6` targets, bits `2..=7`).
+pub const PATCH_GROUP_QUAD_DEDUP: u32 = PATCH_BIT_BAKED_QUAD_1211
+    | PATCH_BIT_BAKED_QUAD_2612
+    | PATCH_BIT_SHAPES_CREATE
+    | PATCH_BIT_VOXEL_SHAPE_OPTIMIZE
+    | PATCH_BIT_MODEL_APPLY_END_RELOAD_1211
+    | PATCH_BIT_MODEL_APPLY_END_RELOAD_2612
+
+/// Group mask: lazy `DataFixers` initialization and deferred optimize (`3` targets, bits `8..=10`).
+pub const PATCH_GROUP_LAZY_DFU: u32 = PATCH_BIT_DFU_CREATE_1211
+    | PATCH_BIT_DFU_OPTIMIZE
+    | PATCH_BIT_DFU_FIELD_2612
+
+/// Group mask: cached entity and block-entity renderer fields (`2` targets, bits `11..=12`).
+pub const PATCH_GROUP_RENDERER_CACHE: u32 = PATCH_BIT_ENTITY_RENDERER_CACHE
+    | PATCH_BIT_BLOCK_ENTITY_RENDERER_CACHE
+
+/// Group mask: terrain draw head-veto (`2` targets, bits `13..=14`).
+pub const PATCH_GROUP_TERRAIN_VETO: u32 = PATCH_BIT_TERRAIN_VETO_1211 | PATCH_BIT_TERRAIN_VETO_2612
+
+/// Five functional optimization groups inside `patch.vessel_aot_patch_set()`.
+@derive(Copy, Eq)
+pub enum McptPatchGroup {
+    /// Compact shared `StateHolder` neighbor tables (`ferrite`, 2 targets).
+    StateTable
+    /// `BakedQuad` and `VoxelShape` return canonicalization + reload purge (`ferrite`, 6 targets).
+    QuadDedup
+    /// Lazy `DataFixers` initialization and deferred optimize (`perf_startup`, 3 targets).
+    LazyDfu
+    /// Cached entity and block-entity renderer fields (`badopt`, 2 targets).
+    RendererCache
+    /// Terrain render-layer head-veto into `MarrowBridge.onTerrainDraw` (`perf_terrain`, 2 targets).
+    TerrainVeto
+}
+
+/// Returns the canonical lowercase config key for `group`.
+pub fn McptPatchGroup.name(group: McptPatchGroup) -> str {
+    match group {
+        .StateTable => "aot_state_table",
+        .QuadDedup => "aot_quad_dedup",
+        .LazyDfu => "aot_lazy_dfu",
+        .RendererCache => "aot_renderer_cache",
+        .TerrainVeto => "terrain_region_arena",
+    }
+}
+
+/// Returns the `PATCH_GROUP_*` bitmask for `group`.
+pub fn McptPatchGroup.mask(group: McptPatchGroup) -> u32 {
+    match group {
+        .StateTable => PATCH_GROUP_STATE_TABLE,
+        .QuadDedup => PATCH_GROUP_QUAD_DEDUP,
+        .LazyDfu => PATCH_GROUP_LAZY_DFU,
+        .RendererCache => PATCH_GROUP_RENDERER_CACHE,
+        .TerrainVeto => PATCH_GROUP_TERRAIN_VETO,
+    }
+}
+
+/// Maps one `patch.PatchTarget` from `patch.vessel_aot_patch_set()` to its exact
+/// `PATCH_BIT_*` constant by Mojang owner, member, and MC version range.
+/// Returns `.None` for any unrecognized target.
+pub fn classify_mcpt_target(t: patch.PatchTarget) -> Option<u32> {
+    if t.owner_mojang == "net/minecraft/world/level/block/state/StateHolder" {
+        if t.member_mojang == "populateNeighbours" && t.mc_min == wire.MC_1_21_1 {
+            return .Some(PATCH_BIT_STATE_NEIGHBOURS_1211)
+        }
+        if t.member_mojang == "initializeNeighbors" && t.mc_min == wire.MC_26_1_2 {
+            return .Some(PATCH_BIT_STATE_MATRIX_2612)
+        }
+    } else if t.owner_mojang == "net/minecraft/client/renderer/block/model/FaceBakery"
+        && t.member_mojang == "bakeQuad"
+        && t.mc_min == wire.MC_1_21_1
+    {
+        return .Some(PATCH_BIT_BAKED_QUAD_1211)
+    } else if t.owner_mojang == "net/minecraft/client/resources/model/cuboid/FaceBakery"
+        && t.member_mojang == "bakeQuad"
+        && t.mc_min == wire.MC_26_1_2
+    {
+        return .Some(PATCH_BIT_BAKED_QUAD_2612)
+    } else if t.owner_mojang == "net/minecraft/world/phys/shapes/Shapes"
+        && t.member_mojang == "create"
+    {
+        return .Some(PATCH_BIT_SHAPES_CREATE)
+    } else if t.owner_mojang == "net/minecraft/world/phys/shapes/VoxelShape"
+        && t.member_mojang == "optimize"
+    {
+        return .Some(PATCH_BIT_VOXEL_SHAPE_OPTIMIZE)
+    } else if t.owner_mojang == "net/minecraft/client/resources/model/ModelManager"
+        && t.member_mojang == "apply"
+    {
+        if t.mc_min == wire.MC_1_21_1 {
+            return .Some(PATCH_BIT_MODEL_APPLY_END_RELOAD_1211)
+        }
+        if t.mc_min == wire.MC_26_1_2 {
+            return .Some(PATCH_BIT_MODEL_APPLY_END_RELOAD_2612)
+        }
+    } else if t.owner_mojang == "net/minecraft/util/datafix/DataFixers" {
+        if t.member_mojang == "createFixerUpper" && t.mc_min == wire.MC_1_21_1 {
+            return .Some(PATCH_BIT_DFU_CREATE_1211)
+        }
+        if t.member_mojang == "optimize" {
+            return .Some(PATCH_BIT_DFU_OPTIMIZE)
+        }
+        if t.member_mojang == "DATA_FIXER" && t.mc_min == wire.MC_26_1_2 {
+            return .Some(PATCH_BIT_DFU_FIELD_2612)
+        }
+    } else if t.owner_mojang == "net/minecraft/world/entity/EntityType"
+        && t.member_mojang == r"marrow$cachedRenderer"
+    {
+        return .Some(PATCH_BIT_ENTITY_RENDERER_CACHE)
+    } else if t.owner_mojang == "net/minecraft/world/level/block/entity/BlockEntityType"
+        && t.member_mojang == r"marrow$cachedRenderer"
+    {
+        return .Some(PATCH_BIT_BLOCK_ENTITY_RENDERER_CACHE)
+    } else if t.owner_mojang == "net/minecraft/client/renderer/LevelRenderer"
+        && t.member_mojang == "renderSectionLayer"
+        && t.mc_min == wire.MC_1_21_1
+    {
+        return .Some(PATCH_BIT_TERRAIN_VETO_1211)
+    } else if t.owner_mojang == "net/minecraft/client/renderer/chunk/ChunkSectionsToRender"
+        && t.member_mojang == "renderGroup"
+        && t.mc_min == wire.MC_26_1_2
+    {
+        return .Some(PATCH_BIT_TERRAIN_VETO_2612)
+    }
+    .None
+}
+
+/// Group-level and per-target toggles for all 15 `MCPT1` AOT JVM patch targets.
+///
+/// Group booleans mirror `mods/vessel/config_io.blood` (`VesselControlConfig`), while
+/// `target_mask` provides optional fine-grained per-target disabling (`0..=14`).
+@derive(Copy, Eq)
+pub struct McptToggleConfig {
+    /// Enables compact `StateHolder` neighbor tables (bits `0..=1`).
+    pub aot_state_table: bool = true
+    /// Enables `BakedQuad` and `VoxelShape` dedup + reload purge (bits `2..=7`).
+    pub aot_quad_dedup: bool = true
+    /// Enables lazy `DataFixers` initialization and deferred optimize (bits `8..=10`).
+    pub aot_lazy_dfu: bool = true
+    /// Enables cached `EntityType` / `BlockEntityType` renderer fields (bits `11..=12`).
+    pub aot_renderer_cache: bool = true
+    /// Enables terrain draw head-veto into `MarrowBridge.onTerrainDraw` (bits `13..=14`).
+    pub terrain_draw_veto: bool = true
+    /// Fine-grained 15-bit per-target enable mask intersected with the group toggles.
+    pub target_mask: u32 = VESSEL_MCPT1_ALL_MASK
+}
+
+/// Returns `McptToggleConfig` with all 5 groups and all 15 targets enabled.
+pub fn McptToggleConfig.default() -> McptToggleConfig {
+    McptToggleConfig {}
+}
+
+/// Returns `McptToggleConfig` with all 5 groups and all 15 targets disabled.
+pub fn McptToggleConfig.all_disabled() -> McptToggleConfig {
+    McptToggleConfig {
+        aot_state_table: false,
+        aot_quad_dedup: false,
+        aot_lazy_dfu: false,
+        aot_renderer_cache: false,
+        terrain_draw_veto: false,
+        target_mask: 0u32,
+    }
+}
+
+/// Constructs `McptToggleConfig` enabling only the `PATCH_GROUP_*` / `PATCH_BIT_*` bits set in `mask`.
+pub fn McptToggleConfig.from_group_mask(mask: u32) -> McptToggleConfig {
+    let clean: u32 = mask & VESSEL_MCPT1_ALL_MASK
+    McptToggleConfig {
+        aot_state_table: (clean & PATCH_GROUP_STATE_TABLE) != 0u32,
+        aot_quad_dedup: (clean & PATCH_GROUP_QUAD_DEDUP) != 0u32,
+        aot_lazy_dfu: (clean & PATCH_GROUP_LAZY_DFU) != 0u32,
+        aot_renderer_cache: (clean & PATCH_GROUP_RENDERER_CACHE) != 0u32,
+        terrain_draw_veto: (clean & PATCH_GROUP_TERRAIN_VETO) != 0u32,
+        target_mask: clean,
+    }
+}
+
+/// Returns the effective 15-bit mask of enabled `MCPT1` targets (group booleans
+/// intersected with `cfg.target_mask & VESSEL_MCPT1_ALL_MASK`).
+pub fn McptToggleConfig.effective_mask(cfg: McptToggleConfig) -> u32 {
+    let g: u32 = 0u32
+    if cfg.aot_state_table { g = g | PATCH_GROUP_STATE_TABLE }
+    if cfg.aot_quad_dedup { g = g | PATCH_GROUP_QUAD_DEDUP }
+    if cfg.aot_lazy_dfu { g = g | PATCH_GROUP_LAZY_DFU }
+    if cfg.aot_renderer_cache { g = g | PATCH_GROUP_RENDERER_CACHE }
+    if cfg.terrain_draw_veto { g = g | PATCH_GROUP_TERRAIN_VETO }
+    g & (cfg.target_mask & VESSEL_MCPT1_ALL_MASK)
+}
+
+/// Returns `true` when every bit in `bit` is enabled under `cfg`.
+pub fn McptToggleConfig.is_target_enabled(cfg: McptToggleConfig, bit: u32) -> bool {
+    let eff: u32 = cfg.effective_mask()
+    bit != 0u32 && (eff & bit) == bit
+}
+
+/// Enables or disables specific bit(s) inside `cfg.target_mask` (masked to the 15 targets).
+pub fn McptToggleConfig.set_target_enabled(mut cfg: McptToggleConfig, bit: u32, enabled: bool) {
+    let clean: u32 = bit & VESSEL_MCPT1_ALL_MASK
+    if enabled {
+        cfg.target_mask = (cfg.target_mask & VESSEL_MCPT1_ALL_MASK) | clean
+    } else {
+        cfg.target_mask = (cfg.target_mask & VESSEL_MCPT1_ALL_MASK) & (VESSEL_MCPT1_ALL_MASK ^ clean)
+    }
+}
+
+/// Returns the number of individually enabled `MCPT1` targets (`0..=15`).
+pub fn McptToggleConfig.enabled_count(cfg: McptToggleConfig) -> u32 {
+    let m: u32 = cfg.effective_mask()
+    let c: u32 = 0u32
+    let i: u32 = 0u32
+    while i < VESSEL_MCPT1_TARGET_COUNT {
+        if ((m >> i) & 1u32) != 0u32 {
+            c += 1u32
+        }
+        i += 1u32
+    }
+    c
+}
+
+/// Returns the filtered subset of `patch.vessel_aot_patch_set()` enabled by `cfg` and
+/// applicable to `mc_code` (pass `0` to include all version ranges for a multi-version `.clot`).
+///
+/// For `wire.MC_1_7_10`, returns an empty vector because the 15 built-in targets apply to
+/// `1.21.1` and `26.1.2`.
+pub fn select_mcpt_targets(cfg: McptToggleConfig, mc_code: u32) -> Vec<patch.PatchTarget> {
+    let mask: u32 = cfg.effective_mask()
+    let all: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
+    let out: Vec<patch.PatchTarget> = Vec.with_capacity<patch.PatchTarget>(all.len())
+    let i: u64 = 0u64
+    while i < all.len() {
+        let t: patch.PatchTarget = all[i]
+        let bit_opt: Option<u32> = classify_mcpt_target(t)
+        let keep_bit: bool = match bit_opt {
+            .Some(b) => (mask & b) != 0u32,
+            .None => false,
+        }
+        let keep_mc: bool = mc_code == 0u32 || (t.mc_min <= mc_code && mc_code <= t.mc_max)
+        if keep_bit && keep_mc {
+            out.push(t.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Builds a deterministic, CRC-32-checksummed `MCPT1` binary table containing the
+/// targets selected by `select_mcpt_targets(cfg, mc_code)`.
+pub fn build_mcpt_table(cfg: McptToggleConfig, mc_code: u32) -> Vec<u8> fails { patch.PatchError } {
+    let targets: Vec<patch.PatchTarget> = select_mcpt_targets(cfg, mc_code)
+    let pb: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
+    pb.add_all(targets.view_of())
+    patch.PatchSetBuilder.finish(move pb)?
+}
+
+/// Verifies at runtime that `patch.vessel_aot_patch_set()` contains exactly `15` targets
+/// in a 1:1 bijection with `VESSEL_MCPT1_ALL_MASK`.
+pub fn verify_vessel_mcpt_contract() -> bool {
+    let all: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
+    if all.len() != VESSEL_MCPT1_TARGET_COUNT.to_u64() {
+        return false
+    }
+    let seen: u32 = 0u32
+    let i: u64 = 0u64
+    while i < all.len() {
+        match classify_mcpt_target(all[i]) {
+            .Some(b) => {
+                if (seen & b) != 0u32 {
+                    return false
+                }
+                seen = seen | b
+            },
+            .None => return false,
+        }
+        i += 1u64
+    }
+    seen == VESSEL_MCPT1_ALL_MASK
+}

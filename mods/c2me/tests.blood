@@ -610,10 +610,10 @@ priv fn run_scheduler_fuzz_case(seed: u64) -> u64 {
                         }
                         a_idx += 1u64
                     }
-                    active.push(t)
                     digest = fold_digest(digest, t.seq)
                     digest = fold_digest(digest, t.worker_id.to_u64())
                     digest = fold_digest(digest, pack_chunk_pos(t.cx, t.cz))
+                    active.push(move t)
                 },
                 .None => break,
             }
@@ -741,4 +741,131 @@ test "c2me_budget_zero_alloc_probes" {
     cfg.per_worker_concurrency = 1u32
     let sched: ChunkGenScheduler = ChunkGenScheduler.new(cfg)
     assert probe_scheduler_zero_alloc(mut sched) > 1000u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn probe_c2me_batch_and_task_zero_alloc(
+    mut tbl: ChunkRadiusLockTable,
+    keys: [ChunkLockKey],
+    mut scratch: [ChunkLockKey],
+    mut raw: [u8],
+    task: C2meWorkerTask,
+) -> u64 {
+    let acc: u64 = 0u64
+    if tbl.try_acquire_batch_sorted(keys, mut scratch, 77u64) is .Acquired {
+        acc += tbl.max_stripe_load().to_u64()
+        acc += tbl.release_batch(keys, 77u64).to_u64()
+    }
+    if task.encode_le(mut raw, 0u64) {
+        if C2meWorkerTask.decode_le(raw, 0u64) is .Some(dec) {
+            if dec == task { acc += 1u64 }
+        }
+    }
+    acc
+}
+
+test "c2me_sorted_dim_cx_cz_batch_locks_and_meshing_usage" {
+    assert chunk_dim_coords_less(0u32, 99i32, 99i32, 1u32, -99i32, -99i32)
+    assert chunk_dim_coords_less(0u32, -1i32, 5i32, 0u32, 0i32, -5i32)
+    assert chunk_dim_coords_less(0u32, 0i32, -1i32, 0u32, 0i32, 0i32)
+
+    let out: [ChunkLockKey; 9] = [ChunkLockKey { dim: 0u32, cx: 0i32, cz: 0i32, usage: .WorldGen }; 9]
+    assert canonical_dim_radius_coords(2u32, .Meshing, 0i32, 0i32, 1u32, mut out) == 9u32
+    assert out[0u64].cx == -1i32 && out[0u64].cz == -1i32
+    assert out[1u64].cx == -1i32 && out[1u64].cz == 0i32
+    assert out[3u64].cx == 0i32 && out[3u64].cz == -1i32
+    let i: u64 = 1u64
+    while i < 9u64 {
+        assert chunk_lock_key_less(out[i - 1u64], out[i])
+        i += 1u64
+    }
+
+    let tbl: ChunkRadiusLockTable = ChunkRadiusLockTable.with_capacity(256u32, 32u32)
+    // Unsorted multi-dimension batch with a duplicate entry succeeds atomically without self-contention.
+    let keys: [ChunkLockKey; 4] = [
+        ChunkLockKey { dim: 1u32, cx: 2i32, cz: 3i32, usage: .WorldGen },
+        ChunkLockKey { dim: 0u32, cx: -1i32, cz: 4i32, usage: .Meshing },
+        ChunkLockKey { dim: 0u32, cx: -1i32, cz: 4i32, usage: .Meshing },
+        ChunkLockKey { dim: 0u32, cx: -1i32, cz: 4i32, usage: .WorldGen },
+    ]
+    let scratch: [ChunkLockKey; 4] = keys
+    assert tbl.try_acquire_batch_sorted(keys, mut scratch, 10u64) is .Acquired
+    assert tbl.locked_count() == 3u32
+    assert tbl.max_stripe_load() >= 1u32
+
+    // Contending on (0, -1, 4, Meshing) reports first conflict in sorted (dim, cx, cz, usage) order and rolls back.
+    let clash: [ChunkLockKey; 2] = [
+        ChunkLockKey { dim: 1u32, cx: 2i32, cz: 3i32, usage: .WorldGen },
+        ChunkLockKey { dim: 0u32, cx: -1i32, cz: 4i32, usage: .Meshing },
+    ]
+    let sc2: [ChunkLockKey; 2] = clash
+    assert tbl.try_acquire_batch_sorted(clash, mut sc2, 20u64) == .Contended { cx: -1i32, cz: 4i32, owner: 10u64 }
+    assert tbl.locked_count() == 3u32
+    assert tbl.release_batch(keys, 10u64) == 3u32
+    assert tbl.locked_count() == 0u32
+}
+
+test "c2me_mesh_jobs_generation_cancel_and_worker_task_abi" {
+    assert std.mem.size_of<C2meWorkerTask>() == C2ME_WORKER_TASK_BYTES
+    let cfg: C2meConfig = C2meConfig.default(8u32)
+    cfg.global_executor_parallelism = 2u32
+    cfg.per_worker_concurrency = 2u32
+    let (wp_t, wp_q): (u32, u32) = cfg.worker_pool_params()
+    assert wp_t == 2u32 && wp_q >= WP_MIN_QUEUE_CAP && wp_q <= WP_MAX_QUEUE_CAP
+
+    let sched: ChunkGenScheduler = ChunkGenScheduler.new(cfg)
+    sched.set_enforce_dependencies(false)
+
+    let _ = sched.enqueue_with(0u32, 0i32, 0i32, .Features, 31i32, 0u32, 0u32, false)
+    let _ = sched.enqueue_mesh(0u32, 0i32, 4i32, 0i32, 33i32, 0u32, 1u32)
+    let _ = sched.enqueue_with(0u32, 5i32, 0i32, .Empty, 46i32, 5u32, 0u32, false)
+    let tc: [u32; 4] = sched.tier_counts()
+    assert tc[0u64] == 1u32 && tc[1u64] == 1u32 && tc[2u64] == 0u32 && tc[3u64] == 1u32
+
+    // Pop mesh job (alongside WorldGen on same chunk: disjoint LockUsage.Meshing!).
+    let .Some(t_gen) = sched.try_pop_worker_task(0u32, 101u32) else { assert false; return }
+    let .Some(t_mesh) = sched.try_pop_worker_task(1u32, 202u32) else { assert false; return }
+    assert t_gen.job_kind == C2meJobKind.ChunkGen.tag() && t_gen.user_slot == 101u32
+    assert t_mesh.job_kind == C2meJobKind.ChunkMesh.tag() && t_mesh.section_y == 4i32 && t_mesh.lock_usage == LockUsage.Meshing.tag()
+    assert (t_mesh.flags & TASK_FLAG_MESH_JOB) != 0u32
+
+    // 64-byte LE roundtrip.
+    let raw: [u8; 64] = [0u8; 64]
+    assert t_mesh.encode_le(mut raw, 0u64)
+    assert C2meWorkerTask.decode_le(raw, 0u64) == .Some(t_mesh)
+
+    // Superseding (0, 4, 0) mesh invalidates in-flight t_mesh without cancelling t_gen!
+    assert sched.enqueue_mesh(0u32, 0i32, 4i32, 0i32, 33i32, 0u32, 1u32).is_some()
+    assert !sched.is_task_current(t_mesh)
+    assert sched.is_task_current(t_gen)
+
+    // Completing stale t_mesh releases its lock halo and counts stale_dropped_count (not completed_count).
+    assert sched.complete_worker_task(t_mesh, WP_STATUS_OK)
+    assert sched.stale_dropped_count == 1u64
+    assert sched.completed_count == 0u64
+    assert sched.worker_load(1u32) == 0u32
+
+    // cancel_chunk invalidates in-flight t_gen; completing it still releases locks without advancing status.
+    let _ = sched.cancel_chunk(0u32, 0i32, 0i32)
+    assert !sched.is_task_current(t_gen)
+    assert sched.complete_worker_task(t_gen, WP_STATUS_OK)
+    assert sched.chunk_status(0u32, 0i32, 0i32).is_none()
+    assert sched.locks.locked_count() == 0u32
+
+    // requeue_after_wp_reject releases lock and re-enqueues on WP_STATUS_ERR_FULL.
+    let .Some(t_bg) = sched.try_pop_worker_task(0u32, 303u32) else { assert false; return }
+    assert sched.requeue_after_wp_reject(t_bg, WP_STATUS_ERR_FULL)
+    assert sched.locks.locked_count() == 0u32 && sched.pending_count() == 1u32
+
+    let _ = sched.cancel_all()
+    assert sched.pending_count() == 0u32 && sched.global_epoch == 2u64
+
+    // Zero-alloc batch lock + ABI codec probe.
+    let tbl_z: ChunkRadiusLockTable = ChunkRadiusLockTable.with_capacity(64u32, 16u32)
+    let kz: [ChunkLockKey; 2] = [
+        ChunkLockKey { dim: 0u32, cx: 1i32, cz: 0i32, usage: .WorldGen },
+        ChunkLockKey { dim: 0u32, cx: 0i32, cz: 1i32, usage: .WorldGen },
+    ]
+    let sz: [ChunkLockKey; 2] = kz
+    assert probe_c2me_batch_and_task_zero_alloc(mut tbl_z, kz, mut sz, mut raw, t_mesh) >= 3u64
 }
