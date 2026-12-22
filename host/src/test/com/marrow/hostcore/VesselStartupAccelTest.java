@@ -54,6 +54,7 @@ public final class VesselStartupAccelTest {
         testStartupPhaseTimerErrorsAndRealClock();
         testStartupPhaseTimerScopeClosedAfterReset();
         testStartupPhaseTimerOpenAndResetSerializeClockSampling();
+        testStartupPhaseTimerNamedPhasesAndResetSerializeClockSampling();
 
         System.out.println("[VesselStartupAccelTest] passed=" + passed + " failed=" + failed);
         if (failed != 0) {
@@ -1209,6 +1210,276 @@ public final class VesselStartupAccelTest {
             resetThread2.join(3_000L);
             openThread2.join(3_000L);
         }
+    }
+
+    private static void testStartupPhaseTimerNamedPhasesAndResetSerializeClockSampling() throws Exception {
+        // 1. begin() holds lock while sampling clock, so reset() waits and clears the pre-reset phase.
+        final AtomicLong clock1 = new AtomicLong(0L);
+        final CountDownLatch beginInClock = new CountDownLatch(1);
+        final CountDownLatch releaseBegin = new CountDownLatch(1);
+        final CountDownLatch reset1Done = new CountDownLatch(1);
+        final AtomicBoolean beginPausedOnce = new AtomicBoolean(false);
+        final StartupPhaseTimer timer1 = new StartupPhaseTimer(new LongSupplier() {
+            @Override
+            public long getAsLong() {
+                long sample = clock1.get();
+                if ("startup-timer-begin-1".equals(Thread.currentThread().getName())
+                    && beginPausedOnce.compareAndSet(false, true)) {
+                    beginInClock.countDown();
+                    try {
+                        releaseBegin.await(5L, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return sample;
+            }
+        });
+        Thread beginThread1 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                timer1.begin("x");
+            }
+        }, "startup-timer-begin-1");
+        Thread resetThread1 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    timer1.reset();
+                } finally {
+                    reset1Done.countDown();
+                }
+            }
+        }, "startup-timer-reset-n1");
+        try {
+            clock1.set(10L);
+            beginThread1.start();
+            check(beginInClock.await(3L, TimeUnit.SECONDS), "begin entered nanoClock");
+            clock1.set(100L);
+            resetThread1.start();
+            check(awaitBlocked(resetThread1, reset1Done, 3_000L), "reset blocks while begin samples clock");
+            check(reset1Done.getCount() == 1L, "reset did not overtake begin after clock sample");
+            releaseBegin.countDown();
+            beginThread1.join(3_000L);
+            check(!beginThread1.isAlive(), "begin thread exited after release");
+            check(reset1Done.await(3L, TimeUnit.SECONDS), "reset finished after begin released");
+            resetThread1.join(3_000L);
+
+            checkEq(Integer.valueOf(0), Integer.valueOf(timer1.phaseCount()), "pre-reset begin cleared by reset");
+            check(timer1.formatJson().contains("\"active\":0"), "active count is 0 after begin-then-reset");
+            expectThrows(IllegalStateException.class, "pre-reset begin cannot be ended after reset", new Runnable() {
+                @Override
+                public void run() {
+                    timer1.end("x");
+                }
+            });
+        } finally {
+            releaseBegin.countDown();
+            beginThread1.join(3_000L);
+            resetThread1.join(3_000L);
+        }
+
+        // 2. reset() holds lock while sampling origin, so begin() samples post-reset clock (105 -> 110 = 5 ns).
+        final AtomicLong clock2 = new AtomicLong(0L);
+        final CountDownLatch reset2InClock = new CountDownLatch(1);
+        final CountDownLatch releaseReset2 = new CountDownLatch(1);
+        final CountDownLatch begin2Done = new CountDownLatch(1);
+        final AtomicBoolean reset2PausedOnce = new AtomicBoolean(false);
+        final StartupPhaseTimer timer2 = new StartupPhaseTimer(new LongSupplier() {
+            @Override
+            public long getAsLong() {
+                long sample = clock2.get();
+                if ("startup-timer-reset-n2".equals(Thread.currentThread().getName())
+                    && reset2PausedOnce.compareAndSet(false, true)) {
+                    reset2InClock.countDown();
+                    try {
+                        releaseReset2.await(5L, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return sample;
+            }
+        });
+        Thread resetThread2 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                timer2.reset();
+            }
+        }, "startup-timer-reset-n2");
+        Thread beginThread2 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    timer2.begin("x");
+                } finally {
+                    begin2Done.countDown();
+                }
+            }
+        }, "startup-timer-begin-2");
+        try {
+            clock2.set(100L);
+            resetThread2.start();
+            check(reset2InClock.await(3L, TimeUnit.SECONDS), "reset entered nanoClock before begin");
+            clock2.set(105L);
+            beginThread2.start();
+            check(awaitBlocked(beginThread2, begin2Done, 3_000L), "begin blocks while reset samples origin clock");
+            check(begin2Done.getCount() == 1L, "begin did not finish before reset released");
+            releaseReset2.countDown();
+            resetThread2.join(3_000L);
+            check(begin2Done.await(3L, TimeUnit.SECONDS), "begin finished after reset released");
+            beginThread2.join(3_000L);
+
+            clock2.set(110L);
+            long dur = timer2.end("x");
+            checkEq(Long.valueOf(5L), Long.valueOf(dur), "post-reset named phase measures 5 ns");
+            checkEq(Long.valueOf(5L), Long.valueOf(timer2.phaseNanos("x")), "post-reset named phase stored 5 ns");
+            checkEq(Long.valueOf(10L), Long.valueOf(timer2.wallNanos()), "wall time anchored at 100 ns reset origin");
+        } finally {
+            releaseReset2.countDown();
+            resetThread2.join(3_000L);
+            beginThread2.join(3_000L);
+        }
+
+        // 3. end() holds lock while sampling clock, so a delayed end finishes before reset and cannot remove a newer phase.
+        final AtomicLong clock3 = new AtomicLong(10L);
+        final CountDownLatch endInClock = new CountDownLatch(1);
+        final CountDownLatch releaseEnd = new CountDownLatch(1);
+        final CountDownLatch reset3Done = new CountDownLatch(1);
+        final AtomicBoolean endPausedOnce = new AtomicBoolean(false);
+        final AtomicLong endedDur = new AtomicLong(-1L);
+        final StartupPhaseTimer timer3 = new StartupPhaseTimer(new LongSupplier() {
+            @Override
+            public long getAsLong() {
+                long sample = clock3.get();
+                if ("startup-timer-end-3".equals(Thread.currentThread().getName())
+                    && endPausedOnce.compareAndSet(false, true)) {
+                    endInClock.countDown();
+                    try {
+                        releaseEnd.await(5L, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return sample;
+            }
+        });
+        timer3.begin("x");
+        Thread endThread3 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                endedDur.set(timer3.end("x"));
+            }
+        }, "startup-timer-end-3");
+        Thread resetThread3 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    timer3.reset();
+                } finally {
+                    reset3Done.countDown();
+                }
+            }
+        }, "startup-timer-reset-n3");
+        try {
+            clock3.set(20L);
+            endThread3.start();
+            check(endInClock.await(3L, TimeUnit.SECONDS), "end entered nanoClock");
+            clock3.set(100L);
+            resetThread3.start();
+            check(awaitBlocked(resetThread3, reset3Done, 3_000L), "reset blocks while end samples clock");
+            check(reset3Done.getCount() == 1L, "reset did not overtake end after clock sample");
+            releaseEnd.countDown();
+            endThread3.join(3_000L);
+            check(!endThread3.isAlive(), "end thread exited after release");
+            check(reset3Done.await(3L, TimeUnit.SECONDS), "reset finished after end released");
+            resetThread3.join(3_000L);
+
+            checkEq(Long.valueOf(10L), Long.valueOf(endedDur.get()), "pre-reset end recorded 10 ns before reset");
+            checkEq(Integer.valueOf(0), Integer.valueOf(timer3.phaseCount()), "reset cleared pre-reset ended phase");
+            clock3.set(105L);
+            timer3.begin("x");
+            clock3.set(110L);
+            checkEq(Long.valueOf(5L), Long.valueOf(timer3.end("x")), "post-reset named phase stays intact and measures 5 ns");
+        } finally {
+            releaseEnd.countDown();
+            endThread3.join(3_000L);
+            resetThread3.join(3_000L);
+        }
+
+        // 4. reset() holds lock while sampling origin, so a concurrent end() waits and fails after reset clears the phase.
+        final AtomicLong clock4 = new AtomicLong(10L);
+        final CountDownLatch reset4InClock = new CountDownLatch(1);
+        final CountDownLatch releaseReset4 = new CountDownLatch(1);
+        final CountDownLatch end4Done = new CountDownLatch(1);
+        final AtomicBoolean reset4PausedOnce = new AtomicBoolean(false);
+        final AtomicReference<Throwable> end4Error = new AtomicReference<Throwable>();
+        final StartupPhaseTimer timer4 = new StartupPhaseTimer(new LongSupplier() {
+            @Override
+            public long getAsLong() {
+                long sample = clock4.get();
+                if ("startup-timer-reset-n4".equals(Thread.currentThread().getName())
+                    && reset4PausedOnce.compareAndSet(false, true)) {
+                    reset4InClock.countDown();
+                    try {
+                        releaseReset4.await(5L, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return sample;
+            }
+        });
+        timer4.begin("x");
+        Thread resetThread4 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                timer4.reset();
+            }
+        }, "startup-timer-reset-n4");
+        Thread endThread4 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    timer4.end("x");
+                } catch (IllegalStateException e) {
+                    end4Error.set(e);
+                } finally {
+                    end4Done.countDown();
+                }
+            }
+        }, "startup-timer-end-4");
+        try {
+            clock4.set(100L);
+            resetThread4.start();
+            check(reset4InClock.await(3L, TimeUnit.SECONDS), "reset entered nanoClock before end");
+            clock4.set(105L);
+            endThread4.start();
+            check(awaitBlocked(endThread4, end4Done, 3_000L), "end blocks while reset samples origin clock");
+            check(end4Done.getCount() == 1L, "end did not finish before reset released");
+            releaseReset4.countDown();
+            resetThread4.join(3_000L);
+            check(end4Done.await(3L, TimeUnit.SECONDS), "end finished after reset released");
+            endThread4.join(3_000L);
+
+            check(end4Error.get() instanceof IllegalStateException, "end throws IllegalStateException after serialized reset");
+            checkEq(Integer.valueOf(0), Integer.valueOf(timer4.phaseCount()), "no phase recorded when end runs after reset");
+        } finally {
+            releaseReset4.countDown();
+            resetThread4.join(3_000L);
+            endThread4.join(3_000L);
+        }
+    }
+
+    private static boolean awaitBlocked(Thread thread, CountDownLatch done, long timeoutMs) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        while (done.getCount() > 0L && System.nanoTime() < deadline) {
+            if (thread.getState() == Thread.State.BLOCKED) {
+                return true;
+            }
+            Thread.yield();
+        }
+        return thread.getState() == Thread.State.BLOCKED;
     }
 
     private static void check(boolean cond, String msg) {

@@ -3304,11 +3304,15 @@ public final class VesselHudCacheBridge {
         }
         logWarn(diag, "HUD_RESTORE_FAILED", site + " failed: " + t);
         if (primary != null) {
-            primary.addSuppressed(t);
+            if (primary != t) {
+                primary.addSuppressed(t);
+            }
             return firstRestore;
         }
         if (firstRestore != null) {
-            firstRestore.addSuppressed(t);
+            if (firstRestore != t) {
+                firstRestore.addSuppressed(t);
+            }
             return firstRestore;
         }
         return t;

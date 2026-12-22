@@ -1175,9 +1175,59 @@ public final class VesselHudCacheBridgeTest {
             check(caught4 == loneEndErr, "L2 lone glEnd failure propagated");
             checkEq(0, FakeGlState.matrixStackDepth, "L2 matrix stack restored after lone glEnd failure");
             checkEq(0.2f, FakeGlState.currentColor[0], "L2 currentColor R restored after lone glEnd failure");
+
+            // 5. Reused IllegalStateException on vertex and glEnd escapes once without self-suppression.
+            FakeGlState.currentColor = new float[] { 0.2f, 0.3f, 0.5f, 0.8f };
+            IllegalStateException reusedPrimary = new IllegalStateException("reused-draw-fail");
+            FakeGlState.errorOnVertex2f = reusedPrimary;
+            FakeGlState.errorOnEnd = reusedPrimary;
+            Throwable caught5 = null;
+            try {
+                b2.executeHud(key, gl2, () -> {});
+            } catch (Throwable t) {
+                caught5 = t;
+            }
+            check(caught5 == reusedPrimary, "L2 reused draw and glEnd exception escapes once");
+            checkEq(0, caught5 == null ? -1 : caught5.getSuppressed().length, "L2 reused primary not self-suppressed");
+            checkEq(0, FakeGlState.matrixStackDepth, "L2 matrix stack restored after reused draw+glEnd failure");
+            checkEq(0.2f, FakeGlState.currentColor[0], "L2 currentColor R restored after reused draw+glEnd failure");
+
+            // 6. Reused fatal VirtualMachineError still propagates directly without self-suppression.
+            VirtualMachineError reusedVme = new VirtualMachineError("reused-vme") {
+                private static final long serialVersionUID = 1L;
+            };
+            FakeGlState.errorOnVertex2f = reusedVme;
+            FakeGlState.errorOnEnd = reusedVme;
+            Throwable caught6 = null;
+            try {
+                b2.executeHud(key, gl2, () -> {});
+            } catch (Throwable t) {
+                caught6 = t;
+            }
+            check(caught6 == reusedVme, "L2 reused fatal VirtualMachineError propagated");
+            checkEq(0, caught6 == null ? -1 : caught6.getSuppressed().length, "L2 reused fatal error not self-suppressed");
+
+            // 7. Reused exception across multiple restore failures (firstRestore == t) escapes once.
+            int endCallsBefore7 = FakeGlState.endCalls;
+            IllegalStateException reusedRestore = new IllegalStateException("reused-restore-fail");
+            FakeGlState.errorOnVertex2f = null;
+            FakeGlState.errorOnEnd = null;
+            FakeGlState.errorOnPopMatrix = reusedRestore;
+            Throwable caught7 = null;
+            try {
+                b2.executeHud(key, gl2, () -> {});
+            } catch (Throwable t) {
+                caught7 = t;
+            }
+            FakeGlState.errorOnPopMatrix = null;
+            checkEq(endCallsBefore7 + 1, FakeGlState.endCalls, "L2 draw completed before reused restore failure");
+            check(caught7 == reusedRestore, "L2 reused firstRestore exception escapes once");
+            checkEq(0, caught7 == null ? -1 : caught7.getSuppressed().length, "L2 reused firstRestore not self-suppressed");
+            checkEq(0, FakeGlState.matrixStackDepth, "L2 both matrix pops attempted after reused restore failure");
         } finally {
             FakeGlState.errorOnVertex2f = null;
             FakeGlState.errorOnEnd = null;
+            FakeGlState.errorOnPopMatrix = null;
             FakeGlState.armColor4fThrowOnVertex = false;
             FakeGlState.throwOnColor4f = false;
             b2.destroy(gl2);
@@ -1516,6 +1566,7 @@ public final class VesselHudCacheBridgeTest {
         static Error errorOnBegin;
         static Throwable errorOnVertex2f;
         static Throwable errorOnEnd;
+        static Throwable errorOnPopMatrix;
         static boolean armColor4fThrowOnVertex;
         static boolean throwOnColor4f;
         static Throwable throwOnDeleteProgram;
@@ -1566,6 +1617,7 @@ public final class VesselHudCacheBridgeTest {
             errorOnBegin = null;
             errorOnVertex2f = null;
             errorOnEnd = null;
+            errorOnPopMatrix = null;
             armColor4fThrowOnVertex = false;
             throwOnColor4f = false;
             throwOnDeleteProgram = null;
@@ -2007,6 +2059,9 @@ public final class VesselHudCacheBridgeTest {
 
         public static void glPopMatrix() {
             FakeGlState.matrixStackDepth--;
+            if (FakeGlState.errorOnPopMatrix != null) {
+                throw rethrowTest(FakeGlState.errorOnPopMatrix);
+            }
         }
 
         public static void glLoadIdentity() {

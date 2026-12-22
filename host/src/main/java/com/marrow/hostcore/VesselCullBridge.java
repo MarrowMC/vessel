@@ -1632,6 +1632,7 @@ public final class VesselCullBridge implements AutoCloseable {
         private long qHead;
         volatile Runnable beforeTailCasForTest;
         volatile Runnable afterTailCasForTest;
+        volatile Runnable afterDrainTargetReadForTest;
         private final long[] jId;
         private final int[] jDim;
         private final int[] jFlags;
@@ -2138,6 +2139,10 @@ public final class VesselCullBridge implements AutoCloseable {
                 throw new IllegalArgumentException("timeoutMs must be >= 0: " + timeoutMs);
             }
             long target = qTail.get();
+            Runnable afterTarget = this.afterDrainTargetReadForTest;
+            if (afterTarget != null) {
+                afterTarget.run();
+            }
             if (completedSeq.get() - target >= 0L) {
                 return true;
             }

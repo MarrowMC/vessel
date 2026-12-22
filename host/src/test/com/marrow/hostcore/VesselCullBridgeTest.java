@@ -1257,8 +1257,10 @@ public final class VesselCullBridgeTest {
         final CountDownLatch releaseA = new CountDownLatch(1);
         final CountDownLatch jobBEntered = new CountDownLatch(1);
         final CountDownLatch releaseJobB = new CountDownLatch(1);
+        final CountDownLatch waiterCapturedTarget = new CountDownLatch(1);
         final CountDownLatch waiterDone = new CountDownLatch(1);
         final AtomicBoolean aOnce = new AtomicBoolean(false);
+        final AtomicBoolean aReleasedByLatch = new AtomicBoolean(false);
         final AtomicBoolean drained = new AtomicBoolean(false);
         final VesselCullBridge bridge = new VesselCullBridge();
         final AsyncOcclusionCache cache = bridge.cache();
@@ -1289,10 +1291,18 @@ public final class VesselCullBridgeTest {
                         && aOnce.compareAndSet(false, true)) {
                         aPausedAfterCas.countDown();
                         try {
-                            releaseA.await(5L, TimeUnit.SECONDS);
+                            aReleasedByLatch.set(releaseA.await(5L, TimeUnit.SECONDS));
                         } catch (InterruptedException e) {
                             Thread.currentThread().interrupt();
                         }
+                    }
+                }
+            };
+            cache.afterDrainTargetReadForTest = new Runnable() {
+                @Override
+                public void run() {
+                    if ("cull-drain-waiter".equals(Thread.currentThread().getName())) {
+                        waiterCapturedTarget.countDown();
                     }
                 }
             };
@@ -1322,19 +1332,27 @@ public final class VesselCullBridgeTest {
                 }
             }, "cull-drain-waiter");
             waiter.start();
+            check(
+                waiterCapturedTarget.await(3L, TimeUnit.SECONDS),
+                "waiter captured awaitDrain target while producer A was paused"
+            );
             long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3L);
-            while (waiter.getState() != Thread.State.TIMED_WAITING
-                && waiter.getState() != Thread.State.WAITING
-                && waiterDone.getCount() > 0L
-                && System.nanoTime() < waitDeadline) {
+            boolean waiterTimedWaiting = false;
+            while (waiterDone.getCount() > 0L && System.nanoTime() < waitDeadline) {
+                if (waiter.getState() == Thread.State.TIMED_WAITING) {
+                    waiterTimedWaiting = true;
+                    break;
+                }
                 Thread.yield();
             }
+            check(waiterTimedWaiting, "waiter reached TIMED_WAITING inside awaitDrain before releasing A");
             check(waiterDone.getCount() == 1L, "waiter remains blocked while producer A is paused");
 
             // Release A; worker finishes A (slot 1) then enters B (slot 2) and blocks.
             releaseA.countDown();
             producerA.join(3_000L);
             check(!producerA.isAlive(), "producer A exited after release");
+            check(aReleasedByLatch.get(), "producer A remained paused until explicitly released");
             check(jobBEntered.await(3L, TimeUnit.SECONDS), "worker completed A and entered B");
             check(cache.asyncJobsRun() == 2L, "warmup and A completed while B is still running");
             check(
@@ -1352,6 +1370,7 @@ public final class VesselCullBridgeTest {
             releaseA.countDown();
             releaseJobB.countDown();
             cache.afterTailCasForTest = null;
+            cache.afterDrainTargetReadForTest = null;
             bridge.shutdown(3_000L);
         }
     }

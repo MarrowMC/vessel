@@ -1010,8 +1010,8 @@ public final class VesselStartupAccel {
          */
         public void begin(String phase) {
             validatePhase(phase);
-            long now = this.nanoClock.getAsLong();
             synchronized (this.lock) {
+                long now = this.nanoClock.getAsLong();
                 if (this.activeNamed.containsKey(phase)) {
                     throw new IllegalStateException("Phase already active: " + phase);
                 }
@@ -1030,8 +1030,8 @@ public final class VesselStartupAccel {
          */
         public long end(String phase) {
             validatePhase(phase);
-            long now = this.nanoClock.getAsLong();
             synchronized (this.lock) {
+                long now = this.nanoClock.getAsLong();
                 Long started = this.activeNamed.remove(phase);
                 if (started == null) {
                     throw new IllegalStateException("Phase not started: " + phase);
