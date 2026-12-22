@@ -267,8 +267,15 @@ public final class VesselImmediateBatcher {
      *
      * <p>Use {@link #bindAuto(ClassLoader)} to bind live LWJGL 3 entry points (returning
      * {@code null} cleanly when LWJGL 3 is absent), or construct with a custom {@link GlOps} for
-     * headless testing. VAO/VBO handles are allocated lazily on the first non-empty flush, previous
-     * VAO and {@code GL_ARRAY_BUFFER} bindings are restored after every flush, and {@link #close()}
+     * headless testing. When configured with {@link #GL_TRIANGLES} (the default) and flushed a
+     * batch of four-vertex quads ({@code quadCount > 0} and
+     * {@code vertexCount == quadCount * DEFAULT_QUAD_VERTICES}), each quad
+     * {@code (v0, v1, v2, v3)} is expanded into two triangles
+     * {@code (v0, v1, v2, v0, v2, v3)} in a reusable direct scratch buffer before upload.
+     * Explicit triangle input (for example {@code quadCount == 0}, 3 vertices per primitive, or
+     * 6 vertices per pre-triangulated quad) and {@link #GL_QUADS} batches are uploaded verbatim.
+     * VAO/VBO handles are allocated lazily on the first non-empty flush, previous VAO and
+     * {@code GL_ARRAY_BUFFER} bindings are restored after every flush, and {@link #close()}
      * idempotently deletes both objects.
      */
     public static final class StreamingVboFlushSink implements BatchFlushSink, AutoCloseable {
@@ -276,6 +283,7 @@ public final class VesselImmediateBatcher {
         public static final int GL_TRIANGLES = 0x0004;
         /** {@code GL_QUADS}. */
         public static final int GL_QUADS = 0x0007;
+        private static final int TRIANGLE_VERTICES_PER_QUAD = 6;
         /** {@code GL_VERTEX_ARRAY_BINDING}. */
         public static final int GL_VERTEX_ARRAY_BINDING = 0x85B5;
         /** {@code GL_ARRAY_BUFFER}. */
@@ -660,6 +668,27 @@ public final class VesselImmediateBatcher {
                 return;
             }
             int strideBytes = (byteLen % vertexCount == 0) ? (byteLen / vertexCount) : 0;
+            boolean expandQuads = drawMode == GL_TRIANGLES
+                && quadCount > 0
+                && (long) vertexCount == (long) quadCount * (long) DEFAULT_QUAD_VERTICES;
+            int drawVertexCount = vertexCount;
+            int uploadBytes = byteLen;
+            if (expandQuads) {
+                if (strideBytes <= 0) {
+                    throw new IllegalArgumentException(
+                        "Quad vertex byte length (" + byteLen
+                            + ") is not divisible by vertexCount (" + vertexCount + ")");
+                }
+                long expandedVertsLong = (long) quadCount * (long) TRIANGLE_VERTICES_PER_QUAD;
+                long expandedBytesLong = expandedVertsLong * (long) strideBytes;
+                if (expandedVertsLong > Integer.MAX_VALUE || expandedBytesLong > (Integer.MAX_VALUE - 8)) {
+                    throw new IllegalArgumentException(
+                        "Expanded quad batch exceeds maximum upload size: vertices="
+                            + expandedVertsLong + ", bytes=" + expandedBytesLong);
+                }
+                drawVertexCount = (int) expandedVertsLong;
+                uploadBytes = (int) expandedBytesLong;
+            }
             ensureObjectsAllocated();
 
             int savedPos = vertices.position();
@@ -669,6 +698,17 @@ public final class VesselImmediateBatcher {
             Throwable primary = null;
             Throwable restoreErr = null;
             try {
+                ByteBuffer uploadBuf = vertices;
+                if (expandQuads) {
+                    uploadBuf = expandQuadsToTriangles(vertices, savedPos, savedLim, quadCount, strideBytes, uploadBytes);
+                } else if (!vertices.isDirect()) {
+                    ByteBuffer scratch = ensureUploadScratch(uploadBytes);
+                    scratch.clear();
+                    scratch.put(vertices);
+                    scratch.flip();
+                    uploadBuf = scratch;
+                }
+
                 if (prevVao != vaoId) {
                     gl.bindVertexArray(vaoId);
                 }
@@ -684,21 +724,21 @@ public final class VesselImmediateBatcher {
                     int rem = writeOffsetBytes % strideBytes;
                     int pad = rem == 0 ? 0 : (strideBytes - rem);
                     long candidate = (long) writeOffsetBytes + pad;
-                    if (candidate > capacityBytes || byteLen > capacityBytes - (int) candidate) {
+                    if (candidate > capacityBytes || uploadBytes > capacityBytes - (int) candidate) {
                         needOrphan = true;
                         alignedOffset = 0;
                     } else {
                         alignedOffset = (int) candidate;
                     }
                 } else {
-                    if (writeOffsetBytes != 0 || byteLen > capacityBytes) {
+                    if (writeOffsetBytes != 0 || uploadBytes > capacityBytes) {
                         needOrphan = true;
                     }
                     alignedOffset = 0;
                 }
 
-                if (byteLen > capacityBytes) {
-                    capacityBytes = growCapacity(capacityBytes, byteLen);
+                if (uploadBytes > capacityBytes) {
+                    capacityBytes = growCapacity(capacityBytes, uploadBytes);
                     needOrphan = true;
                     alignedOffset = 0;
                 }
@@ -715,31 +755,19 @@ public final class VesselImmediateBatcher {
                     }
                 }
 
-                ByteBuffer uploadBuf = vertices;
-                if (!vertices.isDirect()) {
-                    if (uploadScratch == null || uploadScratch.capacity() < byteLen) {
-                        uploadScratch = ByteBuffer.allocateDirect(growCapacity(4096, byteLen))
-                            .order(ByteOrder.nativeOrder());
-                    }
-                    uploadScratch.clear();
-                    uploadScratch.put(vertices);
-                    uploadScratch.flip();
-                    uploadBuf = uploadScratch;
-                }
-
                 gl.bufferSubData(GL_ARRAY_BUFFER, (long) alignedOffset, uploadBuf);
-                writeOffsetBytes = alignedOffset + byteLen;
+                writeOffsetBytes = alignedOffset + uploadBytes;
                 int firstVertex = strideBytes > 0 ? (alignedOffset / strideBytes) : 0;
 
                 if (stateBinder != null) {
-                    stateBinder.bind(renderKey, vaoId, vboId, strideBytes, vertexCount, quadCount);
+                    stateBinder.bind(renderKey, vaoId, vboId, strideBytes, drawVertexCount, quadCount);
                 }
-                gl.drawArrays(drawMode, firstVertex, vertexCount);
+                gl.drawArrays(drawMode, firstVertex, drawVertexCount);
 
                 flushCount++;
                 drawCount++;
-                totalVertexCount += vertexCount;
-                totalBytesUploaded += byteLen;
+                totalVertexCount += drawVertexCount;
+                totalBytesUploaded += uploadBytes;
                 lastRenderKey = renderKey;
             } catch (Throwable t) {
                 primary = t;
@@ -914,6 +942,57 @@ public final class VesselImmediateBatcher {
             }
             this.vaoId = newVao;
             this.vboId = newVbo;
+        }
+
+        private ByteBuffer ensureUploadScratch(int requiredBytes) {
+            if (uploadScratch == null || uploadScratch.capacity() < requiredBytes) {
+                uploadScratch = ByteBuffer.allocateDirect(growCapacity(MIN_RING_CAPACITY_BYTES, requiredBytes))
+                    .order(ByteOrder.nativeOrder());
+            }
+            return uploadScratch;
+        }
+
+        private ByteBuffer expandQuadsToTriangles(
+            ByteBuffer src,
+            int savedPos,
+            int savedLim,
+            int quadCount,
+            int strideBytes,
+            int uploadBytes
+        ) {
+            ByteBuffer dst = ensureUploadScratch(uploadBytes);
+            dst.clear();
+            int triRun = strideBytes * 3;
+            int pairRun = strideBytes * 2;
+            int quadBytes = strideBytes * DEFAULT_QUAD_VERTICES;
+            if (src.hasArray()) {
+                byte[] arr = src.array();
+                int base = src.arrayOffset() + savedPos;
+                for (int q = 0; q < quadCount; q++) {
+                    int qOff = base + q * quadBytes;
+                    dst.put(arr, qOff, triRun);
+                    dst.put(arr, qOff, strideBytes);
+                    dst.put(arr, qOff + pairRun, pairRun);
+                }
+            } else {
+                for (int q = 0; q < quadCount; q++) {
+                    int qOff = savedPos + q * quadBytes;
+                    src.limit(savedLim);
+                    src.position(qOff);
+                    src.limit(qOff + triRun);
+                    dst.put(src);
+                    src.limit(savedLim);
+                    src.position(qOff);
+                    src.limit(qOff + strideBytes);
+                    dst.put(src);
+                    src.limit(savedLim);
+                    src.position(qOff + pairRun);
+                    src.limit(qOff + quadBytes);
+                    dst.put(src);
+                }
+            }
+            dst.flip();
+            return dst;
         }
 
         private static int growCapacity(int current, int required) {

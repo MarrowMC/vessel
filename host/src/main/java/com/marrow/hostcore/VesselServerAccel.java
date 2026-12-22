@@ -4,6 +4,7 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.invoke.WrongMethodTypeException;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.Arrays;
@@ -1020,6 +1021,8 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
 
         private boolean enabled = true;
         private long reloadGeneration = 0L;
+        private WeakReference<Object> ownerManager;
+        private boolean hasOwnerManager;
         long hits;
         long misses;
         long evictions;
@@ -1105,6 +1108,32 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
             }
         }
 
+        boolean isEnabledUnlocked() {
+            return enabled;
+        }
+
+        long reloadGenerationUnlocked() {
+            return reloadGeneration;
+        }
+
+        Object currentOwnerManagerUnlocked() {
+            return hasOwnerManager && ownerManager != null ? ownerManager.get() : null;
+        }
+
+        void syncRecipeManagerUnlocked(Object recipeManager) {
+            if (hasOwnerManager) {
+                Object prev = ownerManager != null ? ownerManager.get() : null;
+                if (prev == recipeManager) {
+                    return;
+                }
+                clearUnlocked();
+            }
+            if (enabled) {
+                ownerManager = new WeakReference<Object>(recipeManager);
+                hasOwnerManager = true;
+            }
+        }
+
         void setEnabled(boolean value) {
             synchronized (lock) {
                 this.enabled = value;
@@ -1143,27 +1172,41 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
             int exactKeyLen
         ) {
             synchronized (lock) {
-                if (!enabled || !isValidKey(width, height, exactKey, exactKeyOffset, exactKeyLen)) {
+                return getUnlocked(
+                    recipeTypeId, width, height, ingredientKeyHash, exactKey, exactKeyOffset, exactKeyLen
+                );
+            }
+        }
+
+        Object getUnlocked(
+            int recipeTypeId,
+            int width,
+            int height,
+            long ingredientKeyHash,
+            long[] exactKey,
+            int exactKeyOffset,
+            int exactKeyLen
+        ) {
+            if (!enabled || !isValidKey(width, height, exactKey, exactKeyOffset, exactKeyLen)) {
+                misses++;
+                return null;
+            }
+            int hash = hashRecipeKey(recipeTypeId, width, height, ingredientKeyHash, exactKeyLen);
+            int slot = index.firstSlot(hash);
+            while (true) {
+                int e = index.entryAt(slot);
+                if (e == EMPTY) {
                     misses++;
                     return null;
                 }
-                int hash = hashRecipeKey(recipeTypeId, width, height, ingredientKeyHash, exactKeyLen);
-                int slot = index.firstSlot(hash);
-                while (true) {
-                    int e = index.entryAt(slot);
-                    if (e == EMPTY) {
-                        misses++;
-                        return null;
-                    }
-                    if (matchesUnlocked(
-                        e, recipeTypeId, width, height, ingredientKeyHash, exactKey, exactKeyOffset, exactKeyLen
-                    )) {
-                        index.moveToHead(e);
-                        hits++;
-                        return values[e];
-                    }
-                    slot = index.nextSlot(slot);
+                if (matchesUnlocked(
+                    e, recipeTypeId, width, height, ingredientKeyHash, exactKey, exactKeyOffset, exactKeyLen
+                )) {
+                    index.moveToHead(e);
+                    hits++;
+                    return values[e];
                 }
+                slot = index.nextSlot(slot);
             }
         }
 
@@ -1248,6 +1291,35 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
             );
         }
 
+        boolean putIfGenerationAndManager(
+            Object recipeManager,
+            int recipeTypeId,
+            int width,
+            int height,
+            long ingredientKeyHash,
+            long[] exactKey,
+            int exactKeyOffset,
+            int exactKeyLen,
+            Object recipeOrNull,
+            long expectedGeneration
+        ) {
+            if (!isValidKey(width, height, exactKey, exactKeyOffset, exactKeyLen)) {
+                return false;
+            }
+            Object stored = recipeOrNull == null ? NO_MATCH : recipeOrNull;
+            synchronized (lock) {
+                if (!enabled || reloadGeneration != expectedGeneration) {
+                    return false;
+                }
+                if (!hasOwnerManager || ownerManager == null || ownerManager.get() != recipeManager) {
+                    return false;
+                }
+                return putUnlocked(
+                    recipeTypeId, width, height, ingredientKeyHash, exactKey, exactKeyOffset, exactKeyLen, stored
+                );
+            }
+        }
+
         private boolean putInternal(
             int recipeTypeId,
             int width,
@@ -1268,48 +1340,63 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
                 if (!enabled || (checkGeneration && reloadGeneration != expectedGeneration)) {
                     return false;
                 }
-                int hash = hashRecipeKey(recipeTypeId, width, height, ingredientKeyHash, exactKeyLen);
-                int slot = index.firstSlot(hash);
-                while (true) {
-                    int e = index.entryAt(slot);
-                    if (e == EMPTY) {
-                        break;
-                    }
-                    if (matchesUnlocked(
-                        e, recipeTypeId, width, height, ingredientKeyHash, exactKey, exactKeyOffset, exactKeyLen
-                    )) {
-                        values[e] = stored;
-                        index.moveToHead(e);
-                        return true;
-                    }
-                    slot = index.nextSlot(slot);
-                }
-                long[] copiedKey;
-                if (exactKeyLen == 0) {
-                    copiedKey = EMPTY_LONGS;
-                } else {
-                    copiedKey = new long[exactKeyLen];
-                    System.arraycopy(exactKey, exactKeyOffset, copiedKey, 0, exactKeyLen);
-                }
-                if (index.size == index.maxEntries) {
-                    int victim = index.lruTail;
-                    exactKeys[victim] = null;
-                    values[victim] = null;
-                    index.remove(victim);
-                    evictions++;
-                    slot = index.findEmptySlot(hash);
-                }
-                int e = index.allocSlot();
-                recipeTypeIds[e] = recipeTypeId;
-                widths[e] = width;
-                heights[e] = height;
-                ingredientHashes[e] = ingredientKeyHash;
-                exactKeyLens[e] = exactKeyLen;
-                exactKeys[e] = copiedKey;
-                values[e] = stored;
-                index.insert(e, slot, hash);
-                return true;
+                return putUnlocked(
+                    recipeTypeId, width, height, ingredientKeyHash, exactKey, exactKeyOffset, exactKeyLen, stored
+                );
             }
+        }
+
+        private boolean putUnlocked(
+            int recipeTypeId,
+            int width,
+            int height,
+            long ingredientKeyHash,
+            long[] exactKey,
+            int exactKeyOffset,
+            int exactKeyLen,
+            Object stored
+        ) {
+            int hash = hashRecipeKey(recipeTypeId, width, height, ingredientKeyHash, exactKeyLen);
+            int slot = index.firstSlot(hash);
+            while (true) {
+                int e = index.entryAt(slot);
+                if (e == EMPTY) {
+                    break;
+                }
+                if (matchesUnlocked(
+                    e, recipeTypeId, width, height, ingredientKeyHash, exactKey, exactKeyOffset, exactKeyLen
+                )) {
+                    values[e] = stored;
+                    index.moveToHead(e);
+                    return true;
+                }
+                slot = index.nextSlot(slot);
+            }
+            long[] copiedKey;
+            if (exactKeyLen == 0) {
+                copiedKey = EMPTY_LONGS;
+            } else {
+                copiedKey = new long[exactKeyLen];
+                System.arraycopy(exactKey, exactKeyOffset, copiedKey, 0, exactKeyLen);
+            }
+            if (index.size == index.maxEntries) {
+                int victim = index.lruTail;
+                exactKeys[victim] = null;
+                values[victim] = null;
+                index.remove(victim);
+                evictions++;
+                slot = index.findEmptySlot(hash);
+            }
+            int e = index.allocSlot();
+            recipeTypeIds[e] = recipeTypeId;
+            widths[e] = width;
+            heights[e] = height;
+            ingredientHashes[e] = ingredientKeyHash;
+            exactKeyLens[e] = exactKeyLen;
+            exactKeys[e] = copiedKey;
+            values[e] = stored;
+            index.insert(e, slot, hash);
+            return true;
         }
 
         /** Clears all cached recipes and releases object references on resource reload. */
@@ -1340,6 +1427,8 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
 
         private void clearUnlocked() {
             reloadGeneration++;
+            ownerManager = null;
+            hasOwnerManager = false;
             for (int e = index.lruHead; e != EMPTY; e = index.lruNext[e]) {
                 exactKeys[e] = null;
                 values[e] = null;
@@ -2865,6 +2954,7 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
 
         private static final int MC_FLATTENING_CODE = 11300;
         private static final int MAX_RETAINED_SLOT_KEY_LEN = 64;
+        private static final int MAX_TRACKED_ENTITY_MANAGERS = 1024;
 
         private static final MethodType MT_V_O = MethodType.methodType(void.class, Object.class);
         private static final MethodType MT_I_O = MethodType.methodType(int.class, Object.class);
@@ -2874,9 +2964,20 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
         private static final MethodType MT_O_OOOO = MethodType.methodType(
             Object.class, Object.class, Object.class, Object.class, Object.class);
 
+        private static final class ManagerTickEntry extends WeakReference<Object> {
+            long lastTick;
+
+            ManagerTickEntry(Object manager, long lastTick) {
+                super(manager);
+                this.lastTick = lastTick;
+            }
+        }
+
         private static final class RecipeThreadSlot {
             long generation = -1L;
             long bridgeEpoch = -1L;
+            boolean hasManager;
+            WeakReference<Object> managerRef;
             int recipeTypeId;
             int width;
             int height;
@@ -2885,6 +2986,10 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
             int exactKeyLen;
             Object value;
             Optional<?> optional;
+
+            boolean matchesManager(Object manager) {
+                return this.hasManager && this.managerRef != null && this.managerRef.get() == manager;
+            }
 
             boolean matches(
                 int recipeTypeId,
@@ -2913,6 +3018,7 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
             void store(
                 long generation,
                 long bridgeEpoch,
+                Object manager,
                 int recipeTypeId,
                 int width,
                 int height,
@@ -2925,6 +3031,13 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
             ) {
                 this.generation = generation;
                 this.bridgeEpoch = bridgeEpoch;
+                if (manager == null) {
+                    this.hasManager = false;
+                    this.managerRef = null;
+                } else if (!this.hasManager || this.managerRef == null || this.managerRef.get() != manager) {
+                    this.hasManager = true;
+                    this.managerRef = new WeakReference<Object>(manager);
+                }
                 this.recipeTypeId = recipeTypeId;
                 this.width = width;
                 this.height = height;
@@ -2947,6 +3060,8 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
             void clear() {
                 this.generation = -1L;
                 this.bridgeEpoch = -1L;
+                this.hasManager = false;
+                this.managerRef = null;
                 this.exactKeyLen = 0;
                 if (this.exactKey.length > MAX_RETAINED_SLOT_KEY_LEN) {
                     this.exactKey = EMPTY_LONGS;
@@ -2973,6 +3088,11 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
         private final MethodHandle entitySectionManagerTick;
         private final HostDiagRing diag;
 
+        private final Object recipeStateLock = new Object();
+        private final Object entityManagerTickLock = new Object();
+        private ManagerTickEntry[] entityManagerTicks = new ManagerTickEntry[4];
+        private int entityManagerTickCount;
+        volatile Runnable beforeRecipePublishForTest;
         private final ThreadLocal<RecipeThreadSlot> recipeThreadSlot = new ThreadLocal<RecipeThreadSlot>();
         private final AtomicLong bridgeEpoch = new AtomicLong();
         private final AtomicLong recipeThreadLocalHits = new AtomicLong();
@@ -3140,12 +3260,19 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
 
         /** Enables or disables this bridge. Disabling invalidates the 1-slot thread-local recipe cache. */
         public void setEnabled(boolean value) {
-            if (closed) {
-                return;
+            boolean disabled = false;
+            synchronized (recipeStateLock) {
+                if (closed) {
+                    return;
+                }
+                this.enabled = value;
+                if (!value) {
+                    bridgeEpoch.incrementAndGet();
+                    disabled = true;
+                }
             }
-            this.enabled = value;
-            if (!value) {
-                bridgeEpoch.incrementAndGet();
+            if (disabled) {
+                clearEntityManagerTicks();
                 clearCurrentThreadRecipeCache();
             }
         }
@@ -3203,9 +3330,14 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
          */
         @Override
         public void close() {
-            closed = true;
-            enabled = false;
-            bridgeEpoch.incrementAndGet();
+            synchronized (recipeStateLock) {
+                if (!closed) {
+                    closed = true;
+                    enabled = false;
+                    bridgeEpoch.incrementAndGet();
+                }
+            }
+            clearEntityManagerTicks();
             recipeThreadSlot.remove();
         }
 
@@ -3521,32 +3653,59 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
             if (slot != null && slot.value != null) {
                 if (slot.generation == gen
                     && slot.bridgeEpoch == epoch
+                    && slot.matchesManager(recipeManager)
                     && slot.matches(
                         recipeTypeId, width, height, ingredientKeyHash, exactKey, exactKeyOffset, exactKeyLen)) {
                     recipeThreadLocalHits.incrementAndGet();
                     return slot.optional;
                 }
-                if (slot.generation != gen || slot.bridgeEpoch != epoch) {
+                if (slot.generation != gen || slot.bridgeEpoch != epoch || !slot.matchesManager(recipeManager)) {
                     slot.clear();
                 }
             }
 
-            Object cached = cache.get(
-                recipeTypeId, width, height, ingredientKeyHash, exactKey, exactKeyOffset, exactKeyLen);
-            if (cached != null) {
-                Optional<?> opt = cached == RecipeLookupCache.NO_MATCH
-                    ? Optional.empty()
-                    : Optional.of(cached);
-                if (cache.reloadGeneration() == gen && bridgeEpoch.get() == epoch && isEnabled()) {
-                    slot = storeThreadSlot(
-                        slot, gen, epoch, recipeTypeId, width, height, ingredientKeyHash,
-                        exactKey, exactKeyOffset, exactKeyLen, cached, opt);
+            long lookupEpoch;
+            long lookupGen;
+            Object cached;
+            synchronized (recipeStateLock) {
+                if (closed) {
+                    recipeThreadSlot.remove();
+                    failOpenCount.incrementAndGet();
+                    return null;
                 }
-                return opt;
+                if (!enabled || !accel.isEnabled()) {
+                    if (slot != null) {
+                        slot.clear();
+                    }
+                    failOpenCount.incrementAndGet();
+                    return null;
+                }
+                lookupEpoch = bridgeEpoch.get();
+                synchronized (cache.lock) {
+                    if (!cache.isEnabledUnlocked()) {
+                        if (slot != null) {
+                            slot.clear();
+                        }
+                        failOpenCount.incrementAndGet();
+                        return null;
+                    }
+                    cache.syncRecipeManagerUnlocked(recipeManager);
+                    lookupGen = cache.reloadGenerationUnlocked();
+                    cached = cache.getUnlocked(
+                        recipeTypeId, width, height, ingredientKeyHash, exactKey, exactKeyOffset, exactKeyLen);
+                }
+                if (cached != null) {
+                    Optional<?> opt = cached == RecipeLookupCache.NO_MATCH
+                        ? Optional.empty()
+                        : Optional.of(cached);
+                    storeThreadSlot(
+                        slot, lookupGen, lookupEpoch, recipeManager,
+                        recipeTypeId, width, height, ingredientKeyHash,
+                        exactKey, exactKeyOffset, exactKeyLen, cached, opt);
+                    return opt;
+                }
             }
 
-            long lookupEpoch = bridgeEpoch.get();
-            long lookupGen = cache.reloadGeneration();
             Object raw;
             try {
                 raw = recipeGetRecipeFor.invokeExact(recipeManager, recipeType, recipeInput, level);
@@ -3566,19 +3725,33 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
             Object storedVal = recipeOrNull == null ? RecipeLookupCache.NO_MATCH : recipeOrNull;
             Optional<?> canonicalOpt = recipeOrNull == null ? Optional.empty() : opt;
 
-            boolean inserted = cache.putIfGeneration(
-                recipeTypeId, width, height, ingredientKeyHash, exactKey, exactKeyOffset, exactKeyLen,
-                recipeOrNull, lookupGen);
-            if (inserted
-                && cache.reloadGeneration() == lookupGen
-                && bridgeEpoch.get() == lookupEpoch
-                && isEnabled()) {
-                storeThreadSlot(
-                    slot, lookupGen, lookupEpoch, recipeTypeId, width, height, ingredientKeyHash,
-                    exactKey, exactKeyOffset, exactKeyLen, storedVal, canonicalOpt);
-            } else if (slot != null && (slot.generation != cache.reloadGeneration()
-                || slot.bridgeEpoch != bridgeEpoch.get())) {
-                slot.clear();
+            Runnable publishHook = this.beforeRecipePublishForTest;
+            if (publishHook != null) {
+                publishHook.run();
+            }
+
+            synchronized (recipeStateLock) {
+                if (closed) {
+                    recipeThreadSlot.remove();
+                } else {
+                    RecipeThreadSlot curSlot = recipeThreadSlot.get();
+                    if (enabled && accel.isEnabled() && bridgeEpoch.get() == lookupEpoch) {
+                        boolean inserted = cache.putIfGenerationAndManager(
+                            recipeManager,
+                            recipeTypeId, width, height, ingredientKeyHash, exactKey, exactKeyOffset, exactKeyLen,
+                            recipeOrNull, lookupGen);
+                        if (inserted && accel.isEnabled()) {
+                            storeThreadSlot(
+                                curSlot, lookupGen, lookupEpoch, recipeManager,
+                                recipeTypeId, width, height, ingredientKeyHash,
+                                exactKey, exactKeyOffset, exactKeyLen, storedVal, canonicalOpt);
+                        } else if (curSlot != null) {
+                            curSlot.clear();
+                        }
+                    } else if (curSlot != null) {
+                        curSlot.clear();
+                    }
+                }
             }
             return canonicalOpt;
         }
@@ -3619,20 +3792,38 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
                     slot.clear();
                 }
             }
-            Object cached = cache.get(
-                recipeTypeId, width, height, ingredientKeyHash, exactKey, exactKeyOffset, exactKeyLen);
-            if (cached != null
-                && cache.reloadGeneration() == gen
-                && bridgeEpoch.get() == epoch
-                && isEnabled()) {
-                Optional<?> opt = cached == RecipeLookupCache.NO_MATCH
-                    ? Optional.empty()
-                    : Optional.of(cached);
-                storeThreadSlot(
-                    slot, gen, epoch, recipeTypeId, width, height, ingredientKeyHash,
-                    exactKey, exactKeyOffset, exactKeyLen, cached, opt);
+            synchronized (recipeStateLock) {
+                if (closed) {
+                    recipeThreadSlot.remove();
+                    return null;
+                }
+                if (!enabled || !accel.isEnabled()) {
+                    return null;
+                }
+                long lookupEpoch = bridgeEpoch.get();
+                long lookupGen;
+                Object owner;
+                Object cached;
+                synchronized (cache.lock) {
+                    if (!cache.isEnabledUnlocked()) {
+                        return null;
+                    }
+                    lookupGen = cache.reloadGenerationUnlocked();
+                    owner = cache.currentOwnerManagerUnlocked();
+                    cached = cache.getUnlocked(
+                        recipeTypeId, width, height, ingredientKeyHash, exactKey, exactKeyOffset, exactKeyLen);
+                }
+                if (cached != null && accel.isEnabled()) {
+                    Optional<?> opt = cached == RecipeLookupCache.NO_MATCH
+                        ? Optional.empty()
+                        : Optional.of(cached);
+                    storeThreadSlot(
+                        slot, lookupGen, lookupEpoch, owner,
+                        recipeTypeId, width, height, ingredientKeyHash,
+                        exactKey, exactKeyOffset, exactKeyLen, cached, opt);
+                }
+                return cached;
             }
-            return cached;
         }
 
         // -- GoalSelector.tick ------------------------------------------------
@@ -3756,16 +3947,62 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
         }
 
         /**
-         * Skips ticking when section {@code (dim, sx, sy, sz)} is explicitly tracked as empty in
-         * {@link EntitySectionBucket} (returning {@link #RESULT_SKIPPED}); otherwise invokes the
-         * bound {@code PersistentEntitySectionManager.tick()V} (returning {@link #RESULT_EXECUTED}
-         * or {@link #RESULT_FAIL_OPEN}).
+         * Invokes the bound {@code PersistentEntitySectionManager.tick()V} at most once per
+         * manager instance for {@code currentTick}. Returns {@link #RESULT_EXECUTED} when the
+         * manager ticked, {@link #RESULT_SKIPPED} when the same manager already completed
+         * {@code currentTick}, or {@link #RESULT_FAIL_OPEN} when disabled, unbound, mismatched,
+         * or throwing (in which case {@code currentTick} is not recorded).
          */
-        public int tickEntitySectionIfNonEmpty(Object manager, int dim, int sx, int sy, int sz) {
+        public int tickEntitySectionManager(Object manager, long currentTick) {
             if (!isEnabled()
                 || !isEntitySectionManagerBound()
                 || manager == null
                 || !entitySectionManagerClass.isInstance(manager)) {
+                failOpenCount.incrementAndGet();
+                return RESULT_FAIL_OPEN;
+            }
+            synchronized (entityManagerTickLock) {
+                if (wasEntityManagerTickedLocked(manager, currentTick)) {
+                    return RESULT_SKIPPED;
+                }
+            }
+            if (!invokeVanillaEntitySectionManagerTick(manager)) {
+                failOpenCount.incrementAndGet();
+                return RESULT_FAIL_OPEN;
+            }
+            synchronized (entityManagerTickLock) {
+                if (!closed && enabled) {
+                    recordEntityManagerTickLocked(manager, currentTick);
+                }
+            }
+            return RESULT_EXECUTED;
+        }
+
+        /**
+         * Delegates to {@link #tickEntitySectionManager(Object)}.
+         *
+         * <p>{@code PersistentEntitySectionManager.tick()V} performs manager-wide work (such as
+         * draining pending section loads and unloads), so an individual empty section
+         * {@code (dim, sx, sy, sz)} must not suppress it. Call {@link #tickEntitySectionManager}
+         * once per manager per tick, and use {@link #shouldTickEntitySection(int, int, int, int)}
+         * or {@link #runEntitySectionIfNonEmpty(int, int, int, int, Runnable)} only for work
+         * scoped to a single section.
+         */
+        public int tickEntitySectionIfNonEmpty(Object manager, int dim, int sx, int sy, int sz) {
+            return tickEntitySectionManager(manager);
+        }
+
+        /**
+         * Runs {@code sectionWork} only when section {@code (dim, sx, sy, sz)} is not explicitly
+         * tracked as empty in {@link EntitySectionBucket}. Returns {@link #RESULT_SKIPPED} when
+         * tracked empty, {@link #RESULT_EXECUTED} when {@code sectionWork} completed normally, or
+         * {@link #RESULT_FAIL_OPEN} when disabled, unbound, {@code sectionWork} is {@code null},
+         * or {@code sectionWork} throws.
+         */
+        public int runEntitySectionIfNonEmpty(
+            int dim, int sx, int sy, int sz, Runnable sectionWork
+        ) {
+            if (!isEnabled() || !isEntitySectionManagerBound() || sectionWork == null) {
                 failOpenCount.incrementAndGet();
                 return RESULT_FAIL_OPEN;
             }
@@ -3774,11 +4011,14 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
                 entitySectionSkips.incrementAndGet();
                 return RESULT_SKIPPED;
             }
-            if (!invokeVanillaEntitySectionManagerTick(manager)) {
+            try {
+                sectionWork.run();
+                return RESULT_EXECUTED;
+            } catch (Throwable t) {
+                recordFailure("EntitySection.work", t);
                 failOpenCount.incrementAndGet();
                 return RESULT_FAIL_OPEN;
             }
-            return RESULT_EXECUTED;
         }
 
         /** Invokes the bound vanilla {@code PersistentEntitySectionManager.tick()V} handle directly. */
@@ -3799,10 +4039,71 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
 
         // -- Internal helpers -------------------------------------------------
 
+        private boolean wasEntityManagerTickedLocked(Object manager, long currentTick) {
+            int write = 0;
+            boolean found = false;
+            for (int i = 0; i < entityManagerTickCount; i++) {
+                ManagerTickEntry entry = entityManagerTicks[i];
+                Object ref = entry.get();
+                if (ref == null) {
+                    continue;
+                }
+                if (ref == manager && entry.lastTick == currentTick) {
+                    found = true;
+                }
+                entityManagerTicks[write++] = entry;
+            }
+            for (int i = write; i < entityManagerTickCount; i++) {
+                entityManagerTicks[i] = null;
+            }
+            entityManagerTickCount = write;
+            return found;
+        }
+
+        private void recordEntityManagerTickLocked(Object manager, long currentTick) {
+            int write = 0;
+            ManagerTickEntry existing = null;
+            for (int i = 0; i < entityManagerTickCount; i++) {
+                ManagerTickEntry entry = entityManagerTicks[i];
+                Object ref = entry.get();
+                if (ref == null) {
+                    continue;
+                }
+                if (ref == manager) {
+                    entry.lastTick = currentTick;
+                    existing = entry;
+                }
+                entityManagerTicks[write++] = entry;
+            }
+            for (int i = write; i < entityManagerTickCount; i++) {
+                entityManagerTicks[i] = null;
+            }
+            entityManagerTickCount = write;
+            if (existing != null) {
+                return;
+            }
+            if (entityManagerTickCount == MAX_TRACKED_ENTITY_MANAGERS) {
+                System.arraycopy(entityManagerTicks, 1, entityManagerTicks, 0, MAX_TRACKED_ENTITY_MANAGERS - 1);
+                entityManagerTickCount = MAX_TRACKED_ENTITY_MANAGERS - 1;
+            } else if (entityManagerTickCount == entityManagerTicks.length) {
+                int nextCap = Math.min(MAX_TRACKED_ENTITY_MANAGERS, entityManagerTicks.length << 1);
+                entityManagerTicks = Arrays.copyOf(entityManagerTicks, nextCap);
+            }
+            entityManagerTicks[entityManagerTickCount++] = new ManagerTickEntry(manager, currentTick);
+        }
+
+        private void clearEntityManagerTicks() {
+            synchronized (entityManagerTickLock) {
+                Arrays.fill(entityManagerTicks, 0, entityManagerTickCount, null);
+                entityManagerTickCount = 0;
+            }
+        }
+
         private RecipeThreadSlot storeThreadSlot(
             RecipeThreadSlot existing,
             long gen,
             long epoch,
+            Object manager,
             int recipeTypeId,
             int width,
             int height,
@@ -3819,7 +4120,7 @@ public final class VesselServerAccel implements VesselSuite.LifecycleListener, A
                 recipeThreadSlot.set(target);
             }
             target.store(
-                gen, epoch, recipeTypeId, width, height, ingredientKeyHash,
+                gen, epoch, manager, recipeTypeId, width, height, ingredientKeyHash,
                 exactKey, exactKeyOffset, exactKeyLen, value, optional);
             return target;
         }

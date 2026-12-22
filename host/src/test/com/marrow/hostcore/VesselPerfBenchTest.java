@@ -63,6 +63,7 @@ public final class VesselPerfBenchTest {
         testBatcherReentrantDestroyInsideSink();
         testBatcherConcurrentFlushAndDestroyBarrierRace();
         testStreamingVboFlushSinkMockGlAndBindAuto();
+        testStreamingVboFlushSinkQuadExpansionAndTopology();
 
         System.out.println("[VesselPerfBenchTest] passed=" + passed + " failed=" + failed);
         if (failed != 0) {
@@ -2373,7 +2374,7 @@ public final class VesselPerfBenchTest {
 
         // 3. Detailed orphan / alignment / grow / heap-copy / restore / close checks on MockStreamingGl.
         final MockStreamingGl gl = new MockStreamingGl();
-        final long[] boundState = new long[3]; // key, stride, quadCount
+        final long[] boundState = new long[4]; // key, stride, quadCount, vertexCount
         VesselImmediateBatcher.StreamingVboFlushSink sink =
             new VesselImmediateBatcher.StreamingVboFlushSink(
                 gl, 4096, VesselImmediateBatcher.StreamingVboFlushSink.GL_TRIANGLES,
@@ -2383,6 +2384,7 @@ public final class VesselPerfBenchTest {
                         boundState[0] = rk;
                         boundState[1] = stride;
                         boundState[2] = qc;
+                        boundState[3] = vc;
                     }
                 },
                 null);
@@ -2394,7 +2396,7 @@ public final class VesselPerfBenchTest {
         checkEq(0, gl.genVaoCalls, "empty flush does not allocate VAO");
         checkEq(0, gl.drawCalls, "empty flush does not draw");
 
-        // Flush 1: 1280 bytes (40 verts * 32B) -> initial GL_STREAM_DRAW alloc, offset 0.
+        // Flush 1: 10 four-vertex quads (40 verts * 32B = 1280B) expand to 60 verts * 32B = 1920B.
         ByteBuffer b1 = ByteBuffer.allocateDirect(1288).order(ByteOrder.nativeOrder());
         for (int i = 0; i < 1288; i++) {
             b1.put(i, (byte) (i * 31));
@@ -2414,32 +2416,38 @@ public final class VesselPerfBenchTest {
         checkEq(1L, sink.bufferAllocations(), "bufferAllocations=1");
         checkEq(0L, gl.lastSubDataOffset, "flush 1 offset=0");
         checkEq(0, gl.lastDrawFirst, "flush 1 firstVertex=0");
-        checkEq(40, gl.lastDrawCount, "flush 1 count=40");
+        checkEq(60, gl.lastDrawCount, "flush 1 count=60 (10 expanded quads)");
         checkEq(rk1, boundState[0], "stateBinder got rk1");
         checkEq(32L, boundState[1], "stateBinder got stride 32");
         checkEq(10L, boundState[2], "stateBinder got quadCount 10");
+        checkEq(60L, boundState[3], "stateBinder got expanded vertexCount 60");
+        checkEq(1920, gl.lastUploadedBytes.length, "uploaded expanded quad byte length");
         checkEq(b1.get(4) & 0xFF, gl.lastUploadedBytes[0] & 0xFF, "uploaded first byte matches");
-        checkEq(b1.get(1283) & 0xFF, gl.lastUploadedBytes[1279] & 0xFF, "uploaded last byte matches");
+        checkEq(b1.get(1283) & 0xFF, gl.lastUploadedBytes[1919] & 0xFF, "uploaded last byte matches");
 
-        // Flush 2: 1280 bytes (40 verts * 32B) -> offset 1280, firstVertex 40, no orphan.
+        // Flush 2: 1920B -> offset 1920, firstVertex 60, no orphan (3840 <= 4096).
         sink.flush(rk1, b1, 40, 10);
         checkEq(1, gl.bufferDataCalls, "flush 2 did not orphan");
-        checkEq(1280L, gl.lastSubDataOffset, "flush 2 offset=1280");
-        checkEq(40, gl.lastDrawFirst, "flush 2 firstVertex=40");
+        checkEq(1920L, gl.lastSubDataOffset, "flush 2 offset=1920");
+        checkEq(60, gl.lastDrawFirst, "flush 2 firstVertex=60");
 
-        // Flush 3: stride 60 (10 verts = 600B) -> 2560 aligns up to 2580 (43 * 60).
+        // Flush 3: 1920B -> 3840 + 1920 > 4096 -> orphan wrap!
+        sink.flush(rk1, b1, 40, 10);
+        checkEq(2, gl.bufferDataCalls, "flush 3 orphaned ring VBO");
+        checkEq(1L, sink.orphanCount(), "orphanCount=1");
+        checkEq(0L, gl.lastSubDataOffset, "flush 3 reset offset=0");
+        checkEq(0, gl.lastDrawFirst, "flush 3 firstVertex=0");
+
+        // Flush 4: raw 16 verts * 32B (512B, quadCount=0) -> offset 1920..2432;
+        // then stride 60 (10 verts = 600B) -> 2432 aligns up to 2460 (41 * 60).
+        ByteBuffer bPad = ByteBuffer.allocateDirect(512);
+        sink.flush(rk1, bPad, 16, 0);
+        checkEq(1920L, gl.lastSubDataOffset, "flush 4a raw offset=1920");
         ByteBuffer b3 = ByteBuffer.allocateDirect(600);
         sink.flush(rk1, b3, 10, 0);
-        checkEq(2580L, gl.lastSubDataOffset, "flush 3 aligned offset=2580");
-        checkEq(43, gl.lastDrawFirst, "flush 3 firstVertex=43");
-        checkEq(0L, sink.orphanCount(), "still 0 orphans");
-
-        // Flush 4: 1280B -> 3180 + 1280 > 4096 -> orphan wrap!
-        sink.flush(rk1, b1, 40, 10);
-        checkEq(2, gl.bufferDataCalls, "flush 4 orphaned ring VBO");
-        checkEq(1L, sink.orphanCount(), "orphanCount=1");
-        checkEq(0L, gl.lastSubDataOffset, "flush 4 reset offset=0");
-        checkEq(0, gl.lastDrawFirst, "flush 4 firstVertex=0");
+        checkEq(2460L, gl.lastSubDataOffset, "flush 4b aligned offset=2460");
+        checkEq(41, gl.lastDrawFirst, "flush 4b firstVertex=41");
+        checkEq(1L, sink.orphanCount(), "still 1 orphan");
 
         // Explicit orphan() forces orphan on next flush even with room left.
         sink.orphan();
@@ -2448,23 +2456,33 @@ public final class VesselPerfBenchTest {
         checkEq(2L, sink.orphanCount(), "orphanCount=2");
         checkEq(0L, gl.lastSubDataOffset, "explicit orphan offset=0");
 
-        // Oversized flush (6400B > 4096B) grows ring to 8192 and orphans.
+        // Oversized flush (50 quads = 6400B -> 9600B expanded > 4096B) grows ring to 16384 and orphans.
         ByteBuffer big = ByteBuffer.allocateDirect(6400);
         sink.flush(rk1, big, 200, 50);
-        checkEq(8192, sink.ringCapacityBytes(), "ring grew to 8192");
+        checkEq(16384, sink.ringCapacityBytes(), "ring grew to 16384 for expanded 9600B batch");
         checkEq(3L, sink.orphanCount(), "grow increments orphanCount");
         checkEq(0L, gl.lastSubDataOffset, "oversized flush at offset 0");
 
-        // Heap ByteBuffer is staged into a direct buffer before glBufferSubData.
+        // Heap ByteBuffer is staged into a direct buffer before glBufferSubData (both expanded and raw).
         byte[] heapArr = new byte[128];
         heapArr[0] = 0x5A;
         heapArr[127] = (byte) 0xA5;
         sink.flush(rk1, ByteBuffer.wrap(heapArr), 4, 1);
         check(gl.lastUploadWasDirect, "heap ByteBuffer copied to direct buffer for GL");
+        checkEq(192, gl.lastUploadedBytes.length, "heap quad expanded to 192 bytes");
         checkEq(0x5A, gl.lastUploadedBytes[0] & 0xFF, "heap copy first byte matches");
-        checkEq(0xA5, gl.lastUploadedBytes[127] & 0xFF, "heap copy last byte matches");
+        checkEq(0xA5, gl.lastUploadedBytes[191] & 0xFF, "heap copy last byte matches");
 
-        // Integration with VesselImmediateBatcher.
+        byte[] heapRaw = new byte[48];
+        heapRaw[0] = 0x33;
+        heapRaw[47] = (byte) 0xCC;
+        sink.flush(rk1, ByteBuffer.wrap(heapRaw), 3, 0);
+        check(gl.lastUploadWasDirect, "raw heap triangle staged into direct buffer");
+        checkEq(48, gl.lastUploadedBytes.length, "raw heap triangle not expanded");
+        checkEq(0x33, gl.lastUploadedBytes[0] & 0xFF, "raw heap first byte matches");
+        checkEq(0xCC, gl.lastUploadedBytes[47] & 0xFF, "raw heap last byte matches");
+
+        // Integration with VesselImmediateBatcher (2 four-vertex quads -> 12 triangle vertices).
         VesselImmediateBatcher batcher = new VesselImmediateBatcher(sink);
         batcher.begin(rk1);
         batcher.emitQuad(new byte[64], 64);
@@ -2473,7 +2491,8 @@ public final class VesselPerfBenchTest {
         long beforeDraws = sink.drawCount();
         checkEq(1, batcher.flushAll(), "batcher coalesced 2 quads into 1 draw");
         checkEq(beforeDraws + 1L, sink.drawCount(), "sink received coalesced draw");
-        checkEq(128, gl.lastUploadedBytes.length, "sink uploaded 128 coalesced bytes");
+        checkEq(12, gl.lastDrawCount, "2 coalesced quads drew 12 triangle vertices");
+        checkEq(192, gl.lastUploadedBytes.length, "sink uploaded 192 expanded coalesced bytes");
         batcher.destroy();
 
         // Failure inside bufferSubData restores GL bindings and caller buffer position/limit.
@@ -2531,6 +2550,149 @@ public final class VesselPerfBenchTest {
             checkEq(1, closeErrGl.delVaoCalls, "deleteVertexArrays still ran after deleteBuffers threw");
             checkEq(1, ex.getSuppressed().length, "deleteVertexArrays error attached as suppressed");
         }
+    }
+
+    private static byte[] makeTaggedVertices(int vertexCount, int strideBytes, int baseTag) {
+        byte[] out = new byte[vertexCount * strideBytes];
+        for (int v = 0; v < vertexCount; v++) {
+            int off = v * strideBytes;
+            for (int b = 0; b < strideBytes; b++) {
+                out[off + b] = (byte) ((baseTag + v) * 17 + b);
+            }
+        }
+        return out;
+    }
+
+    private static void checkVertexMatches(
+        byte[] uploaded, int uploadedIdx, byte[] source, int sourceIdx, int strideBytes, String label
+    ) {
+        int uOff = uploadedIdx * strideBytes;
+        int sOff = sourceIdx * strideBytes;
+        for (int b = 0; b < strideBytes; b++) {
+            if (uploaded[uOff + b] != source[sOff + b]) {
+                fail(label + " mismatch at byte " + b
+                    + ": expected=" + (source[sOff + b] & 0xFF)
+                    + " actual=" + (uploaded[uOff + b] & 0xFF));
+                return;
+            }
+        }
+        passed++;
+    }
+
+    private static void testStreamingVboFlushSinkQuadExpansionAndTopology() {
+        final int stride = 16;
+        final long rk = RenderKey.pack(5, 1, RenderKey.BLEND_NONE, RenderKey.DEPTH_DISABLED, 0, 0);
+
+        // 1. Default sink + batcher with 2 ordinary 4-vertex quads -> 4 triangles (12 verts) with (0,1,2,0,2,3).
+        MockStreamingGl gl = new MockStreamingGl();
+        VesselImmediateBatcher.StreamingVboFlushSink sink =
+            new VesselImmediateBatcher.StreamingVboFlushSink(gl);
+        checkEq(VesselImmediateBatcher.StreamingVboFlushSink.GL_TRIANGLES, sink.drawMode(),
+            "default sink drawMode is GL_TRIANGLES");
+        byte[] q0 = makeTaggedVertices(4, stride, 1);
+        byte[] q1 = makeTaggedVertices(4, stride, 10);
+        VesselImmediateBatcher batcher = new VesselImmediateBatcher(sink);
+        batcher.begin(rk);
+        batcher.emitQuad(q0, q0.length);
+        batcher.emitQuad(q1, q1.length);
+        batcher.end();
+        checkEq(1, batcher.flushAll(), "2 ordinary quads flushed in 1 draw");
+        checkEq(VesselImmediateBatcher.StreamingVboFlushSink.GL_TRIANGLES, gl.lastDrawMode,
+            "default sink emits GL_TRIANGLES");
+        checkEq(0, gl.lastDrawFirst, "firstVertex=0");
+        checkEq(12, gl.lastDrawCount, "2 quads expanded to 12 triangle vertices");
+        checkEq(12 * stride, gl.lastUploadedBytes.length, "2 quads uploaded 192 bytes");
+        checkEq(12L, sink.totalVertexCount(), "totalVertexCount tracks 12 expanded vertices");
+        checkEq(12L * stride, sink.totalBytesUploaded(), "totalBytesUploaded tracks 192 expanded bytes");
+        int[] order = new int[] { 0, 1, 2, 0, 2, 3 };
+        for (int i = 0; i < 6; i++) {
+            checkVertexMatches(gl.lastUploadedBytes, i, q0, order[i], stride, "q0 tri vert " + i);
+            checkVertexMatches(gl.lastUploadedBytes, 6 + i, q1, order[i], stride, "q1 tri vert " + i);
+        }
+
+        // 2. Sliced read-only direct buffer and sliced heap buffer expand accurately and restore pos/limit.
+        ByteBuffer roDirect = ByteBuffer.allocateDirect(stride * 6).order(ByteOrder.nativeOrder());
+        roDirect.position(stride);
+        roDirect.put(q0);
+        roDirect.position(stride).limit(stride * 5);
+        ByteBuffer roView = roDirect.asReadOnlyBuffer();
+        sink.flush(rk, roView, 4, 1);
+        checkEq(stride, roView.position(), "roDirect position preserved");
+        checkEq(stride * 5, roView.limit(), "roDirect limit preserved");
+        checkEq(6, gl.lastDrawCount, "sliced roDirect quad expanded to 6 verts");
+        for (int i = 0; i < 6; i++) {
+            checkVertexMatches(gl.lastUploadedBytes, i, q0, order[i], stride, "roDirect tri vert " + i);
+        }
+
+        byte[] heapBacking = new byte[stride * 6];
+        System.arraycopy(q1, 0, heapBacking, stride, stride * 4);
+        ByteBuffer heapSlice = ByteBuffer.wrap(heapBacking, stride, stride * 4);
+        sink.flush(rk, heapSlice, 4, 1);
+        checkEq(stride, heapSlice.position(), "heapSlice position preserved");
+        checkEq(stride * 5, heapSlice.limit(), "heapSlice limit preserved");
+        checkEq(6, gl.lastDrawCount, "sliced heap quad expanded to 6 verts");
+        for (int i = 0; i < 6; i++) {
+            checkVertexMatches(gl.lastUploadedBytes, i, q1, order[i], stride, "heapSlice tri vert " + i);
+        }
+
+        // 3. 3 four-vertex quads (12 verts) expand to 18 verts (not mistaken for 4 triangles).
+        byte[] q3 = makeTaggedVertices(12, stride, 20);
+        sink.flush(rk, ByteBuffer.wrap(q3), 12, 3);
+        checkEq(18, gl.lastDrawCount, "3 quads (12 verts) expand to 18 verts");
+        checkEq(18 * stride, gl.lastUploadedBytes.length, "3 quads upload 18*stride bytes");
+
+        // 4. Explicit pre-triangulated quads (6 verts/quad) are preserved verbatim.
+        byte[] preTri = makeTaggedVertices(6, stride, 40);
+        batcher.begin(rk);
+        batcher.emitQuad(preTri, 0, preTri.length, 6, 0f, 0f, 0f, 1f, 1f, 0f);
+        batcher.end();
+        checkEq(1, batcher.flushAll(), "pre-triangulated quad flushed");
+        checkEq(6, gl.lastDrawCount, "pre-triangulated 6-vert quad not re-expanded");
+        check(Arrays.equals(preTri, gl.lastUploadedBytes), "pre-triangulated quad bytes preserved verbatim");
+
+        // 5. Explicit single triangles (3 verts/call) and 4 triangles (12 verts, quadCount=4) preserved verbatim.
+        byte[] tri1 = makeTaggedVertices(3, stride, 60);
+        batcher.begin(rk);
+        batcher.emitQuad(tri1, 0, tri1.length, 3, 0f, 0f, 0f, 1f, 1f, 0f);
+        batcher.emitQuad(tri1, 0, tri1.length, 3, 2f, 0f, 0f, 3f, 1f, 0f);
+        batcher.emitQuad(tri1, 0, tri1.length, 3, 4f, 0f, 0f, 5f, 1f, 0f);
+        batcher.emitQuad(tri1, 0, tri1.length, 3, 6f, 0f, 0f, 7f, 1f, 0f);
+        batcher.end();
+        checkEq(1, batcher.flushAll(), "4 explicit triangles flushed");
+        checkEq(12, gl.lastDrawCount, "4 explicit triangles (12 verts, quadCount=4) not expanded");
+        checkEq(12 * stride, gl.lastUploadedBytes.length, "4 explicit triangles upload 12*stride bytes");
+
+        // 6. Raw triangle flush with quadCount=0 preserved verbatim even for 4 or 12 vertices.
+        byte[] raw12 = makeTaggedVertices(12, stride, 80);
+        sink.flush(rk, ByteBuffer.wrap(raw12), 12, 0);
+        checkEq(12, gl.lastDrawCount, "raw 12 verts with quadCount=0 preserved");
+        check(Arrays.equals(raw12, gl.lastUploadedBytes), "raw 12 verts bytes preserved verbatim");
+        batcher.destroy();
+        sink.close();
+
+        // 7. Explicit GL_QUADS mode passes 4-vertex quads through without expansion.
+        MockStreamingGl quadGl = new MockStreamingGl();
+        VesselImmediateBatcher.StreamingVboFlushSink quadSink =
+            new VesselImmediateBatcher.StreamingVboFlushSink(
+                quadGl, 4096, VesselImmediateBatcher.StreamingVboFlushSink.GL_QUADS, null, null);
+        byte[] twoQuads = makeTaggedVertices(8, stride, 100);
+        quadSink.flush(rk, ByteBuffer.wrap(twoQuads), 8, 2);
+        checkEq(VesselImmediateBatcher.StreamingVboFlushSink.GL_QUADS, quadGl.lastDrawMode,
+            "GL_QUADS sink preserves draw mode");
+        checkEq(8, quadGl.lastDrawCount, "GL_QUADS sink keeps 8 vertices");
+        check(Arrays.equals(twoQuads, quadGl.lastUploadedBytes), "GL_QUADS sink preserves bytes verbatim");
+        quadSink.close();
+
+        // 8. Non-divisible quad byte length fails fast before allocating GL objects.
+        MockStreamingGl badGl = new MockStreamingGl();
+        final VesselImmediateBatcher.StreamingVboFlushSink badSink =
+            new VesselImmediateBatcher.StreamingVboFlushSink(badGl);
+        expectThrows(IllegalArgumentException.class, "unaligned quad byte length", new ThrowingRunnable() {
+            @Override public void run() { badSink.flush(rk, ByteBuffer.allocateDirect(65), 4, 1); }
+        });
+        checkEq(0, badGl.genVaoCalls, "no VAO allocated on invalid quad byte length");
+        checkEq(0, badGl.bufferDataCalls, "no bufferData called on invalid quad byte length");
+        badSink.close();
     }
 
     private static void pass(String label) {

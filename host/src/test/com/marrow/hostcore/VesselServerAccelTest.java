@@ -11,6 +11,8 @@ import java.util.Optional;
 import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -48,6 +50,8 @@ public final class VesselServerAccelTest {
         testConstructorValidation();
         testConcurrentSmoke();
         testServerTickBridgeBindingAndFailOpen();
+        testServerTickBridgeRecipeCloseAndManagerInvalidation();
+        testServerTickBridgeEntitySectionManagerTicking();
 
         System.out.println("[VesselServerAccelTest] passed=" + passed + " failed=" + failed);
         if (failed != 0) {
@@ -1255,20 +1259,34 @@ public final class VesselServerAccelTest {
         checkEq(ServerTickBridge.RESULT_EXECUTED,
             bridge.tickGoalSelector(gs, 42, 9, 201L, 10L), "failed goal did not arm cooldown");
 
-        // 3d. PersistentEntitySectionManager.tick via EntitySectionBucket.
+        // 3d. PersistentEntitySectionManager.tick vs per-section empty checks.
+        final AtomicInteger sectionWorkRuns = new AtomicInteger();
+        Runnable sectionWork = new Runnable() {
+            @Override
+            public void run() {
+                sectionWorkRuns.incrementAndGet();
+            }
+        };
         check(bridge.shouldTickEntitySection(0, 5, 2, -3), "untracked section fails open to tick");
         checkEq(ServerTickBridge.RESULT_EXECUTED,
-            bridge.tickEntitySectionIfNonEmpty(pesm, 0, 5, 2, -3), "untracked section executes");
+            bridge.runEntitySectionIfNonEmpty(0, 5, 2, -3, sectionWork), "untracked section work runs");
+        checkEq(ServerTickBridge.RESULT_EXECUTED,
+            bridge.tickEntitySectionIfNonEmpty(pesm, 0, 5, 2, -3), "untracked section manager tick executes");
         accel.entitySectionBucket().markSectionTracked(0, 5, 2, -3);
         check(!bridge.shouldTickEntitySection(0, 5, 2, -3), "tracked empty section skips");
         checkEq(ServerTickBridge.RESULT_SKIPPED,
-            bridge.tickEntitySectionIfNonEmpty(pesm, 0, 5, 2, -3), "empty section skips tick");
+            bridge.runEntitySectionIfNonEmpty(0, 5, 2, -3, sectionWork), "empty section skips section work");
+        checkEq(ServerTickBridge.RESULT_EXECUTED,
+            bridge.tickEntitySectionIfNonEmpty(pesm, 0, 5, 2, -3),
+            "empty section does not suppress manager-wide tick");
         accel.entitySectionBucket().addEntity(0, 5, 2, -3, 777);
         checkEq(ServerTickBridge.RESULT_EXECUTED,
-            bridge.tickEntitySectionIfNonEmpty(pesm, 0, 5, 2, -3), "populated section executes");
+            bridge.runEntitySectionIfNonEmpty(0, 5, 2, -3, sectionWork), "populated section work runs");
         accel.entitySectionBucket().removeEntity(0, 5, 2, -3, 777);
         checkEq(ServerTickBridge.RESULT_SKIPPED,
-            bridge.tickEntitySectionIfNonEmpty(pesm, 0, 5, 2, -3), "emptied section skips again");
+            bridge.runEntitySectionIfNonEmpty(0, 5, 2, -3, sectionWork), "emptied section skips section work");
+        checkEq(2, sectionWorkRuns.get(), "section work ran only for untracked and populated checks");
+        checkEq(2, pesm.calls, "manager tick ran for both manager calls");
         check(bridge.entitySectionSkips() >= 3L, "entitySectionSkips incremented");
 
         // Bridge disable & accel disable fail open; bridge.close() does not shut down accel.
@@ -1283,6 +1301,308 @@ public final class VesselServerAccelTest {
         bridge.close();
         check(bridge.isClosed() && !bridge.isEnabled(), "closed bridge stays closed");
         check(!accel.isShutdown(), "closing bridge does not shut down accel");
+        accel.onShutdown();
+    }
+
+    private static SymbolTable buildSyntheticServerTickSymbols() {
+        String nLvl = FakeLevel.class.getName().replace('.', '/');
+        String nSt = FakeBlockState.class.getName().replace('.', '/');
+        String nBp = FakeBlockPos.class.getName().replace('.', '/');
+        String nHop = FakeHopper.class.getName().replace('.', '/');
+        String nRt = FakeRecipeType.class.getName().replace('.', '/');
+        String nRi = FakeRecipeInput.class.getName().replace('.', '/');
+        String nRm = FakeRecipeManager.class.getName().replace('.', '/');
+        String nGs = FakeGoalSelector.class.getName().replace('.', '/');
+        String nPesm = FakeEntitySectionManager.class.getName().replace('.', '/');
+        return VesselLightSimTest.buildSyntheticSymbolTable(SymbolTable.MC_1_21_1, new String[][]{
+            {"C\t" + ServerTickBridge.CLS_HOPPER_BLOCK_ENTITY, nHop, ""},
+            {"M\t" + ServerTickBridge.CLS_HOPPER_BLOCK_ENTITY + "\tpushItemsTick\t"
+                + ServerTickBridge.DESC_HOPPER_PUSH_ITEMS_TICK,
+                "push", "(L" + nLvl + ";L" + nBp + ";L" + nSt + ";L" + nHop + ";)V"},
+            {"C\t" + ServerTickBridge.CLS_BLOCK_POS, nBp, ""},
+            {"M\t" + ServerTickBridge.CLS_BLOCK_POS + "\tgetX\t()I", "x", "()I"},
+            {"M\t" + ServerTickBridge.CLS_BLOCK_POS + "\tgetY\t()I", "y", "()I"},
+            {"M\t" + ServerTickBridge.CLS_BLOCK_POS + "\tgetZ\t()I", "z", "()I"},
+            {"M\t" + ServerTickBridge.CLS_BLOCK_POS + "\tasLong\t()J", "toLong", "()J"},
+            {"C\t" + ServerTickBridge.CLS_RECIPE_MANAGER, nRm, ""},
+            {"M\t" + ServerTickBridge.CLS_RECIPE_MANAGER + "\tgetRecipeFor\t"
+                + ServerTickBridge.DESC_RECIPE_GET_RECIPE_FOR,
+                "lookup", "(L" + nRt + ";L" + nRi + ";L" + nLvl + ";)Ljava/util/Optional;"},
+            {"C\t" + ServerTickBridge.CLS_GOAL_SELECTOR, nGs, ""},
+            {"M\t" + ServerTickBridge.CLS_GOAL_SELECTOR + "\ttick\t()V", "step", "()V"},
+            {"C\t" + ServerTickBridge.CLS_PERSISTENT_ENTITY_SECTION_MANAGER, nPesm, ""},
+            {"M\t" + ServerTickBridge.CLS_PERSISTENT_ENTITY_SECTION_MANAGER + "\ttick\t()V", "step", "()V"},
+        });
+    }
+
+    private static void testServerTickBridgeRecipeCloseAndManagerInvalidation() throws Exception {
+        final ClassLoader cl = VesselServerAccelTest.class.getClassLoader();
+        final SymbolTable sym = buildSyntheticServerTickSymbols();
+        final FakeLevel lvl = new FakeLevel();
+        final FakeRecipeType rType = new FakeRecipeType();
+        final FakeRecipeInput rIn = new FakeRecipeInput();
+        final long[] key = new long[] { 11L, 22L, 33L };
+        final long keyHash = RecipeLookupCache.hashIngredients(key);
+
+        // 1. In-callback close of bridge A and replacement by bridge B on same accel and same manager.
+        final VesselServerAccel accel1 = new VesselServerAccel();
+        final FakeRecipeManager rmSame = new FakeRecipeManager();
+        final ServerTickBridge bridgeA1 = ServerTickBridge.bind(accel1, sym, cl);
+        final AtomicReference<ServerTickBridge> bridgeB1Ref = new AtomicReference<ServerTickBridge>();
+        rmSame.nextReturn = Optional.of("old_same_mgr");
+        rmSame.onInvoke = new Runnable() {
+            @Override
+            public void run() {
+                rmSame.onInvoke = null;
+                bridgeA1.close();
+                ServerTickBridge b = ServerTickBridge.bind(accel1, sym, cl);
+                bridgeB1Ref.set(b);
+                rmSame.nextReturn = Optional.of("new_same_mgr");
+                Optional<?> resB = b.getRecipeFor(rmSame, rType, rIn, lvl, 1, 2, 2, keyHash, key, key.length);
+                check(resB != null && resB.isPresent() && "new_same_mgr".equals(resB.get()),
+                    "replacement bridge B caches new recipe on same manager");
+                rmSame.nextReturn = Optional.of("old_same_mgr");
+            }
+        };
+        Optional<?> resA1 = bridgeA1.getRecipeFor(rmSame, rType, rIn, lvl, 1, 2, 2, keyHash, key, key.length);
+        check(resA1 != null && resA1.isPresent() && "old_same_mgr".equals(resA1.get()),
+            "in-flight bridge A returns its own vanilla result");
+        ServerTickBridge bridgeB1 = bridgeB1Ref.get();
+        bridgeB1.clearCurrentThreadRecipeCache();
+        int callsBeforeRepeat = rmSame.calls;
+        Optional<?> repeatB1 = bridgeB1.getRecipeFor(rmSame, rType, rIn, lvl, 1, 2, 2, keyHash, key, key.length);
+        check(repeatB1 != null && repeatB1.isPresent() && "new_same_mgr".equals(repeatB1.get()),
+            "closed bridge A did not overwrite replacement bridge B shared recipe");
+        checkEq(callsBeforeRepeat, rmSame.calls, "replacement B served from shared cache without vanilla call");
+        bridgeB1.close();
+        accel1.onShutdown();
+
+        // 2. Concurrent latch-synchronized close right before shared publication (zero Thread.sleep).
+        final VesselServerAccel accel2 = new VesselServerAccel();
+        final FakeRecipeManager rmConc = new FakeRecipeManager();
+        rmConc.nextReturn = Optional.of("old_concurrent");
+        final ServerTickBridge bridgeA2 = ServerTickBridge.bind(accel2, sym, cl);
+        final CountDownLatch beforePublish = new CountDownLatch(1);
+        final CountDownLatch releaseWorker = new CountDownLatch(1);
+        final AtomicReference<Optional<?>> workerRes = new AtomicReference<Optional<?>>();
+        final AtomicReference<Throwable> workerErr = new AtomicReference<Throwable>();
+        bridgeA2.beforeRecipePublishForTest = new Runnable() {
+            @Override
+            public void run() {
+                beforePublish.countDown();
+                try {
+                    if (!releaseWorker.await(5L, TimeUnit.SECONDS)) {
+                        workerErr.compareAndSet(null, new AssertionError("releaseWorker timeout"));
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    workerErr.compareAndSet(null, e);
+                }
+            }
+        };
+        Thread worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    workerRes.set(bridgeA2.getRecipeFor(rmConc, rType, rIn, lvl, 1, 2, 2, keyHash, key, key.length));
+                } catch (Throwable t) {
+                    workerErr.compareAndSet(null, t);
+                }
+            }
+        });
+        worker.setDaemon(true);
+        worker.start();
+        check(beforePublish.await(5L, TimeUnit.SECONDS), "worker paused before shared recipe publish");
+        bridgeA2.close();
+        ServerTickBridge bridgeB2 = ServerTickBridge.bind(accel2, sym, cl);
+        rmConc.nextReturn = Optional.of("new_concurrent");
+        Optional<?> resB2 = bridgeB2.getRecipeFor(rmConc, rType, rIn, lvl, 1, 2, 2, keyHash, key, key.length);
+        check(resB2 != null && resB2.isPresent() && "new_concurrent".equals(resB2.get()),
+            "concurrent replacement B cached new recipe");
+        bridgeB2.clearCurrentThreadRecipeCache();
+        releaseWorker.countDown();
+        worker.join(5000L);
+        check(!worker.isAlive(), "worker thread exited cleanly");
+        check(workerErr.get() == null, "worker thread had no errors");
+        check(workerRes.get() != null && workerRes.get().isPresent()
+            && "old_concurrent".equals(workerRes.get().get()),
+            "worker returned its own in-flight result");
+        int concCalls = rmConc.calls;
+        Optional<?> repeatB2 = bridgeB2.getRecipeFor(rmConc, rType, rIn, lvl, 1, 2, 2, keyHash, key, key.length);
+        check(repeatB2 != null && repeatB2.isPresent() && "new_concurrent".equals(repeatB2.get()),
+            "concurrently closed bridge A did not overwrite shared cache");
+        checkEq(concCalls, rmConc.calls, "concurrent replacement B hit shared cache");
+        bridgeB2.close();
+        accel2.onShutdown();
+
+        // 3. Disable/re-enable toggle during in-flight lookup bumps epoch and rejects stale publish.
+        final VesselServerAccel accel3 = new VesselServerAccel();
+        final FakeRecipeManager rmToggle = new FakeRecipeManager();
+        final ServerTickBridge bridgeToggle = ServerTickBridge.bind(accel3, sym, cl);
+        rmToggle.nextReturn = Optional.of("stale_toggle");
+        rmToggle.onInvoke = new Runnable() {
+            @Override
+            public void run() {
+                rmToggle.onInvoke = null;
+                bridgeToggle.setEnabled(false);
+                bridgeToggle.setEnabled(true);
+            }
+        };
+        bridgeToggle.getRecipeFor(rmToggle, rType, rIn, lvl, 1, 2, 2, keyHash, key, key.length);
+        checkEq(0, accel3.recipeLookupCache().size(), "epoch bump during toggle rejects stale shared insert");
+        rmToggle.nextReturn = Optional.of("fresh_toggle");
+        Optional<?> afterToggle = bridgeToggle.getRecipeFor(rmToggle, rType, rIn, lvl, 1, 2, 2, keyHash, key, key.length);
+        check(afterToggle != null && afterToggle.isPresent() && "fresh_toggle".equals(afterToggle.get()),
+            "fresh lookup succeeds after disable/re-enable toggle");
+        bridgeToggle.close();
+        accel3.onShutdown();
+
+        // 4. Changing RecipeManager instance invalidates shared and thread-local entries across bridges.
+        final VesselServerAccel accel4 = new VesselServerAccel();
+        final FakeRecipeManager rmA = new FakeRecipeManager();
+        final FakeRecipeManager rmB = new FakeRecipeManager();
+        final FakeRecipeManager rmC = new FakeRecipeManager();
+        rmA.nextReturn = Optional.of("from_A");
+        rmB.nextReturn = Optional.of("from_B");
+        rmC.nextReturn = Optional.of("from_C");
+        final ServerTickBridge b1 = ServerTickBridge.bind(accel4, sym, cl);
+        long gen0 = accel4.recipeLookupCache().reloadGeneration();
+        Optional<?> gotA = b1.getRecipeFor(rmA, rType, rIn, lvl, 1, 2, 2, keyHash, key, key.length);
+        check(gotA != null && "from_A".equals(gotA.get()), "manager A result cached");
+        Optional<?> gotB = b1.getRecipeFor(rmB, rType, rIn, lvl, 1, 2, 2, keyHash, key, key.length);
+        check(gotB != null && "from_B".equals(gotB.get()), "switching to manager B invalidates TL and shared cache");
+        check(accel4.recipeLookupCache().reloadGeneration() > gen0, "manager change bumped reloadGeneration");
+        checkEq(1, rmB.calls, "manager B vanilla lookup invoked");
+
+        final ServerTickBridge b2 = ServerTickBridge.bind(accel4, sym, cl);
+        Optional<?> gotC = b2.getRecipeFor(rmC, rType, rIn, lvl, 1, 2, 2, keyHash, key, key.length);
+        check(gotC != null && "from_C".equals(gotC.get()), "second bridge with manager C invalidates manager B");
+        checkEq(1, rmC.calls, "manager C vanilla lookup invoked");
+
+        // In-flight lookup for manager A must not overwrite manager B after manager swap (same bridge open).
+        accel4.onDatapackReload();
+        final CountDownLatch rmAPaused = new CountDownLatch(1);
+        final CountDownLatch rmAResume = new CountDownLatch(1);
+        final AtomicReference<Throwable> swapErr = new AtomicReference<Throwable>();
+        b1.beforeRecipePublishForTest = new Runnable() {
+            @Override
+            public void run() {
+                rmAPaused.countDown();
+                try {
+                    if (!rmAResume.await(5L, TimeUnit.SECONDS)) {
+                        swapErr.compareAndSet(null, new AssertionError("rmAResume timeout"));
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    swapErr.compareAndSet(null, e);
+                }
+            }
+        };
+        Thread swapWorker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    b1.getRecipeFor(rmA, rType, rIn, lvl, 1, 2, 2, keyHash, key, key.length);
+                } catch (Throwable t) {
+                    swapErr.compareAndSet(null, t);
+                }
+            }
+        });
+        swapWorker.setDaemon(true);
+        swapWorker.start();
+        check(rmAPaused.await(5L, TimeUnit.SECONDS), "manager A worker paused before publish");
+        b2.getRecipeFor(rmB, rType, rIn, lvl, 1, 2, 2, keyHash, key, key.length);
+        b2.clearCurrentThreadRecipeCache();
+        rmAResume.countDown();
+        swapWorker.join(5000L);
+        check(!swapWorker.isAlive() && swapErr.get() == null, "manager swap worker finished cleanly");
+        Optional<?> afterSwap = b2.getRecipeFor(rmB, rType, rIn, lvl, 1, 2, 2, keyHash, key, key.length);
+        check(afterSwap != null && "from_B".equals(afterSwap.get()),
+            "stale manager A publish rejected after manager B took ownership");
+        b1.close();
+        b2.close();
+        accel4.onShutdown();
+    }
+
+    private static void testServerTickBridgeEntitySectionManagerTicking() {
+        ClassLoader cl = VesselServerAccelTest.class.getClassLoader();
+        SymbolTable sym = buildSyntheticServerTickSymbols();
+        VesselServerAccel accel = new VesselServerAccel();
+        ServerTickBridge bridge = ServerTickBridge.bind(accel, sym, cl);
+        FakeEntitySectionManager pesm1 = new FakeEntitySectionManager();
+        FakeEntitySectionManager pesm2 = new FakeEntitySectionManager();
+
+        // Track section A as empty while manager has pending work in untracked section B.
+        accel.entitySectionBucket().markSectionTracked(0, 1, 2, 3);
+        checkEq(ServerTickBridge.RESULT_EXECUTED,
+            bridge.tickEntitySectionIfNonEmpty(pesm1, 0, 1, 2, 3),
+            "empty section A does not suppress manager-wide tick");
+        checkEq(1, pesm1.calls, "manager tick ran once for tick 1");
+
+        // Tick-scoped overload runs manager.tick() once per manager per tick.
+        checkEq(ServerTickBridge.RESULT_EXECUTED,
+            bridge.tickEntitySectionManager(pesm1, 10L), "manager 1 tick 10 executes");
+        checkEq(ServerTickBridge.RESULT_SKIPPED,
+            bridge.tickEntitySectionManager(pesm1, 10L), "manager 1 tick 10 duplicate skipped");
+        checkEq(ServerTickBridge.RESULT_SKIPPED,
+            bridge.tickEntitySectionManager(pesm1, 10L), "manager 1 tick 10 third call skipped");
+        checkEq(2, pesm1.calls, "manager 1 ticked only once on tick 10");
+
+        checkEq(ServerTickBridge.RESULT_EXECUTED,
+            bridge.tickEntitySectionManager(pesm2, 10L), "distinct manager 2 executes on tick 10");
+        checkEq(1, pesm2.calls, "manager 2 ticked once on tick 10");
+
+        checkEq(ServerTickBridge.RESULT_EXECUTED,
+            bridge.tickEntitySectionManager(pesm1, 11L), "manager 1 tick 11 executes");
+        checkEq(3, pesm1.calls, "manager 1 ticked on tick 11");
+
+        // Clock rollback does not suppress execution.
+        checkEq(ServerTickBridge.RESULT_EXECUTED,
+            bridge.tickEntitySectionManager(pesm1, 5L), "manager 1 executes on clock rollback");
+        checkEq(4, pesm1.calls, "manager 1 ticked on rollback");
+
+        // Failure does not record tick as completed.
+        pesm1.shouldThrow = true;
+        checkEq(ServerTickBridge.RESULT_FAIL_OPEN,
+            bridge.tickEntitySectionManager(pesm1, 12L), "throwing manager fails open");
+        pesm1.shouldThrow = false;
+        checkEq(ServerTickBridge.RESULT_EXECUTED,
+            bridge.tickEntitySectionManager(pesm1, 12L), "retry after failure executes on same tick");
+        checkEq(6, pesm1.calls, "manager 1 called on failed attempt and retry");
+
+        // Disable/re-enable clears recorded tick state.
+        bridge.setEnabled(false);
+        checkEq(ServerTickBridge.RESULT_FAIL_OPEN,
+            bridge.tickEntitySectionManager(pesm1, 12L), "disabled bridge fails open on manager tick");
+        bridge.setEnabled(true);
+        checkEq(ServerTickBridge.RESULT_EXECUTED,
+            bridge.tickEntitySectionManager(pesm1, 12L), "re-enabled bridge executes tick 12 again");
+
+        // Section-scoped work respects empty-section tracking and handles null/throwing callbacks.
+        final AtomicBoolean ran = new AtomicBoolean();
+        Runnable work = new Runnable() {
+            @Override
+            public void run() {
+                ran.set(true);
+            }
+        };
+        checkEq(ServerTickBridge.RESULT_SKIPPED,
+            bridge.runEntitySectionIfNonEmpty(0, 1, 2, 3, work), "empty section A skips section work");
+        check(!ran.get(), "section work did not execute for empty section A");
+        checkEq(ServerTickBridge.RESULT_EXECUTED,
+            bridge.runEntitySectionIfNonEmpty(0, 9, 2, 3, work), "untracked section B runs section work");
+        check(ran.get(), "section work executed for untracked section B");
+        checkEq(ServerTickBridge.RESULT_FAIL_OPEN,
+            bridge.runEntitySectionIfNonEmpty(0, 9, 2, 3, null), "null section work fails open");
+        checkEq(ServerTickBridge.RESULT_FAIL_OPEN,
+            bridge.runEntitySectionIfNonEmpty(0, 9, 2, 3, new Runnable() {
+                @Override
+                public void run() {
+                    throw new IllegalStateException("section work boom");
+                }
+            }), "throwing section work fails open");
+
+        bridge.close();
         accel.onShutdown();
     }
 

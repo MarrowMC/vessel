@@ -197,6 +197,7 @@ public final class VesselSimIoBridgeTest {
             testFullBindingIdentityAndShutdown();
             testSimIoStatsValueSemantics();
             testSectionPoiIndexAndChunkCodecHelpers();
+            testSectionPoiIndexOutOfRangeCoordinatesDoNotAlias();
         } finally {
             VesselSimIoBridge.resetForTest();
             VesselPatchHooks.resetForTest();
@@ -1669,6 +1670,61 @@ public final class VesselSimIoBridgeTest {
         start.countDown();
         check(done.await(10L, TimeUnit.SECONDS), "SectionPoiIndex concurrent smoke finished");
         check(err.get() == null, "SectionPoiIndex concurrent smoke zero errors");
+    }
+
+    private static void testSectionPoiIndexOutOfRangeCoordinatesDoNotAlias() {
+        SectionPoiIndex idx = new SectionPoiIndex(8);
+        check(idx.put(7, 1, 1, 1, 12, 2), "insert POI at (7, 1, 1, 1)");
+        checkEq(1, idx.sectionPoiCount(7, 0, 0, 0), "origin section count is 1");
+
+        int[][] outOfRange = new int[][] {
+            { 1 << 22, 0, 0 },
+            { -(1 << 22), 0, 0 },
+            { 1 << 21, 0, 0 },
+            { -(1 << 21) - 1, 0, 0 },
+            { Integer.MAX_VALUE, 0, 0 },
+            { Integer.MIN_VALUE, 0, 0 },
+            { 0, 0, 1 << 22 },
+            { 0, 0, -(1 << 22) },
+            { 0, 0, 1 << 21 },
+            { 0, 0, -(1 << 21) - 1 },
+            { 0, 1 << 20, 0 },
+            { 0, -(1 << 20), 0 },
+            { 0, 128, 0 },
+            { 0, -129, 0 },
+            { 1 << 22, 1 << 20, -(1 << 22) }
+        };
+        for (int i = 0; i < outOfRange.length; i++) {
+            int sx = outOfRange[i][0];
+            int sy = outOfRange[i][1];
+            int sz = outOfRange[i][2];
+            String tag = "(" + sx + "," + sy + "," + sz + ")";
+            checkEq(0, idx.sectionPoiCount(7, sx, sy, sz), "sectionPoiCount out-of-range " + tag);
+            checkEq(0, idx.removeSection(7, sx, sy, sz), "removeSection out-of-range " + tag);
+            check(idx.contains(7, 1, 1, 1), "origin POI preserved after out-of-range " + tag);
+        }
+
+        // Exact inclusive section bounds still work, while +/-1 neighbors and masked aliases do not.
+        int minBx = -(1 << 25);
+        int maxBx = (1 << 25) - 1;
+        int minBy = -(1 << 11);
+        int maxBy = (1 << 11) - 1;
+        int minSx = minBx >> 4;
+        int maxSx = maxBx >> 4;
+        int minSy = minBy >> 4;
+        int maxSy = maxBy >> 4;
+        check(idx.put(7, minBx, minBy, maxBx, 3, 1), "insert min-X/min-Y/max-Z boundary POI");
+        check(idx.put(7, maxBx, maxBy, minBx, 4, 1), "insert max-X/max-Y/min-Z boundary POI");
+        checkEq(0, idx.removeSection(7, minSx - 1, minSy, maxSx), "minSx-1 out of range");
+        checkEq(0, idx.removeSection(7, minSx, minSy - 1, maxSx), "minSy-1 out of range");
+        checkEq(0, idx.removeSection(7, minSx, minSy, maxSx + 1), "maxSx+1 out of range");
+        checkEq(0, idx.removeSection(7, minSx + (1 << 22), minSy, maxSx), "minSx alias rejected");
+        checkEq(1, idx.sectionPoiCount(7, minSx, minSy, maxSx), "min/max boundary section count=1");
+        checkEq(1, idx.sectionPoiCount(7, maxSx, maxSy, minSx), "max/min boundary section count=1");
+        checkEq(1, idx.removeSection(7, minSx, minSy, maxSx), "remove min/max boundary section");
+        checkEq(1, idx.removeSection(7, maxSx, maxSy, minSx), "remove max/min boundary section");
+        checkEq(1, idx.removeSection(7, 0, 0, 0), "origin section finally removed");
+        check(idx.isEmpty(), "index empty after removing all valid sections");
     }
 
     private static int readClassMajorVersion(Class<?> cls) throws IOException {

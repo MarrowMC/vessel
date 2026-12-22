@@ -868,6 +868,8 @@ public final class VesselSimIoBridge {
         private static final int MAX_BLOCK_Y = (1 << 11) - 1;
         private static final int MIN_SECTION_XZ = MIN_BLOCK_XZ >> 4;
         private static final int MAX_SECTION_XZ = MAX_BLOCK_XZ >> 4;
+        private static final int MIN_SECTION_Y = MIN_BLOCK_Y >> 4;
+        private static final int MAX_SECTION_Y = MAX_BLOCK_Y >> 4;
         private static final int INITIAL_SECTION_ENTRIES = 4;
 
         private static final class PoiSection {
@@ -1151,8 +1153,14 @@ public final class VesselSimIoBridge {
             }
         }
 
-        /** Returns the number of POIs stored in section {@code (dim, sx, sy, sz)} in O(1). */
+        /**
+         * Returns the number of POIs stored in section {@code (dim, sx, sy, sz)} in O(1), or
+         * {@code 0} if the section coordinates fall outside the valid packed range.
+         */
         public int sectionPoiCount(int dim, int sx, int sy, int sz) {
+            if (!isInSectionBounds(sx, sy, sz)) {
+                return 0;
+            }
             long secKey = packSectionKey(sx, sy, sz);
             lock.readLock().lock();
             try {
@@ -1163,8 +1171,14 @@ public final class VesselSimIoBridge {
             }
         }
 
-        /** Removes an entire section via backward-shift deletion, returning POIs removed. */
+        /**
+         * Removes an entire section via backward-shift deletion, returning POIs removed, or
+         * {@code 0} if the section coordinates fall outside the valid packed range.
+         */
         public int removeSection(int dim, int sx, int sy, int sz) {
+            if (!isInSectionBounds(sx, sy, sz)) {
+                return 0;
+            }
             long secKey = packSectionKey(sx, sy, sz);
             lock.writeLock().lock();
             try {
@@ -1444,6 +1458,12 @@ public final class VesselSimIoBridge {
             return x >= MIN_BLOCK_XZ && x <= MAX_BLOCK_XZ
                 && y >= MIN_BLOCK_Y && y <= MAX_BLOCK_Y
                 && z >= MIN_BLOCK_XZ && z <= MAX_BLOCK_XZ;
+        }
+
+        private static boolean isInSectionBounds(int sx, int sy, int sz) {
+            return sx >= MIN_SECTION_XZ && sx <= MAX_SECTION_XZ
+                && sy >= MIN_SECTION_Y && sy <= MAX_SECTION_Y
+                && sz >= MIN_SECTION_XZ && sz <= MAX_SECTION_XZ;
         }
 
         private static long validateAndPackBlockPos(int x, int y, int z) {
