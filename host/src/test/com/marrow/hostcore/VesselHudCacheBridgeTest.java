@@ -16,8 +16,16 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
+import java.util.function.ToLongFunction;
 
 /**
  * Pure Java 8 standalone test suite for {@link VesselHudCacheBridge},
@@ -53,6 +61,11 @@ public final class VesselHudCacheBridgeTest {
         testScissorColorMaskClearAndLwjgl2CurrentColor();
         testLwjgl2ErrorPreservationAndLwjgl3CleanupVme();
         testLwjgl2GlEndFailurePreservation();
+        testVesselLiveReadersEntityAabb();
+        testVesselLiveReadersBlockEntityPos();
+        testVesselLiveReadersLightmapRenderState26();
+        testVesselLiveReadersServerTickKeyReader();
+        testVesselLiveReadersAttachAllIfReady();
         System.out.println("[VesselHudCacheBridgeTest] PASS (" + passed + " checks)");
     }
 
@@ -2226,5 +2239,1171 @@ public final class VesselHudCacheBridgeTest {
                     "FAIL: " + msg + " (expected " + type.getSimpleName() + ", got " + t + ")", t);
         }
         throw new AssertionError("FAIL: " + msg + " (expected " + type.getSimpleName() + ", nothing thrown)");
+    }
+
+    // -----------------------------------------------------------------------
+    // VesselLiveReaders tests
+    // -----------------------------------------------------------------------
+
+    private static String vlrInternal(Class<?> cls) {
+        return cls.getName().replace('.', '/');
+    }
+
+    private static String vlrDesc(Class<?> cls) {
+        return "L" + vlrInternal(cls) + ";";
+    }
+
+    private static final class VlrMvmapBuilder {
+        private final int mcCode;
+        private final List<VlrSym> entries = new ArrayList<VlrSym>();
+
+        VlrMvmapBuilder(int mcCode) {
+            this.mcCode = mcCode;
+        }
+
+        VlrMvmapBuilder cls(String moj, Class<?> target) {
+            entries.add(new VlrSym("C\t" + moj, vlrInternal(target), "", SymbolTable.KIND_CLASS));
+            return this;
+        }
+
+        VlrMvmapBuilder cls(String moj, String obfInternal) {
+            entries.add(new VlrSym("C\t" + moj, obfInternal, "", SymbolTable.KIND_CLASS));
+            return this;
+        }
+
+        VlrMvmapBuilder fld(String owner, String moj, String obf, String obfDesc) {
+            entries.add(new VlrSym("F\t" + owner + "\t" + moj, obf, obfDesc, SymbolTable.KIND_FIELD));
+            return this;
+        }
+
+        VlrMvmapBuilder mth(String owner, String moj, String mojDesc, String obf, String obfDesc) {
+            entries.add(new VlrSym(
+                "M\t" + owner + "\t" + moj + "\t" + mojDesc, obf, obfDesc, SymbolTable.KIND_METHOD));
+            return this;
+        }
+
+        SymbolTable build() {
+            List<VlrSym> list = new ArrayList<VlrSym>(entries);
+            list.sort(new Comparator<VlrSym>() {
+                @Override
+                public int compare(VlrSym a, VlrSym b) {
+                    int c = Long.compareUnsigned(a.hash, b.hash);
+                    return c != 0 ? c : a.key.compareTo(b.key);
+                }
+            });
+            ByteArrayOutputStream pool = new ByteArrayOutputStream();
+            int n = list.size();
+            int[] ko = new int[n];
+            int[] kl = new int[n];
+            int[] no = new int[n];
+            int[] nl = new int[n];
+            int[] doff = new int[n];
+            int[] dl = new int[n];
+            int cc = 0;
+            int fc = 0;
+            int mc = 0;
+            for (int i = 0; i < n; i++) {
+                VlrSym e = list.get(i);
+                byte[] kb = e.key.getBytes(StandardCharsets.UTF_8);
+                byte[] nb = e.obfName.getBytes(StandardCharsets.UTF_8);
+                byte[] db = e.obfDesc.getBytes(StandardCharsets.UTF_8);
+                ko[i] = pool.size();
+                kl[i] = kb.length;
+                pool.write(kb, 0, kb.length);
+                no[i] = pool.size();
+                nl[i] = nb.length;
+                pool.write(nb, 0, nb.length);
+                if (db.length > 0) {
+                    doff[i] = pool.size();
+                    dl[i] = db.length;
+                    pool.write(db, 0, db.length);
+                }
+                int kind = e.flags & SymbolTable.KIND_MASK;
+                if (kind == SymbolTable.KIND_CLASS) {
+                    cc++;
+                } else if (kind == SymbolTable.KIND_FIELD) {
+                    fc++;
+                } else {
+                    mc++;
+                }
+            }
+            byte[] poolBytes = pool.toByteArray();
+            int bodyLen = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + poolBytes.length;
+            byte[] out = new byte[bodyLen + SymbolTable.CHECKSUM_BYTES];
+            byte[] magic = {'M', 'V', 'M', 'A', 'P', 0, 0, 1};
+            System.arraycopy(magic, 0, out, 0, 8);
+            Xxh64.putLe32(out, 8, mcCode);
+            Xxh64.putLe32(out, 12, cc);
+            Xxh64.putLe32(out, 16, fc);
+            Xxh64.putLe32(out, 20, mc);
+            Xxh64.putLe32(out, 24, poolBytes.length);
+            for (int i = 0; i < n; i++) {
+                VlrSym e = list.get(i);
+                int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
+                Xxh64.putLe32(out, off, (int) e.hash);
+                Xxh64.putLe32(out, off + 4, (int) (e.hash >>> 32));
+                Xxh64.putLe32(out, off + 8, ko[i]);
+                Xxh64.putLe32(out, off + 12, kl[i]);
+                Xxh64.putLe32(out, off + 16, no[i]);
+                Xxh64.putLe32(out, off + 20, nl[i]);
+                Xxh64.putLe32(out, off + 24, doff[i]);
+                Xxh64.putLe32(out, off + 28, dl[i]);
+                Xxh64.putLe32(out, off + 32, e.flags);
+            }
+            System.arraycopy(poolBytes, 0, out,
+                SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, poolBytes.length);
+            byte[] digest = Blake3.hash(out, 0, bodyLen);
+            System.arraycopy(digest, 0, out, bodyLen, SymbolTable.CHECKSUM_BYTES);
+            return SymbolTable.parse(out);
+        }
+    }
+
+    private static final class VlrSym {
+        final long hash;
+        final String key;
+        final String obfName;
+        final String obfDesc;
+        final int flags;
+
+        VlrSym(String key, String obfName, String obfDesc, int flags) {
+            this.hash = Xxh64.hash(key);
+            this.key = key;
+            this.obfName = obfName;
+            this.obfDesc = obfDesc;
+            this.flags = flags;
+        }
+    }
+
+    public static final class FakeAabb {
+        public final double a;
+        public final double b;
+        public final double c;
+        public final double d;
+        public final double e;
+        public final double f;
+        public int wrongInt;
+
+        public FakeAabb(double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
+            this.a = minX;
+            this.b = minY;
+            this.c = minZ;
+            this.d = maxX;
+            this.e = maxY;
+            this.f = maxZ;
+        }
+    }
+
+    public static final class FakeEntityModern {
+        public FakeAabb bb;
+        public FakeAabb cullBb;
+        public boolean noCull;
+        public double x;
+        public double y;
+        public double z;
+        public RuntimeException throwRt;
+        public Error throwErr;
+
+        public FakeAabb bbFn() {
+            if (throwErr != null) {
+                throw throwErr;
+            }
+            if (throwRt != null) {
+                throw throwRt;
+            }
+            return bb;
+        }
+
+        public FakeAabb cullBbFn() {
+            return cullBb;
+        }
+
+        public double gx() {
+            return x;
+        }
+
+        public double gy() {
+            return y;
+        }
+
+        public double gz() {
+            return z;
+        }
+    }
+
+    public static final class FakeEntity17 {
+        public FakeAabb box;
+        public boolean ignoreFrustum;
+        public double px;
+        public double py;
+        public double pz;
+    }
+
+    public static final class FakeTile17 {
+        public final int cx;
+        public final int cy;
+        public final int cz;
+
+        public FakeTile17(int cx, int cy, int cz) {
+            this.cx = cx;
+            this.cy = cy;
+            this.cz = cz;
+        }
+    }
+
+    public static final class FakePosModern {
+        private final long packed;
+
+        public FakePosModern(int x, int y, int z) {
+            this.packed = WorldEventGate.packBlockPos(x, y, z);
+        }
+
+        public long packedVal() {
+            return packed;
+        }
+    }
+
+    public static final class FakeBeModern {
+        public final FakePosModern pos;
+
+        public FakeBeModern(FakePosModern pos) {
+            this.pos = pos;
+        }
+
+        public FakePosModern readPos() {
+            return pos;
+        }
+    }
+
+    public interface FakeVec3fc {
+        float x();
+
+        float y();
+
+        float z();
+    }
+
+    public static final class FakeVec3f implements FakeVec3fc {
+        public float vx;
+        public float vy;
+        public float vz;
+
+        public FakeVec3f(float vx, float vy, float vz) {
+            this.vx = vx;
+            this.vy = vy;
+            this.vz = vz;
+        }
+
+        @Override
+        public float x() {
+            return vx;
+        }
+
+        @Override
+        public float y() {
+            return vy;
+        }
+
+        @Override
+        public float z() {
+            return vz;
+        }
+    }
+
+    /** Matches all 11 fields (7 primitives + 4 Vector3fc) of real 26.1.2 LightmapRenderState. */
+    public static class FakeLmState26 {
+        public static final String IGNORED_STATIC = "constant";
+        public boolean needsUpdate;
+        public float blockFactor;
+        public FakeVec3fc blockLightTint;
+        public float skyFactor;
+        public FakeVec3fc skyLightColor;
+        public FakeVec3fc ambientColor;
+        public float brightness;
+        public float darknessEffectScale;
+        public float nightVisionEffectIntensity;
+        public FakeVec3fc nightVisionColor;
+        public float bossOverlayWorldDarkening;
+    }
+
+    public static final class FakeLmState26Sub extends FakeLmState26 {
+        public float extra;
+    }
+
+    public static class FakeLmBase {
+        private int inherited;
+
+        public void setInherited(int v) {
+            this.inherited = v;
+        }
+    }
+
+    public static final class FakeLmAllPrims extends FakeLmBase {
+        public boolean zb;
+        public byte bb;
+        public short sb;
+        public char cb;
+        public int ib;
+        public long jb;
+        public float fb;
+        public double db;
+    }
+
+    public static final class FakeLmBadString {
+        public float blockFactor;
+        public String unexpected;
+    }
+
+    public static final class FakeLmBadArray {
+        public float[] data;
+    }
+
+    public static final class FakeLmBadObject {
+        public Object extra;
+    }
+
+    public static final class FakeLmEmpty {
+        public static final int ONLY_STATIC = 1;
+    }
+
+    public interface FakeLmInterface {
+    }
+
+    public static final class FakeProp {
+    }
+
+    public static final class FakeHopperBlock {
+        public static final FakeProp ENABLED_PROP = new FakeProp();
+    }
+
+    public static class FakeStateHolder {
+        public boolean hasEnabled = true;
+        public boolean enabled = true;
+
+        public boolean hasProp(FakeProp p) {
+            return p == FakeHopperBlock.ENABLED_PROP && hasEnabled;
+        }
+
+        public Comparable<?> getVal(FakeProp p) {
+            return p == FakeHopperBlock.ENABLED_PROP ? Boolean.valueOf(enabled) : null;
+        }
+    }
+
+    public static final class FakeBlockState extends FakeStateHolder {
+        public final int id;
+
+        public FakeBlockState(int id) {
+            this.id = id;
+        }
+    }
+
+    public static final class FakeBlock {
+        public static int stateId(FakeBlockState st) {
+            return st.id;
+        }
+    }
+
+    public static final class FakeIdent {
+        private final String s;
+
+        public FakeIdent(String s) {
+            this.s = s;
+        }
+
+        @Override
+        public String toString() {
+            return s;
+        }
+    }
+
+    public static final class FakeResourceKey {
+        public final FakeIdent id;
+
+        public FakeResourceKey(String s) {
+            this.id = s == null ? null : new FakeIdent(s);
+        }
+
+        public FakeIdent loc() {
+            return id;
+        }
+
+        public FakeIdent ident() {
+            return id;
+        }
+    }
+
+    public static final class FakeLevel {
+        public final FakeResourceKey rk;
+        public int dimCalls;
+
+        public FakeLevel(FakeResourceKey rk) {
+            this.rk = rk;
+        }
+
+        public FakeResourceKey dim() {
+            dimCalls++;
+            return rk;
+        }
+    }
+
+    public static final class FakeHopper {
+        private int cd;
+
+        public void setCooldown(int cd) {
+            this.cd = cd;
+        }
+    }
+
+    public static final class FakeGoalSelector {
+        public void runTick() {
+        }
+    }
+
+    public static final class FakeGoalSelectorNoTick {
+    }
+
+    private static void addAabbMappings(VlrMvmapBuilder b, String owner) {
+        b.cls(owner, FakeAabb.class)
+            .fld(owner, "minX", "a", "D")
+            .fld(owner, "minY", "b", "D")
+            .fld(owner, "minZ", "c", "D")
+            .fld(owner, "maxX", "d", "D")
+            .fld(owner, "maxY", "e", "D")
+            .fld(owner, "maxZ", "f", "D");
+    }
+
+    private static void addModernEntityMappings(VlrMvmapBuilder b, boolean includeOptional) {
+        addAabbMappings(b, VesselLiveReaders.CLS_AABB);
+        String ent = VesselLiveReaders.CLS_ENTITY;
+        String mojDesc = "()L" + VesselLiveReaders.CLS_AABB + ";";
+        String obfDesc = "()" + vlrDesc(FakeAabb.class);
+        b.cls(ent, FakeEntityModern.class)
+            .mth(ent, "getBoundingBox", mojDesc, "bbFn", obfDesc);
+        if (includeOptional) {
+            b.mth(ent, "getBoundingBoxForCulling", mojDesc, "cullBbFn", obfDesc)
+                .fld(ent, "noCulling", "noCull", "Z")
+                .mth(ent, "getX", "()D", "gx", "()D")
+                .mth(ent, "getY", "()D", "gy", "()D")
+                .mth(ent, "getZ", "()D", "gz", "()D");
+        }
+    }
+
+    private static void addEntity17Mappings(VlrMvmapBuilder b, boolean includeOptional) {
+        addAabbMappings(b, VesselLiveReaders.CLS_AABB_17);
+        String ent = VesselLiveReaders.CLS_ENTITY_17;
+        b.cls(ent, FakeEntity17.class)
+            .fld(ent, "boundingBox", "box", vlrDesc(FakeAabb.class));
+        if (includeOptional) {
+            b.fld(ent, "ignoreFrustumCheck", "ignoreFrustum", "Z")
+                .fld(ent, "posX", "px", "D")
+                .fld(ent, "posY", "py", "D")
+                .fld(ent, "posZ", "pz", "D");
+        }
+    }
+
+    private static void addModernBeMappings(VlrMvmapBuilder b) {
+        b.cls(VesselLiveReaders.CLS_BLOCK_ENTITY, FakeBeModern.class)
+            .cls(VesselLiveReaders.CLS_BLOCK_POS, FakePosModern.class)
+            .mth(VesselLiveReaders.CLS_BLOCK_ENTITY, "getBlockPos",
+                "()L" + VesselLiveReaders.CLS_BLOCK_POS + ";",
+                "readPos", "()" + vlrDesc(FakePosModern.class))
+            .mth(VesselLiveReaders.CLS_BLOCK_POS, "asLong", "()J", "packedVal", "()J");
+    }
+
+    private static void addTile17Mappings(VlrMvmapBuilder b) {
+        String te = VesselLiveReaders.CLS_TILE_ENTITY_17;
+        b.cls(te, FakeTile17.class)
+            .fld(te, "xCoord", "cx", "I")
+            .fld(te, "yCoord", "cy", "I")
+            .fld(te, "zCoord", "cz", "I");
+    }
+
+    private static void addHopperMappings(
+        VlrMvmapBuilder b,
+        boolean is26,
+        boolean includePos,
+        boolean includeOptional
+    ) {
+        b.cls(VesselLiveReaders.CLS_HOPPER_BLOCK_ENTITY, FakeHopper.class)
+            .cls(VesselLiveReaders.CLS_BLOCK, FakeBlock.class)
+            .cls(VesselLiveReaders.CLS_BLOCK_STATE, FakeBlockState.class)
+            .cls(VesselLiveReaders.CLS_LEVEL, FakeLevel.class)
+            .cls(VesselLiveReaders.CLS_RESOURCE_KEY, FakeResourceKey.class)
+            .mth(VesselLiveReaders.CLS_BLOCK, "getId",
+                "(L" + VesselLiveReaders.CLS_BLOCK_STATE + ";)I",
+                "stateId", "(" + vlrDesc(FakeBlockState.class) + ")I")
+            .mth(VesselLiveReaders.CLS_LEVEL, "dimension",
+                "()L" + VesselLiveReaders.CLS_RESOURCE_KEY + ";",
+                "dim", "()" + vlrDesc(FakeResourceKey.class));
+        if (includePos) {
+            b.cls(VesselLiveReaders.CLS_BLOCK_POS, FakePosModern.class)
+                .mth(VesselLiveReaders.CLS_BLOCK_POS, "asLong", "()J", "packedVal", "()J");
+        }
+        if (is26) {
+            b.cls(VesselLiveReaders.CLS_IDENTIFIER, FakeIdent.class)
+                .mth(VesselLiveReaders.CLS_RESOURCE_KEY, "identifier",
+                    "()L" + VesselLiveReaders.CLS_IDENTIFIER + ";",
+                    "ident", "()" + vlrDesc(FakeIdent.class));
+        } else {
+            b.cls(VesselLiveReaders.CLS_RESOURCE_LOCATION, FakeIdent.class)
+                .mth(VesselLiveReaders.CLS_RESOURCE_KEY, "location",
+                    "()L" + VesselLiveReaders.CLS_RESOURCE_LOCATION + ";",
+                    "loc", "()" + vlrDesc(FakeIdent.class));
+        }
+        if (includeOptional) {
+            b.fld(VesselLiveReaders.CLS_HOPPER_BLOCK_ENTITY, "cooldownTime", "cd", "I")
+                .cls(VesselLiveReaders.CLS_HOPPER_BLOCK, FakeHopperBlock.class)
+                .fld(VesselLiveReaders.CLS_HOPPER_BLOCK, "ENABLED", "ENABLED_PROP", vlrDesc(FakeProp.class))
+                .cls(VesselLiveReaders.CLS_STATE_HOLDER, FakeStateHolder.class)
+                .cls(VesselLiveReaders.CLS_PROPERTY, FakeProp.class)
+                .mth(VesselLiveReaders.CLS_STATE_HOLDER, "getValue",
+                    "(L" + VesselLiveReaders.CLS_PROPERTY + ";)Ljava/lang/Comparable;",
+                    "getVal", "(" + vlrDesc(FakeProp.class) + ")Ljava/lang/Comparable;")
+                .mth(VesselLiveReaders.CLS_STATE_HOLDER, "hasProperty",
+                    "(L" + VesselLiveReaders.CLS_PROPERTY + ";)Z",
+                    "hasProp", "(" + vlrDesc(FakeProp.class) + ")Z");
+        }
+    }
+
+    private static void addGoalMappings(VlrMvmapBuilder b) {
+        b.cls(VesselLiveReaders.CLS_GOAL_SELECTOR, FakeGoalSelector.class)
+            .mth(VesselLiveReaders.CLS_GOAL_SELECTOR, "tick", "()V", "runTick", "()V");
+    }
+
+    private static void testVesselLiveReadersEntityAabb() {
+        ClassLoader cl = VesselHudCacheBridgeTest.class.getClassLoader();
+        double[] out = new double[6];
+
+        // 1.21.1 full (with optional culling AABB, noCulling, position fallback).
+        VlrMvmapBuilder b21 = new VlrMvmapBuilder(SymbolTable.MC_1_21_1);
+        addModernEntityMappings(b21, true);
+        HostDiagRing diag = new HostDiagRing();
+        VesselSuite.EntityAabbReader r21 =
+            VesselLiveReaders.bindEntityAabbReader(HostAbi.MC_1_21_1, b21.build(), cl, diag);
+        check(r21 != null, "vlr 1.21.1 entity reader binds");
+
+        FakeEntityModern e21 = new FakeEntityModern();
+        e21.bb = new FakeAabb(1, 2, 3, 4, 5, 6);
+        e21.cullBb = new FakeAabb(-2, 0, -3, 5, 8, 9);
+        check(r21.readEntityAabb(e21, out), "vlr 1.21.1 prefers culling AABB");
+        checkEq(-2.5d, out[0], "vlr 1.21.1 cull minX");
+        checkEq(-0.5d, out[1], "vlr 1.21.1 cull minY");
+        checkEq(-3.5d, out[2], "vlr 1.21.1 cull minZ");
+        checkEq(5.5d, out[3], "vlr 1.21.1 cull maxX");
+        checkEq(8.5d, out[4], "vlr 1.21.1 cull maxY");
+        checkEq(9.5d, out[5], "vlr 1.21.1 cull maxZ");
+        checkEq(VesselPatchHooks.CULL_FLAG_NONE, r21.readCullFlags(e21), "vlr 1.21.1 default flags");
+
+        e21.cullBb = null;
+        check(r21.readEntityAabb(e21, out), "vlr 1.21.1 falls back to getBoundingBox");
+        checkEq(0.5d, out[0], "vlr 1.21.1 bb minX");
+        checkEq(6.5d, out[5], "vlr 1.21.1 bb maxZ");
+
+        e21.noCull = true;
+        check(!r21.readEntityAabb(e21, out), "vlr 1.21.1 noCulling fails open");
+        checkEq(VesselPatchHooks.CULL_FLAG_ALWAYS_VISIBLE, r21.readCullFlags(e21), "vlr 1.21.1 noCull flag");
+        e21.noCull = false;
+
+        e21.bb = null;
+        e21.x = 10.0d;
+        e21.y = 20.0d;
+        e21.z = -5.0d;
+        check(r21.readEntityAabb(e21, out), "vlr 1.21.1 null AABB uses position fallback");
+        checkEq(8.0d, out[0], "vlr 1.21.1 fallback minX");
+        checkEq(-3.0d, out[5], "vlr 1.21.1 fallback maxZ");
+
+        e21.bb = new FakeAabb(Double.NaN, 0, 0, 1, 1, 1);
+        check(r21.readEntityAabb(e21, out), "vlr 1.21.1 NaN AABB uses position fallback");
+
+        // Runtime failure logs once and fails open; VME propagates.
+        e21.throwRt = new IllegalStateException("boom");
+        check(!r21.readEntityAabb(e21, out), "vlr 1.21.1 runtime throw fails open");
+        check(diag.totalRecorded() >= 1L, "vlr 1.21.1 runtime throw recorded");
+        e21.throwRt = null;
+        e21.throwErr = new InternalError("vme");
+        assertThrows(InternalError.class, new Runnable() {
+            @Override
+            public void run() {
+                r21.readEntityAabb(e21, out);
+            }
+        }, "vlr 1.21.1 VME propagates");
+        e21.throwErr = null;
+
+        // Invalid inputs fail open without throwing.
+        check(!r21.readEntityAabb(null, out), "vlr null entity");
+        check(!r21.readEntityAabb("wrong", out), "vlr wrong entity type");
+        check(!r21.readEntityAabb(e21, null), "vlr null out");
+        check(!r21.readEntityAabb(e21, new double[5]), "vlr short out");
+        checkEq(VesselPatchHooks.CULL_FLAG_NONE, r21.readCullFlags(null), "vlr null cull flags");
+        checkEq(VesselPatchHooks.CULL_FLAG_NONE, r21.readCullFlags("wrong"), "vlr wrong cull flags");
+
+        // 1.21.1 minimal (no optional handles) and 26.1.2.
+        VlrMvmapBuilder b21Min = new VlrMvmapBuilder(SymbolTable.MC_1_21_1);
+        addModernEntityMappings(b21Min, false);
+        VesselSuite.EntityAabbReader r21Min =
+            VesselLiveReaders.bindEntityAabbReader(HostAbi.MC_1_21_1, b21Min.build(), cl);
+        check(r21Min != null, "vlr 1.21.1 minimal binds");
+        e21.bb = new FakeAabb(5, 0, 0, 1, 1, 1);
+        check(!r21Min.readEntityAabb(e21, out), "vlr inverted AABB rejected");
+        e21.bb = new FakeAabb(Double.NEGATIVE_INFINITY, 0, 0, Double.POSITIVE_INFINITY, 1, 1);
+        check(!r21Min.readEntityAabb(e21, out), "vlr infinite AABB rejected");
+        e21.bb = new FakeAabb(Double.NaN, 0, 0, 1, 1, 1);
+        check(!r21Min.readEntityAabb(e21, out), "vlr minimal NaN AABB rejected");
+        e21.bb = null;
+        check(!r21Min.readEntityAabb(e21, out), "vlr minimal null AABB rejected");
+
+        VlrMvmapBuilder b26 = new VlrMvmapBuilder(SymbolTable.MC_26_1_2);
+        addModernEntityMappings(b26, false);
+        VesselSuite.EntityAabbReader r26 =
+            VesselLiveReaders.bindEntityAabbReader(HostAbi.MC_26_1_2, b26.build(), cl);
+        check(r26 != null, "vlr 26.1.2 entity reader binds");
+        e21.bb = new FakeAabb(-4.0d, -1.0d, 2.0d, -1.0d, 3.0d, 6.0d);
+        check(r26.readEntityAabb(e21, out), "vlr 26.1.2 reads AABB");
+        checkEq(-4.5d, out[0], "vlr 26.1.2 minX");
+        checkEq(-1.5d, out[1], "vlr 26.1.2 minY");
+        checkEq(1.5d, out[2], "vlr 26.1.2 minZ");
+        checkEq(-0.5d, out[3], "vlr 26.1.2 maxX");
+        checkEq(3.5d, out[4], "vlr 26.1.2 maxY");
+        checkEq(6.5d, out[5], "vlr 26.1.2 maxZ");
+
+        // 1.7.10.
+        VlrMvmapBuilder b17 = new VlrMvmapBuilder(SymbolTable.MC_1_7_10);
+        addEntity17Mappings(b17, true);
+        VesselSuite.EntityAabbReader r17 =
+            VesselLiveReaders.bindEntityAabbReader(HostAbi.MC_1_7_10, b17.build(), cl);
+        check(r17 != null, "vlr 1.7.10 entity reader binds");
+        FakeEntity17 e17 = new FakeEntity17();
+        e17.box = new FakeAabb(0, 64, -10, 1, 66, -9);
+        check(r17.readEntityAabb(e17, out), "vlr 1.7.10 reads AABB");
+        checkEq(-0.5d, out[0], "vlr 1.7.10 minX");
+        checkEq(63.5d, out[1], "vlr 1.7.10 minY");
+        checkEq(-10.5d, out[2], "vlr 1.7.10 minZ");
+        checkEq(1.5d, out[3], "vlr 1.7.10 maxX");
+        checkEq(66.5d, out[4], "vlr 1.7.10 maxY");
+        checkEq(-8.5d, out[5], "vlr 1.7.10 maxZ");
+        e17.ignoreFrustum = true;
+        check(!r17.readEntityAabb(e17, out), "vlr 1.7.10 ignoreFrustumCheck fails open");
+        checkEq(VesselPatchHooks.CULL_FLAG_ALWAYS_VISIBLE, r17.readCullFlags(e17), "vlr 1.7.10 flag");
+        e17.ignoreFrustum = false;
+        e17.box = null;
+        e17.px = 20;
+        e17.py = 70;
+        e17.pz = -30;
+        check(r17.readEntityAabb(e17, out), "vlr 1.7.10 fallback box");
+        checkEq(18.0d, out[0], "vlr 1.7.10 fallback minX");
+        checkEq(-28.0d, out[5], "vlr 1.7.10 fallback maxZ");
+
+        // Missing symbols and invalid inputs return null.
+        SymbolTable empty21 = new VlrMvmapBuilder(SymbolTable.MC_1_21_1).build();
+        check(VesselLiveReaders.bindEntityAabbReader(HostAbi.MC_1_21_1, null, cl) == null, "vlr null sym");
+        check(VesselLiveReaders.bindEntityAabbReader(99999, b21.build(), cl) == null, "vlr bad version");
+        check(VesselLiveReaders.bindEntityAabbReader(HostAbi.MC_1_21_1, empty21, cl) == null, "vlr empty sym");
+        VlrMvmapBuilder missingField = new VlrMvmapBuilder(SymbolTable.MC_1_21_1);
+        missingField.cls(VesselLiveReaders.CLS_ENTITY, FakeEntityModern.class)
+            .cls(VesselLiveReaders.CLS_AABB, FakeAabb.class)
+            .mth(VesselLiveReaders.CLS_ENTITY, "getBoundingBox",
+                "()L" + VesselLiveReaders.CLS_AABB + ";", "bbFn", "()" + vlrDesc(FakeAabb.class))
+            .fld(VesselLiveReaders.CLS_AABB, "minX", "wrongInt", "I");
+        check(VesselLiveReaders.bindEntityAabbReader(HostAbi.MC_1_21_1, missingField.build(), cl) == null,
+            "vlr wrong AABB field type returns null");
+        SymbolTable empty17 = new VlrMvmapBuilder(SymbolTable.MC_1_7_10).build();
+        check(VesselLiveReaders.bindEntityAabbReader(HostAbi.MC_1_7_10, empty17, cl) == null,
+            "vlr empty 1.7.10 returns null");
+        check(VesselLiveReaders.bindEntityAabbReader(
+            HostAbi.MC_26_1_2, SymbolTable.identity(SymbolTable.MC_26_1_2), cl) == null,
+            "vlr 26.1.2 absent classes return null");
+    }
+
+    private static void testVesselLiveReadersBlockEntityPos() {
+        ClassLoader cl = VesselHudCacheBridgeTest.class.getClassLoader();
+        int[] xyz = new int[3];
+
+        // 1.21.1 & 26.1.2 (including negative and boundary packed coords).
+        int[][] cases = new int[][] {
+            {0, 0, 0},
+            {17, 64, 42},
+            {-1, -1, -1},
+            {-17, -64, 42},
+            {-33554432, -2048, -33554432},
+            {33554431, 2047, 33554431}
+        };
+        int[] versions = new int[] {HostAbi.MC_1_21_1, HostAbi.MC_26_1_2};
+        for (int vi = 0; vi < versions.length; vi++) {
+            int ver = versions[vi];
+            VlrMvmapBuilder b = new VlrMvmapBuilder(ver);
+            addModernBeMappings(b);
+            VesselSuite.BlockEntityPosReader r =
+                VesselLiveReaders.bindBlockEntityPosReader(ver, b.build(), cl);
+            check(r != null, "vlr be reader binds for " + ver);
+            for (int i = 0; i < cases.length; i++) {
+                int[] c = cases[i];
+                check(r.readBlockEntityPos(new FakeBeModern(new FakePosModern(c[0], c[1], c[2])), xyz),
+                    "vlr be read " + ver + " case " + i);
+                checkEq(c[0], xyz[0], "vlr be x " + ver + " case " + i);
+                checkEq(c[1], xyz[1], "vlr be y " + ver + " case " + i);
+                checkEq(c[2], xyz[2], "vlr be z " + ver + " case " + i);
+            }
+            check(!r.readBlockEntityPos(null, xyz), "vlr be null");
+            check(!r.readBlockEntityPos("wrong", xyz), "vlr be wrong type");
+            check(!r.readBlockEntityPos(new FakeBeModern(null), xyz), "vlr be null pos");
+            check(!r.readBlockEntityPos(new FakeBeModern(new FakePosModern(1, 2, 3)), new int[2]), "vlr be short");
+        }
+
+        // 1.7.10.
+        VlrMvmapBuilder b17 = new VlrMvmapBuilder(SymbolTable.MC_1_7_10);
+        addTile17Mappings(b17);
+        VesselSuite.BlockEntityPosReader r17 =
+            VesselLiveReaders.bindBlockEntityPosReader(HostAbi.MC_1_7_10, b17.build(), cl);
+        check(r17 != null, "vlr 1.7.10 be reader binds");
+        check(r17.readBlockEntityPos(new FakeTile17(-1024, -12, Integer.MIN_VALUE), xyz), "vlr 1.7.10 be read");
+        checkEq(-1024, xyz[0], "vlr 1.7.10 be x");
+        checkEq(-12, xyz[1], "vlr 1.7.10 be y");
+        checkEq(Integer.MIN_VALUE, xyz[2], "vlr 1.7.10 be z");
+        check(!r17.readBlockEntityPos(null, xyz), "vlr 1.7.10 be null");
+        check(!r17.readBlockEntityPos("wrong", xyz), "vlr 1.7.10 be wrong");
+        check(!r17.readBlockEntityPos(new FakeTile17(1, 2, 3), new int[2]), "vlr 1.7.10 be short");
+
+        // Missing symbols.
+        check(VesselLiveReaders.bindBlockEntityPosReader(HostAbi.MC_1_21_1, null, cl) == null, "vlr be null sym");
+        check(VesselLiveReaders.bindBlockEntityPosReader(12345, b17.build(), cl) == null, "vlr be bad ver");
+        VlrMvmapBuilder missingZ = new VlrMvmapBuilder(SymbolTable.MC_1_7_10);
+        missingZ.cls(VesselLiveReaders.CLS_TILE_ENTITY_17, FakeTile17.class)
+            .fld(VesselLiveReaders.CLS_TILE_ENTITY_17, "xCoord", "cx", "I")
+            .fld(VesselLiveReaders.CLS_TILE_ENTITY_17, "yCoord", "cy", "I");
+        check(VesselLiveReaders.bindBlockEntityPosReader(HostAbi.MC_1_7_10, missingZ.build(), cl) == null,
+            "vlr 1.7.10 missing zCoord returns null");
+        VlrMvmapBuilder missingAsLong = new VlrMvmapBuilder(SymbolTable.MC_1_21_1);
+        missingAsLong.cls(VesselLiveReaders.CLS_BLOCK_ENTITY, FakeBeModern.class)
+            .cls(VesselLiveReaders.CLS_BLOCK_POS, FakePosModern.class)
+            .mth(VesselLiveReaders.CLS_BLOCK_ENTITY, "getBlockPos",
+                "()L" + VesselLiveReaders.CLS_BLOCK_POS + ";",
+                "readPos", "()" + vlrDesc(FakePosModern.class));
+        check(VesselLiveReaders.bindBlockEntityPosReader(HostAbi.MC_1_21_1, missingAsLong.build(), cl) == null,
+            "vlr 1.21.1 missing asLong returns null");
+    }
+
+    private static void testVesselLiveReadersLightmapRenderState26() {
+        ClassLoader cl = VesselHudCacheBridgeTest.class.getClassLoader();
+        final AtomicLong env = new AtomicLong(100L);
+
+        VlrMvmapBuilder b = new VlrMvmapBuilder(SymbolTable.MC_26_1_2);
+        b.cls(VesselLiveReaders.CLS_LIGHTMAP_RENDER_STATE, FakeLmState26.class)
+            .cls(VesselLiveReaders.CLS_VEC3FC, FakeVec3fc.class);
+        final ToLongFunction<Object> fn =
+            VesselLiveReaders.bindLightmapRenderStateKeyProvider26(b.build(), cl, new LongSupplier() {
+                @Override
+                public long getAsLong() {
+                    return env.get();
+                }
+            });
+        check(fn != null, "vlr lm26 provider binds");
+
+        FakeVec3f vBlock = new FakeVec3f(1.0f, 0.9f, 0.8f);
+        FakeVec3f vSky = new FakeVec3f(0.2f, 0.4f, 0.9f);
+        FakeVec3f vAmb = new FakeVec3f(0.1f, 0.1f, 0.1f);
+        FakeVec3f vNv = new FakeVec3f(0.0f, 0.0f, 0.0f);
+        final FakeLmState26 st = new FakeLmState26();
+        st.needsUpdate = true;
+        st.blockFactor = 0.5f;
+        st.blockLightTint = vBlock;
+        st.skyFactor = 0.75f;
+        st.skyLightColor = vSky;
+        st.ambientColor = vAmb;
+        st.brightness = 1.0f;
+        st.darknessEffectScale = 0.0f;
+        st.nightVisionEffectIntensity = 0.0f;
+        st.nightVisionColor = vNv;
+        st.bossOverlayWorldDarkening = 0.0f;
+
+        long base = fn.applyAsLong(st);
+        checkEq(base, fn.applyAsLong(st), "vlr lm26 steady hash");
+
+        // Mutate each of the 7 primitive fields in place.
+        st.needsUpdate = false;
+        check(fn.applyAsLong(st) != base, "vlr lm26 needsUpdate changes hash");
+        st.needsUpdate = true;
+        checkEq(base, fn.applyAsLong(st), "vlr lm26 restore needsUpdate");
+
+        st.blockFactor = 0.5001f;
+        check(fn.applyAsLong(st) != base, "vlr lm26 blockFactor changes hash");
+        st.blockFactor = 0.5f;
+
+        st.skyFactor = 0.76f;
+        check(fn.applyAsLong(st) != base, "vlr lm26 skyFactor changes hash");
+        st.skyFactor = 0.75f;
+
+        st.brightness = 0.99f;
+        check(fn.applyAsLong(st) != base, "vlr lm26 brightness changes hash");
+        st.brightness = 1.0f;
+
+        // Raw float bits distinguish -0.0f from +0.0f.
+        st.darknessEffectScale = -0.0f;
+        check(fn.applyAsLong(st) != base, "vlr lm26 darknessEffectScale -0.0f changes hash");
+        st.darknessEffectScale = 0.0f;
+
+        st.nightVisionEffectIntensity = 0.25f;
+        check(fn.applyAsLong(st) != base, "vlr lm26 nightVisionEffectIntensity changes hash");
+        st.nightVisionEffectIntensity = 0.0f;
+
+        st.bossOverlayWorldDarkening = 0.125f;
+        check(fn.applyAsLong(st) != base, "vlr lm26 bossOverlayWorldDarkening changes hash");
+        st.bossOverlayWorldDarkening = 0.0f;
+
+        // Swapping two fields changes hash (order-sensitive).
+        st.blockFactor = 0.75f;
+        st.skyFactor = 0.5f;
+        check(fn.applyAsLong(st) != base, "vlr lm26 swapping fields changes hash");
+        st.blockFactor = 0.5f;
+        st.skyFactor = 0.75f;
+
+        // Mutate x/y/z in place on every Vector3fc field.
+        FakeVec3f[] vecs = new FakeVec3f[] {vBlock, vSky, vAmb, vNv};
+        for (int i = 0; i < vecs.length; i++) {
+            FakeVec3f v = vecs[i];
+            float ox = v.vx;
+            v.vx = ox + 0.01f;
+            check(fn.applyAsLong(st) != base, "vlr lm26 vec[" + i + "].x changes hash");
+            v.vx = ox;
+
+            float oy = v.vy;
+            v.vy = oy + 0.01f;
+            check(fn.applyAsLong(st) != base, "vlr lm26 vec[" + i + "].y changes hash");
+            v.vy = oy;
+
+            float oz = v.vz;
+            v.vz = oz + 0.01f;
+            check(fn.applyAsLong(st) != base, "vlr lm26 vec[" + i + "].z changes hash");
+            v.vz = oz;
+        }
+
+        // Null Vector3fc differs from (0, 0, 0).
+        st.nightVisionColor = null;
+        check(fn.applyAsLong(st) != base, "vlr lm26 null vec3 differs from zero vec3");
+        st.nightVisionColor = vNv;
+
+        // envKeySupplier change changes hash.
+        env.set(101L);
+        check(fn.applyAsLong(st) != base, "vlr lm26 envKey changes hash");
+        env.set(100L);
+        checkEq(base, fn.applyAsLong(st), "vlr lm26 baseline restored");
+
+        // Null envKeySupplier still works.
+        ToLongFunction<Object> fnNoEnv =
+            VesselLiveReaders.bindLightmapRenderStateKeyProvider26(b.build(), cl, null);
+        check(fnNoEnv != null, "vlr lm26 null envKeySupplier binds");
+        check(fnNoEnv.applyAsLong(st) != base, "vlr lm26 null envKeySupplier differs from env=100");
+
+        // Null, wrong class, and unknown subclass fail closed via exception (caught by VesselSuite).
+        assertThrows(NullPointerException.class, new Runnable() {
+            @Override
+            public void run() {
+                fn.applyAsLong(null);
+            }
+        }, "vlr lm26 null throws NPE");
+        assertThrows(IllegalArgumentException.class, new Runnable() {
+            @Override
+            public void run() {
+                fn.applyAsLong("wrong");
+            }
+        }, "vlr lm26 wrong type throws IAE");
+        assertThrows(IllegalArgumentException.class, new Runnable() {
+            @Override
+            public void run() {
+                fn.applyAsLong(new FakeLmState26Sub());
+            }
+        }, "vlr lm26 subclass throws IAE");
+
+        // All 8 primitive types + private inherited superclass field.
+        SymbolTable primSym = new VlrMvmapBuilder(SymbolTable.MC_26_1_2)
+            .cls(VesselLiveReaders.CLS_LIGHTMAP_RENDER_STATE, FakeLmAllPrims.class)
+            .build();
+        ToLongFunction<Object> pfn =
+            VesselLiveReaders.bindLightmapRenderStateKeyProvider26(primSym, cl, null);
+        check(pfn != null, "vlr lm26 all-prims binds");
+        FakeLmAllPrims ap = new FakeLmAllPrims();
+        long pb = pfn.applyAsLong(ap);
+        ap.setInherited(7);
+        check(pfn.applyAsLong(ap) != pb, "vlr lm26 inherited field");
+        ap.setInherited(0);
+        ap.zb = true;
+        check(pfn.applyAsLong(ap) != pb, "vlr lm26 boolean");
+        ap.zb = false;
+        ap.bb = 1;
+        check(pfn.applyAsLong(ap) != pb, "vlr lm26 byte");
+        ap.bb = 0;
+        ap.sb = 1;
+        check(pfn.applyAsLong(ap) != pb, "vlr lm26 short");
+        ap.sb = 0;
+        ap.cb = 'A';
+        check(pfn.applyAsLong(ap) != pb, "vlr lm26 char");
+        ap.cb = 0;
+        ap.ib = 1;
+        check(pfn.applyAsLong(ap) != pb, "vlr lm26 int");
+        ap.ib = 0;
+        ap.jb = 1L;
+        check(pfn.applyAsLong(ap) != pb, "vlr lm26 long");
+        ap.jb = 0L;
+        ap.fb = Float.intBitsToFloat(0x7fc00001);
+        long nan1 = pfn.applyAsLong(ap);
+        check(nan1 != pb, "vlr lm26 float NaN");
+        ap.fb = Float.intBitsToFloat(0x7fc00002);
+        check(pfn.applyAsLong(ap) != nan1, "vlr lm26 raw float NaN payload");
+        ap.fb = 0f;
+        ap.db = -0.0d;
+        check(pfn.applyAsLong(ap) != pb, "vlr lm26 double -0.0d");
+
+        // Unexpected non-primitive fields, unmapped Vector3fc, empty, interface, missing -> null.
+        Class<?>[] rejected = new Class<?>[] {
+            FakeLmBadString.class,
+            FakeLmBadArray.class,
+            FakeLmBadObject.class,
+            FakeLmState26.class,
+            FakeLmEmpty.class,
+            FakeLmInterface.class
+        };
+        for (int i = 0; i < rejected.length; i++) {
+            SymbolTable badSym = new VlrMvmapBuilder(SymbolTable.MC_26_1_2)
+                .cls(VesselLiveReaders.CLS_LIGHTMAP_RENDER_STATE, rejected[i])
+                .build();
+            check(VesselLiveReaders.bindLightmapRenderStateKeyProvider26(badSym, cl, null) == null,
+                "vlr lm26 rejects " + rejected[i].getSimpleName());
+        }
+        check(VesselLiveReaders.bindLightmapRenderStateKeyProvider26(null, cl, null) == null,
+            "vlr lm26 null sym");
+        check(VesselLiveReaders.bindLightmapRenderStateKeyProvider26(
+            SymbolTable.identity(SymbolTable.MC_26_1_2), cl, null) == null,
+            "vlr lm26 missing class");
+    }
+
+    private static void testVesselLiveReadersServerTickKeyReader() {
+        ClassLoader cl = VesselHudCacheBridgeTest.class.getClassLoader();
+        final AtomicLong tick = new AtomicLong(50L);
+        LongSupplier tickSup = new LongSupplier() {
+            @Override
+            public long getAsLong() {
+                return tick.get();
+            }
+        };
+
+        int[] versions = new int[] {HostAbi.MC_1_21_1, HostAbi.MC_26_1_2};
+        for (int vi = 0; vi < versions.length; vi++) {
+            tick.set(50L);
+            int ver = versions[vi];
+            boolean is26 = ver == HostAbi.MC_26_1_2;
+            VlrMvmapBuilder b = new VlrMvmapBuilder(ver);
+            addHopperMappings(b, is26, true, true);
+            addGoalMappings(b);
+            VesselSuite.ServerTickKeyReader r =
+                VesselLiveReaders.bindServerTickKeyReader(ver, b.build(), cl, tickSup);
+            check(r != null, "vlr server tick reader binds " + ver);
+
+            FakeLevel overworld = new FakeLevel(new FakeResourceKey("minecraft:overworld"));
+            FakeLevel nether = new FakeLevel(new FakeResourceKey("minecraft:the_nether"));
+            FakeLevel end = new FakeLevel(new FakeResourceKey("minecraft:the_end"));
+            FakeLevel custom = new FakeLevel(new FakeResourceKey("marrow:void"));
+            FakePosModern pos = new FakePosModern(-12, -32, 48);
+            FakeBlockState bs = new FakeBlockState(77);
+            FakeHopper hopper = new FakeHopper();
+            VesselSuite.HopperTickKey hk = new VesselSuite.HopperTickKey();
+
+            check(r.readHopperTick(overworld, pos, bs, hopper, hk), "vlr hopper overworld " + ver);
+            checkEq(0, hk.dim, "vlr hopper overworld dim");
+            checkEq(-12, hk.x, "vlr hopper x");
+            checkEq(-32, hk.y, "vlr hopper y");
+            checkEq(48, hk.z, "vlr hopper z");
+            checkEq(0L, hk.sourceRev, "vlr hopper sourceRev");
+            checkEq(0L, hk.destRev, "vlr hopper destRev");
+            check(!hk.hasEntityEpoch, "vlr hopper uses entitySectionBucket");
+            checkEq(77, hk.blockState, "vlr hopper blockState");
+            check(!hk.redstoneLocked, "vlr hopper unlocked");
+            checkEq(50L, hk.currentTick, "vlr hopper tick");
+
+            // Second call hits level-identity dimension cache without invoking Level.dimension().
+            int callsAfterFirst = overworld.dimCalls;
+            checkEq(1, callsAfterFirst, "vlr hopper dim called once");
+            bs.enabled = false;
+            tick.set(51L);
+            check(r.readHopperTick(overworld, pos, bs, hopper, hk), "vlr hopper cached dim");
+            checkEq(callsAfterFirst, overworld.dimCalls, "vlr hopper dim cache hit");
+            check(hk.redstoneLocked, "vlr hopper locked");
+            checkEq(51L, hk.currentTick, "vlr hopper tick updated");
+
+            // Missing ENABLED property fails open.
+            bs.hasEnabled = false;
+            check(!r.readHopperTick(overworld, pos, bs, hopper, hk), "vlr hopper missing ENABLED fails open");
+            bs.hasEnabled = true;
+
+            // Active cooldown fails open so vanilla decrements it.
+            hopper.setCooldown(4);
+            check(!r.readHopperTick(overworld, pos, bs, hopper, hk), "vlr hopper cooldown > 0 fails open");
+            hopper.setCooldown(0);
+
+            // Other dimensions.
+            check(r.readHopperTick(nether, pos, bs, hopper, hk), "vlr hopper nether");
+            checkEq(-1, hk.dim, "vlr hopper nether dim");
+            check(r.readHopperTick(end, pos, bs, hopper, hk), "vlr hopper end");
+            checkEq(1, hk.dim, "vlr hopper end dim");
+            check(r.readHopperTick(custom, pos, bs, hopper, hk), "vlr hopper custom");
+            check(hk.dim != 0 && hk.dim != -1 && hk.dim != 1, "vlr hopper custom dim disjoint");
+
+            // Null/bad args fail open.
+            check(!r.readHopperTick(new FakeLevel(null), pos, bs, hopper, hk), "vlr hopper null rk");
+            check(!r.readHopperTick(new FakeLevel(new FakeResourceKey(null)), pos, bs, hopper, hk),
+                "vlr hopper null ident");
+            check(!r.readHopperTick(null, pos, bs, hopper, hk), "vlr hopper null level");
+            check(!r.readHopperTick("bad", pos, bs, hopper, hk), "vlr hopper bad level");
+            check(!r.readHopperTick(overworld, "bad", bs, hopper, hk), "vlr hopper bad pos");
+            check(!r.readHopperTick(overworld, pos, "bad", hopper, hk), "vlr hopper bad state");
+            check(!r.readHopperTick(overworld, pos, bs, "bad", hk), "vlr hopper bad hopper");
+            check(!r.readHopperTick(overworld, pos, bs, hopper, null), "vlr hopper null out");
+
+            // GoalSelector identity/cooldown.
+            FakeGoalSelector gs = new FakeGoalSelector();
+            VesselSuite.GoalTickKey gk = new VesselSuite.GoalTickKey();
+            check(r.readGoalTick(gs, gk), "vlr goal tick " + ver);
+            checkEq(VesselLiveReaders.GOAL_SELECTOR_IDENTITY_ENTITY_ID, gk.entityId, "vlr goal entityId");
+            checkEq(VesselLiveReaders.goalSelectorId(gs), gk.goalOrSelectorId, "vlr goal selectorId");
+            checkEq(51L, gk.currentTick, "vlr goal tick value");
+            check(!r.readGoalTick(null, gk), "vlr goal null");
+            check(!r.readGoalTick("bad", gk), "vlr goal bad type");
+            check(!r.readGoalTick(gs, null), "vlr goal null out");
+
+            // RecipeManager always fails open.
+            check(!r.readRecipeKey(new Object(), new Object(), new Object(), overworld,
+                new VesselSuite.RecipeLookupKey()), "vlr recipe fails open");
+        }
+
+        // Partial binding: goal only.
+        VlrMvmapBuilder goalOnly = new VlrMvmapBuilder(SymbolTable.MC_1_21_1);
+        addGoalMappings(goalOnly);
+        VesselSuite.ServerTickKeyReader rg =
+            VesselLiveReaders.bindServerTickKeyReader(HostAbi.MC_1_21_1, goalOnly.build(), cl, tickSup);
+        check(rg != null, "vlr goal-only binds");
+        check(rg.readGoalTick(new FakeGoalSelector(), new VesselSuite.GoalTickKey()), "vlr goal-only reads");
+        check(!rg.readHopperTick(
+            new FakeLevel(new FakeResourceKey("minecraft:overworld")),
+            new FakePosModern(0, 0, 0), new FakeBlockState(1), new FakeHopper(),
+            new VesselSuite.HopperTickKey()), "vlr goal-only hopper fails open");
+
+        // Partial binding: hopper only (without optional cooldown/ENABLED).
+        VlrMvmapBuilder hopperOnly = new VlrMvmapBuilder(SymbolTable.MC_1_21_1);
+        addHopperMappings(hopperOnly, false, true, false);
+        VesselSuite.ServerTickKeyReader rh =
+            VesselLiveReaders.bindServerTickKeyReader(HostAbi.MC_1_21_1, hopperOnly.build(), cl, tickSup);
+        check(rh != null, "vlr hopper-only binds");
+        VesselSuite.HopperTickKey hkMin = new VesselSuite.HopperTickKey();
+        FakeHopper hCd = new FakeHopper();
+        hCd.setCooldown(5);
+        check(rh.readHopperTick(
+            new FakeLevel(new FakeResourceKey("minecraft:overworld")),
+            new FakePosModern(1, 2, 3), new FakeBlockState(9), hCd, hkMin),
+            "vlr hopper-only reads without optional fields");
+        checkEq(9, hkMin.blockState, "vlr hopper-only stateId");
+        check(!hkMin.redstoneLocked, "vlr hopper-only redstoneLocked defaults false");
+        check(!rh.readGoalTick(new FakeGoalSelector(), new VesselSuite.GoalTickKey()),
+            "vlr hopper-only goal fails open");
+
+        // Null returns: 1.7.10, null sym, null tickSupplier, unsupported version, empty, missing tick().
+        SymbolTable empty21 = new VlrMvmapBuilder(SymbolTable.MC_1_21_1).build();
+        check(VesselLiveReaders.bindServerTickKeyReader(HostAbi.MC_1_7_10, goalOnly.build(), cl, tickSup) == null,
+            "vlr server tick null on 1.7.10");
+        check(VesselLiveReaders.bindServerTickKeyReader(HostAbi.MC_1_21_1, null, cl, tickSup) == null,
+            "vlr server tick null sym");
+        check(VesselLiveReaders.bindServerTickKeyReader(HostAbi.MC_1_21_1, goalOnly.build(), cl, null) == null,
+            "vlr server tick null tickSupplier");
+        check(VesselLiveReaders.bindServerTickKeyReader(12345, goalOnly.build(), cl, tickSup) == null,
+            "vlr server tick bad version");
+        check(VesselLiveReaders.bindServerTickKeyReader(HostAbi.MC_1_21_1, empty21, cl, tickSup) == null,
+            "vlr server tick empty sym");
+        VlrMvmapBuilder noTick = new VlrMvmapBuilder(SymbolTable.MC_1_21_1);
+        noTick.cls(VesselLiveReaders.CLS_GOAL_SELECTOR, FakeGoalSelectorNoTick.class)
+            .mth(VesselLiveReaders.CLS_GOAL_SELECTOR, "tick", "()V", "missing", "()V");
+        check(VesselLiveReaders.bindServerTickKeyReader(HostAbi.MC_1_21_1, noTick.build(), cl, tickSup) == null,
+            "vlr goal missing tick() returns null");
+    }
+
+    private static void testVesselLiveReadersAttachAllIfReady() {
+        ClassLoader cl = VesselHudCacheBridgeTest.class.getClassLoader();
+        LongSupplier zero = new LongSupplier() {
+            @Override
+            public long getAsLong() {
+                return 0L;
+            }
+        };
+
+        // 26.1.2 full suite -> 4 attached, idempotent on second call (no clobber).
+        VlrMvmapBuilder b26 = new VlrMvmapBuilder(SymbolTable.MC_26_1_2);
+        addModernEntityMappings(b26, false);
+        addModernBeMappings(b26);
+        b26.cls(VesselLiveReaders.CLS_LIGHTMAP_RENDER_STATE, FakeLmAllPrims.class);
+        addHopperMappings(b26, true, false, false);
+        addGoalMappings(b26);
+        SymbolTable sym26 = b26.build();
+
+        VesselSuite suite26 = new VesselSuite(1, "vlr26");
+        try {
+            int n = VesselLiveReaders.attachAllIfReady(HostAbi.MC_26_1_2, sym26, cl, suite26, zero, zero);
+            checkEq(4, n, "vlr attachAll 26.1.2 count");
+            VesselSuite.EntityAabbReader er = suite26.entityAabbReader();
+            VesselSuite.BlockEntityPosReader ber = suite26.blockEntityPosReader();
+            ToLongFunction<Object> lmp = suite26.lightmapRenderStateKeyProvider();
+            VesselSuite.ServerTickKeyReader str = suite26.serverTickKeyReader();
+            check(er != null && ber != null && lmp != null && str != null, "vlr attachAll 26.1.2 all set");
+            checkEq(0, VesselLiveReaders.attachAllIfReady(HostAbi.MC_26_1_2, sym26, cl, suite26, zero, zero),
+                "vlr attachAll 26.1.2 does not clobber existing");
+            check(suite26.entityAabbReader() == er && suite26.blockEntityPosReader() == ber
+                && suite26.lightmapRenderStateKeyProvider() == lmp
+                && suite26.serverTickKeyReader() == str,
+                "vlr attachAll 26.1.2 preserves exact instances");
+        } finally {
+            suite26.resetForTest();
+        }
+
+        // 1.21.1 -> 3 attached (no 26.1.2 lightmap render-state provider).
+        VlrMvmapBuilder b21 = new VlrMvmapBuilder(SymbolTable.MC_1_21_1);
+        addModernEntityMappings(b21, false);
+        addModernBeMappings(b21);
+        b21.cls(VesselLiveReaders.CLS_LIGHTMAP_RENDER_STATE, FakeLmAllPrims.class);
+        addGoalMappings(b21);
+        VesselSuite suite21 = new VesselSuite(1, "vlr21");
+        try {
+            checkEq(3, VesselLiveReaders.attachAllIfReady(HostAbi.MC_1_21_1, b21.build(), cl, suite21, zero, zero),
+                "vlr attachAll 1.21.1 count");
+            check(suite21.lightmapRenderStateKeyProvider() == null, "vlr attachAll 1.21.1 skips lm26");
+        } finally {
+            suite21.resetForTest();
+        }
+
+        // 1.7.10 -> 2 attached.
+        VlrMvmapBuilder b17 = new VlrMvmapBuilder(SymbolTable.MC_1_7_10);
+        addEntity17Mappings(b17, false);
+        addTile17Mappings(b17);
+        VesselSuite suite17 = new VesselSuite(1, "vlr17");
+        try {
+            checkEq(2, VesselLiveReaders.attachAllIfReady(HostAbi.MC_1_7_10, b17.build(), cl, suite17, zero, zero),
+                "vlr attachAll 1.7.10 count");
+            check(suite17.entityAabbReader() != null && suite17.blockEntityPosReader() != null
+                && suite17.lightmapRenderStateKeyProvider() == null
+                && suite17.serverTickKeyReader() == null,
+                "vlr attachAll 1.7.10 slots");
+        } finally {
+            suite17.resetForTest();
+        }
+
+        // Null / empty / 4-arg convenience.
+        checkEq(0, VesselLiveReaders.attachAllIfReady(HostAbi.MC_26_1_2, sym26, cl, null, zero, zero),
+            "vlr attachAll null suite");
+        VesselSuite emptySuite = new VesselSuite(1, "vlr-empty");
+        try {
+            checkEq(0, VesselLiveReaders.attachAllIfReady(HostAbi.MC_26_1_2, null, cl, emptySuite),
+                "vlr attachAll null sym");
+            checkEq(0, VesselLiveReaders.attachAllIfReady(
+                HostAbi.MC_1_21_1, new VlrMvmapBuilder(SymbolTable.MC_1_21_1).build(), cl, emptySuite),
+                "vlr attachAll empty sym");
+            checkEq(3, VesselLiveReaders.attachAllIfReady(HostAbi.MC_26_1_2, sym26, cl, emptySuite),
+                "vlr attachAll 4-arg skips serverTickKeyReader");
+            check(emptySuite.serverTickKeyReader() == null, "vlr attachAll 4-arg serverTick null");
+        } finally {
+            emptySuite.resetForTest();
+        }
     }
 }
