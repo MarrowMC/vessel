@@ -18,6 +18,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -82,6 +84,10 @@ public final class VesselChunkRenderDriverTest {
         testSectionCompileDelegateRequiresFreshBlockEntitiesWhenDirtyOrUncompiled();
         testSectionCompileDelegateCompetingInstallAndRollbackSafety();
         testSectionCompileDelegateReleaseFailurePerAllocationRetryAndCommit();
+        testSectionCompileDelegate26DeclinesWhilePriorUploadOrWorkerPending();
+        testSectionCompileDelegate121DeclinesWhilePriorWorkerCanWriteGlobals();
+        testSectionCompileDelegate26DefersMeshCloseUntilAllRemovalsSucceed();
+        testSectionCompileDelegate121DeclinesExplicitGlobalsWithoutUpdater();
 
         System.out.println(
                 "[VesselChunkRenderDriverTest] passed=" + passed + " failed=" + failed);
@@ -126,6 +132,10 @@ public final class VesselChunkRenderDriverTest {
             "net/minecraft/client/renderer/chunk/SectionRenderDispatcher$SectionUberBuffers";
     private static final String VSC_UBER_GPU_BUFFER =
             "com/mojang/blaze3d/vertex/UberGpuBuffer";
+    private static final String VSC_STAGED_ALLOC_ENTRY =
+            "com/mojang/blaze3d/vertex/UberGpuBuffer$StagedAllocationEntry";
+    private static final String VSC_COMPILE_QUEUE =
+            "net/minecraft/client/renderer/chunk/CompileTaskDynamicQueue";
     private static final String VSC_BLOCK_POS = "net/minecraft/core/BlockPos";
 
     private static String internalName(Class<?> cls) {
@@ -196,13 +206,30 @@ public final class VesselChunkRenderDriverTest {
         boolean closed;
         int closeCalls;
         Fake26Dispatcher lockSource;
+        List<String> eventLog;
+        String logTag = "mesh";
         final List<Boolean> closeWithLockHeld = new ArrayList<Boolean>();
+        final Map<String, AtomicBoolean> vertexBufferUploaded = new LinkedHashMap<String, AtomicBoolean>();
+        final Map<String, AtomicBoolean> indexBufferUploaded = new LinkedHashMap<String, AtomicBoolean>();
 
         Fake26CompiledSectionMesh(Fake26Pov pov, Fake26Results results) {
             this.pov = pov;
             this.renderableBlockEntities = results.blockEntities;
             this.visibilitySet = results.visibilitySet;
             this.hasLayers = !results.renderedLayers.isEmpty();
+            for (int i = 0; i < results.renderedLayers.size(); i++) {
+                String layer = results.renderedLayers.get(i);
+                this.vertexBufferUploaded.put(layer, new AtomicBoolean(false));
+                this.indexBufferUploaded.put(layer, new AtomicBoolean(false));
+            }
+        }
+
+        void setVertexBufferUploaded(String layer) {
+            vertexBufferUploaded.get(layer).set(true);
+        }
+
+        void setIndexBufferUploaded(String layer) {
+            indexBufferUploaded.get(layer).set(true);
         }
 
         @Override
@@ -221,12 +248,17 @@ public final class VesselChunkRenderDriverTest {
         @Override
         public void close() {
             closeCalls++;
+            if (eventLog != null) {
+                eventLog.add(logTag + ":close");
+            }
             if (lockSource != null) {
                 closeWithLockHeld.add(Boolean.valueOf(lockSource.copyLock.isHeldByCurrentThread()));
             }
             if (throwOnClose) {
                 throw new IllegalStateException("boom-close");
             }
+            vertexBufferUploaded.clear();
+            indexBufferUploaded.clear();
             closed = true;
         }
 
@@ -235,10 +267,28 @@ public final class VesselChunkRenderDriverTest {
         }
     }
 
+    private static final class Fake26StagedEntry {
+        @SuppressWarnings("unused")
+        Object callback;
+
+        Fake26StagedEntry(Object callback) {
+            this.callback = callback;
+        }
+    }
+
+    private static final class Fake26CompileQueue {
+        private final List<Object> tasks = new ArrayList<Object>();
+    }
+
     private static final class Fake26UberBuffer {
         final Fake26Dispatcher dispatcher;
         final List<Object> removedMeshes = new ArrayList<Object>();
         final List<Boolean> removedWithLockHeld = new ArrayList<Boolean>();
+        final Map<Object, Fake26StagedEntry> stagedAllocations =
+                new LinkedHashMap<Object, Fake26StagedEntry>();
+        final Set<Object> skippedStagedAllocations = new HashSet<Object>();
+        List<String> eventLog;
+        String logTag = "buf";
         boolean throwOnRemove;
         int removeCalls;
 
@@ -253,6 +303,10 @@ public final class VesselChunkRenderDriverTest {
             if (throwOnRemove) {
                 throw new IllegalStateException("boom-remove-allocation");
             }
+            if (eventLog != null) {
+                eventLog.add(logTag + ":remove");
+            }
+            skippedStagedAllocations.add(mesh);
             removedMeshes.add(mesh);
         }
     }
@@ -288,9 +342,9 @@ public final class VesselChunkRenderDriverTest {
 
     private static final class Fake26Dispatcher {
         private final ReentrantLock copyLock = new ReentrantLock();
+        private final Fake26CompileQueue compileQueue = new Fake26CompileQueue();
         private Fake26LevelRenderer renderer = new Fake26LevelRenderer();
-        @SuppressWarnings("unused")
-        private final Map<String, Fake26UberBuffers> chunkUberBuffers =
+        private Map<String, Fake26UberBuffers> chunkUberBuffers =
                 new LinkedHashMap<String, Fake26UberBuffers>();
     }
 
@@ -416,9 +470,11 @@ public final class VesselChunkRenderDriverTest {
                 "(" + descOf(Fake26SectionMesh.class) + ")V"
             });
         }
+        entries.add(new String[]{"C\t" + VSC_COMPILE_QUEUE, internalName(Fake26CompileQueue.class), ""});
         if (includeUberBuffers) {
             entries.add(new String[]{"C\t" + VSC_SECTION_UBER_BUFFERS, internalName(Fake26UberBuffers.class), ""});
             entries.add(new String[]{"C\t" + VSC_UBER_GPU_BUFFER, internalName(Fake26UberBuffer.class), ""});
+            entries.add(new String[]{"C\t" + VSC_STAGED_ALLOC_ENTRY, internalName(Fake26StagedEntry.class), ""});
         }
         return VesselLightSimTest.buildSyntheticSymbolTable(
                 SymbolTable.MC_26_1_2, entries.toArray(new String[entries.size()][]));
@@ -486,6 +542,8 @@ public final class VesselChunkRenderDriverTest {
 
     private static final class Fake21Dispatcher {
         final Fake21LevelRenderer lr = new Fake21LevelRenderer();
+        final Queue<Object> qh = new ConcurrentLinkedQueue<Object>();
+        final Queue<Object> ql = new ConcurrentLinkedQueue<Object>();
     }
 
     private static final class Fake21RenderSection {
@@ -560,6 +618,14 @@ public final class VesselChunkRenderDriverTest {
 
     private static SymbolTable buildFake21SymbolTable(
             boolean includeCompiled, boolean includeLevelRenderer, boolean includeIsDirty) {
+        return buildFake21SymbolTable(includeCompiled, includeLevelRenderer, includeIsDirty, true);
+    }
+
+    private static SymbolTable buildFake21SymbolTable(
+            boolean includeCompiled,
+            boolean includeLevelRenderer,
+            boolean includeIsDirty,
+            boolean includeUpdateGlobal) {
         List<String[]> entries = new ArrayList<String[]>();
         entries.add(new String[]{"C\t" + VSC_RENDER_SECTION, internalName(Fake21RenderSection.class), ""});
         entries.add(new String[]{"C\t" + VSC_COMPILE_TASK, internalName(Fake21CompileTask.class), ""});
@@ -614,9 +680,17 @@ public final class VesselChunkRenderDriverTest {
                 "F\t" + VSC_RENDER_SECTION + "\tcompiled", "c", "Ljava/util/concurrent/atomic/AtomicReference;"
             });
             entries.add(new String[]{
-                "M\t" + VSC_RENDER_SECTION + "\tupdateGlobalBlockEntities\t(Ljava/util/Collection;)V",
-                "ug", "(Ljava/util/Collection;)V"
+                "F\t" + VSC_DISPATCHER + "\ttoBatchHighPriority", "qh", "Ljava/util/Queue;"
             });
+            entries.add(new String[]{
+                "F\t" + VSC_DISPATCHER + "\ttoBatchLowPriority", "ql", "Ljava/util/Queue;"
+            });
+            if (includeUpdateGlobal) {
+                entries.add(new String[]{
+                    "M\t" + VSC_RENDER_SECTION + "\tupdateGlobalBlockEntities\t(Ljava/util/Collection;)V",
+                    "ug", "(Ljava/util/Collection;)V"
+                });
+            }
         }
         return VesselLightSimTest.buildSyntheticSymbolTable(
                 SymbolTable.MC_1_21_1, entries.toArray(new String[entries.size()][]));
@@ -927,7 +1001,7 @@ public final class VesselChunkRenderDriverTest {
     private static void testSectionCompileDelegateExceptionsCustomHandlerCloseAndCounters() {
         ClassLoader cl = VesselChunkRenderDriverTest.class.getClassLoader();
         HostDiagRing diag = new HostDiagRing();
-        SymbolTable sym26 = buildFake26SymbolTable(true, true, true, false);
+        SymbolTable sym26 = buildFake26SymbolTable(true, true, true, true);
         AtomicBoolean failCollect = new AtomicBoolean(false);
         AtomicReference<Object> badVis = new AtomicReference<Object>(null);
 
@@ -959,6 +1033,7 @@ public final class VesselChunkRenderDriverTest {
         check(!del.vetoSectionCompile(tCollect), "vsc err collect fails open");
         check(!tCollect.isCompleted.get(), "vsc err collect leaves isCompleted false");
         check(sec.sectionMesh.get() == initial, "vsc err collect leaves mesh untouched");
+        tCollect.isCompleted.set(true);
         failCollect.set(false);
 
         // 2. Incompatible visibilitySet type.
@@ -966,6 +1041,7 @@ public final class VesselChunkRenderDriverTest {
         Fake26RebuildTask tBadVis = new Fake26RebuildTask(sec);
         check(!del.vetoSectionCompile(tBadVis), "vsc err badVis fails open");
         check(!tBadVis.isCompleted.get(), "vsc err badVis leaves isCompleted false");
+        tBadVis.isCompleted.set(true);
         badVis.set(null);
 
         // 3. Missing renderer fails open before swap.
@@ -975,6 +1051,7 @@ public final class VesselChunkRenderDriverTest {
         check(!del.vetoSectionCompile(tBefore), "vsc err null renderer fails open");
         check(!tBefore.isCompleted.get(), "vsc err null renderer leaves isCompleted false");
         check(sec.sectionMesh.get() == initial, "vsc err null renderer leaves mesh untouched");
+        tBefore.isCompleted.set(true);
         disp.renderer = savedRenderer;
 
         // 4. addRecentlyCompiledSection throws after CAS -> rolled back to displaced initial, not released.
@@ -985,10 +1062,13 @@ public final class VesselChunkRenderDriverTest {
         check(sec.sectionMesh.get() == initial, "vsc err notify rolled back mesh");
         checkEq(0, sec.releasedMeshes.size(), "vsc err notify did not release prev");
         check(!disp.copyLock.isLocked(), "vsc err notify unlocked copyLock");
+        tAfter.isCompleted.set(true);
         disp.renderer.throwOnNotify = false;
 
-        // 5. releaseSectionMesh throws -> swap stays committed, isCompleted true, copyLock unlocked, queued.
-        sec.throwOnRelease = true;
+        // 5. Release failure -> swap stays committed, isCompleted true, copyLock unlocked, queued.
+        Fake26UberBuffer errVb = new Fake26UberBuffer(disp);
+        errVb.throwOnRemove = true;
+        disp.chunkUberBuffers.put("solid", new Fake26UberBuffers(errVb, null));
         Fake26RebuildTask tRel = new Fake26RebuildTask(sec);
         check(del.vetoSectionCompile(tRel), "vsc release throw keeps committed veto");
         check(tRel.isCompleted.get(), "vsc release throw sets isCompleted true");
@@ -996,11 +1076,11 @@ public final class VesselChunkRenderDriverTest {
         check(!disp.copyLock.isLocked(), "vsc release throw unlocked copyLock");
         checkEq(1, del.pendingReleaseCount(), "vsc release throw queued pending cleanup");
         checkEq(1L, del.releaseFailureCount(), "vsc release throw incremented releaseFailureCount");
-        sec.throwOnRelease = false;
+        errVb.throwOnRemove = false;
         checkEq(0, del.drainPendingReleases(), "vsc drain releases queued mesh");
         checkEq(0, del.pendingReleaseCount(), "vsc pending count zero after drain");
-        checkEq(2, sec.releasedMeshes.size(), "vsc retry invoked releaseSectionMesh once more");
-        check(Boolean.TRUE.equals(sec.releasedWithLockHeld.get(1)), "vsc retry held copyLock");
+        checkEq(2, errVb.removeCalls, "vsc retry invoked removeAllocation once more");
+        check(Boolean.TRUE.equals(errVb.removedWithLockHeld.get(1)), "vsc retry held copyLock");
 
         checkEq(1L, del.acceptedCount(), "vsc err accepted=1");
         checkEq(4L, del.passedThroughCount(), "vsc err passed=4");
@@ -1082,7 +1162,7 @@ public final class VesselChunkRenderDriverTest {
         HostDiagRing diag = new HostDiagRing();
 
         // 26.1.2 four-argument bind (no metadata provider).
-        SymbolTable sym26 = buildFake26SymbolTable(true, true);
+        SymbolTable sym26 = buildFake26SymbolTable(true, true, true, true);
         VesselSectionCompileDelegate del26NoMeta = VesselSectionCompileDelegate.bind(
                 sym26, cl, (sx, sy, sz) -> true, diag);
         check(del26NoMeta.isBound(), "vsc fresh26 4-arg bound");
@@ -1096,17 +1176,22 @@ public final class VesselChunkRenderDriverTest {
         check(!tUncomp.isCompleted.get(), "vsc fresh26 UNCOMPILED stays incomplete");
         check(sec26.sectionMesh.get() == Fake26CompiledSectionMesh.UNCOMPILED,
                 "vsc fresh26 UNCOMPILED mesh untouched");
+        tUncomp.isCompleted.set(true);
 
         // UNCOMPILED + dirty=false -> still must decline.
         sec26.dirty = false;
-        check(!del26NoMeta.vetoSectionCompile(new Fake26RebuildTask(sec26)),
+        Fake26RebuildTask tCleanUncomp = new Fake26RebuildTask(sec26);
+        check(!del26NoMeta.vetoSectionCompile(tCleanUncomp),
                 "vsc fresh26 clean UNCOMPILED still declines without metadata");
+        tCleanUncomp.isCompleted.set(true);
 
         // EMPTY + dirty=true -> must decline.
         sec26.sectionMesh.set(Fake26CompiledSectionMesh.EMPTY);
         sec26.dirty = true;
-        check(!del26NoMeta.vetoSectionCompile(new Fake26RebuildTask(sec26)),
+        Fake26RebuildTask tDirtyEmpty = new Fake26RebuildTask(sec26);
+        check(!del26NoMeta.vetoSectionCompile(tDirtyEmpty),
                 "vsc fresh26 dirty EMPTY declines without metadata");
+        tDirtyEmpty.isCompleted.set(true);
 
         // Previously compiled mesh + dirty=true (sign added) -> must decline.
         Fake26Results r0 = new Fake26Results();
@@ -1114,10 +1199,12 @@ public final class VesselChunkRenderDriverTest {
         Fake26CompiledSectionMesh m0 = new Fake26CompiledSectionMesh(new Fake26Pov(), r0);
         sec26.sectionMesh.set(m0);
         sec26.dirty = true;
-        check(!del26NoMeta.vetoSectionCompile(new Fake26RebuildTask(sec26)),
+        Fake26RebuildTask tDirtyComp = new Fake26RebuildTask(sec26);
+        check(!del26NoMeta.vetoSectionCompile(tDirtyComp),
                 "vsc fresh26 dirty compiled declines without metadata");
         check(sec26.sectionMesh.get() == m0, "vsc fresh26 dirty compiled mesh untouched");
         checkEq(0L, del26NoMeta.errorPassThroughCount(), "vsc fresh26 declines are not errors");
+        tDirtyComp.isCompleted.set(true);
 
         // Previously compiled mesh + dirty=false -> allowed and preserves chest-0.
         sec26.dirty = false;
@@ -1147,20 +1234,26 @@ public final class VesselChunkRenderDriverTest {
 
         sec26.dirty = true;
         meta26.set(VesselSectionCompileDelegate.SectionMetadata.preserveExisting());
-        check(!del26Meta.vetoSectionCompile(new Fake26RebuildTask(sec26)),
+        Fake26RebuildTask tm1 = new Fake26RebuildTask(sec26);
+        check(!del26Meta.vetoSectionCompile(tm1),
                 "vsc fresh26 provider preserveExisting declines when dirty");
+        tm1.isCompleted.set(true);
         meta26.set(VesselSectionCompileDelegate.SectionMetadata.of(null, new Fake26VisibilitySet("v")));
-        check(!del26Meta.vetoSectionCompile(new Fake26RebuildTask(sec26)),
+        Fake26RebuildTask tm2 = new Fake26RebuildTask(sec26);
+        check(!del26Meta.vetoSectionCompile(tm2),
                 "vsc fresh26 provider null BE list declines when dirty");
+        tm2.isCompleted.set(true);
 
         // Clean on entry, dirtied during collect before commit -> must decline.
         sec26.dirty = false;
         dirtyDuringCollect.set(true);
         meta26.set(VesselSectionCompileDelegate.SectionMetadata.preserveExisting());
         Fake26SectionMesh beforeFlip = sec26.sectionMesh.get();
-        check(!del26Meta.vetoSectionCompile(new Fake26RebuildTask(sec26)),
+        Fake26RebuildTask tm3 = new Fake26RebuildTask(sec26);
+        check(!del26Meta.vetoSectionCompile(tm3),
                 "vsc fresh26 dirtied during collect declines");
         check(sec26.sectionMesh.get() == beforeFlip, "vsc fresh26 dirtied during collect untouched");
+        tm3.isCompleted.set(true);
         dirtyDuringCollect.set(false);
         checkEq(0L, del26Meta.errorPassThroughCount(), "vsc fresh26 provider declines are not errors");
 
@@ -1219,8 +1312,11 @@ public final class VesselChunkRenderDriverTest {
         check(del21NoDirty.isBound(), "vsc fresh21 without isDirty still binds");
         sec21.c.set(c0);
         sec21.dirty = false;
-        check(!del21NoDirty.vetoSectionCompile(new Fake21RebuildTask(sec21, reg)),
+        Fake21RebuildTask t21NoDirty = new Fake21RebuildTask(sec21, reg);
+        check(!del21NoDirty.vetoSectionCompile(t21NoDirty),
                 "vsc fresh21 unmapped isDirty declines preserveExisting");
+        sec21.d.ql.add(t21NoDirty);
+        t21NoDirty.b.set(true);
         meta21.set(VesselSectionCompileDelegate.SectionMetadata.of(
                 Collections.singletonList("sign-21"), null));
         check(del21NoDirty.vetoSectionCompile(new Fake21RebuildTask(sec21, reg)),
@@ -1333,6 +1429,7 @@ public final class VesselChunkRenderDriverTest {
         check(!taskPreCas.isCompleted.get(), "vsc race26 pre-CAS stays incomplete");
         checkEq(0, m1.closeCalls, "vsc race26 pre-CAS M1 not released");
         checkEq(0, disp.renderer.recentlyCompiled.size(), "vsc race26 pre-CAS no notification");
+        taskPreCas.isCompleted.set(true);
         sec26.onIsDirty = null;
 
         // 26.1.2: concurrent swap R -> M3 inside addRecentlyCompiledSection followed by throw.
@@ -1462,7 +1559,8 @@ public final class VesselChunkRenderDriverTest {
         vbSolid.throwOnRemove = true;
         sec.sectionMesh.set(gpuMesh);
 
-        // 1. close() and vbSolid.removeAllocation() throw; ibSolid and vbCutout succeed immediately.
+        // 1. vbSolid.removeAllocation() throws; ibSolid and vbCutout succeed immediately.
+        //    close() must stay deferred until every buffer removal succeeds.
         Fake26RebuildTask t1 = new Fake26RebuildTask(sec);
         check(del.vetoSectionCompile(t1), "vsc rel26 returns true on committed swap despite release error");
         check(t1.isCompleted.get(), "vsc rel26 marks isCompleted true");
@@ -1471,41 +1569,54 @@ public final class VesselChunkRenderDriverTest {
                 "vsc rel26 keeps replacement installed (never restores partially closed mesh)");
         check(!disp.copyLock.isLocked(), "vsc rel26 copyLock unlocked");
         checkEq(1, del.pendingReleaseCount(), "vsc rel26 tracks 1 pending mesh");
-        checkEq(2L, del.releaseFailureCount(), "vsc rel26 recorded close + vbSolid failures");
+        checkEq(1L, del.releaseFailureCount(), "vsc rel26 recorded vbSolid failure only while close stays deferred");
         checkEq(0L, del.errorPassThroughCount(), "vsc rel26 release failure does not inflate errorPassThrough");
         checkEq(1L, del.acceptedCount(), "vsc rel26 accepted=1");
         checkEq(0L, del.passedThroughCount(), "vsc rel26 passed=0");
-        checkEq(1, gpuMesh.closeCalls, "vsc rel26 close attempted once");
+        checkEq(0, gpuMesh.closeCalls, "vsc rel26 close deferred while vbSolid removal is pending");
+        check(!gpuMesh.closed, "vsc rel26 gpuMesh remains open while vbSolid removal is pending");
         checkEq(1, vbSolid.removeCalls, "vsc rel26 vbSolid attempted once");
-        checkEq(1, ibSolid.removeCalls, "vsc rel26 ibSolid freed despite close/vbSolid failure");
-        checkEq(1, vbCutout.removeCalls, "vsc rel26 vbCutout freed despite close/vbSolid failure");
+        checkEq(1, ibSolid.removeCalls, "vsc rel26 ibSolid freed despite vbSolid failure");
+        checkEq(1, vbCutout.removeCalls, "vsc rel26 vbCutout freed despite vbSolid failure");
         check(ibSolid.removedMeshes.contains(gpuMesh), "vsc rel26 ibSolid removed gpuMesh");
         check(vbCutout.removedMeshes.contains(gpuMesh), "vsc rel26 vbCutout removed gpuMesh");
         check(!vbSolid.removedMeshes.contains(gpuMesh), "vsc rel26 vbSolid still pending");
 
-        // 2. Subsequent swap on the same section retains gpuMesh while vbSolid still fails, and closes only once cleared.
-        gpuMesh.throwOnClose = false;
+        // 2. Subsequent swap while vbSolid still fails keeps both meshes open until vbSolid succeeds.
         Fake26RebuildTask t2 = new Fake26RebuildTask(sec);
         check(del.vetoSectionCompile(t2), "vsc rel26 second rebuild succeeds");
-        check(gpuMesh.closed, "vsc rel26 gpuMesh close retried and succeeded on second rebuild");
-        checkEq(2, gpuMesh.closeCalls, "vsc rel26 gpuMesh close called twice total");
+        check(!gpuMesh.closed, "vsc rel26 gpuMesh still open while vbSolid still fails");
+        checkEq(0, gpuMesh.closeCalls, "vsc rel26 gpuMesh close still deferred on second rebuild");
+        checkEq(0, ((Fake26CompiledSectionMesh) replacement).closeCalls,
+                "vsc rel26 replacement close deferred while vbSolid still fails");
         checkEq(2, del.pendingReleaseCount(), "vsc rel26 gpuMesh and replacement both pending for vbSolid");
         // ibSolid and vbCutout saw replacement only (call #2), not a duplicate for gpuMesh.
         checkEq(2, ibSolid.removeCalls, "vsc rel26 ibSolid not re-called for gpuMesh");
         checkEq(2, vbCutout.removeCalls, "vsc rel26 vbCutout not re-called for gpuMesh");
         checkEq(3, vbSolid.removeCalls, "vsc rel26 vbSolid retried gpuMesh and tried replacement");
 
-        // 3. Clearing vbSolid fault and calling drainPendingReleases retries ONLY vbSolid under copyLock.
+        // 3. Clearing vbSolid fault retries ONLY vbSolid, then attempts close() (gpuMesh.throwOnClose still true).
         vbSolid.throwOnRemove = false;
-        int remaining = del.drainPendingReleases();
-        checkEq(0, remaining, "vsc rel26 drain cleared all pending releases");
-        checkEq(0, del.pendingReleaseCount(), "vsc rel26 pending count zero");
-        checkEq(2, gpuMesh.closeCalls, "vsc rel26 already-closed gpuMesh not closed again");
+        int remainingAfterVb = del.drainPendingReleases();
+        checkEq(1, remainingAfterVb, "vsc rel26 gpuMesh remains pending only for failing close()");
+        checkEq(1, del.pendingReleaseCount(), "vsc rel26 pending count 1 after close failure");
+        checkEq(1, gpuMesh.closeCalls, "vsc rel26 gpuMesh close attempted once all removals succeeded");
+        check(!gpuMesh.closed, "vsc rel26 gpuMesh close threw as injected");
         checkEq(1, ((Fake26CompiledSectionMesh) replacement).closeCalls,
-                "vsc rel26 already-closed replacement not closed again");
+                "vsc rel26 replacement closed once vbSolid succeeded");
+        check(((Fake26CompiledSectionMesh) replacement).closed, "vsc rel26 replacement is now closed");
         checkEq(2, ibSolid.removeCalls, "vsc rel26 ibSolid not called again on drain");
         checkEq(2, vbCutout.removeCalls, "vsc rel26 vbCutout not called again on drain");
         checkEq(5, vbSolid.removeCalls, "vsc rel26 vbSolid retried once for gpuMesh and once for replacement");
+
+        // 4. Clearing gpuMesh.throwOnClose retries ONLY close() with zero duplicate removeAllocation calls.
+        gpuMesh.throwOnClose = false;
+        int remaining = del.drainPendingReleases();
+        checkEq(0, remaining, "vsc rel26 drain cleared final pending close");
+        checkEq(0, del.pendingReleaseCount(), "vsc rel26 pending count zero");
+        checkEq(2, gpuMesh.closeCalls, "vsc rel26 gpuMesh close retried and succeeded");
+        check(gpuMesh.closed, "vsc rel26 gpuMesh is now closed");
+        checkEq(5, vbSolid.removeCalls, "vsc rel26 vbSolid not re-called when only close was pending");
         check(vbSolid.removedMeshes.contains(gpuMesh), "vsc rel26 vbSolid removed gpuMesh on drain");
         check(vbSolid.removedMeshes.contains(replacement), "vsc rel26 vbSolid removed replacement on drain");
         for (Boolean held : vbSolid.removedWithLockHeld) {
@@ -1541,6 +1652,363 @@ public final class VesselChunkRenderDriverTest {
     }
 
 
+    private static void testSectionCompileDelegate26DeclinesWhilePriorUploadOrWorkerPending() {
+        ClassLoader cl = VesselChunkRenderDriverTest.class.getClassLoader();
+        HostDiagRing diag = new HostDiagRing();
+        SymbolTable sym26 = buildFake26SymbolTable(true, true, true, true);
+        AtomicReference<VesselSectionCompileDelegate.SectionMetadata> metaRef =
+                new AtomicReference<VesselSectionCompileDelegate.SectionMetadata>(
+                        VesselSectionCompileDelegate.SectionMetadata.preserveExisting());
+        AtomicBoolean globalOwned = new AtomicBoolean(true);
+        VesselSectionCompileDelegate del = VesselSectionCompileDelegate.bind(
+                sym26,
+                cl,
+                globalOwned::get,
+                (sx, sy, sz) -> true,
+                (task, section, sx, sy, sz, existing) -> metaRef.get(),
+                diag);
+        check(del.isBound(), "vsc26 flight bound");
+
+        Fake26Dispatcher disp = new Fake26Dispatcher();
+        Fake26UberBuffer vbSolid = new Fake26UberBuffer(disp);
+        Fake26UberBuffer vbTrans = new Fake26UberBuffer(disp);
+        Fake26UberBuffer ibTrans = new Fake26UberBuffer(disp);
+        disp.chunkUberBuffers.put("solid", new Fake26UberBuffers(vbSolid, null));
+        disp.chunkUberBuffers.put("translucent", new Fake26UberBuffers(vbTrans, ibTrans));
+
+        Fake26RenderSection sec = new Fake26RenderSection(disp, VesselSectionCompileDelegate.packSectionNode(1, 0, 1));
+        Fake26RenderSection otherSec = new Fake26RenderSection(disp, VesselSectionCompileDelegate.packSectionNode(2, 0, 1));
+        Fake26Results initRes = new Fake26Results();
+        initRes.blockEntities.add("initial-chest");
+        Fake26CompiledSectionMesh meshM = new Fake26CompiledSectionMesh(new Fake26Pov(), initRes);
+        sec.sectionMesh.set(meshM);
+        sec.dirty = true;
+
+        // 1. Rebuild A is declined while dirty with preserveExisting and runs on a worker.
+        Fake26RebuildTask taskA = new Fake26RebuildTask(sec);
+        check(!del.vetoSectionCompile(taskA), "vsc26 flight A declined");
+        // B cancels A while A is still in flight (not in compileQueue, not yet completed).
+        taskA.isCancelled.set(true);
+        metaRef.set(VesselSectionCompileDelegate.SectionMetadata.of(
+                Collections.singletonList("fresh-sign"), null));
+        Fake26RebuildTask taskB1 = new Fake26RebuildTask(sec);
+        check(!del.vetoSectionCompile(taskB1), "vsc26 flight B1 declined while cancelled A still executes");
+        check(!taskB1.isCompleted.get(), "vsc26 flight B1 remains incomplete");
+        check(sec.sectionMesh.get() == meshM, "vsc26 flight meshM kept while A runs");
+        taskB1.isCancelled.set(true);
+        disp.compileQueue.tasks.add(taskB1);
+
+        // 2. A finishes staging its layers and sets isCompleted=true BEFORE GPU upload runs.
+        Fake26Results resA = new Fake26Results();
+        resA.renderedLayers.add("solid");
+        resA.renderedLayers.add("translucent");
+        Fake26CompiledSectionMesh meshA = new Fake26CompiledSectionMesh(new Fake26Pov(), resA);
+        final Fake26RenderSection capturedSec = sec;
+        Consumer<Object> solidCb = m -> capturedSec.sectionMesh.set((Fake26SectionMesh) m);
+        Consumer<Object> transCb = m -> capturedSec.sectionMesh.set((Fake26SectionMesh) m);
+        vbSolid.stagedAllocations.put(meshA, new Fake26StagedEntry(solidCb));
+        vbTrans.stagedAllocations.put(meshA, new Fake26StagedEntry(transCb));
+        taskA.isCompleted.set(true);
+
+        Fake26RebuildTask taskB2 = new Fake26RebuildTask(sec);
+        check(!del.vetoSectionCompile(taskB2),
+                "vsc26 flight B2 declined after A completed while A still has staged uploads");
+        check(!taskB2.isCompleted.get(), "vsc26 flight B2 stays incomplete");
+        check(sec.sectionMesh.get() == meshM, "vsc26 flight meshM untouched during staged upload");
+        checkEq(0L, del.errorPassThroughCount(), "vsc26 flight staged decline is not an error");
+        taskB2.isCancelled.set(true);
+        disp.compileQueue.tasks.add(taskB2);
+
+        // 3. Partial frame flush: solid uploaded, translucent still staged -> must still decline.
+        vbSolid.stagedAllocations.clear();
+        Fake26RebuildTask taskB3 = new Fake26RebuildTask(sec);
+        check(!del.vetoSectionCompile(taskB3),
+                "vsc26 flight B3 declined while translucent layer of A remains staged");
+        taskB3.isCancelled.set(true);
+        disp.compileQueue.tasks.add(taskB3);
+
+        // 4. Staged upload belonging to a DIFFERENT section does NOT block sec once sec's upload is skipped.
+        vbTrans.skippedStagedAllocations.add(meshA);
+        Fake26CompiledSectionMesh meshOther = new Fake26CompiledSectionMesh(new Fake26Pov(), new Fake26Results());
+        final Fake26RenderSection capturedOther = otherSec;
+        Consumer<Object> otherCb = m -> capturedOther.sectionMesh.set((Fake26SectionMesh) m);
+        vbSolid.stagedAllocations.put(meshOther, new Fake26StagedEntry(otherCb));
+
+        // 5. Also verify a task cancelled while still in compileQueue does not block C.
+        Fake26RebuildTask taskC = new Fake26RebuildTask(sec);
+        check(del.vetoSectionCompile(taskC),
+                "vsc26 flight C accepted once A skipped, B* cancelled in queue, and only otherSec is staged");
+        check(taskC.isCompleted.get(), "vsc26 flight C marked completed");
+        checkEq(Collections.singletonList("fresh-sign"), sec.sectionMesh.get().getRenderableBlockEntities(),
+                "vsc26 flight C installed fresh-sign");
+
+        // 6. Opaque staged callback with no RenderSection field conservatively declines.
+        vbSolid.stagedAllocations.clear();
+        vbSolid.stagedAllocations.put(new Fake26CompiledSectionMesh(new Fake26Pov(), new Fake26Results()),
+                new Fake26StagedEntry(new Object()));
+        Fake26RebuildTask taskOpaque = new Fake26RebuildTask(sec);
+        check(!del.vetoSectionCompile(taskOpaque), "vsc26 flight opaque staged callback declines");
+        taskOpaque.isCompleted.set(true);
+        vbSolid.stagedAllocations.clear();
+
+        // 7. Task declined when global owningPredicate is false is still tracked once ownership turns back on.
+        globalOwned.set(false);
+        Fake26RebuildTask taskUnowned = new Fake26RebuildTask(sec);
+        check(!del.vetoSectionCompile(taskUnowned), "vsc26 flight unowned declined");
+        globalOwned.set(true);
+        Fake26RebuildTask taskAfterUnowned = new Fake26RebuildTask(sec);
+        check(!del.vetoSectionCompile(taskAfterUnowned),
+                "vsc26 flight declines while earlier unowned rebuild is still in flight");
+        taskUnowned.isCompleted.set(true);
+        taskAfterUnowned.isCancelled.set(true);
+        disp.compileQueue.tasks.add(taskAfterUnowned);
+        Fake26RebuildTask taskReady = new Fake26RebuildTask(sec);
+        check(del.vetoSectionCompile(taskReady), "vsc26 flight accepts once earlier unowned rebuild completes");
+
+        // 8. Partial 26.1.2 table without UberGpuBuffer declines subsequent rebuild after a prior rebuild ran.
+        SymbolTable symNoUber = buildFake26SymbolTable(true, true, true, false);
+        VesselSectionCompileDelegate delNoUber = VesselSectionCompileDelegate.bind(
+                symNoUber,
+                cl,
+                null,
+                (sx, sy, sz) -> true,
+                (task, section, sx, sy, sz, existing) -> metaRef.get(),
+                diag);
+        Fake26RenderSection secNoUber = new Fake26RenderSection(new Fake26Dispatcher(), 0L);
+        metaRef.set(null);
+        Fake26RebuildTask tFirst = new Fake26RebuildTask(secNoUber);
+        check(!delNoUber.vetoSectionCompile(tFirst), "vsc26 no-uber first declined");
+        tFirst.isCompleted.set(true);
+        metaRef.set(VesselSectionCompileDelegate.SectionMetadata.of(Collections.emptyList(), null));
+        check(!delNoUber.vetoSectionCompile(new Fake26RebuildTask(secNoUber)),
+                "vsc26 no-uber declines follow-up when staged uploads cannot be inspected");
+    }
+
+    private static void testSectionCompileDelegate121DeclinesWhilePriorWorkerCanWriteGlobals() {
+        ClassLoader cl = VesselChunkRenderDriverTest.class.getClassLoader();
+        HostDiagRing diag = new HostDiagRing();
+        SymbolTable sym21 = buildFake21SymbolTable(true);
+        AtomicReference<VesselSectionCompileDelegate.SectionMetadata> metaRef =
+                new AtomicReference<VesselSectionCompileDelegate.SectionMetadata>(null);
+        VesselSectionCompileDelegate del = VesselSectionCompileDelegate.bind(
+                sym21,
+                cl,
+                null,
+                (sx, sy, sz) -> true,
+                (task, section, sx, sy, sz, existing) -> metaRef.get(),
+                diag);
+        check(del.isBound(), "vsc21 flight bound");
+
+        Fake21RenderSection sec = new Fake21RenderSection(0, 1, 0);
+        Fake21Compiled initial = new Fake21Compiled();
+        sec.c.set(initial);
+        sec.dirty = false;
+        sec.globalBe = new ArrayList<Object>(Collections.singletonList("old-beacon"));
+
+        // 1. Rebuild A is declined and picked up by a worker thread paused right before updateGlobalBlockEntities.
+        final Fake21RebuildTask taskA = new Fake21RebuildTask(sec, new Object());
+        check(!del.vetoSectionCompile(taskA), "vsc21 flight A declined");
+        final CountDownLatch workerStarted = new CountDownLatch(1);
+        final CountDownLatch allowWorkerWrite = new CountDownLatch(1);
+        final AtomicReference<Throwable> workerErr = new AtomicReference<Throwable>();
+        Thread workerA = new Thread(() -> {
+            try {
+                workerStarted.countDown();
+                allowWorkerWrite.await(5L, TimeUnit.SECONDS);
+                // Vanilla 1.21.1 calls updateGlobalBlockEntities before checking isCancelled.
+                sec.ug(Collections.singletonList("old-beacon"));
+            } catch (Throwable t) {
+                workerErr.set(t);
+            }
+        });
+        workerA.start();
+        try {
+            check(workerStarted.await(5L, TimeUnit.SECONDS), "vsc21 flight worker A started");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(e);
+        }
+
+        // B cancels A and tries to publish an empty global list after the beacon was removed.
+        taskA.b.set(true);
+        metaRef.set(VesselSectionCompileDelegate.SectionMetadata.of(
+                Collections.emptyList(), null, Collections.emptyList()));
+        Fake21RebuildTask taskB = new Fake21RebuildTask(sec, new Object());
+        check(!del.vetoSectionCompile(taskB),
+                "vsc21 flight B declined while cancelled worker A can still write stale globals");
+        check(sec.c.get() == initial, "vsc21 flight compiled ref untouched on decline");
+        checkEq(Collections.singletonList("old-beacon"), sec.globalBe,
+                "vsc21 flight globals untouched on decline");
+        checkEq(0L, del.errorPassThroughCount(), "vsc21 flight decline is not an error");
+
+        // Release worker A and mark it finished; B is cancelled while still sitting in toBatchHighPriority.
+        allowWorkerWrite.countDown();
+        try {
+            workerA.join(5000L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(e);
+        }
+        check(workerErr.get() == null, "vsc21 flight worker A exited cleanly");
+        del.notifyTaskCompleted(taskA);
+        sec.d.qh.add(taskB);
+        taskB.b.set(true);
+
+        // 2. Once A finished and B was cancelled in queue, C is accepted and clears the global set.
+        Fake21RebuildTask taskC = new Fake21RebuildTask(sec, new Object());
+        check(del.vetoSectionCompile(taskC), "vsc21 flight C accepted after A exits and B cancelled in queue");
+        check(sec.globalBe != null && sec.globalBe.isEmpty(), "vsc21 flight C cleared global block entities");
+    }
+
+    private static void testSectionCompileDelegate26DefersMeshCloseUntilAllRemovalsSucceed() {
+        ClassLoader cl = VesselChunkRenderDriverTest.class.getClassLoader();
+        HostDiagRing diag = new HostDiagRing();
+        SymbolTable sym26 = buildFake26SymbolTable(true, true, true, true);
+        VesselSectionCompileDelegate del = VesselSectionCompileDelegate.bind(
+                sym26,
+                cl,
+                null,
+                (sx, sy, sz) -> true,
+                (task, section, sx, sy, sz, existing) ->
+                        VesselSectionCompileDelegate.SectionMetadata.of(Collections.emptyList(), null),
+                diag);
+
+        Fake26Dispatcher disp = new Fake26Dispatcher();
+        List<String> eventLog = new ArrayList<String>();
+        Fake26UberBuffer vbSolid = new Fake26UberBuffer(disp);
+        vbSolid.eventLog = eventLog;
+        vbSolid.logTag = "vb";
+        Fake26UberBuffer ibTrans = new Fake26UberBuffer(disp);
+        ibTrans.eventLog = eventLog;
+        ibTrans.logTag = "ib";
+        disp.chunkUberBuffers.put("solid", new Fake26UberBuffers(vbSolid, null));
+        disp.chunkUberBuffers.put("translucent", new Fake26UberBuffers(new Fake26UberBuffer(disp), ibTrans));
+
+        Fake26RenderSection sec = new Fake26RenderSection(disp, 0L);
+        Fake26Results res = new Fake26Results();
+        res.renderedLayers.add("solid");
+        res.renderedLayers.add("translucent");
+        Fake26CompiledSectionMesh meshM = new Fake26CompiledSectionMesh(new Fake26Pov(), res);
+        meshM.eventLog = eventLog;
+        meshM.logTag = "mesh";
+        meshM.lockSource = disp;
+        sec.sectionMesh.set(meshM);
+
+        // Transparency resort has staged an index buffer for meshM, and ibTrans.removeAllocation fails.
+        final Fake26RenderSection captured = sec;
+        ibTrans.stagedAllocations.put(meshM, new Fake26StagedEntry(
+                (Consumer<Object>) m -> {
+                    if (captured != null) {
+                        ((Fake26CompiledSectionMesh) m).setIndexBufferUploaded("translucent");
+                    }
+                }));
+        ibTrans.throwOnRemove = true;
+
+        Fake26RebuildTask t1 = new Fake26RebuildTask(sec);
+        check(del.vetoSectionCompile(t1), "vsc26 close-deferral accepts replacement swap");
+        check(!meshM.closed, "vsc26 close-deferral keeps meshM open while index removal failed");
+        checkEq(0, meshM.closeCalls, "vsc26 close-deferral does not call close() before removal succeeds");
+        checkEq(1, del.pendingReleaseCount(), "vsc26 close-deferral retains 1 pending release");
+
+        // Staged resort callback runs before retry: must NOT throw on cleared indexBufferUploaded map.
+        meshM.setIndexBufferUploaded("translucent");
+        check(meshM.indexBufferUploaded.get("translucent").get(),
+                "vsc26 close-deferral resort callback updated upload flag without throwing");
+
+        // Retry while ibTrans still fails keeps meshM open.
+        checkEq(1, del.drainPendingReleases(), "vsc26 close-deferral stays pending while ibTrans fails");
+        checkEq(0, meshM.closeCalls, "vsc26 close-deferral still defers close() on failing retry");
+
+        // Clearing ibTrans fault removes allocation strictly before calling close().
+        ibTrans.throwOnRemove = false;
+        checkEq(0, del.drainPendingReleases(), "vsc26 close-deferral drains cleanly once ibTrans recovers");
+        check(meshM.closed && meshM.closeCalls == 1, "vsc26 close-deferral closed meshM once after removal");
+        checkEq(Arrays.asList("vb:remove", "ib:remove", "mesh:close"), eventLog,
+                "vsc26 close-deferral ran all removals strictly before close()");
+
+        // Rescan path: null chunkUberBuffers keeps mesh open until rescan succeeds.
+        Fake26CompiledSectionMesh meshM2 = new Fake26CompiledSectionMesh(new Fake26Pov(), res);
+        sec.sectionMesh.set(meshM2);
+        Map<String, Fake26UberBuffers> savedMap = disp.chunkUberBuffers;
+        disp.chunkUberBuffers = null;
+        // Ensure prior staged check also uses null-safe behavior: use a fresh delegate without uber map?
+        // Actually null chunkUberBuffers is treated as possibly staged on commitSectionMesh; simulate a
+        // mid-scan failure by returning a map that fails only during release (second read).
+        final int[] valuesCalls = new int[1];
+        disp.chunkUberBuffers = new LinkedHashMap<String, Fake26UberBuffers>(savedMap) {
+            private static final long serialVersionUID = 1L;
+            @Override
+            public java.util.Collection<Fake26UberBuffers> values() {
+                valuesCalls[0]++;
+                if (valuesCalls[0] == 2) {
+                    throw new IllegalStateException("boom-scan-values");
+                }
+                return super.values();
+            }
+        };
+        check(del.vetoSectionCompile(new Fake26RebuildTask(sec)), "vsc26 rescan swap accepted");
+        check(!meshM2.closed && meshM2.closeCalls == 0,
+                "vsc26 rescan keeps meshM2 open when buffer scan throws");
+        checkEq(1, del.pendingReleaseCount(), "vsc26 rescan queued pending entry");
+        checkEq(0, del.drainPendingReleases(), "vsc26 rescan drains once map scan succeeds");
+        check(meshM2.closed && meshM2.closeCalls == 1, "vsc26 rescan closed meshM2 once after rescan");
+        disp.chunkUberBuffers = savedMap;
+    }
+
+    private static void testSectionCompileDelegate121DeclinesExplicitGlobalsWithoutUpdater() {
+        ClassLoader cl = VesselChunkRenderDriverTest.class.getClassLoader();
+        HostDiagRing diag = new HostDiagRing();
+        SymbolTable symNoGlobal = buildFake21SymbolTable(true, true, true, false);
+        AtomicReference<VesselSectionCompileDelegate.SectionMetadata> metaRef =
+                new AtomicReference<VesselSectionCompileDelegate.SectionMetadata>(
+                        VesselSectionCompileDelegate.SectionMetadata.of(
+                                Collections.singletonList("chest"), null, Collections.emptyList()));
+        VesselSectionCompileDelegate del = VesselSectionCompileDelegate.bind(
+                symNoGlobal,
+                cl,
+                null,
+                (sx, sy, sz) -> true,
+                (task, section, sx, sy, sz, existing) -> metaRef.get(),
+                diag);
+        check(del.isBound(), "vsc21 partial without updateGlobalBlockEntities still binds");
+
+        Fake21RenderSection sec = new Fake21RenderSection(0, 0, 0);
+        Fake21Compiled initial = new Fake21Compiled();
+        sec.c.set(initial);
+        sec.ic.set(2);
+        sec.globalBe = new ArrayList<Object>(Collections.singletonList("existing-beacon"));
+
+        // Explicit empty global list (clear request) must decline before CAS when updater is absent.
+        Fake21RebuildTask tClear = new Fake21RebuildTask(sec, new Object());
+        check(!del.vetoSectionCompile(tClear),
+                "vsc21 explicit empty global list declines when updateGlobalBlockEntities is unmapped");
+        check(sec.c.get() == initial, "vsc21 explicit empty globals left compiled ref untouched");
+        checkEq(2, sec.ic.get(), "vsc21 explicit empty globals left cancel count untouched");
+        checkEq(0, sec.d.lr.recentlyCompiled.size(), "vsc21 explicit empty globals did not notify");
+        checkEq(0L, del.errorPassThroughCount(), "vsc21 explicit empty globals decline is not an error");
+        sec.d.ql.add(tClear);
+        tClear.b.set(true);
+
+        // Explicit non-empty global list must also decline when updater is absent.
+        metaRef.set(VesselSectionCompileDelegate.SectionMetadata.of(
+                Collections.singletonList("chest"), null, Collections.singletonList("new-beacon")));
+        Fake21RebuildTask tAdd = new Fake21RebuildTask(sec, new Object());
+        check(!del.vetoSectionCompile(tAdd),
+                "vsc21 explicit non-empty global list declines when updateGlobalBlockEntities is unmapped");
+        check(sec.c.get() == initial, "vsc21 explicit non-empty globals left compiled ref untouched");
+        sec.d.ql.add(tAdd);
+        tAdd.b.set(true);
+
+        // Null globalBlockEntities (preserve existing) still succeeds without updater.
+        metaRef.set(VesselSectionCompileDelegate.SectionMetadata.of(
+                Collections.singletonList("chest"), null, null));
+        Fake21RebuildTask tNull = new Fake21RebuildTask(sec, new Object());
+        check(del.vetoSectionCompile(tNull),
+                "vsc21 null global list accepted when updateGlobalBlockEntities is unmapped");
+        check(sec.c.get() != initial, "vsc21 null global list swapped compiled ref");
+        checkEq(Collections.singletonList("existing-beacon"), sec.globalBe,
+                "vsc21 null global list preserved existing global block entities");
+    }
     private static void testFastExitBypassWhenDisabledNullOrEmpty() {
         FakeTerrainGl gl = new FakeTerrainGl(true, true);
         float[] id = identity4x4();
