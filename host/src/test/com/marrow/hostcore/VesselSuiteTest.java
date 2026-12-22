@@ -117,6 +117,7 @@ public final class VesselSuiteTest {
             testDelayedUnloadFromPriorLifecycleDoesNotTouchNewLightEngine();
             testUnloadAfterMatchReleasePreservesReattachedBridgeQueue();
             testServerTickBridgeDirectFallbackAndIsolation();
+            testDirectConfigToggleClearsServerAccelCachesAndVetoes();
             testAllEngineSettersClearedWithoutClosingCallerBridges();
             testConstructorAndArgumentValidation();
         } finally {
@@ -7046,6 +7047,229 @@ public final class VesselSuiteTest {
         }
     }
 
+    private static void testDirectConfigToggleClearsServerAccelCachesAndVetoes() throws Exception {
+        resetGlobals();
+        final VesselSuite suite = newTestSuite(1, "direct-cfg-toggle");
+        ServerTickBridge boundBridge = null;
+        try {
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"), "enable server_accel");
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init suite for direct config toggle test");
+            check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_BALANCED),
+                "apply balanced profile");
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"), "re-enable server_accel");
+            final VesselServerAccel accel = suite.serverAccel();
+            check(accel != null, "suite.serverAccel() non-null when enabled");
+
+            boundBridge = bindSyntheticServerTickBridge(accel);
+            check(boundBridge.isAllBound(), "synthetic ServerTickBridge isAllBound");
+
+            final VesselServerAccelTest.FakeLevel lvl = new VesselServerAccelTest.FakeLevel();
+            final VesselServerAccelTest.FakeBlockPos pos = new VesselServerAccelTest.FakeBlockPos(3, 65, -2);
+            final VesselServerAccelTest.FakeBlockState st = new VesselServerAccelTest.FakeBlockState();
+            final PatchedFakeHopper hopper = new PatchedFakeHopper();
+            final VesselServerAccelTest.FakeRecipeType rType = new VesselServerAccelTest.FakeRecipeType();
+            final VesselServerAccelTest.FakeRecipeInput rInput = new VesselServerAccelTest.FakeRecipeInput();
+            final PatchedFakeRecipeManager mgr = new PatchedFakeRecipeManager();
+            final PatchedFakeGoalSelector goal = new PatchedFakeGoalSelector();
+            final long[] posKey = new long[] {101L, 202L};
+            final long posHash = RecipeLookupCache.hashIngredients(posKey, 0, posKey.length);
+
+            final AtomicBoolean recipeReaderEnabled = new AtomicBoolean(true);
+            final AtomicLong goalTick = new AtomicLong(104L);
+            final AtomicReference<Runnable> onHopperRead = new AtomicReference<Runnable>();
+            final AtomicReference<Runnable> onRecipeRead = new AtomicReference<Runnable>();
+            final AtomicReference<Runnable> onGoalRead = new AtomicReference<Runnable>();
+
+            suite.setServerTickBridge(boundBridge);
+            suite.setServerTickKeyReader(new ServerTickKeyReader() {
+                @Override
+                public boolean readHopperTick(Object l, Object p, Object b, Object h, HopperTickKey out) {
+                    out.dim = 0;
+                    out.x = 3;
+                    out.y = 65;
+                    out.z = -2;
+                    out.sourceRev = 11L;
+                    out.destRev = 22L;
+                    out.setEntityEpoch(42L);
+                    out.blockState = 7;
+                    out.redstoneLocked = false;
+                    out.currentTick = 12L;
+                    Runnable hook = onHopperRead.getAndSet(null);
+                    if (hook != null) {
+                        hook.run();
+                    }
+                    return true;
+                }
+
+                @Override
+                public boolean readRecipeKey(Object m, Object ty, Object in, Object l, RecipeLookupKey out) {
+                    if (!recipeReaderEnabled.get()) {
+                        return false;
+                    }
+                    out.recipeTypeId = 5;
+                    out.width = 2;
+                    out.height = 1;
+                    out.exactKey = posKey;
+                    out.exactKeyOffset = 0;
+                    out.exactKeyLen = posKey.length;
+                    Runnable hook = onRecipeRead.getAndSet(null);
+                    if (hook != null) {
+                        hook.run();
+                    }
+                    return true;
+                }
+
+                @Override
+                public boolean readGoalTick(Object selector, GoalTickKey out) {
+                    out.entityId = 7;
+                    out.goalOrSelectorId = 2;
+                    out.currentTick = goalTick.get();
+                    Runnable hook = onGoalRead.getAndSet(null);
+                    if (hook != null) {
+                        hook.run();
+                    }
+                    return true;
+                }
+            });
+
+            // Helper lambda style avoided via explicit seeding: warm hopper, recipe, and goal caches.
+            boundBridge.recordHopperPushItemsTick(0, 3, 65, -2, 11L, 22L, 42L, 7, false, true, 10L);
+            recipeReaderEnabled.set(false);
+            mgr.nextReturn = Optional.of("marrow:steel_ingot");
+            Optional<?> seeded = boundBridge.getRecipeFor(
+                mgr, rType, rInput, lvl, 5, 2, 1, posHash, posKey, posKey.length
+            );
+            recipeReaderEnabled.set(true);
+            check(seeded != null && "marrow:steel_ingot".equals(seeded.orElse(null)), "seeded recipe");
+            accel.goalCooldownTable().setCooldown(7, 2, 100L, 5L);
+
+            check(VesselRuntime.onGoalSelectorTick(goal), "goal cooldown active at tick 104 before toggle");
+            check(VesselRuntime.onHopperPushTick(lvl, pos, st, hopper), "hopper sleep active before toggle");
+            check(VesselRuntime.onGetRecipeFor(mgr, rType, rInput, lvl) instanceof Optional<?>,
+                "recipe hit active before toggle");
+            long genBeforeDirect = accel.recipeLookupCache().reloadGeneration();
+
+            // 1. Direct VesselConfigBridge false -> true with no intervening suite query must clear caches.
+            check(VesselConfigBridge.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "false"),
+                "direct bridge disable server_accel");
+            check(VesselConfigBridge.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"),
+                "direct bridge re-enable server_accel");
+            Map<String, Object> unsyncedJson = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            checkEq(Boolean.FALSE, asObject(unsyncedJson.get("server_accel")).get("enabled"),
+                "JSON reports server_accel.enabled=false until direct config disable gen is synced");
+            check(!VesselRuntime.onGoalSelectorTick(goal),
+                "stale goal cooldown cleared on direct false -> true config toggle");
+            check(!VesselRuntime.onHopperPushTick(lvl, pos, st, hopper),
+                "stale hopper sleep cleared on direct false -> true config toggle");
+            check(VesselRuntime.onGetRecipeFor(mgr, rType, rInput, lvl) == null,
+                "stale recipe entry cleared on direct false -> true config toggle");
+            check(accel.recipeLookupCache().reloadGeneration() > genBeforeDirect,
+                "recipe reloadGeneration advanced after syncing direct disable gen");
+            check(suite.serverAccel() == accel && accel.isEnabled(),
+                "suite serverAccel remains active after sync");
+
+            // 2. Direct profile=off -> safe + server_accel=true also clears caches.
+            accel.goalCooldownTable().setCooldown(7, 2, 100L, 5L);
+            check(VesselRuntime.onGoalSelectorTick(goal), "re-armed goal cooldown active");
+            check(VesselConfigBridge.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_OFF),
+                "direct bridge profile=off");
+            check(VesselConfigBridge.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_SAFE),
+                "direct bridge profile=safe");
+            check(VesselConfigBridge.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"),
+                "direct bridge server_accel=true after profile=off");
+            check(!VesselRuntime.onGoalSelectorTick(goal),
+                "direct profile=off -> safe + server_accel=true clears goal cooldown");
+
+            // 3. Mid-call direct false -> true race (without syncing yet) rejects stale veto / hit.
+            final AtomicReference<Throwable> workerErr = new AtomicReference<Throwable>();
+            final Runnable[] toggleModes = new Runnable[] {
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        final CountDownLatch done = new CountDownLatch(1);
+                        Thread t = new Thread(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    VesselConfigBridge.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "false");
+                                    VesselConfigBridge.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true");
+                                } catch (Throwable err) {
+                                    workerErr.compareAndSet(null, err);
+                                } finally {
+                                    done.countDown();
+                                }
+                            }
+                        }, "vessel-suite-direct-toggle");
+                        t.start();
+                        try {
+                            if (!done.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                                workerErr.compareAndSet(null, new AssertionError("direct toggle timed out"));
+                            }
+                            t.join(TIMEOUT_MS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            workerErr.compareAndSet(null, e);
+                        }
+                    }
+                }
+            };
+
+            // Goal mid-call toggle without intervening sync.
+            accel.goalCooldownTable().setCooldown(7, 2, 100L, 5L);
+            onGoalRead.set(toggleModes[0]);
+            check(!VesselRuntime.onGoalSelectorTick(goal),
+                "goal fallback fails open when direct false -> true runs mid-call");
+            check(workerErr.get() == null, "no worker error during goal mid-call toggle: " + workerErr.get());
+            check(!VesselRuntime.onGoalSelectorTick(goal),
+                "subsequent goal tick syncs and clears cooldown");
+
+            // Goal mid-call toggle followed by immediate sync and newly set cooldown still fails open for in-flight call.
+            accel.goalCooldownTable().setCooldown(7, 2, 100L, 5L);
+            onGoalRead.set(new Runnable() {
+                @Override
+                public void run() {
+                    toggleModes[0].run();
+                    VesselServerAccel synced = suite.serverAccel();
+                    if (synced != null) {
+                        synced.goalCooldownTable().setCooldown(7, 2, 100L, 5L);
+                    }
+                }
+            });
+            check(!VesselRuntime.onGoalSelectorTick(goal),
+                "in-flight goal fallback fails open even if another thread already synced new config gen");
+            check(workerErr.get() == null, "no worker error during synced goal mid-call toggle: " + workerErr.get());
+            check(VesselRuntime.onGoalSelectorTick(goal),
+                "fresh goal cooldown set after sync applies to subsequent call");
+
+            // Hopper mid-call toggle.
+            boundBridge.recordHopperPushItemsTick(0, 3, 65, -2, 11L, 22L, 42L, 7, false, true, 10L);
+            check(VesselRuntime.onHopperPushTick(lvl, pos, st, hopper), "hopper re-armed");
+            onHopperRead.set(toggleModes[0]);
+            check(!VesselRuntime.onHopperPushTick(lvl, pos, st, hopper),
+                "hopper fallback fails open when direct false -> true runs mid-call");
+            check(workerErr.get() == null, "no worker error during hopper mid-call toggle: " + workerErr.get());
+            check(!VesselRuntime.onHopperPushTick(lvl, pos, st, hopper),
+                "subsequent hopper tick syncs and clears sleep entry");
+
+            // Recipe mid-call toggle.
+            recipeReaderEnabled.set(false);
+            mgr.nextReturn = Optional.of("marrow:iron_gear");
+            boundBridge.getRecipeFor(mgr, rType, rInput, lvl, 5, 2, 1, posHash, posKey, posKey.length);
+            recipeReaderEnabled.set(true);
+            check(VesselRuntime.onGetRecipeFor(mgr, rType, rInput, lvl) instanceof Optional<?>, "recipe re-armed");
+            onRecipeRead.set(toggleModes[0]);
+            check(VesselRuntime.onGetRecipeFor(mgr, rType, rInput, lvl) == null,
+                "recipe fallback fails open when direct false -> true runs mid-call");
+            check(workerErr.get() == null, "no worker error during recipe mid-call toggle: " + workerErr.get());
+            check(VesselRuntime.onGetRecipeFor(mgr, rType, rInput, lvl) == null,
+                "subsequent recipe lookup syncs and sees cleared cache");
+        } finally {
+            if (boundBridge != null) {
+                boundBridge.close();
+            }
+            suite.resetForTest();
+        }
+    }
     private static void testAllEngineSettersClearedWithoutClosingCallerBridges() {
         resetGlobals();
         final VesselSuite suite = newTestSuite(1, "setter-parity");

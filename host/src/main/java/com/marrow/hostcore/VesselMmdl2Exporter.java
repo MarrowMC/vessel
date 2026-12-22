@@ -1520,7 +1520,9 @@ public final class VesselMmdl2Exporter {
 
         ReloadGuardSlot slot = acquireReloadGuardSlot(targetRegion);
         synchronized (slot) {
-            if (slot.hasExported && slot.lastOffset == targetOffset && reloadGen <= slot.lastReloadGen) {
+            Long offsetKey = Long.valueOf(targetOffset);
+            Long prevGen = slot.lastGenByOffset.get(offsetKey);
+            if (prevGen != null && reloadGen <= prevGen.longValue()) {
                 return 0;
             }
             ReflectiveModelExportSource source = ReflectiveModelExportSource.createIfReady(
@@ -1553,16 +1555,15 @@ public final class VesselMmdl2Exporter {
                 logExportWarn(diag, "MMDL2_EXPORT_WRITE_FAIL", "Failed writing MMD2 image to OffHeapRegion: " + e);
                 return 0;
             }
-            slot.hasExported = true;
-            slot.lastOffset = targetOffset;
-            slot.lastReloadGen = reloadGen;
+            slot.lastGenByOffset.put(offsetKey, Long.valueOf(reloadGen));
             return stateCount;
         }
     }
 
     /**
-     * Clears the recorded reload-generation guard for {@code targetRegion} so a subsequent call to
-     * {@link #exportIntoOffHeapIfReady} may re-export into the same region with any generation.
+     * Clears the recorded reload-generation history for {@code targetRegion} while keeping its
+     * per-region slot registered so concurrent exports stay serialized on the same monitor.
+     * Unreachable region slots are removed when polled from {@code EXPORT_GUARD_QUEUE}.
      */
     public static void clearReloadGuard(OffHeapRegion targetRegion) {
         if (targetRegion == null) {
@@ -1571,13 +1572,11 @@ public final class VesselMmdl2Exporter {
         ReloadGuardSlot slot;
         synchronized (EXPORT_GUARD_LOCK) {
             expungeStaleReloadGuardsLocked();
-            slot = EXPORT_GUARDS.remove(new WeakRegionKey(targetRegion, null));
+            slot = EXPORT_GUARDS.get(new WeakRegionKey(targetRegion, null));
         }
         if (slot != null) {
             synchronized (slot) {
-                slot.hasExported = false;
-                slot.lastOffset = 0L;
-                slot.lastReloadGen = 0L;
+                slot.lastGenByOffset.clear();
             }
         }
     }
@@ -3249,7 +3248,13 @@ public final class VesselMmdl2Exporter {
             }
             List<Object> states = new ArrayList<Object>(size);
             for (int i = 0; i < size; i++) {
-                states.add(binder.invokeSafe("IdMapper.byId", mById, reg, Integer.valueOf(i)));
+                Object state = binder.invokeChecked("IdMapper.byId", mById, reg, Integer.valueOf(i));
+                if (state == Binder.INVOKE_FAILED) {
+                    logExportWarn(diag, "MMDL2_EXPORT_FAIL",
+                        "Aborting MMD2 export: IdMapper.byId failed at id=" + i);
+                    return null;
+                }
+                states.add(state);
             }
             return states;
         }
@@ -3292,9 +3297,14 @@ public final class VesselMmdl2Exporter {
                     if (mById != null) {
                         resolved = true;
                         for (int i = 0; i < LEGACY_MAX_BLOCK_IDS; i++) {
-                            Object blk = binder.invokeSafe(
+                            Object blk = binder.invokeChecked(
                                 "RegistryNamespaced.getObjectById", mById, reg, Integer.valueOf(i)
                             );
+                            if (blk == Binder.INVOKE_FAILED) {
+                                logExportWarn(diag, "MMDL2_EXPORT_FAIL",
+                                    "Aborting 1.7.10 MMD2 export: RegistryNamespaced.getObjectById failed at id=" + i);
+                                return null;
+                            }
                             if (blk != null) {
                                 blocksById[i] = blk;
                                 maxId = i;
@@ -3310,9 +3320,14 @@ public final class VesselMmdl2Exporter {
                 if (mGetBlockById != null) {
                     resolved = true;
                     for (int i = 0; i < LEGACY_MAX_BLOCK_IDS; i++) {
-                        Object blk = binder.invokeSafe(
+                        Object blk = binder.invokeChecked(
                             "Block.getBlockById", mGetBlockById, Integer.valueOf(i)
                         );
+                        if (blk == Binder.INVOKE_FAILED) {
+                            logExportWarn(diag, "MMDL2_EXPORT_FAIL",
+                                "Aborting 1.7.10 MMD2 export: Block.getBlockById failed at id=" + i);
+                            return null;
+                        }
                         if (blk != null) {
                             blocksById[i] = blk;
                             maxId = i;
@@ -4857,22 +4872,29 @@ public final class VesselMmdl2Exporter {
                 }
             }
 
-            Object invokeSafe(String tag, MethodHandle mh, Object... args) {
+            static final Object INVOKE_FAILED = new Object();
+
+            Object invokeChecked(String tag, MethodHandle mh, Object... args) {
                 if (mh == null) {
-                    return null;
+                    return INVOKE_FAILED;
                 }
                 try {
                     return mh.invokeWithArguments(args);
                 } catch (Error e) {
                     if (e instanceof LinkageError) {
                         logInfo("MMDL2_LINK_ERR", tag + ": " + e);
-                        return null;
+                        return INVOKE_FAILED;
                     }
                     throw e;
                 } catch (Throwable t) {
                     logInfo("MMDL2_INVOKE_ERR", tag + ": " + t);
-                    return null;
+                    return INVOKE_FAILED;
                 }
+            }
+
+            Object invokeSafe(String tag, MethodHandle mh, Object... args) {
+                Object result = invokeChecked(tag, mh, args);
+                return result == INVOKE_FAILED ? null : result;
             }
 
             private static MethodHandle unreflectMethod(MethodHandles.Lookup l, Method m)
@@ -5345,9 +5367,7 @@ public final class VesselMmdl2Exporter {
     }
 
     private static final class ReloadGuardSlot {
-        boolean hasExported;
-        long lastOffset;
-        long lastReloadGen;
+        final Map<Long, Long> lastGenByOffset = new HashMap<Long, Long>(4);
     }
 
     private static final class WeakRegionKey extends WeakReference<OffHeapRegion> {

@@ -34,6 +34,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import java.util.zip.CRC32;
 
@@ -67,6 +71,9 @@ public final class VesselMmdl2ExporterTest {
         testReflectiveLegacy1710();
         testExportIntoOffHeapIfReady1211AndReloadGenDedup();
         testExportIntoOffHeapIfReady2612AndLegacy17();
+        testExportIntoOffHeapIfReadyPerOffsetReloadGuard();
+        testExportIntoOffHeapIfReadySerializedAcrossClearReloadGuard();
+        testExportIntoOffHeapIfReadyAbortsOnFailedRegistryRead();
         testStaticHygiene();
 
         System.out.println("[VesselMmdl2ExporterTest] passed=" + passed + " failed=" + failed);
@@ -2004,6 +2011,8 @@ public final class VesselMmdl2ExporterTest {
     /** Synthetic modern IdMapper backing BLOCK_STATE_REGISTRY. */
     public static final class SynIdMapper {
         private final List<Object> items;
+        volatile int failAtId = -1;
+        volatile Throwable failThrowable;
 
         public SynIdMapper(List<?> items) {
             this.items = new ArrayList<Object>(items);
@@ -2014,6 +2023,16 @@ public final class VesselMmdl2ExporterTest {
         }
 
         public Object synById(int id) {
+            Throwable err = failThrowable;
+            if (err != null && id == failAtId) {
+                if (err instanceof RuntimeException) {
+                    throw (RuntimeException) err;
+                }
+                if (err instanceof Error) {
+                    throw (Error) err;
+                }
+                throw new RuntimeException(err);
+            }
             return (id >= 0 && id < items.size()) ? items.get(id) : null;
         }
     }
@@ -2075,6 +2094,8 @@ public final class VesselMmdl2ExporterTest {
     public static final class SynBlockHolder17 {
         public static SynReg17 blockRegistry;
         public static SynBlock17[] byIdTable;
+        static volatile int failByIdAt = -1;
+        static volatile RuntimeException failByIdError;
 
         private final SynBlock17 delegate;
 
@@ -2103,6 +2124,10 @@ public final class VesselMmdl2ExporterTest {
         }
 
         public static SynBlockHolder17 synGetBlockById(int id) {
+            RuntimeException err = failByIdError;
+            if (err != null && id == failByIdAt) {
+                throw err;
+            }
             if (byIdTable == null || id < 0 || id >= byIdTable.length || byIdTable[id] == null) {
                 return null;
             }
@@ -2406,6 +2431,486 @@ public final class VesselMmdl2ExporterTest {
         }
     }
 
+    private static final class HookedOffHeapRegion implements OffHeapRegion {
+        private final OffHeapRegion delegate;
+        volatile Runnable beforePutBytes;
+        final AtomicInteger activeWrites = new AtomicInteger();
+        final AtomicInteger maxConcurrentWrites = new AtomicInteger();
+
+        HookedOffHeapRegion(OffHeapRegion delegate) {
+            this.delegate = delegate;
+        }
+
+        private void enterWrite() {
+            int cur = activeWrites.incrementAndGet();
+            for (;;) {
+                int prev = maxConcurrentWrites.get();
+                if (cur <= prev || maxConcurrentWrites.compareAndSet(prev, cur)) {
+                    break;
+                }
+            }
+        }
+
+        @Override public long address() { return delegate.address(); }
+        @Override public long byteSize() { return delegate.byteSize(); }
+        @Override public byte getByte(long offset) { return delegate.getByte(offset); }
+        @Override public short getShort(long offset) { return delegate.getShort(offset); }
+        @Override public int getInt(long offset) { return delegate.getInt(offset); }
+        @Override public long getLong(long offset) { return delegate.getLong(offset); }
+        @Override public float getFloat(long offset) { return delegate.getFloat(offset); }
+        @Override public double getDouble(long offset) { return delegate.getDouble(offset); }
+        @Override public void putByte(long offset, byte value) { delegate.putByte(offset, value); }
+        @Override public void putShort(long offset, short value) { delegate.putShort(offset, value); }
+        @Override public void putInt(long offset, int value) { delegate.putInt(offset, value); }
+        @Override public void putLong(long offset, long value) { delegate.putLong(offset, value); }
+        @Override public void putFloat(long offset, float value) { delegate.putFloat(offset, value); }
+        @Override public void putDouble(long offset, double value) { delegate.putDouble(offset, value); }
+        @Override public void getBytes(long offset, byte[] dst, int dstOff, int len) {
+            delegate.getBytes(offset, dst, dstOff, len);
+        }
+        @Override public void putBytes(long offset, byte[] src, int srcOff, int len) {
+            enterWrite();
+            try {
+                Runnable hook = beforePutBytes;
+                if (hook != null) {
+                    hook.run();
+                }
+                delegate.putBytes(offset, src, srcOff, len);
+            } finally {
+                activeWrites.decrementAndGet();
+            }
+        }
+        @Override public long loadLongAcquire(long offset) { return delegate.loadLongAcquire(offset); }
+        @Override public void storeLongRelease(long offset, long value) { delegate.storeLongRelease(offset, value); }
+        @Override public void fillZero(long offset, long len) { delegate.fillZero(offset, len); }
+    }
+
+    private static boolean waitForThreadState(Thread thread, Thread.State target, long timeoutMs) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        while (thread.getState() != target && thread.isAlive() && System.nanoTime() < deadline) {
+            Thread.yield();
+        }
+        return thread.getState() == target;
+    }
+
+    private static byte[] readImageBytes(OffHeapRegion region, long offset) {
+        Header h = VesselMmdl2Exporter.decodeHeader(region, offset);
+        byte[] out = new byte[(int) h.totalBytes()];
+        region.getBytes(offset, out, 0, out.length);
+        return out;
+    }
+
+    private static void testExportIntoOffHeapIfReadyPerOffsetReloadGuard() throws IOException {
+        ClassLoader cl = VesselMmdl2ExporterTest.class.getClassLoader();
+        NativeBackend backend = NativeBackend.create();
+        OffHeapRegion region = backend.allocAligned(64L * 1024L, HostAbi.ALIGNMENT);
+        region.fillZero(0L, 64L * 1024L);
+        long offA = 0L;
+        long offB = 16L * 1024L;
+
+        SynSprite staticSpr = new SynSprite(false);
+        SynState sCube = new SynState("stone", true, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+        SynSimpleModel mCube = new SynSimpleModel();
+        for (int f = 0; f < 6; f++) {
+            mCube.put(SynDir.synFromId(f), Collections.singletonList(
+                new SynQuad(packCubeFaceInts(f, 0f, 0f, 0.25f, 0.25f), -1, true, staticSpr)));
+        }
+        SynState sFlower = new SynState("poppy", false, SynOffsetType.XZ, SynFluid.EMPTY, SynRenderType.CUTOUT);
+        SynSimpleModel mFlower = new SynSimpleModel().put(null, Collections.singletonList(
+            new SynQuad(packCubeFaceInts(2, 0f, 0f, 0.5f, 0.5f), -1, false, staticSpr)));
+        SynShaper shaper = new SynShaper();
+        shaper.put(sCube, mCube);
+        shaper.put(sFlower, mFlower);
+        SynModelManager21 mm = new SynModelManager21(shaper);
+
+        SynIdMapper prevReg = SynBlockReg.BLOCK_STATE_REGISTRY;
+        try {
+            SymbolTable sym = buildModern1211ReadySym(true, true);
+            HostDiagRing diag = new HostDiagRing(64, 0L);
+
+            // Export gen 10 at offset A (3 states).
+            SynBlockReg.BLOCK_STATE_REGISTRY = new SynIdMapper(Arrays.<Object>asList(null, sCube, sFlower));
+            checkEq(3, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, sym, cl, mm, region, offA, 10L, true, null, diag),
+                "gen 10 at offset A exports 3 states");
+            byte[] bytesA10 = readImageBytes(region, offA);
+
+            // Export gen 10 at non-overlapping offset B (4 states).
+            SynBlockReg.BLOCK_STATE_REGISTRY = new SynIdMapper(Arrays.<Object>asList(null, sCube, sFlower, sCube));
+            checkEq(4, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, sym, cl, mm, region, offB, 10L, true, null, diag),
+                "gen 10 at offset B exports 4 states");
+            byte[] bytesB10 = readImageBytes(region, offB);
+
+            // Stale gen 9 and duplicate gen 10 at offset A must skip and preserve A and B.
+            int callsBeforeStale = mm.shaperCalls;
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, sym, cl, mm, region, offA, 9L, true, null, diag),
+                "stale gen 9 at offset A rejected after exporting offset B");
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, sym, cl, mm, region, offA, 10L, true, null, diag),
+                "duplicate gen 10 at offset A rejected after exporting offset B");
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, sym, cl, mm, region, offB, 9L, true, null, diag),
+                "stale gen 9 at offset B rejected");
+            checkEq(callsBeforeStale, mm.shaperCalls, "per-offset dedup skipped ModelManager");
+            check(Arrays.equals(bytesA10, readImageBytes(region, offA)),
+                "offset A image preserved verbatim across stale export");
+            check(Arrays.equals(bytesB10, readImageBytes(region, offB)),
+                "offset B image preserved verbatim");
+
+            // Advancing offset A to gen 11 updates A while leaving B guarded at gen 10.
+            checkEq(4, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, sym, cl, mm, region, offA, 11L, true, null, diag),
+                "gen 11 at offset A exports updated 4-state image");
+            checkEq(4L, VesselMmdl2Exporter.decodeHeader(region, offA).stateCount(), "offset A updated to 4 states");
+            check(Arrays.equals(bytesB10, readImageBytes(region, offB)), "offset B untouched by offset A gen 11");
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, sym, cl, mm, region, offB, 10L, true, null, diag),
+                "offset B still guarded at gen 10");
+
+            // clearReloadGuard clears both offsets so earlier generations succeed again.
+            VesselMmdl2Exporter.clearReloadGuard(region);
+            checkEq(4, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, sym, cl, mm, region, offA, 1L, true, null, diag),
+                "offset A accepts gen 1 after clearReloadGuard");
+            checkEq(4, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, sym, cl, mm, region, offB, 1L, true, null, diag),
+                "offset B accepts gen 1 after clearReloadGuard");
+        } finally {
+            SynBlockReg.BLOCK_STATE_REGISTRY = prevReg;
+            VesselMmdl2Exporter.clearReloadGuard(region);
+        }
+    }
+
+    private static void testExportIntoOffHeapIfReadySerializedAcrossClearReloadGuard() throws Exception {
+        final long timeoutMs = 5_000L;
+        final ClassLoader cl = VesselMmdl2ExporterTest.class.getClassLoader();
+        NativeBackend backend = NativeBackend.create();
+        final HookedOffHeapRegion region = new HookedOffHeapRegion(backend.allocAligned(64L * 1024L, HostAbi.ALIGNMENT));
+
+        SynSprite staticSpr = new SynSprite(false);
+        final SynState sCube = new SynState("stone", true, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+        SynSimpleModel mCube = new SynSimpleModel();
+        for (int f = 0; f < 6; f++) {
+            mCube.put(SynDir.synFromId(f), Collections.singletonList(
+                new SynQuad(packCubeFaceInts(f, 0f, 0f, 0.25f, 0.25f), -1, true, staticSpr)));
+        }
+        final SynState sFlower = new SynState("poppy", false, SynOffsetType.XZ, SynFluid.EMPTY, SynRenderType.CUTOUT);
+        SynSimpleModel mFlower = new SynSimpleModel().put(null, Collections.singletonList(
+            new SynQuad(packCubeFaceInts(2, 0f, 0f, 0.5f, 0.5f), -1, false, staticSpr)));
+        SynShaper shaper = new SynShaper();
+        shaper.put(sCube, mCube);
+        shaper.put(sFlower, mFlower);
+        final SynModelManager21 mm = new SynModelManager21(shaper);
+        final SymbolTable sym = buildModern1211ReadySym(true, true);
+
+        SynIdMapper prevReg = SynBlockReg.BLOCK_STATE_REGISTRY;
+        try {
+            SynBlockReg.BLOCK_STATE_REGISTRY = new SynIdMapper(Arrays.<Object>asList(null, sCube, sFlower));
+
+            final CountDownLatch gen1Paused = new CountDownLatch(1);
+            final CountDownLatch releaseGen1 = new CountDownLatch(1);
+            final AtomicReference<Thread> gen1ThreadRef = new AtomicReference<Thread>();
+            final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+            final AtomicInteger gen1Out = new AtomicInteger(-1);
+            final AtomicInteger gen2Out = new AtomicInteger(-1);
+
+            region.beforePutBytes = new Runnable() {
+                @Override
+                public void run() {
+                    if (Thread.currentThread() == gen1ThreadRef.get()) {
+                        gen1Paused.countDown();
+                        try {
+                            if (!releaseGen1.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+                                err.compareAndSet(null, new AssertionError("gen1 release timed out"));
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            err.compareAndSet(null, e);
+                        }
+                    }
+                }
+            };
+
+            Thread tGen1 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        gen1Out.set(VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                            HostAbi.MC_1_21_1, sym, cl, mm, region, 1L, null));
+                    } catch (Throwable t) {
+                        err.compareAndSet(null, t);
+                    }
+                }
+            }, "mmdl2-test-gen1");
+            gen1ThreadRef.set(tGen1);
+
+            final CountDownLatch clearEntered = new CountDownLatch(1);
+            Thread tClear = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        clearEntered.countDown();
+                        VesselMmdl2Exporter.clearReloadGuard(region);
+                    } catch (Throwable t) {
+                        err.compareAndSet(null, t);
+                    }
+                }
+            }, "mmdl2-test-clear");
+
+            final CountDownLatch gen2Entered = new CountDownLatch(1);
+            Thread tGen2 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        gen2Entered.countDown();
+                        gen2Out.set(VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                            HostAbi.MC_1_21_1, sym, cl, mm, region, 2L, null));
+                    } catch (Throwable t) {
+                        err.compareAndSet(null, t);
+                    }
+                }
+            }, "mmdl2-test-gen2");
+
+            tGen1.start();
+            check(gen1Paused.await(timeoutMs, TimeUnit.MILLISECONDS), "gen 1 paused before off-heap copy");
+
+            tClear.start();
+            check(clearEntered.await(timeoutMs, TimeUnit.MILLISECONDS), "clear thread started");
+            check(waitForThreadState(tClear, Thread.State.BLOCKED, timeoutMs),
+                "clearReloadGuard blocks on active slot monitor while gen 1 holds it");
+
+            // Swap registry to 4 states for gen 2 (gen 1 already encoded its 3-state image).
+            SynBlockReg.BLOCK_STATE_REGISTRY = new SynIdMapper(Arrays.<Object>asList(null, sCube, sFlower, sCube));
+            tGen2.start();
+            check(gen2Entered.await(timeoutMs, TimeUnit.MILLISECONDS), "gen 2 thread started");
+            check(waitForThreadState(tGen2, Thread.State.BLOCKED, timeoutMs),
+                "gen 2 blocks on the same slot monitor instead of creating a duplicate slot");
+            checkEq(-1, gen2Out.get(), "gen 2 has not written while gen 1 is paused");
+
+            releaseGen1.countDown();
+            tGen1.join(timeoutMs);
+            tClear.join(timeoutMs);
+            tGen2.join(timeoutMs);
+            region.beforePutBytes = null;
+
+            check(!tGen1.isAlive() && !tClear.isAlive() && !tGen2.isAlive(), "all worker threads exited cleanly");
+            check(err.get() == null, "no unexpected thread error: " + err.get());
+            checkEq(1, region.maxConcurrentWrites.get(), "writes never overlap across clearReloadGuard");
+            checkEq(3, gen1Out.get(), "gen 1 completed with 3 states");
+            checkEq(4, gen2Out.get(), "gen 2 completed with 4 states after gen 1");
+            Header hFinal = VesselMmdl2Exporter.decodeHeader(region, 0L);
+            VesselMmdl2Exporter.verify(region, 0L, hFinal.totalBytes());
+            checkEq(4L, hFinal.stateCount(), "gen 2 image retained (gen 1 did not overwrite gen 2)");
+
+            // Guard remains live and consistent: retry is either deduped (clear ran before gen 2)
+            // or re-exported (clear ran after gen 2), and a subsequent gen 2 is always deduped.
+            int retry = VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, sym, cl, mm, region, 2L, null);
+            check(retry == 0 || retry == 4, "gen 2 retry is either 0 or 4 depending on clear order, got " + retry);
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, sym, cl, mm, region, 2L, null),
+                "gen 2 deduped after retry");
+            checkEq(4L, VesselMmdl2Exporter.decodeHeader(region, 0L).stateCount(),
+                "final image remains gen 2 (4 states)");
+        } finally {
+            region.beforePutBytes = null;
+            SynBlockReg.BLOCK_STATE_REGISTRY = prevReg;
+            VesselMmdl2Exporter.clearReloadGuard(region);
+        }
+    }
+
+    private static boolean hasDiagCode(HostDiagRing diag, String code) {
+        for (HostDiagRing.Entry e : diag.snapshot()) {
+            if (code.equals(e.code())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void testExportIntoOffHeapIfReadyAbortsOnFailedRegistryRead() throws IOException {
+        ClassLoader cl = VesselMmdl2ExporterTest.class.getClassLoader();
+        NativeBackend backend = NativeBackend.create();
+        OffHeapRegion reg21 = backend.allocAligned(64L * 1024L, HostAbi.ALIGNMENT);
+        OffHeapRegion reg26 = backend.allocAligned(64L * 1024L, HostAbi.ALIGNMENT);
+        OffHeapRegion reg17 = backend.allocAligned(64L * 1024L, HostAbi.ALIGNMENT);
+
+        SynSprite staticSpr = new SynSprite(false);
+        SynState sCube = new SynState("stone", true, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+        SynSimpleModel mCube = new SynSimpleModel();
+        for (int f = 0; f < 6; f++) {
+            mCube.put(SynDir.synFromId(f), Collections.singletonList(
+                new SynQuad(packCubeFaceInts(f, 0f, 0f, 0.25f, 0.25f), -1, true, staticSpr)));
+        }
+        SynState sFlower = new SynState("poppy", false, SynOffsetType.XZ, SynFluid.EMPTY, SynRenderType.CUTOUT);
+        SynSimpleModel mFlower = new SynSimpleModel().put(null, Collections.singletonList(
+            new SynQuad(packCubeFaceInts(2, 0f, 0f, 0.5f, 0.5f), -1, false, staticSpr)));
+        SynShaper shaper = new SynShaper();
+        shaper.put(sCube, mCube);
+        shaper.put(sFlower, mFlower);
+        SynModelManager21 mm21 = new SynModelManager21(shaper);
+
+        SynIdMapper prevReg = SynBlockReg.BLOCK_STATE_REGISTRY;
+        SynReg17 prevReg17 = SynBlockHolder17.blockRegistry;
+        SynBlock17[] prevById17 = SynBlockHolder17.byIdTable;
+        int prevFail17At = SynBlockHolder17.failByIdAt;
+        RuntimeException prevFail17Err = SynBlockHolder17.failByIdError;
+        try {
+            // --- 1.21.1 ---
+            SymbolTable sym21 = buildModern1211ReadySym(true, true);
+            SynBlockReg.BLOCK_STATE_REGISTRY = new SynIdMapper(Arrays.<Object>asList(null, sCube, sFlower));
+            checkEq(3, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, sym21, cl, mm21, reg21, 1L, null),
+                "1.21.1 initial valid export (with legitimate null slot 0)");
+            byte[] prior21 = readImageBytes(reg21, 0L);
+
+            SynIdMapper failing21 = new SynIdMapper(Arrays.<Object>asList(null, sCube, sFlower));
+            failing21.failAtId = 2;
+            failing21.failThrowable = new IllegalStateException("registry mid-reload");
+            SynBlockReg.BLOCK_STATE_REGISTRY = failing21;
+            HostDiagRing diag21 = new HostDiagRing(64, 0L);
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, sym21, cl, mm21, reg21, 2L, diag21),
+                "1.21.1 IllegalStateException in IdMapper.byId aborts export");
+            check(hasDiagCode(diag21, "MMDL2_EXPORT_FAIL"), "1.21.1 failed read logged MMDL2_EXPORT_FAIL");
+            check(Arrays.equals(prior21, readImageBytes(reg21, 0L)),
+                "1.21.1 prior valid image preserved after IllegalStateException");
+
+            // LinkageError in byId also aborts without advancing reloadGen.
+            SynIdMapper linkFail21 = new SynIdMapper(Arrays.<Object>asList(null, sCube, sFlower));
+            linkFail21.failAtId = 1;
+            linkFail21.failThrowable = new IncompatibleClassChangeError("synthetic linkage error");
+            SynBlockReg.BLOCK_STATE_REGISTRY = linkFail21;
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, sym21, cl, mm21, reg21, 2L, null),
+                "1.21.1 LinkageError in IdMapper.byId aborts export");
+            check(Arrays.equals(prior21, readImageBytes(reg21, 0L)),
+                "1.21.1 prior valid image preserved after LinkageError");
+
+            // Restore registry and retry the same generation (2L).
+            SynBlockReg.BLOCK_STATE_REGISTRY = new SynIdMapper(Arrays.<Object>asList(null, sCube, sFlower, sCube));
+            checkEq(4, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_21_1, sym21, cl, mm21, reg21, 2L, null),
+                "1.21.1 retry at same reloadGen=2 succeeds after recovery");
+            Header h21 = VesselMmdl2Exporter.decodeHeader(reg21, 0L);
+            VesselMmdl2Exporter.verify(reg21, 0L, h21.totalBytes());
+            Mmdl2Image img21 = VesselMmdl2Exporter.decode(readImageBytes(reg21, 0L));
+            checkEq(4L, h21.stateCount(), "1.21.1 recovered image has 4 states");
+            checkEq(0, img21.state(0).variantCount(), "1.21.1 legitimate null slot 0 stays empty");
+            checkEq(VesselMmdl2Exporter.STATE_FLAG_OPAQUE_FULL, img21.state(1).flags(),
+                "1.21.1 recovered state 1 retains opaque geometry");
+
+            // --- 26.1.2 ---
+            MvmapGen g26 = newModern2612SymbolGen(true);
+            g26.cls("net/minecraft/client/resources/model/ModelManager", internal(SynModelManager26.class));
+            g26.m("net/minecraft/client/resources/model/ModelManager", "getBlockStateModelSet",
+                "()Lnet/minecraft/client/renderer/block/BlockStateModelSet;",
+                "getBlockStateModelSet", "()" + desc(SynModelSet26.class), false);
+            g26.cls("net/minecraft/world/level/block/Block", internal(SynBlockReg.class));
+            g26.f("net/minecraft/world/level/block/Block", "BLOCK_STATE_REGISTRY",
+                "BLOCK_STATE_REGISTRY", desc(SynIdMapper.class), true);
+            g26.cls("net/minecraft/core/IdMapper", internal(SynIdMapper.class));
+            g26.m("net/minecraft/core/IdMapper", "size", "()I", "synSize", "()I", false);
+            g26.m("net/minecraft/core/IdMapper", "byId", "(I)Ljava/lang/Object;",
+                "synById", "(I)Ljava/lang/Object;", false);
+            SymbolTable sym26 = g26.build();
+
+            SynModelSet26 set26 = new SynModelSet26();
+            SynState st26 = new SynState("oak_26", true, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+            SynMatInfo26 mat26 = new SynMatInfo26(null, SynLayer26.SOLID, -1, true, 0);
+            SynPart26 part26 = new SynPart26();
+            for (int f = 0; f < 6; f++) {
+                part26.put(SynDir.synFromId(f), Collections.singletonList(
+                    makeRecordCubeFace(f, 0f, 0f, 0.5f, 0.5f, mat26)));
+            }
+            set26.put(st26, new SynSingle26(part26));
+            SynModelManager26 mm26 = new SynModelManager26(set26);
+
+            SynBlockReg.BLOCK_STATE_REGISTRY = new SynIdMapper(Arrays.<Object>asList(null, st26));
+            checkEq(2, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_26_1_2, sym26, cl, mm26, reg26, 1L, null),
+                "26.1.2 initial valid export");
+            byte[] prior26 = readImageBytes(reg26, 0L);
+
+            SynIdMapper failing26 = new SynIdMapper(Arrays.<Object>asList(null, st26, st26));
+            failing26.failAtId = 1;
+            failing26.failThrowable = new IllegalStateException("26.1.2 byId failed");
+            SynBlockReg.BLOCK_STATE_REGISTRY = failing26;
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_26_1_2, sym26, cl, mm26, reg26, 2L, null),
+                "26.1.2 IllegalStateException in IdMapper.byId aborts export");
+            check(Arrays.equals(prior26, readImageBytes(reg26, 0L)),
+                "26.1.2 prior valid image preserved");
+
+            SynBlockReg.BLOCK_STATE_REGISTRY = new SynIdMapper(Arrays.<Object>asList(null, st26, st26));
+            checkEq(3, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_26_1_2, sym26, cl, mm26, reg26, 2L, null),
+                "26.1.2 retry at same reloadGen=2 succeeds after recovery");
+            Header h26 = VesselMmdl2Exporter.decodeHeader(reg26, 0L);
+            VesselMmdl2Exporter.verify(reg26, 0L, h26.totalBytes());
+            checkEq(3L, h26.stateCount(), "26.1.2 recovered image has 3 states");
+
+            // --- 1.7.10 Block.getBlockById failure ---
+            SynIcon17[] woolIcons = new SynIcon17[6];
+            for (int s = 0; s < 6; s++) {
+                woolIcons[s] = new SynIconImpl17(0f, 0.25f, 0f, 0.25f);
+            }
+            SynBlock17 air17 = new SynBlock17(false, false, 0, -1, null);
+            SynBlock17 wool17 = new SynBlock17(true, true, 0, 0, new SynIcon17[][] {woolIcons});
+            SynBlockHolder17.blockRegistry = null;
+            SynBlockHolder17.byIdTable = new SynBlock17[] {air17, wool17};
+            SynBlockHolder17.failByIdAt = -1;
+            SynBlockHolder17.failByIdError = null;
+
+            MvmapGen g17 = new MvmapGen(SymbolTable.MC_1_7_10);
+            g17.cls("net/minecraft/block/Block", internal(SynBlockHolder17.class));
+            g17.cls("net/minecraft/util/IIcon", internal(SynIcon17.class));
+            g17.m("net/minecraft/block/Block", "getIcon", "(II)Lnet/minecraft/util/IIcon;",
+                "synIcon", "(II)" + desc(SynIcon17.class), false);
+            g17.m("net/minecraft/block/Block", "isOpaqueCube", "()Z", "synOpaque", "()Z", false);
+            g17.m("net/minecraft/block/Block", "renderAsNormalBlock", "()Z", "synNormal", "()Z", false);
+            g17.m("net/minecraft/block/Block", "getRenderBlockPass", "()I", "synPass", "()I", false);
+            g17.m("net/minecraft/block/Block", "getRenderType", "()I", "synType", "()I", false);
+            g17.m("net/minecraft/block/Block", "getBlockById", "(I)Lnet/minecraft/block/Block;",
+                "synGetBlockById", "(I)" + desc(SynBlockHolder17.class), true);
+            g17.m("net/minecraft/util/IIcon", "getMinU", "()F", "synU0", "()F", false);
+            g17.m("net/minecraft/util/IIcon", "getMaxU", "()F", "synU1", "()F", false);
+            g17.m("net/minecraft/util/IIcon", "getMinV", "()F", "synV0", "()F", false);
+            g17.m("net/minecraft/util/IIcon", "getMaxV", "()F", "synV1", "()F", false);
+            SymbolTable sym17 = g17.build();
+
+            checkEq(32, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_7_10, sym17, cl, null, reg17, 1L, null),
+                "1.7.10 initial valid export");
+            byte[] prior17 = readImageBytes(reg17, 0L);
+
+            SynBlockHolder17.failByIdAt = 1;
+            SynBlockHolder17.failByIdError = new IllegalStateException("1.7.10 getBlockById failed");
+            checkEq(0, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_7_10, sym17, cl, null, reg17, 2L, null),
+                "1.7.10 IllegalStateException in Block.getBlockById aborts export");
+            check(Arrays.equals(prior17, readImageBytes(reg17, 0L)),
+                "1.7.10 prior valid image preserved");
+
+            SynBlockHolder17.failByIdAt = -1;
+            SynBlockHolder17.failByIdError = null;
+            SynBlockHolder17.byIdTable = new SynBlock17[] {air17, wool17, wool17};
+            checkEq(48, VesselMmdl2Exporter.exportIntoOffHeapIfReady(
+                HostAbi.MC_1_7_10, sym17, cl, null, reg17, 2L, null),
+                "1.7.10 retry at same reloadGen=2 succeeds after recovery");
+        } finally {
+            SynBlockReg.BLOCK_STATE_REGISTRY = prevReg;
+            SynBlockHolder17.blockRegistry = prevReg17;
+            SynBlockHolder17.byIdTable = prevById17;
+            SynBlockHolder17.failByIdAt = prevFail17At;
+            SynBlockHolder17.failByIdError = prevFail17Err;
+            VesselMmdl2Exporter.clearReloadGuard(reg21);
+            VesselMmdl2Exporter.clearReloadGuard(reg26);
+            VesselMmdl2Exporter.clearReloadGuard(reg17);
+        }
+    }
     private static void testStaticHygiene() throws IOException {
         Path p = Paths.get("host/src/main/java/com/marrow/hostcore/VesselMmdl2Exporter.java");
         if (!Files.isRegularFile(p)) {

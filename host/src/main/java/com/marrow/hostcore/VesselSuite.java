@@ -199,10 +199,16 @@ public final class VesselSuite implements AutoCloseable {
     private static final class ServerAccelSlot {
         final VesselServerAccel accel;
         volatile long syncedDisableGen;
+        volatile long syncedConfigDisableGen;
 
-        ServerAccelSlot(VesselServerAccel accel, long initialDisableGen) {
+        ServerAccelSlot(
+            VesselServerAccel accel,
+            long initialDisableGen,
+            long initialConfigDisableGen
+        ) {
             this.accel = accel;
             this.syncedDisableGen = initialDisableGen;
+            this.syncedConfigDisableGen = initialConfigDisableGen;
         }
     }
 
@@ -1107,13 +1113,19 @@ public final class VesselSuite implements AutoCloseable {
         return bridge.isEnabled();
     }
 
-    private boolean isSuiteServerAccelConsistent(ServerAccelSlot slot, long expectedDisableGen) {
+    private boolean isSuiteServerAccelConsistent(
+        ServerAccelSlot slot,
+        long expectedDisableGen,
+        long expectedConfigDisableGen
+    ) {
         return state == STATE_RUNNING
             && this.serverAccelSlot == slot
             && VesselConfigBridge.isServerAccelEnabled()
             && inFlightServerAccelDisables.get() == 0
             && serverAccelDisableGen.get() == expectedDisableGen
-            && slot.syncedDisableGen == expectedDisableGen;
+            && slot.syncedDisableGen == expectedDisableGen
+            && VesselConfigBridge.serverAccelDisableGeneration() == expectedConfigDisableGen
+            && slot.syncedConfigDisableGen == expectedConfigDisableGen;
     }
 
     private boolean evaluateHopperPushTickViaBridge(
@@ -1140,7 +1152,11 @@ public final class VesselSuite implements AutoCloseable {
             return false;
         }
         long disableGen = suiteSlot != null ? serverAccelDisableGen.get() : 0L;
-        if (suiteSlot != null && !isSuiteServerAccelConsistent(suiteSlot, disableGen)) {
+        long configDisableGen = suiteSlot != null
+            ? VesselConfigBridge.serverAccelDisableGeneration()
+            : 0L;
+        if (suiteSlot != null
+            && !isSuiteServerAccelConsistent(suiteSlot, disableGen, configDisableGen)) {
             return false;
         }
         GateScratch scratch = GATE_SCRATCH.get();
@@ -1168,7 +1184,8 @@ public final class VesselSuite implements AutoCloseable {
             if (!skip) {
                 return false;
             }
-            return suiteSlot == null || isSuiteServerAccelConsistent(suiteSlot, disableGen);
+            return suiteSlot == null
+                || isSuiteServerAccelConsistent(suiteSlot, disableGen, configDisableGen);
         } catch (Throwable t) {
             recordFailure("onHopperPushTick", "ServerTickBridge", t);
             return false;
@@ -1199,7 +1216,11 @@ public final class VesselSuite implements AutoCloseable {
             return null;
         }
         long disableGen = suiteSlot != null ? serverAccelDisableGen.get() : 0L;
-        if (suiteSlot != null && !isSuiteServerAccelConsistent(suiteSlot, disableGen)) {
+        long configDisableGen = suiteSlot != null
+            ? VesselConfigBridge.serverAccelDisableGeneration()
+            : 0L;
+        if (suiteSlot != null
+            && !isSuiteServerAccelConsistent(suiteSlot, disableGen, configDisableGen)) {
             return null;
         }
         RecipeLookupCache cache = bridge.accel().recipeLookupCache();
@@ -1236,7 +1257,8 @@ public final class VesselSuite implements AutoCloseable {
             if (cached == null || cache.reloadGeneration() != genBefore) {
                 return null;
             }
-            if (suiteSlot != null && !isSuiteServerAccelConsistent(suiteSlot, disableGen)) {
+            if (suiteSlot != null
+                && !isSuiteServerAccelConsistent(suiteSlot, disableGen, configDisableGen)) {
                 return null;
             }
             return cached == RecipeLookupCache.NO_MATCH
@@ -1267,7 +1289,11 @@ public final class VesselSuite implements AutoCloseable {
             return false;
         }
         long disableGen = suiteSlot != null ? serverAccelDisableGen.get() : 0L;
-        if (suiteSlot != null && !isSuiteServerAccelConsistent(suiteSlot, disableGen)) {
+        long configDisableGen = suiteSlot != null
+            ? VesselConfigBridge.serverAccelDisableGeneration()
+            : 0L;
+        if (suiteSlot != null
+            && !isSuiteServerAccelConsistent(suiteSlot, disableGen, configDisableGen)) {
             return false;
         }
         GateScratch scratch = GATE_SCRATCH.get();
@@ -1284,7 +1310,8 @@ public final class VesselSuite implements AutoCloseable {
             if (bridge.shouldRunGoalTick(key.entityId, key.goalOrSelectorId, key.currentTick)) {
                 return false;
             }
-            return suiteSlot == null || isSuiteServerAccelConsistent(suiteSlot, disableGen);
+            return suiteSlot == null
+                || isSuiteServerAccelConsistent(suiteSlot, disableGen, configDisableGen);
         } catch (Throwable t) {
             recordFailure("onGoalSelectorTick", "ServerTickBridge", t);
             return false;
@@ -1597,6 +1624,10 @@ public final class VesselSuite implements AutoCloseable {
                 boolean needSrvAccel = false;
                 synchronized (lock) {
                     // Re-sync config and quadInterner if updated concurrently while starting.
+                    // Snapshot disable generations before settings so a concurrent direct disable
+                    // can never be skipped on first reuse.
+                    long suiteDisableGen = serverAccelDisableGen.get();
+                    long configDisableGen = VesselConfigBridge.serverAccelDisableGeneration();
                     VesselConfigBridge.SettingsSnapshot latestCfg = VesselConfigBridge.settingsSnapshot();
                     bench = latestCfg.benchmarkMode();
                     mdi = latestCfg.mdiTerrain();
@@ -1631,7 +1662,7 @@ public final class VesselSuite implements AutoCloseable {
                         this.retiredLightSectionsTouched = 0L;
                         this.retiredLightSkippedUniformSections = 0L;
                         this.serverAccelSlot = srvAccel != null
-                            ? new ServerAccelSlot(srvAccel, serverAccelDisableGen.get())
+                            ? new ServerAccelSlot(srvAccel, suiteDisableGen, configDisableGen)
                             : null;
                         srvAccel = null;
                         this.renderGateAdapter = gateAdapter;
@@ -1709,6 +1740,8 @@ public final class VesselSuite implements AutoCloseable {
                 while (true) {
                     boolean needSrvAccel = false;
                     synchronized (lock) {
+                        long suiteDisableGen = serverAccelDisableGen.get();
+                        long configDisableGen = VesselConfigBridge.serverAccelDisableGeneration();
                         VesselConfigBridge.SettingsSnapshot latestCfg = VesselConfigBridge.settingsSnapshot();
                         boolean latestSrv = latestCfg.serverAccel();
                         ServerAccelSlot existingSlot = this.serverAccelSlot;
@@ -1718,7 +1751,7 @@ public final class VesselSuite implements AutoCloseable {
                             if (pendingSrvAccel != null) {
                                 if (latestSrv && existingSlot == null) {
                                     this.serverAccelSlot = new ServerAccelSlot(
-                                        pendingSrvAccel, serverAccelDisableGen.get()
+                                        pendingSrvAccel, suiteDisableGen, configDisableGen
                                     );
                                 } else {
                                     retiredSrvAccel = pendingSrvAccel;
@@ -1728,7 +1761,8 @@ public final class VesselSuite implements AutoCloseable {
                                 retiredSrvAccel = existingSlot.accel;
                                 this.serverAccelSlot = null;
                             } else if (latestSrv && existingSlot != null) {
-                                existingSlot.syncedDisableGen = serverAccelDisableGen.get();
+                                existingSlot.syncedDisableGen = suiteDisableGen;
+                                existingSlot.syncedConfigDisableGen = configDisableGen;
                             }
                             pacer.setBenchmarkMode(latestCfg.benchmarkMode());
                             if (this.quadInterner != pendingInterner) {
@@ -2333,6 +2367,7 @@ public final class VesselSuite implements AutoCloseable {
             return null;
         }
         if (slot.syncedDisableGen != serverAccelDisableGen.get()
+            || slot.syncedConfigDisableGen != VesselConfigBridge.serverAccelDisableGeneration()
             || inFlightServerAccelDisables.get() > 0) {
             if (Thread.holdsLock(lock) || Thread.holdsLock(terrainDriverLock)) {
                 return null;
@@ -2933,6 +2968,8 @@ public final class VesselSuite implements AutoCloseable {
         while (true) {
             boolean needCreate = false;
             synchronized (lock) {
+                long suiteDisableGen = serverAccelDisableGen.get();
+                long configDisableGen = VesselConfigBridge.serverAccelDisableGeneration();
                 VesselConfigBridge.SettingsSnapshot snap = VesselConfigBridge.settingsSnapshot();
                 bench = snap.benchmarkMode();
                 mdi = snap.mdiTerrain();
@@ -2945,7 +2982,7 @@ public final class VesselSuite implements AutoCloseable {
                     if (srv && this.serverAccelSlot == null) {
                         if (createdAccel != null) {
                             ServerAccelSlot createdSlot = new ServerAccelSlot(
-                                createdAccel, serverAccelDisableGen.get()
+                                createdAccel, suiteDisableGen, configDisableGen
                             );
                             this.serverAccelSlot = createdSlot;
                             slotToSync = createdSlot;
@@ -4160,6 +4197,7 @@ public final class VesselSuite implements AutoCloseable {
             && srvAccel.isEnabled()
             && VesselConfigBridge.isServerAccelEnabled()
             && srvAccelSlot.syncedDisableGen == serverAccelDisableGen.get()
+            && srvAccelSlot.syncedConfigDisableGen == VesselConfigBridge.serverAccelDisableGeneration()
             && inFlightServerAccelDisables.get() == 0;
         boolean srvAccelShutdown = srvAccel != null && srvAccel.isShutdown();
         String startupJson = timer != null ? timer.formatJson() : null;
@@ -4491,20 +4529,27 @@ public final class VesselSuite implements AutoCloseable {
         synchronized (serverAccelSyncLock) {
             while (this.serverAccelSlot == slot && !slot.accel.isShutdown()) {
                 long targetGen = serverAccelDisableGen.get();
+                long targetConfigGen = VesselConfigBridge.serverAccelDisableGeneration();
                 boolean pendingInFlight = inFlightServerAccelDisables.get() > 0;
                 boolean targetEnabled = VesselConfigBridge.isServerAccelEnabled();
-                if (!targetEnabled || targetGen != slot.syncedDisableGen || pendingInFlight) {
+                if (!targetEnabled
+                    || targetGen != slot.syncedDisableGen
+                    || targetConfigGen != slot.syncedConfigDisableGen
+                    || pendingInFlight) {
                     slot.accel.setEnabled(false);
                     slot.syncedDisableGen = targetGen;
+                    slot.syncedConfigDisableGen = targetConfigGen;
                 }
                 if (targetEnabled) {
                     slot.accel.setEnabled(true);
                     if (VesselConfigBridge.isServerAccelEnabled()
-                        && serverAccelDisableGen.get() == targetGen) {
+                        && serverAccelDisableGen.get() == targetGen
+                        && VesselConfigBridge.serverAccelDisableGeneration() == targetConfigGen) {
                         return;
                     }
                 } else if (!VesselConfigBridge.isServerAccelEnabled()
-                    && serverAccelDisableGen.get() == targetGen) {
+                    && serverAccelDisableGen.get() == targetGen
+                    && VesselConfigBridge.serverAccelDisableGeneration() == targetConfigGen) {
                     return;
                 }
             }
