@@ -10,10 +10,13 @@ import com.marrow.hostcore.VesselHudCacheBridge.HudStateKey;
 import com.marrow.hostcore.VesselHudCacheBridge.Outcome;
 import com.marrow.hostcore.VesselImmediateBatcher.BatchFlushSink;
 import com.marrow.hostcore.VesselImmediateBatcher.RenderKey;
+import com.marrow.hostcore.VesselLightEngine.DataLayerAdapter;
+import com.marrow.hostcore.VesselLightEngine.LevelLightEngineBridge;
 import com.marrow.hostcore.VesselLightEngine.LightStats;
 import com.marrow.hostcore.VesselLightEngine.SectionLightStore;
 import com.marrow.hostcore.VesselMmdl2Exporter.BiomeColorEntry;
 import com.marrow.hostcore.VesselServerAccel.ServerAccelStats;
+import com.marrow.hostcore.VesselServerAccel.ServerTickBridge;
 import com.marrow.hostcore.VesselMmdl2Exporter.ExportResult;
 import com.marrow.hostcore.VesselMmdl2Exporter.ModelExportSource;
 import com.marrow.hostcore.VesselMmdl2Exporter.StateSpec;
@@ -32,6 +35,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
@@ -45,6 +49,7 @@ import java.util.function.Consumer;
 import java.util.function.IntFunction;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
+import java.util.function.ToLongFunction;
 
 /**
  * Pure Java 8 verification suite for {@link VesselSuite}.
@@ -99,6 +104,10 @@ public final class VesselSuiteTest {
             testTerrainGlMismatchedExplicitUploadDetachedInSuite();
             testServerAccelOverlappingDisableEnableInvalidatesCache();
             testLightEnginePerDimensionIsolationAndUnloadRouting();
+            testHotLoopGateAdapterLifecycleAndRollback();
+            testHotLoopGateAdapterDelegationAndFailOpen();
+            testLightmapRenderStateGate();
+            testDelayedUnloadFromPriorLifecycleDoesNotTouchNewLightEngine();
             testConstructorAndArgumentValidation();
         } finally {
             MarrowBridge.errorSink = savedSink;
@@ -5040,6 +5049,784 @@ public final class VesselSuiteTest {
         } finally {
             suite.resetForTest();
         }
+    }
+    private static LevelLightEngineBridge bindSyntheticLightBridge() {
+        ClassLoader cl = VesselSuiteTest.class.getClassLoader();
+        String nLle = VesselLightSimTest.FakeLevelLightEngine.class.getName().replace('.', '/');
+        String nLst = VesselLightSimTest.FakeLayerListener.class.getName().replace('.', '/');
+        String nLl = VesselLightSimTest.FakeLightLayer.class.getName().replace('.', '/');
+        String nBp = VesselLightSimTest.FakeBlockPos.class.getName().replace('.', '/');
+        String nSp = VesselLightSimTest.FakeSectionPos.class.getName().replace('.', '/');
+        String nDl = VesselLightSimTest.FakeDataLayer.class.getName().replace('.', '/');
+        String cLle = LevelLightEngineBridge.CLS_LEVEL_LIGHT_ENGINE;
+        String cLst = LevelLightEngineBridge.CLS_LAYER_LIGHT_EVENT_LISTENER;
+        String cLl = LevelLightEngineBridge.CLS_LIGHT_LAYER;
+        String cBp = LevelLightEngineBridge.CLS_BLOCK_POS;
+        String cSp = LevelLightEngineBridge.CLS_SECTION_POS;
+        String cDl = DataLayerAdapter.CLS_DATA_LAYER;
+        SymbolTable sym = VesselLightSimTest.buildSyntheticSymbolTable(SymbolTable.MC_1_21_1, new String[][] {
+            {"C\t" + cLle, nLle, ""},
+            {"C\t" + cLst, nLst, ""},
+            {"C\t" + cLl, nLl, ""},
+            {"C\t" + cBp, nBp, ""},
+            {"C\t" + cSp, nSp, ""},
+            {"C\t" + cDl, nDl, ""},
+            {"M\t" + cLle + "\trunLightUpdates\t()I", "runUpdates", "()I"},
+            {"M\t" + cLle + "\tcheckBlock\t(L" + cBp + ";)V", "markBlock", "(L" + nBp + ";)V"},
+            {"M\t" + cLle + "\tgetLayerListener\t(L" + cLl + ";)L" + cLst + ";",
+                "listenerFor", "(L" + nLl + ";)L" + nLst + ";"},
+            {"M\t" + cLst + "\tgetDataLayerData\t(L" + cSp + ";)L" + cDl + ";",
+                "layerFor", "(L" + nSp + ";)L" + nDl + ";"},
+            {"M\t" + cSp + "\tof\t(III)L" + cSp + ";", "make", "(III)L" + nSp + ";"},
+            {"M\t" + cBp + "\t<init>\t(III)V", "<init>", "(III)V"},
+            {"M\t" + cBp + "\tgetX\t()I", "gx", "()I"},
+            {"M\t" + cBp + "\tgetY\t()I", "gy", "()I"},
+            {"M\t" + cBp + "\tgetZ\t()I", "gz", "()I"},
+            {"M\t" + cBp + "\tasLong\t()J", "packed", "()J"},
+            {"F\t" + cDl + "\tdata", "data", "[B"},
+            {"F\t" + cDl + "\tdefaultValue", "defaultValue", "I"},
+            {"M\t" + cDl + "\tgetData\t()[B", "getData", "()[B"},
+            {"M\t" + cDl + "\tisEmpty\t()Z", "isEmpty", "()Z"},
+            {"M\t" + cDl + "\tisDefinitelyHomogenous\t()Z", "isDefinitelyHomogenous", "()Z"},
+            {"M\t" + cDl + "\tfill\t(I)V", "fill", "(I)V"},
+            {"M\t" + cDl + "\tget\t(III)I", "get", "(III)I"},
+            {"M\t" + cDl + "\tset\t(IIII)V", "set", "(IIII)V"},
+        });
+        return LevelLightEngineBridge.bind(sym, cl, 16, new HostDiagRing());
+    }
+
+    private static void testHotLoopGateAdapterLifecycleAndRollback() {
+        resetGlobals();
+        final AtomicBoolean failLight = new AtomicBoolean(false);
+        final AtomicBoolean observedDuringUnpublishedStart = new AtomicBoolean(false);
+        final AtomicBoolean vetoDuringUnpublishedStart = new AtomicBoolean(true);
+        final AtomicReference<VesselSuite> suiteRef = new AtomicReference<VesselSuite>();
+        final VesselSuite suite = new VesselSuite(
+            1,
+            TEST_THREAD_PREFIX + "hlg-lc-",
+            System::nanoTime,
+            new IntFunction<VesselLightEngine>() {
+                @Override
+                public VesselLightEngine apply(int ver) {
+                    VesselSuite s = suiteRef.get();
+                    if (s != null) {
+                        observedDuringUnpublishedStart.set(
+                            VesselRuntime.hotLoopGate != null && s.hotLoopGateAdapter() == null
+                        );
+                        boolean prevEnabled = VesselPatchHooks.ENABLED;
+                        VesselPatchHooks.setEnabled(true);
+                        try {
+                            vetoDuringUnpublishedStart.set(VesselRuntime.vetoSectionCompile(new Object()));
+                        } finally {
+                            VesselPatchHooks.setEnabled(prevEnabled);
+                        }
+                    }
+                    if (failLight.get()) {
+                        throw new IllegalStateException("synthetic-hlg-light-fail");
+                    }
+                    return VesselLightEngine.forVersion(ver);
+                }
+            },
+            new Supplier<VesselServerAccel>() {
+                @Override
+                public VesselServerAccel get() {
+                    return new VesselServerAccel();
+                }
+            }
+        );
+        suiteRef.set(suite);
+        final LevelLightEngineBridge lightBridge = LevelLightEngineBridge.bind(
+            SymbolTable.identity(SymbolTable.MC_26_1_2), VesselSuiteTest.class.getClassLoader(), null
+        );
+        final VesselServerAccel dummyAccel = new VesselServerAccel();
+        final ServerTickBridge tickBridge = ServerTickBridge.bind(
+            dummyAccel, SymbolTable.identity(SymbolTable.MC_26_1_2), VesselSuiteTest.class.getClassLoader(), null
+        );
+        try {
+            // resetForTest clears any stray hot-loop gate while stopped.
+            VesselRuntime.setHotLoopGateAdapter(new VesselRuntime.HotLoopGateAdapter() {
+                @Override
+                public boolean vetoSectionCompile(Object task) {
+                    return true;
+                }
+            });
+            check(VesselRuntime.hotLoopGate != null, "stray hotLoopGate installed before resetForTest");
+            suite.resetForTest();
+            check(VesselRuntime.hotLoopGate == null, "resetForTest cleared stray hotLoopGate");
+            check(suite.hotLoopGateAdapter() == null, "hotLoopGateAdapter null while stopped");
+
+            // Unpublished STATE_STARTING rollback clears VesselRuntime.hotLoopGate.
+            StubTerrainGl stubGl = new StubTerrainGl();
+            suite.setTerrainGl(stubGl);
+            check(suite.applyConfig(VesselConfigBridge.KEY_MDI_TERRAIN, "true"), "enable mdi_terrain for rollback check");
+            failLight.set(true);
+            expectThrows(IllegalStateException.class, "unpublished start rollback propagates", new Runnable() {
+                @Override
+                public void run() {
+                    suite.initialize(HostAbi.MC_1_21_1, false);
+                }
+            });
+            check(observedDuringUnpublishedStart.get(), "hotLoopGate bound and getter hidden during STATE_STARTING");
+            check(!vetoDuringUnpublishedStart.get(), "hotLoopGate fails open during STATE_STARTING");
+            check(VesselRuntime.hotLoopGate == null, "unpublished STATE_STARTING rollback cleared VesselRuntime.hotLoopGate");
+            check(suite.hotLoopGateAdapter() == null, "hotLoopGateAdapter null after unpublished rollback");
+            check(!suite.isInitialized(), "suite stopped after unpublished rollback");
+            failLight.set(false);
+
+            // Published STATE_STARTING rollback (initial listener VME) clears hotLoopGate and delegates.
+            final AtomicBoolean hiddenInListener = new AtomicBoolean(false);
+            final AtomicBoolean vetoInListener = new AtomicBoolean(true);
+            VesselRuntime.HotLoopGateAdapter preDelegate = new VesselRuntime.HotLoopGateAdapter() {
+                @Override
+                public boolean onHudRenderHead(Object gui, Object arg) {
+                    return true;
+                }
+            };
+            suite.setHotLoopGateDelegate(preDelegate);
+            suite.setLevelLightEngineBridge(lightBridge);
+            suite.setServerTickBridge(tickBridge);
+            check(suite.hotLoopGateDelegate() == preDelegate, "hotLoopGateDelegate stored pre-init");
+            check(suite.levelLightEngineBridge() == lightBridge, "levelLightEngineBridge stored pre-init");
+            check(suite.serverTickBridge() == tickBridge, "serverTickBridge stored pre-init");
+            suite.registerSubsystem("hlg-rb-listener", new LifecycleListener() {
+                @Override
+                public void onConfigChanged(String key, String value, boolean bench, boolean mdi, boolean srv) {
+                    hiddenInListener.set(suite.hotLoopGateAdapter() == null && VesselRuntime.hotLoopGate != null);
+                    VesselPatchHooks.setEnabled(true);
+                    vetoInListener.set(
+                        VesselRuntime.vetoSectionCompile(new Object())
+                            || VesselRuntime.onHudRenderHead(new Object(), null)
+                    );
+                    throw new StackOverflowError("synthetic-hlg-starting-vme");
+                }
+            });
+            expectThrows(StackOverflowError.class, "published start rollback propagates VME", new Runnable() {
+                @Override
+                public void run() {
+                    suite.initialize(HostAbi.MC_1_21_1, false);
+                }
+            });
+            check(hiddenInListener.get(), "hotLoopGateAdapter hidden during published STATE_STARTING");
+            check(!vetoInListener.get(), "hotLoopGate fails open during published STATE_STARTING");
+            check(VesselRuntime.hotLoopGate == null, "published STATE_STARTING rollback cleared VesselRuntime.hotLoopGate");
+            check(suite.hotLoopGateAdapter() == null, "hotLoopGateAdapter null after published rollback");
+            check(suite.hotLoopGateDelegate() == null, "hotLoopGateDelegate cleared after published rollback");
+            check(suite.levelLightEngineBridge() == null, "levelLightEngineBridge cleared after published rollback");
+            check(suite.serverTickBridge() == null, "serverTickBridge cleared after published rollback");
+            check(!lightBridge.isBound() && !tickBridge.isClosed(), "caller-owned bridges detached without closing");
+
+            // Normal initialize -> shutdown lifecycle and stale adapter ref fail-open.
+            suite.setHotLoopGateDelegate(preDelegate);
+            suite.setLevelLightEngineBridge(lightBridge);
+            suite.setServerTickBridge(tickBridge);
+            suite.setTerrainGl(stubGl);
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init registers hotLoopGateAdapter");
+            VesselRuntime.HotLoopGateAdapter active = suite.hotLoopGateAdapter();
+            check(active != null, "hotLoopGateAdapter non-null while running");
+            check(VesselRuntime.hotLoopGate == active, "VesselRuntime.hotLoopGate matches suite adapter");
+
+            check(suite.shutdown(TIMEOUT_MS), "shutdown clears hotLoopGateAdapter");
+            check(suite.hotLoopGateAdapter() == null, "hotLoopGateAdapter null after shutdown");
+            check(VesselRuntime.hotLoopGate == null, "VesselRuntime.hotLoopGate null after shutdown");
+            check(suite.hotLoopGateDelegate() == null, "hotLoopGateDelegate null after shutdown");
+            check(suite.levelLightEngineBridge() == null, "levelLightEngineBridge null after shutdown");
+            check(suite.serverTickBridge() == null, "serverTickBridge null after shutdown");
+            check(!tickBridge.isClosed(), "shutdown detaches caller-owned ServerTickBridge without closing");
+
+            VesselPatchHooks.setEnabled(true);
+            check(!active.vetoSectionCompile(new Object()), "stale adapter vetoSectionCompile fails open");
+            check(!active.onHudRenderHead(new Object(), null), "stale adapter onHudRenderHead fails open");
+            active.onHudRenderTail(new Object());
+            active.onBufferSourceEndBatch(new Object());
+            checkEq(Integer.valueOf(-1), Integer.valueOf(active.runLightUpdates(new Object())),
+                "stale adapter runLightUpdates fails open");
+            active.onCheckLightBlock(new Object(), new Object());
+            check(!active.onHopperPushTick(new Object(), new Object(), new Object(), new Object()),
+                "stale adapter onHopperPushTick fails open");
+            check(active.onGetRecipeFor(new Object(), new Object(), new Object(), new Object()) == null,
+                "stale adapter onGetRecipeFor fails open");
+            check(!active.onGoalSelectorTick(new Object()), "stale adapter onGoalSelectorTick fails open");
+            check(!active.onEntitySectionTick(new Object()), "stale adapter onEntitySectionTick fails open");
+            check(!active.shouldSkipBlockEntityRender(new Object()), "stale adapter BE cull fails open");
+        } finally {
+            lightBridge.close();
+            tickBridge.close();
+            dummyAccel.onShutdown();
+            suite.resetForTest();
+        }
+    }
+
+    private static void testHotLoopGateAdapterDelegationAndFailOpen() {
+        resetGlobals();
+        final VesselSuite suite = newTestSuite(1, "hlg-del");
+        final LevelLightEngineBridge lightBridge = bindSyntheticLightBridge();
+        final LevelLightEngineBridge unboundLightBridge = LevelLightEngineBridge.bind(
+            SymbolTable.identity(SymbolTable.MC_26_1_2), VesselSuiteTest.class.getClassLoader(), null
+        );
+        ServerTickBridge tickBridge = null;
+        try {
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for hot-loop delegation test");
+            check(lightBridge.isBound(), "synthetic LevelLightEngineBridge bound");
+
+            final AtomicInteger delegateCalls = new AtomicInteger();
+            final AtomicInteger endBatchCalls = new AtomicInteger();
+            final AtomicInteger hudTailCalls = new AtomicInteger();
+            final AtomicInteger checkLightCalls = new AtomicInteger();
+            final AtomicInteger beReads = new AtomicInteger();
+            final AtomicBoolean delegateThrow = new AtomicBoolean(false);
+            final AtomicBoolean delegateThrowVme = new AtomicBoolean(false);
+            final AtomicInteger delegateLightReturn = new AtomicInteger(-1);
+            final Optional<String> cachedRecipe = Optional.of("marrow:iron_ingot");
+
+            final VesselRuntime.HotLoopGateAdapter fullDelegate = new VesselRuntime.HotLoopGateAdapter() {
+                private void maybeThrow(String op) {
+                    delegateCalls.incrementAndGet();
+                    if (delegateThrowVme.get()) {
+                        throw new InternalError("vme-" + op);
+                    }
+                    if (delegateThrow.get()) {
+                        throw new IllegalStateException("boom-" + op);
+                    }
+                }
+
+                @Override
+                public void onBufferSourceEndBatch(Object source) {
+                    maybeThrow("endBatch");
+                    endBatchCalls.incrementAndGet();
+                }
+
+                @Override
+                public boolean onHudRenderHead(Object gui, Object arg) {
+                    maybeThrow("hudHead");
+                    return true;
+                }
+
+                @Override
+                public void onHudRenderTail(Object gui) {
+                    maybeThrow("hudTail");
+                    hudTailCalls.incrementAndGet();
+                }
+
+                @Override
+                public int runLightUpdates(Object engine) {
+                    maybeThrow("runLight");
+                    return delegateLightReturn.get();
+                }
+
+                @Override
+                public void onCheckLightBlock(Object engine, Object pos) {
+                    maybeThrow("checkLight");
+                    checkLightCalls.incrementAndGet();
+                }
+
+                @Override
+                public boolean onHopperPushTick(Object level, Object pos, Object state, Object hopper) {
+                    maybeThrow("hopper");
+                    return true;
+                }
+
+                @Override
+                public Object onGetRecipeFor(Object mgr, Object type, Object input, Object level) {
+                    maybeThrow("recipe");
+                    return cachedRecipe;
+                }
+
+                @Override
+                public boolean onGoalSelectorTick(Object selector) {
+                    maybeThrow("goal");
+                    return true;
+                }
+
+                @Override
+                public boolean onEntitySectionTick(Object manager) {
+                    maybeThrow("entitySection");
+                    return true;
+                }
+            };
+
+            final int[] bePos = new int[] {8, 72, -40};
+            final AtomicInteger beFlags = new AtomicInteger(VesselPatchHooks.CULL_FLAG_NONE);
+            final AtomicBoolean beThrow = new AtomicBoolean(false);
+            suite.setBlockEntityPosReader(new BlockEntityPosReader() {
+                @Override
+                public boolean readBlockEntityPos(Object blockEntity, int[] outXyz3) {
+                    beReads.incrementAndGet();
+                    if (beThrow.get()) {
+                        throw new RuntimeException("be-hlg-boom");
+                    }
+                    System.arraycopy(bePos, 0, outXyz3, 0, 3);
+                    return true;
+                }
+
+                @Override
+                public int readCullFlags(Object blockEntity) {
+                    return beFlags.get();
+                }
+            });
+
+            StubTerrainGl stubGl = new StubTerrainGl();
+            suite.setTerrainGl(stubGl);
+            suite.setHotLoopGateDelegate(fullDelegate);
+            check(suite.applyConfig(VesselConfigBridge.KEY_MDI_TERRAIN, "true"), "mdi_terrain=true");
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"), "server_accel=true");
+            check(suite.applyConfig(VesselConfigBridge.KEY_ENABLED, "false"), "Arm B enabled=false");
+
+            // Arm B disabled fast path: all callbacks fail open with zero delegate or reader calls.
+            check(!VesselPatchHooks.ENABLED, "VesselPatchHooks.ENABLED is false for Arm B");
+            check(!VesselRuntime.vetoSectionCompile(new Object()), "Arm B vetoSectionCompile false");
+            VesselRuntime.onBufferSourceEndBatch(new Object());
+            check(!VesselRuntime.onHudRenderHead(new Object(), null), "Arm B onHudRenderHead false");
+            VesselRuntime.onHudRenderTail(new Object());
+            checkEq(Integer.valueOf(-1), Integer.valueOf(VesselRuntime.runLightUpdates(new Object())),
+                "Arm B runLightUpdates -1");
+            VesselRuntime.onCheckLightBlock(new Object(), new Object());
+            check(!VesselRuntime.onHopperPushTick(new Object(), new Object(), new Object(), new Object()),
+                "Arm B onHopperPushTick false");
+            check(VesselRuntime.onGetRecipeFor(new Object(), new Object(), new Object(), new Object()) == null,
+                "Arm B onGetRecipeFor null");
+            check(!VesselRuntime.onGoalSelectorTick(new Object()), "Arm B onGoalSelectorTick false");
+            check(!VesselRuntime.onEntitySectionTick(new Object()), "Arm B onEntitySectionTick false");
+            check(!VesselRuntime.shouldSkipBlockEntityRender(new Object()), "Arm B BE cull false");
+            checkEq(0, delegateCalls.get(), "Arm B made zero delegate calls");
+            checkEq(0, beReads.get(), "Arm B made zero BE reader calls");
+
+            // Enable balanced profile (server_accel stays off until enabled explicitly).
+            suite.setHotLoopGateDelegate(null);
+            suite.setTerrainGl(null);
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "false"), "server_accel=false");
+            check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_BALANCED), "apply balanced");
+            suite.onFrameBegin(0, 8.0d, 72.0d, 8.0d, 0.0f, 0.0f, 70.0f, 1.5f, 0.05f, 256.0f, 1L);
+
+            // Unset delegates and bridges fail open cleanly.
+            check(!VesselRuntime.vetoSectionCompile(new Object()), "unset mdi/gl vetoSectionCompile false");
+            VesselRuntime.onBufferSourceEndBatch(new Object());
+            Map<String, Object> jsonNoBatcher = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            check(jsonNoBatcher.get("immediate_batcher") == null,
+                "onBufferSourceEndBatch does not lazily allocate immediateBatcher");
+            check(!VesselRuntime.onHudRenderHead(new Object(), null), "unset onHudRenderHead false");
+            VesselRuntime.onHudRenderTail(new Object());
+            checkEq(Integer.valueOf(-1), Integer.valueOf(VesselRuntime.runLightUpdates(new Object())),
+                "unset runLightUpdates -1");
+            VesselRuntime.onCheckLightBlock(new Object(), new Object());
+            check(!VesselRuntime.onHopperPushTick(new Object(), new Object(), new Object(), new Object()),
+                "unset onHopperPushTick false");
+            check(VesselRuntime.onGetRecipeFor(new Object(), new Object(), new Object(), new Object()) == null,
+                "unset onGetRecipeFor null");
+            check(!VesselRuntime.onGoalSelectorTick(new Object()), "unset onGoalSelectorTick false");
+            check(!VesselRuntime.onEntitySectionTick(new Object()), "unset onEntitySectionTick false");
+
+            // Single-arg shouldSkipBlockEntityRender delegates to bound BlockEntityPosReader / VesselPatchHooks.
+            check(VesselRuntime.shouldSkipBlockEntityRender("behind"), "1-arg BE behind skipped");
+            bePos[2] = 40;
+            check(!VesselRuntime.shouldSkipBlockEntityRender("ahead"), "1-arg BE ahead renders");
+            bePos[2] = -40;
+            beFlags.set(VesselPatchHooks.CULL_FLAG_BEACON);
+            check(!VesselRuntime.shouldSkipBlockEntityRender("beacon"), "1-arg BE beacon exempt");
+            beFlags.set(VesselPatchHooks.CULL_FLAG_NONE);
+            check(!VesselRuntime.shouldSkipBlockEntityRender(null), "1-arg BE null fails open");
+            int readsBeforeMask = beReads.get();
+            VesselPatchHooks.disableFeature(VesselPatchHooks.MASK_BE_CULL);
+            check(!VesselRuntime.shouldSkipBlockEntityRender("behind"), "1-arg BE mask off fails open");
+            checkEq(readsBeforeMask, beReads.get(), "1-arg BE mask off skips reader");
+            VesselPatchHooks.enableFeature(VesselPatchHooks.MASK_BE_CULL);
+            beThrow.set(true);
+            check(!VesselRuntime.shouldSkipBlockEntityRender("behind"), "1-arg BE throwing reader fails open");
+            checkEq("shouldSkipBlockEntityRender:HotLoopGateAdapter", suite.lastErrorSource(),
+                "1-arg BE throw error source");
+            beThrow.set(false);
+            suite.resetErrorsForTest();
+
+            // vetoSectionCompile requires mdiTerrain && attached TerrainGl (and enabled driver).
+            check(!VesselRuntime.vetoSectionCompile("t"), "mdi=false gl=null -> false");
+            check(suite.applyConfig(VesselConfigBridge.KEY_MDI_TERRAIN, "true"), "mdi=true");
+            check(!VesselRuntime.vetoSectionCompile("t"), "mdi=true gl=null -> false");
+            check(suite.applyConfig(VesselConfigBridge.KEY_MDI_TERRAIN, "false"), "mdi=false");
+            suite.setTerrainGl(stubGl);
+            check(!VesselRuntime.vetoSectionCompile("t"), "mdi=false gl!=null -> false");
+            check(suite.applyConfig(VesselConfigBridge.KEY_MDI_TERRAIN, "true"), "mdi=true with gl");
+            check(VesselRuntime.vetoSectionCompile("t"), "mdi=true gl!=null (lazy driver) -> true");
+            Map<String, Object> jsonNoDriver = asObject(StrictJsonParser.parse(suite.formatStatusJson()));
+            check(jsonNoDriver.get("chunk_render_driver") == null,
+                "vetoSectionCompile does not lazily allocate chunkRenderDriver");
+            suite.setTerrainGl(null);
+            check(!VesselRuntime.vetoSectionCompile("t"), "detaching TerrainGl reverts veto to false");
+            VesselChunkRenderDriver driver = suite.chunkRenderDriver();
+            check(!VesselRuntime.vetoSectionCompile("t"), "created driver without gl -> false");
+            suite.setTerrainGl(stubGl);
+            check(VesselRuntime.vetoSectionCompile("t"), "created driver with gl -> true");
+            driver.setEnabled(false);
+            check(!VesselRuntime.vetoSectionCompile("t"), "disabled driver -> false");
+            driver.setEnabled(true);
+            driver.setGl(null);
+            check(!VesselRuntime.vetoSectionCompile("t"), "driver.setGl(null) -> false");
+            driver.setGl(stubGl);
+            check(VesselRuntime.vetoSectionCompile("t"), "driver.setGl(gl) -> true");
+
+            // LevelLightEngineBridge direct wiring (unbound fails open, bound queues/drains, unload clears).
+            VesselLightSimTest.FakeLevelLightEngine fakeLle = new VesselLightSimTest.FakeLevelLightEngine();
+            VesselLightSimTest.FakeBlockPos fakePos = new VesselLightSimTest.FakeBlockPos(8, 64, 8);
+            SimpleLightStore lightStore = new SimpleLightStore();
+            lightStore.setEmission(8, 64, 8, 14);
+            suite.setLevelLightEngineBridge(unboundLightBridge);
+            VesselRuntime.onCheckLightBlock(fakeLle, fakePos);
+            checkEq(Integer.valueOf(-1), Integer.valueOf(VesselRuntime.runLightUpdates(fakeLle)),
+                "unbound LevelLightEngineBridge fails open");
+
+            lightBridge.attach(suite.lightEngine(), lightStore);
+            suite.setLevelLightEngineBridge(lightBridge);
+            // Partial delegate that only overrides HUD must not block LevelLightEngineBridge.
+            final AtomicInteger partialHudCalls = new AtomicInteger();
+            suite.setHotLoopGateDelegate(new VesselRuntime.HotLoopGateAdapter() {
+                @Override
+                public boolean onHudRenderHead(Object gui, Object arg) {
+                    partialHudCalls.incrementAndGet();
+                    return true;
+                }
+            });
+            VesselRuntime.onCheckLightBlock(fakeLle, fakePos);
+            checkEq(1, lightBridge.pendingCount(), "onCheckLightBlock queued on LevelLightEngineBridge");
+            // Unloading an unrelated dimension must preserve dim 0 pending light updates.
+            suite.onWorldUnload(1);
+            checkEq(1, lightBridge.pendingCount(), "onWorldUnload(1) preserved dim 0 light bridge queue");
+            int lightHandled = VesselRuntime.runLightUpdates(fakeLle);
+            check(lightHandled >= 1, "runLightUpdates drained through LevelLightEngineBridge");
+            checkEq(0, lightBridge.pendingCount(), "light bridge queue empty after runLightUpdates");
+            check(VesselRuntime.onHudRenderHead(new Object(), null) && partialHudCalls.get() == 1,
+                "partial delegate onHudRenderHead still active alongside light bridge");
+            // Unloading dim 0 clears dim 0 bridge pending queue.
+            VesselRuntime.onCheckLightBlock(fakeLle, fakePos);
+            checkEq(1, lightBridge.pendingCount(), "re-queued on light bridge");
+            suite.onWorldUnload(0);
+            checkEq(0, lightBridge.pendingCount(), "onWorldUnload(0) cleared dim 0 light bridge queue");
+
+            // Immediate batcher flush on onBufferSourceEndBatch when sink + MASK_IMMEDIATE_BATCH are active.
+            final AtomicInteger flushedQuads = new AtomicInteger();
+            final long renderKey = RenderKey.pack(1, 2, 0, false, 0, 0);
+            final byte[] quadBytes = new byte[64];
+            suite.setImmediateBatchSink(new BatchFlushSink() {
+                @Override
+                public void flush(long key, ByteBuffer vertices, int vertexCount, int quadCount) {
+                    flushedQuads.addAndGet(quadCount);
+                }
+            });
+            VesselImmediateBatcher batcher = suite.immediateBatcher();
+            batcher.begin(renderKey);
+            batcher.emitQuad(quadBytes, 0, quadBytes.length, 0f, 0f, 10f, 10f);
+            batcher.end();
+            VesselPatchHooks.disableFeature(VesselPatchHooks.MASK_IMMEDIATE_BATCH);
+            VesselRuntime.onBufferSourceEndBatch("src");
+            checkEq(0, flushedQuads.get(), "MASK_IMMEDIATE_BATCH off skips endBatch flush");
+            VesselPatchHooks.enableFeature(VesselPatchHooks.MASK_IMMEDIATE_BATCH);
+            VesselRuntime.onBufferSourceEndBatch("src");
+            checkEq(1, flushedQuads.get(), "onBufferSourceEndBatch flushed queued quad with partial delegate");
+
+            // Full delegate + server_accel gate + ServerTickBridge attachment.
+            suite.setHotLoopGateDelegate(fullDelegate);
+            delegateLightReturn.set(9);
+            checkEq(Integer.valueOf(9), Integer.valueOf(VesselRuntime.runLightUpdates(fakeLle)),
+                "delegate runLightUpdates >= 0 overrides light bridge");
+            delegateLightReturn.set(-1);
+            checkEq(Integer.valueOf(0), Integer.valueOf(VesselRuntime.runLightUpdates(fakeLle)),
+                "delegate runLightUpdates -1 falls through to light bridge");
+            VesselRuntime.onCheckLightBlock(fakeLle, fakePos);
+            checkEq(1, checkLightCalls.get(), "delegate onCheckLightBlock called");
+            VesselRuntime.onBufferSourceEndBatch("src");
+            checkEq(1, endBatchCalls.get(), "delegate onBufferSourceEndBatch called");
+            check(VesselRuntime.onHudRenderHead("gui", "arg"), "delegate onHudRenderHead true");
+            VesselRuntime.onHudRenderTail("gui");
+            checkEq(1, hudTailCalls.get(), "delegate onHudRenderTail called");
+
+            int callsBeforeSrv = delegateCalls.get();
+            check(!VesselRuntime.onHopperPushTick("l", "p", "s", "h"), "server_accel=false blocks hopper");
+            check(VesselRuntime.onGetRecipeFor("m", "t", "i", "l") == null, "server_accel=false blocks recipe");
+            check(!VesselRuntime.onGoalSelectorTick("g"), "server_accel=false blocks goal");
+            check(!VesselRuntime.onEntitySectionTick("e"), "server_accel=false blocks entitySection");
+            checkEq(callsBeforeSrv, delegateCalls.get(), "server_accel=false skipped server-tick delegate");
+
+            check(suite.applyConfig(VesselConfigBridge.KEY_SERVER_ACCEL, "true"), "server_accel=true for delegate");
+            tickBridge = ServerTickBridge.bind(
+                suite.serverAccel(),
+                SymbolTable.identity(SymbolTable.MC_26_1_2),
+                VesselSuiteTest.class.getClassLoader(),
+                null
+            );
+            suite.setServerTickBridge(tickBridge);
+            check(suite.serverTickBridge() == tickBridge, "serverTickBridge stored");
+            check(VesselRuntime.onHopperPushTick("l", "p", "s", "h"), "delegate onHopperPushTick true");
+            check(VesselRuntime.onGetRecipeFor("m", "t", "i", "l") == cachedRecipe, "delegate onGetRecipeFor cached");
+            check(VesselRuntime.onGoalSelectorTick("g"), "delegate onGoalSelectorTick true");
+            check(VesselRuntime.onEntitySectionTick("e"), "delegate onEntitySectionTick true");
+
+            // Throwing delegate fails open and records error without crashing.
+            suite.resetErrorsForTest();
+            delegateThrow.set(true);
+            VesselRuntime.onBufferSourceEndBatch("src");
+            check(!VesselRuntime.onHudRenderHead("gui", "arg"), "throwing onHudRenderHead fails open");
+            VesselRuntime.onHudRenderTail("gui");
+            checkEq(Integer.valueOf(-1), Integer.valueOf(VesselRuntime.runLightUpdates(fakeLle)),
+                "throwing runLightUpdates fails open");
+            VesselRuntime.onCheckLightBlock(fakeLle, fakePos);
+            check(!VesselRuntime.onHopperPushTick("l", "p", "s", "h"), "throwing onHopperPushTick fails open");
+            check(VesselRuntime.onGetRecipeFor("m", "t", "i", "l") == null, "throwing onGetRecipeFor fails open");
+            check(!VesselRuntime.onGoalSelectorTick("g"), "throwing onGoalSelectorTick fails open");
+            check(!VesselRuntime.onEntitySectionTick("e"), "throwing onEntitySectionTick fails open");
+            checkEq(Long.valueOf(9L), Long.valueOf(suite.errorCount()), "9 delegate throw failures recorded");
+
+            // VirtualMachineError propagates.
+            delegateThrow.set(false);
+            delegateThrowVme.set(true);
+            expectThrows(InternalError.class, "delegate VME propagates through HotLoopGateAdapter", new Runnable() {
+                @Override
+                public void run() {
+                    VesselRuntime.onHudRenderHead("gui", "arg");
+                }
+            });
+            delegateThrowVme.set(false);
+        } finally {
+            lightBridge.close();
+            unboundLightBridge.close();
+            if (tickBridge != null) {
+                tickBridge.close();
+            }
+            suite.resetForTest();
+        }
+    }
+
+    private static final class MutableHashState {
+        int value;
+
+        MutableHashState(int value) {
+            this.value = value;
+        }
+
+        @Override
+        public int hashCode() {
+            return value;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return this == o || (o instanceof MutableHashState && ((MutableHashState) o).value == value);
+        }
+    }
+
+    private static void testLightmapRenderStateGate() {
+        resetGlobals();
+        final VesselSuite suite = newTestSuite(1, "lm-rs");
+        try {
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init for lightmap render-state gate test");
+            final AtomicInteger envCalls = new AtomicInteger();
+            final AtomicInteger rsCalls = new AtomicInteger();
+            final AtomicBoolean envAvailable = new AtomicBoolean(true);
+            final AtomicBoolean envThrow = new AtomicBoolean(false);
+            final AtomicBoolean rsThrow = new AtomicBoolean(false);
+            final long[] envKey = new long[] {100L};
+            final long[] rsKey = new long[] {42L};
+
+            suite.setLightmapKeyProvider(new LightmapKeyProvider() {
+                @Override
+                public boolean readLightmapEnvKey(float partialTick, long[] outEnvKey1) {
+                    envCalls.incrementAndGet();
+                    if (envThrow.get()) {
+                        throw new RuntimeException("env-lm-boom");
+                    }
+                    if (!envAvailable.get()) {
+                        return false;
+                    }
+                    outEnvKey1[0] = envKey[0];
+                    return true;
+                }
+            });
+
+            // Disabled fails open without calling provider.
+            check(!VesselRuntime.shouldSkipLightmapRender(new Object()), "disabled lightmap render fails open");
+            checkEq(0, envCalls.get(), "disabled lightmap render skipped provider");
+
+            check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_BALANCED), "apply balanced");
+
+            // Fallback without custom 26.1.2 provider: mixes envKey with renderState identity and hash.
+            Object stateA = new Object();
+            Object stateB = new Object();
+            check(!VesselRuntime.shouldSkipLightmapRender(stateA), "first stateA recomputes");
+            check(VesselRuntime.shouldSkipLightmapRender(stateA), "steady stateA skips");
+            check(!VesselRuntime.shouldSkipLightmapRender(stateB), "distinct stateB recomputes");
+            check(VesselRuntime.shouldSkipLightmapRender(stateB), "steady stateB skips");
+
+            MutableHashState mut = new MutableHashState(7);
+            check(!VesselRuntime.shouldSkipLightmapRender(mut), "first mut recomputes");
+            check(VesselRuntime.shouldSkipLightmapRender(mut), "steady mut skips");
+            mut.value = 8;
+            check(!VesselRuntime.shouldSkipLightmapRender(mut), "mutated hashCode recomputes");
+            check(VesselRuntime.shouldSkipLightmapRender(mut), "steady mutated mut skips");
+
+            envKey[0] = 101L;
+            check(!VesselRuntime.shouldSkipLightmapRender(mut), "changed envKey recomputes");
+            check(VesselRuntime.shouldSkipLightmapRender(mut), "steady changed envKey skips");
+
+            // Null renderState falls back to shouldSkipLightmapUpdate(0.0f).
+            check(!VesselRuntime.shouldSkipLightmapRender(null), "null renderState fallback first recomputes");
+            check(VesselRuntime.shouldSkipLightmapRender(null), "null renderState fallback steady skips");
+
+            envAvailable.set(false);
+            check(!VesselRuntime.shouldSkipLightmapRender(stateA), "unavailable envKey fails open");
+            envAvailable.set(true);
+            envThrow.set(true);
+            check(!VesselRuntime.shouldSkipLightmapRender(stateA), "throwing envKey provider fails open");
+            checkEq("shouldSkipLightmapRender:RenderGateAdapter", suite.lastErrorSource(), "envKey throw source");
+            envThrow.set(false);
+
+            // Custom 26.1.2 ToLongFunction<Object> provider takes precedence and skips lightmapKeyProvider.
+            ToLongFunction<Object> rsProvider = new ToLongFunction<Object>() {
+                @Override
+                public long applyAsLong(Object renderState) {
+                    rsCalls.incrementAndGet();
+                    if (rsThrow.get()) {
+                        throw new IllegalStateException("rs-lm-boom");
+                    }
+                    return rsKey[0];
+                }
+            };
+            suite.setLightmapRenderStateKeyProvider(rsProvider);
+            check(suite.lightmapRenderStateKeyProvider() == rsProvider, "lightmapRenderStateKeyProvider stored");
+            int envBeforeRs = envCalls.get();
+            check(!VesselRuntime.shouldSkipLightmapRender(null), "null renderState fails open with custom provider");
+            checkEq(0, rsCalls.get(), "custom provider not invoked for null renderState");
+            check(!VesselRuntime.shouldSkipLightmapRender(stateA), "custom provider first key recomputes");
+            check(VesselRuntime.shouldSkipLightmapRender(stateA), "custom provider steady key skips");
+            rsKey[0] = 43L;
+            check(!VesselRuntime.shouldSkipLightmapRender(stateA), "custom provider changed key recomputes");
+            check(VesselRuntime.shouldSkipLightmapRender(stateA), "custom provider steady changed key skips");
+            checkEq(envBeforeRs, envCalls.get(), "custom provider bypasses legacy lightmapKeyProvider");
+
+            suite.resetErrorsForTest();
+            rsThrow.set(true);
+            check(!VesselRuntime.shouldSkipLightmapRender(stateA), "throwing custom provider fails open");
+            checkEq("shouldSkipLightmapRender:RenderGateAdapter", suite.lastErrorSource(), "custom throw source");
+            rsThrow.set(false);
+
+            // Clearing custom provider reverts to lightmapKeyProvider fallback.
+            suite.setLightmapRenderStateKeyProvider(null);
+            check(suite.lightmapRenderStateKeyProvider() == null, "custom provider cleared");
+            check(!VesselRuntime.shouldSkipLightmapRender(stateA), "reverted fallback recomputes");
+            check(VesselRuntime.shouldSkipLightmapRender(stateA), "reverted fallback steady skips");
+
+            // Shutdown clears lightmapRenderStateKeyProvider.
+            suite.setLightmapRenderStateKeyProvider(rsProvider);
+            check(suite.shutdown(TIMEOUT_MS), "shutdown clears lightmap render-state provider");
+            check(suite.lightmapRenderStateKeyProvider() == null, "lightmapRenderStateKeyProvider null after shutdown");
+        } finally {
+            suite.resetForTest();
+        }
+    }
+
+    private static void testDelayedUnloadFromPriorLifecycleDoesNotTouchNewLightEngine() throws Exception {
+        resetGlobals();
+        final VesselSuite suite = newTestSuite(1, "le-gen-race");
+        final LevelLightEngineBridge bridge = bindSyntheticLightBridge();
+        try {
+            final VesselLightSimTest.FakeLevelLightEngine fakeLle = new VesselLightSimTest.FakeLevelLightEngine();
+            final VesselLightSimTest.FakeBlockPos fakePos = new VesselLightSimTest.FakeBlockPos(4, 64, 4);
+
+            // 1. Delayed onWorldUnload(1) must not remove, shut down, or clear bridge for new gen's dim 1 engine.
+            check(suite.initialize(HostAbi.MC_1_21_1, false), "init gen 0 for delayed world unload");
+            VesselLightEngine dim1Old = suite.lightEngine(1);
+            check(dim1Old != null, "gen 0 dim 1 created");
+            runDelayedUnloadAndAssertPreserved(suite, bridge, fakeLle, fakePos, true, 1);
+
+            // 2. Delayed onWorldUnload(0) must not wipe new gen's dim 0 engine or its light bridge queue.
+            runDelayedUnloadAndAssertPreserved(suite, bridge, fakeLle, fakePos, true, 0);
+
+            // 3. Delayed onChunkUnload(1, 0, 0) must not evict new gen's dim 1 heightmap.
+            runDelayedUnloadAndAssertPreserved(suite, bridge, fakeLle, fakePos, false, 1);
+
+            // 4. Delayed onChunkUnload(0, 0, 0) must not evict new gen's dim 0 heightmap.
+            runDelayedUnloadAndAssertPreserved(suite, bridge, fakeLle, fakePos, false, 0);
+
+            // 5. Same-generation unloads still evict and remove normally.
+            VesselLightEngine activeDim1 = suite.lightEngine(1);
+            SimpleLightStore store = new SimpleLightStore();
+            store.setOpacity(0, 80, 0, 15);
+            activeDim1.initSkyLightColumn(store, 0, 0);
+            checkEq(80, activeDim1.getHeightmapValue(store, 0, 0, 0, 0), "same-gen dim 1 heightmap populated");
+            suite.onChunkUnload(1, 0, 0);
+            checkEq(0, activeDim1.cachedHeightmapCount(), "same-gen onChunkUnload evicted dim 1");
+            activeDim1.initSkyLightColumn(store, 0, 0);
+            suite.onWorldUnload(1);
+            checkEq(0, activeDim1.cachedQueueCapacity(), "same-gen onWorldUnload shut down dim 1");
+            check(suite.lightEngine(1) != activeDim1, "same-gen onWorldUnload removed dim 1 from suite");
+        } finally {
+            bridge.close();
+            suite.resetForTest();
+        }
+    }
+
+    private static void runDelayedUnloadAndAssertPreserved(
+        final VesselSuite suite,
+        final LevelLightEngineBridge bridge,
+        final VesselLightSimTest.FakeLevelLightEngine fakeLle,
+        final VesselLightSimTest.FakeBlockPos fakePos,
+        final boolean worldUnload,
+        final int dim
+    ) throws Exception {
+        final String label = (worldUnload ? "onWorldUnload(" : "onChunkUnload(") + dim + ")";
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final AtomicReference<Throwable> workerErr = new AtomicReference<Throwable>();
+        suite.beforeLightUnloadHookForTest = new Runnable() {
+            @Override
+            public void run() {
+                entered.countDown();
+                try {
+                    if (!release.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                        workerErr.set(new AssertionError(label + " hook timed out"));
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    workerErr.set(e);
+                }
+            }
+        };
+        Thread delayed = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (worldUnload) {
+                        suite.onWorldUnload(dim);
+                    } else {
+                        suite.onChunkUnload(dim, 0, 0);
+                    }
+                } catch (Throwable t) {
+                    workerErr.set(t);
+                }
+            }
+        }, "vessel-delayed-unload-" + dim);
+        delayed.start();
+        check(entered.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), label + " entered pre-light hook");
+        suite.beforeLightUnloadHookForTest = null;
+
+        // Restart into the next shutdownGeneration and populate the fresh engine for `dim`.
+        check(suite.shutdown(TIMEOUT_MS), label + " shutdown old gen");
+        check(suite.initialize(HostAbi.MC_1_21_1, false), label + " init new gen");
+        VesselLightEngine newEngine = suite.lightEngine(dim);
+        check(newEngine != null, label + " new gen engine created");
+        SimpleLightStore store = new SimpleLightStore();
+        store.setOpacity(0, 80, 0, 15);
+        newEngine.initSkyLightColumn(store, 0, 0);
+        checkEq(80, newEngine.getHeightmapValue(store, 0, 0, 0, 0), label + " new gen roof populated");
+        bridge.attach(newEngine, store);
+        suite.setLevelLightEngineBridge(bridge);
+        check(bridge.checkBlock(fakeLle, fakePos), label + " queued pending light update on new gen bridge");
+
+        release.countDown();
+        delayed.join(TIMEOUT_MS);
+        check(!delayed.isAlive(), label + " delayed thread finished");
+        check(workerErr.get() == null, label + " delayed thread threw no error: " + workerErr.get());
+        check(suite.lightEngine(dim) == newEngine, label + " delayed unload kept new gen engine instance");
+        checkEq(80, newEngine.getHeightmapValue(store, 0, 0, 0, 0), label + " delayed unload kept new gen roof");
+        checkEq(1, newEngine.cachedHeightmapCount(), label + " delayed unload kept new gen heightmap count");
+        check(newEngine.cachedQueueCapacity() > 0, label + " delayed unload did not shut down new gen engine");
+        checkEq(1, bridge.pendingCount(), label + " delayed unload kept new gen light bridge queue");
+        bridge.onWorldUnload();
     }
     private static void testConstructorAndArgumentValidation() {
         expectThrows(IllegalArgumentException.class, "0 workers rejected", new Runnable() {
