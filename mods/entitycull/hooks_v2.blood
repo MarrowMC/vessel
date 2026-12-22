@@ -19,6 +19,8 @@ priv const V2_ORIGIN_SY: i32 = 4i32
 priv const V2_DEFAULT_SLOTS: u64 = 64u64
 priv const V2_SAVE_KEY_EDIT_GEN: u64 = 0x4543_554C_4C5F_4745u64
 priv const V2_MAX_PLAYERS_SAMPLED: u64 = 8u64
+// Matches `wire.HCAP_TERRAIN_HOOK` (`1 << 0`) and `abi_vtable.SVC_BIT_CORE` (`1 << 0`).
+priv const V2_HCAP_TERRAIN_HOOK: u64 = 1u64 << 0u32
 
 @budget(max_heap_allocs: 0)
 priv fn eck_clamp_block_coord(v: f64) -> i32 {
@@ -604,6 +606,7 @@ priv struct EntityCullLiveBox {
     pub generation: u64
     pub enabled: bool
     pub dormant: bool
+    pub host_owned: bool
     pub save_loaded: bool
     pub has_eval: bool
     pub last_eval_tick: u64
@@ -707,6 +710,17 @@ priv fn eck_resolve_gate() -> (bool, bool) needs { marrow.Core } {
     (mod_on, !preset_on && !mod_on)
 }
 
+// Returns `true` when the active host runtime owns entity occlusion culling (`VesselCullBridge`).
+// `Core.host_caps_mask()` carries `abi_vtable.SVC_BIT_*` (`SVC_ALL_MASK = 0x07FF` on both
+// `RuntimeCore` and default `SimHostV2`), sharing bit 0 with `wire.HCAP_TERRAIN_HOOK`.
+// Requiring `mod_meta(0).is_builtin` separates live `RuntimeCore` (slot 0 is always marked
+// built-in) from default `SimHostV2` (empty mod table) while returning `false` whenever bit 0
+// (`HCAP_TERRAIN_HOOK`) is clear.
+priv fn eck_host_owns_culling() -> bool needs { marrow.Core } {
+    (marrow.Core.host_caps_mask() & V2_HCAP_TERRAIN_HOOK) != 0u64
+        && marrow.Core.mod_meta(0u32).is_builtin
+}
+
 priv fn eck_is_enabled() -> bool needs { marrow.Core } {
     let (enabled, _dormant): (bool, bool) = eck_resolve_gate()
     enabled
@@ -732,6 +746,7 @@ priv fn eck_fresh_box(gen: u64) -> EntityCullLiveBox {
         generation: gen,
         enabled: true,
         dormant: false,
+        host_owned: false,
         save_loaded: false,
         has_eval: false,
         last_eval_tick: 0u64,
@@ -782,6 +797,7 @@ priv fn eck_acquire_live_box(load_cfg: bool) -> EntityCullLiveClaim needs { marr
         if !initial.enabled {
             return .Missing
         }
+        initial.host_owned = eck_host_owns_culling()
     }
     let new_h: u64 = match std.hot.try_box_new_shared<EntityCullLiveBox>(move initial) {
         .Ok(val) => val,
@@ -886,6 +902,7 @@ pub fn on_init() -> bool needs { marrow.Core } {
                 box_val.generation = eck_next_gen(box_val.generation)
                 box_val.enabled = false
                 box_val.dormant = true
+                box_val.host_owned = false
                 box_val.save_loaded = false
                 box_val.has_eval = false
                 box_val.last_eval_tick = 0u64
@@ -911,6 +928,7 @@ pub fn on_init() -> bool needs { marrow.Core } {
                 box_val.generation = eck_next_gen(box_val.generation)
                 box_val.enabled = false
                 box_val.dormant = false
+                box_val.host_owned = eck_host_owns_culling()
                 box_val.save_loaded = false
                 box_val.has_eval = false
                 box_val.last_eval_tick = 0u64
@@ -949,6 +967,7 @@ pub fn on_init() -> bool needs { marrow.Core } {
                 eck_resolve_gate()
             }
             box_val.dormant = cur_dormant
+            box_val.host_owned = if !cur_dormant { eck_host_owns_culling() } else { false }
             let log_init: bool = box_val.enabled
             eck_release_live_box(handle, persisted, move box_val)
             if log_init {
@@ -985,6 +1004,7 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
                 box_val.generation = eck_next_gen(box_val.generation)
                 box_val.enabled = false
                 box_val.dormant = true
+                box_val.host_owned = false
                 box_val.state.apply_world_unload()
                 box_val.has_eval = false
                 eck_release_live_box(handle, persisted, move box_val)
@@ -1001,8 +1021,13 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
                 box_val.generation = eck_next_gen(box_val.generation)
                 box_val.dormant = false
                 box_val.enabled = eck_apply_cfg(mut box_val.state)
-                box_val.state.cache.clear()
-                box_val.state.adaptive.clear()
+                box_val.host_owned = eck_host_owns_culling()
+                if box_val.host_owned {
+                    box_val.state.apply_world_unload()
+                } else {
+                    box_val.state.cache.clear()
+                    box_val.state.adaptive.clear()
+                }
                 box_val.has_eval = false
                 let on: bool = box_val.enabled
                 eck_release_live_box(handle, persisted, move box_val)
@@ -1025,7 +1050,8 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
                 eck_resolve_gate()
             }
             box_val.dormant = cur_dormant
-            if cur_dormant {
+            box_val.host_owned = if !cur_dormant { eck_host_owns_culling() } else { false }
+            if cur_dormant || box_val.host_owned {
                 box_val.state.apply_world_unload()
             } else {
                 box_val.state.cache.clear()
@@ -1046,7 +1072,7 @@ pub fn on_frame_begin() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Sav
     match eck_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: EntityCullLiveBox = move slot
-            let out: u64 = if box_val.enabled {
+            let out: u64 = if box_val.enabled && !box_val.host_owned {
                 let saved_gen: u64 = if !box_val.save_loaded {
                     let g: u64 = load_saved_edit_gen()
                     box_val.save_loaded = true
@@ -1106,7 +1132,7 @@ pub fn on_chunk_load() -> u64 needs { marrow.Core, marrow.WorldRead } {
     match eck_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: EntityCullLiveBox = move slot
-            let out: u64 = if box_val.dormant {
+            let out: u64 = if box_val.dormant || box_val.host_owned {
                 0u64
             } else {
                 let tick: u64 = marrow.Core.tick()
@@ -1136,7 +1162,7 @@ pub fn on_chunk_unload() -> bool needs { marrow.Core, marrow.WorldRead } {
     match eck_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: EntityCullLiveBox = move slot
-            let out: bool = if box_val.dormant {
+            let out: bool = if box_val.dormant || box_val.host_owned {
                 false
             } else {
                 let tick: u64 = marrow.Core.tick()
@@ -1159,7 +1185,7 @@ pub fn on_block_place() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Sav
     match eck_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: EntityCullLiveBox = move slot
-            if box_val.dormant {
+            if box_val.dormant || box_val.host_owned {
                 eck_release_live_box(handle, persisted, move box_val)
                 return 0u64
             }
@@ -1189,7 +1215,7 @@ pub fn on_block_break() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Sav
     match eck_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: EntityCullLiveBox = move slot
-            if box_val.dormant {
+            if box_val.dormant || box_val.host_owned {
                 eck_release_live_box(handle, persisted, move box_val)
                 return 0u64
             }

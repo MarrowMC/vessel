@@ -1285,3 +1285,324 @@ test "perf_terrain_hooks_v2_cold_arm_b_and_profile_off_zero_alloc" {
     assert logs_on == 1u64
 }
 
+@derive(Copy)
+priv struct PtLiveMockVtableState {
+    pub handle: u64
+    pub host_caps: u64
+    pub has_builtin_mod: bool
+    pub ev_hook_id: u16
+    pub ev_flags: u32
+    pub pass_active: bool
+    pub pass_mask: u32
+    pub pass_calls: u32
+    pub cancel_calls: u32
+    pub wr_get_block_calls: u32
+    pub wr_other_calls: u32
+    pub event_ctx_calls: u32
+    pub other_calls: u32
+}
+
+priv fn pt_live_mock_state(host_caps: u64, has_builtin_mod: bool) -> PtLiveMockVtableState {
+    PtLiveMockVtableState {
+        handle: 0u64,
+        host_caps: host_caps,
+        has_builtin_mod: has_builtin_mod,
+        ev_hook_id: 0u16,
+        ev_flags: 0u32,
+        pass_active: true,
+        pass_mask: 0u32,
+        pass_calls: 0u32,
+        cancel_calls: 0u32,
+        wr_get_block_calls: 0u32,
+        wr_other_calls: 0u32,
+        event_ctx_calls: 0u32,
+        other_calls: 0u32,
+    }
+}
+
+priv layer PtLiveVtableInvoker(
+    st: std.sync.Shared<std.sync.Mutex<PtLiveMockVtableState>>,
+): marrow.VtableInvoker {
+    fn call(_ctx: marrow.VtableCallCtx, _svc_id: u32, op: u32, in_bytes: [u8], mut out: [u8]) -> i32 {
+        if op == marrow.OP_CORE_STATE_HANDLE_GET {
+            let h: u64 = std.sync.Shared.with_mutex<PtLiveMockVtableState, u64>(st, |mut s: PtLiveMockVtableState| -> u64 {
+                s.handle
+            })
+            let _ = marrow.encode_u64_resp(mut out, h)
+            return 8i32
+        }
+        if op == marrow.OP_CORE_STATE_HANDLE_SET {
+            if marrow.decode_u64_resp(in_bytes) is .Some(h) {
+                std.sync.Shared.with_mutex<PtLiveMockVtableState, ()>(st, |mut s: PtLiveMockVtableState| {
+                    s.handle = h
+                })
+            }
+            return 0i32
+        }
+        if op == marrow.OP_CORE_CFG_GET_STR {
+            if out.len() >= 1u64 {
+                out[0u64] = 0u8
+            }
+            return 1i32
+        }
+        if op == marrow.OP_CORE_HOST_CAPS_MASK {
+            let caps: u64 = std.sync.Shared.with_mutex<PtLiveMockVtableState, u64>(st, |mut s: PtLiveMockVtableState| -> u64 {
+                s.host_caps
+            })
+            let _ = marrow.encode_u64_resp(mut out, caps)
+            return 8i32
+        }
+        if op == marrow.OP_CORE_MOD_META {
+            let slot: u32 = marrow.decode_u32_resp(in_bytes) ?? 0u32
+            let builtin: bool = std.sync.Shared.with_mutex<PtLiveMockVtableState, bool>(st, |mut s: PtLiveMockVtableState| -> bool {
+                s.has_builtin_mod && slot == 0u32
+            })
+            let info: marrow.ModInfo = marrow.ModInfo {
+                slot: slot,
+                caps_mask: 0u64,
+                hooks_mask: 0u64,
+                traps: 0u32,
+                enabled: builtin,
+                last_us: 0u32,
+                is_builtin: builtin,
+            }
+            let _ = marrow.encode_mod_info(mut out, info)
+            return marrow.MOD_INFO_WIRE_BYTES.to_i32()
+        }
+        if op == marrow.OP_CORE_EVENT_CONTEXT {
+            let (hid, flg): (u16, u32) = std.sync.Shared.with_mutex<PtLiveMockVtableState, (u16, u32)>(
+                st,
+                |mut s: PtLiveMockVtableState| -> (u16, u32) {
+                    s.event_ctx_calls += 1u32
+                    (s.ev_hook_id, s.ev_flags)
+                },
+            )
+            let ev: marrow.EventContext = marrow.event_context_empty()
+            ev.hook_id = hid
+            ev.flags = flg
+            let _ = marrow.encode_event_context(mut out, ev)
+            return marrow.EVENT_CONTEXT_WIRE_BYTES.to_i32()
+        }
+        if op == marrow.OP_CORE_LOG {
+            return 0i32
+        }
+        if op == marrow.OP_CORE_CANCEL_EVENT {
+            std.sync.Shared.with_mutex<PtLiveMockVtableState, ()>(st, |mut s: PtLiveMockVtableState| {
+                s.cancel_calls += 1u32
+            })
+            return 0i32
+        }
+        if op == marrow.OP_GPU_TERRAIN_HOST_PASS {
+            let pid: u8 = marrow.decode_terrain_host_pass_req(in_bytes) ?? 0xFFu8
+            let rc: u32 = std.sync.Shared.with_mutex<PtLiveMockVtableState, u32>(st, |mut s: PtLiveMockVtableState| -> u32 {
+                s.pass_calls += 1u32
+                if pid < 32u8 {
+                    s.pass_mask = s.pass_mask | (1u32 << pid.to_u32())
+                }
+                if s.pass_active { 1u32 } else { 0u32 }
+            })
+            let _ = marrow.encode_u32_resp(mut out, rc)
+            return 4i32
+        }
+        if op == marrow.OP_WR_GET_BLOCK {
+            std.sync.Shared.with_mutex<PtLiveMockVtableState, ()>(st, |mut s: PtLiveMockVtableState| {
+                s.wr_get_block_calls += 1u32
+            })
+            let _ = marrow.encode_u32_resp(mut out, 1u32)
+            return 4i32
+        }
+        if op >= 0x0700u32 && op <= 0x07FFu32 {
+            std.sync.Shared.with_mutex<PtLiveMockVtableState, ()>(st, |mut s: PtLiveMockVtableState| {
+                s.wr_other_calls += 1u32
+            })
+            return 0i32
+        }
+        std.sync.Shared.with_mutex<PtLiveMockVtableState, ()>(st, |mut s: PtLiveMockVtableState| {
+            s.other_calls += 1u32
+        })
+        0i32
+    }
+}
+
+priv fn pt_builtin_mod_info() -> marrow.ModInfo {
+    marrow.ModInfo {
+        slot: 0u32,
+        caps_mask: 0u64,
+        hooks_mask: 0u64,
+        traps: 0u32,
+        enabled: true,
+        last_us: 0u32,
+        is_builtin: true,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_budget_live_cycle() -> (u32, u32, u32, u32, u32, u32, u32, bool) needs {
+    marrow.Core,
+    marrow.GpuV2,
+    marrow.WorldRead,
+} {
+    let ct: u32 = on_client_tick()
+    let fb: u32 = on_frame_begin()
+    let rb: u32 = on_vessel_terrain_rebuild()
+    let dr: u32 = on_vessel_terrain_draw()
+    let cu: u32 = on_chunk_unload()
+    let bp: u32 = on_block_place()
+    let bb: u32 = on_block_break()
+    let wl: bool = on_world_load()
+    (ct, fb, rb, dr, cu, bp, bb, wl)
+}
+
+test "perf_terrain_hooks_v2_live_host_skips_polling_and_maps_pass_bits" {
+    let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+        vtable_addr: 0x1000u64,
+        host_ctx: 0x2000u64,
+        mod_slot: 0u32,
+        granted_caps: std.u64.MAX,
+    }
+
+    // 1. Live host with HCAP_TERRAIN_HOOK (1 << 0) skips all WorldRead polling with zero allocs.
+    let mst: std.sync.Shared<std.sync.Mutex<PtLiveMockVtableState>> =
+        std.sync.Shared.new_mutex<PtLiveMockVtableState>(pt_live_mock_state(V2_HCAP_TERRAIN_HOOK, true))
+    defer std.sync.Shared.release_mutex<PtLiveMockVtableState>(move mst)
+
+    provide { marrow.VtableInvoker = PtLiveVtableInvoker(mst) } {
+        provide {
+            marrow.Core = marrow.BmodCoreLayer(ctx),
+            marrow.GpuV2 = marrow.BmodGpuLayer(ctx),
+            marrow.WorldRead = marrow.BmodWorldReadLayer(ctx),
+        } {
+            // Lazy pre-init acquisition also honors host ownership and performs zero WorldRead calls.
+            assert on_client_tick() == 0u32
+            assert on_frame_begin() == 0u32
+            assert on_init()
+            assert live_enabled()
+            assert live_mdi_enabled()
+
+            let (ct, fb, rb, dr, cu, bp, bb, wl): (u32, u32, u32, u32, u32, u32, u32, bool) = pt_budget_live_cycle()
+            assert ct == 0u32 && fb == 0u32 && rb == 0u32 && dr == 0u32
+            assert cu == 0u32 && bp == 0u32 && bb == 0u32 && wl
+            assert live_terrain_hook_counts() == (1u64, 1u64)
+            assert live_terrain_mesh_counts() == (0u64, 0u64, 0u64)
+            assert live_resident_section_count() == 0u32
+            assert live_last_pass_draw_counts() == [0u32; 4]
+
+            // Exact EventContext (hook_id == 41) pass-bit mapping under @budget(max_heap_allocs: 0).
+            let cases: [(u16, u32, u32, u32); 11] = [
+                (41u16, 0u32, 0u32, 0u32),
+                (41u16, V2_TERRAIN_PASS_BIT_SOLID, 1u32 << 0u32, 1u32),
+                (41u16, V2_TERRAIN_PASS_BIT_CUTOUT, 1u32 << 1u32, 1u32),
+                (41u16, V2_TERRAIN_PASS_BIT_CUTOUT_MIPPED, 1u32 << 2u32, 1u32),
+                (41u16, V2_TERRAIN_PASS_BIT_TRANSLUCENT, 1u32 << 3u32, 1u32),
+                (41u16, 16u32, 0u32, 0u32),
+                (41u16, V2_TERRAIN_PASS_BIT_SOLID | V2_TERRAIN_PASS_BIT_CUTOUT | V2_TERRAIN_PASS_BIT_CUTOUT_MIPPED, 0x07u32, 3u32),
+                (41u16, 0xFFFF_FFFFu32, 0x0Fu32, 4u32),
+                (0u16, 0x0Fu32, 0u32, 0u32),
+                (22u16, 0x0Fu32, 0u32, 0u32),
+                (40u16, 0x0Fu32, 0u32, 0u32),
+            ]
+            let ci: u64 = 0u64
+            while ci < cases.len() {
+                let (hid, flg, exp_mask, exp_calls): (u16, u32, u32, u32) = cases[ci]
+                std.sync.Shared.with_mutex<PtLiveMockVtableState, ()>(mst, |mut s: PtLiveMockVtableState| {
+                    s.ev_hook_id = hid
+                    s.ev_flags = flg
+                    s.pass_mask = 0u32
+                    s.pass_calls = 0u32
+                })
+                assert pt_budget_terrain_draw() == 0u32
+                let (got_mask, got_calls): (u32, u32) = std.sync.Shared.with_mutex<PtLiveMockVtableState, (u32, u32)>(
+                    mst,
+                    |mut s: PtLiveMockVtableState| -> (u32, u32) { (s.pass_mask, s.pass_calls) },
+                )
+                assert got_mask == exp_mask
+                assert got_calls == exp_calls
+                ci += 1u64
+            }
+
+            // Full SVC_ALL_MASK (0x07FF) on a live host stays in host-owned mode.
+            std.sync.Shared.with_mutex<PtLiveMockVtableState, ()>(mst, |mut s: PtLiveMockVtableState| {
+                s.host_caps = 0x07FFu64
+                s.pass_active = false
+                s.ev_hook_id = 41u16
+                s.ev_flags = V2_TERRAIN_PASS_BIT_SOLID
+            })
+            assert on_config_reload()
+            assert pt_budget_live_cycle().3 == 0u32
+            assert on_shutdown()
+        }
+    }
+    let snap: PtLiveMockVtableState = std.sync.Shared.with_mutex<PtLiveMockVtableState, PtLiveMockVtableState>(
+        mst,
+        |mut s: PtLiveMockVtableState| -> PtLiveMockVtableState { s },
+    )
+    assert snap.wr_get_block_calls == 0u32
+    assert snap.wr_other_calls == 0u32
+    assert snap.cancel_calls == 0u32
+    assert snap.other_calls == 0u32
+
+    // 2. SimHostV2 preserves local meshing when host_caps_mask == 0 (or bit 0 clear even with builtin mod),
+    //    clears local state when reloading into live host-owned mode, respects mdi_terrain = false,
+    //    and resumes local meshing when returning to host_caps_mask == 0.
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.host_caps_mask = 0u64
+    })
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 2i32, 66i32, 2i32, 1u32)
+        assert on_init()
+        assert on_client_tick() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert on_vessel_terrain_draw() == 3u32
+        assert live_resident_section_count() == 1u32
+
+        // Bit 0 clear (0x07FE) with a builtin mod stays in local SimHost mode.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.host_caps_mask = 0x07FEu64
+            s.mods.push(pt_builtin_mod_info())
+        })
+        assert on_config_reload()
+        assert on_client_tick() == 1u32
+        assert live_resident_section_count() == 1u32
+
+        // Enabling HCAP_TERRAIN_HOOK with builtin mod clears local state and suppresses CPU batch emit.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.host_caps_mask = V2_HCAP_TERRAIN_HOOK
+        })
+        assert on_config_reload()
+        assert live_resident_section_count() == 0u32
+        assert live_last_pass_draw_counts() == [0u32; 4]
+        assert on_client_tick() == 0u32
+        assert on_vessel_terrain_rebuild() == 0u32
+
+        // Disabling vessel.mdi_terrain (with perf_terrain kept enabled) skips terrain_host_pass
+        // even with hook_id == 41 and flags == 0x0F.
+        marrow.sim_set_terrain_host_pass_active(sim, true)
+        let ev: marrow.EventContext = marrow.event_context_empty()
+        ev.hook_id = 41u16
+        ev.flags = 0x0Fu32
+        marrow.sim_set_event_context(sim, ev)
+        marrow.Save.cfg_set("perf_terrain.enabled", "true")
+        marrow.Save.cfg_set("vessel.mdi_terrain", "false")
+        assert on_config_reload()
+        assert live_enabled()
+        assert !live_mdi_enabled()
+        assert pt_budget_terrain_draw() == 0u32
+        assert marrow.sim_terrain_host_pass_calls(sim) == 0u32
+
+        // Clearing host_caps_mask back to 0 restores local SimHost meshing on reload.
+        marrow.Save.cfg_set("vessel.mdi_terrain", "true")
+        marrow.sim_set_event_context(sim, marrow.event_context_empty())
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.host_caps_mask = 0u64
+        })
+        assert on_config_reload()
+        assert on_client_tick() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert on_vessel_terrain_draw() == 3u32
+        assert on_shutdown()
+    }
+}
+

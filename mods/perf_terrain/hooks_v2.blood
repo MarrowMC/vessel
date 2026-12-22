@@ -33,6 +33,20 @@ priv const V2_DIGEST_MASK: u32 = 255u32
 priv const V2_DIGEST_CAP: u32 = 128u32
 priv const V2_OUTSIDE_COL_CAP: u64 = 128u64
 priv const V2_RING_DIGEST_CAP: u64 = 27u64
+// Matches `wire.HCAP_TERRAIN_HOOK` (`1 << 0`) and `abi_vtable.SVC_BIT_CORE` (`1 << 0`).
+priv const V2_HCAP_TERRAIN_HOOK: u64 = 1u64 << 0u32
+// Matches `wire.HOOK_VESSEL_TERRAIN_DRAW` bit index (`1 << 41`).
+priv const V2_HOOK_ID_VESSEL_TERRAIN_DRAW: u16 = 41u16
+// Matches `wire.TERRAIN_PASS_BIT_*`; bit 4 (tripwire) stays unset so vanilla renders tripwire.
+priv const V2_TERRAIN_PASS_BIT_SOLID: u32 = 1u32
+priv const V2_TERRAIN_PASS_BIT_CUTOUT: u32 = 2u32
+priv const V2_TERRAIN_PASS_BIT_CUTOUT_MIPPED: u32 = 4u32
+priv const V2_TERRAIN_PASS_BIT_TRANSLUCENT: u32 = 8u32
+priv const V2_TERRAIN_HOST_PASS_MASK: u32 =
+    V2_TERRAIN_PASS_BIT_SOLID
+        | V2_TERRAIN_PASS_BIT_CUTOUT
+        | V2_TERRAIN_PASS_BIT_CUTOUT_MIPPED
+        | V2_TERRAIN_PASS_BIT_TRANSLUCENT
 
 @budget(max_heap_allocs: 0)
 priv fn prk_clamp_block(v: f64) -> i32 {
@@ -1118,6 +1132,7 @@ priv struct PerfTerrainLiveBox {
     pub generation: u64
     pub enabled: bool
     pub mdi_enabled: bool
+    pub host_terrain_owned: bool
     pub has_world_seed: bool
     pub world_seed: u64
     pub has_center_probe: bool
@@ -1404,6 +1419,7 @@ priv fn prk_fresh_box(gen: u64) -> PerfTerrainLiveBox {
         generation: gen,
         enabled: true,
         mdi_enabled: true,
+        host_terrain_owned: false,
         has_world_seed: false,
         world_seed: 0u64,
         has_center_probe: false,
@@ -1471,6 +1487,7 @@ priv fn prk_acquire_live_box(load_cfg: bool) -> PerfTerrainLiveClaim needs { mar
     if load_cfg {
         initial.enabled = prk_apply_cfg(mut initial.state)
         initial.mdi_enabled = prk_cfg_mdi_enabled(initial.enabled)
+        initial.host_terrain_owned = if initial.enabled { prk_host_owns_terrain() } else { false }
     }
     let new_h: u64 = match std.hot.try_box_new_shared<PerfTerrainLiveBox>(move initial) {
         .Ok(val) => val,
@@ -1660,6 +1677,17 @@ priv fn prk_apply_cfg(mut st: PerfTerrainV2State) -> bool needs { marrow.Core } 
             .None => prk_cfg_bool("vessel.mdi_terrain", !profile_off),
         },
     }
+}
+
+// Returns `true` when the active host runtime owns terrain meshing and draw submission.
+// `Core.host_caps_mask()` carries `abi_vtable.SVC_BIT_*` (`SVC_ALL_MASK = 0x07FF` on both
+// `RuntimeCore` and default `SimHostV2`), sharing bit 0 with `wire.HCAP_TERRAIN_HOOK`.
+// Requiring `mod_meta(0).is_builtin` separates live `RuntimeCore` (slot 0 is always marked
+// built-in) from default `SimHostV2` (empty mod table) while returning `false` whenever bit 0
+// (`HCAP_TERRAIN_HOOK`) is clear.
+priv fn prk_host_owns_terrain() -> bool needs { marrow.Core } {
+    (marrow.Core.host_caps_mask() & V2_HCAP_TERRAIN_HOOK) != 0u64
+        && marrow.Core.mod_meta(0u32).is_builtin
 }
 
 // Precedence for Blood MDI hooks: canonical `vessel.mdi_terrain` > fallback
@@ -2089,7 +2117,7 @@ priv fn prk_live_block_change() -> u32 needs { marrow.Core, marrow.WorldRead } {
     match prk_try_claim_existing() {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfTerrainLiveBox = move slot
-            let out: u32 = if box_val.enabled {
+            let out: u32 = if box_val.enabled && !box_val.host_terrain_owned {
                 let ev: marrow.EventContext = marrow.Core.event_context()
                 if ev.hook_id == 0u16 || !box_val.state.has_camera || ev.dim != box_val.state.last_dim {
                     0u32
@@ -2288,6 +2316,7 @@ pub fn on_init() -> bool needs { marrow.Core } {
                 box_val.generation = prk_next_gen(box_val.generation)
                 box_val.enabled = false
                 box_val.mdi_enabled = false
+                box_val.host_terrain_owned = false
                 prk_reset_live_world(mut box_val)
                 box_val.has_world_seed = false
                 box_val.world_seed = 0u64
@@ -2325,6 +2354,7 @@ pub fn on_init() -> bool needs { marrow.Core } {
             }
             box_val.enabled = prk_apply_cfg(mut box_val.state)
             box_val.mdi_enabled = prk_cfg_mdi_enabled(box_val.enabled)
+            box_val.host_terrain_owned = if box_val.enabled { prk_host_owns_terrain() } else { false }
             prk_release_live_box(handle, persisted, move box_val)
             marrow.Core.log(marrow.LogLevel.Info, "perf_terrain: initialized resident state")
             true
@@ -2358,7 +2388,7 @@ pub fn on_world_load() -> bool needs { marrow.Core } {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfTerrainLiveBox = move slot
             prk_reset_live_world(mut box_val)
-            if box_val.enabled {
+            if box_val.enabled && !box_val.host_terrain_owned {
                 box_val.world_seed = marrow.Core.rng_seed()
                 box_val.has_world_seed = true
             } else {
@@ -2380,7 +2410,7 @@ pub fn on_chunk_unload() -> u32 needs { marrow.Core } {
     match prk_try_claim_existing() {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfTerrainLiveBox = move slot
-            let out: u32 = if box_val.enabled {
+            let out: u32 = if box_val.enabled && !box_val.host_terrain_owned {
                 let ev: marrow.EventContext = marrow.Core.event_context()
                 if ev.hook_id == 0u16 {
                     0u32
@@ -2433,6 +2463,7 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
                 let prev_mdi_active: bool = box_val.enabled && box_val.mdi_enabled
                 box_val.enabled = false
                 box_val.mdi_enabled = false
+                box_val.host_terrain_owned = false
                 if prev_mdi_active {
                     box_val.staged_tasks.clear()
                     prk_clear_draw_batches(mut box_val)
@@ -2452,15 +2483,23 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
                 box_val.generation = prk_next_gen(box_val.generation)
             }
             let prev_mdi_active: bool = box_val.enabled && box_val.mdi_enabled
+            let prev_host_owned: bool = box_val.host_terrain_owned
             box_val.enabled = prk_apply_cfg(mut box_val.state)
             box_val.mdi_enabled = prk_cfg_mdi_enabled(box_val.enabled)
+            box_val.host_terrain_owned = if box_val.enabled { prk_host_owns_terrain() } else { false }
             let new_mdi_active: bool = box_val.enabled && box_val.mdi_enabled
-            if !fresh && prev_mdi_active != new_mdi_active {
-                box_val.staged_tasks.clear()
-                prk_clear_draw_batches(mut box_val)
-                if new_mdi_active {
-                    prk_forget_drained_generations(mut box_val.state)
-                    prk_clear_digests(mut box_val)
+            if !fresh && (prev_mdi_active != new_mdi_active || prev_host_owned != box_val.host_terrain_owned) {
+                if box_val.host_terrain_owned {
+                    prk_reset_live_world(mut box_val)
+                    box_val.has_world_seed = false
+                    box_val.world_seed = 0u64
+                } else {
+                    box_val.staged_tasks.clear()
+                    prk_clear_draw_batches(mut box_val)
+                    if new_mdi_active {
+                        prk_forget_drained_generations(mut box_val.state)
+                        prk_clear_digests(mut box_val)
+                    }
                 }
             }
             box_val.has_center_probe = false
@@ -2478,7 +2517,7 @@ pub fn on_frame_begin() -> u32 needs { marrow.Core, marrow.WorldRead } {
     match prk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfTerrainLiveBox = move slot
-            let out: u32 = if box_val.enabled {
+            let out: u32 = if box_val.enabled && !box_val.host_terrain_owned {
                 let _ = prk_sync_world_seed(mut box_val)
                 let tick: u64 = marrow.Core.tick()
                 let (dim, cx, cy, cz, yaw, pitch): (i32, f64, f64, f64, f32, f32) = prk_resolve_camera()
@@ -2547,7 +2586,7 @@ pub fn on_client_tick() -> u32 needs { marrow.Core, marrow.WorldRead } {
     match prk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfTerrainLiveBox = move slot
-            let out: u32 = if box_val.enabled {
+            let out: u32 = if box_val.enabled && !box_val.host_terrain_owned {
                 let _ = prk_sync_world_seed(mut box_val)
                 let tick: u64 = marrow.Core.tick()
                 let (dim, cx, cy, cz, _yaw, _pitch): (i32, f64, f64, f64, f32, f32) = prk_resolve_camera()
@@ -2598,7 +2637,7 @@ pub fn on_vessel_terrain_rebuild() -> u32 needs { marrow.Core, marrow.WorldRead 
             let box_val: PerfTerrainLiveBox = move slot
             let out: u32 = if box_val.enabled && box_val.mdi_enabled {
                 box_val.terrain_rebuilds_seen = std.u64.saturating_add(box_val.terrain_rebuilds_seen, 1u64)
-                if prk_sync_world_seed(mut box_val) {
+                if box_val.host_terrain_owned || prk_sync_world_seed(mut box_val) {
                     0u32
                 } else {
                     prk_rebuild_live_box(mut box_val)
@@ -2624,11 +2663,34 @@ priv fn prk_dispatch_terrain_host_pass(pass_id: u8) -> u32 needs { marrow.GpuV2 
     marrow.GpuV2.terrain_host_pass(pass_id)
 }
 
-priv fn prk_selected_terrain_host_pass() -> Option<u8> {
-    // `.VesselTerrainDraw` does not yet receive an identified layer/group selector from the
-    // host adapters or runtime. Leave the host pass unrequested so non-Solid layers (such as
-    // `Cutout`, `Translucent`, or `Tripwire`) never trigger a `Solid` draw or hide vanilla.
-    .None
+@budget(max_heap_allocs: 0)
+priv fn prk_selected_terrain_pass_mask(ev: marrow.EventContext) -> u32 {
+    if ev.hook_id != V2_HOOK_ID_VESSEL_TERRAIN_DRAW {
+        return 0u32
+    }
+    ev.flags & V2_TERRAIN_HOST_PASS_MASK
+}
+
+@budget(max_heap_allocs: 0)
+priv fn prk_dispatch_terrain_host_pass_mask(mask: u32) -> u32 needs { marrow.GpuV2 } {
+    let masked: u32 = mask & V2_TERRAIN_HOST_PASS_MASK
+    if masked == 0u32 {
+        return 0u32
+    }
+    let accepted: u32 = 0u32
+    if (masked & V2_TERRAIN_PASS_BIT_SOLID) != 0u32 {
+        accepted = std.u32.saturating_add(accepted, prk_dispatch_terrain_host_pass(0u8))
+    }
+    if (masked & V2_TERRAIN_PASS_BIT_CUTOUT) != 0u32 {
+        accepted = std.u32.saturating_add(accepted, prk_dispatch_terrain_host_pass(1u8))
+    }
+    if (masked & V2_TERRAIN_PASS_BIT_CUTOUT_MIPPED) != 0u32 {
+        accepted = std.u32.saturating_add(accepted, prk_dispatch_terrain_host_pass(2u8))
+    }
+    if (masked & V2_TERRAIN_PASS_BIT_TRANSLUCENT) != 0u32 {
+        accepted = std.u32.saturating_add(accepted, prk_dispatch_terrain_host_pass(3u8))
+    }
+    accepted
 }
 
 /// Standalone 0-argument `.VesselTerrainDraw` (hook bit 41) entrypoint for fused `.bmod` dispatch.
@@ -2636,42 +2698,48 @@ priv fn prk_selected_terrain_host_pass() -> Option<u8> {
 /// Immediately returns `0` with zero heap allocations when uninitialized, busy, disabled, or
 /// when canonical `vessel.mdi_terrain` (or fallback `vessel.terrain_mdi` /
 /// `vessel.terrain_region_arena`) is off, without calling `marrow.GpuV2.terrain_host_pass` or
-/// `marrow.Core.cancel_event`. Emits each of the four render passes (`Solid`, `Cutout`,
-/// `Translucent`, `Tripwire`) into its own retained pre-reserved `MultiDrawBatch` so later
-/// passes never clear earlier ones before inspection or submission, and returns the total
-/// emitted draw count. Because `.VesselTerrainDraw` does not yet carry a layer selector and
-/// `terrain_host_pass` only signals request acceptance (not rendered draw count), the hook
-/// leaves the host pass unrequested and never calls `marrow.Core.cancel_event()`, keeping
-/// vanilla terrain rendering intact until host/runtime layer dispatch and post-draw veto land.
+/// `marrow.Core.cancel_event`. On live host-owned terrain (`host_terrain_owned`), skips local
+/// CPU `MultiDrawBatch` emission and returns `0`. Otherwise emits each of the four render
+/// passes (`Solid`, `Cutout`, `Translucent`, `Tripwire`) into its own retained pre-reserved
+/// `MultiDrawBatch` and returns the total emitted draw count. When `Core.event_context()`
+/// carries `hook_id == 41`, forwards each set bit of `flags & 0x0F` (`Solid -> 0`,
+/// `Cutout -> 1`, `CutoutMipped -> 2`, `Translucent -> 3`; `Tripwire` bit 4 stays unrequested)
+/// to `marrow.GpuV2.terrain_host_pass` after releasing the resident box, leaving post-draw
+/// cancellation to the runtime.
 pub fn on_vessel_terrain_draw() -> u32 needs { marrow.Core, marrow.GpuV2 } {
     match prk_try_claim_existing() {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfTerrainLiveBox = move slot
             let (out, run_host_pass): (u32, bool) = if box_val.enabled && box_val.mdi_enabled {
                 box_val.terrain_draws_seen = std.u64.saturating_add(box_val.terrain_draws_seen, 1u64)
-                let emitted: u32 = if prk_sync_world_seed(mut box_val) || box_val.state.origin_table.active_count == 0u32 {
-                    prk_clear_draw_batches(mut box_val)
-                    0u32
+                if box_val.host_terrain_owned {
+                    (0u32, true)
                 } else {
-                    let masks: [u8; 256] = [0u8; 256]
-                    let n_solid: u32 = box_val.state.emit_pass_batch(RenderPass.Solid, mut masks, mut box_val.draw_batch_solid)
-                    let n_cutout: u32 = box_val.state.emit_pass_batch(RenderPass.Cutout, mut masks, mut box_val.draw_batch_cutout)
-                    let n_trans: u32 = box_val.state.emit_pass_batch(RenderPass.Translucent, mut masks, mut box_val.draw_batch_translucent)
-                    let n_trip: u32 = box_val.state.emit_pass_batch(RenderPass.Tripwire, mut masks, mut box_val.draw_batch_tripwire)
-                    box_val.last_pass_draws[0u64] = n_solid
-                    box_val.last_pass_draws[1u64] = n_cutout
-                    box_val.last_pass_draws[2u64] = n_trans
-                    box_val.last_pass_draws[3u64] = n_trip
-                    n_solid + n_cutout + n_trans + n_trip
+                    let emitted: u32 = if prk_sync_world_seed(mut box_val) || box_val.state.origin_table.active_count == 0u32 {
+                        prk_clear_draw_batches(mut box_val)
+                        0u32
+                    } else {
+                        let masks: [u8; 256] = [0u8; 256]
+                        let n_solid: u32 = box_val.state.emit_pass_batch(RenderPass.Solid, mut masks, mut box_val.draw_batch_solid)
+                        let n_cutout: u32 = box_val.state.emit_pass_batch(RenderPass.Cutout, mut masks, mut box_val.draw_batch_cutout)
+                        let n_trans: u32 = box_val.state.emit_pass_batch(RenderPass.Translucent, mut masks, mut box_val.draw_batch_translucent)
+                        let n_trip: u32 = box_val.state.emit_pass_batch(RenderPass.Tripwire, mut masks, mut box_val.draw_batch_tripwire)
+                        box_val.last_pass_draws[0u64] = n_solid
+                        box_val.last_pass_draws[1u64] = n_cutout
+                        box_val.last_pass_draws[2u64] = n_trans
+                        box_val.last_pass_draws[3u64] = n_trip
+                        n_solid + n_cutout + n_trans + n_trip
+                    }
+                    (emitted, true)
                 }
-                (emitted, true)
             } else {
                 (0u32, false)
             }
             prk_release_live_box(handle, persisted, move box_val)
             if run_host_pass {
-                if prk_selected_terrain_host_pass() is .Some(pass_id) {
-                    let _accepted: u32 = prk_dispatch_terrain_host_pass(pass_id)
+                let pass_mask: u32 = prk_selected_terrain_pass_mask(marrow.Core.event_context())
+                if pass_mask != 0u32 {
+                    let _accepted: u32 = prk_dispatch_terrain_host_pass_mask(pass_mask)
                 }
             }
             out

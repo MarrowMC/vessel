@@ -795,3 +795,227 @@ test "entitycull_hooks_v2_holder_invalidates_stale_opacity_after_reenable" {
         assert !h.snapshot().origin_opaque
     }
 }
+
+@derive(Copy)
+priv struct EcLiveMockVtableState {
+    pub handle: u64
+    pub host_caps: u64
+    pub has_builtin_mod: bool
+    pub wr_get_block_calls: u32
+    pub wr_other_calls: u32
+    pub save_calls: u32
+    pub other_calls: u32
+}
+
+priv layer EcLiveVtableInvoker(
+    st: std.sync.Shared<std.sync.Mutex<EcLiveMockVtableState>>,
+): marrow.VtableInvoker {
+    fn call(_ctx: marrow.VtableCallCtx, _svc_id: u32, op: u32, in_bytes: [u8], mut out: [u8]) -> i32 {
+        if op == marrow.OP_CORE_STATE_HANDLE_GET {
+            let h: u64 = std.sync.Shared.with_mutex<EcLiveMockVtableState, u64>(st, |mut s: EcLiveMockVtableState| -> u64 {
+                s.handle
+            })
+            let _ = marrow.encode_u64_resp(mut out, h)
+            return 8i32
+        }
+        if op == marrow.OP_CORE_STATE_HANDLE_SET {
+            if marrow.decode_u64_resp(in_bytes) is .Some(h) {
+                std.sync.Shared.with_mutex<EcLiveMockVtableState, ()>(st, |mut s: EcLiveMockVtableState| {
+                    s.handle = h
+                })
+            }
+            return 0i32
+        }
+        if op == marrow.OP_CORE_CFG_GET_STR {
+            if out.len() >= 1u64 {
+                out[0u64] = 0u8
+            }
+            return 1i32
+        }
+        if op == marrow.OP_CORE_HOST_CAPS_MASK {
+            let caps: u64 = std.sync.Shared.with_mutex<EcLiveMockVtableState, u64>(st, |mut s: EcLiveMockVtableState| -> u64 {
+                s.host_caps
+            })
+            let _ = marrow.encode_u64_resp(mut out, caps)
+            return 8i32
+        }
+        if op == marrow.OP_CORE_MOD_META {
+            let slot: u32 = marrow.decode_u32_resp(in_bytes) ?? 0u32
+            let builtin: bool = std.sync.Shared.with_mutex<EcLiveMockVtableState, bool>(st, |mut s: EcLiveMockVtableState| -> bool {
+                s.has_builtin_mod && slot == 0u32
+            })
+            let info: marrow.ModInfo = marrow.ModInfo {
+                slot: slot,
+                caps_mask: 0u64,
+                hooks_mask: 0u64,
+                traps: 0u32,
+                enabled: builtin,
+                last_us: 0u32,
+                is_builtin: builtin,
+            }
+            let _ = marrow.encode_mod_info(mut out, info)
+            return marrow.MOD_INFO_WIRE_BYTES.to_i32()
+        }
+        if op == marrow.OP_CORE_LOG {
+            return 0i32
+        }
+        if op == marrow.OP_WR_GET_BLOCK {
+            std.sync.Shared.with_mutex<EcLiveMockVtableState, ()>(st, |mut s: EcLiveMockVtableState| {
+                s.wr_get_block_calls += 1u32
+            })
+            let _ = marrow.encode_u32_resp(mut out, 1u32)
+            return 4i32
+        }
+        if op >= 0x0700u32 && op <= 0x07FFu32 {
+            std.sync.Shared.with_mutex<EcLiveMockVtableState, ()>(st, |mut s: EcLiveMockVtableState| {
+                s.wr_other_calls += 1u32
+            })
+            return 0i32
+        }
+        if op >= 0x0900u32 && op <= 0x09FFu32 {
+            std.sync.Shared.with_mutex<EcLiveMockVtableState, ()>(st, |mut s: EcLiveMockVtableState| {
+                s.save_calls += 1u32
+            })
+            return 0i32
+        }
+        std.sync.Shared.with_mutex<EcLiveMockVtableState, ()>(st, |mut s: EcLiveMockVtableState| {
+            s.other_calls += 1u32
+        })
+        0i32
+    }
+}
+
+priv fn ec_builtin_mod_info() -> marrow.ModInfo {
+    marrow.ModInfo {
+        slot: 0u32,
+        caps_mask: 0u64,
+        hooks_mask: 0u64,
+        traps: 0u32,
+        enabled: true,
+        last_us: 0u32,
+        is_builtin: true,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ec_budget_live_cycle() -> (u64, u64, bool, u64, u64) needs {
+    marrow.Core,
+    marrow.WorldRead,
+    marrow.Save,
+} {
+    let fb: u64 = on_frame_begin()
+    let cl: u64 = on_chunk_load()
+    let cu: bool = on_chunk_unload()
+    let bp: u64 = on_block_place()
+    let bb: u64 = on_block_break()
+    (fb, cl, cu, bp, bb)
+}
+
+test "entitycull_hooks_v2_live_host_skips_vtable_polling_and_zero_alloc" {
+    let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+        vtable_addr: 0x1000u64,
+        host_ctx: 0x2000u64,
+        mod_slot: 0u32,
+        granted_caps: std.u64.MAX,
+    }
+    let mst: std.sync.Shared<std.sync.Mutex<EcLiveMockVtableState>> =
+        std.sync.Shared.new_mutex<EcLiveMockVtableState>(EcLiveMockVtableState {
+            handle: 0u64,
+            host_caps: V2_HCAP_TERRAIN_HOOK,
+            has_builtin_mod: true,
+            wr_get_block_calls: 0u32,
+            wr_other_calls: 0u32,
+            save_calls: 0u32,
+            other_calls: 0u32,
+        })
+    defer std.sync.Shared.release_mutex<EcLiveMockVtableState>(move mst)
+
+    provide { marrow.VtableInvoker = EcLiveVtableInvoker(mst) } {
+        provide {
+            marrow.Core = marrow.BmodCoreLayer(ctx),
+            marrow.WorldRead = marrow.BmodWorldReadLayer(ctx),
+            marrow.Save = marrow.BmodSaveLayer(ctx),
+        } {
+            // Lazy pre-init acquisition also skips WorldRead and Save on a live host.
+            assert on_frame_begin() == 0u64
+            assert on_chunk_load() == 0u64
+            assert on_init()
+            assert live_enabled()
+
+            let (fb, cl, cu, bp, bb): (u64, u64, bool, u64, u64) = ec_budget_live_cycle()
+            assert fb == 0u64 && cl == 0u64 && !cu && bp == 0u64 && bb == 0u64
+
+            // Full SVC_ALL_MASK (0x07FF) on a live host stays silent across reload.
+            std.sync.Shared.with_mutex<EcLiveMockVtableState, ()>(mst, |mut s: EcLiveMockVtableState| {
+                s.host_caps = 0x07FFu64
+            })
+            assert on_config_reload()
+            let (fb2, cl2, cu2, bp2, bb2): (u64, u64, bool, u64, u64) = ec_budget_live_cycle()
+            assert fb2 == 0u64 && cl2 == 0u64 && !cu2 && bp2 == 0u64 && bb2 == 0u64
+            assert on_shutdown()
+        }
+    }
+    let snap: EcLiveMockVtableState = std.sync.Shared.with_mutex<EcLiveMockVtableState, EcLiveMockVtableState>(
+        mst,
+        |mut s: EcLiveMockVtableState| -> EcLiveMockVtableState { s },
+    )
+    assert snap.wr_get_block_calls == 0u32
+    assert snap.wr_other_calls == 0u32
+    assert snap.save_calls == 0u32
+    assert snap.other_calls == 0u32
+
+    // SimHostV2 with host_caps_mask == 0 (or bit 0 clear with builtin mod) keeps local mode,
+    // reloads into silent host-owned mode (even with entitycull.enabled = false), and restores cleanly.
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    let _ = marrow.sim_add_player(sim, 7u32, 0i32, marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 0.0f64 })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.host_caps_mask = 0u64
+    })
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 1u32)
+        assert on_init()
+        assert on_chunk_load() == 1u64
+        assert on_frame_begin() == 1u64
+        assert on_block_place() == 1u64
+
+        // Bit 0 clear (0x07FE) with builtin mod stays in local SimHost mode.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.host_caps_mask = 0x07FEu64
+            s.mods.push(ec_builtin_mod_info())
+        })
+        assert on_config_reload()
+        assert on_chunk_load() == 1u64
+
+        // Enabling HCAP_TERRAIN_HOOK with builtin mod clears sections and stays silent.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.host_caps_mask = V2_HCAP_TERRAIN_HOOK
+        })
+        assert on_config_reload()
+        if live_snapshot() is .Some(ls) {
+            assert ls.section_count == 0u64
+        } else {
+            assert false
+        }
+        assert on_frame_begin() == 0u64
+        assert on_chunk_load() == 0u64
+        assert on_block_place() == 0u64
+
+        // Disabling entitycull.enabled under default profile on a live host keeps chunk/block hooks silent.
+        marrow.Save.cfg_set("entitycull.enabled", "false")
+        assert !on_config_reload()
+        assert on_chunk_load() == 0u64
+        assert on_block_break() == 0u64
+
+        // Restoring host_caps_mask == 0 returns to local SimHost mode.
+        marrow.Save.cfg_set("entitycull.enabled", "true")
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.host_caps_mask = 0u64
+        })
+        assert on_config_reload()
+        assert on_chunk_load() == 1u64
+        assert on_frame_begin() == 1u64
+        assert on_shutdown()
+    }
+}
