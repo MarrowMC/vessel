@@ -1119,12 +1119,25 @@ public final class VesselMmdl2Exporter {
         private final Header header;
         private final ExportStats stats;
         private final int crc32;
+        private final List<String> missingBindings;
 
         ExportResult(byte[] bytes, Header header, ExportStats stats) {
+            this(bytes, header, stats, Collections.<String>emptyList());
+        }
+
+        ExportResult(byte[] bytes, Header header, ExportStats stats, List<String> missingBindings) {
             this.bytes = bytes;
             this.header = header;
             this.stats = stats;
             this.crc32 = computeCrc32(bytes, 0, bytes.length);
+            this.missingBindings = (missingBindings == null || missingBindings.isEmpty())
+                ? Collections.<String>emptyList()
+                : Collections.unmodifiableList(new ArrayList<String>(missingBindings));
+        }
+
+        /** Required reflective bindings that were unavailable during export (empty when complete). */
+        public List<String> missingBindings() {
+            return missingBindings;
         }
 
         /** IEEE CRC-32 checksum over the complete encoded image (for external transport checks). */
@@ -1401,7 +1414,10 @@ public final class VesselMmdl2Exporter {
         exportInto(source, builder);
         byte[] bytes = builder.build();
         Header header = decodeHeader(bytes);
-        return new ExportResult(bytes, header, builder.stats());
+        List<String> missing = (source instanceof ReflectiveModelExportSource)
+            ? ((ReflectiveModelExportSource) source).missingBindings()
+            : Collections.<String>emptyList();
+        return new ExportResult(bytes, header, builder.stats(), missing);
     }
 
     /** Appends all states and biomes from {@code source} into {@code builder}. */
@@ -2724,12 +2740,42 @@ public final class VesselMmdl2Exporter {
         private static final String CLS_BIOME = "net/minecraft/world/level/biome/Biome";
         private static final String CLS_BIOME_EFFECTS = "net/minecraft/world/level/biome/BiomeSpecialEffects";
 
+        // Canonical Mojang internal names (26.1.2 BlockStateModelSet + record BakedQuad pipeline).
+        private static final String CLS_STATE_MODEL_SET_26 = "net/minecraft/client/renderer/block/BlockStateModelSet";
+        private static final String CLS_BLOCK_STATE_MODEL_26 = "net/minecraft/client/renderer/block/dispatch/BlockStateModel";
+        private static final String CLS_BLOCK_STATE_MODEL_PART_26 = "net/minecraft/client/renderer/block/dispatch/BlockStateModelPart";
+        private static final String CLS_WEIGHTED_VARIANTS_26 = "net/minecraft/client/renderer/block/dispatch/WeightedVariants";
+        private static final String CLS_WEIGHTED_LIST_26 = "net/minecraft/util/random/WeightedList";
+        private static final String CLS_WEIGHTED_26 = "net/minecraft/util/random/Weighted";
+        private static final String CLS_MULTIPART_MODEL_26 = "net/minecraft/client/renderer/block/dispatch/multipart/MultiPartModel";
+        private static final String CLS_MULTIPART_SHARED_26 = "net/minecraft/client/renderer/block/dispatch/multipart/MultiPartModel$SharedBakedState";
+        private static final String CLS_MULTIPART_SELECTOR_26 = "net/minecraft/client/renderer/block/dispatch/multipart/MultiPartModel$Selector";
+        private static final String CLS_BAKED_QUAD_26 = "net/minecraft/client/resources/model/geometry/BakedQuad";
+        private static final String CLS_MATERIAL_INFO_26 = "net/minecraft/client/resources/model/geometry/BakedQuad$MaterialInfo";
+        private static final String CLS_CHUNK_SECTION_LAYER_26 = "net/minecraft/client/renderer/chunk/ChunkSectionLayer";
+        private static final String CLS_VEC3FC = "org/joml/Vector3fc";
+        private static final int BAKED_QUAD_26_FLAG_ANIMATED = 2;
+
+        /**
+         * Maximum flat weighted variant combinations emitted when expanding a multipart model
+         * containing nested weighted children into {@link VesselMmdl2Exporter#STATE_FLAG_RANDOM_VARIANT}.
+         *
+         * <p>{@code MMD2} v1 represents each state as either a union of all variants
+         * ({@code STATE_FLAG_MULTIPART}) or a single weighted seeded pick
+         * ({@code STATE_FLAG_RANDOM_VARIANT}). To preserve nested weighted alternatives without
+         * altering the v1 wire format, multipart states with at least one weighted child are
+         * expanded as the Cartesian product of active selector groups up to this cap (keeping the
+         * highest-weight alternatives when capped and emitting a {@code WARN} diagnostic).
+         */
+        public static final int MAX_MULTIPART_WEIGHTED_COMBINATIONS = 256;
+
         // Canonical MCP internal names (1.7.10).
         private static final String CLS_LEGACY_BLOCK = "net/minecraft/block/Block";
         private static final String CLS_LEGACY_ICON = "net/minecraft/util/IIcon";
         private static final String CLS_LEGACY_BIOME = "net/minecraft/world/biome/BiomeGenBase";
 
         private final boolean legacy17;
+        private final boolean useModelSet26;
         private final HostDiagRing diag;
         private final List<?> modernStates;
         private final List<LegacyBlockEntry> legacyEntries;
@@ -2739,7 +2785,9 @@ public final class VesselMmdl2Exporter {
         private final FastCubeResolver fastCubeResolver;
         private final ModernHandles modern;
         private final LegacyHandles legacy;
+        private final List<String> missingBindings;
         private int errors;
+        private int cappedMultipartStates;
 
         private ReflectiveModelExportSource(
             boolean legacy17,
@@ -2763,6 +2811,24 @@ public final class VesselMmdl2Exporter {
             this.fastCubeResolver = fastCubeResolver;
             this.modern = modern;
             this.legacy = legacy;
+            this.useModelSet26 = !legacy17
+                && modern != null
+                && modern.mStateModelSetGet != null
+                && ((modern.clsStateModelSet != null && modern.clsStateModelSet.isInstance(modelShaper))
+                    || modern.mGetBlockModel == null);
+            List<String> missing = legacy17
+                ? computeMissingLegacyBindings(legacy)
+                : computeMissingModernBindings(modern, this.useModelSet26);
+            this.missingBindings = missing.isEmpty()
+                ? Collections.<String>emptyList()
+                : Collections.unmodifiableList(missing);
+            if (!this.missingBindings.isEmpty()) {
+                recordDiag(
+                    "MMDL2_MISSING_BINDINGS",
+                    "Missing required model export bindings (exported pack may be empty): "
+                        + joinComma(this.missingBindings)
+                );
+            }
         }
 
         /** Creates a modern ({@code 1.21.1} / {@code 26.1.2}) exporter using public lookup and default tint mapping. */
@@ -2859,6 +2925,26 @@ public final class VesselMmdl2Exporter {
             return legacy17;
         }
 
+        /** Returns {@code true} when bound to the Minecraft 26.1.2 {@code BlockStateModelSet} pipeline. */
+        public boolean isModelSet26() {
+            return useModelSet26;
+        }
+
+        /** Returns an unmodifiable list of required reflective bindings that failed to resolve. */
+        public List<String> missingBindings() {
+            return missingBindings;
+        }
+
+        /** Returns {@code true} when all required reflective bindings resolved cleanly. */
+        public boolean hasRequiredBindings() {
+            return missingBindings.isEmpty();
+        }
+
+        /** Returns the count of multipart states whose weighted expansion exceeded {@link #MAX_MULTIPART_WEIGHTED_COMBINATIONS}. */
+        public int cappedMultipartStates() {
+            return cappedMultipartStates;
+        }
+
         @Override
         public int stateCount() {
             return legacy17 ? legacyEntries.size() : modernStates.size();
@@ -2885,10 +2971,17 @@ public final class VesselMmdl2Exporter {
 
         private StateSpec exportModernState(int stateId) {
             Object state = modernStates.get(stateId);
-            if (state == null || modern.mGetBlockModel == null) {
+            if (state == null) {
                 return StateSpec.empty();
             }
-            Object model = invoke("BlockModelShaper.getBlockModel", modern.mGetBlockModel, modelShaper, state);
+            Object model;
+            if (useModelSet26) {
+                model = invoke("BlockStateModelSet.get", modern.mStateModelSetGet, modelShaper, state);
+            } else if (modern.mGetBlockModel != null) {
+                model = invoke("BlockModelShaper.getBlockModel", modern.mGetBlockModel, modelShaper, state);
+            } else {
+                return StateSpec.empty();
+            }
             if (model == null) {
                 return StateSpec.empty();
             }
@@ -2903,8 +2996,12 @@ public final class VesselMmdl2Exporter {
             boolean isCutoutPass = renderPass == PASS_CUTOUT || renderPass == PASS_CUTOUT_MIPPED;
 
             boolean[] metaFlags = new boolean[2]; // [0] = randomVariant, [1] = multipart
+            int[] observedPass = new int[] { -1 };
             List<VariantSpec> variants = collectModernVariants(
-                stateId, state, model, isFluid, isCutoutPass, metaFlags, 0);
+                stateId, state, model, isFluid, isCutoutPass, observedPass, metaFlags, 0);
+            if (modern.mGetChunkRenderType == null && observedPass[0] >= 0) {
+                renderPass = observedPass[0];
+            }
             if (metaFlags[1]) {
                 flags |= STATE_FLAG_MULTIPART;
             } else if (metaFlags[0]) {
@@ -2947,6 +3044,7 @@ public final class VesselMmdl2Exporter {
             Object model,
             boolean isFluid,
             boolean isCutoutPass,
+            int[] observedPass,
             boolean[] metaFlags,
             int depth
         ) {
@@ -2954,53 +3052,72 @@ public final class VesselMmdl2Exporter {
                 return Collections.emptyList();
             }
 
+            // 1.21.1 WeightedBakedModel.
             if (modern.clsWeightedModel != null
                 && modern.clsWeightedModel.isInstance(model)
                 && modern.gWeightedList != null) {
                 Object rawList = invoke("WeightedBakedModel.list", modern.gWeightedList, model);
                 if (rawList instanceof List) {
-                    List<?> entries = (List<?>) rawList;
-                    if (!entries.isEmpty()) {
-                        if (entries.size() > 1) {
-                            metaFlags[0] = true;
-                        }
-                        List<VariantSpec> out = new ArrayList<VariantSpec>(entries.size());
-                        for (int i = 0; i < entries.size(); i++) {
-                            Object entry = entries.get(i);
-                            if (entry == null) {
-                                continue;
-                            }
-                            Object subModel = extractWeightedData(entry);
-                            int weight = extractWeightedInt(entry);
-                            List<VariantSpec> subVariants = collectModernVariants(
-                                stateId, state, subModel, isFluid, isCutoutPass, metaFlags, depth + 1);
-                            if (subVariants.isEmpty()) {
-                                out.add(VariantSpec.of(clampWeight(weight), 0, Collections.<QuadEntry>emptyList()));
-                            } else {
-                                for (int j = 0; j < subVariants.size(); j++) {
-                                    VariantSpec sv = subVariants.get(j);
-                                    int combinedW = clampWeight((long) weight * Math.max(1, sv.weight()));
-                                    out.add(VariantSpec.of(combinedW, sv.cullFaceMask(), sv.quads()));
-                                }
-                            }
-                        }
-                        return out;
+                    List<VariantSpec> weighted = collectWeightedEntries(
+                        stateId, state, (List<?>) rawList, false, isFluid, isCutoutPass, observedPass, metaFlags, depth);
+                    if (weighted != null) {
+                        return weighted;
                     }
                 }
             }
 
-            if (modern.clsMultiPartModel != null
-                && modern.clsMultiPartModel.isInstance(model)
-                && modern.gMultiPartSelectors != null) {
-                metaFlags[1] = true;
-                Object rawSelectors = invoke("MultiPartBakedModel.selectors", modern.gMultiPartSelectors, model);
-                if (rawSelectors instanceof List) {
-                    return collectMultiPartVariants(
-                        stateId, state, (List<?>) rawSelectors, isFluid, isCutoutPass, depth);
+            // 26.1.2 WeightedVariants (WeightedList<BlockStateModel>).
+            if (modern.clsWeightedVariants26 != null
+                && modern.clsWeightedVariants26.isInstance(model)
+                && modern.gWeightedVariantsList26 != null) {
+                Object wList = invoke("WeightedVariants.list", modern.gWeightedVariantsList26, model);
+                List<?> entries = unwrapWeightedList26(wList);
+                if (entries != null) {
+                    List<VariantSpec> weighted = collectWeightedEntries(
+                        stateId, state, entries, true, isFluid, isCutoutPass, observedPass, metaFlags, depth);
+                    if (weighted != null) {
+                        return weighted;
+                    }
                 }
             }
 
-            List<QuadEntry> quads = collectModelQuads(stateId, state, model, isFluid, isCutoutPass);
+            // 1.21.1 MultiPartBakedModel.
+            if (modern.clsMultiPartModel != null
+                && modern.clsMultiPartModel.isInstance(model)
+                && modern.gMultiPartSelectors != null) {
+                Object rawSelectors = invoke("MultiPartBakedModel.selectors", modern.gMultiPartSelectors, model);
+                if (rawSelectors instanceof List) {
+                    List<?> selectors = (List<?>) rawSelectors;
+                    List<Object> activeModels = new ArrayList<Object>(selectors.size());
+                    for (int i = 0; i < selectors.size(); i++) {
+                        Object selector = selectors.get(i);
+                        if (selector == null) {
+                            continue;
+                        }
+                        Object pred = extractSelectorPredicate(selector);
+                        Object subModel = extractSelectorModel(selector);
+                        if (pred != null && !evalPredicate(pred, state)) {
+                            continue;
+                        }
+                        if (subModel != null) {
+                            activeModels.add(subModel);
+                        }
+                    }
+                    return collectMultiPartVariants(
+                        stateId, state, activeModels, isFluid, isCutoutPass, observedPass, metaFlags, depth);
+                }
+            }
+
+            // 26.1.2 MultiPartModel.
+            if (modern.clsMultiPartModel26 != null && modern.clsMultiPartModel26.isInstance(model)) {
+                List<Object> activeModels = resolveMultiPartModels26(model, state);
+                if (activeModels != null) {
+                    return collectMultiPartVariants(
+                        stateId, state, activeModels, isFluid, isCutoutPass, observedPass, metaFlags, depth);
+                }
+            }
+
+            List<QuadEntry> quads = collectModelQuads(stateId, state, model, isFluid, isCutoutPass, observedPass);
             if (quads.isEmpty()) {
                 return Collections.emptyList();
             }
@@ -3008,48 +3125,245 @@ public final class VesselMmdl2Exporter {
             return Collections.singletonList(VariantSpec.of(1, cullMask, quads));
         }
 
-        // mmdl2_codec.blood emits every listed variant when STATE_FLAG_MULTIPART is set, so each
-        // active selector maps cleanly to one variant entry (maximizing part-level deduplication).
+        private List<VariantSpec> collectWeightedEntries(
+            int stateId,
+            Object state,
+            List<?> entries,
+            boolean format26,
+            boolean isFluid,
+            boolean isCutoutPass,
+            int[] observedPass,
+            boolean[] metaFlags,
+            int depth
+        ) {
+            if (entries.isEmpty()) {
+                return null;
+            }
+            List<VariantSpec> out = new ArrayList<VariantSpec>(entries.size());
+            for (int i = 0; i < entries.size(); i++) {
+                Object entry = entries.get(i);
+                if (entry == null) {
+                    continue;
+                }
+                Object subModel = format26 ? extractWeightedData26(entry) : extractWeightedData(entry);
+                int weight = format26 ? extractWeightedInt26(entry) : extractWeightedInt(entry);
+                boolean[] subMeta = new boolean[2];
+                List<VariantSpec> subVariants = collectModernVariants(
+                    stateId, state, subModel, isFluid, isCutoutPass, observedPass, subMeta, depth + 1);
+                if (subVariants.isEmpty()) {
+                    out.add(VariantSpec.of(clampWeight(weight), 0, Collections.<QuadEntry>emptyList()));
+                } else if (subMeta[1]) {
+                    // Merge a deterministic multipart child into one alternative so the outer
+                    // weighted choice keeps all parts of that alternative together.
+                    List<QuadEntry> merged = new ArrayList<QuadEntry>();
+                    int cullMask = 0;
+                    for (int j = 0; j < subVariants.size(); j++) {
+                        VariantSpec sv = subVariants.get(j);
+                        cullMask |= sv.cullFaceMask();
+                        List<QuadEntry> sq = sv.quads();
+                        int take = Math.min(sq.size(), U16_MAX - merged.size());
+                        for (int k = 0; k < take; k++) {
+                            merged.add(sq.get(k));
+                        }
+                    }
+                    out.add(VariantSpec.of(clampWeight(weight), cullMask, merged));
+                } else {
+                    for (int j = 0; j < subVariants.size(); j++) {
+                        VariantSpec sv = subVariants.get(j);
+                        int combinedW = clampWeight((long) weight * Math.max(1, sv.weight()));
+                        out.add(VariantSpec.of(combinedW, sv.cullFaceMask(), sv.quads()));
+                    }
+                }
+            }
+            if (out.size() > 1) {
+                metaFlags[0] = true;
+            }
+            return out;
+        }
+
+        private List<Object> resolveMultiPartModels26(Object model, Object state) {
+            if (modern.gMultiPartModels26 != null) {
+                Object cached = invoke("MultiPartModel.models", modern.gMultiPartModels26, model);
+                if (cached instanceof List) {
+                    List<?> list = (List<?>) cached;
+                    List<Object> out = new ArrayList<Object>(list.size());
+                    for (int i = 0; i < list.size(); i++) {
+                        Object item = list.get(i);
+                        if (item != null) {
+                            out.add(item);
+                        }
+                    }
+                    return out;
+                }
+            }
+            if (modern.gMultiPartShared26 == null) {
+                return null;
+            }
+            Object shared = invoke("MultiPartModel.shared", modern.gMultiPartShared26, model);
+            if (shared == null) {
+                return null;
+            }
+            if (modern.mMultiPartSelectModels26 != null) {
+                Object selected = invoke(
+                    "MultiPartModel$SharedBakedState.selectModels", modern.mMultiPartSelectModels26, shared, state);
+                if (selected instanceof List) {
+                    List<?> list = (List<?>) selected;
+                    List<Object> out = new ArrayList<Object>(list.size());
+                    for (int i = 0; i < list.size(); i++) {
+                        Object item = list.get(i);
+                        if (item != null) {
+                            out.add(item);
+                        }
+                    }
+                    return out;
+                }
+            }
+            if (modern.gMultiPartSharedSelectors26 != null) {
+                Object raw = invoke(
+                    "MultiPartModel$SharedBakedState.selectors", modern.gMultiPartSharedSelectors26, shared);
+                if (raw instanceof List) {
+                    List<?> selectors = (List<?>) raw;
+                    List<Object> out = new ArrayList<Object>(selectors.size());
+                    for (int i = 0; i < selectors.size(); i++) {
+                        Object sel = selectors.get(i);
+                        if (sel == null) {
+                            continue;
+                        }
+                        Object pred = modern.mSelectorCondition26 != null
+                            ? invoke("MultiPartModel$Selector.condition", modern.mSelectorCondition26, sel)
+                            : null;
+                        if (pred != null && !evalPredicate(pred, state)) {
+                            continue;
+                        }
+                        Object sub = modern.mSelectorModel26 != null
+                            ? invoke("MultiPartModel$Selector.model", modern.mSelectorModel26, sel)
+                            : null;
+                        if (sub != null) {
+                            out.add(sub);
+                        }
+                    }
+                    return out;
+                }
+            }
+            return null;
+        }
+
+        // MMD2 v1 invariant: STATE_FLAG_MULTIPART emits every listed variant unconditionally
+        // (no nested weighted group tag). When every active selector is deterministic, emit one
+        // variant per active part with STATE_FLAG_MULTIPART for maximum part-level deduplication.
+        // When any active selector is a weighted group, expand the Cartesian product across active
+        // groups (bounded by MAX_MULTIPART_WEIGHTED_COMBINATIONS) into flat weighted variants with
+        // STATE_FLAG_RANDOM_VARIANT so every weighted alternative is preserved for seeded selection.
         private List<VariantSpec> collectMultiPartVariants(
             int stateId,
             Object state,
-            List<?> selectors,
+            List<Object> activeModels,
             boolean isFluid,
             boolean isCutoutPass,
+            int[] observedPass,
+            boolean[] metaFlags,
             int depth
         ) {
-            List<VariantSpec> out = new ArrayList<VariantSpec>();
-            for (int i = 0; i < selectors.size(); i++) {
-                Object selector = selectors.get(i);
-                if (selector == null) {
-                    continue;
-                }
-                Object pred = extractSelectorPredicate(selector);
-                Object subModel = extractSelectorModel(selector);
-                if (pred != null && !evalPredicate(pred, state)) {
+            List<List<VariantSpec>> groups = new ArrayList<List<VariantSpec>>(activeModels.size());
+            boolean hasWeightedGroup = false;
+            for (int i = 0; i < activeModels.size(); i++) {
+                Object subModel = activeModels.get(i);
+                if (subModel == null) {
                     continue;
                 }
                 boolean[] subMeta = new boolean[2];
                 List<VariantSpec> sub = collectModernVariants(
-                    stateId, state, subModel, isFluid, isCutoutPass, subMeta, depth + 1);
+                    stateId, state, subModel, isFluid, isCutoutPass, observedPass, subMeta, depth + 1);
                 if (sub.isEmpty()) {
                     continue;
                 }
-                if (subMeta[1] || sub.size() == 1) {
+                if (subMeta[1]) {
                     for (int j = 0; j < sub.size(); j++) {
-                        out.add(sub.get(j));
+                        groups.add(Collections.singletonList(sub.get(j)));
                     }
                 } else {
-                    // Single-pass multipart emitter renders every entry; pick the heaviest weighted sub-variant.
-                    VariantSpec best = sub.get(0);
-                    for (int j = 1; j < sub.size(); j++) {
-                        if (sub.get(j).weight() > best.weight()) {
-                            best = sub.get(j);
-                        }
+                    groups.add(sub);
+                    if (sub.size() > 1) {
+                        hasWeightedGroup = true;
                     }
-                    out.add(best);
                 }
             }
+            if (groups.isEmpty()) {
+                metaFlags[1] = true;
+                return Collections.emptyList();
+            }
+            if (!hasWeightedGroup) {
+                metaFlags[1] = true;
+                List<VariantSpec> out = new ArrayList<VariantSpec>(groups.size());
+                for (int i = 0; i < groups.size(); i++) {
+                    out.add(groups.get(i).get(0));
+                }
+                return out;
+            }
+
+            List<WeightedCombo> combos = new ArrayList<WeightedCombo>();
+            combos.add(new WeightedCombo(1L, 0, Collections.<QuadEntry>emptyList()));
+            boolean capped = false;
+            for (int gi = 0; gi < groups.size(); gi++) {
+                List<VariantSpec> group = groups.get(gi);
+                int maxKeep = group.size();
+                if (group.size() > 1 && (long) combos.size() * group.size() > MAX_MULTIPART_WEIGHTED_COMBINATIONS) {
+                    maxKeep = Math.max(1, MAX_MULTIPART_WEIGHTED_COMBINATIONS / combos.size());
+                    capped = true;
+                    group = topWeightedAlternatives(group, maxKeep);
+                }
+                List<WeightedCombo> next = new ArrayList<WeightedCombo>(combos.size() * group.size());
+                for (int ci = 0; ci < combos.size(); ci++) {
+                    WeightedCombo base = combos.get(ci);
+                    for (int ai = 0; ai < group.size(); ai++) {
+                        VariantSpec alt = group.get(ai);
+                        int altW = Math.max(1, alt.weight());
+                        long combinedW = saturatingMulPositive(base.weight, altW);
+                        List<QuadEntry> altQuads = alt.quads();
+                        List<QuadEntry> merged = new ArrayList<QuadEntry>(
+                            Math.min(U16_MAX, base.quads.size() + altQuads.size()));
+                        merged.addAll(base.quads);
+                        int room = U16_MAX - merged.size();
+                        if (altQuads.size() > room) {
+                            capped = true;
+                        }
+                        int take = Math.min(room, altQuads.size());
+                        for (int qi = 0; qi < take; qi++) {
+                            merged.add(altQuads.get(qi));
+                        }
+                        next.add(new WeightedCombo(combinedW, base.cullMask | alt.cullFaceMask(), merged));
+                    }
+                }
+                combos = next;
+            }
+            if (capped) {
+                cappedMultipartStates++;
+                if (diag != null) {
+                    diag.warn(
+                        "MMDL2_MULTIPART_COMBINATIONS_CAPPED",
+                        "state=" + stateId + " nested weighted multipart expanded past "
+                            + MAX_MULTIPART_WEIGHTED_COMBINATIONS + " combinations or 65535 quads"
+                    );
+                }
+            }
+            long maxW = 1L;
+            for (int i = 0; i < combos.size(); i++) {
+                if (combos.get(i).weight > maxW) {
+                    maxW = combos.get(i).weight;
+                }
+            }
+            List<VariantSpec> out = new ArrayList<VariantSpec>(combos.size());
+            for (int i = 0; i < combos.size(); i++) {
+                WeightedCombo c = combos.get(i);
+                int w = maxW <= U16_MAX
+                    ? clampWeight(c.weight)
+                    : clampWeight(Math.round(((double) c.weight / (double) maxW) * U16_MAX));
+                out.add(VariantSpec.of(w, c.cullMask, c.quads));
+            }
+            if (out.size() > 1) {
+                metaFlags[0] = true;
+            }
+            metaFlags[1] = false;
             return out;
         }
 
@@ -3058,39 +3372,88 @@ public final class VesselMmdl2Exporter {
             Object state,
             Object model,
             boolean isFluid,
-            boolean isCutoutPass
+            boolean isCutoutPass,
+            int[] observedPass
         ) {
-            if (modern.mGetQuads == null) {
-                return Collections.emptyList();
-            }
-            Object rng = createRandom();
-            List<QuadEntry> out = new ArrayList<QuadEntry>();
-            for (int face = 0; face <= FACE_COUNT; face++) {
-                Object dir = face < FACE_COUNT ? modern.directions[face] : null;
-                if (face < FACE_COUNT && dir == null) {
-                    continue;
-                }
-                if (rng != null && modern.mRandomSetSeed != null) {
-                    invoke("RandomSource.setSeed", modern.mRandomSetSeed, rng, Long.valueOf(DEFAULT_MODEL_SEED));
-                }
-                Object rawQuads = invoke("BakedModel.getQuads", modern.mGetQuads, model, state, dir, rng);
-                if (!(rawQuads instanceof List)) {
-                    continue;
-                }
-                List<?> quadList = (List<?>) rawQuads;
-                int cullFace = face < FACE_COUNT ? face : FACE_NONE;
-                for (int i = 0; i < quadList.size(); i++) {
-                    Object bq = quadList.get(i);
-                    if (bq == null) {
+            boolean useLegacy21 = modern.mGetQuads != null
+                && (modern.clsBakedModel == null || modern.clsBakedModel.isInstance(model));
+            if (useLegacy21) {
+                Object rng = createRandom();
+                List<QuadEntry> out = new ArrayList<QuadEntry>();
+                for (int face = 0; face <= FACE_COUNT; face++) {
+                    Object dir = face < FACE_COUNT ? modern.directions[face] : null;
+                    if (face < FACE_COUNT && dir == null) {
                         continue;
                     }
-                    QuadEntry converted = convertBakedQuad(stateId, state, bq, cullFace, isFluid, isCutoutPass);
-                    if (converted != null) {
-                        out.add(converted);
+                    if (rng != null && modern.mRandomSetSeed != null) {
+                        invoke("RandomSource.setSeed", modern.mRandomSetSeed, rng, Long.valueOf(DEFAULT_MODEL_SEED));
+                    }
+                    Object rawQuads = invoke("BakedModel.getQuads", modern.mGetQuads, model, state, dir, rng);
+                    appendConvertedQuads(rawQuads, stateId, state, face, isFluid, isCutoutPass, observedPass, out);
+                }
+                return out;
+            }
+            if (modern.mStateModelPartGetQuads != null) {
+                List<Object> parts = new ArrayList<Object>();
+                if (modern.clsBlockStateModelPart != null && modern.clsBlockStateModelPart.isInstance(model)) {
+                    parts.add(model);
+                } else if (modern.mStateModelCollectParts != null) {
+                    Object rng = createRandom();
+                    if (rng != null && modern.mRandomSetSeed != null) {
+                        invoke("RandomSource.setSeed", modern.mRandomSetSeed, rng, Long.valueOf(DEFAULT_MODEL_SEED));
+                    }
+                    invoke("BlockStateModel.collectParts", modern.mStateModelCollectParts, model, rng, parts);
+                } else {
+                    return Collections.emptyList();
+                }
+                List<QuadEntry> out = new ArrayList<QuadEntry>();
+                for (int pi = 0; pi < parts.size(); pi++) {
+                    Object part = parts.get(pi);
+                    if (part == null) {
+                        continue;
+                    }
+                    for (int face = 0; face <= FACE_COUNT; face++) {
+                        Object dir = face < FACE_COUNT ? modern.directions[face] : null;
+                        if (face < FACE_COUNT && dir == null) {
+                            continue;
+                        }
+                        Object rawQuads = invoke(
+                            "BlockStateModelPart.getQuads", modern.mStateModelPartGetQuads, part, dir);
+                        appendConvertedQuads(
+                            rawQuads, stateId, state, face, isFluid, isCutoutPass, observedPass, out);
                     }
                 }
+                return out;
             }
-            return out;
+            return Collections.emptyList();
+        }
+
+        private void appendConvertedQuads(
+            Object rawQuads,
+            int stateId,
+            Object state,
+            int face,
+            boolean isFluid,
+            boolean isCutoutPass,
+            int[] observedPass,
+            List<QuadEntry> out
+        ) {
+            if (!(rawQuads instanceof List)) {
+                return;
+            }
+            List<?> quadList = (List<?>) rawQuads;
+            int cullFace = face < FACE_COUNT ? face : FACE_NONE;
+            for (int i = 0; i < quadList.size(); i++) {
+                Object bq = quadList.get(i);
+                if (bq == null) {
+                    continue;
+                }
+                QuadEntry converted = convertBakedQuad(
+                    stateId, state, bq, cullFace, isFluid, isCutoutPass, observedPass);
+                if (converted != null) {
+                    out.add(converted);
+                }
+            }
         }
 
         private QuadEntry convertBakedQuad(
@@ -3099,8 +3462,15 @@ public final class VesselMmdl2Exporter {
             Object bq,
             int cullFace,
             boolean isFluid,
-            boolean isCutoutPass
+            boolean isCutoutPass,
+            int[] observedPass
         ) {
+            boolean isRecordQuad26 = modern.hasRecordQuadBindings26()
+                && ((modern.clsBakedQuad26 != null && modern.clsBakedQuad26.isInstance(bq))
+                    || (modern.mQuadGetVertices == null && modern.gQuadVertices == null));
+            if (isRecordQuad26) {
+                return convertBakedQuad26(stateId, state, bq, cullFace, isFluid, isCutoutPass, observedPass);
+            }
             Object rawVerts = modern.mQuadGetVertices != null
                 ? invoke("BakedQuad.getVertices", modern.mQuadGetVertices, bq)
                 : (modern.gQuadVertices != null ? invoke("BakedQuad.vertices", modern.gQuadVertices, bq) : null);
@@ -3150,6 +3520,128 @@ public final class VesselMmdl2Exporter {
             }
             try {
                 return unpackBakedQuad32(verts, cullFace, tintChannel, shade, spriteFlags);
+            } catch (IllegalArgumentException e) {
+                recordDiag("MMDL2_BAD_QUAD", "state=" + stateId + ": " + e.getMessage());
+                return null;
+            }
+        }
+
+        private QuadEntry convertBakedQuad26(
+            int stateId,
+            Object state,
+            Object bq,
+            int cullFace,
+            boolean isFluid,
+            boolean isCutoutPass,
+            int[] observedPass
+        ) {
+            float[] px = new float[VERTS_PER_QUAD];
+            float[] py = new float[VERTS_PER_QUAD];
+            float[] pz = new float[VERTS_PER_QUAD];
+            float[] pu = new float[VERTS_PER_QUAD];
+            float[] pv = new float[VERTS_PER_QUAD];
+            for (int i = 0; i < VERTS_PER_QUAD; i++) {
+                Integer idx = Integer.valueOf(i);
+                Object pos = invoke("BakedQuad.position", modern.mQuad26Position, bq, idx);
+                Object uvObj = invoke("BakedQuad.packedUV", modern.mQuad26PackedUv, bq, idx);
+                if (pos == null || !(uvObj instanceof Number)) {
+                    recordDiag("MMDL2_BAD_QUAD", "state=" + stateId + " missing record vertex " + i);
+                    return null;
+                }
+                Object rx = invoke("Vector3fc.x", modern.mVec3fcX, pos);
+                Object ry = invoke("Vector3fc.y", modern.mVec3fcY, pos);
+                Object rz = invoke("Vector3fc.z", modern.mVec3fcZ, pos);
+                if (!(rx instanceof Number) || !(ry instanceof Number) || !(rz instanceof Number)) {
+                    recordDiag("MMDL2_BAD_QUAD", "state=" + stateId + " invalid Vector3fc at vertex " + i);
+                    return null;
+                }
+                long uvBits = ((Number) uvObj).longValue();
+                px[i] = ((Number) rx).floatValue();
+                py[i] = ((Number) ry).floatValue();
+                pz[i] = ((Number) rz).floatValue();
+                // Matches net.minecraft.client.model.geom.builders.UVPair.unpackU / unpackV.
+                pu[i] = Float.intBitsToFloat((int) (uvBits >> 32));
+                pv[i] = Float.intBitsToFloat((int) uvBits);
+            }
+            int tintIndex = -1;
+            boolean shade = true;
+            Object sprite = null;
+            int matFlags = 0;
+            int quadPass = -1;
+            if (modern.mQuad26MaterialInfo != null) {
+                Object matInfo = invoke("BakedQuad.materialInfo", modern.mQuad26MaterialInfo, bq);
+                if (matInfo != null) {
+                    if (modern.mMat26TintIndex != null) {
+                        Object r = invoke("BakedQuad$MaterialInfo.tintIndex", modern.mMat26TintIndex, matInfo);
+                        if (r instanceof Number) {
+                            tintIndex = ((Number) r).intValue();
+                        }
+                    }
+                    if (modern.mMat26Shade != null) {
+                        Object r = invoke("BakedQuad$MaterialInfo.shade", modern.mMat26Shade, matInfo);
+                        if (r instanceof Boolean) {
+                            shade = ((Boolean) r).booleanValue();
+                        }
+                    }
+                    if (modern.mMat26Sprite != null) {
+                        sprite = invoke("BakedQuad$MaterialInfo.sprite", modern.mMat26Sprite, matInfo);
+                    }
+                    if (modern.mMat26Flags != null) {
+                        Object r = invoke("BakedQuad$MaterialInfo.flags", modern.mMat26Flags, matInfo);
+                        if (r instanceof Number) {
+                            matFlags = ((Number) r).intValue();
+                        }
+                    }
+                    if (modern.mMat26Layer != null) {
+                        Object layer = invoke("BakedQuad$MaterialInfo.layer", modern.mMat26Layer, matInfo);
+                        if (layer != null) {
+                            String name = (layer instanceof Enum)
+                                ? ((Enum<?>) layer).name()
+                                : layer.toString();
+                            quadPass = classifyRenderPassOrUnknown(name);
+                            if (quadPass >= 0 && observedPass != null && observedPass.length > 0) {
+                                if (observedPass[0] < 0 || quadPass > observedPass[0]) {
+                                    observedPass[0] = quadPass;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            int spriteFlags = (isCutoutPass || quadPass == PASS_CUTOUT || quadPass == PASS_CUTOUT_MIPPED)
+                ? SPRITE_FLAG_CUTOUT
+                : 0;
+            if ((matFlags & BAKED_QUAD_26_FLAG_ANIMATED) != 0 || (sprite != null && isSpriteAnimated(sprite))) {
+                spriteFlags |= SPRITE_FLAG_ANIMATED;
+            }
+            int tintChannel = tintResolver.resolve(stateId, state, tintIndex, isFluid);
+            if (tintChannel < 0 || tintChannel > MAX_TINT_CHANNEL) {
+                recordDiag("MMDL2_BAD_TINT", "state=" + stateId + " tintChannel=" + tintChannel);
+                tintChannel = TINT_NONE;
+            }
+            try {
+                for (int i = 0; i < VERTS_PER_QUAD; i++) {
+                    checkFinite("v" + i + ".x", px[i]);
+                    checkFinite("v" + i + ".y", py[i]);
+                    checkFinite("v" + i + ".z", pz[i]);
+                    checkFinite("v" + i + ".u", pu[i]);
+                    checkFinite("v" + i + ".v", pv[i]);
+                }
+                byte[] fn = computeFaceNormal(px, py, pz);
+                QuadVertex[] qVerts = new QuadVertex[VERTS_PER_QUAD];
+                for (int i = 0; i < VERTS_PER_QUAD; i++) {
+                    qVerts[i] = QuadVertex.ofQuantized(
+                        quantizePos(clampVanillaPos(px[i])),
+                        quantizePos(clampVanillaPos(py[i])),
+                        quantizePos(clampVanillaPos(pz[i])),
+                        quantizeUv(pu[i]),
+                        quantizeUv(pv[i]),
+                        fn[0],
+                        fn[1],
+                        fn[2]
+                    );
+                }
+                return QuadEntry.of(qVerts, cullFace, tintChannel, shade, spriteFlags);
             } catch (IllegalArgumentException e) {
                 recordDiag("MMDL2_BAD_QUAD", "state=" + stateId + ": " + e.getMessage());
                 return null;
@@ -3309,6 +3801,183 @@ public final class VesselMmdl2Exporter {
                 }
             }
             return 1;
+        }
+
+        private List<?> unwrapWeightedList26(Object wList) {
+            if (wList == null) {
+                return null;
+            }
+            if (wList instanceof List) {
+                return (List<?>) wList;
+            }
+            if (modern.mWeightedListUnwrap26 != null) {
+                Object r = invoke("WeightedList.unwrap", modern.mWeightedListUnwrap26, wList);
+                if (r instanceof List) {
+                    return (List<?>) r;
+                }
+            }
+            if (modern.gWeightedListItems26 != null) {
+                Object r = invoke("WeightedList.items", modern.gWeightedListItems26, wList);
+                if (r instanceof List) {
+                    return (List<?>) r;
+                }
+            }
+            return null;
+        }
+
+        private Object extractWeightedData26(Object entry) {
+            if (modern.mWeightedValue26 != null) {
+                return invoke("Weighted.value", modern.mWeightedValue26, entry);
+            }
+            if (modern.gWeightedValue26 != null) {
+                return invoke("Weighted.value", modern.gWeightedValue26, entry);
+            }
+            return extractWeightedData(entry);
+        }
+
+        private int extractWeightedInt26(Object entry) {
+            if (modern.mWeightedWeight26 != null) {
+                Object r = invoke("Weighted.weight", modern.mWeightedWeight26, entry);
+                if (r instanceof Number) {
+                    return ((Number) r).intValue();
+                }
+            }
+            if (modern.gWeightedWeight26 != null) {
+                Object r = invoke("Weighted.weight", modern.gWeightedWeight26, entry);
+                if (r instanceof Number) {
+                    return ((Number) r).intValue();
+                }
+            }
+            return extractWeightedInt(entry);
+        }
+
+        private static final class WeightedCombo {
+            final long weight;
+            final int cullMask;
+            final List<QuadEntry> quads;
+
+            WeightedCombo(long weight, int cullMask, List<QuadEntry> quads) {
+                this.weight = weight;
+                this.cullMask = cullMask;
+                this.quads = quads;
+            }
+        }
+
+        private static List<VariantSpec> topWeightedAlternatives(List<VariantSpec> group, int keep) {
+            int n = group.size();
+            boolean[] picked = new boolean[n];
+            List<VariantSpec> out = new ArrayList<VariantSpec>(keep);
+            for (int k = 0; k < keep; k++) {
+                int bestIdx = -1;
+                int bestW = -1;
+                for (int i = 0; i < n; i++) {
+                    if (!picked[i] && group.get(i).weight() > bestW) {
+                        bestW = group.get(i).weight();
+                        bestIdx = i;
+                    }
+                }
+                if (bestIdx < 0) {
+                    break;
+                }
+                picked[bestIdx] = true;
+                out.add(group.get(bestIdx));
+            }
+            return out;
+        }
+
+        private static long saturatingMulPositive(long a, long b) {
+            if (a <= 1L) {
+                return Math.max(1L, b);
+            }
+            if (b <= 1L) {
+                return a;
+            }
+            if (a > Long.MAX_VALUE / b) {
+                return Long.MAX_VALUE;
+            }
+            return a * b;
+        }
+
+        private static List<String> computeMissingModernBindings(ModernHandles m, boolean is26) {
+            List<String> missing = new ArrayList<String>();
+            if (m == null) {
+                missing.add("ModernHandles");
+                return missing;
+            }
+            boolean hasAnyDir = false;
+            for (int i = 0; i < FACE_COUNT; i++) {
+                if (m.directions[i] != null) {
+                    hasAnyDir = true;
+                    break;
+                }
+            }
+            if (!hasAnyDir) {
+                missing.add("Direction.from3DDataValue");
+            }
+            if (m.mGetBlockModel == null && m.mStateModelSetGet == null) {
+                missing.add("BlockModelShaper.getBlockModel / BlockStateModelSet.get");
+                if (m.mGetQuads == null && (m.mStateModelCollectParts == null || m.mStateModelPartGetQuads == null)) {
+                    missing.add("BakedModel.getQuads / BlockStateModel.collectParts+BlockStateModelPart.getQuads");
+                }
+                if (m.mQuadGetVertices == null && m.gQuadVertices == null && !m.hasRecordQuadBindings26()) {
+                    missing.add("BakedQuad vertex accessors");
+                }
+                return missing;
+            }
+            if (is26) {
+                if (m.mStateModelCollectParts == null) {
+                    missing.add("BlockStateModel.collectParts");
+                }
+                if (m.mStateModelPartGetQuads == null) {
+                    missing.add("BlockStateModelPart.getQuads");
+                }
+                if (m.mQuad26Position == null) {
+                    missing.add("geometry.BakedQuad.position(int)");
+                }
+                if (m.mQuad26PackedUv == null) {
+                    missing.add("geometry.BakedQuad.packedUV(int)");
+                }
+                if (m.mQuad26MaterialInfo == null) {
+                    missing.add("geometry.BakedQuad.materialInfo()");
+                }
+                if (m.mVec3fcX == null || m.mVec3fcY == null || m.mVec3fcZ == null) {
+                    missing.add("org.joml.Vector3fc.x/y/z");
+                }
+            } else {
+                if (m.mGetQuads == null) {
+                    missing.add("BakedModel.getQuads");
+                }
+                if (m.mQuadGetVertices == null && m.gQuadVertices == null) {
+                    missing.add("BakedQuad.getVertices/vertices");
+                }
+            }
+            return missing;
+        }
+
+        private static List<String> computeMissingLegacyBindings(LegacyHandles l) {
+            List<String> missing = new ArrayList<String>();
+            if (l == null) {
+                missing.add("LegacyHandles");
+                return missing;
+            }
+            if (l.mBlockGetIcon == null) {
+                missing.add("Block.getIcon");
+            }
+            if (l.mIconMinU == null || l.mIconMaxU == null || l.mIconMinV == null || l.mIconMaxV == null) {
+                missing.add("IIcon.getMinU/getMaxU/getMinV/getMaxV");
+            }
+            return missing;
+        }
+
+        private static String joinComma(List<String> items) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < items.size(); i++) {
+                if (i > 0) {
+                    sb.append(", ");
+                }
+                sb.append(items.get(i));
+            }
+            return sb.toString();
         }
 
         private Object extractSelectorPredicate(Object selector) {
@@ -3589,7 +4258,7 @@ public final class VesselMmdl2Exporter {
                         Method m = findMethod(cls, entry.name(), mt.parameterArray(), isStatic);
                         if (m != null) {
                             m.setAccessible(true);
-                            return lookup.unreflect(m);
+                            return unreflectMethod(lookup, m);
                         }
                     } catch (ReflectiveOperationException | IllegalArgumentException
                         | TypeNotPresentException | LinkageError | SecurityException e) {
@@ -3623,7 +4292,7 @@ public final class VesselMmdl2Exporter {
                         Field f = findField(cls, entry.name(), isStatic);
                         if (f != null) {
                             f.setAccessible(true);
-                            return lookup.unreflectGetter(f);
+                            return unreflectFieldGetter(lookup, f);
                         }
                     } catch (ReflectiveOperationException | LinkageError | SecurityException e) {
                         logInfo("MMDL2_FIELD_BIND", owner + "." + name + ": " + e);
@@ -3667,6 +4336,24 @@ public final class VesselMmdl2Exporter {
                 } catch (Throwable t) {
                     logInfo("MMDL2_STATIC_ERR", tag + ": " + t);
                     return null;
+                }
+            }
+
+            private static MethodHandle unreflectMethod(MethodHandles.Lookup l, Method m)
+                throws IllegalAccessException {
+                try {
+                    return l.unreflect(m);
+                } catch (IllegalAccessException e) {
+                    return MethodHandles.lookup().unreflect(m);
+                }
+            }
+
+            private static MethodHandle unreflectFieldGetter(MethodHandles.Lookup l, Field f)
+                throws IllegalAccessException {
+                try {
+                    return l.unreflectGetter(f);
+                } catch (IllegalAccessException e) {
+                    return MethodHandles.lookup().unreflectGetter(f);
                 }
             }
 
@@ -3720,8 +4407,42 @@ public final class VesselMmdl2Exporter {
             final MethodHandle mRandomCreateSeeded;
             final MethodHandle mRandomCreate;
             final MethodHandle mRandomSetSeed;
+            final Class<?> clsBakedModel;
             final MethodHandle mGetBlockModel;
             final MethodHandle mGetQuads;
+
+            final Class<?> clsStateModelSet;
+            final MethodHandle mStateModelSetGet;
+            final Class<?> clsBlockStateModelPart;
+            final MethodHandle mStateModelCollectParts;
+            final MethodHandle mStateModelPartGetQuads;
+            final Class<?> clsWeightedVariants26;
+            final MethodHandle gWeightedVariantsList26;
+            final MethodHandle mWeightedListUnwrap26;
+            final MethodHandle gWeightedListItems26;
+            final MethodHandle mWeightedValue26;
+            final MethodHandle gWeightedValue26;
+            final MethodHandle mWeightedWeight26;
+            final MethodHandle gWeightedWeight26;
+            final Class<?> clsMultiPartModel26;
+            final MethodHandle gMultiPartModels26;
+            final MethodHandle gMultiPartShared26;
+            final MethodHandle mMultiPartSelectModels26;
+            final MethodHandle gMultiPartSharedSelectors26;
+            final MethodHandle mSelectorCondition26;
+            final MethodHandle mSelectorModel26;
+            final Class<?> clsBakedQuad26;
+            final MethodHandle mQuad26Position;
+            final MethodHandle mQuad26PackedUv;
+            final MethodHandle mQuad26MaterialInfo;
+            final MethodHandle mMat26Sprite;
+            final MethodHandle mMat26Layer;
+            final MethodHandle mMat26TintIndex;
+            final MethodHandle mMat26Shade;
+            final MethodHandle mMat26Flags;
+            final MethodHandle mVec3fcX;
+            final MethodHandle mVec3fcY;
+            final MethodHandle mVec3fcZ;
 
             final Class<?> clsWeightedModel;
             final MethodHandle gWeightedList;
@@ -3804,11 +4525,71 @@ public final class VesselMmdl2Exporter {
                     "()L" + CLS_RANDOM_SOURCE + ";", true);
                 this.mRandomSetSeed = b.bindMethod(CLS_RANDOM_SOURCE, "setSeed", "(J)V", false);
 
+                this.clsBakedModel = b.loadMappedClass(CLS_BAKED_MODEL);
                 this.mGetBlockModel = b.bindMethod(CLS_MODEL_SHAPER, "getBlockModel",
                     "(L" + CLS_BLOCK_STATE + ";)L" + CLS_BAKED_MODEL + ";", false);
                 this.mGetQuads = b.bindMethod(CLS_BAKED_MODEL, "getQuads",
                     "(L" + CLS_BLOCK_STATE + ";L" + CLS_DIRECTION + ";L" + CLS_RANDOM_SOURCE + ";)Ljava/util/List;",
                     false);
+
+                this.clsStateModelSet = b.loadMappedClass(CLS_STATE_MODEL_SET_26);
+                this.mStateModelSetGet = b.bindMethod(CLS_STATE_MODEL_SET_26, "get",
+                    "(L" + CLS_BLOCK_STATE + ";)L" + CLS_BLOCK_STATE_MODEL_26 + ";", false);
+                this.clsBlockStateModelPart = b.loadMappedClass(CLS_BLOCK_STATE_MODEL_PART_26);
+                this.mStateModelCollectParts = b.bindMethod(CLS_BLOCK_STATE_MODEL_26, "collectParts",
+                    "(L" + CLS_RANDOM_SOURCE + ";Ljava/util/List;)V", false);
+                this.mStateModelPartGetQuads = b.bindMethod(CLS_BLOCK_STATE_MODEL_PART_26, "getQuads",
+                    "(L" + CLS_DIRECTION + ";)Ljava/util/List;", false);
+                this.clsWeightedVariants26 = b.loadMappedClass(CLS_WEIGHTED_VARIANTS_26);
+                this.gWeightedVariantsList26 = b.bindFieldGetter(CLS_WEIGHTED_VARIANTS_26, "list", false);
+                this.mWeightedListUnwrap26 = b.bindMethod(CLS_WEIGHTED_LIST_26, "unwrap", "()Ljava/util/List;", false);
+                this.gWeightedListItems26 = b.bindFieldGetter(CLS_WEIGHTED_LIST_26, "items", false);
+                this.mWeightedValue26 = b.bindMethod(CLS_WEIGHTED_26, "value", "()Ljava/lang/Object;", false);
+                this.gWeightedValue26 = b.bindFieldGetter(CLS_WEIGHTED_26, "value", false);
+                this.mWeightedWeight26 = b.bindMethod(CLS_WEIGHTED_26, "weight", "()I", false);
+                this.gWeightedWeight26 = b.bindFieldGetter(CLS_WEIGHTED_26, "weight", false);
+                this.clsMultiPartModel26 = b.loadMappedClass(CLS_MULTIPART_MODEL_26);
+                this.gMultiPartModels26 = b.bindFieldGetter(CLS_MULTIPART_MODEL_26, "models", false);
+                this.gMultiPartShared26 = b.bindFieldGetter(CLS_MULTIPART_MODEL_26, "shared", false);
+                this.mMultiPartSelectModels26 = b.bindMethod(CLS_MULTIPART_SHARED_26, "selectModels",
+                    "(L" + CLS_BLOCK_STATE + ";)Ljava/util/List;", false);
+                this.gMultiPartSharedSelectors26 = b.bindFieldGetter(CLS_MULTIPART_SHARED_26, "selectors", false);
+                this.mSelectorCondition26 = b.bindMethod(CLS_MULTIPART_SELECTOR_26, "condition",
+                    "()Ljava/util/function/Predicate;", false);
+                this.mSelectorModel26 = b.bindMethod(CLS_MULTIPART_SELECTOR_26, "model", "()Ljava/lang/Object;", false);
+                this.clsBakedQuad26 = b.loadMappedClass(CLS_BAKED_QUAD_26);
+                this.mQuad26Position = b.bindMethod(CLS_BAKED_QUAD_26, "position",
+                    "(I)L" + CLS_VEC3FC + ";", false);
+                this.mQuad26PackedUv = b.bindMethod(CLS_BAKED_QUAD_26, "packedUV", "(I)J", false);
+                this.mQuad26MaterialInfo = b.bindMethod(CLS_BAKED_QUAD_26, "materialInfo",
+                    "()L" + CLS_MATERIAL_INFO_26 + ";", false);
+                this.mMat26Sprite = b.bindMethod(CLS_MATERIAL_INFO_26, "sprite",
+                    "()L" + CLS_SPRITE + ";", false);
+                this.mMat26Layer = b.bindMethod(CLS_MATERIAL_INFO_26, "layer",
+                    "()L" + CLS_CHUNK_SECTION_LAYER_26 + ";", false);
+                this.mMat26TintIndex = b.bindMethod(CLS_MATERIAL_INFO_26, "tintIndex", "()I", false);
+                this.mMat26Shade = b.bindMethod(CLS_MATERIAL_INFO_26, "shade", "()Z", false);
+                this.mMat26Flags = b.bindMethod(CLS_MATERIAL_INFO_26, "flags", "()I", false);
+
+                Class<?> vecCls = b.loadMappedClass(CLS_VEC3FC);
+                MethodHandle vx = b.bindMethod(CLS_VEC3FC, "x", "()F", false);
+                MethodHandle vy = b.bindMethod(CLS_VEC3FC, "y", "()F", false);
+                MethodHandle vz = b.bindMethod(CLS_VEC3FC, "z", "()F", false);
+                if (vecCls == null) {
+                    vecCls = b.loadExternalClass(CLS_VEC3FC);
+                }
+                if (vx == null && vecCls != null) {
+                    vx = b.bindExternalVirtual(vecCls, "x", "()F");
+                }
+                if (vy == null && vecCls != null) {
+                    vy = b.bindExternalVirtual(vecCls, "y", "()F");
+                }
+                if (vz == null && vecCls != null) {
+                    vz = b.bindExternalVirtual(vecCls, "z", "()F");
+                }
+                this.mVec3fcX = vx;
+                this.mVec3fcY = vy;
+                this.mVec3fcZ = vz;
 
                 this.clsWeightedModel = b.loadMappedClass(CLS_WEIGHTED_MODEL);
                 this.gWeightedList = b.bindFieldGetter(CLS_WEIGHTED_MODEL, "list", false);
@@ -3883,6 +4664,14 @@ public final class VesselMmdl2Exporter {
                 this.mBiomeSpecialEffects = b.bindMethod(CLS_BIOME, "getSpecialEffects",
                     "()L" + CLS_BIOME_EFFECTS + ";", false);
                 this.mEffectsWaterColor = b.bindMethod(CLS_BIOME_EFFECTS, "getWaterColor", "()I", false);
+            }
+
+            boolean hasRecordQuadBindings26() {
+                return mQuad26Position != null
+                    && mQuad26PackedUv != null
+                    && mVec3fcX != null
+                    && mVec3fcY != null
+                    && mVec3fcZ != null;
             }
 
             static ModernHandles bind(Binder b) {

@@ -59,6 +59,8 @@ public final class VesselMmdl2ExporterTest {
         testMthGetSeedAndOffsetParity();
         testReflectiveModern1211();
         testReflectiveModern2612IdentityOverrideAndFailClosed();
+        testReflectiveModern2612RecordPipelineAndMissingBindingsWarn();
+        testNestedWeightedMultiPartExpansionAndCap();
         testReflectiveModernErrorReporting();
         testReflectiveLegacy1710();
         testStaticHygiene();
@@ -1220,6 +1222,378 @@ public final class VesselMmdl2ExporterTest {
             Collections.singletonList(s), Collections.emptyList());
         Mmdl2Image img26 = VesselMmdl2Exporter.decode(VesselMmdl2Exporter.export(src26).bytes());
         checkEq(1, img26.quadCount(), "26.1.2 export 1 quad");
+    }
+
+    /** Synthetic 26.1.2 org.joml.Vector3fc (pure Java 8, no JOML dependency). */
+    public static final class SynVec3 {
+        private final float vx, vy, vz;
+        public SynVec3(float x, float y, float z) { this.vx = x; this.vy = y; this.vz = z; }
+        public float x() { return vx; }
+        public float y() { return vy; }
+        public float z() { return vz; }
+    }
+
+    /** Synthetic 26.1.2 ChunkSectionLayer. */
+    public enum SynLayer26 { SOLID, CUTOUT, TRANSLUCENT }
+
+    /** Synthetic 26.1.2 BakedQuad$MaterialInfo. */
+    public static final class SynMatInfo26 {
+        private final SynSprite spr;
+        private final SynLayer26 lyr;
+        private final int tint;
+        private final boolean sh;
+        private final int fl;
+        public SynMatInfo26(SynSprite spr, SynLayer26 lyr, int tint, boolean sh, int fl) {
+            this.spr = spr; this.lyr = lyr; this.tint = tint; this.sh = sh; this.fl = fl;
+        }
+        public SynSprite sprite() { return spr; }
+        public SynLayer26 layer() { return lyr; }
+        public int tintIndex() { return tint; }
+        public boolean shade() { return sh; }
+        public int flags() { return fl; }
+    }
+
+    /** Synthetic 26.1.2 record-style BakedQuad (position/packedUV/materialInfo, no int[] vertices). */
+    public static final class SynRecordQuad26 {
+        private final SynVec3[] pos;
+        private final long[] uvs;
+        private final SynMatInfo26 mat;
+        public SynRecordQuad26(SynVec3[] pos, long[] uvs, SynMatInfo26 mat) {
+            this.pos = pos; this.uvs = uvs; this.mat = mat;
+        }
+        public SynVec3 position(int i) { return pos[i]; }
+        public long packedUV(int i) { return uvs[i]; }
+        public SynMatInfo26 materialInfo() { return mat; }
+    }
+
+    /** Synthetic 26.1.2 BlockStateModelPart. */
+    public static final class SynPart26 {
+        private final Map<SynDir, List<SynRecordQuad26>> byDir = new HashMap<SynDir, List<SynRecordQuad26>>();
+        public SynPart26 put(SynDir d, List<SynRecordQuad26> q) { byDir.put(d, q); return this; }
+        public List<SynRecordQuad26> getQuads(SynDir d) {
+            List<SynRecordQuad26> r = byDir.get(d);
+            return r != null ? r : Collections.<SynRecordQuad26>emptyList();
+        }
+    }
+
+    /** Synthetic 26.1.2 BlockStateModel. */
+    public interface SynStateModel26 {
+        void collectParts(SynRandom rng, List<SynPart26> out);
+    }
+
+    /** Synthetic 26.1.2 SingleVariant. */
+    public static final class SynSingle26 implements SynStateModel26 {
+        private final SynPart26 part;
+        public SynSingle26(SynPart26 part) { this.part = part; }
+        @Override public void collectParts(SynRandom rng, List<SynPart26> out) { out.add(part); }
+    }
+
+    /** Synthetic 26.1.2 Weighted<T>. */
+    public static final class SynWeightedItem26 {
+        private final Object val;
+        private final int w;
+        public SynWeightedItem26(Object val, int w) { this.val = val; this.w = w; }
+        public Object value() { return val; }
+        public int weight() { return w; }
+    }
+
+    /** Synthetic 26.1.2 WeightedList<T>. */
+    public static final class SynWeightedList26 {
+        private final List<SynWeightedItem26> items;
+        public SynWeightedList26(List<SynWeightedItem26> items) { this.items = items; }
+        public List<SynWeightedItem26> unwrap() { return items; }
+    }
+
+    /** Synthetic 26.1.2 WeightedVariants. */
+    public static final class SynWeightedVariants26 implements SynStateModel26 {
+        @SuppressWarnings("unused")
+        private final SynWeightedList26 list;
+        public SynWeightedVariants26(SynWeightedList26 list) { this.list = list; }
+        @Override public void collectParts(SynRandom rng, List<SynPart26> out) {
+            if (!list.items.isEmpty()) {
+                ((SynStateModel26) list.items.get(0).value()).collectParts(rng, out);
+            }
+        }
+    }
+
+    /** Synthetic 26.1.2 MultiPartModel$Selector. */
+    public static final class SynSelector26 {
+        private final Predicate<SynState> cond;
+        private final SynStateModel26 model;
+        public SynSelector26(Predicate<SynState> cond, SynStateModel26 model) { this.cond = cond; this.model = model; }
+        public Predicate<SynState> condition() { return cond; }
+        public Object model() { return model; }
+    }
+
+    /** Synthetic 26.1.2 MultiPartModel$SharedBakedState. */
+    static final class SynShared26 {
+        @SuppressWarnings("unused")
+        private final List<SynSelector26> selectors;
+        SynShared26(List<SynSelector26> selectors) { this.selectors = selectors; }
+        public List<SynStateModel26> selectModels(SynState st) {
+            List<SynStateModel26> out = new ArrayList<SynStateModel26>();
+            for (int i = 0; i < selectors.size(); i++) {
+                SynSelector26 s = selectors.get(i);
+                if (s.cond.test(st)) {
+                    out.add(s.model);
+                }
+            }
+            return out;
+        }
+    }
+
+    /** Synthetic 26.1.2 MultiPartModel. */
+    public static final class SynMultiPart26 implements SynStateModel26 {
+        @SuppressWarnings("unused")
+        private final SynShared26 shared;
+        @SuppressWarnings("unused")
+        private final List<SynStateModel26> models = null;
+        public SynMultiPart26(SynShared26 shared) { this.shared = shared; }
+        @Override public void collectParts(SynRandom rng, List<SynPart26> out) {}
+    }
+
+    /** Synthetic 26.1.2 BlockStateModelSet. */
+    public static final class SynModelSet26 {
+        private final Map<SynState, SynStateModel26> map = new HashMap<SynState, SynStateModel26>();
+        public void put(SynState s, SynStateModel26 m) { map.put(s, m); }
+        public SynStateModel26 get(SynState s) { return map.get(s); }
+    }
+
+    private static long packUv26(float u, float v) {
+        return ((Float.floatToIntBits(u) & 0xFFFFFFFFL) << 32) | (Float.floatToIntBits(v) & 0xFFFFFFFFL);
+    }
+
+    private static SynRecordQuad26 makeRecordCubeFace(int face, float u0, float v0, float u1, float v1, SynMatInfo26 mat) {
+        QuadEntry q = VesselMmdl2Exporter.buildCubeFaceQuad(face, u0, v0, u1, v1, 0, true, 0);
+        SynVec3[] pos = new SynVec3[4];
+        long[] uvs = new long[4];
+        for (int i = 0; i < 4; i++) {
+            QuadVertex qv = q.vertex(i);
+            pos[i] = new SynVec3(qv.posX(), qv.posY(), qv.posZ());
+            uvs[i] = packUv26(qv.texU(), qv.texV());
+        }
+        return new SynRecordQuad26(pos, uvs, mat);
+    }
+
+    private static SymbolTable buildModern2612SymbolTable(boolean includePartGetQuads) throws IOException {
+        MvmapGen g = new MvmapGen(SymbolTable.MC_26_1_2);
+        String dDir = desc(SynDir.class);
+        String dRng = desc(SynRandom.class);
+        String dSpr = desc(SynSprite.class);
+        String dSt = desc(SynState.class);
+        String dMod = desc(SynStateModel26.class);
+        String dVec = desc(SynVec3.class);
+        String dMat = desc(SynMatInfo26.class);
+        String dLyr = desc(SynLayer26.class);
+
+        g.cls("net/minecraft/core/Direction", internal(SynDir.class));
+        g.m("net/minecraft/core/Direction", "from3DDataValue", "(I)Lnet/minecraft/core/Direction;",
+            "synFromId", "(I)" + dDir, true);
+        g.cls("net/minecraft/util/RandomSource", internal(SynRandom.class));
+        g.m("net/minecraft/util/RandomSource", "create", "(J)Lnet/minecraft/util/RandomSource;",
+            "synCreate", "(J)" + dRng, true);
+        g.m("net/minecraft/util/RandomSource", "setSeed", "(J)V", "synSetSeed", "(J)V", false);
+        g.cls("net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase", internal(SynState.class));
+        g.cls("net/minecraft/world/level/block/state/BlockState", internal(SynState.class));
+        g.m("net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase", "canOcclude", "()Z",
+            "synOcclude", "()Z", false);
+        g.cls("net/minecraft/client/renderer/texture/TextureAtlasSprite", internal(SynSprite.class));
+        g.cls("net/minecraft/client/renderer/block/BlockStateModelSet", internal(SynModelSet26.class));
+        g.m("net/minecraft/client/renderer/block/BlockStateModelSet", "get",
+            "(Lnet/minecraft/world/level/block/state/BlockState;)Lnet/minecraft/client/renderer/block/dispatch/BlockStateModel;",
+            "get", "(" + dSt + ")" + dMod, false);
+        g.cls("net/minecraft/client/renderer/block/dispatch/BlockStateModel", internal(SynStateModel26.class));
+        g.m("net/minecraft/client/renderer/block/dispatch/BlockStateModel", "collectParts",
+            "(Lnet/minecraft/util/RandomSource;Ljava/util/List;)V",
+            "collectParts", "(" + dRng + "Ljava/util/List;)V", false);
+        if (includePartGetQuads) {
+            g.cls("net/minecraft/client/renderer/block/dispatch/BlockStateModelPart", internal(SynPart26.class));
+            g.m("net/minecraft/client/renderer/block/dispatch/BlockStateModelPart", "getQuads",
+                "(Lnet/minecraft/core/Direction;)Ljava/util/List;",
+                "getQuads", "(" + dDir + ")Ljava/util/List;", false);
+        }
+        g.cls("net/minecraft/client/renderer/block/dispatch/WeightedVariants", internal(SynWeightedVariants26.class));
+        g.f("net/minecraft/client/renderer/block/dispatch/WeightedVariants", "list", "list",
+            desc(SynWeightedList26.class), false);
+        g.cls("net/minecraft/util/random/WeightedList", internal(SynWeightedList26.class));
+        g.m("net/minecraft/util/random/WeightedList", "unwrap", "()Ljava/util/List;",
+            "unwrap", "()Ljava/util/List;", false);
+        g.cls("net/minecraft/util/random/Weighted", internal(SynWeightedItem26.class));
+        g.m("net/minecraft/util/random/Weighted", "value", "()Ljava/lang/Object;", "value", "()Ljava/lang/Object;", false);
+        g.m("net/minecraft/util/random/Weighted", "weight", "()I", "weight", "()I", false);
+        g.cls("net/minecraft/client/renderer/block/dispatch/multipart/MultiPartModel", internal(SynMultiPart26.class));
+        g.f("net/minecraft/client/renderer/block/dispatch/multipart/MultiPartModel", "shared", "shared",
+            desc(SynShared26.class), false);
+        g.f("net/minecraft/client/renderer/block/dispatch/multipart/MultiPartModel", "models", "models",
+            "Ljava/util/List;", false);
+        g.cls("net/minecraft/client/renderer/block/dispatch/multipart/MultiPartModel$SharedBakedState",
+            internal(SynShared26.class));
+        g.m("net/minecraft/client/renderer/block/dispatch/multipart/MultiPartModel$SharedBakedState", "selectModels",
+            "(Lnet/minecraft/world/level/block/state/BlockState;)Ljava/util/List;",
+            "selectModels", "(" + dSt + ")Ljava/util/List;", false);
+        g.cls("net/minecraft/client/resources/model/geometry/BakedQuad", internal(SynRecordQuad26.class));
+        g.m("net/minecraft/client/resources/model/geometry/BakedQuad", "position", "(I)Lorg/joml/Vector3fc;",
+            "position", "(I)" + dVec, false);
+        g.m("net/minecraft/client/resources/model/geometry/BakedQuad", "packedUV", "(I)J",
+            "packedUV", "(I)J", false);
+        g.m("net/minecraft/client/resources/model/geometry/BakedQuad", "materialInfo",
+            "()Lnet/minecraft/client/resources/model/geometry/BakedQuad$MaterialInfo;",
+            "materialInfo", "()" + dMat, false);
+        g.cls("net/minecraft/client/resources/model/geometry/BakedQuad$MaterialInfo", internal(SynMatInfo26.class));
+        g.m("net/minecraft/client/resources/model/geometry/BakedQuad$MaterialInfo", "sprite",
+            "()Lnet/minecraft/client/renderer/texture/TextureAtlasSprite;", "sprite", "()" + dSpr, false);
+        g.m("net/minecraft/client/resources/model/geometry/BakedQuad$MaterialInfo", "layer",
+            "()Lnet/minecraft/client/renderer/chunk/ChunkSectionLayer;", "layer", "()" + dLyr, false);
+        g.m("net/minecraft/client/resources/model/geometry/BakedQuad$MaterialInfo", "tintIndex", "()I",
+            "tintIndex", "()I", false);
+        g.m("net/minecraft/client/resources/model/geometry/BakedQuad$MaterialInfo", "shade", "()Z",
+            "shade", "()Z", false);
+        g.m("net/minecraft/client/resources/model/geometry/BakedQuad$MaterialInfo", "flags", "()I",
+            "flags", "()I", false);
+        g.cls("net/minecraft/client/renderer/chunk/ChunkSectionLayer", internal(SynLayer26.class));
+        g.cls("org/joml/Vector3fc", internal(SynVec3.class));
+        g.m("org/joml/Vector3fc", "x", "()F", "x", "()F", false);
+        g.m("org/joml/Vector3fc", "y", "()F", "y", "()F", false);
+        g.m("org/joml/Vector3fc", "z", "()F", "z", "()F", false);
+        return g.build();
+    }
+
+    private static void testReflectiveModern2612RecordPipelineAndMissingBindingsWarn() throws IOException {
+        SymbolTable st = buildModern2612SymbolTable(true);
+        SynModelSet26 set = new SynModelSet26();
+        SynState sCutout = new SynState("leaves_26", false, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+        SynMatInfo26 mat = new SynMatInfo26(null, SynLayer26.CUTOUT, 2, false, 2); // FLAG_ANIMATED = 2
+        SynPart26 part = new SynPart26().put(SynDir.D1, Collections.singletonList(
+            makeRecordCubeFace(1, 0.25f, 0.5f, 0.75f, 0.75f, mat)));
+        set.put(sCutout, new SynSingle26(part));
+
+        // Weighted + multipart in 26.1.2.
+        SynState sMp = new SynState("wall_north", false, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+        SynMatInfo26 solidMat = new SynMatInfo26(null, SynLayer26.SOLID, -1, true, 0);
+        SynStateModel26 post = new SynSingle26(new SynPart26().put(null, Collections.singletonList(
+            makeRecordCubeFace(1, 0f, 0f, 0.5f, 0.5f, solidMat))));
+        SynStateModel26 armA = new SynSingle26(new SynPart26().put(SynDir.D2, Collections.singletonList(
+            makeRecordCubeFace(2, 0f, 0f, 0.5f, 0.5f, solidMat))));
+        SynStateModel26 armB = new SynSingle26(new SynPart26().put(SynDir.D2, Collections.singletonList(
+            makeRecordCubeFace(2, 0.5f, 0f, 1f, 0.5f, solidMat))));
+        SynWeightedVariants26 weightedArm = new SynWeightedVariants26(new SynWeightedList26(Arrays.asList(
+            new SynWeightedItem26(armA, 5),
+            new SynWeightedItem26(armB, 2)
+        )));
+        set.put(sMp, new SynMultiPart26(new SynShared26(Arrays.asList(
+            new SynSelector26(x -> true, post),
+            new SynSelector26(x -> x.tag.contains("north"), weightedArm),
+            new SynSelector26(x -> x.tag.contains("south"), armB)
+        ))));
+
+        TintChannelResolver tintRes = (sid, bs, idx, fluid) -> idx == 2 ? VesselMmdl2Exporter.TINT_FOLIAGE : VesselMmdl2Exporter.TINT_NONE;
+        HostDiagRing diag = new HostDiagRing(64, 0L);
+        ReflectiveModelExportSource src = ReflectiveModelExportSource.forModern(
+            st, VesselMmdl2ExporterTest.class.getClassLoader(), MethodHandles.publicLookup(),
+            set, Arrays.asList(sCutout, sMp), Collections.emptyList(), tintRes, null, diag);
+        check(src.isModelSet26(), "26.1.2 source detected BlockStateModelSet");
+        check(src.hasRequiredBindings(), "26.1.2 source has all required bindings");
+        checkEq(0, src.errorCount(), "26.1.2 export 0 errors");
+
+        ExportResult res = VesselMmdl2Exporter.export(src);
+        check(res.missingBindings().isEmpty(), "ExportResult missingBindings empty");
+        Mmdl2Image img = VesselMmdl2Exporter.decode(res.bytes());
+        checkEq(2, img.stateCount(), "26.1.2 stateCount 2");
+        StateEntry e0 = img.state(0);
+        checkEq(VesselMmdl2Exporter.PASS_CUTOUT, e0.renderPass(), "26.1.2 pass derived from MaterialInfo.layer()");
+        checkEq(1, e0.variantCount(), "26.1.2 single variant");
+        QuadEntry q0 = img.quad((int) img.variant((int) e0.firstVariant()).firstQuad());
+        checkEq(VesselMmdl2Exporter.FACE_UP, q0.cullFace(), "26.1.2 cull face UP");
+        checkEq(VesselMmdl2Exporter.TINT_FOLIAGE, q0.tintChannel(), "26.1.2 tint foliage");
+        check(!q0.shade(), "26.1.2 shade false");
+        check((q0.spriteFlags() & VesselMmdl2Exporter.SPRITE_FLAG_CUTOUT) != 0, "26.1.2 cutout sprite flag");
+        check((q0.spriteFlags() & VesselMmdl2Exporter.SPRITE_FLAG_ANIMATED) != 0, "26.1.2 animated sprite flag");
+        check(Math.abs(q0.vertex(0).texU() - 0.25f) < 0.002f, "26.1.2 UV.u unpacked from packedUV");
+
+        // 26.1.2 multipart with nested WeightedVariants expands into 2 weighted variants (5 and 2), 2 quads each.
+        StateEntry e1 = img.state(1);
+        checkEq(VesselMmdl2Exporter.STATE_FLAG_RANDOM_VARIANT, e1.flags(), "26.1.2 weighted multipart -> RANDOM_VARIANT");
+        checkEq(2, e1.variantCount(), "26.1.2 weighted multipart -> 2 combinations");
+        checkEq(5, img.variant((int) e1.firstVariant()).weight(), "combo 0 weight 5");
+        checkEq(2, img.variant((int) e1.firstVariant() + 1).weight(), "combo 1 weight 2");
+        checkEq(2, img.variant((int) e1.firstVariant()).quadCount(), "combo 0 has post + armA");
+        checkEq(2, img.variant((int) e1.firstVariant() + 1).quadCount(), "combo 1 has post + armB");
+
+        // Missing required binding logs WARN to HostDiagRing and populates ExportResult.missingBindings().
+        SymbolTable brokenSt = buildModern2612SymbolTable(false);
+        HostDiagRing warnDiag = new HostDiagRing(64, 0L);
+        ReflectiveModelExportSource brokenSrc = ReflectiveModelExportSource.forModern(
+            brokenSt, VesselMmdl2ExporterTest.class.getClassLoader(), MethodHandles.publicLookup(),
+            set, Collections.singletonList(sCutout), Collections.emptyList(), null, null, warnDiag);
+        check(!brokenSrc.hasRequiredBindings(), "missing BlockStateModelPart.getQuads flagged");
+        check(brokenSrc.missingBindings().contains("BlockStateModelPart.getQuads"), "missing binding named");
+        check(warnDiag.totalRecorded() >= 1L, "WARN logged to HostDiagRing for missing bindings");
+        boolean sawWarn = false;
+        List<HostDiagRing.Entry> entries = warnDiag.snapshot();
+        for (int i = 0; i < entries.size(); i++) {
+            if (entries.get(i).severity() == HostDiagRing.Severity.WARN
+                && "MMDL2_MISSING_BINDINGS".equals(entries.get(i).code())) {
+                sawWarn = true;
+            }
+        }
+        check(sawWarn, "MMDL2_MISSING_BINDINGS recorded at WARN severity");
+        ExportResult brokenRes = VesselMmdl2Exporter.export(brokenSrc);
+        check(!brokenRes.missingBindings().isEmpty(), "ExportResult exposes missing bindings");
+    }
+
+    private static void testNestedWeightedMultiPartExpansionAndCap() throws IOException {
+        SymbolTable st = buildModernSymbolTable(SymbolTable.MC_1_21_1);
+        SynShaper shaper = new SynShaper();
+        SynSprite spr = new SynSprite(false);
+        SynState s = new SynState("mp_nested", false, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+
+        SynSimpleModel base = new SynSimpleModel().put(SynDir.D0, Collections.singletonList(
+            new SynQuad(packCubeFaceInts(0, 0f, 0f, 0.2f, 0.2f), -1, true, spr)));
+        SynSimpleModel a1 = new SynSimpleModel().put(SynDir.D2, Collections.singletonList(
+            new SynQuad(packCubeFaceInts(2, 0.1f, 0f, 0.2f, 0.2f), -1, true, spr)));
+        SynSimpleModel a2 = new SynSimpleModel().put(SynDir.D2, Collections.singletonList(
+            new SynQuad(packCubeFaceInts(2, 0.3f, 0f, 0.4f, 0.2f), -1, true, spr)));
+        SynSimpleModel b1 = new SynSimpleModel().put(SynDir.D3, Collections.singletonList(
+            new SynQuad(packCubeFaceInts(3, 0.5f, 0f, 0.6f, 0.2f), -1, true, spr)));
+        SynSimpleModel b2 = new SynSimpleModel().put(SynDir.D3, Collections.singletonList(
+            new SynQuad(packCubeFaceInts(3, 0.7f, 0f, 0.8f, 0.2f), -1, true, spr)));
+
+        Predicate<SynState> always = x -> true;
+        shaper.put(s, new SynMultiPartModel(Arrays.<Object>asList(
+            new SynPair(always, base),
+            new SynPair(always, new SynWeightedModel(Arrays.asList(new SynWrapper(a1, 2), new SynWrapper(a2, 3)))),
+            new SynPair(always, new SynWeightedModel(Arrays.asList(new SynWrapper(b1, 5), new SynWrapper(b2, 7))))
+        )));
+
+        // Huge multipart (3^8 = 6561 > 256) triggers cap cleanly and warns.
+        SynState sCap = new SynState("mp_huge", false, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+        List<Object> many = new ArrayList<Object>();
+        for (int i = 0; i < 8; i++) {
+            many.add(new SynPair(always, new SynWeightedModel(Arrays.asList(
+                new SynWrapper(a1, 10), new SynWrapper(a2, 2), new SynWrapper(b1, 1)))));
+        }
+        shaper.put(sCap, new SynMultiPartModel(many));
+
+        HostDiagRing diag = new HostDiagRing(64, 0L);
+        ReflectiveModelExportSource src = ReflectiveModelExportSource.forModern(
+            st, VesselMmdl2ExporterTest.class.getClassLoader(), MethodHandles.publicLookup(),
+            shaper, Arrays.asList(s, sCap), Collections.emptyList(), null, null, diag);
+        Mmdl2Image img = VesselMmdl2Exporter.decode(VesselMmdl2Exporter.export(src).bytes());
+
+        StateEntry e0 = img.state(0);
+        checkEq(VesselMmdl2Exporter.STATE_FLAG_RANDOM_VARIANT, e0.flags(), "nested weighted multipart uses RANDOM_VARIANT");
+        checkEq(4, e0.variantCount(), "2x2 Cartesian expansion produces 4 variants");
+        int[] expectedW = { 10, 14, 15, 21 };
+        for (int i = 0; i < 4; i++) {
+            VariantEntry v = img.variant((int) e0.firstVariant() + i);
+            checkEq(expectedW[i], v.weight(), "expanded combo " + i + " weight");
+            checkEq(3, v.quadCount(), "expanded combo " + i + " combines base+a+b quads");
+        }
+
+        StateEntry e1 = img.state(1);
+        check(e1.variantCount() <= ReflectiveModelExportSource.MAX_MULTIPART_WEIGHTED_COMBINATIONS,
+            "capped multipart stays <= MAX_MULTIPART_WEIGHTED_COMBINATIONS");
+        checkEq(1, src.cappedMultipartStates(), "cappedMultipartStates == 1");
     }
 
     private static void testReflectiveModernErrorReporting() throws IOException {

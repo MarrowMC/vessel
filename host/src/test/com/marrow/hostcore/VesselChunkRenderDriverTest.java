@@ -46,6 +46,11 @@ public final class VesselChunkRenderDriverTest {
         testGlslShaderSourceSanityAndVersionFallback();
         testReflectiveLwjgl3AndLwjgl2Bindings();
         testValidationErrorsAndMaxRegionGuard();
+        testStrictCoreNoEboBindWithVaoZero();
+        testUnloadGenerationWatermarksAndBoundedTombstones();
+        testFailedReplacementUploadPreservesExistingMesh();
+        testExplicitUploadOwningBackendDestroyNullZeroLeaks();
+        testTextureCaptureThrowRestoresActiveTextureUnit();
 
         System.out.println(
                 "[VesselChunkRenderDriverTest] passed=" + passed + " failed=" + failed);
@@ -432,9 +437,10 @@ public final class VesselChunkRenderDriverTest {
 
         // Fragmentation & manual compaction: fill all 64 vertices (8 x 8), delete 0, 2, 4, 6 -> 4 holes of 8.
         // free = 32, largest = 8 -> fragmentation = 1 - 8/32 = 0.75 > 0.35.
+        // Use generation 10 (> removed gen 5/6 watermark) so reload is accepted after unload.
         for (int i = 0; i < 8; i++) {
-            driver.uploadSection(0, i, 0, 0, 1L, makePackedVertices(8, (byte) (0x30 + i), i),
-                    first, count, VesselChunkRenderDriver.CAVE_VIS_ALL);
+            check(driver.uploadSection(0, i, 0, 0, 10L, makePackedVertices(8, (byte) (0x30 + i), i),
+                    first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "reload sec " + i + " gen 10");
         }
         region = driver.region(0, 0, 0, 0);
         for (int i = 0; i < 8; i += 2) {
@@ -669,11 +675,38 @@ public final class VesselChunkRenderDriverTest {
         bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 77);
         bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, 88);
 
+        // Default (shaderPackVertexAdapterCompatible == false): decline active external programs
+        // with 0 GL draws so vanilla chunk rendering feeds standard shaderpacks cleanly.
+        check(!driver.isShaderPackVertexAdapterCompatible(), "adapter compat defaults to false");
+        RenderStats stats = new RenderStats();
+        float[] id = identity4x4();
+        gl.currentProgram = 77;
+        gl.resetDrawCounters();
+        gl.useProgramCalls = 0;
+        check(!driver.renderPass(0, VesselChunkRenderDriver.PASS_SOLID, 0, 8, 0, id, id,
+                new float[24], bridge, stats), "declines active external terrain program without adapter");
+        checkEq(0, stats.drawCalls, "0 draw calls when declining external terrain program");
+        checkEq(0, gl.mdiDrawCalls + gl.mdebvDrawCalls + gl.debvDrawCalls, "0 GL draws on decline");
+        check(!stats.usedExternalProgram, "usedExternalProgram false on decline");
+        checkEq(0, gl.useProgramCalls, "did not switch program on decline");
+
+        bridge.beginFrame();
+        gl.currentProgram = 0;
+        gl.resetDrawCounters();
+        gl.useProgramCalls = 0;
+        check(!driver.renderPass(0, VesselChunkRenderDriver.PASS_TRANSLUCENT, 0, 8, 0, id, id,
+                new float[24], bridge, stats), "declines in-frame external water program without adapter");
+        checkEq(0, gl.mdiDrawCalls + gl.mdebvDrawCalls + gl.debvDrawCalls, "0 GL draws on water decline");
+        checkEq(0, gl.useProgramCalls, "did not bind external water program on decline");
+        bridge.endFrame();
+
+        // Opt-in compatible FastTerrainVertex vertex adapter enables passthrough/binding.
+        driver.setShaderPackVertexAdapterCompatible(true);
+        check(driver.isShaderPackVertexAdapterCompatible(), "adapter compat enabled");
+
         // Case 1: external gbuffers_terrain program (77) already active -> skip glUseProgram.
         gl.currentProgram = 77;
         gl.useProgramCalls = 0;
-        RenderStats stats = new RenderStats();
-        float[] id = identity4x4();
         check(driver.renderPass(0, VesselChunkRenderDriver.PASS_SOLID, 0, 8, 0, id, id,
                 new float[24], bridge, stats), "passthrough renderPass");
         check(stats.usedExternalProgram, "usedExternalProgram true");
@@ -892,6 +925,227 @@ public final class VesselChunkRenderDriverTest {
         assertZeroGlLeaks(gl, "testValidationErrorsAndMaxRegionGuard");
     }
 
+    private static void testStrictCoreNoEboBindWithVaoZero() {
+        FakeTerrainGl gl = new FakeTerrainGl(true, true);
+        gl.forbidEboBindWithVaoZero = true;
+        gl.boundVao = 0;
+        gl.boundArrayBuffer = 99;
+        VesselChunkRenderDriver driver = new VesselChunkRenderDriver(gl);
+
+        int[] first = new int[24];
+        int[] count = new int[24];
+        count[0] = 4;
+        ByteBuffer buf = makePackedVertices(4, (byte) 0x22, 0);
+        check(driver.uploadSection(0, 0, 0, 0, 1L, buf, first, count, VesselChunkRenderDriver.CAVE_VIS_ALL),
+                "initial upload with VAO 0 succeeds on strict Core GL");
+        checkEq(0, gl.boundVao, "caller VAO 0 restored after upload");
+        checkEq(99, gl.boundArrayBuffer, "caller GL_ARRAY_BUFFER restored after upload");
+        checkEq(0, gl.eboBindWithVaoZeroCount, "zero GL_ELEMENT_ARRAY_BUFFER binds while VAO 0");
+
+        // Grow shared EBO from u16 to u32 with a non-zero caller VAO: must not mutate caller VAO's EBO.
+        FakeVao callerVao = new FakeVao();
+        callerVao.boundEbo = 777;
+        gl.vaos.put(Integer.valueOf(50), callerVao);
+        gl.boundVao = 50;
+        gl.boundElementArrayBuffer = 777;
+        gl.boundArrayBuffer = 88;
+        int u32Quads = VesselChunkRenderDriver.MAX_U16_QUADS + 1;
+        int[] bigCount = new int[24];
+        bigCount[0] = u32Quads * 4;
+        ByteBuffer bigBuf = ByteBuffer.allocateDirect(bigCount[0] * 20).order(ByteOrder.LITTLE_ENDIAN);
+        check(driver.uploadSection(0, 0, 0, 1, 1L, bigBuf, new int[24], bigCount,
+                VesselChunkRenderDriver.CAVE_VIS_ALL), "EBO growth succeeds on strict Core GL");
+        checkEq(50, gl.boundVao, "caller VAO 50 restored after growth");
+        checkEq(777, callerVao.boundEbo, "caller VAO 50 EBO binding preserved across growth");
+        checkEq(88, gl.boundArrayBuffer, "caller GL_ARRAY_BUFFER restored after growth");
+
+        // renderPass with VAO 0 bound on entry must never rebind GL_ELEMENT_ARRAY_BUFFER in finally.
+        gl.boundVao = 0;
+        gl.boundElementArrayBuffer = 0;
+        float[] id = identity4x4();
+        check(driver.renderPass(0, 0, 8, 8, 8, id, id, new float[24]), "renderPass with VAO 0 succeeds");
+        checkEq(0, gl.boundVao, "VAO 0 restored after renderPass");
+        checkEq(0, gl.eboBindWithVaoZeroCount, "zero GL_ELEMENT_ARRAY_BUFFER binds while VAO 0 after renderPass");
+
+        gl.vaos.remove(Integer.valueOf(50));
+        driver.destroy(gl);
+        assertZeroGlLeaks(gl, "testStrictCoreNoEboBindWithVaoZero");
+    }
+
+    private static void testUnloadGenerationWatermarksAndBoundedTombstones() {
+        FakeTerrainGl gl = new FakeTerrainGl(true, true);
+        VesselChunkRenderDriver driver = new VesselChunkRenderDriver(gl);
+        int[] first = new int[24];
+        int[] count = new int[24];
+        count[0] = 4;
+
+        // Upload gen 7, remove last section (region pruned), then stale gen 6 and duplicate gen 7 rejected.
+        check(driver.uploadSection(0, 1, 2, 3, 7L, makePackedVertices(4, (byte) 0x71, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "upload gen 7");
+        check(driver.removeSection(0, 1, 2, 3), "remove last section");
+        checkEq(0, driver.activeRegionCount(), "region pruned after removing last section");
+        check(!driver.uploadSection(0, 1, 2, 3, 6L, makePackedVertices(4, (byte) 0x61, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "stale gen 6 rejected after prune");
+        check(!driver.uploadSection(0, 1, 2, 3, 7L, makePackedVertices(4, (byte) 0x72, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "duplicate gen 7 rejected after prune");
+        checkEq(0, driver.activeRegionCount(), "stale upload did not recreate pruned region");
+        check(driver.uploadSection(0, 1, 2, 3, 8L, makePackedVertices(4, (byte) 0x81, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "fresh gen 8 accepted after prune");
+
+        // Column unload preserves per-section watermark (both normal and wide-span purge).
+        check(driver.uploadSection(0, 1, 400, 3, 12L, makePackedVertices(4, (byte) 0x12, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "upload wide-span gen 12");
+        checkEq(2, driver.onChunkUnload(0, 1, 3), "onChunkUnload removed both sections");
+        check(!driver.uploadSection(0, 1, 2, 3, 7L, makePackedVertices(4, (byte) 0x07, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "stale gen 7 rejected after column unload");
+        check(!driver.uploadSection(0, 1, 400, 3, 11L, makePackedVertices(4, (byte) 0x11, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "stale wide-span gen 11 rejected");
+
+        // Unload before first upload records watermark and rejects older/equal generations.
+        check(!driver.removeSection(0, 9, 0, 9, gl, 5L), "remove before first upload returns false");
+        check(!driver.uploadSection(0, 9, 0, 9, 4L, makePackedVertices(4, (byte) 0x04, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "gen 4 rejected by pre-upload remove watermark");
+        check(!driver.uploadSection(0, 9, 0, 9, 5L, makePackedVertices(4, (byte) 0x05, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "gen 5 rejected by pre-upload remove watermark");
+        check(driver.uploadSection(0, 9, 0, 9, 6L, makePackedVertices(4, (byte) 0x06, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "gen 6 accepted after pre-upload watermark");
+
+        // Column unload before first upload rejects stale jobs across any sy in that column.
+        checkEq(0, driver.onChunkUnload(0, 20, 20, gl, 9L), "column unload before first upload returns 0");
+        check(!driver.uploadSection(0, 20, 5, 20, 8L, makePackedVertices(4, (byte) 0x08, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "gen 8 rejected by pre-upload column watermark");
+        check(driver.uploadSection(0, 20, 5, 20, 10L, makePackedVertices(4, (byte) 0x0A, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "gen 10 accepted after column watermark");
+
+        // Default unload before first upload (no explicit watermark) records watermark 0.
+        check(!driver.removeSection(2, 0, 0, 0), "default remove before first upload returns false");
+        check(!driver.uploadSection(2, 0, 0, 0, 0L, makePackedVertices(4, (byte) 0x00, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "gen 0 rejected after default pre-upload remove");
+        check(driver.uploadSection(2, 0, 0, 0, 1L, makePackedVertices(4, (byte) 0x01, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "gen 1 accepted after default pre-upload remove");
+
+        // Bounded tombstone map evicts oldest entries once capacity is reached.
+        driver.setMaxUnloadTombstones(4);
+        checkEq(4, driver.maxUnloadTombstones(), "maxUnloadTombstones updated to 4");
+        for (int i = 0; i < 10; i++) {
+            driver.removeSection(3, i, 0, 0, gl, 50L);
+        }
+        checkEq(4, driver.unloadTombstoneCount(3), "tombstone map bounded at 4 entries");
+        check(!driver.uploadSection(3, 9, 0, 0, 49L, makePackedVertices(4, (byte) 0x49, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "most recent tombstone retained");
+        check(driver.uploadSection(3, 0, 0, 0, 49L, makePackedVertices(4, (byte) 0x49, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "oldest tombstone evicted cleanly");
+
+        driver.destroy(gl);
+        assertZeroGlLeaks(gl, "testUnloadGenerationWatermarksAndBoundedTombstones");
+    }
+
+    private static void testFailedReplacementUploadPreservesExistingMesh() {
+        FakeTerrainGl gl = new FakeTerrainGl(true, true);
+        VesselChunkRenderDriver driver = new VesselChunkRenderDriver(gl);
+        driver.setInitialRegionVertices(64);
+        driver.setAutoCompact(false);
+
+        int[] first = new int[24];
+        int[] count = new int[24];
+        count[0] = 8;
+        check(driver.uploadSection(0, 0, 0, 0, 1L, makePackedVertices(8, (byte) 0xAA, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "initial gen 1 upload");
+        GpuRegion region = driver.region(0, 0, 0, 0);
+        int usedBefore = region.usedVertices();
+        int vboBefore = region.vboId();
+
+        // Fail replacement upload (bufferSubData) -> old mesh, bytes, region, and sectionCount stay intact.
+        gl.throwOnNextBufferSubData = true;
+        int[] bigCount = new int[24];
+        bigCount[0] = 16;
+        boolean threw = false;
+        try {
+            driver.uploadSection(0, 0, 0, 0, 2L, makePackedVertices(16, (byte) 0xBB, 0),
+                    first, bigCount, VesselChunkRenderDriver.CAVE_VIS_NONE);
+        } catch (RuntimeException expected) {
+            threw = true;
+        }
+        check(threw, "replacement upload failure propagated");
+        checkEq(1, driver.activeRegionCount(), "region kept alive on failed replacement");
+        checkEq(1, driver.activeSectionCount(), "section count kept on failed replacement");
+        checkEq(usedBefore, region.usedVertices(), "staged replacement slice freed on failure");
+        checkEq(vboBefore, region.vboId(), "VBO handle unchanged when replacement fit");
+        checkEq((byte) 0xAA, gl.buffers.get(Integer.valueOf(region.vboId()))[0], "old gen 1 bytes preserved");
+
+        // Retry with same gen 2 succeeds and frees old slice.
+        check(driver.uploadSection(0, 0, 0, 0, 2L, makePackedVertices(16, (byte) 0xBB, 0),
+                first, bigCount, VesselChunkRenderDriver.CAVE_VIS_NONE), "retry gen 2 succeeds");
+        checkEq(16, region.usedVertices(), "old 8-vertex slice released after gen 2 commit");
+        checkEq(1, driver.activeSectionCount(), "section count still 1");
+
+        // Replacement that requires grow also preserves old mesh when bufferSubData throws.
+        gl.throwOnNextBufferSubData = true;
+        int[] hugeCount = new int[24];
+        hugeCount[0] = 80;
+        threw = false;
+        try {
+            driver.uploadSection(0, 0, 0, 0, 3L, makePackedVertices(80, (byte) 0xCC, 0),
+                    first, hugeCount, VesselChunkRenderDriver.CAVE_VIS_ALL);
+        } catch (RuntimeException expected) {
+            threw = true;
+        }
+        check(threw, "grown replacement upload failure propagated");
+        checkEq(1, driver.activeSectionCount(), "section preserved after failed grown replacement");
+        checkEq(16, region.usedVertices(), "old 16-vertex mesh preserved after failed grown replacement");
+
+        driver.destroy(gl);
+        assertZeroGlLeaks(gl, "testFailedReplacementUploadPreservesExistingMesh");
+    }
+
+    private static void testExplicitUploadOwningBackendDestroyNullZeroLeaks() {
+        FakeTerrainGl explicitGl = new FakeTerrainGl(true, true);
+        VesselChunkRenderDriver unattached = new VesselChunkRenderDriver();
+        check(unattached.gl() == null, "driver starts unattached");
+
+        int[] first = new int[24];
+        int[] count = new int[24];
+        count[0] = 4;
+        check(unattached.uploadSection(explicitGl, 0, 0, 0, 0, 1L, makePackedVertices(4, (byte) 0x55, 0),
+                first, count, VesselChunkRenderDriver.CAVE_VIS_ALL), "explicit upload on unattached driver");
+        check(explicitGl.buffers.size() == 2 && explicitGl.vaos.size() == 1, "explicit GL owns 2 buffers and 1 VAO");
+        check(unattached.gl() == null, "default gl() remains null");
+
+        unattached.destroy(null);
+        assertZeroGlLeaks(explicitGl, "testExplicitUploadOwningBackendDestroyNullZeroLeaks");
+        checkEq(0, unattached.activeRegionCount(), "activeRegionCount 0 after destroy(null)");
+        checkEq(0, unattached.sharedEboId(), "sharedEboId 0 after destroy(null)");
+    }
+
+    private static void testTextureCaptureThrowRestoresActiveTextureUnit() {
+        FakeTerrainGl gl = new FakeTerrainGl(true, true);
+        VesselChunkRenderDriver driver = new VesselChunkRenderDriver(gl);
+        uploadSingleQuadSection(driver, 0, 0, 0, 0, 1L, 0, 1, VesselChunkRenderDriver.CAVE_VIS_ALL);
+
+        int initialUnit = VesselChunkRenderDriver.GL_TEXTURE0 + 5;
+        gl.activeTexture = initialUnit;
+        gl.boundTextures2D.put(Integer.valueOf(VesselChunkRenderDriver.GL_TEXTURE0), Integer.valueOf(301));
+        gl.boundTextures2D.put(Integer.valueOf(VesselChunkRenderDriver.GL_TEXTURE0 + 2), Integer.valueOf(302));
+        gl.throwOnNextGetTexBinding2D = true;
+
+        boolean threw = false;
+        try {
+            float[] id = identity4x4();
+            driver.renderPass(0, 0, 8, 8, 8, id, id, new float[24], null, 700, 702, null, null);
+        } catch (RuntimeException expected) {
+            threw = true;
+        }
+        check(threw, "texture binding query failure propagated");
+        checkEq(initialUnit, gl.activeTexture, "GL_ACTIVE_TEXTURE restored when capture throws");
+        checkEq(Integer.valueOf(301), gl.boundTextures2D.get(Integer.valueOf(VesselChunkRenderDriver.GL_TEXTURE0)),
+                "unit 0 texture not clobbered when capture throws");
+        checkEq(Integer.valueOf(302), gl.boundTextures2D.get(Integer.valueOf(VesselChunkRenderDriver.GL_TEXTURE0 + 2)),
+                "unit 2 texture not clobbered when capture throws");
+
+        driver.destroy(gl);
+        assertZeroGlLeaks(gl, "testTextureCaptureThrowRestoresActiveTextureUnit");
+    }
+
     // -----------------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------------
@@ -1058,6 +1312,10 @@ public final class VesselChunkRenderDriverTest {
         boolean multiBaseVertexSupported;
         boolean throwOnDraw;
         boolean throwOnRestoreArrayBuffer;
+        boolean throwOnNextBufferSubData;
+        boolean throwOnNextGetTexBinding2D;
+        boolean forbidEboBindWithVaoZero;
+        int eboBindWithVaoZeroCount;
         boolean rejectAllShaders;
         String rejectShaderVersion;
 
@@ -1154,6 +1412,12 @@ public final class VesselChunkRenderDriverTest {
                     boundArrayBuffer = buffer;
                     break;
                 case VesselChunkRenderDriver.GL_ELEMENT_ARRAY_BUFFER:
+                    if (boundVao == 0) {
+                        eboBindWithVaoZeroCount++;
+                        if (forbidEboBindWithVaoZero) {
+                            throw new IllegalStateException("GL_INVALID_OPERATION: EBO bind while VAO 0");
+                        }
+                    }
                     boundElementArrayBuffer = buffer;
                     FakeVao v = vaos.get(Integer.valueOf(boundVao));
                     if (v != null) {
@@ -1192,6 +1456,10 @@ public final class VesselChunkRenderDriverTest {
 
         @Override public void bufferSubData(int target, long offsetBytes, ByteBuffer data) {
             totalCalls++;
+            if (throwOnNextBufferSubData) {
+                throwOnNextBufferSubData = false;
+                throw new RuntimeException("simulated bufferSubData failure");
+            }
             int id = bufferForTarget(target);
             byte[] arr = buffers.get(Integer.valueOf(id));
             int len = data.remaining();
@@ -1393,6 +1661,10 @@ public final class VesselChunkRenderDriverTest {
                 case VesselChunkRenderDriver.GL_COPY_WRITE_BUFFER_BINDING: return boundCopyWrite;
                 case VesselChunkRenderDriver.GL_ACTIVE_TEXTURE: return activeTexture;
                 case VesselChunkRenderDriver.GL_TEXTURE_BINDING_2D:
+                    if (throwOnNextGetTexBinding2D) {
+                        throwOnNextGetTexBinding2D = false;
+                        throw new RuntimeException("simulated texture binding query failure");
+                    }
                     Integer t = boundTextures2D.get(Integer.valueOf(activeTexture));
                     return t != null ? t.intValue() : 0;
                 default:

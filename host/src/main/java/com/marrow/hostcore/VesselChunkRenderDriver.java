@@ -143,6 +143,9 @@ public final class VesselChunkRenderDriver {
     /** Minimum configurable initial vertex capacity of a region VBO (aligned to 1 quad). */
     public static final int MIN_INITIAL_REGION_VERTICES = 64;
 
+    /** Default maximum unload-generation tombstones retained per dimension for stale-job rejection. */
+    public static final int DEFAULT_MAX_UNLOAD_TOMBSTONES = 65_536;
+
     /** Maximum vertex capacity of a single region VBO ({@code 2,097,152} vertices = {@code 40 MiB}). */
     public static final int MAX_REGION_VERTICES = 2_097_152;
 
@@ -546,13 +549,16 @@ public final class VesselChunkRenderDriver {
 
     private final HostDiagRing diag;
     private TerrainGl gl;
+    private TerrainGl owningGl;
     private boolean enabled = true;
     private boolean caveCullingEnabled = true;
     private boolean backfaceCullingEnabled = true;
     private boolean autoCompact = true;
     private boolean forceDisableMdi;
     private boolean forceDisableMultiBaseVertex;
+    private boolean shaderPackVertexAdapterCompatible;
     private int initialRegionVertices = DEFAULT_INITIAL_REGION_VERTICES;
+    private int maxUnloadTombstones = DEFAULT_MAX_UNLOAD_TOMBSTONES;
 
     private final FogParams defaultFog = new FogParams();
     private final RenderStats lastStats = new RenderStats();
@@ -612,6 +618,7 @@ public final class VesselChunkRenderDriver {
     /** Creates a driver bound to {@code gl} with optional diagnostic ring {@code diag}. */
     public VesselChunkRenderDriver(TerrainGl gl, HostDiagRing diag) {
         this.gl = gl;
+        this.owningGl = gl;
         this.diag = diag;
     }
 
@@ -633,6 +640,9 @@ public final class VesselChunkRenderDriver {
     /** Attaches or replaces the {@link TerrainGl} backend used by default overloads. */
     public void setGl(TerrainGl gl) {
         this.gl = gl;
+        if (gl != null) {
+            this.owningGl = gl;
+        }
         this.shaderCompileFailed = false;
     }
 
@@ -674,6 +684,39 @@ public final class VesselChunkRenderDriver {
     /** Forces the driver to skip {@code multiDrawElementsBaseVertex} and use the single-draw loop. */
     public void setForceDisableMultiBaseVertex(boolean forceDisableMultiBaseVertex) {
         this.forceDisableMultiBaseVertex = forceDisableMultiBaseVertex;
+    }
+
+    /**
+     * Returns whether external {@link ShaderGbufferBridge} terrain/water/shadow programs accept
+     * the packed 20-byte {@code FastTerrainVertex} layout. Defaults to {@code false}.
+     */
+    public boolean isShaderPackVertexAdapterCompatible() {
+        return shaderPackVertexAdapterCompatible;
+    }
+
+    /**
+     * Sets whether external {@link ShaderGbufferBridge} terrain/water/shadow programs provide a
+     * compatible {@code FastTerrainVertex} vertex shader adapter. When {@code false} (default),
+     * {@code renderPass} declines the pass ({@code return false}, {@code 0} draws) whenever an
+     * external shaderpack program is active so vanilla chunk rendering feeds it cleanly.
+     */
+    public void setShaderPackVertexAdapterCompatible(boolean compatible) {
+        this.shaderPackVertexAdapterCompatible = compatible;
+    }
+
+    /** Returns the maximum number of unload-generation tombstones kept per dimension. */
+    public int maxUnloadTombstones() {
+        return maxUnloadTombstones;
+    }
+
+    /** Configures the maximum unload-generation tombstones kept per dimension (clamped to {@code >= 0}). */
+    public void setMaxUnloadTombstones(int maxUnloadTombstones) {
+        int clamped = Math.max(0, maxUnloadTombstones);
+        this.maxUnloadTombstones = clamped;
+        for (int i = 0; i < dimensionCount; i++) {
+            dimensions[i].unloadedSectionGenerations.setMaxEntries(clamped);
+            dimensions[i].unloadedColumnGenerations.setMaxEntries(clamped);
+        }
     }
 
     /** Configures the initial vertex capacity for newly allocated region VBOs (rounded up to a quad multiple). */
@@ -904,6 +947,10 @@ public final class VesselChunkRenderDriver {
                 return false;
             }
         }
+        if (isStaleAgainstUnloadWatermarks(state, secKey, sx, sz, generation)) {
+            staleUploadsRejected++;
+            return false;
+        }
 
         int rx = regionX(sx);
         int ry = regionY(sy);
@@ -916,16 +963,17 @@ public final class VesselChunkRenderDriver {
         // Empty-geometry section: free any prior GPU slice while retaining generation and sealed CaveGraph mask.
         if (totalVertices == 0) {
             if (existing != null) {
-                removeSectionFromRegion(targetGl, state, region, slot, secKey);
+                removeSectionFromRegion(resolveCleanupGl(targetGl, region), state, region, slot, secKey);
             }
             state.sectionGenerations.put(secKey, generation);
+            state.unloadedSectionGenerations.remove(secKey);
             state.recordSy(sy);
             updateEmptySealedMask(state, secKey, maskedCave);
             return true;
         }
 
         int oldCount = existing != null ? existing.vertexCount : 0;
-        if (region != null && region.usedVertices - oldCount + totalVertices > MAX_REGION_VERTICES) {
+        if (region != null && (long) region.usedVertices - oldCount + totalVertices > MAX_REGION_VERTICES) {
             logWarn(diag, "VESSEL_REGION_FULL",
                     "Region (" + rx + "," + ry + "," + rz + ") cannot fit " + totalVertices
                             + " vertices (used=" + (region.usedVertices - oldCount)
@@ -935,11 +983,12 @@ public final class VesselChunkRenderDriver {
 
         int savedVao = targetGl.getInteger(GL_VERTEX_ARRAY_BINDING);
         int savedArrayBuf = targetGl.getInteger(GL_ARRAY_BUFFER_BINDING);
-        int savedElemBuf = targetGl.getInteger(GL_ELEMENT_ARRAY_BUFFER_BINDING);
+        int savedElemBuf = savedVao != 0 ? targetGl.getInteger(GL_ELEMENT_ARRAY_BUFFER_BINDING) : 0;
         int savedPos = packedVertices20B.position();
         int savedLimit = packedVertices20B.limit();
         boolean createdRegion = false;
         int allocatedFirst = -1;
+        boolean oldReplacedInNewVbo = false;
         Throwable primaryFailure = null;
         Throwable restoreFailure = null;
 
@@ -956,21 +1005,9 @@ public final class VesselChunkRenderDriver {
                 int initCap = computeGrownCapacity(0, 0, totalVertices, initialRegionVertices);
                 allocateFreshRegionBuffersUnrestored(targetGl, region, initCap);
             }
-            if (existing != null) {
-                boolean wasSealed = existing.caveVisMask36 != CAVE_VIS_ALL;
-                if (wasSealed) {
-                    state.sealedSectionCount--;
-                }
-                region.freeSlice(existing.sliceFirstVertex, existing.vertexCount);
-                region.sections[slot] = null;
-                region.sectionCount--;
-                state.activeSectionCount--;
-                state.sections.remove(secKey);
-                existing.vertexCount = 0;
-            } else {
-                clearEmptySealedMask(state, secKey);
-            }
 
+            // Stage and upload the replacement slice BEFORE releasing the existing section so
+            // any allocation, compaction, grow, or upload failure preserves the old rendered mesh.
             if (autoCompact
                     && region.vboId != 0
                     && region.freeSpanCount > 1
@@ -987,24 +1024,59 @@ public final class VesselChunkRenderDriver {
                     allocatedFirst = region.allocateSlice(totalVertices);
                 }
                 if (allocatedFirst < 0) {
-                    int newCap = computeGrownCapacity(
-                            region.capacityVertices,
-                            region.usedVertices,
-                            totalVertices,
-                            initialRegionVertices);
-                    compactOrGrowRegionUnrestored(targetGl, region, newCap);
-                    totalGrowCount++;
-                    allocatedFirst = region.allocateSlice(totalVertices);
+                    if (existing != null && (long) region.usedVertices + totalVertices > MAX_REGION_VERTICES) {
+                        int newCap = computeGrownCapacity(
+                                region.capacityVertices,
+                                region.usedVertices - oldCount,
+                                totalVertices,
+                                initialRegionVertices);
+                        boolean grew = newCap > region.capacityVertices;
+                        allocatedFirst = compactOrGrowReplacingSlotUnrestored(
+                                targetGl, region, newCap, slot, totalVertices, packedVertices20B);
+                        if (grew) {
+                            totalGrowCount++;
+                        } else {
+                            totalCompactionCount++;
+                        }
+                        oldReplacedInNewVbo = true;
+                    } else {
+                        int newCap = computeGrownCapacity(
+                                region.capacityVertices,
+                                region.usedVertices,
+                                totalVertices,
+                                initialRegionVertices);
+                        compactOrGrowRegionUnrestored(targetGl, region, newCap);
+                        totalGrowCount++;
+                        allocatedFirst = region.allocateSlice(totalVertices);
+                    }
                 }
             }
             if (allocatedFirst < 0) {
                 throw new IllegalStateException("Region arena allocation failed after grow");
             }
 
-            targetGl.bindBuffer(GL_ARRAY_BUFFER, region.vboId);
-            uploadBufferData(targetGl, (long) allocatedFirst * VERTEX_BYTES, packedVertices20B);
+            if (!oldReplacedInNewVbo) {
+                targetGl.bindBuffer(GL_ARRAY_BUFFER, region.vboId);
+                uploadBufferData(targetGl, (long) allocatedFirst * VERTEX_BYTES, packedVertices20B);
+            }
 
-            SectionEntry entry = existing != null ? existing : new SectionEntry();
+            SectionEntry entry;
+            if (existing != null) {
+                if (existing.caveVisMask36 != CAVE_VIS_ALL) {
+                    state.sealedSectionCount--;
+                }
+                if (!oldReplacedInNewVbo) {
+                    region.freeSlice(existing.sliceFirstVertex, existing.vertexCount);
+                }
+                entry = existing;
+            } else {
+                clearEmptySealedMask(state, secKey);
+                entry = new SectionEntry();
+                region.sections[slot] = entry;
+                region.sectionCount++;
+                state.activeSectionCount++;
+                state.sections.put(secKey, entry);
+            }
             entry.key = secKey;
             entry.sx = sx;
             entry.sy = sy;
@@ -1018,11 +1090,8 @@ public final class VesselChunkRenderDriver {
             System.arraycopy(bucketFirstVertex, 0, entry.bucketFirstVertex, 0, BUCKET_COUNT);
             System.arraycopy(bucketVertexCount, 0, entry.bucketVertexCount, 0, BUCKET_COUNT);
 
-            region.sections[slot] = entry;
-            region.sectionCount++;
-            state.activeSectionCount++;
-            state.sections.put(secKey, entry);
             state.sectionGenerations.put(secKey, generation);
+            state.unloadedSectionGenerations.remove(secKey);
             state.recordSy(sy);
             if (maskedCave != CAVE_VIS_ALL) {
                 state.sealedSectionCount++;
@@ -1062,12 +1131,35 @@ public final class VesselChunkRenderDriver {
 
     /** Removes section {@code (dim, sx, sy, sz)} using an explicit {@link TerrainGl} backend. */
     public boolean removeSection(int dim, int sx, int sy, int sz, TerrainGl targetGl) {
-        DimensionState state = findDimension(dim);
-        if (state == null) {
-            return false;
-        }
+        return removeSectionInternal(dim, sx, sy, sz, targetGl, false, 0L);
+    }
+
+    /**
+     * Removes section {@code (dim, sx, sy, sz)} and records an explicit unload generation watermark
+     * so stale jobs at or below {@code unloadedGeneration} are rejected (including unload before first upload).
+     */
+    public boolean removeSection(
+            int dim, int sx, int sy, int sz, TerrainGl targetGl, long unloadedGeneration) {
+        return removeSectionInternal(dim, sx, sy, sz, targetGl, true, unloadedGeneration);
+    }
+
+    private boolean removeSectionInternal(
+            int dim, int sx, int sy, int sz, TerrainGl targetGl, boolean hasWatermark, long explicitWatermark) {
+        DimensionState state = getOrCreateDimension(dim);
         long secKey = VesselAotRuntime.packSectionKey(sx, sy, sz);
-        boolean existed = state.sectionGenerations.remove(secKey);
+        boolean existed = state.sectionGenerations.containsKey(secKey);
+        long prevGen = existed ? state.sectionGenerations.get(secKey, Long.MIN_VALUE) : Long.MIN_VALUE;
+        if (existed) {
+            state.sectionGenerations.remove(secKey);
+        }
+        long watermark;
+        if (hasWatermark) {
+            watermark = existed ? Math.max(prevGen, explicitWatermark) : explicitWatermark;
+        } else {
+            watermark = existed ? prevGen : 0L;
+        }
+        state.unloadedSectionGenerations.putMax(secKey, watermark);
+
         boolean hadSealed = clearEmptySealedMask(state, secKey);
         int rx = regionX(sx);
         int ry = regionY(sy);
@@ -1076,7 +1168,7 @@ public final class VesselChunkRenderDriver {
         GpuRegion region = state.regions.get(regKey);
         int slot = sectionSlot(sx, sy, sz);
         if (region != null && region.sections[slot] != null) {
-            removeSectionFromRegion(targetGl != null ? targetGl : this.gl, state, region, slot, secKey);
+            removeSectionFromRegion(resolveCleanupGl(targetGl, region), state, region, slot, secKey);
             return true;
         }
         return existed || hadSealed;
@@ -1089,11 +1181,24 @@ public final class VesselChunkRenderDriver {
 
     /** Unloads every section in chunk column {@code (dim, cx, cz)} using an explicit {@link TerrainGl}. */
     public int onChunkUnload(int dim, int cx, int cz, TerrainGl targetGl) {
-        DimensionState state = findDimension(dim);
-        if (state == null) {
-            return 0;
-        }
-        TerrainGl effectiveGl = targetGl != null ? targetGl : this.gl;
+        return onChunkUnloadInternal(dim, cx, cz, targetGl, false, 0L);
+    }
+
+    /**
+     * Unloads every section in chunk column {@code (dim, cx, cz)} and records an explicit column
+     * unload generation watermark so stale jobs at or below {@code unloadedGeneration} are rejected
+     * (including sections unloaded before their first upload).
+     */
+    public int onChunkUnload(int dim, int cx, int cz, TerrainGl targetGl, long unloadedGeneration) {
+        return onChunkUnloadInternal(dim, cx, cz, targetGl, true, unloadedGeneration);
+    }
+
+    private int onChunkUnloadInternal(
+            int dim, int cx, int cz, TerrainGl targetGl, boolean hasWatermark, long explicitWatermark) {
+        DimensionState state = getOrCreateDimension(dim);
+        long colKey = packColumnKey(cx, cz);
+        state.unloadedColumnGenerations.putMax(colKey, hasWatermark ? explicitWatermark : 0L);
+
         int rx = regionX(cx);
         int rz = regionZ(cz);
         int lx = cx & (REGION_DIM_X - 1);
@@ -1110,8 +1215,9 @@ public final class VesselChunkRenderDriver {
                 SectionEntry entry = region.sections[slot];
                 if (entry != null) {
                     long secKey = entry.key;
-                    state.sectionGenerations.remove(secKey);
-                    boolean regionRemoved = removeSectionFromRegion(effectiveGl, state, region, slot, secKey);
+                    tombstoneAndRemoveGeneration(state, secKey, entry.generation, hasWatermark, explicitWatermark);
+                    boolean regionRemoved = removeSectionFromRegion(
+                            resolveCleanupGl(targetGl, region), state, region, slot, secKey);
                     removed++;
                     if (regionRemoved) {
                         break;
@@ -1125,17 +1231,27 @@ public final class VesselChunkRenderDriver {
             if (span >= 0L && span <= MAX_COLUMN_PROBE_SPAN) {
                 for (int sy = state.minSySeen; sy <= state.maxSySeen; sy++) {
                     long secKey = VesselAotRuntime.packSectionKey(cx, sy, cz);
-                    boolean genRemoved = state.sectionGenerations.remove(secKey);
+                    boolean genRemoved = tombstoneAndRemoveGeneration(
+                            state, secKey, Long.MIN_VALUE, hasWatermark, explicitWatermark);
                     boolean sealedRemoved = clearEmptySealedMask(state, secKey);
                     if (genRemoved || sealedRemoved) {
                         removed++;
                     }
                 }
             } else {
-                removed += purgeColumnFromLongMaps(state, cx, cz);
+                removed += purgeColumnFromLongMaps(state, cx, cz, hasWatermark, explicitWatermark);
             }
         }
         return removed;
+    }
+
+    /** Returns the active unload tombstone count for dimension {@code dim} (section + column). */
+    public int unloadTombstoneCount(int dim) {
+        DimensionState state = findDimension(dim);
+        if (state == null) {
+            return 0;
+        }
+        return state.unloadedSectionGenerations.size() + state.unloadedColumnGenerations.size();
     }
 
     /**
@@ -1172,7 +1288,7 @@ public final class VesselChunkRenderDriver {
         }
         int savedVao = targetGl.getInteger(GL_VERTEX_ARRAY_BINDING);
         int savedArrayBuf = targetGl.getInteger(GL_ARRAY_BUFFER_BINDING);
-        int savedElemBuf = targetGl.getInteger(GL_ELEMENT_ARRAY_BUFFER_BINDING);
+        int savedElemBuf = savedVao != 0 ? targetGl.getInteger(GL_ELEMENT_ARRAY_BUFFER_BINDING) : 0;
         Throwable primary = null;
         Throwable restore = null;
         try {
@@ -1216,7 +1332,7 @@ public final class VesselChunkRenderDriver {
                     if (!saved) {
                         savedVao = effectiveGl.getInteger(GL_VERTEX_ARRAY_BINDING);
                         savedArrayBuf = effectiveGl.getInteger(GL_ARRAY_BUFFER_BINDING);
-                        savedElemBuf = effectiveGl.getInteger(GL_ELEMENT_ARRAY_BUFFER_BINDING);
+                        savedElemBuf = savedVao != 0 ? effectiveGl.getInteger(GL_ELEMENT_ARRAY_BUFFER_BINDING) : 0;
                         saved = true;
                     }
                     compactOrGrowRegionUnrestored(effectiveGl, region, region.capacityVertices);
@@ -1254,15 +1370,16 @@ public final class VesselChunkRenderDriver {
         dimensions[last] = null;
         dimensionCount = last;
 
-        TerrainGl effectiveGl = targetGl != null ? targetGl : this.gl;
         Throwable failure = null;
         for (int i = 0; i < state.activeRegionCount; i++) {
             GpuRegion region = state.activeRegions[i];
-            if (effectiveGl != null) {
-                failure = deleteRegionBuffersQuietly(effectiveGl, region, null, failure);
+            TerrainGl regionGl = resolveCleanupGl(targetGl, region);
+            if (regionGl != null) {
+                failure = deleteRegionBuffersQuietly(regionGl, region, null, failure);
             } else {
                 region.vboId = 0;
                 region.vaoId = 0;
+                region.owningGl = null;
             }
             state.activeRegions[i] = null;
         }
@@ -1279,12 +1396,12 @@ public final class VesselChunkRenderDriver {
      * shader program owned by this driver across all dimensions, leaving zero leaked handles.
      */
     public void destroy(TerrainGl targetGl) {
-        TerrainGl effectiveGl = targetGl != null ? targetGl : this.gl;
+        TerrainGl effectiveGl = resolveCleanupGl(targetGl, null);
         Throwable failure = null;
         while (dimensionCount > 0) {
             int dim = dimensions[dimensionCount - 1].dim;
             try {
-                onWorldUnload(dim, effectiveGl);
+                onWorldUnload(dim, targetGl);
             } catch (Throwable t) {
                 failure = recordRestoreFailure(diag, "destroy.onWorldUnload", null, failure, t);
             }
@@ -1327,6 +1444,9 @@ public final class VesselChunkRenderDriver {
             sharedEboIsU32 = false;
             builtInProgramId = 0;
             activeGlslVersion = 0;
+        }
+        if (this.gl == null) {
+            this.owningGl = null;
         }
         Arrays.fill(programCache, null);
         programCacheCursor = 0;
@@ -1530,23 +1650,17 @@ public final class VesselChunkRenderDriver {
         int savedProgram = targetGl.getInteger(GL_CURRENT_PROGRAM);
         int savedVao = targetGl.getInteger(GL_VERTEX_ARRAY_BINDING);
         int savedArrayBuf = targetGl.getInteger(GL_ARRAY_BUFFER_BINDING);
-        int savedElemBuf = targetGl.getInteger(GL_ELEMENT_ARRAY_BUFFER_BINDING);
+        int savedElemBuf = savedVao != 0 ? targetGl.getInteger(GL_ELEMENT_ARRAY_BUFFER_BINDING) : 0;
         int savedIndirectBuf = mdiCap ? targetGl.getInteger(GL_DRAW_INDIRECT_BUFFER_BINDING) : 0;
         boolean touchTextures = blockAtlasTex > 0 || lightmapTex > 0;
         int savedActiveTex = 0;
         int savedTex0 = 0;
         int savedTex2 = 0;
-        if (touchTextures) {
-            savedActiveTex = targetGl.getInteger(GL_ACTIVE_TEXTURE);
-            if (blockAtlasTex > 0) {
-                targetGl.activeTexture(GL_TEXTURE0 + TEX_UNIT_BLOCK_ATLAS);
-                savedTex0 = targetGl.getInteger(GL_TEXTURE_BINDING_2D);
-            }
-            if (lightmapTex > 0) {
-                targetGl.activeTexture(GL_TEXTURE0 + TEX_UNIT_LIGHTMAP);
-                savedTex2 = targetGl.getInteger(GL_TEXTURE_BINDING_2D);
-            }
-        }
+        boolean activeTexSaved = false;
+        boolean tex0Saved = false;
+        boolean tex2Saved = false;
+        boolean tex0Bound = false;
+        boolean tex2Bound = false;
 
         boolean handled = true;
         boolean indirectBound = false;
@@ -1557,7 +1671,7 @@ public final class VesselChunkRenderDriver {
 
         try {
             int externalProg = resolveExternalProgram(gbufferBridge, pass);
-            int activeProg;
+            int activeProg = 0;
             boolean usedExternal;
             if (externalProg > 0 && savedProgram == externalProg) {
                 activeProg = savedProgram;
@@ -1566,11 +1680,31 @@ public final class VesselChunkRenderDriver {
                 activeProg = externalProg;
                 usedExternal = true;
             } else {
+                usedExternal = false;
+            }
+            if (usedExternal && !shaderPackVertexAdapterCompatible) {
+                // Standard shaderpack programs expect vanilla terrain attribute layout rather
+                // than packed FastTerrainVertex; decline so vanilla chunk rendering draws it.
+                handled = false;
+            } else if (!usedExternal) {
                 activeProg = ensureBuiltInProgram(targetGl, useMdi, useMultiBaseVertex);
                 if (activeProg <= 0) {
                     handled = false;
                 }
-                usedExternal = false;
+            }
+            if (handled && touchTextures) {
+                savedActiveTex = targetGl.getInteger(GL_ACTIVE_TEXTURE);
+                activeTexSaved = true;
+                if (blockAtlasTex > 0) {
+                    targetGl.activeTexture(GL_TEXTURE0 + TEX_UNIT_BLOCK_ATLAS);
+                    savedTex0 = targetGl.getInteger(GL_TEXTURE_BINDING_2D);
+                    tex0Saved = true;
+                }
+                if (lightmapTex > 0) {
+                    targetGl.activeTexture(GL_TEXTURE0 + TEX_UNIT_LIGHTMAP);
+                    savedTex2 = targetGl.getInteger(GL_TEXTURE_BINDING_2D);
+                    tex2Saved = true;
+                }
             }
             if (handled) {
                 stats.usedExternalProgram = usedExternal;
@@ -1582,10 +1716,12 @@ public final class VesselChunkRenderDriver {
 
                 if (blockAtlasTex > 0) {
                     targetGl.activeTexture(GL_TEXTURE0 + TEX_UNIT_BLOCK_ATLAS);
+                    tex0Bound = true;
                     targetGl.bindTexture(GL_TEXTURE_2D, blockAtlasTex);
                 }
                 if (lightmapTex > 0) {
                     targetGl.activeTexture(GL_TEXTURE0 + TEX_UNIT_LIGHTMAP);
+                    tex2Bound = true;
                     targetGl.bindTexture(GL_TEXTURE_2D, lightmapTex);
                 }
 
@@ -1721,17 +1857,21 @@ public final class VesselChunkRenderDriver {
                             diag, "renderPass.indirectBuffer", primaryFailure, restoreFailure, t);
                 }
             }
+            boolean vaoRestored = false;
             try {
                 targetGl.bindVertexArray(savedVao);
+                vaoRestored = true;
             } catch (Throwable t) {
                 restoreFailure = recordRestoreFailure(
                         diag, "renderPass.vao", primaryFailure, restoreFailure, t);
             }
-            try {
-                targetGl.bindBuffer(GL_ELEMENT_ARRAY_BUFFER, savedElemBuf);
-            } catch (Throwable t) {
-                restoreFailure = recordRestoreFailure(
-                        diag, "renderPass.elementArrayBuffer", primaryFailure, restoreFailure, t);
+            if (savedVao != 0 && vaoRestored) {
+                try {
+                    targetGl.bindBuffer(GL_ELEMENT_ARRAY_BUFFER, savedElemBuf);
+                } catch (Throwable t) {
+                    restoreFailure = recordRestoreFailure(
+                            diag, "renderPass.elementArrayBuffer", primaryFailure, restoreFailure, t);
+                }
             }
             try {
                 targetGl.bindBuffer(GL_ARRAY_BUFFER, savedArrayBuf);
@@ -1739,8 +1879,8 @@ public final class VesselChunkRenderDriver {
                 restoreFailure = recordRestoreFailure(
                         diag, "renderPass.arrayBuffer", primaryFailure, restoreFailure, t);
             }
-            if (touchTextures) {
-                if (lightmapTex > 0) {
+            if (activeTexSaved) {
+                if (tex2Saved && tex2Bound) {
                     try {
                         targetGl.activeTexture(GL_TEXTURE0 + TEX_UNIT_LIGHTMAP);
                         targetGl.bindTexture(GL_TEXTURE_2D, savedTex2);
@@ -1749,7 +1889,7 @@ public final class VesselChunkRenderDriver {
                                 diag, "renderPass.lightmapTex", primaryFailure, restoreFailure, t);
                     }
                 }
-                if (blockAtlasTex > 0) {
+                if (tex0Saved && tex0Bound) {
                     try {
                         targetGl.activeTexture(GL_TEXTURE0 + TEX_UNIT_BLOCK_ATLAS);
                         targetGl.bindTexture(GL_TEXTURE_2D, savedTex0);
@@ -2074,6 +2214,7 @@ public final class VesselChunkRenderDriver {
             if (prog > 0) {
                 builtInProgramId = prog;
                 activeGlslVersion = ver;
+                this.owningGl = targetGl;
                 return prog;
             }
         }
@@ -2176,6 +2317,7 @@ public final class VesselChunkRenderDriver {
                     (long) MAX_INDIRECT_COMMANDS * INDIRECT_COMMAND_BYTES,
                     GL_STREAM_DRAW);
             indirectBufferId = id;
+            this.owningGl = targetGl;
         } catch (Throwable t) {
             try {
                 targetGl.deleteBuffers(id);
@@ -2223,32 +2365,38 @@ public final class VesselChunkRenderDriver {
             ebo = targetGl.genBuffers();
             created = true;
         }
+        int savedArrayBuf = targetGl.getInteger(GL_ARRAY_BUFFER_BINDING);
+        Throwable primary = null;
+        Throwable restore = null;
         try {
-            // Unbind caller VAO so binding GL_ELEMENT_ARRAY_BUFFER does not mutate it.
-            targetGl.bindVertexArray(0);
-            targetGl.bindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+            // Upload via GL_ARRAY_BUFFER (never GL_ELEMENT_ARRAY_BUFFER) so initialization and
+            // growth remain valid when VAO 0 is bound on strict OpenGL Core contexts without
+            // mutating any caller VAO's element array buffer binding.
+            targetGl.bindBuffer(GL_ARRAY_BUFFER, ebo);
             if (eboStageBuf == null) {
                 eboStageBuf = ByteBuffer.allocateDirect(EBO_STAGE_QUADS * INDICES_PER_QUAD * 4)
                         .order(ByteOrder.nativeOrder());
             }
             if (newCap <= EBO_STAGE_QUADS) {
                 fillQuadIndices(eboStageBuf, 0, newCap, useU32);
-                targetGl.bufferData(GL_ELEMENT_ARRAY_BUFFER, eboStageBuf, GL_STATIC_DRAW);
+                targetGl.bufferData(GL_ARRAY_BUFFER, eboStageBuf, GL_STATIC_DRAW);
             } else {
-                targetGl.bufferData(GL_ELEMENT_ARRAY_BUFFER, totalBytes, GL_STATIC_DRAW);
+                targetGl.bufferData(GL_ARRAY_BUFFER, totalBytes, GL_STATIC_DRAW);
                 int quadOffset = 0;
                 while (quadOffset < newCap) {
                     int batch = Math.min(EBO_STAGE_QUADS, newCap - quadOffset);
                     fillQuadIndices(eboStageBuf, quadOffset, batch, useU32);
                     long byteOffset = (long) quadOffset * INDICES_PER_QUAD * indexBytes;
-                    targetGl.bufferSubData(GL_ELEMENT_ARRAY_BUFFER, byteOffset, eboStageBuf);
+                    targetGl.bufferSubData(GL_ARRAY_BUFFER, byteOffset, eboStageBuf);
                     quadOffset += batch;
                 }
             }
             sharedEboId = ebo;
             sharedEboQuadCapacity = newCap;
             sharedEboIsU32 = useU32;
+            this.owningGl = targetGl;
         } catch (Throwable t) {
+            primary = t;
             if (created) {
                 try {
                     targetGl.deleteBuffers(ebo);
@@ -2257,6 +2405,15 @@ public final class VesselChunkRenderDriver {
                 }
             }
             throw rethrowUnchecked(t);
+        } finally {
+            try {
+                targetGl.bindBuffer(GL_ARRAY_BUFFER, savedArrayBuf);
+            } catch (Throwable t) {
+                restore = recordRestoreFailure(diag, "sharedEbo.arrayBuffer", primary, restore, t);
+            }
+        }
+        if (primary == null && restore != null) {
+            throw rethrowUnchecked(restore);
         }
     }
 
@@ -2298,6 +2455,8 @@ public final class VesselChunkRenderDriver {
             configureRegionVao(targetGl, vao, vbo, sharedEboId);
             region.vboId = vbo;
             region.vaoId = vao;
+            region.owningGl = targetGl;
+            this.owningGl = targetGl;
             region.resetFreeList(capacityVertices, 0);
         } catch (Throwable t) {
             if (vao > 0) {
@@ -2357,6 +2516,7 @@ public final class VesselChunkRenderDriver {
                 }
             }
             region.vboId = newVbo;
+            region.owningGl = targetGl;
             region.resetFreeList(newCapacityVertices, commitCursor);
             newVbo = 0;
             if (oldVbo != 0) {
@@ -2386,7 +2546,104 @@ public final class VesselChunkRenderDriver {
         }
     }
 
+    /**
+     * Stages a replacement VBO when {@code region.usedVertices + newVertexCount > MAX_REGION_VERTICES}
+     * prevents old and replacement slices from coexisting in the same VBO. Copies all other live
+     * sections and uploads {@code packedVertices20B} into the new VBO before switching the region VAO
+     * and deleting the old VBO so any failure leaves the prior section intact.
+     */
+    private int compactOrGrowReplacingSlotUnrestored(
+            TerrainGl targetGl,
+            GpuRegion region,
+            int newCapacityVertices,
+            int replacedSlot,
+            int newVertexCount,
+            ByteBuffer packedVertices20B) {
+        int oldVbo = region.vboId;
+        int savedCopyRead = targetGl.getInteger(GL_COPY_READ_BUFFER_BINDING);
+        int savedCopyWrite = targetGl.getInteger(GL_COPY_WRITE_BUFFER_BINDING);
+        int newVbo = 0;
+        Throwable primary = null;
+        Throwable restore = null;
+        try {
+            newVbo = targetGl.genBuffers();
+            targetGl.bindBuffer(GL_COPY_WRITE_BUFFER, newVbo);
+            targetGl.bufferData(
+                    GL_COPY_WRITE_BUFFER, (long) newCapacityVertices * VERTEX_BYTES, GL_DYNAMIC_DRAW);
+            int cursor = 0;
+            if (oldVbo != 0) {
+                boolean readBound = false;
+                for (int slot = 0; slot < REGION_SECTION_COUNT; slot++) {
+                    if (slot == replacedSlot) {
+                        continue;
+                    }
+                    SectionEntry sec = region.sections[slot];
+                    if (sec != null && sec.vertexCount > 0) {
+                        if (!readBound) {
+                            targetGl.bindBuffer(GL_COPY_READ_BUFFER, oldVbo);
+                            readBound = true;
+                        }
+                        targetGl.copyBufferSubData(
+                                GL_COPY_READ_BUFFER,
+                                GL_COPY_WRITE_BUFFER,
+                                (long) sec.sliceFirstVertex * VERTEX_BYTES,
+                                (long) cursor * VERTEX_BYTES,
+                                (long) sec.vertexCount * VERTEX_BYTES);
+                        cursor += sec.vertexCount;
+                    }
+                }
+            }
+            int newFirst = cursor;
+            targetGl.bindBuffer(GL_ARRAY_BUFFER, newVbo);
+            uploadBufferData(targetGl, (long) newFirst * VERTEX_BYTES, packedVertices20B);
+            configureRegionVao(targetGl, region.vaoId, newVbo, sharedEboId);
+            int commitCursor = 0;
+            for (int slot = 0; slot < REGION_SECTION_COUNT; slot++) {
+                if (slot == replacedSlot) {
+                    continue;
+                }
+                SectionEntry sec = region.sections[slot];
+                if (sec != null && sec.vertexCount > 0) {
+                    sec.sliceFirstVertex = commitCursor;
+                    commitCursor += sec.vertexCount;
+                }
+            }
+            region.vboId = newVbo;
+            region.owningGl = targetGl;
+            region.resetFreeList(newCapacityVertices, commitCursor + newVertexCount);
+            newVbo = 0;
+            if (oldVbo != 0) {
+                targetGl.deleteBuffers(oldVbo);
+            }
+            return newFirst;
+        } catch (Throwable t) {
+            primary = t;
+            if (newVbo > 0) {
+                try {
+                    targetGl.deleteBuffers(newVbo);
+                } catch (Throwable suppressed) {
+                    t.addSuppressed(suppressed);
+                }
+            }
+            throw rethrowUnchecked(t);
+        } finally {
+            try {
+                targetGl.bindBuffer(GL_COPY_READ_BUFFER, savedCopyRead);
+            } catch (Throwable t) {
+                restore = recordRestoreFailure(diag, "region.copyReadBuffer", primary, restore, t);
+            }
+            try {
+                targetGl.bindBuffer(GL_COPY_WRITE_BUFFER, savedCopyWrite);
+            } catch (Throwable t) {
+                restore = recordRestoreFailure(diag, "region.copyWriteBuffer", primary, restore, t);
+            }
+        }
+    }
+
     private static void configureRegionVao(TerrainGl targetGl, int vao, int vbo, int ebo) {
+        if (vao <= 0) {
+            throw new IllegalStateException("Cannot attach GL_ELEMENT_ARRAY_BUFFER to VAO 0");
+        }
         targetGl.bindVertexArray(vao);
         targetGl.bindBuffer(GL_ARRAY_BUFFER, vbo);
         targetGl.bindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
@@ -2497,8 +2754,64 @@ public final class VesselChunkRenderDriver {
         return false;
     }
 
-    private static int purgeColumnFromLongMaps(DimensionState state, int cx, int cz) {
-        int removed = state.sectionGenerations.removeColumn(cx, cz);
+    private TerrainGl resolveCleanupGl(TerrainGl targetGl, GpuRegion region) {
+        if (targetGl != null) {
+            return targetGl;
+        }
+        if (region != null && region.owningGl != null) {
+            return region.owningGl;
+        }
+        return this.gl != null ? this.gl : this.owningGl;
+    }
+
+    private static long packColumnKey(int cx, int cz) {
+        return (((long) cx & 0xFFFFFFFFL) << 32) | ((long) cz & 0xFFFFFFFFL);
+    }
+
+    private static boolean isStaleAgainstUnloadWatermarks(
+            DimensionState state, long secKey, int sx, int sz, long generation) {
+        if (state.unloadedSectionGenerations.containsKey(secKey)) {
+            long wm = state.unloadedSectionGenerations.get(secKey, Long.MIN_VALUE);
+            if (generation <= wm) {
+                return true;
+            }
+        }
+        long colKey = packColumnKey(sx, sz);
+        if (state.unloadedColumnGenerations.containsKey(colKey)) {
+            long cwm = state.unloadedColumnGenerations.get(colKey, Long.MIN_VALUE);
+            if (generation <= cwm) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean tombstoneAndRemoveGeneration(
+            DimensionState state,
+            long secKey,
+            long entryGen,
+            boolean hasWatermark,
+            long explicitWatermark) {
+        boolean had = state.sectionGenerations.containsKey(secKey);
+        if (!had && entryGen == Long.MIN_VALUE) {
+            return false;
+        }
+        long prevGen = had ? state.sectionGenerations.get(secKey, Long.MIN_VALUE) : Long.MIN_VALUE;
+        if (had) {
+            state.sectionGenerations.remove(secKey);
+        }
+        long wm = had ? Math.max(prevGen, entryGen) : entryGen;
+        if (hasWatermark) {
+            wm = Math.max(wm, explicitWatermark);
+        }
+        state.unloadedSectionGenerations.putMax(secKey, wm);
+        return had;
+    }
+
+    private static int purgeColumnFromLongMaps(
+            DimensionState state, int cx, int cz, boolean hasWatermark, long explicitWatermark) {
+        int removed = state.sectionGenerations.removeColumnIntoTombstones(
+                cx, cz, state.unloadedSectionGenerations, hasWatermark, explicitWatermark);
         int sealedRemoved = state.emptySealedMasks.removeColumn(cx, cz);
         state.sealedSectionCount -= sealedRemoved;
         return Math.max(removed, sealedRemoved);
@@ -2510,6 +2823,7 @@ public final class VesselChunkRenderDriver {
         int vbo = region.vboId;
         region.vaoId = 0;
         region.vboId = 0;
+        region.owningGl = null;
         region.capacityVertices = 0;
         region.usedVertices = 0;
         region.freeSpanCount = 0;
@@ -2537,15 +2851,19 @@ public final class VesselChunkRenderDriver {
             int savedElemBuf,
             Throwable primary,
             Throwable firstRestore) {
+        boolean vaoRestored = false;
         try {
             targetGl.bindVertexArray(savedVao);
+            vaoRestored = true;
         } catch (Throwable t) {
             firstRestore = recordRestoreFailure(diag, "restore.vao", primary, firstRestore, t);
         }
-        try {
-            targetGl.bindBuffer(GL_ELEMENT_ARRAY_BUFFER, savedElemBuf);
-        } catch (Throwable t) {
-            firstRestore = recordRestoreFailure(diag, "restore.elementArrayBuffer", primary, firstRestore, t);
+        if (savedVao != 0 && vaoRestored) {
+            try {
+                targetGl.bindBuffer(GL_ELEMENT_ARRAY_BUFFER, savedElemBuf);
+            } catch (Throwable t) {
+                firstRestore = recordRestoreFailure(diag, "restore.elementArrayBuffer", primary, firstRestore, t);
+            }
         }
         try {
             targetGl.bindBuffer(GL_ARRAY_BUFFER, savedArrayBuf);
@@ -2605,7 +2923,7 @@ public final class VesselChunkRenderDriver {
         if (dimensionCount == dimensions.length) {
             dimensions = Arrays.copyOf(dimensions, dimensions.length * 2);
         }
-        DimensionState created = new DimensionState(dim);
+        DimensionState created = new DimensionState(dim, maxUnloadTombstones);
         dimensions[dimensionCount++] = created;
         return created;
     }
@@ -2756,6 +3074,7 @@ public final class VesselChunkRenderDriver {
         int indexInDim = -1;
         int vboId;
         int vaoId;
+        TerrainGl owningGl;
         int capacityVertices;
         int usedVertices;
         int sectionCount;
@@ -4442,6 +4761,8 @@ public final class VesselChunkRenderDriver {
         final LongObjMap<SectionEntry> sections = new LongObjMap<SectionEntry>(256);
         final LongLongMap sectionGenerations = new LongLongMap(256);
         final LongLongMap emptySealedMasks = new LongLongMap(64);
+        final BoundedLongWatermarkMap unloadedSectionGenerations;
+        final BoundedLongWatermarkMap unloadedColumnGenerations;
         GpuRegion[] activeRegions = new GpuRegion[16];
         int activeRegionCount;
         int activeSectionCount;
@@ -4450,8 +4771,10 @@ public final class VesselChunkRenderDriver {
         int minSySeen;
         int maxSySeen;
 
-        DimensionState(int dim) {
+        DimensionState(int dim, int maxUnloadTombstones) {
             this.dim = dim;
+            this.unloadedSectionGenerations = new BoundedLongWatermarkMap(maxUnloadTombstones);
+            this.unloadedColumnGenerations = new BoundedLongWatermarkMap(maxUnloadTombstones);
         }
 
         void recordSy(int sy) {
@@ -4721,6 +5044,33 @@ public final class VesselChunkRenderDriver {
             return removed;
         }
 
+        int removeColumnIntoTombstones(
+                int cx,
+                int cz,
+                BoundedLongWatermarkMap tombstones,
+                boolean hasWatermark,
+                long explicitWatermark) {
+            long targetPrefix = (((long) cx & 0x3FFFFFL) << 42) | (((long) cz & 0x3FFFFFL) << 20);
+            long prefixMask = ~0xFFFFFL;
+            int removed = 0;
+            for (int i = 0; i < keys.length; i++) {
+                if (states[i] == USED && (keys[i] & prefixMask) == targetPrefix) {
+                    long wm = hasWatermark ? Math.max(vals[i], explicitWatermark) : vals[i];
+                    tombstones.putMax(keys[i], wm);
+                    states[i] = TOMB;
+                    size--;
+                    removed++;
+                }
+            }
+            return removed;
+        }
+
+        void clear() {
+            Arrays.fill(states, EMPTY);
+            size = 0;
+            occupied = 0;
+        }
+
         private void rehash(int newCap) {
             long[] oldKeys = keys;
             long[] oldVals = vals;
@@ -4744,6 +5094,101 @@ public final class VesselChunkRenderDriver {
                     occupied++;
                 }
             }
+        }
+    }
+
+    private static final class BoundedLongWatermarkMap {
+        private final LongLongMap map = new LongLongMap(16);
+        private long[] ring = new long[16];
+        private int ringHead;
+        private int ringCount;
+        private int maxEntries;
+
+        BoundedLongWatermarkMap(int maxEntries) {
+            this.maxEntries = Math.max(0, maxEntries);
+        }
+
+        int size() {
+            return map.size;
+        }
+
+        boolean containsKey(long key) {
+            return map.size > 0 && map.containsKey(key);
+        }
+
+        long get(long key, long defaultValue) {
+            return map.size > 0 ? map.get(key, defaultValue) : defaultValue;
+        }
+
+        void putMax(long key, long watermark) {
+            if (maxEntries <= 0) {
+                return;
+            }
+            if (map.containsKey(key)) {
+                long prev = map.get(key, Long.MIN_VALUE);
+                if (watermark > prev) {
+                    map.put(key, watermark);
+                }
+                return;
+            }
+            evictTo(maxEntries - 1);
+            if (ringCount == ring.length) {
+                compactOrGrowRing();
+            }
+            map.put(key, watermark);
+            ring[(ringHead + ringCount) % ring.length] = key;
+            ringCount++;
+        }
+
+        void remove(long key) {
+            if (map.size > 0) {
+                map.remove(key);
+                if (map.size == 0) {
+                    ringHead = 0;
+                    ringCount = 0;
+                }
+            }
+        }
+
+        void setMaxEntries(int newMax) {
+            this.maxEntries = Math.max(0, newMax);
+            if (this.maxEntries == 0) {
+                map.clear();
+                ringHead = 0;
+                ringCount = 0;
+                return;
+            }
+            evictTo(this.maxEntries);
+        }
+
+        private void evictTo(int targetSize) {
+            while (map.size > targetSize && ringCount > 0) {
+                long oldest = ring[ringHead];
+                ringHead++;
+                if (ringHead == ring.length) {
+                    ringHead = 0;
+                }
+                ringCount--;
+                map.remove(oldest);
+            }
+        }
+
+        private void compactOrGrowRing() {
+            int newCap = ring.length;
+            if (map.size >= newCap) {
+                newCap = Math.min(Math.max(16, maxEntries), Math.max(newCap * 2, map.size + 1));
+            }
+            long[] next = new long[newCap];
+            int written = 0;
+            for (int i = 0; i < ringCount; i++) {
+                long k = ring[(ringHead + i) % ring.length];
+                if (map.containsKey(k)) {
+                    next[written++] = k;
+                }
+            }
+            ring = next;
+            ringHead = 0;
+            ringCount = written;
         }
     }
 
