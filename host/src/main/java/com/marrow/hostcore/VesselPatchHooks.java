@@ -1434,7 +1434,8 @@ public final class VesselPatchHooks {
         return (changedBits & RENDER_FACTOR_CACHE_MASK) != 0;
     }
 
-    private static void invalidateRenderFactorCaches() {
+    /** Invalidates lightmap, fog, and sky caches (built-in and delegate) without clearing frame culling. */
+    static void invalidateRenderFactorCaches() {
         LIGHTMAP_GENERATION.incrementAndGet();
         FOG_GENERATION.incrementAndGet();
         SKY_GENERATION.incrementAndGet();
