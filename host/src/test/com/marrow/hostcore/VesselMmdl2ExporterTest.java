@@ -83,6 +83,7 @@ public final class VesselMmdl2ExporterTest {
         testExportIntoOffHeapIfReadyPerOffsetReloadGuard();
         testExportIntoOffHeapIfReadySerializedAcrossClearReloadGuard();
         testExportIntoOffHeapIfReadyAbortsOnFailedRegistryRead();
+        testEmptyBiomeSemanticTintsReplaceBiomesAndFancyLeavesProbe();
         testStaticHygiene();
 
         System.out.println("[VesselMmdl2ExporterTest] passed=" + passed + " failed=" + failed);
@@ -3457,6 +3458,565 @@ public final class VesselMmdl2ExporterTest {
             VesselMmdl2Exporter.clearReloadGuard(reg17);
         }
     }
+    /** Synthetic 1.21.1 Block for empty-biome tint and fancy-leaves regression tests. */
+    public static class V285SynBlock {
+        public static SynIdMapper BLOCK_STATE_REGISTRY;
+        public final String path;
+        public V285SynState defaultState;
+
+        public V285SynBlock(String path) {
+            this.path = path;
+        }
+
+        public V285SynState synDefaultState() {
+            return defaultState;
+        }
+    }
+
+    /** Synthetic 1.21.1 LeavesBlock subclass. */
+    public static class V285SynLeavesBlock extends V285SynBlock {
+        public V285SynLeavesBlock(String path) {
+            super(path);
+        }
+    }
+
+    /** Synthetic 1.21.1 CherryLeavesBlock subclass verifying superclass walk. */
+    public static final class V285SynCherryLeavesBlock extends V285SynLeavesBlock {
+        public V285SynCherryLeavesBlock(String path) {
+            super(path);
+        }
+    }
+
+    /** Synthetic 1.21.1 BlockState carrying its owning Block. */
+    public static final class V285SynState {
+        public final V285SynBlock block;
+        public final boolean occlude;
+        public final SynOffsetType offset;
+        public final SynFluid fluid;
+        public final SynRenderType baseRenderType;
+
+        public V285SynState(
+            V285SynBlock block,
+            boolean occlude,
+            SynOffsetType offset,
+            SynFluid fluid,
+            SynRenderType baseRenderType
+        ) {
+            this.block = block;
+            this.occlude = occlude;
+            this.offset = offset;
+            this.fluid = fluid;
+            this.baseRenderType = baseRenderType;
+            block.defaultState = this;
+        }
+
+        public V285SynBlock synGetBlock() { return block; }
+        public boolean synOcclude() { return occlude; }
+        public SynOffsetType synOffset() { return offset; }
+        public SynFluid synFluid() { return fluid; }
+    }
+
+    /** Synthetic 1.21.1 ResourceLocation. */
+    public static final class V285SynRl {
+        public final String path;
+
+        public V285SynRl(String path) {
+            this.path = path;
+        }
+
+        public static V285SynRl synTryParse(String raw) {
+            if (raw == null) {
+                return null;
+            }
+            int colon = raw.indexOf(':');
+            return new V285SynRl(colon >= 0 ? raw.substring(colon + 1) : raw);
+        }
+
+        public String synGetPath() {
+            return path;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return (o instanceof V285SynRl) && path.equals(((V285SynRl) o).path);
+        }
+
+        @Override
+        public int hashCode() {
+            return path.hashCode();
+        }
+    }
+
+    /** Synthetic 1.21.1 Registry<Block>. */
+    public static final class V285SynRegistry {
+        private final Map<V285SynRl, V285SynBlock> byKey = new HashMap<V285SynRl, V285SynBlock>();
+        private final Map<Object, V285SynRl> byVal = new HashMap<Object, V285SynRl>();
+
+        public void register(V285SynBlock block) {
+            V285SynRl rl = new V285SynRl(block.path);
+            byKey.put(rl, block);
+            byVal.put(block, rl);
+        }
+
+        public boolean synContainsKey(V285SynRl rl) { return byKey.containsKey(rl); }
+        public Object synGet(V285SynRl rl) { return byKey.get(rl); }
+        public V285SynRl synGetKey(Object val) { return byVal.get(val); }
+    }
+
+    /** Synthetic 1.21.1 BuiltInRegistries. */
+    public static final class V285SynBuiltIn {
+        public static V285SynRegistry BLOCK;
+    }
+
+    /** Synthetic 1.21.1 ItemBlockRenderTypes toggling leaves on renderCutout. */
+    public static final class V285SynRenderTypes {
+        public static boolean renderCutout;
+
+        public static SynRenderType synChunkRt(V285SynState st) {
+            if (st.block instanceof V285SynLeavesBlock) {
+                return renderCutout ? SynRenderType.CUTOUT_MIPPED : SynRenderType.SOLID;
+            }
+            return st.baseRenderType;
+        }
+    }
+
+    /** Synthetic ItemBlockRenderTypes with only a unique non-final static boolean field. */
+    public static final class V285SynRenderTypesFieldOnly {
+        public static boolean renderCutout;
+    }
+
+    /** Synthetic 1.21.1 BlockColors returning fixed default RGB tints. */
+    public static final class V285SynBlockColors {
+        private final Map<V285SynState, Integer> colors = new HashMap<V285SynState, Integer>();
+
+        public void put(V285SynState st, int rgb) {
+            colors.put(st, Integer.valueOf(rgb));
+        }
+
+        public int synGetColor(V285SynState st, Object getter, Object pos, int tintIndex) {
+            Integer v = colors.get(st);
+            return v != null ? v.intValue() : -1;
+        }
+    }
+
+    /** Synthetic 1.21.1 BakedModel for V285SynState. */
+    public static final class V285SynModel {
+        private final Map<SynDir, List<SynQuad>> faces = new HashMap<SynDir, List<SynQuad>>();
+
+        public V285SynModel put(SynDir d, List<SynQuad> q) {
+            faces.put(d, q);
+            return this;
+        }
+
+        public List<SynQuad> synGetQuads(V285SynState state, SynDir dir, SynRandom rng) {
+            List<SynQuad> list = faces.get(dir);
+            return list == null ? Collections.<SynQuad>emptyList() : list;
+        }
+    }
+
+    /** Synthetic 1.21.1 BlockModelShaper for V285SynState. */
+    public static final class V285SynShaper {
+        private final Map<V285SynState, V285SynModel> map = new HashMap<V285SynState, V285SynModel>();
+        public void put(V285SynState s, V285SynModel m) { map.put(s, m); }
+        public V285SynModel synGet(V285SynState s) { return map.get(s); }
+    }
+
+    /** Synthetic 1.21.1 ModelManager counting getBlockModelShaper calls. */
+    public static final class V285SynModelManager {
+        private final V285SynShaper shaper;
+        public int shaperCalls;
+
+        public V285SynModelManager(V285SynShaper shaper) {
+            this.shaper = shaper;
+        }
+
+        public V285SynShaper synGetShaper() {
+            shaperCalls++;
+            return shaper;
+        }
+    }
+
+    /** Synthetic 1.21.1 GraphicsStatus enum (FAST / FANCY / FABULOUS). */
+    public enum V285SynGraphicsStatus {
+        FAST, FANCY, FABULOUS
+    }
+
+    /** Synthetic 1.21.1 OptionInstance. */
+    public static final class V285SynOptionInstance {
+        public Object value;
+        public V285SynOptionInstance(Object value) { this.value = value; }
+        public Object synGet() { return value; }
+    }
+
+    /** Synthetic 1.21.1 Options holding a private graphicsMode OptionInstance. */
+    public static final class V285SynOptions {
+        @SuppressWarnings("unused")
+        private final V285SynOptionInstance unrelated = new V285SynOptionInstance(Boolean.TRUE);
+        private final V285SynOptionInstance graphicsMode;
+
+        public V285SynOptions(V285SynGraphicsStatus initial) {
+            this.graphicsMode = new V285SynOptionInstance(initial);
+        }
+
+        public void setGraphicsMode(V285SynGraphicsStatus next) {
+            this.graphicsMode.value = next;
+        }
+    }
+
+    /** Synthetic 1.21.1 Minecraft client instance. */
+    public static final class V285SynMinecraft {
+        public final V285SynOptions options;
+        public final V285SynModelManager modelManager;
+        public final V285SynBlockColors blockColors;
+        public Object level;
+
+        public V285SynMinecraft(
+            V285SynOptions options,
+            V285SynModelManager modelManager,
+            V285SynBlockColors blockColors
+        ) {
+            this.options = options;
+            this.modelManager = modelManager;
+            this.blockColors = blockColors;
+        }
+
+        public V285SynModelManager synGetModelManager() { return modelManager; }
+        public V285SynBlockColors synGetBlockColors() { return blockColors; }
+    }
+
+    /** Shared 1.21.1 fixture reused by HostCoreRuntimeTest. */
+    static final class V285SynFixture {
+        static final int IDX_GRASS = 0;
+        static final int IDX_OAK_LEAVES = 1;
+        static final int IDX_BIRCH_LEAVES = 2;
+        static final int IDX_CHERRY_LEAVES = 3;
+        static final int IDX_WATER = 4;
+        static final int IDX_CAULDRON = 5;
+        static final int IDX_STONE = 6;
+        static final int RGB_GRASS = 0x7CBD6B;
+        static final int RGB_OAK = 0x48B528;
+        static final int RGB_BIRCH = 0x80A755;
+        static final int RGB_WATER = 0x3F76E4;
+
+        final byte[] mvmapBytes;
+        final SymbolTable sym;
+        final V285SynModelManager modelManager;
+        final V285SynBlockColors blockColors;
+        final SynIdMapper idMapper;
+        final V285SynRegistry registry;
+
+        V285SynFixture() throws IOException {
+            V285SynBlock bGrass = new V285SynBlock("grass_block");
+            V285SynLeavesBlock bOak = new V285SynLeavesBlock("oak_leaves");
+            V285SynLeavesBlock bBirch = new V285SynLeavesBlock("birch_leaves");
+            V285SynCherryLeavesBlock bCherry = new V285SynCherryLeavesBlock("cherry_leaves");
+            V285SynBlock bWater = new V285SynBlock("water");
+            V285SynBlock bCauldron = new V285SynBlock("water_cauldron");
+            V285SynBlock bStone = new V285SynBlock("stone");
+
+            V285SynState sGrass = new V285SynState(bGrass, true, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.CUTOUT_MIPPED);
+            V285SynState sOak = new V285SynState(bOak, true, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+            V285SynState sBirch = new V285SynState(bBirch, true, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+            V285SynState sCherry = new V285SynState(bCherry, true, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+            V285SynState sWater = new V285SynState(bWater, false, SynOffsetType.NONE, SynFluid.WATER, SynRenderType.TRANSLUCENT);
+            V285SynState sCauldron = new V285SynState(bCauldron, false, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+            V285SynState sStone = new V285SynState(bStone, true, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+
+            this.registry = new V285SynRegistry();
+            registry.register(bGrass);
+            registry.register(bOak);
+            registry.register(bBirch);
+            registry.register(bCherry);
+            registry.register(bWater);
+            registry.register(bCauldron);
+            registry.register(bStone);
+
+            this.idMapper = new SynIdMapper(Arrays.<Object>asList(
+                sGrass, sOak, sBirch, sCherry, sWater, sCauldron, sStone
+            ));
+
+            SynSprite staticSpr = new SynSprite(false);
+            SynSprite animSpr = new SynSprite(true);
+            V285SynShaper shaper = new V285SynShaper();
+            shaper.put(sGrass, makeCubeModel(0, true, staticSpr, 0.0f));
+            shaper.put(sOak, makeCubeModel(0, true, staticSpr, 0.1f));
+            shaper.put(sBirch, makeCubeModel(0, true, staticSpr, 0.2f));
+            shaper.put(sCherry, makeCubeModel(-1, true, staticSpr, 0.3f));
+            shaper.put(sWater, makeCubeModel(0, false, animSpr, 0.4f));
+            shaper.put(sCauldron, makeCubeModel(0, true, staticSpr, 0.5f));
+            shaper.put(sStone, makeCubeModel(-1, true, staticSpr, 0.6f));
+            this.modelManager = new V285SynModelManager(shaper);
+
+            this.blockColors = new V285SynBlockColors();
+            blockColors.put(sGrass, RGB_GRASS);
+            blockColors.put(sOak, RGB_OAK);
+            blockColors.put(sBirch, RGB_BIRCH);
+            blockColors.put(sWater, RGB_WATER);
+
+            MvmapGen g = new MvmapGen(SymbolTable.MC_1_21_1);
+            String dDir = desc(SynDir.class);
+            String dRng = desc(SynRandom.class);
+            String dSpr = desc(SynSprite.class);
+            String dCon = desc(SynContents.class);
+            String dOff = desc(SynOffsetType.class);
+            String dFl = desc(SynFluid.class);
+            String dSt = desc(V285SynState.class);
+            String dBlk = desc(V285SynBlock.class);
+            String dRt = desc(SynRenderType.class);
+            String dMod = desc(V285SynModel.class);
+            String dRl = desc(V285SynRl.class);
+            String dReg = desc(V285SynRegistry.class);
+            String dBc = desc(V285SynBlockColors.class);
+            String dOpt = desc(V285SynOptions.class);
+            String dMm = desc(V285SynModelManager.class);
+
+            g.cls("net/minecraft/core/Direction", internal(SynDir.class));
+            g.m("net/minecraft/core/Direction", "from3DDataValue", "(I)Lnet/minecraft/core/Direction;",
+                "synFromId", "(I)" + dDir, true);
+            g.cls("net/minecraft/util/RandomSource", internal(SynRandom.class));
+            g.m("net/minecraft/util/RandomSource", "create", "(J)Lnet/minecraft/util/RandomSource;",
+                "synCreate", "(J)" + dRng, true);
+            g.m("net/minecraft/util/RandomSource", "setSeed", "(J)V", "synSetSeed", "(J)V", false);
+            g.cls("net/minecraft/client/renderer/texture/TextureAtlasSprite", internal(SynSprite.class));
+            g.m("net/minecraft/client/renderer/texture/TextureAtlasSprite", "isAnimated", "()Z", "synIsAnim", "()Z", false);
+            g.m("net/minecraft/client/renderer/texture/TextureAtlasSprite", "contents",
+                "()Lnet/minecraft/client/renderer/texture/SpriteContents;", "synContents", "()" + dCon, false);
+            g.cls("net/minecraft/client/renderer/texture/SpriteContents", internal(SynContents.class));
+            g.f("net/minecraft/client/renderer/texture/SpriteContents", "animatedTexture", "synAnimObj", "Ljava/lang/Object;", false);
+            g.cls("net/minecraft/client/renderer/block/model/BakedQuad", internal(SynQuad.class));
+            g.m("net/minecraft/client/renderer/block/model/BakedQuad", "getVertices", "()[I", "synVerts", "()[I", false);
+            g.m("net/minecraft/client/renderer/block/model/BakedQuad", "getTintIndex", "()I", "synTint", "()I", false);
+            g.m("net/minecraft/client/renderer/block/model/BakedQuad", "isShade", "()Z", "synShade", "()Z", false);
+            g.m("net/minecraft/client/renderer/block/model/BakedQuad", "getSprite",
+                "()Lnet/minecraft/client/renderer/texture/TextureAtlasSprite;", "synSprite", "()" + dSpr, false);
+            g.cls("net/minecraft/world/level/block/state/BlockBehaviour$OffsetType", internal(SynOffsetType.class));
+            g.f("net/minecraft/world/level/block/state/BlockBehaviour$OffsetType", "XZ", "XZ", dOff, true);
+            g.f("net/minecraft/world/level/block/state/BlockBehaviour$OffsetType", "XYZ", "XYZ", dOff, true);
+            g.cls("net/minecraft/world/level/material/FluidState", internal(SynFluid.class));
+            g.m("net/minecraft/world/level/material/FluidState", "isEmpty", "()Z", "synEmpty", "()Z", false);
+            g.cls("net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase", internal(V285SynState.class));
+            g.cls("net/minecraft/world/level/block/state/BlockState", internal(V285SynState.class));
+            g.m("net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase", "getBlock",
+                "()Lnet/minecraft/world/level/block/Block;", "synGetBlock", "()" + dBlk, false);
+            g.m("net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase", "canOcclude", "()Z", "synOcclude", "()Z", false);
+            g.m("net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase", "getOffsetType",
+                "()Lnet/minecraft/world/level/block/state/BlockBehaviour$OffsetType;", "synOffset", "()" + dOff, false);
+            g.m("net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase", "getFluidState",
+                "()Lnet/minecraft/world/level/material/FluidState;", "synFluid", "()" + dFl, false);
+            g.cls("net/minecraft/world/level/block/Block", internal(V285SynBlock.class));
+            g.f("net/minecraft/world/level/block/Block", "BLOCK_STATE_REGISTRY",
+                "BLOCK_STATE_REGISTRY", desc(SynIdMapper.class), true);
+            g.m("net/minecraft/world/level/block/Block", "defaultBlockState",
+                "()Lnet/minecraft/world/level/block/state/BlockState;", "synDefaultState", "()" + dSt, false);
+            g.cls("net/minecraft/core/IdMapper", internal(SynIdMapper.class));
+            g.m("net/minecraft/core/IdMapper", "size", "()I", "synSize", "()I", false);
+            g.m("net/minecraft/core/IdMapper", "byId", "(I)Ljava/lang/Object;", "synById", "(I)Ljava/lang/Object;", false);
+            g.cls("net/minecraft/core/registries/BuiltInRegistries", internal(V285SynBuiltIn.class));
+            g.f("net/minecraft/core/registries/BuiltInRegistries", "BLOCK", "BLOCK", dReg, true);
+            g.cls("net/minecraft/core/Registry", internal(V285SynRegistry.class));
+            g.m("net/minecraft/core/Registry", "containsKey", "(Lnet/minecraft/resources/ResourceLocation;)Z",
+                "synContainsKey", "(" + dRl + ")Z", false);
+            g.m("net/minecraft/core/Registry", "get", "(Lnet/minecraft/resources/ResourceLocation;)Ljava/lang/Object;",
+                "synGet", "(" + dRl + ")Ljava/lang/Object;", false);
+            g.m("net/minecraft/core/Registry", "getKey", "(Ljava/lang/Object;)Lnet/minecraft/resources/ResourceLocation;",
+                "synGetKey", "(Ljava/lang/Object;)" + dRl, false);
+            g.cls("net/minecraft/resources/ResourceLocation", internal(V285SynRl.class));
+            g.m("net/minecraft/resources/ResourceLocation", "tryParse",
+                "(Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;",
+                "synTryParse", "(Ljava/lang/String;)" + dRl, true);
+            g.m("net/minecraft/resources/ResourceLocation", "getPath", "()Ljava/lang/String;",
+                "synGetPath", "()Ljava/lang/String;", false);
+            g.cls("net/minecraft/client/color/block/BlockColors", internal(V285SynBlockColors.class));
+            g.m("net/minecraft/client/color/block/BlockColors", "getColor",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/BlockAndTintGetter;Lnet/minecraft/core/BlockPos;I)I",
+                "synGetColor", "(" + dSt + "Ljava/lang/Object;Ljava/lang/Object;I)I", false);
+            g.cls("net/minecraft/client/renderer/RenderType", internal(SynRenderType.class));
+            g.cls("net/minecraft/client/renderer/RenderStateShard", internal(SynRenderType.class));
+            g.f("net/minecraft/client/renderer/RenderStateShard", "name", "synName", "Ljava/lang/String;", false);
+            g.m("net/minecraft/client/renderer/RenderType", "solid", "()Lnet/minecraft/client/renderer/RenderType;",
+                "synSolid", "()" + dRt, true);
+            g.m("net/minecraft/client/renderer/RenderType", "cutoutMipped", "()Lnet/minecraft/client/renderer/RenderType;",
+                "synCutoutMipped", "()" + dRt, true);
+            g.m("net/minecraft/client/renderer/RenderType", "cutout", "()Lnet/minecraft/client/renderer/RenderType;",
+                "synCutout", "()" + dRt, true);
+            g.m("net/minecraft/client/renderer/RenderType", "translucent", "()Lnet/minecraft/client/renderer/RenderType;",
+                "synTranslucent", "()" + dRt, true);
+            g.cls("net/minecraft/client/renderer/ItemBlockRenderTypes", internal(V285SynRenderTypes.class));
+            g.m("net/minecraft/client/renderer/ItemBlockRenderTypes", "getChunkRenderType",
+                "(Lnet/minecraft/world/level/block/state/BlockState;)Lnet/minecraft/client/renderer/RenderType;",
+                "synChunkRt", "(" + dSt + ")" + dRt, true);
+            g.cls("net/minecraft/client/resources/model/ModelManager", internal(V285SynModelManager.class));
+            g.m("net/minecraft/client/resources/model/ModelManager", "getBlockModelShaper",
+                "()Lnet/minecraft/client/renderer/block/BlockModelShaper;",
+                "synGetShaper", "()" + desc(V285SynShaper.class), false);
+            g.cls("net/minecraft/client/renderer/block/BlockModelShaper", internal(V285SynShaper.class));
+            g.m("net/minecraft/client/renderer/block/BlockModelShaper", "getBlockModel",
+                "(Lnet/minecraft/world/level/block/state/BlockState;)Lnet/minecraft/client/resources/model/BakedModel;",
+                "synGet", "(" + dSt + ")" + dMod, false);
+            g.cls("net/minecraft/client/resources/model/BakedModel", internal(V285SynModel.class));
+            g.m("net/minecraft/client/resources/model/BakedModel", "getQuads",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/Direction;Lnet/minecraft/util/RandomSource;)Ljava/util/List;",
+                "synGetQuads", "(" + dSt + dDir + dRng + ")Ljava/util/List;", false);
+            g.cls("net/minecraft/world/level/biome/Biome", internal(SynBiome.class));
+            g.m("net/minecraft/world/level/biome/Biome", "getGrassColor", "(DD)I", "synGrass", "(DD)I", false);
+            g.m("net/minecraft/world/level/biome/Biome", "getFoliageColor", "()I", "synFoliage", "()I", false);
+            g.m("net/minecraft/world/level/biome/Biome", "getWaterColor", "()I", "synWater", "()I", false);
+            g.cls("net/minecraft/client/OptionInstance", internal(V285SynOptionInstance.class));
+            g.m("net/minecraft/client/OptionInstance", "get", "()Ljava/lang/Object;", "synGet", "()Ljava/lang/Object;", false);
+            g.cls("net/minecraft/client/Options", internal(V285SynOptions.class));
+            g.cls("net/minecraft/client/Minecraft", internal(V285SynMinecraft.class));
+            g.f("net/minecraft/client/Minecraft", "options", "options", dOpt, false);
+            g.f("net/minecraft/client/Minecraft", "level", "level", "Ljava/lang/Object;", false);
+            g.m("net/minecraft/client/Minecraft", "getModelManager",
+                "()Lnet/minecraft/client/resources/model/ModelManager;", "synGetModelManager", "()" + dMm, false);
+            g.m("net/minecraft/client/Minecraft", "getBlockColors",
+                "()Lnet/minecraft/client/color/block/BlockColors;", "synGetBlockColors", "()" + dBc, false);
+            this.mvmapBytes = g.buildBytes();
+            this.sym = SymbolTable.parse(this.mvmapBytes);
+        }
+
+        private static V285SynModel makeCubeModel(int tintIdx, boolean shade, SynSprite spr, float uBase) {
+            V285SynModel m = new V285SynModel();
+            for (int f = 0; f < 6; f++) {
+                m.put(SynDir.synFromId(f), Collections.singletonList(
+                    new SynQuad(packCubeFaceInts(f, uBase, 0.0f, uBase + 0.05f, 0.05f), tintIdx, shade, spr)));
+            }
+            return m;
+        }
+    }
+
+    private static int firstQuadTint(Mmdl2Image img, int stateIdx) {
+        StateEntry st = img.state(stateIdx);
+        VariantEntry v = img.variant((int) st.firstVariant());
+        return img.quad((int) v.firstQuad()).tintChannel();
+    }
+
+    private static void testEmptyBiomeSemanticTintsReplaceBiomesAndFancyLeavesProbe() throws IOException {
+        ClassLoader cl = VesselMmdl2ExporterTest.class.getClassLoader();
+        HostDiagRing diag = new HostDiagRing(64, 0L);
+        V285SynFixture fx = new V285SynFixture();
+        SynIdMapper prevStates = V285SynBlock.BLOCK_STATE_REGISTRY;
+        V285SynRegistry prevReg = V285SynBuiltIn.BLOCK;
+        boolean prevCutout = V285SynRenderTypes.renderCutout;
+        boolean prevFieldOnly = V285SynRenderTypesFieldOnly.renderCutout;
+        try {
+            V285SynBlock.BLOCK_STATE_REGISTRY = fx.idMapper;
+            V285SynBuiltIn.BLOCK = fx.registry;
+            V285SynRenderTypes.renderCutout = false;
+
+            // 1. Empty biomes still emit semantic TINT_GRASS / TINT_FOLIAGE / TINT_WATER and keep constantTintAbgr8.
+            ReflectiveModelExportSource srcFast = ReflectiveModelExportSource.createIfReady(
+                HostAbi.MC_1_21_1, fx.sym, cl, fx.modelManager, fx.blockColors, Collections.emptyList(), diag);
+            check(srcFast != null, "createIfReady succeeds with empty biomes");
+            ExportResult resFast = VesselMmdl2Exporter.export(srcFast);
+            Mmdl2Image imgFast = VesselMmdl2Exporter.decode(resFast.bytes());
+            checkEq(0L, imgFast.header().biomeCount(), "empty biome export has biomeCount 0");
+            checkEq(VesselMmdl2Exporter.TINT_GRASS, firstQuadTint(imgFast, V285SynFixture.IDX_GRASS),
+                "grass_block emits TINT_GRASS when biomes empty");
+            checkEq(VesselMmdl2Exporter.rgbToAbgr8(V285SynFixture.RGB_GRASS),
+                imgFast.state(V285SynFixture.IDX_GRASS).constantTintAbgr8(),
+                "grass_block preserves constantTintAbgr8");
+            checkEq(VesselMmdl2Exporter.TINT_FOLIAGE, firstQuadTint(imgFast, V285SynFixture.IDX_OAK_LEAVES),
+                "oak_leaves emits TINT_FOLIAGE when biomes empty");
+            checkEq(VesselMmdl2Exporter.rgbToAbgr8(V285SynFixture.RGB_OAK),
+                imgFast.state(V285SynFixture.IDX_OAK_LEAVES).constantTintAbgr8(),
+                "oak_leaves preserves constantTintAbgr8");
+            checkEq(VesselMmdl2Exporter.TINT_CONSTANT, firstQuadTint(imgFast, V285SynFixture.IDX_BIRCH_LEAVES),
+                "birch_leaves stays TINT_CONSTANT");
+            checkEq(VesselMmdl2Exporter.rgbToAbgr8(V285SynFixture.RGB_BIRCH),
+                imgFast.state(V285SynFixture.IDX_BIRCH_LEAVES).constantTintAbgr8(),
+                "birch_leaves preserves constantTintAbgr8");
+            checkEq(VesselMmdl2Exporter.TINT_WATER, firstQuadTint(imgFast, V285SynFixture.IDX_WATER),
+                "water emits TINT_WATER when biomes empty");
+            checkEq(VesselMmdl2Exporter.rgbToAbgr8(V285SynFixture.RGB_WATER),
+                imgFast.state(V285SynFixture.IDX_WATER).constantTintAbgr8(),
+                "water preserves constantTintAbgr8");
+            checkEq(VesselMmdl2Exporter.TINT_WATER, firstQuadTint(imgFast, V285SynFixture.IDX_CAULDRON),
+                "water_cauldron emits TINT_WATER when biomes empty");
+
+            // Fast leaves bake as PASS_SOLID + STATE_FLAG_OPAQUE_FULL.
+            checkEq(VesselMmdl2Exporter.PASS_SOLID, imgFast.state(V285SynFixture.IDX_OAK_LEAVES).renderPass(),
+                "fast oak_leaves is PASS_SOLID");
+            check((imgFast.state(V285SynFixture.IDX_OAK_LEAVES).flags() & VesselMmdl2Exporter.STATE_FLAG_OPAQUE_FULL) != 0,
+                "fast oak_leaves has STATE_FLAG_OPAQUE_FULL");
+
+            // 2. replaceBiomes preserves semantic tint channels and appends real BiomeColorEntry table.
+            List<SynBiome> forestList = Collections.singletonList(new SynBiome(0x79C05A, 0x59AE30, 0x3F76E4));
+            BiomeColorEntry[] biomeEntries = ReflectiveModelExportSource.exportBiomesOnly(
+                HostAbi.MC_1_21_1, fx.sym, cl, forestList, diag);
+            ExportResult patched = VesselMmdl2Exporter.replaceBiomes(resFast.bytes(), biomeEntries, resFast.stats());
+            VesselMmdl2Exporter.verify(patched.bytes(), patched.crc32());
+            Mmdl2Image imgPatched = VesselMmdl2Exporter.decode(patched.bytes());
+            checkEq(1L, imgPatched.header().biomeCount(), "replaceBiomes sets biomeCount 1");
+            checkEq(VesselMmdl2Exporter.rgbToAbgr8(0x79C05A), imgPatched.biome(0).grassAbgr8(),
+                "replaceBiomes writes Forest grass ABGR8");
+            checkEq(VesselMmdl2Exporter.rgbToAbgr8(0x59AE30), imgPatched.biome(0).foliageAbgr8(),
+                "replaceBiomes writes Forest foliage ABGR8");
+            checkEq(VesselMmdl2Exporter.rgbToAbgr8(0x3F76E4), imgPatched.biome(0).waterAbgr8(),
+                "replaceBiomes writes Forest water ABGR8");
+            checkEq(VesselMmdl2Exporter.TINT_GRASS, firstQuadTint(imgPatched, V285SynFixture.IDX_GRASS),
+                "replaceBiomes preserves TINT_GRASS");
+            checkEq(VesselMmdl2Exporter.TINT_FOLIAGE, firstQuadTint(imgPatched, V285SynFixture.IDX_OAK_LEAVES),
+                "replaceBiomes preserves TINT_FOLIAGE");
+            checkEq(VesselMmdl2Exporter.TINT_WATER, firstQuadTint(imgPatched, V285SynFixture.IDX_WATER),
+                "replaceBiomes preserves TINT_WATER");
+
+            // 3. probeFancyLeaves and fancyLeavesOverride (pre-join Fancy before allChanged).
+            checkEq(ReflectiveModelExportSource.FANCY_LEAVES_FAST,
+                ReflectiveModelExportSource.probeFancyLeaves(HostAbi.MC_1_21_1, fx.sym, cl, diag),
+                "probeFancyLeaves returns FAST when renderCutout is false");
+            ReflectiveModelExportSource srcOverrideFancy = ReflectiveModelExportSource.createIfReady(
+                HostAbi.MC_1_21_1, fx.sym, cl, fx.modelManager, fx.blockColors, Collections.emptyList(),
+                ReflectiveModelExportSource.FANCY_LEAVES_FANCY, diag);
+            check(srcOverrideFancy != null, "createIfReady succeeds with fancyLeavesOverride=1");
+            checkEq(ReflectiveModelExportSource.FANCY_LEAVES_FANCY,
+                srcOverrideFancy.appliedFancyLeaves(ReflectiveModelExportSource.FANCY_LEAVES_FAST),
+                "appliedFancyLeaves reports FANCY when leavesBlockClass resolved");
+            Mmdl2Image imgOv = VesselMmdl2Exporter.decode(VesselMmdl2Exporter.export(srcOverrideFancy).bytes());
+            checkEq(VesselMmdl2Exporter.PASS_CUTOUT_MIPPED, imgOv.state(V285SynFixture.IDX_OAK_LEAVES).renderPass(),
+                "override oak_leaves is PASS_CUTOUT_MIPPED");
+            checkEq(0, imgOv.state(V285SynFixture.IDX_OAK_LEAVES).flags() & VesselMmdl2Exporter.STATE_FLAG_OPAQUE_FULL,
+                "override oak_leaves clears STATE_FLAG_OPAQUE_FULL");
+            checkEq(VesselMmdl2Exporter.PASS_CUTOUT_MIPPED, imgOv.state(V285SynFixture.IDX_BIRCH_LEAVES).renderPass(),
+                "override birch_leaves is PASS_CUTOUT_MIPPED");
+            checkEq(VesselMmdl2Exporter.PASS_CUTOUT_MIPPED, imgOv.state(V285SynFixture.IDX_CHERRY_LEAVES).renderPass(),
+                "override cherry_leaves subclass is PASS_CUTOUT_MIPPED");
+            checkEq(VesselMmdl2Exporter.PASS_SOLID, imgOv.state(V285SynFixture.IDX_STONE).renderPass(),
+                "override keeps stone PASS_SOLID");
+            check((imgOv.state(V285SynFixture.IDX_STONE).flags() & VesselMmdl2Exporter.STATE_FLAG_OPAQUE_FULL) != 0,
+                "override keeps stone STATE_FLAG_OPAQUE_FULL");
+
+            V285SynRenderTypes.renderCutout = true;
+            checkEq(ReflectiveModelExportSource.FANCY_LEAVES_FANCY,
+                ReflectiveModelExportSource.probeFancyLeaves(HostAbi.MC_1_21_1, fx.sym, cl, diag),
+                "probeFancyLeaves returns FANCY when renderCutout is true");
+            checkEq(ReflectiveModelExportSource.FANCY_LEAVES_UNKNOWN,
+                ReflectiveModelExportSource.probeFancyLeaves(HostAbi.MC_1_7_10, fx.sym, cl, diag),
+                "probeFancyLeaves returns UNKNOWN for 1.7.10");
+            checkEq(ReflectiveModelExportSource.FANCY_LEAVES_UNKNOWN,
+                ReflectiveModelExportSource.probeFancyLeaves(HostAbi.MC_26_1_2, SymbolTable.identity(HostAbi.MC_26_1_2), cl, diag),
+                "probeFancyLeaves returns UNKNOWN when ItemBlockRenderTypes is absent");
+
+            // 4. Unique non-final static boolean fallback when BuiltInRegistries is unmapped.
+            MvmapGen gf = new MvmapGen(SymbolTable.MC_1_21_1);
+            gf.cls("net/minecraft/client/renderer/ItemBlockRenderTypes", internal(V285SynRenderTypesFieldOnly.class));
+            SymbolTable fieldOnlySym = gf.build();
+            V285SynRenderTypesFieldOnly.renderCutout = false;
+            checkEq(ReflectiveModelExportSource.FANCY_LEAVES_FAST,
+                ReflectiveModelExportSource.probeFancyLeaves(HostAbi.MC_1_21_1, fieldOnlySym, cl, diag),
+                "field-only probe reads false as FAST");
+            V285SynRenderTypesFieldOnly.renderCutout = true;
+            checkEq(ReflectiveModelExportSource.FANCY_LEAVES_FANCY,
+                ReflectiveModelExportSource.probeFancyLeaves(HostAbi.MC_1_21_1, fieldOnlySym, cl, diag),
+                "field-only probe reads true as FANCY");
+        } finally {
+            V285SynBlock.BLOCK_STATE_REGISTRY = prevStates;
+            V285SynBuiltIn.BLOCK = prevReg;
+            V285SynRenderTypes.renderCutout = prevCutout;
+            V285SynRenderTypesFieldOnly.renderCutout = prevFieldOnly;
+        }
+    }
+
     private static void testStaticHygiene() throws IOException {
         Path p = Paths.get("host/src/main/java/com/marrow/hostcore/VesselMmdl2Exporter.java");
         if (!Files.isRegularFile(p)) {
@@ -3579,7 +4139,7 @@ public final class VesselMmdl2ExporterTest {
                 SymbolTable.KIND_METHOD | (isStatic ? SymbolTable.FLAG_STATIC : 0)));
         }
 
-        SymbolTable build() throws IOException {
+        byte[] buildBytes() throws IOException {
             List<Rec> sorted = new ArrayList<Rec>(list);
             sorted.sort(new Comparator<Rec>() {
                 @Override
@@ -3633,7 +4193,11 @@ public final class VesselMmdl2ExporterTest {
             System.arraycopy(pb, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, pb.length);
             byte[] digest = Blake3.hash(out, 0, bodyLen);
             System.arraycopy(digest, 0, out, bodyLen, SymbolTable.CHECKSUM_BYTES);
-            return SymbolTable.parse(out);
+            return out;
+        }
+
+        SymbolTable build() throws IOException {
+            return SymbolTable.parse(buildBytes());
         }
     }
 

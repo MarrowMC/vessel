@@ -3092,6 +3092,8 @@ public final class VesselMmdl2Exporter {
         private final Object blockColors;
         private final float[] waterStillUv;
         private final float[] lavaStillUv;
+        private final int fancyLeavesOverride;
+        private final Class<?> leavesBlockClass;
         private final ModernHandles modern;
         private final LegacyHandles legacy;
         private final List<String> missingBindings;
@@ -3111,7 +3113,7 @@ public final class VesselMmdl2Exporter {
             LegacyHandles legacy
         ) {
             this(legacy17, diag, modernStates, legacyEntries, biomes, modelShaper,
-                tintResolver, fastCubeResolver, null, null, null, modern, legacy);
+                tintResolver, fastCubeResolver, null, null, null, FANCY_LEAVES_UNKNOWN, null, modern, legacy);
         }
 
         private ReflectiveModelExportSource(
@@ -3126,6 +3128,8 @@ public final class VesselMmdl2Exporter {
             Object blockColors,
             float[] waterStillUv,
             float[] lavaStillUv,
+            int fancyLeavesOverride,
+            Class<?> leavesBlockClass,
             ModernHandles modern,
             LegacyHandles legacy
         ) {
@@ -3140,6 +3144,8 @@ public final class VesselMmdl2Exporter {
             this.blockColors = blockColors;
             this.waterStillUv = waterStillUv;
             this.lavaStillUv = lavaStillUv;
+            this.fancyLeavesOverride = fancyLeavesOverride;
+            this.leavesBlockClass = leavesBlockClass;
             this.modern = modern;
             this.legacy = legacy;
             this.useModelSet26 = !legacy17
@@ -3244,6 +3250,174 @@ public final class VesselMmdl2Exporter {
                 null,
                 handles
             );
+        }
+
+        static final int FANCY_LEAVES_UNKNOWN = -1;
+        static final int FANCY_LEAVES_FAST = 0;
+        static final int FANCY_LEAVES_FANCY = 1;
+
+        static final class FancyLeavesProbe {
+            private final MethodHandle mGetChunkRenderType;
+            private final Object oakLeavesState;
+            private final Object rtSolid;
+            private final Field renderCutoutField;
+            final Class<?> leavesBlockClass;
+
+            private FancyLeavesProbe(
+                MethodHandle mGetChunkRenderType,
+                Object oakLeavesState,
+                Object rtSolid,
+                Field renderCutoutField,
+                Class<?> leavesBlockClass
+            ) {
+                this.mGetChunkRenderType = mGetChunkRenderType;
+                this.oakLeavesState = oakLeavesState;
+                this.rtSolid = rtSolid;
+                this.renderCutoutField = renderCutoutField;
+                this.leavesBlockClass = leavesBlockClass;
+            }
+
+            boolean canOverrideLeaves() {
+                return mGetChunkRenderType != null && leavesBlockClass != null;
+            }
+
+            int probe() {
+                try {
+                    if (mGetChunkRenderType != null && oakLeavesState != null && rtSolid != null) {
+                        Object rt = mGetChunkRenderType.invokeExact(oakLeavesState);
+                        if (rt != null) {
+                            return (rt != rtSolid && !rt.equals(rtSolid)) ? FANCY_LEAVES_FANCY : FANCY_LEAVES_FAST;
+                        }
+                    }
+                    if (renderCutoutField != null) {
+                        return renderCutoutField.getBoolean(null) ? FANCY_LEAVES_FANCY : FANCY_LEAVES_FAST;
+                    }
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                }
+                return FANCY_LEAVES_UNKNOWN;
+            }
+
+            static FancyLeavesProbe create(
+                int mcVersion,
+                SymbolTable symbols,
+                ClassLoader loader,
+                HostDiagRing diag
+            ) {
+                if (mcVersion == HostAbi.MC_1_7_10 || symbols == null || loader == null) {
+                    return null;
+                }
+                Binder b = new Binder(symbols, loader, MethodHandles.publicLookup(), diag);
+                Class<?> clsRt = b.loadMappedClass(CLS_RENDER_TYPES);
+                if (clsRt == null) {
+                    return null;
+                }
+                MethodHandle rawGet = b.bindMethod(CLS_RENDER_TYPES, "getChunkRenderType",
+                    "(L" + CLS_BLOCK_STATE + ";)L" + CLS_RENDER_TYPE + ";", true);
+                MethodHandle adaptedGet = rawGet != null
+                    ? rawGet.asType(MethodType.methodType(Object.class, Object.class))
+                    : null;
+                Object rtSolid = b.evalStatic("RenderType.solid",
+                    b.bindMethod(CLS_RENDER_TYPE, "solid", "()L" + CLS_RENDER_TYPE + ";", true));
+                Object oakBlock = resolveOakLeavesBlock(b);
+                Object oakState = null;
+                Class<?> leavesCls = null;
+                if (oakBlock != null) {
+                    MethodHandle mDefault = b.bindMethod(CLS_BLOCK, "defaultBlockState",
+                        "()L" + CLS_BLOCK_STATE + ";", false);
+                    if (mDefault != null) {
+                        oakState = b.invokeSafe("Block.defaultBlockState", mDefault, oakBlock);
+                    }
+                    leavesCls = resolveLeavesBlockClass(b, oakBlock);
+                }
+                Field cutoutField = findUniqueStaticBooleanField(clsRt);
+                if ((adaptedGet == null || oakState == null || rtSolid == null) && cutoutField == null) {
+                    return null;
+                }
+                return new FancyLeavesProbe(adaptedGet, oakState, rtSolid, cutoutField, leavesCls);
+            }
+        }
+
+        static int probeFancyLeaves(
+            int mcVersion,
+            SymbolTable symbols,
+            ClassLoader loader,
+            HostDiagRing diag
+        ) {
+            FancyLeavesProbe probe = FancyLeavesProbe.create(mcVersion, symbols, loader, diag);
+            return probe != null ? probe.probe() : FANCY_LEAVES_UNKNOWN;
+        }
+
+        private static Object resolveOakLeavesBlock(Binder b) {
+            MethodHandle gReg = b.bindFieldGetter("net/minecraft/core/registries/BuiltInRegistries", "BLOCK", true);
+            Object reg = b.evalStatic("BuiltInRegistries.BLOCK", gReg);
+            if (reg == null) {
+                return null;
+            }
+            MethodHandle mTryParse = b.bindMethod("net/minecraft/resources/ResourceLocation", "tryParse",
+                "(Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", true);
+            MethodHandle mGet = b.bindMethod("net/minecraft/core/Registry", "get",
+                "(Lnet/minecraft/resources/ResourceLocation;)Ljava/lang/Object;", false);
+            if (mTryParse == null || mGet == null) {
+                return null;
+            }
+            Object oakRl = b.invokeSafe("ResourceLocation.tryParse", mTryParse, "minecraft:oak_leaves");
+            if (oakRl == null) {
+                return null;
+            }
+            MethodHandle mContains = b.bindMethod("net/minecraft/core/Registry", "containsKey",
+                "(Lnet/minecraft/resources/ResourceLocation;)Z", false);
+            if (mContains != null) {
+                Object present = b.invokeSafe("Registry.containsKey", mContains, reg, oakRl);
+                if (present instanceof Boolean && !((Boolean) present).booleanValue()) {
+                    return null;
+                }
+            }
+            return b.invokeSafe("Registry.get", mGet, reg, oakRl);
+        }
+
+        private static Class<?> resolveLeavesBlockClass(Binder b, Object oakBlock) {
+            if (oakBlock == null) {
+                return null;
+            }
+            Class<?> clsBlock = b.loadMappedClass(CLS_BLOCK);
+            Class<?> c = oakBlock.getClass();
+            if (clsBlock == null || !clsBlock.isAssignableFrom(c) || c == clsBlock) {
+                return null;
+            }
+            while (c.getSuperclass() != null && c.getSuperclass() != clsBlock) {
+                c = c.getSuperclass();
+            }
+            return c;
+        }
+
+        private static Field findUniqueStaticBooleanField(Class<?> cls) {
+            Field found = null;
+            try {
+                Field[] fields = cls.getDeclaredFields();
+                for (int i = 0; i < fields.length; i++) {
+                    Field f = fields[i];
+                    int mods = f.getModifiers();
+                    if (Modifier.isStatic(mods) && !Modifier.isFinal(mods)
+                        && !f.isSynthetic() && f.getType() == boolean.class) {
+                        if (found != null) {
+                            return null;
+                        }
+                        found = f;
+                    }
+                }
+                if (found != null) {
+                    found.setAccessible(true);
+                }
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                return null;
+            }
+            return found;
         }
 
         static BiomeColorEntry[] exportBiomesOnly(
@@ -3356,6 +3530,19 @@ public final class VesselMmdl2Exporter {
             List<?> biomes,
             HostDiagRing diag
         ) {
+            return createIfReady(mcVersion, symbols, loader, modelManager, blockColors, biomes, FANCY_LEAVES_UNKNOWN, diag);
+        }
+
+        static ReflectiveModelExportSource createIfReady(
+            int mcVersion,
+            SymbolTable symbols,
+            ClassLoader loader,
+            Object modelManager,
+            Object blockColors,
+            List<?> biomes,
+            int fancyLeavesOverride,
+            HostDiagRing diag
+        ) {
             Binder binder = new Binder(symbols, loader, MethodHandles.publicLookup(), diag);
             if (mcVersion == HostAbi.MC_1_7_10) {
                 LegacyHandles handles = LegacyHandles.bind(binder);
@@ -3407,13 +3594,18 @@ public final class VesselMmdl2Exporter {
                 return null;
             }
             List<Object> biomeCopy = new ArrayList<Object>(biomes);
-            final boolean hasBiomes = !biomeCopy.isEmpty();
             TintChannelResolver resolver = (handles.gRegBlock != null && handles.mRegGetKey != null
-                && handles.mStateGetBlock != null && (blockColors != null || hasBiomes))
-                ? buildModernTintResolver(binder, handles, hasBiomes)
+                && handles.mStateGetBlock != null)
+                ? buildModernTintResolver(binder, handles)
                 : TintChannelResolver.DEFAULT;
             float[] waterUv = resolveBlockAtlasSpriteUv(binder, handles, modelManager, "minecraft:block/water_still");
             float[] lavaUv = resolveBlockAtlasSpriteUv(binder, handles, modelManager, "minecraft:block/lava_still");
+            int normOverride = (fancyLeavesOverride >= 0 && !is26 && handles.mGetChunkRenderType != null)
+                ? (fancyLeavesOverride != 0 ? FANCY_LEAVES_FANCY : FANCY_LEAVES_FAST)
+                : FANCY_LEAVES_UNKNOWN;
+            Class<?> leavesCls = normOverride >= 0
+                ? resolveLeavesBlockClass(binder, resolveOakLeavesBlock(binder))
+                : null;
             return new ReflectiveModelExportSource(
                 false,
                 diag,
@@ -3426,6 +3618,8 @@ public final class VesselMmdl2Exporter {
                 blockColors,
                 waterUv,
                 lavaUv,
+                normOverride,
+                leavesCls,
                 handles,
                 null
             );
@@ -3460,8 +3654,7 @@ public final class VesselMmdl2Exporter {
 
         private static TintChannelResolver buildModernTintResolver(
             final Binder b,
-            final ModernHandles h,
-            final boolean hasBiomes
+            final ModernHandles h
         ) {
             return new TintChannelResolver() {
                 @Override
@@ -3470,7 +3663,7 @@ public final class VesselMmdl2Exporter {
                         return TINT_NONE;
                     }
                     if (isFluid) {
-                        return hasBiomes ? TINT_WATER : TINT_CONSTANT;
+                        return TINT_WATER;
                     }
                     String path = lookupBlockPath(b, h, blockState);
                     if (path != null) {
@@ -3481,16 +3674,16 @@ public final class VesselMmdl2Exporter {
                             || "bush".equals(path) || "short_dry_grass".equals(path)
                             || "tall_dry_grass".equals(path) || "leaf_litter".equals(path)
                             || "wildflowers".equals(path)) {
-                            return hasBiomes ? TINT_GRASS : TINT_CONSTANT;
+                            return TINT_GRASS;
                         }
                         if ("oak_leaves".equals(path) || "jungle_leaves".equals(path)
                             || "acacia_leaves".equals(path) || "dark_oak_leaves".equals(path)
                             || "mangrove_leaves".equals(path) || "vine".equals(path)) {
-                            return hasBiomes ? TINT_FOLIAGE : TINT_CONSTANT;
+                            return TINT_FOLIAGE;
                         }
                         if ("water".equals(path) || "flowing_water".equals(path)
                             || "bubble_column".equals(path) || "water_cauldron".equals(path)) {
-                            return hasBiomes ? TINT_WATER : TINT_CONSTANT;
+                            return TINT_WATER;
                         }
                     }
                     return TINT_CONSTANT;
@@ -3816,8 +4009,7 @@ public final class VesselMmdl2Exporter {
                 if (isFluid && (waterStillUv != null || lavaStillUv != null)) {
                     String fpath = resolveStateBlockPath(state);
                     if ("water".equals(fpath) && waterStillUv != null) {
-                        int wt = !biomes.isEmpty() ? TINT_WATER : TINT_CONSTANT;
-                        List<QuadEntry> fq = buildFluidCubeQuads(waterStillUv, 0.875f, wt, true, SPRITE_FLAG_ANIMATED);
+                        List<QuadEntry> fq = buildFluidCubeQuads(waterStillUv, 0.875f, TINT_WATER, true, SPRITE_FLAG_ANIMATED);
                         return StateSpec.of(PASS_TRANSLUCENT, flags, NO_FAST_CUBE, DEFAULT_WATER_COLOR_ABGR8,
                             Collections.singletonList(VariantSpec.of(1, CULL_MASK_ALL, fq)));
                     }
@@ -4605,9 +4797,23 @@ public final class VesselMmdl2Exporter {
             return false;
         }
 
+        int appliedFancyLeaves(int probedFancy) {
+            if (fancyLeavesOverride >= 0 && !legacy17 && !useModelSet26
+                && modern != null && modern.mGetChunkRenderType != null && leavesBlockClass != null) {
+                return fancyLeavesOverride;
+            }
+            return probedFancy;
+        }
+
         private int resolveModernRenderPass(Object state) {
             if (modern.mGetChunkRenderType == null) {
                 return PASS_SOLID;
+            }
+            if (fancyLeavesOverride >= 0 && leavesBlockClass != null && modern.mStateGetBlock != null) {
+                Object block = invoke("BlockState.getBlock", modern.mStateGetBlock, state);
+                if (block != null && leavesBlockClass.isInstance(block)) {
+                    return fancyLeavesOverride != 0 ? PASS_CUTOUT_MIPPED : PASS_SOLID;
+                }
             }
             Object rt = invoke("ItemBlockRenderTypes.getChunkRenderType", modern.mGetChunkRenderType, state);
             if (rt == null) {
