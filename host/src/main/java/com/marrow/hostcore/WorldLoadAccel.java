@@ -196,6 +196,11 @@ public final class WorldLoadAccel {
         return GLOBAL_PHASES;
     }
 
+    /** Marks {@link #PHASE_PLAYER_JOIN} once on the process-wide {@link PhaseTracker}. */
+    public static boolean markPlayerJoin() {
+        return GLOBAL_PHASES.markOnce(PHASE_PLAYER_JOIN);
+    }
+
     /**
      * Submits an off-critical-path task (such as vanilla catalog, recipe, or tag encoding/publish)
      * onto a single low-priority daemon thread. Returns {@code null} when rejected.
