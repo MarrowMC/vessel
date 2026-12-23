@@ -42,7 +42,7 @@ import java.util.zip.CRC32;
  *       {@link #computeCrc32(byte[])} and {@link #verify(byte[], int)} for transport
  *       integrity checks.</li>
  *   <li>{@code StateEntry} (16 B): {@code u32 first_variant}, {@code u16 variant_count},
- *       {@code u8 render_pass}, {@code u8 flags} ({@code 0..0x3F}; {@code cull_self}
+ *       {@code u8 render_pass}, {@code u8 flags} ({@code 0..0x7F}; {@code cull_self}
  *       lives on {@code PaddedSection18.flags}), {@code u16 fast_cube_id},
  *       {@code u16 pad} (0), {@code u32 constant_tint_abgr8}.</li>
  *   <li>{@code VariantEntry} (10 B): {@code u16 weight}, {@code u32 first_quad},
@@ -163,8 +163,14 @@ public final class VesselMmdl2Exporter {
     /** {@code StateEntry.flags} bit 5: emit all listed variants together (multipart model). */
     public static final int STATE_FLAG_MULTIPART = 1 << 5;
 
+    /**
+     * {@code StateEntry.flags} bit 6: non-opaque state casting vanilla {@code 0.2} smooth AO shade
+     * without culling adjacent faces (for example leaves, ice, slime, or spawner).
+     */
+    public static final int STATE_FLAG_OCCLUDES_LIGHT = 1 << 6;
+
     /** Bitmask of all defined v1 {@code StateEntry.flags} bits ({@code MMDL2_STATE_FLAGS_MASK}). */
-    public static final int STATE_FLAGS_VALID_MASK = 0x3F;
+    public static final int STATE_FLAGS_VALID_MASK = 0x7F;
 
     /** Downward face index ({@code -Y}). */
     public static final int FACE_DOWN = 0;
@@ -3603,9 +3609,7 @@ public final class VesselMmdl2Exporter {
             int normOverride = (fancyLeavesOverride >= 0 && !is26 && handles.mGetChunkRenderType != null)
                 ? (fancyLeavesOverride != 0 ? FANCY_LEAVES_FANCY : FANCY_LEAVES_FAST)
                 : FANCY_LEAVES_UNKNOWN;
-            Class<?> leavesCls = normOverride >= 0
-                ? resolveLeavesBlockClass(binder, resolveOakLeavesBlock(binder))
-                : null;
+            Class<?> leavesCls = resolveLeavesBlockClass(binder, resolveOakLeavesBlock(binder));
             return new ReflectiveModelExportSource(
                 false,
                 diag,
@@ -4043,6 +4047,9 @@ public final class VesselMmdl2Exporter {
                         flags |= STATE_FLAG_OPAQUE_FULL;
                     }
                 }
+            }
+            if ((flags & STATE_FLAG_OPAQUE_FULL) == 0 && !isFluid && resolveModernOccludesLight(state)) {
+                flags |= STATE_FLAG_OCCLUDES_LIGHT;
             }
             int fastCubeId = fastCubeResolver != null
                 ? fastCubeResolver.resolve(stateId, state, renderPass, flags, variants)
@@ -4861,6 +4868,19 @@ public final class VesselMmdl2Exporter {
             }
             Object r = invoke("BlockState.canOcclude", modern.mCanOcclude, state);
             return (r instanceof Boolean) && ((Boolean) r).booleanValue();
+        }
+
+        private boolean resolveModernOccludesLight(Object state) {
+            if (modern.mGetShadeBrightness != null && modern.emptyBlockGetter != null && modern.blockPosZero != null) {
+                Object r = invoke("BlockState.getShadeBrightness", modern.mGetShadeBrightness,
+                    state, modern.emptyBlockGetter, modern.blockPosZero);
+                return (r instanceof Number) && ((Number) r).floatValue() < 0.5f;
+            }
+            if (leavesBlockClass != null && modern.mStateGetBlock != null) {
+                Object block = invoke("BlockState.getBlock", modern.mStateGetBlock, state);
+                return block != null && leavesBlockClass.isInstance(block);
+            }
+            return false;
         }
 
         private boolean resolveModernIsFluid(Object state) {
@@ -5686,6 +5706,9 @@ public final class VesselMmdl2Exporter {
             final MethodHandle gRenderShardName;
 
             final MethodHandle mCanOcclude;
+            final MethodHandle mGetShadeBrightness;
+            final Object emptyBlockGetter;
+            final Object blockPosZero;
             final MethodHandle mGetFluidState;
             final MethodHandle mFluidIsEmpty;
             final MethodHandle mStateGetOffsetType;
@@ -5864,6 +5887,12 @@ public final class VesselMmdl2Exporter {
                 this.gRenderShardName = b.bindFieldGetter(CLS_RENDER_SHARD, "name", false);
 
                 this.mCanOcclude = b.bindMethodFallback(CLS_BLOCK_STATE_BASE, CLS_BLOCK_STATE, "canOcclude", "()Z", false);
+                this.mGetShadeBrightness = b.bindMethodFallback(CLS_BLOCK_STATE_BASE, CLS_BLOCK_STATE,
+                    "getShadeBrightness", "(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)F", false);
+                this.emptyBlockGetter = b.evalStatic("EmptyBlockGetter.INSTANCE",
+                    b.bindFieldGetter("net/minecraft/world/level/EmptyBlockGetter", "INSTANCE", true));
+                this.blockPosZero = b.evalStatic("BlockPos.ZERO",
+                    b.bindFieldGetter("net/minecraft/core/BlockPos", "ZERO", true));
                 this.mGetFluidState = b.bindMethodFallback(CLS_BLOCK_STATE_BASE, CLS_BLOCK_STATE,
                     "getFluidState", "()L" + CLS_FLUID_STATE + ";", false);
                 this.mFluidIsEmpty = b.bindMethod(CLS_FLUID_STATE, "isEmpty", "()Z", false);

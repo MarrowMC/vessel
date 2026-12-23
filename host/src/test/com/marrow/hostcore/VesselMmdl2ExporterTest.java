@@ -428,7 +428,11 @@ public final class VesselMmdl2ExporterTest {
         expectBadMutated(good, "state variant_count oob", d -> putLe16(d, so + 4, 2));
         expectBadMutated(good, "state first_variant u32 max", d -> Xxh64.putLe32(d, so, 0xFFFFFFFF));
         expectBadMutated(good, "state render_pass = 4", d -> d[so + 6] = 4);
-        expectBadMutated(good, "state reserved flag 0x40", d -> d[so + 7] = (byte) 0x40);
+        byte[] withOcc = good.clone();
+        withOcc[so + 7] = (byte) VesselMmdl2Exporter.STATE_FLAG_OCCLUDES_LIGHT;
+        checkEq(VesselMmdl2Exporter.STATE_FLAG_OCCLUDES_LIGHT,
+            VesselMmdl2Exporter.decode(withOcc).state(0).flags(),
+            "state flag 0x40 (STATE_FLAG_OCCLUDES_LIGHT) accepted");
         expectBadMutated(good, "state reserved flag 0x80", d -> d[so + 7] = (byte) 0x80);
         expectBadMutated(good, "state pad u16 != 0", d -> putLe16(d, so + 10, 1));
 
@@ -3510,10 +3514,29 @@ public final class VesselMmdl2ExporterTest {
             block.defaultState = this;
         }
 
+        public float shadeBrightness = 1.0f;
+        public Object lastShadeGetter;
+        public Object lastShadePos;
+
         public V285SynBlock synGetBlock() { return block; }
         public boolean synOcclude() { return occlude; }
         public SynOffsetType synOffset() { return offset; }
         public SynFluid synFluid() { return fluid; }
+        public float synShadeBrightness(Object bg, Object pos) {
+            this.lastShadeGetter = bg;
+            this.lastShadePos = pos;
+            return shadeBrightness;
+        }
+    }
+
+    /** Synthetic EmptyBlockGetter for testing getShadeBrightness binding. */
+    public static final class SynEmptyBlockGetter {
+        public static final SynEmptyBlockGetter INSTANCE = new SynEmptyBlockGetter();
+    }
+
+    /** Synthetic BlockPos for testing getShadeBrightness binding. */
+    public static final class SynBlockPos {
+        public static final SynBlockPos ZERO = new SynBlockPos();
     }
 
     /** Synthetic 1.21.1 ResourceLocation. */
@@ -3700,7 +3723,13 @@ public final class VesselMmdl2ExporterTest {
 
         final byte[] mvmapBytes;
         final SymbolTable sym;
+        final SymbolTable symWithShade;
         final V285SynModelManager modelManager;
+        final V285SynState stateGrass;
+        final V285SynState stateOak;
+        final V285SynState stateCauldron;
+        final V285SynState stateWater;
+        final V285SynState stateStone;
         final V285SynBlockColors blockColors;
         final SynIdMapper idMapper;
         final V285SynRegistry registry;
@@ -3721,6 +3750,16 @@ public final class VesselMmdl2ExporterTest {
             V285SynState sWater = new V285SynState(bWater, false, SynOffsetType.NONE, SynFluid.WATER, SynRenderType.TRANSLUCENT);
             V285SynState sCauldron = new V285SynState(bCauldron, false, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
             V285SynState sStone = new V285SynState(bStone, true, SynOffsetType.NONE, SynFluid.EMPTY, SynRenderType.SOLID);
+            sGrass.shadeBrightness = 0.2f;
+            sOak.shadeBrightness = 0.2f;
+            sCauldron.shadeBrightness = 1.0f;
+            sWater.shadeBrightness = 0.2f;
+            sStone.shadeBrightness = 0.2f;
+            this.stateGrass = sGrass;
+            this.stateOak = sOak;
+            this.stateCauldron = sCauldron;
+            this.stateWater = sWater;
+            this.stateStone = sStone;
 
             this.registry = new V285SynRegistry();
             registry.register(bGrass);
@@ -3873,6 +3912,16 @@ public final class VesselMmdl2ExporterTest {
                 "()Lnet/minecraft/client/color/block/BlockColors;", "synGetBlockColors", "()" + dBc, false);
             this.mvmapBytes = g.buildBytes();
             this.sym = SymbolTable.parse(this.mvmapBytes);
+            String dEg = desc(SynEmptyBlockGetter.class);
+            String dPos = desc(SynBlockPos.class);
+            g.cls("net/minecraft/world/level/EmptyBlockGetter", internal(SynEmptyBlockGetter.class));
+            g.f("net/minecraft/world/level/EmptyBlockGetter", "INSTANCE", "INSTANCE", dEg, true);
+            g.cls("net/minecraft/core/BlockPos", internal(SynBlockPos.class));
+            g.f("net/minecraft/core/BlockPos", "ZERO", "ZERO", dPos, true);
+            g.m("net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase", "getShadeBrightness",
+                "(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)F",
+                "synShadeBrightness", "(Ljava/lang/Object;Ljava/lang/Object;)F", false);
+            this.symWithShade = g.build();
         }
 
         private static V285SynModel makeCubeModel(int tintIdx, boolean shade, SynSprite spr, float uBase) {
@@ -3977,6 +4026,12 @@ public final class VesselMmdl2ExporterTest {
                 "override oak_leaves is PASS_CUTOUT_MIPPED");
             checkEq(0, imgOv.state(V285SynFixture.IDX_OAK_LEAVES).flags() & VesselMmdl2Exporter.STATE_FLAG_OPAQUE_FULL,
                 "override oak_leaves clears STATE_FLAG_OPAQUE_FULL");
+            check((imgOv.state(V285SynFixture.IDX_OAK_LEAVES).flags() & VesselMmdl2Exporter.STATE_FLAG_OCCLUDES_LIGHT) != 0,
+                "override oak_leaves sets STATE_FLAG_OCCLUDES_LIGHT");
+            check((imgOv.state(V285SynFixture.IDX_CHERRY_LEAVES).flags() & VesselMmdl2Exporter.STATE_FLAG_OCCLUDES_LIGHT) != 0,
+                "override cherry_leaves sets STATE_FLAG_OCCLUDES_LIGHT");
+            checkEq(0, imgOv.state(V285SynFixture.IDX_STONE).flags() & VesselMmdl2Exporter.STATE_FLAG_OCCLUDES_LIGHT,
+                "override stone keeps STATE_FLAG_OPAQUE_FULL without redundant STATE_FLAG_OCCLUDES_LIGHT");
             checkEq(VesselMmdl2Exporter.PASS_CUTOUT_MIPPED, imgOv.state(V285SynFixture.IDX_BIRCH_LEAVES).renderPass(),
                 "override birch_leaves is PASS_CUTOUT_MIPPED");
             checkEq(VesselMmdl2Exporter.PASS_CUTOUT_MIPPED, imgOv.state(V285SynFixture.IDX_CHERRY_LEAVES).renderPass(),
@@ -4009,6 +4064,27 @@ public final class VesselMmdl2ExporterTest {
             checkEq(ReflectiveModelExportSource.FANCY_LEAVES_FANCY,
                 ReflectiveModelExportSource.probeFancyLeaves(HostAbi.MC_1_21_1, fieldOnlySym, cl, diag),
                 "field-only probe reads true as FANCY");
+
+            // 5. Primary getShadeBrightness path sets STATE_FLAG_OCCLUDES_LIGHT when < 0.5f.
+            V285SynRenderTypes.renderCutout = true;
+            ReflectiveModelExportSource srcShade = ReflectiveModelExportSource.createIfReady(
+                HostAbi.MC_1_21_1, fx.symWithShade, cl, fx.modelManager, fx.blockColors, Collections.emptyList(), diag);
+            check(srcShade != null, "createIfReady succeeds with getShadeBrightness bound");
+            Mmdl2Image imgShade = VesselMmdl2Exporter.decode(VesselMmdl2Exporter.export(srcShade).bytes());
+            check(fx.stateGrass.lastShadeGetter == SynEmptyBlockGetter.INSTANCE,
+                "getShadeBrightness receives EmptyBlockGetter.INSTANCE");
+            check(fx.stateGrass.lastShadePos == SynBlockPos.ZERO,
+                "getShadeBrightness receives BlockPos.ZERO");
+            check((imgShade.state(V285SynFixture.IDX_GRASS).flags() & VesselMmdl2Exporter.STATE_FLAG_OCCLUDES_LIGHT) != 0,
+                "cutout_mipped grass_block (shade 0.2) sets STATE_FLAG_OCCLUDES_LIGHT");
+            check((imgShade.state(V285SynFixture.IDX_OAK_LEAVES).flags() & VesselMmdl2Exporter.STATE_FLAG_OCCLUDES_LIGHT) != 0,
+                "fancy oak_leaves (shade 0.2) sets STATE_FLAG_OCCLUDES_LIGHT");
+            checkEq(0, imgShade.state(V285SynFixture.IDX_CAULDRON).flags() & VesselMmdl2Exporter.STATE_FLAG_OCCLUDES_LIGHT,
+                "cauldron (shade 1.0) does not set STATE_FLAG_OCCLUDES_LIGHT");
+            checkEq(0, imgShade.state(V285SynFixture.IDX_WATER).flags() & VesselMmdl2Exporter.STATE_FLAG_OCCLUDES_LIGHT,
+                "fluid water does not set STATE_FLAG_OCCLUDES_LIGHT");
+            checkEq(0, imgShade.state(V285SynFixture.IDX_STONE).flags() & VesselMmdl2Exporter.STATE_FLAG_OCCLUDES_LIGHT,
+                "solid stone keeps STATE_FLAG_OPAQUE_FULL without redundant STATE_FLAG_OCCLUDES_LIGHT");
         } finally {
             V285SynBlock.BLOCK_STATE_REGISTRY = prevStates;
             V285SynBuiltIn.BLOCK = prevReg;
