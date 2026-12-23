@@ -1,0 +1,985 @@
+namespace perf_batch
+
+// Clean-room triple-buffered persistent-mapped streaming vertex ring allocator
+// (`RingBufferAlloc`) and adjacent immediate-mode draw-call batcher (`DrawBatcher`).
+//
+// `RingBufferAlloc` tracks monotonic byte cursors across three FIFO frame fences
+// so wrap-around slices never overlap unsignaled GPU memory and buffer exhaustion
+// triggers an explicit generation-bumped orphan instead of stalling.
+//
+// `DrawBatcher` coalesces strictly adjacent contiguous draws sharing
+// `(pipeline_hash, tex_id, blend_mode, depth_write)` in a pre-allocated command
+// buffer with zero heap allocations on `submit`, preserving exact painter's-order
+// transparency boundaries and explicit flush barriers.
+
+/// Number of frame fence slots in the triple-buffered streaming ring.
+pub const RING_FRAMES: u32 = 3u32
+
+/// Default total streaming vertex ring capacity (`12 MiB`, `4 MiB` per frame slot).
+pub const DEFAULT_RING_TOTAL_BYTES: u64 = 12_582_912u64
+
+/// Default per-frame streaming budget (`4 MiB`).
+pub const DEFAULT_RING_FRAME_BYTES: u64 = 4_194_304u64
+
+/// Default alignment in bytes for streaming vertex sub-allocations.
+pub const DEFAULT_RING_ALIGN: u64 = 16u64
+
+/// Maximum supported power-of-two alignment in bytes for `RingBufferAlloc`.
+pub const MAX_RING_ALIGN: u64 = 4096u64
+
+/// Fence slot state: idle and ready for the next frame.
+pub const FENCE_FREE: u8 = 0u8
+
+/// Fence slot state: currently recording allocations for the active frame.
+pub const FENCE_RECORDING: u8 = 1u8
+
+/// Fence slot state: submitted to the GPU and awaiting retirement.
+pub const FENCE_IN_FLIGHT: u8 = 2u8
+
+/// Default pre-allocated command capacity for `DrawBatcher.new`.
+pub const DEFAULT_BATCH_CAPACITY: u32 = 256u32
+
+/// Number of `DrawDomain` telemetry buckets.
+pub const DRAW_DOMAIN_COUNT: u64 = 6u64
+
+priv const RING_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const RING_U32_MAX: u32 = 0xFFFF_FFFFu32
+
+// ---------------------------------------------------------------------------
+// Triple-buffered streaming vertex ring allocator
+// ---------------------------------------------------------------------------
+
+/// Allocated contiguous byte slice inside a persistent-mapped streaming ring.
+@derive(Copy, Eq)
+pub struct RingSlice {
+    /// Byte offset inside the backing buffer (`offset % align == 0`).
+    pub offset: u64
+    /// Length of the allocated slice in bytes.
+    pub size: u64
+    /// Triple-buffer frame slot index (`0..2`) that owns this allocation.
+    pub frame_slot: u32
+    /// Backing buffer generation; increments each time the ring orphans.
+    pub generation: u64
+    /// True when the write cursor wrapped to offset `0` to keep the slice contiguous.
+    pub wrapped: bool
+    /// True when the ring was orphaned and rebased onto a new backing generation.
+    pub orphaned: bool
+}
+
+/// Outcome of a `RingBufferAlloc.alloc` or `RingBufferAlloc.try_alloc` request.
+@derive(Copy, Eq)
+pub enum RingAlloc {
+    /// Allocation succeeded with the returned `RingSlice`.
+    Ok { slice: RingSlice }
+    /// Ring had insufficient contiguous free space without orphaning (`try_alloc` only).
+    Full
+    /// All three frame fence slots are currently in flight (`try_alloc` only).
+    FenceBusy
+    /// Requested `size` exceeds total ring `capacity` and can never fit.
+    TooLarge { requested: u64, capacity: u64 }
+    /// Alignment was zero, not a power of two, or exceeded `MAX_RING_ALIGN`.
+    InvalidAlign
+}
+
+/// Outcome returned by `RingBufferAlloc.begin_frame`.
+@derive(Copy, Eq)
+pub struct FrameBegin {
+    /// Active frame slot index (`0..2`) now in `FENCE_RECORDING` state.
+    pub slot: u32
+    /// Fence ID the host had to wait on and retire before reusing `slot`, or `0` if free.
+    pub waited_fence: u64
+    /// Active backing buffer generation.
+    pub generation: u64
+}
+
+/// Lock-free-style triple-buffered streaming vertex ring allocator.
+///
+/// Uses monotonic `write_pos` and `retired_pos` cursors over `capacity` bytes
+/// guarded by three FIFO frame fences. Performs zero heap allocations.
+@derive(Eq)
+pub struct RingBufferAlloc {
+    /// Total backing buffer capacity in bytes.
+    pub capacity: u64
+    /// Monotonic cumulative write cursor in bytes for the current `generation`.
+    pub write_pos: u64
+    /// Monotonic cumulative retired cursor in bytes for the current `generation`.
+    pub retired_pos: u64
+    /// Monotonic write cursor at the start of the active recording frame.
+    pub frame_start_pos: u64
+    /// Active frame slot index (`0..2`).
+    pub active_slot: u32
+    /// Monotonic backing buffer generation (incremented on every orphan).
+    pub generation: u64
+    /// Next fence token returned by `end_frame` (starts at `1`, `0` means none).
+    pub next_fence_id: u64
+    /// Fence token stored in each of the three frame slots (`0` when idle).
+    pub fence_ids: [u64; 3]
+    /// Monotonic `write_pos` recorded when each in-flight frame ended.
+    pub fence_end_pos: [u64; 3]
+    /// Lifecycle state (`FENCE_FREE`, `FENCE_RECORDING`, `FENCE_IN_FLIGHT`) per slot.
+    pub fence_states: [u8; 3]
+    /// Total successful sub-allocations (`RingAlloc.Ok`).
+    pub alloc_count: u64
+    /// Total allocations that wrapped the cursor to offset `0`.
+    pub wrap_count: u64
+    /// Total buffer orphans triggered by exhaustion, busy fences, or `orphan_now`.
+    pub orphan_count: u64
+    /// Total times `begin_frame` had to retire an in-flight fence slot.
+    pub fence_waits: u64
+    /// Total payload bytes handed out across all generations.
+    pub bytes_allocated: u64
+    /// Total padding bytes skipped for alignment or end-of-ring wrap-around.
+    pub bytes_wasted: u64
+}
+
+/// Returns `true` when `align` is a non-zero power of two within `MAX_RING_ALIGN`.
+pub fn is_valid_ring_align(align: u64) -> bool {
+    align != 0u64 && align <= MAX_RING_ALIGN && (align & (align - 1u64)) == 0u64
+}
+
+/// Creates a `RingBufferAlloc` with total size `capacity` bytes.
+///
+/// Slot `0` begins in `FENCE_RECORDING` state so callers may allocate immediately.
+/// A `capacity` of `0` is valid and rejects every non-zero request with `.TooLarge`.
+pub fn RingBufferAlloc.new(capacity: u64) -> RingBufferAlloc {
+    RingBufferAlloc {
+        capacity: capacity
+        write_pos: 0u64
+        retired_pos: 0u64
+        frame_start_pos: 0u64
+        active_slot: 0u32
+        generation: 0u64
+        next_fence_id: 1u64
+        fence_ids: [0u64; 3]
+        fence_end_pos: [0u64; 3]
+        fence_states: [FENCE_RECORDING, FENCE_FREE, FENCE_FREE]
+        alloc_count: 0u64
+        wrap_count: 0u64
+        orphan_count: 0u64
+        fence_waits: 0u64
+        bytes_allocated: 0u64
+        bytes_wasted: 0u64
+    }
+}
+
+/// Creates a triple-buffered `RingBufferAlloc` sized for `bytes_per_frame * 3`.
+///
+/// Saturates at `u64` maximum if `bytes_per_frame * 3` would overflow.
+pub fn RingBufferAlloc.triple_buffered(bytes_per_frame: u64) -> RingBufferAlloc {
+    RingBufferAlloc.new(prim.sat_mul_u64(bytes_per_frame, RING_FRAMES.to_u64()))
+}
+
+/// Returns total unretired bytes currently live in the active generation.
+pub fn RingBufferAlloc.used_bytes(r: RingBufferAlloc) -> u64 {
+    r.write_pos - r.retired_pos
+}
+
+/// Returns total free bytes remaining in the active generation.
+pub fn RingBufferAlloc.free_bytes(r: RingBufferAlloc) -> u64 {
+    r.capacity - (r.write_pos - r.retired_pos)
+}
+
+/// Returns bytes consumed so far in the active recording frame.
+pub fn RingBufferAlloc.frame_bytes(r: RingBufferAlloc) -> u64 {
+    r.write_pos - r.frame_start_pos
+}
+
+/// Returns the current physical write offset inside `[0, capacity)`.
+pub fn RingBufferAlloc.write_offset(r: RingBufferAlloc) -> u64 {
+    if r.capacity == 0u64 { 0u64 } else { r.write_pos % r.capacity }
+}
+
+/// Returns the current physical retired offset inside `[0, capacity)`.
+pub fn RingBufferAlloc.retired_offset(r: RingBufferAlloc) -> u64 {
+    if r.capacity == 0u64 { 0u64 } else { r.retired_pos % r.capacity }
+}
+
+/// Returns the number of frame fence slots currently in `FENCE_IN_FLIGHT` state (`0..3`).
+pub fn RingBufferAlloc.in_flight_frames(r: RingBufferAlloc) -> u32 {
+    let count: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 3u64 {
+        if r.fence_states[i] == FENCE_IN_FLIGHT {
+            count += 1u32
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Resets cumulative allocation metrics while leaving cursors, fences, and generation intact.
+pub fn RingBufferAlloc.reset_stats(mut r: RingBufferAlloc) {
+    r.alloc_count = 0u64
+    r.wrap_count = 0u64
+    r.orphan_count = 0u64
+    r.fence_waits = 0u64
+    r.bytes_allocated = 0u64
+    r.bytes_wasted = 0u64
+}
+
+/// Explicitly orphans the current backing buffer and advances to a fresh generation.
+///
+/// Clears all three fence slots for the new generation and leaves `active_slot`
+/// in `FENCE_RECORDING` state. Prior fence IDs remain unused forever.
+pub fn RingBufferAlloc.orphan_now(mut r: RingBufferAlloc) {
+    r.generation += 1u64
+    r.orphan_count += 1u64
+    r.write_pos = 0u64
+    r.retired_pos = 0u64
+    r.frame_start_pos = 0u64
+    let i: u64 = 0u64
+    while i < 3u64 {
+        r.fence_ids[i] = 0u64
+        r.fence_end_pos[i] = 0u64
+        r.fence_states[i] = FENCE_FREE
+        i += 1u64
+    }
+    r.fence_states[r.active_slot.to_u64()] = FENCE_RECORDING
+}
+
+/// Retires every in-flight fence with `fence_id <= target_id` in FIFO order.
+///
+/// Returns the number of frame fence slots freed (`0..3`).
+pub fn RingBufferAlloc.retire_up_to(mut r: RingBufferAlloc, target_id: u64) -> u32 {
+    if target_id == 0u64 {
+        return 0u32
+    }
+    let freed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 3u64 {
+        if r.fence_states[i] == FENCE_IN_FLIGHT && r.fence_ids[i] <= target_id {
+            if r.fence_end_pos[i] > r.retired_pos {
+                r.retired_pos = r.fence_end_pos[i]
+            }
+            r.fence_ids[i] = 0u64
+            r.fence_end_pos[i] = 0u64
+            r.fence_states[i] = FENCE_FREE
+            freed += 1u32
+        }
+        i += 1u64
+    }
+    freed
+}
+
+/// Retires an active in-flight `fence_id` and all older in-flight fences.
+///
+/// Returns `true` when `fence_id` matched a live slot in the current generation,
+/// and `false` for `0`, already-retired IDs, or stale IDs from an orphaned generation.
+pub fn RingBufferAlloc.retire_fence(mut r: RingBufferAlloc, fence_id: u64) -> bool {
+    if fence_id == 0u64 {
+        return false
+    }
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < 3u64 {
+        if r.fence_states[i] == FENCE_IN_FLIGHT && r.fence_ids[i] == fence_id {
+            found = true
+        }
+        i += 1u64
+    }
+    if !found {
+        return false
+    }
+    let _ = r.retire_up_to(fence_id)
+    true
+}
+
+/// Non-blocking attempt to begin recording into `active_slot`.
+///
+/// Returns `.Some(slot)` when `active_slot` is free (or already recording), or
+/// `.None` when all three frame slots are still in flight.
+pub fn RingBufferAlloc.try_begin_frame(mut r: RingBufferAlloc) -> Option<u32> {
+    let idx: u64 = r.active_slot.to_u64()
+    if r.fence_states[idx] == FENCE_IN_FLIGHT {
+        return .None
+    }
+    if r.fence_states[idx] == FENCE_FREE {
+        r.fence_states[idx] = FENCE_RECORDING
+        r.frame_start_pos = r.write_pos
+    }
+    .Some(r.active_slot)
+}
+
+/// Begins recording into `active_slot`, retiring its oldest in-flight fence if busy.
+///
+/// When `waited_fence != 0`, the host renderer must ensure that GPU fence has
+/// completed before writing to bytes reclaimed from that slot.
+pub fn RingBufferAlloc.begin_frame(mut r: RingBufferAlloc) -> FrameBegin {
+    let idx: u64 = r.active_slot.to_u64()
+    let waited: u64 = 0u64
+    if r.fence_states[idx] == FENCE_IN_FLIGHT {
+        waited = r.fence_ids[idx]
+        let _ = r.retire_up_to(waited)
+        r.fence_waits += 1u64
+    }
+    if r.fence_states[idx] == FENCE_FREE {
+        r.fence_states[idx] = FENCE_RECORDING
+        r.frame_start_pos = r.write_pos
+    }
+    FrameBegin {
+        slot: r.active_slot
+        waited_fence: waited
+        generation: r.generation
+    }
+}
+
+/// Seals the active frame slot as `FENCE_IN_FLIGHT` and returns its new fence token.
+///
+/// Returns `0` without mutating state if all three slots are already in flight.
+pub fn RingBufferAlloc.end_frame(mut r: RingBufferAlloc) -> u64 {
+    let idx: u64 = r.active_slot.to_u64()
+    if r.fence_states[idx] == FENCE_IN_FLIGHT {
+        return 0u64
+    }
+    let fid: u64 = if r.next_fence_id == 0u64 { 1u64 } else { r.next_fence_id }
+    r.next_fence_id = if fid == RING_U64_MAX { 1u64 } else { fid + 1u64 }
+    r.fence_ids[idx] = fid
+    r.fence_end_pos[idx] = r.write_pos
+    r.fence_states[idx] = FENCE_IN_FLIGHT
+    r.active_slot = (r.active_slot + 1u32) % RING_FRAMES
+    r.frame_start_pos = r.write_pos
+    fid
+}
+
+/// Attempts an aligned contiguous sub-allocation without orphaning on exhaustion.
+pub fn RingBufferAlloc.try_alloc(mut r: RingBufferAlloc, size: u64, align: u64) -> RingAlloc {
+    if !is_valid_ring_align(align) {
+        return RingAlloc.InvalidAlign
+    }
+    if size > r.capacity {
+        return RingAlloc.TooLarge { requested: size, capacity: r.capacity }
+    }
+    let idx: u64 = r.active_slot.to_u64()
+    if r.fence_states[idx] == FENCE_IN_FLIGHT {
+        return RingAlloc.FenceBusy
+    }
+    if r.fence_states[idx] == FENCE_FREE {
+        r.fence_states[idx] = FENCE_RECORDING
+        r.frame_start_pos = r.write_pos
+    }
+    if size == 0u64 {
+        let cur: u64 = if r.capacity == 0u64 { 0u64 } else { r.write_pos % r.capacity }
+        let rem: u64 = cur & (align - 1u64)
+        let pad: u64 = if rem == 0u64 { 0u64 } else { align - rem }
+        let off: u64 = if pad <= r.capacity - cur && cur + pad < r.capacity {
+            cur + pad
+        } else {
+            0u64
+        }
+        r.alloc_count += 1u64
+        return RingAlloc.Ok {
+            slice: RingSlice {
+                offset: off
+                size: 0u64
+                frame_slot: r.active_slot
+                generation: r.generation
+                wrapped: false
+                orphaned: false
+            }
+        }
+    }
+
+    let used: u64 = r.write_pos - r.retired_pos
+    let free: u64 = r.capacity - used
+    let cur_off: u64 = r.write_pos % r.capacity
+    let rem: u64 = cur_off & (align - 1u64)
+    let align_pad: u64 = if rem == 0u64 { 0u64 } else { align - rem }
+    let tail_space: u64 = r.capacity - cur_off
+
+    // Fast path: fits contiguously before the physical end of the buffer.
+    let fits_tail: bool = align_pad <= tail_space && size <= tail_space - align_pad
+    if fits_tail {
+        let total: u64 = align_pad + size
+        if total <= free && total <= RING_U64_MAX - r.write_pos {
+            let off: u64 = cur_off + align_pad
+            r.write_pos += total
+            r.alloc_count += 1u64
+            r.bytes_allocated += size
+            r.bytes_wasted += align_pad
+            return RingAlloc.Ok {
+                slice: RingSlice {
+                    offset: off
+                    size: size
+                    frame_slot: r.active_slot
+                    generation: r.generation
+                    wrapped: false
+                    orphaned: false
+                }
+            }
+        }
+    }
+
+    // Wrap path: skip remaining tail bytes and place the slice at aligned offset 0.
+    let fits_wrap: bool = tail_space <= free && size <= free - tail_space
+    if fits_wrap {
+        let total: u64 = tail_space + size
+        if total <= RING_U64_MAX - r.write_pos {
+            r.write_pos += total
+            r.alloc_count += 1u64
+            r.wrap_count += 1u64
+            r.bytes_allocated += size
+            r.bytes_wasted += tail_space
+            return RingAlloc.Ok {
+                slice: RingSlice {
+                    offset: 0u64
+                    size: size
+                    frame_slot: r.active_slot
+                    generation: r.generation
+                    wrapped: true
+                    orphaned: false
+                }
+            }
+        }
+    }
+
+    RingAlloc.Full
+}
+
+/// Allocates a contiguous `align`-byte aligned slice of `size` bytes.
+///
+/// Automatically wraps around the end of the ring when free space exists at
+/// offset `0`, and orphans onto a fresh backing generation (incrementing
+/// `orphan_count` and `generation`) when blocked by unsignaled frame fences.
+/// Performs zero heap allocations.
+pub fn RingBufferAlloc.alloc(mut r: RingBufferAlloc, size: u64, align: u64) -> RingAlloc {
+    match r.try_alloc(size, align) {
+        RingAlloc.Ok { slice } => RingAlloc.Ok { slice: slice },
+        RingAlloc.InvalidAlign => RingAlloc.InvalidAlign,
+        RingAlloc.TooLarge { requested, capacity } => {
+            RingAlloc.TooLarge { requested: requested, capacity: capacity }
+        },
+        RingAlloc.Full => {
+            r.orphan_now()
+            r.write_pos = size
+            r.alloc_count += 1u64
+            r.bytes_allocated += size
+            RingAlloc.Ok {
+                slice: RingSlice {
+                    offset: 0u64
+                    size: size
+                    frame_slot: r.active_slot
+                    generation: r.generation
+                    wrapped: false
+                    orphaned: true
+                }
+            }
+        },
+        RingAlloc.FenceBusy => {
+            r.orphan_now()
+            r.write_pos = size
+            r.alloc_count += 1u64
+            r.bytes_allocated += size
+            RingAlloc.Ok {
+                slice: RingSlice {
+                    offset: 0u64
+                    size: size
+                    frame_slot: r.active_slot
+                    generation: r.generation
+                    wrapped: false
+                    orphaned: true
+                }
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Immediate-mode draw-call batcher
+// ---------------------------------------------------------------------------
+
+/// High-level render domain recorded for per-category batching telemetry.
+@derive(Copy, Eq)
+pub enum DrawDomain {
+    /// 2D HUD overlays, hotbar icons, and screen chrome.
+    Hud
+    /// Living entities, items, and dynamic models.
+    Entity
+    /// Standing, wall, and hanging sign frames and text.
+    Sign
+    /// Chest, ender chest, and shulker box block entities.
+    Chest
+    /// Bitmap and vector glyph runs.
+    Font
+    /// Any other immediate-mode submission.
+    Other
+}
+
+/// Returns the compact array index (`0..5`) for `domain`.
+pub fn DrawDomain.index(domain: DrawDomain) -> u64 {
+    match domain {
+        DrawDomain.Hud => 0u64,
+        DrawDomain.Entity => 1u64,
+        DrawDomain.Sign => 2u64,
+        DrawDomain.Chest => 3u64,
+        DrawDomain.Font => 4u64,
+        DrawDomain.Other => 5u64,
+    }
+}
+
+/// Primitive topology submitted to `DrawBatcher`.
+@derive(Copy, Eq)
+pub enum Primitive {
+    /// Independent triangles (coalesceable).
+    Triangles
+    /// Independent quads (coalesceable).
+    Quads
+    /// Independent line segments (coalesceable).
+    Lines
+    /// Independent points (coalesceable).
+    Points
+    /// Connected triangle strip (never coalesced without degenerate joins).
+    TriangleStrip
+    /// Connected line strip (never coalesced without restart index).
+    LineStrip
+    /// Connected triangle fan (never coalesced without restart index).
+    TriangleFan
+}
+
+/// Returns `true` when adjacent draws of `topo` can merge directly by concatenation.
+pub fn Primitive.is_mergeable(topo: Primitive) -> bool {
+    match topo {
+        Primitive.Triangles => true,
+        Primitive.Quads => true,
+        Primitive.Lines => true,
+        Primitive.Points => true,
+        Primitive.TriangleStrip => false,
+        Primitive.LineStrip => false,
+        Primitive.TriangleFan => false,
+    }
+}
+
+/// Coalescing key identifying compatible adjacent immediate-mode draws.
+@derive(Copy, Eq)
+pub struct BatchKey {
+    /// Hash of the shader program, vertex layout, and fixed-function pipeline state.
+    pub pipeline_hash: u64
+    /// Primary `GL_TEXTURE_2D` handle sampled by this draw.
+    pub tex_id: u32
+    /// Fragment blending mode.
+    pub blend_mode: BlendMode
+    /// Whether depth buffer writes (`glDepthMask`) are enabled.
+    pub depth_write: bool
+}
+
+/// Returns `true` when `key` uses a translucent `blend_mode`.
+pub fn BatchKey.is_translucent(key: BatchKey) -> bool {
+    key.blend_mode.is_translucent()
+}
+
+/// Computes the canonical 64-bit FNV-1a hash of `key` via `prim.fnv1a_u64` with zero allocations.
+///
+/// Serializes `(pipeline_hash, tex_id, blend_mode.code(), depth_write)` into a packed 14-byte
+/// little-endian buffer with no implicit padding.
+pub fn BatchKey.hash(key: BatchKey) -> u64 {
+    let buf: [u8; 14] = [0u8; 14]
+    let _ = prim.write_u64_le(mut buf, 0u64, key.pipeline_hash)
+    let _ = prim.write_u32_le(mut buf, 8u64, key.tex_id)
+    let _ = prim.write_u8(mut buf, 12u64, key.blend_mode.code())
+    let _ = prim.write_u8(mut buf, 13u64, if key.depth_write { 1u8 } else { 0u8 })
+    prim.fnv1a_u64(buf)
+}
+
+/// Single immediate-mode draw request submitted to `DrawBatcher.submit`.
+@derive(Copy, Eq)
+pub struct DrawRequest {
+    /// Coalescing state key `(pipeline_hash, tex_id, blend_mode, depth_write)`.
+    pub key: BatchKey
+    /// Backing ring generation from `RingSlice.generation`.
+    pub buf_generation: u64
+    /// Starting byte offset inside the streaming vertex buffer.
+    pub byte_offset: u64
+    /// Byte length of the draw's vertex slice.
+    pub byte_len: u64
+    /// Starting vertex index.
+    pub first_vertex: u32
+    /// Number of vertices in the draw.
+    pub vertex_count: u32
+    /// Starting index offset (`0` for non-indexed draws).
+    pub first_index: u32
+    /// Number of indices (`0` for non-indexed draws).
+    pub index_count: u32
+    /// High-level render category for telemetry.
+    pub domain: DrawDomain
+    /// Primitive topology of the vertices.
+    pub topology: Primitive
+}
+
+/// Builds a non-indexed `DrawRequest` referencing a `RingSlice`.
+pub fn DrawRequest.from_slice(
+    key: BatchKey,
+    domain: DrawDomain,
+    topology: Primitive,
+    slice: RingSlice,
+    first_vertex: u32,
+    vertex_count: u32,
+) -> DrawRequest {
+    DrawRequest {
+        key: key
+        domain: domain
+        topology: topology
+        buf_generation: slice.generation
+        byte_offset: slice.offset
+        byte_len: slice.size
+        first_vertex: first_vertex
+        vertex_count: vertex_count
+        first_index: 0u32
+        index_count: 0u32
+    }
+}
+
+/// Merged GPU draw command emitted by `DrawBatcher`.
+@derive(Copy, Eq)
+pub struct DrawCmd {
+    /// Shared state key `(pipeline_hash, tex_id, blend_mode, depth_write)`.
+    pub key: BatchKey
+    /// Backing streaming-buffer generation holding the vertices.
+    pub buf_generation: u64
+    /// Starting byte offset of the merged vertex slice.
+    pub byte_offset: u64
+    /// Total byte length across all coalesced draws in this command.
+    pub byte_len: u64
+    /// Starting vertex index of the merged draw.
+    pub first_vertex: u32
+    /// Total vertex count across all coalesced draws.
+    pub vertex_count: u32
+    /// Starting index offset (`0` for non-indexed commands).
+    pub first_index: u32
+    /// Total index count across all coalesced draws (`0` for non-indexed commands).
+    pub index_count: u32
+    /// Number of original `DrawRequest` items merged into this command (`>= 1`).
+    pub merged_count: u32
+    /// Domain of the first draw that opened this command.
+    pub domain: DrawDomain
+    /// Primitive topology of this command.
+    pub topology: Primitive
+}
+
+/// Returns a zero-initialized sentinel `DrawCmd` used to pre-fill command storage.
+pub fn DrawCmd.empty() -> DrawCmd {
+    DrawCmd {
+        key: BatchKey {
+            pipeline_hash: 0u64
+            tex_id: 0u32
+            blend_mode: BlendMode.Opaque
+            depth_write: true
+        }
+        domain: DrawDomain.Other
+        topology: Primitive.Triangles
+        buf_generation: 0u64
+        byte_offset: 0u64
+        byte_len: 0u64
+        first_vertex: 0u32
+        vertex_count: 0u32
+        first_index: 0u32
+        index_count: 0u32
+        merged_count: 0u32
+    }
+}
+
+/// Outcome returned by `DrawBatcher.submit`.
+@derive(Copy, Eq)
+pub enum SubmitResult {
+    /// Coalesced directly into the trailing command at `cmd_index`.
+    Merged { cmd_index: u32 }
+    /// Opened a new command at `cmd_index`.
+    Started { cmd_index: u32 }
+    /// Ignored because both `vertex_count` and `index_count` were zero.
+    SkippedEmpty
+    /// Command buffer is full; caller must flush pending commands and resubmit.
+    FlushRequired
+    /// Rejected because byte, vertex, or index ranges would overflow.
+    Invalid
+}
+
+/// Fixed-capacity adjacent draw-call batcher with zero-allocation `submit`.
+///
+/// Pre-allocates `cmds` once in `with_capacity` (or `new`) so hot-path `submit`,
+/// `barrier`, and `flush` never allocate heap memory.
+pub struct DrawBatcher {
+    /// Pre-allocated command backing store; valid entries occupy `0..cmd_count`.
+    pub cmds: Vec<DrawCmd>
+    /// Number of pending merged commands currently queued in `cmds`.
+    pub cmd_count: u32
+    /// True when a barrier prevents the next draw from merging into the tail command.
+    pub barrier_pending: bool
+    /// Total accepted draw submissions (`draws_emitted + draws_merged`).
+    pub draws_submitted: u64
+    /// Total merged `DrawCmd` entries created across all flushes.
+    pub draws_emitted: u64
+    /// Total draw calls eliminated by merging into an existing adjacent command.
+    pub draws_merged: u64
+    /// Total empty draws skipped (`vertex_count == 0 && index_count == 0`).
+    pub empty_skipped: u64
+    /// Total invalid overflowing draws rejected.
+    pub invalid_skipped: u64
+    /// Total calls to `barrier`.
+    pub barriers: u64
+    /// Total non-empty `flush` operations executed.
+    pub flushes: u64
+    /// Total times `submit` returned `.FlushRequired`.
+    pub flush_required_count: u64
+    /// Total splits caused by `barrier_pending` when the draw would otherwise merge.
+    pub barrier_breaks: u64
+    /// Total splits across a `blend_mode` or `depth_write` boundary.
+    pub transparency_breaks: u64
+    /// Total splits where `BatchKey`, topology, and generation matched, but bytes or indices were not contiguous.
+    pub non_contiguous_breaks: u64
+    /// Accepted draw submission counts indexed by `DrawDomain.index`.
+    pub domain_draws: [u64; 6]
+}
+
+/// Creates a `DrawBatcher` with `DEFAULT_BATCH_CAPACITY` pre-allocated command slots.
+pub fn DrawBatcher.new() -> DrawBatcher {
+    DrawBatcher.with_capacity(DEFAULT_BATCH_CAPACITY)
+}
+
+/// Creates a `DrawBatcher` with exactly `cap` pre-allocated command slots.
+pub fn DrawBatcher.with_capacity(cap: u32) -> DrawBatcher {
+    DrawBatcher {
+        cmds: Vec.filled<DrawCmd>(cap.to_u64(), DrawCmd.empty())
+        cmd_count: 0u32
+        barrier_pending: false
+        draws_submitted: 0u64
+        draws_emitted: 0u64
+        draws_merged: 0u64
+        empty_skipped: 0u64
+        invalid_skipped: 0u64
+        barriers: 0u64
+        flushes: 0u64
+        flush_required_count: 0u64
+        barrier_breaks: 0u64
+        transparency_breaks: 0u64
+        non_contiguous_breaks: 0u64
+        domain_draws: [0u64; 6]
+    }
+}
+
+/// Returns the number of queued merged commands awaiting `flush`.
+pub fn DrawBatcher.pending_count(b: DrawBatcher) -> u32 {
+    b.cmd_count
+}
+
+/// Returns the maximum number of queued commands held before `FlushRequired`.
+pub fn DrawBatcher.capacity(b: DrawBatcher) -> u32 {
+    b.cmds.len().to_u32()
+}
+
+/// Returns `true` when no merged commands are queued.
+pub fn DrawBatcher.is_empty(b: DrawBatcher) -> bool {
+    b.cmd_count == 0u32
+}
+
+/// Returns `true` when `cmd_count` has reached `capacity`.
+pub fn DrawBatcher.is_full(b: DrawBatcher) -> bool {
+    b.cmd_count.to_u64() >= b.cmds.len()
+}
+
+/// Returns the total draw calls saved by coalescing (`draws_merged`).
+pub fn DrawBatcher.draws_saved(b: DrawBatcher) -> u64 {
+    b.draws_merged
+}
+
+/// Returns the queued `DrawCmd` at `index`, or `.None` when out of bounds.
+pub fn DrawBatcher.get_cmd(b: DrawBatcher, index: u32) -> Option<DrawCmd> {
+    if index >= b.cmd_count {
+        return .None
+    }
+    .Some(b.cmds[index.to_u64()])
+}
+
+/// Inserts a flush barrier so the next draw cannot merge into the trailing command.
+///
+/// Use before scissor changes, FBO switches, uniform updates, transparency pass
+/// boundaries, or handing control to vanilla rendering.
+pub fn DrawBatcher.barrier(mut b: DrawBatcher) {
+    b.barriers += 1u64
+    if b.cmd_count > 0u32 {
+        b.barrier_pending = true
+    }
+}
+
+/// Marks a transparency layer boundary by inserting a flush barrier.
+pub fn DrawBatcher.end_transparency_layer(mut b: DrawBatcher) {
+    b.barrier()
+}
+
+/// Clears all queued commands after the caller has dispatched them to OpenGL.
+///
+/// Returns the number of flushed commands. Does not increment `flushes` or
+/// allocate memory when already empty.
+pub fn DrawBatcher.flush(mut b: DrawBatcher) -> u32 {
+    let n: u32 = b.cmd_count
+    b.cmd_count = 0u32
+    b.barrier_pending = false
+    if n > 0u32 {
+        b.flushes += 1u64
+    }
+    n
+}
+
+/// Resets cumulative batcher telemetry without discarding queued commands.
+pub fn DrawBatcher.reset_stats(mut b: DrawBatcher) {
+    b.draws_submitted = 0u64
+    b.draws_emitted = 0u64
+    b.draws_merged = 0u64
+    b.empty_skipped = 0u64
+    b.invalid_skipped = 0u64
+    b.barriers = 0u64
+    b.flushes = 0u64
+    b.flush_required_count = 0u64
+    b.barrier_breaks = 0u64
+    b.transparency_breaks = 0u64
+    b.non_contiguous_breaks = 0u64
+    b.domain_draws = [0u64; 6]
+}
+
+priv fn request_ranges_valid(req: DrawRequest) -> bool {
+    if req.byte_len > RING_U64_MAX - req.byte_offset {
+        return false
+    }
+    if req.vertex_count > RING_U32_MAX - req.first_vertex {
+        return false
+    }
+    if req.index_count > RING_U32_MAX - req.first_index {
+        return false
+    }
+    true
+}
+
+priv fn streams_contiguous(last: DrawCmd, req: DrawRequest) -> bool {
+    if last.byte_len > RING_U64_MAX - last.byte_offset {
+        return false
+    }
+    if last.byte_offset + last.byte_len != req.byte_offset {
+        return false
+    }
+    if last.vertex_count > RING_U32_MAX - last.first_vertex {
+        return false
+    }
+    if last.first_vertex + last.vertex_count != req.first_vertex {
+        return false
+    }
+    let last_idx: bool = last.index_count > 0u32
+    let req_idx: bool = req.index_count > 0u32
+    if last_idx != req_idx {
+        return false
+    }
+    if last_idx {
+        if last.index_count > RING_U32_MAX - last.first_index {
+            return false
+        }
+        if last.first_index + last.index_count != req.first_index {
+            return false
+        }
+    }
+    true
+}
+
+priv fn can_accumulate_counts(last: DrawCmd, req: DrawRequest) -> bool {
+    if req.byte_len > RING_U64_MAX - last.byte_len {
+        return false
+    }
+    if req.vertex_count > RING_U32_MAX - last.vertex_count {
+        return false
+    }
+    if req.index_count > RING_U32_MAX - last.index_count {
+        return false
+    }
+    if last.merged_count == RING_U32_MAX {
+        return false
+    }
+    true
+}
+
+priv fn cmd_from_request(req: DrawRequest) -> DrawCmd {
+    DrawCmd {
+        key: req.key
+        domain: req.domain
+        topology: req.topology
+        buf_generation: req.buf_generation
+        byte_offset: req.byte_offset
+        byte_len: req.byte_len
+        first_vertex: req.first_vertex
+        vertex_count: req.vertex_count
+        first_index: req.first_index
+        index_count: req.index_count
+        merged_count: 1u32
+    }
+}
+
+/// Submits `req` for adjacent coalescing while preserving strict painter's order.
+///
+/// Merges into the trailing command only when `key`, `topology` (list-only),
+/// `buf_generation`, and byte/vertex/index ranges are strictly contiguous,
+/// counts do not overflow, and no barrier is pending. Performs zero heap
+/// allocations.
+pub fn DrawBatcher.submit(mut b: DrawBatcher, req: DrawRequest) -> SubmitResult {
+    if req.vertex_count == 0u32 && req.index_count == 0u32 {
+        b.empty_skipped += 1u64
+        return SubmitResult.SkippedEmpty
+    }
+    if !request_ranges_valid(req) {
+        b.invalid_skipped += 1u64
+        return SubmitResult.Invalid
+    }
+
+    let dom_idx: u64 = req.domain.index()
+    if b.cmd_count > 0u32 {
+        let last_idx: u32 = b.cmd_count - 1u32
+        let last: DrawCmd = b.cmds[last_idx.to_u64()]
+        let compat: bool = last.key == req.key
+            && last.topology == req.topology
+            && req.topology.is_mergeable()
+            && last.buf_generation == req.buf_generation
+        let contig: bool = compat && streams_contiguous(last, req)
+        let fits: bool = contig && can_accumulate_counts(last, req)
+
+        if fits && !b.barrier_pending {
+            b.cmds[last_idx.to_u64()] = DrawCmd {
+                key: last.key
+                domain: last.domain
+                topology: last.topology
+                buf_generation: last.buf_generation
+                byte_offset: last.byte_offset
+                byte_len: last.byte_len + req.byte_len
+                first_vertex: last.first_vertex
+                vertex_count: last.vertex_count + req.vertex_count
+                first_index: last.first_index
+                index_count: last.index_count + req.index_count
+                merged_count: last.merged_count + 1u32
+            }
+            b.draws_submitted += 1u64
+            b.draws_merged += 1u64
+            b.domain_draws[dom_idx] += 1u64
+            return SubmitResult.Merged { cmd_index: last_idx }
+        }
+
+        // Cannot merge; check capacity before mutating any state or break counters.
+        if b.cmd_count.to_u64() >= b.cmds.len() {
+            b.flush_required_count += 1u64
+            return SubmitResult.FlushRequired
+        }
+
+        if fits && b.barrier_pending {
+            b.barrier_breaks += 1u64
+        } else if last.key.blend_mode != req.key.blend_mode
+            || last.key.depth_write != req.key.depth_write
+        {
+            b.transparency_breaks += 1u64
+        } else if compat && !contig {
+            b.non_contiguous_breaks += 1u64
+        }
+    } else if b.cmds.len() == 0u64 {
+        b.flush_required_count += 1u64
+        return SubmitResult.FlushRequired
+    }
+
+    let slot: u32 = b.cmd_count
+    b.cmds[slot.to_u64()] = cmd_from_request(req)
+    b.cmd_count = slot + 1u32
+    b.barrier_pending = false
+    b.draws_submitted += 1u64
+    b.draws_emitted += 1u64
+    b.domain_draws[dom_idx] += 1u64
+    SubmitResult.Started { cmd_index: slot }
+}

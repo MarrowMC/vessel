@@ -1,0 +1,806 @@
+namespace badopt
+
+// SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `badopt`.
+//
+// Declared manifest capabilities: `[.Render, .WorldRead]` (grants `marrow.Core`,
+// `marrow.GpuV2`, `marrow.WorldRead`, `marrow.DataV2`).
+// Declared manifest hooks: `[.Init, .Shutdown, .ClientTick, .FrameBegin, .ConfigReload]`.
+//
+// `BadOptV2Holder` persists state for explicit host drivers and `SimHostV2`
+// tests. The 0-arg `on_*()` entrypoints persist `BadOptV2State` in a type- and
+// generation-tagged `std.hot` shared box anchored via `marrow.Core.state_handle_get`
+// and `state_handle_set` (zero `.WorldWrite` required). Legacy v1 hooks remain
+// available as `on_client_tick_v1`, `on_frame_begin_v1`, and `on_config_reload_bcfg`.
+
+priv const V2_OVERWORLD_DIM: i32 = 0i32
+priv const V2_DAY_TICKS: u64 = 24000u64
+priv const V2_DAY_TICKS_F32: f32 = 24000.0f32
+priv const V2_MAX_COORD: f64 = 1_000_000_000.0f64
+
+@budget(max_heap_allocs: 0)
+priv fn bdk_clamp_block(v: f64) -> i32 {
+    if !std.f64.is_finite(v) {
+        0i32
+    } else if v < -V2_MAX_COORD {
+        (-V2_MAX_COORD).to_i32()
+    } else if v > V2_MAX_COORD {
+        V2_MAX_COORD.to_i32()
+    } else {
+        std.f64.floor(v).to_i64().to_i32()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bdk_sanitize_angle(a: f32) -> f32 {
+    if std.f32.is_finite(a) { a } else { 0.0f32 }
+}
+
+priv fn bdk_resolve_camera() -> (i32, i32, i32, i32, f32, f32) needs { marrow.Core } {
+    let cam: marrow.CameraPose = marrow.Core.camera_pose()
+    if std.f64.is_finite(cam.x) && std.f64.is_finite(cam.y) && std.f64.is_finite(cam.z)
+        && cam != marrow.camera_pose_empty()
+    {
+        (
+            cam.dim,
+            bdk_clamp_block(cam.x),
+            bdk_clamp_block(cam.y),
+            bdk_clamp_block(cam.z),
+            bdk_sanitize_angle(cam.yaw),
+            bdk_sanitize_angle(cam.pitch),
+        )
+    } else {
+        (V2_OVERWORLD_DIM, 0i32, 64i32, 0i32, 0.0f32, 0.0f32)
+    }
+}
+
+/// Snapshot of runtime counters exported from `BadOptV2Holder`.
+@derive(Copy, Eq)
+pub struct BadOptV2Snapshot {
+    /// Monotonic client tick count stored in `BadOptState`.
+    pub client_tick: i64
+    /// Most recent host frame index stored in `BadOptState`.
+    pub last_frame: u64
+    /// Whether the sky-angle cache has been populated.
+    pub sky_angle_initialized: bool
+    /// Total sky-angle cache hits recorded by `BadOptState`.
+    pub sky_angle_hits: u64
+    /// Total sky-angle cache misses recorded by `BadOptState`.
+    pub sky_angle_misses: u64
+    /// Total configuration reloads processed.
+    pub reloads: u64
+    /// Latest biome ID sampled from `marrow.WorldRead`.
+    pub last_biome: u32
+    /// Latest sky light level sampled from `marrow.WorldRead`.
+    pub last_sky_light: u8
+}
+
+/// Owned SDK v2 runtime state for `badopt`.
+pub struct BadOptV2State {
+    /// Core BadOptimizations cache and counter state.
+    pub state: BadOptState
+    /// Active normalized configuration.
+    pub config: BadOptConfig
+    /// Whether a baseline world-light/biome sample has been taken.
+    pub has_sample: bool
+    /// Latest sampled biome identifier at `(0, 64, 0)`.
+    pub last_biome: u32
+    /// Latest sampled sky light level at `(0, 64, 0)`.
+    pub last_sky_light: u8
+    /// Latest sampled `sees_sky` flag at `(0, 64, 0)`.
+    pub last_sees_sky: bool
+    /// Cumulative configuration reload count.
+    pub reloads: u64
+    /// Whether a dimension identifier has been observed yet.
+    pub has_dim: bool = false
+    /// Latest dimension identifier sampled from `marrow.Core.camera_pose()`.
+    pub last_dim: i32 = 0i32
+    /// Latest sampled block light level at the live camera block.
+    pub last_block_light: u8 = 0u8
+    /// Latest sampled camera block X coordinate.
+    pub last_cam_x: i32 = 0i32
+    /// Latest sampled camera block Y coordinate.
+    pub last_cam_y: i32 = 64i32
+    /// Latest sampled camera block Z coordinate.
+    pub last_cam_z: i32 = 0i32
+    /// Latest sampled camera yaw angle in degrees.
+    pub last_yaw: f32 = 0.0f32
+    /// Latest sampled camera pitch angle in degrees.
+    pub last_pitch: f32 = 0.0f32
+    /// Whether configuration has been loaded from `marrow.Core` at least once.
+    pub cfg_loaded: bool = false
+    /// Effective enabled state applied on the most recent configuration load.
+    pub last_enabled: bool = true
+}
+
+/// Constructs a fresh `BadOptV2State` with default normalized configuration.
+pub fn BadOptV2State.new() -> BadOptV2State {
+    BadOptV2State {
+        state: BadOptState.new(),
+        config: BadOptConfig.new(),
+        has_sample: false,
+        last_biome: 0u32,
+        last_sky_light: 0u8,
+        last_sees_sky: false,
+        reloads: 0u64,
+    }
+}
+
+/// Advances `state.client_tick` and updates shared color factors from `WorldRead` samples.
+///
+/// `marrow.WorldRead` does not expose precipitation gradients, so weather factors
+/// stay `0.0` while `biome_at`, `light_at`, and `sees_sky` deltas set `common_hook_dirty`.
+@budget(max_heap_allocs: 0)
+pub fn BadOptV2State.apply_client_tick(
+    mut st: BadOptV2State,
+    biome: u32,
+    sky_light: u8,
+    sees_sky: bool,
+) -> i64 {
+    let dim: i32 = st.last_dim
+    let cx: i32 = st.last_cam_x
+    let cy: i32 = st.last_cam_y
+    let cz: i32 = st.last_cam_z
+    let bl: u8 = st.last_block_light
+    let yaw: f32 = st.last_yaw
+    let pitch: f32 = st.last_pitch
+    st.apply_client_tick_at(dim, cx, cy, cz, yaw, pitch, biome, bl, sky_light, sees_sky)
+}
+
+/// Advances `state.client_tick` using the live camera pose `(dim, cam_x, cam_y, cam_z, yaw, pitch)`
+/// and world samples, invalidating all caches immediately when `dim` changes.
+@budget(max_heap_allocs: 0)
+pub fn BadOptV2State.apply_client_tick_at(
+    mut st: BadOptV2State,
+    dim: i32,
+    cam_x: i32,
+    cam_y: i32,
+    cam_z: i32,
+    yaw: f32,
+    pitch: f32,
+    biome: u32,
+    block_light: u8,
+    sky_light: u8,
+    sees_sky: bool,
+) -> i64 {
+    st.state.client_tick += 1i64
+    let dim_changed: bool = (st.has_sample || st.has_dim) && dim != st.last_dim
+    if dim_changed {
+        invalidate_all(mut st.state)
+    }
+    let dirty: bool = dim_changed
+        || (st.has_sample
+            && (biome != st.last_biome
+                || block_light != st.last_block_light
+                || sky_light != st.last_sky_light
+                || sees_sky != st.last_sees_sky
+                || cam_y != st.last_cam_y))
+    if st.has_sample && cam_y != st.last_cam_y {
+        invalidate_fog(mut st.state)
+    }
+    st.has_sample = true
+    st.has_dim = true
+    st.last_dim = dim
+    st.last_cam_x = cam_x
+    st.last_cam_y = cam_y
+    st.last_cam_z = cam_z
+    st.last_yaw = bdk_sanitize_angle(yaw)
+    st.last_pitch = bdk_sanitize_angle(pitch)
+    st.last_biome = biome
+    st.last_block_light = block_light
+    st.last_sky_light = sky_light
+    st.last_sees_sky = sees_sky
+    tick_common_color_factors(mut st.state.common, st.state.client_tick, 0.0f32, 0.0f32, 0i32, dirty)
+    st.state.client_tick
+}
+
+/// Records `tick` and refreshes the cached sky angle when the wrapped day tick changed.
+@budget(max_heap_allocs: 0)
+pub fn BadOptV2State.apply_frame_begin(mut st: BadOptV2State, tick: u64) -> bool {
+    let dim: i32 = st.last_dim
+    let cx: i32 = st.last_cam_x
+    let cy: i32 = st.last_cam_y
+    let cz: i32 = st.last_cam_z
+    let yaw: f32 = st.last_yaw
+    let pitch: f32 = st.last_pitch
+    st.apply_frame_begin_at(tick, dim, cx, cy, cz, yaw, pitch)
+}
+
+/// Records `tick` and live camera pose `(dim, cam_x, cam_y, cam_z, yaw, pitch)`, invalidating
+/// cached sky/fog/lightmap entries on dimension change, and refreshes the cached sky angle.
+@budget(max_heap_allocs: 0)
+pub fn BadOptV2State.apply_frame_begin_at(
+    mut st: BadOptV2State,
+    tick: u64,
+    dim: i32,
+    cam_x: i32,
+    cam_y: i32,
+    cam_z: i32,
+    yaw: f32,
+    pitch: f32,
+) -> bool {
+    if (st.has_sample || st.has_dim) && dim != st.last_dim {
+        invalidate_all(mut st.state)
+    }
+    st.has_dim = true
+    st.last_dim = dim
+    st.last_cam_x = cam_x
+    st.last_cam_y = cam_y
+    st.last_cam_z = cam_z
+    st.last_yaw = bdk_sanitize_angle(yaw)
+    st.last_pitch = bdk_sanitize_angle(pitch)
+    st.state.last_frame = tick
+    let day_time: i64 = (tick % V2_DAY_TICKS).to_i64()
+    if should_recompute_sky_angle(mut st.state, st.config, day_time) {
+        let angle_01: f32 = (tick % V2_DAY_TICKS).to_f32() / V2_DAY_TICKS_F32
+        store_sky_angle(mut st.state, angle_01)
+        true
+    } else {
+        false
+    }
+}
+
+/// Reloads configuration from `raw_bcfg` and `loaded_mods`, then invalidates all caches.
+pub fn BadOptV2State.apply_config_reload(
+    mut st: BadOptV2State,
+    raw_bcfg: str,
+    loaded_mods: [str],
+) -> bool {
+    st.config = if raw_bcfg.len() == 0u64 {
+        apply_incompatibilities(BadOptConfig.new(), loaded_mods)
+    } else {
+        on_config_reload_bcfg(raw_bcfg, loaded_mods)
+    }
+    invalidate_all(mut st.state)
+    st.has_sample = false
+    st.reloads = std.u64.saturating_add(st.reloads, 1u64)
+    st.config.enable_sky_angle_caching_in_worldrenderer
+}
+
+/// Captures a copyable counter snapshot of `st`.
+pub fn BadOptV2State.snapshot(st: BadOptV2State) -> BadOptV2Snapshot {
+    BadOptV2Snapshot {
+        client_tick: st.state.client_tick,
+        last_frame: st.state.last_frame,
+        sky_angle_initialized: st.state.sky_angle.initialized,
+        sky_angle_hits: st.state.stats.sky_angle_hits,
+        sky_angle_misses: st.state.stats.sky_angle_misses,
+        reloads: st.reloads,
+        last_biome: st.last_biome,
+        last_sky_light: st.last_sky_light,
+    }
+}
+
+/// Thread-safe `std.sync` state holder for `BadOptV2State`.
+pub linear struct BadOptV2Holder {
+    /// Reference-counted mutex guarding the BadOptimizations runtime state.
+    priv inner: std.sync.Shared<std.sync.Mutex<BadOptV2State>>
+}
+
+/// Creates a new `BadOptV2Holder` wrapping a fresh `BadOptV2State`.
+pub fn BadOptV2Holder.new() -> BadOptV2Holder {
+    BadOptV2Holder {
+        inner: std.sync.Shared.new_mutex<BadOptV2State>(BadOptV2State.new()),
+    }
+}
+
+/// Clones the underlying `std.sync.Shared` handle.
+pub fn BadOptV2Holder.share(h: BadOptV2Holder) -> BadOptV2Holder {
+    BadOptV2Holder { inner: std.sync.Shared.share(h.inner) }
+}
+
+/// Releases one handle reference, freeing the inner mutex on the last release.
+pub fn BadOptV2Holder.release(move h: BadOptV2Holder) {
+    let BadOptV2Holder { inner } = move h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Returns a copyable snapshot of the held `BadOptV2State`.
+pub fn BadOptV2Holder.snapshot(h: BadOptV2Holder) -> BadOptV2Snapshot {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.snapshot()
+    }
+}
+
+/// Runs the stateful `.ClientTick` hook against `h` using `marrow.Core` and `marrow.WorldRead`.
+pub fn BadOptV2Holder.on_client_tick(h: BadOptV2Holder) -> i64 needs { marrow.Core, marrow.WorldRead } {
+    if !bdk_is_enabled() {
+        return 0i64
+    }
+    let _tick: u64 = marrow.Core.tick()
+    let (dim, bx, by, bz, yaw, pitch): (i32, i32, i32, i32, f32, f32) = bdk_resolve_camera()
+    let biome: u32 = marrow.WorldRead.biome_at(dim, bx, by, bz)
+    let (blk_light, sky_light): (u8, u8) = marrow.WorldRead.light_at(dim, bx, by, bz)
+    let sees_sky: bool = marrow.WorldRead.sees_sky(dim, bx, by, bz)
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_client_tick_at(dim, bx, by, bz, yaw, pitch, biome, blk_light, sky_light, sees_sky)
+    }
+}
+
+/// Runs the stateful `.FrameBegin` hook against `h` using `marrow.Core`.
+pub fn BadOptV2Holder.on_frame_begin(h: BadOptV2Holder) -> bool needs { marrow.Core } {
+    if !bdk_is_enabled() {
+        return true
+    }
+    let tick: u64 = marrow.Core.tick()
+    let (dim, bx, by, bz, yaw, pitch): (i32, i32, i32, i32, f32, f32) = bdk_resolve_camera()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_frame_begin_at(tick, dim, bx, by, bz, yaw, pitch)
+    }
+}
+
+/// Runs the stateful `.ConfigReload` hook against `h` using `marrow.Core`.
+/// Skips cache invalidation and logging when effective `badopt` settings did not change.
+pub fn BadOptV2Holder.on_config_reload(h: BadOptV2Holder) -> bool needs { marrow.Core } {
+    if !bdk_is_enabled() {
+        return std.sync.Shared.with_mutex(h.inner) { mut st =>
+            if !st.cfg_loaded || st.last_enabled {
+                bdk_disable_in_place(mut st)
+                st.reloads = std.u64.saturating_add(st.reloads, 1u64)
+                st.cfg_loaded = true
+                st.last_enabled = false
+            }
+            false
+        }
+    }
+    let _mc: u32 = marrow.Core.mc_code()
+    let raw_bcfg: str = marrow.Core.cfg_get_str("badopt.bcfg", "")
+    let next_cfg: BadOptConfig = bdk_load_next_cfg(raw_bcfg, true)
+    let (changed, ok): (bool, bool) = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        let did_change: bool = !st.cfg_loaded || !st.last_enabled || next_cfg != st.config
+        if did_change {
+            st.config = next_cfg
+            invalidate_all(mut st.state)
+            st.has_sample = false
+            st.reloads = std.u64.saturating_add(st.reloads, 1u64)
+            st.cfg_loaded = true
+            st.last_enabled = true
+        }
+        (did_change, st.config.enable_sky_angle_caching_in_worldrenderer)
+    }
+    if changed {
+        marrow.Core.log(marrow.LogLevel.Info, "badopt: reloaded config and invalidated caches")
+    }
+    ok
+}
+
+/// Distinct 64-bit type-integrity tag (`VSBOPT01`) guarding `BadOptLiveBox` in `std.hot`.
+pub const BADOPT_LIVE_BOX_TAG: u64 = 0x5653_424F_5054_3031u64
+
+priv struct BadOptLiveBox {
+    pub tag: u64
+    pub generation: u64
+    pub enabled: bool
+    pub state: BadOptV2State
+}
+
+priv enum BadOptLiveClaim {
+    Ready { handle: u64, persisted: bool, fresh: bool, slot: BadOptLiveBox },
+    Busy,
+    Missing,
+}
+
+priv fn bdk_next_gen(gen: u64) -> u64 {
+    if gen == std.u64.MAX {
+        1u64
+    } else {
+        gen + 1u64
+    }
+}
+
+priv fn bdk_eq_ascii_lower(a: str, lower_b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = lower_b
+    if ba.len() != bb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ba.len() {
+        let ca: u8 = ba[i]
+        let la: u8 = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        if la != bb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bdk_cfg_opt_bool(key: str) -> Option<bool> needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str(key, "")
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if bdk_eq_ascii_lower(trimmed, "true")
+        || bdk_eq_ascii_lower(trimmed, "1")
+        || bdk_eq_ascii_lower(trimmed, "yes")
+        || bdk_eq_ascii_lower(trimmed, "on")
+    {
+        return .Some(true)
+    }
+    if bdk_eq_ascii_lower(trimmed, "false")
+        || bdk_eq_ascii_lower(trimmed, "0")
+        || bdk_eq_ascii_lower(trimmed, "no")
+        || bdk_eq_ascii_lower(trimmed, "off")
+    {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn bdk_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
+    match bdk_cfg_opt_bool(key) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+priv fn bdk_profile_flags() -> (bool, bool) needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str("vessel.profile", "")
+    let trimmed: str = raw.trim()
+    let profile_off: bool = bdk_eq_ascii_lower(trimmed, "off")
+        || bdk_eq_ascii_lower(trimmed, "vanilla_parity")
+    let preset_on: bool = !profile_off
+        && !bdk_eq_ascii_lower(trimmed, "safe")
+        && !bdk_eq_ascii_lower(trimmed, "safe_mode")
+    (profile_off, preset_on)
+}
+
+priv fn bdk_is_enabled() -> bool needs { marrow.Core } {
+    let master_opt: Option<bool> = bdk_cfg_opt_bool("vessel.enabled")
+    if master_opt is .Some(false) {
+        return false
+    }
+    let (profile_off, preset_on): (bool, bool) = bdk_profile_flags()
+    if master_opt is .None && profile_off {
+        return false
+    }
+    match bdk_cfg_opt_bool("badopt.enabled") {
+        .Some(v) => v,
+        .None => bdk_cfg_bool("vessel.badopt", preset_on),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bdk_disable_in_place(mut st: BadOptV2State) {
+    let cfg: BadOptConfig = st.config
+    cfg.enable_sky_angle_caching_in_worldrenderer = false
+    cfg.enable_lightmap_caching = false
+    cfg.enable_sky_color_caching = false
+    cfg.enable_fog_caching = false
+    cfg.enable_fps_string_caching = false
+    st.config = normalize_config(cfg)
+    invalidate_all(mut st.state)
+    st.has_sample = false
+}
+
+priv fn bdk_fresh_box(gen: u64) -> BadOptLiveBox {
+    BadOptLiveBox {
+        tag: BADOPT_LIVE_BOX_TAG,
+        generation: gen,
+        enabled: true,
+        state: BadOptV2State.new(),
+    }
+}
+
+priv fn bdk_try_claim_existing() -> BadOptLiveClaim needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
+        return .Missing
+    }
+    match std.hot.try_box_claim<BadOptLiveBox>(h) {
+        .Claimed { value } => {
+            if value.tag == BADOPT_LIVE_BOX_TAG {
+                .Ready { handle: h, persisted: true, fresh: false, slot: move value }
+            } else {
+                let _: Option<BadOptLiveBox> = std.hot.try_box_put<BadOptLiveBox>(h, move value)
+                let _: bool = std.hot.try_box_drop<BadOptLiveBox>(h)
+                marrow.Core.state_handle_set(0u64)
+                .Missing
+            }
+        }
+        .Busy => .Busy,
+        .Invalid => {
+            marrow.Core.state_handle_set(0u64)
+            .Missing
+        }
+    }
+}
+
+priv fn bdk_acquire_live_box(load_cfg: bool) -> BadOptLiveClaim needs { marrow.Core } {
+    match bdk_try_claim_existing() {
+        .Ready { handle, persisted, fresh, slot } => {
+            return .Ready { handle, persisted, fresh, slot: move slot }
+        }
+        .Busy => return .Busy,
+        .Missing => {},
+    }
+    if !bdk_is_enabled() {
+        return .Missing
+    }
+    let initial: BadOptLiveBox = bdk_fresh_box(1u64)
+    if load_cfg {
+        initial.enabled = bdk_apply_cfg(mut initial.state)
+        if !initial.enabled {
+            return .Missing
+        }
+    }
+    let new_h: u64 = match std.hot.try_box_new_shared<BadOptLiveBox>(move initial) {
+        .Ok(val) => val,
+        .Err(err_box) => {
+            return .Ready { handle: 0u64, persisted: false, fresh: true, slot: move err_box }
+        }
+    }
+    marrow.Core.state_handle_set(new_h)
+    if marrow.Core.state_handle_get() != new_h {
+        let fallback: BadOptLiveBox = std.hot.try_box_into_inner<BadOptLiveBox>(new_h) ?? bdk_fresh_box(1u64)
+        return .Ready { handle: 0u64, persisted: false, fresh: true, slot: move fallback }
+    }
+    match std.hot.try_box_claim<BadOptLiveBox>(new_h) {
+        .Claimed { value } => .Ready { handle: new_h, persisted: true, fresh: true, slot: move value },
+        .Busy => .Busy,
+        .Invalid => .Ready { handle: 0u64, persisted: false, fresh: true, slot: bdk_fresh_box(1u64) },
+    }
+}
+
+priv fn bdk_release_live_box(handle: u64, persisted: bool, move slot: BadOptLiveBox) {
+    if persisted && handle != 0u64 {
+        let _: Option<BadOptLiveBox> = std.hot.try_box_put<BadOptLiveBox>(handle, move slot)
+    }
+}
+
+priv fn bdk_drop_claimed_box(handle: u64, persisted: bool, move slot: BadOptLiveBox) needs { marrow.Core } {
+    if persisted && handle != 0u64 {
+        let _: Option<BadOptLiveBox> = std.hot.try_box_put<BadOptLiveBox>(handle, move slot)
+        let _: bool = std.hot.try_box_drop<BadOptLiveBox>(handle)
+        marrow.Core.state_handle_set(0u64)
+    }
+}
+
+/// Returns a read-only `BadOptV2Snapshot` of the anchored resident `std.hot` state box,
+/// or `.None` when uninitialized, invalid, or currently claimed elsewhere.
+pub fn live_snapshot() -> Option<BadOptV2Snapshot> needs { marrow.Core } {
+    match bdk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let snap: BadOptV2Snapshot = slot.state.snapshot()
+            bdk_release_live_box(handle, persisted, move slot)
+            .Some(snap)
+        }
+        .Busy => .None,
+        .Missing => .None,
+    }
+}
+
+/// Returns the monotonic generation counter of the anchored resident `std.hot` box,
+/// or `0` when no valid box is anchored or it is currently claimed elsewhere.
+pub fn live_generation() -> u64 needs { marrow.Core } {
+    match bdk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let gen: u64 = slot.generation
+            bdk_release_live_box(handle, persisted, move slot)
+            gen
+        }
+        .Busy => 0u64,
+        .Missing => 0u64,
+    }
+}
+
+/// Returns `true` when a valid resident `std.hot` box is anchored and enabled by config.
+pub fn live_enabled() -> bool needs { marrow.Core } {
+    match bdk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let on: bool = slot.enabled
+            bdk_release_live_box(handle, persisted, move slot)
+            on
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+priv fn bdk_overlay_cfg_bools(base: BadOptConfig, enabled: bool) -> BadOptConfig needs { marrow.Core } {
+    let cfg: BadOptConfig = base
+    cfg.enable_sky_angle_caching_in_worldrenderer = bdk_cfg_bool(
+        "badopt.enable_sky_angle_caching_in_worldrenderer",
+        cfg.enable_sky_angle_caching_in_worldrenderer,
+    )
+    cfg.enable_lightmap_caching = bdk_cfg_bool(
+        "badopt.enable_lightmap_caching",
+        cfg.enable_lightmap_caching,
+    )
+    cfg.enable_sky_color_caching = bdk_cfg_bool(
+        "badopt.enable_sky_color_caching",
+        cfg.enable_sky_color_caching,
+    )
+    cfg.enable_fog_caching = bdk_cfg_bool(
+        "badopt.enable_fog_caching",
+        cfg.enable_fog_caching,
+    )
+    cfg.enable_fps_string_caching = bdk_cfg_bool(
+        "badopt.enable_fps_string_caching",
+        cfg.enable_fps_string_caching,
+    )
+    if !enabled {
+        cfg.enable_sky_angle_caching_in_worldrenderer = false
+        cfg.enable_lightmap_caching = false
+        cfg.enable_sky_color_caching = false
+        cfg.enable_fog_caching = false
+        cfg.enable_fps_string_caching = false
+    }
+    normalize_config(cfg)
+}
+
+priv fn bdk_load_next_cfg(raw_bcfg: str, enabled: bool) -> BadOptConfig needs { marrow.Core } {
+    let empty_mods: Vec<str> = Vec.new<str>()
+    let base: BadOptConfig = if raw_bcfg.len() == 0u64 {
+        apply_incompatibilities(BadOptConfig.new(), empty_mods.view_of())
+    } else {
+        on_config_reload_bcfg(raw_bcfg, empty_mods.view_of())
+    }
+    bdk_overlay_cfg_bools(base, enabled)
+}
+
+priv fn bdk_apply_cfg(mut st: BadOptV2State) -> bool needs { marrow.Core } {
+    let enabled: bool = bdk_is_enabled()
+    st.config = bdk_overlay_cfg_bools(st.config, enabled)
+    st.cfg_loaded = true
+    st.last_enabled = enabled
+    enabled
+}
+
+/// Standalone 0-argument init entrypoint anchoring resident `BadOptV2State` in `std.hot`.
+pub fn on_init() -> bool needs { marrow.Core } {
+    if !bdk_is_enabled() {
+        return match bdk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let box_val: BadOptLiveBox = move slot
+                box_val.generation = bdk_next_gen(box_val.generation)
+                box_val.enabled = false
+                bdk_disable_in_place(mut box_val.state)
+                box_val.state.reloads = 0u64
+                box_val.state.cfg_loaded = true
+                box_val.state.last_enabled = false
+                bdk_release_live_box(handle, persisted, move box_val)
+                true
+            }
+            .Busy => false,
+            .Missing => true,
+        }
+    }
+    match bdk_acquire_live_box(false) {
+        .Ready { handle, persisted, fresh, slot } => {
+            let box_val: BadOptLiveBox = move slot
+            if !fresh {
+                box_val.generation = bdk_next_gen(box_val.generation)
+            }
+            box_val.state = BadOptV2State.new()
+            let raw_bcfg: str = marrow.Core.cfg_get_str("badopt.bcfg", "")
+            if raw_bcfg.len() > 0u64 {
+                let empty_mods: Vec<str> = Vec.new<str>()
+                box_val.state.config = on_config_reload_bcfg(raw_bcfg, empty_mods.view_of())
+            }
+            box_val.enabled = bdk_apply_cfg(mut box_val.state)
+            let log_init: bool = box_val.enabled
+            bdk_release_live_box(handle, persisted, move box_val)
+            if log_init {
+                marrow.Core.log(marrow.LogLevel.Info, "badopt: initialized resident state")
+            }
+            true
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+/// Standalone 0-argument shutdown entrypoint dropping the resident `std.hot` state box.
+pub fn on_shutdown() -> bool needs { marrow.Core } {
+    match bdk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: BadOptLiveBox = move slot
+            invalidate_all(mut box_val.state.state)
+            bdk_drop_claimed_box(handle, persisted, move box_val)
+            true
+        }
+        .Busy => false,
+        .Missing => true,
+    }
+}
+
+/// Standalone 0-argument `.ClientTick` entrypoint for fused `.bmod` dispatch.
+pub fn on_client_tick() -> i64 needs { marrow.Core, marrow.WorldRead } {
+    match bdk_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: BadOptLiveBox = move slot
+            let out: i64 = if box_val.enabled {
+                let (dim, bx, by, bz, yaw, pitch): (i32, i32, i32, i32, f32, f32) = bdk_resolve_camera()
+                let biome: u32 = marrow.WorldRead.biome_at(dim, bx, by, bz)
+                let (blk_light, sky_light): (u8, u8) = marrow.WorldRead.light_at(dim, bx, by, bz)
+                let sees_sky: bool = marrow.WorldRead.sees_sky(dim, bx, by, bz)
+                box_val.state.apply_client_tick_at(dim, bx, by, bz, yaw, pitch, biome, blk_light, sky_light, sees_sky)
+            } else {
+                box_val.state.state.client_tick
+            }
+            bdk_release_live_box(handle, persisted, move box_val)
+            out
+        }
+        .Busy => 0i64,
+        .Missing => 0i64,
+    }
+}
+
+/// Standalone 0-argument `.FrameBegin` entrypoint for fused `.bmod` dispatch.
+pub fn on_frame_begin() -> bool needs { marrow.Core } {
+    match bdk_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: BadOptLiveBox = move slot
+            let out: bool = if box_val.enabled {
+                let tick: u64 = marrow.Core.tick()
+                let (dim, bx, by, bz, yaw, pitch): (i32, i32, i32, i32, f32, f32) = bdk_resolve_camera()
+                box_val.state.apply_frame_begin_at(tick, dim, bx, by, bz, yaw, pitch)
+            } else {
+                true
+            }
+            bdk_release_live_box(handle, persisted, move box_val)
+            out
+        }
+        .Busy => true,
+        .Missing => true,
+    }
+}
+
+/// Standalone 0-argument `.ConfigReload` entrypoint for fused `.bmod` dispatch.
+/// Skips cache invalidation and logging when effective `badopt` settings did not change.
+pub fn on_config_reload() -> bool needs { marrow.Core } {
+    if !bdk_is_enabled() {
+        return match bdk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let box_val: BadOptLiveBox = move slot
+                if !box_val.state.cfg_loaded || box_val.enabled || box_val.state.last_enabled {
+                    box_val.generation = bdk_next_gen(box_val.generation)
+                    box_val.enabled = false
+                    bdk_disable_in_place(mut box_val.state)
+                    box_val.state.reloads = std.u64.saturating_add(box_val.state.reloads, 1u64)
+                    box_val.state.cfg_loaded = true
+                    box_val.state.last_enabled = false
+                }
+                bdk_release_live_box(handle, persisted, move box_val)
+                false
+            }
+            .Busy => false,
+            .Missing => false,
+        }
+    }
+    let _mc: u32 = marrow.Core.mc_code()
+    let raw_bcfg: str = marrow.Core.cfg_get_str("badopt.bcfg", "")
+    let next_cfg: BadOptConfig = bdk_load_next_cfg(raw_bcfg, true)
+    match bdk_acquire_live_box(false) {
+        .Ready { handle, persisted, fresh, slot } => {
+            let box_val: BadOptLiveBox = move slot
+            let changed: bool = fresh
+                || !box_val.state.cfg_loaded
+                || !box_val.enabled
+                || !box_val.state.last_enabled
+                || next_cfg != box_val.state.config
+            if changed {
+                if !fresh {
+                    box_val.generation = bdk_next_gen(box_val.generation)
+                }
+                box_val.state.config = next_cfg
+                invalidate_all(mut box_val.state.state)
+                box_val.state.has_sample = false
+                box_val.state.reloads = std.u64.saturating_add(box_val.state.reloads, 1u64)
+                box_val.state.cfg_loaded = true
+                box_val.state.last_enabled = true
+                box_val.enabled = true
+            }
+            let ok: bool = box_val.enabled && box_val.state.config.enable_sky_angle_caching_in_worldrenderer
+            bdk_release_live_box(handle, persisted, move box_val)
+            if changed {
+                marrow.Core.log(marrow.LogLevel.Info, "badopt: reloaded config and invalidated caches")
+            }
+            ok
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}

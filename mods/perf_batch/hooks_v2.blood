@@ -1,0 +1,684 @@
+namespace perf_batch
+
+// SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `perf_batch`.
+//
+// Declared manifest capabilities: `[.Render, .Hud]` (grants `marrow.Core`,
+// `marrow.UiV2`, `marrow.GpuV2`).
+// Declared manifest hooks: `[.Init, .Shutdown, .ConfigReload, .Resize, .FrameBegin, .Hud2d, .FrameEnd]`.
+//
+// `PerfBatchV2Holder` persists state for explicit host drivers and `SimHostV2`
+// tests. The 0-arg `on_*()` entrypoints persist `PerfBatchV2State` in a type- and
+// generation-tagged `std.hot` shared box anchored via `marrow.Core.state_handle_get`
+// and `state_handle_set` (zero `.WorldWrite` required).
+
+priv fn clamp_vp_u32(v: f32) -> u32 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 {
+        0u32
+    } else if v >= 16384.0f32 {
+        16384u32
+    } else {
+        std.f32.floor(v).to_u32()
+    }
+}
+
+/// Snapshot of runtime counters exported from `PerfBatchV2Holder`.
+@derive(Copy, Eq)
+pub struct PerfBatchV2Snapshot {
+    /// Most recent ring frame slot (`0..2`) returned by `BatchContext.begin_frame`.
+    pub last_slot: u32
+    /// Most recent fence token returned by `BatchContext.end_frame`.
+    pub last_fence: u64
+    /// Total `GlStateCache` invalidations recorded by `BatchContext`.
+    pub gl_invalidations: u64
+    /// Total frames completed by `on_frame_end`.
+    pub frames_completed: u64
+    /// Total HUD boundary barriers executed by `on_hud_2d`.
+    pub hud_boundaries: u64
+    /// Most recent observed logical viewport width.
+    pub last_viewport_w: u32
+    /// Most recent observed logical viewport height.
+    pub last_viewport_h: u32
+}
+
+/// Owned SDK v2 runtime state for `perf_batch`.
+pub struct PerfBatchV2State {
+    /// Unified GL state cache, streaming ring, and draw batcher.
+    pub ctx: BatchContext
+    /// Multi-bucket draw-call coalescer.
+    pub multi: MultiBucketBatcher
+    /// Triple-buffered shared ring allocator.
+    pub ring: SharedRingAllocator
+    /// Most recent tick observed by any hook.
+    pub last_tick: u64
+    /// Active frame slot (`0..2`) from `BatchContext.begin_frame`.
+    pub last_slot: u32
+    /// Latest fence token from `BatchContext.end_frame`.
+    pub last_fence: u64
+    /// Latest logical viewport width observed in `on_hud_2d`.
+    pub last_viewport_w: u32
+    /// Latest logical viewport height observed in `on_hud_2d`.
+    pub last_viewport_h: u32
+    /// Cumulative number of HUD vanilla boundaries processed.
+    pub hud_boundaries: u64
+    /// Cumulative number of frames finalized by `on_frame_end`.
+    pub frames_completed: u64
+    /// Whether a dimension identifier has been observed yet.
+    pub has_dim: bool = false
+    /// Latest dimension identifier synced from `marrow.Core.camera_pose()`.
+    pub last_dim: i32 = 0i32
+}
+
+/// Constructs a fresh `PerfBatchV2State`.
+pub fn PerfBatchV2State.new() -> PerfBatchV2State {
+    PerfBatchV2State {
+        ctx: BatchContext.new(),
+        multi: MultiBucketBatcher.new(),
+        ring: SharedRingAllocator.new(),
+        last_tick: 0u64,
+        last_slot: 0u32,
+        last_fence: 0u64,
+        last_viewport_w: 0u32,
+        last_viewport_h: 0u32,
+        hud_boundaries: 0u64,
+        frames_completed: 0u64,
+    }
+}
+
+/// Opens the next triple-buffered frame slot and synchronizes `SharedRingAllocator`.
+@budget(max_heap_allocs: 0)
+pub fn PerfBatchV2State.apply_frame_begin(mut st: PerfBatchV2State, tick: u64) -> u32 {
+    st.last_tick = tick
+    let fb: FrameBegin = st.ctx.begin_frame()
+    st.ring.begin_frame(fb.slot)
+    st.last_slot = fb.slot
+    fb.slot
+}
+
+/// Opens the next frame slot and flushes/resets pending multi-bucket draws when `dim` changes.
+@budget(max_heap_allocs: 0)
+pub fn PerfBatchV2State.apply_frame_begin_in_dim(mut st: PerfBatchV2State, tick: u64, dim: i32) -> u32 {
+    if st.has_dim && dim != st.last_dim {
+        let _ = st.multi.flush()
+        let _ = st.multi.clear_emitted()
+        st.ctx.on_vanilla_boundary()
+    }
+    st.has_dim = true
+    st.last_dim = dim
+    st.apply_frame_begin(tick)
+}
+
+/// Invalidates cached GL state and inserts a multi-bucket barrier at the HUD boundary.
+@budget(max_heap_allocs: 0)
+pub fn PerfBatchV2State.apply_hud_2d(
+    mut st: PerfBatchV2State,
+    tick: u64,
+    vp_w: u32,
+    vp_h: u32,
+) -> u64 {
+    st.last_tick = tick
+    st.last_viewport_w = vp_w
+    st.last_viewport_h = vp_h
+    st.ctx.on_vanilla_boundary()
+    let _ = st.multi.barrier()
+    st.hud_boundaries = std.u64.saturating_add(st.hud_boundaries, 1u64)
+    st.hud_boundaries
+}
+
+/// Flushes open multi-bucket draws and closes the active `BatchContext` frame.
+@budget(max_heap_allocs: 0)
+pub fn PerfBatchV2State.apply_frame_end(mut st: PerfBatchV2State, tick: u64) -> u64 {
+    st.last_tick = tick
+    let _ = st.multi.flush()
+    let _ = st.multi.clear_emitted()
+    let fe: FrameEnd = st.ctx.end_frame()
+    st.last_fence = fe.fence_id
+    st.frames_completed = std.u64.saturating_add(st.frames_completed, 1u64)
+    fe.fence_id
+}
+
+/// Captures a copyable counter snapshot of `st`.
+pub fn PerfBatchV2State.snapshot(st: PerfBatchV2State) -> PerfBatchV2Snapshot {
+    let stats: FrameStats = st.ctx.stats()
+    PerfBatchV2Snapshot {
+        last_slot: st.last_slot,
+        last_fence: st.last_fence,
+        gl_invalidations: stats.gl_invalidations,
+        frames_completed: st.frames_completed,
+        hud_boundaries: st.hud_boundaries,
+        last_viewport_w: st.last_viewport_w,
+        last_viewport_h: st.last_viewport_h,
+    }
+}
+
+/// Thread-safe `std.sync` state holder for `PerfBatchV2State`.
+pub linear struct PerfBatchV2Holder {
+    /// Reference-counted mutex guarding the batching context and allocators.
+    priv inner: std.sync.Shared<std.sync.Mutex<PerfBatchV2State>>
+}
+
+/// Creates a new `PerfBatchV2Holder` wrapping a fresh `PerfBatchV2State`.
+pub fn PerfBatchV2Holder.new() -> PerfBatchV2Holder {
+    PerfBatchV2Holder {
+        inner: std.sync.Shared.new_mutex<PerfBatchV2State>(PerfBatchV2State.new()),
+    }
+}
+
+/// Clones the underlying `std.sync.Shared` handle.
+pub fn PerfBatchV2Holder.share(h: PerfBatchV2Holder) -> PerfBatchV2Holder {
+    PerfBatchV2Holder { inner: std.sync.Shared.share(h.inner) }
+}
+
+/// Releases one handle reference, freeing the inner mutex on the last release.
+pub fn PerfBatchV2Holder.release(move h: PerfBatchV2Holder) {
+    let PerfBatchV2Holder { inner } = move h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Returns a copyable snapshot of the held `PerfBatchV2State`.
+pub fn PerfBatchV2Holder.snapshot(h: PerfBatchV2Holder) -> PerfBatchV2Snapshot {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.snapshot()
+    }
+}
+
+/// Runs the stateful `.FrameBegin` hook against `h` using `marrow.Core`.
+pub fn PerfBatchV2Holder.on_frame_begin(h: PerfBatchV2Holder) -> u32 needs { marrow.Core } {
+    if !pbk_is_enabled() {
+        return 0u32
+    }
+    let tick: u64 = marrow.Core.tick()
+    let cam: marrow.CameraPose = marrow.Core.camera_pose()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_frame_begin_in_dim(tick, cam.dim)
+    }
+}
+
+/// Runs the stateful `.Hud2d` hook against `h` using `marrow.Core` and `marrow.UiV2`.
+pub fn PerfBatchV2Holder.on_hud_2d(h: PerfBatchV2Holder) -> u64 needs { marrow.Core, marrow.UiV2 } {
+    if !pbk_is_enabled() {
+        return 0u64
+    }
+    if pbk_is_hud_hidden() {
+        return std.sync.Shared.with_mutex(h.inner) { mut st =>
+            st.hud_boundaries
+        }
+    }
+    let tick: u64 = marrow.Core.tick()
+    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+    let w: u32 = clamp_vp_u32(vw)
+    let hh: u32 = clamp_vp_u32(vh)
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_hud_2d(tick, w, hh)
+    }
+}
+
+/// Runs the stateful `.FrameEnd` hook against `h` using `marrow.Core`.
+pub fn PerfBatchV2Holder.on_frame_end(h: PerfBatchV2Holder) -> u64 needs { marrow.Core } {
+    if !pbk_is_enabled() {
+        return 0u64
+    }
+    let tick: u64 = marrow.Core.tick()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_frame_end(tick)
+    }
+}
+
+/// Distinct 64-bit type-integrity tag (`VSPBAT01`) guarding `PerfBatchLiveBox` in `std.hot`.
+pub const PERF_BATCH_LIVE_BOX_TAG: u64 = 0x5653_5042_4154_3031u64
+
+priv struct PerfBatchLiveBox {
+    pub tag: u64
+    pub generation: u64
+    pub enabled: bool
+    pub has_viewport: bool
+    pub in_frame: bool
+    pub state: PerfBatchV2State
+}
+
+priv enum PerfBatchLiveClaim {
+    Ready { handle: u64, persisted: bool, fresh: bool, slot: PerfBatchLiveBox },
+    Busy,
+    Missing,
+}
+
+priv fn pbk_next_gen(gen: u64) -> u64 {
+    if gen == std.u64.MAX {
+        1u64
+    } else {
+        gen + 1u64
+    }
+}
+
+priv fn pbk_eq_ascii_lower(a: str, lower_b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = lower_b
+    if ba.len() != bb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ba.len() {
+        let ca: u8 = ba[i]
+        let la: u8 = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        if la != bb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn pbk_cfg_opt_bool(key: str) -> Option<bool> needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str(key, "")
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if pbk_eq_ascii_lower(trimmed, "true")
+        || pbk_eq_ascii_lower(trimmed, "1")
+        || pbk_eq_ascii_lower(trimmed, "yes")
+        || pbk_eq_ascii_lower(trimmed, "on")
+    {
+        return .Some(true)
+    }
+    if pbk_eq_ascii_lower(trimmed, "false")
+        || pbk_eq_ascii_lower(trimmed, "0")
+        || pbk_eq_ascii_lower(trimmed, "no")
+        || pbk_eq_ascii_lower(trimmed, "off")
+    {
+        return .Some(false)
+    }
+    .None
+}
+
+priv const PBK_HUD_HIDDEN_CFG_KEY: str = "hud.hidden"
+
+priv fn pbk_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
+    match pbk_cfg_opt_bool(key) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+priv fn pbk_profile_flags() -> (bool, bool) needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str("vessel.profile", "")
+    let trimmed: str = raw.trim()
+    let profile_off: bool = pbk_eq_ascii_lower(trimmed, "off")
+        || pbk_eq_ascii_lower(trimmed, "vanilla_parity")
+    let preset_on: bool = !profile_off
+        && !pbk_eq_ascii_lower(trimmed, "safe")
+        && !pbk_eq_ascii_lower(trimmed, "safe_mode")
+    (profile_off, preset_on)
+}
+
+priv fn pbk_is_enabled() -> bool needs { marrow.Core } {
+    let master_opt: Option<bool> = pbk_cfg_opt_bool("vessel.enabled")
+    if master_opt is .Some(false) {
+        return false
+    }
+    let (profile_off, preset_on): (bool, bool) = pbk_profile_flags()
+    if master_opt is .None && profile_off {
+        return false
+    }
+    match pbk_cfg_opt_bool("perf_batch.enabled") {
+        .Some(v) => v,
+        .None => match pbk_cfg_opt_bool("vessel.perf_batch") {
+            .Some(v) => v,
+            .None => match pbk_cfg_opt_bool("vessel.immediate_batch") {
+                .Some(v) => v,
+                .None => pbk_cfg_bool("vessel.multi_bucket_batch", preset_on),
+            },
+        },
+    }
+}
+
+priv fn pbk_is_hud_hidden() -> bool needs { marrow.Core } {
+    pbk_cfg_bool(PBK_HUD_HIDDEN_CFG_KEY, false)
+}
+
+priv fn pbk_fresh_box(gen: u64) -> PerfBatchLiveBox {
+    PerfBatchLiveBox {
+        tag: PERF_BATCH_LIVE_BOX_TAG,
+        generation: gen,
+        enabled: true,
+        has_viewport: false,
+        in_frame: false,
+        state: PerfBatchV2State.new(),
+    }
+}
+
+priv fn pbk_try_claim_existing() -> PerfBatchLiveClaim needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
+        return .Missing
+    }
+    match std.hot.try_box_claim<PerfBatchLiveBox>(h) {
+        .Claimed { value } => {
+            if value.tag == PERF_BATCH_LIVE_BOX_TAG {
+                .Ready { handle: h, persisted: true, fresh: false, slot: move value }
+            } else {
+                let _: Option<PerfBatchLiveBox> = std.hot.try_box_put<PerfBatchLiveBox>(h, move value)
+                let _: bool = std.hot.try_box_drop<PerfBatchLiveBox>(h)
+                marrow.Core.state_handle_set(0u64)
+                .Missing
+            }
+        }
+        .Busy => .Busy,
+        .Invalid => {
+            marrow.Core.state_handle_set(0u64)
+            .Missing
+        }
+    }
+}
+
+priv fn pbk_acquire_live_box(load_cfg: bool) -> PerfBatchLiveClaim needs { marrow.Core } {
+    match pbk_try_claim_existing() {
+        .Ready { handle, persisted, fresh, slot } => {
+            return .Ready { handle, persisted, fresh, slot: move slot }
+        }
+        .Busy => return .Busy,
+        .Missing => {},
+    }
+    if !pbk_is_enabled() {
+        return .Missing
+    }
+    let initial: PerfBatchLiveBox = pbk_fresh_box(1u64)
+    if load_cfg {
+        initial.enabled = pbk_apply_cfg(mut initial.state)
+        if !initial.enabled {
+            return .Missing
+        }
+    }
+    let new_h: u64 = match std.hot.try_box_new_shared<PerfBatchLiveBox>(move initial) {
+        .Ok(val) => val,
+        .Err(err_box) => {
+            return .Ready { handle: 0u64, persisted: false, fresh: true, slot: move err_box }
+        }
+    }
+    marrow.Core.state_handle_set(new_h)
+    if marrow.Core.state_handle_get() != new_h {
+        let fallback: PerfBatchLiveBox = std.hot.try_box_into_inner<PerfBatchLiveBox>(new_h) ?? pbk_fresh_box(1u64)
+        return .Ready { handle: 0u64, persisted: false, fresh: true, slot: move fallback }
+    }
+    match std.hot.try_box_claim<PerfBatchLiveBox>(new_h) {
+        .Claimed { value } => .Ready { handle: new_h, persisted: true, fresh: true, slot: move value },
+        .Busy => .Busy,
+        .Invalid => .Ready { handle: 0u64, persisted: false, fresh: true, slot: pbk_fresh_box(1u64) },
+    }
+}
+
+priv fn pbk_release_live_box(handle: u64, persisted: bool, move slot: PerfBatchLiveBox) {
+    if persisted && handle != 0u64 {
+        let _: Option<PerfBatchLiveBox> = std.hot.try_box_put<PerfBatchLiveBox>(handle, move slot)
+    }
+}
+
+priv fn pbk_drop_claimed_box(handle: u64, persisted: bool, move slot: PerfBatchLiveBox) needs { marrow.Core } {
+    if persisted && handle != 0u64 {
+        let _: Option<PerfBatchLiveBox> = std.hot.try_box_put<PerfBatchLiveBox>(handle, move slot)
+        let _: bool = std.hot.try_box_drop<PerfBatchLiveBox>(handle)
+        marrow.Core.state_handle_set(0u64)
+    }
+}
+
+/// Returns a read-only `PerfBatchV2Snapshot` of the anchored resident `std.hot` state box,
+/// or `.None` when uninitialized, invalid, or currently claimed elsewhere.
+pub fn live_snapshot() -> Option<PerfBatchV2Snapshot> needs { marrow.Core } {
+    match pbk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let snap: PerfBatchV2Snapshot = slot.state.snapshot()
+            pbk_release_live_box(handle, persisted, move slot)
+            .Some(snap)
+        }
+        .Busy => .None,
+        .Missing => .None,
+    }
+}
+
+/// Returns the monotonic generation counter of the anchored resident `std.hot` box,
+/// or `0` when no valid box is anchored or it is currently claimed elsewhere.
+pub fn live_generation() -> u64 needs { marrow.Core } {
+    match pbk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let gen: u64 = slot.generation
+            pbk_release_live_box(handle, persisted, move slot)
+            gen
+        }
+        .Busy => 0u64,
+        .Missing => 0u64,
+    }
+}
+
+/// Returns `true` when a valid resident `std.hot` box is anchored and enabled by config.
+pub fn live_enabled() -> bool needs { marrow.Core } {
+    match pbk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let on: bool = slot.enabled
+            pbk_release_live_box(handle, persisted, move slot)
+            on
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+priv fn pbk_apply_cfg(mut st: PerfBatchV2State) -> bool needs { marrow.Core } {
+    let enabled: bool = pbk_is_enabled()
+    st.ctx.enabled = enabled
+    enabled
+}
+
+/// Standalone 0-argument init entrypoint anchoring resident `PerfBatchV2State` in `std.hot`.
+pub fn on_init() -> bool needs { marrow.Core } {
+    if !pbk_is_enabled() {
+        return match pbk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let box_val: PerfBatchLiveBox = move slot
+                box_val.generation = pbk_next_gen(box_val.generation)
+                box_val.enabled = false
+                box_val.has_viewport = false
+                box_val.in_frame = false
+                box_val.state.ctx.enabled = false
+                let _ = box_val.state.multi.flush()
+                let _ = box_val.state.multi.clear_emitted()
+                box_val.state.ctx.on_vanilla_boundary()
+                pbk_release_live_box(handle, persisted, move box_val)
+                true
+            }
+            .Busy => false,
+            .Missing => true,
+        }
+    }
+    match pbk_acquire_live_box(false) {
+        .Ready { handle, persisted, fresh, slot } => {
+            let box_val: PerfBatchLiveBox = move slot
+            if !fresh {
+                box_val.generation = pbk_next_gen(box_val.generation)
+            }
+            box_val.state = PerfBatchV2State.new()
+            box_val.has_viewport = false
+            box_val.in_frame = false
+            box_val.enabled = pbk_apply_cfg(mut box_val.state)
+            let log_init: bool = box_val.enabled
+            pbk_release_live_box(handle, persisted, move box_val)
+            if log_init {
+                marrow.Core.log(marrow.LogLevel.Info, "perf_batch: initialized resident state")
+            }
+            true
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+/// Standalone 0-argument shutdown entrypoint dropping the resident `std.hot` state box.
+pub fn on_shutdown() -> bool needs { marrow.Core } {
+    match pbk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: PerfBatchLiveBox = move slot
+            let _ = box_val.state.multi.flush()
+            let _ = box_val.state.multi.clear_emitted()
+            pbk_drop_claimed_box(handle, persisted, move box_val)
+            true
+        }
+        .Busy => false,
+        .Missing => true,
+    }
+}
+
+/// Standalone 0-argument config-reload entrypoint updating resident `PerfBatchV2State` toggles.
+pub fn on_config_reload() -> bool needs { marrow.Core } {
+    if !pbk_is_enabled() {
+        return match pbk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let box_val: PerfBatchLiveBox = move slot
+                box_val.generation = pbk_next_gen(box_val.generation)
+                box_val.enabled = false
+                box_val.has_viewport = false
+                box_val.in_frame = false
+                box_val.state.ctx.enabled = false
+                let _ = box_val.state.multi.flush()
+                let _ = box_val.state.multi.clear_emitted()
+                box_val.state.ctx.on_vanilla_boundary()
+                pbk_release_live_box(handle, persisted, move box_val)
+                false
+            }
+            .Busy => false,
+            .Missing => false,
+        }
+    }
+    match pbk_acquire_live_box(false) {
+        .Ready { handle, persisted, fresh, slot } => {
+            let box_val: PerfBatchLiveBox = move slot
+            if !fresh {
+                box_val.generation = pbk_next_gen(box_val.generation)
+            }
+            box_val.enabled = pbk_apply_cfg(mut box_val.state)
+            if !box_val.enabled {
+                box_val.has_viewport = false
+                box_val.in_frame = false
+                let _ = box_val.state.multi.flush()
+                let _ = box_val.state.multi.clear_emitted()
+            }
+            box_val.state.ctx.on_vanilla_boundary()
+            let on: bool = box_val.enabled
+            pbk_release_live_box(handle, persisted, move box_val)
+            on
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+/// Standalone 0-argument `.Resize` entrypoint caching logical viewport dimensions for `.Hud2d`.
+pub fn on_resize() -> u64 needs { marrow.Core, marrow.UiV2 } {
+    match pbk_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: PerfBatchLiveBox = move slot
+            let area: u64 = if box_val.enabled {
+                let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+                let w: u32 = clamp_vp_u32(vw)
+                let hh: u32 = clamp_vp_u32(vh)
+                box_val.state.last_viewport_w = w
+                box_val.state.last_viewport_h = hh
+                box_val.has_viewport = true
+                w.to_u64() * hh.to_u64()
+            } else {
+                box_val.has_viewport = false
+                0u64
+            }
+            pbk_release_live_box(handle, persisted, move box_val)
+            area
+        }
+        .Busy => 0u64,
+        .Missing => 0u64,
+    }
+}
+
+/// Standalone 0-argument `.FrameBegin` entrypoint for fused `.bmod` dispatch.
+pub fn on_frame_begin() -> u32 needs { marrow.Core } {
+    match pbk_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: PerfBatchLiveBox = move slot
+            let out: u32 = if box_val.enabled {
+                let tick: u64 = marrow.Core.tick()
+                let cam: marrow.CameraPose = marrow.Core.camera_pose()
+                box_val.in_frame = true
+                box_val.state.apply_frame_begin_in_dim(tick, cam.dim)
+            } else {
+                box_val.in_frame = false
+                box_val.state.last_slot
+            }
+            pbk_release_live_box(handle, persisted, move box_val)
+            out
+        }
+        .Busy => 0u32,
+        .Missing => 0u32,
+    }
+}
+
+/// Standalone 0-argument `.Hud2d` entrypoint for fused `.bmod` dispatch.
+pub fn on_hud_2d() -> u64 needs { marrow.Core, marrow.UiV2 } {
+    let claim: PerfBatchLiveClaim = match pbk_try_claim_existing() {
+        .Ready { handle, persisted, fresh, slot } => {
+            .Ready { handle, persisted, fresh, slot: move slot }
+        }
+        .Busy => return 0u64,
+        .Missing => {
+            if !pbk_is_enabled() || pbk_is_hud_hidden() {
+                return 0u64
+            }
+            pbk_acquire_live_box(true)
+        }
+    }
+    match move claim {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: PerfBatchLiveBox = move slot
+            let out: u64 = if box_val.enabled && !pbk_is_hud_hidden() {
+                let tick: u64 = if box_val.in_frame {
+                    box_val.state.last_tick
+                } else {
+                    marrow.Core.tick()
+                }
+                let (w, hh): (u32, u32) = if box_val.has_viewport {
+                    (box_val.state.last_viewport_w, box_val.state.last_viewport_h)
+                } else {
+                    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+                    box_val.has_viewport = true
+                    (clamp_vp_u32(vw), clamp_vp_u32(vh))
+                }
+                box_val.state.apply_hud_2d(tick, w, hh)
+            } else {
+                box_val.state.hud_boundaries
+            }
+            pbk_release_live_box(handle, persisted, move box_val)
+            out
+        }
+        .Busy => 0u64,
+        .Missing => 0u64,
+    }
+}
+
+/// Standalone 0-argument `.FrameEnd` entrypoint for fused `.bmod` dispatch.
+pub fn on_frame_end() -> u64 needs { marrow.Core } {
+    match pbk_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: PerfBatchLiveBox = move slot
+            let out: u64 = if box_val.enabled {
+                let tick: u64 = if box_val.in_frame {
+                    box_val.state.last_tick
+                } else {
+                    marrow.Core.tick()
+                }
+                box_val.in_frame = false
+                box_val.state.apply_frame_end(tick)
+            } else {
+                box_val.in_frame = false
+                box_val.state.last_fence
+            }
+            pbk_release_live_box(handle, persisted, move box_val)
+            out
+        }
+        .Busy => 0u64,
+        .Missing => 0u64,
+    }
+}

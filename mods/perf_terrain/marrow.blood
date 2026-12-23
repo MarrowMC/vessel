@@ -1,0 +1,14 @@
+// Clean-room Marrow terrain visibility, scheduling, and indirect draw batching mod.
+Mod {
+    id: "perf_terrain"
+    name: "Perf Terrain"
+    version: "0.1.0"
+    side: .Client
+    mc: ["1.7.10", "1.21.1", "26.1.2"]
+    caps: [.Render, .WorldRead]
+    hooks: [.Init, .Shutdown, .ConfigReload, .FrameBegin, .ClientTick, .ChunkUnload, .WorldLoad, .VesselTerrainRebuild, .VesselTerrainDraw]
+    deps: []
+    license: "MIT"
+    authors: ["Marrow Contributors"]
+    repo: "https://github.com/MarrowMC/marrow"
+}

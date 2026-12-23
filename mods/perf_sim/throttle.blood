@@ -1,0 +1,365 @@
+namespace perf_sim
+
+// Zero-allocation spatial and chunk tick throttling for `mods/perf_sim`.
+//
+// Assigns per-chunk tick cadence from Chebyshev distance to the nearest active
+// player or force-loaded `ChunkAnchor`, spreads distant ticks evenly across
+// phases via a deterministic SplitMix64 hash of `(cx, cz)` to prevent burst
+// spikes, enforces optional per-tick chunk and scheduled-tick execution caps,
+// and guards all hot decision paths with `@budget(max_heap_allocs: 0)`.
+
+/// Default Chebyshev chunk radius ticked every server tick (`20` TPS).
+pub const DEFAULT_FULL_RATE_RADIUS: u32 = 4u32
+
+/// Default Chebyshev chunk radius ticked every `2` server ticks (`10` TPS).
+pub const DEFAULT_HALF_RATE_RADIUS: u32 = 8u32
+
+/// Default Chebyshev chunk radius ticked every `4` server ticks (`5` TPS).
+pub const DEFAULT_QUARTER_RATE_RADIUS: u32 = 12u32
+
+/// Default maximum Chebyshev chunk radius eligible to tick (beyond this: suspended).
+pub const DEFAULT_MAX_ACTIVE_RADIUS: u32 = 32u32
+
+/// Default tick interval for chunks between `quarter_rate_radius` and `max_active_radius`.
+pub const DEFAULT_FAR_INTERVAL: u32 = 8u32
+
+/// Spatial and budget policy governing `ChunkTickThrottler`.
+@derive(Copy, Eq)
+pub struct ChunkTickThrottleConfig {
+    /// Master enable switch (`false` ticks every chunk at interval `1` with no budget cap).
+    pub enabled: bool = true
+    /// Chebyshev distance within which chunks tick every `1` tick.
+    pub full_rate_radius: u32 = DEFAULT_FULL_RATE_RADIUS
+    /// Chebyshev distance within which chunks tick every `2` ticks.
+    pub half_rate_radius: u32 = DEFAULT_HALF_RATE_RADIUS
+    /// Chebyshev distance within which chunks tick every `4` ticks.
+    pub quarter_rate_radius: u32 = DEFAULT_QUARTER_RATE_RADIUS
+    /// Maximum Chebyshev distance eligible to tick (`> max_active_radius` is suspended).
+    pub max_active_radius: u32 = DEFAULT_MAX_ACTIVE_RADIUS
+    /// Tick interval for active chunks beyond `quarter_rate_radius` (`>= 1`).
+    pub far_interval: u32 = DEFAULT_FAR_INTERVAL
+    /// Maximum chunks allowed to tick per server tick (`0` = unlimited).
+    pub max_chunks_per_tick: u32 = 0u32
+    /// Maximum scheduled block/fluid ticks executed per server tick (`0` = unlimited).
+    pub max_scheduled_ticks_per_tick: u32 = 0u32
+}
+
+/// Returns the default `ChunkTickThrottleConfig`.
+pub fn ChunkTickThrottleConfig.default() -> ChunkTickThrottleConfig {
+    ChunkTickThrottleConfig {}
+}
+
+/// Returns a copy of `cfg` with monotonic non-decreasing radii and `far_interval >= 1`.
+pub fn ChunkTickThrottleConfig.normalized(cfg: ChunkTickThrottleConfig) -> ChunkTickThrottleConfig {
+    let r_full: u32 = cfg.full_rate_radius
+    let r_half: u32 = if cfg.half_rate_radius < r_full { r_full } else { cfg.half_rate_radius }
+    let r_quarter: u32 = if cfg.quarter_rate_radius < r_half { r_half } else { cfg.quarter_rate_radius }
+    let r_max: u32 = if cfg.max_active_radius < r_quarter { r_quarter } else { cfg.max_active_radius }
+    let far: u32 = if cfg.far_interval == 0u32 { 1u32 } else { cfg.far_interval }
+    ChunkTickThrottleConfig {
+        enabled: cfg.enabled,
+        full_rate_radius: r_full,
+        half_rate_radius: r_half,
+        quarter_rate_radius: r_quarter,
+        max_active_radius: r_max,
+        far_interval: far,
+        max_chunks_per_tick: cfg.max_chunks_per_tick,
+        max_scheduled_ticks_per_tick: cfg.max_scheduled_ticks_per_tick,
+    }
+}
+
+/// Chunk coordinate anchor (for example a player or force-loaded spawn chunk).
+@derive(Copy, Eq)
+pub struct ChunkAnchor {
+    /// Anchor chunk X coordinate.
+    pub cx: i32
+    /// Anchor chunk Z coordinate.
+    pub cz: i32
+}
+
+/// Candidate chunk coordinate queried against `ChunkTickThrottler`.
+@derive(Copy, Eq)
+pub struct ChunkCoord {
+    /// Chunk X coordinate.
+    pub cx: i32
+    /// Chunk Z coordinate.
+    pub cz: i32
+}
+
+/// Cumulative telemetry counters recorded by `ChunkTickThrottler`.
+@derive(Copy, Eq)
+pub struct ThrottleStats {
+    /// Total chunk tick evaluations performed.
+    pub evaluated: u64 = 0u64
+    /// Total chunks permitted to tick.
+    pub allowed: u64 = 0u64
+    /// Total chunks skipped because their phase-staggered distance interval was not due.
+    pub throttled_distance: u64 = 0u64
+    /// Total chunks skipped because `max_chunks_per_tick` was exhausted.
+    pub throttled_budget: u64 = 0u64
+    /// Total chunks skipped because they lay beyond `max_active_radius` (or no anchors).
+    pub suspended: u64 = 0u64
+    /// Total scheduled ticks deferred onto a later tick by throttling or budget.
+    pub ticks_deferred: u64 = 0u64
+}
+
+/// Computes overflow-safe Chebyshev distance `max(|ax - bx|, |az - bz|)` between two chunks.
+@budget(max_heap_allocs: 0)
+pub fn chunk_chebyshev_dist(ax: i32, az: i32, bx: i32, bz: i32) -> u32 {
+    let dx: i64 = ax.to_i64() - bx.to_i64()
+    let dz: i64 = az.to_i64() - bz.to_i64()
+    let adx: u64 = if dx < 0i64 { (-dx).to_u64() } else { dx.to_u64() }
+    let adz: u64 = if dz < 0i64 { (-dz).to_u64() } else { dz.to_u64() }
+    let m: u64 = if adx >= adz { adx } else { adz }
+    if m > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { m.to_u32() }
+}
+
+/// Returns the minimum Chebyshev chunk distance from `(cx, cz)` to any entry in `anchors`,
+/// or `std.u32.MAX` when `anchors` is empty.
+@budget(max_heap_allocs: 0)
+pub fn chunk_min_anchor_dist(cx: i32, cz: i32, anchors: [ChunkAnchor]) -> u32 {
+    let best: u32 = std.u32.MAX
+    let i: u64 = 0u64
+    while i < anchors.len() {
+        let d: u32 = chunk_chebyshev_dist(cx, cz, anchors[i].cx, anchors[i].cz)
+        if d < best {
+            best = d
+            if best == 0u32 {
+                return 0u32
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+@overflow(wrap)
+priv fn chunk_phase_hash(cx: i32, cz: i32) -> u64 {
+    let ux: u64 = cx.to_i64().to_u64() & 0xFFFF_FFFFu64
+    let uz: u64 = cz.to_i64().to_u64() & 0xFFFF_FFFFu64
+    let z0: u64 = (ux | (uz << 32u64)) + 0x9E37_79B9_7F4A_7C15u64
+    let z1: u64 = (z0 ^ (z0 >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z2: u64 = (z1 ^ (z1 >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z2 ^ (z2 >> 31u64)
+}
+
+@overflow(wrap)
+priv fn phase_due(current_tick: u64, phase: u64, interval: u64) -> bool {
+    ((current_tick + phase) % interval) == 0u64
+}
+
+/// Returns the tick cadence interval in server ticks for Chebyshev distance `dist`
+/// (`0` means suspended beyond `max_active_radius`; `1` means every tick).
+@budget(max_heap_allocs: 0)
+pub fn chunk_tick_interval(cfg: ChunkTickThrottleConfig, dist: u32) -> u32 {
+    if !cfg.enabled {
+        return 1u32
+    }
+    let n: ChunkTickThrottleConfig = cfg.normalized()
+    if dist > n.max_active_radius {
+        0u32
+    } else if dist <= n.full_rate_radius {
+        1u32
+    } else if dist <= n.half_rate_radius {
+        2u32
+    } else if dist <= n.quarter_rate_radius {
+        4u32
+    } else {
+        n.far_interval
+    }
+}
+
+/// Returns `true` when chunk `(cx, cz)` at distance `dist` is scheduled to tick on
+/// `current_tick` after deterministic phase staggering.
+@budget(max_heap_allocs: 0)
+pub fn chunk_should_tick_at_dist(
+    cfg: ChunkTickThrottleConfig,
+    cx: i32,
+    cz: i32,
+    dist: u32,
+    current_tick: u64,
+) -> bool {
+    let interval: u32 = chunk_tick_interval(cfg, dist)
+    if interval == 0u32 {
+        false
+    } else if interval == 1u32 {
+        true
+    } else {
+        phase_due(current_tick, chunk_phase_hash(cx, cz), interval.to_u64())
+    }
+}
+
+/// Inline, zero-allocation spatial and budget chunk tick throttler.
+@derive(Eq)
+pub struct ChunkTickThrottler {
+    /// Active normalized throttling policy.
+    pub config: ChunkTickThrottleConfig
+    /// Current server tick cursor set by `begin_tick`.
+    pub current_tick: u64
+    /// Chunks already permitted during `current_tick`.
+    pub chunks_allowed_this_tick: u32
+    /// Scheduled block/fluid ticks already permitted during `current_tick`.
+    pub ticks_allowed_this_tick: u32
+    /// Cumulative telemetry counters across all evaluated ticks.
+    pub stats: ThrottleStats
+}
+
+/// Constructs a `ChunkTickThrottler` using `cfg.normalized()`.
+pub fn ChunkTickThrottler.new(cfg: ChunkTickThrottleConfig) -> ChunkTickThrottler {
+    ChunkTickThrottler {
+        config: cfg.normalized(),
+        current_tick: 0u64,
+        chunks_allowed_this_tick: 0u32,
+        ticks_allowed_this_tick: 0u32,
+        stats: ThrottleStats {},
+    }
+}
+
+/// Replaces `th.config` with `cfg.normalized()` without altering lifetime stats.
+pub fn ChunkTickThrottler.set_config(mut th: ChunkTickThrottler, cfg: ChunkTickThrottleConfig) {
+    th.config = cfg.normalized()
+}
+
+/// Resets cumulative statistics on `th` to zero.
+pub fn ChunkTickThrottler.reset_stats(mut th: ChunkTickThrottler) {
+    th.stats = ThrottleStats {}
+}
+
+/// Begins a new server tick, updating `current_tick` and resetting per-tick budgets.
+@budget(max_heap_allocs: 0)
+pub fn ChunkTickThrottler.begin_tick(mut th: ChunkTickThrottler, tick: u64) {
+    th.current_tick = tick
+    th.chunks_allowed_this_tick = 0u32
+    th.ticks_allowed_this_tick = 0u32
+}
+
+/// Evaluates whether chunk `(cx, cz)` should tick on `th.current_tick` given `anchors`,
+/// updating per-tick chunk budget and `th.stats`.
+@budget(max_heap_allocs: 0)
+pub fn ChunkTickThrottler.should_tick_chunk(
+    mut th: ChunkTickThrottler,
+    cx: i32,
+    cz: i32,
+    anchors: [ChunkAnchor],
+) -> bool {
+    th.stats.evaluated = std.u64.saturating_add(th.stats.evaluated, 1u64)
+    if !th.config.enabled {
+        th.chunks_allowed_this_tick = std.u32.saturating_add(th.chunks_allowed_this_tick, 1u32)
+        th.stats.allowed = std.u64.saturating_add(th.stats.allowed, 1u64)
+        return true
+    }
+    if anchors.len() == 0u64 {
+        th.stats.suspended = std.u64.saturating_add(th.stats.suspended, 1u64)
+        return false
+    }
+    let dist: u32 = chunk_min_anchor_dist(cx, cz, anchors)
+    let interval: u32 = chunk_tick_interval(th.config, dist)
+    if interval == 0u32 {
+        th.stats.suspended = std.u64.saturating_add(th.stats.suspended, 1u64)
+        return false
+    }
+    if interval > 1u32 && !phase_due(th.current_tick, chunk_phase_hash(cx, cz), interval.to_u64()) {
+        th.stats.throttled_distance = std.u64.saturating_add(th.stats.throttled_distance, 1u64)
+        return false
+    }
+    if th.config.max_chunks_per_tick > 0u32 && th.chunks_allowed_this_tick >= th.config.max_chunks_per_tick {
+        th.stats.throttled_budget = std.u64.saturating_add(th.stats.throttled_budget, 1u64)
+        return false
+    }
+    th.chunks_allowed_this_tick = std.u32.saturating_add(th.chunks_allowed_this_tick, 1u32)
+    th.stats.allowed = std.u64.saturating_add(th.stats.allowed, 1u64)
+    true
+}
+
+/// Filters `candidates` against `th.should_tick_chunk` and writes matching `candidates`
+/// indices into `out_indices`, returning the count written. Strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn ChunkTickThrottler.select_chunks_into(
+    mut th: ChunkTickThrottler,
+    candidates: [ChunkCoord],
+    anchors: [ChunkAnchor],
+    mut out_indices: [u32],
+) -> u32 {
+    let written: u32 = 0u32
+    let cap: u64 = out_indices.len()
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let c: ChunkCoord = candidates[i]
+        if th.should_tick_chunk(c.cx, c.cz, anchors) {
+            if written.to_u64() < cap {
+                out_indices[written.to_u64()] = i.to_u32()
+                written += 1u32
+            }
+        }
+        i += 1u64
+    }
+    written
+}
+
+/// Attempts to consume one slot from `max_scheduled_ticks_per_tick` for `th.current_tick`.
+@budget(max_heap_allocs: 0)
+pub fn ChunkTickThrottler.try_consume_scheduled_tick(mut th: ChunkTickThrottler) -> bool {
+    if !th.config.enabled || th.config.max_scheduled_ticks_per_tick == 0u32 {
+        th.ticks_allowed_this_tick = std.u32.saturating_add(th.ticks_allowed_this_tick, 1u32)
+        return true
+    }
+    if th.ticks_allowed_this_tick >= th.config.max_scheduled_ticks_per_tick {
+        th.stats.throttled_budget = std.u64.saturating_add(th.stats.throttled_budget, 1u64)
+        return false
+    }
+    th.ticks_allowed_this_tick += 1u32
+    true
+}
+
+/// Advances `st` by one server tick under `th`, keeping due ticks whose enclosing chunk
+/// is eligible and within `max_scheduled_ticks_per_tick` inside `st.drained`.
+///
+/// Any throttled or suspended tick is rescheduled in place onto `cur_tick + max(1, defer_delay)`
+/// so scheduled block and fluid ticks are never silently lost. When `st` was created via
+/// `PerfSimState.with_capacity`, executes with zero heap allocations.
+/// Returns the number of ticks kept in `st.drained`.
+pub fn step_server_tick_throttled(
+    mut st: PerfSimState,
+    mut th: ChunkTickThrottler,
+    anchors: [ChunkAnchor],
+    defer_delay: u64,
+) -> u64 {
+    let tick: u64 = st.ticks.current_tick()
+    th.begin_tick(tick)
+    st.drained.clear()
+    let raw_count: u64 = TickWheel.drain_current_into(mut st.ticks, mut st.drained)
+    let delay: u64 = if defer_delay == 0u64 { 1u64 } else { defer_delay }
+    let keep: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw_count {
+        let item: ScheduledTick = st.drained[i]
+        let cx: i32 = floor_div_16(item.x)
+        let cz: i32 = floor_div_16(item.z)
+        let dist: u32 = if anchors.len() == 0u64 { std.u32.MAX } else { chunk_min_anchor_dist(cx, cz, anchors) }
+        let allow_chunk: bool = !th.config.enabled
+            || (anchors.len() > 0u64 && chunk_should_tick_at_dist(th.config, cx, cz, dist, tick))
+        if allow_chunk && th.try_consume_scheduled_tick() {
+            if keep != i {
+                st.drained[keep] = item
+            }
+            keep += 1u64
+        } else {
+            let interval: u32 = if anchors.len() == 0u64 { 0u32 } else { chunk_tick_interval(th.config, dist) }
+            if th.config.enabled && !allow_chunk {
+                if interval == 0u32 {
+                    th.stats.suspended = std.u64.saturating_add(th.stats.suspended, 1u64)
+                } else {
+                    th.stats.throttled_distance = std.u64.saturating_add(th.stats.throttled_distance, 1u64)
+                }
+            }
+            let target_tick: u64 = std.u64.saturating_add(tick, delay)
+            let _ = TickWheel.schedule(mut st.ticks, target_tick, item.priority, item.x, item.y, item.z, item.target_id)
+            th.stats.ticks_deferred = std.u64.saturating_add(th.stats.ticks_deferred, 1u64)
+        }
+        i += 1u64
+    }
+    st.drained.truncate(keep)
+    st.ticks_processed = std.u64.saturating_add(st.ticks_processed, 1u64)
+    st.scheduled_drained = std.u64.saturating_add(st.scheduled_drained, keep)
+    keep
+}

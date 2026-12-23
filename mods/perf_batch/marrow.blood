@@ -1,0 +1,14 @@
+// Clean-room native Blood draw-call batcher and GL state-diff elision cache.
+Mod {
+    id: "perf_batch"
+    name: "Perf Batch"
+    version: "0.1.0"
+    side: .Client
+    mc: ["1.7.10", "1.21.1", "26.1.2"]
+    caps: [.Render, .Hud]
+    hooks: [.Init, .Shutdown, .ConfigReload, .Resize, .FrameBegin, .Hud2d, .FrameEnd]
+    deps: []
+    license: "MIT"
+    authors: ["Marrow Contributors"]
+    repo: "https://github.com/MarrowMC/marrow"
+}

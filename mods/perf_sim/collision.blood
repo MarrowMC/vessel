@@ -1,0 +1,788 @@
+namespace perf_sim
+
+// Fast full-cube AABB voxel sweep collision using a packed Y-Z-X `u64` bitset
+// and per-Y-layer occupancy counts. Matches Minecraft's `1e-7` `Shapes.collide`
+// tolerance and fails closed to `0.0` on non-finite or inverted inputs.
+
+/// Axis-aligned collision tolerance matching Minecraft's `Shapes.collide` (`1e-7`).
+pub const COLLIDE_EPS: f64 = 1.0e-7f64
+
+/// Side length of a standard cubic Minecraft chunk section in blocks.
+pub const VOXEL_SECTION_SIZE: u32 = 16u32
+
+/// Hard upper bound on voxels allowed in a single `VoxelGrid` (`16,777,216` voxels = `2 MiB` bitset).
+pub const MAX_GRID_VOXELS: u64 = 16_777_216u64
+
+/// Axis-aligned bounding box in double-precision world coordinates.
+@derive(Copy)
+pub struct Aabb {
+    /// Minimum X coordinate.
+    pub min_x: f64
+    /// Minimum Y coordinate.
+    pub min_y: f64
+    /// Minimum Z coordinate.
+    pub min_z: f64
+    /// Maximum X coordinate.
+    pub max_x: f64
+    /// Maximum Y coordinate.
+    pub max_y: f64
+    /// Maximum Z coordinate.
+    pub max_z: f64
+}
+
+/// Constructs an `Aabb` from explicit minimum and maximum coordinates.
+pub fn Aabb.new(
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+) -> Aabb {
+    Aabb {
+        min_x: min_x
+        min_y: min_y
+        min_z: min_z
+        max_x: max_x
+        max_y: max_y
+        max_z: max_z
+    }
+}
+
+/// Returns `true` when all six coordinates of `aabb` are finite and `min <= max` on every axis.
+pub fn Aabb.is_valid(aabb: Aabb) -> bool {
+    std.f64.is_finite(aabb.min_x)
+        && std.f64.is_finite(aabb.min_y)
+        && std.f64.is_finite(aabb.min_z)
+        && std.f64.is_finite(aabb.max_x)
+        && std.f64.is_finite(aabb.max_y)
+        && std.f64.is_finite(aabb.max_z)
+        && aabb.min_x <= aabb.max_x
+        && aabb.min_y <= aabb.max_y
+        && aabb.min_z <= aabb.max_z
+}
+
+/// Translates `aabb` by `(dx, dy, dz)`.
+pub fn Aabb.offset(aabb: Aabb, dx: f64, dy: f64, dz: f64) -> Aabb {
+    Aabb {
+        min_x: aabb.min_x + dx
+        min_y: aabb.min_y + dy
+        min_z: aabb.min_z + dz
+        max_x: aabb.max_x + dx
+        max_y: aabb.max_y + dy
+        max_z: aabb.max_z + dz
+    }
+}
+
+/// Packed 3D bitset of solid full-cube voxels anchored at `(origin_x, origin_y, origin_z)`.
+/// Voxel `(lx, ly, lz)` occupies bit `(ly * size_z + lz) * size_x + lx` so X spans are contiguous.
+pub struct VoxelGrid {
+    /// World block X coordinate of local index `0`.
+    pub origin_x: i32
+    /// World block Y coordinate of local index `0`.
+    pub origin_y: i32
+    /// World block Z coordinate of local index `0`.
+    pub origin_z: i32
+    /// Width along the X axis in blocks.
+    pub size_x: u32
+    /// Height along the Y axis in blocks.
+    pub size_y: u32
+    /// Depth along the Z axis in blocks.
+    pub size_z: u32
+    /// Total count of solid bits currently set across the grid.
+    pub solid_count: u64
+    /// Packed `u64` bitset words storing 64 consecutive voxels per word.
+    priv words: Vec<u64>
+    /// Number of solid voxels in each local Y slice (enables O(1) empty-layer skips).
+    priv layer_counts: Vec<u32>
+}
+
+/// Returns an empty `0x0x0` `VoxelGrid` at the origin.
+pub fn VoxelGrid.empty() -> VoxelGrid {
+    VoxelGrid {
+        origin_x: 0i32
+        origin_y: 0i32
+        origin_z: 0i32
+        size_x: 0u32
+        size_y: 0u32
+        size_z: 0u32
+        solid_count: 0u64
+        words: Vec.new<u64>()
+        layer_counts: Vec.new<u32>()
+    }
+}
+
+/// Allocates an all-air `VoxelGrid` with dimensions `(size_x, size_y, size_z)` at `(origin_x, origin_y, origin_z)`.
+/// Returns `.None` if any dimension volume overflows or exceeds `MAX_GRID_VOXELS`.
+pub fn VoxelGrid.new(
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+    size_x: u32,
+    size_y: u32,
+    size_z: u32,
+) -> Option<VoxelGrid> {
+    let sx: u64 = size_x.to_u64()
+    let sy: u64 = size_y.to_u64()
+    let sz: u64 = size_z.to_u64()
+    if sx == 0u64 || sy == 0u64 || sz == 0u64 {
+        return .Some(VoxelGrid {
+            origin_x: origin_x
+            origin_y: origin_y
+            origin_z: origin_z
+            size_x: 0u32
+            size_y: 0u32
+            size_z: 0u32
+            solid_count: 0u64
+            words: Vec.new<u64>()
+            layer_counts: Vec.new<u32>()
+        })
+    }
+    if sx > MAX_GRID_VOXELS || sy > MAX_GRID_VOXELS || sz > MAX_GRID_VOXELS {
+        return .None
+    }
+    let xz: u64 = sx * sz
+    if xz > MAX_GRID_VOXELS {
+        return .None
+    }
+    if sy > MAX_GRID_VOXELS / xz {
+        return .None
+    }
+    let total: u64 = xz * sy
+    let word_count: u64 = (total + 63u64) >> 6u64
+    .Some(VoxelGrid {
+        origin_x: origin_x
+        origin_y: origin_y
+        origin_z: origin_z
+        size_x: size_x
+        size_y: size_y
+        size_z: size_z
+        solid_count: 0u64
+        words: Vec.filled<u64>(word_count, 0u64)
+        layer_counts: Vec.filled<u32>(sy, 0u32)
+    })
+}
+
+/// Allocates an all-air `16x16x16` `VoxelGrid` aligned to chunk section `(sx, sy, sz)`.
+/// Returns `.None` if `s * 16` would overflow `i32`.
+pub fn VoxelGrid.section(sx: i32, sy: i32, sz: i32) -> Option<VoxelGrid> {
+    let min_s: i32 = -134_217_728i32
+    let max_s: i32 = 134_217_727i32
+    if sx < min_s || sx > max_s || sy < min_s || sy > max_s || sz < min_s || sz > max_s {
+        return .None
+    }
+    let ox: i32 = (sx.to_i64() * 16i64).to_i32()
+    let oy: i32 = (sy.to_i64() * 16i64).to_i32()
+    let oz: i32 = (sz.to_i64() * 16i64).to_i32()
+    VoxelGrid.new(ox, oy, oz, VOXEL_SECTION_SIZE, VOXEL_SECTION_SIZE, VOXEL_SECTION_SIZE)
+}
+
+/// Returns `true` when `grid` contains zero solid voxels.
+pub fn VoxelGrid.is_empty(grid: VoxelGrid) -> bool {
+    grid.solid_count == 0u64
+}
+
+/// Clears every solid voxel back to air while preserving dimensions and backing storage.
+pub fn VoxelGrid.clear(mut grid: VoxelGrid) {
+    if grid.solid_count == 0u64 {
+        return
+    }
+    let wn: u64 = grid.words.len()
+    let wi: u64 = 0u64
+    while wi < wn {
+        grid.words[wi] = 0u64
+        wi += 1u64
+    }
+    let ln: u64 = grid.layer_counts.len()
+    let li: u64 = 0u64
+    while li < ln {
+        grid.layer_counts[li] = 0u32
+        li += 1u64
+    }
+    grid.solid_count = 0u64
+}
+
+/// Sets the solid bit for world voxel `(x, y, z)`. Returns `false` if `(x, y, z)` lies outside `grid`.
+pub fn VoxelGrid.set_solid(mut grid: VoxelGrid, x: i32, y: i32, z: i32, solid: bool) -> bool {
+    let lx_i: i64 = x.to_i64() - grid.origin_x.to_i64()
+    let ly_i: i64 = y.to_i64() - grid.origin_y.to_i64()
+    let lz_i: i64 = z.to_i64() - grid.origin_z.to_i64()
+    let sx: u64 = grid.size_x.to_u64()
+    let sy: u64 = grid.size_y.to_u64()
+    let sz: u64 = grid.size_z.to_u64()
+    if lx_i < 0i64 || ly_i < 0i64 || lz_i < 0i64 {
+        return false
+    }
+    let lx: u64 = lx_i.to_u64()
+    let ly: u64 = ly_i.to_u64()
+    let lz: u64 = lz_i.to_u64()
+    if lx >= sx || ly >= sy || lz >= sz {
+        return false
+    }
+    let bit: u64 = (ly * sz + lz) * sx + lx
+    let wi: u64 = bit >> 6u64
+    let mask: u64 = 1u64 << (bit & 63u64)
+    let cur: u64 = grid.words[wi]
+    let was_solid: bool = (cur & mask) != 0u64
+    if solid && !was_solid {
+        grid.words[wi] = cur | mask
+        grid.layer_counts[ly] = grid.layer_counts[ly] + 1u32
+        grid.solid_count = grid.solid_count + 1u64
+    } else if !solid && was_solid {
+        grid.words[wi] = cur & (cur ^ mask)
+        grid.layer_counts[ly] = grid.layer_counts[ly] - 1u32
+        grid.solid_count = grid.solid_count - 1u64
+    }
+    true
+}
+
+/// Returns `true` if world voxel `(x, y, z)` lies inside `grid` and is marked solid.
+pub fn VoxelGrid.is_solid(grid: VoxelGrid, x: i32, y: i32, z: i32) -> bool {
+    let lx_i: i64 = x.to_i64() - grid.origin_x.to_i64()
+    let ly_i: i64 = y.to_i64() - grid.origin_y.to_i64()
+    let lz_i: i64 = z.to_i64() - grid.origin_z.to_i64()
+    let sx: u64 = grid.size_x.to_u64()
+    let sy: u64 = grid.size_y.to_u64()
+    let sz: u64 = grid.size_z.to_u64()
+    if lx_i < 0i64 || ly_i < 0i64 || lz_i < 0i64 {
+        return false
+    }
+    let lx: u64 = lx_i.to_u64()
+    let ly: u64 = ly_i.to_u64()
+    let lz: u64 = lz_i.to_u64()
+    if lx >= sx || ly >= sy || lz >= sz {
+        return false
+    }
+    let bit: u64 = (ly * sz + lz) * sx + lx
+    let wi: u64 = bit >> 6u64
+    (grid.words[wi] & (1u64 << (bit & 63u64))) != 0u64
+}
+
+/// Returns the solid voxel count recorded for local Y layer `ly`, or `0` if out of bounds.
+pub fn VoxelGrid.layer_solid_count(grid: VoxelGrid, ly: u32) -> u32 {
+    if ly >= grid.size_y {
+        return 0u32
+    }
+    grid.layer_counts[ly.to_u64()]
+}
+
+/// Returns the non-empty local half-open span `(ok, lo, hi_excl)` of voxels in `[g_lo, g_hi)`
+/// that strictly overlap `[b_min, b_max]` beyond `COLLIDE_EPS`.
+priv fn clamp_orth_range(b_min: f64, b_max: f64, g_lo: i64, g_hi: i64) -> (bool, u64, u64) {
+    if g_lo >= g_hi {
+        return (false, 0u64, 0u64)
+    }
+    let g_lo_f: f64 = g_lo.to_f64()
+    let g_hi_f: f64 = g_hi.to_f64()
+    if b_max - g_lo_f <= COLLIDE_EPS || g_hi_f - b_min <= COLLIDE_EPS {
+        return (false, 0u64, 0u64)
+    }
+    let lo: i64 = if b_min <= g_lo_f { g_lo } else { std.f64.floor(b_min).to_i64() }
+    if lo < g_lo {
+        lo = g_lo
+    }
+    while lo < g_hi && (lo + 1i64).to_f64() - b_min <= COLLIDE_EPS {
+        lo += 1i64
+    }
+    let hi: i64 = if b_max >= g_hi_f { g_hi } else { std.f64.ceil(b_max).to_i64() }
+    if hi > g_hi {
+        hi = g_hi
+    }
+    while hi > lo && b_max - (hi - 1i64).to_f64() <= COLLIDE_EPS {
+        hi -= 1i64
+    }
+    if lo >= hi {
+        return (false, 0u64, 0u64)
+    }
+    (true, (lo - g_lo).to_u64(), (hi - g_lo).to_u64())
+}
+
+/// Returns the non-empty local inclusive span `(ok, lo, hi_incl)` of voxels `v` in `[g_lo, g_hi)`
+/// satisfying `v - b_max >= -COLLIDE_EPS` and `v - b_max < delta` for positive `delta`.
+priv fn clamp_sweep_pos(b_max: f64, delta: f64, g_lo: i64, g_hi: i64) -> (bool, u64, u64) {
+    if g_lo >= g_hi {
+        return (false, 0u64, 0u64)
+    }
+    let g_last: i64 = g_hi - 1i64
+    let g_lo_f: f64 = g_lo.to_f64()
+    let g_last_f: f64 = g_last.to_f64()
+    if g_last_f - b_max < -COLLIDE_EPS || g_lo_f - b_max >= delta {
+        return (false, 0u64, 0u64)
+    }
+    let lo: i64 = if g_lo_f - b_max >= -COLLIDE_EPS {
+        g_lo
+    } else {
+        std.f64.floor(b_max - COLLIDE_EPS).to_i64()
+    }
+    if lo < g_lo {
+        lo = g_lo
+    }
+    if lo > g_last {
+        lo = g_last
+    }
+    while lo > g_lo && (lo - 1i64).to_f64() - b_max >= -COLLIDE_EPS {
+        lo -= 1i64
+    }
+    while lo <= g_last && lo.to_f64() - b_max < -COLLIDE_EPS {
+        lo += 1i64
+    }
+    if lo > g_last {
+        return (false, 0u64, 0u64)
+    }
+    let target: f64 = b_max + delta
+    let hi: i64 = if g_last_f - b_max < delta || !std.f64.is_finite(target) {
+        g_last
+    } else {
+        std.f64.ceil(target).to_i64()
+    }
+    if hi > g_last {
+        hi = g_last
+    }
+    if hi < lo {
+        hi = lo
+    }
+    while hi >= lo && hi.to_f64() - b_max >= delta {
+        hi -= 1i64
+    }
+    while hi < g_last && (hi + 1i64).to_f64() - b_max < delta {
+        hi += 1i64
+    }
+    if lo > hi {
+        return (false, 0u64, 0u64)
+    }
+    (true, (lo - g_lo).to_u64(), (hi - g_lo).to_u64())
+}
+
+/// Returns the non-empty local inclusive span `(ok, lo, hi_incl)` of voxels `v` in `[g_lo, g_hi)`
+/// satisfying `(v + 1) - b_min <= COLLIDE_EPS` and `(v + 1) - b_min > delta` for negative `delta`.
+priv fn clamp_sweep_neg(b_min: f64, delta: f64, g_lo: i64, g_hi: i64) -> (bool, u64, u64) {
+    if g_lo >= g_hi {
+        return (false, 0u64, 0u64)
+    }
+    let g_last: i64 = g_hi - 1i64
+    let g_lo1_f: f64 = (g_lo + 1i64).to_f64()
+    let g_hi_f: f64 = g_hi.to_f64()
+    if g_lo1_f - b_min > COLLIDE_EPS || g_hi_f - b_min <= delta {
+        return (false, 0u64, 0u64)
+    }
+    let hi: i64 = if g_hi_f - b_min <= COLLIDE_EPS {
+        g_last
+    } else {
+        std.f64.ceil(b_min + COLLIDE_EPS).to_i64() - 1i64
+    }
+    if hi > g_last {
+        hi = g_last
+    }
+    if hi < g_lo {
+        hi = g_lo
+    }
+    while hi < g_last && (hi + 2i64).to_f64() - b_min <= COLLIDE_EPS {
+        hi += 1i64
+    }
+    while hi >= g_lo && (hi + 1i64).to_f64() - b_min > COLLIDE_EPS {
+        hi -= 1i64
+    }
+    if hi < g_lo {
+        return (false, 0u64, 0u64)
+    }
+    let target: f64 = b_min + delta
+    let lo: i64 = if g_lo1_f - b_min > delta || !std.f64.is_finite(target) {
+        g_lo
+    } else {
+        std.f64.floor(target).to_i64() - 1i64
+    }
+    if lo < g_lo {
+        lo = g_lo
+    }
+    if lo > hi {
+        lo = hi
+    }
+    while lo <= hi && (lo + 1i64).to_f64() - b_min <= delta {
+        lo += 1i64
+    }
+    while lo > g_lo && lo.to_f64() - b_min > delta {
+        lo -= 1i64
+    }
+    if lo > hi {
+        return (false, 0u64, 0u64)
+    }
+    (true, (lo - g_lo).to_u64(), (hi - g_lo).to_u64())
+}
+
+/// Returns `true` if any bit in the half-open row span `[row_base + x_lo, row_base + x_hi_excl)` is set.
+priv fn has_any_in_x_span(words: [u64], row_base: u64, x_lo: u64, x_hi_excl: u64) -> bool {
+    let bit_lo: u64 = row_base + x_lo
+    let bit_hi: u64 = row_base + x_hi_excl - 1u64
+    let first_w: u64 = bit_lo >> 6u64
+    let last_w: u64 = bit_hi >> 6u64
+    if first_w == last_w {
+        return (words[first_w] & u64_span_mask(bit_lo & 63u64, bit_hi & 63u64)) != 0u64
+    }
+    if (words[first_w] & u64_span_mask(bit_lo & 63u64, 63u64)) != 0u64 {
+        return true
+    }
+    let wi: u64 = first_w + 1u64
+    while wi < last_w {
+        if words[wi] != 0u64 {
+            return true
+        }
+        wi += 1u64
+    }
+    (words[last_w] & u64_span_mask(0u64, bit_hi & 63u64)) != 0u64
+}
+
+/// Finds the smallest local `x` in `[x_lo, x_hi_incl]` whose bit is set at `row_base + x`.
+priv fn min_set_x_in_span(words: [u64], row_base: u64, x_lo: u64, x_hi_incl: u64) -> Option<u64> {
+    let bit_lo: u64 = row_base + x_lo
+    let bit_hi: u64 = row_base + x_hi_incl
+    let first_w: u64 = bit_lo >> 6u64
+    let last_w: u64 = bit_hi >> 6u64
+    if first_w == last_w {
+        let m: u64 = words[first_w] & u64_span_mask(bit_lo & 63u64, bit_hi & 63u64)
+        if m == 0u64 {
+            return .None
+        }
+        return .Some((first_w << 6u64) + std.u64.trailing_zeros(m) - row_base)
+    }
+    let m0: u64 = words[first_w] & u64_span_mask(bit_lo & 63u64, 63u64)
+    if m0 != 0u64 {
+        return .Some((first_w << 6u64) + std.u64.trailing_zeros(m0) - row_base)
+    }
+    let wi: u64 = first_w + 1u64
+    while wi < last_w {
+        let wv: u64 = words[wi]
+        if wv != 0u64 {
+            return .Some((wi << 6u64) + std.u64.trailing_zeros(wv) - row_base)
+        }
+        wi += 1u64
+    }
+    let ml: u64 = words[last_w] & u64_span_mask(0u64, bit_hi & 63u64)
+    if ml != 0u64 {
+        return .Some((last_w << 6u64) + std.u64.trailing_zeros(ml) - row_base)
+    }
+    .None
+}
+
+/// Finds the largest local `x` in `[x_lo, x_hi_incl]` whose bit is set at `row_base + x`.
+priv fn max_set_x_in_span(words: [u64], row_base: u64, x_lo: u64, x_hi_incl: u64) -> Option<u64> {
+    let bit_lo: u64 = row_base + x_lo
+    let bit_hi: u64 = row_base + x_hi_incl
+    let first_w: u64 = bit_lo >> 6u64
+    let last_w: u64 = bit_hi >> 6u64
+    if first_w == last_w {
+        let m: u64 = words[first_w] & u64_span_mask(bit_lo & 63u64, bit_hi & 63u64)
+        if m == 0u64 {
+            return .None
+        }
+        let bit_idx: u64 = 63u64 - std.u64.leading_zeros(m)
+        return .Some((first_w << 6u64) + bit_idx - row_base)
+    }
+    let ml: u64 = words[last_w] & u64_span_mask(0u64, bit_hi & 63u64)
+    if ml != 0u64 {
+        let bit_idx: u64 = 63u64 - std.u64.leading_zeros(ml)
+        return .Some((last_w << 6u64) + bit_idx - row_base)
+    }
+    let wi: u64 = last_w - 1u64
+    while wi > first_w {
+        let wv: u64 = words[wi]
+        if wv != 0u64 {
+            let bit_idx: u64 = 63u64 - std.u64.leading_zeros(wv)
+            return .Some((wi << 6u64) + bit_idx - row_base)
+        }
+        wi -= 1u64
+    }
+    let m0: u64 = words[first_w] & u64_span_mask(bit_lo & 63u64, 63u64)
+    if m0 != 0u64 {
+        let bit_idx: u64 = 63u64 - std.u64.leading_zeros(m0)
+        return .Some((first_w << 6u64) + bit_idx - row_base)
+    }
+    .None
+}
+
+/// Sweeps `aabb` along the X axis by `delta` against all solid full-cube voxels in `grid`.
+/// Fails closed to `0.0` on non-finite or inverted inputs, exits immediately when
+/// `delta == 0.0` or `|delta| < COLLIDE_EPS`, and clamps sub-epsilon remaining gaps to `0.0`.
+pub fn sweep_axis_x(aabb: Aabb, grid: VoxelGrid, delta: f64) -> f64 {
+    if !Aabb.is_valid(aabb) || !std.f64.is_finite(delta) {
+        return 0.0f64
+    }
+    if delta == 0.0f64 || std.f64.abs(delta) < COLLIDE_EPS {
+        return 0.0f64
+    }
+    if grid.solid_count == 0u64 {
+        return delta
+    }
+    let ox: i64 = grid.origin_x.to_i64()
+    let oy: i64 = grid.origin_y.to_i64()
+    let oz: i64 = grid.origin_z.to_i64()
+    let sx: u64 = grid.size_x.to_u64()
+    let sy: u64 = grid.size_y.to_u64()
+    let sz: u64 = grid.size_z.to_u64()
+    let (y_ok, y_lo, y_hi_excl) = clamp_orth_range(aabb.min_y, aabb.max_y, oy, oy + sy.to_i64())
+    if !y_ok {
+        return delta
+    }
+    let (z_ok, z_lo, z_hi_excl) = clamp_orth_range(aabb.min_z, aabb.max_z, oz, oz + sz.to_i64())
+    if !z_ok {
+        return delta
+    }
+    let words: [u64] = grid.words.view_of()
+    if delta > 0.0f64 {
+        let (x_ok, x_lo, x_hi_incl) = clamp_sweep_pos(aabb.max_x, delta, ox, ox + sx.to_i64())
+        if !x_ok {
+            return delta
+        }
+        let best_gap: f64 = delta
+        let cur_hi: u64 = x_hi_incl
+        let y: u64 = y_lo
+        while y < y_hi_excl {
+            if grid.layer_counts[y] != 0u32 {
+                let y_base: u64 = y * sz
+                let z: u64 = z_lo
+                while z < z_hi_excl {
+                    let row_base: u64 = (y_base + z) * sx
+                    if min_set_x_in_span(words, row_base, x_lo, cur_hi) is .Some(hx) {
+                        let gap: f64 = (ox + hx.to_i64()).to_f64() - aabb.max_x
+                        if gap < COLLIDE_EPS {
+                            return 0.0f64
+                        }
+                        if gap < best_gap {
+                            best_gap = gap
+                        }
+                        if hx == x_lo {
+                            return best_gap
+                        }
+                        cur_hi = hx - 1u64
+                    }
+                    z += 1u64
+                }
+            }
+            y += 1u64
+        }
+        best_gap
+    } else {
+        let (x_ok, x_lo, x_hi_incl) = clamp_sweep_neg(aabb.min_x, delta, ox, ox + sx.to_i64())
+        if !x_ok {
+            return delta
+        }
+        let best_gap: f64 = delta
+        let cur_lo: u64 = x_lo
+        let y: u64 = y_lo
+        while y < y_hi_excl {
+            if grid.layer_counts[y] != 0u32 {
+                let y_base: u64 = y * sz
+                let z: u64 = z_lo
+                while z < z_hi_excl {
+                    let row_base: u64 = (y_base + z) * sx
+                    if max_set_x_in_span(words, row_base, cur_lo, x_hi_incl) is .Some(hx) {
+                        let gap: f64 = (ox + hx.to_i64() + 1i64).to_f64() - aabb.min_x
+                        if gap > -COLLIDE_EPS {
+                            return 0.0f64
+                        }
+                        if gap > best_gap {
+                            best_gap = gap
+                        }
+                        if hx == x_hi_incl {
+                            return best_gap
+                        }
+                        cur_lo = hx + 1u64
+                    }
+                    z += 1u64
+                }
+            }
+            y += 1u64
+        }
+        best_gap
+    }
+}
+
+/// Sweeps `aabb` along the Y axis by `delta` against all solid full-cube voxels in `grid`.
+/// Fails closed to `0.0` on non-finite or inverted inputs, exits immediately when
+/// `delta == 0.0` or `|delta| < COLLIDE_EPS`, and clamps sub-epsilon remaining gaps to `0.0`.
+pub fn sweep_axis_y(aabb: Aabb, grid: VoxelGrid, delta: f64) -> f64 {
+    if !Aabb.is_valid(aabb) || !std.f64.is_finite(delta) {
+        return 0.0f64
+    }
+    if delta == 0.0f64 || std.f64.abs(delta) < COLLIDE_EPS {
+        return 0.0f64
+    }
+    if grid.solid_count == 0u64 {
+        return delta
+    }
+    let ox: i64 = grid.origin_x.to_i64()
+    let oy: i64 = grid.origin_y.to_i64()
+    let oz: i64 = grid.origin_z.to_i64()
+    let sx: u64 = grid.size_x.to_u64()
+    let sy: u64 = grid.size_y.to_u64()
+    let sz: u64 = grid.size_z.to_u64()
+    let (x_ok, x_lo, x_hi_excl) = clamp_orth_range(aabb.min_x, aabb.max_x, ox, ox + sx.to_i64())
+    if !x_ok {
+        return delta
+    }
+    let (z_ok, z_lo, z_hi_excl) = clamp_orth_range(aabb.min_z, aabb.max_z, oz, oz + sz.to_i64())
+    if !z_ok {
+        return delta
+    }
+    let words: [u64] = grid.words.view_of()
+    if delta > 0.0f64 {
+        let (y_ok, y_lo, y_hi_incl) = clamp_sweep_pos(aabb.max_y, delta, oy, oy + sy.to_i64())
+        if !y_ok {
+            return delta
+        }
+        let y: u64 = y_lo
+        while y <= y_hi_incl {
+            if grid.layer_counts[y] != 0u32 {
+                let y_base: u64 = y * sz
+                let z: u64 = z_lo
+                while z < z_hi_excl {
+                    if has_any_in_x_span(words, (y_base + z) * sx, x_lo, x_hi_excl) {
+                        let gap: f64 = (oy + y.to_i64()).to_f64() - aabb.max_y
+                        return if gap < COLLIDE_EPS { 0.0f64 } else { gap }
+                    }
+                    z += 1u64
+                }
+            }
+            if y == y_hi_incl {
+                break
+            }
+            y += 1u64
+        }
+        delta
+    } else {
+        let (y_ok, y_lo, y_hi_incl) = clamp_sweep_neg(aabb.min_y, delta, oy, oy + sy.to_i64())
+        if !y_ok {
+            return delta
+        }
+        let y: u64 = y_hi_incl
+        loop {
+            if grid.layer_counts[y] != 0u32 {
+                let y_base: u64 = y * sz
+                let z: u64 = z_lo
+                while z < z_hi_excl {
+                    if has_any_in_x_span(words, (y_base + z) * sx, x_lo, x_hi_excl) {
+                        let gap: f64 = (oy + y.to_i64() + 1i64).to_f64() - aabb.min_y
+                        return if gap > -COLLIDE_EPS { 0.0f64 } else { gap }
+                    }
+                    z += 1u64
+                }
+            }
+            if y == y_lo {
+                break
+            }
+            y -= 1u64
+        }
+        delta
+    }
+}
+
+/// Sweeps `aabb` along the Z axis by `delta` against all solid full-cube voxels in `grid`.
+/// Fails closed to `0.0` on non-finite or inverted inputs, exits immediately when
+/// `delta == 0.0` or `|delta| < COLLIDE_EPS`, and clamps sub-epsilon remaining gaps to `0.0`.
+pub fn sweep_axis_z(aabb: Aabb, grid: VoxelGrid, delta: f64) -> f64 {
+    if !Aabb.is_valid(aabb) || !std.f64.is_finite(delta) {
+        return 0.0f64
+    }
+    if delta == 0.0f64 || std.f64.abs(delta) < COLLIDE_EPS {
+        return 0.0f64
+    }
+    if grid.solid_count == 0u64 {
+        return delta
+    }
+    let ox: i64 = grid.origin_x.to_i64()
+    let oy: i64 = grid.origin_y.to_i64()
+    let oz: i64 = grid.origin_z.to_i64()
+    let sx: u64 = grid.size_x.to_u64()
+    let sy: u64 = grid.size_y.to_u64()
+    let sz: u64 = grid.size_z.to_u64()
+    let (x_ok, x_lo, x_hi_excl) = clamp_orth_range(aabb.min_x, aabb.max_x, ox, ox + sx.to_i64())
+    if !x_ok {
+        return delta
+    }
+    let (y_ok, y_lo, y_hi_excl) = clamp_orth_range(aabb.min_y, aabb.max_y, oy, oy + sy.to_i64())
+    if !y_ok {
+        return delta
+    }
+    let words: [u64] = grid.words.view_of()
+    if delta > 0.0f64 {
+        let (z_ok, z_lo, z_hi_incl) = clamp_sweep_pos(aabb.max_z, delta, oz, oz + sz.to_i64())
+        if !z_ok {
+            return delta
+        }
+        let z: u64 = z_lo
+        while z <= z_hi_incl {
+            let y: u64 = y_lo
+            while y < y_hi_excl {
+                if grid.layer_counts[y] != 0u32 {
+                    if has_any_in_x_span(words, (y * sz + z) * sx, x_lo, x_hi_excl) {
+                        let gap: f64 = (oz + z.to_i64()).to_f64() - aabb.max_z
+                        return if gap < COLLIDE_EPS { 0.0f64 } else { gap }
+                    }
+                }
+                y += 1u64
+            }
+            if z == z_hi_incl {
+                break
+            }
+            z += 1u64
+        }
+        delta
+    } else {
+        let (z_ok, z_lo, z_hi_incl) = clamp_sweep_neg(aabb.min_z, delta, oz, oz + sz.to_i64())
+        if !z_ok {
+            return delta
+        }
+        let z: u64 = z_hi_incl
+        loop {
+            let y: u64 = y_lo
+            while y < y_hi_excl {
+                if grid.layer_counts[y] != 0u32 {
+                    if has_any_in_x_span(words, (y * sz + z) * sx, x_lo, x_hi_excl) {
+                        let gap: f64 = (oz + z.to_i64() + 1i64).to_f64() - aabb.min_z
+                        return if gap > -COLLIDE_EPS { 0.0f64 } else { gap }
+                    }
+                }
+                y += 1u64
+            }
+            if z == z_lo {
+                break
+            }
+            z -= 1u64
+        }
+        delta
+    }
+}
+
+/// Resolves a 3D entity displacement `(dx, dy, dz)` against `grid` in Minecraft order:
+/// Y first, then the larger-magnitude horizontal axis, then the remaining horizontal axis.
+/// Fails closed to `(0.0, 0.0, 0.0)` when `aabb` is invalid or any component is non-finite.
+pub fn sweep_move(aabb: Aabb, grid: VoxelGrid, dx: f64, dy: f64, dz: f64) -> (f64, f64, f64) {
+    if !Aabb.is_valid(aabb)
+        || !std.f64.is_finite(dx)
+        || !std.f64.is_finite(dy)
+        || !std.f64.is_finite(dz)
+    {
+        return (0.0f64, 0.0f64, 0.0f64)
+    }
+    let cur: Aabb = aabb
+    let ry: f64 = sweep_axis_y(cur, grid, dy)
+    if ry != 0.0f64 {
+        cur = Aabb.offset(cur, 0.0f64, ry, 0.0f64)
+    }
+    let z_first: bool = std.f64.abs(dx) < std.f64.abs(dz)
+    let rx: f64 = 0.0f64
+    let rz: f64 = 0.0f64
+    if z_first {
+        rz = sweep_axis_z(cur, grid, dz)
+        if rz != 0.0f64 {
+            cur = Aabb.offset(cur, 0.0f64, 0.0f64, rz)
+        }
+        rx = sweep_axis_x(cur, grid, dx)
+    } else {
+        rx = sweep_axis_x(cur, grid, dx)
+        if rx != 0.0f64 {
+            cur = Aabb.offset(cur, rx, 0.0f64, 0.0f64)
+        }
+        rz = sweep_axis_z(cur, grid, dz)
+    }
+    (rx, ry, rz)
+}

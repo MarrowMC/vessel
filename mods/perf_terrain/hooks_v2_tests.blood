@@ -1,0 +1,1673 @@
+namespace perf_terrain
+
+test "perf_terrain_hooks_v2_zero_arg_under_sim_host_v2" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let (empty_loaded, empty_drained): (u32, u32) = provide { marrow.SimHostV2(sim) } {
+        (on_client_tick(), on_frame_begin())
+    }
+    assert empty_loaded == 0u32
+    assert empty_drained == 0u32
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, true)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.frame = 12u64 })
+
+    let (loaded, drained): (u32, u32) = provide { marrow.SimHostV2(sim) } {
+        (on_client_tick(), on_frame_begin())
+    }
+    assert loaded == 2u32
+    assert drained == 2u32
+    assert provide { marrow.SimHostV2(sim) } { on_shutdown() }
+}
+
+test "perf_terrain_hooks_v2_holder_persists_state_across_calls" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, -1i32, 1i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 7u32)
+    }
+
+    let h: PerfTerrainV2Holder = PerfTerrainV2Holder.new()
+    let peer: PerfTerrainV2Holder = h.share()
+    defer peer.release()
+    defer h.release()
+
+    let (loaded, drained1, drained2): (u32, u32, u32) = provide { marrow.SimHostV2(sim) } {
+        let l: u32 = h.on_client_tick()
+        let d1: u32 = peer.on_frame_begin()
+        let d2: u32 = h.on_frame_begin()
+        (l, d1, d2)
+    }
+    assert loaded == 2u32
+    assert drained1 == 2u32
+    assert drained2 == 0u32
+
+    let snap: PerfTerrainV2Snapshot = h.snapshot()
+    assert snap.frames_seen == 2u64
+    assert snap.drained_total == 2u64
+    assert snap.pending_count == 0u32
+    assert snap.last_origin_block == 7u32
+}
+
+test "perf_terrain_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, -1i32, 1i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        let h1: u64 = marrow.Core.state_handle_get()
+        assert h1 != 0u64
+        assert live_generation() == 1u64
+        assert live_enabled()
+        assert on_client_tick() == 2u32
+        assert on_frame_begin() == 2u32
+        assert on_frame_begin() == 0u32
+        assert marrow.Core.state_handle_get() == h1
+        if live_snapshot() is .Some(snap) {
+            assert snap.frames_seen == 2u64
+            assert snap.drained_total == 2u64
+            assert snap.pending_count == 0u32
+        } else {
+            assert false
+        }
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert("vessel.terrain_region_arena", "false")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let h_before: u64 = marrow.Core.state_handle_get()
+        assert !on_config_reload()
+        assert live_generation() == 2u64
+        assert !live_enabled()
+        assert on_client_tick() == 0u32
+        assert on_frame_begin() == 0u32
+        assert on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert !std.hot.try_box_drop<PerfTerrainLiveBox>(h_before)
+        assert on_shutdown()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_budget_frame_and_tick() -> (u32, u32) needs { marrow.Core, marrow.WorldRead } {
+    (on_client_tick(), on_frame_begin())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_budget_frustum_probe(yaw: f32, pitch: f32) -> bool {
+    let fr: math.Frustum = frustum_from_camera_pose(yaw, pitch, 70.0f32, 16.0f32 / 9.0f32, 0.05f32, 256.0f32)
+    section_in_frustum_conservative(fr, 0i32, 4i32, 1i32, 8.0f64, 72.0f64, 8.0f64, FRUSTUM_CULL_EPSILON)
+}
+
+test "perf_terrain_hooks_v2_live_camera_ring_dim_switch_and_budget" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // Load 2 chunks around chunk (20, -10) in Overworld, and 1 chunk in Nether.
+    marrow.sim_set_chunk_loaded(sim, 0i32, 20i32, -10i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 21i32, -10i32, true)
+    marrow.sim_set_chunk_loaded(sim, -1i32, 2i32, -1i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 325i32, 70i32, -155i32, 42u32)
+        assert on_init()
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 325.5f64,
+            y: 70.2f64,
+            z: -154.5f64,
+            yaw: 0.0f32,
+            pitch: -10.0f32,
+            partial_tick: 0.5f32,
+            dim: 0i32,
+            pad: 0u64,
+        })
+        assert on_client_tick() == 2u32
+        assert on_frame_begin() == 2u32
+        if live_snapshot() is .Some(snap) {
+            assert snap.loaded_chunks_seen == 2u32
+            assert snap.last_origin_block == 42u32
+        } else {
+            assert false
+        }
+
+        // Steady-state tick + frame are strictly zero-alloc.
+        let (lt, df): (u32, u32) = pt_budget_frame_and_tick()
+        assert lt == 2u32
+        assert df == 0u32
+
+        // Switch to Nether: queue resets and picks up Nether chunk (2, -1).
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 40.0f64,
+            y: 66.0f64,
+            z: -8.0f64,
+            yaw: 135.0f32,
+            pitch: 20.0f32,
+            partial_tick: 0.25f32,
+            dim: -1i32,
+            pad: 0u64,
+        })
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_shutdown()
+    }
+
+    // Rotated camera frustum: looking +Z (yaw=0) sees (0,4,1), looking -Z (yaw=180) culls (0,4,1).
+    assert pt_budget_frustum_probe(0.0f32, 0.0f32)
+    assert !pt_budget_frustum_probe(180.0f32, 0.0f32)
+}
+
+test "perf_terrain_hooks_v2_stationary_pose_and_center_probe_cache" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 20u64
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        // Empty center chunk is probed once on tick 20 and cached across sub-tick frames.
+        assert on_client_tick() == 0u32
+        assert on_frame_begin() == 0u32
+        assert on_frame_begin() == 0u32
+        // Loading the chunk and advancing tick causes on_frame_begin to probe and enqueue it.
+        marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.frame = 21u64
+        })
+        assert on_frame_begin() == 1u32
+        assert on_frame_begin() == 0u32
+        if live_snapshot() is .Some(snap) {
+            assert snap.frames_seen == 4u64
+            assert snap.drained_total == 1u64
+        } else {
+            assert false
+        }
+        assert on_shutdown()
+    }
+}
+
+test "perf_terrain_dim_isolation_clears_grid_and_extreme_coords_and_nan_cam" {
+    let st: PerfTerrainV2State = PerfTerrainV2State.new()
+    st.grid.set_section(0i32, 4i32, 0i32, VIS_ALL)
+    assert st.grid.loaded_count == 1u32
+    let _ = st.apply_frame_begin_at(1u64, 0i32, 8.0f64, 64.0f64, 8.0f64, 0.0f32, 0.0f32, true)
+    assert st.grid.loaded_count == 1u32
+
+    // Dimension switch clears both SectionBuildQueue and SectionGrid.
+    let _ = st.apply_frame_begin_at(2u64, -1i32, 8.0f64, 64.0f64, 8.0f64, 0.0f32, 0.0f32, false)
+    assert st.grid.loaded_count == 0u32
+
+    // World unload also clears SectionGrid.
+    st.grid.set_section(0i32, 4i32, 0i32, VIS_ALL)
+    st.apply_world_unload()
+    assert st.grid.loaded_count == 0u32
+
+    // Extreme finite camera coords that saturate i32 section indices do not trap on +/-1 ring scan.
+    let _ = st.apply_frame_begin_at(3u64, 0i32, 1.0e20f64, 64.0f64, -1.0e20f64, 0.0f32, 0.0f32, false)
+    let _ = st.apply_client_tick_at(4u64, 0i32, std.i32.MAX, 4i32, std.i32.MIN, 0x1FFu32, 1u32)
+    assert st.last_frustum_visible + st.last_frustum_culled == 9u32
+
+    // traverse_visible_sections fails open (all loaded sections visible) on NaN/Inf camera.
+    let g: SectionGrid = SectionGrid.new_filled(0i32, 0i32, 0i32, 2u32, 2u32, 2u32, VIS_ALL)
+    let scratch: TraversalScratch = TraversalScratch.new(8u64)
+    let out: [VisibleSection; 8] = [VisibleSection.empty(); 8]
+    let fr: math.Frustum = frustum_from_camera_pose(0.0f32, 0.0f32, 70.0f32, 1.0f32, 0.05f32, 128.0f32)
+    let ts: TraverseStats = traverse_visible_sections(g, fr, std.f64.NAN, 8.0f64, 8.0f64, mut scratch, mut out)
+    assert ts.sections_visible == 8u32 && ts.sections_written == 8u32
+}
+@budget(max_heap_allocs: 0)
+priv fn pt_budget_hooks_emit_28(
+    st: PerfTerrainV2State,
+    mut masks: [u8; 256],
+    mut batch: chunk.MultiDrawBatch,
+) -> (u8, u8, u32, u32) {
+    let m_s: u8 = st.visible_face_mask_for(RenderPass.Solid, 0i32, 0i32, 0i32)
+    let m_t: u8 = st.visible_face_mask_for(RenderPass.Tripwire, 0i32, 0i32, 0i32)
+    let d_s: u32 = st.emit_pass_batch(RenderPass.Solid, mut masks, mut batch)
+    let d_t: u32 = st.emit_pass_batch(RenderPass.Tripwire, mut masks, mut batch)
+    (m_s, m_t, d_s, d_t)
+}
+
+test "perf_terrain_hooks_v2_28_bucket_origin_table_and_tripwire_emit" {
+    let st: PerfTerrainV2State = PerfTerrainV2State.new()
+    assert st.origin_table.buckets.len() == 256u64 * 28u64
+    assert st.visible_face_mask_for(RenderPass.Solid, 0i32, 0i32, 0i32) == FACE_MASK_ALL
+    assert st.visible_face_mask_for(RenderPass.Tripwire, 0i32, 0i32, 0i32) == FACE_MASK_ALL
+
+    let tbl: chunk.BakedModelTable = chunk.baked_model_table_new(2u32)
+    let q28: Vec<chunk.BakedModelQuad> = Vec.with_capacity<chunk.BakedModelQuad>(28u64)
+    let p: u8 = 0u8
+    while p < 4u8 {
+        let f: u8 = 0u8
+        while f < 6u8 {
+            q28.push(chunk.baked_quad_box_face(
+                0i16, 0i16, 0i16, 64i16, 64i16, 64i16, f, 0u32, chunk.BAKED_CULL_NONE, chunk.BAKED_TINT_NONE, false, p,
+            ))
+            f += 1u8
+        }
+        q28.push(chunk.baked_quad_cross(0u8, 0u32, chunk.BAKED_TINT_NONE, p))
+        p += 1u8
+    }
+    assert chunk.baked_model_table_set_state(mut tbl, 1u32, q28.view_of(), chunk.BakedOcclusion.None)
+    let pad: chunk.PaddedSection = chunk.padded_section_new()
+    chunk.padded_section_fill_light(mut pad, 0u8, 15u8)
+    chunk.padded_section_set(mut pad, 2u32, 2u32, 2u32, 1u16)
+    let sprites: [chunk.SpriteRect; 1] = [chunk.sprite_rect_full()]
+    let no_tints: [u32] = []
+    let mesh: chunk.BakedSectionMesh = chunk.baked_section_mesh_with_capacity(32u64)
+    let _ms: chunk.MeshStats = chunk.mesh_section_baked(pad, tbl, sprites, no_tints, chunk.baked_mesh_options_default(0u16), mut mesh)
+
+    st.origin_table = chunk.region_origin_table_new(256u32, 384u32)
+    assert chunk.region_origin_table_upsert(mut st.origin_table, 0i32, 0i32, 0i32, mesh) == .Some(0u16)
+
+    let masks: [u8; 256] = [0u8; 256]
+    let batch: chunk.MultiDrawBatch = chunk.multi_draw_batch_new(64u64)
+    // Before camera sync, every pass emits all 7 buckets.
+    assert st.emit_pass_batch(RenderPass.Solid, mut masks, mut batch) == 7u32
+    assert st.emit_pass_batch(RenderPass.Tripwire, mut masks, mut batch) == 7u32
+
+    // After syncing to side view (-100, 8, 8), Solid culls East (keeps slot 6), Tripwire stays 0x7F.
+    let _dr: u32 = st.apply_frame_begin_at(1u64, 0i32, -100.0f64, 8.0f64, 8.0f64, 0.0f32, 0.0f32, false)
+    assert (st.last_face_mask & (1u8 << FACE_BUCKET_UNASSIGNED)) != 0u8
+    let (m_s, m_t, d_s, d_t): (u8, u8, u32, u32) = pt_budget_hooks_emit_28(st, mut masks, mut batch)
+    assert !face_mask_allows(m_s, FacingBucket.East)
+    assert face_mask_allows(m_s, FacingBucket.Unassigned)
+    assert m_t == FACE_MASK_ALL
+    assert d_s == 6u32
+    assert d_t == 7u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_budget_terrain_draw() -> u32 needs { marrow.Core, marrow.GpuV2 } {
+    on_vessel_terrain_draw()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_budget_terrain_hooks() -> (u32, u32) needs { marrow.Core, marrow.GpuV2, marrow.WorldRead } {
+    (on_vessel_terrain_rebuild(), on_vessel_terrain_draw())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_budget_all_hot_hooks() -> (u32, u32, u32, u32) needs { marrow.Core, marrow.GpuV2, marrow.WorldRead } {
+    (on_vessel_terrain_rebuild(), on_vessel_terrain_draw(), on_frame_begin(), on_client_tick())
+}
+
+test "perf_terrain_hooks_v2_terrain_hooks_disabled_fast_path_and_budget" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // Uninitialized fast path returns (0, 0) without allocating a box.
+    provide { marrow.SimHostV2(sim) } {
+        let (r0, d0): (u32, u32) = pt_budget_terrain_hooks()
+        assert r0 == 0u32
+        assert d0 == 0u32
+        assert marrow.Core.state_handle_get() == 0u64
+        assert !live_mdi_enabled()
+        assert live_terrain_hook_counts() == (0u64, 0u64)
+    }
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.terrain_mdi", "false")
+        assert on_init()
+        assert live_enabled()
+        assert !live_mdi_enabled()
+        assert on_client_tick() == 1u32
+
+        // Disabled MDI hooks skip rebuild drain and draw emission with 0 heap allocs.
+        let (r_off, d_off): (u32, u32) = pt_budget_terrain_hooks()
+        assert r_off == 0u32
+        assert d_off == 0u32
+        assert live_terrain_hook_counts() == (0u64, 0u64)
+        let .Some(s_off) = live_snapshot() else {
+            assert false
+            return
+        }
+        assert s_off.pending_count == 1u32
+
+        // vessel.mdi_terrain = "false" disables both module and MDI hooks.
+        marrow.Save.cfg_set("vessel.terrain_mdi", "")
+        marrow.Save.cfg_set("vessel.mdi_terrain", "false")
+        assert !on_config_reload()
+        assert !live_enabled()
+        assert !live_mdi_enabled()
+        assert pt_budget_all_hot_hooks() == (0u32, 0u32, 0u32, 0u32)
+
+        // Arm B master disable (vessel.enabled = "false") stays zero-alloc across all hot hooks.
+        marrow.Save.cfg_set("vessel.mdi_terrain", "true")
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        assert !on_config_reload()
+        assert !live_enabled()
+        assert !live_mdi_enabled()
+        assert pt_budget_all_hot_hooks() == (0u32, 0u32, 0u32, 0u32)
+
+        // Re-enabling drains queued section on on_vessel_terrain_rebuild and stays zero-alloc.
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert on_config_reload()
+        assert live_enabled()
+        assert live_mdi_enabled()
+        let (r_on, d_empty): (u32, u32) = pt_budget_terrain_hooks()
+        assert r_on == 1u32
+        assert d_empty == 0u32
+        assert live_terrain_hook_counts() == (1u64, 1u64)
+
+        // Populate one 28-bucket section into origin_table and verify zero-alloc draw emission.
+        let tbl: chunk.BakedModelTable = chunk.baked_model_table_new(2u32)
+        let q28: Vec<chunk.BakedModelQuad> = Vec.with_capacity<chunk.BakedModelQuad>(28u64)
+        let p: u8 = 0u8
+        while p < 4u8 {
+            let f: u8 = 0u8
+            while f < 6u8 {
+                q28.push(chunk.baked_quad_box_face(
+                    0i16, 0i16, 0i16, 64i16, 64i16, 64i16, f, 0u32, chunk.BAKED_CULL_NONE, chunk.BAKED_TINT_NONE, false, p,
+                ))
+                f += 1u8
+            }
+            q28.push(chunk.baked_quad_cross(0u8, 0u32, chunk.BAKED_TINT_NONE, p))
+            p += 1u8
+        }
+        assert chunk.baked_model_table_set_state(mut tbl, 1u32, q28.view_of(), chunk.BakedOcclusion.None)
+        let pad: chunk.PaddedSection = chunk.padded_section_new()
+        chunk.padded_section_fill_light(mut pad, 0u8, 15u8)
+        chunk.padded_section_set(mut pad, 2u32, 2u32, 2u32, 1u16)
+        let sprites: [chunk.SpriteRect; 1] = [chunk.sprite_rect_full()]
+        let no_tints: [u32] = []
+        let mesh: chunk.BakedSectionMesh = chunk.baked_section_mesh_with_capacity(32u64)
+        let _ms: chunk.MeshStats = chunk.mesh_section_baked(pad, tbl, sprites, no_tints, chunk.baked_mesh_options_default(0u16), mut mesh)
+
+        let h: u64 = marrow.Core.state_handle_get()
+        let claimed_ok: bool = match std.hot.try_box_claim<PerfTerrainLiveBox>(h) {
+            .Claimed { value } => {
+                let box_val: PerfTerrainLiveBox = move value
+                box_val.state.has_camera = false
+                box_val.state.origin_table = chunk.region_origin_table_new(256u32, 384u32)
+                let ins: Option<u16> = chunk.region_origin_table_upsert(mut box_val.state.origin_table, 0i32, 0i32, 0i32, mesh)
+                let _: Option<PerfTerrainLiveBox> = std.hot.try_box_put<PerfTerrainLiveBox>(h, move box_val)
+                ins == .Some(0u16)
+            }
+            .Busy => false,
+            .Invalid => false,
+        }
+        assert claimed_ok
+
+        let (r_idle, d_full): (u32, u32) = pt_budget_terrain_hooks()
+        assert r_idle == 0u32
+        assert d_full == 28u32
+        assert live_terrain_hook_counts() == (2u64, 2u64)
+        // All four pass batches remain preserved simultaneously without clobbering earlier passes.
+        assert live_last_pass_draw_counts() == [7u32, 7u32, 7u32, 7u32]
+        let copy_buf: chunk.MultiDrawBatch = chunk.multi_draw_batch_new(16u64)
+        assert live_copy_pass_batch(RenderPass.Solid, mut copy_buf) == 7u32 && copy_buf.counts[0u64] == 6i32
+        assert live_copy_pass_batch(RenderPass.Cutout, mut copy_buf) == 7u32 && copy_buf.counts[0u64] == 6i32
+        assert live_copy_pass_batch(RenderPass.Translucent, mut copy_buf) == 7u32 && copy_buf.counts[0u64] == 6i32
+        assert live_copy_pass_batch(RenderPass.Tripwire, mut copy_buf) == 7u32 && copy_buf.counts[0u64] == 6i32
+        assert on_shutdown()
+    }
+}
+
+test "perf_terrain_hooks_v2_rebuild_meshes_and_draws_without_manual_edit" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 2i32, 66i32, 2i32, 42u32)
+        assert on_init()
+        assert live_mdi_enabled()
+        assert live_resident_section_count() == 0u32
+
+        // Tick queues section (0, 4, 0); rebuild meshes and commits it with 0 heap allocs and no manual box edits.
+        assert on_client_tick() == 1u32
+        let (rebuilt, drawn): (u32, u32) = pt_budget_terrain_hooks()
+        assert rebuilt == 1u32
+        assert live_resident_section_count() == 1u32
+        assert live_terrain_mesh_counts() == (1u64, 0u64, 0u64)
+        // Default camera (0, 64, 0) sits on the min corner of (0, 4, 0), so 3 of 6 faces are visible.
+        assert drawn == 3u32
+        let pcounts: [u32; 4] = live_last_pass_draw_counts()
+        assert pcounts == [3u32, 0u32, 0u32, 0u32]
+
+        let batch: chunk.MultiDrawBatch = chunk.multi_draw_batch_new(16u64)
+        assert live_copy_pass_batch(RenderPass.Solid, mut batch) == 3u32
+        assert batch.counts.len() == 3u64
+        assert batch.counts[0u64] == 6i32 && batch.counts[1u64] == 6i32 && batch.counts[2u64] == 6i32
+        assert live_copy_pass_batch(RenderPass.Cutout, mut batch) == 0u32
+
+        // Unloading the chunk removes its resident section and clears retained draw batches.
+        marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, false)
+        assert on_client_tick() == 0u32
+        assert live_resident_section_count() == 0u32
+        assert on_vessel_terrain_draw() == 0u32
+        assert live_last_pass_draw_counts() == [0u32, 0u32, 0u32, 0u32]
+        assert live_copy_pass_batch(RenderPass.Solid, mut batch) == 0u32
+
+        // Clearing blocks and reloading the chunk meshes as empty without inserting a resident section.
+        marrow.WorldWrite.set_block(0i32, 2i32, 66i32, 2i32, 0u32)
+        marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+        assert on_client_tick() == 1u32
+        let (rebuilt_empty, drawn_empty): (u32, u32) = pt_budget_terrain_hooks()
+        assert rebuilt_empty == 1u32
+        assert drawn_empty == 0u32
+        assert live_resident_section_count() == 0u32
+        assert on_shutdown()
+    }
+}
+
+test "perf_terrain_hooks_v2_frame_begin_handoff_and_stale_task_rejection" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        // Two adjacent solid blocks share 1 culled interior face pair -> 10 quads (60 indices).
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 1u32)
+        marrow.WorldWrite.set_block(0i32, 5i32, 68i32, 4i32, 1u32)
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 8.5f64,
+            y: 72.5f64,
+            z: 8.5f64,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            partial_tick: 0.0f32,
+            dim: 0i32,
+            pad: 0u64,
+        })
+        assert on_init()
+        assert on_client_tick() == 1u32
+        // Drain on frame_begin stages the task instead of discarding it before rebuild runs.
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 1u32
+        assert on_vessel_terrain_draw() == 6u32
+
+        let batch: chunk.MultiDrawBatch = chunk.multi_draw_batch_new(16u64)
+        assert live_copy_pass_batch(RenderPass.Solid, mut batch) == 6u32
+        let total_idx: i32 = 0i32
+        let i: u64 = 0u64
+        while i < batch.counts.len() {
+            total_idx += batch.counts[i]
+            i += 1u64
+        }
+        assert total_idx == 60i32
+
+        // Canceling a staged task drops it as stale instead of committing stale geometry.
+        marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, true)
+        marrow.WorldWrite.set_block(0i32, 18i32, 68i32, 2i32, 1u32)
+        assert on_client_tick() == 2u32
+        assert on_frame_begin() == 1u32
+        let h: u64 = marrow.Core.state_handle_get()
+        match std.hot.try_box_claim<PerfTerrainLiveBox>(h) {
+            .Claimed { value } => {
+                let box_val: PerfTerrainLiveBox = move value
+                assert box_val.state.queue.cancel(1i32, 4i32, 0i32) || box_val.state.queue.cancelled_count > 0u64
+                let _: Option<PerfTerrainLiveBox> = std.hot.try_box_put<PerfTerrainLiveBox>(h, move box_val)
+            }
+            .Busy => assert false,
+            .Invalid => assert false,
+        }
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 1u32
+        let (committed, _removed, stale): (u64, u64, u64) = live_terrain_mesh_counts()
+        assert committed == 1u64 && stale == 1u64
+        assert on_shutdown()
+    }
+}
+
+test "perf_terrain_hooks_v2_mdi_key_precedence_both_conflict_directions" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+
+        // With perf_terrain.enabled=true, canonical vessel.mdi_terrain beats fallback vessel.terrain_mdi.
+        marrow.Save.cfg_set("perf_terrain.enabled", "true")
+        marrow.Save.cfg_set("vessel.terrain_mdi", "false")
+        marrow.Save.cfg_set("vessel.mdi_terrain", "true")
+        assert on_config_reload()
+        assert live_enabled()
+        assert live_mdi_enabled()
+
+        marrow.Save.cfg_set("vessel.terrain_mdi", "true")
+        marrow.Save.cfg_set("vessel.mdi_terrain", "false")
+        assert on_config_reload()
+        assert live_enabled()
+        assert !live_mdi_enabled()
+
+        // With perf_terrain.enabled unset, canonical vessel.mdi_terrain still governs both directions.
+        marrow.Save.cfg_set("perf_terrain.enabled", "")
+        marrow.Save.cfg_set("vessel.terrain_mdi", "false")
+        marrow.Save.cfg_set("vessel.mdi_terrain", "true")
+        assert on_config_reload()
+        assert live_enabled()
+        assert live_mdi_enabled()
+
+        marrow.Save.cfg_set("vessel.terrain_mdi", "true")
+        marrow.Save.cfg_set("vessel.mdi_terrain", "false")
+        assert !on_config_reload()
+        assert !live_enabled()
+        assert !live_mdi_enabled()
+        assert on_shutdown()
+    }
+}
+
+priv fn pt_cam_at_section(dim: i32, sx: i32, sy: i32, sz: i32) -> marrow.CameraPose {
+    marrow.CameraPose {
+        x: sx.to_f64() * 16.0f64 + 8.5f64,
+        y: sy.to_f64() * 16.0f64 + 8.5f64,
+        z: sz.to_f64() * 16.0f64 + 8.5f64,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        partial_tick: 0.0f32,
+        dim: dim,
+        pad: 0u64,
+    }
+}
+
+priv fn pt_sum_batch_indices(batch: chunk.MultiDrawBatch) -> i32 {
+    let total: i32 = 0i32
+    let i: u64 = 0u64
+    while i < batch.counts.len() {
+        total += batch.counts[i]
+        i += 1u64
+    }
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_budget_lifecycle_hooks() -> (bool, u32, u32, u32) needs { marrow.Core, marrow.WorldRead } {
+    (on_world_load(), on_chunk_unload(), on_block_place(), on_block_break())
+}
+
+test "perf_terrain_hooks_v2_unloaded_columns_retire_and_never_exhaust_generations" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        let step: i32 = 0i32
+        while step < 135i32 {
+            let sx: i32 = step * 3i32
+            marrow.sim_set_chunk_loaded(sim, 0i32, sx, 0i32, true)
+            if step > 0i32 {
+                marrow.sim_set_chunk_loaded(sim, 0i32, (step - 1i32) * 3i32, 0i32, false)
+            }
+            marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, sx, 4i32, 0i32))
+            assert on_client_tick() == 1u32
+            assert on_frame_begin() == 1u32
+            assert on_vessel_terrain_rebuild() == 1u32
+            step += 1i32
+        }
+        let h: u64 = marrow.Core.state_handle_get()
+        match std.hot.try_box_claim<PerfTerrainLiveBox>(h) {
+            .Claimed { value } => {
+                let box_val: PerfTerrainLiveBox = move value
+                assert box_val.state.queue.tracked_generations() == 1u32
+                assert box_val.state.queue.current_generation(134i32 * 3i32, 4i32, 0i32) != BUILD_GEN_NONE
+                assert box_val.digest_len == 1u32
+                let _: Option<PerfTerrainLiveBox> = std.hot.try_box_put<PerfTerrainLiveBox>(h, move box_val)
+            }
+            .Busy => assert false,
+            .Invalid => assert false,
+        }
+        marrow.sim_set_chunk_loaded(sim, 0i32, 134i32 * 3i32, 0i32, false)
+
+        // Nonempty unloaded section outside the 3x3 ring is removed from draws.
+        marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 1u32)
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 0i32, 4i32, 0i32))
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 1u32
+        assert on_vessel_terrain_draw() == 6u32
+
+        marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, false)
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 3i32, 4i32, 0i32))
+        assert on_client_tick() == 0u32
+        assert live_resident_section_count() == 0u32
+        assert on_vessel_terrain_draw() == 0u32
+
+        // Multi-Y tracked sections in one column all evict on on_chunk_unload in matching dim.
+        marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, true)
+        marrow.WorldWrite.set_block(0i32, 18i32, 68i32, 2i32, 1u32)
+        marrow.WorldWrite.set_block(0i32, 18i32, 84i32, 2i32, 1u32)
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 1i32, 4i32, 0i32))
+        assert on_client_tick() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 1i32, 5i32, 0i32))
+        assert on_client_tick() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 2u32
+
+        // Empty hook_id and wrong-dimension unload leave tracked sections untouched.
+        marrow.sim_set_event_context(sim, marrow.event_context_empty())
+        assert on_chunk_unload() == 0u32
+        let wrong_ev: marrow.EventContext = marrow.event_context_empty()
+        wrong_ev.hook_id = 24u16
+        wrong_ev.dim = -1i32
+        wrong_ev.cx = 1i32
+        wrong_ev.cz = 0i32
+        marrow.sim_set_event_context(sim, wrong_ev)
+        assert on_chunk_unload() == 0u32
+        assert live_resident_section_count() == 2u32
+
+        let unload_ev: marrow.EventContext = marrow.event_context_empty()
+        unload_ev.hook_id = 24u16
+        unload_ev.dim = 0i32
+        unload_ev.cx = 1i32
+        unload_ev.cz = 0i32
+        marrow.sim_set_event_context(sim, unload_ev)
+        assert on_chunk_unload() == 2u32
+        assert live_resident_section_count() == 0u32
+
+        // Unloading inside the 3x3 ring while camera is on a different Y also evicts all Y.
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 1i32, 4i32, 0i32))
+        assert on_client_tick() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 1i32, 5i32, 0i32))
+        assert on_client_tick() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, false)
+        assert on_client_tick() == 0u32
+        assert live_resident_section_count() == 0u32
+        assert on_shutdown()
+    }
+
+    // Even when 135 distinct sections remain loaded inside the active window, gen tracking stays bounded.
+    let st: PerfTerrainV2State = PerfTerrainV2State.new()
+    let tick: u64 = 1u64
+    let sy: i32 = 0i32
+    while sy < 9i32 {
+        let sx: i32 = 0i32
+        while sx < 15i32 {
+            let _ = st.apply_frame_begin_at(
+                tick,
+                0i32,
+                sx.to_f64() * 16.0f64 + 8.0f64,
+                sy.to_f64() * 16.0f64 + 8.0f64,
+                8.0f64,
+                0.0f32,
+                0.0f32,
+                true,
+            )
+            assert st.queue.tracked_generations() <= 128u32
+            assert st.queue.current_generation(sx, sy, 0i32) != BUILD_GEN_NONE
+            tick += 1u64
+            sx += 1i32
+        }
+        sy += 1i32
+    }
+}
+
+test "perf_terrain_hooks_v2_block_change_rebuilds_without_unload_and_halo_neighbors" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 42u32)
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 0i32, 4i32, 0i32))
+        assert on_init()
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 1u32
+        assert on_vessel_terrain_draw() == 6u32
+
+        // Steady-state tick + frame stays zero-alloc and does not re-enqueue unchanged sections.
+        let (lt0, df0): (u32, u32) = pt_budget_frame_and_tick()
+        assert lt0 == 1u32 && df0 == 0u32
+
+        // Breaking the only block without unloading triggers a rebuild and removes the batch.
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 0u32)
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 0u32
+        assert on_vessel_terrain_draw() == 0u32
+        assert live_last_pass_draw_counts() == [0u32, 0u32, 0u32, 0u32]
+
+        let batch: chunk.MultiDrawBatch = chunk.multi_draw_batch_new(16u64)
+        assert live_copy_pass_batch(RenderPass.Solid, mut batch) == 0u32
+
+        // Placing a block back without unloading triggers a rebuild and restores the batch.
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 7u32)
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 1u32
+        assert on_vessel_terrain_draw() == 6u32
+
+        // Swapping it for another block keeps the count, and still needs a new mesh.
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 8u32)
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+
+        // Cross-border edit without unloading re-enqueues the neighbor section sharing the halo face.
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 0u32)
+        marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, true)
+        marrow.WorldWrite.set_block(0i32, 15i32, 68i32, 4i32, 1u32)
+        marrow.WorldWrite.set_block(0i32, 16i32, 68i32, 4i32, 1u32)
+        assert on_client_tick() == 2u32
+        assert on_frame_begin() == 2u32
+        assert on_vessel_terrain_rebuild() == 2u32
+        assert live_resident_section_count() == 2u32
+        let _ = on_vessel_terrain_draw()
+        let _ = live_copy_pass_batch(RenderPass.Solid, mut batch)
+        // Camera in (0,4,0) sees 5 faces of (15,68,4) and 4 faces of (16,68,4) (East culled) -> 54 indices.
+        assert pt_sum_batch_indices(batch) == 54i32
+
+        marrow.WorldWrite.set_block(0i32, 16i32, 68i32, 4i32, 0u32)
+        assert on_client_tick() == 2u32
+        assert on_frame_begin() == 2u32
+        assert on_vessel_terrain_rebuild() == 2u32
+        assert live_resident_section_count() == 1u32
+        assert on_vessel_terrain_draw() == 6u32
+        let _ = live_copy_pass_batch(RenderPass.Solid, mut batch)
+        // Remaining cube at (15, 68, 4) now exposes all 6 faces -> 36 indices.
+        assert pt_sum_batch_indices(batch) == 36i32
+
+        // Explicit on_block_break / on_block_place re-enqueue primary + tracked negative-coord halo neighbor.
+        marrow.sim_set_chunk_loaded(sim, 0i32, -1i32, 0i32, true)
+        assert on_client_tick() == 3u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+
+        let ev_border: marrow.EventContext = marrow.event_context_empty()
+        ev_border.hook_id = 21u16
+        ev_border.dim = 0i32
+        ev_border.x = 0i32
+        ev_border.y = 66i32
+        ev_border.z = 2i32
+        marrow.sim_set_event_context(sim, ev_border)
+        assert on_block_break() == 2u32
+        assert on_frame_begin() == 2u32
+        assert on_vessel_terrain_rebuild() == 2u32
+
+        let ev_neg: marrow.EventContext = marrow.event_context_empty()
+        ev_neg.hook_id = 20u16
+        ev_neg.dim = 0i32
+        ev_neg.x = -1i32
+        ev_neg.y = 66i32
+        ev_neg.z = 2i32
+        marrow.sim_set_event_context(sim, ev_neg)
+        assert on_block_place() == 2u32
+
+        let ev_dim: marrow.EventContext = ev_neg
+        ev_dim.dim = -1i32
+        marrow.sim_set_event_context(sim, ev_dim)
+        assert on_block_place() == 0u32
+
+        marrow.sim_set_event_context(sim, marrow.event_context_empty())
+        assert on_block_break() == 0u32
+        assert on_shutdown()
+    }
+}
+
+// Section of the block, then the range of neighbours to rebuild on X, Y and Z.
+priv fn rebuild_range(x: i32, y: i32, z: i32) -> [i32; 9] {
+    let (sx, sy, sz, dx0, dx1, dy0, dy1, dz0, dz1): (i32, i32, i32, i32, i32, i32, i32, i32, i32) = prk_block_neighbor_bounds(x, y, z)
+    [sx, sy, sz, dx0, dx1, dy0, dy1, dz0, dz1]
+}
+
+test "a block on a section border also changes the sections that touch it" {
+    assert rebuild_range(20i32, 20i32, 20i32) == [1i32, 1i32, 1i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32]
+    assert rebuild_range(16i32, 31i32, -1i32) == [1i32, 1i32, -1i32, -1i32, 0i32, 0i32, 1i32, 0i32, 1i32]
+    assert rebuild_range(31i32, 16i32, -16i32) == [1i32, 1i32, -1i32, 0i32, 1i32, -1i32, 0i32, -1i32, 0i32]
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        let empty: PrkSectionDigest = prk_compute_section_digest(0i32, 0i32, 0i32, 0i32)
+        let border: [(i32, i32, i32); 6] =
+            [(0i32, 5i32, 5i32), (15i32, 5i32, 5i32), (5i32, 0i32, 5i32), (5i32, 15i32, 5i32), (5i32, 5i32, 0i32), (5i32, 5i32, 15i32)]
+        for face in 0u64..6u64 {
+            let (x, y, z): (i32, i32, i32) = border[face]
+            marrow.WorldWrite.set_block(0i32, x, y, z, 1u32)
+            let d: PrkSectionDigest = prk_compute_section_digest(0i32, 0i32, 0i32, 0i32)
+            marrow.WorldWrite.set_block(0i32, x, y, z, 0u32)
+            let changed: [bool; 6] = [
+                d.face_neg_x != empty.face_neg_x,
+                d.face_pos_x != empty.face_pos_x,
+                d.face_neg_y != empty.face_neg_y,
+                d.face_pos_y != empty.face_pos_y,
+                d.face_neg_z != empty.face_neg_z,
+                d.face_pos_z != empty.face_pos_z,
+            ]
+            for other in 0u64..6u64 { assert (face, other, changed[other]) == (face, other, other == face) }
+        }
+    }
+}
+
+test "a section is sampled with the light of each block next to its own blocks" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 6i32, 42u32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            // Block light 5 and sky light 9 to the west, 7 and 2 to the east.
+            s.dims[0u64].lights.insert(marrow.pack_block_pos(3i32, 68i32, 6i32), 0x95u8)
+            s.dims[0u64].lights.insert(marrow.pack_block_pos(5i32, 68i32, 6i32), 0x27u8)
+        })
+        let mesher: chunk.BakedModelChunkMesher = prk_build_default_mesher()
+        let pad: chunk.PaddedSection = chunk.padded_section_new()
+        let (nonempty, _): (bool, PrkSectionDigest) = prk_sample_padded_section(0i32, 0i32, 4i32, 0i32, mesher.models, mut pad)
+        assert nonempty
+        // Padded coordinates start one block before the section.
+        let west: u64 = chunk.padded_idx(4u32, 5u32, 7u32).to_u64()
+        let east: u64 = chunk.padded_idx(6u32, 5u32, 7u32).to_u64()
+        assert (pad.block_light[west], pad.sky_light[west]) == (5u8, 9u8)
+        assert (pad.block_light[east], pad.sky_light[east]) == (7u8, 2u8)
+    }
+}
+
+test "perf_terrain_hooks_v2_slot_collision_forgets_displaced_and_rebuilds_on_return" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    assert chunk.region_section_slot(0i32, 4i32, 0i32) == chunk.region_section_slot(8i32, 4i32, 0i32)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 8i32, 0i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 1u32)
+        marrow.WorldWrite.set_block(0i32, 132i32, 68i32, 4i32, 1u32)
+        assert on_init()
+
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 0i32, 4i32, 0i32))
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 1u32
+
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 8i32, 4i32, 0i32))
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 1u32
+
+        let h: u64 = marrow.Core.state_handle_get()
+        match std.hot.try_box_claim<PerfTerrainLiveBox>(h) {
+            .Claimed { value } => {
+                let box_val: PerfTerrainLiveBox = move value
+                let slot_i: u64 = chunk.region_section_slot(8i32, 4i32, 0i32).to_u64()
+                assert box_val.state.origin_table.entries[slot_i].occupied
+                assert box_val.state.origin_table.entries[slot_i].sx == 8i32
+                assert box_val.state.queue.current_generation(0i32, 4i32, 0i32) == BUILD_GEN_NONE
+                assert box_val.state.grid.loaded_count == 0u32
+                let _: Option<PerfTerrainLiveBox> = std.hot.try_box_put<PerfTerrainLiveBox>(h, move box_val)
+            }
+            .Busy => assert false,
+            .Invalid => assert false,
+        }
+
+        // Returning to (0, 4, 0) rebuilds it because its displaced generation was forgotten.
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 0i32, 4i32, 0i32))
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 1u32
+
+        match std.hot.try_box_claim<PerfTerrainLiveBox>(h) {
+            .Claimed { value } => {
+                let box_val: PerfTerrainLiveBox = move value
+                let slot_i: u64 = chunk.region_section_slot(0i32, 4i32, 0i32).to_u64()
+                assert box_val.state.origin_table.entries[slot_i].occupied
+                assert box_val.state.origin_table.entries[slot_i].sx == 0i32
+                assert box_val.state.queue.current_generation(8i32, 4i32, 0i32) == BUILD_GEN_NONE
+                assert box_val.state.grid.loaded_count == 1u32
+                let _: Option<PerfTerrainLiveBox> = std.hot.try_box_put<PerfTerrainLiveBox>(h, move box_val)
+            }
+            .Busy => assert false,
+            .Invalid => assert false,
+        }
+        assert on_shutdown()
+    }
+}
+
+test "perf_terrain_hooks_v2_enabling_mdi_by_reload_rebuilds_drained_sections" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 1u32)
+        marrow.Save.cfg_set("perf_terrain.enabled", "true")
+        marrow.Save.cfg_set("vessel.mdi_terrain", "false")
+        assert on_init()
+        assert live_enabled()
+        assert !live_mdi_enabled()
+
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 0u32
+        assert live_resident_section_count() == 0u32
+
+        // Enabling MDI via reload invalidates drained generations so the next tick repopulates and builds.
+        marrow.Save.cfg_set("vessel.mdi_terrain", "true")
+        assert on_config_reload()
+        assert live_mdi_enabled()
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 1u32
+        assert on_vessel_terrain_draw() == 3u32
+        assert on_shutdown()
+    }
+}
+
+test "perf_terrain_hooks_v2_world_load_and_seed_change_reset_same_dimension" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    provide { marrow.SimHostV2(sim) } {
+        // Uninitialized lifecycle hooks are strictly zero-alloc and allocate no resident box.
+        let (wl0, cu0, bp0, bb0): (bool, u32, u32, u32) = pt_budget_lifecycle_hooks()
+        assert wl0 && cu0 == 0u32 && bp0 == 0u32 && bb0 == 0u32
+        assert marrow.Core.state_handle_get() == 0u64
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.rng_seed = 100u64
+        })
+        marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 1u32)
+        assert on_init()
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert on_vessel_terrain_draw() == 3u32
+        assert live_resident_section_count() == 1u32
+
+        // Also stage a second section from world A without rebuilding it yet.
+        marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, true)
+        assert on_client_tick() == 2u32
+        assert on_frame_begin() == 1u32
+
+        // World load in the same dimension and seed clears resident, staged, probe, and draw state.
+        assert on_world_load()
+        assert live_resident_section_count() == 0u32
+        assert live_last_pass_draw_counts() == [0u32, 0u32, 0u32, 0u32]
+        let h: u64 = marrow.Core.state_handle_get()
+        match std.hot.try_box_claim<PerfTerrainLiveBox>(h) {
+            .Claimed { value } => {
+                let box_val: PerfTerrainLiveBox = move value
+                assert box_val.staged_tasks.len() == 0u64
+                assert !box_val.has_center_probe
+                assert box_val.digest_len == 0u32
+                assert box_val.state.queue.tracked_generations() == 0u32
+                assert box_val.state.grid.loaded_count == 0u32
+                let _: Option<PerfTerrainLiveBox> = std.hot.try_box_put<PerfTerrainLiveBox>(h, move box_val)
+            }
+            .Busy => assert false,
+            .Invalid => assert false,
+        }
+
+        // Rebuild in world B (empty) and verify a world seed change also resets without on_world_load.
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 1u32)
+        marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, false)
+        assert on_client_tick() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 1u32
+
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 0u32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.rng_seed = 200u64
+        })
+        assert on_vessel_terrain_draw() == 0u32
+        assert live_resident_section_count() == 0u32
+        assert on_client_tick() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert live_resident_section_count() == 0u32
+        assert on_shutdown()
+    }
+}
+
+test "perf_terrain_hooks_v2_holder_lifecycle_and_outside_ring_prune" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let h: PerfTerrainV2Holder = PerfTerrainV2Holder.new()
+    defer h.release()
+
+    provide { marrow.SimHostV2(sim) } {
+        // Use nonzero chunk coords so copy-vs-ref bugs on cand_cx/cand_cz cannot hide behind zeroes.
+        marrow.sim_set_chunk_loaded(sim, 0i32, 5i32, -4i32, true)
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 5i32, 4i32, -4i32))
+        assert h.on_client_tick() == 1u32
+        assert h.on_frame_begin() == 1u32
+
+        // Leave the 3x3 ring and unload (5, -4); holder tick must prune (5, 4, -4).
+        marrow.sim_set_chunk_loaded(sim, 0i32, 5i32, -4i32, false)
+        marrow.sim_set_chunk_loaded(sim, 0i32, 8i32, -4i32, true)
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 8i32, 4i32, -4i32))
+        assert h.on_client_tick() == 1u32
+        assert h.on_frame_begin() == 1u32
+        let tracked_after_prune: u32 = std.sync.Shared.with_mutex(h.inner) { mut st =>
+            assert st.queue.current_generation(5i32, 4i32, -4i32) == BUILD_GEN_NONE
+            st.queue.tracked_generations()
+        }
+        assert tracked_after_prune == 1u32
+
+        // Holder on_block_place / on_block_break / on_chunk_unload / on_world_load.
+        let ev_bp: marrow.EventContext = marrow.event_context_empty()
+        ev_bp.hook_id = 20u16
+        ev_bp.dim = 0i32
+        ev_bp.x = 130i32
+        ev_bp.y = 68i32
+        ev_bp.z = -62i32
+        marrow.sim_set_event_context(sim, ev_bp)
+        assert h.on_block_place() == 1u32
+        assert h.on_frame_begin() == 1u32
+
+        let ev_cu: marrow.EventContext = marrow.event_context_empty()
+        ev_cu.hook_id = 24u16
+        ev_cu.dim = 0i32
+        ev_cu.cx = 8i32
+        ev_cu.cz = -4i32
+        marrow.sim_set_event_context(sim, ev_cu)
+        assert h.on_chunk_unload() == 1u32
+
+        assert h.on_client_tick() == 1u32
+        assert h.on_world_load()
+        assert h.snapshot().pending_count == 0u32
+    }
+}
+
+test "perf_terrain_hooks_v2_slot_collision_keeps_existing_on_failed_upsert" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 8i32, 0i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        // 1 isolated block in (0,4,0) -> 6 quads (24 verts, 36 indices).
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 1u32)
+        // 2 separated blocks in (8,4,0) -> 12 quads (48 verts, 72 indices).
+        marrow.WorldWrite.set_block(0i32, 132i32, 68i32, 4i32, 1u32)
+        marrow.WorldWrite.set_block(0i32, 135i32, 68i32, 4i32, 1u32)
+        assert on_init()
+
+        // Cap origin_table so (0,4,0) fits (24v/36i) but (8,4,0) cannot fit (48v/72i).
+        let h: u64 = marrow.Core.state_handle_get()
+        match std.hot.try_box_claim<PerfTerrainLiveBox>(h) {
+            .Claimed { value } => {
+                let box_val: PerfTerrainLiveBox = move value
+                box_val.state.origin_table = chunk.region_origin_table_new(24u32, 36u32)
+                let _: Option<PerfTerrainLiveBox> = std.hot.try_box_put<PerfTerrainLiveBox>(h, move box_val)
+            }
+            .Busy => assert false,
+            .Invalid => assert false,
+        }
+
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 0i32, 4i32, 0i32))
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+
+        marrow.sim_set_camera_pose(sim, pt_cam_at_section(0i32, 8i32, 4i32, 0i32))
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+
+        // Failed upsert must keep (0,4,0) resident, its grid entry intact, and its generation tracked.
+        match std.hot.try_box_claim<PerfTerrainLiveBox>(h) {
+            .Claimed { value } => {
+                let box_val: PerfTerrainLiveBox = move value
+                let slot_i: u64 = chunk.region_section_slot(0i32, 4i32, 0i32).to_u64()
+                assert box_val.state.origin_table.entries[slot_i].occupied
+                assert box_val.state.origin_table.entries[slot_i].sx == 0i32
+                assert box_val.state.queue.current_generation(0i32, 4i32, 0i32) != BUILD_GEN_NONE
+                assert box_val.state.grid.loaded_count == 1u32
+                assert box_val.state.queue.contains(8i32, 4i32, 0i32)
+                let _: Option<PerfTerrainLiveBox> = std.hot.try_box_put<PerfTerrainLiveBox>(h, move box_val)
+            }
+            .Busy => assert false,
+            .Invalid => assert false,
+        }
+        assert on_shutdown()
+    }
+}
+
+test "perf_terrain_hooks_v2_terrain_host_pass_cancel_and_arm_b_budget" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // Uninitialized fast path skips terrain_host_pass and cancel_event with zero heap allocs.
+    marrow.sim_set_terrain_host_pass_active(sim, true)
+    provide { marrow.SimHostV2(sim) } {
+        assert pt_budget_terrain_draw() == 0u32
+    }
+    assert marrow.sim_terrain_host_pass_calls(sim) == 0u32
+    assert !marrow.sim_event_cancelled(sim)
+
+    // Inactive host pass returns 0 and leaves vanilla rendering uncancelled.
+    marrow.sim_set_terrain_host_pass_active(sim, false)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert pt_budget_terrain_draw() == 0u32
+    }
+    assert marrow.sim_terrain_host_pass_calls(sim) == 0u32
+    assert !marrow.sim_event_cancelled(sim)
+
+    // Without an identified layer selector, on_vessel_terrain_draw leaves the host pass
+    // unrequested and vanilla uncancelled even when terrain_host_pass_active is true.
+    marrow.sim_set_terrain_host_pass_active(sim, true)
+    provide { marrow.SimHostV2(sim) } {
+        assert pt_budget_terrain_draw() == 0u32
+    }
+    assert marrow.sim_terrain_host_pass_calls(sim) == 0u32
+    assert marrow.sim_terrain_host_pass_mask(sim) == 0u8
+    assert !marrow.sim_event_cancelled(sim)
+
+    // Out-of-range pass_id is rejected before calling GpuV2.terrain_host_pass or cancel_event.
+    provide { marrow.SimHostV2(sim) } {
+        assert prk_dispatch_terrain_host_pass(marrow.GPU_TERRAIN_MAX_PASS_ID + 1u8) == 0u32
+    }
+    assert marrow.sim_terrain_host_pass_calls(sim) == 0u32
+    assert !marrow.sim_event_cancelled(sim)
+
+    // Inactive host pass returns 0 and leaves vanilla uncancelled.
+    marrow.sim_set_terrain_host_pass_active(sim, false)
+    provide { marrow.SimHostV2(sim) } {
+        assert prk_dispatch_terrain_host_pass(0u8) == 0u32
+    }
+    assert marrow.sim_terrain_host_pass_calls(sim) == 0u32
+    assert !marrow.sim_event_cancelled(sim)
+
+    // Valid pass_id at Solid (0) and the upper bound (GPU_TERRAIN_MAX_PASS_ID) queues the request
+    // (returning 1 for acceptance) without cancelling vanilla before rendering confirms draws.
+    marrow.sim_set_terrain_host_pass_active(sim, true)
+    provide { marrow.SimHostV2(sim) } {
+        assert prk_dispatch_terrain_host_pass(0u8) == 1u32
+    }
+    assert marrow.sim_terrain_host_pass_calls(sim) == 1u32
+    assert marrow.sim_terrain_host_pass_mask(sim) == 1u8
+    assert !marrow.sim_event_cancelled(sim)
+
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        assert prk_dispatch_terrain_host_pass(marrow.GPU_TERRAIN_MAX_PASS_ID) == 1u32
+    }
+    assert marrow.sim_terrain_host_pass_calls(sim) == 1u32
+    assert marrow.sim_terrain_host_pass_mask(sim) == (1u8 << marrow.GPU_TERRAIN_MAX_PASS_ID)
+    assert !marrow.sim_event_cancelled(sim)
+
+    // Populated local batches emit cleanly and neither request Solid nor cancel vanilla without a layer selector.
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_terrain_host_pass_active(sim, false)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 2i32, 66i32, 2i32, 1u32)
+        assert on_client_tick() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert on_vessel_terrain_draw() == 3u32
+    }
+    assert marrow.sim_terrain_host_pass_calls(sim) == 0u32
+    assert !marrow.sim_event_cancelled(sim)
+    marrow.sim_set_terrain_host_pass_active(sim, true)
+    provide { marrow.SimHostV2(sim) } {
+        assert pt_budget_terrain_draw() == 3u32
+    }
+    assert marrow.sim_terrain_host_pass_calls(sim) == 0u32
+    assert marrow.sim_terrain_host_pass_mask(sim) == 0u8
+    assert !marrow.sim_event_cancelled(sim)
+
+    // Arm B (vessel.enabled = false) stays zero-alloc and skips terrain_host_pass and cancel_event.
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_event_cancelled(sim, false)
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        assert !on_config_reload()
+        assert !live_enabled()
+        assert pt_budget_terrain_draw() == 0u32
+    }
+    assert marrow.sim_terrain_host_pass_calls(sim) == 0u32
+    assert !marrow.sim_event_cancelled(sim)
+
+    // Disabling MDI alone also stays zero-alloc and skips terrain_host_pass and cancel_event.
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set("perf_terrain.enabled", "true")
+        marrow.Save.cfg_set("vessel.mdi_terrain", "false")
+        assert on_config_reload()
+        assert live_enabled()
+        assert !live_mdi_enabled()
+        assert pt_budget_terrain_draw() == 0u32
+        assert on_shutdown()
+    }
+    assert marrow.sim_terrain_host_pass_calls(sim) == 0u32
+    assert !marrow.sim_event_cancelled(sim)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_budget_dormant_cold_cycle() -> (u32, u32, bool, bool, u32, u32, bool) needs {
+    marrow.Core,
+    marrow.GpuV2,
+    marrow.WorldRead,
+} {
+    // Call frame and tick before init to verify missing-slot cold hooks do not allocate.
+    let fb: u32 = on_frame_begin()
+    let ct: u32 = on_client_tick()
+    let init_ok: bool = on_init()
+    let rel_ok: bool = on_config_reload()
+    let rb: u32 = on_vessel_terrain_rebuild()
+    let dr: u32 = on_vessel_terrain_draw()
+    let shut_ok: bool = on_shutdown()
+    (fb, ct, init_ok, rel_ok, rb, dr, shut_ok)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_budget_dormant_anchored() -> (bool, bool, u32, u32, u32, u32) needs {
+    marrow.Core,
+    marrow.GpuV2,
+    marrow.WorldRead,
+} {
+    let rel_ok: bool = on_config_reload()
+    let init_ok: bool = on_init()
+    let fb: u32 = on_frame_begin()
+    let ct: u32 = on_client_tick()
+    let rb: u32 = on_vessel_terrain_rebuild()
+    let dr: u32 = on_vessel_terrain_draw()
+    (rel_ok, init_ok, fb, ct, rb, dr)
+}
+
+test "perf_terrain_hooks_v2_cold_arm_b_and_profile_off_zero_alloc" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert("vessel.enabled", "false")
+        s.config.insert("perf_terrain.enabled", "true")
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        let (fb0, ct0, i0, r0, rb0, dr0, s0): (u32, u32, bool, bool, u32, u32, bool) = pt_budget_dormant_cold_cycle()
+        assert fb0 == 0u32 && ct0 == 0u32 && i0 && !r0 && rb0 == 0u32 && dr0 == 0u32 && s0
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_generation() == 0u64
+        assert live_snapshot().is_none()
+        assert !live_enabled()
+        assert !live_mdi_enabled()
+
+        // Unset vessel.enabled with vessel.profile=off / vanilla_parity stays empty and zero-alloc.
+        marrow.Save.cfg_set("vessel.enabled", "")
+        marrow.Save.cfg_set("vessel.profile", "  OFF\t")
+        let (fb1, ct1, i1, r1, rb1, dr1, s1): (u32, u32, bool, bool, u32, u32, bool) = pt_budget_dormant_cold_cycle()
+        assert fb1 == 0u32 && ct1 == 0u32 && i1 && !r1 && rb1 == 0u32 && dr1 == 0u32 && s1
+        assert marrow.Core.state_handle_get() == 0u64
+
+        marrow.Save.cfg_set("vessel.profile", "Vanilla_Parity")
+        let (fb2, ct2, i2, r2, rb2, dr2, s2): (u32, u32, bool, bool, u32, u32, bool) = pt_budget_dormant_cold_cycle()
+        assert fb2 == 0u32 && ct2 == 0u32 && i2 && !r2 && rb2 == 0u32 && dr2 == 0u32 && s2
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+    let logs_off: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_off == 0u64
+
+    // Single-feature bisect: vessel.enabled=true + vessel.profile=off defaults terrain off until enabled.
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set("vessel.profile", "off")
+        marrow.Save.cfg_set("perf_terrain.enabled", "")
+        assert on_init()
+        let h: u64 = marrow.Core.state_handle_get()
+        assert h != 0u64
+        assert !live_enabled()
+        assert !live_mdi_enabled()
+
+        marrow.Save.cfg_set("perf_terrain.enabled", "true")
+        assert on_config_reload()
+        assert live_enabled()
+        assert live_mdi_enabled()
+        assert on_client_tick() == 1u32
+
+        // Anchored box transitions dormant in place on reload and init with zero heap allocs.
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        let (rel_off, init_off, fb_off, ct_off, rb_off, dr_off): (bool, bool, u32, u32, u32, u32) = pt_budget_dormant_anchored()
+        assert !rel_off && init_off
+        assert fb_off == 0u32 && ct_off == 0u32 && rb_off == 0u32 && dr_off == 0u32
+        assert marrow.Core.state_handle_get() == h
+        assert live_generation() == 4u64
+        assert !live_enabled()
+        assert !live_mdi_enabled()
+        assert on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+    let logs_on: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_on == 1u64
+}
+
+@derive(Copy)
+priv struct PtLiveMockVtableState {
+    pub handle: u64
+    pub host_caps: u64
+    pub has_builtin_mod: bool
+    pub ev_hook_id: u16
+    pub ev_flags: u32
+    pub pass_active: bool
+    pub pass_mask: u32
+    pub pass_calls: u32
+    pub cancel_calls: u32
+    pub wr_get_block_calls: u32
+    pub wr_other_calls: u32
+    pub event_ctx_calls: u32
+    pub other_calls: u32
+}
+
+priv fn pt_live_mock_state(host_caps: u64, has_builtin_mod: bool) -> PtLiveMockVtableState {
+    PtLiveMockVtableState {
+        handle: 0u64,
+        host_caps: host_caps,
+        has_builtin_mod: has_builtin_mod,
+        ev_hook_id: 0u16,
+        ev_flags: 0u32,
+        pass_active: true,
+        pass_mask: 0u32,
+        pass_calls: 0u32,
+        cancel_calls: 0u32,
+        wr_get_block_calls: 0u32,
+        wr_other_calls: 0u32,
+        event_ctx_calls: 0u32,
+        other_calls: 0u32,
+    }
+}
+
+priv layer PtLiveVtableInvoker(
+    st: std.sync.Shared<std.sync.Mutex<PtLiveMockVtableState>>,
+): marrow.VtableInvoker {
+    fn call(_ctx: marrow.VtableCallCtx, _svc_id: u32, op: u32, in_bytes: [u8], mut out: [u8]) -> i32 {
+        if op == marrow.OP_CORE_STATE_HANDLE_GET {
+            let h: u64 = std.sync.Shared.with_mutex<PtLiveMockVtableState, u64>(st, |mut s: PtLiveMockVtableState| -> u64 {
+                s.handle
+            })
+            let _ = marrow.encode_u64_resp(mut out, h)
+            return 8i32
+        }
+        if op == marrow.OP_CORE_STATE_HANDLE_SET {
+            if marrow.decode_u64_resp(in_bytes) is .Some(h) {
+                std.sync.Shared.with_mutex<PtLiveMockVtableState, ()>(st, |mut s: PtLiveMockVtableState| {
+                    s.handle = h
+                })
+            }
+            return 0i32
+        }
+        if op == marrow.OP_CORE_CFG_GET_STR {
+            if out.len() >= 1u64 {
+                out[0u64] = 0u8
+            }
+            return 1i32
+        }
+        if op == marrow.OP_CORE_HOST_CAPS_MASK {
+            let caps: u64 = std.sync.Shared.with_mutex<PtLiveMockVtableState, u64>(st, |mut s: PtLiveMockVtableState| -> u64 {
+                s.host_caps
+            })
+            let _ = marrow.encode_u64_resp(mut out, caps)
+            return 8i32
+        }
+        if op == marrow.OP_CORE_MOD_META {
+            let slot: u32 = marrow.decode_u32_resp(in_bytes) ?? 0u32
+            let builtin: bool = std.sync.Shared.with_mutex<PtLiveMockVtableState, bool>(st, |mut s: PtLiveMockVtableState| -> bool {
+                s.has_builtin_mod && slot == 0u32
+            })
+            let info: marrow.ModInfo = marrow.ModInfo {
+                slot: slot,
+                caps_mask: 0u64,
+                hooks_mask: 0u64,
+                traps: 0u32,
+                enabled: builtin,
+                last_us: 0u32,
+                is_builtin: builtin,
+            }
+            let _ = marrow.encode_mod_info(mut out, info)
+            return marrow.MOD_INFO_WIRE_BYTES.to_i32()
+        }
+        if op == marrow.OP_CORE_EVENT_CONTEXT {
+            let (hid, flg): (u16, u32) = std.sync.Shared.with_mutex<PtLiveMockVtableState, (u16, u32)>(
+                st,
+                |mut s: PtLiveMockVtableState| -> (u16, u32) {
+                    s.event_ctx_calls += 1u32
+                    (s.ev_hook_id, s.ev_flags)
+                },
+            )
+            let ev: marrow.EventContext = marrow.event_context_empty()
+            ev.hook_id = hid
+            ev.flags = flg
+            let _ = marrow.encode_event_context(mut out, ev)
+            return marrow.EVENT_CONTEXT_WIRE_BYTES.to_i32()
+        }
+        if op == marrow.OP_CORE_LOG {
+            return 0i32
+        }
+        if op == marrow.OP_CORE_CANCEL_EVENT {
+            std.sync.Shared.with_mutex<PtLiveMockVtableState, ()>(st, |mut s: PtLiveMockVtableState| {
+                s.cancel_calls += 1u32
+            })
+            return 0i32
+        }
+        if op == marrow.OP_GPU_TERRAIN_HOST_PASS {
+            let pid: u8 = marrow.decode_terrain_host_pass_req(in_bytes) ?? 0xFFu8
+            let rc: u32 = std.sync.Shared.with_mutex<PtLiveMockVtableState, u32>(st, |mut s: PtLiveMockVtableState| -> u32 {
+                s.pass_calls += 1u32
+                if pid < 32u8 {
+                    s.pass_mask = s.pass_mask | (1u32 << pid.to_u32())
+                }
+                if s.pass_active { 1u32 } else { 0u32 }
+            })
+            let _ = marrow.encode_u32_resp(mut out, rc)
+            return 4i32
+        }
+        if op == marrow.OP_WR_GET_BLOCK {
+            std.sync.Shared.with_mutex<PtLiveMockVtableState, ()>(st, |mut s: PtLiveMockVtableState| {
+                s.wr_get_block_calls += 1u32
+            })
+            let _ = marrow.encode_u32_resp(mut out, 1u32)
+            return 4i32
+        }
+        if op >= 0x0700u32 && op <= 0x07FFu32 {
+            std.sync.Shared.with_mutex<PtLiveMockVtableState, ()>(st, |mut s: PtLiveMockVtableState| {
+                s.wr_other_calls += 1u32
+            })
+            return 0i32
+        }
+        std.sync.Shared.with_mutex<PtLiveMockVtableState, ()>(st, |mut s: PtLiveMockVtableState| {
+            s.other_calls += 1u32
+        })
+        0i32
+    }
+}
+
+priv fn pt_builtin_mod_info() -> marrow.ModInfo {
+    marrow.ModInfo {
+        slot: 0u32,
+        caps_mask: 0u64,
+        hooks_mask: 0u64,
+        traps: 0u32,
+        enabled: true,
+        last_us: 0u32,
+        is_builtin: true,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_budget_live_cycle() -> (u32, u32, u32, u32, u32, u32, u32, bool) needs {
+    marrow.Core,
+    marrow.GpuV2,
+    marrow.WorldRead,
+} {
+    let ct: u32 = on_client_tick()
+    let fb: u32 = on_frame_begin()
+    let rb: u32 = on_vessel_terrain_rebuild()
+    let dr: u32 = on_vessel_terrain_draw()
+    let cu: u32 = on_chunk_unload()
+    let bp: u32 = on_block_place()
+    let bb: u32 = on_block_break()
+    let wl: bool = on_world_load()
+    (ct, fb, rb, dr, cu, bp, bb, wl)
+}
+
+test "perf_terrain_hooks_v2_live_host_skips_polling_and_maps_pass_bits" {
+    let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+        vtable_addr: 0x1000u64,
+        host_ctx: 0x2000u64,
+        mod_slot: 0u32,
+        granted_caps: std.u64.MAX,
+    }
+
+    // 1. Live host with HCAP_TERRAIN_HOOK (1 << 0) skips all WorldRead polling with zero allocs.
+    let mst: std.sync.Shared<std.sync.Mutex<PtLiveMockVtableState>> =
+        std.sync.Shared.new_mutex<PtLiveMockVtableState>(pt_live_mock_state(V2_HCAP_TERRAIN_HOOK, true))
+    defer std.sync.Shared.release_mutex<PtLiveMockVtableState>(move mst)
+
+    provide { marrow.VtableInvoker = PtLiveVtableInvoker(mst) } {
+        provide {
+            marrow.Core = marrow.BmodCoreLayer(ctx),
+            marrow.GpuV2 = marrow.BmodGpuLayer(ctx),
+            marrow.WorldRead = marrow.BmodWorldReadLayer(ctx),
+        } {
+            // Lazy pre-init acquisition also honors host ownership and performs zero WorldRead calls.
+            assert on_client_tick() == 0u32
+            assert on_frame_begin() == 0u32
+            assert on_init()
+            assert live_enabled()
+            assert live_mdi_enabled()
+
+            let (ct, fb, rb, dr, cu, bp, bb, wl): (u32, u32, u32, u32, u32, u32, u32, bool) = pt_budget_live_cycle()
+            assert ct == 0u32 && fb == 0u32 && rb == 0u32 && dr == 0u32
+            assert cu == 0u32 && bp == 0u32 && bb == 0u32 && wl
+            assert live_terrain_hook_counts() == (1u64, 1u64)
+            assert live_terrain_mesh_counts() == (0u64, 0u64, 0u64)
+            assert live_resident_section_count() == 0u32
+            assert live_last_pass_draw_counts() == [0u32; 4]
+
+            // Exact EventContext (hook_id == 41) pass-bit mapping under @budget(max_heap_allocs: 0).
+            let cases: [(u16, u32, u32, u32); 11] = [
+                (41u16, 0u32, 0u32, 0u32),
+                (41u16, V2_TERRAIN_PASS_BIT_SOLID, 1u32 << 0u32, 1u32),
+                (41u16, V2_TERRAIN_PASS_BIT_CUTOUT, 1u32 << 1u32, 1u32),
+                (41u16, V2_TERRAIN_PASS_BIT_CUTOUT_MIPPED, 1u32 << 2u32, 1u32),
+                (41u16, V2_TERRAIN_PASS_BIT_TRANSLUCENT, 1u32 << 3u32, 1u32),
+                (41u16, 16u32, 0u32, 0u32),
+                (41u16, V2_TERRAIN_PASS_BIT_SOLID | V2_TERRAIN_PASS_BIT_CUTOUT | V2_TERRAIN_PASS_BIT_CUTOUT_MIPPED, 0x07u32, 3u32),
+                (41u16, 0xFFFF_FFFFu32, 0x0Fu32, 4u32),
+                (0u16, 0x0Fu32, 0u32, 0u32),
+                (22u16, 0x0Fu32, 0u32, 0u32),
+                (40u16, 0x0Fu32, 0u32, 0u32),
+            ]
+            let ci: u64 = 0u64
+            while ci < cases.len() {
+                let (hid, flg, exp_mask, exp_calls): (u16, u32, u32, u32) = cases[ci]
+                std.sync.Shared.with_mutex<PtLiveMockVtableState, ()>(mst, |mut s: PtLiveMockVtableState| {
+                    s.ev_hook_id = hid
+                    s.ev_flags = flg
+                    s.pass_mask = 0u32
+                    s.pass_calls = 0u32
+                })
+                assert pt_budget_terrain_draw() == 0u32
+                let (got_mask, got_calls): (u32, u32) = std.sync.Shared.with_mutex<PtLiveMockVtableState, (u32, u32)>(
+                    mst,
+                    |mut s: PtLiveMockVtableState| -> (u32, u32) { (s.pass_mask, s.pass_calls) },
+                )
+                assert got_mask == exp_mask
+                assert got_calls == exp_calls
+                ci += 1u64
+            }
+
+            // Full SVC_ALL_MASK (0x07FF) on a live host stays in host-owned mode.
+            std.sync.Shared.with_mutex<PtLiveMockVtableState, ()>(mst, |mut s: PtLiveMockVtableState| {
+                s.host_caps = 0x07FFu64
+                s.pass_active = false
+                s.ev_hook_id = 41u16
+                s.ev_flags = V2_TERRAIN_PASS_BIT_SOLID
+            })
+            assert on_config_reload()
+            assert pt_budget_live_cycle().3 == 0u32
+            assert on_shutdown()
+        }
+    }
+    let snap: PtLiveMockVtableState = std.sync.Shared.with_mutex<PtLiveMockVtableState, PtLiveMockVtableState>(
+        mst,
+        |mut s: PtLiveMockVtableState| -> PtLiveMockVtableState { s },
+    )
+    assert snap.wr_get_block_calls == 0u32
+    assert snap.wr_other_calls == 0u32
+    assert snap.cancel_calls == 0u32
+    assert snap.other_calls == 0u32
+
+    // 2. SimHostV2 preserves local meshing when host_caps_mask == 0 (or bit 0 clear even with builtin mod),
+    //    clears local state when reloading into live host-owned mode, respects mdi_terrain = false,
+    //    and resumes local meshing when returning to host_caps_mask == 0.
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.host_caps_mask = 0u64
+    })
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 2i32, 66i32, 2i32, 1u32)
+        assert on_init()
+        assert on_client_tick() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert on_vessel_terrain_draw() == 3u32
+        assert live_resident_section_count() == 1u32
+
+        // Bit 0 clear (0x07FE) with a builtin mod stays in local SimHost mode.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.host_caps_mask = 0x07FEu64
+            s.mods.push(pt_builtin_mod_info())
+        })
+        assert on_config_reload()
+        assert on_client_tick() == 1u32
+        assert live_resident_section_count() == 1u32
+
+        // Enabling HCAP_TERRAIN_HOOK with builtin mod clears local state and suppresses CPU batch emit.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.host_caps_mask = V2_HCAP_TERRAIN_HOOK
+        })
+        assert on_config_reload()
+        assert live_resident_section_count() == 0u32
+        assert live_last_pass_draw_counts() == [0u32; 4]
+        assert on_client_tick() == 0u32
+        assert on_vessel_terrain_rebuild() == 0u32
+
+        // Disabling vessel.mdi_terrain (with perf_terrain kept enabled) skips terrain_host_pass
+        // even with hook_id == 41 and flags == 0x0F.
+        marrow.sim_set_terrain_host_pass_active(sim, true)
+        let ev: marrow.EventContext = marrow.event_context_empty()
+        ev.hook_id = 41u16
+        ev.flags = 0x0Fu32
+        marrow.sim_set_event_context(sim, ev)
+        marrow.Save.cfg_set("perf_terrain.enabled", "true")
+        marrow.Save.cfg_set("vessel.mdi_terrain", "false")
+        assert on_config_reload()
+        assert live_enabled()
+        assert !live_mdi_enabled()
+        assert pt_budget_terrain_draw() == 0u32
+        assert marrow.sim_terrain_host_pass_calls(sim) == 0u32
+
+        // Clearing host_caps_mask back to 0 restores local SimHost meshing on reload.
+        marrow.Save.cfg_set("vessel.mdi_terrain", "true")
+        marrow.sim_set_event_context(sim, marrow.event_context_empty())
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.host_caps_mask = 0u64
+        })
+        assert on_config_reload()
+        assert on_client_tick() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+        assert on_vessel_terrain_draw() == 3u32
+        assert on_shutdown()
+    }
+}
+

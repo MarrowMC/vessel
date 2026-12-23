@@ -1,0 +1,1521 @@
+namespace entitycull
+
+// O(1) BFS visible-section bitset culling, distance-scaled adaptive occlusion
+// cache, and flat fixed-capacity async DDA worker batch descriptor (VS-08).
+//
+// Replaces synchronous main-thread 9-ray DDA and 1-tick cache expiry with a
+// three-stage zero-allocation pipeline:
+// 1. O(1) fast-path skip guard (`aabb_should_skip`).
+// 2. O(1) `SectionVisBitset` test over `[floor(min/16)..=floor(max/16)]`
+//    (packed `u64` words produced by `perf_terrain` BFS graph traversal),
+//    culling hidden-section entities immediately with zero rays.
+// 3. `AdaptiveCullCache` lookup with distance-scaled TTL and immediate
+//    invalidation on camera-section change, entity movement `> 0.5` blocks,
+//    or `world_edit_gen` increments.
+//
+// Only uncached BFS-visible entities are appended to `AsyncDdaJobBatch` for
+// background C11 worker-pool execution (`msys_wp_submit`), while the main
+// thread returns cached or fail-open visibility immediately.
+
+/// Maximum number of chunk sections addressable by a single `SectionVisBitset`
+/// (`1,048,576` sections = `128 KiB` packed, matching `perf_terrain.MAX_GRID_SECTIONS`).
+pub const MAX_VIS_SECTIONS: u64 = 1_048_576u64
+
+/// Maximum number of chunk sections an entity AABB may span before
+/// `bfs_cull_entity_aabb` fails open to `true` (`8` sections = `2x2x2` corner).
+pub const MAX_BFS_AABB_SECTIONS: u64 = 8u64
+
+/// Squared distance threshold (`16^2 = 256` m^2) for the near adaptive TTL tier.
+pub const ADAPTIVE_DIST_NEAR_SQ: f64 = 256.0f64
+
+/// Squared distance threshold (`48^2 = 2,304` m^2) for the mid adaptive TTL tier.
+pub const ADAPTIVE_DIST_MID_SQ: f64 = 2304.0f64
+
+/// Squared distance threshold (`96^2 = 9,216` m^2) for the far adaptive TTL tier.
+pub const ADAPTIVE_DIST_FAR_SQ: f64 = 9216.0f64
+
+/// Adaptive cache lifetime in ticks for entities at distance `<= 16` blocks (`2`).
+pub const ADAPTIVE_TTL_NEAR: u64 = 2u64
+
+/// Adaptive cache lifetime in ticks for entities at distance `(16, 48]` blocks (`6`).
+pub const ADAPTIVE_TTL_MID: u64 = 6u64
+
+/// Adaptive cache lifetime in ticks for entities at distance `(48, 96]` blocks (`12`).
+pub const ADAPTIVE_TTL_FAR: u64 = 12u64
+
+/// Adaptive cache lifetime in ticks for entities at distance `> 96` blocks (`20`).
+pub const ADAPTIVE_TTL_VERY_FAR: u64 = 20u64
+
+/// Entity displacement threshold in blocks above which a cached entry is invalidated (`0.5`).
+pub const ADAPTIVE_MOVE_THRESHOLD: f64 = 0.5f64
+
+/// Squared entity displacement threshold (`0.25` blocks^2).
+pub const ADAPTIVE_MOVE_THRESHOLD_SQ: f64 = 0.25f64
+
+/// Default fixed job capacity for an `AsyncDdaJobBatch` (`1,024`).
+pub const DEFAULT_ASYNC_BATCH_CAPACITY: u64 = 1024u64
+
+/// Maximum fixed job capacity for an `AsyncDdaJobBatch` (`16,384`).
+pub const MAX_ASYNC_BATCH_CAPACITY: u64 = 16384u64
+
+/// Worker result tag indicating the async DDA job has not been evaluated yet (`0`).
+pub const DDA_OUTCOME_PENDING: u8 = 0u8
+
+/// Worker result tag indicating at least one DDA ray reached the entity AABB (`1`).
+pub const DDA_OUTCOME_VISIBLE: u8 = 1u8
+
+/// Worker result tag indicating every tested DDA ray hit an opaque voxel (`2`).
+pub const DDA_OUTCOME_CULLED: u8 = 2u8
+
+priv const SECTION_EXTENT_F64: f64 = 16.0f64
+priv const I32_MIN_I64: i64 = -2147483648i64
+priv const I32_MAX_I64: i64 = 2147483647i64
+priv const U32_MAX_U64: u64 = 0xFFFF_FFFFu64
+
+/// Integer chunk-section coordinate `(sx, sy, sz)` where each section spans `16x16x16` blocks.
+@derive(Copy, Eq)
+pub struct SectionPos {
+    /// Section X coordinate (`floor(x / 16)`).
+    pub sx: i32
+    /// Section Y coordinate (`floor(y / 16)`).
+    pub sy: i32
+    /// Section Z coordinate (`floor(z / 16)`).
+    pub sz: i32
+}
+
+/// Constructs a `SectionPos` from `(sx, sy, sz)`.
+pub fn section_pos(sx: i32, sy: i32, sz: i32) -> SectionPos {
+    SectionPos { sx: sx, sy: sy, sz: sz }
+}
+
+/// Converts a finite, in-range world-space `Vec3d` to its enclosing `SectionPos`.
+///
+/// Returns `.None` when any coordinate is `NaN`, infinite, or outside
+/// `[MIN_WORLD_COORD, MAX_WORLD_COORD]`.
+pub fn section_pos_from_vec(p: Vec3d) -> Option<SectionPos> {
+    if !vec_in_range(p) {
+        return .None
+    }
+    let sx: i32 = std.f64.floor(p.x / SECTION_EXTENT_F64).to_i64().to_i32()
+    let sy: i32 = std.f64.floor(p.y / SECTION_EXTENT_F64).to_i64().to_i32()
+    let sz: i32 = std.f64.floor(p.z / SECTION_EXTENT_F64).to_i64().to_i32()
+    .Some(SectionPos { sx: sx, sy: sy, sz: sz })
+}
+
+priv fn aabb_center(min_p: Vec3d, max_p: Vec3d) -> Vec3d {
+    vec3d(
+        min_p.x + (max_p.x - min_p.x) * 0.5f64,
+        min_p.y + (max_p.y - min_p.y) * 0.5f64,
+        min_p.z + (max_p.z - min_p.z) * 0.5f64,
+    )
+}
+
+priv fn vis_volume_checked(sx: u32, sy: u32, sz: u32) -> u64 {
+    if sx == 0u32 || sy == 0u32 || sz == 0u32 {
+        return 0u64
+    }
+    let xy: u64 = sx.to_u64() * sy.to_u64()
+    if xy > MAX_VIS_SECTIONS {
+        return 0u64
+    }
+    let vol: u64 = xy * sz.to_u64()
+    if vol > MAX_VIS_SECTIONS { 0u64 } else { vol }
+}
+
+priv fn vis_word_count(section_count: u64) -> u64 {
+    if section_count == 0u64 {
+        0u64
+    } else {
+        ((section_count - 1u64) >> 6u32) + 1u64
+    }
+}
+
+priv fn trailing_word_mask(section_count: u64) -> u64 {
+    let rem: u64 = section_count & 63u64
+    if rem == 0u64 {
+        std.u64.MAX
+    } else {
+        (1u64 << rem.to_u32()) - 1u64
+    }
+}
+
+priv fn empty_vis_bitset(origin_sx: i32, origin_sy: i32, origin_sz: i32) -> SectionVisBitset {
+    SectionVisBitset {
+        origin_sx: origin_sx
+        origin_sy: origin_sy
+        origin_sz: origin_sz
+        size_x: 0u32
+        size_y: 0u32
+        size_z: 0u32
+        total_sections: 0u64
+        words: Vec.new<u64>()
+    }
+}
+
+/// Dense packed `u64` bitset recording which chunk sections are visible in the
+/// current frame's `perf_terrain` BFS graph traversal.
+///
+/// Covers `[origin_sx .. origin_sx + size_x) x [origin_sy .. origin_sy + size_y) x [origin_sz .. origin_sz + size_z)`.
+/// Bit `slot` uses the exact same stride layout as `perf_terrain.SectionGrid`:
+/// `slot = (ly * size_z + lz) * size_x + lx`, where
+/// `(lx, ly, lz) = (sx - origin_sx, sy - origin_sy, sz - origin_sz)`.
+/// Trailing padding bits beyond `section_count` are always kept zero.
+pub struct SectionVisBitset {
+    /// Minimum world section X coordinate covered by the volume.
+    priv origin_sx: i32
+    /// Minimum world section Y coordinate covered by the volume.
+    priv origin_sy: i32
+    /// Minimum world section Z coordinate covered by the volume.
+    priv origin_sz: i32
+    /// Volume width in sections along X (typically `2 * render_distance + 1`).
+    priv size_x: u32
+    /// Volume height in sections along Y.
+    priv size_y: u32
+    /// Volume depth in sections along Z (typically `2 * render_distance + 1`).
+    priv size_z: u32
+    /// Total addressable sections (`size_x * size_y * size_z`).
+    priv total_sections: u64
+    /// Packed visibility bits (`len == ceil(total_sections / 64)`).
+    priv words: Vec<u64>
+}
+
+/// Allocates a `SectionVisBitset` of dimensions `size_x x size_y x size_z` anchored at
+/// `(origin_sx, origin_sy, origin_sz)` with all sections initially hidden (`0`).
+///
+/// Returns an empty (`0x0x0`) bitset if any dimension is zero or the volume exceeds
+/// `MAX_VIS_SECTIONS`.
+pub fn SectionVisBitset.with_dims(
+    origin_sx: i32,
+    origin_sy: i32,
+    origin_sz: i32,
+    size_x: u32,
+    size_y: u32,
+    size_z: u32,
+) -> SectionVisBitset {
+    let vol: u64 = vis_volume_checked(size_x, size_y, size_z)
+    if vol == 0u64 {
+        return empty_vis_bitset(origin_sx, origin_sy, origin_sz)
+    }
+    let wc: u64 = vis_word_count(vol)
+    SectionVisBitset {
+        origin_sx: origin_sx
+        origin_sy: origin_sy
+        origin_sz: origin_sz
+        size_x: size_x
+        size_y: size_y
+        size_z: size_z
+        total_sections: vol
+        words: Vec.filled<u64>(wc, 0u64)
+    }
+}
+
+/// Allocates a `(2 * render_distance + 1) x height_sections x (2 * render_distance + 1)`
+/// `SectionVisBitset` anchored at `(origin_sx, origin_sy, origin_sz)` with all bits cleared.
+///
+/// Returns an empty (`0x0x0`) bitset if `height_sections == 0` or the volume exceeds
+/// `MAX_VIS_SECTIONS`.
+pub fn SectionVisBitset.new(
+    origin_sx: i32,
+    origin_sy: i32,
+    origin_sz: i32,
+    render_distance: u32,
+    height_sections: u32,
+) -> SectionVisBitset {
+    let side_u64: u64 = render_distance.to_u64() * 2u64 + 1u64
+    if side_u64 > MAX_VIS_SECTIONS {
+        return empty_vis_bitset(origin_sx, origin_sy, origin_sz)
+    }
+    let side: u32 = side_u64.to_u32()
+    SectionVisBitset.with_dims(origin_sx, origin_sy, origin_sz, side, height_sections, side)
+}
+
+/// Allocates a `(2 * render_distance + 1) x height_sections x (2 * render_distance + 1)`
+/// `SectionVisBitset` horizontally centered on `(center_sx, center_sz)` starting at `origin_sy`.
+///
+/// Returns an empty (`0x0x0`) bitset if `center - render_distance` underflows `i32` or
+/// the volume exceeds `MAX_VIS_SECTIONS`.
+pub fn SectionVisBitset.centered(
+    center_sx: i32,
+    origin_sy: i32,
+    center_sz: i32,
+    render_distance: u32,
+    height_sections: u32,
+) -> SectionVisBitset {
+    let ox: i64 = center_sx.to_i64() - render_distance.to_i64()
+    let oz: i64 = center_sz.to_i64() - render_distance.to_i64()
+    if ox < I32_MIN_I64 || ox > I32_MAX_I64 || oz < I32_MIN_I64 || oz > I32_MAX_I64 {
+        return empty_vis_bitset(0i32, origin_sy, 0i32)
+    }
+    SectionVisBitset.new(ox.to_i32(), origin_sy, oz.to_i32(), render_distance, height_sections)
+}
+
+/// Returns the origin `SectionPos` `(origin_sx, origin_sy, origin_sz)` of `vis`.
+pub fn SectionVisBitset.origin(vis: SectionVisBitset) -> SectionPos {
+    SectionPos { sx: vis.origin_sx, sy: vis.origin_sy, sz: vis.origin_sz }
+}
+
+/// Returns the volume extent in sections along X.
+pub fn SectionVisBitset.size_x(vis: SectionVisBitset) -> u32 {
+    vis.size_x
+}
+
+/// Returns the volume extent in sections along Y.
+pub fn SectionVisBitset.size_y(vis: SectionVisBitset) -> u32 {
+    vis.size_y
+}
+
+/// Returns the volume extent in sections along Z.
+pub fn SectionVisBitset.size_z(vis: SectionVisBitset) -> u32 {
+    vis.size_z
+}
+
+/// Returns the total number of chunk sections covered by `vis`.
+pub fn SectionVisBitset.section_count(vis: SectionVisBitset) -> u64 {
+    vis.total_sections
+}
+
+/// Returns the number of packed `u64` words backing `vis`.
+pub fn SectionVisBitset.word_count(vis: SectionVisBitset) -> u64 {
+    vis.words.len()
+}
+
+/// Returns `true` when `vis` covers zero chunk sections.
+pub fn SectionVisBitset.is_empty(vis: SectionVisBitset) -> bool {
+    vis.total_sections == 0u64
+}
+
+/// Returns the packed `u64` word at `index`, or `0` if out of bounds.
+pub fn SectionVisBitset.word_at(vis: SectionVisBitset, index: u64) -> u64 {
+    if index >= vis.words.len() {
+        0u64
+    } else {
+        vis.words[index]
+    }
+}
+
+/// Returns the packed bit index `(ly * size_z + lz) * size_x + lx` for section
+/// `(sx, sy, sz)`, or `.None` if outside `vis`.
+pub fn SectionVisBitset.slot_of(
+    vis: SectionVisBitset,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+) -> Option<u64> {
+    if vis.total_sections == 0u64 {
+        return .None
+    }
+    let dx: i64 = sx.to_i64() - vis.origin_sx.to_i64()
+    let dy: i64 = sy.to_i64() - vis.origin_sy.to_i64()
+    let dz: i64 = sz.to_i64() - vis.origin_sz.to_i64()
+    if dx < 0i64 || dy < 0i64 || dz < 0i64 {
+        return .None
+    }
+    if dx >= vis.size_x.to_i64() || dy >= vis.size_y.to_i64() || dz >= vis.size_z.to_i64() {
+        return .None
+    }
+    let slot: u64 = (dy.to_u64() * vis.size_z.to_u64() + dz.to_u64()) * vis.size_x.to_u64()
+        + dx.to_u64()
+    if slot >= vis.total_sections {
+        .None
+    } else {
+        .Some(slot)
+    }
+}
+
+/// Returns `true` when section `(sx, sy, sz)` lies inside the volume tracked by `vis`.
+pub fn SectionVisBitset.contains(vis: SectionVisBitset, sx: i32, sy: i32, sz: i32) -> bool {
+    vis.slot_of(sx, sy, sz) is .Some(_)
+}
+
+/// Clears every section visibility bit to `0` without reallocating backing storage.
+pub fn SectionVisBitset.clear(mut vis: SectionVisBitset) {
+    let i: u64 = 0u64
+    let n: u64 = vis.words.len()
+    while i < n {
+        vis.words[i] = 0u64
+        i += 1u64
+    }
+}
+
+/// Moves the volume origin to `(origin_sx, origin_sy, origin_sz)` and clears all bits
+/// without reallocating backing storage.
+pub fn SectionVisBitset.recenter(
+    mut vis: SectionVisBitset,
+    origin_sx: i32,
+    origin_sy: i32,
+    origin_sz: i32,
+) {
+    vis.origin_sx = origin_sx
+    vis.origin_sy = origin_sy
+    vis.origin_sz = origin_sz
+    vis.clear()
+}
+
+/// Marks every valid section inside `vis` as visible (`1`), leaving trailing padding bits zero.
+pub fn SectionVisBitset.set_all(mut vis: SectionVisBitset) {
+    let n: u64 = vis.words.len()
+    if n == 0u64 || vis.total_sections == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < n {
+        vis.words[i] = std.u64.MAX
+        i += 1u64
+    }
+    vis.words[n - 1u64] = trailing_word_mask(vis.total_sections)
+}
+
+/// Sets the visibility bit for linear slot `slot` (matching `perf_terrain.VisibleSection.slot`).
+///
+/// Returns `false` if `slot >= vis.section_count()`.
+pub fn SectionVisBitset.set_slot_visible(
+    mut vis: SectionVisBitset,
+    slot: u32,
+    visible: bool,
+) -> bool {
+    let s: u64 = slot.to_u64()
+    if s >= vis.total_sections {
+        return false
+    }
+    let w_idx: u64 = s >> 6u32
+    let mask: u64 = 1u64 << (s & 63u64).to_u32()
+    if visible {
+        vis.words[w_idx] = vis.words[w_idx] | mask
+    } else {
+        vis.words[w_idx] = vis.words[w_idx] & (~mask)
+    }
+    true
+}
+
+/// Sets the visibility bit for world section `(sx, sy, sz)`.
+///
+/// Returns `false` if `(sx, sy, sz)` lies outside `vis`.
+pub fn SectionVisBitset.set_visible(
+    mut vis: SectionVisBitset,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    visible: bool,
+) -> bool {
+    let .Some(slot) = vis.slot_of(sx, sy, sz) else {
+        return false
+    }
+    let w_idx: u64 = slot >> 6u32
+    let mask: u64 = 1u64 << (slot & 63u64).to_u32()
+    if visible {
+        vis.words[w_idx] = vis.words[w_idx] | mask
+    } else {
+        vis.words[w_idx] = vis.words[w_idx] & (~mask)
+    }
+    true
+}
+
+/// Marks every in-bounds slot index in `slots` visible (`1`). Out-of-bounds indices are ignored.
+pub fn SectionVisBitset.mark_visible_slots(mut vis: SectionVisBitset, slots: [u32]) {
+    let i: u64 = 0u64
+    let n: u64 = slots.len()
+    while i < n {
+        let _ok: bool = vis.set_slot_visible(slots[i], true)
+        i += 1u64
+    }
+}
+
+/// Replaces all packed `u64` words in `vis` from `src` without reallocating, masking off
+/// trailing padding bits in the final word.
+///
+/// Returns `false` without mutating `vis` when `src.len() != vis.word_count()`.
+pub fn SectionVisBitset.load_words(mut vis: SectionVisBitset, src: [u64]) -> bool {
+    let n: u64 = vis.words.len()
+    if src.len() != n {
+        return false
+    }
+    if n == 0u64 {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < n {
+        vis.words[i] = src[i]
+        i += 1u64
+    }
+    vis.words[n - 1u64] = vis.words[n - 1u64] & trailing_word_mask(vis.total_sections)
+    true
+}
+
+/// Returns `true` if linear slot `slot` is in bounds and marked visible.
+pub fn SectionVisBitset.is_slot_visible(vis: SectionVisBitset, slot: u32) -> bool {
+    let s: u64 = slot.to_u64()
+    if s >= vis.total_sections {
+        return false
+    }
+    let w_idx: u64 = s >> 6u32
+    let mask: u64 = 1u64 << (s & 63u64).to_u32()
+    (vis.words[w_idx] & mask) != 0u64
+}
+
+/// Returns `true` if section `(sx, sy, sz)` is inside `vis` and marked visible.
+///
+/// Returns `false` for sections outside `vis` (use `bfs_cull_entity_aabb` for fail-open culling).
+pub fn SectionVisBitset.is_visible(vis: SectionVisBitset, sx: i32, sy: i32, sz: i32) -> bool {
+    let .Some(slot) = vis.slot_of(sx, sy, sz) else {
+        return false
+    }
+    let w_idx: u64 = slot >> 6u32
+    let mask: u64 = 1u64 << (slot & 63u64).to_u32()
+    (vis.words[w_idx] & mask) != 0u64
+}
+
+/// Counts the number of visible sections currently set in `vis`.
+pub fn SectionVisBitset.visible_count(vis: SectionVisBitset) -> u64 {
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = vis.words.len()
+    while i < n {
+        acc += std.u64.popcount(vis.words[i])
+        i += 1u64
+    }
+    acc
+}
+
+/// Tests all chunk sections touched by `[min_x, min_y, min_z]..=[max_x, max_y, max_z]`
+/// (`[floor(min/16)..=floor(max/16)]`) against `vis` in O(1) time with zero rays.
+///
+/// Returns `false` (culled immediately) only when every touched section lies inside
+/// `vis`, the total spanned section count is `<= MAX_BFS_AABB_SECTIONS` (`8`), and
+/// none of those sections is marked visible. Fails open (`true`) for `NaN`, infinite,
+/// out-of-range, or inverted coordinates, empty bitsets, AABBs wholly or partially
+/// outside `vis`, and oversized AABBs spanning more than `8` sections.
+@budget(max_heap_allocs: 0)
+pub fn bfs_cull_entity_aabb(
+    vis: SectionVisBitset,
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+) -> bool {
+    if !coord_in_range(min_x) || !coord_in_range(min_y) || !coord_in_range(min_z) {
+        return true
+    }
+    if !coord_in_range(max_x) || !coord_in_range(max_y) || !coord_in_range(max_z) {
+        return true
+    }
+    if min_x > max_x || min_y > max_y || min_z > max_z {
+        return true
+    }
+    if vis.total_sections == 0u64 || vis.words.len() < vis_word_count(vis.total_sections) {
+        return true
+    }
+
+    let sx0: i64 = std.f64.floor(min_x / SECTION_EXTENT_F64).to_i64()
+    let sy0: i64 = std.f64.floor(min_y / SECTION_EXTENT_F64).to_i64()
+    let sz0: i64 = std.f64.floor(min_z / SECTION_EXTENT_F64).to_i64()
+    let sx1: i64 = std.f64.floor(max_x / SECTION_EXTENT_F64).to_i64()
+    let sy1: i64 = std.f64.floor(max_y / SECTION_EXTENT_F64).to_i64()
+    let sz1: i64 = std.f64.floor(max_z / SECTION_EXTENT_F64).to_i64()
+
+    let span_x: u64 = (sx1 - sx0).to_u64() + 1u64
+    let span_y: u64 = (sy1 - sy0).to_u64() + 1u64
+    let span_z: u64 = (sz1 - sz0).to_u64() + 1u64
+    if span_x > MAX_BFS_AABB_SECTIONS
+        || span_y > MAX_BFS_AABB_SECTIONS
+        || span_z > MAX_BFS_AABB_SECTIONS
+    {
+        return true
+    }
+    if span_x * span_y * span_z > MAX_BFS_AABB_SECTIONS {
+        return true
+    }
+
+    let ox: i64 = vis.origin_sx.to_i64()
+    let oy: i64 = vis.origin_sy.to_i64()
+    let oz: i64 = vis.origin_sz.to_i64()
+    if sx0 < ox || sy0 < oy || sz0 < oz {
+        return true
+    }
+    if sx1 >= ox + vis.size_x.to_i64()
+        || sy1 >= oy + vis.size_y.to_i64()
+        || sz1 >= oz + vis.size_z.to_i64()
+    {
+        return true
+    }
+
+    let stride_x: u64 = vis.size_x.to_u64()
+    let stride_z: u64 = vis.size_z.to_u64()
+    let ly: u64 = (sy0 - oy).to_u64()
+    let ly_end: u64 = (sy1 - oy).to_u64()
+    while ly <= ly_end {
+        let y_base: u64 = ly * stride_z
+        let lz: u64 = (sz0 - oz).to_u64()
+        let lz_end: u64 = (sz1 - oz).to_u64()
+        while lz <= lz_end {
+            let row_base: u64 = (y_base + lz) * stride_x
+            let lx: u64 = (sx0 - ox).to_u64()
+            let lx_end: u64 = (sx1 - ox).to_u64()
+            while lx <= lx_end {
+                let slot: u64 = row_base + lx
+                let w_idx: u64 = slot >> 6u32
+                let bit: u64 = 1u64 << (slot & 63u64).to_u32()
+                if (vis.words[w_idx] & bit) != 0u64 {
+                    return true
+                }
+                lx += 1u64
+            }
+            lz += 1u64
+        }
+        ly += 1u64
+    }
+    false
+}
+
+/// Returns `true` when the world-space AABB `[min_x, min_y, min_z]..=[max_x, max_y, max_z]`
+/// overlaps the `16x16x16` chunk section `sec` (or when any bound is non-finite/out-of-range).
+pub fn aabb_intersects_section(
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+    sec: SectionPos,
+) -> bool {
+    if !coord_in_range(min_x) || !coord_in_range(min_y) || !coord_in_range(min_z) {
+        return true
+    }
+    if !coord_in_range(max_x) || !coord_in_range(max_y) || !coord_in_range(max_z) {
+        return true
+    }
+    let sx0: i64 = std.f64.floor(min_x / SECTION_EXTENT_F64).to_i64()
+    let sx1: i64 = std.f64.floor(max_x / SECTION_EXTENT_F64).to_i64()
+    let cx: i64 = sec.sx.to_i64()
+    if cx < sx0 || cx > sx1 {
+        return false
+    }
+    let sy0: i64 = std.f64.floor(min_y / SECTION_EXTENT_F64).to_i64()
+    let sy1: i64 = std.f64.floor(max_y / SECTION_EXTENT_F64).to_i64()
+    let cy: i64 = sec.sy.to_i64()
+    if cy < sy0 || cy > sy1 {
+        return false
+    }
+    let sz0: i64 = std.f64.floor(min_z / SECTION_EXTENT_F64).to_i64()
+    let sz1: i64 = std.f64.floor(max_z / SECTION_EXTENT_F64).to_i64()
+    let cz: i64 = sec.sz.to_i64()
+    cz >= sz0 && cz <= sz1
+}
+
+/// Tests an entity AABB against `vis` in O(1) while treating the camera's own `16x16x16`
+/// section `cam_section` as unconditionally visible (even if omitted from `vis`).
+pub fn bfs_cull_entity_aabb_with_cam(
+    vis: SectionVisBitset,
+    cam_section: SectionPos,
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+) -> bool {
+    if aabb_intersects_section(min_x, min_y, min_z, max_x, max_y, max_z, cam_section) {
+        return true
+    }
+    bfs_cull_entity_aabb(vis, min_x, min_y, min_z, max_x, max_y, max_z)
+}
+
+/// Returns the distance-scaled cache TTL in ticks for squared distance `dist_sq` (blocks^2).
+///
+/// Tiers: `<= 16 m` -> `2`, `(16, 48] m` -> `6`, `(48, 96] m` -> `12`, `> 96 m` -> `20`.
+/// Returns `0` (always miss) when `dist_sq` is `NaN`, infinite, or negative.
+pub fn adaptive_ttl_for_dist_sq(dist_sq: f64) -> u64 {
+    if !std.f64.is_finite(dist_sq) || dist_sq < 0.0f64 {
+        return 0u64
+    }
+    if dist_sq <= ADAPTIVE_DIST_NEAR_SQ {
+        ADAPTIVE_TTL_NEAR
+    } else if dist_sq <= ADAPTIVE_DIST_MID_SQ {
+        ADAPTIVE_TTL_MID
+    } else if dist_sq <= ADAPTIVE_DIST_FAR_SQ {
+        ADAPTIVE_TTL_FAR
+    } else {
+        ADAPTIVE_TTL_VERY_FAR
+    }
+}
+
+priv struct AdaptiveEntry {
+    /// Entity or block-entity identifier stored in this slot.
+    pub entity_id: u64
+    /// Game tick when this entry was recorded.
+    pub tick: u64
+    /// Cache generation epoch when this entry was recorded.
+    pub epoch: u64
+    /// World edit generation counter when this entry was recorded.
+    pub world_edit_gen: u64
+    /// Entity reference X position (AABB center) when recorded.
+    pub pos_x: f64
+    /// Entity reference Y position (AABB center) when recorded.
+    pub pos_y: f64
+    /// Entity reference Z position (AABB center) when recorded.
+    pub pos_z: f64
+    /// Camera chunk-section X when recorded.
+    pub cam_sx: i32
+    /// Camera chunk-section Y when recorded.
+    pub cam_sy: i32
+    /// Camera chunk-section Z when recorded.
+    pub cam_sz: i32
+    /// Encoded `STATE_*` occupancy and classification tag.
+    pub state: u8
+}
+
+priv fn empty_adaptive_entry() -> AdaptiveEntry {
+    AdaptiveEntry {
+        entity_id: 0u64
+        tick: 0u64
+        epoch: 0u64
+        world_edit_gen: 0u64
+        pos_x: 0.0f64
+        pos_y: 0.0f64
+        pos_z: 0.0f64
+        cam_sx: 0i32
+        cam_sy: 0i32
+        cam_sz: 0i32
+        state: STATE_EMPTY
+    }
+}
+
+/// Fixed-size open-addressed occlusion cache with distance-scaled TTL and instant
+/// invalidation on camera-section change, entity displacement `> 0.5` blocks, or
+/// `world_edit_gen` change.
+///
+/// Uses the same `CACHE_PROBE_WINDOW` (`8`) bounded linear-probe window and
+/// oldest-tick replacement policy as `CullCache`, allocating zero heap memory
+/// after construction.
+pub struct AdaptiveCullCache {
+    /// Flat open-addressed table (`len == slot_cap`).
+    priv entries: Vec<AdaptiveEntry>
+    /// Power-of-two slot capacity.
+    priv slot_cap: u64
+    /// Bitmask `slot_cap - 1` wrapping probe indices.
+    priv slot_mask: u64
+    /// Active generation epoch; incremented by `clear` for O(1) bulk invalidation.
+    priv epoch: u64
+    /// Whether `cam_section` and `world_edit_gen` have been initialized via `sync_context`.
+    priv context_valid: bool
+    /// Most recently synced camera section.
+    priv cam_section: SectionPos
+    /// Most recently synced world edit generation.
+    priv world_edit_gen: u64
+    /// Cumulative count of O(1) bulk invalidations triggered by `sync_context`.
+    priv invalidation_count: u64
+}
+
+/// Creates an `AdaptiveCullCache` with `DEFAULT_CACHE_SLOTS` (`4,096`) entries.
+pub fn AdaptiveCullCache.new() -> AdaptiveCullCache {
+    AdaptiveCullCache.with_capacity(DEFAULT_CACHE_SLOTS)
+}
+
+/// Creates an `AdaptiveCullCache` rounded up to a power-of-two slot count clamped to
+/// `[CACHE_PROBE_WINDOW, MAX_CACHE_SLOTS]`.
+pub fn AdaptiveCullCache.with_capacity(min_slots: u64) -> AdaptiveCullCache {
+    let cap: u64 = next_pow2_clamped(min_slots, CACHE_PROBE_WINDOW, MAX_CACHE_SLOTS)
+    let entries: Vec<AdaptiveEntry> = Vec.with_capacity<AdaptiveEntry>(cap)
+    let i: u64 = 0u64
+    while i < cap {
+        entries.push(empty_adaptive_entry())
+        i += 1u64
+    }
+    AdaptiveCullCache {
+        entries: entries
+        slot_cap: cap
+        slot_mask: cap - 1u64
+        epoch: 1u64
+        context_valid: false
+        cam_section: section_pos(0i32, 0i32, 0i32)
+        world_edit_gen: 0u64
+        invalidation_count: 0u64
+    }
+}
+
+/// Returns the total number of slots allocated in `cache`.
+pub fn AdaptiveCullCache.capacity(cache: AdaptiveCullCache) -> u64 {
+    cache.slot_cap
+}
+
+/// Returns the cumulative number of O(1) bulk invalidations performed by `sync_context`.
+pub fn AdaptiveCullCache.invalidations(cache: AdaptiveCullCache) -> u64 {
+    cache.invalidation_count
+}
+
+/// Returns the last synced camera section when `sync_context` has been called.
+pub fn AdaptiveCullCache.camera_section(cache: AdaptiveCullCache) -> SectionPos {
+    cache.cam_section
+}
+
+/// Returns the last synced world edit generation when `sync_context` has been called.
+pub fn AdaptiveCullCache.world_edit_gen(cache: AdaptiveCullCache) -> u64 {
+    cache.world_edit_gen
+}
+
+/// Invalidates all entries in `cache` in O(1) without freeing backing storage.
+pub fn AdaptiveCullCache.clear(mut cache: AdaptiveCullCache) {
+    let next_ep: u64 = cache.epoch.wrapping_add(1u64)
+    if next_ep == 0u64 {
+        let i: u64 = 0u64
+        while i < cache.slot_cap {
+            cache.entries[i] = empty_adaptive_entry()
+            i += 1u64
+        }
+        cache.epoch = 1u64
+    } else {
+        cache.epoch = next_ep
+    }
+}
+
+/// Updates the active `(cam_section, world_edit_gen)` frame context on `cache`.
+///
+/// Triggers an O(1) epoch invalidation and returns `true` whenever a previously
+/// synced camera section or world edit generation changes.
+@budget(max_heap_allocs: 0)
+pub fn AdaptiveCullCache.sync_context(
+    mut cache: AdaptiveCullCache,
+    cam_section: SectionPos,
+    world_edit_gen: u64,
+) -> bool {
+    if !cache.context_valid {
+        cache.context_valid = true
+        cache.cam_section = cam_section
+        cache.world_edit_gen = world_edit_gen
+        return false
+    }
+    if cache.cam_section != cam_section || cache.world_edit_gen != world_edit_gen {
+        cache.cam_section = cam_section
+        cache.world_edit_gen = world_edit_gen
+        cache.clear()
+        cache.invalidation_count += 1u64
+        return true
+    }
+    false
+}
+
+/// Queries a fresh cached result for `entity_id` at reference position `pos` using
+/// precomputed `cam_section` and squared camera distance `dist_sq`.
+///
+/// Returns `.None` immediately when absent, epoch-stale, `cam_section` differs,
+/// `world_edit_gen` differs, `pos` moved more than `0.5` blocks from the stored
+/// position, `tick < entry.tick`, `dist_sq` is invalid, or age `>= ttl_ticks`.
+pub fn AdaptiveCullCache.query_at(
+    cache: AdaptiveCullCache,
+    entity_id: u64,
+    pos: Vec3d,
+    cam_section: SectionPos,
+    dist_sq: f64,
+    tick: u64,
+    world_edit_gen: u64,
+) -> Option<CullResult> {
+    let ttl: u64 = adaptive_ttl_for_dist_sq(dist_sq)
+    if ttl == 0u64 {
+        return .None
+    }
+    let base: u64 = std.rand.splitmix_mix(entity_id)
+    let mask: u64 = cache.slot_mask
+    let ep: u64 = cache.epoch
+    let p: u64 = 0u64
+    while p < CACHE_PROBE_WINDOW {
+        let idx: u64 = base.wrapping_add(p) & mask
+        if cache.entries[idx].epoch == ep
+            && cache.entries[idx].state != STATE_EMPTY
+            && cache.entries[idx].entity_id == entity_id
+        {
+            if cache.entries[idx].cam_sx != cam_section.sx
+                || cache.entries[idx].cam_sy != cam_section.sy
+                || cache.entries[idx].cam_sz != cam_section.sz
+            {
+                return .None
+            }
+            if cache.entries[idx].world_edit_gen != world_edit_gen {
+                return .None
+            }
+            let e_tick: u64 = cache.entries[idx].tick
+            if tick < e_tick || (tick - e_tick) >= ttl {
+                return .None
+            }
+            let dx: f64 = pos.x - cache.entries[idx].pos_x
+            let dy: f64 = pos.y - cache.entries[idx].pos_y
+            let dz: f64 = pos.z - cache.entries[idx].pos_z
+            let move_sq: f64 = dx * dx + dy * dy + dz * dz
+            if !std.f64.is_finite(move_sq) || move_sq > ADAPTIVE_MOVE_THRESHOLD_SQ {
+                return .None
+            }
+            return .Some(state_to_result(cache.entries[idx].state))
+        }
+        p += 1u64
+    }
+    .None
+}
+
+/// Queries a fresh cached result for `entity_id` at reference position `pos` (typically
+/// its AABB center) from camera `cam` at `tick` and `world_edit_gen`.
+///
+/// Computes `cam_section` and squared distance without `sqrt`, enforcing distance-scaled
+/// TTL (`2`/`6`/`12`/`20` ticks) and instant invalidation on camera-section change,
+/// entity movement `> 0.5` blocks, or `world_edit_gen` mismatch.
+pub fn AdaptiveCullCache.query(
+    cache: AdaptiveCullCache,
+    entity_id: u64,
+    pos: Vec3d,
+    cam: Vec3d,
+    tick: u64,
+    world_edit_gen: u64,
+) -> Option<CullResult> {
+    let .Some(cam_section) = section_pos_from_vec(cam) else {
+        return .None
+    }
+    if !vec_in_range(pos) {
+        return .None
+    }
+    let dx: f64 = pos.x - cam.x
+    let dy: f64 = pos.y - cam.y
+    let dz: f64 = pos.z - cam.z
+    let dist_sq: f64 = dx * dx + dy * dy + dz * dz
+    cache.query_at(entity_id, pos, cam_section, dist_sq, tick, world_edit_gen)
+}
+
+/// Inserts or updates a cached occlusion result for `entity_id` stamped with `pos`,
+/// `cam_section`, `tick`, and `world_edit_gen`.
+///
+/// Ignores non-finite or out-of-range `pos` so invalid positions are never cached.
+pub fn AdaptiveCullCache.store(
+    mut cache: AdaptiveCullCache,
+    entity_id: u64,
+    pos: Vec3d,
+    cam_section: SectionPos,
+    tick: u64,
+    world_edit_gen: u64,
+    result: CullResult,
+) {
+    if !vec_in_range(pos) {
+        return
+    }
+    let base: u64 = std.rand.splitmix_mix(entity_id)
+    let mask: u64 = cache.slot_mask
+    let ep: u64 = cache.epoch
+    let st: u8 = result_to_state(result)
+    let next_entry: AdaptiveEntry = AdaptiveEntry {
+        entity_id: entity_id
+        tick: tick
+        epoch: ep
+        world_edit_gen: world_edit_gen
+        pos_x: pos.x
+        pos_y: pos.y
+        pos_z: pos.z
+        cam_sx: cam_section.sx
+        cam_sy: cam_section.sy
+        cam_sz: cam_section.sz
+        state: st
+    }
+
+    let free_found: bool = false
+    let free_idx: u64 = base & mask
+    let victim_idx: u64 = base & mask
+    let victim_tick: u64 = std.u64.MAX
+
+    let p: u64 = 0u64
+    while p < CACHE_PROBE_WINDOW {
+        let idx: u64 = base.wrapping_add(p) & mask
+        if cache.entries[idx].epoch == ep && cache.entries[idx].state != STATE_EMPTY {
+            if cache.entries[idx].entity_id == entity_id {
+                cache.entries[idx] = next_entry
+                return
+            }
+            let e_tick: u64 = cache.entries[idx].tick
+            if e_tick < victim_tick {
+                victim_tick = e_tick
+                victim_idx = idx
+            }
+        } else if !free_found {
+            free_found = true
+            free_idx = idx
+        }
+        p += 1u64
+    }
+
+    let chosen: u64 = if free_found { free_idx } else { victim_idx }
+    cache.entries[chosen] = next_entry
+}
+
+/// Removes `entity_id` from `cache` if present. Returns `true` if an active entry was cleared.
+pub fn AdaptiveCullCache.invalidate(mut cache: AdaptiveCullCache, entity_id: u64) -> bool {
+    let base: u64 = std.rand.splitmix_mix(entity_id)
+    let mask: u64 = cache.slot_mask
+    let ep: u64 = cache.epoch
+    let p: u64 = 0u64
+    while p < CACHE_PROBE_WINDOW {
+        let idx: u64 = base.wrapping_add(p) & mask
+        if cache.entries[idx].epoch == ep
+            && cache.entries[idx].state != STATE_EMPTY
+            && cache.entries[idx].entity_id == entity_id
+        {
+            cache.entries[idx].state = STATE_EMPTY
+            return true
+        }
+        p += 1u64
+    }
+    false
+}
+
+/// Flat `64`-byte cache-line-aligned descriptor for one uncached BFS-visible entity
+/// submitted to the C11 background worker pool (`msys_wp_submit`).
+@repr(C)
+@derive(Copy)
+pub struct AsyncDdaJob {
+    /// Unique entity or block-entity identifier.
+    pub entity_id: u64
+    /// Minimum world X corner of the target AABB.
+    pub min_x: f64
+    /// Minimum world Y corner of the target AABB.
+    pub min_y: f64
+    /// Minimum world Z corner of the target AABB.
+    pub min_z: f64
+    /// Maximum world X corner of the target AABB.
+    pub max_x: f64
+    /// Maximum world Y corner of the target AABB.
+    pub max_y: f64
+    /// Maximum world Z corner of the target AABB.
+    pub max_z: f64
+    /// Original index of the target inside the caller's `targets` slice.
+    pub target_index: u32
+    /// Maximum DDA voxel-traversal steps per ray for this job.
+    pub max_steps: u32
+}
+
+priv fn empty_async_dda_job() -> AsyncDdaJob {
+    AsyncDdaJob {
+        entity_id: 0u64
+        min_x: 0.0f64
+        min_y: 0.0f64
+        min_z: 0.0f64
+        max_x: 0.0f64
+        max_y: 0.0f64
+        max_z: 0.0f64
+        target_index: 0u32
+        max_steps: 0u32
+    }
+}
+
+/// Flat `16`-byte result record written by a background worker thread for `jobs[i]`.
+@repr(C)
+@derive(Copy, Eq)
+pub struct AsyncDdaResult {
+    /// Entity identifier echoed from the corresponding `AsyncDdaJob`.
+    pub entity_id: u64
+    /// Original target index echoed from the corresponding `AsyncDdaJob`.
+    pub target_index: u32
+    /// Encoded `DDA_OUTCOME_*` tag (`0` pending, `1` visible, `2` culled).
+    pub outcome: u8
+    /// Reserved padding byte (always zero).
+    pub reserved0: u8
+    /// Reserved padding bytes (always zero).
+    pub reserved1: u16
+}
+
+priv fn empty_async_dda_result() -> AsyncDdaResult {
+    AsyncDdaResult {
+        entity_id: 0u64
+        target_index: 0u32
+        outcome: DDA_OUTCOME_PENDING
+        reserved0: 0u8
+        reserved1: 0u16
+    }
+}
+
+/// Flat `80`-byte descriptor header accompanying an `AsyncDdaJobBatch` when submitted
+/// to the C11 background worker pool (`msys_wp_submit`).
+@repr(C)
+pub struct AsyncDdaBatchHeader {
+    /// Camera world X coordinate captured when the batch was assembled.
+    pub cam_x: f64
+    /// Camera world Y coordinate captured when the batch was assembled.
+    pub cam_y: f64
+    /// Camera world Z coordinate captured when the batch was assembled.
+    pub cam_z: f64
+    /// Game tick when the batch was assembled.
+    pub tick: u64
+    /// World edit generation when the batch was assembled.
+    pub world_edit_gen: u64
+    /// Monotonic batch sequence number incremented on each `reset`.
+    pub generation: u64
+    /// Camera chunk-section X when the batch was assembled.
+    pub cam_sx: i32
+    /// Camera chunk-section Y when the batch was assembled.
+    pub cam_sy: i32
+    /// Camera chunk-section Z when the batch was assembled.
+    pub cam_sz: i32
+    /// Default DDA step cap copied into jobs pushed to this batch.
+    pub max_steps: u32
+    /// Number of active jobs currently populated in `jobs[0..count]`.
+    pub count: u32
+    /// Fixed maximum capacity of `jobs` and `results`.
+    pub capacity: u32
+    /// Completion flag (`0` pending, `1` completed by worker pool).
+    pub completed: u32
+    /// Number of uncached jobs dropped because the batch reached `capacity`.
+    pub dropped: u32
+}
+
+/// Flat, fixed-capacity batch collecting only uncached BFS-visible entities for
+/// asynchronous DDA ray-casting on the C11 worker pool (`msys_wp_submit`).
+///
+/// Both `jobs` (`64 B` `@repr(C)`) and `results` (`16 B` `@repr(C)`) are pre-allocated
+/// once at construction so `reset`, `push`, `execute_range`, and `apply_results`
+/// execute with zero heap allocations and stable buffer addresses.
+pub struct AsyncDdaJobBatch {
+    /// Shared frame snapshot and job counts for this batch.
+    priv header: AsyncDdaBatchHeader
+    /// Pre-allocated fixed-capacity job buffer (`len == header.capacity`).
+    priv jobs: Vec<AsyncDdaJob>
+    /// Pre-allocated fixed-capacity result buffer (`len == header.capacity`).
+    priv results: Vec<AsyncDdaResult>
+}
+
+/// Creates an `AsyncDdaJobBatch` with `DEFAULT_ASYNC_BATCH_CAPACITY` (`1,024`) slots.
+pub fn AsyncDdaJobBatch.new() -> AsyncDdaJobBatch {
+    AsyncDdaJobBatch.with_capacity(DEFAULT_ASYNC_BATCH_CAPACITY)
+}
+
+/// Creates an `AsyncDdaJobBatch` with capacity clamped to `[0, MAX_ASYNC_BATCH_CAPACITY]`.
+pub fn AsyncDdaJobBatch.with_capacity(capacity: u64) -> AsyncDdaJobBatch {
+    let cap: u64 = if capacity > MAX_ASYNC_BATCH_CAPACITY {
+        MAX_ASYNC_BATCH_CAPACITY
+    } else {
+        capacity
+    }
+    let header: AsyncDdaBatchHeader = AsyncDdaBatchHeader {
+        cam_x: 0.0f64
+        cam_y: 0.0f64
+        cam_z: 0.0f64
+        tick: 0u64
+        world_edit_gen: 0u64
+        generation: 0u64
+        cam_sx: 0i32
+        cam_sy: 0i32
+        cam_sz: 0i32
+        max_steps: DEFAULT_MAX_STEPS
+        count: 0u32
+        capacity: cap.to_u32()
+        completed: 0u32
+        dropped: 0u32
+    }
+    AsyncDdaJobBatch {
+        header: header
+        jobs: Vec.filled<AsyncDdaJob>(cap, empty_async_dda_job())
+        results: Vec.filled<AsyncDdaResult>(cap, empty_async_dda_result())
+    }
+}
+
+/// Returns the fixed maximum number of jobs `batch` can hold.
+pub fn AsyncDdaJobBatch.capacity(batch: AsyncDdaJobBatch) -> u64 {
+    batch.header.capacity.to_u64()
+}
+
+/// Returns the number of active jobs currently queued in `batch`.
+pub fn AsyncDdaJobBatch.len(batch: AsyncDdaJobBatch) -> u64 {
+    batch.header.count.to_u64()
+}
+
+/// Returns `true` when zero jobs are queued in `batch`.
+pub fn AsyncDdaJobBatch.is_empty(batch: AsyncDdaJobBatch) -> bool {
+    batch.header.count == 0u32
+}
+
+/// Returns `true` when `batch` has reached its fixed capacity.
+pub fn AsyncDdaJobBatch.is_full(batch: AsyncDdaJobBatch) -> bool {
+    batch.header.count >= batch.header.capacity
+}
+
+/// Returns the number of jobs dropped since the last `reset` due to saturation.
+pub fn AsyncDdaJobBatch.dropped(batch: AsyncDdaJobBatch) -> u64 {
+    batch.header.dropped.to_u64()
+}
+
+/// Returns `true` once worker evaluation has marked `batch` completed.
+pub fn AsyncDdaJobBatch.is_completed(batch: AsyncDdaJobBatch) -> bool {
+    batch.header.completed != 0u32
+}
+
+/// Returns a snapshot of the `AsyncDdaBatchHeader` for `batch`.
+pub fn AsyncDdaJobBatch.header(batch: AsyncDdaJobBatch) -> AsyncDdaBatchHeader {
+    AsyncDdaBatchHeader {
+        cam_x: batch.header.cam_x
+        cam_y: batch.header.cam_y
+        cam_z: batch.header.cam_z
+        tick: batch.header.tick
+        world_edit_gen: batch.header.world_edit_gen
+        generation: batch.header.generation
+        cam_sx: batch.header.cam_sx
+        cam_sy: batch.header.cam_sy
+        cam_sz: batch.header.cam_sz
+        max_steps: batch.header.max_steps
+        count: batch.header.count
+        capacity: batch.header.capacity
+        completed: batch.header.completed
+        dropped: batch.header.dropped
+    }
+}
+
+/// Returns the queued `AsyncDdaJob` at `index`, or `.None` if `index >= batch.len()`.
+pub fn AsyncDdaJobBatch.job_at(batch: AsyncDdaJobBatch, index: u64) -> Option<AsyncDdaJob> {
+    if index >= batch.header.count.to_u64() {
+        .None
+    } else {
+        .Some(batch.jobs[index])
+    }
+}
+
+/// Returns the `AsyncDdaResult` at `index`, or `.None` if `index >= batch.len()`.
+pub fn AsyncDdaJobBatch.result_at(
+    batch: AsyncDdaJobBatch,
+    index: u64,
+) -> Option<AsyncDdaResult> {
+    if index >= batch.header.count.to_u64() {
+        .None
+    } else {
+        .Some(batch.results[index])
+    }
+}
+
+/// Clears `batch` in O(1) without reallocating and stamps it with a new frame snapshot.
+pub fn AsyncDdaJobBatch.reset(
+    mut batch: AsyncDdaJobBatch,
+    cam: Vec3d,
+    cam_section: SectionPos,
+    tick: u64,
+    world_edit_gen: u64,
+    max_steps: u32,
+) {
+    batch.header.cam_x = cam.x
+    batch.header.cam_y = cam.y
+    batch.header.cam_z = cam.z
+    batch.header.tick = tick
+    batch.header.world_edit_gen = world_edit_gen
+    batch.header.generation = batch.header.generation.wrapping_add(1u64)
+    batch.header.cam_sx = cam_section.sx
+    batch.header.cam_sy = cam_section.sy
+    batch.header.cam_sz = cam_section.sz
+    batch.header.max_steps = max_steps
+    batch.header.count = 0u32
+    batch.header.completed = 0u32
+    batch.header.dropped = 0u32
+}
+
+/// Appends one uncached BFS-visible `target` to `batch`.
+///
+/// Returns `true` on success, or increments `dropped` and returns `false` when full.
+pub fn AsyncDdaJobBatch.push(
+    mut batch: AsyncDdaJobBatch,
+    target: CullTarget,
+    target_index: u32,
+) -> bool {
+    let idx: u64 = batch.header.count.to_u64()
+    if idx >= batch.header.capacity.to_u64() {
+        if batch.header.dropped.to_u64() < U32_MAX_U64 {
+            batch.header.dropped += 1u32
+        }
+        return false
+    }
+    batch.jobs[idx] = AsyncDdaJob {
+        entity_id: target.id
+        min_x: target.min_p.x
+        min_y: target.min_p.y
+        min_z: target.min_p.z
+        max_x: target.max_p.x
+        max_y: target.max_p.y
+        max_z: target.max_p.z
+        target_index: target_index
+        max_steps: batch.header.max_steps
+    }
+    batch.results[idx] = AsyncDdaResult {
+        entity_id: target.id
+        target_index: target_index
+        outcome: DDA_OUTCOME_PENDING
+        reserved0: 0u8
+        reserved1: 0u16
+    }
+    batch.header.count += 1u32
+    batch.header.completed = 0u32
+    true
+}
+
+/// Records an external worker `outcome` (`DDA_OUTCOME_*`) for queued job `index`.
+///
+/// Returns `false` if `index >= batch.len()`.
+pub fn AsyncDdaJobBatch.set_result(
+    mut batch: AsyncDdaJobBatch,
+    index: u64,
+    outcome: u8,
+) -> bool {
+    if index >= batch.header.count.to_u64() {
+        return false
+    }
+    let job: AsyncDdaJob = batch.jobs[index]
+    batch.results[index] = AsyncDdaResult {
+        entity_id: job.entity_id
+        target_index: job.target_index
+        outcome: outcome
+        reserved0: 0u8
+        reserved1: 0u16
+    }
+    true
+}
+
+/// Marks `batch` completed once all worker threads finish writing `results[0..len]`.
+pub fn AsyncDdaJobBatch.mark_completed(mut batch: AsyncDdaJobBatch) {
+    batch.header.completed = 1u32
+}
+
+/// Evaluates queued jobs in `[start .. min(end, batch.len()))` against `grid` using
+/// `aabb_rays_visible` and writes outcomes into `results`.
+///
+/// Designed for disjoint per-worker slices off the main thread. Call `mark_completed`
+/// once all slices complete (or use `execute_all` for single-shot execution).
+pub fn AsyncDdaJobBatch.execute_range(
+    mut batch: AsyncDdaJobBatch,
+    grid: OpacityGrid,
+    start: u64,
+    end: u64,
+) {
+    let count: u64 = batch.header.count.to_u64()
+    if start >= count || start >= end {
+        return
+    }
+    let limit: u64 = if end < count { end } else { count }
+    let cam: Vec3d = vec3d(batch.header.cam_x, batch.header.cam_y, batch.header.cam_z)
+    let i: u64 = start
+    while i < limit {
+        let job: AsyncDdaJob = batch.jobs[i]
+        let vis: bool = aabb_rays_visible(
+            grid,
+            cam,
+            vec3d(job.min_x, job.min_y, job.min_z),
+            vec3d(job.max_x, job.max_y, job.max_z),
+            job.max_steps,
+        )
+        let outcome: u8 = if vis { DDA_OUTCOME_VISIBLE } else { DDA_OUTCOME_CULLED }
+        batch.results[i] = AsyncDdaResult {
+            entity_id: job.entity_id
+            target_index: job.target_index
+            outcome: outcome
+            reserved0: 0u8
+            reserved1: 0u16
+        }
+        i += 1u64
+    }
+}
+
+/// Evaluates every queued job in `batch` against `grid` and marks the batch completed.
+pub fn AsyncDdaJobBatch.execute_all(mut batch: AsyncDdaJobBatch, grid: OpacityGrid) {
+    let count: u64 = batch.header.count.to_u64()
+    batch.execute_range(grid, 0u64, count)
+    batch.header.completed = 1u32
+}
+
+/// Folds completed worker outcomes from `batch` into `cache`.
+///
+/// Discards the entire batch (returning `0`) when `batch` is not marked completed or
+/// its `(cam_section, world_edit_gen)` no longer matches `(current_cam_section, current_world_edit_gen)`.
+/// Pending entries or mismatched entity IDs are skipped.
+pub fn AsyncDdaJobBatch.apply_results(
+    batch: AsyncDdaJobBatch,
+    mut cache: AdaptiveCullCache,
+    current_cam_section: SectionPos,
+    current_world_edit_gen: u64,
+) -> u64 {
+    if batch.header.completed == 0u32 {
+        return 0u64
+    }
+    let batch_sec: SectionPos = section_pos(
+        batch.header.cam_sx,
+        batch.header.cam_sy,
+        batch.header.cam_sz,
+    )
+    if batch_sec != current_cam_section || batch.header.world_edit_gen != current_world_edit_gen {
+        return 0u64
+    }
+    let applied: u64 = 0u64
+    let count: u64 = batch.header.count.to_u64()
+    let i: u64 = 0u64
+    while i < count {
+        let res: AsyncDdaResult = batch.results[i]
+        let job: AsyncDdaJob = batch.jobs[i]
+        if res.entity_id == job.entity_id {
+            if res.outcome == DDA_OUTCOME_VISIBLE || res.outcome == DDA_OUTCOME_CULLED {
+                let center: Vec3d = aabb_center(
+                    vec3d(job.min_x, job.min_y, job.min_z),
+                    vec3d(job.max_x, job.max_y, job.max_z),
+                )
+                let cr: CullResult = if res.outcome == DDA_OUTCOME_CULLED {
+                    CullResult.Culled
+                } else {
+                    CullResult.Visible
+                }
+                cache.store(
+                    job.entity_id,
+                    center,
+                    batch_sec,
+                    batch.header.tick,
+                    batch.header.world_edit_gen,
+                    cr,
+                )
+                applied += 1u64
+            }
+        }
+        i += 1u64
+    }
+    applied
+}
+
+/// Exact outcome counts reported by `cull_batch_bfs_async`.
+///
+/// Invariants: `bfs_culled + skipped_count + cache_hits + queued_async + dropped_async == targets.len()`,
+/// and `cache_visible + cache_culled == cache_hits`.
+@derive(Copy, Eq)
+pub struct BfsCullStats {
+    /// Targets culled immediately in O(1) by `bfs_cull_entity_aabb` (zero rays).
+    pub bfs_culled: u64
+    /// Targets bypassed by `aabb_should_skip` or invalid camera (fail-open visible, not queued).
+    pub skipped_count: u64
+    /// BFS-visible targets answered directly from `AdaptiveCullCache` (not queued).
+    pub cache_hits: u64
+    /// Cached hits classified as visible.
+    pub cache_visible: u64
+    /// Cached hits classified as culled.
+    pub cache_culled: u64
+    /// Uncached BFS-visible targets pushed into `AsyncDdaJobBatch` (returned fail-open visible).
+    pub queued_async: u64
+    /// Uncached BFS-visible targets dropped because `batch` was full (returned fail-open visible).
+    pub dropped_async: u64
+}
+
+/// Returns a zero-initialized `BfsCullStats`.
+pub fn BfsCullStats.zero() -> BfsCullStats {
+    BfsCullStats {
+        bfs_culled: 0u64
+        skipped_count: 0u64
+        cache_hits: 0u64
+        cache_visible: 0u64
+        cache_culled: 0u64
+        queued_async: 0u64
+        dropped_async: 0u64
+    }
+}
+
+/// Returns total culled entities (`bfs_culled + cache_culled`).
+pub fn BfsCullStats.total_culled(s: BfsCullStats) -> u64 {
+    s.bfs_culled + s.cache_culled
+}
+
+/// Returns total visible entities (`skipped_count + cache_visible + queued_async + dropped_async`).
+pub fn BfsCullStats.total_visible(s: BfsCullStats) -> u64 {
+    s.skipped_count + s.cache_visible + s.queued_async + s.dropped_async
+}
+
+/// Runs the zero-ray main-thread BFS + adaptive-cache pass over `targets`.
+///
+/// Never executes DDA rays on the main thread (notice it does not even accept an
+/// `OpacityGrid`). For each target:
+/// 1. `aabb_should_skip` -> visible (`true`), not queued.
+/// 2. `!bfs_cull_entity_aabb` -> culled (`false`) immediately in O(1), not queued.
+/// 3. `cache.query` hit -> cached visibility (`true` or `false`), not queued.
+/// 4. Cache miss -> pushed into `batch` (for `msys_wp_submit`) and returned fail-open (`true`).
+///
+/// Writes `out_visible[i]` whenever `i < out_visible.len()` with zero heap allocations.
+pub fn cull_batch_bfs_async(
+    vis: SectionVisBitset,
+    mut cache: AdaptiveCullCache,
+    cam: Vec3d,
+    tick: u64,
+    world_edit_gen: u64,
+    config: CullConfig,
+    targets: [CullTarget],
+    mut out_visible: [bool],
+    mut batch: AsyncDdaJobBatch,
+) -> BfsCullStats {
+    let stats: BfsCullStats = BfsCullStats.zero()
+    let out_len: u64 = out_visible.len()
+    let n: u64 = targets.len()
+
+    let .Some(cam_section) = section_pos_from_vec(cam) else {
+        batch.reset(cam, section_pos(0i32, 0i32, 0i32), tick, world_edit_gen, config.max_steps)
+        let j: u64 = 0u64
+        while j < n {
+            if j < out_len {
+                out_visible[j] = true
+            }
+            j += 1u64
+        }
+        stats.skipped_count = n
+        return stats
+    }
+
+    let _inv: bool = cache.sync_context(cam_section, world_edit_gen)
+    batch.reset(cam, cam_section, tick, world_edit_gen, config.max_steps)
+    let cam_vx: i32 = std.f64.floor(cam.x).to_i32()
+    let cam_vy: i32 = std.f64.floor(cam.y).to_i32()
+    let cam_vz: i32 = std.f64.floor(cam.z).to_i32()
+
+    let i: u64 = 0u64
+    while i < n {
+        let t: CullTarget = targets[i]
+        let render: bool = if cull_flags_is_exempt(t.flags)
+            || aabb_should_skip(
+                cam,
+                t.min_p,
+                t.max_p,
+                config.skip_dist,
+                config.max_box_size,
+            )
+            || aabb_intersects_voxel(t.min_p, t.max_p, cam_vx, cam_vy, cam_vz)
+        {
+            stats.skipped_count += 1u64
+            true
+        } else if !bfs_cull_entity_aabb_with_cam(
+            vis,
+            cam_section,
+            t.min_p.x,
+            t.min_p.y,
+            t.min_p.z,
+            t.max_p.x,
+            t.max_p.y,
+            t.max_p.z,
+        ) {
+            stats.bfs_culled += 1u64
+            false
+        } else {
+            let center: Vec3d = aabb_center(t.min_p, t.max_p)
+            let dx: f64 = center.x - cam.x
+            let dy: f64 = center.y - cam.y
+            let dz: f64 = center.z - cam.z
+            let dist_sq: f64 = dx * dx + dy * dy + dz * dz
+            if cache.query_at(t.id, center, cam_section, dist_sq, tick, world_edit_gen) is .Some(cached) {
+                stats.cache_hits += 1u64
+                if cached.is_visible() {
+                    stats.cache_visible += 1u64
+                    true
+                } else {
+                    stats.cache_culled += 1u64
+                    false
+                }
+            } else {
+                let tidx: u32 = if i > U32_MAX_U64 { 0xFFFF_FFFFu32 } else { i.to_u32() }
+                if batch.push(t, tidx) {
+                    stats.queued_async += 1u64
+                } else {
+                    stats.dropped_async += 1u64
+                }
+                true
+            }
+        }
+        if i < out_len {
+            out_visible[i] = render
+        }
+        i += 1u64
+    }
+    stats
+}

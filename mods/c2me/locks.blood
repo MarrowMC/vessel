@@ -1,0 +1,745 @@
+namespace c2me
+
+// Deterministic, canonical-order (`(cz, cx)` ascending) deadlock-free chunk
+// region lock table inspired by `LockTokenImpl` (C2ME) and `ExecutorManager.tryLock`
+// (FlowSched). All buffers are pre-allocated at construction so acquire, release,
+// rollback, and lookup perform zero heap allocations.
+
+priv const DEFAULT_LOCK_OWNER: u64 = 1u64
+priv const I32_MIN_I64: i64 = -2147483648i64
+priv const I32_MAX_I64: i64 = 2147483647i64
+
+/// Lock domain matching `LockTokenImpl.Usage` in `c2me-base` plus chunk meshing.
+@derive(Copy, Eq)
+pub enum LockUsage {
+    /// Exclusive write lock for world generation stages.
+    WorldGen,
+    /// Exclusive lock for chunk lighting propagation stages.
+    Lighting,
+    /// Exclusive lock for chunk section snapshot/meshing jobs.
+    Meshing,
+}
+
+/// Returns the canonical 1-byte tag for `u` (`0 = WorldGen`, `1 = Lighting`, `2 = Meshing`).
+pub fn LockUsage.tag(u: LockUsage) -> u8 {
+    match u {
+        .WorldGen => 0u8,
+        .Lighting => 1u8,
+        .Meshing => 2u8,
+    }
+}
+
+/// Decodes a 1-byte tag into a `LockUsage`, or `.None` when out of range.
+pub fn LockUsage.from_tag(tag: u8) -> Option<LockUsage> {
+    if tag == 0u8 {
+        .Some(.WorldGen)
+    } else if tag == 1u8 {
+        .Some(.Lighting)
+    } else if tag == 2u8 {
+        .Some(.Meshing)
+    } else {
+        .None
+    }
+}
+
+priv fn usage_to_tag(u: LockUsage) -> u8 {
+    u.tag()
+}
+
+/// Single chunk lock address ordered globally by `(dim, cx, cz, usage)` ascending
+/// to guarantee deadlock-free multi-chunk and cross-dimension acquisition.
+@derive(Copy, Eq)
+pub struct ChunkLockKey {
+    /// Dimension or world identifier.
+    pub dim: u32
+    /// Chunk X coordinate.
+    pub cx: i32
+    /// Chunk Z coordinate.
+    pub cz: i32
+    /// Exclusive lock domain (`WorldGen`, `Lighting`, or `Meshing`).
+    pub usage: LockUsage
+}
+
+/// Returns `true` when `a` strictly precedes `b` in canonical `(dim, cx, cz, usage)` order.
+pub fn chunk_lock_key_less(a: ChunkLockKey, b: ChunkLockKey) -> bool {
+    if a.dim != b.dim || a.cx != b.cx || a.cz != b.cz {
+        chunk_dim_coords_less(a.dim, a.cx, a.cz, b.dim, b.cx, b.cz)
+    } else {
+        a.usage.tag() < b.usage.tag()
+    }
+}
+
+/// Result of attempting an atomic all-or-nothing region lock acquisition.
+@derive(Copy, Eq)
+pub enum LockResult {
+    /// Every chunk in the region was acquired in canonical `(cz, cx)` order.
+    Acquired,
+    /// A chunk was already locked; all partial acquisitions were rolled back.
+    Contended {
+        /// Chunk X coordinate of the first conflicting lock in `(cz, cx)` order.
+        cx: i32
+        /// Chunk Z coordinate of the first conflicting lock in `(cz, cx)` order.
+        cz: i32
+        /// Owner identifier currently holding the conflicting chunk lock.
+        owner: u64
+    },
+    /// The requested radius or area exceeds `MAX_LOCK_RADIUS` or overflows `i32` coordinates.
+    RadiusTooLarge,
+    /// Not enough free capacity remains to insert the full region; nothing was locked.
+    TableFull,
+    /// Owner identifier `0` is reserved to represent unlocked slots.
+    InvalidOwner,
+}
+
+/// Pre-allocated open-addressed SoA table tracking exclusive per-chunk region locks.
+/// Uses linear probing with backward-shift deletion (no tombstones, no hot-path allocs).
+pub struct ChunkRadiusLockTable {
+    /// Slot occupancy flags (`0` empty, `1` occupied).
+    pub occ: Vec<u8>
+    /// Slot usage domain tags (`0` worldgen, `1` lighting).
+    pub usage: Vec<u8>
+    /// Slot dimension or scheduling-manager identifier (`LockTokenImpl.ownerTag`).
+    pub world_id: Vec<u32>
+    /// Slot chunk X coordinate.
+    pub cx: Vec<i32>
+    /// Slot chunk Z coordinate.
+    pub cz: Vec<i32>
+    /// Slot lock owner identifier (`>= 1` when occupied).
+    pub owner: Vec<u64>
+    /// Per-stripe active lock counters (length equals `stripe_mask + 1`).
+    pub stripe_counts: Vec<u32>
+    /// Bitmask for `stripe_counts` (`stripe_count - 1`).
+    pub stripe_mask: u32
+    /// Maximum allowed simultaneously locked chunk entries (70% load cap).
+    pub max_entries: u32
+    /// Current number of locked chunk entries.
+    pub count: u32
+    /// Cumulative number of successful region acquisitions.
+    pub acquire_count: u64
+    /// Cumulative number of contended (rolled-back) region acquisitions.
+    pub contention_count: u64
+    /// Cumulative number of released chunk entries.
+    pub release_count: u64
+}
+
+/// Creates a `ChunkRadiusLockTable` sized for `max_entries` locks across `stripes` stripes.
+/// Both the internal slot count and `stripes` are rounded up to powers of two.
+pub fn ChunkRadiusLockTable.with_capacity(max_entries: u32, stripes: u32) -> ChunkRadiusLockTable {
+    let safe_max: u32 = if max_entries == 0u32 { 16u32 } else if max_entries > 1048576u32 { 1048576u32 } else { max_entries }
+    let min_slots: u64 = ((safe_max.to_u64() * 10u64) + 6u64) / 7u64
+    let slot_cap: u64 = next_pow2_u64(min_slots + 1u64, 16u64)
+    let stripe_count: u32 = next_pow2_u32(stripes, MIN_LOCK_STRIPES, MAX_LOCK_STRIPES)
+    ChunkRadiusLockTable {
+        occ: Vec.filled<u8>(slot_cap, 0u8),
+        usage: Vec.filled<u8>(slot_cap, 0u8),
+        world_id: Vec.filled<u32>(slot_cap, 0u32),
+        cx: Vec.filled<i32>(slot_cap, 0i32),
+        cz: Vec.filled<i32>(slot_cap, 0i32),
+        owner: Vec.filled<u64>(slot_cap, 0u64),
+        stripe_counts: Vec.filled<u32>(stripe_count.to_u64(), 0u32),
+        stripe_mask: stripe_count - 1u32,
+        max_entries: safe_max,
+        count: 0u32,
+        acquire_count: 0u64,
+        contention_count: 0u64,
+        release_count: 0u64,
+    }
+}
+
+/// Creates a `ChunkRadiusLockTable` using the capacity and striping fields from `cfg`.
+pub fn ChunkRadiusLockTable.from_config(cfg: C2meConfig) -> ChunkRadiusLockTable {
+    let n: C2meConfig = cfg.normalized()
+    ChunkRadiusLockTable.with_capacity(n.lock_table_capacity, n.lock_stripes)
+}
+
+/// Returns the deterministic stripe index in `[0, stripe_count)` for `(world_id, usage, cx, cz)`.
+pub fn ChunkRadiusLockTable.stripe_of_for(
+    tbl: ChunkRadiusLockTable,
+    world_id: u32,
+    usage: LockUsage,
+    cx: i32,
+    cz: i32,
+) -> u32 {
+    let h: u64 = hash_chunk_token(world_id, usage_to_tag(usage), cx, cz)
+    (h & tbl.stripe_mask.to_u64()).to_u32()
+}
+
+/// Returns the deterministic stripe index for a default-world worldgen chunk lock.
+pub fn ChunkRadiusLockTable.stripe_of(tbl: ChunkRadiusLockTable, cx: i32, cz: i32) -> u32 {
+    tbl.stripe_of_for(0u32, .WorldGen, cx, cz)
+}
+
+/// Returns the current number of locked chunk entries.
+pub fn ChunkRadiusLockTable.locked_count(tbl: ChunkRadiusLockTable) -> u32 {
+    tbl.count
+}
+
+/// Returns the maximum number of simultaneously locked chunk entries permitted.
+pub fn ChunkRadiusLockTable.capacity(tbl: ChunkRadiusLockTable) -> u32 {
+    tbl.max_entries
+}
+
+/// Returns the number of configured lock stripes.
+pub fn ChunkRadiusLockTable.stripe_count(tbl: ChunkRadiusLockTable) -> u32 {
+    tbl.stripe_mask + 1u32
+}
+
+/// Clears all locks and stripe counters without freeing or reallocating backing storage.
+pub fn ChunkRadiusLockTable.clear(mut tbl: ChunkRadiusLockTable) {
+    let i: u64 = 0u64
+    let n: u64 = tbl.occ.len()
+    while i < n {
+        tbl.occ[i] = 0u8
+        tbl.owner[i] = 0u64
+        i += 1u64
+    }
+    let s: u64 = 0u64
+    let sn: u64 = tbl.stripe_counts.len()
+    while s < sn {
+        tbl.stripe_counts[s] = 0u32
+        s += 1u64
+    }
+    tbl.count = 0u32
+}
+
+priv fn find_slot(
+    tbl: ChunkRadiusLockTable,
+    world_id: u32,
+    utag: u8,
+    cx: i32,
+    cz: i32,
+    h: u64,
+) -> Option<u64> {
+    let cap: u64 = tbl.occ.len()
+    if cap == 0u64 {
+        return .None
+    }
+    let mask: u64 = cap - 1u64
+    let idx: u64 = h & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        if tbl.occ[idx] == 0u8 {
+            return .None
+        }
+        if tbl.cx[idx] == cx && tbl.cz[idx] == cz && tbl.world_id[idx] == world_id && tbl.usage[idx] == utag {
+            return .Some(idx)
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+/// Inserts a single lock if absent. Returns `0` on insert, or the existing owner on collision.
+/// Caller must ensure `tbl.count < tbl.max_entries` (so at least one empty slot exists).
+priv fn try_insert_one(
+    mut tbl: ChunkRadiusLockTable,
+    world_id: u32,
+    utag: u8,
+    cx: i32,
+    cz: i32,
+    owner: u64,
+) -> u64 {
+    let cap: u64 = tbl.occ.len()
+    if cap == 0u64 {
+        return owner
+    }
+    let mask: u64 = cap - 1u64
+    let h: u64 = hash_chunk_token(world_id, utag, cx, cz)
+    let idx: u64 = h & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        if tbl.occ[idx] == 0u8 {
+            tbl.occ[idx] = 1u8
+            tbl.usage[idx] = utag
+            tbl.world_id[idx] = world_id
+            tbl.cx[idx] = cx
+            tbl.cz[idx] = cz
+            tbl.owner[idx] = owner
+            tbl.count += 1u32
+            let stripe: u64 = h & tbl.stripe_mask.to_u64()
+            tbl.stripe_counts[stripe] += 1u32
+            return 0u64
+        }
+        if tbl.cx[idx] == cx && tbl.cz[idx] == cz && tbl.world_id[idx] == world_id && tbl.usage[idx] == utag {
+            return tbl.owner[idx]
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+    owner
+}
+
+/// Removes a single lock only if currently owned by `owner`, using backward-shift deletion.
+priv fn remove_one_owned(
+    mut tbl: ChunkRadiusLockTable,
+    world_id: u32,
+    utag: u8,
+    cx: i32,
+    cz: i32,
+    owner: u64,
+) -> bool {
+    let h: u64 = hash_chunk_token(world_id, utag, cx, cz)
+    let found: Option<u64> = find_slot(tbl, world_id, utag, cx, cz, h)
+    let hole: u64 = match found {
+        .Some(pos) => pos,
+        .None => return false,
+    }
+    if tbl.owner[hole] != owner {
+        return false
+    }
+    let stripe: u64 = h & tbl.stripe_mask.to_u64()
+    if tbl.stripe_counts[stripe] > 0u32 {
+        tbl.stripe_counts[stripe] -= 1u32
+    }
+    if tbl.count > 0u32 {
+        tbl.count -= 1u32
+    }
+    let cap: u64 = tbl.occ.len()
+    let mask: u64 = cap - 1u64
+    tbl.occ[hole] = 0u8
+    tbl.owner[hole] = 0u64
+    let cur_hole: u64 = hole
+    let cur: u64 = (cur_hole + 1u64) & mask
+    let steps: u64 = 0u64
+    while steps < cap && tbl.occ[cur] != 0u8 {
+        let ch: u64 = hash_chunk_token(tbl.world_id[cur], tbl.usage[cur], tbl.cx[cur], tbl.cz[cur])
+        let home: u64 = ch & mask
+        let dist_cur: u64 = (cur + cap - home) & mask
+        let dist_hole: u64 = (cur + cap - cur_hole) & mask
+        if dist_cur >= dist_hole {
+            tbl.occ[cur_hole] = 1u8
+            tbl.usage[cur_hole] = tbl.usage[cur]
+            tbl.world_id[cur_hole] = tbl.world_id[cur]
+            tbl.cx[cur_hole] = tbl.cx[cur]
+            tbl.cz[cur_hole] = tbl.cz[cur]
+            tbl.owner[cur_hole] = tbl.owner[cur]
+            tbl.occ[cur] = 0u8
+            tbl.owner[cur] = 0u64
+            cur_hole = cur
+        }
+        cur = (cur + 1u64) & mask
+        steps += 1u64
+    }
+    true
+}
+
+/// Returns the current owner of `(world_id, usage, cx, cz)`, or `.None` if unlocked.
+pub fn ChunkRadiusLockTable.owner_of(
+    tbl: ChunkRadiusLockTable,
+    world_id: u32,
+    usage: LockUsage,
+    cx: i32,
+    cz: i32,
+) -> Option<u64> {
+    let utag: u8 = usage_to_tag(usage)
+    let h: u64 = hash_chunk_token(world_id, utag, cx, cz)
+    match find_slot(tbl, world_id, utag, cx, cz, h) {
+        .Some(pos) => .Some(tbl.owner[pos]),
+        .None => .None,
+    }
+}
+
+/// Returns `true` if `(cx, cz)` is locked in default world `0` for `LockUsage.WorldGen`.
+pub fn ChunkRadiusLockTable.is_locked(tbl: ChunkRadiusLockTable, cx: i32, cz: i32) -> bool {
+    tbl.owner_of(0u32, .WorldGen, cx, cz) is .Some(_)
+}
+
+/// Writes the canonical `(cz, cx)` ascending coordinates of the square halo
+/// `[cx - radius ..= cx + radius] x [cz - radius ..= cz + radius]` into `out_cx` / `out_cz`.
+/// Returns the number of coordinates written, or `0` on invalid radius/overflow.
+pub fn canonical_radius_coords(
+    cx: i32,
+    cz: i32,
+    radius: u32,
+    mut out_cx: [i32],
+    mut out_cz: [i32],
+) -> u32 {
+    if radius > MAX_LOCK_RADIUS {
+        return 0u32
+    }
+    let ri: i64 = radius.to_i64()
+    let min_x: i64 = cx.to_i64() - ri
+    let max_x: i64 = cx.to_i64() + ri
+    let min_z: i64 = cz.to_i64() - ri
+    let max_z: i64 = cz.to_i64() + ri
+    if min_x < I32_MIN_I64 || max_x > I32_MAX_I64 || min_z < I32_MIN_I64 || max_z > I32_MAX_I64 {
+        return 0u32
+    }
+    let side: u64 = (radius.to_u64() * 2u64) + 1u64
+    let total: u64 = side * side
+    if out_cx.len() < total || out_cz.len() < total {
+        return 0u32
+    }
+    let k: u64 = 0u64
+    let dz: u64 = 0u64
+    while dz < side {
+        let z: i32 = (min_z + dz.to_i64()).to_i32()
+        let dx: u64 = 0u64
+        while dx < side {
+            let x: i32 = (min_x + dx.to_i64()).to_i32()
+            out_cx[k] = x
+            out_cz[k] = z
+            k += 1u64
+            dx += 1u64
+        }
+        dz += 1u64
+    }
+    total.to_u32()
+}
+
+/// Atomically acquires locks for `[min_cx .. min_cx + size_x) x [min_cz .. min_cz + size_z)`
+/// in strict canonical `(dim, cx, cz)` ascending order.
+/// On contention, rolls back every chunk acquired so far in reverse canonical order.
+pub fn ChunkRadiusLockTable.try_acquire_area_for(
+    mut tbl: ChunkRadiusLockTable,
+    world_id: u32,
+    usage: LockUsage,
+    min_cx: i32,
+    min_cz: i32,
+    size_x: u32,
+    size_z: u32,
+    owner: u64,
+) -> LockResult {
+    if owner == 0u64 {
+        return .InvalidOwner
+    }
+    if size_x == 0u32 || size_z == 0u32 {
+        return .Acquired
+    }
+    let max_side: u32 = (MAX_LOCK_RADIUS * 2u32) + 1u32
+    if size_x > max_side || size_z > max_side {
+        return .RadiusTooLarge
+    }
+    let max_x: i64 = min_cx.to_i64() + (size_x.to_i64() - 1i64)
+    let max_z: i64 = min_cz.to_i64() + (size_z.to_i64() - 1i64)
+    if max_x > I32_MAX_I64 || max_z > I32_MAX_I64 {
+        return .RadiusTooLarge
+    }
+    let needed: u64 = size_x.to_u64() * size_z.to_u64()
+    if tbl.count.to_u64() + needed > tbl.max_entries.to_u64() {
+        return .TableFull
+    }
+    let utag: u8 = usage_to_tag(usage)
+    let sx: u64 = size_x.to_u64()
+    let sz: u64 = size_z.to_u64()
+    let acquired: u64 = 0u64
+    // Acquire in strict canonical `(dim, cx, cz)` ascending order for deadlock freedom.
+    let dx: u64 = 0u64
+    while dx < sx {
+        let x: i32 = (min_cx.to_i64() + dx.to_i64()).to_i32()
+        let dz: u64 = 0u64
+        while dz < sz {
+            let z: i32 = (min_cz.to_i64() + dz.to_i64()).to_i32()
+            let existing: u64 = try_insert_one(mut tbl, world_id, utag, x, z, owner)
+            if existing != 0u64 {
+                // Roll back the acquired prefix in reverse canonical `(dim, cx, cz)` order.
+                let rb: u64 = acquired
+                while rb > 0u64 {
+                    rb -= 1u64
+                    let rdx: u64 = rb / sz
+                    let rdz: u64 = rb % sz
+                    let rx: i32 = (min_cx.to_i64() + rdx.to_i64()).to_i32()
+                    let rz: i32 = (min_cz.to_i64() + rdz.to_i64()).to_i32()
+                    let _ = remove_one_owned(mut tbl, world_id, utag, rx, rz, owner)
+                }
+                tbl.contention_count += 1u64
+                return .Contended { cx: x, cz: z, owner: existing }
+            }
+            acquired += 1u64
+            dz += 1u64
+        }
+        dx += 1u64
+    }
+    tbl.acquire_count += 1u64
+    .Acquired
+}
+
+/// Releases all locks owned by `owner` within `[min_cx .. min_cx + size_x) x [min_cz .. min_cz + size_z)`.
+/// Returns the number of chunk locks actually released.
+pub fn ChunkRadiusLockTable.release_area_for(
+    mut tbl: ChunkRadiusLockTable,
+    world_id: u32,
+    usage: LockUsage,
+    min_cx: i32,
+    min_cz: i32,
+    size_x: u32,
+    size_z: u32,
+    owner: u64,
+) -> u32 {
+    if owner == 0u64 || size_x == 0u32 || size_z == 0u32 {
+        return 0u32
+    }
+    let max_side: u32 = (MAX_LOCK_RADIUS * 2u32) + 1u32
+    if size_x > max_side || size_z > max_side {
+        return 0u32
+    }
+    let max_x: i64 = min_cx.to_i64() + (size_x.to_i64() - 1i64)
+    let max_z: i64 = min_cz.to_i64() + (size_z.to_i64() - 1i64)
+    if max_x > I32_MAX_I64 || max_z > I32_MAX_I64 {
+        return 0u32
+    }
+    let utag: u8 = usage_to_tag(usage)
+    let released: u32 = 0u32
+    let dz: u32 = size_z
+    while dz > 0u32 {
+        dz -= 1u32
+        let z: i32 = (min_cz.to_i64() + dz.to_i64()).to_i32()
+        let dx: u32 = size_x
+        while dx > 0u32 {
+            dx -= 1u32
+            let x: i32 = (min_cx.to_i64() + dx.to_i64()).to_i32()
+            if remove_one_owned(mut tbl, world_id, utag, x, z, owner) {
+                released += 1u32
+            }
+        }
+    }
+    tbl.release_count += released.to_u64()
+    released
+}
+
+/// Atomically acquires a `(2*radius + 1) x (2*radius + 1)` lock halo centered at `(cx, cz)`
+/// in strict canonical `(dim, cx, cz)` ascending order.
+pub fn ChunkRadiusLockTable.try_acquire_radius_for(
+    mut tbl: ChunkRadiusLockTable,
+    world_id: u32,
+    usage: LockUsage,
+    cx: i32,
+    cz: i32,
+    radius: u32,
+    owner: u64,
+) -> LockResult {
+    if radius > MAX_LOCK_RADIUS {
+        return .RadiusTooLarge
+    }
+    let ri: i64 = radius.to_i64()
+    let min_x: i64 = cx.to_i64() - ri
+    let max_x: i64 = cx.to_i64() + ri
+    let min_z: i64 = cz.to_i64() - ri
+    let max_z: i64 = cz.to_i64() + ri
+    if min_x < I32_MIN_I64 || max_x > I32_MAX_I64 || min_z < I32_MIN_I64 || max_z > I32_MAX_I64 {
+        return .RadiusTooLarge
+    }
+    let side: u32 = (radius * 2u32) + 1u32
+    tbl.try_acquire_area_for(world_id, usage, min_x.to_i32(), min_z.to_i32(), side, side, owner)
+}
+
+/// Releases all locks owned by `owner` inside the `(2*radius + 1) x (2*radius + 1)` halo
+/// centered at `(cx, cz)`. Returns the number of chunk locks released.
+pub fn ChunkRadiusLockTable.release_radius_for(
+    mut tbl: ChunkRadiusLockTable,
+    world_id: u32,
+    usage: LockUsage,
+    cx: i32,
+    cz: i32,
+    radius: u32,
+    owner: u64,
+) -> u32 {
+    if radius > MAX_LOCK_RADIUS {
+        return 0u32
+    }
+    let ri: i64 = radius.to_i64()
+    let min_x: i64 = cx.to_i64() - ri
+    let max_x: i64 = cx.to_i64() + ri
+    let min_z: i64 = cz.to_i64() - ri
+    let max_z: i64 = cz.to_i64() + ri
+    if min_x < I32_MIN_I64 || max_x > I32_MAX_I64 || min_z < I32_MIN_I64 || max_z > I32_MAX_I64 {
+        return 0u32
+    }
+    let side: u32 = (radius * 2u32) + 1u32
+    tbl.release_area_for(world_id, usage, min_x.to_i32(), min_z.to_i32(), side, side, owner)
+}
+
+/// Convenience wrapper acquiring a default-world (`0`) `WorldGen` radius halo with the
+/// default owner token (`1`). Returns `true` iff every chunk in the halo was locked.
+pub fn ChunkRadiusLockTable.try_acquire_radius(
+    mut tbl: ChunkRadiusLockTable,
+    cx: i32,
+    cz: i32,
+    radius: u32,
+) -> bool {
+    tbl.try_acquire_radius_for(0u32, .WorldGen, cx, cz, radius, DEFAULT_LOCK_OWNER) is .Acquired
+}
+
+/// Convenience wrapper releasing a default-world (`0`) `WorldGen` radius halo locked by the
+/// default owner token (`1`). Returns the number of chunk locks released.
+pub fn ChunkRadiusLockTable.release_radius(
+    mut tbl: ChunkRadiusLockTable,
+    cx: i32,
+    cz: i32,
+    radius: u32,
+) -> u32 {
+    tbl.release_radius_for(0u32, .WorldGen, cx, cz, radius, DEFAULT_LOCK_OWNER)
+}
+
+/// Returns the active lock count in stripe `stripe` (or `0` if out of range).
+pub fn ChunkRadiusLockTable.stripe_load(tbl: ChunkRadiusLockTable, stripe: u32) -> u32 {
+    let idx: u64 = stripe.to_u64()
+    if idx < tbl.stripe_counts.len() { tbl.stripe_counts[idx] } else { 0u32 }
+}
+
+/// Returns the maximum active lock count across all stripes in `tbl`.
+pub fn ChunkRadiusLockTable.max_stripe_load(tbl: ChunkRadiusLockTable) -> u32 {
+    let best: u32 = 0u32
+    let i: u64 = 0u64
+    while i < tbl.stripe_counts.len() {
+        if tbl.stripe_counts[i] > best {
+            best = tbl.stripe_counts[i]
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Writes the `(2*radius + 1) x (2*radius + 1)` lock halo centered at `(dim, cx, cz)`
+/// into `out` in strict canonical `(dim, cx, cz)` ascending order.
+/// Returns the number of keys written, or `0` on invalid radius, overflow, or undersized `out`.
+pub fn canonical_dim_radius_coords(
+    dim: u32,
+    usage: LockUsage,
+    cx: i32,
+    cz: i32,
+    radius: u32,
+    mut out: [ChunkLockKey],
+) -> u32 {
+    if radius > MAX_LOCK_RADIUS {
+        return 0u32
+    }
+    let ri: i64 = radius.to_i64()
+    let min_x: i64 = cx.to_i64() - ri
+    let max_x: i64 = cx.to_i64() + ri
+    let min_z: i64 = cz.to_i64() - ri
+    let max_z: i64 = cz.to_i64() + ri
+    if min_x < I32_MIN_I64 || max_x > I32_MAX_I64 || min_z < I32_MIN_I64 || max_z > I32_MAX_I64 {
+        return 0u32
+    }
+    let side: u64 = (radius.to_u64() * 2u64) + 1u64
+    let total: u64 = side * side
+    if out.len() < total {
+        return 0u32
+    }
+    let k: u64 = 0u64
+    let dx: u64 = 0u64
+    while dx < side {
+        let x: i32 = (min_x + dx.to_i64()).to_i32()
+        let dz: u64 = 0u64
+        while dz < side {
+            let z: i32 = (min_z + dz.to_i64()).to_i32()
+            out[k] = ChunkLockKey { dim: dim, cx: x, cz: z, usage: usage }
+            k += 1u64
+            dz += 1u64
+        }
+        dx += 1u64
+    }
+    total.to_u32()
+}
+
+priv fn sort_lock_keys(mut xs: [ChunkLockKey], n: u64) {
+    if n <= 1u64 {
+        return
+    }
+    let gap: u64 = 1u64
+    while gap < n / 3u64 {
+        gap = (gap * 3u64) + 1u64
+    }
+    while gap >= 1u64 {
+        let i: u64 = gap
+        while i < n {
+            let key: ChunkLockKey = xs[i]
+            let j: u64 = i
+            while j >= gap && chunk_lock_key_less(key, xs[j - gap]) {
+                xs[j] = xs[j - gap]
+                j -= gap
+            }
+            xs[j] = key
+            i += 1u64
+        }
+        if gap == 1u64 {
+            break
+        }
+        gap = gap / 3u64
+    }
+}
+
+/// Atomically acquires an arbitrary (possibly unsorted, multi-dimension) set of chunk
+/// locks in strict canonical `(dim, cx, cz, usage)` ascending order, using `scratch`
+/// (`scratch.len() >= keys.len()`) so zero heap allocations occur.
+///
+/// Duplicate entries inside `keys` are deduplicated before insertion. On contention,
+/// rolls back the acquired prefix in reverse canonical order and returns `.Contended`.
+pub fn ChunkRadiusLockTable.try_acquire_batch_sorted(
+    mut tbl: ChunkRadiusLockTable,
+    keys: [ChunkLockKey],
+    mut scratch: [ChunkLockKey],
+    owner: u64,
+) -> LockResult {
+    if owner == 0u64 {
+        return .InvalidOwner
+    }
+    let n: u64 = keys.len()
+    if n == 0u64 {
+        return .Acquired
+    }
+    if scratch.len() < n {
+        return .TableFull
+    }
+    let i: u64 = 0u64
+    while i < n {
+        scratch[i] = keys[i]
+        i += 1u64
+    }
+    sort_lock_keys(mut scratch, n)
+    // Deduplicate sorted keys in place so repeated coordinates in one batch do not self-contend.
+    let uniq: u64 = 1u64
+    let r: u64 = 1u64
+    while r < n {
+        if scratch[r] != scratch[uniq - 1u64] {
+            scratch[uniq] = scratch[r]
+            uniq += 1u64
+        }
+        r += 1u64
+    }
+    if tbl.count.to_u64() + uniq > tbl.max_entries.to_u64() {
+        return .TableFull
+    }
+    let acquired: u64 = 0u64
+    while acquired < uniq {
+        let k: ChunkLockKey = scratch[acquired]
+        let existing: u64 = try_insert_one(mut tbl, k.dim, k.usage.tag(), k.cx, k.cz, owner)
+        if existing != 0u64 {
+            let rb: u64 = acquired
+            while rb > 0u64 {
+                rb -= 1u64
+                let rk: ChunkLockKey = scratch[rb]
+                let _ = remove_one_owned(mut tbl, rk.dim, rk.usage.tag(), rk.cx, rk.cz, owner)
+            }
+            tbl.contention_count += 1u64
+            return .Contended { cx: k.cx, cz: k.cz, owner: existing }
+        }
+        acquired += 1u64
+    }
+    tbl.acquire_count += 1u64
+    .Acquired
+}
+
+/// Releases every lock in `keys` currently owned by `owner`. Returns the count released.
+pub fn ChunkRadiusLockTable.release_batch(
+    mut tbl: ChunkRadiusLockTable,
+    keys: [ChunkLockKey],
+    owner: u64,
+) -> u32 {
+    if owner == 0u64 {
+        return 0u32
+    }
+    let released: u32 = 0u32
+    let i: u64 = keys.len()
+    while i > 0u64 {
+        i -= 1u64
+        let k: ChunkLockKey = keys[i]
+        if remove_one_owned(mut tbl, k.dim, k.usage.tag(), k.cx, k.cz, owner) {
+            released += 1u32
+        }
+    }
+    tbl.release_count += released.to_u64()
+    released
+}

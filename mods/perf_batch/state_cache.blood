@@ -1,0 +1,697 @@
+namespace perf_batch
+
+// Clean-room OpenGL state-diff elision cache for immediate-mode batching.
+//
+// Tracks every scalar, blend, viewport, color-mask, framebuffer, and 16-unit
+// `GL_TEXTURE_2D` binding behind explicit validity bitmasks so `invalidate_all`
+// clears assumptions at vanilla renderer boundaries without trusting cached
+// zero or false values.
+
+/// Number of `GL_TEXTURE_2D` texture units tracked in `GlStateCache.tex_2d`.
+pub const MAX_TEX_UNITS: u32 = 16u32
+
+/// `color_mask` bit enabling red channel writes.
+pub const COLOR_MASK_R: u8 = 1u8 << 0u8
+/// `color_mask` bit enabling green channel writes.
+pub const COLOR_MASK_G: u8 = 1u8 << 1u8
+/// `color_mask` bit enabling blue channel writes.
+pub const COLOR_MASK_B: u8 = 1u8 << 2u8
+/// `color_mask` bit enabling alpha channel writes.
+pub const COLOR_MASK_A: u8 = 1u8 << 3u8
+/// `color_mask` bitmask enabling writes to all four RGBA channels.
+pub const COLOR_MASK_ALL: u8 = 0x0Fu8
+
+/// `valid_mask` bit for `GlStateCache.program`.
+pub const VALID_PROGRAM: u32 = 1u32 << 0u32
+/// `valid_mask` bit for `GlStateCache.vao`.
+pub const VALID_VAO: u32 = 1u32 << 1u32
+/// `valid_mask` bit for `GlStateCache.vbo`.
+pub const VALID_VBO: u32 = 1u32 << 2u32
+/// `valid_mask` bit for `GlStateCache.active_tex_unit`.
+pub const VALID_ACTIVE_TEX_UNIT: u32 = 1u32 << 3u32
+/// `valid_mask` bit for `GlStateCache.blend_enabled`.
+pub const VALID_BLEND_ENABLED: u32 = 1u32 << 4u32
+/// `valid_mask` bit for `blend_src_rgb`, `blend_dst_rgb`, `blend_src_a`, and `blend_dst_a`.
+pub const VALID_BLEND_FUNC: u32 = 1u32 << 5u32
+/// `valid_mask` bit for `GlStateCache.depth_test`.
+pub const VALID_DEPTH_TEST: u32 = 1u32 << 6u32
+/// `valid_mask` bit for `GlStateCache.depth_mask`.
+pub const VALID_DEPTH_MASK: u32 = 1u32 << 7u32
+/// `valid_mask` bit for `GlStateCache.cull_face`.
+pub const VALID_CULL_FACE: u32 = 1u32 << 8u32
+/// `valid_mask` bit for `GlStateCache.scissor_enabled`.
+pub const VALID_SCISSOR_ENABLED: u32 = 1u32 << 9u32
+/// `valid_mask` bit for `GlStateCache.viewport`.
+pub const VALID_VIEWPORT: u32 = 1u32 << 10u32
+/// `valid_mask` bit for `GlStateCache.color_mask`.
+pub const VALID_COLOR_MASK: u32 = 1u32 << 11u32
+/// `valid_mask` bit for `GlStateCache.fbo`.
+pub const VALID_FBO: u32 = 1u32 << 12u32
+
+/// OpenGL blend factor `GL_ZERO`.
+pub const GL_ZERO: u32 = 0u32
+/// OpenGL blend factor `GL_ONE`.
+pub const GL_ONE: u32 = 1u32
+/// OpenGL blend factor `GL_SRC_COLOR`.
+pub const GL_SRC_COLOR: u32 = 0x0300u32
+/// OpenGL blend factor `GL_ONE_MINUS_SRC_COLOR`.
+pub const GL_ONE_MINUS_SRC_COLOR: u32 = 0x0301u32
+/// OpenGL blend factor `GL_SRC_ALPHA`.
+pub const GL_SRC_ALPHA: u32 = 0x0302u32
+/// OpenGL blend factor `GL_ONE_MINUS_SRC_ALPHA`.
+pub const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303u32
+/// OpenGL blend factor `GL_DST_ALPHA`.
+pub const GL_DST_ALPHA: u32 = 0x0304u32
+/// OpenGL blend factor `GL_ONE_MINUS_DST_ALPHA`.
+pub const GL_ONE_MINUS_DST_ALPHA: u32 = 0x0305u32
+/// OpenGL blend factor `GL_DST_COLOR`.
+pub const GL_DST_COLOR: u32 = 0x0306u32
+/// OpenGL blend factor `GL_ONE_MINUS_DST_COLOR`.
+pub const GL_ONE_MINUS_DST_COLOR: u32 = 0x0307u32
+
+priv const ALL_U32_BITS: u32 = 0xFFFF_FFFFu32
+priv const ALL_U16_BITS: u16 = 0xFFFFu16
+
+/// Fixed-function and shader pipeline state descriptor hashed by `pipeline_state_hash`.
+@derive(Copy, Eq)
+pub struct PipelineState {
+    /// Bound shader program handle (`glUseProgram`).
+    pub program: u32
+    /// Bound vertex array object handle (`glBindVertexArray`).
+    pub vao: u32
+    /// Whether `GL_DEPTH_TEST` is enabled.
+    pub depth_test: bool
+    /// Whether `GL_CULL_FACE` is enabled.
+    pub cull_face: bool
+    /// Whether `GL_SCISSOR_TEST` is enabled.
+    pub scissor_enabled: bool
+    /// 4-bit RGBA write mask (`COLOR_MASK_*`; upper bits are masked off before hashing).
+    pub color_mask: u8
+}
+
+/// Computes the canonical 64-bit FNV-1a pipeline state hash via `prim.fnv1a_u64`.
+///
+/// Serializes `(program, vao, depth_test, cull_face, scissor_enabled, color_mask & 0x0F)`
+/// into a packed 12-byte little-endian buffer with zero heap allocations and no padding.
+pub fn PipelineState.hash(s: PipelineState) -> u64 {
+    let buf: [u8; 12] = [0u8; 12]
+    let _ = prim.write_u32_le(mut buf, 0u64, s.program)
+    let _ = prim.write_u32_le(mut buf, 4u64, s.vao)
+    let _ = prim.write_u8(mut buf, 8u64, if s.depth_test { 1u8 } else { 0u8 })
+    let _ = prim.write_u8(mut buf, 9u64, if s.cull_face { 1u8 } else { 0u8 })
+    let _ = prim.write_u8(mut buf, 10u64, if s.scissor_enabled { 1u8 } else { 0u8 })
+    let _ = prim.write_u8(mut buf, 11u64, s.color_mask & COLOR_MASK_ALL)
+    prim.fnv1a_u64(buf)
+}
+
+/// Free-function wrapper returning `PipelineState.hash(s)`.
+pub fn pipeline_state_hash(s: PipelineState) -> u64 {
+    s.hash()
+}
+
+/// Canonical blending mode shared by `GlStateCache` and `DrawBatcher`.
+@derive(Copy, Eq)
+pub enum BlendMode {
+    /// Blending disabled; opaque fragments overwrite color directly.
+    Opaque
+    /// Blending disabled; alpha-tested cutout performed in the fragment shader.
+    Cutout
+    /// Standard translucent blending (`SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA`).
+    Alpha
+    /// Premultiplied translucent blending (`ONE, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA`).
+    Premultiplied
+    /// Additive glow blending (`ONE, ONE, ONE, ONE`).
+    Additive
+    /// Multiplicative tint blending (`DST_COLOR, ZERO, DST_ALPHA, ZERO`).
+    Multiply
+}
+
+/// Returns `true` when `mode` enables framebuffer blending and is translucent.
+pub fn BlendMode.is_translucent(mode: BlendMode) -> bool {
+    match mode {
+        BlendMode.Opaque => false,
+        BlendMode.Cutout => false,
+        BlendMode.Alpha => true,
+        BlendMode.Premultiplied => true,
+        BlendMode.Additive => true,
+        BlendMode.Multiply => true,
+    }
+}
+
+/// Returns the compact numeric code (`0..5`) for `mode`.
+pub fn BlendMode.code(mode: BlendMode) -> u8 {
+    match mode {
+        BlendMode.Opaque => 0u8,
+        BlendMode.Cutout => 1u8,
+        BlendMode.Alpha => 2u8,
+        BlendMode.Premultiplied => 3u8,
+        BlendMode.Additive => 4u8,
+        BlendMode.Multiply => 5u8,
+    }
+}
+
+/// Decodes a numeric code (`0..5`) into a `BlendMode`, or `.None` if out of range.
+pub fn blend_mode_from_code(code: u8) -> Option<BlendMode> {
+    match code {
+        0u8 => .Some(BlendMode.Opaque),
+        1u8 => .Some(BlendMode.Cutout),
+        2u8 => .Some(BlendMode.Alpha),
+        3u8 => .Some(BlendMode.Premultiplied),
+        4u8 => .Some(BlendMode.Additive),
+        5u8 => .Some(BlendMode.Multiply),
+        _ => .None,
+    }
+}
+
+/// Result of `GlStateCache.bind_tex_2d_unit` indicating which GL calls to issue.
+@derive(Copy, Eq)
+pub struct TexBindDelta {
+    /// True when the caller must issue `glActiveTexture(GL_TEXTURE0 + unit)`.
+    pub issue_active: bool
+    /// True when the caller must issue `glBindTexture(GL_TEXTURE_2D, tex)`.
+    pub issue_bind: bool
+}
+
+/// Returns the number of GL calls (`0`, `1`, or `2`) required by `delta`.
+pub fn TexBindDelta.issued_count(delta: TexBindDelta) -> u32 {
+    let a: u32 = if delta.issue_active { 1u32 } else { 0u32 }
+    let b: u32 = if delta.issue_bind { 1u32 } else { 0u32 }
+    a + b
+}
+
+/// OpenGL state-diff elision cache with per-slot validity masks and exact counters.
+///
+/// Every transition method returns `true` when the driver call must be issued
+/// and `false` when the call is safely elided.
+@derive(Eq)
+pub struct GlStateCache {
+    /// Most recently bound shader program (`glUseProgram`).
+    pub program: u32
+    /// Most recently bound vertex array object (`glBindVertexArray`).
+    pub vao: u32
+    /// Most recently bound `GL_ARRAY_BUFFER` object (`glBindBuffer`).
+    pub vbo: u32
+    /// Most recently selected texture unit index (`glActiveTexture`).
+    pub active_tex_unit: u32
+    /// Most recently bound `GL_TEXTURE_2D` handle per texture unit `0..15`.
+    pub tex_2d: [u32; 16]
+    /// Whether `GL_BLEND` is enabled.
+    pub blend_enabled: bool
+    /// Source RGB blend factor passed to `glBlendFuncSeparate`.
+    pub blend_src_rgb: u32
+    /// Destination RGB blend factor passed to `glBlendFuncSeparate`.
+    pub blend_dst_rgb: u32
+    /// Source alpha blend factor passed to `glBlendFuncSeparate`.
+    pub blend_src_a: u32
+    /// Destination alpha blend factor passed to `glBlendFuncSeparate`.
+    pub blend_dst_a: u32
+    /// Whether `GL_DEPTH_TEST` is enabled.
+    pub depth_test: bool
+    /// Whether depth buffer writes (`glDepthMask`) are enabled.
+    pub depth_mask: bool
+    /// Whether `GL_CULL_FACE` is enabled.
+    pub cull_face: bool
+    /// Whether `GL_SCISSOR_TEST` is enabled.
+    pub scissor_enabled: bool
+    /// Cached viewport rectangle `[x, y, width, height]` (`glViewport`).
+    pub viewport: [i32; 4]
+    /// Cached 4-bit RGBA write mask (`COLOR_MASK_R | G | B | A`).
+    pub color_mask: u8
+    /// Most recently bound framebuffer object (`glBindFramebuffer`).
+    pub fbo: u32
+    /// Bitmask of currently valid scalar/group slots (`VALID_*`).
+    pub valid_mask: u32
+    /// Bitmask of currently valid texture unit entries (`1 << unit` for `0..15`).
+    pub tex_2d_valid_mask: u16
+    /// Cumulative count of redundant GL state calls elided by the cache.
+    pub calls_saved: u64
+    /// Cumulative count of GL state calls that had to be issued.
+    pub calls_issued: u64
+    /// Cumulative count of `invalidate_all` vanilla boundary resets.
+    pub invalidations: u64
+}
+
+/// Creates a `GlStateCache` with all slots marked invalid (unknown GPU state).
+pub fn GlStateCache.new() -> GlStateCache {
+    GlStateCache {
+        program: 0u32
+        vao: 0u32
+        vbo: 0u32
+        active_tex_unit: 0u32
+        tex_2d: [0u32; 16]
+        blend_enabled: false
+        blend_src_rgb: GL_ONE
+        blend_dst_rgb: GL_ZERO
+        blend_src_a: GL_ONE
+        blend_dst_a: GL_ZERO
+        depth_test: false
+        depth_mask: true
+        cull_face: false
+        scissor_enabled: false
+        viewport: [0i32; 4]
+        color_mask: COLOR_MASK_ALL
+        fbo: 0u32
+        valid_mask: 0u32
+        tex_2d_valid_mask: 0u16
+        calls_saved: 0u64
+        calls_issued: 0u64
+        invalidations: 0u64
+    }
+}
+
+priv fn clear_valid_bit(mask: u32, bit: u32) -> u32 {
+    mask & (ALL_U32_BITS ^ bit)
+}
+
+priv fn clear_tex_bit(mask: u16, unit: u32) -> u16 {
+    let bit: u16 = 1u16 << unit.to_u16()
+    mask & (ALL_U16_BITS ^ bit)
+}
+
+/// Marks every tracked slot and all 16 texture units invalid at a vanilla boundary.
+///
+/// Preserves `calls_saved` and `calls_issued`; call `reset_stats` to zero counters.
+pub fn GlStateCache.invalidate_all(mut c: GlStateCache) {
+    c.valid_mask = 0u32
+    c.tex_2d_valid_mask = 0u16
+    c.invalidations += 1u64
+}
+
+/// Invalidates a single `VALID_*` bitmask group without clearing other slots.
+pub fn GlStateCache.invalidate_bits(mut c: GlStateCache, bits: u32) {
+    c.valid_mask = clear_valid_bit(c.valid_mask, bits)
+}
+
+/// Invalidates the cached `GL_TEXTURE_2D` binding for `unit` (`0..15`).
+pub fn GlStateCache.invalidate_tex_2d(mut c: GlStateCache, unit: u32) {
+    if unit < MAX_TEX_UNITS {
+        c.tex_2d_valid_mask = clear_tex_bit(c.tex_2d_valid_mask, unit)
+    }
+}
+
+/// Resets `calls_saved`, `calls_issued`, and `invalidations` without losing cached state.
+pub fn GlStateCache.reset_stats(mut c: GlStateCache) {
+    c.calls_saved = 0u64
+    c.calls_issued = 0u64
+    c.invalidations = 0u64
+}
+
+/// Returns `true` if all bits in `bits` are currently valid in `c`.
+pub fn GlStateCache.is_valid(c: GlStateCache, bits: u32) -> bool {
+    (c.valid_mask & bits) == bits
+}
+
+/// Returns `true` if texture unit `unit` (`0..15`) has a valid cached `GL_TEXTURE_2D`.
+pub fn GlStateCache.is_tex_2d_valid(c: GlStateCache, unit: u32) -> bool {
+    if unit >= MAX_TEX_UNITS {
+        return false
+    }
+    let bit: u16 = 1u16 << unit.to_u16()
+    (c.tex_2d_valid_mask & bit) != 0u16
+}
+
+/// Returns the total number of state calls processed (`calls_issued + calls_saved`).
+pub fn GlStateCache.total_calls(c: GlStateCache) -> u64 {
+    prim.sat_add_u64(c.calls_issued, c.calls_saved)
+}
+
+/// Returns a `PipelineState` snapshot of `c`'s tracked shader and fixed-function slots.
+pub fn GlStateCache.pipeline_state(c: GlStateCache) -> PipelineState {
+    PipelineState {
+        program: c.program
+        vao: c.vao
+        depth_test: c.depth_test
+        cull_face: c.cull_face
+        scissor_enabled: c.scissor_enabled
+        color_mask: c.color_mask & COLOR_MASK_ALL
+    }
+}
+
+/// Returns the canonical `prim.fnv1a_u64` pipeline hash of `c`'s tracked pipeline slots.
+pub fn GlStateCache.pipeline_hash(c: GlStateCache) -> u64 {
+    c.pipeline_state().hash()
+}
+
+/// Returns the exact overflow-free elision rate in basis points (`0..10000`), or `0` when no calls ran.
+pub fn GlStateCache.elision_ratio_bps(c: GlStateCache) -> u32 {
+    let saved: u64 = c.calls_saved
+    let issued: u64 = c.calls_issued
+    if saved == 0u64 && issued == 0u64 {
+        return 0u32
+    }
+    if issued <= std.u64.MAX - saved {
+        match prim.U128.mul_div_u64(saved, prim.BASIS_POINTS_SCALE, issued + saved) {
+            .Some(bps) => bps.to_u32(),
+            .None => 0u32,
+        }
+    } else {
+        let s_s: u64 = saved / 20_000u64
+        let i_s: u64 = issued / 20_000u64
+        let t_s: u64 = s_s + i_s
+        if t_s == 0u64 {
+            0u32
+        } else {
+            let bps: u64 = (s_s * prim.BASIS_POINTS_SCALE) / t_s
+            if bps > prim.BASIS_POINTS_SCALE { prim.BASIS_POINTS_SCALE.to_u32() } else { bps.to_u32() }
+        }
+    }
+}
+
+/// Transitions `program` (`glUseProgram`). Returns `true` when the call must be issued.
+pub fn GlStateCache.use_program(mut c: GlStateCache, program: u32) -> bool {
+    if (c.valid_mask & VALID_PROGRAM) != 0u32 && c.program == program {
+        c.calls_saved += 1u64
+        return false
+    }
+    c.program = program
+    c.valid_mask = c.valid_mask | VALID_PROGRAM
+    c.calls_issued += 1u64
+    true
+}
+
+/// Transitions `vao` (`glBindVertexArray`). Returns `true` when the call must be issued.
+pub fn GlStateCache.bind_vao(mut c: GlStateCache, vao: u32) -> bool {
+    if (c.valid_mask & VALID_VAO) != 0u32 && c.vao == vao {
+        c.calls_saved += 1u64
+        return false
+    }
+    c.vao = vao
+    c.valid_mask = c.valid_mask | VALID_VAO
+    c.calls_issued += 1u64
+    true
+}
+
+/// Transitions `vbo` (`glBindBuffer(GL_ARRAY_BUFFER, vbo)`). Returns `true` if issued.
+pub fn GlStateCache.bind_vbo(mut c: GlStateCache, vbo: u32) -> bool {
+    if (c.valid_mask & VALID_VBO) != 0u32 && c.vbo == vbo {
+        c.calls_saved += 1u64
+        return false
+    }
+    c.vbo = vbo
+    c.valid_mask = c.valid_mask | VALID_VBO
+    c.calls_issued += 1u64
+    true
+}
+
+/// Transitions `fbo` (`glBindFramebuffer`). Returns `true` when the call must be issued.
+pub fn GlStateCache.bind_fbo(mut c: GlStateCache, fbo: u32) -> bool {
+    if (c.valid_mask & VALID_FBO) != 0u32 && c.fbo == fbo {
+        c.calls_saved += 1u64
+        return false
+    }
+    c.fbo = fbo
+    c.valid_mask = c.valid_mask | VALID_FBO
+    c.calls_issued += 1u64
+    true
+}
+
+/// Transitions `active_tex_unit` (`glActiveTexture(GL_TEXTURE0 + unit)`).
+///
+/// Units `>= MAX_TEX_UNITS` are never elided and clear `VALID_ACTIVE_TEX_UNIT`
+/// so subsequent binds on cached units remain sound.
+pub fn GlStateCache.set_active_tex_unit(mut c: GlStateCache, unit: u32) -> bool {
+    if unit >= MAX_TEX_UNITS {
+        c.active_tex_unit = unit
+        c.valid_mask = clear_valid_bit(c.valid_mask, VALID_ACTIVE_TEX_UNIT)
+        c.calls_issued += 1u64
+        return true
+    }
+    if (c.valid_mask & VALID_ACTIVE_TEX_UNIT) != 0u32 && c.active_tex_unit == unit {
+        c.calls_saved += 1u64
+        return false
+    }
+    c.active_tex_unit = unit
+    c.valid_mask = c.valid_mask | VALID_ACTIVE_TEX_UNIT
+    c.calls_issued += 1u64
+    true
+}
+
+/// Binds `tex` to `GL_TEXTURE_2D` on the currently active texture unit.
+///
+/// If `active_tex_unit` is unknown or `>= MAX_TEX_UNITS`, the call is always
+/// issued and all 16 cached `tex_2d` entries are cleared because an unknown
+/// unit may have been overwritten.
+pub fn GlStateCache.bind_tex_2d(mut c: GlStateCache, tex: u32) -> bool {
+    let active_ok: bool = (c.valid_mask & VALID_ACTIVE_TEX_UNIT) != 0u32
+        && c.active_tex_unit < MAX_TEX_UNITS
+    if !active_ok {
+        c.tex_2d_valid_mask = 0u16
+        c.calls_issued += 1u64
+        return true
+    }
+    let unit: u32 = c.active_tex_unit
+    let bit: u16 = 1u16 << unit.to_u16()
+    let idx: u64 = unit.to_u64()
+    if (c.tex_2d_valid_mask & bit) != 0u16 && c.tex_2d[idx] == tex {
+        c.calls_saved += 1u64
+        return false
+    }
+    c.tex_2d[idx] = tex
+    c.tex_2d_valid_mask = c.tex_2d_valid_mask | bit
+    c.calls_issued += 1u64
+    true
+}
+
+/// Ensures `tex` is bound to `GL_TEXTURE_2D` on `unit`.
+///
+/// When `unit < MAX_TEX_UNITS` already caches `tex`, both `glActiveTexture` and
+/// `glBindTexture` are elided (`calls_saved += 2`) without changing
+/// `active_tex_unit`. Always accounts for exactly two logical GL calls.
+pub fn GlStateCache.bind_tex_2d_unit(mut c: GlStateCache, unit: u32, tex: u32) -> TexBindDelta {
+    if unit < MAX_TEX_UNITS {
+        let bit: u16 = 1u16 << unit.to_u16()
+        if (c.tex_2d_valid_mask & bit) != 0u16 && c.tex_2d[unit.to_u64()] == tex {
+            c.calls_saved += 2u64
+            return TexBindDelta { issue_active: false, issue_bind: false }
+        }
+    }
+    let issue_active: bool = c.set_active_tex_unit(unit)
+    let issue_bind: bool = c.bind_tex_2d(tex)
+    TexBindDelta { issue_active: issue_active, issue_bind: issue_bind }
+}
+
+/// Transitions `blend_enabled` (`GL_BLEND`). Returns `true` if issued.
+pub fn GlStateCache.set_blend_enabled(mut c: GlStateCache, enabled: bool) -> bool {
+    if (c.valid_mask & VALID_BLEND_ENABLED) != 0u32 && c.blend_enabled == enabled {
+        c.calls_saved += 1u64
+        return false
+    }
+    c.blend_enabled = enabled
+    c.valid_mask = c.valid_mask | VALID_BLEND_ENABLED
+    c.calls_issued += 1u64
+    true
+}
+
+/// Transitions all four factors of `glBlendFuncSeparate`. Returns `true` if issued.
+pub fn GlStateCache.set_blend_func_separate(
+    mut c: GlStateCache,
+    src_rgb: u32,
+    dst_rgb: u32,
+    src_a: u32,
+    dst_a: u32,
+) -> bool {
+    let valid: bool = (c.valid_mask & VALID_BLEND_FUNC) != 0u32
+    let same: bool = c.blend_src_rgb == src_rgb
+        && c.blend_dst_rgb == dst_rgb
+        && c.blend_src_a == src_a
+        && c.blend_dst_a == dst_a
+    if valid && same {
+        c.calls_saved += 1u64
+        return false
+    }
+    c.blend_src_rgb = src_rgb
+    c.blend_dst_rgb = dst_rgb
+    c.blend_src_a = src_a
+    c.blend_dst_a = dst_a
+    c.valid_mask = c.valid_mask | VALID_BLEND_FUNC
+    c.calls_issued += 1u64
+    true
+}
+
+/// Transitions symmetric `glBlendFunc(src, dst)` via `set_blend_func_separate`.
+pub fn GlStateCache.set_blend_func(mut c: GlStateCache, src: u32, dst: u32) -> bool {
+    c.set_blend_func_separate(src, dst, src, dst)
+}
+
+/// Applies `mode` to `blend_enabled` (and `glBlendFuncSeparate` when blended).
+///
+/// Returns the number of GL state calls that must be issued (`0`, `1`, or `2`).
+/// `Opaque` and `Cutout` only touch `GL_BLEND` and do not alter cached blend factors.
+pub fn GlStateCache.apply_blend_mode(mut c: GlStateCache, mode: BlendMode) -> u32 {
+    match mode {
+        BlendMode.Opaque => if c.set_blend_enabled(false) { 1u32 } else { 0u32 },
+        BlendMode.Cutout => if c.set_blend_enabled(false) { 1u32 } else { 0u32 },
+        BlendMode.Alpha => {
+            let a: u32 = if c.set_blend_enabled(true) { 1u32 } else { 0u32 }
+            let b: u32 = if c.set_blend_func_separate(
+                GL_SRC_ALPHA,
+                GL_ONE_MINUS_SRC_ALPHA,
+                GL_ONE,
+                GL_ONE_MINUS_SRC_ALPHA,
+            ) { 1u32 } else { 0u32 }
+            a + b
+        },
+        BlendMode.Premultiplied => {
+            let a: u32 = if c.set_blend_enabled(true) { 1u32 } else { 0u32 }
+            let b: u32 = if c.set_blend_func_separate(
+                GL_ONE,
+                GL_ONE_MINUS_SRC_ALPHA,
+                GL_ONE,
+                GL_ONE_MINUS_SRC_ALPHA,
+            ) { 1u32 } else { 0u32 }
+            a + b
+        },
+        BlendMode.Additive => {
+            let a: u32 = if c.set_blend_enabled(true) { 1u32 } else { 0u32 }
+            let b: u32 = if c.set_blend_func_separate(
+                GL_ONE,
+                GL_ONE,
+                GL_ONE,
+                GL_ONE,
+            ) { 1u32 } else { 0u32 }
+            a + b
+        },
+        BlendMode.Multiply => {
+            let a: u32 = if c.set_blend_enabled(true) { 1u32 } else { 0u32 }
+            let b: u32 = if c.set_blend_func_separate(
+                GL_DST_COLOR,
+                GL_ZERO,
+                GL_DST_ALPHA,
+                GL_ZERO,
+            ) { 1u32 } else { 0u32 }
+            a + b
+        },
+    }
+}
+
+/// Transitions `depth_test` (`GL_DEPTH_TEST`). Returns `true` if issued.
+pub fn GlStateCache.set_depth_test(mut c: GlStateCache, enabled: bool) -> bool {
+    if (c.valid_mask & VALID_DEPTH_TEST) != 0u32 && c.depth_test == enabled {
+        c.calls_saved += 1u64
+        return false
+    }
+    c.depth_test = enabled
+    c.valid_mask = c.valid_mask | VALID_DEPTH_TEST
+    c.calls_issued += 1u64
+    true
+}
+
+/// Transitions `depth_mask` (`glDepthMask`). Returns `true` if issued.
+pub fn GlStateCache.set_depth_mask(mut c: GlStateCache, write: bool) -> bool {
+    if (c.valid_mask & VALID_DEPTH_MASK) != 0u32 && c.depth_mask == write {
+        c.calls_saved += 1u64
+        return false
+    }
+    c.depth_mask = write
+    c.valid_mask = c.valid_mask | VALID_DEPTH_MASK
+    c.calls_issued += 1u64
+    true
+}
+
+/// Transitions `cull_face` (`GL_CULL_FACE`). Returns `true` if issued.
+pub fn GlStateCache.set_cull_face(mut c: GlStateCache, enabled: bool) -> bool {
+    if (c.valid_mask & VALID_CULL_FACE) != 0u32 && c.cull_face == enabled {
+        c.calls_saved += 1u64
+        return false
+    }
+    c.cull_face = enabled
+    c.valid_mask = c.valid_mask | VALID_CULL_FACE
+    c.calls_issued += 1u64
+    true
+}
+
+/// Transitions `scissor_enabled` (`GL_SCISSOR_TEST`). Returns `true` if issued.
+pub fn GlStateCache.set_scissor_enabled(mut c: GlStateCache, enabled: bool) -> bool {
+    if (c.valid_mask & VALID_SCISSOR_ENABLED) != 0u32 && c.scissor_enabled == enabled {
+        c.calls_saved += 1u64
+        return false
+    }
+    c.scissor_enabled = enabled
+    c.valid_mask = c.valid_mask | VALID_SCISSOR_ENABLED
+    c.calls_issued += 1u64
+    true
+}
+
+/// Transitions `viewport` (`glViewport(x, y, w, h)`). Returns `true` if issued.
+///
+/// Matches OpenGL `GL_INVALID_VALUE` semantics by ignoring negative `w` or `h`
+/// without altering cached state, `valid_mask`, or call counters.
+pub fn GlStateCache.set_viewport(mut c: GlStateCache, x: i32, y: i32, w: i32, h: i32) -> bool {
+    if w < 0i32 || h < 0i32 {
+        return false
+    }
+    let valid: bool = (c.valid_mask & VALID_VIEWPORT) != 0u32
+    let same: bool = c.viewport[0u64] == x
+        && c.viewport[1u64] == y
+        && c.viewport[2u64] == w
+        && c.viewport[3u64] == h
+    if valid && same {
+        c.calls_saved += 1u64
+        return false
+    }
+    c.viewport[0u64] = x
+    c.viewport[1u64] = y
+    c.viewport[2u64] = w
+    c.viewport[3u64] = h
+    c.valid_mask = c.valid_mask | VALID_VIEWPORT
+    c.calls_issued += 1u64
+    true
+}
+
+/// Transitions `color_mask` (`glColorMask`) using the low 4 bits `COLOR_MASK_*`.
+///
+/// Upper bits above `0x0F` are masked off so padding bits never cause cache misses.
+pub fn GlStateCache.set_color_mask(mut c: GlStateCache, mask: u8) -> bool {
+    let norm: u8 = mask & COLOR_MASK_ALL
+    if (c.valid_mask & VALID_COLOR_MASK) != 0u32 && c.color_mask == norm {
+        c.calls_saved += 1u64
+        return false
+    }
+    c.color_mask = norm
+    c.valid_mask = c.valid_mask | VALID_COLOR_MASK
+    c.calls_issued += 1u64
+    true
+}
+
+/// Invalidates cached `program` if it equals non-zero `program` after `glDeleteProgram`.
+pub fn GlStateCache.on_delete_program(mut c: GlStateCache, program: u32) {
+    if program != 0u32 && (c.valid_mask & VALID_PROGRAM) != 0u32 && c.program == program {
+        c.valid_mask = clear_valid_bit(c.valid_mask, VALID_PROGRAM)
+    }
+}
+
+/// Invalidates cached `vao` if it equals non-zero `vao` after `glDeleteVertexArrays`.
+pub fn GlStateCache.on_delete_vao(mut c: GlStateCache, vao: u32) {
+    if vao != 0u32 && (c.valid_mask & VALID_VAO) != 0u32 && c.vao == vao {
+        c.valid_mask = clear_valid_bit(c.valid_mask, VALID_VAO)
+    }
+}
+
+/// Invalidates cached `vbo` if it equals non-zero `vbo` after `glDeleteBuffers`.
+pub fn GlStateCache.on_delete_vbo(mut c: GlStateCache, vbo: u32) {
+    if vbo != 0u32 && (c.valid_mask & VALID_VBO) != 0u32 && c.vbo == vbo {
+        c.valid_mask = clear_valid_bit(c.valid_mask, VALID_VBO)
+    }
+}
+
+/// Invalidates cached `fbo` if it equals non-zero `fbo` after `glDeleteFramebuffers`.
+pub fn GlStateCache.on_delete_fbo(mut c: GlStateCache, fbo: u32) {
+    if fbo != 0u32 && (c.valid_mask & VALID_FBO) != 0u32 && c.fbo == fbo {
+        c.valid_mask = clear_valid_bit(c.valid_mask, VALID_FBO)
+    }
+}
+
+/// Invalidates every cached `tex_2d` unit holding non-zero `tex` after `glDeleteTextures`.
+pub fn GlStateCache.on_delete_tex_2d(mut c: GlStateCache, tex: u32) {
+    if tex == 0u32 || c.tex_2d_valid_mask == 0u16 {
+        return
+    }
+    let unit: u32 = 0u32
+    while unit < MAX_TEX_UNITS {
+        let bit: u16 = 1u16 << unit.to_u16()
+        if (c.tex_2d_valid_mask & bit) != 0u16 && c.tex_2d[unit.to_u64()] == tex {
+            c.tex_2d_valid_mask = c.tex_2d_valid_mask & (ALL_U16_BITS ^ bit)
+        }
+        unit += 1u32
+    }
+}

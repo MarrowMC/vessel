@@ -1,0 +1,394 @@
+namespace entitycull
+
+// Exact Amanatides-Woo (1987) 3D DDA voxel traversal and AABB visibility tests.
+//
+// All traversal runs in `f64` world coordinates with zero heap allocations,
+// strict `max_steps` termination, conservative `false` (not occluded) handling
+// for `NaN`, `Inf`, and out-of-range coordinates, and simultaneous stepping on
+// tied voxel-boundary crossings so rays grazing a shared edge do not suffer
+// axis-order false culls.
+
+/// Default maximum voxel-traversal iterations per ray (`128`).
+pub const DEFAULT_MAX_STEPS: u32 = 128u32
+
+/// Default closest-point camera distance (blocks) at or below which AABBs skip culling.
+pub const DEFAULT_SKIP_DIST: f64 = 2.0f64
+
+/// Default maximum AABB side length (blocks) above which entities skip culling
+/// (for example Ender Dragon or Beacon beams).
+pub const DEFAULT_MAX_BOX_SIZE: f64 = 16.0f64
+
+/// Minimum supported finite world coordinate accepted by DDA (`-1,000,000,000` blocks).
+pub const MIN_WORLD_COORD: f64 = -1_000_000_000.0f64
+
+/// Maximum supported finite world coordinate accepted by DDA (`+1,000,000,000` blocks).
+pub const MAX_WORLD_COORD: f64 = 1_000_000_000.0f64
+
+// Small inward corner inset so AABB faces flush with a floor or wall do not land
+// inside the neighboring voxel when flooring corner coordinates.
+priv const AABB_CORNER_EPS: f64 = 1.0e-5f64
+
+// Relative tie tolerance when multiple axis boundaries are crossed simultaneously.
+priv const DDA_TIE_EPS: f64 = 1.0e-12f64
+
+/// Double-precision 3D world-space point or vector in blocks.
+@derive(Copy)
+pub struct Vec3d {
+    /// World X coordinate in blocks (east is positive).
+    pub x: f64
+    /// World Y coordinate in blocks (up is positive).
+    pub y: f64
+    /// World Z coordinate in blocks (south is positive).
+    pub z: f64
+}
+
+/// Constructs a `Vec3d` from `(x, y, z)`.
+pub fn vec3d(x: f64, y: f64, z: f64) -> Vec3d {
+    Vec3d { x: x, y: y, z: z }
+}
+
+priv fn coord_in_range(v: f64) -> bool {
+    std.f64.is_finite(v) && v >= MIN_WORLD_COORD && v <= MAX_WORLD_COORD
+}
+
+priv fn vec_in_range(p: Vec3d) -> bool {
+    coord_in_range(p.x) && coord_in_range(p.y) && coord_in_range(p.z)
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn init_axis(orig: f64, d: f64, v: i32, t: i32) -> (i32, f64, f64, bool) {
+    if v == t || d == 0.0f64 {
+        return (0i32, std.f64.INFINITY, std.f64.INFINITY, true)
+    }
+    let ad: f64 = std.f64.abs(d)
+    let inv_d: f64 = 1.0f64 / ad
+    if !std.f64.is_finite(inv_d) {
+        return (0i32, std.f64.INFINITY, std.f64.INFINITY, false)
+    }
+    let vf: f64 = v.to_f64()
+    if d > 0.0f64 {
+        let dist: f64 = (vf + 1.0f64) - orig
+        let clamped: f64 = if dist > 0.0f64 { dist } else { 0.0f64 }
+        (1i32, clamped * inv_d, inv_d, true)
+    } else {
+        let dist: f64 = orig - vf
+        let clamped: f64 = if dist > 0.0f64 { dist } else { 0.0f64 }
+        (-1i32, clamped * inv_d, inv_d, true)
+    }
+}
+
+/// Traces a segment from `(cam_x, cam_y, cam_z)` to `(dst_x, dst_y, dst_z)` through
+/// `grid` using Amanatides-Woo (1987) 3D DDA traversal.
+///
+/// Returns `true` only when a strictly intermediate voxel along the segment is opaque
+/// within `max_steps` iterations. Returns `false` conservatively when:
+/// - any coordinate is `NaN`, infinite, or outside `[MIN_WORLD_COORD, MAX_WORLD_COORD]`,
+/// - `max_steps == 0` or the step cap is reached before hitting an opaque voxel,
+/// - start and target lie in the same voxel or face-adjacent voxels,
+/// - a section is unloaded (transparent), or
+/// - only the starting camera voxel or target voxel is opaque (both are skipped).
+@budget(max_heap_allocs: 0)
+pub fn dda_is_occluded(
+    grid: OpacityGrid,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    dst_x: f64,
+    dst_y: f64,
+    dst_z: f64,
+    max_steps: u32,
+) -> bool {
+    if max_steps == 0u32 {
+        return false
+    }
+    if !coord_in_range(cam_x) || !coord_in_range(cam_y) || !coord_in_range(cam_z) {
+        return false
+    }
+    if !coord_in_range(dst_x) || !coord_in_range(dst_y) || !coord_in_range(dst_z) {
+        return false
+    }
+
+    let vx: i32 = std.f64.floor(cam_x).to_i32()
+    let vy: i32 = std.f64.floor(cam_y).to_i32()
+    let vz: i32 = std.f64.floor(cam_z).to_i32()
+
+    let tx: i32 = std.f64.floor(dst_x).to_i32()
+    let ty: i32 = std.f64.floor(dst_y).to_i32()
+    let tz: i32 = std.f64.floor(dst_z).to_i32()
+
+    let manhattan: i64 = std.i64.abs(tx.to_i64() - vx.to_i64())
+        + std.i64.abs(ty.to_i64() - vy.to_i64())
+        + std.i64.abs(tz.to_i64() - vz.to_i64())
+    if manhattan <= 1i64 {
+        return false
+    }
+
+    let (step_x, t_max_x, t_delta_x, ok_x): (i32, f64, f64, bool) = init_axis(cam_x, dst_x - cam_x, vx, tx)
+    let (step_y, t_max_y, t_delta_y, ok_y): (i32, f64, f64, bool) = init_axis(cam_y, dst_y - cam_y, vy, ty)
+    let (step_z, t_max_z, t_delta_z, ok_z): (i32, f64, f64, bool) = init_axis(cam_z, dst_z - cam_z, vz, tz)
+    if !ok_x || !ok_y || !ok_z {
+        return false
+    }
+
+    // Cache the most recently probed chunk-section slot across steps inside one section.
+    let cache_valid: bool = false
+    let cache_sx: i32 = 0i32
+    let cache_sy: i32 = 0i32
+    let cache_sz: i32 = 0i32
+    let cache_has_slot: bool = false
+    let cache_slot: u64 = 0u64
+
+    let steps: u32 = 0u32
+    while steps < max_steps {
+        let t_xy: f64 = if t_max_x < t_max_y { t_max_x } else { t_max_y }
+        let t_min: f64 = if t_xy < t_max_z { t_xy } else { t_max_z }
+        if !std.f64.is_finite(t_min) {
+            return false
+        }
+        let cutoff: f64 = t_min + DDA_TIE_EPS
+
+        if step_x != 0i32 && t_max_x <= cutoff {
+            vx += step_x
+            if vx == tx {
+                step_x = 0i32
+                t_max_x = std.f64.INFINITY
+            } else {
+                t_max_x += t_delta_x
+            }
+        }
+        if step_y != 0i32 && t_max_y <= cutoff {
+            vy += step_y
+            if vy == ty {
+                step_y = 0i32
+                t_max_y = std.f64.INFINITY
+            } else {
+                t_max_y += t_delta_y
+            }
+        }
+        if step_z != 0i32 && t_max_z <= cutoff {
+            vz += step_z
+            if vz == tz {
+                step_z = 0i32
+                t_max_z = std.f64.INFINITY
+            } else {
+                t_max_z += t_delta_z
+            }
+        }
+
+        if vx == tx && vy == ty && vz == tz {
+            return false
+        }
+
+        let sx: i32 = section_coord(vx)
+        let sy: i32 = section_coord(vy)
+        let sz: i32 = section_coord(vz)
+        if !cache_valid || sx != cache_sx || sy != cache_sy || sz != cache_sz {
+            cache_valid = true
+            cache_sx = sx
+            cache_sy = sy
+            cache_sz = sz
+            if grid.find_section(sx, sy, sz) is .Some(slot) {
+                cache_has_slot = true
+                cache_slot = slot
+            } else {
+                cache_has_slot = false
+            }
+        }
+
+        if cache_has_slot
+            && grid.is_opaque_in_slot(cache_slot, local_coord(vx), local_coord(vy), local_coord(vz))
+        {
+            return true
+        }
+
+        steps += 1u32
+    }
+    false
+}
+
+/// Returns `true` when the inclusive world-space AABB `[min_p, max_p]` overlaps the
+/// integer voxel cell `(vx, vy, vz)` (for example the camera's own `1x1x1` voxel cell).
+///
+/// Uses floor division so negative coordinates map cleanly (`-0.1` -> `-1`, `-16.0` -> `-16`).
+pub fn aabb_intersects_voxel(min_p: Vec3d, max_p: Vec3d, vx: i32, vy: i32, vz: i32) -> bool {
+    if !vec_in_range(min_p) || !vec_in_range(max_p) {
+        return true
+    }
+    let x0: i32 = std.f64.floor(min_p.x).to_i32()
+    let x1: i32 = std.f64.floor(max_p.x).to_i32()
+    if vx < x0 || vx > x1 {
+        return false
+    }
+    let y0: i32 = std.f64.floor(min_p.y).to_i32()
+    let y1: i32 = std.f64.floor(max_p.y).to_i32()
+    if vy < y0 || vy > y1 {
+        return false
+    }
+    let z0: i32 = std.f64.floor(min_p.z).to_i32()
+    let z1: i32 = std.f64.floor(max_p.z).to_i32()
+    vz >= z0 && vz <= z1
+}
+
+/// Returns `true` when the fast-path guard bypasses occlusion rays for `[min_p, max_p]`:
+/// non-finite or out-of-range coordinates, inverted bounds, side length exceeding
+/// `max_box_size`, camera inside the AABB, or closest distance `<= skip_dist`.
+pub fn aabb_should_skip(
+    cam: Vec3d,
+    min_p: Vec3d,
+    max_p: Vec3d,
+    skip_dist: f64,
+    max_box_size: f64,
+) -> bool {
+    if !vec_in_range(cam) || !vec_in_range(min_p) || !vec_in_range(max_p) {
+        return true
+    }
+    if !std.f64.is_finite(skip_dist) || !std.f64.is_finite(max_box_size) {
+        return true
+    }
+    if min_p.x > max_p.x || min_p.y > max_p.y || min_p.z > max_p.z {
+        return true
+    }
+    let sx: f64 = max_p.x - min_p.x
+    let sy: f64 = max_p.y - min_p.y
+    let sz: f64 = max_p.z - min_p.z
+    if sx > max_box_size || sy > max_box_size || sz > max_box_size {
+        return true
+    }
+    let cx: f64 = clamp_f64(cam.x, min_p.x, max_p.x)
+    let cy: f64 = clamp_f64(cam.y, min_p.y, max_p.y)
+    let cz: f64 = clamp_f64(cam.z, min_p.z, max_p.z)
+    let dx: f64 = cam.x - cx
+    let dy: f64 = cam.y - cy
+    let dz: f64 = cam.z - cz
+    let dist_sq: f64 = dx * dx + dy * dy + dz * dz
+    if dist_sq == 0.0f64 {
+        return true
+    }
+    if skip_dist > 0.0f64 && dist_sq <= skip_dist * skip_dist {
+        return true
+    }
+    false
+}
+
+priv fn axis_samples(lo: f64, hi: f64) -> ([f64; 2], u64) {
+    let span: f64 = hi - lo
+    if span <= 0.0f64 {
+        return ([lo, lo], 1u64)
+    }
+    if span > 2.0f64 * AABB_CORNER_EPS {
+        ([lo + AABB_CORNER_EPS, hi - AABB_CORNER_EPS], 2u64)
+    } else {
+        ([lo, hi], 2u64)
+    }
+}
+
+/// Casts occlusion rays from `cam` to the center, intermediate heights for tall AABBs
+/// (`height > 2.0`), and up to 8 corners of `[min_p, max_p]`, returning `true` on the
+/// first visible ray. Assumes `aabb_should_skip` is `false`.
+@budget(max_heap_allocs: 0)
+pub fn aabb_rays_visible(
+    grid: OpacityGrid,
+    cam: Vec3d,
+    min_p: Vec3d,
+    max_p: Vec3d,
+    max_steps: u32,
+) -> bool {
+    if !vec_in_range(cam) || !vec_in_range(min_p) || !vec_in_range(max_p) {
+        return true
+    }
+    if min_p.x > max_p.x || min_p.y > max_p.y || min_p.z > max_p.z {
+        return true
+    }
+    let mid_x: f64 = min_p.x + (max_p.x - min_p.x) * 0.5f64
+    let span_y: f64 = max_p.y - min_p.y
+    let mid_y: f64 = min_p.y + span_y * 0.5f64
+    let mid_z: f64 = min_p.z + (max_p.z - min_p.z) * 0.5f64
+    if !dda_is_occluded(grid, cam.x, cam.y, cam.z, mid_x, mid_y, mid_z, max_steps) {
+        return true
+    }
+    if span_y > 2.0f64 {
+        let q1_y: f64 = min_p.y + span_y * 0.25f64
+        let q3_y: f64 = min_p.y + span_y * 0.75f64
+        if !dda_is_occluded(grid, cam.x, cam.y, cam.z, mid_x, q1_y, mid_z, max_steps) {
+            return true
+        }
+        if !dda_is_occluded(grid, cam.x, cam.y, cam.z, mid_x, q3_y, mid_z, max_steps) {
+            return true
+        }
+    }
+
+    let (xs, nx): ([f64; 2], u64) = axis_samples(min_p.x, max_p.x)
+    let (ys, ny): ([f64; 2], u64) = axis_samples(min_p.y, max_p.y)
+    let (zs, nz): ([f64; 2], u64) = axis_samples(min_p.z, max_p.z)
+    if nx == 1u64 && ny == 1u64 && nz == 1u64 {
+        return false
+    }
+
+    let iy: u64 = 0u64
+    while iy < ny {
+        let iz: u64 = 0u64
+        while iz < nz {
+            let ix: u64 = 0u64
+            while ix < nx {
+                if !dda_is_occluded(grid, cam.x, cam.y, cam.z, xs[ix], ys[iy], zs[iz], max_steps) {
+                    return true
+                }
+                ix += 1u64
+            }
+            iz += 1u64
+        }
+        iy += 1u64
+    }
+    false
+}
+
+/// Evaluates whether axis-aligned bounding box `[min_p, max_p]` is visible from `cam`
+/// using explicit `skip_dist`, `max_box_size`, and `max_steps` thresholds.
+///
+/// Fast-paths to `true` when the camera is inside the box, within `skip_dist` of its
+/// closest point, the box exceeds `max_box_size` on any axis, or inputs are invalid.
+/// Otherwise tests the box center followed by up to 8 corners, early-exiting `true`
+/// on the first unoccluded ray.
+pub fn aabb_is_visible_with(
+    grid: OpacityGrid,
+    cam: Vec3d,
+    min_p: Vec3d,
+    max_p: Vec3d,
+    skip_dist: f64,
+    max_box_size: f64,
+    max_steps: u32,
+) -> bool {
+    if aabb_should_skip(cam, min_p, max_p, skip_dist, max_box_size) {
+        return true
+    }
+    aabb_rays_visible(grid, cam, min_p, max_p, max_steps)
+}
+
+/// Evaluates whether axis-aligned bounding box `[min_p, max_p]` is visible from `cam`
+/// using `DEFAULT_SKIP_DIST` (`2.0` blocks) and `DEFAULT_MAX_BOX_SIZE` (`16.0` blocks).
+pub fn aabb_is_visible(
+    grid: OpacityGrid,
+    cam: Vec3d,
+    min_p: Vec3d,
+    max_p: Vec3d,
+    max_steps: u32,
+) -> bool {
+    aabb_is_visible_with(
+        grid,
+        cam,
+        min_p,
+        max_p,
+        DEFAULT_SKIP_DIST,
+        DEFAULT_MAX_BOX_SIZE,
+        max_steps,
+    )
+}

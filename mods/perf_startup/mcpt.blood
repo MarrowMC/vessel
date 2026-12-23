@@ -1,0 +1,679 @@
+namespace perf_startup
+
+// Declarative 34-target `MCPT1` configuration toggles and selector matching
+// `packages/core/patch.vessel_aot_patch_set()` (7 groups across 1.21.1 and 26.1.2).
+
+/// Exact count of built-in Vessel AOT `MCPT1` patch targets in `patch.vessel_aot_patch_set()`.
+pub const VESSEL_MCPT1_TARGET_COUNT: u32 = 34u32
+
+/// Low 32-bit mask covering Vessel `MCPT1` patch targets `0..=31` (kept `u32` for caller compatibility).
+pub const VESSEL_MCPT1_ALL_MASK: u32 = 0xFFFF_FFFFu32
+
+/// High 32-bit mask covering Vessel `MCPT1` patch targets `32..=33` (shifted down by 32).
+pub const VESSEL_MCPT1_ALL_MASK_HI: u32 = (1u32 << 2u32) - 1u32
+
+/// Full 64-bit mask covering all 34 built-in Vessel `MCPT1` patch targets (`0..=33`).
+pub const VESSEL_MCPT1_ALL_MASK_64: u64 = (1u64 << 34u64) - 1u64
+
+/// Target bit `0`: `StateHolder.populateNeighbours` (`1.21.1`, `ReplaceFieldTable`).
+pub const PATCH_BIT_STATE_NEIGHBOURS_1211: u32 = 1u32 << 0u32
+
+/// Target bit `1`: `StateHolder.initializeNeighbors` (`26.1.2`, `ReplaceFieldTable`).
+pub const PATCH_BIT_STATE_MATRIX_2612: u32 = 1u32 << 1u32
+
+/// Expected `PATCH_FLAG_*` bitmask (`0x003D`) for the gated `26.1.2`
+/// `StateHolder.initializeNeighbors` target (bit `1`).
+pub const PATCH_FLAGS_STATE_MATRIX_2612_GATED: u16 = patch.PATCH_FLAG_PASS_THIS
+    | patch.PATCH_FLAG_PASS_ARGS
+    | patch.PATCH_FLAG_OPTIONAL
+    | patch.PATCH_FLAG_GATED_BOTH_SIDES
+
+/// Target bit `2`: `FaceBakery.bakeQuad` (`1.21.1`, `DeduplicateReturn`).
+pub const PATCH_BIT_BAKED_QUAD_1211: u32 = 1u32 << 2u32
+
+/// Target bit `3`: `cuboid/FaceBakery.bakeQuad` (`26.1.2`, `DeduplicateReturn`).
+pub const PATCH_BIT_BAKED_QUAD_2612: u32 = 1u32 << 3u32
+
+/// Target bit `4`: `Shapes.create` (`1.21.1..=26.1.2`, `DeduplicateReturn`).
+pub const PATCH_BIT_SHAPES_CREATE: u32 = 1u32 << 4u32
+
+/// Target bit `5`: `VoxelShape.optimize` (`1.21.1..=26.1.2`, `DeduplicateReturn`).
+pub const PATCH_BIT_VOXEL_SHAPE_OPTIMIZE: u32 = 1u32 << 5u32
+
+/// Target bit `6`: `ModelManager.apply` -> `endReload` (`1.21.1`, `TailHook`).
+pub const PATCH_BIT_MODEL_APPLY_END_RELOAD_1211: u32 = 1u32 << 6u32
+
+/// Target bit `7`: `ModelManager.apply` -> `endReload` (`26.1.2`, `TailHook`).
+pub const PATCH_BIT_MODEL_APPLY_END_RELOAD_2612: u32 = 1u32 << 7u32
+
+/// Target bit `8`: `DataFixers.createFixerUpper` (`1.21.1`, `LazyFieldInit`).
+pub const PATCH_BIT_DFU_CREATE_1211: u32 = 1u32 << 8u32
+
+/// Target bit `9`: `DataFixers.optimize` (`1.21.1..=26.1.2`, `RedirectInvoke`).
+pub const PATCH_BIT_DFU_OPTIMIZE: u32 = 1u32 << 9u32
+
+/// Target bit `10`: `DataFixers.DATA_FIXER` (`26.1.2`, `LazyFieldInit`).
+pub const PATCH_BIT_DFU_FIELD_2612: u32 = 1u32 << 10u32
+
+/// Target bit `11`: `EntityType.marrow$cachedRenderer` (`1.21.1..=26.1.2`, `InjectCachedField`).
+pub const PATCH_BIT_ENTITY_RENDERER_CACHE: u32 = 1u32 << 11u32
+
+/// Target bit `12`: `BlockEntityType.marrow$cachedRenderer` (`1.21.1..=26.1.2`, `InjectCachedField`).
+pub const PATCH_BIT_BLOCK_ENTITY_RENDERER_CACHE: u32 = 1u32 << 12u32
+
+/// Target bit `13`: `LevelRenderer.renderSectionLayer` (`1.21.1`, `HeadVeto`).
+pub const PATCH_BIT_TERRAIN_VETO_1211: u32 = 1u32 << 13u32
+
+/// Target bit `14`: `ChunkSectionsToRender.renderGroup` (`26.1.2`, `HeadVeto`).
+pub const PATCH_BIT_TERRAIN_VETO_2612: u32 = 1u32 << 14u32
+
+/// Target bit `15`: `LightTexture.updateLightTexture` (`1.21.1`, `HeadVeto`).
+pub const PATCH_BIT_LIGHTMAP_UPDATE_1211: u32 = 1u32 << 15u32
+
+/// Target bit `16`: `Lightmap.render` (`26.1.2`, `HeadVeto`).
+pub const PATCH_BIT_LIGHTMAP_RENDER_2612: u32 = 1u32 << 16u32
+
+/// Target bit `17`: `EntityRenderDispatcher.getRenderer` (`1.21.1..=26.1.2`, `ReplaceFieldTable`).
+pub const PATCH_BIT_ENTITY_RENDERER_GET: u32 = 1u32 << 17u32
+
+/// Target bit `18`: `BlockEntityRenderDispatcher.getRenderer` (`1.21.1..=26.1.2`, `ReplaceFieldTable`).
+pub const PATCH_BIT_BLOCK_ENTITY_RENDERER_GET: u32 = 1u32 << 18u32
+
+/// Target bit `19`: `EntityRenderDispatcher.shouldRender` (`1.21.1..=26.1.2`, `HeadVeto`).
+pub const PATCH_BIT_ENTITY_SHOULD_RENDER: u32 = 1u32 << 19u32
+
+/// Target bit `20`: `SectionRenderDispatcher.schedule` (`1.21.1..=26.1.2`, `HeadVeto`).
+pub const PATCH_BIT_SECTION_SCHEDULE: u32 = 1u32 << 20u32
+
+/// Target bit `21`: `MultiBufferSource$BufferSource.endBatch` (`1.21.1..=26.1.2`, `TailHook`).
+pub const PATCH_BIT_BUFFER_END_BATCH: u32 = 1u32 << 21u32
+
+/// Target bit `22`: `GuiRenderer.render` head veto (`26.1.2`, `HeadVeto`).
+pub const PATCH_BIT_HUD_RENDER_HEAD_2612: u32 = 1u32 << 22u32
+
+/// Target bit `23`: `GuiRenderer.render` tail hook (`26.1.2`, `TailHook`).
+pub const PATCH_BIT_HUD_RENDER_TAIL_2612: u32 = 1u32 << 23u32
+
+/// Target bit `24`: `LevelLightEngine.checkBlock` (`1.21.1..=26.1.2`, `HeadHook`).
+pub const PATCH_BIT_LIGHT_CHECK_BLOCK: u32 = 1u32 << 24u32
+
+/// Target bit `25`: `HopperBlockEntity.pushItemsTick` (`1.21.1..=26.1.2`, `HeadVeto`).
+pub const PATCH_BIT_HOPPER_PUSH_TICK: u32 = 1u32 << 25u32
+
+/// Target bit `26`: `RecipeManager.getRecipeFor` (`1.21.1..=26.1.2`, `ReplaceFieldTable`).
+pub const PATCH_BIT_RECIPE_GET_FOR: u32 = 1u32 << 26u32
+
+/// Target bit `27`: `GoalSelector.tick` (`1.21.1..=26.1.2`, `HeadVeto`).
+pub const PATCH_BIT_GOAL_SELECTOR_TICK: u32 = 1u32 << 27u32
+
+/// Target bit `28`: `PersistentEntitySectionManager.tick` (`1.21.1..=26.1.2`, `HeadVeto`).
+pub const PATCH_BIT_ENTITY_SECTION_TICK: u32 = 1u32 << 28u32
+
+/// Target bit `29`: `LevelLightEngine.runLightUpdates` (`1.21.1..=26.1.2`, `HeadVeto` non-negative int).
+pub const PATCH_BIT_LIGHT_RUN_UPDATES: u32 = 1u32 << 29u32
+
+/// Target bit `30`: `BlockEntityRenderDispatcher.render` (`1.21.1`, `HeadVeto`).
+pub const PATCH_BIT_BLOCK_ENTITY_RENDER_1211: u32 = 1u32 << 30u32
+
+/// Target bit `31`: `BlockEntityRenderDispatcher.tryExtractRenderState` (`26.1.2`, `HeadVeto`).
+pub const PATCH_BIT_BLOCK_ENTITY_EXTRACT_2612: u32 = 1u32 << 31u32
+
+/// Target bit `32` (64-bit mask): `Gui.render` head veto (`1.21.1`, `HeadVeto`).
+pub const PATCH_BIT_HUD_RENDER_HEAD_1211: u64 = 1u64 << 32u64
+
+/// Target bit `33` (64-bit mask): `Gui.render` tail hook (`1.21.1`, `TailHook`).
+pub const PATCH_BIT_HUD_RENDER_TAIL_1211: u64 = 1u64 << 33u64
+
+/// Group mask: compact `StateHolder` neighbor tables (`2` targets, bits `0..=1`).
+pub const PATCH_GROUP_STATE_TABLE: u32 = PATCH_BIT_STATE_NEIGHBOURS_1211 | PATCH_BIT_STATE_MATRIX_2612
+
+/// Group mask: `BakedQuad` / `VoxelShape` dedup + reload purge (`6` targets, bits `2..=7`).
+pub const PATCH_GROUP_QUAD_DEDUP: u32 = PATCH_BIT_BAKED_QUAD_1211
+    | PATCH_BIT_BAKED_QUAD_2612
+    | PATCH_BIT_SHAPES_CREATE
+    | PATCH_BIT_VOXEL_SHAPE_OPTIMIZE
+    | PATCH_BIT_MODEL_APPLY_END_RELOAD_1211
+    | PATCH_BIT_MODEL_APPLY_END_RELOAD_2612
+
+/// Group mask: lazy `DataFixers` initialization and deferred optimize (`3` targets, bits `8..=10`).
+pub const PATCH_GROUP_LAZY_DFU: u32 = PATCH_BIT_DFU_CREATE_1211
+    | PATCH_BIT_DFU_OPTIMIZE
+    | PATCH_BIT_DFU_FIELD_2612
+
+/// Group mask: cached entity and block-entity renderer fields and dispatcher lookups (`4` targets, bits `11..=12`, `17..=18`).
+pub const PATCH_GROUP_RENDERER_CACHE: u32 = PATCH_BIT_ENTITY_RENDERER_CACHE
+    | PATCH_BIT_BLOCK_ENTITY_RENDERER_CACHE
+    | PATCH_BIT_ENTITY_RENDERER_GET
+    | PATCH_BIT_BLOCK_ENTITY_RENDERER_GET
+
+/// Group mask: terrain draw head-veto (`2` targets, bits `13..=14`).
+pub const PATCH_GROUP_TERRAIN_VETO: u32 = PATCH_BIT_TERRAIN_VETO_1211 | PATCH_BIT_TERRAIN_VETO_2612
+
+/// Group mask: lightmap and entity render-gate head-vetoes (`3` targets, bits `15..=16`, `19`).
+pub const PATCH_GROUP_RENDER_GATE: u32 = PATCH_BIT_LIGHTMAP_UPDATE_1211
+    | PATCH_BIT_LIGHTMAP_RENDER_2612
+    | PATCH_BIT_ENTITY_SHOULD_RENDER
+
+/// Low 32-bit group mask: hot-loop gates in bits `20..=31` (`12` targets; see `PATCH_GROUP_HOT_LOOP_GATE_64` for all `14`).
+pub const PATCH_GROUP_HOT_LOOP_GATE: u32 = PATCH_BIT_SECTION_SCHEDULE
+    | PATCH_BIT_BUFFER_END_BATCH
+    | PATCH_BIT_HUD_RENDER_HEAD_2612
+    | PATCH_BIT_HUD_RENDER_TAIL_2612
+    | PATCH_BIT_LIGHT_CHECK_BLOCK
+    | PATCH_BIT_HOPPER_PUSH_TICK
+    | PATCH_BIT_RECIPE_GET_FOR
+    | PATCH_BIT_GOAL_SELECTOR_TICK
+    | PATCH_BIT_ENTITY_SECTION_TICK
+    | PATCH_BIT_LIGHT_RUN_UPDATES
+    | PATCH_BIT_BLOCK_ENTITY_RENDER_1211
+    | PATCH_BIT_BLOCK_ENTITY_EXTRACT_2612
+
+/// High 32-bit group mask: hot-loop gates in bits `32..=33` shifted down by 32 (`2` targets).
+pub const PATCH_GROUP_HOT_LOOP_GATE_HI: u32 = 0x0000_0003u32
+
+/// Full 64-bit group mask: hot-loop gates into `VesselRuntime` (`14` targets, bits `20..=33`).
+pub const PATCH_GROUP_HOT_LOOP_GATE_64: u64 = (PATCH_GROUP_HOT_LOOP_GATE_HI.to_u64() << 32u64)
+    | PATCH_GROUP_HOT_LOOP_GATE.to_u64()
+
+/// Seven functional optimization groups inside `patch.vessel_aot_patch_set()`.
+@derive(Copy, Eq)
+pub enum McptPatchGroup {
+    /// Compact shared `StateHolder` neighbor tables (`ferrite`, 2 targets).
+    StateTable
+    /// `BakedQuad` and `VoxelShape` return canonicalization + reload purge (`ferrite`, 6 targets).
+    QuadDedup
+    /// Lazy `DataFixers` initialization and deferred optimize (`perf_startup`, 3 targets).
+    LazyDfu
+    /// Cached entity and block-entity renderer fields and dispatcher lookups (`badopt`, 4 targets).
+    RendererCache
+    /// Terrain render-layer head-veto into `MarrowBridge.onTerrainDraw` (`perf_terrain`, 2 targets).
+    TerrainVeto
+    /// Lightmap update/render and entity-cull head-vetoes into `VesselRuntime` (`badopt`/`entitycull`, 3 targets).
+    RenderGate
+    /// Hot-loop section compile, batch flush, HUD, light, block-entity, and server-tick gates (`vessel`, 14 targets).
+    HotLoopGate
+}
+
+/// Returns the canonical lowercase config key for `group`.
+pub fn McptPatchGroup.name(group: McptPatchGroup) -> str {
+    match group {
+        .StateTable => "aot_state_table",
+        .QuadDedup => "aot_quad_dedup",
+        .LazyDfu => "aot_lazy_dfu",
+        .RendererCache => "aot_renderer_cache",
+        .TerrainVeto => "terrain_region_arena",
+        .RenderGate => "render_gate",
+        .HotLoopGate => "hot_loop_gate",
+    }
+}
+
+/// Returns the low 32-bit `PATCH_GROUP_*` bitmask for `group`.
+pub fn McptPatchGroup.mask(group: McptPatchGroup) -> u32 {
+    match group {
+        .StateTable => PATCH_GROUP_STATE_TABLE,
+        .QuadDedup => PATCH_GROUP_QUAD_DEDUP,
+        .LazyDfu => PATCH_GROUP_LAZY_DFU,
+        .RendererCache => PATCH_GROUP_RENDERER_CACHE,
+        .TerrainVeto => PATCH_GROUP_TERRAIN_VETO,
+        .RenderGate => PATCH_GROUP_RENDER_GATE,
+        .HotLoopGate => PATCH_GROUP_HOT_LOOP_GATE,
+    }
+}
+
+/// Returns the full 64-bit `PATCH_GROUP_*` bitmask for `group`.
+pub fn McptPatchGroup.mask_64(group: McptPatchGroup) -> u64 {
+    match group {
+        .HotLoopGate => PATCH_GROUP_HOT_LOOP_GATE_64,
+        _ => McptPatchGroup.mask(group).to_u64(),
+    }
+}
+
+/// Maps one `patch.PatchTarget` from `patch.vessel_aot_patch_set()` to its exact
+/// `PATCH_BIT_*` constant by Mojang owner, member, and MC version range.
+/// Returns `.None` for any unrecognized target.
+pub fn classify_mcpt_target(t: patch.PatchTarget) -> Option<u32> {
+    if t.owner_mojang == "net/minecraft/world/level/block/state/StateHolder" {
+        if t.member_mojang == "populateNeighbours" && t.mc_min == wire.MC_1_21_1 {
+            return .Some(PATCH_BIT_STATE_NEIGHBOURS_1211)
+        }
+        if t.member_mojang == "initializeNeighbors" && t.mc_min == wire.MC_26_1_2 {
+            return .Some(PATCH_BIT_STATE_MATRIX_2612)
+        }
+    } else if t.owner_mojang == "net/minecraft/client/renderer/block/model/FaceBakery"
+        && t.member_mojang == "bakeQuad"
+        && t.mc_min == wire.MC_1_21_1
+    {
+        return .Some(PATCH_BIT_BAKED_QUAD_1211)
+    } else if t.owner_mojang == "net/minecraft/client/resources/model/cuboid/FaceBakery"
+        && t.member_mojang == "bakeQuad"
+        && t.mc_min == wire.MC_26_1_2
+    {
+        return .Some(PATCH_BIT_BAKED_QUAD_2612)
+    } else if t.owner_mojang == "net/minecraft/world/phys/shapes/Shapes"
+        && t.member_mojang == "create"
+    {
+        return .Some(PATCH_BIT_SHAPES_CREATE)
+    } else if t.owner_mojang == "net/minecraft/world/phys/shapes/VoxelShape"
+        && t.member_mojang == "optimize"
+    {
+        return .Some(PATCH_BIT_VOXEL_SHAPE_OPTIMIZE)
+    } else if t.owner_mojang == "net/minecraft/client/resources/model/ModelManager"
+        && t.member_mojang == "apply"
+    {
+        if t.mc_min == wire.MC_1_21_1 {
+            return .Some(PATCH_BIT_MODEL_APPLY_END_RELOAD_1211)
+        }
+        if t.mc_min == wire.MC_26_1_2 {
+            return .Some(PATCH_BIT_MODEL_APPLY_END_RELOAD_2612)
+        }
+    } else if t.owner_mojang == "net/minecraft/util/datafix/DataFixers" {
+        if t.member_mojang == "createFixerUpper" && t.mc_min == wire.MC_1_21_1 {
+            return .Some(PATCH_BIT_DFU_CREATE_1211)
+        }
+        if t.member_mojang == "optimize" {
+            return .Some(PATCH_BIT_DFU_OPTIMIZE)
+        }
+        if t.member_mojang == "DATA_FIXER" && t.mc_min == wire.MC_26_1_2 {
+            return .Some(PATCH_BIT_DFU_FIELD_2612)
+        }
+    } else if t.owner_mojang == "net/minecraft/world/entity/EntityType"
+        && t.member_mojang == r"marrow$cachedRenderer"
+    {
+        return .Some(PATCH_BIT_ENTITY_RENDERER_CACHE)
+    } else if t.owner_mojang == "net/minecraft/world/level/block/entity/BlockEntityType"
+        && t.member_mojang == r"marrow$cachedRenderer"
+    {
+        return .Some(PATCH_BIT_BLOCK_ENTITY_RENDERER_CACHE)
+    } else if t.owner_mojang == "net/minecraft/client/renderer/LevelRenderer"
+        && t.member_mojang == "renderSectionLayer"
+        && t.mc_min == wire.MC_1_21_1
+    {
+        return .Some(PATCH_BIT_TERRAIN_VETO_1211)
+    } else if t.owner_mojang == "net/minecraft/client/renderer/chunk/ChunkSectionsToRender"
+        && t.member_mojang == "renderGroup"
+        && t.mc_min == wire.MC_26_1_2
+    {
+        return .Some(PATCH_BIT_TERRAIN_VETO_2612)
+    } else if t.owner_mojang == "net/minecraft/client/renderer/LightTexture"
+        && t.member_mojang == "updateLightTexture"
+        && t.desc_mojang == "(F)V"
+        && t.mc_min == wire.MC_1_21_1
+    {
+        return .Some(PATCH_BIT_LIGHTMAP_UPDATE_1211)
+    } else if t.owner_mojang == "net/minecraft/client/renderer/Lightmap"
+        && t.member_mojang == "render"
+        && t.desc_mojang == "(Lnet/minecraft/client/renderer/state/LightmapRenderState;)V"
+        && t.mc_min == wire.MC_26_1_2
+    {
+        return .Some(PATCH_BIT_LIGHTMAP_RENDER_2612)
+    } else if t.owner_mojang == "net/minecraft/client/renderer/entity/EntityRenderDispatcher" {
+        if t.member_mojang == "getRenderer"
+            && t.desc_mojang == "(Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/client/renderer/entity/EntityRenderer;"
+        {
+            return .Some(PATCH_BIT_ENTITY_RENDERER_GET)
+        }
+        if t.member_mojang == "shouldRender"
+            && t.desc_mojang == "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/client/renderer/culling/Frustum;DDD)Z"
+        {
+            return .Some(PATCH_BIT_ENTITY_SHOULD_RENDER)
+        }
+    } else if t.owner_mojang == "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher"
+        && t.member_mojang == "getRenderer"
+        && t.desc_mojang == "(Lnet/minecraft/world/level/block/entity/BlockEntity;)Lnet/minecraft/client/renderer/blockentity/BlockEntityRenderer;"
+    {
+        return .Some(PATCH_BIT_BLOCK_ENTITY_RENDERER_GET)
+    } else if t.owner_mojang == "net/minecraft/client/renderer/chunk/SectionRenderDispatcher"
+        && t.member_mojang == "schedule"
+        && t.desc_mojang == r"(Lnet/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection$CompileTask;)V"
+    {
+        return .Some(PATCH_BIT_SECTION_SCHEDULE)
+    } else if t.owner_mojang == r"net/minecraft/client/renderer/MultiBufferSource$BufferSource"
+        && t.member_mojang == "endBatch"
+        && t.desc_mojang == "()V"
+    {
+        return .Some(PATCH_BIT_BUFFER_END_BATCH)
+    } else if t.owner_mojang == "net/minecraft/client/gui/render/GuiRenderer"
+        && t.member_mojang == "render"
+        && t.desc_mojang == "(Lcom/mojang/blaze3d/buffers/GpuBufferSlice;)V"
+        && t.mc_min == wire.MC_26_1_2
+    {
+        if t.kind == patch.PatchKind.HeadVeto {
+            return .Some(PATCH_BIT_HUD_RENDER_HEAD_2612)
+        }
+        if t.kind == patch.PatchKind.TailHook {
+            return .Some(PATCH_BIT_HUD_RENDER_TAIL_2612)
+        }
+    } else if t.owner_mojang == "net/minecraft/world/level/lighting/LevelLightEngine"
+        && t.member_mojang == "checkBlock"
+        && t.desc_mojang == "(Lnet/minecraft/core/BlockPos;)V"
+    {
+        return .Some(PATCH_BIT_LIGHT_CHECK_BLOCK)
+    } else if t.owner_mojang == "net/minecraft/world/level/block/entity/HopperBlockEntity"
+        && t.member_mojang == "pushItemsTick"
+        && t.desc_mojang == "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/entity/HopperBlockEntity;)V"
+    {
+        return .Some(PATCH_BIT_HOPPER_PUSH_TICK)
+    } else if t.owner_mojang == "net/minecraft/world/item/crafting/RecipeManager"
+        && t.member_mojang == "getRecipeFor"
+        && t.desc_mojang == "(Lnet/minecraft/world/item/crafting/RecipeType;Lnet/minecraft/world/item/crafting/RecipeInput;Lnet/minecraft/world/level/Level;)Ljava/util/Optional;"
+    {
+        return .Some(PATCH_BIT_RECIPE_GET_FOR)
+    } else if t.owner_mojang == "net/minecraft/world/entity/ai/goal/GoalSelector"
+        && t.member_mojang == "tick"
+        && t.desc_mojang == "()V"
+    {
+        return .Some(PATCH_BIT_GOAL_SELECTOR_TICK)
+    } else if t.owner_mojang == "net/minecraft/world/level/entity/PersistentEntitySectionManager"
+        && t.member_mojang == "tick"
+        && t.desc_mojang == "()V"
+    {
+        return .Some(PATCH_BIT_ENTITY_SECTION_TICK)
+    } else if t.owner_mojang == "net/minecraft/world/level/lighting/LevelLightEngine"
+        && t.member_mojang == "runLightUpdates"
+        && t.desc_mojang == "()I"
+    {
+        return .Some(PATCH_BIT_LIGHT_RUN_UPDATES)
+    } else if t.owner_mojang == "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher"
+        && t.member_mojang == "render"
+        && t.desc_mojang == "(Lnet/minecraft/world/level/block/entity/BlockEntity;FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/MultiBufferSource;)V"
+        && t.mc_min == wire.MC_1_21_1
+    {
+        return .Some(PATCH_BIT_BLOCK_ENTITY_RENDER_1211)
+    } else if t.owner_mojang == "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher"
+        && t.member_mojang == "tryExtractRenderState"
+        && t.desc_mojang == r"(Lnet/minecraft/world/level/block/entity/BlockEntity;FLnet/minecraft/client/renderer/feature/ModelFeatureRenderer$CrumblingOverlay;)Lnet/minecraft/client/renderer/blockentity/state/BlockEntityRenderState;"
+        && t.mc_min == wire.MC_26_1_2
+    {
+        return .Some(PATCH_BIT_BLOCK_ENTITY_EXTRACT_2612)
+    }
+    .None
+}
+
+/// Maps one `patch.PatchTarget` from `patch.vessel_aot_patch_set()` to its full 64-bit
+/// `PATCH_BIT_*` mask across all `34` targets (`0..=33`).
+pub fn classify_mcpt_target_64(t: patch.PatchTarget) -> Option<u64> {
+    if t.owner_mojang == "net/minecraft/client/gui/Gui"
+        && t.member_mojang == "render"
+        && t.desc_mojang == "(Lnet/minecraft/client/gui/GuiGraphics;Lnet/minecraft/client/DeltaTracker;)V"
+        && t.mc_min == wire.MC_1_21_1
+    {
+        if t.kind == patch.PatchKind.HeadVeto {
+            return .Some(PATCH_BIT_HUD_RENDER_HEAD_1211)
+        }
+        if t.kind == patch.PatchKind.TailHook {
+            return .Some(PATCH_BIT_HUD_RENDER_TAIL_1211)
+        }
+        return .None
+    }
+    match classify_mcpt_target(t) {
+        .Some(b) => .Some(b.to_u64()),
+        .None => .None,
+    }
+}
+
+/// Group-level and per-target toggles for all 34 `MCPT1` AOT JVM patch targets.
+///
+/// Group booleans mirror `mods/vessel/config_io.blood` (`VesselControlConfig`), while
+/// `target_mask` (`0..=31`) and `target_mask_hi` (`32..=33`) provide optional fine-grained
+/// per-target disabling while keeping existing `u32` field and method signatures intact.
+@derive(Copy, Eq)
+pub struct McptToggleConfig {
+    /// Enables compact `StateHolder` neighbor tables (bits `0..=1`).
+    pub aot_state_table: bool = true
+    /// Enables `BakedQuad` and `VoxelShape` dedup + reload purge (bits `2..=7`).
+    pub aot_quad_dedup: bool = true
+    /// Enables lazy `DataFixers` initialization and deferred optimize (bits `8..=10`).
+    pub aot_lazy_dfu: bool = true
+    /// Enables cached `EntityType` / `BlockEntityType` renderer fields and dispatcher lookups (bits `11..=12`, `17..=18`).
+    pub aot_renderer_cache: bool = true
+    /// Enables terrain draw head-veto into `MarrowBridge.onTerrainDraw` (bits `13..=14`).
+    pub terrain_draw_veto: bool = true
+    /// Enables lightmap update/render and entity-cull head-vetoes into `VesselRuntime` (bits `15..=16`, `19`).
+    pub render_gate: bool = true
+    /// Enables hot-loop gates into `VesselRuntime` (bits `20..=33`).
+    pub hot_loop_gate: bool = true
+    /// Fine-grained low 32-bit per-target enable mask (bits `0..=31`) intersected with group toggles.
+    pub target_mask: u32 = VESSEL_MCPT1_ALL_MASK
+    /// Fine-grained high per-target enable mask (bits `32..=33`, shifted down by 32).
+    pub target_mask_hi: u32 = VESSEL_MCPT1_ALL_MASK_HI
+}
+
+/// Returns `McptToggleConfig` with all 7 groups and all 34 targets enabled.
+pub fn McptToggleConfig.default() -> McptToggleConfig {
+    McptToggleConfig {}
+}
+
+/// Returns `McptToggleConfig` with all 7 groups and all 34 targets disabled.
+pub fn McptToggleConfig.all_disabled() -> McptToggleConfig {
+    McptToggleConfig {
+        aot_state_table: false,
+        aot_quad_dedup: false,
+        aot_lazy_dfu: false,
+        aot_renderer_cache: false,
+        terrain_draw_veto: false,
+        render_gate: false,
+        hot_loop_gate: false,
+        target_mask: 0u32,
+        target_mask_hi: 0u32,
+    }
+}
+
+/// Constructs `McptToggleConfig` enabling only the low 32-bit `PATCH_GROUP_*` / `PATCH_BIT_*` bits set in `mask`.
+pub fn McptToggleConfig.from_group_mask(mask: u32) -> McptToggleConfig {
+    McptToggleConfig.from_group_mask_64(mask.to_u64())
+}
+
+/// Constructs `McptToggleConfig` enabling only the 64-bit `PATCH_GROUP_*` / `PATCH_BIT_*` bits set in `mask`.
+pub fn McptToggleConfig.from_group_mask_64(mask: u64) -> McptToggleConfig {
+    let clean: u64 = mask & VESSEL_MCPT1_ALL_MASK_64
+    let lo: u32 = (clean & 0xFFFF_FFFFu64).to_u32()
+    let hi: u32 = ((clean >> 32u64) & 0xFFFF_FFFFu64).to_u32() & VESSEL_MCPT1_ALL_MASK_HI
+    McptToggleConfig {
+        aot_state_table: (lo & PATCH_GROUP_STATE_TABLE) != 0u32,
+        aot_quad_dedup: (lo & PATCH_GROUP_QUAD_DEDUP) != 0u32,
+        aot_lazy_dfu: (lo & PATCH_GROUP_LAZY_DFU) != 0u32,
+        aot_renderer_cache: (lo & PATCH_GROUP_RENDERER_CACHE) != 0u32,
+        terrain_draw_veto: (lo & PATCH_GROUP_TERRAIN_VETO) != 0u32,
+        render_gate: (lo & PATCH_GROUP_RENDER_GATE) != 0u32,
+        hot_loop_gate: (clean & PATCH_GROUP_HOT_LOOP_GATE_64) != 0u64,
+        target_mask: lo,
+        target_mask_hi: hi,
+    }
+}
+
+/// Returns the full effective 34-bit mask of enabled `MCPT1` targets (group booleans
+/// intersected with `target_mask` / `target_mask_hi`).
+pub fn McptToggleConfig.effective_mask_64(cfg: McptToggleConfig) -> u64 {
+    let g: u64 = 0u64
+    if cfg.aot_state_table { g = g | PATCH_GROUP_STATE_TABLE.to_u64() }
+    if cfg.aot_quad_dedup { g = g | PATCH_GROUP_QUAD_DEDUP.to_u64() }
+    if cfg.aot_lazy_dfu { g = g | PATCH_GROUP_LAZY_DFU.to_u64() }
+    if cfg.aot_renderer_cache { g = g | PATCH_GROUP_RENDERER_CACHE.to_u64() }
+    if cfg.terrain_draw_veto { g = g | PATCH_GROUP_TERRAIN_VETO.to_u64() }
+    if cfg.render_gate { g = g | PATCH_GROUP_RENDER_GATE.to_u64() }
+    if cfg.hot_loop_gate { g = g | PATCH_GROUP_HOT_LOOP_GATE_64 }
+    let full: u64 = ((cfg.target_mask_hi & VESSEL_MCPT1_ALL_MASK_HI).to_u64() << 32u64)
+        | cfg.target_mask.to_u64()
+    g & (full & VESSEL_MCPT1_ALL_MASK_64)
+}
+
+/// Returns the effective low 32-bit mask of enabled `MCPT1` targets (bits `0..=31`).
+pub fn McptToggleConfig.effective_mask(cfg: McptToggleConfig) -> u32 {
+    (cfg.effective_mask_64() & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Returns `true` when every low 32-bit target bit in `bit` is enabled under `cfg`.
+pub fn McptToggleConfig.is_target_enabled(cfg: McptToggleConfig, bit: u32) -> bool {
+    let eff: u32 = cfg.effective_mask()
+    bit != 0u32 && (eff & bit) == bit
+}
+
+/// Returns `true` when every 64-bit target bit in `bit` is enabled under `cfg`.
+pub fn McptToggleConfig.is_target_enabled_64(cfg: McptToggleConfig, bit: u64) -> bool {
+    let eff: u64 = cfg.effective_mask_64()
+    bit != 0u64 && (eff & bit) == bit
+}
+
+/// Enables or disables specific low 32-bit target bit(s) inside `cfg.target_mask`.
+pub fn McptToggleConfig.set_target_enabled(mut cfg: McptToggleConfig, bit: u32, enabled: bool) {
+    let clean: u32 = bit & VESSEL_MCPT1_ALL_MASK
+    if enabled {
+        cfg.target_mask = (cfg.target_mask & VESSEL_MCPT1_ALL_MASK) | clean
+    } else {
+        cfg.target_mask = (cfg.target_mask & VESSEL_MCPT1_ALL_MASK) & (VESSEL_MCPT1_ALL_MASK ^ clean)
+    }
+}
+
+/// Enables or disables specific 64-bit target bit(s) across `target_mask` and `target_mask_hi`.
+pub fn McptToggleConfig.set_target_enabled_64(mut cfg: McptToggleConfig, bit: u64, enabled: bool) {
+    let clean: u64 = bit & VESSEL_MCPT1_ALL_MASK_64
+    let cur: u64 = (((cfg.target_mask_hi & VESSEL_MCPT1_ALL_MASK_HI).to_u64() << 32u64)
+        | cfg.target_mask.to_u64()) & VESSEL_MCPT1_ALL_MASK_64
+    let next: u64 = if enabled {
+        cur | clean
+    } else {
+        cur & (VESSEL_MCPT1_ALL_MASK_64 ^ clean)
+    }
+    cfg.target_mask = (next & 0xFFFF_FFFFu64).to_u32()
+    cfg.target_mask_hi = ((next >> 32u64) & 0xFFFF_FFFFu64).to_u32() & VESSEL_MCPT1_ALL_MASK_HI
+}
+
+/// Returns the number of individually enabled `MCPT1` targets (`0..=34`).
+pub fn McptToggleConfig.enabled_count(cfg: McptToggleConfig) -> u32 {
+    let m: u64 = cfg.effective_mask_64()
+    let c: u32 = 0u32
+    let i: u32 = 0u32
+    while i < VESSEL_MCPT1_TARGET_COUNT {
+        if ((m >> i.to_u64()) & 1u64) != 0u64 {
+            c += 1u32
+        }
+        i += 1u32
+    }
+    c
+}
+
+/// Returns the filtered subset of `patch.vessel_aot_patch_set()` enabled by `cfg` and
+/// applicable to `mc_code` (pass `0` to include all version ranges for a multi-version `.clot`).
+///
+/// For `wire.MC_1_7_10`, returns an empty vector because the 34 built-in targets apply to
+/// `1.21.1` and `26.1.2`.
+pub fn select_mcpt_targets(cfg: McptToggleConfig, mc_code: u32) -> Vec<patch.PatchTarget> {
+    let mask: u64 = cfg.effective_mask_64()
+    let all: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
+    let out: Vec<patch.PatchTarget> = Vec.with_capacity<patch.PatchTarget>(all.len())
+    let i: u64 = 0u64
+    while i < all.len() {
+        let t: patch.PatchTarget = all[i]
+        let bit_opt: Option<u64> = classify_mcpt_target_64(t)
+        let keep_bit: bool = match bit_opt {
+            .Some(b) => (mask & b) != 0u64,
+            .None => false,
+        }
+        let keep_mc: bool = mc_code == 0u32 || (t.mc_min <= mc_code && mc_code <= t.mc_max)
+        if keep_bit && keep_mc {
+            out.push(t.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Builds a deterministic, CRC-32-checksummed `MCPT1` binary table containing the
+/// targets selected by `select_mcpt_targets(cfg, mc_code)`.
+pub fn build_mcpt_table(cfg: McptToggleConfig, mc_code: u32) -> Vec<u8> fails { patch.PatchError } {
+    let targets: Vec<patch.PatchTarget> = select_mcpt_targets(cfg, mc_code)
+    let pb: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
+    pb.add_all(targets.view_of())
+    patch.PatchSetBuilder.finish(move pb)?
+}
+
+/// Verifies at runtime that `patch.vessel_aot_patch_set()` contains exactly `34` targets
+/// in a 1:1 bijection with `VESSEL_MCPT1_ALL_MASK_64`.
+pub fn verify_vessel_mcpt_contract() -> bool {
+    let all: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
+    if all.len() != VESSEL_MCPT1_TARGET_COUNT.to_u64() {
+        return false
+    }
+    let seen: u64 = 0u64
+    let i: u64 = 0u64
+    while i < all.len() {
+        match classify_mcpt_target_64(all[i]) {
+            .Some(b) => {
+                if (seen & b) != 0u64 {
+                    return false
+                }
+                seen = seen | b
+            },
+            .None => return false,
+        }
+        i += 1u64
+    }
+    seen == VESSEL_MCPT1_ALL_MASK_64
+}
+
+priv fn mcpt_span_eq(raw: [u8], span: patch.PatchSpan, expected: str) -> bool {
+    let .Some(bytes) = patch.mcpt_span_bytes(raw, span) else {
+        return false
+    }
+    let exp_bytes: [u8] = expected
+    std.bytes.eq(bytes, exp_bytes)
+}
+
+priv fn mcpt_entry_matches_target(raw: [u8], e: patch.PatchEntry, t: patch.PatchTarget) -> bool {
+    e.mc_min == t.mc_min
+        && e.mc_max == t.mc_max
+        && e.priority == t.priority
+        && e.kind == t.kind
+        && e.flags == t.flags
+        && mcpt_span_eq(raw, e.owner, t.owner_mojang)
+        && mcpt_span_eq(raw, e.member, t.member_mojang)
+        && mcpt_span_eq(raw, e.desc, t.desc_mojang)
+        && mcpt_span_eq(raw, e.helper_class, t.helper_class)
+        && mcpt_span_eq(raw, e.helper_method, t.helper_method)
+        && mcpt_span_eq(raw, e.helper_desc, t.helper_desc)
+}
+
+/// Verifies that an encoded `MCPT1` table `raw` is valid, holds at least `34` entries,
+/// and preserves all `34` baseline targets in `VESSEL_MCPT1_ALL_MASK_64` verbatim
+/// (including the `26.1.2` `StateHolder.initializeNeighbors` bit `1`, ungated from
+/// `0x003D` to `0x0031` in `c9e8044`).
+///
+/// Additional entries beyond the `34` baseline targets are allowed so future Vessel
+/// patch sets can grow additively without breaking compatibility checks.
+pub fn verify_vessel_mcpt_superset(raw: [u8]) -> bool {
+    if !patch.mcpt_verify(raw) {
+        return false
+    }
+    let count: u32 = patch.mcpt_count(raw)
+    if count < VESSEL_MCPT1_TARGET_COUNT {
+        return false
+    }
+    let baseline: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
+    let seen: u64 = 0u64
+    let i: u64 = 0u64
+    while i < baseline.len() {
+        let t: patch.PatchTarget = baseline[i]
+        if classify_mcpt_target_64(t) is .Some(bit) {
+            if (seen & bit) != 0u64 {
+                return false
+            }
+            let found: bool = false
+            let j: u32 = 0u32
+            while j < count {
+                if patch.mcpt_read_entry(raw, j) is .Some(e) {
+                    if mcpt_entry_matches_target(raw, e, t) {
+                        found = true
+                        break
+                    }
+                }
+                j += 1u32
+            }
+            if !found {
+                return false
+            }
+            seen = seen | bit
+        }
+        i += 1u64
+    }
+    seen == VESSEL_MCPT1_ALL_MASK_64
+}

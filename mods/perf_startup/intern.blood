@@ -1,0 +1,620 @@
+namespace perf_startup
+
+// Clean-room ResourceLocation string interner backed by a single flat contiguous
+// byte arena and open-addressed xxh64 hash tables.
+//
+// Namespaces and paths are deduplicated independently inside `arena` before being
+// joined into dense `u32` location IDs, so common namespaces such as `"minecraft"`
+// are stored once rather than duplicated across hundreds of thousands of heap strings.
+
+/// Default resource namespace applied when a location string omits `':'`.
+pub const DEFAULT_NAMESPACE: str = "minecraft"
+
+/// Sentinel returned by checked/overflow paths when no valid `u32` ID exists.
+pub const INVALID_ID: u32 = std.u32.MAX
+
+/// Minimum power-of-two slot count used for each open-addressed hash table.
+pub const MIN_TABLE_CAP: u64 = 16u64
+
+/// Maximum number of distinct entries allowed in a single table (`id + 1` fits in `u32`
+/// with room left for `EMPTY_SLOT = 0` and `INVALID_ID`).
+pub const MAX_INTERNED_COUNT: u64 = 0x7FFF_FFFEu64
+
+/// Maximum byte capacity of the flat interner arena (`u32` offset addressable).
+pub const MAX_ARENA_BYTES: u64 = 0x7FFF_FFFFu64
+
+/// Estimated per-string heap header overhead in bytes avoided when reusing a string.
+pub const STR_HEAP_OVERHEAD: u64 = 24u64
+
+/// Estimated per-location heap header overhead in bytes avoided on a full `(ns, path)` hit
+/// (two heap string headers: namespace and path).
+pub const LOC_HEAP_OVERHEAD: u64 = 48u64
+
+/// Empty marker stored in open-addressed hash slots; occupied slots store `id + 1`.
+priv const EMPTY_SLOT: u32 = 0u32
+
+/// Independent `xxh64` seed for the namespace string table.
+priv const NS_HASH_SEED: u64 = 0x4D52_574E_5330_3031u64
+
+/// Independent `xxh64` seed for the path string table.
+priv const PATH_HASH_SEED: u64 = 0x4D52_5750_5430_3032u64
+
+/// Independent `xxh64` seed for the `(ns_id, path_id)` pair table.
+priv const PAIR_HASH_SEED: u64 = 0x4D52_574C_4330_3033u64
+
+/// Average path bytes reserved per pre-sized location in `ResourceInterner.with_capacity`.
+priv const AVG_PATH_BYTES_EST: u64 = 24u64
+
+/// Read-only snapshot of `ResourceInterner` cardinality and savings counters.
+@derive(Copy, Eq)
+pub struct InternStats {
+    /// Total number of distinct `(namespace, path)` locations interned.
+    pub locations: u32
+    /// Total number of distinct namespace strings stored in the byte arena.
+    pub namespaces: u32
+    /// Total number of distinct path strings stored in the byte arena.
+    pub paths: u32
+    /// Active UTF-8/raw payload bytes stored inside the contiguous arena.
+    pub arena_bytes: u64
+    /// Cumulative hits where `intern` found an already-registered `(namespace, path)`.
+    pub intern_hits: u64
+    /// Cumulative misses where `intern` inserted a new `(namespace, path)`.
+    pub intern_misses: u64
+    /// Cumulative payload and string-header bytes avoided via deduplication.
+    pub bytes_saved: u64
+}
+
+/// Canonical `(namespace, path)` interner backed by a contiguous byte arena and
+/// open-addressed `xxh64` hash tables.
+pub struct ResourceInterner {
+    /// Cumulative hits where an existing `(namespace, path)` ID was returned.
+    pub intern_hits: u64
+    /// Cumulative misses where a new `(namespace, path)` entry was inserted.
+    pub intern_misses: u64
+    /// Cumulative bytes avoided by sharing existing namespaces, paths, and locations.
+    pub bytes_saved: u64
+    /// Flat contiguous byte storage holding every unique namespace and path once.
+    priv arena: std.bytes.Bytes
+    /// Byte offsets into `arena` indexed by dense namespace ID.
+    priv ns_off: Vec<u32>
+    /// Byte lengths inside `arena` indexed by dense namespace ID.
+    priv ns_len: Vec<u32>
+    /// Cached `xxh64` digests indexed by dense namespace ID.
+    priv ns_hash: Vec<u64>
+    /// Open-addressed hash table for namespaces (`0` = empty, else `ns_id + 1`).
+    priv ns_slots: Vec<u32>
+    /// Byte offsets into `arena` indexed by dense path ID.
+    priv path_off: Vec<u32>
+    /// Byte lengths inside `arena` indexed by dense path ID.
+    priv path_len: Vec<u32>
+    /// Cached `xxh64` digests indexed by dense path ID.
+    priv path_hash: Vec<u64>
+    /// Open-addressed hash table for paths (`0` = empty, else `path_id + 1`).
+    priv path_slots: Vec<u32>
+    /// Namespace ID column indexed by dense location ID.
+    priv loc_ns: Vec<u32>
+    /// Path ID column indexed by dense location ID.
+    priv loc_path: Vec<u32>
+    /// Cached `xxh64` digest of `(ns_id, path_id)` indexed by dense location ID.
+    priv loc_hash: Vec<u64>
+    /// Open-addressed hash table for locations (`0` = empty, else `loc_id + 1`).
+    priv loc_slots: Vec<u32>
+}
+
+/// Computes the canonical `xxh64("ns:path", 0)` identifier hash without heap allocation.
+pub fn location_hash(ns: [u8], path: [u8]) -> u64 {
+    let h: std.hash.Xxh64 = std.hash.Xxh64.new(0u64)
+    h.update(ns)
+    let sep: [u8; 1] = [':']
+    h.update(sep)
+    h.update(path)
+    h.finish()
+}
+
+/// Computes the `xxh64` pair hash of two dense string IDs on the stack without allocation.
+priv fn hash_pair(ns_id: u32, path_id: u32) -> u64 {
+    let buf: [u8; 8] = [
+        (ns_id & 0xFFu32).to_u8(),
+        ((ns_id >> 8u32) & 0xFFu32).to_u8(),
+        ((ns_id >> 16u32) & 0xFFu32).to_u8(),
+        ((ns_id >> 24u32) & 0xFFu32).to_u8(),
+        (path_id & 0xFFu32).to_u8(),
+        ((path_id >> 8u32) & 0xFFu32).to_u8(),
+        ((path_id >> 16u32) & 0xFFu32).to_u8(),
+        ((path_id >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    std.hash.xxh64(buf, PAIR_HASH_SEED)
+}
+
+/// Returns the smallest power of two at least `MIN_TABLE_CAP` that keeps `count`
+/// at or below a 70% load factor.
+priv fn table_cap_for(count: u64) -> u64 {
+    let cap: u64 = MIN_TABLE_CAP
+    while cap < 0x4000_0000u64 && count * 10u64 > cap * 7u64 {
+        cap = cap << 1u64
+    }
+    cap
+}
+
+/// Returns `true` when inserting one more entry would exceed a 70% load factor.
+priv fn needs_grow(count: u64, slot_cap: u64) -> bool {
+    if slot_cap == 0u64 {
+        return true
+    }
+    (count + 1u64) * 10u64 > slot_cap * 7u64
+}
+
+/// Rehashes an open-addressed table to `new_cap` (must be a power of two).
+priv fn rehash_table(hashes: [u64], new_cap: u64) -> Vec<u32> {
+    let slots: Vec<u32> = Vec.filled<u32>(new_cap, EMPTY_SLOT)
+    let mask: u64 = new_cap - 1u64
+    let count: u64 = hashes.len()
+    let i: u64 = 0u64
+    while i < count {
+        let pos: u64 = hashes[i] & mask
+        while slots[pos] != EMPTY_SLOT {
+            pos = (pos + 1u64) & mask
+        }
+        slots[pos] = (i + 1u64).to_u32()
+        i += 1u64
+    }
+    slots
+}
+
+/// Looks up `needle` inside a string sub-table using linear probing with zero allocations.
+priv fn find_str_id(
+    arena: [u8],
+    offs: [u32],
+    lens: [u32],
+    hashes: [u64],
+    slots: [u32],
+    needle: [u8],
+    h: u64,
+) -> Option<u32> {
+    let cap: u64 = slots.len()
+    if cap == 0u64 {
+        return .None
+    }
+    let mask: u64 = cap - 1u64
+    let pos: u64 = h & mask
+    let nlen: u64 = needle.len()
+    let probes: u64 = 0u64
+    while probes < cap {
+        let raw: u32 = slots[pos]
+        if raw == EMPTY_SLOT {
+            return .None
+        }
+        let id: u32 = raw - 1u32
+        let idx: u64 = id.to_u64()
+        if hashes[idx] == h && lens[idx].to_u64() == nlen {
+            let start: u64 = offs[idx].to_u64()
+            if std.bytes.eq(arena[start..(start + nlen)], needle) {
+                return .Some(id)
+            }
+        }
+        pos = (pos + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+/// Inserts `needle` into a string sub-table or returns its existing ID.
+/// Returns `.None` only if the arena or table reaches its `u32`-addressable ceiling.
+priv fn intern_str_id(
+    mut arena: std.bytes.Bytes,
+    mut offs: Vec<u32>,
+    mut lens: Vec<u32>,
+    mut hashes: Vec<u64>,
+    mut slots: Vec<u32>,
+    needle: [u8],
+    h: u64,
+) -> Option<(u32, bool)> {
+    if find_str_id(
+        arena.view_of(),
+        offs.view_of(),
+        lens.view_of(),
+        hashes.view_of(),
+        slots.view_of(),
+        needle,
+        h,
+    ) is .Some(existing) {
+        return .Some((existing, true))
+    }
+    let count: u64 = offs.len()
+    let nlen: u64 = needle.len()
+    let cur_arena: u64 = arena.len()
+    if count >= MAX_INTERNED_COUNT || nlen > MAX_ARENA_BYTES || cur_arena > MAX_ARENA_BYTES - nlen {
+        return .None
+    }
+    if needs_grow(count, slots.len()) {
+        let next_cap: u64 = if slots.len() == 0u64 { MIN_TABLE_CAP } else { slots.len() << 1u64 }
+        slots = rehash_table(hashes.view_of(), next_cap)
+    }
+    let off_u32: u32 = cur_arena.to_u32()
+    let len_u32: u32 = nlen.to_u32()
+    arena.push_bytes(needle)
+    offs.push(off_u32)
+    lens.push(len_u32)
+    hashes.push(h)
+    let id: u32 = count.to_u32()
+    let mask: u64 = slots.len() - 1u64
+    let pos: u64 = h & mask
+    while slots[pos] != EMPTY_SLOT {
+        pos = (pos + 1u64) & mask
+    }
+    slots[pos] = id + 1u32
+    .Some((id, false))
+}
+
+/// Looks up `(ns_id, path_id)` inside the location pair table with zero allocations.
+priv fn find_pair_id(
+    loc_ns: [u32],
+    loc_path: [u32],
+    loc_hash: [u64],
+    slots: [u32],
+    ns_id: u32,
+    path_id: u32,
+    h: u64,
+) -> Option<u32> {
+    let cap: u64 = slots.len()
+    if cap == 0u64 {
+        return .None
+    }
+    let mask: u64 = cap - 1u64
+    let pos: u64 = h & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let raw: u32 = slots[pos]
+        if raw == EMPTY_SLOT {
+            return .None
+        }
+        let id: u32 = raw - 1u32
+        let idx: u64 = id.to_u64()
+        if loc_hash[idx] == h && loc_ns[idx] == ns_id && loc_path[idx] == path_id {
+            return .Some(id)
+        }
+        pos = (pos + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+/// Creates an empty `ResourceInterner` with default initial table capacities.
+pub fn ResourceInterner.new() -> ResourceInterner {
+    ResourceInterner.with_capacity(0u64)
+}
+
+/// Creates an empty `ResourceInterner` pre-sized to hold roughly `loc_cap` locations
+/// without repeated rehashing during startup.
+pub fn ResourceInterner.with_capacity(loc_cap: u64) -> ResourceInterner {
+    let bounded: u64 = if loc_cap > MAX_INTERNED_COUNT { MAX_INTERNED_COUNT } else { loc_cap }
+    let slot_cap: u64 = table_cap_for(bounded)
+    let arena_cap: u64 = if bounded > MAX_ARENA_BYTES / AVG_PATH_BYTES_EST {
+        MAX_ARENA_BYTES
+    } else {
+        bounded * AVG_PATH_BYTES_EST
+    }
+    ResourceInterner {
+        intern_hits: 0u64,
+        intern_misses: 0u64,
+        bytes_saved: 0u64,
+        arena: std.bytes.Bytes.with_capacity(arena_cap),
+        ns_off: Vec.new<u32>(),
+        ns_len: Vec.new<u32>(),
+        ns_hash: Vec.new<u64>(),
+        ns_slots: Vec.filled<u32>(MIN_TABLE_CAP, EMPTY_SLOT),
+        path_off: Vec.with_capacity<u32>(bounded),
+        path_len: Vec.with_capacity<u32>(bounded),
+        path_hash: Vec.with_capacity<u64>(bounded),
+        path_slots: Vec.filled<u32>(slot_cap, EMPTY_SLOT),
+        loc_ns: Vec.with_capacity<u32>(bounded),
+        loc_path: Vec.with_capacity<u32>(bounded),
+        loc_hash: Vec.with_capacity<u64>(bounded),
+        loc_slots: Vec.filled<u32>(slot_cap, EMPTY_SLOT),
+    }
+}
+
+/// Performs a zero-allocation, read-only lookup of raw `(ns, path)` bytes.
+/// Does not mutate `intern_hits` or `intern_misses`.
+@budget(max_heap_allocs: 0)
+pub fn intern_lookup_bytes(r: ResourceInterner, ns: [u8], path: [u8]) -> Option<u32> {
+    if r.loc_ns.len() == 0u64 {
+        return .None
+    }
+    let arena_view: [u8] = r.arena.view_of()
+    let nh: u64 = std.hash.xxh64(ns, NS_HASH_SEED)
+    let ns_id: u32 = match find_str_id(
+        arena_view,
+        r.ns_off.view_of(),
+        r.ns_len.view_of(),
+        r.ns_hash.view_of(),
+        r.ns_slots.view_of(),
+        ns,
+        nh,
+    ) {
+        .Some(id) => id,
+        .None => return .None,
+    }
+    let ph: u64 = std.hash.xxh64(path, PATH_HASH_SEED)
+    let path_id: u32 = match find_str_id(
+        arena_view,
+        r.path_off.view_of(),
+        r.path_len.view_of(),
+        r.path_hash.view_of(),
+        r.path_slots.view_of(),
+        path,
+        ph,
+    ) {
+        .Some(id) => id,
+        .None => return .None,
+    }
+    let lh: u64 = hash_pair(ns_id, path_id)
+    find_pair_id(
+        r.loc_ns.view_of(),
+        r.loc_path.view_of(),
+        r.loc_hash.view_of(),
+        r.loc_slots.view_of(),
+        ns_id,
+        path_id,
+        lh,
+    )
+}
+
+/// Performs a zero-allocation, read-only lookup of a `(ns, path)` string pair.
+/// Does not mutate `intern_hits` or `intern_misses`.
+@budget(max_heap_allocs: 0)
+pub fn intern_lookup(r: ResourceInterner, ns: str, path: str) -> Option<u32> {
+    let nb: [u8] = ns
+    let pb: [u8] = path
+    intern_lookup_bytes(r, nb, pb)
+}
+
+/// Interns raw `(ns, path)` bytes, returning `.Some(id)` or `.None` if the arena
+/// or table limit has been reached.
+///
+/// Updates `intern_hits`, `intern_misses`, and `bytes_saved`. On a hit, performs
+/// zero heap allocations.
+pub fn ResourceInterner.intern_bytes_checked(mut r: ResourceInterner, ns: [u8], path: [u8]) -> Option<u32> {
+    let nh: u64 = std.hash.xxh64(ns, NS_HASH_SEED)
+    let (ns_id, ns_reused) = match intern_str_id(
+        mut r.arena,
+        mut r.ns_off,
+        mut r.ns_len,
+        mut r.ns_hash,
+        mut r.ns_slots,
+        ns,
+        nh,
+    ) {
+        .Some(pair) => pair,
+        .None => return .None,
+    }
+    let ph: u64 = std.hash.xxh64(path, PATH_HASH_SEED)
+    let (path_id, path_reused) = match intern_str_id(
+        mut r.arena,
+        mut r.path_off,
+        mut r.path_len,
+        mut r.path_hash,
+        mut r.path_slots,
+        path,
+        ph,
+    ) {
+        .Some(pair) => pair,
+        .None => return .None,
+    }
+    let lh: u64 = hash_pair(ns_id, path_id)
+    if ns_reused && path_reused {
+        if find_pair_id(
+            r.loc_ns.view_of(),
+            r.loc_path.view_of(),
+            r.loc_hash.view_of(),
+            r.loc_slots.view_of(),
+            ns_id,
+            path_id,
+            lh,
+        ) is .Some(existing) {
+            r.intern_hits = std.u64.saturating_add(r.intern_hits, 1u64)
+            let saved: u64 = std.u64.saturating_add(
+                std.u64.saturating_add(ns.len(), path.len()),
+                LOC_HEAP_OVERHEAD,
+            )
+            r.bytes_saved = std.u64.saturating_add(r.bytes_saved, saved)
+            return .Some(existing)
+        }
+    }
+    let count: u64 = r.loc_ns.len()
+    if count >= MAX_INTERNED_COUNT {
+        return .None
+    }
+    if needs_grow(count, r.loc_slots.len()) {
+        let next_cap: u64 = if r.loc_slots.len() == 0u64 { MIN_TABLE_CAP } else { r.loc_slots.len() << 1u64 }
+        r.loc_slots = rehash_table(r.loc_hash.view_of(), next_cap)
+    }
+    r.loc_ns.push(ns_id)
+    r.loc_path.push(path_id)
+    r.loc_hash.push(lh)
+    let id: u32 = count.to_u32()
+    let mask: u64 = r.loc_slots.len() - 1u64
+    let pos: u64 = lh & mask
+    while r.loc_slots[pos] != EMPTY_SLOT {
+        pos = (pos + 1u64) & mask
+    }
+    r.loc_slots[pos] = id + 1u32
+    r.intern_misses = std.u64.saturating_add(r.intern_misses, 1u64)
+    if ns_reused {
+        let ns_saved: u64 = std.u64.saturating_add(ns.len(), STR_HEAP_OVERHEAD)
+        r.bytes_saved = std.u64.saturating_add(r.bytes_saved, ns_saved)
+    }
+    if path_reused {
+        let path_saved: u64 = std.u64.saturating_add(path.len(), STR_HEAP_OVERHEAD)
+        r.bytes_saved = std.u64.saturating_add(r.bytes_saved, path_saved)
+    }
+    .Some(id)
+}
+
+/// Interns raw `(ns, path)` bytes, returning its dense `u32` ID (or `INVALID_ID` if full).
+pub fn ResourceInterner.intern_bytes(mut r: ResourceInterner, ns: [u8], path: [u8]) -> u32 {
+    match r.intern_bytes_checked(ns, path) {
+        .Some(id) => id,
+        .None => INVALID_ID,
+    }
+}
+
+/// Interns a `(ns, path)` string pair, returning its dense `u32` ID (or `INVALID_ID` if full).
+pub fn ResourceInterner.intern(mut r: ResourceInterner, ns: str, path: str) -> u32 {
+    let nb: [u8] = ns
+    let pb: [u8] = path
+    r.intern_bytes(nb, pb)
+}
+
+/// Splits `raw` on its first `':'` byte (defaulting to `DEFAULT_NAMESPACE` when absent
+/// or empty) and interns the resulting `(namespace, path)` pair.
+pub fn ResourceInterner.parse_and_intern(mut r: ResourceInterner, raw: [u8]) -> u32 {
+    let def_ns: [u8] = DEFAULT_NAMESPACE
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == ':' {
+            let ns: [u8] = if i == 0u64 { def_ns } else { raw[0u64..i] }
+            let path: [u8] = raw[(i + 1u64)..n]
+            return r.intern_bytes(ns, path)
+        }
+        i += 1u64
+    }
+    r.intern_bytes(def_ns, raw)
+}
+
+/// Returns `true` when `id` refers to a currently interned location.
+pub fn ResourceInterner.contains_id(r: ResourceInterner, id: u32) -> bool {
+    id.to_u64() < r.loc_ns.len()
+}
+
+/// Returns the borrowed namespace byte slice for `id`, or `.None` if `id` is out of range.
+pub fn ResourceInterner.namespace_bytes(r: ResourceInterner, id: u32) -> Option<[u8]> {
+    let idx: u64 = id.to_u64()
+    if idx >= r.loc_ns.len() {
+        return .None
+    }
+    let ns_id: u64 = r.loc_ns[idx].to_u64()
+    let start: u64 = r.ns_off[ns_id].to_u64()
+    let len: u64 = r.ns_len[ns_id].to_u64()
+    .Some(r.arena.view_range(start, start + len))
+}
+
+/// Returns the borrowed path byte slice for `id`, or `.None` if `id` is out of range.
+pub fn ResourceInterner.path_bytes(r: ResourceInterner, id: u32) -> Option<[u8]> {
+    let idx: u64 = id.to_u64()
+    if idx >= r.loc_path.len() {
+        return .None
+    }
+    let path_id: u64 = r.loc_path[idx].to_u64()
+    let start: u64 = r.path_off[path_id].to_u64()
+    let len: u64 = r.path_len[path_id].to_u64()
+    .Some(r.arena.view_range(start, start + len))
+}
+
+/// Appends the formatted `"ns:path"` bytes for `id` into `out`, returning `false` if invalid.
+pub fn ResourceInterner.write_location(r: ResourceInterner, id: u32, mut out: std.bytes.Bytes) -> bool {
+    let idx: u64 = id.to_u64()
+    if idx >= r.loc_ns.len() {
+        return false
+    }
+    let ns_id: u64 = r.loc_ns[idx].to_u64()
+    let path_id: u64 = r.loc_path[idx].to_u64()
+    let ns_start: u64 = r.ns_off[ns_id].to_u64()
+    let ns_len: u64 = r.ns_len[ns_id].to_u64()
+    let p_start: u64 = r.path_off[path_id].to_u64()
+    let p_len: u64 = r.path_len[path_id].to_u64()
+    out.push_bytes(r.arena.view_range(ns_start, ns_start + ns_len))
+    out.push_byte(':')
+    out.push_bytes(r.arena.view_range(p_start, p_start + p_len))
+    true
+}
+
+/// Computes the canonical `xxh64("ns:path", 0)` hash for interned location `id`.
+pub fn ResourceInterner.canonical_hash(r: ResourceInterner, id: u32) -> Option<u64> {
+    let idx: u64 = id.to_u64()
+    if idx >= r.loc_ns.len() {
+        return .None
+    }
+    let ns_id: u64 = r.loc_ns[idx].to_u64()
+    let path_id: u64 = r.loc_path[idx].to_u64()
+    let ns_start: u64 = r.ns_off[ns_id].to_u64()
+    let ns_len: u64 = r.ns_len[ns_id].to_u64()
+    let p_start: u64 = r.path_off[path_id].to_u64()
+    let p_len: u64 = r.path_len[path_id].to_u64()
+    .Some(location_hash(
+        r.arena.view_range(ns_start, ns_start + ns_len),
+        r.arena.view_range(p_start, p_start + p_len),
+    ))
+}
+
+/// Returns the number of distinct `(namespace, path)` locations stored.
+pub fn ResourceInterner.len(r: ResourceInterner) -> u32 {
+    r.loc_ns.len().to_u32()
+}
+
+/// Returns `true` when zero locations have been interned.
+pub fn ResourceInterner.is_empty(r: ResourceInterner) -> bool {
+    r.loc_ns.len() == 0u64
+}
+
+/// Returns the number of distinct namespace strings stored in the arena.
+pub fn ResourceInterner.namespace_count(r: ResourceInterner) -> u32 {
+    r.ns_off.len().to_u32()
+}
+
+/// Returns the number of distinct path strings stored in the arena.
+pub fn ResourceInterner.path_count(r: ResourceInterner) -> u32 {
+    r.path_off.len().to_u32()
+}
+
+/// Returns the total active byte length of the contiguous string arena.
+pub fn ResourceInterner.arena_bytes(r: ResourceInterner) -> u64 {
+    r.arena.len()
+}
+
+/// Returns a snapshot of `ResourceInterner` counts and byte savings.
+pub fn ResourceInterner.stats(r: ResourceInterner) -> InternStats {
+    InternStats {
+        locations: r.loc_ns.len().to_u32(),
+        namespaces: r.ns_off.len().to_u32(),
+        paths: r.path_off.len().to_u32(),
+        arena_bytes: r.arena.len(),
+        intern_hits: r.intern_hits,
+        intern_misses: r.intern_misses,
+        bytes_saved: r.bytes_saved,
+    }
+}
+
+/// Clears all interned strings, hash tables, and counters while retaining existing
+/// backing buffer allocations.
+pub fn ResourceInterner.clear(mut r: ResourceInterner) {
+    r.arena.clear()
+    r.ns_off.clear()
+    r.ns_len.clear()
+    r.ns_hash.clear()
+    let i: u64 = 0u64
+    while i < r.ns_slots.len() {
+        r.ns_slots[i] = EMPTY_SLOT
+        i += 1u64
+    }
+    r.path_off.clear()
+    r.path_len.clear()
+    r.path_hash.clear()
+    i = 0u64
+    while i < r.path_slots.len() {
+        r.path_slots[i] = EMPTY_SLOT
+        i += 1u64
+    }
+    r.loc_ns.clear()
+    r.loc_path.clear()
+    r.loc_hash.clear()
+    i = 0u64
+    while i < r.loc_slots.len() {
+        r.loc_slots[i] = EMPTY_SLOT
+        i += 1u64
+    }
+    r.intern_hits = 0u64
+    r.intern_misses = 0u64
+    r.bytes_saved = 0u64
+}

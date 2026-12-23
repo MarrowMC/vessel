@@ -1,0 +1,507 @@
+namespace perf_sim
+
+// SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `perf_sim`.
+//
+// Declared manifest capabilities: `[]` (grants `marrow.Core`).
+// Declared manifest hooks: `[.Init, .Shutdown, .ConfigReload, .ServerTick]`.
+//
+// `PerfSimV2Holder` persists state for explicit host drivers and `SimHostV2`
+// tests. The 0-arg `on_*()` entrypoints persist `PerfSimV2State` in a type- and
+// generation-tagged `std.hot` shared box anchored via `marrow.Core.state_handle_get`
+// and `state_handle_set` (zero `.WorldWrite` required).
+
+/// Snapshot of runtime counters exported from `PerfSimV2Holder`.
+@derive(Copy, Eq)
+pub struct PerfSimV2Snapshot {
+    /// Most recent tick observed from `marrow.Core.tick`.
+    pub last_tick: u64
+    /// Cumulative server ticks processed by `step_server_tick`.
+    pub ticks_processed: u64
+    /// Cumulative scheduled ticks drained from `TickWheel`.
+    pub scheduled_drained: u64
+    /// Scheduled ticks drained on the most recent `on_server_tick` call.
+    pub last_drained: u64
+    /// Whether the origin chunk was permitted to tick on the latest call.
+    pub last_origin_allowed: bool
+}
+
+/// Owned SDK v2 runtime state for `perf_sim`.
+pub struct PerfSimV2State {
+    /// POI spatial index and hashed 64-slot tick timing wheel.
+    pub sim: PerfSimState
+    /// Distance-staggered chunk tick budget throttler.
+    pub throttler: ChunkTickThrottler
+    /// Most recent host tick observed.
+    pub last_tick: u64
+    /// Count of scheduled ticks drained on the latest call.
+    pub last_drained: u64
+    /// Whether the origin chunk passed throttle evaluation on the latest call.
+    pub last_origin_allowed: bool
+    /// Latest live anchor dimension identifier.
+    pub last_dim: i32 = 0i32
+    /// Latest live anchor chunk X coordinate.
+    pub last_anchor_cx: i32 = 0i32
+    /// Latest live anchor chunk Z coordinate.
+    pub last_anchor_cz: i32 = 0i32
+}
+
+priv const PSK_MAX_COORD: f64 = 1_000_000_000.0f64
+
+@budget(max_heap_allocs: 0)
+priv fn psk_coord_to_chunk(v: f64) -> i32 {
+    if !std.f64.is_finite(v) {
+        0i32
+    } else if v < -PSK_MAX_COORD {
+        (-PSK_MAX_COORD / 16.0f64).to_i32()
+    } else if v > PSK_MAX_COORD {
+        (PSK_MAX_COORD / 16.0f64).to_i32()
+    } else {
+        std.f64.floor(v / 16.0f64).to_i64().to_i32()
+    }
+}
+
+priv fn psk_resolve_anchor() -> (i32, i32, i32) needs { marrow.Core } {
+    let cam: marrow.CameraPose = marrow.Core.camera_pose()
+    if std.f64.is_finite(cam.x) && std.f64.is_finite(cam.y) && std.f64.is_finite(cam.z)
+        && cam != marrow.camera_pose_empty()
+    {
+        return (cam.dim, psk_coord_to_chunk(cam.x), psk_coord_to_chunk(cam.z))
+    }
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.hook_id != 0u16 {
+        return (ev.dim, ev.cx, ev.cz)
+    }
+    (0i32, 0i32, 0i32)
+}
+
+/// Constructs a fresh `PerfSimV2State` with preallocated capacities and default throttle settings.
+pub fn PerfSimV2State.new() -> PerfSimV2State {
+    PerfSimV2State {
+        sim: PerfSimState.with_capacity(0u64, 64u64, 128u64, 256u64, 256u64),
+        throttler: ChunkTickThrottler.new(ChunkTickThrottleConfig.default()),
+        last_tick: 0u64,
+        last_drained: 0u64,
+        last_origin_allowed: false,
+    }
+}
+
+/// Begins the throttler window for `tick`, evaluates the origin chunk, and steps `PerfSimState`.
+pub fn PerfSimV2State.apply_server_tick(mut st: PerfSimV2State, tick: u64) -> u64 {
+    st.apply_server_tick_at(tick, 0i32, 0i32, 0i32)
+}
+
+/// Begins the throttler window for `tick`, evaluates the live anchor chunk `(dim, anchor_cx, anchor_cz)`,
+/// and steps `PerfSimState`.
+pub fn PerfSimV2State.apply_server_tick_at(
+    mut st: PerfSimV2State,
+    tick: u64,
+    dim: i32,
+    anchor_cx: i32,
+    anchor_cz: i32,
+) -> u64 {
+    st.last_tick = tick
+    st.last_dim = dim
+    st.last_anchor_cx = anchor_cx
+    st.last_anchor_cz = anchor_cz
+    st.throttler.begin_tick(tick)
+    let anchors: [ChunkAnchor; 1] = [ChunkAnchor { cx: anchor_cx, cz: anchor_cz }]
+    st.last_origin_allowed = st.throttler.should_tick_chunk(anchor_cx, anchor_cz, anchors)
+    st.last_drained = step_server_tick(mut st.sim)
+    st.sim.ticks_processed
+}
+
+/// Captures a copyable counter snapshot of `st`.
+pub fn PerfSimV2State.snapshot(st: PerfSimV2State) -> PerfSimV2Snapshot {
+    PerfSimV2Snapshot {
+        last_tick: st.last_tick,
+        ticks_processed: st.sim.ticks_processed,
+        scheduled_drained: st.sim.scheduled_drained,
+        last_drained: st.last_drained,
+        last_origin_allowed: st.last_origin_allowed,
+    }
+}
+
+/// Thread-safe `std.sync` state holder for `PerfSimV2State`.
+pub linear struct PerfSimV2Holder {
+    /// Reference-counted mutex guarding the simulation and throttle state.
+    priv inner: std.sync.Shared<std.sync.Mutex<PerfSimV2State>>
+}
+
+/// Creates a new `PerfSimV2Holder` wrapping a fresh `PerfSimV2State`.
+pub fn PerfSimV2Holder.new() -> PerfSimV2Holder {
+    PerfSimV2Holder {
+        inner: std.sync.Shared.new_mutex<PerfSimV2State>(PerfSimV2State.new()),
+    }
+}
+
+/// Clones the underlying `std.sync.Shared` handle.
+pub fn PerfSimV2Holder.share(h: PerfSimV2Holder) -> PerfSimV2Holder {
+    PerfSimV2Holder { inner: std.sync.Shared.share(h.inner) }
+}
+
+/// Releases one handle reference, freeing the inner mutex on the last release.
+pub fn PerfSimV2Holder.release(move h: PerfSimV2Holder) {
+    let PerfSimV2Holder { inner } = move h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Schedules a tick in the held `TickWheel` at `trigger_tick`.
+pub fn PerfSimV2Holder.schedule_tick(
+    h: PerfSimV2Holder,
+    trigger_tick: u64,
+    x: i32,
+    y: i32,
+    z: i32,
+    target_id: u32,
+) -> ScheduledTick {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.sim.ticks.schedule(trigger_tick, 0i8, x, y, z, target_id)
+    }
+}
+
+/// Returns a copyable snapshot of the held `PerfSimV2State`.
+pub fn PerfSimV2Holder.snapshot(h: PerfSimV2Holder) -> PerfSimV2Snapshot {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.snapshot()
+    }
+}
+
+/// Runs the stateful `.ServerTick` hook against `h` using `marrow.Core`.
+pub fn PerfSimV2Holder.on_server_tick(h: PerfSimV2Holder) -> u64 needs { marrow.Core } {
+    if !psk_is_enabled() {
+        return 0u64
+    }
+    let tick: u64 = marrow.Core.tick()
+    let (dim, cx, cz): (i32, i32, i32) = psk_resolve_anchor()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_server_tick_at(tick, dim, cx, cz)
+    }
+}
+
+/// Distinct 64-bit type-integrity tag (`VSPSIM01`) guarding `PerfSimLiveBox` in `std.hot`.
+pub const PERF_SIM_LIVE_BOX_TAG: u64 = 0x5653_5053_494D_3031u64
+
+priv struct PerfSimLiveBox {
+    pub tag: u64
+    pub generation: u64
+    pub enabled: bool
+    pub state: PerfSimV2State
+}
+
+priv enum PerfSimLiveClaim {
+    Ready { handle: u64, persisted: bool, fresh: bool, slot: PerfSimLiveBox },
+    Busy,
+    Missing,
+}
+
+priv fn psk_next_gen(gen: u64) -> u64 {
+    if gen == std.u64.MAX {
+        1u64
+    } else {
+        gen + 1u64
+    }
+}
+
+priv fn psk_eq_ascii_lower(a: str, lower_b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = lower_b
+    if ba.len() != bb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ba.len() {
+        let ca: u8 = ba[i]
+        let la: u8 = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        if la != bb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn psk_cfg_opt_bool(key: str) -> Option<bool> needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str(key, "")
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if psk_eq_ascii_lower(trimmed, "true")
+        || psk_eq_ascii_lower(trimmed, "1")
+        || psk_eq_ascii_lower(trimmed, "yes")
+        || psk_eq_ascii_lower(trimmed, "on")
+    {
+        return .Some(true)
+    }
+    if psk_eq_ascii_lower(trimmed, "false")
+        || psk_eq_ascii_lower(trimmed, "0")
+        || psk_eq_ascii_lower(trimmed, "no")
+        || psk_eq_ascii_lower(trimmed, "off")
+    {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn psk_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
+    match psk_cfg_opt_bool(key) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+priv fn psk_is_profile_off() -> bool needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str("vessel.profile", "")
+    let trimmed: str = raw.trim()
+    psk_eq_ascii_lower(trimmed, "off") || psk_eq_ascii_lower(trimmed, "vanilla_parity")
+}
+
+priv fn psk_is_enabled() -> bool needs { marrow.Core } {
+    let master_opt: Option<bool> = psk_cfg_opt_bool("vessel.enabled")
+    if master_opt is .Some(false) {
+        return false
+    }
+    let profile_off: bool = psk_is_profile_off()
+    if master_opt is .None && profile_off {
+        return false
+    }
+    psk_cfg_bool("perf_sim.enabled", !profile_off)
+}
+
+priv fn psk_fresh_box(gen: u64) -> PerfSimLiveBox {
+    PerfSimLiveBox {
+        tag: PERF_SIM_LIVE_BOX_TAG,
+        generation: gen,
+        enabled: true,
+        state: PerfSimV2State.new(),
+    }
+}
+
+priv fn psk_try_claim_existing() -> PerfSimLiveClaim needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
+        return .Missing
+    }
+    match std.hot.try_box_claim<PerfSimLiveBox>(h) {
+        .Claimed { value } => {
+            if value.tag == PERF_SIM_LIVE_BOX_TAG {
+                .Ready { handle: h, persisted: true, fresh: false, slot: move value }
+            } else {
+                let _: Option<PerfSimLiveBox> = std.hot.try_box_put<PerfSimLiveBox>(h, move value)
+                let _: bool = std.hot.try_box_drop<PerfSimLiveBox>(h)
+                marrow.Core.state_handle_set(0u64)
+                .Missing
+            }
+        }
+        .Busy => .Busy,
+        .Invalid => {
+            marrow.Core.state_handle_set(0u64)
+            .Missing
+        }
+    }
+}
+
+priv fn psk_acquire_live_box(load_cfg: bool) -> PerfSimLiveClaim needs { marrow.Core } {
+    match psk_try_claim_existing() {
+        .Ready { handle, persisted, fresh, slot } => {
+            return .Ready { handle, persisted, fresh, slot: move slot }
+        }
+        .Busy => return .Busy,
+        .Missing => {},
+    }
+    if !psk_is_enabled() {
+        return .Missing
+    }
+    let initial: PerfSimLiveBox = psk_fresh_box(1u64)
+    if load_cfg {
+        initial.enabled = psk_apply_cfg(mut initial.state)
+        if !initial.enabled {
+            return .Missing
+        }
+    }
+    let new_h: u64 = match std.hot.try_box_new_shared<PerfSimLiveBox>(move initial) {
+        .Ok(val) => val,
+        .Err(err_box) => {
+            return .Ready { handle: 0u64, persisted: false, fresh: true, slot: move err_box }
+        }
+    }
+    marrow.Core.state_handle_set(new_h)
+    if marrow.Core.state_handle_get() != new_h {
+        let fallback: PerfSimLiveBox = std.hot.try_box_into_inner<PerfSimLiveBox>(new_h) ?? psk_fresh_box(1u64)
+        return .Ready { handle: 0u64, persisted: false, fresh: true, slot: move fallback }
+    }
+    match std.hot.try_box_claim<PerfSimLiveBox>(new_h) {
+        .Claimed { value } => .Ready { handle: new_h, persisted: true, fresh: true, slot: move value },
+        .Busy => .Busy,
+        .Invalid => .Ready { handle: 0u64, persisted: false, fresh: true, slot: psk_fresh_box(1u64) },
+    }
+}
+
+priv fn psk_release_live_box(handle: u64, persisted: bool, move slot: PerfSimLiveBox) {
+    if persisted && handle != 0u64 {
+        let _: Option<PerfSimLiveBox> = std.hot.try_box_put<PerfSimLiveBox>(handle, move slot)
+    }
+}
+
+priv fn psk_drop_claimed_box(handle: u64, persisted: bool, move slot: PerfSimLiveBox) needs { marrow.Core } {
+    if persisted && handle != 0u64 {
+        let _: Option<PerfSimLiveBox> = std.hot.try_box_put<PerfSimLiveBox>(handle, move slot)
+        let _: bool = std.hot.try_box_drop<PerfSimLiveBox>(handle)
+        marrow.Core.state_handle_set(0u64)
+    }
+}
+
+/// Returns a read-only `PerfSimV2Snapshot` of the anchored resident `std.hot` state box,
+/// or `.None` when uninitialized, invalid, or currently claimed elsewhere.
+pub fn live_snapshot() -> Option<PerfSimV2Snapshot> needs { marrow.Core } {
+    match psk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let snap: PerfSimV2Snapshot = slot.state.snapshot()
+            psk_release_live_box(handle, persisted, move slot)
+            .Some(snap)
+        }
+        .Busy => .None,
+        .Missing => .None,
+    }
+}
+
+/// Returns the monotonic generation counter of the anchored resident `std.hot` box,
+/// or `0` when no valid box is anchored or it is currently claimed elsewhere.
+pub fn live_generation() -> u64 needs { marrow.Core } {
+    match psk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let gen: u64 = slot.generation
+            psk_release_live_box(handle, persisted, move slot)
+            gen
+        }
+        .Busy => 0u64,
+        .Missing => 0u64,
+    }
+}
+
+/// Returns `true` when a valid resident `std.hot` box is anchored and enabled by config.
+pub fn live_enabled() -> bool needs { marrow.Core } {
+    match psk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let on: bool = slot.enabled
+            psk_release_live_box(handle, persisted, move slot)
+            on
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+priv fn psk_apply_cfg(mut st: PerfSimV2State) -> bool needs { marrow.Core } {
+    let enabled: bool = psk_is_enabled()
+    let throttle_on: bool = psk_cfg_bool("perf_sim.throttle_enabled", true)
+    let cfg: ChunkTickThrottleConfig = ChunkTickThrottleConfig.default()
+    cfg.enabled = enabled && throttle_on
+    st.throttler.config = cfg.normalized()
+    enabled
+}
+
+/// Standalone 0-argument init entrypoint anchoring resident `PerfSimV2State` in `std.hot`.
+pub fn on_init() -> bool needs { marrow.Core } {
+    if !psk_is_enabled() {
+        return match psk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let box_val: PerfSimLiveBox = move slot
+                box_val.generation = psk_next_gen(box_val.generation)
+                box_val.enabled = false
+                box_val.state.throttler.config.enabled = false
+                box_val.state.sim.clear()
+                box_val.state.last_drained = 0u64
+                box_val.state.last_origin_allowed = false
+                psk_release_live_box(handle, persisted, move box_val)
+                true
+            }
+            .Busy => false,
+            .Missing => true,
+        }
+    }
+    match psk_acquire_live_box(false) {
+        .Ready { handle, persisted, fresh, slot } => {
+            let box_val: PerfSimLiveBox = move slot
+            if !fresh {
+                box_val.generation = psk_next_gen(box_val.generation)
+            }
+            box_val.state = PerfSimV2State.new()
+            box_val.enabled = psk_apply_cfg(mut box_val.state)
+            let log_init: bool = box_val.enabled
+            psk_release_live_box(handle, persisted, move box_val)
+            if log_init {
+                marrow.Core.log(marrow.LogLevel.Info, "perf_sim: initialized resident state")
+            }
+            true
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+/// Standalone 0-argument shutdown entrypoint dropping the resident `std.hot` state box.
+pub fn on_shutdown() -> bool needs { marrow.Core } {
+    match psk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: PerfSimLiveBox = move slot
+            box_val.state.sim.clear()
+            psk_drop_claimed_box(handle, persisted, move box_val)
+            true
+        }
+        .Busy => false,
+        .Missing => true,
+    }
+}
+
+/// Standalone 0-argument config-reload entrypoint updating resident `PerfSimV2State` toggles.
+pub fn on_config_reload() -> bool needs { marrow.Core } {
+    if !psk_is_enabled() {
+        return match psk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let box_val: PerfSimLiveBox = move slot
+                box_val.generation = psk_next_gen(box_val.generation)
+                box_val.enabled = false
+                box_val.state.throttler.config.enabled = false
+                psk_release_live_box(handle, persisted, move box_val)
+                false
+            }
+            .Busy => false,
+            .Missing => false,
+        }
+    }
+    match psk_acquire_live_box(false) {
+        .Ready { handle, persisted, fresh, slot } => {
+            let box_val: PerfSimLiveBox = move slot
+            if !fresh {
+                box_val.generation = psk_next_gen(box_val.generation)
+            }
+            box_val.enabled = psk_apply_cfg(mut box_val.state)
+            let on: bool = box_val.enabled
+            psk_release_live_box(handle, persisted, move box_val)
+            on
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+/// Standalone 0-argument `.ServerTick` entrypoint for fused `.bmod` dispatch.
+pub fn on_server_tick() -> u64 needs { marrow.Core } {
+    match psk_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: PerfSimLiveBox = move slot
+            let out: u64 = if box_val.enabled {
+                let tick: u64 = marrow.Core.tick()
+                let (dim, cx, cz): (i32, i32, i32) = psk_resolve_anchor()
+                box_val.state.apply_server_tick_at(tick, dim, cx, cz)
+            } else {
+                box_val.state.sim.ticks_processed
+            }
+            psk_release_live_box(handle, persisted, move box_val)
+            out
+        }
+        .Busy => 0u64,
+        .Missing => 0u64,
+    }
+}

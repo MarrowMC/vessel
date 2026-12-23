@@ -1,0 +1,14 @@
+// Unofficial MIT port of imthosea/BadOptimizations (v2.2.3, MIT).
+Mod {
+    id: "badopt"
+    name: "BadOptimizations (Unofficial Marrow Port)"
+    version: "0.1.0"
+    side: .Client
+    mc: ["1.7.10", "1.21.1", "26.1.2"]
+    caps: [.Render, .WorldRead]
+    hooks: [.Init, .Shutdown, .ClientTick, .FrameBegin, .ConfigReload]
+    deps: []
+    license: "MIT"
+    authors: ["Thosea", "Marrow Contributors"]
+    repo: "https://github.com/MarrowMC/marrow"
+}

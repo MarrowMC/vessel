@@ -1,0 +1,605 @@
+namespace badopt
+
+test "badopt_hooks_v2_zero_arg_under_sim_host_v2" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 6000u64
+        s.mc_version = 12101u32
+    })
+
+    let (tick_rc, recomputed, reload_ok): (i64, bool, bool) = provide { marrow.SimHostV2(sim) } {
+        let a: i64 = on_client_tick()
+        let b: bool = on_frame_begin()
+        let c: bool = on_config_reload()
+        (a, b, c)
+    }
+    assert tick_rc == 1i64
+    assert recomputed
+    assert reload_ok
+    assert provide { marrow.SimHostV2(sim) } { on_shutdown() }
+}
+
+test "badopt_hooks_v2_holder_persists_state_across_calls" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 6000u64
+    })
+
+    let h: BadOptV2Holder = BadOptV2Holder.new()
+    let peer: BadOptV2Holder = h.share()
+    defer peer.release()
+    defer h.release()
+
+    let (t1, f1, f2, t2): (i64, bool, bool, i64) = provide { marrow.SimHostV2(sim) } {
+        let a: i64 = h.on_client_tick()
+        let b: bool = h.on_frame_begin()
+        let c: bool = peer.on_frame_begin()
+        let d: i64 = peer.on_client_tick()
+        (a, b, c, d)
+    }
+    assert t1 == 1i64 && t2 == 2i64
+    assert f1 && !f2
+
+    let mid: BadOptV2Snapshot = h.snapshot()
+    assert mid.sky_angle_initialized
+    assert mid.sky_angle_misses == 1u64
+    assert mid.sky_angle_hits == 1u64
+
+    assert provide { marrow.SimHostV2(sim) } { h.on_config_reload() }
+    let end: BadOptV2Snapshot = peer.snapshot()
+    assert !end.sky_angle_initialized
+    assert end.reloads == 1u64
+}
+
+test "badopt_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 6000u64
+        s.mc_version = 12101u32
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_generation() == 0u64
+        assert live_snapshot().is_none()
+        assert !live_enabled()
+
+        assert on_init()
+        let h1: u64 = marrow.Core.state_handle_get()
+        assert h1 != 0u64
+        assert live_generation() == 1u64
+        assert live_enabled()
+
+        assert on_client_tick() == 1i64
+        assert on_client_tick() == 2i64
+        assert on_frame_begin()
+        assert !on_frame_begin()
+        assert marrow.Core.state_handle_get() == h1
+
+        if live_snapshot() is .Some(snap) {
+            assert snap.client_tick == 2i64
+            assert snap.sky_angle_misses == 1u64
+            assert snap.sky_angle_hits == 1u64
+        } else {
+            assert false
+        }
+    }
+
+    // Toggle off via vessel.badopt and verify reload bumps generation and disables caching.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert("vessel.badopt", "false")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert !on_config_reload()
+        assert live_generation() == 2u64
+        assert !live_enabled()
+        assert on_client_tick() == 0i64
+        assert on_client_tick() == 0i64
+        assert on_frame_begin()
+        assert on_frame_begin()
+    }
+
+    // Re-enable via explicit badopt.enabled override.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert("badopt.enabled", "true")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let h_before: u64 = marrow.Core.state_handle_get()
+        assert on_config_reload()
+        assert live_generation() == 3u64
+        assert live_enabled()
+        assert on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_generation() == 0u64
+        assert live_snapshot().is_none()
+        assert !std.hot.try_box_drop<BadOptLiveBox>(h_before)
+        assert on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // Foreign handle of another type is cleared without dropping the foreign box.
+        let foreign_h: u64 = match std.hot.try_box_new_shared<u64>(42u64) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                0u64
+            }
+        }
+        marrow.Core.state_handle_set(foreign_h)
+        assert on_init()
+        let h_rec: u64 = marrow.Core.state_handle_get()
+        assert h_rec != 0u64 && h_rec != foreign_h
+        assert on_shutdown()
+        assert std.hot.try_box_into_inner<u64>(foreign_h) == .Some(42u64)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bd_budget_tick_and_frame() -> (i64, bool) needs { marrow.Core, marrow.WorldRead } {
+    (on_client_tick(), on_frame_begin())
+}
+
+test "badopt_hooks_v2_live_camera_dim_invalidation_and_budget" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 6000u64
+        s.mc_version = 10710u32
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 100.5f64,
+            y: 72.0f64,
+            z: -40.5f64,
+            yaw: 45.0f32,
+            pitch: 12.0f32,
+            partial_tick: 0.5f32,
+            dim: 0i32,
+            pad: 0u64,
+        })
+        assert on_client_tick() == 1i64
+        assert on_frame_begin()
+        assert !on_frame_begin()
+
+        // Steady-state tick + frame allocate 0 heap bytes.
+        let (tc, rec): (i64, bool) = bd_budget_tick_and_frame()
+        assert tc == 2i64
+        assert !rec
+
+        // Switching to Nether invalidates sky_angle cache even at the same tick.
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 12.5f64,
+            y: 64.0f64,
+            z: -5.5f64,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            partial_tick: 0.5f32,
+            dim: -1i32,
+            pad: 0u64,
+        })
+        assert on_frame_begin()
+        assert on_shutdown()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bd_budget_dormant_cycle() -> (bool, bool, i64, bool, bool) needs { marrow.Core, marrow.WorldRead } {
+    let init_ok: bool = on_init()
+    let rel_ok: bool = on_config_reload()
+    let tick_rc: i64 = on_client_tick()
+    let frame_ok: bool = on_frame_begin()
+    let shut_ok: bool = on_shutdown()
+    (init_ok, rel_ok, tick_rc, frame_ok, shut_ok)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bd_budget_dormant_anchored() -> (bool, bool, i64, bool) needs { marrow.Core, marrow.WorldRead } {
+    let rel_ok: bool = on_config_reload()
+    let init_ok: bool = on_init()
+    let tick_rc: i64 = on_client_tick()
+    let frame_ok: bool = on_frame_begin()
+    (rel_ok, init_ok, tick_rc, frame_ok)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bd_budget_holder_dormant_reload(h: BadOptV2Holder) -> bool needs { marrow.Core } {
+    h.on_config_reload()
+}
+
+test "badopt_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 6000u64
+        s.mc_version = 12101u32
+        s.config.insert("vessel.enabled", "false")
+        s.config.insert("badopt.enabled", "true")
+    })
+
+    let holder: BadOptV2Holder = BadOptV2Holder.new()
+    defer holder.release()
+
+    provide { marrow.SimHostV2(sim) } {
+        let (init_ok, rel_ok, tick_rc, frame_ok, shut_ok): (bool, bool, i64, bool, bool) = bd_budget_dormant_cycle()
+        assert init_ok
+        assert !rel_ok
+        assert tick_rc == 0i64
+        assert frame_ok
+        assert shut_ok
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_generation() == 0u64
+        assert live_snapshot().is_none()
+        assert !live_enabled()
+
+        marrow.Save.cfg_set("vessel.enabled", "  OFF\t")
+        let (init2, rel2, tick2, frame2, shut2): (bool, bool, i64, bool, bool) = bd_budget_dormant_cycle()
+        assert init2 && !rel2 && tick2 == 0i64 && frame2 && shut2
+        assert marrow.Core.state_handle_get() == 0u64
+        assert !bd_budget_holder_dormant_reload(holder)
+    }
+
+    let logs_off: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_off == 0u64
+
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert on_init()
+        let h_on: u64 = marrow.Core.state_handle_get()
+        assert h_on != 0u64
+        assert live_enabled()
+        assert on_client_tick() == 1i64
+        assert on_frame_begin()
+    }
+
+    let logs_on: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_on == 1u64
+
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        let (rel_off, init_off, tick_off, frame_off): (bool, bool, i64, bool) = bd_budget_dormant_anchored()
+        assert !rel_off
+        assert init_off
+        assert tick_off == 0i64
+        assert frame_off
+        assert live_generation() == 3u64
+        assert !live_enabled()
+
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert on_config_reload()
+        assert live_enabled()
+        assert on_shutdown()
+    }
+
+    let logs_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_after == 2u64
+}
+
+test "badopt_hooks_v2_profile_off_dormant_and_bisect" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mc_version = 12101u32
+        s.config.insert("vessel.profile", "  OFF\t")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let (i0, r0, t0, f0, s0): (bool, bool, i64, bool, bool) = bd_budget_dormant_cycle()
+        assert i0 && !r0 && t0 == 0i64 && f0 && s0
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // vessel.enabled=true + vessel.profile=vanilla_parity stays cold and dormant unless explicitly opted in.
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set("vessel.profile", "vanilla_parity")
+        assert on_init()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_generation() == 0u64
+        assert !live_enabled()
+        assert on_client_tick() == 0i64
+        assert on_frame_begin()
+        assert marrow.Core.state_handle_get() == 0u64
+        marrow.Save.cfg_set("vessel.badopt", "false")
+        assert !on_config_reload()
+        assert marrow.Core.state_handle_get() == 0u64
+        marrow.Save.cfg_set("vessel.badopt", "true")
+        assert on_config_reload()
+        assert live_enabled()
+        // Starting again while it is switched off stops it.
+        marrow.Save.cfg_set("vessel.badopt", "false")
+        assert on_init() && !live_enabled()
+        assert on_shutdown()
+
+        // Explicit per-mod disable under the default profile also avoids cold box allocation.
+        marrow.Save.cfg_set("vessel.profile", "")
+        marrow.Save.cfg_set("vessel.badopt", "")
+        marrow.Save.cfg_set("badopt.enabled", "false")
+        assert on_init()
+        assert !on_config_reload()
+        assert on_client_tick() == 0i64
+        assert on_frame_begin()
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+    let logs: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs == 1u64
+}
+
+@derive(Copy)
+priv struct BdMockVtableState {
+    pub cfg_calls: u32
+    pub other_calls: u32
+}
+
+priv layer BdDisabledVtableInvoker(
+    st: std.sync.Shared<std.sync.Mutex<BdMockVtableState>>,
+): marrow.VtableInvoker {
+    fn call(_ctx: marrow.VtableCallCtx, _svc_id: u32, op: u32, _in_bytes: [u8], mut out: [u8]) -> i32 {
+        if op == marrow.OP_CORE_CFG_GET_STR {
+            std.sync.Shared.with_mutex<BdMockVtableState, ()>(st, |mut s: BdMockVtableState| {
+                s.cfg_calls += 1u32
+            })
+            let resp: Vec<u8> = marrow.encode_opt_str_resp(.Some("false"))
+            let i: u64 = 0u64
+            while i < resp.len() {
+                out[i] = resp[i]
+                i += 1u64
+            }
+            return resp.len().to_i32()
+        }
+        std.sync.Shared.with_mutex<BdMockVtableState, ()>(st, |mut s: BdMockVtableState| {
+            s.other_calls += 1u32
+        })
+        0i32
+    }
+}
+
+test "badopt_hooks_v2_holder_respects_disabled_gate" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 6000u64
+    })
+
+    let h: BadOptV2Holder = BadOptV2Holder.new()
+    defer h.release()
+
+    provide { marrow.SimHostV2(sim) } {
+        assert h.on_client_tick() == 1i64
+        assert h.on_frame_begin()
+        let before: BadOptV2Snapshot = h.snapshot()
+
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.frame = 6001u64
+        })
+        assert h.on_client_tick() == 0i64
+        assert h.on_frame_begin()
+        assert h.snapshot() == before
+
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set("vessel.profile", "vanilla_parity")
+        assert h.on_client_tick() == 0i64
+        assert h.on_frame_begin()
+        assert h.snapshot() == before
+    }
+
+    let before_vt: BadOptV2Snapshot = h.snapshot()
+    let mst: std.sync.Shared<std.sync.Mutex<BdMockVtableState>> =
+        std.sync.Shared.new_mutex<BdMockVtableState>(BdMockVtableState { cfg_calls: 0u32, other_calls: 0u32 })
+    defer std.sync.Shared.release_mutex<BdMockVtableState>(move mst)
+    let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+        vtable_addr: 0x1000u64,
+        host_ctx: 0x2000u64,
+        mod_slot: 0u32,
+        granted_caps: std.u64.MAX,
+    }
+    provide { marrow.VtableInvoker = BdDisabledVtableInvoker(mst) } {
+        provide { marrow.Core = marrow.BmodCoreLayer(ctx), marrow.WorldRead = marrow.BmodWorldReadLayer(ctx) } {
+            assert h.on_client_tick() == 0i64
+            assert h.on_frame_begin()
+        }
+    }
+    assert h.snapshot() == before_vt
+    let (cfg_c, other_c): (u32, u32) =
+        std.sync.Shared.with_mutex<BdMockVtableState, (u32, u32)>(mst, |mut s: BdMockVtableState| -> (u32, u32) {
+            (s.cfg_calls, s.other_calls)
+        })
+    assert cfg_c == 2u32
+    assert other_c == 0u32
+}
+
+test "the master switch beats the badopt keys, which beat the profile" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    // vessel.enabled, vessel.profile, badopt.enabled, vessel.badopt
+    let cases: [([str; 4], bool); 16] = [
+        (["", "", "", ""], true),
+        (["", "low_memory", "", ""], true),
+        (["", "safe", "", ""], false),
+        (["", "  SAFE_MODE\t", "", ""], false),
+        (["", "safe", "", "true"], true),
+        (["", "safe", "true", ""], true),
+        (["", "off", "true", ""], false),
+        (["", "vanilla_parity", "true", ""], false),
+        (["true", " OFF ", "", ""], false),
+        (["true", "vanilla_parity", "", ""], false),
+        (["true", "off", "on", ""], true),
+        (["\tFALSE ", "", "true", "true"], false),
+        (["", "", "true", "false"], true),
+        (["", "", "0", "true"], false),
+        (["", "", "", "No"], false),
+        (["", "", "maybe", ""], true),
+    ]
+    provide { marrow.SimHostV2(sim) } {
+        for i in 0u64..cases.len() {
+            let (values, enabled): ([str; 4], bool) = cases[i]
+            marrow.Save.cfg_set("vessel.enabled", values[0u64])
+            marrow.Save.cfg_set("vessel.profile", values[1u64])
+            marrow.Save.cfg_set("badopt.enabled", values[2u64])
+            marrow.Save.cfg_set("vessel.badopt", values[3u64])
+            assert (i, bdk_is_enabled()) == (i, enabled)
+        }
+    }
+}
+
+test "a new biome, light level, roof or height marks the cached sky, fog and lightmap dirty" {
+    for change in 0u32..6u32 {
+        let st: BadOptV2State = BadOptV2State.new()
+        for _ in 0u32..2u32 {
+            let _ = st.apply_client_tick_at(0i32, 0i32, 64i32, 0i32, 0.0f32, 0.0f32, 1u32, 7u8, 15u8, true)
+        }
+        st.state.fog.initialized = true
+        let _ = st.apply_client_tick_at(
+            0i32,
+            0i32,
+            if change == 1u32 { 65i32 } else { 64i32 },
+            0i32,
+            0.0f32,
+            0.0f32,
+            if change == 2u32 { 2u32 } else { 1u32 },
+            if change == 3u32 { 8u8 } else { 7u8 },
+            if change == 4u32 { 14u8 } else { 15u8 },
+            change != 5u32,
+        )
+        let moved: bool = change != 0u32
+        assert (change, st.state.common.sky_color.dirty) == (change, moved)
+        assert (change, st.state.common.fog.dirty) == (change, moved)
+        assert (change, st.state.common.lightmap.dirty) == (change, moved)
+        assert (change, st.state.fog.initialized) == (change, change != 1u32)
+    }
+}
+
+test "nothing cached in one dimension is reused in the next" {
+    for by_frame in [true, false] {
+        let st: BadOptV2State = BadOptV2State.new()
+        let _ = st.apply_client_tick_at(0i32, 0i32, 64i32, 0i32, 0.0f32, 0.0f32, 1u32, 7u8, 15u8, true)
+        st.state.lightmap.initialized = true
+        st.state.sky_color.initialized = true
+        st.state.fog.initialized = true
+        st.state.sky_angle.initialized = true
+        st.state.fov.cached_modifier = 0.5f32
+        if by_frame {
+            let _ = st.apply_frame_begin_at(1u64, 1i32, 0i32, 64i32, 0i32, 0.0f32, 0.0f32)
+        } else {
+            let _ = st.apply_client_tick_at(1i32, 0i32, 64i32, 0i32, 0.0f32, 0.0f32, 1u32, 7u8, 15u8, true)
+            assert !st.state.sky_angle.initialized
+        }
+        assert !st.state.lightmap.initialized && !st.state.sky_color.initialized && !st.state.fog.initialized
+        assert st.state.fov.cached_modifier == FOV_NEUTRAL_MODIFIER
+    }
+}
+
+test "badopt_hooks_v2_skips_reload_when_unrelated_config_changes" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 6000u64
+        s.mc_version = 12101u32
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert on_frame_begin()
+        if live_snapshot() is .Some(s0) {
+            assert s0.sky_angle_initialized && s0.reloads == 0u64
+        } else {
+            assert false
+        }
+
+        // Repeated unrelated config writes must not invalidate caches, bump generation, or log.
+        let i: u64 = 0u64
+        while i < 10u64 {
+            let v: str = if (i & 1u64) == 0u64 { "1" } else { "0" }
+            marrow.Save.cfg_set("ui.mc_pause_screen", v)
+            marrow.Save.cfg_set("ui.mc_container_screen", v)
+            marrow.Save.cfg_set("jei.visible", v)
+            assert on_config_reload()
+            i += 1u64
+        }
+        assert live_generation() == 1u64
+        if live_snapshot() is .Some(s1) {
+            assert s1.sky_angle_initialized && s1.reloads == 0u64
+        } else {
+            assert false
+        }
+    }
+    let logs1: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs1 == 1u64
+
+    provide { marrow.SimHostV2(sim) } {
+        // Real badopt setting change invalidates caches, increments generation/reloads, and logs once.
+        marrow.Save.cfg_set("badopt.enable_fog_caching", "false")
+        assert on_config_reload()
+        assert live_generation() == 2u64
+        if live_snapshot() is .Some(s2) {
+            assert !s2.sky_angle_initialized && s2.reloads == 1u64
+        } else {
+            assert false
+        }
+
+        // Repeating reload with the same badopt value is a quiet no-op.
+        assert on_frame_begin()
+        assert on_config_reload()
+        assert live_generation() == 2u64
+        if live_snapshot() is .Some(s3) {
+            assert s3.sky_angle_initialized && s3.reloads == 1u64
+        } else {
+            assert false
+        }
+
+        // Changing a badopt.bcfg field also triggers exactly one reload.
+        marrow.Save.cfg_set("badopt.bcfg", "show_f3_text: false
+")
+        assert on_config_reload()
+        assert live_generation() == 3u64
+        if live_snapshot() is .Some(s4) {
+            assert !s4.sky_angle_initialized && s4.reloads == 2u64
+        } else {
+            assert false
+        }
+
+        // Disabling once bumps generation; repeated reloads while still disabled stay idle.
+        marrow.Save.cfg_set("badopt.enabled", "false")
+        assert !on_config_reload()
+        assert live_generation() == 4u64
+        marrow.Save.cfg_set("ui.mc_pause_screen", "1")
+        assert !on_config_reload()
+        assert live_generation() == 4u64
+        assert on_shutdown()
+    }
+    let logs2: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs2 == 3u64
+
+    // BadOptV2Holder also skips redundant reloads after the initial load.
+    let sim_h: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim_h)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim_h, |mut s: marrow.SimState| {
+        s.frame = 6000u64
+    })
+    let h: BadOptV2Holder = BadOptV2Holder.new()
+    defer h.release()
+    provide { marrow.SimHostV2(sim_h) } {
+        assert h.on_frame_begin()
+        assert h.on_config_reload()
+        assert h.on_frame_begin()
+        marrow.Save.cfg_set("ui.mc_pause_screen", "1")
+        assert h.on_config_reload()
+        assert h.snapshot().sky_angle_initialized
+        assert h.snapshot().reloads == 1u64
+        marrow.Save.cfg_set("badopt.enable_fog_caching", "false")
+        assert h.on_config_reload()
+        assert !h.snapshot().sky_angle_initialized
+        assert h.snapshot().reloads == 2u64
+    }
+    let h_logs: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim_h, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert h_logs == 2u64
+}

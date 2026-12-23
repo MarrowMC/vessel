@@ -1,0 +1,553 @@
+namespace hudcache
+
+test "hudcache_hooks_v2_zero_arg_under_sim_host_v2" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.time_ns = 1_000_000u64
+        s.frame = 5u64
+    })
+
+    let (init_ok, area, act, shut_ok): (bool, u64, u8, bool) = provide { marrow.SimHostV2(sim) } {
+        let a: bool = on_init()
+        let b: u64 = on_resize()
+        let c: u8 = on_hud_2d()
+        let d: bool = on_shutdown()
+        (a, b, c, d)
+    }
+    assert init_ok
+    assert area == 1280u64 * 720u64
+    assert act == HUD_ACTION_REDRAW
+    assert shut_ok
+
+    // Zero viewport bypasses direct cleanly.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 0i32
+        s.viewport_h = 0i32
+    })
+    let bypass: u8 = provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    assert bypass == HUD_ACTION_BYPASS
+    assert provide { marrow.SimHostV2(sim) } { on_shutdown() }
+}
+
+test "hudcache_hooks_v2_holder_persists_state_across_calls" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 800i32
+        s.viewport_h = 600i32
+        s.time_ns = 10_000_000u64
+        s.frame = 100u64
+    })
+
+    let h: HudCacheV2Holder = HudCacheV2Holder.new()
+    let peer: HudCacheV2Holder = h.share()
+    defer peer.release()
+    defer h.release()
+
+    let (a1, a2): (u8, u8) = provide { marrow.SimHostV2(sim) } {
+        assert h.on_init()
+        let first: u8 = h.on_hud_2d()
+        let second: u8 = peer.on_hud_2d()
+        (first, second)
+    }
+    assert a1 == HUD_ACTION_REDRAW
+    assert a2 == HUD_ACTION_BLIT
+
+    let snap: HudCacheV2Snapshot = h.snapshot()
+    assert snap.initialized
+    assert snap.frames_evaluated == 2u64
+    assert snap.cache_misses == 1u64
+    assert snap.cache_hits == 1u64
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1920i32
+        s.viewport_h = 1080i32
+    })
+    let a3: u8 = provide { marrow.SimHostV2(sim) } {
+        assert h.on_resize() == 1920u64 * 1080u64
+        h.on_hud_2d()
+    }
+    assert a3 == HUD_ACTION_REDRAW
+
+    assert provide { marrow.SimHostV2(sim) } { h.on_shutdown() }
+    assert !peer.snapshot().initialized
+}
+
+test "hudcache_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.time_ns = 10_000_000u64
+        s.frame = 50u64
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        let h1: u64 = marrow.Core.state_handle_get()
+        assert h1 != 0u64
+        assert live_generation() == 1u64
+        assert live_enabled()
+        assert on_hud_2d() == HUD_ACTION_REDRAW
+        assert on_hud_2d() == HUD_ACTION_BLIT
+        assert marrow.Core.state_handle_get() == h1
+        if live_snapshot() is .Some(snap) {
+            assert snap.cache_misses == 1u64
+            assert snap.cache_hits == 1u64
+        } else {
+            assert false
+        }
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert("vessel.hud_cache", "no")
+        s.config.insert("vessel.hud_hz", "60")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let h_before: u64 = marrow.Core.state_handle_get()
+        assert !on_config_reload()
+        assert live_generation() == 2u64
+        assert !live_enabled()
+        assert on_hud_2d() == HUD_ACTION_BYPASS
+        assert on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert !std.hot.try_box_drop<HudCacheLiveBox>(h_before)
+        assert on_shutdown()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hc_budget_hud_2d() -> u8 needs { marrow.Core, marrow.UiV2 } {
+    on_hud_2d()
+}
+
+test "hudcache_hooks_v2_screen_open_dim_switch_and_budget" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.time_ns = 10_000_000u64
+        s.frame = 50u64
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert on_hud_2d() == HUD_ACTION_REDRAW
+        assert hc_budget_hud_2d() == HUD_ACTION_BLIT
+
+        // Open GUI screen bypasses cached HUD FBO.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.gui_screen_open = true
+        })
+        assert on_hud_2d() == HUD_ACTION_BYPASS
+
+        // Close GUI screen and switch dimension -> forces redraw.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.gui_screen_open = false
+        })
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 0.0f64,
+            y: 64.0f64,
+            z: 0.0f64,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            partial_tick: 0.5f32,
+            dim: -1i32,
+            pad: 0u64,
+        })
+        assert on_hud_2d() == HUD_ACTION_REDRAW
+        assert on_shutdown()
+    }
+}
+
+test "hudcache_hooks_v2_caches_viewport_until_resize_and_skips_when_disabled" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.time_ns = 10_000_000u64
+        s.frame = 1u64
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert on_hud_2d() == HUD_ACTION_REDRAW
+        // Viewport mutation without on_resize hits the cached viewport and blits without redraw.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.viewport_w = 800i32
+            s.viewport_h = 600i32
+        })
+        assert on_hud_2d() == HUD_ACTION_BLIT
+        // Explicit on_resize refreshes the cached viewport and triggers redraw.
+        assert on_resize() == 800u64 * 600u64
+        assert on_hud_2d() == HUD_ACTION_REDRAW
+        assert on_shutdown()
+    }
+}
+
+test "hudcache_hooks_v2_honors_hud_hidden_config_key" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.time_ns = 10_000_000u64
+        s.frame = 5u64
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert on_hud_2d() == HUD_ACTION_REDRAW
+        assert on_hud_2d() == HUD_ACTION_BLIT
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "1")
+        })
+        assert hc_budget_hud_2d() == HUD_ACTION_BYPASS
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "0")
+        })
+        assert hc_budget_hud_2d() == HUD_ACTION_BLIT
+        assert on_shutdown()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hc_budget_dormant_cycle() -> (bool, bool, u64, u8, bool) needs { marrow.Core, marrow.UiV2 } {
+    let init_ok: bool = on_init()
+    let rel_ok: bool = on_config_reload()
+    let area: u64 = on_resize()
+    let act: u8 = on_hud_2d()
+    let shut_ok: bool = on_shutdown()
+    (init_ok, rel_ok, area, act, shut_ok)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hc_budget_dormant_anchored() -> (bool, bool, u64, u8) needs { marrow.Core, marrow.UiV2 } {
+    let rel_ok: bool = on_config_reload()
+    let init_ok: bool = on_init()
+    let area: u64 = on_resize()
+    let act: u8 = on_hud_2d()
+    (rel_ok, init_ok, area, act)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hc_budget_holder_dormant_init(h: HudCacheV2Holder) -> bool needs { marrow.Core, marrow.UiV2 } {
+    h.on_init()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hc_budget_holder_dormant_step(h: HudCacheV2Holder) -> (u64, u8) needs { marrow.Core, marrow.UiV2 } {
+    let area: u64 = h.on_resize()
+    let act: u8 = h.on_hud_2d()
+    (area, act)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hc_budget_holder_hud_2d(h: HudCacheV2Holder) -> u8 needs { marrow.Core, marrow.UiV2 } {
+    h.on_hud_2d()
+}
+
+test "hudcache_hooks_v2_disabled_arm_b_and_hud_hidden_case_insensitive" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.time_ns = 10_000_000u64
+        s.frame = 5u64
+        s.config.insert("vessel.enabled", "false")
+        s.config.insert("hudcache.enabled", "true")
+    })
+
+    let holder: HudCacheV2Holder = HudCacheV2Holder.new()
+    defer holder.release()
+
+    provide { marrow.SimHostV2(sim) } {
+        let (init_ok, rel_ok, area, act, shut_ok): (bool, bool, u64, u8, bool) = hc_budget_dormant_cycle()
+        assert init_ok
+        assert !rel_ok
+        assert area == 0u64
+        assert act == HUD_ACTION_BYPASS
+        assert shut_ok
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_generation() == 0u64
+        assert !live_enabled()
+        assert hc_budget_holder_dormant_init(holder)
+        let (h_area0, h_act0): (u64, u8) = hc_budget_holder_dormant_step(holder)
+        assert h_area0 == 0u64
+        assert h_act0 == HUD_ACTION_BYPASS
+        let h_snap0: HudCacheV2Snapshot = holder.snapshot()
+        assert h_snap0.last_w == 0u32 && h_snap0.last_h == 0u32
+        assert h_snap0.frames_evaluated == 0u64
+        assert h_snap0.cache_hits == 0u64 && h_snap0.cache_misses == 0u64
+    }
+
+    let logs_off: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_off == 0u64
+
+    // Before live state exists, truthy hud.hidden stays zero-alloc and does not allocate a box.
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set(HUD_HIDDEN_CFG_KEY, "  YeS\t ")
+        assert hc_budget_hud_2d() == HUD_ACTION_BYPASS
+        assert marrow.Core.state_handle_get() == 0u64
+        marrow.Save.cfg_set(HUD_HIDDEN_CFG_KEY, "")
+        assert on_init()
+        assert on_hud_2d() == HUD_ACTION_REDRAW
+        assert on_hud_2d() == HUD_ACTION_BLIT
+        assert holder.on_init()
+        assert holder.on_hud_2d() == HUD_ACTION_REDRAW
+
+        let truthy: [str; 5] = ["1", "true", "TRUE", "On", "  YeS\t "]
+        let ti: u64 = 0u64
+        while ti < truthy.len() {
+            marrow.Save.cfg_set(HUD_HIDDEN_CFG_KEY, truthy[ti])
+            assert hc_budget_hud_2d() == HUD_ACTION_BYPASS
+            assert hc_budget_holder_hud_2d(holder) == HUD_ACTION_BYPASS
+            let (sc, gc): (u64, u64) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u64)>(
+                sim,
+                |mut s: marrow.SimState| -> (u64, u64) { (s.surfaces.len(), s.glyphs.len()) },
+            )
+            assert sc == 0u64 && gc == 0u64
+            ti += 1u64
+        }
+
+        let falsy: [str; 5] = ["0", "false", "OFF", "no", ""]
+        let fi: u64 = 0u64
+        while fi < falsy.len() {
+            marrow.Save.cfg_set(HUD_HIDDEN_CFG_KEY, falsy[fi])
+            assert hc_budget_hud_2d() == HUD_ACTION_BLIT
+            assert hc_budget_holder_hud_2d(holder) == HUD_ACTION_BLIT
+            fi += 1u64
+        }
+    }
+
+    let logs_on: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_on == 2u64
+
+    let holder_before_off: HudCacheV2Snapshot = holder.snapshot()
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 640i32
+        s.viewport_h = 480i32
+        s.frame = 99u64
+    })
+    marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+        x: 16.0f64,
+        y: 64.0f64,
+        z: -16.0f64,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        partial_tick: 0.0f32,
+        dim: -1i32,
+        pad: 0u64,
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        marrow.Save.cfg_set(HUD_HIDDEN_CFG_KEY, "1")
+        let (rel_off, init_off, area_off, act_off): (bool, bool, u64, u8) = hc_budget_dormant_anchored()
+        assert !rel_off
+        assert init_off
+        assert area_off == 0u64
+        assert act_off == HUD_ACTION_BYPASS
+        let (h_area_off, h_act_off): (u64, u8) = hc_budget_holder_dormant_step(holder)
+        assert h_area_off == 0u64
+        assert h_act_off == HUD_ACTION_BYPASS
+        marrow.Save.cfg_set(HUD_HIDDEN_CFG_KEY, "0")
+        let (h_area_off2, h_act_off2): (u64, u8) = hc_budget_holder_dormant_step(holder)
+        assert h_area_off2 == 0u64
+        assert h_act_off2 == HUD_ACTION_BYPASS
+        assert holder.snapshot() == holder_before_off
+        assert live_generation() == 3u64
+        assert !live_enabled()
+        assert on_shutdown()
+    }
+
+    let logs_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_after == 2u64
+}
+
+test "hudcache_hooks_v2_profile_off_dormant_and_bisect" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.config.insert("vessel.profile", " OFF ")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let (i0, r0, a0, act0, s0): (bool, bool, u64, u8, bool) = hc_budget_dormant_cycle()
+        assert i0 && !r0 && a0 == 0u64 && act0 == HUD_ACTION_BYPASS && s0
+        assert marrow.Core.state_handle_get() == 0u64
+
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert on_init()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_generation() == 0u64
+        assert !live_enabled()
+        marrow.Save.cfg_set("vessel.hud_cache", "true")
+        assert on_config_reload()
+        assert live_enabled()
+        if live_snapshot() is .Some(snap) {
+            assert snap.initialized
+        } else {
+            assert false
+        }
+        // Starting again while it is switched off stops it.
+        marrow.Save.cfg_set("vessel.hud_cache", "false")
+        assert on_init() && !live_enabled()
+        assert on_shutdown()
+    }
+}
+
+test "the master switch beats the hudcache keys, which beat the profile" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    // vessel.enabled, vessel.profile, hudcache.enabled, vessel.hud_cache, vessel.hud_fbo_cache
+    let cases: [([str; 5], bool); 17] = [
+        (["", "", "", "", ""], true),
+        (["", "balanced", "", "", ""], true),
+        (["", "safe", "", "", ""], false),
+        (["", " Safe_Mode ", "", "", ""], false),
+        (["", "LOW_MEMORY", "", "", ""], false),
+        (["", "low_memory", "", "true", ""], true),
+        (["", "off", "true", "", ""], false),
+        (["", "vanilla_parity", "true", "", ""], false),
+        (["true", " OFF\t", "", "", ""], false),
+        (["true", "vanilla_parity", "", "", ""], false),
+        (["true", "off", "on", "", ""], true),
+        (["\tFALSE ", "", "true", "true", "true"], false),
+        (["", "", "true", "false", "false"], true),
+        (["", "", "0", "true", "true"], false),
+        (["", "", "", "no", "true"], false),
+        (["", "", "", "", "Off"], false),
+        (["", "", "maybe", "", ""], true),
+    ]
+    provide { marrow.SimHostV2(sim) } {
+        for i in 0u64..cases.len() {
+            let (values, enabled): ([str; 5], bool) = cases[i]
+            marrow.Save.cfg_set("vessel.enabled", values[0u64])
+            marrow.Save.cfg_set("vessel.profile", values[1u64])
+            marrow.Save.cfg_set("hudcache.enabled", values[2u64])
+            marrow.Save.cfg_set("vessel.hud_cache", values[3u64])
+            marrow.Save.cfg_set("vessel.hud_fbo_cache", values[4u64])
+            assert (i, hck_is_enabled()) == (i, enabled)
+        }
+    }
+}
+
+test "config options reach the compositor and the refresh rate is clamped" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let st: HudCacheV2State = HudCacheV2State.new()
+    provide { marrow.SimHostV2(sim) } {
+        // hudcache.refresh_hz, vessel.hud_hz, resulting rate
+        let rates: [(str, str, u32); 6] =
+            [("", "", 20u32), ("", "60", 60u32), ("30", "60", 30u32), ("0", "", 1u32), ("9999", "", 240u32), ("fast", "", 20u32)]
+        for i in 0u64..rates.len() {
+            marrow.Save.cfg_set("hudcache.refresh_hz", rates[i].0)
+            marrow.Save.cfg_set("vessel.hud_hz", rates[i].1)
+            let _ = hck_apply_cfg(mut st)
+            assert (i, st.compositor.state.refresh_hz) == (i, rates[i].2)
+        }
+        assert st.compositor.state.bypass_when_screen_open && !st.compositor.state.bypass_when_debug_open
+        assert st.compositor.state.enable_batch_blit
+        marrow.Save.cfg_set("hudcache.bypass_when_screen_open", "false")
+        marrow.Save.cfg_set("hudcache.bypass_when_debug_open", "true")
+        marrow.Save.cfg_set("hudcache.enable_batch_blit", "false")
+        let _ = hck_apply_cfg(mut st)
+        assert !st.compositor.state.bypass_when_screen_open && st.compositor.state.bypass_when_debug_open
+        assert !st.compositor.state.enable_batch_blit
+    }
+}
+
+test "hudcache_hooks_v2_first_enable_reload_vanilla_parity_and_disabled_telemetry" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.time_ns = 10_000_000u64
+        s.frame = 5u64
+        s.config.insert("vessel.enabled", "true")
+        s.config.insert("vessel.profile", "vanilla_parity")
+        s.config.insert("vessel.hud_cache", "false")
+    })
+
+    let h: HudCacheV2Holder = HudCacheV2Holder.new()
+    defer h.release()
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert !on_config_reload()
+        assert on_resize() == 0u64
+        assert on_hud_2d() == HUD_ACTION_BYPASS
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // Holder callbacks stay dormant under vanilla_parity without opt-in.
+        let h_before: HudCacheV2Snapshot = h.snapshot()
+        assert h.on_resize() == 0u64
+        assert h.on_hud_2d() == HUD_ACTION_BYPASS
+        assert h.snapshot() == h_before
+
+        // First enabled reload initializes state while keeping viewport lazy until Hud2d/Resize.
+        marrow.Save.cfg_set("vessel.hud_cache", "true")
+        marrow.Save.cfg_set("vessel.hud_hz", "60")
+        assert on_config_reload()
+        assert live_enabled()
+        if live_snapshot() is .Some(s0) {
+            assert s0.initialized
+            assert s0.frames_evaluated == 0u64
+            assert s0.last_action == 0u8
+        } else {
+            assert false
+        }
+
+        assert on_hud_2d() == HUD_ACTION_REDRAW
+        assert on_hud_2d() == HUD_ACTION_BLIT
+        let .Some(snap_before) = live_snapshot() else {
+            assert false
+            return
+        }
+        assert snap_before.initialized
+        assert snap_before.last_w == 1280u32 && snap_before.last_h == 720u32
+        assert snap_before.last_action == HUD_ACTION_BLIT
+        assert snap_before.frames_evaluated == 2u64
+
+        // Disabling via reload returns bypass on Hud2d without overwriting last_action or frames_evaluated.
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        assert !on_config_reload()
+        assert !live_enabled()
+        assert hc_budget_hud_2d() == HUD_ACTION_BYPASS
+        assert hc_budget_hud_2d() == HUD_ACTION_BYPASS
+        assert live_snapshot() == .Some(snap_before)
+        assert on_shutdown()
+
+        // Explicit per-mod disable under default profile stays cold.
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set("vessel.profile", "")
+        marrow.Save.cfg_set("vessel.hud_cache", "")
+        marrow.Save.cfg_set("hudcache.enabled", "false")
+        assert on_init()
+        assert !on_config_reload()
+        assert on_hud_2d() == HUD_ACTION_BYPASS
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+}

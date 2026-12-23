@@ -1,0 +1,273 @@
+namespace perf_terrain
+
+// Clean-room native Blood terrain visibility, graph occlusion, dirty-section
+// scheduling, region vertex-buffer sub-allocation, facing-bucket culling, and
+// `glMultiDrawArraysIndirect` batch building for Marrow.
+//
+// Built from first principles on top of `packages/core/math` (`math.Frustum`)
+// and `packages/engine/chunk` (`chunk.BakedModelChunkMesher`,
+// `chunk.RegionOriginTable`, `chunk.PaddedSection`, `chunk.section_in_frustum`).
+// Pure package (`caps: []`).
+
+/// Canonical mod identifier matching `marrow.blood`.
+pub const MOD_ID: str = "perf_terrain"
+
+/// Canonical mod semantic version string.
+pub const MOD_VERSION: str = "0.1.0"
+
+/// Sentinel face index representing "no entry face" (used for the camera root section).
+pub const FACE_NONE: u8 = 255u8
+
+/// Number of terrain render passes (`Solid`, `Cutout`, `Translucent`).
+pub const PASS_COUNT: u32 = 3u32
+
+/// Exact `16.0` block extent of one chunk section in `f64`.
+pub const SECTION_EXTENT_F64: f64 = 16.0f64
+
+/// Returns the opposite canonical cube face (`Down <-> Up`, `North <-> South`,
+/// `West <-> East`), or `FACE_NONE` when `face >= chunk.FACE_COUNT`.
+pub fn opposite_face(face: u8) -> u8 {
+    if face < chunk.FACE_COUNT {
+        face ^ 1u8
+    } else {
+        FACE_NONE
+    }
+}
+
+/// Converts a world-space coordinate in blocks (`f64`) to its enclosing chunk-section
+/// index via floor division by `16`. Non-finite inputs return `0`, and extreme finite
+/// values saturate to the `i32` bounds.
+pub fn world_to_section_f64(coord: f64) -> i32 {
+    if !std.f64.is_finite(coord) {
+        return 0i32
+    }
+    let s: f64 = std.f64.floor(coord / SECTION_EXTENT_F64)
+    if s <= -2147483648.0f64 {
+        -2147483648i32
+    } else if s >= 2147483647.0f64 {
+        2147483647i32
+    } else {
+        s.to_i64().to_i32()
+    }
+}
+
+/// Computes `|a - b|` in `u64` without signed overflow on extreme `i32` values.
+priv fn abs_diff_i32(a: i32, b: i32) -> u64 {
+    let ai: i64 = a.to_i64()
+    let bi: i64 = b.to_i64()
+    if ai >= bi {
+        (ai - bi).to_u64()
+    } else {
+        (bi - ai).to_u64()
+    }
+}
+
+/// Saturating `u64` addition portable across Blood `0.0.12` and `0.0.13`.
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+/// Saturating `u32` addition.
+priv fn sat_add_u32(a: u32, b: u32) -> u32 {
+    if 0xFFFF_FFFFu32 - a < b {
+        0xFFFF_FFFFu32
+    } else {
+        a + b
+    }
+}
+
+/// Saturating `u64` multiplication.
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        0u64
+    } else if std.u64.MAX / a < b {
+        std.u64.MAX
+    } else {
+        a * b
+    }
+}
+
+/// Computes the squared Euclidean distance between two section coordinates in `u64`,
+/// saturating at `std.u64.MAX` for extreme coordinates.
+pub fn section_dist_sq(ax: i32, ay: i32, az: i32, bx: i32, by: i32, bz: i32) -> u64 {
+    let dx: u64 = abs_diff_i32(ax, bx)
+    let dy: u64 = abs_diff_i32(ay, by)
+    let dz: u64 = abs_diff_i32(az, bz)
+    let s1: u64 = sat_add_u64(sat_mul_u64(dx, dx), sat_mul_u64(dy, dy))
+    sat_add_u64(s1, sat_mul_u64(dz, dz))
+}
+
+/// Computes the Chebyshev (L-infinity) distance between two section coordinates in `u64`.
+pub fn section_chebyshev(ax: i32, ay: i32, az: i32, bx: i32, by: i32, bz: i32) -> u64 {
+    let dx: u64 = abs_diff_i32(ax, bx)
+    let dy: u64 = abs_diff_i32(ay, by)
+    let dz: u64 = abs_diff_i32(az, bz)
+    let mxy: u64 = if dx >= dy { dx } else { dy }
+    if mxy >= dz { mxy } else { dz }
+}
+
+/// Floor-divides a signed `i32` by `1 << shift` (`shift` in `0..=30`), returning `i32`.
+priv fn floor_div_pow2(v: i32, shift: u32) -> i32 {
+    let d: i64 = 1i64 << shift.to_i64()
+    let x: i64 = v.to_i64()
+    if x >= 0i64 {
+        (x / d).to_i32()
+    } else {
+        let neg: i64 = -x
+        let q: i64 = (neg + d - 1i64) / d
+        (-q).to_i32()
+    }
+}
+
+/// Computes the non-negative Euclidean remainder of `v` modulo `mask + 1` (power of two).
+priv fn floor_mod_pow2(v: i32, mask: u32) -> u32 {
+    let m: i64 = (mask.to_i64()) + 1i64
+    let r: i64 = v.to_i64() % m
+    if r < 0i64 {
+        (r + m).to_u32()
+    } else {
+        r.to_u32()
+    }
+}
+
+/// Branchless portable 64-bit population count (SWAR).
+@overflow(wrap)
+priv fn popcount_u64(v: u64) -> u32 {
+    let x: u64 = v - ((v >> 1u64) & 0x5555_5555_5555_5555u64)
+    let y: u64 = (x & 0x3333_3333_3333_3333u64) + ((x >> 2u64) & 0x3333_3333_3333_3333u64)
+    let z: u64 = (y + (y >> 4u64)) & 0x0F0F_0F0F_0F0F_0F0Fu64
+    ((z * 0x0101_0101_0101_0101u64) >> 56u64).to_u32()
+}
+
+/// Portable SplitMix64 mixing function for open-addressed coordinate hashing.
+@overflow(wrap)
+priv fn splitmix64(seed: u64) -> u64 {
+    let z: u64 = seed + 0x9E37_79B9_7F4A_7C15u64
+    let z1: u64 = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z2: u64 = (z1 ^ (z1 >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z2 ^ (z2 >> 31u64)
+}
+
+/// Hashes a 3D signed section coordinate tuple `(sx, sy, sz)` into a uniform `u64`.
+@overflow(wrap)
+priv fn hash_section_coord(sx: i32, sy: i32, sz: i32) -> u64 {
+    let ux: u64 = sx.to_i64().to_u64() & 0xFFFF_FFFFu64
+    let uy: u64 = sy.to_i64().to_u64() & 0xFFFF_FFFFu64
+    let uz: u64 = sz.to_i64().to_u64() & 0xFFFF_FFFFu64
+    let h0: u64 = splitmix64(ux ^ 0x243F_6A88_85A3_08D3u64)
+    let h1: u64 = splitmix64((h0 ^ uy) + 0x1319_8A2E_0370_7344u64)
+    splitmix64((h1 ^ uz) + 0xA409_3822_299F_31D0u64)
+}
+
+/// Result of remeshing, computing visibility, allocating arena spans, and packing
+/// 7 facing-bucketed 16-byte quad slices for one `chunk.PaddedSection`.
+@derive(Eq)
+pub struct RemeshResult {
+    /// Greedy mesher quad and culled-face statistics from `packages/engine/chunk`.
+    pub mesh: chunk.MeshStats,
+    /// Packed `SectionVisMatrix` bitmask written into the caller's `SectionGrid`.
+    pub vis_bits: u32,
+    /// Per-pass 7-facing-bucket quad ranges (indexed by `pass.to_u8()`) anchored at
+    /// each pass's allocated offset inside the owning `RegionArena`.
+    pub ranges: [SectionFacingRanges; 3],
+    /// `true` if every non-empty render pass fit inside both `arena` and the byte buffers.
+    pub ok: bool,
+}
+
+/// Runs Marrow's greedy mesher (`chunk.mesh_section_greedy`) on `padded`, computes
+/// its 6-face visibility matrix, updates `grid` at `(sx, sy, sz)`, allocates or frees
+/// contiguous spans for `Solid`, `Cutout`, and `Translucent` in `arena`, and writes
+/// the 16-byte little-endian quads grouped by the 7 facing buckets into `out_solid`,
+/// `out_cutout`, and `out_translucent`.
+///
+/// Performs zero heap allocations when `greedy_scratch` and `quad_buf` are pre-sized.
+pub fn remesh_and_pack_section(
+    padded: chunk.PaddedSection,
+    info: [chunk.BlockRenderInfo],
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    mut greedy_scratch: chunk.GreedyScratch,
+    mut quad_buf: Vec<chunk.ChunkQuad>,
+    mut vis_queue: [u16; 4096],
+    mut vis_visited: [u64; 64],
+    mut grid: SectionGrid,
+    mut arena: RegionArena,
+    mut out_solid: [u8],
+    mut out_cutout: [u8],
+    mut out_translucent: [u8],
+) -> RemeshResult {
+    let mesh_stats: chunk.MeshStats = chunk.mesh_section_greedy(padded, info, mut greedy_scratch, mut quad_buf)
+    let opaque: [u64; 64] = build_opaque_bits_from_padded(padded, info)
+    let vis_bits: u32 = compute_section_visibility_into(opaque, mut vis_queue, mut vis_visited)
+    grid.set_section(sx, sy, sz, vis_bits)
+
+    let slot: u16 = region_local_slot(sx, sy, sz)
+    let ranges: [SectionFacingRanges; 3] = [
+        SectionFacingRanges.empty(),
+        SectionFacingRanges.empty(),
+        SectionFacingRanges.empty(),
+    ]
+    let ok: bool = true
+
+    if arena.alloc_pass(slot, RenderPass.Solid, mesh_stats.solid) is .Some(sp_s) {
+        if mesh_stats.solid > 0u32 {
+            let need_s: u64 = mesh_stats.solid.to_u64() * chunk.CHUNK_QUAD_BYTES
+            if out_solid.len() >= need_s {
+                ranges[0u64] = emit_quads_by_pass_facing(quad_buf.view_of(), RenderPass.Solid, sp_s.offset, mut out_solid)
+            } else {
+                ok = false
+            }
+        }
+    } else {
+        ok = false
+    }
+
+    if arena.alloc_pass(slot, RenderPass.Cutout, mesh_stats.cutout) is .Some(sp_c) {
+        if mesh_stats.cutout > 0u32 {
+            let need_c: u64 = mesh_stats.cutout.to_u64() * chunk.CHUNK_QUAD_BYTES
+            if out_cutout.len() >= need_c {
+                ranges[1u64] = emit_quads_by_pass_facing(quad_buf.view_of(), RenderPass.Cutout, sp_c.offset, mut out_cutout)
+            } else {
+                ok = false
+            }
+        }
+    } else {
+        ok = false
+    }
+
+    if arena.alloc_pass(slot, RenderPass.Translucent, mesh_stats.translucent) is .Some(sp_t) {
+        if mesh_stats.translucent > 0u32 {
+            let need_t: u64 = mesh_stats.translucent.to_u64() * chunk.CHUNK_QUAD_BYTES
+            if out_translucent.len() >= need_t {
+                ranges[2u64] = emit_quads_by_pass_facing(quad_buf.view_of(), RenderPass.Translucent, sp_t.offset, mut out_translucent)
+            } else {
+                ok = false
+            }
+        }
+    } else {
+        ok = false
+    }
+
+    RemeshResult {
+        mesh: mesh_stats,
+        vis_bits: vis_bits,
+        ranges: ranges,
+        ok: ok,
+    }
+}
+
+/// Returns the fraction of loaded sections culled (frustum + graph) in basis points (`0..=10000`).
+pub fn cull_ratio_bps(st: MdiStats) -> u32 {
+    if st.sections_total == 0u32 {
+        return 0u32
+    }
+    let culled: u64 = st.sections_frustum_culled.to_u64() + st.sections_graph_culled.to_u64()
+    let total: u64 = st.sections_total.to_u64()
+    let clamped: u64 = if culled > total { total } else { culled }
+    ((clamped * 10000u64) / total).to_u32()
+}

@@ -1,0 +1,579 @@
+namespace perf_sim
+
+// 64-slot hashed timing wheel with an overflow bucket and overdue list for scheduled
+// block and fluid ticks. Preserves exact `(trigger_tick, priority, sub_order)` FIFO
+// ordering with O(1) schedule, O(1) occupied-slot occupancy bitmap, and zero-allocation
+// steady-state drain via an intrusive node free list.
+
+/// Number of direct tick slots in the hashed timing wheel (power of two).
+pub const WHEEL_SLOTS: u64 = 64u64
+
+/// Bitmask indexing a wheel slot (`trigger_tick & WHEEL_MASK`).
+pub const WHEEL_MASK: u64 = 63u64
+
+/// Highest standard Minecraft tick priority (`-3`).
+pub const PRIO_EXTREMELY_HIGH: i8 = -3i8
+
+/// Very high standard tick priority (`-2`).
+pub const PRIO_VERY_HIGH: i8 = -2i8
+
+/// High standard tick priority (`-1`).
+pub const PRIO_HIGH: i8 = -1i8
+
+/// Default standard tick priority (`0`).
+pub const PRIO_NORMAL: i8 = 0i8
+
+/// Low standard tick priority (`1`).
+pub const PRIO_LOW: i8 = 1i8
+
+/// Very low standard tick priority (`2`).
+pub const PRIO_VERY_LOW: i8 = 2i8
+
+/// Lowest standard tick priority (`3`).
+pub const PRIO_EXTREMELY_LOW: i8 = 3i8
+
+/// Threshold below which the in-place zero-alloc sorter uses insertion sort before heapsort.
+priv const INSERTION_SORT_LIMIT: u64 = 32u64
+
+/// Scheduled block or fluid tick stored inside a `TickWheel`.
+@derive(Copy, Eq)
+pub struct ScheduledTick {
+    /// Game tick at which this entry becomes due.
+    pub trigger_tick: u64
+    /// Signed priority where lower integer values execute first (`-3` highest, `0` normal, `3` lowest).
+    pub priority: i8
+    /// Monotonic insertion sequence number breaking equal `(trigger_tick, priority)` ties in FIFO order.
+    pub sub_order: u64
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Opaque block or fluid type identifier.
+    pub target_id: u32
+}
+
+/// Returns `true` when `a` strictly precedes `b` under `(trigger_tick, priority, sub_order)` order.
+pub fn tick_before(a: ScheduledTick, b: ScheduledTick) -> bool {
+    if a.trigger_tick != b.trigger_tick {
+        a.trigger_tick < b.trigger_tick
+    } else if a.priority != b.priority {
+        a.priority < b.priority
+    } else {
+        a.sub_order < b.sub_order
+    }
+}
+
+/// Intrusive node stored in `TickWheel.nodes`.
+@derive(Copy, Eq)
+priv struct TickNode {
+    /// Scheduled tick payload.
+    pub tick: ScheduledTick
+    /// Next node index in the same bucket or free list (`NONE_IDX` at tail).
+    pub next: u32
+}
+
+priv fn empty_scheduled_tick() -> ScheduledTick {
+    ScheduledTick {
+        trigger_tick: 0u64
+        priority: PRIO_NORMAL
+        sub_order: 0u64
+        x: 0i32
+        y: 0i32
+        z: 0i32
+        target_id: 0u32
+    }
+}
+
+/// 64-slot hashed timing wheel with an overflow bucket (`>= current_tick + 64`)
+/// and an overdue list (`< current_tick`).
+pub struct TickWheel {
+    /// Flat node arena backing all wheel slots, overflow, overdue, and the free list.
+    priv nodes: Vec<TickNode>
+    /// Head index of the recycled node free list (`NONE_IDX` when empty).
+    priv free_head: u32
+    /// Head node index for each of the 64 hashed wheel slots.
+    priv slot_heads: [u32; 64]
+    /// Tail node index for each of the 64 hashed wheel slots (enables O(1) FIFO append).
+    priv slot_tails: [u32; 64]
+    /// 64-bit occupancy bitmap: bit `s` is set iff slot `s` is non-empty.
+    priv occupied_mask: u64
+    /// Head node index for ticks scheduled at or beyond `current_tick + 64`.
+    priv overflow_head: u32
+    /// Tail node index for the overflow bucket.
+    priv overflow_tail: u32
+    /// Count of pending ticks currently stored in the overflow bucket.
+    priv overflow_count: u64
+    /// Minimum `trigger_tick` across all entries currently in the overflow bucket (`std.u64.MAX` when empty).
+    priv overflow_min_tick: u64
+    /// Head node index for ticks scheduled strictly before `current_tick`.
+    priv overdue_head: u32
+    /// Tail node index for the overdue bucket.
+    priv overdue_tail: u32
+    /// Count of pending ticks currently stored in the overdue bucket.
+    priv overdue_count: u64
+    /// Current cursor tick of the wheel (the earliest tick mapped into the 64 direct slots).
+    priv cur_tick: u64
+    /// Total count of pending scheduled ticks across all buckets.
+    priv count: u64
+    /// Next monotonic `sub_order` sequence number assigned by `schedule`.
+    priv next_sub_order: u64
+}
+
+/// Creates an empty `TickWheel` positioned at tick `0`.
+pub fn TickWheel.new() -> TickWheel {
+    TickWheel.at(0u64)
+}
+
+/// Creates an empty `TickWheel` positioned at `start_tick`.
+pub fn TickWheel.at(start_tick: u64) -> TickWheel {
+    TickWheel.with_capacity(start_tick, 0u64)
+}
+
+/// Creates an empty `TickWheel` positioned at `start_tick` with preallocated storage for `cap` nodes.
+pub fn TickWheel.with_capacity(start_tick: u64, cap: u64) -> TickWheel {
+    TickWheel {
+        nodes: Vec.with_capacity<TickNode>(cap)
+        free_head: NONE_IDX
+        slot_heads: [NONE_IDX; 64]
+        slot_tails: [NONE_IDX; 64]
+        occupied_mask: 0u64
+        overflow_head: NONE_IDX
+        overflow_tail: NONE_IDX
+        overflow_count: 0u64
+        overflow_min_tick: std.u64.MAX
+        overdue_head: NONE_IDX
+        overdue_tail: NONE_IDX
+        overdue_count: 0u64
+        cur_tick: start_tick
+        count: 0u64
+        next_sub_order: 0u64
+    }
+}
+
+/// Returns the current cursor tick of `wheel`.
+pub fn TickWheel.current_tick(wheel: TickWheel) -> u64 {
+    wheel.cur_tick
+}
+
+/// Returns the total number of pending ticks in `wheel`.
+pub fn TickWheel.len(wheel: TickWheel) -> u64 {
+    wheel.count
+}
+
+/// Returns `true` when `wheel` contains zero pending ticks.
+pub fn TickWheel.is_empty(wheel: TickWheel) -> bool {
+    wheel.count == 0u64
+}
+
+/// Returns the number of pending ticks currently parked in the overflow bucket.
+pub fn TickWheel.overflow_len(wheel: TickWheel) -> u64 {
+    wheel.overflow_count
+}
+
+/// Returns the number of pending ticks scheduled strictly before `current_tick`.
+pub fn TickWheel.overdue_len(wheel: TickWheel) -> u64 {
+    wheel.overdue_count
+}
+
+/// Returns the 64-bit occupancy bitmap of the wheel's direct slots.
+pub fn TickWheel.occupied_slot_mask(wheel: TickWheel) -> u64 {
+    wheel.occupied_mask
+}
+
+/// Returns the backing node pool length (including recycled free-list slots).
+pub fn TickWheel.pool_len(wheel: TickWheel) -> u64 {
+    wheel.nodes.len()
+}
+
+/// Removes all pending ticks and resets `next_sub_order`, preserving `current_tick` and node capacity.
+pub fn TickWheel.clear(mut wheel: TickWheel) {
+    let i: u64 = 0u64
+    while i < WHEEL_SLOTS {
+        wheel.slot_heads[i] = NONE_IDX
+        wheel.slot_tails[i] = NONE_IDX
+        i += 1u64
+    }
+    wheel.occupied_mask = 0u64
+    wheel.overflow_head = NONE_IDX
+    wheel.overflow_tail = NONE_IDX
+    wheel.overflow_count = 0u64
+    wheel.overflow_min_tick = std.u64.MAX
+    wheel.overdue_head = NONE_IDX
+    wheel.overdue_tail = NONE_IDX
+    wheel.overdue_count = 0u64
+    wheel.count = 0u64
+    wheel.next_sub_order = 0u64
+    wheel.free_head = NONE_IDX
+    wheel.nodes.clear()
+}
+
+/// Returns the earliest `trigger_tick` among all pending ticks, or `.None` when empty.
+/// Runs in O(1) whenever the overdue list is empty.
+pub fn TickWheel.next_due_tick(wheel: TickWheel) -> Option<u64> {
+    if wheel.count == 0u64 {
+        return .None
+    }
+    if wheel.overdue_count > 0u64 {
+        let best: u64 = std.u64.MAX
+        let cur: u32 = wheel.overdue_head
+        while cur != NONE_IDX {
+            let node: TickNode = wheel.nodes[cur.to_u64()]
+            if node.tick.trigger_tick < best {
+                best = node.tick.trigger_tick
+            }
+            cur = node.next
+        }
+        return .Some(best)
+    }
+    if wheel.occupied_mask != 0u64 {
+        let rot: u64 = wheel.cur_tick & WHEEL_MASK
+        let aligned: u64 = std.u64.rotate_right(wheel.occupied_mask, rot)
+        let off: u64 = std.u64.trailing_zeros(aligned)
+        return .Some(wheel.cur_tick + off)
+    }
+    if wheel.overflow_count > 0u64 {
+        return .Some(wheel.overflow_min_tick)
+    }
+    .None
+}
+
+/// Allocates a pool node initialized with `tick` and `next = NONE_IDX`.
+priv fn alloc_tick_node(mut wheel: TickWheel, tick: ScheduledTick) -> u32 {
+    if wheel.free_head != NONE_IDX {
+        let ni: u32 = wheel.free_head
+        let nu: u64 = ni.to_u64()
+        wheel.free_head = wheel.nodes[nu].next
+        wheel.nodes[nu] = TickNode { tick: tick, next: NONE_IDX }
+        return ni
+    }
+    let ni: u32 = wheel.nodes.len().to_u32()
+    wheel.nodes.push(TickNode { tick: tick, next: NONE_IDX })
+    ni
+}
+
+/// Appends already-allocated node `ni` (with `next == NONE_IDX`) to the tail of direct wheel slot `slot`.
+priv fn append_to_slot(mut wheel: TickWheel, slot: u64, ni: u32) {
+    let tail: u32 = wheel.slot_tails[slot]
+    if tail == NONE_IDX {
+        wheel.slot_heads[slot] = ni
+        wheel.slot_tails[slot] = ni
+        wheel.occupied_mask = wheel.occupied_mask | (1u64 << slot)
+    } else {
+        wheel.nodes[tail.to_u64()].next = ni
+        wheel.slot_tails[slot] = ni
+    }
+}
+
+/// Schedules a tick for exact `trigger_tick`, `priority`, coordinates `(x, y, z)`, and `target_id` in O(1).
+/// Assigns the next monotonic `sub_order` and returns the scheduled record.
+pub fn TickWheel.schedule(
+    mut wheel: TickWheel,
+    trigger_tick: u64,
+    priority: i8,
+    x: i32,
+    y: i32,
+    z: i32,
+    target_id: u32,
+) -> ScheduledTick {
+    let sub: u64 = wheel.next_sub_order
+    wheel.next_sub_order = std.u64.saturating_add(wheel.next_sub_order, 1u64)
+    let tick: ScheduledTick = ScheduledTick {
+        trigger_tick: trigger_tick
+        priority: priority
+        sub_order: sub
+        x: x
+        y: y
+        z: z
+        target_id: target_id
+    }
+    let ni: u32 = alloc_tick_node(mut wheel, tick)
+    if trigger_tick < wheel.cur_tick {
+        if wheel.overdue_tail == NONE_IDX {
+            wheel.overdue_head = ni
+            wheel.overdue_tail = ni
+        } else {
+            wheel.nodes[wheel.overdue_tail.to_u64()].next = ni
+            wheel.overdue_tail = ni
+        }
+        wheel.overdue_count = wheel.overdue_count + 1u64
+    } else {
+        let delta: u64 = trigger_tick - wheel.cur_tick
+        if delta < WHEEL_SLOTS {
+            append_to_slot(mut wheel, trigger_tick & WHEEL_MASK, ni)
+        } else {
+            if wheel.overflow_tail == NONE_IDX {
+                wheel.overflow_head = ni
+                wheel.overflow_tail = ni
+            } else {
+                wheel.nodes[wheel.overflow_tail.to_u64()].next = ni
+                wheel.overflow_tail = ni
+            }
+            wheel.overflow_count = wheel.overflow_count + 1u64
+            if trigger_tick < wheel.overflow_min_tick {
+                wheel.overflow_min_tick = trigger_tick
+            }
+        }
+    }
+    wheel.count = wheel.count + 1u64
+    tick
+}
+
+/// Schedules a tick at `current_tick + delay` (saturating at `std.u64.MAX`) in O(1).
+pub fn TickWheel.schedule_delay(
+    mut wheel: TickWheel,
+    delay: u64,
+    priority: i8,
+    x: i32,
+    y: i32,
+    z: i32,
+    target_id: u32,
+) -> ScheduledTick {
+    let target: u64 = std.u64.saturating_add(wheel.cur_tick, delay)
+    TickWheel.schedule(mut wheel, target, priority, x, y, z, target_id)
+}
+
+/// Appends `t` to `out`, clearing `in_order` if `t` breaks ascending order after `start`.
+priv fn push_tracked(
+    mut out: Vec<ScheduledTick>,
+    start: u64,
+    t: ScheduledTick,
+    mut in_order: bool,
+) {
+    let n: u64 = out.len()
+    if in_order && n > start && !tick_before(out[n - 1u64], t) {
+        in_order = false
+    }
+    out.push(t)
+}
+
+/// Drains an entire intrusive linked list starting at `head` into `out` and recycles its nodes.
+priv fn drain_chain_into(
+    mut wheel: TickWheel,
+    head: u32,
+    mut out: Vec<ScheduledTick>,
+    start: u64,
+    mut in_order: bool,
+) {
+    let cur: u32 = head
+    while cur != NONE_IDX {
+        let nu: u64 = cur.to_u64()
+        let node: TickNode = wheel.nodes[nu]
+        push_tracked(mut out, start, node.tick, mut in_order)
+        wheel.nodes[nu] = TickNode { tick: empty_scheduled_tick(), next: wheel.free_head }
+        wheel.free_head = cur
+        wheel.count = wheel.count - 1u64
+        cur = node.next
+    }
+}
+
+/// Restores the max-heap property rooted at `root` within `out[start .. start + heap_len]`.
+priv fn sift_down(mut out: Vec<ScheduledTick>, start: u64, root_in: u64, heap_len: u64) {
+    let root: u64 = root_in
+    loop {
+        let left: u64 = root * 2u64 + 1u64
+        if left >= heap_len {
+            return
+        }
+        let largest: u64 = root
+        if tick_before(out[start + largest], out[start + left]) {
+            largest = left
+        }
+        let right: u64 = left + 1u64
+        if right < heap_len && tick_before(out[start + largest], out[start + right]) {
+            largest = right
+        }
+        if largest == root {
+            return
+        }
+        let tmp: ScheduledTick = out[start + root]
+        out[start + root] = out[start + largest]
+        out[start + largest] = tmp
+        root = largest
+    }
+}
+
+/// Sorts `out[start..end]` in place using zero heap allocations (insertion sort for small runs,
+/// iterative heapsort for runs above `INSERTION_SORT_LIMIT`).
+priv fn sort_ticks_range(mut out: Vec<ScheduledTick>, start: u64, end: u64) {
+    let len: u64 = end - start
+    if len <= 1u64 {
+        return
+    }
+    if len <= INSERTION_SORT_LIMIT {
+        let i: u64 = 1u64
+        while i < len {
+            let key: ScheduledTick = out[start + i]
+            let j: u64 = i
+            while j > 0u64 && tick_before(key, out[start + j - 1u64]) {
+                out[start + j] = out[start + j - 1u64]
+                j -= 1u64
+            }
+            out[start + j] = key
+            i += 1u64
+        }
+        return
+    }
+    // Build max-heap in place.
+    let mid: u64 = len >> 1u64
+    let i: u64 = mid
+    while i > 0u64 {
+        i -= 1u64
+        sift_down(mut out, start, i, len)
+    }
+    // Extract maximum repeatedly into the sorted suffix.
+    let heap_len: u64 = len
+    while heap_len > 1u64 {
+        heap_len -= 1u64
+        let tmp: ScheduledTick = out[start]
+        out[start] = out[start + heap_len]
+        out[start + heap_len] = tmp
+        sift_down(mut out, start, 0u64, heap_len)
+    }
+}
+
+/// Drains all pending ticks with `trigger_tick <= up_to_tick`, appending them to `out` in exact
+/// `(trigger_tick, priority, sub_order)` order, advances the wheel cursor when `up_to_tick >= current_tick`,
+/// promotes newly in-horizon overflow ticks, and returns the count appended.
+pub fn TickWheel.drain_due_into(
+    mut wheel: TickWheel,
+    up_to_tick: u64,
+    mut out: Vec<ScheduledTick>,
+) -> u64 {
+    let start: u64 = out.len()
+    let in_order: bool = true
+    if up_to_tick < wheel.cur_tick {
+        // Only drain overdue ticks whose trigger_tick <= up_to_tick; never rewind current_tick.
+        if wheel.overdue_count == 0u64 {
+            return 0u64
+        }
+        let keep_head: u32 = NONE_IDX
+        let keep_tail: u32 = NONE_IDX
+        let keep_count: u64 = 0u64
+        let cur: u32 = wheel.overdue_head
+        while cur != NONE_IDX {
+            let nu: u64 = cur.to_u64()
+            let node: TickNode = wheel.nodes[nu]
+            if node.tick.trigger_tick <= up_to_tick {
+                push_tracked(mut out, start, node.tick, mut in_order)
+                wheel.nodes[nu] = TickNode { tick: empty_scheduled_tick(), next: wheel.free_head }
+                wheel.free_head = cur
+                wheel.count = wheel.count - 1u64
+            } else {
+                wheel.nodes[nu].next = NONE_IDX
+                if keep_tail == NONE_IDX {
+                    keep_head = cur
+                    keep_tail = cur
+                } else {
+                    wheel.nodes[keep_tail.to_u64()].next = cur
+                    keep_tail = cur
+                }
+                keep_count = keep_count + 1u64
+            }
+            cur = node.next
+        }
+        wheel.overdue_head = keep_head
+        wheel.overdue_tail = keep_tail
+        wheel.overdue_count = keep_count
+        let end: u64 = out.len()
+        if !in_order {
+            sort_ticks_range(mut out, start, end)
+        }
+        return end - start
+    }
+    // 1. Drain all overdue ticks (every entry has trigger_tick < cur_tick <= up_to_tick).
+    if wheel.overdue_count > 0u64 {
+        let oh: u32 = wheel.overdue_head
+        wheel.overdue_head = NONE_IDX
+        wheel.overdue_tail = NONE_IDX
+        wheel.overdue_count = 0u64
+        drain_chain_into(mut wheel, oh, mut out, start, mut in_order)
+    }
+    // 2. Drain covered direct wheel slots.
+    let span: u64 = up_to_tick - wheel.cur_tick
+    if wheel.occupied_mask != 0u64 {
+        if span >= WHEEL_MASK {
+            // Every one of the 64 direct slots falls at or before up_to_tick.
+            let rem: u64 = wheel.occupied_mask
+            while rem != 0u64 {
+                let s: u64 = std.u64.trailing_zeros(rem)
+                rem = std.u64.clear_lowest(rem)
+                let sh: u32 = wheel.slot_heads[s]
+                wheel.slot_heads[s] = NONE_IDX
+                wheel.slot_tails[s] = NONE_IDX
+                drain_chain_into(mut wheel, sh, mut out, start, mut in_order)
+            }
+            wheel.occupied_mask = 0u64
+        } else {
+            let k: u64 = 0u64
+            while k <= span {
+                let s: u64 = (wheel.cur_tick + k) & WHEEL_MASK
+                let bit: u64 = 1u64 << s
+                if (wheel.occupied_mask & bit) != 0u64 {
+                    let sh: u32 = wheel.slot_heads[s]
+                    wheel.slot_heads[s] = NONE_IDX
+                    wheel.slot_tails[s] = NONE_IDX
+                    wheel.occupied_mask = wheel.occupied_mask & (wheel.occupied_mask ^ bit)
+                    drain_chain_into(mut wheel, sh, mut out, start, mut in_order)
+                }
+                k += 1u64
+            }
+        }
+    }
+    // 3. Advance the wheel cursor past up_to_tick (saturating at std.u64.MAX).
+    wheel.cur_tick = std.u64.saturating_add(up_to_tick, 1u64)
+    // 4. Drain due overflow entries and promote entries entering the new 64-tick horizon.
+    let horizon_end: u64 = std.u64.saturating_add(wheel.cur_tick, WHEEL_MASK)
+    if wheel.overflow_count > 0u64 && wheel.overflow_min_tick <= horizon_end {
+        let keep_head: u32 = NONE_IDX
+        let keep_tail: u32 = NONE_IDX
+        let keep_count: u64 = 0u64
+        let keep_min: u64 = std.u64.MAX
+        let cur: u32 = wheel.overflow_head
+        while cur != NONE_IDX {
+            let nu: u64 = cur.to_u64()
+            let node: TickNode = wheel.nodes[nu]
+            let tt: u64 = node.tick.trigger_tick
+            if tt <= up_to_tick {
+                push_tracked(mut out, start, node.tick, mut in_order)
+                wheel.nodes[nu] = TickNode { tick: empty_scheduled_tick(), next: wheel.free_head }
+                wheel.free_head = cur
+                wheel.count = wheel.count - 1u64
+            } else if tt - wheel.cur_tick < WHEEL_SLOTS {
+                wheel.nodes[nu].next = NONE_IDX
+                append_to_slot(mut wheel, tt & WHEEL_MASK, cur)
+            } else {
+                wheel.nodes[nu].next = NONE_IDX
+                if keep_tail == NONE_IDX {
+                    keep_head = cur
+                    keep_tail = cur
+                } else {
+                    wheel.nodes[keep_tail.to_u64()].next = cur
+                    keep_tail = cur
+                }
+                keep_count = keep_count + 1u64
+                if tt < keep_min {
+                    keep_min = tt
+                }
+            }
+            cur = node.next
+        }
+        wheel.overflow_head = keep_head
+        wheel.overflow_tail = keep_tail
+        wheel.overflow_count = keep_count
+        wheel.overflow_min_tick = keep_min
+    }
+    let end: u64 = out.len()
+    if !in_order {
+        sort_ticks_range(mut out, start, end)
+    }
+    end - start
+}
+
+/// Drains all ticks due at or before `current_tick`, appends them to `out` in exact
+/// `(trigger_tick, priority, sub_order)` order, advances `current_tick` by 1, and returns the count appended.
+pub fn TickWheel.drain_current_into(mut wheel: TickWheel, mut out: Vec<ScheduledTick>) -> u64 {
+    let ct: u64 = wheel.cur_tick
+    TickWheel.drain_due_into(mut wheel, ct, mut out)
+}
