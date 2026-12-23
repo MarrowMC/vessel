@@ -1,0 +1,2003 @@
+namespace perf_terrain
+
+// Unit, invariant, 256-case seeded fuzz (`0x6D6172726F77u64`), and zero-allocation
+// `@budget(max_heap_allocs: 0)` tests for `mods/perf_terrain`.
+
+/// Canonical repository fuzz seed (`"marrow"` in ASCII).
+priv const FUZZ_SEED: u64 = 0x6D6172726F77u64
+
+@overflow(wrap)
+priv fn rng_next(mut state: u64) -> u64 {
+    state = state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = (state ^ (state >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z2: u64 = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z2 ^ (z2 >> 31u64)
+}
+
+priv fn rng_range(mut state: u64, bound: u64) -> u64 {
+    if bound == 0u64 { 0u64 } else { rng_next(mut state) % bound }
+}
+
+priv fn set_voxel_opaque(mut bits: [u64; 64], x: u32, y: u32, z: u32) {
+    let idx: u32 = chunk.section_idx(x, y, z)
+    let w: u64 = (idx >> 6u32).to_u64()
+    let b: u64 = 1u64 << (idx & 63u32).to_u64()
+    bits[w] = bits[w] | b
+}
+
+priv fn clear_voxel_opaque(mut bits: [u64; 64], x: u32, y: u32, z: u32) {
+    let idx: u32 = chunk.section_idx(x, y, z)
+    let w: u64 = (idx >> 6u32).to_u64()
+    let b: u64 = 1u64 << (idx & 63u32).to_u64()
+    bits[w] = bits[w] & (0xFFFF_FFFF_FFFF_FFFFu64 ^ b)
+}
+
+/// Independent brute-force 4,096-voxel flood-fill oracle (no `< 256` shortcut,
+/// no boundary-only seeding, no early exit).
+priv fn oracle_section_visibility(opaque_bits: [u64; 64]) -> u32 {
+    let seen: [u8; 4096] = [0u8; 4096]
+    let q: [u16; 4096] = [0u16; 4096]
+    let i: u32 = 0u32
+    while i < 4096u32 {
+        let w: u64 = (i >> 6u32).to_u64()
+        let b: u64 = 1u64 << (i & 63u32).to_u64()
+        if (opaque_bits[w] & b) != 0u64 {
+            seen[i.to_u64()] = 1u8
+        }
+        i += 1u32
+    }
+    let mat: [u8; 36] = [0u8; 36]
+    let start: u32 = 0u32
+    while start < 4096u32 {
+        if seen[start.to_u64()] == 0u8 {
+            seen[start.to_u64()] = 1u8
+            q[0u64] = start.to_u16()
+            let head: u64 = 0u64
+            let tail: u64 = 1u64
+            let fm: u8 = 0u8
+            while head < tail {
+                let c: u32 = q[head].to_u32()
+                head += 1u64
+                let x: u32 = c & 15u32
+                let z: u32 = (c >> 4u32) & 15u32
+                let y: u32 = c >> 8u32
+                if y == 0u32 { fm = fm | (1u8 << 0u8) } else {
+                    let nb: u32 = chunk.section_idx(x, y - 1u32, z)
+                    if seen[nb.to_u64()] == 0u8 { seen[nb.to_u64()] = 1u8; q[tail] = nb.to_u16(); tail += 1u64 }
+                }
+                if y == 15u32 { fm = fm | (1u8 << 1u8) } else {
+                    let nb: u32 = chunk.section_idx(x, y + 1u32, z)
+                    if seen[nb.to_u64()] == 0u8 { seen[nb.to_u64()] = 1u8; q[tail] = nb.to_u16(); tail += 1u64 }
+                }
+                if z == 0u32 { fm = fm | (1u8 << 2u8) } else {
+                    let nb: u32 = chunk.section_idx(x, y, z - 1u32)
+                    if seen[nb.to_u64()] == 0u8 { seen[nb.to_u64()] = 1u8; q[tail] = nb.to_u16(); tail += 1u64 }
+                }
+                if z == 15u32 { fm = fm | (1u8 << 3u8) } else {
+                    let nb: u32 = chunk.section_idx(x, y, z + 1u32)
+                    if seen[nb.to_u64()] == 0u8 { seen[nb.to_u64()] = 1u8; q[tail] = nb.to_u16(); tail += 1u64 }
+                }
+                if x == 0u32 { fm = fm | (1u8 << 4u8) } else {
+                    let nb: u32 = chunk.section_idx(x - 1u32, y, z)
+                    if seen[nb.to_u64()] == 0u8 { seen[nb.to_u64()] = 1u8; q[tail] = nb.to_u16(); tail += 1u64 }
+                }
+                if x == 15u32 { fm = fm | (1u8 << 5u8) } else {
+                    let nb: u32 = chunk.section_idx(x + 1u32, y, z)
+                    if seen[nb.to_u64()] == 0u8 { seen[nb.to_u64()] = 1u8; q[tail] = nb.to_u16(); tail += 1u64 }
+                }
+            }
+            let a: u8 = 0u8
+            while a < 6u8 {
+                if (fm & (1u8 << a)) != 0u8 {
+                    let b: u8 = 0u8
+                    while b < 6u8 {
+                        if (fm & (1u8 << b)) != 0u8 {
+                            mat[(a.to_u32() * 6u32 + b.to_u32()).to_u64()] = 1u8
+                        }
+                        b += 1u8
+                    }
+                }
+                a += 1u8
+            }
+        }
+        start += 1u32
+    }
+    let out: SectionVisMatrix = SectionVisMatrix.none()
+    let a: u8 = 0u8
+    while a < 6u8 {
+        let b: u8 = 0u8
+        while b < 6u8 {
+            if mat[(a.to_u32() * 6u32 + b.to_u32()).to_u64()] != 0u8 {
+                out.set(a, b)
+            }
+            b += 1u8
+        }
+        a += 1u8
+    }
+    out.bits
+}
+
+/// Returns a wide frustum enclosing everything (all 6 planes `(0, 0, 0, 1)`).
+priv fn frustum_all_pass() -> math.Frustum {
+    let p: math.V4 = math.v4(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    math.Frustum { planes: [p, p, p, p, p, p] }
+}
+
+/// Returns a camera-relative perspective frustum looking from the origin toward `(dx, dy, dz)`.
+priv fn frustum_looking(dx: f32, dy: f32, dz: f32, fov_deg: f32, near: f32, far: f32) -> math.Frustum {
+    let proj: math.M4 = math.m4_perspective(fov_deg * math.DEG_TO_RAD, 1.0f32, near, far)
+    let up: math.V3 = if std.f32.abs(dy) > 0.95f32 { math.v3(0.0f32, 0.0f32, 1.0f32) } else { math.v3(0.0f32, 1.0f32, 0.0f32) }
+    let view: math.M4 = math.m4_look_at(math.v3(0.0f32, 0.0f32, 0.0f32), math.v3(dx, dy, dz), up)
+    math.frustum_from_vp(math.m4_mul(proj, view))
+}
+
+priv fn find_visible(vis: [VisibleSection], n: u32, sx: i32, sy: i32, sz: i32) -> bool {
+    let i: u32 = 0u32
+    while i < n {
+        let v: VisibleSection = vis[i.to_u64()]
+        if v.sx == sx && v.sy == sy && v.sz == sz {
+            return true
+        }
+        i += 1u32
+    }
+    false
+}
+
+priv fn verify_arena_invariants(a: RegionArena) {
+    let cap: u32 = a.capacity
+    let free_sum: u64 = 0u64
+    let prev_end: u64 = 0u64
+    let i: u32 = 0u32
+    while i < a.free_len {
+        let sp: ArenaSpan = match a.free_span(i) {
+            .Some(s) => s,
+            .None => { assert false; ArenaSpan.empty() }
+        }
+        assert sp.len > 0u32
+        let s_off: u64 = sp.offset.to_u64()
+        let s_end: u64 = s_off + sp.len.to_u64()
+        assert s_end <= cap.to_u64()
+        if i > 0u32 {
+            // Strictly greater guarantees both disjointness and full coalescing.
+            assert s_off > prev_end
+        }
+        prev_end = s_end
+        free_sum += sp.len.to_u64()
+        i += 1u32
+    }
+
+    let live_sum: u64 = 0u64
+    let live_cnt: u32 = 0u32
+    let s: u16 = 0u16
+    while s < 256u16 {
+        let p: u8 = 0u8
+        while p < 3u8 {
+            let pass: RenderPass = match RenderPass.from_u8(p) { .Some(rp) => rp, .None => RenderPass.Solid }
+            if a.get_pass(s, pass) is .Some(sp) {
+                assert sp.len > 0u32
+                let a0: u64 = sp.offset.to_u64()
+                let a1: u64 = a0 + sp.len.to_u64()
+                assert a1 <= cap.to_u64()
+                live_sum += sp.len.to_u64()
+                live_cnt += 1u32
+                // Must not overlap any free span.
+                let fi: u32 = 0u32
+                while fi < a.free_len {
+                    if a.free_span(fi) is .Some(fs) {
+                        let f0: u64 = fs.offset.to_u64()
+                        let f1: u64 = f0 + fs.len.to_u64()
+                        assert a1 <= f0 || f1 <= a0
+                    }
+                    fi += 1u32
+                }
+            }
+            p += 1u8
+        }
+        s += 1u16
+    }
+    assert live_cnt == a.live_allocs
+    assert live_sum == a.used_units.to_u64()
+    assert live_sum + free_sum == cap.to_u64()
+    let st: ArenaStats = a.stats()
+    assert st.used_units == a.used_units
+    assert st.free_units == cap - a.used_units
+    assert st.free_spans == a.free_len
+    assert st.fragmentation_bps <= 10000u32
+}
+
+priv fn make_test_palette() -> [chunk.BlockRenderInfo; 6] {
+    [
+        chunk.block_info_air(),
+        chunk.block_info_solid(1u16),
+        chunk.block_info_uniform(chunk.BLOCK_FULL_CUBE, chunk.LAYER_CUTOUT, 2u16),
+        chunk.block_info_uniform(chunk.BLOCK_CULL_SELF | chunk.BLOCK_FULL_CUBE, chunk.LAYER_TRANSLUCENT, 3u16),
+        chunk.block_info_uniform(chunk.BLOCK_OPAQUE, chunk.LAYER_SOLID, 4u16),
+        chunk.block_info_uniform(chunk.BLOCK_AIR | chunk.BLOCK_OPAQUE | chunk.BLOCK_FULL_CUBE, chunk.LAYER_SOLID, 5u16),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// 1. Visibility matrix and flood-fill tests
+// ---------------------------------------------------------------------------
+
+test "vis_matrix_symmetry_packing_and_basics" {
+    assert SectionVisMatrix.none().bits == VIS_NONE
+    assert SectionVisMatrix.none().is_empty()
+    assert !SectionVisMatrix.none().is_all()
+    assert SectionVisMatrix.none().open_faces() == 0u8
+    assert SectionVisMatrix.none().pair_count() == 0u32
+
+    assert SectionVisMatrix.all().bits == VIS_ALL
+    assert SectionVisMatrix.all().is_all()
+    assert SectionVisMatrix.all().open_faces() == 0x3Fu8
+    assert SectionVisMatrix.all().pair_count() == 15u32
+
+    // All 15 unordered distinct pairs map to 15 distinct bits in 0..14.
+    let used_mask: u32 = 0u32
+    let a: u8 = 0u8
+    while a < 6u8 {
+        let b: u8 = a + 1u8
+        while b < 6u8 {
+            let bit: u32 = vis_pair_bit(a, b)
+            assert bit != 0u32
+            assert bit == vis_pair_bit(b, a)
+            assert (bit & VIS_PAIR_MASK) == bit
+            assert (used_mask & bit) == 0u32
+            used_mask = used_mask | bit
+
+            let m: SectionVisMatrix = SectionVisMatrix.none()
+            m.set(a, b)
+            assert m.can_see(a, b) && m.can_see(b, a)
+            assert m.can_see(a, a) && m.can_see(b, b)
+            assert m.pair_count() == 1u32
+            let c: u8 = 0u8
+            while c < 6u8 {
+                if c != a && c != b {
+                    assert !m.can_see(a, c) && !m.can_see(b, c) && !m.can_see(c, c)
+                }
+                c += 1u8
+            }
+            b += 1u8
+        }
+        a += 1u8
+    }
+    assert used_mask == VIS_PAIR_MASK
+    assert vis_pair_bit(6u8, 0u8) == 0u32
+    assert vis_exit_mask(VIS_NONE, FACE_NONE) == 0x3Fu8
+    assert vis_exit_mask(VIS_ALL, 6u8) == 0u8
+    assert SectionVisMatrix.from_bits(0xFFFF_FFFFu32).bits == VIS_ALL
+    assert opposite_face(chunk.FACE_DOWN) == chunk.FACE_UP && opposite_face(chunk.FACE_UP) == chunk.FACE_DOWN
+    assert opposite_face(chunk.FACE_NORTH) == chunk.FACE_SOUTH && opposite_face(chunk.FACE_WEST) == chunk.FACE_EAST
+    assert opposite_face(6u8) == FACE_NONE
+    assert world_to_section_f64(0.0f64) == 0i32 && world_to_section_f64(15.999f64) == 0i32 && world_to_section_f64(16.0f64) == 1i32
+    assert world_to_section_f64(-0.001f64) == -1i32 && world_to_section_f64(-16.0f64) == -1i32 && world_to_section_f64(-16.001f64) == -2i32
+    assert world_to_section_f64(std.f64.NAN) == 0i32
+}
+
+test "compute_section_visibility_walls_tunnels_and_min_cut" {
+    let empty: [u64; 64] = [0u64; 64]
+    assert compute_section_visibility(empty) == VIS_ALL
+
+    let solid: [u64; 64] = [0xFFFF_FFFF_FFFF_FFFFu64; 64]
+    assert compute_section_visibility(solid) == VIS_NONE
+
+    // Single interior air voxel cannot touch any face.
+    let inner: [u64; 64] = solid
+    clear_voxel_opaque(mut inner, 8u32, 8u32, 8u32)
+    assert compute_section_visibility(inner) == VIS_NONE
+
+    // Single corner air voxel (0, 0, 0) connects Down, North, West only.
+    let corner: [u64; 64] = solid
+    clear_voxel_opaque(mut corner, 0u32, 0u32, 0u32)
+    let cm: SectionVisMatrix = SectionVisMatrix.from_bits(compute_section_visibility(corner))
+    assert cm.open_faces() == ((1u8 << chunk.FACE_DOWN) | (1u8 << chunk.FACE_NORTH) | (1u8 << chunk.FACE_WEST))
+    assert cm.pair_count() == 3u32
+    assert cm.can_see(chunk.FACE_DOWN, chunk.FACE_NORTH)
+    assert cm.can_see(chunk.FACE_DOWN, chunk.FACE_WEST)
+    assert cm.can_see(chunk.FACE_NORTH, chunk.FACE_WEST)
+    assert !cm.can_see(chunk.FACE_DOWN, chunk.FACE_UP)
+
+    // Single face voxel (0, 8, 8) opens West only with 0 off-diagonal pairs.
+    let f1: [u64; 64] = solid
+    clear_voxel_opaque(mut f1, 0u32, 8u32, 8u32)
+    let fm1: SectionVisMatrix = SectionVisMatrix.from_bits(compute_section_visibility(f1))
+    assert fm1.can_see(chunk.FACE_WEST, chunk.FACE_WEST)
+    assert fm1.pair_count() == 0u32
+
+    // Exact 256-block bisecting wall along Z = 8 disconnects North from South; pinhole reconnects all 6.
+    let wall_z: [u64; 64] = empty
+    let y: u32 = 0u32
+    while y < 16u32 {
+        let x: u32 = 0u32
+        while x < 16u32 {
+            set_voxel_opaque(mut wall_z, x, y, 8u32)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let wm: SectionVisMatrix = SectionVisMatrix.from_bits(compute_section_visibility(wall_z))
+    assert !wm.can_see(chunk.FACE_NORTH, chunk.FACE_SOUTH)
+    assert wm.can_see(chunk.FACE_NORTH, chunk.FACE_WEST)
+    assert wm.can_see(chunk.FACE_SOUTH, chunk.FACE_EAST)
+    assert wm.can_see(chunk.FACE_DOWN, chunk.FACE_UP)
+    assert wm.pair_count() == 14u32
+
+    clear_voxel_opaque(mut wall_z, 5u32, 9u32, 8u32)
+    assert compute_section_visibility(wall_z) == VIS_ALL
+
+    // Exact 256-block sealed West face (x = 0) vs 255 blocks (leaves 1 air voxel -> VIS_ALL).
+    let west_seal: [u64; 64] = empty
+    let wy: u32 = 0u32
+    while wy < 16u32 {
+        let wz: u32 = 0u32
+        while wz < 16u32 {
+            set_voxel_opaque(mut west_seal, 0u32, wy, wz)
+            wz += 1u32
+        }
+        wy += 1u32
+    }
+    let wsm: SectionVisMatrix = SectionVisMatrix.from_bits(compute_section_visibility(west_seal))
+    assert !wsm.can_see(chunk.FACE_WEST, chunk.FACE_WEST)
+    assert !wsm.can_see(chunk.FACE_WEST, chunk.FACE_EAST)
+    assert wsm.can_see(chunk.FACE_NORTH, chunk.FACE_SOUTH)
+    assert wsm.pair_count() == 10u32
+
+    clear_voxel_opaque(mut west_seal, 0u32, 15u32, 15u32)
+    assert compute_section_visibility(west_seal) == VIS_ALL
+    assert oracle_section_visibility(west_seal) == VIS_ALL
+
+    // L-shaped tunnel connecting only South (z = 15) and East (x = 15) at y = 7.
+    let tunnel: [u64; 64] = solid
+    let tz: u32 = 8u32
+    while tz < 16u32 {
+        clear_voxel_opaque(mut tunnel, 8u32, 7u32, tz)
+        tz += 1u32
+    }
+    let tx: u32 = 8u32
+    while tx < 16u32 {
+        clear_voxel_opaque(mut tunnel, tx, 7u32, 8u32)
+        tx += 1u32
+    }
+    let tm: SectionVisMatrix = SectionVisMatrix.from_bits(compute_section_visibility(tunnel))
+    assert tm.pair_count() == 1u32
+    assert tm.can_see(chunk.FACE_SOUTH, chunk.FACE_EAST)
+    assert !tm.can_see(chunk.FACE_SOUTH, chunk.FACE_NORTH)
+    assert !tm.can_see(chunk.FACE_WEST, chunk.FACE_EAST)
+}
+
+test "build_opaque_bits_respects_chunk_block_flags" {
+    let pal: [chunk.BlockRenderInfo; 6] = make_test_palette()
+    let pad: chunk.PaddedSection = chunk.padded_section_new()
+    let sec: chunk.ChunkSection = chunk.section_new()
+    // State 1 = solid opaque full cube (occludes); 2 = leaves, 3 = glass, 4 = partial opaque, 5 = air+opaque (all passable).
+    chunk.padded_section_set(mut pad, 3u32, 4u32, 5u32, 1u16)
+    chunk.padded_section_set(mut pad, 4u32, 4u32, 5u32, 2u16)
+    chunk.padded_section_set(mut pad, 5u32, 4u32, 5u32, 3u16)
+    chunk.padded_section_set(mut pad, 6u32, 4u32, 5u32, 4u16)
+    chunk.padded_section_set(mut pad, 7u32, 4u32, 5u32, 5u16)
+    chunk.section_set(mut sec, 3u32, 4u32, 5u32, 1u16)
+    chunk.section_set(mut sec, 4u32, 4u32, 5u32, 2u16)
+    chunk.section_set(mut sec, 5u32, 4u32, 5u32, 3u16)
+    chunk.section_set(mut sec, 6u32, 4u32, 5u32, 4u16)
+    chunk.section_set(mut sec, 7u32, 4u32, 5u32, 5u16)
+
+    let bp: [u64; 64] = build_opaque_bits_from_padded(pad, pal)
+    let bs: [u64; 64] = build_opaque_bits(sec, pal)
+    let total_p: u32 = 0u32
+    let w: u64 = 0u64
+    while w < 64u64 {
+        assert bp[w] == bs[w]
+        total_p += popcount_u64(bp[w])
+        w += 1u64
+    }
+    assert total_p == 1u32
+    let idx: u32 = chunk.section_idx(3u32, 4u32, 5u32)
+    assert (bp[(idx >> 6u32).to_u64()] & (1u64 << (idx & 63u32).to_u64())) != 0u64
+
+    // Uniform opaque ChunkSection fast path.
+    let uni_solid: chunk.ChunkSection = chunk.section_uniform(1u16)
+    let bu: [u64; 64] = build_opaque_bits(uni_solid, pal)
+    assert compute_section_visibility(bu) == VIS_NONE
+
+    // Uniform air-with-opaque-flag ChunkSection fast path.
+    let uni_air: chunk.ChunkSection = chunk.section_uniform(5u16)
+    assert compute_section_visibility(build_opaque_bits(uni_air, pal)) == VIS_ALL
+}
+
+// ---------------------------------------------------------------------------
+// 2. BFS graph traversal, anti-backtrack, frustum, and dual-path tests
+// ---------------------------------------------------------------------------
+
+test "traverse_visible_open_frustum_wall_and_anti_backtrack" {
+    let g: SectionGrid = SectionGrid.new_filled(-2i32, -2i32, -2i32, 5u32, 5u32, 5u32, VIS_ALL)
+    let scratch: TraversalScratch = TraversalScratch.new(125u64)
+    let out: Vec<VisibleSection> = Vec.filled<VisibleSection>(125u64, VisibleSection.empty())
+
+    // 1. Open grid + all-pass frustum visits all 125 sections.
+    let s1: TraverseStats = traverse_visible_sections(g, frustum_all_pass(), 8.0f64, 8.0f64, 8.0f64, mut scratch, mut out.view_of_mut())
+    assert s1.sections_total == 125u32
+    assert s1.sections_visible == 125u32
+    assert s1.sections_written == 125u32
+    assert s1.sections_frustum_culled == 0u32
+    assert s1.sections_graph_culled == 0u32
+
+    // 2. Perspective frustum looking North (-Z) culls sections behind (+Z).
+    let fr_n: math.Frustum = frustum_looking(0.0f32, 0.0f32, -1.0f32, 70.0f32, 0.1f32, 256.0f32)
+    let s2: TraverseStats = traverse_visible_sections(g, fr_n, 8.0f64, 8.0f64, 8.0f64, mut scratch, mut out.view_of_mut())
+    assert s2.sections_visible + s2.sections_frustum_culled + s2.sections_graph_culled == 125u32
+    assert s2.sections_frustum_culled > 0u32
+    assert find_visible(out.view_of(), s2.sections_written, 0i32, 0i32, -1i32)
+    assert find_visible(out.view_of(), s2.sections_written, 0i32, 0i32, -2i32)
+    assert !find_visible(out.view_of(), s2.sections_written, 0i32, 0i32, 1i32)
+
+    // 3. Solid opaque wall across sz = -1 hides the entire sz = -2 slab.
+    let wy: i32 = -2i32
+    while wy <= 2i32 {
+        let wx: i32 = -2i32
+        while wx <= 2i32 {
+            g.set_section(wx, wy, -1i32, VIS_NONE)
+            wx += 1i32
+        }
+        wy += 1i32
+    }
+    let s3: TraverseStats = traverse_visible_sections(g, frustum_all_pass(), 8.0f64, 8.0f64, 8.0f64, mut scratch, mut out.view_of_mut())
+    assert s3.sections_visible == 100u32
+    assert s3.sections_graph_culled == 25u32
+    assert !find_visible(out.view_of(), s3.sections_written, 0i32, 0i32, -2i32)
+    assert find_visible(out.view_of(), s3.sections_written, 0i32, 0i32, -1i32)
+
+    // 4. Anti-backtrack U-shaped corridor: (0,0,0) -> S -> (0,0,1) -> E -> (1,0,1) -> E -> (2,0,1) -> N -> (2,0,0) -> N -> (2,0,-1).
+    let ug: SectionGrid = SectionGrid.new(0i32, 0i32, -1i32, 3u32, 1u32, 3u32)
+    ug.set_section(0i32, 0i32, 0i32, VIS_ALL)
+    ug.set_section(0i32, 0i32, 1i32, VIS_ALL)
+    ug.set_section(1i32, 0i32, 1i32, VIS_ALL)
+    ug.set_section(2i32, 0i32, 1i32, VIS_ALL)
+    ug.set_section(2i32, 0i32, 0i32, VIS_ALL)
+    ug.set_section(2i32, 0i32, -1i32, VIS_ALL)
+    let su: TraverseStats = traverse_visible_sections(ug, frustum_all_pass(), 8.0f64, 8.0f64, 8.0f64, mut scratch, mut out.view_of_mut())
+    assert su.sections_total == 6u32
+    assert find_visible(out.view_of(), su.sections_written, 2i32, 0i32, 1i32)
+    // Turning North after having stepped South is strictly blocked by anti-backtrack.
+    assert !find_visible(out.view_of(), su.sections_written, 2i32, 0i32, 0i32)
+    assert !find_visible(out.view_of(), su.sections_written, 2i32, 0i32, -1i32)
+    assert su.sections_visible == 4u32
+    assert su.sections_graph_culled == 2u32
+
+    // 5. Dual-path cross-tunnel: (1,0,-1) connects W<->E and S<->N separately (no W<->N or S<->E).
+    // Both paths N->E (enters W) and E->N (enters S) must merge before (1,0,-1) is popped.
+    let dg: SectionGrid = SectionGrid.new(0i32, 0i32, -2i32, 3u32, 1u32, 3u32)
+    dg.set_section(0i32, 0i32, 0i32, VIS_ALL)
+    dg.set_section(0i32, 0i32, -1i32, VIS_ALL)
+    dg.set_section(1i32, 0i32, 0i32, VIS_ALL)
+    let cross: SectionVisMatrix = SectionVisMatrix.none()
+    cross.set(chunk.FACE_WEST, chunk.FACE_EAST)
+    cross.set(chunk.FACE_SOUTH, chunk.FACE_NORTH)
+    dg.set_section(1i32, 0i32, -1i32, cross.bits)
+    dg.set_section(2i32, 0i32, -1i32, VIS_ALL)
+    dg.set_section(1i32, 0i32, -2i32, VIS_ALL)
+    let sd: TraverseStats = traverse_visible_sections(dg, frustum_all_pass(), 8.0f64, 8.0f64, 8.0f64, mut scratch, mut out.view_of_mut())
+    assert sd.sections_visible == 6u32
+    assert find_visible(out.view_of(), sd.sections_written, 2i32, 0i32, -1i32)
+    assert find_visible(out.view_of(), sd.sections_written, 1i32, 0i32, -2i32)
+
+    // 6. Camera near-plane edge case: cam_z = 0.02 inside (0,0,0) looking North with near = 0.5.
+    // (0,0,0) lies behind the near plane, yet (0,0,-1) ahead is still discovered.
+    let ng: SectionGrid = SectionGrid.new(0i32, 0i32, -1i32, 1u32, 1u32, 2u32)
+    ng.set_section(0i32, 0i32, 0i32, VIS_ALL)
+    ng.set_section(0i32, 0i32, -1i32, VIS_ALL)
+    let fr_near: math.Frustum = frustum_looking(0.0f32, 0.0f32, -1.0f32, 70.0f32, 0.5f32, 256.0f32)
+    let sn: TraverseStats = traverse_visible_sections(ng, fr_near, 8.0f64, 8.0f64, 0.02f64, mut scratch, mut out.view_of_mut())
+    assert sn.sections_frustum_culled == 1u32
+    assert sn.sections_visible == 1u32
+    assert find_visible(out.view_of(), sn.sections_written, 0i32, 0i32, -1i32)
+
+    // 7. Large world coordinates (> 1.6M blocks) stay jitter-free.
+    let lg: SectionGrid = SectionGrid.new_filled(100_000i32, 4i32, -100_001i32, 1u32, 1u32, 3u32, VIS_ALL)
+    let cx: f64 = 100_000.0f64 * 16.0f64 + 8.0f64
+    let cy: f64 = 4.0f64 * 16.0f64 + 8.0f64
+    let cz: f64 = -100_000.0f64 * 16.0f64 + 8.0f64
+    let sl: TraverseStats = traverse_visible_sections(lg, fr_n, cx, cy, cz, mut scratch, mut out.view_of_mut())
+    assert find_visible(out.view_of(), sl.sections_written, 100_000i32, 4i32, -100_001i32)
+    assert !find_visible(out.view_of(), sl.sections_written, 100_000i32, 4i32, -99_999i32)
+
+    // 8. When the frame stamp wraps, sections seen with the same stamp long ago are drawn again.
+    for before in [0u32, 0xFFFF_FFFFu32] {
+        scratch.stamp = before
+        let sr: TraverseStats = traverse_visible_sections(g, frustum_all_pass(), 8.0f64, 8.0f64, 8.0f64, mut scratch, mut out.view_of_mut())
+        assert (before, scratch.stamp, sr.sections_visible) == (before, 1u32, 100u32)
+    }
+
+    // An output slice that is too small is filled, never overrun.
+    let small_out: [VisibleSection; 2] = [VisibleSection.empty(); 2]
+    let sw: TraverseStats = traverse_visible_sections(dg, frustum_all_pass(), 8.0f64, 8.0f64, 8.0f64, mut scratch, mut small_out)
+    assert sw.sections_visible == 6u32
+    assert sw.sections_written == 2u32
+
+    // 9. A spectator whose head is inside solid rock still sees the sections around it.
+    let rock: SectionGrid = SectionGrid.new_filled(-1i32, 0i32, 0i32, 3u32, 1u32, 1u32, VIS_ALL)
+    rock.set_section(0i32, 0i32, 0i32, VIS_NONE)
+    let sr: TraverseStats = traverse_visible_sections(rock, frustum_all_pass(), 8.0f64, 8.0f64, 8.0f64, mut scratch, mut out.view_of_mut())
+    assert sr.sections_visible == 3u32
+
+    // 10. Camera outside grid yields 0 visible.
+    let so: TraverseStats = traverse_visible_sections(dg, frustum_all_pass(), 9999.0f64, 8.0f64, 8.0f64, mut scratch, mut out.view_of_mut())
+    assert so.sections_visible == 0u32
+    assert so.sections_graph_culled == dg.loaded_count
+}
+
+// ---------------------------------------------------------------------------
+// 3. `DirtyQueue` and `RegionArena` tests
+// ---------------------------------------------------------------------------
+
+test "dirty_queue_buckets_dedup_promotion_budget_and_eviction" {
+    let q: DirtyQueue = DirtyQueue.new(4u32)
+    assert q.enqueue(10i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32)
+    assert q.enqueue(3i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32)
+    assert q.enqueue(1i32, -1i32, 1i32, 0u8, 0i32, 0i32, 0i32)
+    assert q.enqueue(4i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32)
+    assert q.len() == 4u32
+    assert q.bucket_counts() == (1u32, 2u32, 1u32)
+
+    // Duplicate far section with player-edit flag promotes it to Immediate without growing length.
+    assert q.enqueue(10i32, 0i32, 0i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32)
+    assert q.len() == 4u32
+    assert q.bucket_counts() == (2u32, 2u32, 0u32)
+    // Re-enqueuing without player-edit preserves the flag.
+    assert q.enqueue(10i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32)
+    assert q.bucket_counts() == (2u32, 2u32, 0u32)
+
+    // Queue is full: non-edit drops; player edit evicts the farthest non-immediate ((4,0,0)).
+    assert !q.enqueue(50i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32)
+    assert q.dropped_full == 1u64
+    assert q.enqueue(20i32, 0i32, 0i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32)
+    assert !q.contains(4i32, 0i32, 0i32)
+    assert q.contains(20i32, 0i32, 0i32)
+    assert q.dropped_full == 2u64
+
+    // Drain with max_immediate = 2, max_async = 1:
+    // Immediate order: player edits closest-first ((10,0,0) d2=100, (20,0,0) d2=400), then Near ((3,0,0) d2=9).
+    let out: [DirtyTask; 8] = [DirtyTask.empty(); 8]
+    let d1: DrainStats = q.drain_frame(0i32, 0i32, 0i32, RebuildBudget { max_immediate: 2u32, max_async: 1u32 }, mut out)
+    assert d1.immediate_popped == 2u32 && d1.near_popped == 1u32 && d1.far_popped == 0u32 && d1.remaining == 1u32
+    assert out[0u64].sx == 10i32 && out[0u64].bucket == BUCKET_IMMEDIATE
+    assert out[1u64].sx == 20i32 && out[1u64].bucket == BUCKET_IMMEDIATE
+    assert out[2u64].sx == 3i32 && out[2u64].bucket == BUCKET_NEAR
+
+    // Teleporting camera to (100, 0, 0) demotes the remaining adjacent (1,-1,1) to Far.
+    let d2: DrainStats = q.drain_frame(100i32, 0i32, 0i32, RebuildBudget { max_immediate: 4u32, max_async: 4u32 }, mut out)
+    assert d2.immediate_popped == 0u32 && d2.near_popped == 0u32 && d2.far_popped == 1u32 && d2.remaining == 0u32
+    assert out[0u64].bucket == BUCKET_FAR
+
+    // Equal-distance Near entries drain in FIFO enqueue order.
+    assert q.enqueue(3i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32)
+    assert q.enqueue(-3i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32)
+    assert q.enqueue(0i32, 0i32, 3i32, 0u8, 0i32, 0i32, 0i32)
+    let d_fifo: DrainStats = q.drain_frame(0i32, 0i32, 0i32, RebuildBudget { max_immediate: 0u32, max_async: 3u32 }, mut out)
+    assert d_fifo.near_popped == 3u32
+    assert out[0u64].sx == 3i32 && out[1u64].sx == -3i32 && out[2u64].sz == 3i32
+
+    // Extreme i32 coordinates never overflow.
+    assert q.enqueue(-2147483648i32, 0i32, 2147483647i32, 0u8, 2147483647i32, 0i32, -2147483648i32)
+    assert q.remove(-2147483648i32, 0i32, 2147483647i32)
+    assert q.len() == 0u32
+}
+
+test "a player edit takes the place of the farthest section in a full queue, and every queued section stays findable" {
+    let q: DirtyQueue = DirtyQueue.new(3u32)
+    for x in [3i32, 10i32, 4i32] { assert q.enqueue(x, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32) }
+    assert q.enqueue(20i32, 0i32, 0i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32)
+    assert !q.contains(10i32, 0i32, 0i32) && q.contains(3i32, 0i32, 0i32) && q.contains(4i32, 0i32, 0i32)
+
+    let rng: u64 = FUZZ_SEED ^ 0x77u64
+    for round in 0u32..64u32 {
+        let full: DirtyQueue = DirtyQueue.new(8u32)
+        for y in 0i32..8i32 { assert full.enqueue(20i32 + rng_range(mut rng, 100u64).to_i32(), y, 0i32, 0u8, 0i32, 0i32, 0i32) }
+        let edited: [i32; 8] = [0i32; 8]
+        for i in 0u64..8u64 {
+            edited[i] = rng_range(mut rng, 100u64).to_i32()
+            assert full.enqueue(edited[i], 100i32 + i.to_i32(), 0i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32)
+        }
+        for i in 0u64..8u64 {
+            assert (round, i, full.contains(edited[i], 100i32 + i.to_i32(), 0i32)) == (round, i, true)
+        }
+    }
+}
+
+test "region_arena_coords_coalesce_rollback_and_compact" {
+    assert REGION_SECTION_COUNT == 256u32
+    assert region_coord(0i32, 0i32, 0i32) == (0i32, 0i32, 0i32)
+    assert region_coord(7i32, 3i32, 7i32) == (0i32, 0i32, 0i32)
+    assert region_coord(8i32, 4i32, 8i32) == (1i32, 1i32, 1i32)
+    assert region_coord(-1i32, -1i32, -1i32) == (-1i32, -1i32, -1i32)
+    assert region_coord(-8i32, -4i32, -8i32) == (-1i32, -1i32, -1i32)
+    assert region_coord(-9i32, -5i32, -9i32) == (-2i32, -2i32, -2i32)
+    assert region_local_slot(-1i32, -1i32, -1i32) == 255u16
+    assert region_local_slot(0i32, 0i32, 0i32) == 0u16
+    assert pack_region_id(-1i32, 0i32, 1i32) != pack_region_id(1i32, 0i32, -1i32)
+
+    let a: RegionArena = RegionArena.new(pack_region_id(0i32, 0i32, 0i32), 100u32)
+    let s0: ArenaSpan = match a.alloc(0u16, 30u32) { .Some(s) => s, .None => { assert false; ArenaSpan.empty() } }
+    let s1: ArenaSpan = match a.alloc(1u16, 30u32) { .Some(s) => s, .None => { assert false; ArenaSpan.empty() } }
+    let s2: ArenaSpan = match a.alloc(2u16, 30u32) { .Some(s) => s, .None => { assert false; ArenaSpan.empty() } }
+    assert s0.offset == 0u32 && s1.offset == 30u32 && s2.offset == 60u32
+    verify_arena_invariants(a)
+
+    // Out-of-range slot rejected.
+    assert a.alloc(256u16, 1u32) is .None
+
+    // Free s0 (0..30) and s2 (60..90), leaving s1 at 30..60 and two free spans (0..30, 60..100).
+    assert a.free(0u16)
+    assert a.free(2u16)
+    assert a.stats().free_spans == 2u32
+    assert a.stats().largest_free_span == 40u32
+    assert a.stats().fragmentation_bps == 4285u32
+    verify_arena_invariants(a)
+
+    // Free s1 merges all 3 into one contiguous 0..100 span.
+    assert a.free(1u16)
+    assert a.stats().free_spans == 1u32
+    assert a.stats().largest_free_span == 100u32
+    assert a.stats().fragmentation_bps == 0u32
+
+    // Checkerboard fragmentation: [A:20][B:20][C:20][D:20][E:20], free B and D -> 40 free in two 20-unit holes.
+    let _ = a.alloc(0u16, 20u32)
+    let _ = a.alloc(1u16, 20u32)
+    let _ = a.alloc(2u16, 20u32)
+    let _ = a.alloc(3u16, 20u32)
+    let _ = a.alloc(4u16, 20u32)
+    assert a.free(1u16)
+    assert a.free(3u16)
+    // Growing E (80..100) to 50 fails (total free 40 -> old+40=60 >= 50, but fragmented into [20..40] and [60..100]);
+    // E MUST remain intact at [80..100]!
+    assert a.alloc(4u16, 50u32) is .None
+    if a.get(4u16) is .Some(keep) {
+        assert keep.offset == 80u32 && keep.len == 20u32
+    } else { assert false }
+    verify_arena_invariants(a)
+
+    // Growing A in place (0..20 -> 35) consumes 15 of B's hole (20..40), leaving [35..40].
+    if a.alloc(0u16, 35u32) is .Some(grown) {
+        assert grown.offset == 0u32 && grown.len == 35u32
+    } else { assert false }
+    // Shrinking A back to 20 returns [20..35] and coalesces with [35..40].
+    if a.alloc(0u16, 20u32) is .Some(shrunk) {
+        assert shrunk.offset == 0u32 && shrunk.len == 20u32
+    } else { assert false }
+    verify_arena_invariants(a)
+
+    // Fill simulated GPU buffer with slot tags, test undersized compact fails cleanly, then compact.
+    let gpu_buf: [u32; 100] = [0u32; 100]
+    let k: u64 = 0u64
+    while k < 20u64 {
+        gpu_buf[k] = 100u32 + k.to_u32()
+        gpu_buf[40u64 + k] = 200u32 + k.to_u32()
+        gpu_buf[80u64 + k] = 300u32 + k.to_u32()
+        k += 1u64
+    }
+    let tiny_moves: [ArenaMove; 1] = [ArenaMove.empty(); 1]
+    let c_fail: CompactStats = a.compact(mut tiny_moves)
+    assert !c_fail.completed && c_fail.needed_moves == 2u32 && c_fail.moved_spans == 0u32
+    verify_arena_invariants(a)
+
+    let moves: [ArenaMove; 8] = [ArenaMove.empty(); 8]
+    let c_ok: CompactStats = a.compact(mut moves)
+    assert c_ok.completed && c_ok.moved_spans == 2u32 && c_ok.units_moved == 40u64
+    assert c_ok.free_spans_before == 2u32 && c_ok.free_spans_after == 1u32
+    assert a.stats().fragmentation_bps == 0u32
+    let mi: u32 = 0u32
+    while mi < c_ok.moved_spans {
+        let mv: ArenaMove = moves[mi.to_u64()]
+        assert mv.dst_offset < mv.src_offset
+        let u: u32 = 0u32
+        while u < mv.len {
+            gpu_buf[(mv.dst_offset + u).to_u64()] = gpu_buf[(mv.src_offset + u).to_u64()]
+            u += 1u32
+        }
+        mi += 1u32
+    }
+    let chk: u64 = 0u64
+    while chk < 20u64 {
+        assert gpu_buf[chk] == 100u32 + chk.to_u32()
+        assert gpu_buf[20u64 + chk] == 200u32 + chk.to_u32()
+        assert gpu_buf[40u64 + chk] == 300u32 + chk.to_u32()
+        chk += 1u64
+    }
+    verify_arena_invariants(a)
+
+    // Now growing E (40..60) to 50 succeeds!
+    assert a.alloc(4u16, 50u32) is .Some(_)
+    verify_arena_invariants(a)
+}
+
+test "region_arena_rejects_tripwire_and_oob_slots_without_aliasing" {
+    assert REGION_SECTION_COUNT == 256u32
+    assert PASS_COUNT == 3u32
+    assert REGION_SUBSLOT_COUNT == REGION_SECTION_COUNT * PASS_COUNT
+
+    let a: RegionArena = RegionArena.new(pack_region_id(0i32, 0i32, 0i32), 256u32)
+
+    // Allocate Solid (pass 0) for slot 1 (sub-slot 3).
+    let s1: ArenaSpan = match a.alloc_pass(1u16, RenderPass.Solid, 24u32) {
+        .Some(sp) => sp,
+        .None => { assert false; ArenaSpan.empty() }
+    }
+    assert s1.offset == 0u32 && s1.len == 24u32
+    assert a.alloc_count == 1u64
+    assert a.failed_allocs == 0u64
+
+    // Tripwire (pass 3) on slot 0 previously aliased 0 * 3 + 3 == 3 (slot 1 Solid).
+    assert a.get_pass(0u16, RenderPass.Tripwire) is .None
+    assert !a.free_pass(0u16, RenderPass.Tripwire)
+    assert a.alloc_pass(0u16, RenderPass.Tripwire, 16u32) is .None
+    assert a.alloc_pass(0u16, RenderPass.Tripwire, 0u32) is .None
+
+    // Slot 1's Solid span and arena counters remain completely intact.
+    assert a.get_pass(1u16, RenderPass.Solid) == .Some(s1)
+    assert a.live_allocs == 1u32
+    assert a.used_units == 24u32
+    assert a.alloc_count == 1u64
+    assert a.free_count == 0u64
+    assert a.failed_allocs == 2u64
+    verify_arena_invariants(a)
+
+    // Valid maximum sub-slot (slot 255, Translucent = index 767) still works.
+    let s255: ArenaSpan = match a.alloc_pass(255u16, RenderPass.Translucent, 12u32) {
+        .Some(sp) => sp,
+        .None => { assert false; ArenaSpan.empty() }
+    }
+    assert a.get_pass(255u16, RenderPass.Translucent) == .Some(s255)
+
+    // Tripwire (pass 3) on slot 255 previously computed 255 * 3 + 3 == 768 (out of bounds).
+    assert a.get_pass(255u16, RenderPass.Tripwire) is .None
+    assert !a.free_pass(255u16, RenderPass.Tripwire)
+    assert a.alloc_pass(255u16, RenderPass.Tripwire, 8u32) is .None
+    assert a.alloc_pass(255u16, RenderPass.Tripwire, 0u32) is .None
+    assert a.get_pass(255u16, RenderPass.Translucent) == .Some(s255)
+
+    // Out-of-range slots (256 and u16 max) are rejected cleanly across all operations.
+    assert a.get_pass(256u16, RenderPass.Solid) is .None
+    assert !a.free_pass(256u16, RenderPass.Solid)
+    assert a.alloc_pass(256u16, RenderPass.Solid, 8u32) is .None
+    assert a.alloc_pass(256u16, RenderPass.Solid, 0u32) is .None
+    assert a.get_pass(65535u16, RenderPass.Tripwire) is .None
+    assert !a.free_pass(65535u16, RenderPass.Tripwire)
+    assert a.alloc_pass(65535u16, RenderPass.Tripwire, 8u32) is .None
+    assert a.get(256u16) is .None
+    assert !a.free(256u16)
+    assert a.alloc(256u16, 4u32) is .None
+
+    // Direct helper check across every valid section slot and boundary indices.
+    let sl: u16 = 0u16
+    while sl < 256u16 {
+        assert subslot_index(sl, RenderPass.Tripwire) is .None
+        sl += 1u16
+    }
+    assert subslot_index(256u16, RenderPass.Solid) is .None
+    assert subslot_index(255u16, RenderPass.Translucent) == .Some(767u64)
+
+    assert a.get_pass(1u16, RenderPass.Solid) == .Some(s1)
+    assert a.get_pass(255u16, RenderPass.Translucent) == .Some(s255)
+    assert a.live_allocs == 2u32
+    assert a.used_units == 36u32
+    assert a.free_count == 0u64
+    assert a.failed_allocs == 8u64
+    verify_arena_invariants(a)
+
+    // A compaction move names the section and pass whose quads the host has to copy.
+    assert a.free_pass(1u16, RenderPass.Solid)
+    let moves: [ArenaMove; 1] = [ArenaMove.empty(); 1]
+    assert a.compact(mut moves).completed
+    assert moves[0u64] == ArenaMove { slot: 255u16, pass: RenderPass.Translucent.to_u8(), pad: 0u8, src_offset: 24u32, dst_offset: 0u32, len: 12u32 }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `MdiCommand`, `CompactQuad8`, facing-bucket culling, and `MdiBatchBuilder`
+// ---------------------------------------------------------------------------
+
+test "mdi_command_and_compact_quad_layouts" {
+    assert std.mem.size_of<MdiCommand>() == 16u64
+    assert std.mem.size_of<CompactQuad8>() == 8u64
+
+    let cmd: MdiCommand = MdiCommand {
+        count: 4u32,
+        instance_count: 0x1234_5678u32,
+        first: 0u32,
+        base_instance: 0xCAFE_BABEu32,
+    }
+    let buf: [u8; 16] = [0u8; 16]
+    assert cmd.encode_le(mut buf, 0u64)
+    assert buf[0u64] == 4u8 && buf[1u64] == 0u8
+    assert buf[4u64] == 0x78u8 && buf[5u64] == 0x56u8 && buf[6u64] == 0x34u8 && buf[7u64] == 0x12u8
+    assert buf[12u64] == 0xBEu8 && buf[13u64] == 0xBAu8 && buf[14u64] == 0xFEu8 && buf[15u64] == 0xCAu8
+    assert MdiCommand.decode_le(buf, 0u64) == .Some(cmd)
+    assert !cmd.encode_le(mut buf, 1u64)
+    assert MdiCommand.decode_le(buf, 1u64) is .None
+
+    let q_lossless: chunk.ChunkQuad = chunk.ChunkQuad {
+        pos_face: chunk.pack_pos_face(7u32, 12u32, 3u32, chunk.FACE_EAST, 8u32, 4u32, true, chunk.LAYER_SOLID, false),
+        tex_id: 4321u16,
+        ao_bits: chunk.pack_ao_bits(1u8, 2u8, 3u8, 0u8),
+        light_sky: 14u8,
+        light_blk: chunk.pack_light_blk(9u8, 9u8, 9u8, 9u8),
+        tint_rgba: chunk.TINT_WHITE,
+    }
+    assert quad_can_pack_8(q_lossless)
+    assert unpack_quad8(pack_quad8(q_lossless)) == q_lossless
+
+    let q8_buf: [u8; 8] = [0u8; 8]
+    assert emit_quad8_le(pack_quad8(q_lossless), mut q8_buf, 0u64)
+    assert decode_quad8_le(q8_buf, 0u64) == .Some(pack_quad8(q_lossless))
+
+    let q16_buf: [u8; 16] = [0u8; 16]
+    assert emit_quad16_le(q_lossless, mut q16_buf, 0u64)
+    assert decode_quad16_le(q16_buf, 0u64) == .Some(q_lossless)
+
+    // Tinted or non-uniform block-light quads report lossy for 8-byte packing.
+    let q_tinted: chunk.ChunkQuad = chunk.ChunkQuad {
+        pos_face: q_lossless.pos_face,
+        tex_id: 1u16,
+        ao_bits: 0xFFu8,
+        light_sky: 15u8,
+        light_blk: chunk.pack_light_blk(8u8, 8u8, 8u8, 8u8),
+        tint_rgba: 0x77CC55FFu32,
+    }
+    assert !quad_can_pack_8(q_tinted)
+    let q_grad: chunk.ChunkQuad = chunk.ChunkQuad {
+        pos_face: q_lossless.pos_face,
+        tex_id: 1u16,
+        ao_bits: 0xFFu8,
+        light_sky: 15u8,
+        light_blk: chunk.pack_light_blk(0u8, 4u8, 8u8, 12u8),
+        tint_rgba: chunk.TINT_WHITE,
+    }
+    assert !quad_can_pack_8(q_grad)
+    for lit in [chunk.pack_light_blk(9u8, 8u8, 8u8, 8u8), chunk.pack_light_blk(8u8, 8u8, 9u8, 8u8), chunk.pack_light_blk(8u8, 8u8, 8u8, 9u8)] {
+        let q_corner: chunk.ChunkQuad = q_lossless
+        q_corner.light_blk = lit
+        assert !quad_can_pack_8(q_corner)
+    }
+    assert chunk.quad_light_blk(unpack_quad8(pack_quad8(q_grad)), 0u8) == 6u8
+}
+
+test "facing_bucket_culling_exact_boundaries_and_octants" {
+    // Section (1, 2, -1) spans x in [16, 32], y in [32, 48], z in [-16, 0].
+    let sx: i32 = 1i32
+    let sy: i32 = 2i32
+    let sz: i32 = -1i32
+
+    // Strictly inside -> all 7 buckets visible.
+    assert section_visible_face_mask(sx, sy, sz, 24.0f64, 40.0f64, -8.0f64) == FACE_MASK_ALL
+
+    // Exact boundary planes: skip +X iff cam_x <= 16, skip -X iff cam_x >= 32 (same for Y, Z).
+    let m_x0: u8 = section_visible_face_mask(sx, sy, sz, 16.0f64, 40.0f64, -8.0f64)
+    assert !face_mask_allows(m_x0, FacingBucket.East) && face_mask_allows(m_x0, FacingBucket.West)
+    let m_x0_in: u8 = section_visible_face_mask(sx, sy, sz, 16.0001f64, 40.0f64, -8.0f64)
+    assert m_x0_in == FACE_MASK_ALL
+    let m_x1: u8 = section_visible_face_mask(sx, sy, sz, 32.0f64, 40.0f64, -8.0f64)
+    assert !face_mask_allows(m_x1, FacingBucket.West) && face_mask_allows(m_x1, FacingBucket.East)
+
+    let m_y0: u8 = section_visible_face_mask(sx, sy, sz, 24.0f64, 32.0f64, -8.0f64)
+    assert !face_mask_allows(m_y0, FacingBucket.Up) && face_mask_allows(m_y0, FacingBucket.Down)
+    let m_y1: u8 = section_visible_face_mask(sx, sy, sz, 24.0f64, 48.0f64, -8.0f64)
+    assert !face_mask_allows(m_y1, FacingBucket.Down) && face_mask_allows(m_y1, FacingBucket.Up)
+
+    let m_z0: u8 = section_visible_face_mask(sx, sy, sz, 24.0f64, 40.0f64, -16.0f64)
+    assert !face_mask_allows(m_z0, FacingBucket.South) && face_mask_allows(m_z0, FacingBucket.North)
+    let m_z1: u8 = section_visible_face_mask(sx, sy, sz, 24.0f64, 40.0f64, 0.0f64)
+    assert !face_mask_allows(m_z1, FacingBucket.North) && face_mask_allows(m_z1, FacingBucket.South)
+
+    // Exterior (+X, +Y, +Z) octant: only Up, South, East, Unassigned survive (3/6 cardinal culled = 50%).
+    let m_oct: u8 = section_visible_face_mask(sx, sy, sz, 80.0f64, 90.0f64, 40.0f64)
+    let want_oct: u8 = (1u8 << FACE_BUCKET_UP) | (1u8 << FACE_BUCKET_SOUTH) | (1u8 << FACE_BUCKET_EAST) | (1u8 << FACE_BUCKET_UNASSIGNED)
+    assert m_oct == want_oct
+
+    // Opposite (-X, -Y, -Z) octant: only Down, North, West, Unassigned survive.
+    let m_opp: u8 = section_visible_face_mask(sx, sy, sz, -10.0f64, -5.0f64, -50.0f64)
+    let want_opp: u8 = (1u8 << FACE_BUCKET_DOWN) | (1u8 << FACE_BUCKET_NORTH) | (1u8 << FACE_BUCKET_WEST) | (1u8 << FACE_BUCKET_UNASSIGNED)
+    assert m_opp == want_opp
+
+    // NaN fails open (never falsely culls).
+    assert section_visible_face_mask(sx, sy, sz, std.f64.NAN, 40.0f64, -8.0f64) == FACE_MASK_ALL
+
+    // Verify `build_faced` skips the 3 back-facing buckets (100 quads each) and keeps Unassigned (5 quads).
+    let ranges: SectionFacingRanges = SectionFacingRanges {
+        first: [0u32, 100u32, 200u32, 300u32, 400u32, 500u32, 600u32],
+        count: [100u32, 100u32, 100u32, 100u32, 100u32, 100u32, 5u32],
+    }
+    let fin: [SectionFacingInput; 1] = [SectionFacingInput {
+        region_id: section_region_id(sx, sy, sz),
+        sx: sx, sy: sy, sz: sz,
+        pass: RenderPass.Solid,
+        ranges: ranges,
+    }]
+    let b: MdiBatchBuilder = MdiBatchBuilder.new(16u32)
+    let st: MdiStats = b.build_faced(fin, 80.0f64, 90.0f64, 40.0f64, DrawMode.InstancedQuadStrip, TraverseStats.all_visible(1u32))
+    assert st.draw_calls_issued == 1u32
+    assert st.commands_emitted == 4u32
+    assert st.quads_submitted == 305u64
+    assert st.buckets_backface_culled == 3u32
+    assert st.quads_backface_culled == 300u64
+    // Surviving offsets are Up=100, South=300, East=500, Unassigned=600.
+    assert b.commands[0u64].base_instance == 100u32
+    assert b.commands[1u64].base_instance == 300u32
+    assert b.commands[2u64].base_instance == 500u32
+    assert b.commands[3u64].base_instance == 600u32 && b.commands[3u64].instance_count == 5u32
+}
+
+test "mdi_batch_builder_sorting_passes_and_4096_to_16_collapse" {
+    let r_near: u64 = section_region_id(1i32, 0i32, 0i32)
+    let r_far: u64 = section_region_id(10i32, 0i32, 0i32)
+    let inputs: [SectionDrawInput; 7] = [
+        // Solid: far section then near section in r_near, plus one in r_far.
+        SectionDrawInput { region_id: r_far, sx: 10i32, sy: 0i32, sz: 0i32, pass: RenderPass.Solid, facing: FacingBucket.Unassigned, first_quad: 50u32, quad_count: 10u32 },
+        SectionDrawInput { region_id: r_near, sx: 3i32, sy: 0i32, sz: 0i32, pass: RenderPass.Solid, facing: FacingBucket.Unassigned, first_quad: 20u32, quad_count: 10u32 },
+        SectionDrawInput { region_id: r_near, sx: 1i32, sy: 0i32, sz: 0i32, pass: RenderPass.Solid, facing: FacingBucket.Unassigned, first_quad: 10u32, quad_count: 10u32 },
+        // Zero-quad entry must be skipped.
+        SectionDrawInput { region_id: r_near, sx: 2i32, sy: 0i32, sz: 0i32, pass: RenderPass.Cutout, facing: FacingBucket.Unassigned, first_quad: 99u32, quad_count: 0u32 },
+        // Cutout.
+        SectionDrawInput { region_id: r_near, sx: 2i32, sy: 0i32, sz: 0i32, pass: RenderPass.Cutout, facing: FacingBucket.Unassigned, first_quad: 30u32, quad_count: 7u32 },
+        // Translucent: must sort back-to-front (both regions and intra-region).
+        SectionDrawInput { region_id: r_near, sx: 1i32, sy: 0i32, sz: 0i32, pass: RenderPass.Translucent, facing: FacingBucket.Unassigned, first_quad: 100u32, quad_count: 5u32 },
+        SectionDrawInput { region_id: r_far, sx: 10i32, sy: 0i32, sz: 0i32, pass: RenderPass.Translucent, facing: FacingBucket.Unassigned, first_quad: 200u32, quad_count: 8u32 },
+    ]
+    let b: MdiBatchBuilder = MdiBatchBuilder.new(16u32)
+    let st: MdiStats = b.build(inputs, 8.0f64, 8.0f64, 8.0f64, DrawMode.TriangleVertices, TraverseStats.all_visible(6u32))
+    assert st.draw_calls_issued == 5u32
+    assert st.commands_emitted == 6u32
+    assert st.quads_submitted == 50u64
+    assert st.solid_commands == 3u32 && st.cutout_commands == 1u32 && st.translucent_commands == 2u32
+
+    // Solid batches: r_near first (dist_sq 1), then r_far (dist_sq 100).
+    assert b.pass_batch_range(RenderPass.Solid) == (0u32, 2u32)
+    assert b.batches[0u64].region_id == r_near && b.batches[1u64].region_id == r_far
+    // Within r_near solid: first_quad 10 (d2=1) before first_quad 20 (d2=9). Triangle mode multiplies by 6.
+    assert b.commands[0u64].first == 60u32 && b.commands[0u64].count == 60u32 && b.commands[0u64].instance_count == 1u32
+    assert b.commands[1u64].first == 120u32
+    assert b.commands[2u64].first == 300u32
+
+    // Cutout batch.
+    assert b.pass_batch_range(RenderPass.Cutout) == (2u32, 1u32)
+    assert b.commands[3u64].first == 180u32 && b.commands[3u64].count == 42u32
+
+    // Translucent batches: r_far first (d2=100), then r_near (d2=1).
+    assert b.pass_batch_range(RenderPass.Translucent) == (3u32, 2u32)
+    assert b.batches[3u64].region_id == r_far && b.batches[4u64].region_id == r_near
+    assert b.commands[4u64].first == 1200u32 && b.commands[5u64].first == 600u32
+
+    // 4,096 sections across a 32x4x32 volume = 4x1x4 = 16 regions -> exactly 16 draw calls.
+    let big_in: Vec<SectionDrawInput> = Vec.with_capacity<SectionDrawInput>(4096u64)
+    let y: i32 = 0i32
+    while y < 4i32 {
+        let z: i32 = 0i32
+        while z < 32i32 {
+            let x: i32 = 0i32
+            while x < 32i32 {
+                big_in.push(SectionDrawInput {
+                    region_id: section_region_id(x, y, z),
+                    sx: x, sy: y, sz: z,
+                    pass: RenderPass.Solid,
+                    facing: FacingBucket.Unassigned,
+                    first_quad: region_local_slot(x, y, z).to_u32() * 64u32,
+                    quad_count: 64u32,
+                })
+                x += 1i32
+            }
+            z += 1i32
+        }
+        y += 1i32
+    }
+    let bb: MdiBatchBuilder = MdiBatchBuilder.new(4096u32)
+    let bst: MdiStats = bb.build(big_in.view_of(), 256.0f64, 32.0f64, 256.0f64, DrawMode.InstancedQuadStrip, TraverseStats.all_visible(4096u32))
+    assert bst.commands_emitted == 4096u32
+    assert bst.draw_calls_issued == 16u32
+    assert bst.quads_submitted == 4096u64 * 64u64
+}
+
+test "end_to_end_remesh_and_pack_section_with_chunk_greedy_mesher" {
+    let pal: [chunk.BlockRenderInfo; 6] = make_test_palette()
+    let pad: chunk.PaddedSection = chunk.padded_section_new()
+    // Place one stone block (6 solid faces), one leaves block (6 cutout faces), one glass block (6 translucent faces).
+    chunk.padded_section_set(mut pad, 2u32, 2u32, 2u32, 1u16)
+    chunk.padded_section_set(mut pad, 6u32, 2u32, 2u32, 2u16)
+    chunk.padded_section_set(mut pad, 10u32, 2u32, 2u32, 3u16)
+
+    let gscratch: chunk.GreedyScratch = chunk.greedy_scratch_new()
+    let qbuf: Vec<chunk.ChunkQuad> = Vec.with_capacity<chunk.ChunkQuad>(128u64)
+    let vq: [u16; 4096] = [0u16; 4096]
+    let vv: [u64; 64] = [0u64; 64]
+    let grid: SectionGrid = SectionGrid.new(0i32, 0i32, 0i32, 2u32, 1u32, 2u32)
+    let arena: RegionArena = RegionArena.new(section_region_id(0i32, 0i32, 0i32), 1024u32)
+    let out_s: [u8; 512] = [0u8; 512]
+    let out_c: [u8; 512] = [0u8; 512]
+    let out_t: [u8; 512] = [0u8; 512]
+
+    let res: RemeshResult = remesh_and_pack_section(
+        pad, pal, 0i32, 0i32, 0i32,
+        mut gscratch, mut qbuf, mut vq, mut vv, mut grid, mut arena,
+        mut out_s, mut out_c, mut out_t,
+    )
+    assert res.ok
+    assert res.vis_bits == VIS_ALL
+    assert res.mesh.solid == 6u32 && res.mesh.cutout == 6u32 && res.mesh.translucent == 6u32
+    assert res.ranges[0u64].total_quads() == 6u32
+    assert res.ranges[1u64].total_quads() == 6u32
+    assert res.ranges[2u64].total_quads() == 6u32
+    // Verify each of the 6 cardinal buckets holds exactly 1 solid quad with matching face index.
+    let f: u64 = 0u64
+    while f < 6u64 {
+        assert res.ranges[0u64].count[f] == 1u32
+        if decode_quad16_le(out_s, f * 16u64) is .Some(q) {
+            assert chunk.quad_face(q) == f.to_u8()
+            assert chunk.quad_layer(q) == chunk.LAYER_SOLID
+        } else { assert false }
+        f += 1u64
+    }
+    assert res.ranges[0u64].count[6u64] == 0u32
+    assert arena.stats().used_units == 18u32
+    assert arena.stats().live_sections == 1u32
+    assert arena.stats().live_allocs == 3u32
+
+    // Emit 8-byte compact facing buckets as well.
+    let out8: [u8; 256] = [0u8; 256]
+    let r8: SectionFacingRanges = emit_quads8_by_pass_facing(qbuf.view_of(), RenderPass.Solid, 100u32, mut out8)
+    assert r8.total_quads() == 6u32 && r8.first[0u64] == 100u32
+}
+
+// ---------------------------------------------------------------------------
+// 5. 256-case seeded fuzz tests (`0x6D6172726F77u64`)
+// ---------------------------------------------------------------------------
+
+test "fuzz_256_occlusion_matches_bruteforce_oracle" {
+    let rng: u64 = FUZZ_SEED
+    let vq: [u16; 4096] = [0u16; 4096]
+    let vv: [u64; 64] = [0u64; 64]
+    let case_i: u32 = 0u32
+    while case_i < 256u32 {
+        let bits: [u64; 64] = [0u64; 64]
+        // Vary density across regimes (sparse <256, percolation ~50-75%, near-solid, walls).
+        let mode: u64 = case_i.to_u64() % 4u64
+        if mode == 0u64 {
+            let count: u64 = rng_range(mut rng, 320u64)
+            let k: u64 = 0u64
+            while k < count {
+                let idx: u32 = rng_range(mut rng, 4096u64).to_u32()
+                bits[(idx >> 6u32).to_u64()] = bits[(idx >> 6u32).to_u64()] | (1u64 << (idx & 63u32).to_u64())
+                k += 1u64
+            }
+        } else if mode == 1u64 {
+            // Threshold density 50%..87.5% using bitwise AND/OR of random words (hits percolation boundary!).
+            let w: u64 = 0u64
+            while w < 64u64 {
+                let r1: u64 = rng_next(mut rng)
+                let r2: u64 = rng_next(mut rng)
+                bits[w] = if (case_i & 4u32) != 0u32 { r1 | r2 } else { r1 }
+                w += 1u64
+            }
+        } else if mode == 2u64 {
+            // Start mostly solid, carve random 1..400 air voxels.
+            let w: u64 = 0u64
+            while w < 64u64 { bits[w] = 0xFFFF_FFFF_FFFF_FFFFu64; w += 1u64 }
+            let count: u64 = rng_range(mut rng, 400u64)
+            let k: u64 = 0u64
+            while k < count {
+                let idx: u32 = rng_range(mut rng, 4096u64).to_u32()
+                bits[(idx >> 6u32).to_u64()] = bits[(idx >> 6u32).to_u64()] & (0xFFFF_FFFF_FFFF_FFFFu64 ^ (1u64 << (idx & 63u32).to_u64()))
+                k += 1u64
+            }
+        } else {
+            // Solid planar partition with 0..3 random pinholes.
+            let axis: u64 = rng_range(mut rng, 3u64)
+            let plane: u32 = rng_range(mut rng, 16u64).to_u32()
+            let a: u32 = 0u32
+            while a < 16u32 {
+                let b: u32 = 0u32
+                while b < 16u32 {
+                    if axis == 0u64 { set_voxel_opaque(mut bits, plane, a, b) }
+                    else if axis == 1u64 { set_voxel_opaque(mut bits, a, plane, b) }
+                    else { set_voxel_opaque(mut bits, a, b, plane) }
+                    b += 1u32
+                }
+                a += 1u32
+            }
+            let holes: u64 = rng_range(mut rng, 4u64)
+            let h: u64 = 0u64
+            while h < holes {
+                let ha: u32 = rng_range(mut rng, 16u64).to_u32()
+                let hb: u32 = rng_range(mut rng, 16u64).to_u32()
+                if axis == 0u64 { clear_voxel_opaque(mut bits, plane, ha, hb) }
+                else if axis == 1u64 { clear_voxel_opaque(mut bits, ha, plane, hb) }
+                else { clear_voxel_opaque(mut bits, ha, hb, plane) }
+                h += 1u64
+            }
+        }
+
+        let got: u32 = compute_section_visibility_into(bits, mut vq, mut vv)
+        let want: u32 = oracle_section_visibility(bits)
+        assert got == want
+        case_i += 1u32
+    }
+    assert case_i == 256u32
+}
+
+// A 48 block cube of voxels made of 3x3x3 chunk sections, `64` words per section in slot order.
+priv fn is_wall(world: [u64], x: i32, y: i32, z: i32) -> bool {
+    let section: i32 = (y / 16i32 * 3i32 + z / 16i32) * 3i32 + x / 16i32
+    let idx: u32 = chunk.section_idx((x % 16i32).to_u32(), (y % 16i32).to_u32(), (z % 16i32).to_u32())
+    (world[section.to_u64() * 64u64 + (idx >> 6u32).to_u64()] & (1u64 << (idx & 63u32).to_u64())) != 0u64
+}
+
+// Empty, one wall with a window, or solid rock with a tunnel or a dead end, along a random axis.
+priv fn random_section_voxels(mut rng: u64) -> [u64; 64] {
+    let kind: u64 = rng_range(mut rng, 6u64)
+    let rock: bool = kind >= 3u64
+    let bits: [u64; 64] = [if rock { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0u64 }; 64]
+    if kind == 0u64 {
+        return bits
+    }
+    let axis: u64 = rng_range(mut rng, 3u64)
+    let depth: u32 = rng_range(mut rng, 16u64).to_u32()
+    let a0: u32 = rng_range(mut rng, 10u64).to_u32()
+    let b0: u32 = rng_range(mut rng, 10u64).to_u32()
+    for along in 0u32..16u32 {
+        for a in 0u32..16u32 {
+            for b in 0u32..16u32 {
+                let (x, y, z): (u32, u32, u32) = if axis == 0u64 { (along, a, b) } else if axis == 1u64 { (a, along, b) } else { (a, b, along) }
+                let opening: bool = a >= a0 && a < a0 + 7u32 && b >= b0 && b < b0 + 7u32
+                if rock && opening && (kind < 5u64 || along >= depth) { clear_voxel_opaque(mut bits, x, y, z) }
+                if !rock && along == depth && !opening { set_voxel_opaque(mut bits, x, y, z) }
+            }
+        }
+    }
+    bits
+}
+
+priv fn crossing(from: f64, dir: f64, cell: i32) -> f64 {
+    if dir == 0.0f64 { return std.f64.INFINITY }
+    ((if dir > 0.0f64 { cell + 1i32 } else { cell }).to_f64() - from) / dir
+}
+
+// Walks every voxel on the segment, so a clear result means the player really sees the end point.
+priv fn is_clear_line(world: [u64], from: [f64; 3], to: [f64; 3]) -> bool {
+    let cell: [i32; 3] = [0i32; 3]
+    let end: [i32; 3] = [0i32; 3]
+    let dir: [f64; 3] = [0.0f64; 3]
+    for i in 0u64..3u64 {
+        cell[i] = std.f64.floor(from[i]).to_i32()
+        end[i] = std.f64.floor(to[i]).to_i32()
+        dir[i] = to[i] - from[i]
+    }
+    for _ in 0u32..200u32 {
+        if is_wall(world, cell[0u64], cell[1u64], cell[2u64]) {
+            return false
+        }
+        if cell[0u64] == end[0u64] && cell[1u64] == end[1u64] && cell[2u64] == end[2u64] {
+            return true
+        }
+        let next: u64 = 0u64
+        for i in 1u64..3u64 {
+            if crossing(from[i], dir[i], cell[i]) < crossing(from[next], dir[next], cell[next]) { next = i }
+        }
+        cell[next] = cell[next] + (if dir[next] > 0.0f64 { 1i32 } else { -1i32 })
+    }
+    false
+}
+
+test "every section the player has a clear line of sight into is drawn" {
+    let rng: u64 = FUZZ_SEED ^ 0x51u64
+    let scratch: TraversalScratch = TraversalScratch.new(27u64)
+    let out: [VisibleSection; 27] = [VisibleSection.empty(); 27]
+    let seen_far: u32 = 0u32
+    let hidden_sections: u32 = 0u32
+    for case in 0u32..40u32 {
+        let world: Vec<u64> = Vec.with_capacity<u64>(27u64 * 64u64)
+        let g: SectionGrid = SectionGrid.new(0i32, 0i32, 0i32, 3u32, 3u32, 3u32)
+        for s in 0i32..27i32 {
+            let bits: [u64; 64] = random_section_voxels(mut rng)
+            for w in 0u64..64u64 { world.push(bits[w]) }
+            g.set_section(s % 3i32, s / 9i32, s / 3i32 % 3i32, compute_section_visibility(bits))
+        }
+        let eye: [f64; 3] = [0.0f64; 3]
+        for i in 0u64..3u64 { eye[i] = 16.0f64 + rng_range(mut rng, 16_000u64).to_f64() / 1000.0f64 }
+        let ts: TraverseStats = traverse_visible_sections(g, frustum_all_pass(), eye[0u64], eye[1u64], eye[2u64], mut scratch, mut out)
+        hidden_sections += ts.sections_graph_culled
+        for _ in 0u32..200u32 {
+            let point: [f64; 3] = [0.0f64; 3]
+            for i in 0u64..3u64 { point[i] = rng_range(mut rng, 48_000u64).to_f64() / 1000.0f64 }
+            if is_clear_line(world.view_of(), eye, point) {
+                let sx: i32 = std.f64.floor(point[0u64] / 16.0f64).to_i32()
+                let sy: i32 = std.f64.floor(point[1u64] / 16.0f64).to_i32()
+                let sz: i32 = std.f64.floor(point[2u64] / 16.0f64).to_i32()
+                let slot: i32 = (sy * 3i32 + sz) * 3i32 + sx
+                assert (case, slot, find_visible(out, ts.sections_written, sx, sy, sz)) == (case, slot, true)
+                if sx != 1i32 || sy != 1i32 || sz != 1i32 { seen_far += 1u32 }
+            }
+        }
+    }
+    assert seen_far > 100u32
+    assert hidden_sections > 100u32
+}
+
+priv fn is_inside(fr: math.Frustum, x: f64, y: f64, z: f64) -> bool {
+    for i in 0u64..6u64 {
+        let p: math.V4 = fr.planes[i]
+        if p.x.to_f64() * x + p.y.to_f64() * y + p.z.to_f64() * z + p.w.to_f64() < 0.0f64 { return false }
+    }
+    true
+}
+
+// Minecraft angles: yaw 0 looks south (+Z), yaw 90 looks west (-X), and positive pitch looks down.
+test "the view frustum covers exactly what the camera shows, at every yaw and pitch" {
+    let tan_v: f64 = 0.7002075382097097f64 // tan(35 degrees), half of the 70 degree vertical view
+    let tan_h: f64 = tan_v * 2.0f64 // aspect ratio 2
+    for yaw_step in 0i32..24i32 {
+        for pitch_step in -5i32..6i32 {
+            let yaw_deg: f64 = yaw_step.to_f64() * 15.0f64
+            let pitch_deg: f64 = pitch_step.to_f64() * 15.0f64
+            let fr: math.Frustum = frustum_from_camera_pose(yaw_deg.to_f32(), pitch_deg.to_f32(), 70.0f32, 2.0f32, 0.05f32, 256.0f32)
+            let (sy, cy): (f64, f64) = (std.f64.sin(yaw_deg * 0.017453292519943295f64), std.f64.cos(yaw_deg * 0.017453292519943295f64))
+            let (sp, cp): (f64, f64) = (std.f64.sin(pitch_deg * 0.017453292519943295f64), std.f64.cos(pitch_deg * 0.017453292519943295f64))
+            for corner in 0u32..4u32 {
+                let across: f64 = if (corner & 1u32) == 0u32 { tan_h } else { -tan_h }
+                let up: f64 = if (corner & 2u32) == 0u32 { tan_v } else { -tan_v }
+                for (scale, shown) in [(0.98f64, true), (1.02f64, false)] {
+                    // Point in view space (right, up, forward) = (a, u, 1), pitched, then yawed.
+                    let (a, u): (f64, f64) = (across * scale, up * scale)
+                    let level: f64 = cp + u * sp
+                    let x: f64 = -sy * level - cy * a
+                    let y: f64 = -sp + u * cp
+                    let z: f64 = cy * level - sy * a
+                    assert (yaw_step, pitch_step, corner, is_inside(fr, x * 100.0f64, y * 100.0f64, z * 100.0f64)) == (yaw_step, pitch_step, corner, shown)
+                }
+            }
+            let (fx, fy, fz): (f64, f64, f64) = (-sy * cp, -sp, cy * cp)
+            assert is_inside(fr, fx * 0.06f64, fy * 0.06f64, fz * 0.06f64) && !is_inside(fr, fx * 0.04f64, fy * 0.04f64, fz * 0.04f64)
+            assert is_inside(fr, fx * 255.0f64, fy * 255.0f64, fz * 255.0f64) && !is_inside(fr, fx * 257.0f64, fy * 257.0f64, fz * 257.0f64)
+        }
+    }
+}
+
+test "a section just off screen is still kept for leaves that stick out of it" {
+    let fr: math.Frustum = frustum_from_camera_pose(0.0f32, 0.0f32, 90.0f32, 1.0f32, 0.05f32, 256.0f32)
+    // Looking south from z = z0 with a 90 degree view, the top edge is y = z. Section (0, 1, 0) starts at y = 16.
+    assert !section_in_frustum_conservative(fr, 0i32, 1i32, 0i32, 8.0f64, 0.0f64, 0.2f64, 0.0f64)
+    assert section_in_frustum_conservative(fr, 0i32, 1i32, 0i32, 8.0f64, 0.0f64, 0.05f64, 0.0f64)
+    assert section_in_frustum_conservative(fr, 0i32, 0i32, 0i32, std.f64.NAN, 0.0f64, 0.0f64, 0.0f64)
+}
+
+test "fuzz_256_traversal_scheduler_arena_and_mdi" {
+    let rng: u64 = FUZZ_SEED ^ 0xA5A5_5A5A_1234_5678u64
+
+    // Pre-allocate scratch for traversal fuzzing on a 5x4x5 = 100-section grid.
+    let scratch: TraversalScratch = TraversalScratch.new(100u64)
+    let vis_out: [VisibleSection; 100] = [VisibleSection.empty(); 100]
+
+    // Arena with 1,024-unit simulated buffer.
+    let arena: RegionArena = RegionArena.new(pack_region_id(-3i32, 1i32, 2i32), 1024u32)
+    let gpu_tags: Vec<u64> = Vec.filled<u64>(1024u64, 0u64)
+    let slot_tags: Vec<u64> = Vec.filled<u64>(768u64, 0u64)
+    let moves: [ArenaMove; 768] = [ArenaMove.empty(); 768]
+
+    // DirtyQueue fuzz state.
+    let dq: DirtyQueue = DirtyQueue.new(64u32)
+    let d_out: [DirtyTask; 64] = [DirtyTask.empty(); 64]
+
+    // MDI builder fuzz state.
+    let mb: MdiBatchBuilder = MdiBatchBuilder.new(256u32)
+    let m_in: Vec<SectionDrawInput> = Vec.with_capacity<SectionDrawInput>(128u64)
+
+    let case_i: u32 = 0u32
+    while case_i < 256u32 {
+        // --- A. Traversal fuzz ---
+        let g: SectionGrid = SectionGrid.new(-2i32, -1i32, -2i32, 5u32, 4u32, 5u32)
+        let s: u32 = 0u32
+        while s < 100u32 {
+            let lx: i32 = (s % 5u32).to_i32() - 2i32
+            let lz: i32 = ((s / 5u32) % 5u32).to_i32() - 2i32
+            let ly: i32 = (s / 25u32).to_i32() - 1i32
+            if rng_range(mut rng, 10u64) < 8u64 {
+                let raw_vis: u32 = (rng_next(mut rng) & VIS_ALL.to_u64()).to_u32()
+                g.set_section(lx, ly, lz, raw_vis)
+            }
+            s += 1u32
+        }
+        let cam_x: f64 = ((rng_range(mut rng, 800u64).to_i64() - 320i64).to_f64()) * 0.1f64
+        let cam_y: f64 = ((rng_range(mut rng, 640u64).to_i64() - 160i64).to_f64()) * 0.1f64
+        let cam_z: f64 = ((rng_range(mut rng, 800u64).to_i64() - 320i64).to_f64()) * 0.1f64
+        let yaw: f32 = (rng_range(mut rng, 360u64).to_f32()) * math.DEG_TO_RAD
+        let pitch: f32 = ((rng_range(mut rng, 160u64).to_i64() - 80i64).to_f32()) * math.DEG_TO_RAD
+        let fr: math.Frustum = if (case_i & 1u32) == 0u32 {
+            frustum_all_pass()
+        } else {
+            frustum_looking(
+                std.f32.cos(pitch) * std.f32.sin(yaw),
+                std.f32.sin(pitch),
+                std.f32.cos(pitch) * std.f32.cos(yaw),
+                80.0f32, 0.1f32, 200.0f32,
+            )
+        }
+        let ts: TraverseStats = traverse_visible_sections(g, fr, cam_x, cam_y, cam_z, mut scratch, mut vis_out)
+        assert ts.sections_visible + ts.sections_frustum_culled + ts.sections_graph_culled == ts.sections_total
+        assert ts.sections_written == ts.sections_visible
+        let dup: [u8; 100] = [0u8; 100]
+        let cam_sx: i32 = world_to_section_f64(cam_x)
+        let cam_sy: i32 = world_to_section_f64(cam_y)
+        let cam_sz: i32 = world_to_section_f64(cam_z)
+        let vi: u32 = 0u32
+        while vi < ts.sections_written {
+            let vs: VisibleSection = vis_out[vi.to_u64()]
+            assert dup[vs.slot.to_u64()] == 0u8
+            dup[vs.slot.to_u64()] = 1u8
+            assert g.slot_of(vs.sx, vs.sy, vs.sz) == .Some(vs.slot)
+            assert g.present[vs.slot.to_u64()] != 0u8
+            assert chunk.section_in_frustum(fr, vs.sx, vs.sy, vs.sz, cam_x, cam_y, cam_z)
+            let manh: u64 = abs_diff_i32(vs.sx, cam_sx) + abs_diff_i32(vs.sy, cam_sy) + abs_diff_i32(vs.sz, cam_sz)
+            assert vs.steps.to_u64() == manh
+            // Monotonicity: no opposite direction pair may both be set in dir_mask.
+            assert (vs.dir_mask & 3u8) != 3u8
+            assert (vs.dir_mask & 12u8) != 12u8
+            assert (vs.dir_mask & 48u8) != 48u8
+            vi += 1u32
+        }
+
+        // --- B. RegionArena fuzz (4 ops per case + periodic compact) ---
+        let op_i: u32 = 0u32
+        while op_i < 4u32 {
+            let slot: u16 = rng_range(mut rng, 48u64).to_u16()
+            let p_u8: u8 = rng_range(mut rng, 3u64).to_u8()
+            let pass: RenderPass = match RenderPass.from_u8(p_u8) { .Some(rp) => rp, .None => RenderPass.Solid }
+            let sub: u64 = slot.to_u64() * 3u64 + p_u8.to_u64()
+            let kind: u64 = rng_range(mut rng, 10u64)
+            if kind < 3u64 {
+                if arena.free_pass(slot, pass) {
+                    slot_tags[sub] = 0u64
+                }
+            } else {
+                let sz: u32 = (rng_range(mut rng, 40u64) + 1u64).to_u32()
+                let prev: Option<ArenaSpan> = arena.get_pass(slot, pass)
+                match arena.alloc_pass(slot, pass, sz) {
+                    .Some(sp) => {
+                        let tag: u64 = rng_next(mut rng) | 1u64
+                        slot_tags[sub] = tag
+                        let u: u32 = 0u32
+                        while u < sp.len {
+                            gpu_tags[(sp.offset + u).to_u64()] = tag
+                            u += 1u32
+                        }
+                    }
+                    .None => {
+                        // Failed alloc preserves exact prior span!
+                        assert arena.get_pass(slot, pass) == prev
+                    }
+                }
+            }
+            op_i += 1u32
+        }
+        if (case_i % 16u32) == 15u32 {
+            let cs: CompactStats = arena.compact(mut moves)
+            assert cs.completed
+            assert arena.stats().fragmentation_bps == 0u32
+            let mi: u32 = 0u32
+            while mi < cs.moved_spans {
+                let mv: ArenaMove = moves[mi.to_u64()]
+                assert mv.dst_offset < mv.src_offset
+                let u: u32 = 0u32
+                while u < mv.len {
+                    gpu_tags[(mv.dst_offset + u).to_u64()] = gpu_tags[(mv.src_offset + u).to_u64()]
+                    u += 1u32
+                }
+                mi += 1u32
+            }
+            // Verify every live span still owns its exact tag bytes after compaction.
+            let sl: u16 = 0u16
+            while sl < 48u16 {
+                let p_u8: u8 = 0u8
+                while p_u8 < 3u8 {
+                    let pass: RenderPass = match RenderPass.from_u8(p_u8) { .Some(rp) => rp, .None => RenderPass.Solid }
+                    if arena.get_pass(sl, pass) is .Some(sp) {
+                        let want_tag: u64 = slot_tags[sl.to_u64() * 3u64 + p_u8.to_u64()]
+                        let u: u32 = 0u32
+                        while u < sp.len {
+                            assert gpu_tags[(sp.offset + u).to_u64()] == want_tag
+                            u += 1u32
+                        }
+                    }
+                    p_u8 += 1u8
+                }
+                sl += 1u16
+            }
+        }
+        verify_arena_invariants(arena)
+
+        // --- C. DirtyQueue fuzz ---
+        let enq_n: u64 = rng_range(mut rng, 8u64)
+        let ei: u64 = 0u64
+        while ei < enq_n {
+            let sx: i32 = (rng_range(mut rng, 20u64).to_i64() - 10i64).to_i32()
+            let sy: i32 = (rng_range(mut rng, 8u64).to_i64() - 4i64).to_i32()
+            let sz: i32 = (rng_range(mut rng, 20u64).to_i64() - 10i64).to_i32()
+            let fl: u8 = if rng_range(mut rng, 5u64) == 0u64 { DIRTY_FLAG_PLAYER_EDIT } else { 0u8 }
+            let _ = dq.enqueue(sx, sy, sz, fl, cam_sx, cam_sy, cam_sz)
+            ei += 1u64
+        }
+        let before_len: u32 = dq.len()
+        let max_i: u32 = rng_range(mut rng, 5u64).to_u32()
+        let max_a: u32 = rng_range(mut rng, 6u64).to_u32()
+        let ds: DrainStats = dq.drain_frame(cam_sx, cam_sy, cam_sz, RebuildBudget { max_immediate: max_i, max_async: max_a }, mut d_out)
+        let popped: u32 = ds.immediate_popped + ds.near_popped + ds.far_popped
+        assert ds.immediate_popped <= max_i
+        assert ds.near_popped + ds.far_popped <= max_a
+        assert popped + ds.remaining == before_len
+        assert dq.len() == ds.remaining
+        let pi: u32 = 1u32
+        while pi < popped {
+            let prev: DirtyTask = d_out[(pi - 1u32).to_u64()]
+            let cur: DirtyTask = d_out[pi.to_u64()]
+            assert prev.bucket <= cur.bucket
+            if prev.bucket == cur.bucket {
+                let pe: bool = (prev.flags & DIRTY_FLAG_PLAYER_EDIT) != 0u8
+                let ce: bool = (cur.flags & DIRTY_FLAG_PLAYER_EDIT) != 0u8
+                if prev.bucket != BUCKET_IMMEDIATE || pe == ce {
+                    assert prev.dist_sq <= cur.dist_sq
+                }
+            }
+            pi += 1u32
+        }
+
+        // --- D. MdiBatchBuilder fuzz ---
+        m_in.clear()
+        let cnt: u64 = rng_range(mut rng, 60u64)
+        let expect_quads: u64 = 0u64
+        let expect_culled: u64 = 0u64
+        let mi2: u64 = 0u64
+        while mi2 < cnt {
+            let sx: i32 = (rng_range(mut rng, 24u64).to_i64() - 12i64).to_i32()
+            let sy: i32 = (rng_range(mut rng, 8u64).to_i64() - 4i64).to_i32()
+            let sz: i32 = (rng_range(mut rng, 24u64).to_i64() - 12i64).to_i32()
+            let pass: RenderPass = match RenderPass.from_u8(rng_range(mut rng, 4u64).to_u8()) { .Some(p) => p, .None => RenderPass.Solid }
+            let facing: FacingBucket = FacingBucket.from_u8(rng_range(mut rng, 7u64).to_u8())
+            let qc: u32 = rng_range(mut rng, 200u64).to_u32()
+            if qc > 0u32 {
+                let fm: u8 = section_visible_face_mask_for_pass(pass, sx, sy, sz, cam_x, cam_y, cam_z)
+                if face_mask_allows(fm, facing) {
+                    expect_quads += qc.to_u64()
+                } else {
+                    expect_culled += qc.to_u64()
+                }
+            }
+            m_in.push(SectionDrawInput {
+                region_id: section_region_id(sx, sy, sz),
+                sx: sx, sy: sy, sz: sz,
+                pass: pass,
+                facing: facing,
+                first_quad: (mi2 * 256u64).to_u32(),
+                quad_count: qc,
+            })
+            mi2 += 1u64
+        }
+        let ms: MdiStats = mb.build(m_in.view_of(), cam_x, cam_y, cam_z, DrawMode.InstancedQuadStrip, ts)
+        assert ms.quads_submitted == expect_quads
+        assert ms.quads_backface_culled == expect_culled
+        assert ms.draw_calls_issued == mb.batch_len
+        assert ms.commands_emitted == mb.cmd_len
+        assert ms.solid_commands + ms.cutout_commands + ms.translucent_commands + ms.tripwire_commands == ms.commands_emitted
+        assert ms.sections_total == ts.sections_total
+        assert ms.sections_frustum_culled == ts.sections_frustum_culled
+        assert ms.sections_graph_culled == ts.sections_graph_culled
+        assert ms.sections_visible == ts.sections_visible
+        let cmd_cursor: u32 = 0u32
+        let batch_quad_sum: u64 = 0u64
+        let bi: u32 = 0u32
+        while bi < mb.batch_len {
+            let ba: MdiRegionBatch = mb.batches[bi.to_u64()]
+            assert ba.cmd_offset == cmd_cursor
+            assert ba.cmd_count > 0u32
+            cmd_cursor += ba.cmd_count
+            batch_quad_sum += ba.quad_count
+            if bi > 0u32 {
+                let prev_b: MdiRegionBatch = mb.batches[(bi - 1u32).to_u64()]
+                assert prev_b.pass.to_u8() <= ba.pass.to_u8()
+                if prev_b.pass.to_u8() == ba.pass.to_u8() {
+                    if ba.pass == RenderPass.Translucent {
+                        assert prev_b.sort_dist_sq >= ba.sort_dist_sq
+                    } else {
+                        assert prev_b.sort_dist_sq <= ba.sort_dist_sq
+                    }
+                }
+            }
+            bi += 1u32
+        }
+        assert cmd_cursor == mb.cmd_len
+        assert batch_quad_sum == ms.quads_submitted
+        // Verify intra-region command ordering: solid/cutout front-to-back, translucent back-to-front.
+        let bi2: u32 = 0u32
+        while bi2 < mb.batch_len {
+            let ba2: MdiRegionBatch = mb.batches[bi2.to_u64()]
+            let ci: u32 = 1u32
+            while ci < ba2.cmd_count {
+                let prev_in: u64 = (mb.commands[(ba2.cmd_offset + ci - 1u32).to_u64()].base_instance / 256u32).to_u64()
+                let cur_in: u64 = (mb.commands[(ba2.cmd_offset + ci).to_u64()].base_instance / 256u32).to_u64()
+                let dp: u64 = section_dist_sq(m_in[prev_in].sx, m_in[prev_in].sy, m_in[prev_in].sz, cam_sx, cam_sy, cam_sz)
+                let dc: u64 = section_dist_sq(m_in[cur_in].sx, m_in[cur_in].sy, m_in[cur_in].sz, cam_sx, cam_sy, cam_sz)
+                if ba2.pass == RenderPass.Translucent {
+                    assert dp >= dc
+                } else {
+                    assert dp <= dc
+                }
+                ci += 1u32
+            }
+            bi2 += 1u32
+        }
+        assert cull_ratio_bps(ms) <= 10000u32
+        case_i += 1u32
+    }
+    assert case_i == 256u32
+}
+
+// ---------------------------------------------------------------------------
+// 6. Zero-allocation `@budget(max_heap_allocs: 0)` checks
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn budget_compute_vis(bits: [u64; 64], mut q: [u16; 4096], mut v: [u64; 64]) -> u32 {
+    let a: u32 = compute_section_visibility(bits)
+    let b: u32 = compute_section_visibility_into(bits, mut q, mut v)
+    a ^ b
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_traverse(
+    g: SectionGrid,
+    fr: math.Frustum,
+    mut scratch: TraversalScratch,
+    mut out: [VisibleSection],
+) -> u32 {
+    traverse_visible_sections(g, fr, 8.0f64, 8.0f64, 8.0f64, mut scratch, mut out).sections_visible
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_mdi_build(
+    mut b: MdiBatchBuilder,
+    inputs: [SectionDrawInput],
+    faced: [SectionFacingInput],
+    cull: TraverseStats,
+    mut raw_cmds: [u8],
+) -> u64 {
+    let s1: MdiStats = b.build(inputs, 24.0f64, 40.0f64, -8.0f64, DrawMode.InstancedQuadStrip, cull)
+    let n1: u64 = encode_mdi_commands_le(b.commands.view_of(), mut raw_cmds)
+    let s2: MdiStats = b.build_faced(faced, 80.0f64, 90.0f64, 40.0f64, DrawMode.InstancedQuadStrip, cull)
+    s1.quads_submitted + s2.quads_submitted + n1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_scheduler_and_arena(
+    mut dq: DirtyQueue,
+    mut d_out: [DirtyTask],
+    mut arena: RegionArena,
+    mut moves: [ArenaMove],
+) -> u64 {
+    let _ = dq.enqueue(1i32, 0i32, 0i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32)
+    let _ = dq.enqueue(3i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32)
+    let _ = dq.enqueue(12i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32)
+    dq.reprioritize(1i32, 0i32, 0i32)
+    let ds: DrainStats = dq.drain_frame(1i32, 0i32, 0i32, RebuildBudget { max_immediate: 4u32, max_async: 4u32 }, mut d_out)
+    let _ = arena.alloc_pass(0u16, RenderPass.Solid, 16u32)
+    let _ = arena.alloc_pass(1u16, RenderPass.Cutout, 16u32)
+    let _ = arena.alloc_pass(2u16, RenderPass.Translucent, 16u32)
+    let _ = arena.free_pass(1u16, RenderPass.Cutout)
+    let cs: CompactStats = arena.compact(mut moves)
+    let _ = arena.free_pass(0u16, RenderPass.Solid)
+    let _ = arena.free_pass(2u16, RenderPass.Translucent)
+    ds.immediate_popped.to_u64() + ds.near_popped.to_u64() + ds.far_popped.to_u64() + cs.units_moved
+}
+
+test "zero_alloc_hot_paths_budget" {
+    let bits: [u64; 64] = [0x5555_AAAA_3333_CCCCu64; 64]
+    let vq: [u16; 4096] = [0u16; 4096]
+    let vv: [u64; 64] = [0u64; 64]
+    assert budget_compute_vis(bits, mut vq, mut vv) == 0u32
+
+    let g: SectionGrid = SectionGrid.new_filled(-1i32, -1i32, -1i32, 3u32, 3u32, 3u32, VIS_ALL)
+    let scratch: TraversalScratch = TraversalScratch.new(27u64)
+    let v_out: [VisibleSection; 27] = [VisibleSection.empty(); 27]
+    let fr: math.Frustum = frustum_looking(0.0f32, 0.0f32, -1.0f32, 70.0f32, 0.1f32, 128.0f32)
+    assert budget_traverse(g, fr, mut scratch, mut v_out) > 0u32
+
+    let mb: MdiBatchBuilder = MdiBatchBuilder.new(32u32)
+    let rid: u64 = section_region_id(1i32, 2i32, -1i32)
+    let ins: [SectionDrawInput; 3] = [
+        SectionDrawInput { region_id: rid, sx: 1i32, sy: 2i32, sz: -1i32, pass: RenderPass.Solid, facing: FacingBucket.East, first_quad: 0u32, quad_count: 10u32 },
+        SectionDrawInput { region_id: rid, sx: 1i32, sy: 2i32, sz: -1i32, pass: RenderPass.Cutout, facing: FacingBucket.West, first_quad: 10u32, quad_count: 5u32 },
+        SectionDrawInput { region_id: rid, sx: 2i32, sy: 2i32, sz: -1i32, pass: RenderPass.Translucent, facing: FacingBucket.Unassigned, first_quad: 15u32, quad_count: 4u32 },
+    ]
+    let fin: [SectionFacingInput; 1] = [SectionFacingInput {
+        region_id: rid,
+        sx: 1i32, sy: 2i32, sz: -1i32,
+        pass: RenderPass.Solid,
+        ranges: SectionFacingRanges {
+            first: [0u32, 10u32, 20u32, 30u32, 40u32, 50u32, 60u32],
+            count: [10u32, 10u32, 10u32, 10u32, 10u32, 10u32, 2u32],
+        },
+    }]
+    let raw_cmds: [u8; 512] = [0u8; 512]
+    assert budget_mdi_build(mut mb, ins, fin, TraverseStats.all_visible(3u32), mut raw_cmds) > 0u64
+
+    let dq: DirtyQueue = DirtyQueue.new(16u32)
+    let d_out: [DirtyTask; 16] = [DirtyTask.empty(); 16]
+    let arena: RegionArena = RegionArena.new(rid, 256u32)
+    let moves: [ArenaMove; 768] = [ArenaMove.empty(); 768]
+    assert budget_scheduler_and_arena(mut dq, mut d_out, mut arena, mut moves) == 19u64
+}
+
+// ---------------------------------------------------------------------------
+// 7. `SectionBuildQueue` & `BakedModelChunkMesher` / `RegionOriginTable` tests
+// ---------------------------------------------------------------------------
+
+priv fn make_baked_test_mesher() -> chunk.BakedModelChunkMesher {
+    let tbl: chunk.BakedModelTable = chunk.baked_model_table_new(8u32)
+    let sprites: Vec<chunk.SpriteRect> = Vec.new<chunk.SpriteRect>()
+    sprites.push(chunk.sprite_rect_full())
+    sprites.push(chunk.sprite_rect_full())
+    sprites.push(chunk.sprite_rect_full())
+
+    // State 1: full opaque cube (6 solid faces).
+    let cube: Vec<chunk.BakedModelQuad> = Vec.new<chunk.BakedModelQuad>()
+    let f: u8 = 0u8
+    while f < 6u8 {
+        cube.push(chunk.baked_quad_box_face(
+            0i16, 0i16, 0i16, 64i16, 64i16, 64i16,
+            f, 0u32, f.to_i8(), chunk.BAKED_TINT_NONE, true, chunk.LAYER_SOLID,
+        ))
+        f += 1u8
+    }
+    assert chunk.baked_model_table_set_state(mut tbl, 1u32, cube.view_of(), chunk.BakedOcclusion.FullOpaque)
+
+    // State 2: bottom half-slab (non-opaque, height 32/64, 6 solid faces).
+    let slab: Vec<chunk.BakedModelQuad> = Vec.new<chunk.BakedModelQuad>()
+    let sf: u8 = 0u8
+    while sf < 6u8 {
+        slab.push(chunk.baked_quad_box_face(
+            0i16, 0i16, 0i16, 64i16, 32i16, 64i16,
+            sf, 1u32, chunk.BAKED_CULL_NONE, chunk.BAKED_TINT_NONE, true, chunk.LAYER_SOLID,
+        ))
+        sf += 1u8
+    }
+    assert chunk.baked_model_table_set_state(mut tbl, 2u32, slab.view_of(), chunk.BakedOcclusion.None)
+
+    // State 3: self-culling translucent glass (6 translucent faces).
+    let glass: Vec<chunk.BakedModelQuad> = Vec.new<chunk.BakedModelQuad>()
+    let gf: u8 = 0u8
+    while gf < 6u8 {
+        glass.push(chunk.baked_quad_box_face(
+            0i16, 0i16, 0i16, 64i16, 64i16, 64i16,
+            gf, 2u32, gf.to_i8(), chunk.BAKED_TINT_NONE, false, chunk.LAYER_TRANSLUCENT,
+        ))
+        gf += 1u8
+    }
+    assert chunk.baked_model_table_set_state(mut tbl, 3u32, glass.view_of(), chunk.BakedOcclusion.CullSelf)
+
+    chunk.baked_mesher_new(move tbl, move sprites)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn probe_section_build_queue_zero_alloc(mut q: SectionBuildQueue, mut out: [SectionBuildTask]) -> u64 {
+    let acc: u64 = 0u64
+    let r: i32 = 0i32
+    while r < 8i32 {
+        if q.enqueue(r, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32) is .Some(g) {
+            acc += g
+        }
+        r += 1i32
+    }
+    let _ = q.enqueue(5i32, 0i32, 0i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32)
+    let _ = q.cancel(7i32, 0i32, 0i32)
+    let ds: DrainStats = q.drain_frame(0i32, 0i32, 0i32, RebuildBudget { max_immediate: 4u32, max_async: 4u32 }, mut out)
+    acc += (ds.immediate_popped + ds.near_popped + ds.far_popped).to_u64()
+    if ds.immediate_popped > 0u32 && q.try_accept_completed(out[0u64]) {
+        acc += 1u64
+    }
+    let _ = q.forget_section(5i32, 0i32, 0i32)
+    q.cancel_all()
+    acc
+}
+
+test "section_build_queue_buckets_dist_sort_and_generation_cancellation" {
+    let q: SectionBuildQueue = SectionBuildQueue.new(16u32)
+    let .Some(g_far) = q.enqueue(10i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32) else { assert false; return }
+    let .Some(g_near_b) = q.enqueue(3i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32) else { assert false; return }
+    let .Some(g_near_a) = q.enqueue(2i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32) else { assert false; return }
+    let .Some(g_edit) = q.enqueue(12i32, 0i32, 0i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32) else { assert false; return }
+    assert g_far < g_near_b && g_near_b < g_near_a && g_near_a < g_edit
+    assert q.bucket_counts() == (1u32, 2u32, 1u32)
+
+    // Promote far section via player edit -> generation advances so old gen is stale.
+    let .Some(g_far2) = q.enqueue(10i32, 0i32, 0i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32) else { assert false; return }
+    assert g_far2 > g_far
+    assert !q.is_current(10i32, 0i32, 0i32, g_far)
+    assert q.is_current(10i32, 0i32, 0i32, g_far2)
+    assert q.bucket_counts() == (2u32, 2u32, 0u32)
+
+    let out: [SectionBuildTask; 8] = [SectionBuildTask.empty(); 8]
+    let ds: DrainStats = q.drain_frame(0i32, 0i32, 0i32, RebuildBudget { max_immediate: 2u32, max_async: 1u32 }, mut out)
+    assert ds.immediate_popped == 2u32 && ds.near_popped == 1u32 && ds.far_popped == 0u32
+    // Immediate sorted by dist_sq: (10,0,0) [100] before (12,0,0) [144].
+    assert out[0u64].sx == 10i32 && out[0u64].generation == g_far2
+    assert out[1u64].sx == 12i32 && out[1u64].generation == g_edit
+    // Near sorted by dist_sq: (2,0,0) [4] before (3,0,0) [9].
+    assert out[2u64].sx == 2i32 && out[2u64].generation == g_near_a
+
+    // Cancel in-flight (10,0,0): old task fails try_accept_completed.
+    assert !q.cancel(10i32, 0i32, 0i32)
+    assert !q.is_task_current(out[0u64])
+    assert !q.try_accept_completed(out[0u64])
+    assert q.stale_dropped_count == 1u64
+
+    // Forget (12,0,0) and re-enqueue -> strictly higher generation (zero ABA).
+    assert q.forget_section(12i32, 0i32, 0i32)
+    assert !q.is_task_current(out[1u64])
+    let .Some(g_edit_re) = q.enqueue(12i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32) else { assert false; return }
+    assert g_edit_re > g_edit
+    assert !q.is_task_current(out[1u64])
+
+    // cancel_all bumps epoch and invalidates (2,0,0) too.
+    q.cancel_all()
+    assert q.pending_count() == 0u32
+    assert !q.is_task_current(out[2u64])
+
+    // Player edit evicts farthest non-immediate when queue is full.
+    let small: SectionBuildQueue = SectionBuildQueue.new(2u32)
+    assert small.enqueue(20i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32).is_some()
+    assert small.enqueue(3i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32).is_some()
+    assert small.enqueue(5i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32).is_none()
+    assert small.enqueue(9i32, 0i32, 0i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32).is_some()
+    assert !small.contains(20i32, 0i32, 0i32) && small.contains(9i32, 0i32, 0i32)
+
+    let qz: SectionBuildQueue = SectionBuildQueue.new(32u32)
+    let oz: [SectionBuildTask; 8] = [SectionBuildTask.empty(); 8]
+    assert probe_section_build_queue_zero_alloc(mut qz, mut oz) > 0u64
+}
+
+test "mesh_baked_section_wires_mesher_region_origin_table_and_cancellation" {
+    let mesher: chunk.BakedModelChunkMesher = make_baked_test_mesher()
+    let pad: chunk.PaddedSection = chunk.padded_section_new()
+    chunk.padded_section_fill_light(mut pad, 0u8, 15u8)
+    // Two adjacent full cubes (10 visible faces), one half-slab (6 faces), one glass cube (6 translucent faces).
+    chunk.padded_section_set(mut pad, 2u32, 2u32, 2u32, 1u16)
+    chunk.padded_section_set(mut pad, 3u32, 2u32, 2u32, 1u16)
+    chunk.padded_section_set(mut pad, 6u32, 2u32, 2u32, 2u16)
+    chunk.padded_section_set(mut pad, 10u32, 2u32, 2u32, 3u16)
+
+    let mesh_out: chunk.BakedSectionMesh = chunk.baked_section_mesh_with_capacity(64u64)
+    let vq: [u16; 4096] = [0u16; 4096]
+    let vv: [u64; 64] = [0u64; 64]
+    let grid: SectionGrid = SectionGrid.new(0i32, 0i32, 0i32, 4u32, 2u32, 4u32)
+    let origin_tbl: chunk.RegionOriginTable = chunk.region_origin_table_new(1024u32, 1536u32)
+    let empty_tints: Vec<u32> = Vec.new<u32>()
+    let white: [u32; 4] = [chunk.TINT_WHITE; 4]
+
+    let res: BakedRemeshResult = mesh_baked_section(
+        mesher, pad, empty_tints.view_of(), chunk.BakedTintMode.Uniform, white,
+        1i32, 0i32, 2i32, mut mesh_out, mut vq, mut vv, mut grid, mut origin_tbl,
+    )
+    assert res.ok && !res.cancelled
+    assert res.slot == chunk.region_section_slot(1i32, 0i32, 2i32)
+    assert res.slot == region_local_slot(1i32, 0i32, 2i32)
+    assert res.stats.solid == 16u32
+    assert res.stats.translucent == 6u32
+    assert res.vertex_count == 22u32 * 4u32
+    assert res.index_count == 22u32 * 6u32
+    assert origin_tbl.active_count == 1u32
+    assert grid.loaded_count == 1u32
+
+    // Emit multi-draw batch from far -X/-Y/-Z camera: back-facing buckets are culled.
+    let masks: [u8; 256] = [0u8; 256]
+    let batch: chunk.MultiDrawBatch = chunk.multi_draw_batch_new(64u64)
+    let draws: u32 = emit_region_pass_batch(origin_tbl, RenderPass.Solid, -100.0f64, -100.0f64, -100.0f64, mut masks, mut batch)
+    assert draws == 3u32
+
+    // Stale task rejected cleanly by mesh_baked_section_for_task and commit_baked_section_if_current.
+    let q: SectionBuildQueue = SectionBuildQueue.new(8u32)
+    assert q.enqueue(1i32, 0i32, 2i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32).is_some()
+    let tasks: [SectionBuildTask; 2] = [SectionBuildTask.empty(); 2]
+    let _ = q.drain_frame(0i32, 0i32, 0i32, RebuildBudget { max_immediate: 2u32, max_async: 0u32 }, mut tasks)
+    let _ = q.enqueue(1i32, 0i32, 2i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32)
+    let stale_res: BakedRemeshResult = mesh_baked_section_for_task(
+        mut q, tasks[0u64], mesher, pad, empty_tints.view_of(),
+        chunk.BakedTintMode.Uniform, white, mut mesh_out, mut vq, mut vv, mut grid, mut origin_tbl,
+    )
+    assert stale_res.cancelled && !stale_res.ok
+
+    let stale_commit: BakedRemeshResult = commit_baked_section_if_current(
+        mut q, tasks[0u64], mesh_out, res.vis_bits, mut grid, mut origin_tbl,
+    )
+    assert stale_commit.cancelled && !stale_commit.ok
+
+    // Remove frees arena spans and forgets generation slot.
+    assert remove_baked_section(1i32, 0i32, 2i32, mut q, mut grid, mut origin_tbl)
+    assert origin_tbl.active_count == 0u32
+    assert origin_tbl.vertex_used == 0u32
+    assert !q.contains(1i32, 0i32, 2i32)
+}
+@budget(max_heap_allocs: 0)
+priv fn probe_buckets28_zero_alloc(
+    mesh: chunk.BakedSectionMesh,
+    origin_tbl: chunk.RegionOriginTable,
+    mut masks: [u8; 256],
+    mut batch: chunk.MultiDrawBatch,
+    mut mb: MdiBatchBuilder,
+    faced: [SectionFacingInput],
+) -> u64 {
+    let r0: SectionFacingRanges = baked_mesh_facing_ranges(mesh, RenderPass.Solid, 0u32)
+    let r3: SectionFacingRanges = baked_mesh_facing_ranges(mesh, RenderPass.Tripwire, 100u32)
+    let d0: u32 = emit_region_pass_batch(origin_tbl, RenderPass.Solid, -100.0f64, 8.0f64, 8.0f64, mut masks, mut batch)
+    let d3: u32 = emit_region_pass_batch(origin_tbl, RenderPass.Tripwire, -100.0f64, 8.0f64, 8.0f64, mut masks, mut batch)
+    let st: MdiStats = mb.build_faced(faced, 80.0f64, 90.0f64, 40.0f64, DrawMode.InstancedQuadStrip, TraverseStats.all_visible(1u32))
+    r0.total_quads().to_u64() + r3.total_quads().to_u64() + d0.to_u64() + d3.to_u64() + st.commands_emitted.to_u64()
+}
+
+test "twenty_eight_buckets_slanted_unculled_and_tripwire_visibility" {
+    assert MDI_PASS_COUNT == 4u32
+    assert FACE_BUCKET_COUNT == 7u32
+    assert MDI_BUCKET_COUNT == 28u32
+
+    assert RenderPass.Solid.to_u8() == 0u8
+    assert RenderPass.Cutout.to_u8() == 1u8
+    assert RenderPass.Translucent.to_u8() == 2u8
+    assert RenderPass.Tripwire.to_u8() == 3u8
+    assert RenderPass.from_u8(3u8) == .Some(RenderPass.Tripwire)
+    assert RenderPass.from_u8(4u8) == .None
+
+    let passes: [RenderPass; 4] = [RenderPass.Solid, RenderPass.Cutout, RenderPass.Translucent, RenderPass.Tripwire]
+    let p_i: u64 = 0u64
+    while p_i < 4u64 {
+        let f_i: u8 = 0u8
+        while f_i < 7u8 {
+            assert bucket_index(passes[p_i], FacingBucket.from_u8(f_i)) == p_i * 7u64 + f_i.to_u64()
+            f_i += 1u8
+        }
+        p_i += 1u64
+    }
+    assert bucket_index(RenderPass.Tripwire, FacingBucket.Unassigned) == 27u64
+
+    // Section (1, 2, -1) spans [16..32] x [32..48] x [-16..0].
+    let sx: i32 = 1i32
+    let sy: i32 = 2i32
+    let sz: i32 = -1i32
+    let side_cams: [(f64, f64, f64); 6] = [
+        (-40.0f64, 40.0f64, -8.0f64),
+        (90.0f64, 40.0f64, -8.0f64),
+        (24.0f64, -20.0f64, -8.0f64),
+        (24.0f64, 90.0f64, -8.0f64),
+        (24.0f64, 40.0f64, -60.0f64),
+        (24.0f64, 40.0f64, 50.0f64),
+    ]
+    let hidden_face: [FacingBucket; 6] = [
+        FacingBucket.East,
+        FacingBucket.West,
+        FacingBucket.Up,
+        FacingBucket.Down,
+        FacingBucket.South,
+        FacingBucket.North,
+    ]
+    let ci: u64 = 0u64
+    while ci < 6u64 {
+        let cam: (f64, f64, f64) = side_cams[ci]
+        let ms: u8 = section_visible_face_mask_for_pass(RenderPass.Solid, sx, sy, sz, cam.0, cam.1, cam.2)
+        assert !face_mask_allows(ms, hidden_face[ci])
+        assert face_mask_allows(ms, FacingBucket.Unassigned)
+        assert section_visible_face_mask_for_pass(RenderPass.Tripwire, sx, sy, sz, cam.0, cam.1, cam.2) == FACE_MASK_ALL
+        ci += 1u64
+    }
+
+    // MdiBatchBuilder.build_faced across all 28 buckets from exterior (+X, +Y, +Z) octant.
+    let rid: u64 = section_region_id(sx, sy, sz)
+    let ranges: SectionFacingRanges = SectionFacingRanges {
+        first: [0u32, 10u32, 20u32, 30u32, 40u32, 50u32, 60u32],
+        count: [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32],
+    }
+    let fin: [SectionFacingInput; 4] = [
+        SectionFacingInput { region_id: rid, sx: sx, sy: sy, sz: sz, pass: RenderPass.Solid, ranges: ranges },
+        SectionFacingInput { region_id: rid, sx: sx, sy: sy, sz: sz, pass: RenderPass.Cutout, ranges: ranges },
+        SectionFacingInput { region_id: rid, sx: sx, sy: sy, sz: sz, pass: RenderPass.Translucent, ranges: ranges },
+        SectionFacingInput { region_id: rid, sx: sx, sy: sy, sz: sz, pass: RenderPass.Tripwire, ranges: ranges },
+    ]
+    let mb: MdiBatchBuilder = MdiBatchBuilder.new(64u32)
+    let st: MdiStats = mb.build_faced(fin, 80.0f64, 90.0f64, 40.0f64, DrawMode.InstancedQuadStrip, TraverseStats.all_visible(1u32))
+    assert st.draw_calls_issued == 4u32
+    assert st.solid_commands == 4u32
+    assert st.cutout_commands == 4u32
+    assert st.translucent_commands == 4u32
+    assert st.tripwire_commands == 7u32
+    assert st.commands_emitted == 19u32
+    assert st.buckets_backface_culled == 9u32
+    assert st.quads_backface_culled == 3u64 * (1u64 + 3u64 + 5u64)
+    assert mb.pass_batch_range(RenderPass.Solid) == (0u32, 1u32)
+    assert mb.pass_batch_range(RenderPass.Cutout) == (1u32, 1u32)
+    assert mb.pass_batch_range(RenderPass.Translucent) == (2u32, 1u32)
+    assert mb.pass_batch_range(RenderPass.Tripwire) == (3u32, 1u32)
+    assert mb.batches[3u64].pass == RenderPass.Tripwire
+    assert mb.batches[3u64].cmd_count == 7u32
+    assert mb.batches[3u64].quad_count == 28u64
+
+    // Tripwire also survives MdiBatchBuilder.build on back-facing cardinal faces and sorts front-to-back.
+    let r_near: u64 = section_region_id(1i32, 0i32, 0i32)
+    let r_far: u64 = section_region_id(10i32, 0i32, 0i32)
+    let tw_in: [SectionDrawInput; 3] = [
+        SectionDrawInput { region_id: r_far, sx: 10i32, sy: 0i32, sz: 0i32, pass: RenderPass.Tripwire, facing: FacingBucket.East, first_quad: 50u32, quad_count: 2u32 },
+        SectionDrawInput { region_id: r_near, sx: 1i32, sy: 0i32, sz: 0i32, pass: RenderPass.Tripwire, facing: FacingBucket.East, first_quad: 10u32, quad_count: 3u32 },
+        SectionDrawInput { region_id: r_near, sx: 1i32, sy: 0i32, sz: 0i32, pass: RenderPass.Solid, facing: FacingBucket.East, first_quad: 0u32, quad_count: 4u32 },
+    ]
+    let st_tw: MdiStats = mb.build(tw_in, -100.0f64, 8.0f64, 8.0f64, DrawMode.InstancedQuadStrip, TraverseStats.all_visible(2u32))
+    assert st_tw.solid_commands == 0u32
+    assert st_tw.tripwire_commands == 2u32
+    assert st_tw.buckets_backface_culled == 1u32
+    assert mb.pass_batch_range(RenderPass.Tripwire) == (0u32, 2u32)
+    assert mb.batches[0u64].region_id == r_near && mb.batches[1u64].region_id == r_far
+
+    // End-to-end baked pipeline across all 28 buckets (including slanted unculled quads + Tripwire).
+    let tbl: chunk.BakedModelTable = chunk.baked_model_table_new(2u32)
+    let sprites: Vec<chunk.SpriteRect> = Vec.new<chunk.SpriteRect>()
+    sprites.push(chunk.sprite_rect_full())
+    let q28: Vec<chunk.BakedModelQuad> = Vec.with_capacity<chunk.BakedModelQuad>(28u64)
+    let pp: u8 = 0u8
+    while pp < 4u8 {
+        let ff: u8 = 0u8
+        while ff < 6u8 {
+            q28.push(chunk.baked_quad_box_face(
+                0i16, 0i16, 0i16, 64i16, 64i16, 64i16, ff, 0u32, chunk.BAKED_CULL_NONE, chunk.BAKED_TINT_NONE, false, pp,
+            ))
+            ff += 1u8
+        }
+        q28.push(chunk.BakedModelQuad {
+            x: [0i16, 64i16, 64i16, 0i16],
+            y: [0i16, 0i16, 64i16, 64i16],
+            z: [0i16, 64i16, 64i16, 0i16],
+            uv: [0u16; 8],
+            sprite_id: 0u32,
+            cull_face: chunk.BAKED_CULL_NONE,
+            normal_face: chunk.FACE_NORTH,
+            tint_index: chunk.BAKED_TINT_NONE,
+            shade: false,
+            render_pass: pp,
+        })
+        pp += 1u8
+    }
+    assert chunk.baked_model_table_set_state(mut tbl, 1u32, q28.view_of(), chunk.BakedOcclusion.None)
+    let mesher: chunk.BakedModelChunkMesher = chunk.baked_mesher_new(move tbl, move sprites)
+    let pad: chunk.PaddedSection = chunk.padded_section_new()
+    chunk.padded_section_fill_light(mut pad, 0u8, 15u8)
+    chunk.padded_section_set(mut pad, 4u32, 4u32, 4u32, 1u16)
+
+    let mesh_out: chunk.BakedSectionMesh = chunk.baked_section_mesh_with_capacity(64u64)
+    let vq: [u16; 4096] = [0u16; 4096]
+    let vv: [u64; 64] = [0u64; 64]
+    let grid: SectionGrid = SectionGrid.new(0i32, 0i32, 0i32, 2u32, 2u32, 2u32)
+    let origin_tbl: chunk.RegionOriginTable = chunk.region_origin_table_new(512u32, 768u32)
+    let empty_tints: Vec<u32> = Vec.new<u32>()
+    let white: [u32; 4] = [chunk.TINT_WHITE; 4]
+
+    let res: BakedRemeshResult = mesh_baked_section(
+        mesher, pad, empty_tints.view_of(), chunk.BakedTintMode.Uniform, white,
+        0i32, 0i32, 0i32, mut mesh_out, mut vq, mut vv, mut grid, mut origin_tbl,
+    )
+    assert res.ok && !res.cancelled
+    assert res.stats.solid == 7u32 && res.stats.cutout == 7u32 && res.stats.translucent == 7u32
+    assert res.tripwire_quads == 7u32
+    assert res.vertex_count == 28u32 * 4u32 && res.index_count == 28u32 * 6u32
+
+    let tw_ranges: SectionFacingRanges = baked_mesh_facing_ranges(mesh_out, RenderPass.Tripwire, 100u32)
+    assert tw_ranges.total_quads() == 7u32
+    assert tw_ranges.first[6u64] == 127u32 && tw_ranges.count[6u64] == 1u32
+
+    let masks: [u8; 256] = [0u8; 256]
+    let batch: chunk.MultiDrawBatch = chunk.multi_draw_batch_new(64u64)
+    assert emit_region_pass_batch(origin_tbl, RenderPass.Solid, -100.0f64, 8.0f64, 8.0f64, mut masks, mut batch) == 6u32
+    assert (masks[0u64] & (1u8 << FACE_BUCKET_UNASSIGNED)) != 0u8
+    assert (masks[0u64] & (1u8 << FACE_BUCKET_EAST)) == 0u8
+    assert emit_region_pass_batch(origin_tbl, RenderPass.Cutout, -100.0f64, 8.0f64, 8.0f64, mut masks, mut batch) == 6u32
+    assert emit_region_pass_batch(origin_tbl, RenderPass.Translucent, -100.0f64, 8.0f64, 8.0f64, mut masks, mut batch) == 6u32
+    assert emit_region_pass_batch(origin_tbl, RenderPass.Tripwire, -100.0f64, 8.0f64, 8.0f64, mut masks, mut batch) == 7u32
+    assert masks[0u64] == FACE_MASK_ALL
+
+    // Zero heap allocations on all 28-bucket steady-state emit and MDI routing helpers.
+    assert probe_buckets28_zero_alloc(mesh_out, origin_tbl, mut masks, mut batch, mut mb, fin) == 7u64 + 7u64 + 6u64 + 7u64 + 19u64
+}

@@ -1,0 +1,17 @@
+// Clean-room native Blood 3D DDA entity and block-entity occlusion culler.
+// Uses the public Amanatides-Woo (1987) fast voxel traversal algorithm.
+Mod {
+    id: "entitycull"
+    name: "Entity Cull"
+    version: "0.1.0"
+    side: .Client
+    mc: ["1.7.10", "1.21.1", "26.1.2"]
+    // .WorldWrite is required by manifest.hook_required_caps for vetoable .BlockPlace/.BlockBreak;
+    // hooks_v2 only requests marrow.Core and marrow.WorldRead to update OpacityGrid.
+    caps: [.Render, .WorldRead, .WorldWrite]
+    hooks: [.Init, .Shutdown, .ConfigReload, .FrameBegin, .ChunkLoad, .ChunkUnload, .BlockPlace, .BlockBreak]
+    deps: []
+    license: "MIT"
+    authors: ["Marrow Contributors"]
+    repo: "https://github.com/MarrowMC/vessel"
+}

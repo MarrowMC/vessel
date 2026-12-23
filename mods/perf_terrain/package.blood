@@ -1,0 +1,10 @@
+Package {
+    name: "perf_terrain"
+    caps: []
+    unloaded: ["mods/perf_terrain/marrow.blood"]
+    deps: [
+        Dep { name: "math", caps: [] },
+        Dep { name: "chunk", caps: [] },
+        Dep { name: "marrow", caps: [] },
+    ]
+}

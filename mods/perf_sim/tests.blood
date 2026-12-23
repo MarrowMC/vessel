@@ -1,0 +1,1088 @@
+namespace perf_sim
+
+// Unit tests, 256-case seeded oracle tests (seed `0x6D6172726F77u64`), and
+// `@budget(max_heap_allocs: 0)` probes for `mods/perf_sim`.
+
+priv const ORACLE_SEED: u64 = 0x6D6172726F77u64
+
+@derive(Copy)
+priv struct SplitMix {
+    /// Internal 64-bit SplitMix64 state word.
+    pub state: u64
+}
+
+@overflow(wrap)
+priv fn rng_next(mut r: SplitMix) -> u64 {
+    r.state = r.state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = r.state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+@overflow(wrap)
+priv fn rng_new(seed: u64) -> SplitMix {
+    let r: SplitMix = SplitMix { state: seed ^ 0x9E37_79B9_7F4A_7C15u64 }
+    let _: u64 = rng_next(mut r)
+    r
+}
+
+priv fn rng_u64(mut r: SplitMix, hi_excl: u64) -> u64 {
+    if hi_excl <= 1u64 {
+        return 0u64
+    }
+    rng_next(mut r) % hi_excl
+}
+
+priv fn rng_i32(mut r: SplitMix, lo: i32, hi_incl: i32) -> i32 {
+    let span: u64 = (hi_incl.to_i64() - lo.to_i64() + 1i64).to_u64()
+    (lo.to_i64() + rng_u64(mut r, span).to_i64()).to_i32()
+}
+
+priv fn rng_coord_near(mut r: SplitMix, base: i32, span: u32) -> f64 {
+    let mode: u64 = rng_u64(mut r, 8u64)
+    let int_part: i32 = rng_i32(mut r, base - 3i32, base + span.to_i32() + 3i32)
+    let f: f64 = int_part.to_f64()
+    if mode == 0u64 {
+        f
+    } else if mode == 1u64 {
+        f - 0.5e-7f64
+    } else if mode == 2u64 {
+        f + 0.5e-7f64
+    } else if mode == 3u64 {
+        f - 1.5e-7f64
+    } else if mode == 4u64 {
+        f + 1.5e-7f64
+    } else {
+        let frac: f64 = (rng_next(mut r) & 0xFFFFu64).to_f64() / 65536.0f64
+        f + frac
+    }
+}
+
+priv fn unwrap_grid(move opt: Option<VoxelGrid>) -> VoxelGrid {
+    match move opt {
+        .Some(g) => move g
+        .None => VoxelGrid.empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Brute-force reference oracles
+// ---------------------------------------------------------------------------
+
+priv fn brute_sweep_axis(aabb: Aabb, grid: VoxelGrid, delta: f64, axis: u32) -> f64 {
+    if !Aabb.is_valid(aabb) || !std.f64.is_finite(delta) {
+        return 0.0f64
+    }
+    if delta == 0.0f64 || std.f64.abs(delta) < COLLIDE_EPS {
+        return 0.0f64
+    }
+    let best: f64 = delta
+    let ox: i64 = grid.origin_x.to_i64()
+    let oy: i64 = grid.origin_y.to_i64()
+    let oz: i64 = grid.origin_z.to_i64()
+    let ly: u64 = 0u64
+    while ly < grid.size_y.to_u64() {
+        let wy: i32 = (oy + ly.to_i64()).to_i32()
+        let y0: f64 = wy.to_f64()
+        let y1: f64 = (oy + ly.to_i64() + 1i64).to_f64()
+        let lz: u64 = 0u64
+        while lz < grid.size_z.to_u64() {
+            let wz: i32 = (oz + lz.to_i64()).to_i32()
+            let z0: f64 = wz.to_f64()
+            let z1: f64 = (oz + lz.to_i64() + 1i64).to_f64()
+            let lx: u64 = 0u64
+            while lx < grid.size_x.to_u64() {
+                let wx: i32 = (ox + lx.to_i64()).to_i32()
+                if VoxelGrid.is_solid(grid, wx, wy, wz) {
+                    let x0: f64 = wx.to_f64()
+                    let x1: f64 = (ox + lx.to_i64() + 1i64).to_f64()
+                    if axis == 0u32 {
+                        if aabb.max_y - y0 > COLLIDE_EPS && y1 - aabb.min_y > COLLIDE_EPS
+                            && aabb.max_z - z0 > COLLIDE_EPS && z1 - aabb.min_z > COLLIDE_EPS
+                        {
+                            if best > 0.0f64 {
+                                let gap: f64 = x0 - aabb.max_x
+                                if gap >= -COLLIDE_EPS && gap < best {
+                                    best = if gap < COLLIDE_EPS { 0.0f64 } else { gap }
+                                }
+                            } else if best < 0.0f64 {
+                                let gap: f64 = x1 - aabb.min_x
+                                if gap <= COLLIDE_EPS && gap > best {
+                                    best = if gap > -COLLIDE_EPS { 0.0f64 } else { gap }
+                                }
+                            }
+                        }
+                    } else if axis == 1u32 {
+                        if aabb.max_x - x0 > COLLIDE_EPS && x1 - aabb.min_x > COLLIDE_EPS
+                            && aabb.max_z - z0 > COLLIDE_EPS && z1 - aabb.min_z > COLLIDE_EPS
+                        {
+                            if best > 0.0f64 {
+                                let gap: f64 = y0 - aabb.max_y
+                                if gap >= -COLLIDE_EPS && gap < best {
+                                    best = if gap < COLLIDE_EPS { 0.0f64 } else { gap }
+                                }
+                            } else if best < 0.0f64 {
+                                let gap: f64 = y1 - aabb.min_y
+                                if gap <= COLLIDE_EPS && gap > best {
+                                    best = if gap > -COLLIDE_EPS { 0.0f64 } else { gap }
+                                }
+                            }
+                        }
+                    } else {
+                        if aabb.max_x - x0 > COLLIDE_EPS && x1 - aabb.min_x > COLLIDE_EPS
+                            && aabb.max_y - y0 > COLLIDE_EPS && y1 - aabb.min_y > COLLIDE_EPS
+                        {
+                            if best > 0.0f64 {
+                                let gap: f64 = z0 - aabb.max_z
+                                if gap >= -COLLIDE_EPS && gap < best {
+                                    best = if gap < COLLIDE_EPS { 0.0f64 } else { gap }
+                                }
+                            } else if best < 0.0f64 {
+                                let gap: f64 = z1 - aabb.min_z
+                                if gap <= COLLIDE_EPS && gap > best {
+                                    best = if gap > -COLLIDE_EPS { 0.0f64 } else { gap }
+                                }
+                            }
+                        }
+                    }
+                }
+                lx += 1u64
+            }
+            lz += 1u64
+        }
+        ly += 1u64
+    }
+    if std.f64.abs(best) < COLLIDE_EPS { 0.0f64 } else { best }
+}
+
+priv fn brute_poi_nearest(
+    items: [PoiEntry],
+    qx: i32,
+    qy: i32,
+    qz: i32,
+    radius: i32,
+    kind_mask: u32,
+) -> Option<PoiMatch> {
+    if radius < 0i32 || kind_mask == 0u32 {
+        return .None
+    }
+    let r_u64: u64 = radius.to_u64()
+    let r_sq: u64 = r_u64 * r_u64
+    let found: bool = false
+    let best_sq: u64 = r_sq
+    let best: PoiEntry = empty_poi_entry()
+    let i: u64 = 0u64
+    while i < items.len() {
+        let e: PoiEntry = items[i]
+        if (e.kind & kind_mask) != 0u32 {
+            let dx: u64 = abs_diff_i32(e.x, qx)
+            let dy: u64 = abs_diff_i32(e.y, qy)
+            let dz: u64 = abs_diff_i32(e.z, qz)
+            if dx <= r_u64 && dy <= r_u64 && dz <= r_u64 {
+                let d_sq: u64 = dx * dx + dy * dy + dz * dz
+                if d_sq <= best_sq {
+                    let take: bool = if !found {
+                        true
+                    } else if d_sq != best_sq {
+                        d_sq < best_sq
+                    } else if e.x != best.x {
+                        e.x < best.x
+                    } else if e.y != best.y {
+                        e.y < best.y
+                    } else {
+                        e.z < best.z
+                    }
+                    if take {
+                        found = true
+                        best_sq = d_sq
+                        best = e
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if found { .Some(PoiMatch { entry: best, dist_sq: best_sq }) } else { .None }
+}
+
+priv fn brute_tick_drain(mut items: Vec<ScheduledTick>, up_to: u64, mut out: Vec<ScheduledTick>) {
+    let keep: Vec<ScheduledTick> = Vec.with_capacity<ScheduledTick>(items.len())
+    let start: u64 = out.len()
+    let i: u64 = 0u64
+    while i < items.len() {
+        let t: ScheduledTick = items[i]
+        if t.trigger_tick <= up_to {
+            out.push(t)
+        } else {
+            keep.push(t)
+        }
+        i += 1u64
+    }
+    // Simple selection sort for an independent reference implementation.
+    let end: u64 = out.len()
+    let a: u64 = start
+    while a < end {
+        let min_i: u64 = a
+        let b: u64 = a + 1u64
+        while b < end {
+            if tick_before(out[b], out[min_i]) {
+                min_i = b
+            }
+            b += 1u64
+        }
+        if min_i != a {
+            let tmp: ScheduledTick = out[a]
+            out[a] = out[min_i]
+            out[min_i] = tmp
+        }
+        a += 1u64
+    }
+    items = move keep
+}
+
+// ---------------------------------------------------------------------------
+// 2. Collision unit tests & 256-case oracle
+// ---------------------------------------------------------------------------
+
+test "collision_guards_and_epsilon_boundaries" {
+    let g: VoxelGrid = unwrap_grid(move VoxelGrid.section(0i32, 0i32, 0i32))
+    assert VoxelGrid.is_empty(g)
+    assert VoxelGrid.set_solid(mut g, 2i32, 1i32, 1i32, true)
+    assert !VoxelGrid.set_solid(mut g, 16i32, 0i32, 0i32, true)
+    assert !VoxelGrid.set_solid(mut g, -1i32, 0i32, 0i32, true)
+    assert VoxelGrid.is_solid(g, 2i32, 1i32, 1i32)
+    assert !VoxelGrid.is_solid(g, 2i32, 0i32, 1i32)
+    assert g.solid_count == 1u64
+    assert VoxelGrid.layer_solid_count(g, 1u32) == 1u32
+    assert VoxelGrid.layer_solid_count(g, 0u32) == 0u32
+    assert VoxelGrid.layer_solid_count(g, 99u32) == 0u32
+
+    let b: Aabb = Aabb.new(0.2f64, 1.1f64, 1.1f64, 0.8f64, 1.9f64, 1.9f64)
+    // Early exit on zero and -0.0 (normalized to +0.0).
+    let neg_zero: f64 = std.f64.from_bits(0x8000_0000_0000_0000u64)
+    assert std.f64.to_bits(sweep_axis_x(b, g, 0.0f64)) == 0u64
+    assert std.f64.to_bits(sweep_axis_x(b, g, neg_zero)) == 0u64
+    assert std.f64.to_bits(sweep_axis_y(b, g, 5.0e-8f64)) == 0u64
+    assert std.f64.to_bits(sweep_axis_z(b, g, -9.9e-8f64)) == 0u64
+
+    // Exact 1e-7 step in open air is allowed.
+    assert sweep_axis_x(b, g, COLLIDE_EPS) == COLLIDE_EPS
+
+    // NaN / Inf fail closed to 0.0.
+    let nan: f64 = std.f64.NAN
+    let inf: f64 = std.f64.INFINITY
+    let ninf: f64 = std.f64.NEG_INFINITY
+    assert sweep_axis_x(b, g, nan) == 0.0f64
+    assert sweep_axis_y(b, g, inf) == 0.0f64
+    assert sweep_axis_z(b, g, ninf) == 0.0f64
+    assert sweep_axis_x(Aabb.new(nan, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 1.0f64), g, 1.0f64) == 0.0f64
+    assert sweep_axis_y(Aabb.new(0.0f64, inf, 0.0f64, 1.0f64, 1.0f64, 1.0f64), g, 1.0f64) == 0.0f64
+    assert sweep_axis_z(Aabb.new(0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, ninf), g, 1.0f64) == 0.0f64
+    assert sweep_axis_x(Aabb.new(2.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 1.0f64), g, 1.0f64) == 0.0f64
+    let (mx, my, mz) = sweep_move(b, g, 1.0f64, nan, 1.0f64)
+    assert mx == 0.0f64 && my == 0.0f64 && mz == 0.0f64
+
+    // Direct hit against [2, 3] stops at 2.0 - 0.8 = 1.2.
+    assert std.f64.abs(sweep_axis_x(b, g, 5.0f64) - 1.2f64) <= 1.0e-15f64
+
+    // Orthogonal graze within <= 1e-7 passes without colliding.
+    let graze: Aabb = Aabb.new(0.2f64, 0.0f64, 1.1f64, 0.8f64, 1.0f64 + 0.5e-7f64, 1.9f64)
+    assert sweep_axis_x(graze, g, 5.0f64) == 5.0f64
+    // Orthogonal overlap > 1e-7 collides.
+    let hit_edge: Aabb = Aabb.new(0.2f64, 0.0f64, 1.1f64, 0.8f64, 1.0f64 + 2.0e-7f64, 1.9f64)
+    assert std.f64.abs(sweep_axis_x(hit_edge, g, 5.0f64) - 1.2f64) <= 1.0e-15f64
+
+    // Slight penetration within 1e-7 clamps to 0.0; deep penetration > 1e-7 passes that front face.
+    let slight_in: Aabb = Aabb.new(1.2f64, 1.1f64, 1.1f64, 2.0f64 + 0.5e-7f64, 1.9f64, 1.9f64)
+    assert sweep_axis_x(slight_in, g, 2.0f64) == 0.0f64
+    let deep_in: Aabb = Aabb.new(1.2f64, 1.1f64, 1.1f64, 2.0f64 + 2.0e-7f64, 1.9f64, 1.9f64)
+    assert sweep_axis_x(deep_in, g, 2.0f64) == 2.0f64
+
+    // Extreme finite coordinates outside grid do not overflow or trap.
+    let far: Aabb = Aabb.new(1.0e20f64, 1.1f64, 1.1f64, 1.0e20f64 + 1.0f64, 1.9f64, 1.9f64)
+    assert sweep_axis_x(far, g, 3.0f64) == 3.0f64
+    let huge_neg: Aabb = Aabb.new(-1.0e308f64, 1.1f64, 1.1f64, -1.0e308f64, 1.9f64, 1.9f64)
+    assert sweep_axis_x(huge_neg, g, -5.0f64) == -5.0f64
+
+    // Overflow dimensions fail closed to .None; clear restores empty state.
+    assert VoxelGrid.new(0i32, 0i32, 0i32, 1000u32, 1000u32, 1000u32) is .None
+    assert VoxelGrid.section(200_000_000i32, 0i32, 0i32) is .None
+    assert VoxelGrid.section(-200_000_000i32, 0i32, 0i32) is .None
+    assert VoxelGrid.set_solid(mut g, 2i32, 1i32, 1i32, false)
+    assert VoxelGrid.is_empty(g)
+    assert VoxelGrid.set_solid(mut g, 0i32, 0i32, 0i32, true)
+    VoxelGrid.clear(mut g)
+    assert VoxelGrid.is_empty(g) && sweep_axis_x(b, g, 5.0f64) == 5.0f64
+    assert VoxelGrid.layer_solid_count(g, 0u32) == 0u32
+}
+
+// Vanilla order: Y first, then the longer of X and Z, with X first on a tie.
+priv fn brute_move(aabb: Aabb, grid: VoxelGrid, dx: f64, dy: f64, dz: f64) -> (f64, f64, f64) {
+    let ry: f64 = brute_sweep_axis(aabb, grid, dy, 1u32)
+    let fallen: Aabb = Aabb.offset(aabb, 0.0f64, ry, 0.0f64)
+    if std.f64.abs(dz) > std.f64.abs(dx) {
+        let rz: f64 = brute_sweep_axis(fallen, grid, dz, 2u32)
+        (brute_sweep_axis(Aabb.offset(fallen, 0.0f64, 0.0f64, rz), grid, dx, 0u32), ry, rz)
+    } else {
+        let rx: f64 = brute_sweep_axis(fallen, grid, dx, 0u32)
+        (rx, ry, brute_sweep_axis(Aabb.offset(fallen, rx, 0.0f64, 0.0f64), grid, dz, 2u32))
+    }
+}
+
+test "an entity walking through a world that is being mined and built moves like in vanilla" {
+    let rng: SplitMix = rng_new(ORACLE_SEED ^ 0x7777u64)
+    let g: VoxelGrid = unwrap_grid(move VoxelGrid.new(-4i32, -4i32, -4i32, 8u32, 8u32, 8u32))
+    let stopped: u32 = 0u32
+    for step in 0u32..250u32 {
+        for _ in 0u32..4u32 {
+            let x: i32 = rng_i32(mut rng, -4i32, 3i32)
+            let y: i32 = rng_i32(mut rng, -4i32, 3i32)
+            let z: i32 = rng_i32(mut rng, -4i32, 3i32)
+            assert VoxelGrid.set_solid(mut g, x, y, z, rng_u64(mut rng, 3u64) == 0u64)
+        }
+        let at: Aabb = Aabb.offset(
+            Aabb.new(0.0f64, 0.0f64, 0.0f64, 0.6f64, 0.9f64, 0.6f64),
+            rng_i32(mut rng, -30i32, 24i32).to_f64() * 0.125f64,
+            rng_i32(mut rng, -30i32, 24i32).to_f64() * 0.125f64,
+            rng_i32(mut rng, -30i32, 24i32).to_f64() * 0.125f64,
+        )
+        let dx: f64 = rng_i32(mut rng, -8i32, 8i32).to_f64() * 0.25f64
+        let dy: f64 = rng_i32(mut rng, -8i32, 8i32).to_f64() * 0.25f64
+        let dz: f64 = rng_i32(mut rng, -8i32, 8i32).to_f64() * 0.25f64
+        let moved: (f64, f64, f64) = sweep_move(at, g, dx, dy, dz)
+        assert (step, moved) == (step, brute_move(at, g, dx, dy, dz))
+        stopped += if moved == (dx, dy, dz) { 0u32 } else { 1u32 }
+    }
+    assert stopped > 40u32 && stopped < 210u32
+}
+
+test "a long X sweep stops at a block anywhere on the way, and sweep_move lands before it walks" {
+    // 140 voxels to each side, so a row spans several of the u64 words that store it.
+    let g: VoxelGrid = unwrap_grid(move VoxelGrid.new(-140i32, -4i32, -4i32, 281u32, 6u32, 6u32))
+    let player: Aabb = Aabb.new(0.2f64, 0.0f64, 0.2f64, 0.8f64, 1.8f64, 0.8f64)
+    for x in 1i32..140i32 {
+        assert VoxelGrid.set_solid(mut g, x, 0i32, 0i32, true) && VoxelGrid.set_solid(mut g, -x, 0i32, 0i32, true)
+        assert (x, std.f64.abs(sweep_axis_x(player, g, 200.0f64) - (x.to_f64() - 0.8f64)) <= 1.0e-12f64) == (x, true)
+        assert (x, std.f64.abs(sweep_axis_x(player, g, -200.0f64) - (0.8f64 - x.to_f64())) <= 1.0e-12f64) == (x, true)
+        assert VoxelGrid.set_solid(mut g, x, 0i32, 0i32, false) && VoxelGrid.set_solid(mut g, -x, 0i32, 0i32, false)
+    }
+
+    assert VoxelGrid.set_solid(mut g, 110i32, 0i32, 0i32, true)
+    // Floor at y = -1 across x = 0..10.
+    let fx: i32 = 0i32
+    while fx <= 10i32 {
+        assert VoxelGrid.set_solid(mut g, fx, -1i32, 0i32, true)
+        fx += 1i32
+    }
+    let (rx, ry, rz) = sweep_move(Aabb.offset(player, 0.0f64, 2.0f64, 0.0f64), g, 120.0f64, -5.0f64, 0.5f64)
+    assert std.f64.abs(ry - (-2.0f64)) <= 1.0e-12f64
+    assert std.f64.abs(rx - 109.2f64) <= 1.0e-12f64
+    assert std.f64.abs(rz - 0.5f64) <= 1.0e-12f64
+}
+
+test "collision_oracle_256_seeded" {
+    let rng: SplitMix = rng_new(ORACLE_SEED)
+    let case_i: u64 = 0u64
+    while case_i < 256u64 {
+        let ox: i32 = rng_i32(mut rng, -64i32, 64i32)
+        let oy: i32 = rng_i32(mut rng, -64i32, 64i32)
+        let oz: i32 = rng_i32(mut rng, -64i32, 64i32)
+        // Exercise narrow, chunk-sized, and multi-word (>64) X widths.
+        let sx: u32 = if (case_i & 7u64) == 0u64 {
+            rng_u64(mut rng, 80u64).to_u32() + 1u32
+        } else {
+            rng_u64(mut rng, 12u64).to_u32() + 1u32
+        }
+        let sy: u32 = rng_u64(mut rng, 6u64).to_u32() + 1u32
+        let sz: u32 = rng_u64(mut rng, 6u64).to_u32() + 1u32
+        let g: VoxelGrid = unwrap_grid(move VoxelGrid.new(ox, oy, oz, sx, sy, sz))
+        let density_pct: u64 = match case_i % 5u64 {
+            0u64 => 0u64
+            1u64 => 10u64
+            2u64 => 35u64
+            3u64 => 75u64
+            _ => 100u64
+        }
+        let ly: u32 = 0u32
+        while ly < sy {
+            let lz: u32 = 0u32
+            while lz < sz {
+                let lx: u32 = 0u32
+                while lx < sx {
+                    if rng_u64(mut rng, 100u64) < density_pct {
+                        let _: bool = VoxelGrid.set_solid(mut g, ox + lx.to_i32(), oy + ly.to_i32(), oz + lz.to_i32(), true)
+                    }
+                    lx += 1u32
+                }
+                lz += 1u32
+            }
+            ly += 1u32
+        }
+        let x0: f64 = rng_coord_near(mut rng, ox, sx)
+        let x1: f64 = rng_coord_near(mut rng, ox, sx)
+        let y0: f64 = rng_coord_near(mut rng, oy, sy)
+        let y1: f64 = rng_coord_near(mut rng, oy, sy)
+        let z0: f64 = rng_coord_near(mut rng, oz, sz)
+        let z1: f64 = rng_coord_near(mut rng, oz, sz)
+        let aabb: Aabb = Aabb.new(
+            if x0 <= x1 { x0 } else { x1 },
+            if y0 <= y1 { y0 } else { y1 },
+            if z0 <= z1 { z0 } else { z1 },
+            if x0 <= x1 { x1 } else { x0 },
+            if y0 <= y1 { y1 } else { y0 },
+            if z0 <= z1 { z1 } else { z0 },
+        )
+        let d_mode: u64 = rng_u64(mut rng, 6u64)
+        let delta: f64 = if d_mode == 0u64 {
+            0.0f64
+        } else if d_mode == 1u64 {
+            5.0e-8f64
+        } else if d_mode == 2u64 {
+            -5.0e-8f64
+        } else if d_mode == 3u64 {
+            ((rng_i32(mut rng, -90i32, 90i32)).to_f64()) + ((rng_next(mut rng) & 1023u64).to_f64() / 1024.0f64)
+        } else if d_mode == 4u64 {
+            1.0e6f64
+        } else {
+            -1.0e6f64
+        }
+        assert std.f64.to_bits(sweep_axis_x(aabb, g, delta)) == std.f64.to_bits(brute_sweep_axis(aabb, g, delta, 0u32))
+        assert std.f64.to_bits(sweep_axis_y(aabb, g, delta)) == std.f64.to_bits(brute_sweep_axis(aabb, g, delta, 1u32))
+        assert std.f64.to_bits(sweep_axis_z(aabb, g, delta)) == std.f64.to_bits(brute_sweep_axis(aabb, g, delta, 2u32))
+        case_i += 1u64
+    }
+    assert case_i == 256u64
+}
+
+// ---------------------------------------------------------------------------
+// 3. POI spatial index unit tests & 256-case oracle
+// ---------------------------------------------------------------------------
+
+test "poi_basic_upsert_remove_and_rehash" {
+    let idx: PoiSpatialIndex = PoiSpatialIndex.new()
+    assert PoiSpatialIndex.is_empty(idx)
+    assert PoiSpatialIndex.find_nearest_in_range(idx, 0i32, 0i32, 0i32, 64i32, POI_ALL) is .None
+    assert PoiSpatialIndex.find_nearest_in_range(idx, 0i32, 0i32, 0i32, -1i32, POI_ALL) is .None
+    assert PoiSpatialIndex.find_nearest_in_range(idx, 0i32, 0i32, 0i32, 64i32, 0u32) is .None
+
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(15i32, 64i32, -1i32, POI_BED, 1u32))
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(16i32, 64i32, 0i32, POI_WORKSTATION, 2u32))
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(-17i32, 64i32, -16i32, POI_NETHER_PORTAL, 3u32))
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(0i32, 64i32, 0i32, POI_BELL, 4u32))
+    assert PoiSpatialIndex.len(idx) == 4u64
+    assert PoiSpatialIndex.section_count(idx) == 4u64
+
+    // Radius 0 matches only exact coordinate.
+    let m0: Option<PoiMatch> = PoiSpatialIndex.find_nearest_in_range(idx, 0i32, 64i32, 0i32, 0i32, POI_BELL)
+    assert m0 == .Some(PoiMatch { entry: PoiEntry.new(0i32, 64i32, 0i32, POI_BELL, 4u32), dist_sq: 0u64 })
+    assert PoiSpatialIndex.find_nearest_in_range(idx, 1i32, 64i32, 0i32, 0i32, POI_BELL) is .None
+
+    // Upsert replaces kind and payload and updates kind_union accurately.
+    assert !PoiSpatialIndex.insert(mut idx, PoiEntry.new(0i32, 64i32, 0i32, POI_BED, 99u32))
+    assert PoiSpatialIndex.len(idx) == 4u64
+    assert PoiSpatialIndex.find_nearest_in_range(idx, 0i32, 64i32, 0i32, 100i32, POI_BELL) is .None
+    let bed: PoiEntry = PoiEntry.new(0i32, 64i32, 0i32, POI_BED, 99u32)
+    assert PoiSpatialIndex.find_nearest_in_range(idx, 0i32, 64i32, 0i32, 100i32, POI_BED) == .Some(PoiMatch { entry: bed, dist_sq: 0u64 })
+    assert PoiSpatialIndex.get(idx, 0i32, 64i32, 0i32) == .Some(bed)
+
+    // Remove and re-remove.
+    assert PoiSpatialIndex.remove(mut idx, 0i32, 64i32, 0i32)
+    assert !PoiSpatialIndex.remove(mut idx, 0i32, 64i32, 0i32)
+    assert PoiSpatialIndex.len(idx) == 3u64
+    assert PoiSpatialIndex.section_count(idx) == 3u64
+
+    // Deterministic tie-breaking across symmetric equidistant POIs across sections.
+    PoiSpatialIndex.clear(mut idx)
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(16i32, 0i32, 0i32, POI_BED, 1u32))
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(-16i32, 0i32, 0i32, POI_BED, 2u32))
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(0i32, -16i32, 0i32, POI_BED, 3u32))
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(0i32, 0i32, -16i32, POI_BED, 4u32))
+    let tie: Option<PoiMatch> = PoiSpatialIndex.find_nearest_in_range(idx, 0i32, 0i32, 0i32, 16i32, POI_BED)
+    assert tie == .Some(PoiMatch { entry: PoiEntry.new(-16i32, 0i32, 0i32, POI_BED, 2u32), dist_sq: 256u64 })
+
+    // Rehash across 200 distinct sections, delete 180, confirm remaining 20 survive backward-shift.
+    PoiSpatialIndex.clear(mut idx)
+    let i: i32 = 0i32
+    while i < 200i32 {
+        assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(i * 16i32, 0i32, (i * 7i32) * 16i32, POI_WORKSTATION, i.to_u32()))
+        i += 1i32
+    }
+    assert PoiSpatialIndex.section_count(idx) == 200u64
+    let d: i32 = 0i32
+    while d < 180i32 {
+        assert PoiSpatialIndex.remove(mut idx, d * 16i32, 0i32, (d * 7i32) * 16i32)
+        d += 1i32
+    }
+    assert PoiSpatialIndex.section_count(idx) == 20u64
+    let k: i32 = 180i32
+    while k < 200i32 {
+        assert PoiSpatialIndex.get(idx, k * 16i32, 0i32, (k * 7i32) * 16i32) is .Some(_)
+        k += 1i32
+    }
+}
+
+test "a closer POI just across a section border wins, and ties go to the lowest coordinate" {
+    // Room for many sections, so that the search walks outwards from the section of the query.
+    let idx: PoiSpatialIndex = PoiSpatialIndex.with_capacity(256u64, 8u64)
+    let across: PoiEntry = PoiEntry.new(16i32, 15i32, 15i32, POI_BED, 2u32)
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(14i32, 14i32, 15i32, POI_BED, 1u32))
+    assert PoiSpatialIndex.insert(mut idx, across)
+    assert PoiSpatialIndex.find_nearest_in_range(idx, 15i32, 15i32, 15i32, 64i32, POI_BED) == .Some(PoiMatch { entry: across, dist_sq: 1u64 })
+
+    let low: PoiEntry = PoiEntry.new(0i32, 0i32, 90i32, POI_BELL, 3u32)
+    assert PoiSpatialIndex.insert(mut idx, low)
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(0i32, 0i32, 110i32, POI_BELL, 4u32))
+    assert PoiSpatialIndex.find_nearest_in_range(idx, 0i32, 0i32, 100i32, 64i32, POI_BELL) == .Some(PoiMatch { entry: low, dist_sq: 100u64 })
+}
+
+test "poi_early_termination_and_huge_radius" {
+    let idx: PoiSpatialIndex = PoiSpatialIndex.with_capacity(600u64, 600u64)
+    // One nearby bed at (3, 0, 0).
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(3i32, 0i32, 0i32, POI_BED, 7u32))
+    // 500 distant beds spread across 500 distinct far sections.
+    let i: i32 = 1i32
+    while i <= 500i32 {
+        let sx: i32 = 10i32 + (i % 50i32)
+        let sz: i32 = 10i32 + (i / 50i32)
+        assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(sx * 16i32, 0i32, sz * 16i32, POI_BED, i.to_u32()))
+        i += 1i32
+    }
+    let (res, stats) = PoiSpatialIndex.find_nearest_in_range_stats(idx, 8i32, 8i32, 8i32, 2000i32, POI_BED)
+    assert res == .Some(PoiMatch { entry: PoiEntry.new(3i32, 0i32, 0i32, POI_BED, 7u32), dist_sq: 153u64 })
+    assert !stats.used_bucket_scan
+    // Must stop after checking only a tiny neighborhood instead of scanning all 501 sections.
+    assert stats.sections_probed < 32u32
+
+    // Huge radius over extreme i32 coordinates must finish quickly without overflow.
+    let sparse: PoiSpatialIndex = PoiSpatialIndex.new()
+    assert PoiSpatialIndex.insert(mut sparse, PoiEntry.new(-2_000_000_000i32, 0i32, 0i32, POI_NETHER_PORTAL, 1u32))
+    assert PoiSpatialIndex.insert(mut sparse, PoiEntry.new(100_000i32, 0i32, 0i32, POI_NETHER_PORTAL, 2u32))
+    let (big_res, big_stats) = PoiSpatialIndex.find_nearest_in_range_stats(
+        sparse,
+        0i32,
+        0i32,
+        0i32,
+        2_147_483_647i32,
+        POI_NETHER_PORTAL,
+    )
+    assert big_res == .Some(PoiMatch {
+        entry: PoiEntry.new(100_000i32, 0i32, 0i32, POI_NETHER_PORTAL, 2u32)
+        dist_sq: 10_000_000_000u64
+    })
+    assert big_stats.used_bucket_scan
+}
+
+// Spread 0 packs the points around section borders, where equal distances are common.
+priv fn poi_coord(mut rng: SplitMix, spread: i32) -> i32 {
+    if spread == 0i32 {
+        rng_i32(mut rng, -1i32, 1i32) * 16i32 + rng_i32(mut rng, -2i32, 1i32)
+    } else {
+        rng_i32(mut rng, -spread, spread)
+    }
+}
+
+test "poi_oracle_256_seeded" {
+    let rng: SplitMix = rng_new(ORACLE_SEED ^ 0x1111_2222_3333_4444u64)
+    let case_i: u64 = 0u64
+    while case_i < 256u64 {
+        let ref_items: Vec<PoiEntry> = Vec.new<PoiEntry>()
+        let ops: u64 = rng_u64(mut rng, 40u64) + 5u64
+        let spread: i32 = [0i32, 12i32, 80i32, 80i32][case_i & 3u64]
+        // Room for 256 sections makes the search walk outwards, a small table makes it scan every section.
+        let idx: PoiSpatialIndex = if (case_i & 4u64) == 0u64 { PoiSpatialIndex.with_capacity(256u64, 64u64) } else { PoiSpatialIndex.new() }
+        let op_i: u64 = 0u64
+        while op_i < ops {
+            let act: u64 = rng_u64(mut rng, 10u64)
+            if act < 5u64 {
+                let e: PoiEntry = PoiEntry.new(
+                    poi_coord(mut rng, spread),
+                    poi_coord(mut rng, spread),
+                    poi_coord(mut rng, spread),
+                    1u32 << rng_u64(mut rng, 4u64).to_u32(),
+                    rng_u64(mut rng, 1000u64).to_u32(),
+                )
+                let added: bool = PoiSpatialIndex.insert(mut idx, e)
+                let found_pos: Option<u64> = .None
+                let ri: u64 = 0u64
+                while ri < ref_items.len() {
+                    if ref_items[ri].x == e.x && ref_items[ri].y == e.y && ref_items[ri].z == e.z {
+                        found_pos = .Some(ri)
+                        break
+                    }
+                    ri += 1u64
+                }
+                match found_pos {
+                    .Some(p) => {
+                        assert !added
+                        ref_items[p] = e
+                    }
+                    .None => {
+                        assert added
+                        ref_items.push(e)
+                    }
+                }
+            } else if act < 7u64 && ref_items.len() > 0u64 {
+                let pick: u64 = rng_u64(mut rng, ref_items.len())
+                let victim: PoiEntry = ref_items[pick]
+                assert PoiSpatialIndex.remove(mut idx, victim.x, victim.y, victim.z)
+                let last_idx: u64 = ref_items.len() - 1u64
+                ref_items[pick] = ref_items[last_idx]
+                let _ = try { ref_items.pop()? } catch { std.NotFound { .. } => empty_poi_entry() }
+            } else {
+                let qx: i32 = poi_coord(mut rng, spread)
+                let qy: i32 = poi_coord(mut rng, spread)
+                let qz: i32 = poi_coord(mut rng, spread)
+                let radius: i32 = if (case_i & 15u64) == 0u64 {
+                    rng_i32(mut rng, -2i32, 300i32)
+                } else {
+                    rng_i32(mut rng, 0i32, if spread == 0i32 { 40i32 } else { spread * 2i32 })
+                }
+                let mask: u32 = rng_u64(mut rng, 16u64).to_u32()
+                let got: Option<PoiMatch> = PoiSpatialIndex.find_nearest_in_range(idx, qx, qy, qz, radius, mask)
+                let want: Option<PoiMatch> = brute_poi_nearest(ref_items.view_of(), qx, qy, qz, radius, mask)
+                assert got == want
+            }
+            assert PoiSpatialIndex.len(idx) == ref_items.len()
+            op_i += 1u64
+        }
+        case_i += 1u64
+    }
+    assert case_i == 256u64
+}
+
+// ---------------------------------------------------------------------------
+// 4. TickWheel unit tests & 256-case oracle
+// ---------------------------------------------------------------------------
+
+test "tick_wheel_horizon_promotion_and_tiebreak" {
+    let w: TickWheel = TickWheel.at(100u64)
+    assert TickWheel.is_empty(w)
+    assert TickWheel.next_due_tick(w) is .None
+    assert TickWheel.occupied_slot_mask(w) == 0u64
+
+    // Delay 0 and 63 land in the wheel; delay 64 lands in overflow.
+    let t0: ScheduledTick = TickWheel.schedule_delay(mut w, 0u64, PRIO_NORMAL, 1i32, 2i32, 3i32, 10u32)
+    let t63: ScheduledTick = TickWheel.schedule_delay(mut w, 63u64, PRIO_NORMAL, 4i32, 5i32, 6i32, 20u32)
+    let t64: ScheduledTick = TickWheel.schedule_delay(mut w, 64u64, PRIO_HIGH, 7i32, 8i32, 9i32, 30u32)
+    assert TickWheel.len(w) == 3u64
+    assert TickWheel.overflow_len(w) == 1u64
+    assert TickWheel.next_due_tick(w) == .Some(100u64)
+
+    // Draining tick 100 advances cursor to 101 and promotes tick 164 into the wheel.
+    let out: Vec<ScheduledTick> = Vec.with_capacity<ScheduledTick>(256u64)
+    assert TickWheel.drain_current_into(mut w, mut out) == 1u64
+    assert out[0u64] == t0
+    assert TickWheel.current_tick(w) == 101u64
+    assert TickWheel.overflow_len(w) == 0u64
+    assert TickWheel.next_due_tick(w) == .Some(163u64)
+
+    // Mixed priority + strict FIFO sub_order at tick 163.
+    let a: ScheduledTick = TickWheel.schedule(mut w, 163u64, PRIO_LOW, 0i32, 0i32, 0i32, 1u32)
+    let b: ScheduledTick = TickWheel.schedule(mut w, 163u64, PRIO_EXTREMELY_HIGH, 0i32, 0i32, 0i32, 2u32)
+    let c: ScheduledTick = TickWheel.schedule(mut w, 163u64, PRIO_NORMAL, 0i32, 0i32, 0i32, 3u32)
+    let d: ScheduledTick = TickWheel.schedule(mut w, 163u64, PRIO_EXTREMELY_HIGH, 0i32, 0i32, 0i32, 4u32)
+    let e: ScheduledTick = TickWheel.schedule(mut w, 163u64, -128i8, 0i32, 0i32, 0i32, 5u32)
+    let f: ScheduledTick = TickWheel.schedule(mut w, 163u64, 127i8, 0i32, 0i32, 0i32, 6u32)
+    out.clear()
+    assert TickWheel.drain_due_into(mut w, 164u64, mut out) == 8u64
+    assert out[0u64] == e
+    assert out[1u64] == b
+    assert out[2u64] == d
+    assert out[3u64] == t63
+    assert out[4u64] == c
+    assert out[5u64] == a
+    assert out[6u64] == f
+    assert out[7u64] == t64
+    assert TickWheel.is_empty(w)
+
+    // Batches above 32 are heap sorted.
+    let rng: SplitMix = rng_new(ORACLE_SEED)
+    for size in 33u64..97u64 {
+        for i in 0u64..size {
+            let _ = TickWheel.schedule(mut w, 200u64, rng_i32(mut rng, -3i32, 3i32).to_i8(), 0i32, 0i32, 0i32, i.to_u32())
+        }
+        out.clear()
+        assert TickWheel.drain_due_into(mut w, 200u64, mut out) == size
+        for j in 1u64..size {
+            assert (size, j, tick_before(out[j - 1u64], out[j])) == (size, j, true)
+        }
+    }
+
+    // Overdue handling and u64::MAX saturation boundary.
+    let ov1: ScheduledTick = TickWheel.schedule(mut w, 50u64, PRIO_NORMAL, 1i32, 0i32, 0i32, 1u32)
+    let ov2: ScheduledTick = TickWheel.schedule(mut w, 10u64, PRIO_LOW, 2i32, 0i32, 0i32, 2u32)
+    assert TickWheel.overdue_len(w) == 2u64
+    assert TickWheel.next_due_tick(w) == .Some(10u64)
+    out.clear()
+    assert TickWheel.drain_due_into(mut w, 20u64, mut out) == 1u64
+    assert out[0u64] == ov2
+    assert TickWheel.current_tick(w) == 201u64
+    out.clear()
+    assert TickWheel.drain_current_into(mut w, mut out) == 1u64
+    assert out[0u64] == ov1
+
+    let tmax: ScheduledTick = TickWheel.schedule_delay(mut w, std.u64.MAX, PRIO_NORMAL, 9i32, 9i32, 9i32, 99u32)
+    assert tmax.trigger_tick == std.u64.MAX
+    out.clear()
+    assert TickWheel.drain_due_into(mut w, std.u64.MAX, mut out) == 1u64
+    assert out[0u64] == tmax
+    assert TickWheel.is_empty(w)
+    // Scheduling again at u64::MAX remains drainable.
+    let tmax2: ScheduledTick = TickWheel.schedule(mut w, std.u64.MAX, PRIO_HIGH, 1i32, 1i32, 1i32, 7u32)
+    out.clear()
+    assert TickWheel.drain_current_into(mut w, mut out) == 1u64
+    assert out[0u64] == tmax2
+
+    // Combined PerfSimState step_server_tick.
+    let st: PerfSimState = PerfSimState.with_capacity(0u64, 4u64, 4u64, 8u64, 8u64)
+    let _ = TickWheel.schedule_delay(mut st.ticks, 0u64, PRIO_NORMAL, 0i32, 0i32, 0i32, 1u32)
+    let _ = TickWheel.schedule_delay(mut st.ticks, 1u64, PRIO_NORMAL, 0i32, 0i32, 0i32, 2u32)
+    assert step_server_tick(mut st) == 1u64
+    assert st.ticks_processed == 1u64 && st.scheduled_drained == 1u64 && st.drained.len() == 1u64
+    assert step_server_tick(mut st) == 1u64
+    assert st.ticks_processed == 2u64 && st.scheduled_drained == 2u64
+
+    // Leaving a world drops its pending ticks and POIs, and the state works again in the next one.
+    let _ = TickWheel.schedule_delay(mut st.ticks, 0u64, PRIO_NORMAL, 0i32, 0i32, 0i32, 3u32)
+    assert PoiSpatialIndex.insert(mut st.poi, PoiEntry.new(0i32, 0i32, 0i32, POI_BED, 1u32))
+    PerfSimState.clear(mut st)
+    assert st.ticks_processed == 0u64 && TickWheel.is_empty(st.ticks) && PoiSpatialIndex.is_empty(st.poi)
+    let next: ScheduledTick = TickWheel.schedule_delay(mut st.ticks, 0u64, PRIO_NORMAL, 0i32, 0i32, 0i32, 4u32)
+    assert step_server_tick(mut st) == 1u64 && st.drained[0u64] == next
+}
+
+test "tick_wheel_oracle_256_seeded" {
+    let rng: SplitMix = rng_new(ORACLE_SEED ^ 0x5555_6666_7777_8888u64)
+    let got_out: Vec<ScheduledTick> = Vec.with_capacity<ScheduledTick>(256u64)
+    let want_out: Vec<ScheduledTick> = Vec.with_capacity<ScheduledTick>(256u64)
+    let case_i: u64 = 0u64
+    while case_i < 256u64 {
+        let start_tick: u64 = if (case_i & 15u64) == 0u64 {
+            std.u64.MAX - 20u64
+        } else if (case_i & 3u64) == 0u64 {
+            0u64
+        } else {
+            rng_u64(mut rng, 1000u64)
+        }
+        let w: TickWheel = TickWheel.at(start_tick)
+        let oracle: Vec<ScheduledTick> = Vec.new<ScheduledTick>()
+        let ops: u64 = rng_u64(mut rng, 48u64) + 6u64
+        let op_i: u64 = 0u64
+        while op_i < ops {
+            let act: u64 = rng_u64(mut rng, 10u64)
+            let ct: u64 = TickWheel.current_tick(w)
+            if act < 6u64 {
+                let kind: u64 = rng_u64(mut rng, 6u64)
+                let trigger: u64 = if kind == 0u64 {
+                    // Overdue (when ct > 0).
+                    std.u64.saturating_sub(ct, rng_u64(mut rng, 10u64) + 1u64)
+                } else if kind == 1u64 {
+                    // Boundary 63/64/65.
+                    std.u64.saturating_add(ct, 63u64 + rng_u64(mut rng, 3u64))
+                } else if kind == 2u64 {
+                    // Same tick burst.
+                    ct
+                } else if kind == 3u64 {
+                    // Inside 64-slot wheel.
+                    std.u64.saturating_add(ct, rng_u64(mut rng, 64u64))
+                } else if kind == 4u64 {
+                    // Near overflow.
+                    std.u64.saturating_add(ct, 64u64 + rng_u64(mut rng, 140u64))
+                } else {
+                    // Far future.
+                    std.u64.saturating_add(ct, rng_u64(mut rng, 1_000_000u64))
+                }
+                let prio: i8 = rng_i32(mut rng, -3i32, 3i32).to_i8()
+                let t: ScheduledTick = TickWheel.schedule(
+                    mut w,
+                    trigger,
+                    prio,
+                    rng_i32(mut rng, -100i32, 100i32),
+                    rng_i32(mut rng, -64i32, 320i32),
+                    rng_i32(mut rng, -100i32, 100i32),
+                    rng_u64(mut rng, 65536u64).to_u32(),
+                )
+                oracle.push(t)
+            } else {
+                let d_kind: u64 = rng_u64(mut rng, 5u64)
+                let up_to: u64 = if d_kind == 0u64 {
+                    ct
+                } else if d_kind == 1u64 {
+                    std.u64.saturating_add(ct, rng_u64(mut rng, 16u64))
+                } else if d_kind == 2u64 {
+                    std.u64.saturating_add(ct, 60u64 + rng_u64(mut rng, 20u64))
+                } else if d_kind == 3u64 {
+                    std.u64.saturating_sub(ct, rng_u64(mut rng, 5u64) + 1u64)
+                } else {
+                    std.u64.MAX
+                }
+                got_out.clear()
+                want_out.clear()
+                let drained: u64 = if d_kind == 0u64 {
+                    TickWheel.drain_current_into(mut w, mut got_out)
+                } else {
+                    TickWheel.drain_due_into(mut w, up_to, mut got_out)
+                }
+                brute_tick_drain(mut oracle, up_to, mut want_out)
+                assert drained == want_out.len()
+                assert got_out.len() == want_out.len()
+                let k: u64 = 0u64
+                while k < want_out.len() {
+                    assert got_out[k] == want_out[k]
+                    k += 1u64
+                }
+            }
+            assert TickWheel.len(w) == oracle.len()
+            assert TickWheel.is_empty(w) == (oracle.len() == 0u64)
+            // Verify next_due_tick matches oracle minimum.
+            let o_next: Option<u64> = if oracle.len() == 0u64 {
+                .None
+            } else {
+                let mn: u64 = std.u64.MAX
+                let oi: u64 = 0u64
+                while oi < oracle.len() {
+                    if oracle[oi].trigger_tick < mn {
+                        mn = oracle[oi].trigger_tick
+                    }
+                    oi += 1u64
+                }
+                .Some(mn)
+            }
+            assert TickWheel.next_due_tick(w) == o_next
+            op_i += 1u64
+        }
+        case_i += 1u64
+    }
+    assert case_i == 256u64
+}
+
+// ---------------------------------------------------------------------------
+// 5. Zero-allocation `@budget(max_heap_allocs: 0)` probes
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn probe_collision_zero_alloc(grid: VoxelGrid) -> f64 {
+    let aabb: Aabb = Aabb.new(0.2f64, 1.0f64, 0.2f64, 0.8f64, 2.8f64, 0.8f64)
+    let sx: f64 = sweep_axis_x(aabb, grid, 120.0f64)
+    let sy: f64 = sweep_axis_y(aabb, grid, -10.0f64)
+    let sz: f64 = sweep_axis_z(aabb, grid, 10.0f64)
+    let (mx, my, mz) = sweep_move(aabb, grid, 120.0f64, -10.0f64, 10.0f64)
+    sx + sy + sz + mx + my + mz
+}
+
+@budget(max_heap_allocs: 0)
+priv fn probe_poi_zero_alloc(mut idx: PoiSpatialIndex) -> bool {
+    let m1: Option<PoiMatch> = PoiSpatialIndex.find_nearest_in_range(idx, 4i32, 4i32, 4i32, 256i32, POI_BED)
+    let _: bool = PoiSpatialIndex.insert(mut idx, PoiEntry.new(2i32, 2i32, 2i32, POI_BELL, 1u32))
+    let m2: Option<PoiMatch> = PoiSpatialIndex.find_nearest_in_range(idx, 2i32, 2i32, 2i32, 32i32, POI_BELL)
+    let _: bool = PoiSpatialIndex.remove(mut idx, 2i32, 2i32, 2i32)
+    (m1 is .Some(_)) && (m2 is .Some(_))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn probe_tick_wheel_zero_alloc(mut st: PerfSimState) -> u64 {
+    let total: u64 = 0u64
+    let round: u64 = 0u64
+    while round < 4u64 {
+        let i: u64 = 0u64
+        while i < 48u64 {
+            let pr: i8 = (3i64 - (i % 7u64).to_i64()).to_i8()
+            let _ = TickWheel.schedule_delay(mut st.ticks, i, pr, i.to_i32(), 0i32, 0i32, i.to_u32())
+            i += 1u64
+        }
+        // Burst 48 mixed-priority ticks onto the same tick to exercise heapsort under @budget.
+        let b: u64 = 0u64
+        while b < 48u64 {
+            let pr2: i8 = ((b % 7u64).to_i64() - 3i64).to_i8()
+            let _ = TickWheel.schedule_delay(mut st.ticks, 0u64, pr2, b.to_i32(), 1i32, 0i32, b.to_u32())
+            b += 1u64
+        }
+        let _ = TickWheel.schedule_delay(mut st.ticks, 64u64, PRIO_HIGH, 9i32, 9i32, 9i32, 9u32)
+        let step: u64 = 0u64
+        while step < 70u64 {
+            total += step_server_tick(mut st)
+            step += 1u64
+        }
+        round += 1u64
+    }
+    total
+}
+
+test "zero_alloc_hot_path_budgets" {
+    let g: VoxelGrid = unwrap_grid(move VoxelGrid.new(0i32, 0i32, 0i32, 128u32, 8u32, 8u32))
+    assert VoxelGrid.set_solid(mut g, 90i32, 1i32, 0i32, true)
+    assert VoxelGrid.set_solid(mut g, 0i32, 0i32, 0i32, true)
+    assert VoxelGrid.set_solid(mut g, 0i32, 1i32, 5i32, true)
+    let col_sum: f64 = probe_collision_zero_alloc(g)
+    assert std.f64.is_finite(col_sum)
+
+    let idx: PoiSpatialIndex = PoiSpatialIndex.with_capacity(64u64, 64u64)
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(6i32, 4i32, 4i32, POI_BED, 1u32))
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(32i32, 4i32, 4i32, POI_WORKSTATION, 2u32))
+    assert probe_poi_zero_alloc(mut idx)
+
+    let st: PerfSimState = PerfSimState.with_capacity(0u64, 8u64, 8u64, 128u64, 128u64)
+    let drained_total: u64 = probe_tick_wheel_zero_alloc(mut st)
+    assert drained_total == 388u64
+    assert TickWheel.pool_len(st.ticks) <= 97u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn probe_throttle_zero_alloc(
+    mut st: PerfSimState,
+    mut th: ChunkTickThrottler,
+    anchors: [ChunkAnchor],
+    candidates: [ChunkCoord],
+    mut out_idx: [u32],
+) -> u64 {
+    th.begin_tick(10u64)
+    let picked: u32 = th.select_chunks_into(candidates, anchors, mut out_idx)
+    let kept: u64 = step_server_tick_throttled(mut st, mut th, anchors, 2u64)
+    picked.to_u64() + kept
+}
+
+test "perf_sim_spatial_chunk_tick_throttling_and_zero_alloc" {
+    assert chunk_chebyshev_dist(-2_147_483_648i32, 0i32, 2_147_483_647i32, 0i32) == 0xFFFF_FFFFu32
+    let anchors: [ChunkAnchor; 1] = [ChunkAnchor { cx: 0i32, cz: 0i32 }]
+    let empty_a: Vec<ChunkAnchor> = Vec.new<ChunkAnchor>()
+    assert chunk_min_anchor_dist(0i32, 0i32, empty_a.view_of()) == std.u32.MAX
+    assert chunk_min_anchor_dist(3i32, -5i32, anchors) == 5u32
+
+    let cfg: ChunkTickThrottleConfig = ChunkTickThrottleConfig.default()
+    assert chunk_tick_interval(cfg, 0u32) == 1u32
+    assert chunk_tick_interval(cfg, 4u32) == 1u32
+    assert chunk_tick_interval(cfg, 5u32) == 2u32
+    assert chunk_tick_interval(cfg, 8u32) == 2u32
+    assert chunk_tick_interval(cfg, 9u32) == 4u32
+    assert chunk_tick_interval(cfg, 12u32) == 4u32
+    assert chunk_tick_interval(cfg, 13u32) == 8u32
+    assert chunk_tick_interval(cfg, 32u32) == 8u32
+    assert chunk_tick_interval(cfg, 33u32) == 0u32
+
+    // Radii given out of order grow to cover the inner ones, and interval 0 means every tick.
+    let odd: ChunkTickThrottleConfig = ChunkTickThrottleConfig {
+        full_rate_radius: 20u32
+        half_rate_radius: 5u32
+        quarter_rate_radius: 6u32
+        max_active_radius: 7u32
+        far_interval: 0u32
+    }.normalized()
+    assert odd.half_rate_radius == 20u32 && odd.quarter_rate_radius == 20u32 && odd.max_active_radius == 20u32
+    assert odd.far_interval == 1u32
+    assert chunk_tick_interval(odd, 20u32) == 1u32 && chunk_tick_interval(odd, 21u32) == 0u32
+
+    // Over 8 consecutive ticks, a half-rate chunk ticks 4 times, quarter-rate 2 times, far 1 time.
+    let c_half: u32 = 0u32
+    let c_q: u32 = 0u32
+    let c_far: u32 = 0u32
+    let t: u64 = 0u64
+    while t < 8u64 {
+        if chunk_should_tick_at_dist(cfg, 6i32, 0i32, 6u32, t) { c_half += 1u32 }
+        if chunk_should_tick_at_dist(cfg, 10i32, 0i32, 10u32, t) { c_q += 1u32 }
+        if chunk_should_tick_at_dist(cfg, 20i32, 0i32, 20u32, t) { c_far += 1u32 }
+        t += 1u64
+    }
+    assert c_half == 4u32 && c_q == 2u32 && c_far == 1u32
+
+    // Far chunks take turns, so no server tick has to run most of them at once.
+    for now in 0u64..8u64 {
+        let due: u32 = 0u32
+        for cx in -32i32..32i32 {
+            if chunk_should_tick_at_dist(cfg, cx, 20i32, 20u32, now) { due += 1u32 }
+        }
+        assert (now, due > 0u32 && due < 24u32) == (now, true)
+    }
+
+    // Per-tick chunk budget and suspension accounting.
+    let bcfg: ChunkTickThrottleConfig = cfg
+    bcfg.max_chunks_per_tick = 2u32
+    bcfg.max_scheduled_ticks_per_tick = 1u32
+    let th: ChunkTickThrottler = ChunkTickThrottler.new(bcfg)
+    th.begin_tick(0u64)
+    let cands: [ChunkCoord; 4] = [
+        ChunkCoord { cx: 0i32, cz: 0i32 },
+        ChunkCoord { cx: 1i32, cz: 0i32 },
+        ChunkCoord { cx: 2i32, cz: 0i32 },
+        ChunkCoord { cx: 50i32, cz: 0i32 },
+    ]
+    let out_idx: [u32; 4] = [0u32; 4]
+    assert th.select_chunks_into(cands, anchors, mut out_idx) == 2u32
+    assert th.stats.allowed == 2u64
+    assert th.stats.throttled_budget == 1u64
+    assert th.stats.suspended == 1u64
+
+    // step_server_tick_throttled keeps 1 tick and defers the second without losing it.
+    let st: PerfSimState = PerfSimState.with_capacity(0u64, 4u64, 4u64, 32u64, 32u64)
+    let _ = TickWheel.schedule(mut st.ticks, 0u64, PRIO_NORMAL, 4i32, 64i32, 4i32, 1u32)
+    let _ = TickWheel.schedule(mut st.ticks, 0u64, PRIO_NORMAL, 8i32, 64i32, 8i32, 2u32)
+    let kept0: u64 = step_server_tick_throttled(mut st, mut th, anchors, 1u64)
+    assert kept0 == 1u64 && st.drained.len() == 1u64
+    assert th.stats.ticks_deferred == 1u64
+    let kept1: u64 = step_server_tick_throttled(mut st, mut th, anchors, 1u64)
+    assert kept1 == 1u64 && TickWheel.len(st.ticks) == 0u64
+
+    // Zero-alloc @budget probe.
+    let _ = TickWheel.schedule(mut st.ticks, 2u64, PRIO_NORMAL, 1i32, 64i32, 1i32, 3u32)
+    assert probe_throttle_zero_alloc(mut st, mut th, anchors, cands, mut out_idx) >= 2u64
+}
+
+test "a throttled block tick runs late, but exactly once and unchanged" {
+    let rng: SplitMix = rng_new(ORACLE_SEED ^ 0x8888u64)
+    let anchors: [ChunkAnchor; 2] = [ChunkAnchor { cx: 0i32, cz: 0i32 }, ChunkAnchor { cx: 40i32, cz: 0i32 }]
+    for run in 0u32..20u32 {
+        let cfg: ChunkTickThrottleConfig = ChunkTickThrottleConfig.default()
+        cfg.max_scheduled_ticks_per_tick = if (run & 1u32) == 0u32 { 0u32 } else { 7u32 }
+        let th: ChunkTickThrottler = ChunkTickThrottler.new(cfg)
+        let st: PerfSimState = PerfSimState.new()
+        let wanted: Vec<ScheduledTick> = Vec.new<ScheduledTick>()
+        for id in 0u32..120u32 {
+            wanted.push(TickWheel.schedule(
+                mut st.ticks,
+                rng_u64(mut rng, 40u64),
+                rng_i32(mut rng, -3i32, 3i32).to_i8(),
+                rng_i32(mut rng, -400i32, 1000i32),
+                rng_i32(mut rng, -64i32, 319i32),
+                rng_i32(mut rng, -400i32, 400i32),
+                id,
+            ))
+        }
+        let runs: Vec<u32> = Vec.filled<u32>(120u64, 0u32)
+        for now in 0u64..200u64 {
+            let _ = step_server_tick_throttled(mut st, mut th, anchors, 0u64)
+            for i in 0u64..st.drained.len() {
+                let got: ScheduledTick = st.drained[i]
+                let want: ScheduledTick = wanted[got.target_id.to_u64()]
+                assert (got.x, got.y, got.z, got.priority) == (want.x, want.y, want.z, want.priority)
+                assert now >= want.trigger_tick
+                let near: bool = chunk_min_anchor_dist(floor_div_16(got.x), floor_div_16(got.z), anchors) <= DEFAULT_FULL_RATE_RADIUS
+                if near && cfg.max_scheduled_ticks_per_tick == 0u32 {
+                    assert now == want.trigger_tick
+                }
+                runs[got.target_id.to_u64()] += 1u32
+            }
+        }
+        for id in 0u64..120u64 {
+            let dist: u32 = chunk_min_anchor_dist(floor_div_16(wanted[id].x), floor_div_16(wanted[id].z), anchors)
+            let in_range: bool = dist <= DEFAULT_MAX_ACTIVE_RADIUS
+            assert (run, id, runs[id]) == (run, id, if in_range { 1u32 } else { 0u32 })
+        }
+    }
+}
+
+test "turning the throttle off runs every block tick on time, however far the players are" {
+    let th: ChunkTickThrottler = ChunkTickThrottler.new(ChunkTickThrottleConfig { enabled: false })
+    let st: PerfSimState = PerfSimState.new()
+    let nobody: Vec<ChunkAnchor> = Vec.new<ChunkAnchor>()
+    let _ = TickWheel.schedule(mut st.ticks, 0u64, PRIO_NORMAL, 5000i32, 64i32, 0i32, 1u32)
+    assert step_server_tick_throttled(mut st, mut th, nobody.view_of(), 1u64) == 1u64
+}
+
+test "perf_sim_epsilon_parity_and_counter_saturation" {
+    assert COLLIDE_EPS == 1.0e-7f64
+    let th: ChunkTickThrottler = ChunkTickThrottler.new(ChunkTickThrottleConfig.default())
+    th.chunks_allowed_this_tick = std.u32.MAX
+    let anchors: [ChunkAnchor; 1] = [ChunkAnchor { cx: 0i32, cz: 0i32 }]
+    assert th.should_tick_chunk(0i32, 0i32, anchors)
+    assert th.chunks_allowed_this_tick == std.u32.MAX
+}

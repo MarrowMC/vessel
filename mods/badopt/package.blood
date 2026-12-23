@@ -1,0 +1,10 @@
+Package {
+    name: "badopt"
+    caps: []
+    unloaded: ["mods/badopt/marrow.blood"]
+    deps: [
+        Dep { name: "bcfg", caps: [] },
+        Dep { name: "math", caps: [] },
+        Dep { name: "marrow", caps: [] }
+    ]
+}

@@ -1,0 +1,1855 @@
+namespace badopt
+
+// Unofficial MIT port of imthosea/BadOptimizations (v2.2.3, MIT).
+//
+// Implements the client-side dirty-flag caching state machine, shared weather
+// factor tracker (`CommonColorFactors`), `.bcfg` and `badoptimizations.txt`
+// configuration codec, built-in mod incompatibility filter, and per-subsystem
+// hit/miss counters (`BadOptStats`). All per-frame `should_*` predicates operate
+// strictly on inline fixed-size state with zero heap allocations.
+
+/// Current upstream-compatible configuration schema version (`v2.2.3` uses `4`).
+pub const CURRENT_CONFIG_VERSION: u32 = 4u32
+
+/// Default in-game time change in ticks required to recompute the lightmap.
+pub const DEFAULT_LIGHTMAP_TIME_CHANGE: u32 = 80u32
+
+/// Minimum `lightmap_time_change_needed_for_update` that keeps lightmap caching active.
+pub const MIN_LIGHTMAP_TIME_CHANGE_ENABLED: u32 = 2u32
+
+/// Default in-game time change in ticks required to recompute the sky color.
+pub const DEFAULT_SKY_COLOR_TIME_CHANGE: u32 = 3u32
+
+/// Underwater visibility tick threshold below which water light is still fading.
+pub const WATER_VISION_FADE_TICKS: i32 = 600i32
+
+/// Remaining night vision duration in ticks at or below which lightmap flicker occurs.
+pub const NIGHT_VISION_FLICKER_TICKS: i32 = 200i32
+
+/// Scale factor applied to rain and thunder gradients (`1.0 - gradient * 0.75`).
+pub const WEATHER_GRADIENT_SCALE: f32 = 0.75f32
+
+/// Single-precision full turn (`2 * pi`) matching vanilla sky angle conversion.
+pub const SKY_ANGLE_TAU: f32 = 6.2831855f32
+
+/// Fast-path FOV modifier when `fov_effect_scale == 0.0` and scoping in first person.
+pub const FOV_SPYGLASS_MODIFIER: f32 = 0.1f32
+
+/// Fast-path neutral FOV modifier when `fov_effect_scale == 0.0` and not scoping.
+pub const FOV_NEUTRAL_MODIFIER: f32 = 1.0f32
+
+/// Header comment emitted at the top of encoded `badopt.bcfg` files.
+pub const CONFIG_HEADER: str = "BadOptimizations (unofficial Marrow port) configuration"
+
+/// Eight corner offsets of the `[-2, +3]` cubic biome sampling box in quart coordinates.
+pub const BIOME_CORNER_OFFSETS: [[i32; 3]; 8] = [
+    [-2i32, -2i32, -2i32],
+    [3i32, -2i32, -2i32],
+    [-2i32, 3i32, -2i32],
+    [3i32, 3i32, -2i32],
+    [-2i32, -2i32, 3i32],
+    [3i32, -2i32, 3i32],
+    [-2i32, 3i32, 3i32],
+    [3i32, 3i32, 3i32],
+]
+
+/// Maximum `i32` value represented as `f64` for safe coordinate clamping.
+priv const I32_MAX_F64: f64 = 2147483647.0f64
+
+/// Minimum `i32` value represented as `f64` for safe coordinate clamping.
+priv const I32_MIN_F64: f64 = -2147483648.0f64
+
+/// Maximum `u32` value represented as `i64` for config threshold validation.
+priv const U32_MAX_I64: i64 = 4294967295i64
+
+// ---------------------------------------------------------------------------
+// Configuration and `.bcfg` / `badoptimizations.txt` codec
+// ---------------------------------------------------------------------------
+
+/// Configuration for all 13 toggleable BadOptimizations optimizations and options.
+@derive(Copy, Eq)
+pub struct BadOptConfig {
+    /// Cancel lightmap texture updates when no tracked lighting input changed.
+    pub enable_lightmap_caching: bool = true
+    /// Ticks of in-game day time delta required to refresh the lightmap (values `< 2` disable it).
+    pub lightmap_time_change_needed_for_update: u32 = DEFAULT_LIGHTMAP_TIME_CHANGE
+    /// Cache sky color unless crossing a biome border or when time/weather triggers a refresh.
+    pub enable_sky_color_caching: bool = true
+    /// Ticks of in-game day time delta required to refresh sky color (values `< 2` share effect).
+    pub skycolor_time_change_needed_for_update: u32 = DEFAULT_SKY_COLOR_TIME_CHANGE
+    /// Cache the formatted FPS debug string until FPS or displayed video settings change.
+    pub enable_fps_string_caching: bool = true
+    /// Enables fog color and distance caching with exact invalidation.
+    pub enable_fog_caching: bool = true
+    /// Enables full F3 debug-overlay string caching with exact invalidation.
+    pub enable_debug_string_caching: bool = true
+    /// Skip debug renderers (bees, village AI, game events, game tests) when they have no entries.
+    pub enable_debug_renderer_disable_if_not_needed: bool = true
+    /// Skip entity renderer map lookups when a direct cached slot is populated.
+    pub enable_entity_renderer_caching: bool = true
+    /// Skip block entity renderer map lookups when a direct cached slot is populated.
+    pub enable_block_entity_renderer_caching: bool = true
+    /// Skip toast manager ticks and draws when the HUD is hidden or no toasts are active.
+    pub enable_toast_optimizations: bool = true
+    /// Cache `getSkyAngle` / `timeOfDay` results while in-game day time is unchanged.
+    pub enable_sky_angle_caching_in_worldrenderer: bool = true
+    /// Skip particle manager rendering when there are zero active particle groups.
+    pub enable_particle_manager_optimization: bool = true
+    /// Bypass FOV modifier math when `fov_effect_scale == 0.0` (`0.1` scoping, else `1.0`).
+    pub enable_remove_redundant_fov_calculations: bool = true
+    /// Skip ticking the tutorial state machine when the game is not in demo mode.
+    pub enable_remove_tutorial_if_not_demo: bool = true
+    /// Skip block entity render/tick checks when a section is empty or lacks a renderer/ticker.
+    pub enable_remove_redundant_block_entity_checks: bool = true
+    /// Cache unpacked shared entity data flags instead of re-reading tracked entity data.
+    pub enable_entity_flag_caching: bool = true
+    /// Append BadOptimizations status text to the debug F3 overlay.
+    pub show_f3_text: bool = true
+    /// Ignore built-in mod incompatibility disables when `true`.
+    pub ignore_mod_incompatibilities: bool = false
+    /// Emit the loaded configuration values to the log during startup.
+    pub log_config: bool = true
+    /// Configuration schema version written to disk (`CURRENT_CONFIG_VERSION` = `4`).
+    pub config_version: u32 = CURRENT_CONFIG_VERSION
+}
+
+/// Returns a `BadOptConfig` initialized with upstream default values.
+pub fn BadOptConfig.new() -> BadOptConfig {
+    BadOptConfig {}
+}
+
+/// Returns `true` when lightmap caching is both enabled and has a threshold of at least `2` ticks.
+pub fn effective_lightmap_caching(cfg: BadOptConfig) -> bool {
+    cfg.enable_lightmap_caching
+        && cfg.lightmap_time_change_needed_for_update >= MIN_LIGHTMAP_TIME_CHANGE_ENABLED
+}
+
+/// Returns a copy of `cfg` with upstream invariants applied (lightmap disabled if threshold `< 2`).
+pub fn normalize_config(cfg: BadOptConfig) -> BadOptConfig {
+    let out: BadOptConfig = cfg
+    if out.lightmap_time_change_needed_for_update < MIN_LIGHTMAP_TIME_CHANGE_ENABLED {
+        out.enable_lightmap_caching = false
+    }
+    out
+}
+
+/// Error returned by strict configuration decoding (`decode_config_strict`).
+@derive(Eq)
+pub enum BadOptConfigError {
+    /// Underlying `.bcfg` syntax error at a 1-based line number.
+    Syntax {
+        /// 1-based source line number where parsing failed.
+        pub line: u64
+        /// Diagnostic message from `bcfg.parse_strict`.
+        pub msg: str
+    }
+    /// A required configuration key was missing from the document.
+    MissingKey {
+        /// Name of the missing configuration key.
+        pub key: str
+    }
+    /// A boolean option was neither `"true"` nor `"false"` (ASCII case-insensitive).
+    InvalidBool {
+        /// Name of the configuration key.
+        pub key: str
+        /// Raw value supplied for `key`.
+        pub value: str
+    }
+    /// A numeric option could not be parsed as a base-10 integer or exceeded `u32` range.
+    InvalidNumber {
+        /// Name of the configuration key.
+        pub key: str
+        /// Raw value supplied for `key`.
+        pub value: str
+    }
+    /// A numeric option was strictly negative.
+    NegativeNumber {
+        /// Name of the configuration key.
+        pub key: str
+        /// Parsed negative integer value.
+        pub value: i64
+    }
+}
+
+/// Encodes `cfg` into a flat `bcfg.BcfgDoc` preserving upstream key names and ordering.
+pub fn encode_config_doc(cfg: BadOptConfig) -> bcfg.BcfgDoc {
+    let doc: bcfg.BcfgDoc = bcfg.BcfgDoc.new()
+    doc.set_header(CONFIG_HEADER)
+    doc.set_bool("enable_lightmap_caching", cfg.enable_lightmap_caching)
+    doc.set_i64("lightmap_time_change_needed_for_update", cfg.lightmap_time_change_needed_for_update.to_i64())
+    doc.set_bool("enable_sky_color_caching", cfg.enable_sky_color_caching)
+    doc.set_i64("skycolor_time_change_needed_for_update", cfg.skycolor_time_change_needed_for_update.to_i64())
+    doc.set_bool("enable_fps_string_caching", cfg.enable_fps_string_caching)
+    doc.set_bool("enable_fog_caching", cfg.enable_fog_caching)
+    doc.set_bool("enable_debug_string_caching", cfg.enable_debug_string_caching)
+    doc.set_bool("enable_debug_renderer_disable_if_not_needed", cfg.enable_debug_renderer_disable_if_not_needed)
+    doc.set_bool("enable_particle_manager_optimization", cfg.enable_particle_manager_optimization)
+    doc.set_bool("enable_toast_optimizations", cfg.enable_toast_optimizations)
+    doc.set_bool("enable_sky_angle_caching_in_worldrenderer", cfg.enable_sky_angle_caching_in_worldrenderer)
+    doc.set_bool("enable_entity_renderer_caching", cfg.enable_entity_renderer_caching)
+    doc.set_bool("enable_block_entity_renderer_caching", cfg.enable_block_entity_renderer_caching)
+    doc.set_bool("enable_remove_redundant_block_entity_checks", cfg.enable_remove_redundant_block_entity_checks)
+    doc.set_bool("enable_entity_flag_caching", cfg.enable_entity_flag_caching)
+    doc.set_bool("enable_remove_redundant_fov_calculations", cfg.enable_remove_redundant_fov_calculations)
+    doc.set_bool("enable_remove_tutorial_if_not_demo", cfg.enable_remove_tutorial_if_not_demo)
+    doc.set_bool("show_f3_text", cfg.show_f3_text)
+    doc.set_bool("ignore_mod_incompatibilities", cfg.ignore_mod_incompatibilities)
+    doc.set_bool("log_config", cfg.log_config)
+    doc.set_i64("config_version", cfg.config_version.to_i64())
+    doc
+}
+
+/// Encodes `cfg` into canonical flat `key = value` `.bcfg` text.
+pub fn encode_config(cfg: BadOptConfig) -> str {
+    bcfg.encode_with(encode_config_doc(cfg), false, .Insertion)
+}
+
+/// Reads a `u32` option leniently from `doc`, clamping to `0..=u32.MAX` with `default` on invalid input.
+priv fn read_u32_lenient(doc: bcfg.BcfgDoc, key: str, default: u32) -> u32 {
+    if doc.get(key) is .Some(raw) {
+        if bcfg.parse_i64_scalar(raw) is .Some(v) {
+            if v < 0i64 {
+                return 0u32
+            }
+            if v > U32_MAX_I64 {
+                return 4294967295u32
+            }
+            return v.to_u32()
+        }
+    }
+    default
+}
+
+/// Decodes a `BadOptConfig` leniently from `doc`, substituting defaults for missing or invalid entries.
+///
+/// Accepts both `.bcfg` (`key = value`) and upstream `badoptimizations.txt` (`key: value`).
+/// When `config_version < 2`, `ignore_mod_incompatibilities` and `log_config` stay at defaults
+/// to match upstream config v1 migration.
+pub fn decode_config_doc(doc: bcfg.BcfgDoc) -> BadOptConfig {
+    let ver: u32 = read_u32_lenient(doc, "config_version", CURRENT_CONFIG_VERSION)
+    let ignore_incompat: bool = if ver >= 2u32 {
+        doc.get_bool_or("ignore_mod_incompatibilities", false)
+    } else {
+        false
+    }
+    let log_cfg: bool = if ver >= 2u32 {
+        doc.get_bool_or("log_config", true)
+    } else {
+        true
+    }
+    let lm_time: u32 = read_u32_lenient(doc, "lightmap_time_change_needed_for_update", DEFAULT_LIGHTMAP_TIME_CHANGE)
+    let lm_on: bool = doc.get_bool_or("enable_lightmap_caching", true)
+        && lm_time >= MIN_LIGHTMAP_TIME_CHANGE_ENABLED
+    BadOptConfig {
+        enable_lightmap_caching: lm_on
+        lightmap_time_change_needed_for_update: lm_time
+        enable_sky_color_caching: doc.get_bool_or("enable_sky_color_caching", true)
+        skycolor_time_change_needed_for_update: read_u32_lenient(doc, "skycolor_time_change_needed_for_update", DEFAULT_SKY_COLOR_TIME_CHANGE)
+        enable_fps_string_caching: doc.get_bool_or("enable_fps_string_caching", true)
+        enable_fog_caching: doc.get_bool_or("enable_fog_caching", true)
+        enable_debug_string_caching: doc.get_bool_or("enable_debug_string_caching", true)
+        enable_debug_renderer_disable_if_not_needed: doc.get_bool_or("enable_debug_renderer_disable_if_not_needed", true)
+        enable_entity_renderer_caching: doc.get_bool_or("enable_entity_renderer_caching", true)
+        enable_block_entity_renderer_caching: doc.get_bool_or("enable_block_entity_renderer_caching", true)
+        enable_toast_optimizations: doc.get_bool_or("enable_toast_optimizations", true)
+        enable_sky_angle_caching_in_worldrenderer: doc.get_bool_or("enable_sky_angle_caching_in_worldrenderer", true)
+        enable_particle_manager_optimization: doc.get_bool_or("enable_particle_manager_optimization", true)
+        enable_remove_redundant_fov_calculations: doc.get_bool_or("enable_remove_redundant_fov_calculations", true)
+        enable_remove_tutorial_if_not_demo: doc.get_bool_or("enable_remove_tutorial_if_not_demo", true)
+        enable_remove_redundant_block_entity_checks: doc.get_bool_or("enable_remove_redundant_block_entity_checks", true)
+        enable_entity_flag_caching: doc.get_bool_or("enable_entity_flag_caching", true)
+        show_f3_text: doc.get_bool_or("show_f3_text", true)
+        ignore_mod_incompatibilities: ignore_incompat
+        log_config: log_cfg
+        config_version: ver
+    }
+}
+
+/// Parses `src` leniently via `bcfg.parse` and decodes a `BadOptConfig`.
+pub fn decode_config(src: str) -> BadOptConfig {
+    decode_config_doc(bcfg.parse(src))
+}
+
+/// Returns `true` when `b` matches lowercase ASCII `lit` case-insensitively.
+priv fn eq_ascii_ci(b: [u8], lit: [u8]) -> bool {
+    if b.len() != lit.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        let lo: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lo != lit[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Parses a strict upstream boolean (`"true"` or `"false"`, ASCII case-insensitive).
+priv fn parse_strict_bool(key: str, raw: str) -> bool fails { BadOptConfigError } {
+    let b: [u8] = raw
+    if eq_ascii_ci(b, "true") {
+        return true
+    }
+    if eq_ascii_ci(b, "false") {
+        return false
+    }
+    fail .InvalidBool { key: key.clone(), value: raw.clone() }
+}
+
+/// Reads a required strict boolean key from `doc`.
+priv fn req_bool(doc: bcfg.BcfgDoc, key: str) -> bool fails { BadOptConfigError } {
+    let .Some(raw) = doc.get(key) else {
+        fail .MissingKey { key: key.clone() }
+    }
+    parse_strict_bool(key, raw)?
+}
+
+/// Reads an optional strict boolean key from `doc`, returning `default` when absent.
+priv fn opt_bool(doc: bcfg.BcfgDoc, key: str, default: bool) -> bool fails { BadOptConfigError } {
+    let .Some(raw) = doc.get(key) else {
+        return default
+    }
+    parse_strict_bool(key, raw)?
+}
+
+/// Reads a required non-negative `u32` key from `doc`.
+priv fn req_u32(doc: bcfg.BcfgDoc, key: str) -> u32 fails { BadOptConfigError } {
+    let .Some(raw) = doc.get(key) else {
+        fail .MissingKey { key: key.clone() }
+    }
+    let .Some(v) = bcfg.parse_i64_scalar(raw) else {
+        fail .InvalidNumber { key: key.clone(), value: raw }
+    }
+    if v < 0i64 {
+        fail .NegativeNumber { key: key.clone(), value: v }
+    }
+    if v > U32_MAX_I64 {
+        fail .InvalidNumber { key: key.clone(), value: raw }
+    }
+    v.to_u32()
+}
+
+/// Strictly decodes `doc` using upstream `Config.java` rules.
+///
+/// Requires `config_version` and every upstream `v2.2.3` option to be present, rejects
+/// booleans outside `"true"`/`"false"`, and rejects negative or out-of-range integers.
+/// Extension keys `enable_fps_string_caching` and `enable_remove_redundant_block_entity_checks`
+/// default to `true` when omitted so stock `v2.2.3` `badoptimizations.txt` files validate cleanly.
+pub fn decode_config_doc_strict(doc: bcfg.BcfgDoc) -> BadOptConfig fails { BadOptConfigError } {
+    let ver: u32 = req_u32(doc, "config_version")?
+    let ignore_incompat: bool = if ver >= 2u32 {
+        req_bool(doc, "ignore_mod_incompatibilities")?
+    } else {
+        false
+    }
+    let log_cfg: bool = if ver >= 2u32 {
+        req_bool(doc, "log_config")?
+    } else {
+        true
+    }
+    let lm_time: u32 = req_u32(doc, "lightmap_time_change_needed_for_update")?
+    let lm_on: bool = req_bool(doc, "enable_lightmap_caching")?
+        && lm_time >= MIN_LIGHTMAP_TIME_CHANGE_ENABLED
+    let sky_on: bool = req_bool(doc, "enable_sky_color_caching")?
+    let sky_time: u32 = req_u32(doc, "skycolor_time_change_needed_for_update")?
+    let fps_on: bool = opt_bool(doc, "enable_fps_string_caching", true)?
+    let fog_on: bool = opt_bool(doc, "enable_fog_caching", true)?
+    let dbg_str_on: bool = opt_bool(doc, "enable_debug_string_caching", true)?
+    let dbg_on: bool = req_bool(doc, "enable_debug_renderer_disable_if_not_needed")?
+    let part_on: bool = req_bool(doc, "enable_particle_manager_optimization")?
+    let toast_on: bool = req_bool(doc, "enable_toast_optimizations")?
+    let angle_on: bool = req_bool(doc, "enable_sky_angle_caching_in_worldrenderer")?
+    let ent_ren_on: bool = req_bool(doc, "enable_entity_renderer_caching")?
+    let be_ren_on: bool = req_bool(doc, "enable_block_entity_renderer_caching")?
+    let be_chk_on: bool = opt_bool(doc, "enable_remove_redundant_block_entity_checks", true)?
+    let flag_on: bool = req_bool(doc, "enable_entity_flag_caching")?
+    let fov_on: bool = req_bool(doc, "enable_remove_redundant_fov_calculations")?
+    let tut_on: bool = req_bool(doc, "enable_remove_tutorial_if_not_demo")?
+    let f3_on: bool = req_bool(doc, "show_f3_text")?
+    BadOptConfig {
+        enable_lightmap_caching: lm_on
+        lightmap_time_change_needed_for_update: lm_time
+        enable_sky_color_caching: sky_on
+        skycolor_time_change_needed_for_update: sky_time
+        enable_fps_string_caching: fps_on
+        enable_fog_caching: fog_on
+        enable_debug_string_caching: dbg_str_on
+        enable_debug_renderer_disable_if_not_needed: dbg_on
+        enable_entity_renderer_caching: ent_ren_on
+        enable_block_entity_renderer_caching: be_ren_on
+        enable_toast_optimizations: toast_on
+        enable_sky_angle_caching_in_worldrenderer: angle_on
+        enable_particle_manager_optimization: part_on
+        enable_remove_redundant_fov_calculations: fov_on
+        enable_remove_tutorial_if_not_demo: tut_on
+        enable_remove_redundant_block_entity_checks: be_chk_on
+        enable_entity_flag_caching: flag_on
+        show_f3_text: f3_on
+        ignore_mod_incompatibilities: ignore_incompat
+        log_config: log_cfg
+        config_version: ver
+    }
+}
+
+/// Strictly parses `src` with `bcfg.parse_strict` and validates all `BadOptConfig` keys.
+pub fn decode_config_strict(src: str) -> BadOptConfig fails { BadOptConfigError } {
+    let doc: bcfg.BcfgDoc = try {
+        bcfg.parse_strict(src)?
+    } catch {
+        bcfg.BcfgError { line, msg } => fail .Syntax { line, msg },
+    }
+    decode_config_doc_strict(doc)?
+}
+
+/// Returns `true` if `needle` appears in `loaded_mods`.
+priv fn has_mod(loaded_mods: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < loaded_mods.len() {
+        if loaded_mods[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Disables options with known upstream `v2.2.3` mod incompatibilities unless ignored.
+///
+/// Matches upstream `Config.hasIncompatibilities`:
+/// - `enable_entity_renderer_caching`: `twilightforest`, `bedrockskinutility`, `lazyyyyy`
+/// - `enable_block_entity_renderer_caching`: `lazyyyyy`
+/// - `enable_sky_color_caching`: `polytone`
+/// - `enable_lightmap_caching`: `polytone`
+/// - `enable_entity_flag_caching`: `biomeswevegone`, `performant`
+/// - `enable_remove_redundant_fov_calculations`: `camera_lock_on`
+pub fn apply_incompatibilities(cfg: BadOptConfig, loaded_mods: [str]) -> BadOptConfig {
+    let out: BadOptConfig = normalize_config(cfg)
+    if out.ignore_mod_incompatibilities {
+        return out
+    }
+    let has_lazy: bool = has_mod(loaded_mods, "lazyyyyy")
+    if has_lazy || has_mod(loaded_mods, "twilightforest") || has_mod(loaded_mods, "bedrockskinutility") {
+        out.enable_entity_renderer_caching = false
+    }
+    if has_lazy {
+        out.enable_block_entity_renderer_caching = false
+    }
+    if has_mod(loaded_mods, "polytone") {
+        out.enable_sky_color_caching = false
+        out.enable_lightmap_caching = false
+        out.enable_fog_caching = false
+    }
+    if has_mod(loaded_mods, "biomeswevegone") || has_mod(loaded_mods, "performant") {
+        out.enable_entity_flag_caching = false
+    }
+    if has_mod(loaded_mods, "camera_lock_on") {
+        out.enable_remove_redundant_fov_calculations = false
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Dirty-flag caching state machine and telemetry counters
+// ---------------------------------------------------------------------------
+
+/// Per-consumer dirty and tick-advance latch shared under `CommonColorFactors`.
+@derive(Copy, Eq)
+pub struct ColorFactorSlot {
+    /// Set when rain, thunder, or lightning changed since this consumer last checked.
+    pub dirty: bool = false
+    /// Set once per player tick change and cleared when this consumer consumes it.
+    pub tick_changed: bool = false
+    /// In-game day time recorded when this consumer last updated its cached result.
+    pub last_time: i64 = 0i64
+}
+
+/// Weather and tick-change state shared between lightmap and sky color caches.
+///
+/// Mirrors upstream `CommonColorFactors`: runs at most once per `player_tick` and
+/// sets independent `tick_changed` and `dirty` latches for `sky_color` and `lightmap`.
+pub struct CommonColorFactors {
+    /// Most recent `player_tick` processed (`-1` before the first tick).
+    pub last_update_tick: i64 = -1i64
+    /// Cached rain gradient from the most recent tick.
+    pub last_rain_gradient: f32 = 0.0f32
+    /// Cached thunder gradient from the most recent tick.
+    pub last_thunder_gradient: f32 = 0.0f32
+    /// Cached remaining lightning flash ticks from the most recent tick.
+    pub last_lightning_ticks: i32 = 0i32
+    /// Precomputed `1.0 - rain * 0.75` when `rain > 0.0`, otherwise `0.0`.
+    pub rain_gradient_multiplier: f32 = 0.0f32
+    /// Precomputed `1.0 - thunder * 0.75` when `thunder > 0.0`, otherwise `0.0`.
+    pub thunder_gradient_multiplier: f32 = 0.0f32
+    /// Consumer latch owned by the sky color cache.
+    pub sky_color: ColorFactorSlot = ColorFactorSlot {}
+    /// Consumer latch owned by the lightmap cache.
+    pub lightmap: ColorFactorSlot = ColorFactorSlot {}
+    /// Latch consumed by `should_recompute_fog`.
+    pub fog: ColorFactorSlot = ColorFactorSlot {}
+}
+
+/// Input snapshot inspected by `should_recompute_lightmap`.
+pub struct LightmapSample {
+    /// Current client player tick count (`ClientPlayer.age`).
+    pub player_tick: i64
+    /// Current world day/lunar time in ticks.
+    pub day_time: i64
+    /// Interpolated rain gradient in `[0.0, 1.0]`.
+    pub rain_gradient: f32
+    /// Interpolated thunder gradient in `[0.0, 1.0]`.
+    pub thunder_gradient: f32
+    /// Remaining lightning sky flash ticks.
+    pub lightning_ticks: i32
+    /// Whether the player's eyes are submerged in water.
+    pub submerged_in_water: bool
+    /// Consecutive ticks spent underwater (fades while `< 600`).
+    pub underwater_visibility_ticks: i32
+    /// Whether the player currently has the Night Vision effect.
+    pub has_night_vision: bool
+    /// Remaining Night Vision ticks (`0..=200` flickers; `< 0` means infinite).
+    pub night_vision_duration_ticks: i32
+    /// Whether the player currently has the Darkness effect (always flickers).
+    pub has_darkness: bool
+    /// Whether the player currently has the Conduit Power effect.
+    pub has_conduit_power: bool
+    /// Active dimension identifier (changed on dimension transition).
+    pub dimension_id: i32
+    /// Boss/world sky darkening factor (`GameRenderer.skyDarkness`).
+    pub sky_darkness: f32
+    /// Video brightness gamma option value.
+    pub gamma: f64
+    /// Optional external cache invalidation hook flag.
+    pub cache_hook_dirty: bool
+}
+
+/// Cached previous-tick inputs for lightmap invalidation checks.
+@derive(Copy)
+pub struct LightmapCache {
+    /// Whether at least one lightmap sample has been snapshotted.
+    pub initialized: bool = false
+    /// Previously observed gamma setting.
+    pub last_gamma: f64 = 0.0f64
+    /// Previously observed dimension identifier.
+    pub last_dimension: i32 = 0i32
+    /// Previously observed Night Vision presence.
+    pub last_night_vision: bool = false
+    /// Previously observed Darkness presence.
+    pub last_darkness: bool = false
+    /// Previously observed Conduit Power presence.
+    pub last_conduit_power: bool = false
+    /// Previously observed sky darkness factor.
+    pub previous_sky_darkness: f32 = 0.0f32
+}
+
+/// Three-way decision returned by `evaluate_sky_color`.
+@derive(Copy, Eq)
+pub enum SkyColorMode {
+    /// Reuse `BadOptState.sky_color.cached_argb` without recomputing.
+    UseCached
+    /// Uniform biome box; recompute via `calc_fast_sky_color` without the 216-tap cubic sampler.
+    FastRecompute
+    /// Biome border or disabled/uninitialized cache; run the full vanilla cubic biome blend.
+    VanillaBlend
+}
+
+/// Input snapshot inspected by `evaluate_sky_color` and `should_recompute_sky_color`.
+@derive(Copy)
+pub struct SkyColorSample {
+    /// Current client player tick count (`ClientPlayer.age`).
+    pub player_tick: i64
+    /// Current world day/lunar time in ticks.
+    pub day_time: i64
+    /// Interpolated rain gradient in `[0.0, 1.0]`.
+    pub rain_gradient: f32
+    /// Interpolated thunder gradient in `[0.0, 1.0]`.
+    pub thunder_gradient: f32
+    /// Remaining lightning sky flash ticks.
+    pub lightning_ticks: i32
+    /// Biome sky RGB24 colors at the 8 `BIOME_CORNER_OFFSETS` around `biome_sample_origin`.
+    pub biome_corners: [u32; 8]
+    /// Optional external cache invalidation hook flag.
+    pub cache_hook_dirty: bool
+}
+
+/// Cached state for sky color invalidation and fast-path recomputation.
+@derive(Copy, Eq)
+pub struct SkyColorCache {
+    /// Whether an initial sky color has been recorded.
+    pub initialized: bool = false
+    /// Most recent packed `0xAARRGGBB` sky color stored by the host or fast path.
+    pub cached_argb: u32 = 0u32
+    /// Most recent biome RGB24 sky color sampled from the quart-coordinate box.
+    pub last_biome_color: u32 = 0u32
+    /// Decision returned by the most recent `evaluate_sky_color` call.
+    pub last_mode: SkyColorMode = .VanillaBlend
+}
+
+/// Input snapshot inspected by `should_recompute_fov`.
+@derive(Copy)
+pub struct FovSample {
+    /// Accessibility FOV effect scale (`0.0` bypasses full FOV math).
+    pub fov_effect_scale: f32
+    /// Whether the camera is currently in first-person perspective.
+    pub first_person: bool
+    /// Whether the player is actively looking through a spyglass.
+    pub using_spyglass: bool
+}
+
+/// Cached FOV modifier written on the `fov_effect_scale == 0.0` fast path or via `store_fov_modifier`.
+@derive(Copy)
+pub struct FovCache {
+    /// Most recent FOV modifier (`0.1` when scoping in first person at scale `0.0`, else `1.0`).
+    pub cached_modifier: f32 = FOV_NEUTRAL_MODIFIER
+}
+
+/// Input snapshot inspected by `should_recompute_fps_string`.
+@derive(Copy, Eq)
+pub struct FpsStringSample {
+    /// Current measured frames per second.
+    pub fps: u32
+    /// Configured framerate limit (`260` represents unlimited in vanilla).
+    pub max_fps: u32
+    /// Whether vertical sync is enabled.
+    pub vsync: bool
+    /// Graphics quality mode discriminant (`0` fast, `1` fancy, `2` fabulous).
+    pub graphics_mode: u8
+    /// Cloud rendering mode discriminant (`0` off, `1` fast, `2` fancy).
+    pub clouds_mode: u8
+    /// Render distance in chunks.
+    pub render_distance: u32
+    /// Biome blend radius (`0..=7`).
+    pub biome_blend_radius: u8
+}
+
+/// Cached snapshot for FPS debug string invalidation.
+@derive(Copy, Eq)
+pub struct FpsStringCache {
+    /// Whether a previous FPS debug string snapshot has been recorded.
+    pub initialized: bool = false
+    /// Most recent inputs used to build the formatted FPS debug string.
+    pub last: FpsStringSample = FpsStringSample {
+        fps: 0u32
+        max_fps: 0u32
+        vsync: false
+        graphics_mode: 0u8
+        clouds_mode: 0u8
+        render_distance: 0u32
+        biome_blend_radius: 0u8
+    }
+}
+
+/// Camera fog submersion medium: open air / none.
+pub const FOG_SUBMERSION_NONE: u8 = 0u8
+
+/// Camera fog submersion medium: water.
+pub const FOG_SUBMERSION_WATER: u8 = 1u8
+
+/// Camera fog submersion medium: lava.
+pub const FOG_SUBMERSION_LAVA: u8 = 2u8
+
+/// Camera fog submersion medium: powder snow.
+pub const FOG_SUBMERSION_POWDER_SNOW: u8 = 3u8
+
+/// Input snapshot inspected by `should_recompute_fog`.
+@derive(Copy)
+pub struct FogColorSample {
+    /// Current client player tick counter (`player.age`).
+    pub player_tick: i64
+    /// World time of day in ticks.
+    pub day_time: i64
+    /// Current rain gradient in `[0.0, 1.0]`.
+    pub rain_gradient: f32
+    /// Current thunder gradient in `[0.0, 1.0]`.
+    pub thunder_gradient: f32
+    /// Remaining lightning flash ticks.
+    pub lightning_ticks: i32
+    /// Active dimension identifier.
+    pub dimension_id: i32
+    /// Camera submersion medium (`FOG_SUBMERSION_*`).
+    pub submersion_type: u8
+    /// Whether the player has Blindness.
+    pub has_blindness: bool
+    /// Whether the player has Darkness.
+    pub has_darkness: bool
+    /// Whether the player has Night Vision.
+    pub has_night_vision: bool
+    /// Whether the player has Fire Resistance.
+    pub has_fire_resistance: bool
+    /// Active render distance in chunks.
+    pub render_distance: u32
+    /// Biome fog color RGB packed into a `u32`.
+    pub biome_fog_color: u32
+    /// Current sky color `0xAARRGGBB` blended into atmospheric fog.
+    pub sky_color_argb: u32
+    /// Quantized camera Y coordinate (captures void/height fog transitions).
+    pub camera_y_q: i32
+    /// Optional external cache invalidation hook flag.
+    pub cache_hook_dirty: bool
+}
+
+/// Cached fog color and distance snapshot with exact invalidation fields.
+@derive(Copy, Eq)
+pub struct FogCache {
+    /// Whether a previous fog calculation has been stored.
+    pub initialized: bool = false
+    /// Most recently stored packed `0xAARRGGBB` fog color.
+    pub cached_argb: u32 = 0u32
+    /// Most recently stored fog start distance as IEEE-754 `f32` bits.
+    pub cached_start_bits: u32 = 0u32
+    /// Most recently stored fog end distance as IEEE-754 `f32` bits.
+    pub cached_end_bits: u32 = 0u32
+    /// Last dimension identifier used to compute fog.
+    pub last_dimension: i32 = 0i32
+    /// Last submersion medium (`FOG_SUBMERSION_*`).
+    pub last_submersion: u8 = FOG_SUBMERSION_NONE
+    /// Packed bitmask of blindness/darkness/night-vision/fire-resistance flags.
+    pub last_effects_mask: u8 = 0u8
+    /// Last render distance in chunks.
+    pub last_render_distance: u32 = 0u32
+    /// Last biome fog color.
+    pub last_biome_fog_color: u32 = 0u32
+    /// Last sky color `0xAARRGGBB`.
+    pub last_sky_color_argb: u32 = 0u32
+    /// Last quantized camera Y coordinate.
+    pub last_camera_y_q: i32 = 0i32
+}
+
+/// Input snapshot inspected by `should_recompute_debug_string`.
+@derive(Eq)
+pub struct DebugStringSample {
+    /// FPS and graphics settings line snapshot.
+    pub fps_sample: FpsStringSample
+    /// Player block X coordinate.
+    pub block_x: i32
+    /// Player block Y coordinate.
+    pub block_y: i32
+    /// Player block Z coordinate.
+    pub block_z: i32
+    /// Quantized yaw angle (for example tenths of a degree).
+    pub facing_yaw_q: i16
+    /// Quantized pitch angle (for example tenths of a degree).
+    pub facing_pitch_q: i16
+    /// Active biome registry identifier.
+    pub biome_id: u32
+    /// Active dimension identifier.
+    pub dimension_id: i32
+    /// Packed `(sky_light << 4) | block_light` at the player's feet.
+    pub chunk_light_packed: u8
+    /// Rendered entity count shown on the F3 overlay.
+    pub entities_visible: u32
+    /// Total loaded entity count shown on the F3 overlay.
+    pub entities_total: u32
+    /// Local world day counter.
+    pub day_count: u64
+    /// Caller-supplied digest of any remaining F3 overlay lines (memory, target block, chunk).
+    pub extra_lines_hash: u64
+}
+
+/// Cached exact snapshot for F3 debug-overlay string invalidation (zero hash-collision hits).
+@derive(Eq)
+pub struct DebugStringCache {
+    /// Whether a previous debug string snapshot has been recorded.
+    pub initialized: bool = false
+    /// Most recent `DebugStringSample` used to build the cached F3 overlay strings.
+    pub last: DebugStringSample = DebugStringSample {
+        fps_sample: FpsStringSample {
+            fps: 0u32
+            max_fps: 0u32
+            vsync: false
+            graphics_mode: 0u8
+            clouds_mode: 0u8
+            render_distance: 0u32
+            biome_blend_radius: 0u8
+        }
+        block_x: 0i32
+        block_y: 0i32
+        block_z: 0i32
+        facing_yaw_q: 0i16
+        facing_pitch_q: 0i16
+        biome_id: 0u32
+        dimension_id: 0i32
+        chunk_light_packed: 0u8
+        entities_visible: 0u32
+        entities_total: 0u32
+        day_count: 0u64
+        extra_lines_hash: 0u64
+    }
+}
+
+/// Input snapshot inspected by `should_tick_toasts`.
+///
+/// On Minecraft `1.21.1` (and earlier), pass `played_sound_count: 0` and
+/// `has_now_playing: false` to match `v2.2.3` `MixinToastManager`.
+@derive(Copy, Eq)
+pub struct ToastSample {
+    /// Whether the HUD is hidden (`options.hideGui`).
+    pub hud_hidden: bool
+    /// Number of currently visible toast entries.
+    pub visible_count: u32
+    /// Number of queued toast entries waiting to appear.
+    pub queued_count: u32
+    /// Number of tracked toast sound entries pending cleanup (`1.21.6+` / `26.1.2`).
+    pub played_sound_count: u32
+    /// Whether a Now Playing music toast is active (`1.21.6+` / `26.1.2`).
+    pub has_now_playing: bool
+}
+
+/// Individual vanilla debug renderer guarded by `enable_debug_renderer_disable_if_not_needed`.
+@derive(Copy, Eq)
+pub enum DebugRendererKind {
+    /// Bee hives and bee entity debug overlay (`BeeDebugRenderer`).
+    Bee
+    /// Village POI and brain dump overlay (`VillageDebugRenderer` / `BrainDebugRenderer`).
+    Village
+    /// Tracked vibration and game event overlay (`GameEventListenerRenderer`).
+    GameEvent
+    /// Active GameTest marker overlay (`GameTestDebugRenderer`).
+    GameTest
+}
+
+/// Entry counts inspected by `should_render_debug` and `should_render_debug_kind`.
+@derive(Copy, Eq)
+pub struct DebugRendererSample {
+    /// Number of tracked debug bee hives.
+    pub bee_hives: u32
+    /// Number of tracked debug bee entity infos.
+    pub bee_infos: u32
+    /// Number of tracked debug village POIs.
+    pub village_pois: u32
+    /// Number of tracked debug villager brain dumps.
+    pub village_brains: u32
+    /// Number of tracked debug game events.
+    pub game_events: u32
+    /// Number of active GameTest markers.
+    pub game_test_markers: u32
+}
+
+/// Cached sky angle for a single in-game day time tick.
+@derive(Copy)
+pub struct SkyAngleCache {
+    /// Whether a sky angle has been cached.
+    pub initialized: bool = false
+    /// In-game day time corresponding to `cached_angle_01`.
+    pub last_day_time: i64 = -1i64
+    /// Cached normalized sky angle in `[0.0, 1.0)`.
+    pub cached_angle_01: f32 = 0.0f32
+    /// Cached sky angle in radians (`cached_angle_01 * SKY_ANGLE_TAU`).
+    pub cached_radians: f32 = 0.0f32
+}
+
+/// Player skin arm-model variant used by `should_lookup_entity_renderer`.
+@derive(Copy, Eq)
+pub enum PlayerSkinModel {
+    /// Non-player entity using its `EntityType` direct slot.
+    None
+    /// Standard 4-pixel wide player arm model (`Model.WIDE`).
+    Wide
+    /// 3-pixel slim player arm model (`Model.SLIM`).
+    Slim
+    /// Mod-defined custom skin model requiring map lookup fallback.
+    Custom
+}
+
+/// Direct renderer-slot generation and player model cache state.
+@derive(Copy, Eq)
+pub struct RendererCache {
+    /// Monotonic resource-reload generation (`0` before the first reload populates slots).
+    pub resource_gen: u64 = 0u64
+    /// Cached direct handle for `Model.WIDE` (`0` when absent).
+    pub wide_player_renderer: u32 = 0u32
+    /// Cached direct handle for `Model.SLIM` (`0` when absent).
+    pub slim_player_renderer: u32 = 0u32
+}
+
+/// Unpacked vanilla shared entity flag byte (`DATA_SHARED_FLAGS_ID`, bits `0..=6`).
+@derive(Copy, Eq)
+pub struct EntityFlags {
+    /// Bit 0: entity is burning.
+    pub on_fire: bool = false
+    /// Bit 1: entity is sneaking/crouching.
+    pub sneaking: bool = false
+    /// Bit 3: entity is sprinting.
+    pub sprinting: bool = false
+    /// Bit 4: entity is swimming.
+    pub swimming: bool = false
+    /// Bit 5: entity is invisible.
+    pub invisible: bool = false
+    /// Bit 6 (client-only): entity has the glowing outline flag.
+    pub glowing_client: bool = false
+}
+
+/// Unpacks a raw vanilla `DATA_SHARED_FLAGS_ID` byte into `EntityFlags`.
+///
+/// Matches upstream `MixinEntity.bo$refreshEntityData`: bit `6` (`glowing_client`)
+/// is populated only when `is_client` is `true` (servers read `hasGlowingTag`).
+pub fn EntityFlags.from_byte(flags: u8, is_client: bool) -> EntityFlags {
+    EntityFlags {
+        on_fire: (flags & 0x01u8) != 0u8
+        sneaking: (flags & 0x02u8) != 0u8
+        sprinting: (flags & 0x08u8) != 0u8
+        swimming: (flags & 0x10u8) != 0u8
+        invisible: (flags & 0x20u8) != 0u8
+        glowing_client: is_client && (flags & 0x40u8) != 0u8
+    }
+}
+
+/// Cumulative cache hit (skip) and miss (recompute/run) counters for every optimization.
+@derive(Eq)
+pub struct BadOptStats {
+    /// Lightmap updates skipped via cache hit.
+    pub lightmap_hits: u64 = 0u64
+    /// Lightmap updates executed (dirty, initial, or optimization disabled).
+    pub lightmap_misses: u64 = 0u64
+    /// Sky color lookups served from cache without recomputation.
+    pub sky_color_hits: u64 = 0u64
+    /// Sky color lookups recomputed via the uniform-biome fast path.
+    pub sky_color_fast_recomputes: u64 = 0u64
+    /// Sky color lookups delegated to the full vanilla cubic biome sampler.
+    pub sky_color_vanilla_recomputes: u64 = 0u64
+    /// FPS debug string rebuilds skipped because inputs were unchanged.
+    pub fps_string_hits: u64 = 0u64
+    /// FPS debug string rebuilds executed.
+    pub fps_string_misses: u64 = 0u64
+    /// FOV modifier calculations bypassed via the `fov_effect_scale == 0.0` fast path.
+    pub fov_skips: u64 = 0u64
+    /// FOV modifier calculations delegated to vanilla.
+    pub fov_misses: u64 = 0u64
+    /// Toast manager ticks/draws skipped.
+    pub toast_skips: u64 = 0u64
+    /// Toast manager ticks/draws executed.
+    pub toast_ticks: u64 = 0u64
+    /// Debug renderer passes skipped because their tracked collections were empty.
+    pub debug_skips: u64 = 0u64
+    /// Debug renderer passes executed.
+    pub debug_renders: u64 = 0u64
+    /// Particle manager renders skipped because zero particle groups were active.
+    pub particle_skips: u64 = 0u64
+    /// Particle manager renders executed.
+    pub particle_renders: u64 = 0u64
+    /// Tutorial ticks skipped in non-demo mode.
+    pub tutorial_skips: u64 = 0u64
+    /// Tutorial ticks executed.
+    pub tutorial_ticks: u64 = 0u64
+    /// Sky angle lookups served from cache for an unchanged day time.
+    pub sky_angle_hits: u64 = 0u64
+    /// Sky angle lookups recomputed.
+    pub sky_angle_misses: u64 = 0u64
+    /// Entity renderer map lookups skipped via direct cached slot.
+    pub entity_renderer_hits: u64 = 0u64
+    /// Entity renderer lookups delegated to the renderer map.
+    pub entity_renderer_misses: u64 = 0u64
+    /// Block entity renderer map lookups skipped via direct cached slot.
+    pub block_entity_renderer_hits: u64 = 0u64
+    /// Block entity renderer lookups delegated to the renderer map.
+    pub block_entity_renderer_misses: u64 = 0u64
+    /// Redundant block entity checks skipped.
+    pub block_entity_check_skips: u64 = 0u64
+    /// Block entity checks executed.
+    pub block_entity_checks: u64 = 0u64
+    /// Entity flag reads skipped via cached version match.
+    pub entity_flag_hits: u64 = 0u64
+    /// Entity flag reads refreshed from tracked entity data.
+    pub entity_flag_misses: u64 = 0u64
+    /// Fog color/distance calculations served from cache.
+    pub fog_hits: u64 = 0u64
+    /// Fog color/distance calculations executed.
+    pub fog_misses: u64 = 0u64
+    /// Full F3 debug-overlay string builds served from cache.
+    pub debug_string_hits: u64 = 0u64
+    /// Full F3 debug-overlay string builds executed.
+    pub debug_string_misses: u64 = 0u64
+}
+
+/// Returns total sky color misses (fast-path plus vanilla-blend recomputations).
+pub fn BadOptStats.sky_color_misses(s: BadOptStats) -> u64 {
+    std.u64.saturating_add(s.sky_color_fast_recomputes, s.sky_color_vanilla_recomputes)
+}
+
+priv fn sat_sum_hits(s: BadOptStats) -> u64 {
+    let acc: u64 = s.lightmap_hits
+    acc = std.u64.saturating_add(acc, s.sky_color_hits)
+    acc = std.u64.saturating_add(acc, s.fog_hits)
+    acc = std.u64.saturating_add(acc, s.fps_string_hits)
+    acc = std.u64.saturating_add(acc, s.debug_string_hits)
+    acc = std.u64.saturating_add(acc, s.fov_skips)
+    acc = std.u64.saturating_add(acc, s.toast_skips)
+    acc = std.u64.saturating_add(acc, s.debug_skips)
+    acc = std.u64.saturating_add(acc, s.particle_skips)
+    acc = std.u64.saturating_add(acc, s.tutorial_skips)
+    acc = std.u64.saturating_add(acc, s.sky_angle_hits)
+    acc = std.u64.saturating_add(acc, s.entity_renderer_hits)
+    acc = std.u64.saturating_add(acc, s.block_entity_renderer_hits)
+    acc = std.u64.saturating_add(acc, s.block_entity_check_skips)
+    std.u64.saturating_add(acc, s.entity_flag_hits)
+}
+
+/// Returns total cache hits and skipped operations across all subsystems.
+pub fn BadOptStats.total_hits(s: BadOptStats) -> u64 {
+    sat_sum_hits(s)
+}
+
+/// Returns total cache misses and executed operations across all subsystems.
+pub fn BadOptStats.total_misses(s: BadOptStats) -> u64 {
+    let acc: u64 = s.lightmap_misses
+    acc = std.u64.saturating_add(acc, s.sky_color_fast_recomputes)
+    acc = std.u64.saturating_add(acc, s.sky_color_vanilla_recomputes)
+    acc = std.u64.saturating_add(acc, s.fog_misses)
+    acc = std.u64.saturating_add(acc, s.fps_string_misses)
+    acc = std.u64.saturating_add(acc, s.debug_string_misses)
+    acc = std.u64.saturating_add(acc, s.fov_misses)
+    acc = std.u64.saturating_add(acc, s.toast_ticks)
+    acc = std.u64.saturating_add(acc, s.debug_renders)
+    acc = std.u64.saturating_add(acc, s.particle_renders)
+    acc = std.u64.saturating_add(acc, s.tutorial_ticks)
+    acc = std.u64.saturating_add(acc, s.sky_angle_misses)
+    acc = std.u64.saturating_add(acc, s.entity_renderer_misses)
+    acc = std.u64.saturating_add(acc, s.block_entity_renderer_misses)
+    acc = std.u64.saturating_add(acc, s.block_entity_checks)
+    std.u64.saturating_add(acc, s.entity_flag_misses)
+}
+
+/// Inline, zero-allocation state for the BadOptimizations caching mod.
+pub struct BadOptState {
+    /// Shared weather and tick-change tracker for lightmap and sky color.
+    pub common: CommonColorFactors = CommonColorFactors {}
+    /// Lightmap invalidation cache.
+    pub lightmap: LightmapCache = LightmapCache {}
+    /// Sky color invalidation cache and fast-path color store.
+    pub sky_color: SkyColorCache = SkyColorCache {}
+    /// Fog color and distance cache.
+    pub fog: FogCache = FogCache {}
+    /// FOV modifier fast-path cache.
+    pub fov: FovCache = FovCache {}
+    /// FPS debug string invalidation cache.
+    pub fps_string: FpsStringCache = FpsStringCache {}
+    /// Full F3 debug-overlay string snapshot cache.
+    pub debug_string: DebugStringCache = DebugStringCache {}
+    /// Sky angle cache.
+    pub sky_angle: SkyAngleCache = SkyAngleCache {}
+    /// Direct entity and block entity renderer slot cache metadata.
+    pub renderers: RendererCache = RendererCache {}
+    /// Cumulative hit/skip and miss counters.
+    pub stats: BadOptStats = BadOptStats {}
+    /// Monotonic client tick counter incremented by `on_client_tick`.
+    pub client_tick: i64 = 0i64
+    /// Most recent host frame index observed by `on_frame_begin`.
+    pub last_frame: u64 = 0u64
+}
+
+/// Creates a fresh `BadOptState` with empty caches and zeroed counters.
+pub fn BadOptState.new() -> BadOptState {
+    BadOptState {}
+}
+
+/// Clears all hit/miss counters on `st` without invalidating cached state.
+pub fn reset_stats(mut st: BadOptState) {
+    st.stats = BadOptStats {}
+}
+
+/// Invalidates the lightmap cache so the next `should_recompute_lightmap` returns `true`.
+pub fn invalidate_lightmap(mut st: BadOptState) {
+    st.lightmap.initialized = false
+    st.common.lightmap.dirty = true
+    st.common.lightmap.tick_changed = true
+}
+
+/// Invalidates the sky color cache so the next `evaluate_sky_color` returns `.VanillaBlend`.
+pub fn invalidate_sky_color(mut st: BadOptState) {
+    st.sky_color.initialized = false
+    st.common.sky_color.dirty = true
+    st.common.sky_color.tick_changed = true
+}
+
+/// Invalidates the fog cache so the next `should_recompute_fog` returns `true`.
+pub fn invalidate_fog(mut st: BadOptState) {
+    st.fog.initialized = false
+    st.common.fog.dirty = true
+    st.common.fog.tick_changed = true
+}
+
+/// Invalidates the cached FPS debug string snapshot.
+pub fn invalidate_fps_string(mut st: BadOptState) {
+    st.fps_string.initialized = false
+}
+
+/// Invalidates the cached F3 debug-overlay string snapshot.
+pub fn invalidate_debug_string(mut st: BadOptState) {
+    st.debug_string.initialized = false
+}
+
+/// Invalidates the cached sky angle snapshot.
+pub fn invalidate_sky_angle(mut st: BadOptState) {
+    st.sky_angle.initialized = false
+}
+
+/// Invalidates all dynamic per-world caches (for example on dimension change) while keeping stats.
+@budget(max_heap_allocs: 0)
+pub fn invalidate_all(mut st: BadOptState) {
+    st.common = CommonColorFactors {}
+    st.lightmap = LightmapCache {}
+    st.sky_color = SkyColorCache {}
+    st.fog = FogCache {}
+    st.fov = FovCache {}
+    st.fps_string = FpsStringCache {}
+    st.debug_string = DebugStringCache {}
+    st.sky_angle = SkyAngleCache {}
+    st.client_tick = 0i64
+    st.last_frame = 0u64
+}
+
+/// Computes `|a - b|` as an unsigned `u64` without overflow across the full `i64` range.
+pub fn abs_diff_i64(a: i64, b: i64) -> u64 {
+    if a >= b {
+        if b >= 0i64 || a < 0i64 {
+            (a - b).to_u64()
+        } else {
+            a.to_u64() + (-(b + 1i64)).to_u64() + 1u64
+        }
+    } else {
+        if a >= 0i64 || b < 0i64 {
+            (b - a).to_u64()
+        } else {
+            b.to_u64() + (-(a + 1i64)).to_u64() + 1u64
+        }
+    }
+}
+
+/// Consumes and clears `slot.dirty`, returning its prior value.
+priv fn take_dirty(mut slot: ColorFactorSlot) -> bool {
+    if slot.dirty {
+        slot.dirty = false
+        return true
+    }
+    false
+}
+
+/// Consumes and clears `slot.tick_changed`, returning its prior value.
+priv fn take_tick_changed(mut slot: ColorFactorSlot) -> bool {
+    if slot.tick_changed {
+        slot.tick_changed = false
+        return true
+    }
+    false
+}
+
+/// Updates shared weather factors once per distinct `player_tick`.
+///
+/// When `player_tick == ccf.last_update_tick`, returns immediately without clearing
+/// pending consumer latches. Otherwise updates cached rain, thunder, and lightning
+/// values and raises `tick_changed` (and `dirty` when any factor changed) on both
+/// `ccf.sky_color` and `ccf.lightmap`.
+@budget(max_heap_allocs: 0)
+pub fn tick_common_color_factors(
+    mut ccf: CommonColorFactors,
+    player_tick: i64,
+    rain_gradient: f32,
+    thunder_gradient: f32,
+    lightning_ticks: i32,
+    common_hook_dirty: bool,
+) {
+    if ccf.last_update_tick == player_tick {
+        return
+    }
+    ccf.last_update_tick = player_tick
+
+    let changed: bool = false
+    let rain_finite: bool = std.f32.is_finite(rain_gradient)
+    if !rain_finite {
+        changed = true
+        ccf.last_rain_gradient = 0.0f32
+        ccf.rain_gradient_multiplier = 0.0f32
+    } else if rain_gradient != ccf.last_rain_gradient {
+        changed = true
+        ccf.last_rain_gradient = rain_gradient
+        ccf.rain_gradient_multiplier = if rain_gradient > 0.0f32 {
+            let m: f32 = 1.0f32 - rain_gradient * WEATHER_GRADIENT_SCALE
+            if std.f32.is_finite(m) { m } else { 0.0f32 }
+        } else {
+            0.0f32
+        }
+    }
+    let thunder_finite: bool = std.f32.is_finite(thunder_gradient)
+    if !thunder_finite {
+        changed = true
+        ccf.last_thunder_gradient = 0.0f32
+        ccf.thunder_gradient_multiplier = 0.0f32
+    } else if thunder_gradient != ccf.last_thunder_gradient {
+        changed = true
+        ccf.last_thunder_gradient = thunder_gradient
+        ccf.thunder_gradient_multiplier = if thunder_gradient > 0.0f32 {
+            let m: f32 = 1.0f32 - thunder_gradient * WEATHER_GRADIENT_SCALE
+            if std.f32.is_finite(m) { m } else { 0.0f32 }
+        } else {
+            0.0f32
+        }
+    }
+    if lightning_ticks != ccf.last_lightning_ticks {
+        changed = true
+        ccf.last_lightning_ticks = lightning_ticks
+    }
+    if common_hook_dirty {
+        changed = true
+    }
+
+    ccf.sky_color.tick_changed = true
+    ccf.lightmap.tick_changed = true
+    ccf.fog.tick_changed = true
+    if changed {
+        ccf.sky_color.dirty = true
+        ccf.lightmap.dirty = true
+        ccf.fog.dirty = true
+    }
+}
+
+/// Copies the tracked lightmap scalar fields from `s` into `cache`.
+priv fn snapshot_lightmap(mut cache: LightmapCache, s: LightmapSample) {
+    cache.initialized = true
+    cache.last_gamma = s.gamma
+    cache.last_dimension = s.dimension_id
+    cache.last_night_vision = s.has_night_vision
+    cache.last_darkness = s.has_darkness
+    cache.last_conduit_power = s.has_conduit_power
+    cache.previous_sky_darkness = s.sky_darkness
+}
+
+/// Evaluates all lightmap-specific dirty conditions (time delta, water fade, effects, gamma).
+priv fn is_lightmap_local_dirty(mut st: BadOptState, cfg: BadOptConfig, s: LightmapSample) -> bool {
+    let time_delta: u64 = abs_diff_i64(s.day_time, st.common.lightmap.last_time)
+    let dirty: bool = time_delta >= cfg.lightmap_time_change_needed_for_update.to_u64()
+        || (s.submerged_in_water && s.underwater_visibility_ticks < WATER_VISION_FADE_TICKS)
+        || (st.lightmap.last_night_vision != s.has_night_vision)
+        || (s.has_night_vision
+            && s.night_vision_duration_ticks >= 0i32
+            && s.night_vision_duration_ticks <= NIGHT_VISION_FLICKER_TICKS)
+        || (st.lightmap.last_darkness != s.has_darkness)
+        || s.has_darkness
+        || (st.lightmap.last_conduit_power != s.has_conduit_power)
+        || (st.lightmap.last_dimension != s.dimension_id)
+        || !std.f32.is_finite(s.sky_darkness)
+        || !std.f64.is_finite(s.gamma)
+        || (st.lightmap.previous_sky_darkness != s.sky_darkness)
+        || (st.lightmap.last_gamma != s.gamma)
+        || s.cache_hook_dirty
+    if dirty {
+        snapshot_lightmap(mut st.lightmap, s)
+    }
+    dirty
+}
+
+/// Returns `true` when the lightmap texture must be recomputed and uploaded this call.
+///
+/// Always returns `true` when `effective_lightmap_caching(cfg)` is `false` (disabled or
+/// `lightmap_time_change_needed_for_update < 2`) or on the first uninitialized call.
+/// On repeated calls within the same `player_tick`, returns `false` and increments
+/// `st.stats.lightmap_hits`.
+@budget(max_heap_allocs: 0)
+pub fn should_recompute_lightmap(mut st: BadOptState, cfg: BadOptConfig, s: LightmapSample) -> bool {
+    if !effective_lightmap_caching(cfg) {
+        st.stats.lightmap_misses += 1u64
+        return true
+    }
+    tick_common_color_factors(
+        mut st.common,
+        s.player_tick,
+        s.rain_gradient,
+        s.thunder_gradient,
+        s.lightning_ticks,
+        false,
+    )
+    if !st.lightmap.initialized {
+        let _ = take_tick_changed(mut st.common.lightmap)
+        let _ = take_dirty(mut st.common.lightmap)
+        st.common.lightmap.last_time = s.day_time
+        snapshot_lightmap(mut st.lightmap, s)
+        st.stats.lightmap_misses += 1u64
+        return true
+    }
+    let non_finite: bool = !std.f32.is_finite(s.rain_gradient)
+        || !std.f32.is_finite(s.thunder_gradient)
+        || !std.f32.is_finite(s.sky_darkness)
+        || !std.f64.is_finite(s.gamma)
+    if non_finite {
+        let _ = take_tick_changed(mut st.common.lightmap)
+        let _ = take_dirty(mut st.common.lightmap)
+        st.lightmap.initialized = false
+        st.stats.lightmap_misses += 1u64
+        return true
+    }
+    if !take_tick_changed(mut st.common.lightmap) {
+        st.stats.lightmap_hits += 1u64
+        return false
+    }
+    // Evaluate both latches without short-circuiting so `common.lightmap.dirty`
+    // is always cleared and scalar snapshots stay synchronized.
+    let common_dirty: bool = take_dirty(mut st.common.lightmap)
+    let local_dirty: bool = is_lightmap_local_dirty(mut st, cfg, s)
+    if common_dirty || local_dirty {
+        st.common.lightmap.last_time = s.day_time
+        st.stats.lightmap_misses += 1u64
+        return true
+    }
+    st.stats.lightmap_hits += 1u64
+    false
+}
+
+/// Converts a single camera coordinate to a clamped quart-biome sample origin (`floor((v - 2) * 0.25)`).
+priv fn floor_quart_i32(v: f64) -> i32 {
+    if !std.f64.is_finite(v) {
+        return 0i32
+    }
+    let q: f64 = std.f64.floor((v - 2.0f64) * 0.25f64)
+    if q >= I32_MAX_F64 {
+        return 2147483647i32
+    }
+    if q <= I32_MIN_F64 {
+        return -2147483647i32 - 1i32
+    }
+    q.to_i32()
+}
+
+/// Computes the quart-biome sampling origin `floor((cam - 2.0) * 0.25)` matching `CubicSampler`.
+pub fn biome_sample_origin(cam_x: f64, cam_y: f64, cam_z: f64) -> (i32, i32, i32) {
+    (floor_quart_i32(cam_x), floor_quart_i32(cam_y), floor_quart_i32(cam_z))
+}
+
+/// Checks whether any of the 8 cubic-box biome corners differs from `cache.last_biome_color`.
+priv fn is_biome_dirty(mut cache: SkyColorCache, corners: [u32; 8]) -> bool {
+    let expected: u32 = cache.last_biome_color
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if corners[i] != expected {
+            cache.last_biome_color = corners[i]
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Evaluates whether the sky color can be reused, fast-recomputed, or vanilla cubic-blended.
+///
+/// Updates `st.sky_color.last_mode` and increments the corresponding `BadOptStats` counter.
+pub fn evaluate_sky_color(mut st: BadOptState, cfg: BadOptConfig, s: SkyColorSample) -> SkyColorMode {
+    if !cfg.enable_sky_color_caching {
+        st.sky_color.last_mode = .VanillaBlend
+        st.stats.sky_color_vanilla_recomputes += 1u64
+        return .VanillaBlend
+    }
+    tick_common_color_factors(
+        mut st.common,
+        s.player_tick,
+        s.rain_gradient,
+        s.thunder_gradient,
+        s.lightning_ticks,
+        false,
+    )
+    if !st.sky_color.initialized {
+        let _ = take_tick_changed(mut st.common.sky_color)
+        let _ = take_dirty(mut st.common.sky_color)
+        st.common.sky_color.last_time = s.day_time
+        st.sky_color.last_biome_color = s.biome_corners[0u64]
+        st.sky_color.initialized = true
+        st.sky_color.last_mode = .VanillaBlend
+        st.stats.sky_color_vanilla_recomputes += 1u64
+        return .VanillaBlend
+    }
+    if !std.f32.is_finite(s.rain_gradient) || !std.f32.is_finite(s.thunder_gradient) {
+        let _ = take_tick_changed(mut st.common.sky_color)
+        let _ = take_dirty(mut st.common.sky_color)
+        st.sky_color.last_mode = .VanillaBlend
+        st.stats.sky_color_vanilla_recomputes += 1u64
+        return .VanillaBlend
+    }
+    if !take_tick_changed(mut st.common.sky_color) {
+        st.sky_color.last_mode = .UseCached
+        st.stats.sky_color_hits += 1u64
+        return .UseCached
+    }
+    let common_dirty: bool = take_dirty(mut st.common.sky_color)
+    if is_biome_dirty(mut st.sky_color, s.biome_corners) {
+        st.common.sky_color.last_time = s.day_time
+        st.sky_color.last_mode = .VanillaBlend
+        st.stats.sky_color_vanilla_recomputes += 1u64
+        return .VanillaBlend
+    }
+    let time_delta: u64 = abs_diff_i64(s.day_time, st.common.sky_color.last_time)
+    if common_dirty
+        || time_delta >= cfg.skycolor_time_change_needed_for_update.to_u64()
+        || s.cache_hook_dirty
+    {
+        st.common.sky_color.last_time = s.day_time
+        st.sky_color.last_mode = .FastRecompute
+        st.stats.sky_color_fast_recomputes += 1u64
+        return .FastRecompute
+    }
+    st.sky_color.last_mode = .UseCached
+    st.stats.sky_color_hits += 1u64
+    .UseCached
+}
+
+/// Returns `true` when the sky color must be recomputed (fast path or vanilla blend).
+@budget(max_heap_allocs: 0)
+pub fn should_recompute_sky_color(mut st: BadOptState, cfg: BadOptConfig, s: SkyColorSample) -> bool {
+    evaluate_sky_color(mut st, cfg, s) != .UseCached
+}
+
+/// Stores a newly computed packed `0xAARRGGBB` sky color into `st.sky_color.cached_argb`.
+pub fn store_sky_color(mut st: BadOptState, argb: u32) {
+    st.sky_color.cached_argb = argb
+}
+
+/// Converts a normalized `[0.0, 1.0]` channel to `0..=255`, treating non-finite values as `0`.
+priv fn channel_to_u32(v: f64) -> u32 {
+    if !std.f64.is_finite(v) {
+        return 0u32
+    }
+    let c: f64 = math.clamp_f64(v, 0.0f64, 1.0f64)
+    (c * 255.0f64).to_u32()
+}
+
+/// Computes the uniform-biome packed `0xFFRRGGBB` sky color matching `MixinClientWorld.bo$calcSkyColor`.
+///
+/// Uses `st.sky_color.last_biome_color` and the precomputed rain, thunder, and lightning
+/// values from `st.common`. Does not mutate `st`.
+pub fn calc_fast_sky_color(st: BadOptState, sky_angle_01: f32, partial_tick: f32) -> u32 {
+    let rgb: u32 = st.sky_color.last_biome_color
+    let r0: f64 = ((rgb >> 16u32) & 0xFFu32).to_f64() / 255.0f64
+    let g0: f64 = ((rgb >> 8u32) & 0xFFu32).to_f64() / 255.0f64
+    let b0: f64 = (rgb & 0xFFu32).to_f64() / 255.0f64
+
+    let safe_angle: f32 = if std.f32.is_finite(sky_angle_01) { sky_angle_01 } else { 0.0f32 }
+    let rad: f32 = safe_angle * SKY_ANGLE_TAU
+    let cos_v: f32 = if std.f32.is_finite(rad) { std.f32.cos(rad) } else { 1.0f32 }
+    let angle: f64 = math.clamp01(cos_v * 2.0f32 + 0.5f32).to_f64()
+
+    let x: f64 = r0 * angle
+    let y: f64 = g0 * angle
+    let z: f64 = b0 * angle
+
+    let rain_m_f32: f32 = st.common.rain_gradient_multiplier
+    if std.f32.is_finite(rain_m_f32) && rain_m_f32 > 0.0f32 {
+        let m: f64 = rain_m_f32.to_f64()
+        let lum: f64 = (x * 0.3f32.to_f64() + y * 0.59f32.to_f64() + z * 0.11f32.to_f64()) * 0.6f32.to_f64()
+        x = x * m + lum * (1.0f64 - m)
+        y = y * m + lum * (1.0f64 - m)
+        z = z * m + lum * (1.0f64 - m)
+    }
+
+    let thunder_m_f32: f32 = st.common.thunder_gradient_multiplier
+    if std.f32.is_finite(thunder_m_f32) && thunder_m_f32 > 0.0f32 {
+        let m: f64 = thunder_m_f32.to_f64()
+        let lum: f64 = (x * 0.3f32.to_f64() + y * 0.59f32.to_f64() + z * 0.11f32.to_f64()) * 0.2f32.to_f64()
+        x = x * m + lum * (1.0f64 - m)
+        y = y * m + lum * (1.0f64 - m)
+        z = z * m + lum * (1.0f64 - m)
+    }
+
+    if st.common.last_lightning_ticks > 0i32 {
+        let safe_pt: f32 = if std.f32.is_finite(partial_tick) { partial_tick } else { 0.0f32 }
+        let lm: f32 = math.clamp01(st.common.last_lightning_ticks.to_f32() - safe_pt) * 0.45f32
+        let lmd: f64 = lm.to_f64()
+        let inv: f64 = 1.0f64 - lmd
+        x = x * inv + 0.8f32.to_f64() * lmd
+        y = y * inv + 0.8f32.to_f64() * lmd
+        z = z * inv + lmd
+    }
+
+    0xFF00_0000u32 | (channel_to_u32(x) << 16u32) | (channel_to_u32(y) << 8u32) | channel_to_u32(z)
+}
+
+/// Returns the fast-path FOV modifier for `s` when `fov_effect_scale == 0.0`.
+pub fn fast_fov_modifier(s: FovSample) -> f32 {
+    if s.first_person && s.using_spyglass {
+        FOV_SPYGLASS_MODIFIER
+    } else {
+        FOV_NEUTRAL_MODIFIER
+    }
+}
+
+/// Stores a vanilla-computed FOV modifier into `st.fov.cached_modifier`.
+pub fn store_fov_modifier(mut st: BadOptState, modifier: f32) {
+    st.fov.cached_modifier = if std.f32.is_finite(modifier) { modifier } else { FOV_NEUTRAL_MODIFIER }
+}
+
+/// Returns `true` when the full vanilla FOV modifier calculation must run.
+///
+/// When `cfg.enable_remove_redundant_fov_calculations` is `true` and
+/// `s.fov_effect_scale == 0.0`, writes `fast_fov_modifier(...)` to
+/// `st.fov.cached_modifier`, increments `st.stats.fov_skips`, and returns `false`.
+pub fn should_recompute_fov(mut st: BadOptState, cfg: BadOptConfig, s: FovSample) -> bool {
+    if cfg.enable_remove_redundant_fov_calculations && s.fov_effect_scale == 0.0f32 {
+        st.fov.cached_modifier = fast_fov_modifier(s)
+        st.stats.fov_skips += 1u64
+        return false
+    }
+    st.stats.fov_misses += 1u64
+    true
+}
+
+/// Returns `true` when the formatted FPS debug string must be rebuilt.
+///
+/// Always returns `true` when `cfg.enable_fps_string_caching` is `false` or on the
+/// first uninitialized call. Otherwise returns `false` while every field of `s`
+/// matches the last cached snapshot.
+pub fn should_recompute_fps_string(mut st: BadOptState, cfg: BadOptConfig, s: FpsStringSample) -> bool {
+    if !cfg.enable_fps_string_caching {
+        st.stats.fps_string_misses += 1u64
+        return true
+    }
+    if st.fps_string.initialized && st.fps_string.last == s {
+        st.stats.fps_string_hits += 1u64
+        return false
+    }
+    st.fps_string.initialized = true
+    st.fps_string.last = s
+    st.stats.fps_string_misses += 1u64
+    true
+}
+
+priv fn fog_effects_mask(s: FogColorSample) -> u8 {
+    let m: u8 = 0u8
+    if s.has_blindness { m = m | 1u8 }
+    if s.has_darkness { m = m | 2u8 }
+    if s.has_night_vision { m = m | 4u8 }
+    if s.has_fire_resistance { m = m | 8u8 }
+    m
+}
+
+priv fn snapshot_fog(mut cache: FogCache, s: FogColorSample, mask: u8) {
+    cache.initialized = true
+    cache.last_dimension = s.dimension_id
+    cache.last_submersion = s.submersion_type
+    cache.last_effects_mask = mask
+    cache.last_render_distance = s.render_distance
+    cache.last_biome_fog_color = s.biome_fog_color
+    cache.last_sky_color_argb = s.sky_color_argb
+    cache.last_camera_y_q = s.camera_y_q
+}
+
+/// Returns `true` when fog color and start/end distances must be recomputed.
+///
+/// Always returns `true` when `cfg.enable_fog_caching` is `false` or on the first
+/// uninitialized call. Invalidates immediately on any change to dimension, submersion
+/// medium, status effects, render distance, biome fog color, sky color, quantized
+/// camera Y, external hook flag, weather factors, or day-time delta.
+@budget(max_heap_allocs: 0)
+pub fn should_recompute_fog(mut st: BadOptState, cfg: BadOptConfig, s: FogColorSample) -> bool {
+    if !cfg.enable_fog_caching {
+        st.stats.fog_misses += 1u64
+        return true
+    }
+    tick_common_color_factors(
+        mut st.common,
+        s.player_tick,
+        s.rain_gradient,
+        s.thunder_gradient,
+        s.lightning_ticks,
+        false,
+    )
+    let mask: u8 = fog_effects_mask(s)
+    if !st.fog.initialized {
+        let _ = take_tick_changed(mut st.common.fog)
+        let _ = take_dirty(mut st.common.fog)
+        st.common.fog.last_time = s.day_time
+        snapshot_fog(mut st.fog, s, mask)
+        st.stats.fog_misses += 1u64
+        return true
+    }
+    let common_dirty: bool = take_dirty(mut st.common.fog)
+    let _tick_adv: bool = take_tick_changed(mut st.common.fog)
+    let time_delta: u64 = abs_diff_i64(s.day_time, st.common.fog.last_time)
+    if !std.f32.is_finite(s.rain_gradient) || !std.f32.is_finite(s.thunder_gradient) {
+        st.fog.initialized = false
+        st.stats.fog_misses += 1u64
+        return true
+    }
+    let local_dirty: bool = st.fog.last_dimension != s.dimension_id
+        || st.fog.last_submersion != s.submersion_type
+        || st.fog.last_effects_mask != mask
+        || st.fog.last_render_distance != s.render_distance
+        || st.fog.last_biome_fog_color != s.biome_fog_color
+        || st.fog.last_sky_color_argb != s.sky_color_argb
+        || st.fog.last_camera_y_q != s.camera_y_q
+        || s.has_darkness
+        || s.has_blindness
+        || s.cache_hook_dirty
+        || time_delta >= cfg.skycolor_time_change_needed_for_update.to_u64()
+    if common_dirty || local_dirty {
+        st.common.fog.last_time = s.day_time
+        snapshot_fog(mut st.fog, s, mask)
+        st.stats.fog_misses += 1u64
+        return true
+    }
+    st.stats.fog_hits += 1u64
+    false
+}
+
+/// Stores newly computed fog color (`0xAARRGGBB`) and start/end distance bits into `st.fog`.
+pub fn store_fog(mut st: BadOptState, argb: u32, start_bits: u32, end_bits: u32) {
+    st.fog.cached_argb = argb
+    st.fog.cached_start_bits = start_bits
+    st.fog.cached_end_bits = end_bits
+}
+
+/// Returns `true` when the full F3 debug-overlay strings must be rebuilt.
+///
+/// Returns `false` (incrementing `debug_string_hits`) when `cfg.show_f3_text` is `false`.
+/// Returns `true` when `cfg.enable_debug_string_caching` is `false` or on the first
+/// uninitialized call. Otherwise compares every field of `s` strictly with the stored
+/// snapshot for exact invalidation with zero hash-collision false hits.
+pub fn should_recompute_debug_string(mut st: BadOptState, cfg: BadOptConfig, s: DebugStringSample) -> bool {
+    if !cfg.show_f3_text {
+        st.stats.debug_string_hits += 1u64
+        return false
+    }
+    if !cfg.enable_debug_string_caching {
+        st.stats.debug_string_misses += 1u64
+        return true
+    }
+    if st.debug_string.initialized && st.debug_string.last == s {
+        st.stats.debug_string_hits += 1u64
+        return false
+    }
+    st.debug_string.initialized = true
+    st.debug_string.last = s.clone()
+    st.stats.debug_string_misses += 1u64
+    true
+}
+
+/// Returns `true` when the toast manager should tick or draw this frame.
+///
+/// When `cfg.enable_toast_optimizations` is `true`, returns `false` if the HUD is
+/// hidden or all toast queues, played sound sets, and Now Playing state are empty.
+pub fn should_tick_toasts(mut st: BadOptState, cfg: BadOptConfig, s: ToastSample) -> bool {
+    if !cfg.enable_toast_optimizations {
+        st.stats.toast_ticks += 1u64
+        return true
+    }
+    let skip: bool = s.hud_hidden
+        || (s.visible_count == 0u32
+            && s.queued_count == 0u32
+            && s.played_sound_count == 0u32
+            && !s.has_now_playing)
+    if skip {
+        st.stats.toast_skips += 1u64
+        return false
+    }
+    st.stats.toast_ticks += 1u64
+    true
+}
+
+/// Returns `true` when the specific debug renderer `kind` has entries to process.
+pub fn should_render_debug_kind(
+    mut st: BadOptState,
+    cfg: BadOptConfig,
+    kind: DebugRendererKind,
+    s: DebugRendererSample,
+) -> bool {
+    if !cfg.enable_debug_renderer_disable_if_not_needed {
+        st.stats.debug_renders += 1u64
+        return true
+    }
+    let has_entries: bool = match kind {
+        .Bee => s.bee_hives > 0u32 || s.bee_infos > 0u32,
+        .Village => s.village_pois > 0u32 || s.village_brains > 0u32,
+        .GameEvent => s.game_events > 0u32,
+        .GameTest => s.game_test_markers > 0u32,
+    }
+    if !has_entries {
+        st.stats.debug_skips += 1u64
+        return false
+    }
+    st.stats.debug_renders += 1u64
+    true
+}
+
+/// Returns `true` when any of the four guarded debug renderers has entries to render.
+pub fn should_render_debug(mut st: BadOptState, cfg: BadOptConfig, s: DebugRendererSample) -> bool {
+    if !cfg.enable_debug_renderer_disable_if_not_needed {
+        st.stats.debug_renders += 1u64
+        return true
+    }
+    let any: bool = s.bee_hives > 0u32
+        || s.bee_infos > 0u32
+        || s.village_pois > 0u32
+        || s.village_brains > 0u32
+        || s.game_events > 0u32
+        || s.game_test_markers > 0u32
+    if !any {
+        st.stats.debug_skips += 1u64
+        return false
+    }
+    st.stats.debug_renders += 1u64
+    true
+}
+
+/// Returns `true` when the particle manager should render (`active_particle_groups > 0`).
+pub fn should_render_particles(mut st: BadOptState, cfg: BadOptConfig, active_particle_groups: u32) -> bool {
+    if cfg.enable_particle_manager_optimization && active_particle_groups == 0u32 {
+        st.stats.particle_skips += 1u64
+        return false
+    }
+    st.stats.particle_renders += 1u64
+    true
+}
+
+/// Returns `true` when the tutorial should tick (always skipped when `!is_demo` if enabled).
+pub fn should_tick_tutorial(mut st: BadOptState, cfg: BadOptConfig, is_demo: bool) -> bool {
+    if cfg.enable_remove_tutorial_if_not_demo && !is_demo {
+        st.stats.tutorial_skips += 1u64
+        return false
+    }
+    st.stats.tutorial_ticks += 1u64
+    true
+}
+
+/// Converts a normalized sky angle in `[0.0, 1.0)` into radians (`angle * SKY_ANGLE_TAU`).
+pub fn sky_angle_radians(angle_01: f32) -> f32 {
+    if !std.f32.is_finite(angle_01) {
+        return 0.0f32
+    }
+    let rad: f32 = angle_01 * SKY_ANGLE_TAU
+    if std.f32.is_finite(rad) { rad } else { 0.0f32 }
+}
+
+/// Returns `true` when the sky angle must be recomputed for `day_time`.
+@budget(max_heap_allocs: 0)
+pub fn should_recompute_sky_angle(mut st: BadOptState, cfg: BadOptConfig, day_time: i64) -> bool {
+    if !cfg.enable_sky_angle_caching_in_worldrenderer {
+        st.stats.sky_angle_misses += 1u64
+        return true
+    }
+    if st.sky_angle.initialized && st.sky_angle.last_day_time == day_time {
+        st.stats.sky_angle_hits += 1u64
+        return false
+    }
+    st.sky_angle.initialized = true
+    st.sky_angle.last_day_time = day_time
+    st.stats.sky_angle_misses += 1u64
+    true
+}
+
+/// Stores a newly computed normalized sky angle and its pre-multiplied radian value.
+pub fn store_sky_angle(mut st: BadOptState, angle_01: f32) {
+    if !std.f32.is_finite(angle_01) {
+        st.sky_angle.cached_angle_01 = 0.0f32
+        st.sky_angle.cached_radians = 0.0f32
+        st.sky_angle.initialized = false
+        return
+    }
+    st.sky_angle.cached_angle_01 = angle_01
+    st.sky_angle.cached_radians = sky_angle_radians(angle_01)
+}
+
+/// Records a resource pack reload, bumping `resource_gen` and updating player model renderer handles.
+pub fn on_resource_reload(mut st: BadOptState, wide_renderer_id: u32, slim_renderer_id: u32) {
+    st.renderers.resource_gen += 1u64
+    st.renderers.wide_player_renderer = wide_renderer_id
+    st.renderers.slim_player_renderer = slim_renderer_id
+}
+
+/// Returns `true` when an entity renderer lookup must fall back to the renderer map.
+pub fn should_lookup_entity_renderer(
+    mut st: BadOptState,
+    cfg: BadOptConfig,
+    skin: PlayerSkinModel,
+    has_direct_slot: bool,
+) -> bool {
+    if cfg.enable_entity_renderer_caching && st.renderers.resource_gen > 0u64 {
+        let hit: bool = match skin {
+            .Wide => st.renderers.wide_player_renderer != 0u32,
+            .Slim => st.renderers.slim_player_renderer != 0u32,
+            .None => has_direct_slot,
+            .Custom => false,
+        }
+        if hit {
+            st.stats.entity_renderer_hits += 1u64
+            return false
+        }
+    }
+    st.stats.entity_renderer_misses += 1u64
+    true
+}
+
+/// Returns `true` when a block entity renderer lookup must fall back to the renderer map.
+pub fn should_lookup_block_entity_renderer(
+    mut st: BadOptState,
+    cfg: BadOptConfig,
+    has_direct_slot: bool,
+) -> bool {
+    if cfg.enable_block_entity_renderer_caching
+        && st.renderers.resource_gen > 0u64
+        && has_direct_slot
+    {
+        st.stats.block_entity_renderer_hits += 1u64
+        return false
+    }
+    st.stats.block_entity_renderer_misses += 1u64
+    true
+}
+
+/// Returns `true` when a chunk section's block entity check must execute.
+pub fn should_check_block_entity(
+    mut st: BadOptState,
+    cfg: BadOptConfig,
+    section_block_entity_count: u32,
+    has_renderer_or_ticker: bool,
+) -> bool {
+    if cfg.enable_remove_redundant_block_entity_checks
+        && (section_block_entity_count == 0u32 || !has_renderer_or_ticker)
+    {
+        st.stats.block_entity_check_skips += 1u64
+        return false
+    }
+    st.stats.block_entity_checks += 1u64
+    true
+}
+
+/// Returns `true` when cached entity flags must be refreshed from tracked entity data.
+pub fn should_refresh_entity_flags(
+    mut st: BadOptState,
+    cfg: BadOptConfig,
+    cached_version: u32,
+    tracker_version: u32,
+) -> bool {
+    if cfg.enable_entity_flag_caching && cached_version == tracker_version {
+        st.stats.entity_flag_hits += 1u64
+        return false
+    }
+    st.stats.entity_flag_misses += 1u64
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Marrow SDK lifecycle hooks
+// ---------------------------------------------------------------------------
+
+/// Legacy SDK v1 hook: advances `st.client_tick` and refreshes weather factors from `marrow.World`.
+/// Renamed from `on_client_tick` because Blood 0.0.12 forbids overloading the 0-arg SDK v2 hook name.
+pub fn on_client_tick_v1(mut st: BadOptState) needs { marrow.Host, marrow.World } {
+    st.client_tick += 1i64
+    let dim: i32 = marrow.Host.dim()
+    let rain: f32 = marrow.World.rain(dim)
+    let thunder: f32 = marrow.World.thunder(dim)
+    tick_common_color_factors(mut st.common, st.client_tick, rain, thunder, 0i32, false)
+}
+
+/// Legacy SDK v1 hook: records the host frame index and refreshes the cached sky angle when day time changes.
+/// Renamed from `on_frame_begin` because Blood 0.0.12 forbids overloading the 0-arg SDK v2 hook name.
+pub fn on_frame_begin_v1(mut st: BadOptState, cfg: BadOptConfig) needs { marrow.Host, marrow.World } {
+    st.last_frame = marrow.Host.frame()
+    let day_time: i64 = marrow.Host.world_time()
+    if should_recompute_sky_angle(mut st, cfg, day_time) {
+        let dim: i32 = marrow.Host.dim()
+        store_sky_angle(mut st, marrow.World.time01(dim))
+    }
+}
+
+/// Decodes raw `.bcfg` configuration text and applies built-in mod incompatibility filters.
+/// Renamed from `on_config_reload` because Blood 0.0.12 forbids overloading the 0-arg SDK v2 hook name.
+pub fn on_config_reload_bcfg(raw_bcfg: str, loaded_mods: [str]) -> BadOptConfig {
+    apply_incompatibilities(decode_config(raw_bcfg), loaded_mods)
+}

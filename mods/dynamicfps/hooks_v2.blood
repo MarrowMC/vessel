@@ -1,0 +1,777 @@
+namespace dynamicfps
+
+// SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `dynamicfps`.
+//
+// Declared manifest capabilities: `[.Render, .Input]` (grants `marrow.Core`,
+// `marrow.Input`, `marrow.GpuV2`).
+// Declared manifest hooks: `[.Init, .Shutdown, .ClientTick, .FrameBegin, .Input, .ConfigReload]`.
+//
+// `DynamicFpsV2Holder` persists state for explicit host drivers and `SimHostV2`
+// tests. The 0-arg `on_*()` entrypoints persist `DynamicFpsV2State` in a type- and
+// generation-tagged `std.hot` shared box anchored via `marrow.Core.state_handle_get`
+// and `state_handle_set` (zero `.WorldWrite` required).
+
+/// Snapshot of runtime counters exported from `DynamicFpsV2Holder`.
+@derive(Copy, Eq)
+pub struct DynamicFpsV2Snapshot {
+    /// Whether `init` has run and `shutdown` has not yet cleared the runtime.
+    pub initialized: bool
+    /// Active power state index (`PowerState.index`).
+    pub power_state_index: u64
+    /// Current target FPS from `DynamicFpsState.target_fps`.
+    pub target_fps: u32
+    /// Total power-state transitions observed.
+    pub transitions: u64
+    /// Total input events that triggered `DynamicFpsState.on_activity`.
+    pub activity_events: u64
+    /// Total frames approved by `should_render_frame`.
+    pub frames_rendered: u64
+    /// Total frames skipped by `should_render_frame`.
+    pub frames_skipped: u64
+    /// Total configuration reloads processed.
+    pub reloads: u64
+}
+
+/// Owned SDK v2 runtime state for `dynamicfps`.
+pub struct DynamicFpsV2State {
+    /// Active Dynamic FPS configuration.
+    pub config: DynamicFpsConfig
+    /// Core Dynamic FPS power-state machine.
+    pub state: DynamicFpsState
+    /// Whether initialization completed without a subsequent shutdown.
+    pub initialized: bool
+    /// Whether a baseline pointer coordinate has been recorded.
+    pub has_pointer: bool
+    /// Last sampled logical pointer X coordinate.
+    pub prev_pointer_x: f32
+    /// Last sampled logical pointer Y coordinate.
+    pub prev_pointer_y: f32
+    /// Most recent virtual-clock timestamp in nanoseconds.
+    pub last_time_ns: u64
+    /// Cumulative number of power-state transitions.
+    pub transitions: u64
+    /// Cumulative number of activity-bearing input hooks.
+    pub activity_events: u64
+    /// Cumulative frames allowed to render.
+    pub frames_rendered: u64
+    /// Cumulative frames skipped by throttling.
+    pub frames_skipped: u64
+    /// Cumulative config reload notifications.
+    pub reloads: u64
+    /// Whether a baseline live camera pose has been recorded for motion activity detection.
+    pub has_camera: bool = false
+    /// Last sampled camera world X coordinate.
+    pub prev_cam_x: f64 = 0.0f64
+    /// Last sampled camera world Y coordinate.
+    pub prev_cam_y: f64 = 0.0f64
+    /// Last sampled camera world Z coordinate.
+    pub prev_cam_z: f64 = 0.0f64
+    /// Last sampled camera yaw angle in degrees.
+    pub prev_yaw: f32 = 0.0f32
+    /// Last sampled camera pitch angle in degrees.
+    pub prev_pitch: f32 = 0.0f32
+    /// Last sampled camera dimension identifier.
+    pub prev_dim: i32 = 0i32
+}
+
+/// Constructs an uninitialized `DynamicFpsV2State` at timestamp `0`.
+pub fn DynamicFpsV2State.new() -> DynamicFpsV2State {
+    DynamicFpsV2State {
+        config: DynamicFpsConfig.default(),
+        state: DynamicFpsState.new(0u64),
+        initialized: false,
+        has_pointer: false,
+        prev_pointer_x: 0.0f32,
+        prev_pointer_y: 0.0f32,
+        last_time_ns: 0u64,
+        transitions: 0u64,
+        activity_events: 0u64,
+        frames_rendered: 0u64,
+        frames_skipped: 0u64,
+        reloads: 0u64,
+    }
+}
+
+/// Initializes the Dynamic FPS state machine at `now_ns`.
+pub fn DynamicFpsV2State.apply_init(mut st: DynamicFpsV2State, now_ns: u64) -> bool {
+    st.config = DynamicFpsConfig.default()
+    st.state = DynamicFpsState.new(now_ns)
+    st.initialized = true
+    st.has_pointer = false
+    st.last_time_ns = now_ns
+    st.transitions = 0u64
+    st.activity_events = 0u64
+    st.frames_rendered = 0u64
+    st.frames_skipped = 0u64
+    st.reloads = 0u64
+    st.initialized
+}
+
+/// Restores focused state on shutdown and marks `st` uninitialized.
+pub fn DynamicFpsV2State.apply_shutdown(mut st: DynamicFpsV2State, now_ns: u64) -> bool {
+    let _ = st.state.on_window_event(st.config, WindowEvent.FocusGained, now_ns)
+    st.last_time_ns = now_ns
+    st.initialized = false
+    !st.initialized
+}
+
+/// Records live camera pose `cam` at `now_ns` and fires `on_activity` when the camera moved,
+/// rotated, or switched dimension compared to the previous finite observation.
+@budget(max_heap_allocs: 0)
+pub fn DynamicFpsV2State.apply_camera_pose(
+    mut st: DynamicFpsV2State,
+    now_ns: u64,
+    cam: marrow.CameraPose,
+) -> bool {
+    if !std.f64.is_finite(cam.x) || !std.f64.is_finite(cam.y) || !std.f64.is_finite(cam.z) {
+        return false
+    }
+    let yaw: f32 = if std.f32.is_finite(cam.yaw) { cam.yaw } else { 0.0f32 }
+    let pitch: f32 = if std.f32.is_finite(cam.pitch) { cam.pitch } else { 0.0f32 }
+    if !st.has_camera {
+        st.has_camera = true
+        st.prev_cam_x = cam.x
+        st.prev_cam_y = cam.y
+        st.prev_cam_z = cam.z
+        st.prev_yaw = yaw
+        st.prev_pitch = pitch
+        st.prev_dim = cam.dim
+        return false
+    }
+    let moved: bool = cam.x != st.prev_cam_x
+        || cam.y != st.prev_cam_y
+        || cam.z != st.prev_cam_z
+        || yaw != st.prev_yaw
+        || pitch != st.prev_pitch
+        || cam.dim != st.prev_dim
+    st.prev_cam_x = cam.x
+    st.prev_cam_y = cam.y
+    st.prev_cam_z = cam.z
+    st.prev_yaw = yaw
+    st.prev_pitch = pitch
+    st.prev_dim = cam.dim
+    if moved {
+        if st.state.on_activity(st.config, now_ns).is_some() {
+            st.transitions = std.u64.saturating_add(st.transitions, 1u64)
+        }
+        st.activity_events = std.u64.saturating_add(st.activity_events, 1u64)
+    }
+    moved
+}
+
+/// Advances idle/volume transition logic on a client tick and returns target FPS.
+@budget(max_heap_allocs: 0)
+pub fn DynamicFpsV2State.apply_client_tick(mut st: DynamicFpsV2State, now_ns: u64) -> u32 {
+    st.last_time_ns = now_ns
+    if st.state.on_client_tick(st.config, now_ns).is_some() {
+        st.transitions = std.u64.saturating_add(st.transitions, 1u64)
+    }
+    st.state.target_fps()
+}
+
+/// Evaluates frame-rate pacing for `now_ns` and records whether the frame renders.
+@budget(max_heap_allocs: 0)
+pub fn DynamicFpsV2State.apply_frame_begin(mut st: DynamicFpsV2State, now_ns: u64) -> bool {
+    st.last_time_ns = now_ns
+    let render: bool = st.state.should_render_frame(now_ns)
+    if render {
+        st.frames_rendered = std.u64.saturating_add(st.frames_rendered, 1u64)
+    } else {
+        st.frames_skipped = std.u64.saturating_add(st.frames_skipped, 1u64)
+    }
+    render
+}
+
+/// Evaluates sampled input fields and fires `DynamicFpsState.on_activity` when active.
+pub fn DynamicFpsV2State.apply_input(
+    mut st: DynamicFpsV2State,
+    now_ns: u64,
+    px: f32,
+    py: f32,
+    buttons: u32,
+    scroll: f32,
+    mods: u8,
+    typed_count: u32,
+) -> bool {
+    st.last_time_ns = now_ns
+    let ptr_finite: bool = std.f32.is_finite(px) && std.f32.is_finite(py)
+    let moved: bool = ptr_finite && st.has_pointer && (px != st.prev_pointer_x || py != st.prev_pointer_y)
+    if ptr_finite {
+        st.prev_pointer_x = px
+        st.prev_pointer_y = py
+        st.has_pointer = true
+    }
+    let scrolled: bool = std.f32.is_finite(scroll) && scroll != 0.0f32
+    let active: bool = moved || buttons != 0u32 || scrolled || mods != 0u8 || typed_count != 0u32
+    if active {
+        if st.state.on_activity(st.config, now_ns).is_some() {
+            st.transitions = std.u64.saturating_add(st.transitions, 1u64)
+        }
+        st.activity_events = std.u64.saturating_add(st.activity_events, 1u64)
+    }
+    active
+}
+
+/// Reloads default normalized configuration and returns the resulting target FPS.
+pub fn DynamicFpsV2State.apply_config_reload(mut st: DynamicFpsV2State, now_ns: u64) -> u32 {
+    st.last_time_ns = now_ns
+    st.config = DynamicFpsConfig.default()
+    if st.state.on_config_changed(st.config, now_ns).is_some() {
+        st.transitions = std.u64.saturating_add(st.transitions, 1u64)
+    }
+    st.reloads = std.u64.saturating_add(st.reloads, 1u64)
+    st.state.target_fps()
+}
+
+/// Captures a copyable counter snapshot of `st`.
+pub fn DynamicFpsV2State.snapshot(st: DynamicFpsV2State) -> DynamicFpsV2Snapshot {
+    DynamicFpsV2Snapshot {
+        initialized: st.initialized,
+        power_state_index: st.state.power_state.index(),
+        target_fps: st.state.target_fps(),
+        transitions: st.transitions,
+        activity_events: st.activity_events,
+        frames_rendered: st.frames_rendered,
+        frames_skipped: st.frames_skipped,
+        reloads: st.reloads,
+    }
+}
+
+/// Thread-safe `std.sync` state holder for `DynamicFpsV2State`.
+pub linear struct DynamicFpsV2Holder {
+    /// Reference-counted mutex guarding the Dynamic FPS runtime state.
+    priv inner: std.sync.Shared<std.sync.Mutex<DynamicFpsV2State>>
+}
+
+/// Creates a new `DynamicFpsV2Holder` wrapping a fresh `DynamicFpsV2State`.
+pub fn DynamicFpsV2Holder.new() -> DynamicFpsV2Holder {
+    DynamicFpsV2Holder {
+        inner: std.sync.Shared.new_mutex<DynamicFpsV2State>(DynamicFpsV2State.new()),
+    }
+}
+
+/// Clones the underlying `std.sync.Shared` handle.
+pub fn DynamicFpsV2Holder.share(h: DynamicFpsV2Holder) -> DynamicFpsV2Holder {
+    DynamicFpsV2Holder { inner: std.sync.Shared.share(h.inner) }
+}
+
+/// Releases one handle reference, freeing the inner mutex on the last release.
+pub fn DynamicFpsV2Holder.release(move h: DynamicFpsV2Holder) {
+    let DynamicFpsV2Holder { inner } = move h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Returns a copyable snapshot of the held `DynamicFpsV2State`.
+pub fn DynamicFpsV2Holder.snapshot(h: DynamicFpsV2Holder) -> DynamicFpsV2Snapshot {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.snapshot()
+    }
+}
+
+/// Runs the stateful `.Init` hook against `h` using `marrow.Core`.
+pub fn DynamicFpsV2Holder.on_init(h: DynamicFpsV2Holder) -> bool needs { marrow.Core } {
+    if !dfk_is_enabled() {
+        let now_off: u64 = marrow.Core.wall_time_ns()
+        return std.sync.Shared.with_mutex(h.inner) { mut st =>
+            let ok_off: bool = st.apply_init(now_off)
+            st.config.enabled = false
+            let _ = st.state.on_config_changed(st.config, now_off)
+            ok_off
+        }
+    }
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    let ok: bool = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_init(now_ns)
+    }
+    marrow.Core.log(marrow.LogLevel.Info, "dynamicfps: initialized power state")
+    ok
+}
+
+/// Runs the stateful `.Shutdown` hook against `h` using `marrow.Core`.
+pub fn DynamicFpsV2Holder.on_shutdown(h: DynamicFpsV2Holder) -> bool needs { marrow.Core } {
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_shutdown(now_ns)
+    }
+}
+
+/// Runs the stateful `.ClientTick` hook against `h` using `marrow.Core`.
+pub fn DynamicFpsV2Holder.on_client_tick(h: DynamicFpsV2Holder) -> u32 needs { marrow.Core } {
+    if !dfk_is_enabled() {
+        return NO_FRAME_RATE_LIMIT
+    }
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_client_tick(now_ns)
+    }
+}
+
+/// Runs the stateful `.FrameBegin` hook against `h` using `marrow.Core`.
+pub fn DynamicFpsV2Holder.on_frame_begin(h: DynamicFpsV2Holder) -> bool needs { marrow.Core } {
+    if !dfk_is_enabled() {
+        return true
+    }
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    let cam: marrow.CameraPose = marrow.Core.camera_pose()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        let _ = st.apply_camera_pose(now_ns, cam)
+        st.apply_frame_begin(now_ns)
+    }
+}
+
+/// Runs the stateful `.Input` hook against `h` using `marrow.Core` and `marrow.Input`.
+pub fn DynamicFpsV2Holder.on_input(h: DynamicFpsV2Holder) -> bool needs { marrow.Core, marrow.Input } {
+    if !dfk_is_enabled() {
+        return false
+    }
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    let (px, py): (f32, f32) = marrow.Input.mouse_pos()
+    let buttons: u32 = marrow.Input.mouse_buttons()
+    let scroll: f32 = marrow.Input.scroll_delta()
+    let mods: u8 = marrow.Input.mods_mask()
+    let chars: [u32; 8] = [0u32; 8]
+    let typed: u32 = marrow.Input.typed_chars(mut chars)
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_input(now_ns, px, py, buttons, scroll, mods, typed)
+    }
+}
+
+/// Runs the stateful `.ConfigReload` hook against `h` using `marrow.Core`.
+pub fn DynamicFpsV2Holder.on_config_reload(h: DynamicFpsV2Holder) -> u32 needs { marrow.Core } {
+    if !dfk_is_enabled() {
+        let now_off: u64 = marrow.Core.wall_time_ns()
+        return std.sync.Shared.with_mutex(h.inner) { mut st =>
+            st.config.enabled = false
+            st.last_time_ns = now_off
+            st.reloads = std.u64.saturating_add(st.reloads, 1u64)
+            let _ = st.state.on_config_changed(st.config, now_off)
+            NO_FRAME_RATE_LIMIT
+        }
+    }
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        if !st.initialized {
+            let _ = st.apply_init(now_ns)
+        } else if !st.config.enabled {
+            dfk_reset_activity_baseline(mut st, now_ns)
+        }
+        st.apply_config_reload(now_ns)
+    }
+}
+
+/// Distinct 64-bit type-integrity tag (`VSDFPS01`) guarding `DynamicFpsLiveBox` in `std.hot`.
+pub const DYNAMICFPS_LIVE_BOX_TAG: u64 = 0x5653_4446_5053_3031u64
+
+priv struct DynamicFpsLiveBox {
+    pub tag: u64
+    pub generation: u64
+    pub enabled: bool
+    pub state: DynamicFpsV2State
+}
+
+priv enum DynamicFpsLiveClaim {
+    Ready { handle: u64, persisted: bool, fresh: bool, slot: DynamicFpsLiveBox },
+    Busy,
+    Missing,
+}
+
+priv fn dfk_next_gen(gen: u64) -> u64 {
+    if gen == std.u64.MAX {
+        1u64
+    } else {
+        gen + 1u64
+    }
+}
+
+priv fn dfk_eq_ascii_lower(a: str, lower_b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = lower_b
+    if ba.len() != bb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ba.len() {
+        let ca: u8 = ba[i]
+        let la: u8 = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        if la != bb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn dfk_cfg_opt_bool(key: str) -> Option<bool> needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str(key, "")
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if dfk_eq_ascii_lower(trimmed, "true")
+        || dfk_eq_ascii_lower(trimmed, "1")
+        || dfk_eq_ascii_lower(trimmed, "yes")
+        || dfk_eq_ascii_lower(trimmed, "on")
+    {
+        return .Some(true)
+    }
+    if dfk_eq_ascii_lower(trimmed, "false")
+        || dfk_eq_ascii_lower(trimmed, "0")
+        || dfk_eq_ascii_lower(trimmed, "no")
+        || dfk_eq_ascii_lower(trimmed, "off")
+    {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn dfk_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
+    match dfk_cfg_opt_bool(key) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+priv fn dfk_is_profile_off() -> bool needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str("vessel.profile", "")
+    let trimmed: str = raw.trim()
+    dfk_eq_ascii_lower(trimmed, "off") || dfk_eq_ascii_lower(trimmed, "vanilla_parity")
+}
+
+priv fn dfk_is_enabled() -> bool needs { marrow.Core } {
+    let master_opt: Option<bool> = dfk_cfg_opt_bool("vessel.enabled")
+    if master_opt is .Some(false) {
+        return false
+    }
+    let profile_off: bool = dfk_is_profile_off()
+    if master_opt is .None && profile_off {
+        return false
+    }
+    match dfk_cfg_opt_bool("dynamicfps.enabled") {
+        .Some(v) => v,
+        .None => match dfk_cfg_opt_bool("vessel.dynamic_fps") {
+            .Some(v) => v,
+            .None => match dfk_cfg_opt_bool("vessel.frame_pacer") {
+                .Some(v) => v,
+                .None => dfk_cfg_bool("vessel.dynamic_fps_idle", !profile_off),
+            },
+        },
+    }
+}
+
+priv fn dfk_fresh_box(gen: u64) -> DynamicFpsLiveBox {
+    DynamicFpsLiveBox {
+        tag: DYNAMICFPS_LIVE_BOX_TAG,
+        generation: gen,
+        enabled: true,
+        state: DynamicFpsV2State.new(),
+    }
+}
+
+priv fn dfk_try_claim_existing() -> DynamicFpsLiveClaim needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
+        return .Missing
+    }
+    match std.hot.try_box_claim<DynamicFpsLiveBox>(h) {
+        .Claimed { value } => {
+            if value.tag == DYNAMICFPS_LIVE_BOX_TAG {
+                .Ready { handle: h, persisted: true, fresh: false, slot: move value }
+            } else {
+                let _: Option<DynamicFpsLiveBox> = std.hot.try_box_put<DynamicFpsLiveBox>(h, move value)
+                let _: bool = std.hot.try_box_drop<DynamicFpsLiveBox>(h)
+                marrow.Core.state_handle_set(0u64)
+                .Missing
+            }
+        }
+        .Busy => .Busy,
+        .Invalid => {
+            marrow.Core.state_handle_set(0u64)
+            .Missing
+        }
+    }
+}
+
+priv fn dfk_acquire_live_box(load_cfg: bool) -> DynamicFpsLiveClaim needs { marrow.Core } {
+    match dfk_try_claim_existing() {
+        .Ready { handle, persisted, fresh, slot } => {
+            return .Ready { handle, persisted, fresh, slot: move slot }
+        }
+        .Busy => return .Busy,
+        .Missing => {},
+    }
+    if !dfk_is_enabled() {
+        return .Missing
+    }
+    let initial: DynamicFpsLiveBox = dfk_fresh_box(1u64)
+    if load_cfg {
+        initial.enabled = dfk_apply_cfg(mut initial.state)
+        if !initial.enabled {
+            return .Missing
+        }
+    }
+    let new_h: u64 = match std.hot.try_box_new_shared<DynamicFpsLiveBox>(move initial) {
+        .Ok(val) => val,
+        .Err(err_box) => {
+            return .Ready { handle: 0u64, persisted: false, fresh: true, slot: move err_box }
+        }
+    }
+    marrow.Core.state_handle_set(new_h)
+    if marrow.Core.state_handle_get() != new_h {
+        let fallback: DynamicFpsLiveBox = std.hot.try_box_into_inner<DynamicFpsLiveBox>(new_h) ?? dfk_fresh_box(1u64)
+        return .Ready { handle: 0u64, persisted: false, fresh: true, slot: move fallback }
+    }
+    match std.hot.try_box_claim<DynamicFpsLiveBox>(new_h) {
+        .Claimed { value } => .Ready { handle: new_h, persisted: true, fresh: true, slot: move value },
+        .Busy => .Busy,
+        .Invalid => .Ready { handle: 0u64, persisted: false, fresh: true, slot: dfk_fresh_box(1u64) },
+    }
+}
+
+priv fn dfk_release_live_box(handle: u64, persisted: bool, move slot: DynamicFpsLiveBox) {
+    if persisted && handle != 0u64 {
+        let _: Option<DynamicFpsLiveBox> = std.hot.try_box_put<DynamicFpsLiveBox>(handle, move slot)
+    }
+}
+
+priv fn dfk_drop_claimed_box(handle: u64, persisted: bool, move slot: DynamicFpsLiveBox) needs { marrow.Core } {
+    if persisted && handle != 0u64 {
+        let _: Option<DynamicFpsLiveBox> = std.hot.try_box_put<DynamicFpsLiveBox>(handle, move slot)
+        let _: bool = std.hot.try_box_drop<DynamicFpsLiveBox>(handle)
+        marrow.Core.state_handle_set(0u64)
+    }
+}
+
+/// Returns a read-only `DynamicFpsV2Snapshot` of the anchored resident `std.hot` state box,
+/// or `.None` when uninitialized, invalid, or currently claimed elsewhere.
+pub fn live_snapshot() -> Option<DynamicFpsV2Snapshot> needs { marrow.Core } {
+    match dfk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let snap: DynamicFpsV2Snapshot = slot.state.snapshot()
+            dfk_release_live_box(handle, persisted, move slot)
+            .Some(snap)
+        }
+        .Busy => .None,
+        .Missing => .None,
+    }
+}
+
+/// Returns the monotonic generation counter of the anchored resident `std.hot` box,
+/// or `0` when no valid box is anchored or it is currently claimed elsewhere.
+pub fn live_generation() -> u64 needs { marrow.Core } {
+    match dfk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let gen: u64 = slot.generation
+            dfk_release_live_box(handle, persisted, move slot)
+            gen
+        }
+        .Busy => 0u64,
+        .Missing => 0u64,
+    }
+}
+
+/// Returns `true` when a valid resident `std.hot` box is anchored and enabled by config.
+pub fn live_enabled() -> bool needs { marrow.Core } {
+    match dfk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let on: bool = slot.enabled
+            dfk_release_live_box(handle, persisted, move slot)
+            on
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dfk_reset_activity_baseline(mut st: DynamicFpsV2State, now_ns: u64) {
+    st.state.last_activity_ns = now_ns
+    st.state.was_idle = false
+}
+
+priv fn dfk_apply_cfg(mut st: DynamicFpsV2State) -> bool needs { marrow.Core } {
+    let enabled: bool = dfk_is_enabled()
+    st.config.enabled = enabled
+    st.config.battery_tracker.enabled = dfk_cfg_bool(
+        "dynamicfps.battery_tracker.enabled",
+        st.config.battery_tracker.enabled,
+    )
+    st.config.uncap_menu_frame_rate = dfk_cfg_bool(
+        "dynamicfps.uncap_menu_frame_rate",
+        st.config.uncap_menu_frame_rate,
+    )
+    enabled
+}
+
+/// Standalone 0-argument `.Init` entrypoint for fused `.bmod` dispatch.
+pub fn on_init() -> bool needs { marrow.Core } {
+    if !dfk_is_enabled() {
+        return match dfk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let now_off: u64 = marrow.Core.wall_time_ns()
+                let box_val: DynamicFpsLiveBox = move slot
+                box_val.generation = dfk_next_gen(box_val.generation)
+                let ok: bool = box_val.state.apply_init(now_off)
+                box_val.enabled = false
+                box_val.state.config.enabled = false
+                let _ = box_val.state.state.on_config_changed(box_val.state.config, now_off)
+                dfk_release_live_box(handle, persisted, move box_val)
+                ok
+            }
+            .Busy => false,
+            .Missing => true,
+        }
+    }
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    match dfk_acquire_live_box(false) {
+        .Ready { handle, persisted, fresh, slot } => {
+            let box_val: DynamicFpsLiveBox = move slot
+            if !fresh {
+                box_val.generation = dfk_next_gen(box_val.generation)
+            }
+            let ok: bool = box_val.state.apply_init(now_ns)
+            box_val.enabled = dfk_apply_cfg(mut box_val.state)
+            let _ = box_val.state.state.on_config_changed(box_val.state.config, now_ns)
+            let log_init: bool = box_val.enabled
+            dfk_release_live_box(handle, persisted, move box_val)
+            if log_init {
+                marrow.Core.log(marrow.LogLevel.Info, "dynamicfps: initialized power state")
+            }
+            ok
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+/// Standalone 0-argument `.Shutdown` entrypoint for fused `.bmod` dispatch.
+pub fn on_shutdown() -> bool needs { marrow.Core } {
+    match dfk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let now_ns: u64 = marrow.Core.wall_time_ns()
+            let box_val: DynamicFpsLiveBox = move slot
+            let ok: bool = box_val.state.apply_shutdown(now_ns)
+            dfk_drop_claimed_box(handle, persisted, move box_val)
+            ok
+        }
+        .Busy => false,
+        .Missing => true,
+    }
+}
+
+/// Standalone 0-argument `.ClientTick` entrypoint for fused `.bmod` dispatch.
+pub fn on_client_tick() -> u32 needs { marrow.Core } {
+    match dfk_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: DynamicFpsLiveBox = move slot
+            let fps: u32 = if box_val.enabled {
+                let now_ns: u64 = marrow.Core.wall_time_ns()
+                box_val.state.apply_client_tick(now_ns)
+            } else {
+                NO_FRAME_RATE_LIMIT
+            }
+            dfk_release_live_box(handle, persisted, move box_val)
+            fps
+        }
+        .Busy => NO_FRAME_RATE_LIMIT,
+        .Missing => NO_FRAME_RATE_LIMIT,
+    }
+}
+
+/// Standalone 0-argument `.FrameBegin` entrypoint for fused `.bmod` dispatch.
+pub fn on_frame_begin() -> bool needs { marrow.Core } {
+    match dfk_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: DynamicFpsLiveBox = move slot
+            let render: bool = if box_val.enabled {
+                let now_ns: u64 = marrow.Core.wall_time_ns()
+                let cam: marrow.CameraPose = marrow.Core.camera_pose()
+                let _ = box_val.state.apply_camera_pose(now_ns, cam)
+                box_val.state.apply_frame_begin(now_ns)
+            } else {
+                true
+            }
+            dfk_release_live_box(handle, persisted, move box_val)
+            render
+        }
+        .Busy => true,
+        .Missing => true,
+    }
+}
+
+/// Standalone 0-argument `.Input` entrypoint for fused `.bmod` dispatch.
+pub fn on_input() -> bool needs { marrow.Core, marrow.Input } {
+    match dfk_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: DynamicFpsLiveBox = move slot
+            let active: bool = if box_val.enabled {
+                let now_ns: u64 = marrow.Core.wall_time_ns()
+                let (px, py): (f32, f32) = marrow.Input.mouse_pos()
+                let buttons: u32 = marrow.Input.mouse_buttons()
+                let scroll: f32 = marrow.Input.scroll_delta()
+                let mods: u8 = marrow.Input.mods_mask()
+                let moved: bool = std.f32.is_finite(px)
+                    && std.f32.is_finite(py)
+                    && box_val.state.has_pointer
+                    && (px != box_val.state.prev_pointer_x || py != box_val.state.prev_pointer_y)
+                let scrolled: bool = std.f32.is_finite(scroll) && scroll != 0.0f32
+                let typed: u32 = if moved || buttons != 0u32 || scrolled || mods != 0u8 {
+                    0u32
+                } else {
+                    let chars: [u32; 8] = [0u32; 8]
+                    marrow.Input.typed_chars(mut chars)
+                }
+                box_val.state.apply_input(now_ns, px, py, buttons, scroll, mods, typed)
+            } else {
+                false
+            }
+            dfk_release_live_box(handle, persisted, move box_val)
+            active
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+/// Standalone 0-argument `.ConfigReload` entrypoint for fused `.bmod` dispatch.
+pub fn on_config_reload() -> u32 needs { marrow.Core } {
+    if !dfk_is_enabled() {
+        return match dfk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let now_off: u64 = marrow.Core.wall_time_ns()
+                let box_val: DynamicFpsLiveBox = move slot
+                box_val.generation = dfk_next_gen(box_val.generation)
+                box_val.enabled = false
+                box_val.state.config.enabled = false
+                box_val.state.last_time_ns = now_off
+                box_val.state.reloads = std.u64.saturating_add(box_val.state.reloads, 1u64)
+                let _ = box_val.state.state.on_config_changed(box_val.state.config, now_off)
+                dfk_release_live_box(handle, persisted, move box_val)
+                NO_FRAME_RATE_LIMIT
+            }
+            .Busy => NO_FRAME_RATE_LIMIT,
+            .Missing => NO_FRAME_RATE_LIMIT,
+        }
+    }
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    match dfk_acquire_live_box(false) {
+        .Ready { handle, persisted, fresh, slot } => {
+            let box_val: DynamicFpsLiveBox = move slot
+            if !fresh {
+                box_val.generation = dfk_next_gen(box_val.generation)
+            }
+            if fresh || !box_val.state.initialized {
+                let _ = box_val.state.apply_init(now_ns)
+            } else if !box_val.enabled || !box_val.state.config.enabled {
+                dfk_reset_activity_baseline(mut box_val.state, now_ns)
+            }
+            let _ = box_val.state.apply_config_reload(now_ns)
+            box_val.enabled = dfk_apply_cfg(mut box_val.state)
+            let _ = box_val.state.state.on_config_changed(box_val.state.config, now_ns)
+            let fps: u32 = box_val.state.state.target_fps()
+            dfk_release_live_box(handle, persisted, move box_val)
+            fps
+        }
+        .Busy => NO_FRAME_RATE_LIMIT,
+        .Missing => NO_FRAME_RATE_LIMIT,
+    }
+}

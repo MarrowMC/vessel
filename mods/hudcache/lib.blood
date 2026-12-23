@@ -1,0 +1,973 @@
+namespace hudcache
+
+// Clean-room offscreen HUD compositor and dirty-state tracker for Marrow.
+// Inspired by the public Angelica/HUDCaching technique (original Blood implementation,
+// zero upstream code copied).
+//
+// Caches the 2D HUD into an offscreen framebuffer at a configurable cadence (default
+// 20 Hz, 50 ms) and forces an immediate redraw whenever tracked HUD state changes,
+// while bypassing directly to the main target whenever an interactive screen is open
+// or the framebuffer has zero extent.
+
+/// Contract version for `mods/hudcache`.
+pub const HUDCACHE_VERSION: u32 = 1u32
+
+/// Host configuration key mirroring Minecraft `options.hideGui` (`F1`, `"1"` when hidden).
+pub const HUD_HIDDEN_CFG_KEY: str = "hud.hidden"
+
+/// `HudSnapshot.flags_mask` bit 0: HUD hidden (`F1` / `options.hideGui`), matching `VesselHudCacheBridge`.
+pub const HUD_KEY_FLAG_HIDE_GUI: u32 = 1u32 << 0u32
+
+/// `HudSnapshot.flags_mask` bit 1: modal GUI screen is open, matching `VesselHudCacheBridge`.
+pub const HUD_KEY_FLAG_SCREEN_OPEN: u32 = 1u32 << 1u32
+
+/// `HudSnapshot.flags_mask` bit 2: action-bar overlay message is active, matching `VesselHudCacheBridge`.
+pub const HUD_KEY_FLAG_OVERLAY_MESSAGE: u32 = 1u32 << 2u32
+
+/// `HudSnapshot.flags_mask` bit 3: chat overlay or input box is open, matching `VesselHudCacheBridge`.
+pub const HUD_KEY_FLAG_CHAT_OPEN: u32 = 1u32 << 3u32
+
+/// `HudSnapshot.flags_mask` bit 4: debug overlay (`F3`) is open, matching `VesselHudCacheBridge`.
+pub const HUD_KEY_FLAG_DEBUG_OVERLAY: u32 = 1u32 << 4u32
+
+/// `HudSnapshot.flags_mask` bit 5: damage hit flash is active, matching `VesselHudCacheBridge`.
+pub const HUD_KEY_FLAG_HIT_FLASH: u32 = 1u32 << 5u32
+
+/// `HudSnapshot.flags_mask` bit 6: player camera is submerged in water, matching `VesselHudCacheBridge`.
+pub const HUD_KEY_FLAG_IN_WATER: u32 = 1u32 << 6u32
+
+/// `HudSnapshot.flags_mask` bit 7: player is inside a portal overlay, matching `VesselHudCacheBridge`.
+pub const HUD_KEY_FLAG_IN_PORTAL: u32 = 1u32 << 7u32
+
+/// `HudSnapshot.flags_mask` bit 8: animated HUD sprite is visible, matching `VesselHudCacheBridge`.
+pub const HUD_KEY_FLAG_ANIMATED_SPRITE: u32 = 1u32 << 8u32
+
+/// Default periodic HUD refresh rate in Hertz (20 Hz = 50 ms per refresh).
+pub const DEFAULT_REFRESH_HZ: u32 = 20u32
+
+/// Minimum supported refresh rate in Hertz after clamping (1 Hz = 1000 ms).
+pub const MIN_REFRESH_HZ: u32 = 1u32
+
+/// Maximum supported refresh rate in Hertz after clamping (240 Hz).
+pub const MAX_REFRESH_HZ: u32 = 240u32
+
+/// Nanoseconds in one second.
+pub const NS_PER_SEC: u64 = 1_000_000_000u64
+
+/// Default refresh interval in nanoseconds at `DEFAULT_REFRESH_HZ` (50 ms).
+pub const DEFAULT_REFRESH_INTERVAL_NS: u64 = 50_000_000u64
+
+/// Dirty-region bitmask: no region requires redraw.
+pub const DIRTY_NONE: u32 = 0u32
+
+/// Dirty-region bit: framebuffer width or height changed (triggers FBO recreate).
+pub const DIRTY_FRAMEBUFFER: u32 = 1u32 << 0u32
+
+/// Dirty-region bit: integer GUI scale factor changed.
+pub const DIRTY_GUI_SCALE: u32 = 1u32 << 1u32
+
+/// Dirty-region bit: selected hotbar slot or hotbar contents digest changed.
+pub const DIRTY_HOTBAR: u32 = 1u32 << 2u32
+
+/// Dirty-region bit: player health bit pattern changed.
+pub const DIRTY_HEALTH: u32 = 1u32 << 3u32
+
+/// Dirty-region bit: player food value changed.
+pub const DIRTY_FOOD: u32 = 1u32 << 4u32
+
+/// Dirty-region bit: player armor value changed.
+pub const DIRTY_ARMOR: u32 = 1u32 << 5u32
+
+/// Dirty-region bit: player air supply value changed.
+pub const DIRTY_AIR: u32 = 1u32 << 6u32
+
+/// Dirty-region bit: experience level or progress bar bit pattern changed.
+pub const DIRTY_XP: u32 = 1u32 << 7u32
+
+/// Dirty-region bit: chat overlay digest changed.
+pub const DIRTY_CHAT: u32 = 1u32 << 8u32
+
+/// Dirty-region bit: boss bar overlay digest changed.
+pub const DIRTY_BOSSBAR: u32 = 1u32 << 9u32
+
+/// Dirty-region bit: scoreboard sidebar digest changed.
+pub const DIRTY_SCOREBOARD: u32 = 1u32 << 10u32
+
+/// Dirty-region bit: F3 debug overlay open state changed.
+pub const DIRTY_DEBUG: u32 = 1u32 << 11u32
+
+/// Dirty-region bit: status effects overlay digest changed.
+pub const DIRTY_EFFECTS: u32 = 1u32 << 12u32
+
+/// Dirty-region bit: crosshair state or attack indicator changed.
+pub const DIRTY_CROSSHAIR: u32 = 1u32 << 13u32
+
+/// Dirty-region bit: modal screen open state changed.
+pub const DIRTY_SCREEN: u32 = 1u32 << 14u32
+
+/// Dirty-region bit: periodic refresh interval elapsed.
+pub const DIRTY_TIMER: u32 = 1u32 << 15u32
+
+/// Dirty-region bit: cold start, explicit invalidation, or FBO loss forced a redraw.
+pub const DIRTY_FORCED: u32 = 1u32 << 16u32
+
+/// Dirty-region bit: world time-of-day (clock item, day/night HUD tint, or debug clock) changed.
+pub const DIRTY_TIME_OF_DAY: u32 = 1u32 << 17u32
+
+/// Dirty-region bit: HUD hidden state (`hide_gui` / `hud.hidden`) changed.
+pub const DIRTY_HIDE_GUI: u32 = 1u32 << 18u32
+
+/// Dirty-region bit: overlay message, subtitle, gamma, or animated-sprite state changed.
+pub const DIRTY_OVERLAY: u32 = 1u32 << 19u32
+
+/// Dirty-region bit: resize geometry digest (framebuffer dimensions and GUI scale) changed.
+pub const DIRTY_RESIZE: u32 = DIRTY_FRAMEBUFFER | DIRTY_GUI_SCALE
+
+/// Combined dirty-region mask covering health, food, armor, and air bars.
+pub const DIRTY_VITALS: u32 = DIRTY_HEALTH | DIRTY_FOOD | DIRTY_ARMOR | DIRTY_AIR
+
+/// Combined dirty-region mask covering all snapshot-driven HUD regions.
+pub const DIRTY_ALL_REGIONS: u32 = ((1u32 << 15u32) - 1u32) | DIRTY_TIME_OF_DAY | DIRTY_HIDE_GUI | DIRTY_OVERLAY
+
+/// Combined dirty-region mask covering all snapshot regions plus timer and forced bits.
+pub const DIRTY_ALL: u32 = (1u32 << 20u32) - 1u32
+
+// Domain separator "HUDCACHE" in ASCII for `HudSnapshot.fingerprint`.
+priv const FINGERPRINT_DOMAIN: u64 = 0x4855_4443_4143_4845u64
+priv const I32_BIAS: i64 = 2_147_483_648i64
+priv const BPS_SCALE: u64 = 10_000u64
+
+/// Immutable value snapshot of all HUD inputs tracked by `HudCacheState`.
+/// Float values are passed as IEEE-754 `u32` bit patterns so equality and hashing are
+/// exact and free of NaN inequality traps.
+@derive(Eq)
+pub struct HudSnapshot {
+    /// Framebuffer width in physical pixels.
+    pub fb_w: u32
+    /// Framebuffer height in physical pixels.
+    pub fb_h: u32
+    /// Integer GUI scale factor snapped to the pixel grid.
+    pub gui_scale: u32
+    /// Currently selected hotbar slot index (`0..=8` in vanilla).
+    pub selected_slot: u8
+    /// IEEE-754 bit pattern of current player health.
+    pub health_bits: u32
+    /// Current player food level.
+    pub food: i32
+    /// Current player armor value.
+    pub armor: i32
+    /// Current player remaining air supply in ticks (may be negative while drowning).
+    pub air: i32
+    /// Current player experience level.
+    pub xp_level: i32
+    /// IEEE-754 bit pattern of normalized experience bar progress.
+    pub xp_progress_bits: u32
+    /// Caller-supplied 64-bit digest of visible chat HUD state.
+    pub chat_hash: u64
+    /// Caller-supplied 64-bit digest of active boss bar overlays.
+    pub bossbar_hash: u64
+    /// Caller-supplied 64-bit digest of visible scoreboard sidebar state.
+    pub scoreboard_hash: u64
+    /// Caller-supplied 64-bit digest of hotbar items, counts, durability, and cooldowns.
+    pub hotbar_hash: u64
+    /// Whether the F3 debug overlay is currently open.
+    pub debug_open: bool
+    /// Whether a modal GUI screen (inventory, container, pause, chat input) is open.
+    pub screen_open: bool
+    /// Caller-supplied 64-bit digest of active status effect icons and timers.
+    pub effects_hash: u64
+    /// Encoded crosshair state (attack indicator bucket, visibility, or target kind).
+    pub crosshair_state: u32
+    /// Quantized world time-of-day value (or caller-supplied time-of-day digest).
+    pub time_of_day: i64 = 0i64
+    /// Optional caller-supplied resize digest (for example DPI or safe-area insets).
+    pub resize_hash: u64 = 0u64
+    /// Whether HUD rendering is hidden (`F1` / `options.hideGui`).
+    pub hide_gui: bool = false
+    /// IEEE-754 bit pattern of player absorption hearts (`VesselHudCacheBridge.HudStateKey.absorptionBits`).
+    pub absorption_bits: u32 = 0u32
+    /// IEEE-754 bit pattern of player maximum health (`VesselHudCacheBridge.HudStateKey.maxHealthBits`).
+    pub max_health_bits: u32 = 0u32
+    /// Caller-supplied 64-bit digest of the offhand item slot.
+    pub offhand_hash: u64 = 0u64
+    /// Caller-supplied 64-bit digest of visible subtitles.
+    pub subtitle_hash: u64 = 0u64
+    /// IEEE-754 bit pattern of brightness/gamma setting.
+    pub gamma_bits: u32 = 0u32
+    /// Whether an action-bar overlay message is fading or visible.
+    pub overlay_message_active: bool = false
+    /// Whether the chat overlay or input box is open.
+    pub chat_open: bool = false
+    /// Whether the damage hit flash is active.
+    pub hit_flash_active: bool = false
+    /// Whether the player camera is submerged in water.
+    pub in_water: bool = false
+    /// Whether the player is inside a portal overlay.
+    pub in_portal: bool = false
+    /// Whether a visible hotbar or HUD sprite animates across frames.
+    pub animated_sprite_present: bool = false
+}
+
+/// Returns an empty `HudSnapshot` with all fields zeroed and flags set to `false`.
+pub fn HudSnapshot.empty() -> HudSnapshot {
+    HudSnapshot {
+        fb_w: 0u32,
+        fb_h: 0u32,
+        gui_scale: 0u32,
+        selected_slot: 0u8,
+        health_bits: 0u32,
+        food: 0i32,
+        armor: 0i32,
+        air: 0i32,
+        xp_level: 0i32,
+        xp_progress_bits: 0u32,
+        chat_hash: 0u64,
+        bossbar_hash: 0u64,
+        scoreboard_hash: 0u64,
+        hotbar_hash: 0u64,
+        debug_open: false,
+        screen_open: false,
+        effects_hash: 0u64,
+        crosshair_state: 0u32,
+        time_of_day: 0i64,
+        resize_hash: 0u64,
+    }
+}
+
+/// Returns a `HudSnapshot` initialized with `fb_w`, `fb_h`, and `gui_scale`, and all
+/// other HUD fields cleared to zero or `false`.
+pub fn HudSnapshot.new(fb_w: u32, fb_h: u32, gui_scale: u32) -> HudSnapshot {
+    let snap: HudSnapshot = HudSnapshot.empty()
+    snap.fb_w = fb_w
+    snap.fb_h = fb_h
+    snap.gui_scale = gui_scale
+    snap
+}
+
+/// Returns `true` when both `fb_w` and `fb_h` are strictly positive.
+pub fn HudSnapshot.has_valid_extent(snap: HudSnapshot) -> bool {
+    snap.fb_w > 0u32 && snap.fb_h > 0u32
+}
+
+/// Returns the 9-bit `HUD_KEY_FLAG_*` bitmask matching `VesselHudCacheBridge.HudStateKey`.
+pub fn HudSnapshot.flags_mask(snap: HudSnapshot) -> u32 {
+    let m: u32 = 0u32
+    if snap.hide_gui { m = m | HUD_KEY_FLAG_HIDE_GUI }
+    if snap.screen_open { m = m | HUD_KEY_FLAG_SCREEN_OPEN }
+    if snap.overlay_message_active { m = m | HUD_KEY_FLAG_OVERLAY_MESSAGE }
+    if snap.chat_open { m = m | HUD_KEY_FLAG_CHAT_OPEN }
+    if snap.debug_open { m = m | HUD_KEY_FLAG_DEBUG_OVERLAY }
+    if snap.hit_flash_active { m = m | HUD_KEY_FLAG_HIT_FLASH }
+    if snap.in_water { m = m | HUD_KEY_FLAG_IN_WATER }
+    if snap.in_portal { m = m | HUD_KEY_FLAG_IN_PORTAL }
+    if snap.animated_sprite_present { m = m | HUD_KEY_FLAG_ANIMATED_SPRITE }
+    m
+}
+
+@overflow(wrap)
+priv fn mix_u64(acc: u64, val: u64) -> u64 {
+    let x: u64 = (acc ^ val) + 0x9E37_79B9_7F4A_7C15u64
+    let z0: u64 = (x ^ (x >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z1: u64 = (z0 ^ (z0 >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z1 ^ (z1 >> 31u64)
+}
+
+priv fn i32_bias_u64(v: i32) -> u64 {
+    (v.to_i64() + I32_BIAS).to_u64()
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+/// Computes a deterministic, zero-allocation 64-bit fingerprint covering every field
+/// of `snap`. Uses bijective SplitMix64 mixing across non-overlapping bit lanes.
+pub fn HudSnapshot.fingerprint(snap: HudSnapshot) -> u64 {
+    let flags: u64 = HudSnapshot.flags_mask(snap).to_u64()
+    let w0: u64 = (snap.fb_w.to_u64() << 32u64) | snap.fb_h.to_u64()
+    let w1: u64 = (snap.gui_scale.to_u64() << 32u64) | (snap.selected_slot.to_u64() << 16u64) | flags
+    let w2: u64 = (snap.health_bits.to_u64() << 32u64) | i32_bias_u64(snap.food)
+    let w3: u64 = (i32_bias_u64(snap.armor) << 32u64) | i32_bias_u64(snap.air)
+    let w4: u64 = (i32_bias_u64(snap.xp_level) << 32u64) | snap.xp_progress_bits.to_u64()
+
+    let h: u64 = FINGERPRINT_DOMAIN
+    h = mix_u64(h, w0)
+    h = mix_u64(h, w1)
+    h = mix_u64(h, w2)
+    h = mix_u64(h, w3)
+    h = mix_u64(h, w4)
+    h = mix_u64(h, snap.chat_hash)
+    h = mix_u64(h, snap.bossbar_hash)
+    h = mix_u64(h, snap.scoreboard_hash)
+    h = mix_u64(h, snap.hotbar_hash)
+    h = mix_u64(h, snap.effects_hash)
+    h = mix_u64(h, snap.crosshair_state.to_u64())
+    h = mix_u64(h, snap.time_of_day.to_u64())
+    h = mix_u64(h, snap.resize_hash)
+    let w5: u64 = (snap.absorption_bits.to_u64() << 32u64) | snap.max_health_bits.to_u64()
+    h = mix_u64(h, w5)
+    h = mix_u64(h, snap.offhand_hash)
+    h = mix_u64(h, snap.subtitle_hash)
+    mix_u64(h, snap.gamma_bits.to_u64())
+}
+
+/// Computes a deterministic 64-bit resize digest from framebuffer extent, GUI scale,
+/// and an optional auxiliary DPI/inset hash.
+pub fn compute_resize_hash(fb_w: u32, fb_h: u32, gui_scale: u32, aux_hash: u64) -> u64 {
+    let w0: u64 = (fb_w.to_u64() << 32u64) | fb_h.to_u64()
+    let h: u64 = mix_u64(FINGERPRINT_DOMAIN ^ 0x5245_5349_5A45u64, w0)
+    mix_u64(mix_u64(h, gui_scale.to_u64()), aux_hash)
+}
+
+/// Returns the combined resize digest for `snap` (extent, GUI scale, and `resize_hash`).
+pub fn HudSnapshot.effective_resize_hash(snap: HudSnapshot) -> u64 {
+    compute_resize_hash(snap.fb_w, snap.fb_h, snap.gui_scale, snap.resize_hash)
+}
+
+/// Compares `prev` and `cur` field by field and returns the exact dirty-region hint
+/// bitmask (`DIRTY_*`). Returns `DIRTY_NONE` if and only if `prev == cur`.
+pub fn diff_dirty_mask(prev: HudSnapshot, cur: HudSnapshot) -> u32 {
+    let mask: u32 = DIRTY_NONE
+    if prev.fb_w != cur.fb_w || prev.fb_h != cur.fb_h || prev.resize_hash != cur.resize_hash {
+        mask = mask | DIRTY_FRAMEBUFFER
+    }
+    if prev.gui_scale != cur.gui_scale {
+        mask = mask | DIRTY_GUI_SCALE
+    }
+    if prev.selected_slot != cur.selected_slot || prev.hotbar_hash != cur.hotbar_hash {
+        mask = mask | DIRTY_HOTBAR
+    }
+    if prev.health_bits != cur.health_bits {
+        mask = mask | DIRTY_HEALTH
+    }
+    if prev.food != cur.food {
+        mask = mask | DIRTY_FOOD
+    }
+    if prev.armor != cur.armor {
+        mask = mask | DIRTY_ARMOR
+    }
+    if prev.air != cur.air {
+        mask = mask | DIRTY_AIR
+    }
+    if prev.xp_level != cur.xp_level || prev.xp_progress_bits != cur.xp_progress_bits {
+        mask = mask | DIRTY_XP
+    }
+    if prev.chat_hash != cur.chat_hash {
+        mask = mask | DIRTY_CHAT
+    }
+    if prev.bossbar_hash != cur.bossbar_hash {
+        mask = mask | DIRTY_BOSSBAR
+    }
+    if prev.scoreboard_hash != cur.scoreboard_hash {
+        mask = mask | DIRTY_SCOREBOARD
+    }
+    if prev.debug_open != cur.debug_open {
+        mask = mask | DIRTY_DEBUG
+    }
+    if prev.effects_hash != cur.effects_hash {
+        mask = mask | DIRTY_EFFECTS
+    }
+    if prev.crosshair_state != cur.crosshair_state {
+        mask = mask | DIRTY_CROSSHAIR
+    }
+    if prev.screen_open != cur.screen_open {
+        mask = mask | DIRTY_SCREEN
+    }
+    if prev.time_of_day != cur.time_of_day {
+        mask = mask | DIRTY_TIME_OF_DAY
+    }
+    if prev.hide_gui != cur.hide_gui {
+        mask = mask | DIRTY_HIDE_GUI
+    }
+    if prev.absorption_bits != cur.absorption_bits || prev.max_health_bits != cur.max_health_bits {
+        mask = mask | DIRTY_HEALTH
+    }
+    if prev.offhand_hash != cur.offhand_hash {
+        mask = mask | DIRTY_HOTBAR
+    }
+    if prev.chat_open != cur.chat_open {
+        mask = mask | DIRTY_CHAT
+    }
+    if prev.hit_flash_active != cur.hit_flash_active
+        || prev.in_water != cur.in_water
+        || prev.in_portal != cur.in_portal
+    {
+        mask = mask | DIRTY_EFFECTS
+    }
+    if prev.overlay_message_active != cur.overlay_message_active
+        || prev.subtitle_hash != cur.subtitle_hash
+        || prev.gamma_bits != cur.gamma_bits
+        || prev.animated_sprite_present != cur.animated_sprite_present
+    {
+        mask = mask | DIRTY_OVERLAY
+    }
+    mask
+}
+
+/// Returns `true` when any bit in `flag` is set inside `mask`.
+pub fn dirty_has(mask: u32, flag: u32) -> bool {
+    (mask & flag) != DIRTY_NONE
+}
+
+/// Clamps `hz` into `[MIN_REFRESH_HZ, MAX_REFRESH_HZ]` so interval division never traps.
+pub fn clamp_refresh_hz(hz: u32) -> u32 {
+    if hz < MIN_REFRESH_HZ {
+        MIN_REFRESH_HZ
+    } else if hz > MAX_REFRESH_HZ {
+        MAX_REFRESH_HZ
+    } else {
+        hz
+    }
+}
+
+/// Compositor action returned by `HudCacheState.evaluate_frame` for the current frame.
+@derive(Copy, Eq)
+pub enum HudCacheAction {
+    /// Re-render the HUD into the offscreen cached FBO, then composite it onto the main target.
+    RedrawIntoFbo
+    /// Skip HUD re-rendering and composite the cached offscreen FBO texture onto the main target.
+    BlitCachedFbo
+    /// Bypass the offscreen FBO and draw the HUD directly onto the main framebuffer.
+    BypassDirect
+}
+
+/// Snapshot of the compositor execution plan produced by the most recent `evaluate_frame`.
+@derive(Copy, Eq)
+pub struct HudBlitPlan {
+    /// Action selected for the frame.
+    pub action: HudCacheAction
+    /// Dirty-region hint bitmask explaining why a redraw occurred (or `DIRTY_NONE` on hit).
+    pub dirty_mask: u32
+    /// Whether the caller must create or resize the offscreen FBO before drawing.
+    pub recreate_fbo: bool
+    /// Whether the compositor should emit a batched blit pass for this frame.
+    pub batch_blit: bool
+    /// Target offscreen FBO width in physical pixels.
+    pub fbo_w: u32
+    /// Target offscreen FBO height in physical pixels.
+    pub fbo_h: u32
+    /// Fingerprint of the most recently rendered offscreen FBO snapshot.
+    pub fingerprint: u64
+}
+
+/// Offscreen HUD compositor configuration, dirty-state tracker, and exact frame counters.
+/// All fields are fixed-size value types so evaluation performs zero heap allocations.
+@derive(Eq)
+pub struct HudCacheState {
+    /// Target periodic refresh rate in Hertz (default `20` = `50 ms`).
+    /// Clamped to `[MIN_REFRESH_HZ, MAX_REFRESH_HZ]` whenever computing the interval.
+    pub refresh_hz: u32
+    /// When `true` (default), bypass the offscreen FBO while `snap.screen_open` is `true`
+    /// so container drag and hover interaction stays zero-latency.
+    pub bypass_when_screen_open: bool
+    /// When `true`, bypass the offscreen FBO while `snap.debug_open` is `true`.
+    /// Defaults to `false` so the F3 debug overlay is cached at `refresh_hz`.
+    pub bypass_when_debug_open: bool
+    /// When `true` (default), instructs the compositor to batch blit submission.
+    pub enable_batch_blit: bool
+    /// Whether the offscreen FBO currently holds valid rendered pixels for `last_snapshot`.
+    pub fbo_valid: bool
+    /// Whether an offscreen FBO has been allocated at `(fbo_w, fbo_h)`.
+    pub fbo_allocated: bool
+    /// Whether the most recent `.RedrawIntoFbo` requires allocating or resizing the FBO.
+    pub fbo_needs_recreate: bool
+    /// Allocated offscreen FBO width in physical pixels (`0` before first allocation).
+    pub fbo_w: u32
+    /// Allocated offscreen FBO height in physical pixels (`0` before first allocation).
+    pub fbo_h: u32
+    /// Whether at least one `.RedrawIntoFbo` has been recorded.
+    pub has_last_redraw: bool
+    /// Timestamp in nanoseconds of the most recent redraw (or clock rollback re-anchor).
+    pub last_redraw_ns: u64
+    /// Snapshot captured during the most recent `.RedrawIntoFbo`.
+    pub last_snapshot: HudSnapshot
+    /// Deterministic 64-bit fingerprint of `last_snapshot`.
+    pub last_fingerprint: u64
+    /// Dirty-region hint bitmask computed during the most recent `evaluate_frame`.
+    pub last_dirty_mask: u32
+    /// Sticky dirty-region hint bits queued until the next `.RedrawIntoFbo` consumes them.
+    pub pending_dirty_mask: u32
+    /// Action emitted by the most recent `evaluate_frame` call.
+    pub last_action: HudCacheAction
+    /// Total frames served directly from the cached FBO (`.BlitCachedFbo`).
+    pub frames_cached: u64
+    /// Total frames that re-rendered into the cached FBO (`.RedrawIntoFbo`).
+    pub frames_redrawn: u64
+    /// Total frames that bypassed the cached FBO (`.BypassDirect`).
+    pub frames_bypassed: u64
+    /// Total times the offscreen FBO had to be created or resized.
+    pub fbo_recreates: u64
+    /// Total times a non-monotonic `now_ns < last_redraw_ns` timestamp was clamped safely.
+    pub clock_rollbacks: u64
+}
+
+/// Creates a `HudCacheState` with default settings (`20` Hz refresh, bypass on open
+/// screen enabled, bypass on debug overlay disabled, batched blit enabled).
+pub fn HudCacheState.new() -> HudCacheState {
+    HudCacheState {
+        refresh_hz: DEFAULT_REFRESH_HZ,
+        bypass_when_screen_open: true,
+        bypass_when_debug_open: false,
+        enable_batch_blit: true,
+        fbo_valid: false,
+        fbo_allocated: false,
+        fbo_needs_recreate: false,
+        fbo_w: 0u32,
+        fbo_h: 0u32,
+        has_last_redraw: false,
+        last_redraw_ns: 0u64,
+        last_snapshot: HudSnapshot.empty(),
+        last_fingerprint: 0u64,
+        last_dirty_mask: DIRTY_NONE,
+        pending_dirty_mask: DIRTY_NONE,
+        last_action: .BypassDirect,
+        frames_cached: 0u64,
+        frames_redrawn: 0u64,
+        frames_bypassed: 0u64,
+        fbo_recreates: 0u64,
+        clock_rollbacks: 0u64,
+    }
+}
+
+/// Consumes `st` and returns it with `refresh_hz` clamped and set to `hz`.
+pub fn HudCacheState.with_refresh_hz(move st: HudCacheState, hz: u32) -> HudCacheState {
+    st.refresh_hz = clamp_refresh_hz(hz)
+    st
+}
+
+/// Updates `st.refresh_hz` in place, clamping to `[MIN_REFRESH_HZ, MAX_REFRESH_HZ]`.
+pub fn HudCacheState.set_refresh_hz(mut st: HudCacheState, hz: u32) {
+    st.refresh_hz = clamp_refresh_hz(hz)
+}
+
+/// Consumes `st` and returns it with `bypass_when_screen_open` set to `enabled`.
+pub fn HudCacheState.with_bypass_when_screen_open(move st: HudCacheState, enabled: bool) -> HudCacheState {
+    st.bypass_when_screen_open = enabled
+    st
+}
+
+/// Consumes `st` and returns it with `bypass_when_debug_open` set to `enabled`.
+pub fn HudCacheState.with_bypass_when_debug_open(move st: HudCacheState, enabled: bool) -> HudCacheState {
+    st.bypass_when_debug_open = enabled
+    st
+}
+
+/// Consumes `st` and returns it with `enable_batch_blit` set to `enabled`.
+pub fn HudCacheState.with_batch_blit(move st: HudCacheState, enabled: bool) -> HudCacheState {
+    st.enable_batch_blit = enabled
+    st
+}
+
+/// Returns the clamped periodic refresh rate in Hertz.
+pub fn HudCacheState.effective_refresh_hz(st: HudCacheState) -> u32 {
+    clamp_refresh_hz(st.refresh_hz)
+}
+
+/// Returns the periodic refresh interval in nanoseconds derived from `refresh_hz`.
+pub fn HudCacheState.refresh_interval_ns(st: HudCacheState) -> u64 {
+    NS_PER_SEC / clamp_refresh_hz(st.refresh_hz).to_u64()
+}
+
+/// Forces the next non-bypassed frame to re-render the entire cached HUD.
+pub fn HudCacheState.invalidate(mut st: HudCacheState) {
+    st.fbo_valid = false
+    st.pending_dirty_mask = st.pending_dirty_mask | DIRTY_FORCED
+}
+
+/// Queues specific dirty-region hint bits (`DIRTY_*`) so the next non-bypassed frame
+/// redraws even if the snapshot fields appear unchanged.
+pub fn HudCacheState.invalidate_region(mut st: HudCacheState, mask: u32) {
+    st.pending_dirty_mask = st.pending_dirty_mask | (mask & DIRTY_ALL)
+}
+
+/// Records a framebuffer resize notification from the host (`HOOK_RESIZE`).
+/// Marks the cache invalid only when the target extent differs from the allocated FBO.
+pub fn HudCacheState.on_resize(mut st: HudCacheState, fb_w: u32, fb_h: u32) {
+    if !st.fbo_allocated || st.fbo_w != fb_w || st.fbo_h != fb_h {
+        st.fbo_valid = false
+        st.pending_dirty_mask = st.pending_dirty_mask | DIRTY_FRAMEBUFFER
+    }
+}
+
+/// Drops tracked FBO allocation state after shutdown or graphics context loss so the
+/// next non-bypassed frame allocates a fresh FBO and redraws cleanly.
+pub fn HudCacheState.on_fbo_lost(mut st: HudCacheState) {
+    st.fbo_allocated = false
+    st.fbo_valid = false
+    st.fbo_needs_recreate = false
+    st.fbo_w = 0u32
+    st.fbo_h = 0u32
+    st.pending_dirty_mask = st.pending_dirty_mask | DIRTY_FORCED | DIRTY_FRAMEBUFFER
+}
+
+/// Resets all frame, recreate, and rollback statistics counters to zero without
+/// discarding the cached FBO state.
+pub fn HudCacheState.reset_stats(mut st: HudCacheState) {
+    st.frames_cached = 0u64
+    st.frames_redrawn = 0u64
+    st.frames_bypassed = 0u64
+    st.fbo_recreates = 0u64
+    st.clock_rollbacks = 0u64
+}
+
+/// Evaluates whether the current frame at timestamp `now_ns` with inputs `snap` should
+/// redraw the offscreen FBO (`.RedrawIntoFbo`), reuse the cached FBO (`.BlitCachedFbo`),
+/// or draw directly to the main target (`.BypassDirect`).
+///
+/// Updates exact frame counters, `fbo_recreates`, `fbo_needs_recreate`, and
+/// `last_dirty_mask`. Handles zero-extent framebuffers by bypassing and handles
+/// non-monotonic `now_ns` values without integer underflow by treating elapsed time as
+/// zero and re-anchoring `last_redraw_ns` to `now_ns`.
+@budget(max_heap_allocs: 0)
+pub fn HudCacheState.evaluate_frame(
+    mut st: HudCacheState,
+    now_ns: u64,
+    snap: HudSnapshot,
+) -> HudCacheAction {
+    let region_dirty: u32 = if st.fbo_valid {
+        diff_dirty_mask(st.last_snapshot, snap)
+    } else {
+        DIRTY_FORCED | DIRTY_ALL_REGIONS
+    }
+
+    if snap.hide_gui {
+        st.fbo_needs_recreate = false
+        st.last_dirty_mask = region_dirty | st.pending_dirty_mask
+        st.last_action = .BypassDirect
+        st.frames_bypassed = sat_add_u64(st.frames_bypassed, 1u64)
+        return .BypassDirect
+    }
+
+    if !HudSnapshot.has_valid_extent(snap) {
+        st.fbo_valid = false
+        st.fbo_needs_recreate = false
+        st.last_dirty_mask = region_dirty | st.pending_dirty_mask | DIRTY_FRAMEBUFFER
+        st.last_action = .BypassDirect
+        st.frames_bypassed = sat_add_u64(st.frames_bypassed, 1u64)
+        return .BypassDirect
+    }
+
+    let should_bypass: bool = (st.bypass_when_screen_open && snap.screen_open)
+        || (st.bypass_when_debug_open && snap.debug_open)
+        || snap.chat_open
+        || snap.in_portal
+        || snap.hit_flash_active
+    if should_bypass {
+        st.fbo_needs_recreate = false
+        st.last_dirty_mask = region_dirty | st.pending_dirty_mask
+        st.last_action = .BypassDirect
+        st.frames_bypassed = sat_add_u64(st.frames_bypassed, 1u64)
+        return .BypassDirect
+    }
+
+    let interval_ns: u64 = HudCacheState.refresh_interval_ns(st)
+    let elapsed_ns: u64 = if !st.has_last_redraw {
+        interval_ns
+    } else if now_ns >= st.last_redraw_ns {
+        now_ns - st.last_redraw_ns
+    } else {
+        st.clock_rollbacks = sat_add_u64(st.clock_rollbacks, 1u64)
+        st.last_redraw_ns = now_ns
+        0u64
+    }
+
+    let timer_due: bool = !st.has_last_redraw || elapsed_ns >= interval_ns
+    let size_changed: bool = !st.fbo_allocated || st.fbo_w != snap.fb_w || st.fbo_h != snap.fb_h
+    let dirty: u32 = region_dirty | st.pending_dirty_mask
+    if size_changed {
+        dirty = dirty | DIRTY_FRAMEBUFFER
+    }
+    if timer_due && st.has_last_redraw {
+        dirty = dirty | DIRTY_TIMER
+    }
+
+    if !st.fbo_valid || size_changed || dirty != DIRTY_NONE || timer_due {
+        if size_changed {
+            st.fbo_w = snap.fb_w
+            st.fbo_h = snap.fb_h
+            st.fbo_allocated = true
+            st.fbo_needs_recreate = true
+            st.fbo_recreates = sat_add_u64(st.fbo_recreates, 1u64)
+        } else {
+            st.fbo_needs_recreate = false
+        }
+        st.fbo_valid = true
+        st.has_last_redraw = true
+        st.last_redraw_ns = now_ns
+        st.last_snapshot = snap.clone()
+        st.last_fingerprint = HudSnapshot.fingerprint(snap)
+        st.last_dirty_mask = dirty
+        st.pending_dirty_mask = DIRTY_NONE
+        st.last_action = .RedrawIntoFbo
+        st.frames_redrawn = sat_add_u64(st.frames_redrawn, 1u64)
+        return .RedrawIntoFbo
+    }
+
+    st.fbo_needs_recreate = false
+    st.last_dirty_mask = DIRTY_NONE
+    st.last_action = .BlitCachedFbo
+    st.frames_cached = sat_add_u64(st.frames_cached, 1u64)
+    .BlitCachedFbo
+}
+
+/// Returns `true` when `flag` is present in `st.last_dirty_mask`.
+pub fn HudCacheState.last_dirty_has(st: HudCacheState, flag: u32) -> bool {
+    dirty_has(st.last_dirty_mask, flag)
+}
+
+/// Returns the saturating total number of frames evaluated across all three actions.
+pub fn HudCacheState.total_frames(st: HudCacheState) -> u64 {
+    sat_add_u64(sat_add_u64(st.frames_cached, st.frames_redrawn), st.frames_bypassed)
+}
+
+/// Returns the cache hit ratio among non-bypassed frames in basis points (`0..=10000`).
+/// Returns `0` when neither cached nor redrawn frames have been recorded.
+pub fn HudCacheState.cache_hit_ratio_bps(st: HudCacheState) -> u32 {
+    let cached: u64 = st.frames_cached
+    let redrawn: u64 = st.frames_redrawn
+    if cached == 0u64 && redrawn == 0u64 {
+        return 0u32
+    }
+    let max_safe: u64 = std.u64.MAX / BPS_SCALE
+    if cached <= max_safe && redrawn <= std.u64.MAX - cached {
+        let denom: u64 = cached + redrawn
+        ((cached * BPS_SCALE) / denom).to_u32()
+    } else {
+        let c_s: u64 = cached / (BPS_SCALE * 2u64)
+        let r_s: u64 = redrawn / (BPS_SCALE * 2u64)
+        let d_s: u64 = c_s + r_s
+        if d_s == 0u64 {
+            0u32
+        } else {
+            let bps: u64 = (c_s * BPS_SCALE) / d_s
+            if bps > BPS_SCALE { BPS_SCALE.to_u32() } else { bps.to_u32() }
+        }
+    }
+}
+
+/// Returns `true` when the last frame should submit a batched offscreen FBO blit.
+pub fn HudCacheState.should_blit_batched(st: HudCacheState) -> bool {
+    st.enable_batch_blit && st.fbo_valid && st.last_action != .BypassDirect
+}
+
+/// Returns the remaining nanoseconds until the next scheduled periodic refresh at `now_ns`.
+/// Returns `0` when a redraw is already due or when the cache is invalid.
+/// Handles non-monotonic `now_ns < last_redraw_ns` safely without underflow.
+pub fn HudCacheState.time_until_next_refresh_ns(st: HudCacheState, now_ns: u64) -> u64 {
+    if !st.has_last_redraw || !st.fbo_valid || st.pending_dirty_mask != DIRTY_NONE {
+        return 0u64
+    }
+    let interval_ns: u64 = HudCacheState.refresh_interval_ns(st)
+    if now_ns < st.last_redraw_ns {
+        return interval_ns
+    }
+    let elapsed_ns: u64 = now_ns - st.last_redraw_ns
+    if elapsed_ns >= interval_ns { 0u64 } else { interval_ns - elapsed_ns }
+}
+
+/// Returns a `HudBlitPlan` summarizing the most recent `evaluate_frame` result.
+pub fn HudCacheState.blit_plan(st: HudCacheState) -> HudBlitPlan {
+    HudBlitPlan {
+        action: st.last_action,
+        dirty_mask: st.last_dirty_mask,
+        recreate_fbo: st.fbo_needs_recreate,
+        batch_blit: HudCacheState.should_blit_batched(st),
+        fbo_w: st.fbo_w,
+        fbo_h: st.fbo_h,
+        fingerprint: st.last_fingerprint,
+    }
+}
+
+/// Telemetry snapshot exported by `HudCacheState` and `HudCacheCompositor`.
+@derive(Copy, Eq)
+pub struct HudCacheTelemetry {
+    /// Total frames served directly from the cached `gpu.HudFbo` without redrawing.
+    pub hud_cache_hits: u64
+    /// Total frames that triggered a full `gpu.HudFbo` redraw due to dirty state or timer.
+    pub hud_cache_misses: u64
+    /// Total frames that bypassed the offscreen cache directly to the main framebuffer.
+    pub hud_cache_bypasses: u64
+    /// Total times the offscreen `gpu.HudFbo` was created or resized.
+    pub fbo_recreates: u64
+    /// Cache hit ratio among non-bypassed frames in basis points (`0..=10000`).
+    pub hit_ratio_bps: u32
+    /// Total non-monotonic clock rollbacks handled safely without underflow.
+    pub clock_rollbacks: u64
+}
+
+/// Returns cumulative HUD cache hits (`st.frames_cached`).
+pub fn HudCacheState.hud_cache_hits(st: HudCacheState) -> u64 {
+    st.frames_cached
+}
+
+/// Returns cumulative HUD cache misses (`st.frames_redrawn`).
+pub fn HudCacheState.hud_cache_misses(st: HudCacheState) -> u64 {
+    st.frames_redrawn
+}
+
+/// Returns a `HudCacheTelemetry` snapshot summarizing hits, misses, bypasses, and ratio.
+pub fn HudCacheState.telemetry(st: HudCacheState) -> HudCacheTelemetry {
+    HudCacheTelemetry {
+        hud_cache_hits: st.frames_cached,
+        hud_cache_misses: st.frames_redrawn,
+        hud_cache_bypasses: st.frames_bypassed,
+        fbo_recreates: st.fbo_recreates,
+        hit_ratio_bps: HudCacheState.cache_hit_ratio_bps(st),
+        clock_rollbacks: st.clock_rollbacks,
+    }
+}
+
+/// Outcome returned by `HudCacheCompositor.begin_frame`.
+@derive(Copy, Eq)
+pub enum HudFrameBeginResult {
+    /// The offscreen `gpu.HudFbo` is bound and cleared; caller must render the 2D HUD
+    /// and then call `HudCacheCompositor.end_redraw_and_blit`.
+    RedrawPrepared
+    /// HUD state was unchanged; the cached `gpu.HudFbo` texture was already blitted onto
+    /// `main_fbo` and the caller skips full HUD rendering for this frame.
+    CachedBlitDone
+    /// Offscreen cache was bypassed (or could not allocate); caller must draw directly
+    /// onto `main_fbo` without calling `end_redraw_and_blit`.
+    BypassDirect
+}
+
+/// Live offscreen HUD compositor pairing `HudCacheState` dirty tracking with `gpu.HudFbo`.
+///
+/// Pure to construct (`HudCacheCompositor.new` performs zero GL calls); only frame
+/// execution (`begin_frame`, `end_redraw_and_blit`, `destroy_gpu`) requires
+/// `gl_api.GlDispatch` so tests run cleanly under `gl_api.MockGlDispatch`.
+@derive(Eq)
+pub struct HudCacheCompositor {
+    /// Dirty-state tracker, cadence timer, and hit/miss telemetry counters.
+    pub state: HudCacheState
+    /// Owned offscreen `GL_RGBA8` HUD framebuffer and blit shader program.
+    pub fbo: gpu.HudFbo
+}
+
+/// Creates a `HudCacheCompositor` with default settings and an unallocated `gpu.HudFbo`.
+pub fn HudCacheCompositor.new() -> HudCacheCompositor {
+    HudCacheCompositor {
+        state: HudCacheState.new(),
+        fbo: gpu.HudFbo.new(),
+    }
+}
+
+/// Marks both the dirty tracker and the cached `gpu.HudFbo` pixels stale.
+pub fn HudCacheCompositor.invalidate(mut c: HudCacheCompositor) {
+    c.state.invalidate()
+    c.fbo.invalidate()
+}
+
+/// Records a framebuffer resize notification and invalidates `fbo` when the extent changed.
+pub fn HudCacheCompositor.on_resize(mut c: HudCacheCompositor, fb_w: u32, fb_h: u32) {
+    let was_valid: bool = c.state.fbo_valid
+    c.state.on_resize(fb_w, fb_h)
+    if was_valid && !c.state.fbo_valid {
+        c.fbo.invalidate()
+    }
+}
+
+/// Clears CPU-side tracking after an OpenGL context loss without invoking GL delete calls.
+pub fn HudCacheCompositor.on_fbo_lost(mut c: HudCacheCompositor) {
+    c.state.on_fbo_lost()
+    c.fbo = gpu.HudFbo.new()
+}
+
+/// Releases all OpenGL resources owned by `c.fbo` and resets tracked FBO allocation state.
+pub fn HudCacheCompositor.destroy_gpu(mut c: HudCacheCompositor) needs { gl_api.GlDispatch } {
+    c.fbo.destroy_gpu()
+    c.state.on_fbo_lost()
+}
+
+/// Returns current `hud_cache_hits` / `hud_cache_misses` telemetry for `c`.
+pub fn HudCacheCompositor.telemetry(c: HudCacheCompositor) -> HudCacheTelemetry {
+    c.state.telemetry()
+}
+
+priv fn hud_snap_dims_i32(snap: HudSnapshot) -> (bool, i32, i32) {
+    let max_u32: u32 = gpu.HUD_FBO_MAX_DIM.to_u32()
+    if snap.fb_w == 0u32 || snap.fb_h == 0u32 || snap.fb_w > max_u32 || snap.fb_h > max_u32 {
+        return (false, 0i32, 0i32)
+    }
+    let w: i32 = snap.fb_w.to_i32()
+    let h: i32 = snap.fb_h.to_i32()
+    (gpu.hud_fbo_dims_valid(w, h), w, h)
+}
+
+/// Evaluates `snap` at `now_ns` and drives `c.fbo` accordingly.
+///
+/// - When unchanged, skips `HudFbo.begin_capture` and composites the cached texture via
+///   `HudFbo.blit_to_screen`, returning `.CachedBlitDone`.
+/// - When dirty or due, resizes/creates `c.fbo` via `HudFbo.ensure_size` and binds it via
+///   `HudFbo.begin_capture`, returning `.RedrawPrepared`.
+/// - When bypassed, invalid extent, or GL allocation/capture fails, reconciles counters
+///   honestly and returns `.BypassDirect` so the caller renders straight to `main_fbo`.
+pub fn HudCacheCompositor.begin_frame(
+    mut c: HudCacheCompositor,
+    now_ns: u64,
+    snap: HudSnapshot,
+    main_fbo: u32,
+    main_w: i32,
+    main_h: i32,
+) -> HudFrameBeginResult needs { gl_api.GlDispatch } {
+    let action: HudCacheAction = c.state.evaluate_frame(now_ns, snap)
+    match action {
+        .BypassDirect => .BypassDirect,
+        .BlitCachedFbo => {
+            let (ok_dims, w, h): (bool, i32, i32) = hud_snap_dims_i32(snap)
+            if ok_dims
+                && c.fbo.ready
+                && c.fbo.valid_contents
+                && c.fbo.width == w
+                && c.fbo.height == h
+                && c.fbo.blit_to_screen(main_fbo, main_w, main_h)
+            {
+                return .CachedBlitDone
+            }
+            // Cached pixels were unexpectedly unavailable on the GPU: fall through to redraw.
+            if c.state.frames_cached > 0u64 {
+                c.state.frames_cached -= 1u64
+            }
+            c.state.frames_redrawn = sat_add_u64(c.state.frames_redrawn, 1u64)
+            c.state.last_action = .RedrawIntoFbo
+            if ok_dims && c.fbo.ensure_size(w, h) && c.fbo.begin_capture() {
+                .RedrawPrepared
+            } else {
+                if c.state.frames_redrawn > 0u64 {
+                    c.state.frames_redrawn -= 1u64
+                }
+                c.state.frames_bypassed = sat_add_u64(c.state.frames_bypassed, 1u64)
+                c.state.on_fbo_lost()
+                c.state.last_action = .BypassDirect
+                .BypassDirect
+            }
+        },
+        .RedrawIntoFbo => {
+            let (ok_dims, w, h): (bool, i32, i32) = hud_snap_dims_i32(snap)
+            if ok_dims && c.fbo.ensure_size(w, h) && c.fbo.begin_capture() {
+                .RedrawPrepared
+            } else {
+                if c.state.frames_redrawn > 0u64 {
+                    c.state.frames_redrawn -= 1u64
+                }
+                c.state.frames_bypassed = sat_add_u64(c.state.frames_bypassed, 1u64)
+                c.state.on_fbo_lost()
+                c.state.last_action = .BypassDirect
+                .BypassDirect
+            }
+        },
+    }
+}
+
+/// Finishes an active HUD capture started by `.RedrawPrepared`, restores `main_fbo`,
+/// and blits the freshly captured texture onto `main_fbo` `(main_w, main_h)`.
+/// Returns `true` when the composite blit succeeded.
+pub fn HudCacheCompositor.end_redraw_and_blit(
+    mut c: HudCacheCompositor,
+    main_fbo: u32,
+    main_w: i32,
+    main_h: i32,
+) -> bool needs { gl_api.GlDispatch } {
+    c.fbo.end_capture(main_fbo, main_w, main_h)
+    c.fbo.blit_to_screen(main_fbo, main_w, main_h)
+}

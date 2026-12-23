@@ -1,0 +1,341 @@
+namespace ferrite
+
+// Unit, exact HotSpot compressed-OOP math parity, `SharedStateMatrix` mixed-radix,
+// `StartupDeduplicator` lifecycle, `MCPT1` contract, `marrow.SimHost`, and
+// `@budget(max_heap_allocs: 0)` tests for `mods/ferrite`.
+
+@budget(max_heap_allocs: 0)
+priv fn probe_ferrite_math_zero_alloc(m: SharedStateMatrix, mut d: StartupDeduplicator, mut st: FerriteState) -> u64 {
+    let acc: u64 = 0u64
+    d.begin_reload()
+    let i: u32 = 0u32
+    while i < 64u32 {
+        let sid: u32 = i % m.state_count
+        if m.neighbor_index(sid, 0u32, i % 3u32) is .Some(n) {
+            acc += n.to_u64()
+        }
+        if m.value_index(sid, 1u32) is .Some(v) {
+            acc += v.to_u64()
+        }
+        d.record_int_array(32u32, (i & 1u32) == 1u32)
+        st.record_matrix(m)
+        let rep: MemorySavingsReport = st.report()
+        acc += rep.dedup_hit_ratio_bps.to_u64()
+        i += 1u32
+    }
+    d.end_reload()
+    acc
+}
+
+test "ferrite_contract_metadata_and_mcpt1_bijection" {
+    let mat_spec: SharedStateMatrixSpec = shared_state_matrix_spec()
+    assert mat_spec.version == FERRITE_CONTRACT_VERSION
+    assert mat_spec.helper_class == "com/marrow/bridge/VesselRuntime"
+    assert mat_spec.runtime_class == "com/marrow/hostcore/VesselAotRuntime"
+    assert mat_spec.target_count == 2u32
+    assert !mat_spec.uses_ffm_shadow_table
+
+    let ded_spec: StartupDeduplicatorSpec = startup_deduplicator_spec()
+    assert ded_spec.version == FERRITE_CONTRACT_VERSION
+    assert ded_spec.helper_class == "com/marrow/bridge/VesselRuntime"
+    assert ded_spec.target_count == 6u32
+    assert ded_spec.purged_on_reload_end
+    assert !ded_spec.duplicates_jvm_heap
+
+    assert EXECUTION_DOMAIN == "aot_jvm_bytecode"
+    assert verify_ferrite_mcpt_contract()
+
+    let all: Vec<patch.PatchTarget> = ferrite_mcpt_targets(FerriteConfig.default())
+    assert all.len() == 8u64
+
+    let only_mat_cfg: FerriteConfig = FerriteConfig.disabled()
+    only_mat_cfg.enable_neighbor_table = true
+    assert ferrite_mcpt_targets(only_mat_cfg).len() == 2u64
+
+    let only_ded_cfg: FerriteConfig = FerriteConfig.disabled()
+    only_ded_cfg.enable_shape_cache = true
+    assert ferrite_mcpt_targets(only_ded_cfg).len() == 6u64
+    only_ded_cfg.enable_shape_cache = false
+    only_ded_cfg.enable_string_dedup = true
+    assert ferrite_mcpt_targets(only_ded_cfg).len() == 6u64
+
+    assert ferrite_mcpt_targets(FerriteConfig.disabled()).len() == 0u64
+}
+
+test "shared_state_matrix_row_major_mixed_radix_and_bounds" {
+    // Empty schema (for example minecraft:stone) -> single state.
+    let empty_cards: Vec<u32> = Vec.new<u32>()
+    let stone: SharedStateMatrix = SharedStateMatrix.from_cardinalities(empty_cards.view_of())?
+    assert stone.prop_count == 0u8
+    assert stone.state_count == 1u32
+    assert stone.neighbors_per_state() == 0u32
+    assert stone.encode(empty_cards.view_of()) == .Some(0u32)
+    assert stone.value_index(0u32, 0u32).is_none()
+    assert stone.neighbor_index(0u32, 0u32, 0u32).is_none()
+
+    // Redstone-like schema [3, 3, 16, 3, 3] = 1296 states, row-major (last varies fastest).
+    let cards: [u32; 5] = [3u32, 3u32, 16u32, 3u32, 3u32]
+    let m: SharedStateMatrix = SharedStateMatrix.from_cardinalities(cards)?
+    assert m.state_count == 1296u32
+    assert m.strides[4u64] == 1u32
+    assert m.strides[3u64] == 3u32
+    assert m.strides[2u64] == 9u32
+    assert m.strides[1u64] == 144u32
+    assert m.strides[0u64] == 432u32
+    assert m.neighbors_per_state() == 23u32
+
+    let buf: [u32; 5] = [0u32; 5]
+    let sid: u32 = 0u32
+    while sid < m.state_count {
+        assert m.decode_into(sid, mut buf)
+        assert m.encode(buf) == .Some(sid)
+        let p: u32 = 0u32
+        while p < 5u32 {
+            assert m.value_index(sid, p) == .Some(buf[p.to_u64()])
+            let nv: u32 = 0u32
+            while nv < cards[p.to_u64()] {
+                let nb_opt: Option<u32> = m.neighbor_index(sid, p, nv)
+                let .Some(nb) = nb_opt else { assert false; return }
+                let orig: u32 = buf[p.to_u64()]
+                buf[p.to_u64()] = nv
+                assert m.encode(buf) == .Some(nb)
+                buf[p.to_u64()] = orig
+                nv += 1u32
+            }
+            p += 1u32
+        }
+        sid += 1u32
+    }
+
+    // Out-of-bounds queries fail closed.
+    assert m.value_index(1296u32, 0u32).is_none()
+    assert m.neighbor_index(0u32, 2u32, 16u32).is_none()
+    assert m.neighbor_index(0u32, 5u32, 0u32).is_none()
+    let short_buf: [u32; 2] = [0u32; 2]
+    assert !m.decode_into(0u32, mut short_buf)
+    assert m.encode(short_buf).is_none()
+    // The second property has 3 values, so value 3 must not turn into a state of the first one.
+    let past_end: [u32; 5] = [0u32, 3u32, 0u32, 0u32, 0u32]
+    assert m.encode(past_end).is_none()
+
+    // Error paths: zero cardinality, overflow, too many properties.
+    let zero_c: [u32; 2] = [2u32, 0u32]
+    let r_zero: Result<SharedStateMatrix, StateMatrixError> = try { SharedStateMatrix.from_cardinalities(zero_c)? }
+    assert r_zero == .Err(.ZeroCardinality)
+
+    let ovf_c: [u32; 2] = [65536u32, 65536u32]
+    let r_ovf: Result<SharedStateMatrix, StateMatrixError> = try { SharedStateMatrix.from_cardinalities(ovf_c)? }
+    assert r_ovf == .Err(.Overflow)
+
+    let big_c: [u32; 33] = [1u32; 33]
+    let r_big: Result<SharedStateMatrix, StateMatrixError> = try { SharedStateMatrix.from_cardinalities(big_c)? }
+    assert r_big == .Err(.TooManyProperties)
+}
+
+test "hotspot_compressed_oop_math_matches_vessel_aot_runtime" {
+    assert hotspot_align8(0i64) == 0i64
+    assert hotspot_align8(12i64) == 16i64
+    assert hotspot_align8(16i64) == 16i64
+    assert hotspot_align8(21i64) == 24i64
+    assert hotspot_align8(std.i64.MAX) == std.i64.MAX
+
+    // Zero states -> 0; single state or 0 props -> honest negative fixed cost.
+    assert hotspot_estimated_state_table_bytes_saved(0u32, 0u32) == 0i64
+    assert hotspot_estimated_state_table_bytes_saved(0u32, 5u32) == 0i64
+    assert hotspot_estimated_state_table_bytes_saved(1u32, 0u32) < 0i64
+    assert hotspot_estimated_state_table_bytes_saved(1u32, 1u32) < 0i64
+    assert hotspot_estimated_state_table_bytes_saved(4u32, 0u32) < 0i64
+
+    // Exact HotSpot parity: compact_table_bytes(1, 0) = align8(24) + 2*16 + align8(20) + (24 + 4) = 24 + 32 + 24 + 28 = 108.
+    assert hotspot_compact_table_bytes(1u32, 0u32) == 108i64
+    assert hotspot_estimated_state_table_bytes_saved(1u32, 0u32) == -108i64
+
+    // Exact minDistinctColumns checks.
+    assert hotspot_min_distinct_columns(12u32, 1u32) == 12u64
+    assert hotspot_min_distinct_columns(16u32, 2u32) == 4u64
+    assert hotspot_min_distinct_columns(17u32, 2u32) == 5u64
+    assert hotspot_min_distinct_columns(1296u32, 5u32) == 5u64
+
+    // Multi-state blocks save strictly positive heap and increase monotonically for vanilla examples.
+    let s_bool: i64 = hotspot_estimated_state_table_bytes_saved(2u32, 1u32)
+    let s_stairs: i64 = hotspot_estimated_state_table_bytes_saved(48u32, 4u32)
+    let s_wire: i64 = hotspot_estimated_state_table_bytes_saved(1296u32, 5u32)
+    let s_ext: i64 = hotspot_estimated_state_table_bytes_saved(1536u32, 5u32)
+    assert s_bool > 0i64
+    assert s_stairs > s_bool
+    assert s_wire > s_stairs
+    assert s_ext > s_wire
+
+    // Extreme values saturate cleanly without overflow.
+    assert hotspot_estimated_state_table_bytes_saved(2_147_483_647u32, 2_147_483_647u32) > 0i64
+
+    // BakedQuad int[32] = align8(16 + 128) = 144 B; String "stone" (5 B) = 24 + 24 = 48 B; obj = 16 B.
+    assert hotspot_int_array_bytes(32u32) == 144u64
+    assert hotspot_string_bytes(5u32) == 48u64
+    assert hotspot_min_object_bytes() == 16u64
+}
+
+test "startup_deduplicator_reload_lifecycle_and_sim_host" {
+    let d: StartupDeduplicator = StartupDeduplicator.new()
+    assert !d.is_reload_active()
+    // Outside reload window, recording calls are no-ops.
+    d.record_int_array(32u32, false)
+    d.record_int_array(32u32, true)
+    assert d.interned_count == 0u64 && d.dedup_hits == 0u64 && d.retained_entries == 0u64
+
+    d.begin_reload()
+    assert d.is_reload_active()
+    d.record_int_array(32u32, false)
+    d.record_int_array(32u32, true)
+    d.record_string(5u32, false)
+    d.record_string(5u32, true)
+    d.record_object(true)
+    assert d.interned_count == 2u64
+    assert d.dedup_hits == 3u64
+    assert d.retained_entries == 2u64
+    assert d.bytes_saved == 144u64 + 48u64 + 16u64
+    assert d.hit_ratio_bps() == 6000u32
+
+    // end_reload purges retained_entries to 0 while keeping cumulative counters intact.
+    d.end_reload()
+    assert !d.is_reload_active()
+    assert d.retained_entries == 0u64
+    assert d.reload_count == 1u64
+    assert d.bytes_saved == 208u64
+    d.end_reload()
+    assert d.reload_count == 1u64
+
+    // Coarse JVM snapshot ingestion.
+    d.ingest_jvm_snapshot(100u64, 300u64, 99u64, 14400u64, false)
+    assert d.retained_entries == 0u64
+    assert d.hit_ratio_bps() == 7500u32
+    d.reset_counters()
+    assert d.interned_count == 0u64 && d.dedup_hits == 0u64 && d.bytes_saved == 0u64
+
+    // Config normalization + SimHost lifecycle.
+    let bad_cfg: FerriteConfig = FerriteConfig.default()
+    bad_cfg.enable_neighbor_table = false
+    bad_cfg.enable_fast_map = true
+    assert !FerriteConfig.is_valid(bad_cfg)
+    assert !FerriteConfig.normalized(bad_cfg).enable_fast_map
+
+    let sim = marrow.sim_new()
+    let st: FerriteState = FerriteState.new()
+    let keys: [str; 6] = [CFG_ENABLE_FAST_MAP, CFG_ENABLE_STRING_DEDUP, CFG_COMPACT_FAST_MAP, CFG_POPULATE_NEIGHBOR_TABLE, CFG_ENABLE_NEIGHBOR_TABLE, CFG_ENABLE_SHAPE_CACHE]
+    provide { marrow.SimHost(sim) } {
+        for off in 0u64..6u64 {
+            for i in 0u64..6u64 { marrow.Host.set_cfg(keys[i], if i == off { "false" } else { "true" }) }
+            FerriteState.on_init(mut st)
+            let c: FerriteConfig = st.config
+            // The fast map needs the neighbour table, so it goes off with it.
+            let on: [bool; 6] = [c.enable_fast_map || off == 4u64, c.enable_string_dedup, c.compact_fast_map, c.populate_neighbor_table, c.enable_neighbor_table, c.enable_shape_cache]
+            for i in 0u64..6u64 { assert (off, i, on[i]) == (off, i, i != off) }
+        }
+    }
+    marrow.sim_close(move sim)
+    assert st.initialized && !st.config.enable_shape_cache
+
+    st.on_reload_begin()
+    st.deduplicator.record_int_array(32u32, false)
+    st.deduplicator.record_int_array(32u32, true)
+    st.record_state_matrix(1296u32, 5u32)
+    st.on_resource_reload()
+    let rep: MemorySavingsReport = st.report()
+    assert rep.state_matrices == 1u32
+    assert rep.total_block_states == 1296u64
+    assert rep.dedup_retained == 0u64
+    assert rep.dedup_bytes_saved == 144u64
+    assert rep.total_bytes_saved == rep.state_table_bytes_saved + 144i64
+    assert rep.reload_count == 1u64
+    st.config.enable_neighbor_table = false
+    assert st.report().state_table_bytes_saved == 0i64
+
+    st.on_shutdown()
+    assert !st.initialized && st.state_matrices == 0u32
+
+    // Zero-alloc @budget probe.
+    let cards: [u32; 3] = [3u32, 4u32, 2u32]
+    let m: SharedStateMatrix = SharedStateMatrix.from_cardinalities(cards)?
+    let d2: StartupDeduplicator = StartupDeduplicator.new()
+    let st2: FerriteState = FerriteState.new()
+    assert probe_ferrite_math_zero_alloc(m, mut d2, mut st2) > 0u64
+}
+
+test "ferrite_mcpt_superset_and_malformed_matrix_guards" {
+    // Ferrite-only 8-target table, full 34-target Vessel table, and 35-target superset all pass.
+    let f_only: Vec<patch.PatchTarget> = ferrite_mcpt_targets(FerriteConfig.default())
+    let pb8: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
+    pb8.add_all(f_only.view_of())
+    let raw8: Vec<u8> = patch.PatchSetBuilder.finish(move pb8)?
+    assert patch.mcpt_count(raw8.view_of()) == 8u32
+    assert verify_ferrite_mcpt_superset(raw8.view_of())
+
+    let all: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
+    assert all.len() == 34u64
+    let pb20: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
+    pb20.add_all(all.view_of())
+    let raw20: Vec<u8> = patch.PatchSetBuilder.finish(move pb20)?
+    assert patch.mcpt_count(raw20.view_of()) == 34u32
+    assert verify_ferrite_mcpt_superset(raw20.view_of())
+
+    let pb21: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
+    pb21.add_all(all.view_of())
+    pb21.add(patch.PatchTarget {
+        owner_mojang: "net/minecraft/world/entity/Entity",
+        member_mojang: "tick",
+        desc_mojang: "()V",
+        mc_min: 12101u32,
+        mc_max: 260102u32,
+        priority: 100i16,
+        kind: patch.PatchKind.HeadHook,
+        helper_class: "com/marrow/bridge/VesselRuntime",
+        helper_method: "noop",
+        helper_desc: "()V",
+        flags: patch.PATCH_FLAG_OPTIONAL,
+    })
+    let raw21: Vec<u8> = patch.PatchSetBuilder.finish(move pb21)?
+    assert patch.mcpt_count(raw21.view_of()) == 35u32
+    assert verify_ferrite_mcpt_superset(raw21.view_of())
+
+    // Mutating 26.1.2 StateHolder.initializeNeighbors flags (0x0031) fails superset check.
+    let pb_bad: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
+    let i: u64 = 0u64
+    let saw_init: bool = false
+    while i < all.len() {
+        let t: patch.PatchTarget = all[i].clone()
+        if t.member_mojang == "initializeNeighbors" {
+            assert t.flags == 0x0031u16
+            saw_init = true
+            t.flags = 0x003Du16
+        }
+        pb_bad.add(t)
+        i += 1u64
+    }
+    assert saw_init
+    let raw_bad: Vec<u8> = patch.PatchSetBuilder.finish(move pb_bad)?
+    assert !verify_ferrite_mcpt_superset(raw_bad.view_of())
+
+    // Empty / invalid buffers fail cleanly.
+    let empty: [u8; 4] = [0u8; 4]
+    assert !verify_ferrite_mcpt_superset(empty)
+
+    // Manually constructed malformed SharedStateMatrix never traps on div-by-zero or OOB.
+    let bad_m: SharedStateMatrix = SharedStateMatrix {
+        prop_count: 99u8,
+        cardinalities: [0u32; 32],
+        strides: [0u32; 32],
+        state_count: 10u32,
+    }
+    assert bad_m.value_index(0u32, 0u32).is_none()
+    assert bad_m.value_index(0u32, 50u32).is_none()
+    assert bad_m.neighbor_index(0u32, 0u32, 0u32).is_none()
+    let buf: [u32; 4] = [0u32; 4]
+    assert !bad_m.decode_into(0u32, mut buf)
+    assert bad_m.neighbors_per_state() == 0u32
+
+    // Extreme hit_ratio_bps stays accurate at u64::MAX + u64::MAX.
+    let d: StartupDeduplicator = StartupDeduplicator.new()
+    d.interned_count = std.u64.MAX
+    d.dedup_hits = std.u64.MAX
+    assert d.hit_ratio_bps() == 5000u32
+}

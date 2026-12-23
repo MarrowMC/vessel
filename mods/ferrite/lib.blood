@@ -1,0 +1,1004 @@
+namespace ferrite
+
+// Unofficial MIT port of `malte0811/FerriteCore` (`MIT`, `v7.0.3`).
+//
+// Execution domain: `AotJvmBytecode`. Because Minecraft blockstate neighbor
+// tables, `BakedQuad` vertex arrays, and `VoxelShape` objects live inside the
+// JVM heap, the active memory optimization runs directly inside the JVM via
+// `MCPT1` AOT bytecode patches targeting `com/marrow/hostcore/VesselAotRuntime`
+// (`CompactStateSchema`, `CompactStateTable`, and `StartupDeduplicator`).
+//
+// This Blood module contains ONLY:
+// - `SharedStateMatrix` contract metadata and pure row-major mixed-radix math.
+// - `StartupDeduplicator` contract metadata and reload-scoped telemetry counters.
+// - Pure HotSpot 64-bit compressed-OOPs memory-savings estimation matching
+//   `VesselAotRuntime` verbatim.
+// - `FerriteConfig` and `MCPT1` target selection over `packages/core/patch`.
+//
+// Contains ZERO FFM shadow-table bridges and ZERO duplicate off-heap copies of
+// JVM strings, quads, shapes, or blockstate object graphs.
+
+/// Upstream repository identifier for attribution and diagnostics.
+pub const UPSTREAM_NAME: str = "malte0811/FerriteCore"
+
+/// Upstream FerriteCore release version inspected for this port.
+pub const UPSTREAM_VERSION: str = "7.0.3"
+
+/// Upstream Minecraft target branch inspected for this port.
+pub const UPSTREAM_MC_VERSION: str = "1.21.1"
+
+/// Pinned upstream Git commit SHA on branch `1.21.1`.
+pub const UPSTREAM_COMMIT: str = "fa7e105e8f21578765c94d9a07e45ddbc606b0db"
+
+/// Contract version for `mods/ferrite` AOT JVM metadata and telemetry.
+pub const FERRITE_CONTRACT_VERSION: u32 = 1u32
+
+/// Execution domain label matching `VesselExecutionDomain.AotJvmBytecode.name()`.
+pub const EXECUTION_DOMAIN: str = "aot_jvm_bytecode"
+
+/// Internal JVM class name invoked by `MCPT1` AOT bytecode patches for Ferrite.
+pub const JVM_HELPER_CLASS: str = "com/marrow/bridge/VesselRuntime"
+
+/// Internal JVM class name owning `CompactStateSchema`, `CompactStateTable`, and
+/// `StartupDeduplicator` in `host-core`.
+pub const JVM_RUNTIME_CLASS: str = "com/marrow/hostcore/VesselAotRuntime"
+
+/// Total number of Ferrite-owned `MCPT1` targets inside `patch.vessel_aot_patch_set()`.
+pub const FERRITE_MCPT1_TARGET_COUNT: u32 = 8u32
+
+/// Number of `SharedStateMatrix` (`StateHolder`) `MCPT1` targets (`1.21.1` + `26.1.2`).
+pub const SHARED_STATE_MATRIX_TARGET_COUNT: u32 = 2u32
+
+/// Number of `StartupDeduplicator` (`FaceBakery` / `Shapes` / `VoxelShape` / `ModelManager`) targets.
+pub const STARTUP_DEDUP_TARGET_COUNT: u32 = 6u32
+
+/// Maximum number of blockstate properties in an inline `SharedStateMatrix`.
+pub const MAX_SCHEMA_PROPERTIES: u64 = 32u64
+
+/// Maximum signed 32-bit `int` state count matching `VesselAotRuntime.CompactStateSchema`.
+pub const MAX_STATE_COUNT: u64 = 2_147_483_647u64
+
+/// HotSpot 64-bit compressed-OOPs object header size in bytes (`12`).
+pub const HOTSPOT_OBJ_HEADER_BYTES: i64 = 12i64
+
+/// HotSpot 64-bit compressed-OOPs array header size in bytes (`16`).
+pub const HOTSPOT_ARRAY_HEADER_BYTES: i64 = 16i64
+
+/// HotSpot 64-bit compressed-OOPs reference field size in bytes (`4`).
+pub const HOTSPOT_REF_BYTES: i64 = 4i64
+
+/// HotSpot 32-bit `int` slot size in bytes (`4`).
+pub const HOTSPOT_INT_BYTES: i64 = 4i64
+
+/// Configuration key for `FerriteConfig.enable_neighbor_table`.
+pub const CFG_ENABLE_NEIGHBOR_TABLE: str = "ferrite.enable_neighbor_table"
+
+/// Configuration key for `FerriteConfig.enable_fast_map`.
+pub const CFG_ENABLE_FAST_MAP: str = "ferrite.enable_fast_map"
+
+/// Configuration key for `FerriteConfig.enable_string_dedup`.
+pub const CFG_ENABLE_STRING_DEDUP: str = "ferrite.enable_string_dedup"
+
+/// Configuration key for `FerriteConfig.enable_shape_cache`.
+pub const CFG_ENABLE_SHAPE_CACHE: str = "ferrite.enable_shape_cache"
+
+/// Configuration key for `FerriteConfig.compact_fast_map`.
+pub const CFG_COMPACT_FAST_MAP: str = "ferrite.compact_fast_map"
+
+/// Configuration key for `FerriteConfig.populate_neighbor_table`.
+pub const CFG_POPULATE_NEIGHBOR_TABLE: str = "ferrite.populate_neighbor_table"
+
+/// Runtime feature toggles mirroring `FerriteConfig.java` and `VesselControlConfig`.
+@derive(Copy, Eq)
+pub struct FerriteConfig {
+    /// Enable AOT JVM `SharedStateMatrix` replacement of per-state `StateHolder` tables.
+    pub enable_neighbor_table: bool
+    /// Read blockstate properties via the shared schema (requires `enable_neighbor_table`).
+    pub enable_fast_map: bool
+    /// Enable `StartupDeduplicator` reload-scoped string and resource-key interning.
+    pub enable_string_dedup: bool
+    /// Enable `StartupDeduplicator` `BakedQuad` and `VoxelShape` return canonicalization.
+    pub enable_shape_cache: bool
+    /// Prefer dense mixed-radix strides (matches `VesselAotRuntime.CompactStateSchema`).
+    pub compact_fast_map: bool
+    /// Preserve virtual direct neighbor-table reads instead of failing closed.
+    pub populate_neighbor_table: bool
+}
+
+/// Returns Marrow's recommended `FerriteConfig` (all AOT optimizations enabled).
+pub fn FerriteConfig.default() -> FerriteConfig {
+    FerriteConfig {
+        enable_neighbor_table: true
+        enable_fast_map: true
+        enable_string_dedup: true
+        enable_shape_cache: true
+        compact_fast_map: true
+        populate_neighbor_table: true
+    }
+}
+
+/// Returns exact upstream FerriteCore `1.21.1` default flags.
+pub fn FerriteConfig.upstream_defaults() -> FerriteConfig {
+    FerriteConfig {
+        enable_neighbor_table: true
+        enable_fast_map: true
+        enable_string_dedup: true
+        enable_shape_cache: true
+        compact_fast_map: false
+        populate_neighbor_table: false
+    }
+}
+
+/// Returns a `FerriteConfig` with every optimization toggle disabled.
+pub fn FerriteConfig.disabled() -> FerriteConfig {
+    FerriteConfig {
+        enable_neighbor_table: false
+        enable_fast_map: false
+        enable_string_dedup: false
+        enable_shape_cache: false
+        compact_fast_map: false
+        populate_neighbor_table: false
+    }
+}
+
+/// Returns `true` when `cfg` satisfies `enable_fast_map => enable_neighbor_table`.
+pub fn FerriteConfig.is_valid(cfg: FerriteConfig) -> bool {
+    !cfg.enable_fast_map || cfg.enable_neighbor_table
+}
+
+/// Returns a copy of `cfg` with `enable_fast_map` cleared when `enable_neighbor_table` is `false`.
+pub fn FerriteConfig.normalized(cfg: FerriteConfig) -> FerriteConfig {
+    FerriteConfig {
+        enable_neighbor_table: cfg.enable_neighbor_table
+        enable_fast_map: cfg.enable_fast_map && cfg.enable_neighbor_table
+        enable_string_dedup: cfg.enable_string_dedup
+        enable_shape_cache: cfg.enable_shape_cache
+        compact_fast_map: cfg.compact_fast_map
+        populate_neighbor_table: cfg.populate_neighbor_table
+    }
+}
+
+/// Loads `FerriteConfig` from `marrow.Host` keys, normalizing flag dependencies.
+pub fn FerriteConfig.load() -> FerriteConfig needs { marrow.Host } {
+    let base: FerriteConfig = FerriteConfig.default()
+    let raw: FerriteConfig = FerriteConfig {
+        enable_neighbor_table: marrow.cfg_bool(CFG_ENABLE_NEIGHBOR_TABLE, base.enable_neighbor_table)
+        enable_fast_map: marrow.cfg_bool(CFG_ENABLE_FAST_MAP, base.enable_fast_map)
+        enable_string_dedup: marrow.cfg_bool(CFG_ENABLE_STRING_DEDUP, base.enable_string_dedup)
+        enable_shape_cache: marrow.cfg_bool(CFG_ENABLE_SHAPE_CACHE, base.enable_shape_cache)
+        compact_fast_map: marrow.cfg_bool(CFG_COMPACT_FAST_MAP, base.compact_fast_map)
+        populate_neighbor_table: marrow.cfg_bool(CFG_POPULATE_NEIGHBOR_TABLE, base.populate_neighbor_table)
+    }
+    FerriteConfig.normalized(raw)
+}
+
+// ---------------------------------------------------------------------------
+// Pure HotSpot 64-bit compressed-OOPs math matching `VesselAotRuntime.java`
+// ---------------------------------------------------------------------------
+
+/// Rounds `bytes` up to an 8-byte boundary, saturating at `std.i64.MAX`.
+@budget(max_heap_allocs: 0)
+pub fn hotspot_align8(bytes: i64) -> i64 {
+    if bytes <= 0i64 {
+        0i64
+    } else if bytes >= std.i64.MAX - 7i64 {
+        std.i64.MAX
+    } else {
+        (bytes + 7i64) & (0x7FFF_FFFF_FFFF_FFF8u64.to_i64())
+    }
+}
+
+priv fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if a > std.i64.MAX - b { std.i64.MAX } else { a + b }
+}
+
+priv fn sat_mul_i64(a: i64, b: i64) -> i64 {
+    if a == 0i64 || b == 0i64 {
+        0i64
+    } else if a > std.i64.MAX / b {
+        std.i64.MAX
+    } else {
+        a * b
+    }
+}
+
+priv fn pow_at_least(base: u64, exp: u32, target: u64) -> bool {
+    let acc: u64 = 1u64
+    let factor: u64 = base
+    let e: u32 = exp
+    while e > 0u32 {
+        if (e & 1u32) != 0u32 {
+            let ceil_div: u64 = (target - 1u64) / factor + 1u64
+            if acc >= ceil_div {
+                return true
+            }
+            acc = acc * factor
+        }
+        e = e >> 1u32
+        if e > 0u32 {
+            if factor >= target {
+                return true
+            }
+            factor = factor * factor
+        }
+    }
+    acc >= target
+}
+
+/// Computes `ceil(state_count^(1 / prop_count))` (for `state_count >= 2`, `prop_count >= 1`)
+/// using exact integer binary search, matching `VesselAotRuntime.minDistinctColumns`.
+@budget(max_heap_allocs: 0)
+pub fn hotspot_min_distinct_columns(state_count: u32, prop_count: u32) -> u64 {
+    if state_count == 0u32 || prop_count == 0u32 {
+        return 0u64
+    }
+    if prop_count == 1u32 {
+        return state_count.to_u64()
+    }
+    if state_count <= 2u32 {
+        return 2u64
+    }
+    let target: u64 = state_count.to_u64()
+    let lo: u64 = 2u64
+    let hi: u64 = target
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        if pow_at_least(mid, prop_count, target) {
+            hi = mid
+        } else {
+            lo = mid + 1u64
+        }
+    }
+    lo
+}
+
+/// Returns the HotSpot 64-bit compressed-OOPs byte footprint of a shared
+/// `CompactStateSchema` + `CompactStateTable` + per-state `int` index field.
+@budget(max_heap_allocs: 0)
+pub fn hotspot_compact_table_bytes(state_count: u32, prop_count: u32) -> i64 {
+    let schema_shell: i64 = hotspot_align8(HOTSPOT_OBJ_HEADER_BYTES + 2i64 * HOTSPOT_REF_BYTES + HOTSPOT_INT_BYTES)
+    let table_shell: i64 = hotspot_align8(HOTSPOT_OBJ_HEADER_BYTES + 2i64 * HOTSPOT_REF_BYTES)
+    let props: i64 = prop_count.to_i64()
+    let count: i64 = state_count.to_i64()
+    let prop_int_array: i64 = hotspot_align8(sat_add_i64(HOTSPOT_ARRAY_HEADER_BYTES, sat_mul_i64(HOTSPOT_INT_BYTES, props)))
+    let states_ref_array: i64 = hotspot_align8(sat_add_i64(HOTSPOT_ARRAY_HEADER_BYTES, sat_mul_i64(HOTSPOT_REF_BYTES, count)))
+    let per_state_index: i64 = sat_mul_i64(HOTSPOT_INT_BYTES, count)
+    sat_add_i64(
+        sat_add_i64(schema_shell, sat_mul_i64(2i64, prop_int_array)),
+        sat_add_i64(table_shell, sat_add_i64(states_ref_array, per_state_index)),
+    )
+}
+
+/// Returns the conservative signed JVM heap bytes saved by replacing per-state Guava
+/// `ArrayTable` neighbor graphs with one shared `CompactStateTable`, matching
+/// `VesselAotRuntime.CompactStateTable.estimatedBytesSaved` bit-for-bit.
+///
+/// Returns `0` when `state_count == 0`, and returns the honest negative fixed cost
+/// `-hotspot_compact_table_bytes(...)` when `state_count == 1 || prop_count == 0`.
+@budget(max_heap_allocs: 0)
+pub fn hotspot_estimated_state_table_bytes_saved(state_count: u32, prop_count: u32) -> i64 {
+    if state_count == 0u32 {
+        return 0i64
+    }
+    let compact: i64 = hotspot_compact_table_bytes(state_count, prop_count)
+    if state_count == 1u32 || prop_count == 0u32 {
+        return -compact
+    }
+    let array_table_shell: i64 = hotspot_align8(HOTSPOT_OBJ_HEADER_BYTES + 7i64 * HOTSPOT_REF_BYTES)
+    let list_shell: i64 = hotspot_align8(HOTSPOT_OBJ_HEADER_BYTES + HOTSPOT_REF_BYTES)
+    let map_shell: i64 = hotspot_align8(HOTSPOT_OBJ_HEADER_BYTES + 2i64 * HOTSPOT_REF_BYTES + HOTSPOT_INT_BYTES)
+    let props: i64 = prop_count.to_i64()
+    let count: i64 = state_count.to_i64()
+    let cols: i64 = hotspot_min_distinct_columns(state_count, prop_count).to_i64()
+    let row_ref: i64 = hotspot_align8(sat_add_i64(HOTSPOT_ARRAY_HEADER_BYTES, sat_mul_i64(HOTSPOT_REF_BYTES, props)))
+    let col_ref: i64 = hotspot_align8(sat_add_i64(HOTSPOT_ARRAY_HEADER_BYTES, sat_mul_i64(HOTSPOT_REF_BYTES, cols)))
+    let row_map: i64 = hotspot_align8(sat_add_i64(HOTSPOT_ARRAY_HEADER_BYTES, sat_mul_i64(2i64 * HOTSPOT_REF_BYTES, props)))
+    let col_map: i64 = hotspot_align8(sat_add_i64(HOTSPOT_ARRAY_HEADER_BYTES, sat_mul_i64(2i64 * HOTSPOT_REF_BYTES, cols)))
+    let per_state: i64 = array_table_shell
+    per_state = sat_add_i64(per_state, sat_add_i64(list_shell, row_ref))
+    per_state = sat_add_i64(per_state, sat_add_i64(list_shell, col_ref))
+    per_state = sat_add_i64(per_state, sat_add_i64(map_shell, row_map))
+    per_state = sat_add_i64(per_state, sat_add_i64(map_shell, col_map))
+    per_state = sat_add_i64(per_state, row_ref)
+    per_state = sat_add_i64(per_state, sat_mul_i64(props, col_ref))
+    let vanilla: i64 = sat_mul_i64(count, per_state)
+    vanilla - compact
+}
+
+/// Returns the HotSpot 64-bit compressed-OOPs byte size of an `int[len]` array.
+@budget(max_heap_allocs: 0)
+pub fn hotspot_int_array_bytes(len: u32) -> u64 {
+    hotspot_align8(sat_add_i64(HOTSPOT_ARRAY_HEADER_BYTES, sat_mul_i64(HOTSPOT_INT_BYTES, len.to_i64()))).to_u64()
+}
+
+/// Returns the compact Latin-1 HotSpot lower-bound byte size of a `String` of `byte_len` chars.
+@budget(max_heap_allocs: 0)
+pub fn hotspot_string_bytes(byte_len: u32) -> u64 {
+    let shell: i64 = hotspot_align8(HOTSPOT_OBJ_HEADER_BYTES + HOTSPOT_REF_BYTES + HOTSPOT_INT_BYTES + 1i64)
+    let backing: i64 = hotspot_align8(sat_add_i64(HOTSPOT_ARRAY_HEADER_BYTES, byte_len.to_i64()))
+    sat_add_i64(shell, backing).to_u64()
+}
+
+/// Returns the minimum shallow HotSpot 64-bit compressed-OOPs object size (`16` bytes).
+@budget(max_heap_allocs: 0)
+pub fn hotspot_min_object_bytes() -> u64 {
+    hotspot_align8(HOTSPOT_OBJ_HEADER_BYTES).to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// `SharedStateMatrix`: contract metadata & pure row-major mixed-radix math
+// ---------------------------------------------------------------------------
+
+/// Errors returned when validating a `SharedStateMatrix` property schema.
+@derive(Copy, Eq)
+pub enum StateMatrixError {
+    /// A property declared zero distinct values.
+    ZeroCardinality
+    /// The product of property cardinalities exceeded `MAX_STATE_COUNT` (`2^31 - 1`).
+    Overflow
+    /// More than `MAX_SCHEMA_PROPERTIES` (`32`) properties were supplied.
+    TooManyProperties
+}
+
+/// Static contract metadata for the in-JVM `SharedStateMatrix` (`CompactStateTable`) hooks.
+@derive(Eq)
+pub struct SharedStateMatrixSpec {
+    /// Contract version (`FERRITE_CONTRACT_VERSION`).
+    pub version: u32
+    /// Internal JVM class providing `installCompactNeighbours` / `installCompactNeighborMatrix`.
+    pub helper_class: str
+    /// Internal JVM runtime class implementing `CompactStateSchema` and `CompactStateTable`.
+    pub runtime_class: str
+    /// Number of `MCPT1` `ReplaceFieldTable` entries (`2`).
+    pub target_count: u32
+    /// Whether this contract uses any FFM shadow table (`false`).
+    pub uses_ffm_shadow_table: bool
+}
+
+/// Returns the canonical `SharedStateMatrixSpec` contract descriptor.
+pub fn shared_state_matrix_spec() -> SharedStateMatrixSpec {
+    SharedStateMatrixSpec {
+        version: FERRITE_CONTRACT_VERSION,
+        helper_class: JVM_HELPER_CLASS,
+        runtime_class: JVM_RUNTIME_CLASS,
+        target_count: SHARED_STATE_MATRIX_TARGET_COUNT,
+        uses_ffm_shadow_table: false,
+    }
+}
+
+/// Inline, stack-allocated row-major mixed-radix property schema mirroring
+/// `VesselAotRuntime.CompactStateSchema` (last property varies fastest).
+///
+/// Stores ONLY integer cardinalities and strides (up to `32` properties, zero heap
+/// allocations, zero duplicate JVM blockstate arrays).
+@derive(Eq)
+pub struct SharedStateMatrix {
+    /// Number of active properties (`0..=32`).
+    pub prop_count: u8
+    /// Ordered property value cardinalities (`0..prop_count` active, each `>= 1`).
+    pub cardinalities: [u32; 32]
+    /// Row-major mixed-radix strides (`strides[n - 1] = 1`, `strides[i] = strides[i + 1] * cards[i + 1]`).
+    pub strides: [u32; 32]
+    /// Total cartesian-product state count (`>= 1`, `<= MAX_STATE_COUNT`).
+    pub state_count: u32
+}
+
+/// Builds a validated row-major `SharedStateMatrix` from ordered `cardinalities`.
+/// An empty slice produces a single-state matrix (`state_count == 1`).
+pub fn SharedStateMatrix.from_cardinalities(cardinalities: [u32]) -> SharedStateMatrix fails { StateMatrixError } {
+    let n: u64 = cardinalities.len()
+    if n > MAX_SCHEMA_PROPERTIES {
+        fail .TooManyProperties
+    }
+    let cards: [u32; 32] = [0u32; 32]
+    let strides: [u32; 32] = [0u32; 32]
+    let product: u64 = 1u64
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        let c: u32 = cardinalities[i]
+        if c == 0u32 {
+            fail .ZeroCardinality
+        }
+        cards[i] = c
+        strides[i] = product.to_u32()
+        let cu: u64 = c.to_u64()
+        if product > MAX_STATE_COUNT / cu {
+            fail .Overflow
+        }
+        product = product * cu
+    }
+    SharedStateMatrix {
+        prop_count: n.to_u8(),
+        cardinalities: cards,
+        strides: strides,
+        state_count: product.to_u32(),
+    }
+}
+
+/// Returns the value index of `prop_index` encoded in `state_index`, or `.None` if out of range.
+@budget(max_heap_allocs: 0)
+pub fn SharedStateMatrix.value_index(m: SharedStateMatrix, state_index: u32, prop_index: u32) -> Option<u32> {
+    let pi: u64 = prop_index.to_u64()
+    if state_index >= m.state_count || pi >= m.prop_count.to_u64() || pi >= MAX_SCHEMA_PROPERTIES {
+        return .None
+    }
+    let stride: u32 = m.strides[pi]
+    let card: u32 = m.cardinalities[pi]
+    if stride == 0u32 || card == 0u32 {
+        return .None
+    }
+    .Some((state_index / stride) % card)
+}
+
+/// Computes the flat neighbor state index when replacing `prop_index` of `state_index`
+/// with `new_value_index`, or `.None` if any index is out of bounds.
+@budget(max_heap_allocs: 0)
+pub fn SharedStateMatrix.neighbor_index(
+    m: SharedStateMatrix,
+    state_index: u32,
+    prop_index: u32,
+    new_value_index: u32,
+) -> Option<u32> {
+    let pi: u64 = prop_index.to_u64()
+    if state_index >= m.state_count || pi >= m.prop_count.to_u64() || pi >= MAX_SCHEMA_PROPERTIES {
+        return .None
+    }
+    let card: u32 = m.cardinalities[pi]
+    let stride: u32 = m.strides[pi]
+    if stride == 0u32 || new_value_index >= card {
+        return .None
+    }
+    let cur: u32 = (state_index / stride) % card
+    let next_i64: i64 = state_index.to_i64() + (new_value_index.to_i64() - cur.to_i64()) * stride.to_i64()
+    if next_i64 < 0i64 || next_i64 >= m.state_count.to_i64() {
+        return .None
+    }
+    .Some(next_i64.to_u32())
+}
+
+/// Encodes a full tuple of property value indices into a flat state index, or `.None` if invalid.
+@budget(max_heap_allocs: 0)
+pub fn SharedStateMatrix.encode(m: SharedStateMatrix, values: [u32]) -> Option<u32> {
+    let n: u64 = m.prop_count.to_u64()
+    if n > MAX_SCHEMA_PROPERTIES || values.len() != n {
+        return .None
+    }
+    let idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let v: u32 = values[i]
+        if v >= m.cardinalities[i] {
+            return .None
+        }
+        let term: u64 = v.to_u64() * m.strides[i].to_u64()
+        if idx > std.u64.MAX - term {
+            return .None
+        }
+        idx += term
+        i += 1u64
+    }
+    if idx >= m.state_count.to_u64() {
+        return .None
+    }
+    .Some(idx.to_u32())
+}
+
+/// Decodes `state_index` into `out[0..prop_count]` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn SharedStateMatrix.decode_into(m: SharedStateMatrix, state_index: u32, mut out: [u32]) -> bool {
+    let n: u64 = m.prop_count.to_u64()
+    if n > MAX_SCHEMA_PROPERTIES || state_index >= m.state_count || out.len() < n {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let stride: u32 = m.strides[i]
+        let card: u32 = m.cardinalities[i]
+        if stride == 0u32 || card == 0u32 {
+            return false
+        }
+        out[i] = (state_index / stride) % card
+        i += 1u64
+    }
+    true
+}
+
+/// Returns the number of distinct single-property neighbors per state (`sum(card - 1)`).
+@budget(max_heap_allocs: 0)
+pub fn SharedStateMatrix.neighbors_per_state(m: SharedStateMatrix) -> u32 {
+    let sum: u32 = 0u32
+    let i: u64 = 0u64
+    let raw_n: u64 = m.prop_count.to_u64()
+    let n: u64 = if raw_n > MAX_SCHEMA_PROPERTIES { MAX_SCHEMA_PROPERTIES } else { raw_n }
+    while i < n {
+        let c: u32 = m.cardinalities[i]
+        if c > 1u32 {
+            sum = std.u32.saturating_add(sum, c - 1u32)
+        }
+        i += 1u64
+    }
+    sum
+}
+
+/// Returns the HotSpot compact-table byte cost for `m`.
+@budget(max_heap_allocs: 0)
+pub fn SharedStateMatrix.compact_bytes(m: SharedStateMatrix) -> u64 {
+    hotspot_compact_table_bytes(m.state_count, m.prop_count.to_u32()).to_u64()
+}
+
+/// Returns the signed HotSpot estimated JVM heap bytes saved for `m`.
+@budget(max_heap_allocs: 0)
+pub fn SharedStateMatrix.estimated_bytes_saved(m: SharedStateMatrix) -> i64 {
+    hotspot_estimated_state_table_bytes_saved(m.state_count, m.prop_count.to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// `StartupDeduplicator`: contract metadata & reload-scoped telemetry
+// ---------------------------------------------------------------------------
+
+/// Static contract metadata for the in-JVM `StartupDeduplicator` hooks.
+@derive(Eq)
+pub struct StartupDeduplicatorSpec {
+    /// Contract version (`FERRITE_CONTRACT_VERSION`).
+    pub version: u32
+    /// Internal JVM class providing `internBakedQuad`, `internVoxelShape`, and `endReload`.
+    pub helper_class: str
+    /// Internal JVM runtime class implementing `StartupDeduplicator`.
+    pub runtime_class: str
+    /// Number of `MCPT1` entries covering canonicalization and reload-end purge (`6`).
+    pub target_count: u32
+    /// Whether backing canonicalization maps drop to `0` retained entries on `endReload` (`true`).
+    pub purged_on_reload_end: bool
+    /// Whether this contract duplicates JVM heap payloads off-heap (`false`).
+    pub duplicates_jvm_heap: bool
+}
+
+/// Returns the canonical `StartupDeduplicatorSpec` contract descriptor.
+pub fn startup_deduplicator_spec() -> StartupDeduplicatorSpec {
+    StartupDeduplicatorSpec {
+        version: FERRITE_CONTRACT_VERSION,
+        helper_class: JVM_HELPER_CLASS,
+        runtime_class: JVM_RUNTIME_CLASS,
+        target_count: STARTUP_DEDUP_TARGET_COUNT,
+        purged_on_reload_end: true,
+        duplicates_jvm_heap: false,
+    }
+}
+
+/// Pure reload-scoped lifecycle and counter telemetry mirroring
+/// `VesselAotRuntime.StartupDeduplicator` without storing any duplicated JVM payloads.
+///
+/// Outside an active reload window (`begin_reload` .. `end_reload`), recording calls
+/// are no-ops, matching `VesselAotRuntime.StartupDeduplicator`. Calling `end_reload`
+/// drops `retained_entries` to `0` while keeping cumulative counters readable.
+@derive(Eq)
+pub struct StartupDeduplicator {
+    /// `true` while a resource-reload deduplication window is open.
+    pub reload_active: bool = false
+    /// Total completed reload cycles.
+    pub reload_count: u64 = 0u64
+    /// Cumulative distinct canonical entries inserted across active reload windows.
+    pub interned_count: u64 = 0u64
+    /// Cumulative duplicate lookups satisfied by an existing canonical instance.
+    pub dedup_hits: u64 = 0u64
+    /// Number of entries currently retained in active reload maps (`0` outside reload).
+    pub retained_entries: u64 = 0u64
+    /// Conservative cumulative JVM heap bytes saved across duplicate replacements.
+    pub bytes_saved: u64 = 0u64
+    /// Duplicate hits attributed to `int[]` buffers (such as `BakedQuad.vertices`).
+    pub int_array_hits: u64 = 0u64
+    /// Duplicate hits attributed to compact `String` instances.
+    pub string_hits: u64 = 0u64
+    /// Duplicate hits attributed to general immutable value objects (such as `VoxelShape`).
+    pub object_hits: u64 = 0u64
+}
+
+/// Creates an inactive `StartupDeduplicator` telemetry tracker with zeroed counters.
+pub fn StartupDeduplicator.new() -> StartupDeduplicator {
+    StartupDeduplicator {}
+}
+
+/// Opens a fresh reload deduplication window (resetting `retained_entries` to `0`).
+@budget(max_heap_allocs: 0)
+pub fn StartupDeduplicator.begin_reload(mut d: StartupDeduplicator) {
+    d.reload_active = true
+    d.retained_entries = 0u64
+}
+
+/// Closes the active reload window, dropping `retained_entries` to `0` and incrementing
+/// `reload_count` if a window was active while keeping cumulative counters intact.
+@budget(max_heap_allocs: 0)
+pub fn StartupDeduplicator.end_reload(mut d: StartupDeduplicator) {
+    if d.reload_active {
+        d.reload_active = false
+        d.retained_entries = 0u64
+        d.reload_count = std.u64.saturating_add(d.reload_count, 1u64)
+    }
+}
+
+/// Returns `true` when a reload deduplication window is currently open.
+@budget(max_heap_allocs: 0)
+pub fn StartupDeduplicator.is_reload_active(d: StartupDeduplicator) -> bool {
+    d.reload_active
+}
+
+/// Records an `int[len]` intern event during an active reload window (no-op otherwise).
+@budget(max_heap_allocs: 0)
+pub fn StartupDeduplicator.record_int_array(mut d: StartupDeduplicator, len: u32, is_duplicate: bool) {
+    if !d.reload_active {
+        return
+    }
+    if is_duplicate {
+        d.dedup_hits = std.u64.saturating_add(d.dedup_hits, 1u64)
+        d.int_array_hits = std.u64.saturating_add(d.int_array_hits, 1u64)
+        d.bytes_saved = std.u64.saturating_add(d.bytes_saved, hotspot_int_array_bytes(len))
+    } else {
+        d.interned_count = std.u64.saturating_add(d.interned_count, 1u64)
+        d.retained_entries = std.u64.saturating_add(d.retained_entries, 1u64)
+    }
+}
+
+/// Records a `String` intern event during an active reload window (no-op otherwise).
+@budget(max_heap_allocs: 0)
+pub fn StartupDeduplicator.record_string(mut d: StartupDeduplicator, byte_len: u32, is_duplicate: bool) {
+    if !d.reload_active {
+        return
+    }
+    if is_duplicate {
+        d.dedup_hits = std.u64.saturating_add(d.dedup_hits, 1u64)
+        d.string_hits = std.u64.saturating_add(d.string_hits, 1u64)
+        d.bytes_saved = std.u64.saturating_add(d.bytes_saved, hotspot_string_bytes(byte_len))
+    } else {
+        d.interned_count = std.u64.saturating_add(d.interned_count, 1u64)
+        d.retained_entries = std.u64.saturating_add(d.retained_entries, 1u64)
+    }
+}
+
+/// Records an immutable object intern event during an active reload window (no-op otherwise).
+@budget(max_heap_allocs: 0)
+pub fn StartupDeduplicator.record_object(mut d: StartupDeduplicator, is_duplicate: bool) {
+    if !d.reload_active {
+        return
+    }
+    if is_duplicate {
+        d.dedup_hits = std.u64.saturating_add(d.dedup_hits, 1u64)
+        d.object_hits = std.u64.saturating_add(d.object_hits, 1u64)
+        d.bytes_saved = std.u64.saturating_add(d.bytes_saved, hotspot_min_object_bytes())
+    } else {
+        d.interned_count = std.u64.saturating_add(d.interned_count, 1u64)
+        d.retained_entries = std.u64.saturating_add(d.retained_entries, 1u64)
+    }
+}
+
+/// Ingests a coarse atomic-counter snapshot reported directly by the JVM
+/// `VesselAotRuntime.StartupDeduplicator` (zero per-object FFM bridge calls).
+@budget(max_heap_allocs: 0)
+pub fn StartupDeduplicator.ingest_jvm_snapshot(
+    mut d: StartupDeduplicator,
+    interned_count: u64,
+    dedup_hits: u64,
+    retained_entries: u64,
+    bytes_saved: u64,
+    reload_active: bool,
+) {
+    d.interned_count = interned_count
+    d.dedup_hits = dedup_hits
+    d.retained_entries = if reload_active { retained_entries } else { 0u64 }
+    d.bytes_saved = bytes_saved
+    d.reload_active = reload_active
+}
+
+/// Resets cumulative deduplication counters to zero without changing reload state.
+@budget(max_heap_allocs: 0)
+pub fn StartupDeduplicator.reset_counters(mut d: StartupDeduplicator) {
+    d.interned_count = 0u64
+    d.dedup_hits = 0u64
+    d.bytes_saved = 0u64
+    d.int_array_hits = 0u64
+    d.string_hits = 0u64
+    d.object_hits = 0u64
+}
+
+/// Returns the deduplication hit ratio in basis points (`0..=10000`).
+@budget(max_heap_allocs: 0)
+pub fn StartupDeduplicator.hit_ratio_bps(d: StartupDeduplicator) -> u32 {
+    let hits: u64 = d.dedup_hits
+    let misses: u64 = d.interned_count
+    if hits == 0u64 && misses == 0u64 {
+        return 0u32
+    }
+    if hits <= std.u64.MAX / 10_000u64 && misses <= std.u64.MAX - hits {
+        ((hits * 10_000u64) / (hits + misses)).to_u32()
+    } else {
+        let h_s: u64 = hits / 20_000u64
+        let m_s: u64 = misses / 20_000u64
+        let t_s: u64 = h_s + m_s
+        if t_s == 0u64 {
+            0u32
+        } else {
+            let bps: u64 = (h_s * 10_000u64) / t_s
+            if bps > 10_000u64 { 10_000u32 } else { bps.to_u32() }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level state, `MemorySavingsReport`, and `MCPT1` target contract
+// ---------------------------------------------------------------------------
+
+/// Aggregated memory-savings telemetry reported by `FerriteState.report`.
+@derive(Eq)
+pub struct MemorySavingsReport {
+    /// Contract version (`FERRITE_CONTRACT_VERSION`).
+    pub contract_version: u32
+    /// Number of shared `StateHolder` matrices reported by the JVM runtime.
+    pub state_matrices: u32
+    /// Total distinct blockstates across all reported `SharedStateMatrix` tables.
+    pub total_block_states: u64
+    /// Total HotSpot compact-table byte cost across reported matrices.
+    pub compact_table_bytes: u64
+    /// Signed estimated JVM heap bytes saved by `SharedStateMatrix` tables.
+    pub state_table_bytes_saved: i64
+    /// Cumulative distinct canonical entries inserted by `StartupDeduplicator`.
+    pub dedup_interned: u64
+    /// Cumulative duplicate replacements by `StartupDeduplicator`.
+    pub dedup_hits: u64
+    /// Currently retained entries inside active reload maps (`0` outside reload).
+    pub dedup_retained: u64
+    /// Conservative cumulative bytes saved by `StartupDeduplicator`.
+    pub dedup_bytes_saved: u64
+    /// Deduplication hit ratio in basis points (`0..=10000`).
+    pub dedup_hit_ratio_bps: u32
+    /// Signed net estimated JVM heap bytes saved (`state_table_bytes_saved + dedup_bytes_saved`).
+    pub total_bytes_saved: i64
+    /// Total completed resource reloads.
+    pub reload_count: u64
+}
+
+/// Inline, zero-allocation telemetry and config container for `mods/ferrite`.
+@derive(Eq)
+pub struct FerriteState {
+    /// Active normalized configuration toggles.
+    pub config: FerriteConfig
+    /// Number of shared `StateHolder` matrices recorded.
+    pub state_matrices: u32
+    /// Cumulative blockstates across all recorded `SharedStateMatrix` tables.
+    pub total_block_states: u64
+    /// Cumulative compact-table bytes across all recorded matrices.
+    pub compact_table_bytes: u64
+    /// Cumulative signed JVM heap bytes saved across all recorded matrices.
+    pub state_table_bytes_saved: i64
+    /// Reload-scoped deduplicator telemetry state.
+    pub deduplicator: StartupDeduplicator
+    /// `true` after `on_init` and before `on_shutdown`.
+    pub initialized: bool
+}
+
+/// Creates a new `FerriteState` using `FerriteConfig.default()`.
+pub fn FerriteState.new() -> FerriteState {
+    FerriteState.with_config(FerriteConfig.default())
+}
+
+/// Creates a new `FerriteState` using `FerriteConfig.normalized(cfg)`.
+pub fn FerriteState.with_config(cfg: FerriteConfig) -> FerriteState {
+    FerriteState {
+        config: FerriteConfig.normalized(cfg),
+        state_matrices: 0u32,
+        total_block_states: 0u64,
+        compact_table_bytes: 0u64,
+        state_table_bytes_saved: 0i64,
+        deduplicator: StartupDeduplicator.new(),
+        initialized: false,
+    }
+}
+
+/// Marrow `.Init` lifecycle hook: loads host config and marks `st` initialized.
+pub fn FerriteState.on_init(mut st: FerriteState) needs { marrow.Host } {
+    st.config = FerriteConfig.load()
+    st.initialized = true
+}
+
+/// Marrow `.ConfigReload` lifecycle hook: reloads and normalizes host config.
+pub fn FerriteState.on_config_reload(mut st: FerriteState) needs { marrow.Host } {
+    st.config = FerriteConfig.load()
+}
+
+/// Opens the reload deduplication window on `st.deduplicator`.
+pub fn FerriteState.on_reload_begin(mut st: FerriteState) {
+    st.deduplicator.begin_reload()
+}
+
+/// Closes the reload deduplication window (mirroring `ModelManager.apply` -> `endReload`).
+pub fn FerriteState.on_resource_reload(mut st: FerriteState) {
+    st.deduplicator.end_reload()
+}
+
+/// Marrow `.Shutdown` lifecycle hook: clears telemetry and marks `st` shut down.
+pub fn FerriteState.on_shutdown(mut st: FerriteState) {
+    st.state_matrices = 0u32
+    st.total_block_states = 0u64
+    st.compact_table_bytes = 0u64
+    st.state_table_bytes_saved = 0i64
+    st.deduplicator = StartupDeduplicator.new()
+    st.initialized = false
+}
+
+/// Records telemetry for one shared `StateHolder` matrix installed in the JVM.
+@budget(max_heap_allocs: 0)
+pub fn FerriteState.record_state_matrix(mut st: FerriteState, state_count: u32, prop_count: u32) {
+    st.state_matrices = std.u32.saturating_add(st.state_matrices, 1u32)
+    st.total_block_states = std.u64.saturating_add(st.total_block_states, state_count.to_u64())
+    let compact: i64 = hotspot_compact_table_bytes(state_count, prop_count)
+    st.compact_table_bytes = std.u64.saturating_add(st.compact_table_bytes, compact.to_u64())
+    let delta: i64 = hotspot_estimated_state_table_bytes_saved(state_count, prop_count)
+    st.state_table_bytes_saved = if delta >= 0i64 && st.state_table_bytes_saved > std.i64.MAX - delta {
+        std.i64.MAX
+    } else if delta < 0i64 && st.state_table_bytes_saved < std.i64.MIN - delta {
+        std.i64.MIN
+    } else {
+        st.state_table_bytes_saved + delta
+    }
+}
+
+/// Records telemetry for a validated `SharedStateMatrix` schema.
+@budget(max_heap_allocs: 0)
+pub fn FerriteState.record_matrix(mut st: FerriteState, m: SharedStateMatrix) {
+    st.record_state_matrix(m.state_count, m.prop_count.to_u32())
+}
+
+/// Produces a `MemorySavingsReport` snapshot from `st` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn FerriteState.report(st: FerriteState) -> MemorySavingsReport {
+    let table_saved: i64 = if st.config.enable_neighbor_table { st.state_table_bytes_saved } else { 0i64 }
+    let dedup_saved_i64: i64 = if st.deduplicator.bytes_saved > std.i64.MAX.to_u64() {
+        std.i64.MAX
+    } else {
+        st.deduplicator.bytes_saved.to_i64()
+    }
+    let total: i64 = if table_saved > std.i64.MAX - dedup_saved_i64 {
+        std.i64.MAX
+    } else {
+        table_saved + dedup_saved_i64
+    }
+    MemorySavingsReport {
+        contract_version: FERRITE_CONTRACT_VERSION,
+        state_matrices: st.state_matrices,
+        total_block_states: st.total_block_states,
+        compact_table_bytes: st.compact_table_bytes,
+        state_table_bytes_saved: table_saved,
+        dedup_interned: st.deduplicator.interned_count,
+        dedup_hits: st.deduplicator.dedup_hits,
+        dedup_retained: st.deduplicator.retained_entries,
+        dedup_bytes_saved: st.deduplicator.bytes_saved,
+        dedup_hit_ratio_bps: st.deduplicator.hit_ratio_bps(),
+        total_bytes_saved: total,
+        reload_count: st.deduplicator.reload_count,
+    }
+}
+
+priv fn is_state_matrix_target(t: patch.PatchTarget) -> bool {
+    t.owner_mojang == "net/minecraft/world/level/block/state/StateHolder"
+        && (t.member_mojang == "populateNeighbours" || t.member_mojang == "initializeNeighbors")
+}
+
+priv fn is_dedup_target(t: patch.PatchTarget) -> bool {
+    (t.owner_mojang == "net/minecraft/client/renderer/block/model/FaceBakery" && t.member_mojang == "bakeQuad")
+        || (t.owner_mojang == "net/minecraft/client/resources/model/cuboid/FaceBakery" && t.member_mojang == "bakeQuad")
+        || (t.owner_mojang == "net/minecraft/world/phys/shapes/Shapes" && t.member_mojang == "create")
+        || (t.owner_mojang == "net/minecraft/world/phys/shapes/VoxelShape" && t.member_mojang == "optimize")
+        || (t.owner_mojang == "net/minecraft/client/resources/model/ModelManager" && t.member_mojang == "apply")
+}
+
+/// Returns the Ferrite-owned subset of `patch.vessel_aot_patch_set()` enabled by `cfg`
+/// (up to `2` `SharedStateMatrix` targets + `6` `StartupDeduplicator` targets = `8` total).
+pub fn ferrite_mcpt_targets(cfg: FerriteConfig) -> Vec<patch.PatchTarget> {
+    let all: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
+    let out: Vec<patch.PatchTarget> = Vec.with_capacity<patch.PatchTarget>(FERRITE_MCPT1_TARGET_COUNT.to_u64())
+    let dedup_on: bool = cfg.enable_shape_cache || cfg.enable_string_dedup
+    let i: u64 = 0u64
+    while i < all.len() {
+        let t: patch.PatchTarget = all[i]
+        let keep: bool = (cfg.enable_neighbor_table && is_state_matrix_target(t))
+            || (dedup_on && is_dedup_target(t))
+        if keep {
+            out.push(t.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Verifies that `patch.vessel_aot_patch_set()` contains the exact `2` `SharedStateMatrix`
+/// targets and `6` `StartupDeduplicator` targets declared by this contract (`8` total).
+pub fn verify_ferrite_mcpt_contract() -> bool {
+    let all: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
+    let mat_n: u32 = 0u32
+    let ded_n: u32 = 0u32
+    let i: u64 = 0u64
+    while i < all.len() {
+        let t: patch.PatchTarget = all[i]
+        if is_state_matrix_target(t) {
+            mat_n += 1u32
+        } else if is_dedup_target(t) {
+            ded_n += 1u32
+        }
+        i += 1u64
+    }
+    mat_n == SHARED_STATE_MATRIX_TARGET_COUNT && ded_n == STARTUP_DEDUP_TARGET_COUNT
+}
+
+priv fn ferrite_span_eq(raw: [u8], span: patch.PatchSpan, expected: str) -> bool {
+    let .Some(bytes) = patch.mcpt_span_bytes(raw, span) else {
+        return false
+    }
+    let exp_bytes: [u8] = expected
+    std.bytes.eq(bytes, exp_bytes)
+}
+
+priv fn ferrite_entry_matches_target(raw: [u8], e: patch.PatchEntry, t: patch.PatchTarget) -> bool {
+    e.mc_min == t.mc_min
+        && e.mc_max == t.mc_max
+        && e.priority == t.priority
+        && e.kind == t.kind
+        && e.flags == t.flags
+        && ferrite_span_eq(raw, e.owner, t.owner_mojang)
+        && ferrite_span_eq(raw, e.member, t.member_mojang)
+        && ferrite_span_eq(raw, e.desc, t.desc_mojang)
+        && ferrite_span_eq(raw, e.helper_class, t.helper_class)
+        && ferrite_span_eq(raw, e.helper_method, t.helper_method)
+        && ferrite_span_eq(raw, e.helper_desc, t.helper_desc)
+}
+
+/// Verifies that an encoded `MCPT1` table `raw` is valid and contains a superset of
+/// all `8` baseline Ferrite targets from `patch.vessel_aot_patch_set()` (`2`
+/// `SharedStateMatrix` plus `6` `StartupDeduplicator`), including exact descriptors,
+/// version ranges, helper bindings, and flags (such as the `26.1.2`
+/// `StateHolder.initializeNeighbors` entry, ungated from `0x003D` to `0x0031` in
+/// `c9e8044`).
+///
+/// Accepts Ferrite-only (`8`), full Vessel (`20`), and extended (`>= 20`) tables
+/// while rejecting malformed buffers, missing baseline targets, or altered metadata.
+pub fn verify_ferrite_mcpt_superset(raw: [u8]) -> bool {
+    if !patch.mcpt_verify(raw) {
+        return false
+    }
+    let count: u32 = patch.mcpt_count(raw)
+    if count < FERRITE_MCPT1_TARGET_COUNT {
+        return false
+    }
+    let baseline: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
+    let mat_n: u32 = 0u32
+    let ded_n: u32 = 0u32
+    let i: u64 = 0u64
+    while i < baseline.len() {
+        let t: patch.PatchTarget = baseline[i]
+        let is_ferrite: bool = if is_state_matrix_target(t) {
+            mat_n += 1u32
+            true
+        } else if is_dedup_target(t) {
+            ded_n += 1u32
+            true
+        } else {
+            false
+        }
+        if is_ferrite {
+            let found: bool = false
+            let j: u32 = 0u32
+            while j < count {
+                if patch.mcpt_read_entry(raw, j) is .Some(e) {
+                    if ferrite_entry_matches_target(raw, e, t) {
+                        found = true
+                        break
+                    }
+                }
+                j += 1u32
+            }
+            if !found {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    mat_n == SHARED_STATE_MATRIX_TARGET_COUNT && ded_n == STARTUP_DEDUP_TARGET_COUNT
+}

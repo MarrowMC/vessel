@@ -1,0 +1,803 @@
+namespace c2me
+
+// SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `c2me`.
+//
+// Declared manifest capabilities: `[.Gen]` (grants `marrow.Core`, `marrow.DataV2`).
+// Declared manifest hooks: `[.Init, .Shutdown, .ServerTick, .ChunkGen, .ConfigReload]`.
+//
+// `C2meV2Holder` persists state for explicit host drivers and `SimHostV2`
+// tests. The 0-arg `on_*()` entrypoints persist `C2meV2State` in a type- and
+// generation-tagged `std.hot` shared box anchored via `marrow.Core.state_handle_get`
+// and `state_handle_set` (zero `.WorldWrite` required).
+
+priv const V2_DEFAULT_CPU_CORES: u32 = 4u32
+priv const V2_OVERWORLD_ID: u32 = 0u32
+priv const V2_MAX_COORD: f64 = 1_000_000_000.0f64
+
+@budget(max_heap_allocs: 0)
+priv fn cmk_coord_to_chunk(v: f64) -> i32 {
+    if !std.f64.is_finite(v) {
+        0i32
+    } else if v < -V2_MAX_COORD {
+        (-V2_MAX_COORD / 16.0f64).to_i32()
+    } else if v > V2_MAX_COORD {
+        (V2_MAX_COORD / 16.0f64).to_i32()
+    } else {
+        std.f64.floor(v / 16.0f64).to_i64().to_i32()
+    }
+}
+
+priv fn cmk_resolve_focus() -> Option<(i32, i32, i32)> needs { marrow.Core } {
+    let cam: marrow.CameraPose = marrow.Core.camera_pose()
+    if std.f64.is_finite(cam.x) && std.f64.is_finite(cam.y) && std.f64.is_finite(cam.z)
+        && cam != marrow.camera_pose_empty()
+    {
+        return .Some((cam.dim, cmk_coord_to_chunk(cam.x), cmk_coord_to_chunk(cam.z)))
+    }
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.hook_id != 0u16 {
+        return .Some((ev.dim, ev.cx, ev.cz))
+    }
+    .None
+}
+
+priv fn cmk_resolve_chunk_event() -> Option<(i32, i32, i32)> needs { marrow.Core } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.hook_id != 0u16 {
+        .Some((ev.dim, ev.cx, ev.cz))
+    } else {
+        .None
+    }
+}
+
+/// Snapshot of runtime counters exported from `C2meV2Holder`.
+@derive(Copy, Eq)
+pub struct C2meV2Snapshot {
+    /// Whether `init` has run and `shutdown` has not yet cleared the runtime.
+    pub initialized: bool
+    /// Packed Minecraft version code reported by `marrow.Core.mc_code`.
+    pub mc_code: u32
+    /// Most recent simulation tick observed by a hook.
+    pub last_tick: u64
+    /// Total `server_tick` steps processed by this runtime state.
+    pub ticks_run: u64
+    /// Total chunk generation tickets progressed by `chunk_gen`.
+    pub chunks_processed: u64
+    /// Number of queued tickets canceled during the latest `shutdown`.
+    pub shutdown_canceled: u32
+    /// Recipe count reported by `marrow.DataV2.recipe_count`.
+    pub recipe_count: u32
+    /// Number of tickets currently queued in `ChunkGenScheduler`.
+    pub pending_count: u32
+}
+
+/// Owned SDK v2 runtime state for `c2me`.
+pub struct C2meV2State {
+    /// Active normalized C2ME configuration.
+    pub config: C2meConfig
+    /// Priority-bucketed chunk generation scheduler.
+    pub scheduler: ChunkGenScheduler
+    /// Whether initialization completed without a subsequent shutdown.
+    pub initialized: bool
+    /// Packed Minecraft version code recorded at init.
+    pub mc_code: u32
+    /// Deterministic world seed recorded at init.
+    pub rng_seed: u64
+    /// Most recent simulation tick observed by any hook.
+    pub last_tick: u64
+    /// Total server ticks executed against this state.
+    pub ticks_run: u64
+    /// Total chunk tickets enqueued and completed through `step_chunk_gen`.
+    pub chunks_processed: u64
+    /// Tickets canceled on the latest shutdown call.
+    pub shutdown_canceled: u32
+    /// Latest recipe count observed from `marrow.DataV2`.
+    pub recipe_count: u32
+    /// Latest scheduler focus chunk X coordinate.
+    pub last_focus_x: i32 = 0i32
+    /// Latest scheduler focus chunk Z coordinate.
+    pub last_focus_z: i32 = 0i32
+    /// Latest dimension identifier observed from camera or chunk event context.
+    pub last_dim: i32 = 0i32
+}
+
+/// Constructs an uninitialized `C2meV2State` with default 4-core scheduler sizing.
+pub fn C2meV2State.new() -> C2meV2State {
+    let cfg: C2meConfig = C2meConfig.default(V2_DEFAULT_CPU_CORES)
+    C2meV2State {
+        config: cfg,
+        scheduler: ChunkGenScheduler.new(cfg),
+        initialized: false,
+        mc_code: 0u32,
+        rng_seed: 0u64,
+        last_tick: 0u64,
+        ticks_run: 0u64,
+        chunks_processed: 0u64,
+        shutdown_canceled: 0u32,
+        recipe_count: 0u32,
+    }
+}
+
+/// Applies initialization inputs and builds a fresh `ChunkGenScheduler`.
+pub fn C2meV2State.apply_init(
+    mut st: C2meV2State,
+    mc_code: u32,
+    rng_seed: u64,
+    tick: u64,
+    recipe_count: u32,
+) -> bool {
+    let cfg: C2meConfig = C2meConfig.for_env(HostEnv {
+        cpu_cores: V2_DEFAULT_CPU_CORES,
+        mem_gb: 4.0f64,
+        is_windows: false,
+        is_client: false,
+    })
+    st.config = cfg
+    st.scheduler = ChunkGenScheduler.new(cfg)
+    st.initialized = true
+    st.mc_code = mc_code
+    st.rng_seed = rng_seed
+    st.last_tick = tick
+    st.recipe_count = recipe_count
+    st.shutdown_canceled = 0u32
+    st.initialized && st.config.max_in_flight() > 0u32
+}
+
+/// Cancels all pending scheduler tickets and marks `st` shut down.
+pub fn C2meV2State.apply_shutdown(mut st: C2meV2State, tick: u64) -> u32 {
+    let canceled: u32 = st.scheduler.cancel_all()
+    st.last_tick = tick
+    st.shutdown_canceled = canceled
+    st.initialized = false
+    canceled
+}
+
+/// Updates scheduler focus for `tick`, pops up to one ready ticket, and completes it.
+@budget(max_heap_allocs: 0)
+pub fn C2meV2State.apply_server_tick(mut st: C2meV2State, tick: u64) -> u32 {
+    let focus_x: i32 = (tick % 16u64).to_i32() - 8i32
+    st.apply_server_tick_at(tick, 0i32, focus_x, 0i32)
+}
+
+/// Updates scheduler focus to live `(dim, focus_x, focus_z)`, pops up to one ready ticket,
+/// and completes it without allocating.
+@budget(max_heap_allocs: 0)
+pub fn C2meV2State.apply_server_tick_at(
+    mut st: C2meV2State,
+    tick: u64,
+    dim: i32,
+    focus_x: i32,
+    focus_z: i32,
+) -> u32 {
+    st.last_tick = tick
+    st.last_dim = dim
+    st.last_focus_x = focus_x
+    st.last_focus_z = focus_z
+    st.scheduler.set_focus(focus_x, focus_z)
+    if st.scheduler.try_pop_ready(0u32) is .Some(ticket) {
+        let _ = st.scheduler.complete_ticket(ticket, true)
+    }
+    st.ticks_run = std.u64.saturating_add(st.ticks_run, 1u64)
+    st.scheduler.pending_count()
+}
+
+/// Enqueues and advances one deterministic chunk-gen ticket for `tick` and `rng_seed`.
+pub fn C2meV2State.apply_chunk_gen(
+    mut st: C2meV2State,
+    tick: u64,
+    rng_seed: u64,
+    recipe_count: u32,
+) -> bool {
+    let cx: i32 = (tick % 64u64).to_i32() - 32i32
+    let cz: i32 = ((rng_seed ^ tick) % 64u64).to_i32() - 32i32
+    st.apply_chunk_gen_at(tick, rng_seed, recipe_count, V2_OVERWORLD_ID, cx, cz)
+}
+
+/// Enqueues and advances one chunk-gen ticket for the live chunk `(dim_id, cx, cz)`.
+pub fn C2meV2State.apply_chunk_gen_at(
+    mut st: C2meV2State,
+    tick: u64,
+    rng_seed: u64,
+    recipe_count: u32,
+    dim_id: u32,
+    cx: i32,
+    cz: i32,
+) -> bool {
+    st.last_tick = tick
+    st.rng_seed = rng_seed
+    st.recipe_count = recipe_count
+    st.last_dim = dim_id.to_i32()
+    st.scheduler.set_enforce_dependencies(false)
+    let _ = st.scheduler.set_chunk_status(dim_id, cx, cz, ChunkStatus.Empty)
+    if st.scheduler.enqueue(
+        dim_id,
+        cx,
+        cz,
+        ChunkStatus.StructureStarts,
+        FULL_CHUNK_LEVEL,
+    ) is .Some(_) {
+        if st.scheduler.try_pop_any_worker() is .Some(ticket) {
+            let _ = st.scheduler.complete_ticket(ticket, true)
+        }
+        st.chunks_processed = std.u64.saturating_add(st.chunks_processed, 1u64)
+        true
+    } else {
+        false
+    }
+}
+
+/// Captures a copyable counter snapshot of `st`.
+pub fn C2meV2State.snapshot(st: C2meV2State) -> C2meV2Snapshot {
+    C2meV2Snapshot {
+        initialized: st.initialized,
+        mc_code: st.mc_code,
+        last_tick: st.last_tick,
+        ticks_run: st.ticks_run,
+        chunks_processed: st.chunks_processed,
+        shutdown_canceled: st.shutdown_canceled,
+        recipe_count: st.recipe_count,
+        pending_count: st.scheduler.pending_count(),
+    }
+}
+
+/// Thread-safe `std.sync` state holder for `C2meV2State`.
+pub linear struct C2meV2Holder {
+    /// Reference-counted mutex guarding the runtime scheduler state.
+    priv inner: std.sync.Shared<std.sync.Mutex<C2meV2State>>
+}
+
+/// Creates a new `C2meV2Holder` wrapping a fresh `C2meV2State`.
+pub fn C2meV2Holder.new() -> C2meV2Holder {
+    C2meV2Holder {
+        inner: std.sync.Shared.new_mutex<C2meV2State>(C2meV2State.new()),
+    }
+}
+
+/// Clones the underlying `std.sync.Shared` handle.
+pub fn C2meV2Holder.share(h: C2meV2Holder) -> C2meV2Holder {
+    C2meV2Holder { inner: std.sync.Shared.share(h.inner) }
+}
+
+/// Releases one handle reference, freeing the inner mutex on the last release.
+pub fn C2meV2Holder.release(move h: C2meV2Holder) {
+    let C2meV2Holder { inner } = move h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Returns a copyable snapshot of the held `C2meV2State`.
+pub fn C2meV2Holder.snapshot(h: C2meV2Holder) -> C2meV2Snapshot {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.snapshot()
+    }
+}
+
+/// Runs the stateful `.Init` hook against `h` using `marrow.Core` and `marrow.DataV2`.
+pub fn C2meV2Holder.on_init(h: C2meV2Holder) -> bool needs { marrow.Core, marrow.DataV2 } {
+    if !cmk_is_enabled() {
+        let mc_off: u32 = marrow.Core.mc_code()
+        let tick_off: u64 = marrow.Core.tick()
+        return std.sync.Shared.with_mutex(h.inner) { mut st =>
+            let _ = st.scheduler.cancel_all()
+            st.mc_code = mc_off
+            st.last_tick = tick_off
+            st.shutdown_canceled = 0u32
+            st.initialized = false
+            true
+        }
+    }
+    let mc: u32 = marrow.Core.mc_code()
+    let seed: u64 = marrow.Core.rng_seed()
+    let tick: u64 = marrow.Core.tick()
+    let recipes: u32 = marrow.DataV2.recipe_count()
+    let ok: bool = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_init(mc, seed, tick, recipes)
+    }
+    marrow.Core.log(marrow.LogLevel.Info, "c2me: initialized scheduler")
+    ok
+}
+
+/// Runs the stateful `.Shutdown` hook against `h` using `marrow.Core`.
+pub fn C2meV2Holder.on_shutdown(h: C2meV2Holder) -> u32 needs { marrow.Core } {
+    let tick: u64 = marrow.Core.tick()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.apply_shutdown(tick)
+    }
+}
+
+/// Runs the stateful `.ServerTick` hook against `h` using `marrow.Core`.
+pub fn C2meV2Holder.on_server_tick(h: C2meV2Holder) -> u32 needs { marrow.Core } {
+    if !cmk_is_enabled() {
+        return std.sync.Shared.with_mutex(h.inner) { mut st =>
+            st.scheduler.pending_count()
+        }
+    }
+    let tick: u64 = marrow.Core.tick()
+    let focus: Option<(i32, i32, i32)> = cmk_resolve_focus()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        match focus {
+            .Some((dim, fx, fz)) => st.apply_server_tick_at(tick, dim, fx, fz),
+            .None => st.apply_server_tick(tick),
+        }
+    }
+}
+
+/// Runs the stateful `.ChunkGen` hook against `h` using `marrow.Core` and `marrow.DataV2`.
+pub fn C2meV2Holder.on_chunk_gen(h: C2meV2Holder) -> bool needs { marrow.Core, marrow.DataV2 } {
+    if !cmk_is_enabled() {
+        return false
+    }
+    let tick: u64 = marrow.Core.tick()
+    let seed: u64 = marrow.Core.rng_seed()
+    let recipes: u32 = marrow.DataV2.recipe_count()
+    let ev_chunk: Option<(i32, i32, i32)> = cmk_resolve_chunk_event()
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        match ev_chunk {
+            .Some((dim, cx, cz)) => st.apply_chunk_gen_at(tick, seed, recipes, dim.to_u32(), cx, cz),
+            .None => st.apply_chunk_gen(tick, seed, recipes),
+        }
+    }
+}
+
+/// Enqueues a chunk ticket directly onto the held scheduler.
+pub fn C2meV2Holder.enqueue(
+    h: C2meV2Holder,
+    cx: i32,
+    cz: i32,
+    target: ChunkStatus,
+) -> Option<u64> {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.scheduler.enqueue(V2_OVERWORLD_ID, cx, cz, target, FULL_CHUNK_LEVEL)
+    }
+}
+
+/// Distinct 64-bit type-integrity tag (`VSC2ME01`) guarding `C2meLiveBox` in `std.hot`.
+pub const C2ME_LIVE_BOX_TAG: u64 = 0x5653_4332_4D45_3031u64
+
+priv struct C2meLiveBox {
+    pub tag: u64
+    pub generation: u64
+    pub enabled: bool
+    pub state: C2meV2State
+}
+
+priv enum C2meLiveClaim {
+    Ready { handle: u64, persisted: bool, fresh: bool, slot: C2meLiveBox },
+    Busy,
+    Missing,
+}
+
+priv fn cmk_next_gen(gen: u64) -> u64 {
+    if gen == std.u64.MAX {
+        1u64
+    } else {
+        gen + 1u64
+    }
+}
+
+priv fn cmk_eq_ascii_lower(a: str, lower_b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = lower_b
+    if ba.len() != bb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ba.len() {
+        let ca: u8 = ba[i]
+        let la: u8 = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        if la != bb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cmk_cfg_opt_bool(key: str) -> Option<bool> needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str(key, "")
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if cmk_eq_ascii_lower(trimmed, "true")
+        || cmk_eq_ascii_lower(trimmed, "1")
+        || cmk_eq_ascii_lower(trimmed, "yes")
+        || cmk_eq_ascii_lower(trimmed, "on")
+    {
+        return .Some(true)
+    }
+    if cmk_eq_ascii_lower(trimmed, "false")
+        || cmk_eq_ascii_lower(trimmed, "0")
+        || cmk_eq_ascii_lower(trimmed, "no")
+        || cmk_eq_ascii_lower(trimmed, "off")
+    {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn cmk_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
+    match cmk_cfg_opt_bool(key) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+priv fn cmk_is_profile_off(trimmed: str) -> bool {
+    cmk_eq_ascii_lower(trimmed, "off") || cmk_eq_ascii_lower(trimmed, "vanilla_parity")
+}
+
+priv fn cmk_profile_disables_workers(trimmed: str) -> bool {
+    cmk_is_profile_off(trimmed)
+        || cmk_eq_ascii_lower(trimmed, "safe_mode")
+        || cmk_eq_ascii_lower(trimmed, "safe")
+        || cmk_eq_ascii_lower(trimmed, "low_memory")
+}
+
+priv fn cmk_is_enabled() -> bool needs { marrow.Core } {
+    let master_opt: Option<bool> = cmk_cfg_opt_bool("vessel.enabled")
+    if master_opt is .Some(false) {
+        return false
+    }
+    let raw_profile: str = marrow.Core.cfg_get_str("vessel.profile", "")
+    let profile: str = raw_profile.trim()
+    let profile_off: bool = cmk_is_profile_off(profile)
+    let master_on: bool = match master_opt {
+        .Some(v) => v,
+        .None => !profile_off,
+    }
+    if !master_on {
+        return false
+    }
+    let default_workers: bool = !cmk_profile_disables_workers(profile)
+    match cmk_cfg_opt_bool("c2me.enabled") {
+        .Some(v) => v,
+        .None => match cmk_cfg_opt_bool("vessel.c2me_workers") {
+            .Some(v) => v,
+            .None => cmk_cfg_bool("vessel.worker_pool_chunks", default_workers),
+        },
+    }
+}
+
+priv fn cmk_cfg_opt_u64(key: str) -> Option<u64> needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str(key, "")
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn cmk_fresh_box(gen: u64) -> C2meLiveBox {
+    C2meLiveBox {
+        tag: C2ME_LIVE_BOX_TAG,
+        generation: gen,
+        enabled: true,
+        state: C2meV2State.new(),
+    }
+}
+
+priv fn cmk_try_claim_existing() -> C2meLiveClaim needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
+        return .Missing
+    }
+    match std.hot.try_box_claim<C2meLiveBox>(h) {
+        .Claimed { value } => {
+            if value.tag == C2ME_LIVE_BOX_TAG {
+                .Ready { handle: h, persisted: true, fresh: false, slot: move value }
+            } else {
+                let _: Option<C2meLiveBox> = std.hot.try_box_put<C2meLiveBox>(h, move value)
+                let _: bool = std.hot.try_box_drop<C2meLiveBox>(h)
+                marrow.Core.state_handle_set(0u64)
+                .Missing
+            }
+        }
+        .Busy => .Busy,
+        .Invalid => {
+            marrow.Core.state_handle_set(0u64)
+            .Missing
+        }
+    }
+}
+
+priv fn cmk_acquire_live_box(load_cfg: bool) -> C2meLiveClaim needs { marrow.Core } {
+    match cmk_try_claim_existing() {
+        .Ready { handle, persisted, fresh, slot } => {
+            return .Ready { handle, persisted, fresh, slot: move slot }
+        }
+        .Busy => return .Busy,
+        .Missing => {},
+    }
+    if !cmk_is_enabled() {
+        return .Missing
+    }
+    let initial: C2meLiveBox = cmk_fresh_box(1u64)
+    if load_cfg {
+        initial.enabled = cmk_apply_cfg(mut initial.state)
+        if !initial.enabled {
+            return .Missing
+        }
+    }
+    let new_h: u64 = match std.hot.try_box_new_shared<C2meLiveBox>(move initial) {
+        .Ok(val) => val,
+        .Err(err_box) => {
+            return .Ready { handle: 0u64, persisted: false, fresh: true, slot: move err_box }
+        }
+    }
+    marrow.Core.state_handle_set(new_h)
+    if marrow.Core.state_handle_get() != new_h {
+        let fallback: C2meLiveBox = std.hot.try_box_into_inner<C2meLiveBox>(new_h) ?? cmk_fresh_box(1u64)
+        return .Ready { handle: 0u64, persisted: false, fresh: true, slot: move fallback }
+    }
+    match std.hot.try_box_claim<C2meLiveBox>(new_h) {
+        .Claimed { value } => .Ready { handle: new_h, persisted: true, fresh: true, slot: move value },
+        .Busy => .Busy,
+        .Invalid => .Ready { handle: 0u64, persisted: false, fresh: true, slot: cmk_fresh_box(1u64) },
+    }
+}
+
+priv fn cmk_release_live_box(handle: u64, persisted: bool, move slot: C2meLiveBox) {
+    if persisted && handle != 0u64 {
+        let _: Option<C2meLiveBox> = std.hot.try_box_put<C2meLiveBox>(handle, move slot)
+    }
+}
+
+priv fn cmk_drop_claimed_box(handle: u64, persisted: bool, move slot: C2meLiveBox) needs { marrow.Core } {
+    if persisted && handle != 0u64 {
+        let _: Option<C2meLiveBox> = std.hot.try_box_put<C2meLiveBox>(handle, move slot)
+        let _: bool = std.hot.try_box_drop<C2meLiveBox>(handle)
+        marrow.Core.state_handle_set(0u64)
+    }
+}
+
+/// Returns a read-only `C2meV2Snapshot` of the anchored resident `std.hot` state box,
+/// or `.None` when uninitialized, invalid, or currently claimed elsewhere.
+pub fn live_snapshot() -> Option<C2meV2Snapshot> needs { marrow.Core } {
+    match cmk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let snap: C2meV2Snapshot = slot.state.snapshot()
+            cmk_release_live_box(handle, persisted, move slot)
+            .Some(snap)
+        }
+        .Busy => .None,
+        .Missing => .None,
+    }
+}
+
+/// Returns the monotonic generation counter of the anchored resident `std.hot` box,
+/// or `0` when no valid box is anchored or it is currently claimed elsewhere.
+pub fn live_generation() -> u64 needs { marrow.Core } {
+    match cmk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let gen: u64 = slot.generation
+            cmk_release_live_box(handle, persisted, move slot)
+            gen
+        }
+        .Busy => 0u64,
+        .Missing => 0u64,
+    }
+}
+
+/// Returns `true` when a valid resident `std.hot` box is anchored and enabled by config.
+pub fn live_enabled() -> bool needs { marrow.Core } {
+    match cmk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let on: bool = slot.enabled
+            cmk_release_live_box(handle, persisted, move slot)
+            on
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+priv fn cmk_apply_cfg(mut st: C2meV2State) -> bool needs { marrow.Core } {
+    if !cmk_is_enabled() {
+        return false
+    }
+    let cfg: C2meConfig = C2meConfig.for_env(HostEnv {
+        cpu_cores: V2_DEFAULT_CPU_CORES,
+        mem_gb: 4.0f64,
+        is_windows: false,
+        is_client: false,
+    })
+    let threads_opt: Option<u64> = match cmk_cfg_opt_u64("c2me.worker_threads") {
+        .Some(v) => .Some(v),
+        .None => cmk_cfg_opt_u64("vessel.worker_threads"),
+    }
+    if threads_opt is .Some(raw_t) {
+        if raw_t > 0u64 {
+            let max_t: u64 = MAX_THREAD_COUNT.to_u64()
+            let clamped: u64 = if raw_t > max_t { max_t } else { raw_t }
+            cfg.global_executor_parallelism = clamp_thread_count(clamped.to_i64())
+        }
+    }
+    cfg.async_serialization = cmk_cfg_bool("c2me.async_serialization", cfg.async_serialization)
+    cfg.low_memory_mode = cmk_cfg_bool("c2me.low_memory_mode", cfg.low_memory_mode)
+    let norm: C2meConfig = cfg.normalized()
+    if norm != st.config {
+        st.config = norm
+        st.scheduler = ChunkGenScheduler.new(norm)
+    }
+    true
+}
+
+/// Standalone 0-argument `.Init` entrypoint for fused `.bmod` dispatch.
+pub fn on_init() -> bool needs { marrow.Core, marrow.DataV2 } {
+    if !cmk_is_enabled() {
+        return match cmk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let box_val: C2meLiveBox = move slot
+                box_val.generation = cmk_next_gen(box_val.generation)
+                box_val.enabled = false
+                let _ = box_val.state.scheduler.cancel_all()
+                box_val.state.mc_code = marrow.Core.mc_code()
+                box_val.state.last_tick = marrow.Core.tick()
+                box_val.state.shutdown_canceled = 0u32
+                box_val.state.initialized = false
+                cmk_release_live_box(handle, persisted, move box_val)
+                true
+            }
+            .Busy => false,
+            .Missing => true,
+        }
+    }
+    let mc: u32 = marrow.Core.mc_code()
+    let seed: u64 = marrow.Core.rng_seed()
+    let tick: u64 = marrow.Core.tick()
+    let recipes: u32 = marrow.DataV2.recipe_count()
+    match cmk_acquire_live_box(false) {
+        .Ready { handle, persisted, fresh, slot } => {
+            let box_val: C2meLiveBox = move slot
+            if !fresh {
+                box_val.generation = cmk_next_gen(box_val.generation)
+            }
+            let ok: bool = box_val.state.apply_init(mc, seed, tick, recipes)
+            box_val.enabled = cmk_apply_cfg(mut box_val.state)
+            let res: bool = if box_val.enabled {
+                ok && box_val.state.config.max_in_flight() > 0u32
+            } else {
+                let _ = box_val.state.scheduler.cancel_all()
+                box_val.state.initialized = false
+                true
+            }
+            let log_init: bool = box_val.enabled
+            cmk_release_live_box(handle, persisted, move box_val)
+            if log_init {
+                marrow.Core.log(marrow.LogLevel.Info, "c2me: initialized scheduler")
+            }
+            res
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+/// Standalone 0-argument `.Shutdown` entrypoint for fused `.bmod` dispatch.
+pub fn on_shutdown() -> u32 needs { marrow.Core } {
+    match cmk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let tick: u64 = marrow.Core.tick()
+            let box_val: C2meLiveBox = move slot
+            let canceled: u32 = box_val.state.apply_shutdown(tick)
+            cmk_drop_claimed_box(handle, persisted, move box_val)
+            canceled
+        }
+        .Busy => 0u32,
+        .Missing => 0u32,
+    }
+}
+
+/// Standalone 0-argument config-reload entrypoint updating resident `C2meV2State` toggles.
+///
+/// Keeps disabled reloads dormant without allocating a cold box or probing `marrow.DataV2`.
+/// On the first enabled reload while uninitialized, runs `apply_init` once before applying
+/// configuration overrides so `initialized`, `rng_seed`, and `recipe_count` are populated.
+pub fn on_config_reload() -> bool needs { marrow.Core, marrow.DataV2 } {
+    if !cmk_is_enabled() {
+        return match cmk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let box_val: C2meLiveBox = move slot
+                box_val.generation = cmk_next_gen(box_val.generation)
+                box_val.enabled = false
+                let _ = box_val.state.scheduler.cancel_all()
+                box_val.state.mc_code = marrow.Core.mc_code()
+                box_val.state.last_tick = marrow.Core.tick()
+                cmk_release_live_box(handle, persisted, move box_val)
+                false
+            }
+            .Busy => false,
+            .Missing => false,
+        }
+    }
+    let mc: u32 = marrow.Core.mc_code()
+    let tick: u64 = marrow.Core.tick()
+    match cmk_acquire_live_box(false) {
+        .Ready { handle, persisted, fresh, slot } => {
+            let box_val: C2meLiveBox = move slot
+            if !fresh {
+                box_val.generation = cmk_next_gen(box_val.generation)
+            }
+            let was_init: bool = box_val.state.initialized
+            if !was_init {
+                let seed: u64 = marrow.Core.rng_seed()
+                let recipes: u32 = marrow.DataV2.recipe_count()
+                let _init_ok: bool = box_val.state.apply_init(mc, seed, tick, recipes)
+            } else {
+                box_val.state.mc_code = mc
+                box_val.state.last_tick = tick
+            }
+            box_val.enabled = cmk_apply_cfg(mut box_val.state)
+            let ok: bool = if box_val.enabled {
+                box_val.state.config.max_in_flight() > 0u32
+            } else {
+                let _ = box_val.state.scheduler.cancel_all()
+                if !was_init {
+                    box_val.state.initialized = false
+                }
+                false
+            }
+            cmk_release_live_box(handle, persisted, move box_val)
+            ok
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+/// Standalone 0-argument `.ServerTick` entrypoint for fused `.bmod` dispatch.
+pub fn on_server_tick() -> u32 needs { marrow.Core } {
+    match cmk_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: C2meLiveBox = move slot
+            let pending: u32 = if box_val.enabled {
+                let tick: u64 = marrow.Core.tick()
+                if box_val.state.scheduler.pending_count() == 0u32 {
+                    box_val.state.last_tick = tick
+                    box_val.state.ticks_run = std.u64.saturating_add(box_val.state.ticks_run, 1u64)
+                    0u32
+                } else {
+                    match cmk_resolve_focus() {
+                        .Some((dim, fx, fz)) => box_val.state.apply_server_tick_at(tick, dim, fx, fz),
+                        .None => box_val.state.apply_server_tick(tick),
+                    }
+                }
+            } else {
+                box_val.state.scheduler.pending_count()
+            }
+            cmk_release_live_box(handle, persisted, move box_val)
+            pending
+        }
+        .Busy => 0u32,
+        .Missing => 0u32,
+    }
+}
+
+/// Standalone 0-argument `.ChunkGen` entrypoint for fused `.bmod` dispatch.
+pub fn on_chunk_gen() -> bool needs { marrow.Core, marrow.DataV2 } {
+    match cmk_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: C2meLiveBox = move slot
+            let ok: bool = if box_val.enabled {
+                let tick: u64 = marrow.Core.tick()
+                let seed: u64 = marrow.Core.rng_seed()
+                let recipes: u32 = marrow.DataV2.recipe_count()
+                match cmk_resolve_chunk_event() {
+                    .Some((dim, cx, cz)) => box_val.state.apply_chunk_gen_at(tick, seed, recipes, dim.to_u32(), cx, cz),
+                    .None => box_val.state.apply_chunk_gen(tick, seed, recipes),
+                }
+            } else {
+                false
+            }
+            cmk_release_live_box(handle, persisted, move box_val)
+            ok
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}

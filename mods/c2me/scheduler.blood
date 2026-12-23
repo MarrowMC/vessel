@@ -1,0 +1,1807 @@
+namespace c2me
+
+// Dependency-radius-aware priority chunk-generation scheduler ported from
+// `SchedulingManager`, `NewChunkStatus`, `VanillaWorldGenerationDelegate`
+// (C2ME `0.4.0+beta.1`, MIT), and `BucketTaskPriorityQueue` / `ExecutorManager`
+// (FlowSched, MIT). All ticket and status buffers are pre-allocated at creation
+// so `try_pop_ready`, `enqueue`, `complete_ticket`, and status queries allocate
+// zero heap memory.
+
+/// Total number of Minecraft `1.21.1` / `26.1.2` `ChunkStatus` pipeline stages.
+pub const CHUNK_STATUS_COUNT: u32 = 12u32
+
+/// Canonical Minecraft `1.21.1` / `26.1.2` chunk generation pipeline stages (`Empty..Full`).
+@derive(Copy, Eq)
+pub enum ChunkStatus {
+    /// Initial unloaded or empty proto-chunk container (`index = 0`).
+    Empty,
+    /// Places structure start anchors (`index = 1`).
+    StructureStarts,
+    /// Collects intersecting structure starts within radius 8 (`17x17`, `index = 2`).
+    StructureReferences,
+    /// Populates 3D biome cells (`index = 3`).
+    Biomes,
+    /// Generates base terrain density noise and aquifers (`index = 4`).
+    Noise,
+    /// Applies surface builder material rules (`index = 5`).
+    Surface,
+    /// Carves caves and canyons (`index = 6`).
+    Carvers,
+    /// Places features and decorations with write radius 1 (`3x3`, `index = 7`).
+    Features,
+    /// Initializes light engine sections and emissive sources (`index = 8`).
+    InitializeLight,
+    /// Propagates block and sky light across a radius 1 (`3x3`) halo (`index = 9`).
+    Light,
+    /// Runs initial mob population (`index = 10`).
+    Spawn,
+    /// Final playable chunk accessible to the server (`index = 11`).
+    Full,
+}
+
+/// Returns the zero-based pipeline ordinal (`0..=11`) of `st`.
+pub fn ChunkStatus.index(st: ChunkStatus) -> u8 {
+    match st {
+        .Empty => 0u8,
+        .StructureStarts => 1u8,
+        .StructureReferences => 2u8,
+        .Biomes => 3u8,
+        .Noise => 4u8,
+        .Surface => 5u8,
+        .Carvers => 6u8,
+        .Features => 7u8,
+        .InitializeLight => 8u8,
+        .Light => 9u8,
+        .Spawn => 10u8,
+        .Full => 11u8,
+    }
+}
+
+/// Converts a zero-based pipeline ordinal (`0..=11`) into a `ChunkStatus`.
+pub fn ChunkStatus.from_index(idx: u8) -> Option<ChunkStatus> {
+    match idx {
+        0u8 => .Some(.Empty),
+        1u8 => .Some(.StructureStarts),
+        2u8 => .Some(.StructureReferences),
+        3u8 => .Some(.Biomes),
+        4u8 => .Some(.Noise),
+        5u8 => .Some(.Surface),
+        6u8 => .Some(.Carvers),
+        7u8 => .Some(.Features),
+        8u8 => .Some(.InitializeLight),
+        9u8 => .Some(.Light),
+        10u8 => .Some(.Spawn),
+        11u8 => .Some(.Full),
+        _ => .None,
+    }
+}
+
+/// Returns the immediately preceding stage, or `.None` for `ChunkStatus.Empty`.
+pub fn ChunkStatus.prev(st: ChunkStatus) -> Option<ChunkStatus> {
+    let idx: u8 = st.index()
+    if idx == 0u8 { .None } else { ChunkStatus.from_index(idx - 1u8) }
+}
+
+/// Returns the immediately following stage, or `.None` for `ChunkStatus.Full`.
+pub fn ChunkStatus.next(st: ChunkStatus) -> Option<ChunkStatus> {
+    let idx: u8 = st.index()
+    if idx >= 11u8 { .None } else { ChunkStatus.from_index(idx + 1u8) }
+}
+
+/// Returns `true` when `st` is at or past `other` in the generation pipeline.
+pub fn ChunkStatus.is_at_least(st: ChunkStatus, other: ChunkStatus) -> bool {
+    st.index() >= other.index()
+}
+
+/// Returns the canonical lowercase Minecraft status name for `st`.
+pub fn ChunkStatus.name(st: ChunkStatus) -> str {
+    match st {
+        .Empty => "empty",
+        .StructureStarts => "structure_starts",
+        .StructureReferences => "structure_references",
+        .Biomes => "biomes",
+        .Noise => "noise",
+        .Surface => "surface",
+        .Carvers => "carvers",
+        .Features => "features",
+        .InitializeLight => "initialize_light",
+        .Light => "light",
+        .Spawn => "spawn",
+        .Full => "full",
+    }
+}
+
+/// Returns the maximum direct neighbor dependency Chebyshev radius when generating `st`
+/// (verified against `ChunkPyramid.GENERATION_PYRAMID` in Minecraft `26.1.2`).
+pub fn ChunkStatus.gen_dep_radius(st: ChunkStatus) -> u32 {
+    match st {
+        .Empty => 0u32,
+        .StructureStarts => 0u32,
+        .StructureReferences => 8u32,
+        .Biomes => 8u32,
+        .Noise => 8u32,
+        .Surface => 8u32,
+        .Carvers => 8u32,
+        .Features => 8u32,
+        .InitializeLight => 0u32,
+        .Light => 1u32,
+        .Spawn => 1u32,
+        .Full => 0u32,
+    }
+}
+
+/// Returns the maximum direct neighbor dependency Chebyshev radius when loading `st`
+/// from disk (verified against `ChunkPyramid.LOADING_PYRAMID` in Minecraft `26.1.2`).
+pub fn ChunkStatus.load_dep_radius(st: ChunkStatus) -> u32 {
+    match st {
+        .Light => 1u32,
+        _ => 0u32,
+    }
+}
+
+/// Returns the required neighbor status at Chebyshev distance `dist` when generating `st`.
+/// At `dist == 0`, returns the required status of the center chunk itself (`st.prev()`).
+pub fn ChunkStatus.gen_dep_status_at(st: ChunkStatus, dist: u32) -> Option<ChunkStatus> {
+    if dist == 0u32 {
+        return st.prev()
+    }
+    match st {
+        .StructureReferences => if dist <= 8u32 { .Some(.StructureStarts) } else { .None },
+        .Biomes => if dist <= 8u32 { .Some(.StructureStarts) } else { .None },
+        .Noise => if dist == 1u32 { .Some(.Biomes) } else if dist <= 8u32 { .Some(.StructureStarts) } else { .None },
+        .Surface => if dist == 1u32 { .Some(.Biomes) } else if dist <= 8u32 { .Some(.StructureStarts) } else { .None },
+        .Carvers => if dist <= 8u32 { .Some(.StructureStarts) } else { .None },
+        .Features => if dist == 1u32 { .Some(.Carvers) } else if dist <= 8u32 { .Some(.StructureStarts) } else { .None },
+        .Light => if dist == 1u32 { .Some(.InitializeLight) } else { .None },
+        .Spawn => if dist == 1u32 { .Some(.Biomes) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Returns the required neighbor status at Chebyshev distance `dist` when loading `st`.
+pub fn ChunkStatus.load_dep_status_at(st: ChunkStatus, dist: u32) -> Option<ChunkStatus> {
+    if dist == 0u32 {
+        return st.prev()
+    }
+    match st {
+        .Light => if dist == 1u32 { .Some(.InitializeLight) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Returns the exclusive write-lock halo radius (`max(0, blockStateWriteRadius)`) matching
+/// `VanillaWorldGenerationDelegate.upgradeToThis` (`1` for `Features`, `0` otherwise).
+pub fn ChunkStatus.write_lock_radius(st: ChunkStatus) -> u32 {
+    match st {
+        .Features => 1u32,
+        _ => 0u32,
+    }
+}
+
+/// Returns the `LockUsage` domain acquired when advancing a chunk to `st`.
+pub fn ChunkStatus.lock_usage(st: ChunkStatus) -> LockUsage {
+    match st {
+        .InitializeLight => .Lighting,
+        .Light => .Lighting,
+        _ => .WorldGen,
+    }
+}
+
+/// Returns the transitive accumulated dependency radius around a chunk reaching `st`.
+pub fn ChunkStatus.accumulated_dep_radius(st: ChunkStatus) -> u32 {
+    match st {
+        .Empty => 0u32,
+        .StructureStarts => 0u32,
+        .StructureReferences => 8u32,
+        .Biomes => 8u32,
+        .Noise => 9u32,
+        .Surface => 9u32,
+        .Carvers => 9u32,
+        .Features => 10u32,
+        .InitializeLight => 10u32,
+        .Light => 11u32,
+        .Spawn => 11u32,
+        .Full => 11u32,
+    }
+}
+
+/// ABI schema version of `C2meWorkerTask`.
+pub const C2ME_WORKER_TASK_ABI_VERSION: u32 = 1u32
+
+/// Exact serialized and `@repr(C)` byte size of `C2meWorkerTask` (one 64-byte cache line).
+pub const C2ME_WORKER_TASK_BYTES: u64 = 64u64
+
+/// `C2meWorkerTask.flags`: empty bitmask.
+pub const TASK_FLAG_NONE: u32 = 0u32
+
+/// `C2meWorkerTask.flags`: ticket uses `LOADING_PYRAMID` dependencies.
+pub const TASK_FLAG_IS_LOADING: u32 = 1u32 << 0u32
+
+/// `C2meWorkerTask.flags`: ticket was boosted by an active synchronous chunk load.
+pub const TASK_FLAG_SYNC_BOOSTED: u32 = 1u32 << 1u32
+
+/// `C2meWorkerTask.flags`: ticket targets a chunk-section mesh build (`section_y` valid).
+pub const TASK_FLAG_MESH_JOB: u32 = 1u32 << 2u32
+
+priv const CW_SCOPE_CHUNK: u8 = 0u8
+priv const CW_SCOPE_MESH: u8 = 1u8
+
+/// Workload class executed by a `C2meWorkerTask` on the native worker pool.
+@derive(Copy, Eq)
+pub enum C2meJobKind {
+    /// World generation stage advance (`ChunkStatus`).
+    ChunkGen
+    /// Disk/region chunk loading stage advance.
+    ChunkLoad
+    /// Chunk lighting propagation stage advance.
+    ChunkLight
+    /// Chunk section snapshot/mesh build (`section_y` identifies the 16x16x16 section).
+    ChunkMesh
+}
+
+/// Returns the canonical 1-byte ABI tag for `kind` (`0..=3`).
+pub fn C2meJobKind.tag(kind: C2meJobKind) -> u8 {
+    match kind {
+        .ChunkGen => 0u8,
+        .ChunkLoad => 1u8,
+        .ChunkLight => 2u8,
+        .ChunkMesh => 3u8,
+    }
+}
+
+/// Decodes a 1-byte ABI tag into a `C2meJobKind`, or `.None` when out of range.
+pub fn C2meJobKind.from_tag(tag: u8) -> Option<C2meJobKind> {
+    if tag == 0u8 {
+        .Some(.ChunkGen)
+    } else if tag == 1u8 {
+        .Some(.ChunkLoad)
+    } else if tag == 2u8 {
+        .Some(.ChunkLight)
+    } else if tag == 3u8 {
+        .Some(.ChunkMesh)
+    } else {
+        .None
+    }
+}
+
+/// Coarse 4-level priority tier mapped from effective ticket level.
+@derive(Copy, Eq)
+pub enum C2mePriorityTier {
+    /// Tier `0`: sync-load boosted or entity-ticking level (`<= 31`).
+    Immediate
+    /// Tier `1`: block-ticking and full chunk levels (`32..=33`).
+    Near
+    /// Tier `2`: border and active pregen levels (`34..=44`).
+    Normal
+    /// Tier `3`: low-priority background work (`>= 45`).
+    Background
+}
+
+/// Returns the dense tier index (`0..=3`).
+pub fn C2mePriorityTier.index(tier: C2mePriorityTier) -> u8 {
+    match tier {
+        .Immediate => 0u8,
+        .Near => 1u8,
+        .Normal => 2u8,
+        .Background => 3u8,
+    }
+}
+
+/// Classifies an effective scheduling level into one of the four `C2mePriorityTier`s.
+pub fn C2mePriorityTier.from_level(eff_level: i32) -> C2mePriorityTier {
+    if eff_level <= ENTITY_TICKING_LEVEL {
+        .Immediate
+    } else if eff_level <= FULL_CHUNK_LEVEL {
+        .Near
+    } else if eff_level <= INACCESSIBLE_CHUNK_LEVEL {
+        .Normal
+    } else {
+        .Background
+    }
+}
+
+/// C-ABI-stable, 64-byte self-contained worker task descriptor ready to pass as the
+/// `void *arg` payload to `sys.msys_wp_submit(pool, trampoline, &task)`.
+///
+/// Contains zero raw pointers to Blood-managed heap allocations, zero `FreeLibrary`
+/// handles, and zero hidden global references. Callers store tasks in a pre-allocated
+/// slab slot indexed by `user_slot` and check `generation` / `epoch` before committing.
+@repr(C)
+@derive(Copy, Eq)
+pub struct C2meWorkerTask {
+    /// Unique ticket sequence number (`>= 1`), also used as the lock table owner token.
+    pub seq: u64
+    /// Monotonic generation stamp checked against cancellation watermarks before commit.
+    pub generation: u64
+    /// Scheduler-wide epoch stamp checked against `ChunkGenScheduler.global_epoch`.
+    pub epoch: u64
+    /// World or dimension identifier.
+    pub world_id: u32
+    /// Worker slot index that claimed this task.
+    pub worker_id: u32
+    /// Target chunk X coordinate.
+    pub cx: i32
+    /// Target section Y coordinate (meaningful when `job_kind == ChunkMesh`, else `0`).
+    pub section_y: i32
+    /// Target chunk Z coordinate.
+    pub cz: i32
+    /// Ticket priority level at dispatch time (lower runs first).
+    pub ticket_level: i32
+    /// Exclusive write-lock halo radius held by `seq` in `ChunkRadiusLockTable`.
+    pub lock_radius: u32
+    /// Encoded `C2meJobKind.tag` (`0..=3`).
+    pub job_kind: u8
+    /// Encoded `ChunkStatus.index` (`0..=11`).
+    pub target_status: u8
+    /// Encoded `LockUsage.tag` (`0..=2`).
+    pub lock_usage: u8
+    /// Encoded `C2mePriorityTier.index` (`0..=3`).
+    pub priority_tier: u8
+    /// Bitmask of `TASK_FLAG_*` indicators.
+    pub flags: u32
+    /// Caller-owned slab/arena payload slot index accompanying this worker job.
+    pub user_slot: u32
+}
+
+/// Encodes `task` into `64` little-endian bytes starting at `out[at..at + 64]`.
+/// Returns `false` when `out` is too short.
+pub fn C2meWorkerTask.encode_le(task: C2meWorkerTask, mut out: [u8], at: u64) -> bool {
+    if at > out.len() || out.len() - at < C2ME_WORKER_TASK_BYTES {
+        return false
+    }
+    std.bytes.store_u64_le_slice(mut out, at + 0u64, task.seq)
+    std.bytes.store_u64_le_slice(mut out, at + 8u64, task.generation)
+    std.bytes.store_u64_le_slice(mut out, at + 16u64, task.epoch)
+    std.bytes.store_u32_le_slice(mut out, at + 24u64, task.world_id)
+    std.bytes.store_u32_le_slice(mut out, at + 28u64, task.worker_id)
+    std.bytes.store_u32_le_slice(mut out, at + 32u64, i32_to_u32_bits(task.cx))
+    std.bytes.store_u32_le_slice(mut out, at + 36u64, i32_to_u32_bits(task.section_y))
+    std.bytes.store_u32_le_slice(mut out, at + 40u64, i32_to_u32_bits(task.cz))
+    std.bytes.store_u32_le_slice(mut out, at + 44u64, i32_to_u32_bits(task.ticket_level))
+    std.bytes.store_u32_le_slice(mut out, at + 48u64, task.lock_radius)
+    out[at + 52u64] = task.job_kind
+    out[at + 53u64] = task.target_status
+    out[at + 54u64] = task.lock_usage
+    out[at + 55u64] = task.priority_tier
+    std.bytes.store_u32_le_slice(mut out, at + 56u64, task.flags)
+    std.bytes.store_u32_le_slice(mut out, at + 60u64, task.user_slot)
+    true
+}
+
+/// Decodes a `64`-byte little-endian `C2meWorkerTask` from `data[at..at + 64]`.
+/// Returns `.None` when `data` is truncated.
+pub fn C2meWorkerTask.decode_le(data: [u8], at: u64) -> Option<C2meWorkerTask> {
+    if at > data.len() || data.len() - at < C2ME_WORKER_TASK_BYTES {
+        return .None
+    }
+    .Some(C2meWorkerTask {
+        seq: std.bytes.load_u64_le(data, at + 0u64),
+        generation: std.bytes.load_u64_le(data, at + 8u64),
+        epoch: std.bytes.load_u64_le(data, at + 16u64),
+        world_id: std.bytes.load_u32_le(data, at + 24u64),
+        worker_id: std.bytes.load_u32_le(data, at + 28u64),
+        cx: u32_bits_to_i32(std.bytes.load_u32_le(data, at + 32u64)),
+        section_y: u32_bits_to_i32(std.bytes.load_u32_le(data, at + 36u64)),
+        cz: u32_bits_to_i32(std.bytes.load_u32_le(data, at + 40u64)),
+        ticket_level: u32_bits_to_i32(std.bytes.load_u32_le(data, at + 44u64)),
+        lock_radius: std.bytes.load_u32_le(data, at + 48u64),
+        job_kind: data[at + 52u64],
+        target_status: data[at + 53u64],
+        lock_usage: data[at + 54u64],
+        priority_tier: data[at + 55u64],
+        flags: std.bytes.load_u32_le(data, at + 56u64),
+        user_slot: std.bytes.load_u32_le(data, at + 60u64),
+    })
+}
+
+/// A scheduled chunk-generation, chunk-loading, lighting, or chunk-mesh work ticket.
+@derive(Eq)
+pub struct ChunkTicket {
+    /// Monotonically increasing ticket sequence number (`>= 1`), also used as lock owner ID.
+    pub seq: u64
+    /// World or scheduling-manager identifier.
+    pub world_id: u32
+    /// Target chunk X coordinate.
+    pub cx: i32
+    /// Target chunk Z coordinate.
+    pub cz: i32
+    /// Target pipeline stage to advance this chunk to.
+    pub target_status: ChunkStatus
+    /// Ticket priority level (lower executes first; e.g. `31` entity ticking, `33` full).
+    pub ticket_level: i32
+    /// Chebyshev distance from the active scheduler focus anchor.
+    pub chebyshev_dist: u32
+    /// Exclusive lock halo radius acquired in canonical `(dim, cx, cz)` order while running.
+    pub lock_radius: u32
+    /// `true` to use `LOADING_PYRAMID` dependencies, `false` for `GENERATION_PYRAMID`.
+    pub is_loading: bool
+    /// Worker slot that popped this ticket (`0` while waiting in queue).
+    pub worker_id: u32
+    /// Workload class (`ChunkGen`, `ChunkLoad`, `ChunkLight`, or `ChunkMesh`).
+    pub job_kind: C2meJobKind = .ChunkGen
+    /// Target chunk section Y coordinate (used by `C2meJobKind.ChunkMesh`, else `0`).
+    pub section_y: i32 = 0i32
+    /// Monotonic generation stamp assigned when the ticket was enqueued.
+    pub generation: u64 = 1u64
+    /// Scheduler epoch captured when the ticket was dispatched.
+    pub epoch: u64 = 1u64
+}
+
+/// Fixed-capacity open-addressed map storing reached `ChunkStatus` per `(world_id, cx, cz)`.
+pub struct ChunkStatusMap {
+    /// Occupancy flags (`0` empty, `1` occupied).
+    pub occ: Vec<u8>
+    /// World identifiers per slot.
+    pub world_id: Vec<u32>
+    /// Chunk X coordinates per slot.
+    pub cx: Vec<i32>
+    /// Chunk Z coordinates per slot.
+    pub cz: Vec<i32>
+    /// Stored `ChunkStatus` ordinal (`0..=11`) per slot.
+    pub status: Vec<u8>
+    /// Maximum entry count before `set` refuses new inserts (70% load cap).
+    pub max_entries: u32
+    /// Current number of tracked chunks.
+    pub count: u32
+}
+
+/// Creates a pre-allocated `ChunkStatusMap` holding up to `max_entries` chunks.
+pub fn ChunkStatusMap.with_capacity(max_entries: u32) -> ChunkStatusMap {
+    let safe_max: u32 = if max_entries == 0u32 { 64u32 } else if max_entries > 4194304u32 { 4194304u32 } else { max_entries }
+    let min_slots: u64 = ((safe_max.to_u64() * 10u64) + 6u64) / 7u64
+    let cap: u64 = next_pow2_u64(min_slots + 1u64, 64u64)
+    ChunkStatusMap {
+        occ: Vec.filled<u8>(cap, 0u8),
+        world_id: Vec.filled<u32>(cap, 0u32),
+        cx: Vec.filled<i32>(cap, 0i32),
+        cz: Vec.filled<i32>(cap, 0i32),
+        status: Vec.filled<u8>(cap, 0u8),
+        max_entries: safe_max,
+        count: 0u32,
+    }
+}
+
+/// Looks up the recorded `ChunkStatus` for `(world_id, cx, cz)`.
+pub fn ChunkStatusMap.get(m: ChunkStatusMap, world_id: u32, cx: i32, cz: i32) -> Option<ChunkStatus> {
+    let cap: u64 = m.occ.len()
+    if cap == 0u64 {
+        return .None
+    }
+    let mask: u64 = cap - 1u64
+    let idx: u64 = hash_chunk_token(world_id, 2u8, cx, cz) & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        if m.occ[idx] == 0u8 {
+            return .None
+        }
+        if m.cx[idx] == cx && m.cz[idx] == cz && m.world_id[idx] == world_id {
+            return ChunkStatus.from_index(m.status[idx])
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+/// Sets or updates the recorded `ChunkStatus` for `(world_id, cx, cz)`.
+/// Returns `false` only if inserting a new entry would exceed `max_entries`.
+pub fn ChunkStatusMap.set(
+    mut m: ChunkStatusMap,
+    world_id: u32,
+    cx: i32,
+    cz: i32,
+    st: ChunkStatus,
+) -> bool {
+    let cap: u64 = m.occ.len()
+    if cap == 0u64 {
+        return false
+    }
+    let mask: u64 = cap - 1u64
+    let idx: u64 = hash_chunk_token(world_id, 2u8, cx, cz) & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        if m.occ[idx] == 0u8 {
+            if m.count >= m.max_entries {
+                return false
+            }
+            m.occ[idx] = 1u8
+            m.world_id[idx] = world_id
+            m.cx[idx] = cx
+            m.cz[idx] = cz
+            m.status[idx] = st.index()
+            m.count += 1u32
+            return true
+        }
+        if m.cx[idx] == cx && m.cz[idx] == cz && m.world_id[idx] == world_id {
+            m.status[idx] = st.index()
+            return true
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+    false
+}
+
+/// Clears all entries in `m` without reallocating backing buffers.
+pub fn ChunkStatusMap.clear(mut m: ChunkStatusMap) {
+    let i: u64 = 0u64
+    let n: u64 = m.occ.len()
+    while i < n {
+        m.occ[i] = 0u8
+        i += 1u64
+    }
+    m.count = 0u32
+}
+
+/// Dependency-radius-aware priority scheduler with canonical region locking and
+/// per-worker concurrency caps.
+pub struct ChunkGenScheduler {
+    /// Active normalized configuration snapshot.
+    pub config: C2meConfig
+    /// Canonical-order exclusive lock table backing all in-flight tickets.
+    pub locks: ChunkRadiusLockTable
+    /// Tracked reached chunk statuses used for dependency-radius checks.
+    pub statuses: ChunkStatusMap
+    /// Whether `try_pop_ready` enforces `ChunkPyramid` neighbor dependencies (default `true`).
+    pub enforce_dependencies: bool
+    /// Number of worker slots (`config.global_executor_parallelism`).
+    pub worker_count: u32
+    /// Maximum concurrent in-flight tickets per worker slot.
+    pub per_worker_concurrency: u32
+    /// Maximum concurrent in-flight tickets across all workers.
+    pub max_in_flight: u32
+    /// Current in-flight ticket count indexed by `worker_id`.
+    pub worker_in_flight: Vec<u32>
+    /// Total currently in-flight tickets across all workers.
+    pub total_in_flight: u32
+    /// Next sequence number assigned on `enqueue` (starts at `1`).
+    pub next_seq: u64
+    /// Active focus chunk X coordinate used for `chebyshev_dist`.
+    pub focus_x: i32
+    /// Active focus chunk Z coordinate used for `chebyshev_dist`.
+    pub focus_z: i32
+    /// Whether a synchronous chunk-load priority boost is active.
+    pub sync_load_active: bool
+    /// World ID of the active synchronous chunk load.
+    pub sync_load_world_id: u32
+    /// Chunk X coordinate of the active synchronous chunk load.
+    pub sync_load_x: i32
+    /// Chunk Z coordinate of the active synchronous chunk load.
+    pub sync_load_z: i32
+    /// Cumulative number of tickets popped and dispatched to workers.
+    pub dispatched_count: u64
+    /// Cumulative number of tickets completed successfully.
+    pub completed_count: u64
+    /// Cumulative number of tickets completed with failure.
+    pub failed_count: u64
+    /// Cumulative number of candidate skips due to unmet dependencies.
+    pub dep_skip_count: u64
+    /// Cumulative number of candidate skips due to lock contention.
+    pub lock_skip_count: u64
+    /// Scheduler-wide cancellation epoch bumped by `cancel_all` (starts at `1`).
+    pub global_epoch: u64
+    /// Next globally monotonic generation stamp assigned on enqueue or cancel.
+    pub next_generation: u64
+    /// Cumulative queued tickets removed by explicit cancellation calls.
+    pub cancelled_count: u64
+    /// Cumulative stale queued or in-flight tickets discarded via generation cancellation.
+    pub stale_dropped_count: u64
+    /// Maximum number of queued tickets.
+    priv max_pending: u32
+    /// Current number of queued tickets.
+    priv pending_len: u32
+    /// Sorted list of active ticket slot indices (`0..pending_len`).
+    priv order: Vec<u32>
+    /// Free-slot stack for `O(1)` zero-alloc slot reuse.
+    priv free_stack: Vec<u32>
+    /// Current number of free slots in `free_stack`.
+    priv free_len: u32
+    /// Whether `order[0..pending_len]` needs sorting before the next pop.
+    priv order_dirty: bool
+    /// SoA ticket pool: sequence number per slot.
+    priv t_seq: Vec<u64>
+    /// SoA ticket pool: world ID per slot.
+    priv t_world_id: Vec<u32>
+    /// SoA ticket pool: chunk X per slot.
+    priv t_cx: Vec<i32>
+    /// SoA ticket pool: chunk Z per slot.
+    priv t_cz: Vec<i32>
+    /// SoA ticket pool: target status ordinal per slot.
+    priv t_status: Vec<u8>
+    /// SoA ticket pool: ticket level per slot.
+    priv t_level: Vec<i32>
+    /// SoA ticket pool: Chebyshev distance from focus per slot.
+    priv t_dist: Vec<u32>
+    /// SoA ticket pool: write-lock halo radius per slot.
+    priv t_radius: Vec<u32>
+    /// SoA ticket pool: loading pyramid flag (`0` gen, `1` load).
+    priv t_loading: Vec<u8>
+    /// SoA ticket pool: `C2meJobKind.tag` per slot.
+    priv t_kind: Vec<u8>
+    /// SoA ticket pool: section Y per slot (`0` for column-wide tickets).
+    priv t_sy: Vec<i32>
+    /// SoA ticket pool: monotonic generation stamp per slot.
+    priv t_gen: Vec<u64>
+    /// Open-addressed cancellation watermark table: occupancy (`0` empty, `1` occupied).
+    priv cw_occ: Vec<u8>
+    /// Watermark scope (`0` chunk-wide, `1` section-mesh).
+    priv cw_scope: Vec<u8>
+    /// Watermark world/dimension identifier.
+    priv cw_world: Vec<u32>
+    /// Watermark chunk X coordinate.
+    priv cw_cx: Vec<i32>
+    /// Watermark section Y coordinate (`0` for chunk-wide watermarks).
+    priv cw_sy: Vec<i32>
+    /// Watermark chunk Z coordinate.
+    priv cw_cz: Vec<i32>
+    /// Minimum accepted generation stamp (tickets with `generation < cw_min_gen` are stale).
+    priv cw_min_gen: Vec<u64>
+    /// Maximum entries allowed in the watermark table before automatic reset when idle.
+    priv cw_cap: u32
+    /// Current live entries in the watermark table.
+    priv cw_len: u32
+    /// `cw_occ.len() - 1` (power of two minus one).
+    priv cw_mask: u64
+}
+
+/// Creates a new pre-allocated `ChunkGenScheduler` configured by `cfg`.
+pub fn ChunkGenScheduler.new(cfg: C2meConfig) -> ChunkGenScheduler {
+    let n: C2meConfig = cfg.normalized()
+    let cap_u64: u64 = n.max_pending_tickets.to_u64()
+    let status_cap_u64: u64 = n.lock_table_capacity.to_u64() * 2u64
+    let status_cap: u32 = if status_cap_u64 < 4096u64 {
+        4096u32
+    } else if status_cap_u64 > 2097152u64 {
+        2097152u32
+    } else {
+        status_cap_u64.to_u32()
+    }
+    let cw_cap: u32 = if status_cap < 4096u32 { 4096u32 } else { status_cap }
+    let cw_table_len: u64 = next_pow2_u64(cw_cap.to_u64() * 2u64, 64u64)
+    let free_stack: Vec<u32> = Vec.filled<u32>(cap_u64, 0u32)
+    let i: u64 = 0u64
+    while i < cap_u64 {
+        free_stack[i] = (cap_u64 - 1u64 - i).to_u32()
+        i += 1u64
+    }
+    ChunkGenScheduler {
+        config: n,
+        locks: ChunkRadiusLockTable.from_config(n),
+        statuses: ChunkStatusMap.with_capacity(status_cap),
+        enforce_dependencies: true,
+        worker_count: n.global_executor_parallelism,
+        per_worker_concurrency: n.per_worker_concurrency,
+        max_in_flight: n.max_in_flight(),
+        worker_in_flight: Vec.filled<u32>(n.global_executor_parallelism.to_u64(), 0u32),
+        total_in_flight: 0u32,
+        next_seq: 1u64,
+        focus_x: 0i32,
+        focus_z: 0i32,
+        sync_load_active: false,
+        sync_load_world_id: 0u32,
+        sync_load_x: 0i32,
+        sync_load_z: 0i32,
+        dispatched_count: 0u64,
+        completed_count: 0u64,
+        failed_count: 0u64,
+        dep_skip_count: 0u64,
+        lock_skip_count: 0u64,
+        global_epoch: 1u64,
+        next_generation: 1u64,
+        cancelled_count: 0u64,
+        stale_dropped_count: 0u64,
+        max_pending: n.max_pending_tickets,
+        pending_len: 0u32,
+        order: Vec.filled<u32>(cap_u64, 0u32),
+        free_stack: move free_stack,
+        free_len: n.max_pending_tickets,
+        order_dirty: false,
+        t_seq: Vec.filled<u64>(cap_u64, 0u64),
+        t_world_id: Vec.filled<u32>(cap_u64, 0u32),
+        t_cx: Vec.filled<i32>(cap_u64, 0i32),
+        t_cz: Vec.filled<i32>(cap_u64, 0i32),
+        t_status: Vec.filled<u8>(cap_u64, 0u8),
+        t_level: Vec.filled<i32>(cap_u64, 0i32),
+        t_dist: Vec.filled<u32>(cap_u64, 0u32),
+        t_radius: Vec.filled<u32>(cap_u64, 0u32),
+        t_loading: Vec.filled<u8>(cap_u64, 0u8),
+        t_kind: Vec.filled<u8>(cap_u64, 0u8),
+        t_sy: Vec.filled<i32>(cap_u64, 0i32),
+        t_gen: Vec.filled<u64>(cap_u64, 0u64),
+        cw_occ: Vec.filled<u8>(cw_table_len, 0u8),
+        cw_scope: Vec.filled<u8>(cw_table_len, 0u8),
+        cw_world: Vec.filled<u32>(cw_table_len, 0u32),
+        cw_cx: Vec.filled<i32>(cw_table_len, 0i32),
+        cw_sy: Vec.filled<i32>(cw_table_len, 0i32),
+        cw_cz: Vec.filled<i32>(cw_table_len, 0i32),
+        cw_min_gen: Vec.filled<u64>(cw_table_len, 0u64),
+        cw_cap: cw_cap,
+        cw_len: 0u32,
+        cw_mask: cw_table_len - 1u64,
+    }
+}
+
+/// Returns the number of currently queued tickets awaiting dispatch.
+pub fn ChunkGenScheduler.pending_count(sched: ChunkGenScheduler) -> u32 {
+    sched.pending_len
+}
+
+/// Returns the number of tickets currently in flight on `worker_id` (or `0` if out of range).
+pub fn ChunkGenScheduler.worker_load(sched: ChunkGenScheduler, worker_id: u32) -> u32 {
+    if worker_id >= sched.worker_count { 0u32 } else { sched.worker_in_flight[worker_id.to_u64()] }
+}
+
+/// Enables or disables `ChunkPyramid` dependency checks during `try_pop_ready`.
+pub fn ChunkGenScheduler.set_enforce_dependencies(mut sched: ChunkGenScheduler, enabled: bool) {
+    sched.enforce_dependencies = enabled
+}
+
+/// Records the reached `ChunkStatus` of `(world_id, cx, cz)`.
+pub fn ChunkGenScheduler.set_chunk_status(
+    mut sched: ChunkGenScheduler,
+    world_id: u32,
+    cx: i32,
+    cz: i32,
+    st: ChunkStatus,
+) -> bool {
+    sched.statuses.set(world_id, cx, cz, st)
+}
+
+/// Sets the reached `ChunkStatus` for every chunk in the `(2*radius + 1) x (2*radius + 1)`
+/// halo centered at `(cx, cz)`. Returns the number of chunks updated.
+pub fn ChunkGenScheduler.set_region_status(
+    mut sched: ChunkGenScheduler,
+    world_id: u32,
+    cx: i32,
+    cz: i32,
+    radius: u32,
+    st: ChunkStatus,
+) -> u32 {
+    if radius > MAX_LOCK_RADIUS {
+        return 0u32
+    }
+    let ri: i64 = radius.to_i64()
+    let min_x: i64 = cx.to_i64() - ri
+    let max_x: i64 = cx.to_i64() + ri
+    let min_z: i64 = cz.to_i64() - ri
+    let max_z: i64 = cz.to_i64() + ri
+    if min_x < I32_MIN_I64 || max_x > I32_MAX_I64 || min_z < I32_MIN_I64 || max_z > I32_MAX_I64 {
+        return 0u32
+    }
+    let updated: u32 = 0u32
+    let z: i64 = min_z
+    while z <= max_z {
+        let x: i64 = min_x
+        while x <= max_x {
+            if sched.statuses.set(world_id, x.to_i32(), z.to_i32(), st) {
+                updated += 1u32
+            }
+            x += 1i64
+        }
+        z += 1i64
+    }
+    updated
+}
+
+/// Queries the recorded `ChunkStatus` of `(world_id, cx, cz)`.
+pub fn ChunkGenScheduler.chunk_status(
+    sched: ChunkGenScheduler,
+    world_id: u32,
+    cx: i32,
+    cz: i32,
+) -> Option<ChunkStatus> {
+    sched.statuses.get(world_id, cx, cz)
+}
+
+/// Computes the effective scheduling level for a ticket, matching
+/// `SchedulingManager.getPriority`: `min(ticket_level, sync_load_chebyshev)` when a
+/// synchronous chunk load is active in the same world within `sync_load_boost_radius`.
+pub fn ChunkGenScheduler.effective_level(
+    sched: ChunkGenScheduler,
+    world_id: u32,
+    cx: i32,
+    cz: i32,
+    ticket_level: i32,
+) -> i32 {
+    if !sched.sync_load_active || sched.sync_load_world_id != world_id {
+        return ticket_level
+    }
+    let dist: u32 = chebyshev_dist(cx, cz, sched.sync_load_x, sched.sync_load_z)
+    let boost_rad: u32 = if sched.config.sync_load_boost_radius > MAX_LOCK_RADIUS {
+        MAX_LOCK_RADIUS
+    } else {
+        sched.config.sync_load_boost_radius
+    }
+    if dist <= boost_rad {
+        let boost: i32 = dist.to_i32()
+        if boost < ticket_level { boost } else { ticket_level }
+    } else {
+        ticket_level
+    }
+}
+
+/// Maps an effective ticket level into a `FlowSched` `BucketTaskPriorityQueue` bucket index
+/// in `[0, config.priority_buckets)`.
+pub fn ChunkGenScheduler.priority_bucket(sched: ChunkGenScheduler, eff_level: i32) -> u32 {
+    if eff_level <= 0i32 || sched.config.priority_buckets == 0u32 {
+        return 0u32
+    }
+    let u: u32 = eff_level.to_u32()
+    if u >= sched.config.priority_buckets {
+        sched.config.priority_buckets - 1u32
+    } else {
+        u
+    }
+}
+
+priv fn slot_less(sched: ChunkGenScheduler, a_slot: u32, b_slot: u32) -> bool {
+    let a: u64 = a_slot.to_u64()
+    let b: u64 = b_slot.to_u64()
+    let la: i32 = sched.effective_level(sched.t_world_id[a], sched.t_cx[a], sched.t_cz[a], sched.t_level[a])
+    let lb: i32 = sched.effective_level(sched.t_world_id[b], sched.t_cx[b], sched.t_cz[b], sched.t_level[b])
+    if la != lb {
+        return la < lb
+    }
+    let da: u32 = sched.t_dist[a]
+    let db: u32 = sched.t_dist[b]
+    if da != db {
+        return da < db
+    }
+    sched.t_seq[a] < sched.t_seq[b]
+}
+
+priv fn sort_pending_order(mut sched: ChunkGenScheduler) {
+    let n: u64 = sched.pending_len.to_u64()
+    if n <= 1u64 {
+        sched.order_dirty = false
+        return
+    }
+    // In-place zero-alloc Shell sort using Ciura/Tokuda-style gaps (3*g + 1 fallback).
+    let gap: u64 = 1u64
+    while gap < n / 3u64 {
+        gap = (gap * 3u64) + 1u64
+    }
+    while gap >= 1u64 {
+        let i: u64 = gap
+        while i < n {
+            let key_slot: u32 = sched.order[i]
+            let j: u64 = i
+            while j >= gap && slot_less(sched, key_slot, sched.order[j - gap]) {
+                sched.order[j] = sched.order[j - gap]
+                j -= gap
+            }
+            sched.order[j] = key_slot
+            i += 1u64
+        }
+        if gap == 1u64 {
+            break
+        }
+        gap = gap / 3u64
+    }
+    sched.order_dirty = false
+}
+
+/// Returns `true` when every `ChunkPyramid` direct dependency for advancing `(world_id, cx, cz)`
+/// to `target` has already been reached in `sched.statuses`.
+pub fn ChunkGenScheduler.deps_ready(
+    sched: ChunkGenScheduler,
+    world_id: u32,
+    cx: i32,
+    cz: i32,
+    target: ChunkStatus,
+    is_loading: bool,
+) -> bool {
+    match target.prev() {
+        .Some(req_self) => {
+            match sched.statuses.get(world_id, cx, cz) {
+                .Some(cur_self) => {
+                    if !cur_self.is_at_least(req_self) {
+                        return false
+                    }
+                },
+                .None => return false,
+            }
+        },
+        .None => {},
+    }
+    let radius: u32 = if is_loading { target.load_dep_radius() } else { target.gen_dep_radius() }
+    if radius == 0u32 {
+        return true
+    }
+    let ri: i64 = radius.to_i64()
+    let min_x: i64 = cx.to_i64() - ri
+    let max_x: i64 = cx.to_i64() + ri
+    let min_z: i64 = cz.to_i64() - ri
+    let max_z: i64 = cz.to_i64() + ri
+    if min_x < I32_MIN_I64 || max_x > I32_MAX_I64 || min_z < I32_MIN_I64 || max_z > I32_MAX_I64 {
+        return false
+    }
+    let z: i64 = min_z
+    while z <= max_z {
+        let dz_abs: u32 = if z < cz.to_i64() {
+            (cz.to_i64() - z).to_u32()
+        } else {
+            (z - cz.to_i64()).to_u32()
+        }
+        let x: i64 = min_x
+        while x <= max_x {
+            if x != cx.to_i64() || z != cz.to_i64() {
+                let dx_abs: u32 = if x < cx.to_i64() {
+                    (cx.to_i64() - x).to_u32()
+                } else {
+                    (x - cx.to_i64()).to_u32()
+                }
+                let dist: u32 = if dx_abs > dz_abs { dx_abs } else { dz_abs }
+                let req_opt: Option<ChunkStatus> = if is_loading {
+                    target.load_dep_status_at(dist)
+                } else {
+                    target.gen_dep_status_at(dist)
+                }
+                match req_opt {
+                    .Some(req) => {
+                        match sched.statuses.get(world_id, x.to_i32(), z.to_i32()) {
+                            .Some(cur) => {
+                                if !cur.is_at_least(req) {
+                                    return false
+                                }
+                            },
+                            .None => return false,
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            x += 1i64
+        }
+        z += 1i64
+    }
+    true
+}
+
+/// Enqueues a ticket with explicit distance, lock radius, and pyramid selection.
+/// Returns the assigned sequence number (`>= 1`), or `.None` if the queue is full or
+/// `lock_radius` exceeds `MAX_LOCK_RADIUS` or overflows `i32` bounds.
+pub fn ChunkGenScheduler.enqueue_with(
+    mut sched: ChunkGenScheduler,
+    world_id: u32,
+    cx: i32,
+    cz: i32,
+    target_status: ChunkStatus,
+    ticket_level: i32,
+    dist: u32,
+    lock_radius: u32,
+    is_loading: bool,
+) -> Option<u64> {
+    if sched.free_len == 0u32 || lock_radius > MAX_LOCK_RADIUS {
+        return .None
+    }
+    let ri: i64 = lock_radius.to_i64()
+    if cx.to_i64() - ri < I32_MIN_I64 || cx.to_i64() + ri > I32_MAX_I64 {
+        return .None
+    }
+    if cz.to_i64() - ri < I32_MIN_I64 || cz.to_i64() + ri > I32_MAX_I64 {
+        return .None
+    }
+    if sched.next_seq == 0u64 {
+        sched.next_seq = 1u64
+    }
+    let seq: u64 = sched.next_seq
+    sched.next_seq = if seq == std.u64.MAX { 1u64 } else { seq + 1u64 }
+    sched.free_len -= 1u32
+    let slot: u32 = sched.free_stack[sched.free_len.to_u64()]
+    let si: u64 = slot.to_u64()
+    sched.t_seq[si] = seq
+    sched.t_world_id[si] = world_id
+    sched.t_cx[si] = cx
+    sched.t_cz[si] = cz
+    sched.t_status[si] = target_status.index()
+    sched.t_level[si] = ticket_level
+    sched.t_dist[si] = dist
+    sched.t_radius[si] = lock_radius
+    let kind: C2meJobKind = if is_loading {
+        .ChunkLoad
+    } else if target_status == .InitializeLight || target_status == .Light {
+        .ChunkLight
+    } else {
+        .ChunkGen
+    }
+    sched.t_loading[si] = if is_loading { 1u8 } else { 0u8 }
+    sched.t_kind[si] = kind.tag()
+    sched.t_sy[si] = 0i32
+    sched.t_gen[si] = sched_alloc_gen(mut sched)
+    let pos: u64 = sched.pending_len.to_u64()
+    sched.order[pos] = slot
+    sched.pending_len += 1u32
+    if !sched.order_dirty && pos > 0u64 {
+        let prev_slot: u32 = sched.order[pos - 1u64]
+        if slot_less(sched, slot, prev_slot) {
+            sched.order_dirty = true
+        }
+    }
+    .Some(seq)
+}
+
+/// Enqueues a chunk-generation ticket using the scheduler's focus for `chebyshev_dist`
+/// and `target_status.write_lock_radius()` for the exclusive lock halo.
+pub fn ChunkGenScheduler.enqueue(
+    mut sched: ChunkGenScheduler,
+    world_id: u32,
+    cx: i32,
+    cz: i32,
+    target_status: ChunkStatus,
+    ticket_level: i32,
+) -> Option<u64> {
+    let dist: u32 = chebyshev_dist(cx, cz, sched.focus_x, sched.focus_z)
+    let radius: u32 = target_status.write_lock_radius()
+    sched.enqueue_with(world_id, cx, cz, target_status, ticket_level, dist, radius, false)
+}
+
+/// Updates the focus chunk and recomputes `chebyshev_dist` for all currently queued tickets.
+pub fn ChunkGenScheduler.set_focus(mut sched: ChunkGenScheduler, fx: i32, fz: i32) {
+    if sched.focus_x == fx && sched.focus_z == fz {
+        return
+    }
+    sched.focus_x = fx
+    sched.focus_z = fz
+    let i: u64 = 0u64
+    let n: u64 = sched.pending_len.to_u64()
+    while i < n {
+        let si: u64 = sched.order[i].to_u64()
+        sched.t_dist[si] = chebyshev_dist(sched.t_cx[si], sched.t_cz[si], fx, fz)
+        i += 1u64
+    }
+    if n > 1u64 {
+        sched.order_dirty = true
+    }
+}
+
+/// Activates a synchronous chunk-load priority boost centered at `(world_id, cx, cz)`
+/// (matching `SchedulingManager.setCurrentSyncLoad`).
+pub fn ChunkGenScheduler.set_sync_load(
+    mut sched: ChunkGenScheduler,
+    world_id: u32,
+    cx: i32,
+    cz: i32,
+) {
+    sched.sync_load_active = true
+    sched.sync_load_world_id = world_id
+    sched.sync_load_x = cx
+    sched.sync_load_z = cz
+    if sched.pending_len > 1u32 {
+        sched.order_dirty = true
+    }
+}
+
+/// Clears any active synchronous chunk-load priority boost.
+pub fn ChunkGenScheduler.clear_sync_load(mut sched: ChunkGenScheduler) {
+    if !sched.sync_load_active {
+        return
+    }
+    sched.sync_load_active = false
+    if sched.pending_len > 1u32 {
+        sched.order_dirty = true
+    }
+}
+
+/// Updates `ticket_level` for every queued ticket at `(world_id, cx, cz)`.
+/// Returns the number of queued tickets modified.
+pub fn ChunkGenScheduler.update_ticket_level(
+    mut sched: ChunkGenScheduler,
+    world_id: u32,
+    cx: i32,
+    cz: i32,
+    new_level: i32,
+) -> u32 {
+    let changed: u32 = 0u32
+    let i: u64 = 0u64
+    let n: u64 = sched.pending_len.to_u64()
+    while i < n {
+        let si: u64 = sched.order[i].to_u64()
+        if sched.t_cx[si] == cx && sched.t_cz[si] == cz && sched.t_world_id[si] == world_id {
+            if sched.t_level[si] != new_level {
+                sched.t_level[si] = new_level
+                changed += 1u32
+            }
+        }
+        i += 1u64
+    }
+    if changed > 0u32 && n > 1u64 {
+        sched.order_dirty = true
+    }
+    changed
+}
+
+/// Cancels and removes a queued ticket with sequence number `seq`.
+/// Returns `true` if the ticket was found and removed (in-flight tickets are unaffected).
+pub fn ChunkGenScheduler.cancel_ticket(mut sched: ChunkGenScheduler, seq: u64) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = sched.pending_len.to_u64()
+    while i < n {
+        let slot: u32 = sched.order[i]
+        if sched.t_seq[slot.to_u64()] == seq {
+            let k: u64 = i
+            while k + 1u64 < n {
+                sched.order[k] = sched.order[k + 1u64]
+                k += 1u64
+            }
+            sched.pending_len -= 1u32
+            sched.free_stack[sched.free_len.to_u64()] = slot
+            sched.free_len += 1u32
+            sched.cancelled_count += 1u64
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Pops the highest-priority ready ticket for `worker_id` in strict
+/// `(effective_level, chebyshev_dist, seq)` order, atomically acquiring its exclusive
+/// write-lock halo in canonical `(cz, cx)` order. Performs zero heap allocations.
+pub fn ChunkGenScheduler.try_pop_ready(
+    mut sched: ChunkGenScheduler,
+    worker_id: u32,
+) -> Option<ChunkTicket> {
+    if worker_id >= sched.worker_count {
+        return .None
+    }
+    let wi: u64 = worker_id.to_u64()
+    if sched.worker_in_flight[wi] >= sched.per_worker_concurrency {
+        return .None
+    }
+    if sched.total_in_flight >= sched.max_in_flight || sched.pending_len == 0u32 {
+        return .None
+    }
+    if sched.order_dirty {
+        sort_pending_order(mut sched)
+    }
+    let n: u64 = sched.pending_len.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        let slot: u32 = sched.order[i]
+        let si: u64 = slot.to_u64()
+        let st: ChunkStatus = match ChunkStatus.from_index(sched.t_status[si]) {
+            .Some(v) => v,
+            .None => .Empty,
+        }
+        let world_id: u32 = sched.t_world_id[si]
+        let cx: i32 = sched.t_cx[si]
+        let cz: i32 = sched.t_cz[si]
+        let is_loading: bool = sched.t_loading[si] != 0u8
+        let kind: C2meJobKind = match C2meJobKind.from_tag(sched.t_kind[si]) {
+            .Some(kv) => kv,
+            .None => .ChunkGen,
+        }
+        let sy: i32 = sched.t_sy[si]
+        let gen: u64 = sched.t_gen[si]
+        if !sched_is_gen_live(sched, world_id, kind, cx, sy, cz, gen) {
+            let dk: u64 = i
+            while dk + 1u64 < n {
+                sched.order[dk] = sched.order[dk + 1u64]
+                dk += 1u64
+            }
+            sched.pending_len -= 1u32
+            n -= 1u64
+            sched.free_stack[sched.free_len.to_u64()] = slot
+            sched.free_len += 1u32
+            sched.stale_dropped_count += 1u64
+            if sched.total_in_flight == 0u32 && sched.pending_len == 0u32 && sched.cw_len > 0u32 {
+                sched_clear_watermarks(mut sched)
+            }
+            continue
+        }
+        if kind != .ChunkMesh && sched.enforce_dependencies && !sched.deps_ready(world_id, cx, cz, st, is_loading) {
+            sched.dep_skip_count += 1u64
+            i += 1u64
+            continue
+        }
+        let seq: u64 = sched.t_seq[si]
+        let radius: u32 = sched.t_radius[si]
+        let usage: LockUsage = if kind == .ChunkMesh { .Meshing } else { st.lock_usage() }
+        let acquired: LockResult = sched.locks.try_acquire_radius_for(
+            world_id,
+            usage,
+            cx,
+            cz,
+            radius,
+            seq,
+        )
+        match acquired {
+            .Acquired => {
+                let ticket: ChunkTicket = ChunkTicket {
+                    seq: seq,
+                    world_id: world_id,
+                    cx: cx,
+                    cz: cz,
+                    target_status: st,
+                    ticket_level: sched.t_level[si],
+                    chebyshev_dist: sched.t_dist[si],
+                    lock_radius: radius,
+                    is_loading: is_loading,
+                    worker_id: worker_id,
+                    job_kind: kind,
+                    section_y: sy,
+                    generation: gen,
+                    epoch: sched.global_epoch,
+                }
+                let k: u64 = i
+                while k + 1u64 < n {
+                    sched.order[k] = sched.order[k + 1u64]
+                    k += 1u64
+                }
+                sched.pending_len -= 1u32
+                sched.free_stack[sched.free_len.to_u64()] = slot
+                sched.free_len += 1u32
+                sched.worker_in_flight[wi] += 1u32
+                sched.total_in_flight += 1u32
+                sched.dispatched_count += 1u64
+                return .Some(ticket)
+            },
+            .Contended { .. } => {
+                sched.lock_skip_count += 1u64
+            },
+            .TableFull => {},
+            .RadiusTooLarge => {},
+            .InvalidOwner => {},
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Pops the highest-priority ready ticket for the least-loaded eligible worker slot
+/// (breaking ties by lowest `worker_id`).
+pub fn ChunkGenScheduler.try_pop_any_worker(mut sched: ChunkGenScheduler) -> Option<ChunkTicket> {
+    if sched.total_in_flight >= sched.max_in_flight || sched.pending_len == 0u32 {
+        return .None
+    }
+    let best_w: u32 = sched.worker_count
+    let best_load: u32 = sched.per_worker_concurrency
+    let w: u32 = 0u32
+    while w < sched.worker_count {
+        let load: u32 = sched.worker_in_flight[w.to_u64()]
+        if load < best_load {
+            best_load = load
+            best_w = w
+        }
+        w += 1u32
+    }
+    if best_w >= sched.worker_count {
+        return .None
+    }
+    sched.try_pop_ready(best_w)
+}
+
+/// Completes an in-flight ticket, releasing its exclusive lock halo and advancing its
+/// recorded `ChunkStatus` when `succeeded` is `true`.
+/// Returns `false` if `ticket` does not hold an active lock (safe against double-complete).
+pub fn ChunkGenScheduler.complete_ticket(
+    mut sched: ChunkGenScheduler,
+    ticket: ChunkTicket,
+    succeeded: bool,
+) -> bool {
+    if ticket.seq == 0u64 || ticket.worker_id >= sched.worker_count {
+        return false
+    }
+    let usage: LockUsage = if ticket.job_kind == .ChunkMesh {
+        .Meshing
+    } else {
+        ticket.target_status.lock_usage()
+    }
+    let released: u32 = sched.locks.release_radius_for(
+        ticket.world_id,
+        usage,
+        ticket.cx,
+        ticket.cz,
+        ticket.lock_radius,
+        ticket.seq,
+    )
+    if released == 0u32 {
+        return false
+    }
+    let wi: u64 = ticket.worker_id.to_u64()
+    if sched.worker_in_flight[wi] > 0u32 {
+        sched.worker_in_flight[wi] -= 1u32
+    }
+    if sched.total_in_flight > 0u32 {
+        sched.total_in_flight -= 1u32
+    }
+    let still_current: bool = sched.is_ticket_current(ticket)
+    if !still_current {
+        sched.stale_dropped_count += 1u64
+    } else if succeeded {
+        if ticket.job_kind != .ChunkMesh {
+            let should_advance: bool = match sched.statuses.get(ticket.world_id, ticket.cx, ticket.cz) {
+                .Some(cur) => !cur.is_at_least(ticket.target_status),
+                .None => true,
+            }
+            if should_advance {
+                let _ = sched.statuses.set(ticket.world_id, ticket.cx, ticket.cz, ticket.target_status)
+            }
+        }
+        sched.completed_count += 1u64
+    } else {
+        sched.failed_count += 1u64
+    }
+    if sched.total_in_flight == 0u32 && sched.pending_len == 0u32 && sched.cw_len > 0u32 {
+        sched_clear_watermarks(mut sched)
+    }
+    true
+}
+
+priv fn sched_alloc_gen(mut sched: ChunkGenScheduler) -> u64 {
+    let g: u64 = if sched.next_generation == 0u64 { 1u64 } else { sched.next_generation }
+    if g == std.u64.MAX {
+        sched.global_epoch = if sched.global_epoch == std.u64.MAX { 1u64 } else { sched.global_epoch + 1u64 }
+        sched_clear_watermarks(mut sched)
+        sched.next_generation = 2u64
+        1u64
+    } else {
+        sched.next_generation = g + 1u64
+        g
+    }
+}
+
+@overflow(wrap)
+priv fn hash_cw_key(scope: u8, world_id: u32, cx: i32, sy: i32, cz: i32) -> u64 {
+    let base: u64 = hash_chunk_token(world_id, scope, cx, cz)
+    let sy_u: u64 = i32_to_u32_bits(sy).to_u64()
+    mix_u64(base ^ (sy_u * 0x517C_C1B7_2722_0A95u64))
+}
+
+priv fn sched_clear_watermarks(mut sched: ChunkGenScheduler) {
+    let i: u64 = 0u64
+    while i < sched.cw_occ.len() {
+        sched.cw_occ[i] = 0u8
+        sched.cw_min_gen[i] = 0u64
+        i += 1u64
+    }
+    sched.cw_len = 0u32
+}
+
+priv fn cw_get_min_gen(sched: ChunkGenScheduler, scope: u8, world_id: u32, cx: i32, sy: i32, cz: i32) -> u64 {
+    if sched.cw_len == 0u32 {
+        return 0u64
+    }
+    let cap: u64 = sched.cw_occ.len()
+    let mask: u64 = sched.cw_mask
+    let idx: u64 = hash_cw_key(scope, world_id, cx, sy, cz) & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        if sched.cw_occ[idx] == 0u8 {
+            return 0u64
+        }
+        if sched.cw_scope[idx] == scope
+            && sched.cw_world[idx] == world_id
+            && sched.cw_cx[idx] == cx
+            && sched.cw_sy[idx] == sy
+            && sched.cw_cz[idx] == cz
+        {
+            return sched.cw_min_gen[idx]
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+    0u64
+}
+
+priv fn cw_set_min_gen(mut sched: ChunkGenScheduler, scope: u8, world_id: u32, cx: i32, sy: i32, cz: i32, min_gen: u64) {
+    let cap: u64 = sched.cw_occ.len()
+    let mask: u64 = sched.cw_mask
+    let idx: u64 = hash_cw_key(scope, world_id, cx, sy, cz) & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        if sched.cw_occ[idx] == 0u8 {
+            if sched.cw_len >= sched.cw_cap {
+                // Fail-safe: advance global_epoch and clear watermarks rather than silently
+                // dropping a cancellation when the watermark table is full.
+                sched.global_epoch = if sched.global_epoch == std.u64.MAX { 1u64 } else { sched.global_epoch + 1u64 }
+                sched_clear_watermarks(mut sched)
+                return
+            }
+            sched.cw_occ[idx] = 1u8
+            sched.cw_scope[idx] = scope
+            sched.cw_world[idx] = world_id
+            sched.cw_cx[idx] = cx
+            sched.cw_sy[idx] = sy
+            sched.cw_cz[idx] = cz
+            sched.cw_min_gen[idx] = min_gen
+            sched.cw_len += 1u32
+            return
+        }
+        if sched.cw_scope[idx] == scope
+            && sched.cw_world[idx] == world_id
+            && sched.cw_cx[idx] == cx
+            && sched.cw_sy[idx] == sy
+            && sched.cw_cz[idx] == cz
+        {
+            if min_gen > sched.cw_min_gen[idx] {
+                sched.cw_min_gen[idx] = min_gen
+            }
+            return
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+}
+
+priv fn sched_is_gen_live(
+    sched: ChunkGenScheduler,
+    world_id: u32,
+    kind: C2meJobKind,
+    cx: i32,
+    sy: i32,
+    cz: i32,
+    generation: u64,
+) -> bool {
+    if generation == 0u64 {
+        return false
+    }
+    let chunk_wm: u64 = cw_get_min_gen(sched, CW_SCOPE_CHUNK, world_id, cx, 0i32, cz)
+    if generation < chunk_wm {
+        return false
+    }
+    if kind == .ChunkMesh {
+        let mesh_wm: u64 = cw_get_min_gen(sched, CW_SCOPE_MESH, world_id, cx, sy, cz)
+        if generation < mesh_wm {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns the `C2mePriorityTier` for `eff_level`.
+pub fn ChunkGenScheduler.priority_tier(sched: ChunkGenScheduler, eff_level: i32) -> C2mePriorityTier {
+    let _ = sched.config.priority_buckets
+    C2mePriorityTier.from_level(eff_level)
+}
+
+/// Returns the count of pending tickets in each of the four `C2mePriorityTier`s
+/// (`[Immediate, Near, Normal, Background]`).
+pub fn ChunkGenScheduler.tier_counts(sched: ChunkGenScheduler) -> [u32; 4] {
+    let counts: [u32; 4] = [0u32; 4]
+    let i: u64 = 0u64
+    let n: u64 = sched.pending_len.to_u64()
+    while i < n {
+        let si: u64 = sched.order[i].to_u64()
+        let eff: i32 = sched.effective_level(sched.t_world_id[si], sched.t_cx[si], sched.t_cz[si], sched.t_level[si])
+        let ti: u64 = C2mePriorityTier.from_level(eff).index().to_u64()
+        counts[ti] += 1u32
+        i += 1u64
+    }
+    counts
+}
+
+/// Returns `true` iff `ticket` matches `sched.global_epoch` and has not been superseded
+/// by a chunk-wide or section-mesh generation cancellation.
+pub fn ChunkGenScheduler.is_ticket_current(sched: ChunkGenScheduler, ticket: ChunkTicket) -> bool {
+    ticket.epoch == sched.global_epoch
+        && sched_is_gen_live(
+            sched,
+            ticket.world_id,
+            ticket.job_kind,
+            ticket.cx,
+            ticket.section_y,
+            ticket.cz,
+            ticket.generation,
+        )
+}
+
+/// Returns `true` iff worker task `task` is still current and eligible to commit results.
+pub fn ChunkGenScheduler.is_task_current(sched: ChunkGenScheduler, task: C2meWorkerTask) -> bool {
+    let kind: C2meJobKind = match C2meJobKind.from_tag(task.job_kind) {
+        .Some(kv) => kv,
+        .None => return false,
+    }
+    task.epoch == sched.global_epoch
+        && sched_is_gen_live(sched, task.world_id, kind, task.cx, task.section_y, task.cz, task.generation)
+}
+
+/// Cancels all pending tickets for `(world_id, cx, cz)` (across generation, loading,
+/// lighting, and meshing) and records a generation watermark so every already-dispatched
+/// ticket for that chunk fails `is_ticket_current` and `is_task_current`.
+/// Returns the number of pending tickets removed from the queue.
+pub fn ChunkGenScheduler.cancel_chunk(
+    mut sched: ChunkGenScheduler,
+    world_id: u32,
+    cx: i32,
+    cz: i32,
+) -> u32 {
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    let n: u64 = sched.pending_len.to_u64()
+    while i < n {
+        let slot: u32 = sched.order[i]
+        let si: u64 = slot.to_u64()
+        if sched.t_world_id[si] == world_id && sched.t_cx[si] == cx && sched.t_cz[si] == cz {
+            let k: u64 = i
+            while k + 1u64 < n {
+                sched.order[k] = sched.order[k + 1u64]
+                k += 1u64
+            }
+            n -= 1u64
+            sched.pending_len -= 1u32
+            sched.free_stack[sched.free_len.to_u64()] = slot
+            sched.free_len += 1u32
+            removed += 1u32
+            sched.cancelled_count += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    if sched.total_in_flight > 0u32 {
+        let wm: u64 = sched_alloc_gen(mut sched)
+        cw_set_min_gen(mut sched, CW_SCOPE_CHUNK, world_id, cx, 0i32, cz, wm)
+    }
+    removed
+}
+
+/// Cancels all pending `.ChunkMesh` tickets for `(world_id, cx, section_y, cz)` and
+/// raises a section-mesh watermark so any already-dispatched mesh build for that exact
+/// section is invalidated without cancelling sibling section meshes or worldgen jobs.
+pub fn ChunkGenScheduler.cancel_section_mesh(
+    mut sched: ChunkGenScheduler,
+    world_id: u32,
+    cx: i32,
+    section_y: i32,
+    cz: i32,
+) -> u32 {
+    let removed: u32 = 0u32
+    let mesh_tag: u8 = C2meJobKind.ChunkMesh.tag()
+    let i: u64 = 0u64
+    let n: u64 = sched.pending_len.to_u64()
+    while i < n {
+        let slot: u32 = sched.order[i]
+        let si: u64 = slot.to_u64()
+        if sched.t_kind[si] == mesh_tag
+            && sched.t_world_id[si] == world_id
+            && sched.t_cx[si] == cx
+            && sched.t_sy[si] == section_y
+            && sched.t_cz[si] == cz
+        {
+            let k: u64 = i
+            while k + 1u64 < n {
+                sched.order[k] = sched.order[k + 1u64]
+                k += 1u64
+            }
+            n -= 1u64
+            sched.pending_len -= 1u32
+            sched.free_stack[sched.free_len.to_u64()] = slot
+            sched.free_len += 1u32
+            removed += 1u32
+            sched.cancelled_count += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    if sched.total_in_flight > 0u32 {
+        let wm: u64 = sched_alloc_gen(mut sched)
+        cw_set_min_gen(mut sched, CW_SCOPE_MESH, world_id, cx, section_y, cz, wm)
+    }
+    removed
+}
+
+/// Clears every pending ticket and advances `global_epoch` (and clears watermarks),
+/// invalidating every previously dispatched in-flight ticket in `O(pending)`.
+/// Returns the number of pending tickets cleared.
+pub fn ChunkGenScheduler.cancel_all(mut sched: ChunkGenScheduler) -> u32 {
+    let removed: u32 = sched.pending_len
+    let i: u64 = 0u64
+    while i < removed.to_u64() {
+        sched.free_stack[sched.free_len.to_u64()] = sched.order[i]
+        sched.free_len += 1u32
+        i += 1u64
+    }
+    sched.pending_len = 0u32
+    sched.order_dirty = false
+    sched.cancelled_count += removed.to_u64()
+    sched.global_epoch = if sched.global_epoch == std.u64.MAX { 1u64 } else { sched.global_epoch + 1u64 }
+    sched_clear_watermarks(mut sched)
+    removed
+}
+
+/// Enqueues a chunk-section meshing job (`.ChunkMesh`, `LockUsage.Meshing`) at
+/// `(world_id, cx, section_y, cz)`, superseding any older pending or in-flight mesh job
+/// for the exact same section coordinates. Returns `.Some(seq)` or `.None` if full/invalid.
+pub fn ChunkGenScheduler.enqueue_mesh(
+    mut sched: ChunkGenScheduler,
+    world_id: u32,
+    cx: i32,
+    section_y: i32,
+    cz: i32,
+    ticket_level: i32,
+    dist: u32,
+    lock_radius: u32,
+) -> Option<u64> {
+    if lock_radius > MAX_LOCK_RADIUS {
+        return .None
+    }
+    let ri: i64 = lock_radius.to_i64()
+    if cx.to_i64() - ri < I32_MIN_I64 || cx.to_i64() + ri > I32_MAX_I64 {
+        return .None
+    }
+    if cz.to_i64() - ri < I32_MIN_I64 || cz.to_i64() + ri > I32_MAX_I64 {
+        return .None
+    }
+    let _ = sched.cancel_section_mesh(world_id, cx, section_y, cz)
+    if sched.free_len == 0u32 {
+        return .None
+    }
+    if sched.next_seq == 0u64 {
+        sched.next_seq = 1u64
+    }
+    let seq: u64 = sched.next_seq
+    sched.next_seq = if seq == std.u64.MAX { 1u64 } else { seq + 1u64 }
+    sched.free_len -= 1u32
+    let slot: u32 = sched.free_stack[sched.free_len.to_u64()]
+    let si: u64 = slot.to_u64()
+    sched.t_seq[si] = seq
+    sched.t_world_id[si] = world_id
+    sched.t_cx[si] = cx
+    sched.t_cz[si] = cz
+    sched.t_status[si] = ChunkStatus.Full.index()
+    sched.t_level[si] = ticket_level
+    sched.t_dist[si] = dist
+    sched.t_radius[si] = lock_radius
+    sched.t_loading[si] = 0u8
+    sched.t_kind[si] = C2meJobKind.ChunkMesh.tag()
+    sched.t_sy[si] = section_y
+    sched.t_gen[si] = sched_alloc_gen(mut sched)
+    let pos: u64 = sched.pending_len.to_u64()
+    sched.order[pos] = slot
+    sched.pending_len += 1u32
+    if !sched.order_dirty && pos > 0u64 {
+        let prev_slot: u32 = sched.order[pos - 1u64]
+        if slot_less(sched, slot, prev_slot) {
+            sched.order_dirty = true
+        }
+    }
+    .Some(seq)
+}
+
+/// Converts a dispatched `ChunkTicket` into a 64-byte `@repr(C)` `C2meWorkerTask`
+/// ready for `sys.msys_wp_submit`.
+pub fn ChunkGenScheduler.to_worker_task(
+    sched: ChunkGenScheduler,
+    ticket: ChunkTicket,
+    user_slot: u32,
+) -> C2meWorkerTask {
+    let eff: i32 = sched.effective_level(ticket.world_id, ticket.cx, ticket.cz, ticket.ticket_level)
+    let usage: LockUsage = if ticket.job_kind == .ChunkMesh {
+        .Meshing
+    } else {
+        ticket.target_status.lock_usage()
+    }
+    let flags: u32 = TASK_FLAG_NONE
+    if ticket.is_loading {
+        flags = flags | TASK_FLAG_IS_LOADING
+    }
+    if eff < ticket.ticket_level {
+        flags = flags | TASK_FLAG_SYNC_BOOSTED
+    }
+    if ticket.job_kind == .ChunkMesh {
+        flags = flags | TASK_FLAG_MESH_JOB
+    }
+    C2meWorkerTask {
+        seq: ticket.seq,
+        generation: ticket.generation,
+        epoch: ticket.epoch,
+        world_id: ticket.world_id,
+        worker_id: ticket.worker_id,
+        cx: ticket.cx,
+        section_y: ticket.section_y,
+        cz: ticket.cz,
+        ticket_level: ticket.ticket_level,
+        lock_radius: ticket.lock_radius,
+        job_kind: ticket.job_kind.tag(),
+        target_status: ticket.target_status.index(),
+        lock_usage: usage.tag(),
+        priority_tier: C2mePriorityTier.from_level(eff).index(),
+        flags: flags,
+        user_slot: user_slot,
+    }
+}
+
+/// Pops the highest-priority ready ticket for `worker_id` and returns it packed as a
+/// `C2meWorkerTask` annotated with `user_slot` for immediate submission to `msys_wp_submit`.
+pub fn ChunkGenScheduler.try_pop_worker_task(
+    mut sched: ChunkGenScheduler,
+    worker_id: u32,
+    user_slot: u32,
+) -> Option<C2meWorkerTask> {
+    match sched.try_pop_ready(worker_id) {
+        .Some(ticket) => .Some(sched.to_worker_task(ticket, user_slot)),
+        .None => .None,
+    }
+}
+
+/// Completes a previously dispatched `C2meWorkerTask` with worker exit `status_code`
+/// (`WP_STATUS_OK == 0` = success). Always releases the ticket's lock halo and worker
+/// occupancy slot; stale/cancelled tasks do not advance `ChunkStatus`.
+pub fn ChunkGenScheduler.complete_worker_task(
+    mut sched: ChunkGenScheduler,
+    task: C2meWorkerTask,
+    status_code: i32,
+) -> bool {
+    let st: ChunkStatus = match ChunkStatus.from_index(task.target_status) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let kind: C2meJobKind = match C2meJobKind.from_tag(task.job_kind) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let ticket: ChunkTicket = ChunkTicket {
+        seq: task.seq,
+        world_id: task.world_id,
+        cx: task.cx,
+        cz: task.cz,
+        target_status: st,
+        ticket_level: task.ticket_level,
+        chebyshev_dist: chebyshev_dist(task.cx, task.cz, sched.focus_x, sched.focus_z),
+        lock_radius: task.lock_radius,
+        is_loading: (task.flags & TASK_FLAG_IS_LOADING) != 0u32,
+        worker_id: task.worker_id,
+        job_kind: kind,
+        section_y: task.section_y,
+        generation: task.generation,
+        epoch: task.epoch,
+    }
+    sched.complete_ticket(ticket, status_code == WP_STATUS_OK)
+}
+
+/// Handles a failed `msys_wp_submit` call (`submit_rc != WP_STATUS_OK`) without leaking
+/// locks or worker occupancy slots. Releases the lock halo; when `submit_rc == WP_STATUS_ERR_FULL`
+/// and `task` is still current, re-enqueues it at its original `ticket_level` and returns `true`.
+pub fn ChunkGenScheduler.requeue_after_wp_reject(
+    mut sched: ChunkGenScheduler,
+    task: C2meWorkerTask,
+    submit_rc: i32,
+) -> bool {
+    let usage: LockUsage = match LockUsage.from_tag(task.lock_usage) {
+        .Some(u) => u,
+        .None => return false,
+    }
+    if task.seq == 0u64 || task.worker_id >= sched.worker_count {
+        return false
+    }
+    let released: u32 = sched.locks.release_radius_for(
+        task.world_id,
+        usage,
+        task.cx,
+        task.cz,
+        task.lock_radius,
+        task.seq,
+    )
+    if released == 0u32 {
+        return false
+    }
+    let wi: u64 = task.worker_id.to_u64()
+    if sched.worker_in_flight[wi] > 0u32 {
+        sched.worker_in_flight[wi] -= 1u32
+    }
+    if sched.total_in_flight > 0u32 {
+        sched.total_in_flight -= 1u32
+    }
+    if submit_rc != WP_STATUS_ERR_FULL || !sched.is_task_current(task) {
+        if sched.total_in_flight == 0u32 && sched.pending_len == 0u32 && sched.cw_len > 0u32 {
+            sched_clear_watermarks(mut sched)
+        }
+        return false
+    }
+    let dist: u32 = chebyshev_dist(task.cx, task.cz, sched.focus_x, sched.focus_z)
+    let kind: C2meJobKind = match C2meJobKind.from_tag(task.job_kind) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if kind == .ChunkMesh {
+        sched.enqueue_mesh(task.world_id, task.cx, task.section_y, task.cz, task.ticket_level, dist, task.lock_radius) is .Some(_)
+    } else {
+        let st: ChunkStatus = match ChunkStatus.from_index(task.target_status) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        let is_loading: bool = (task.flags & TASK_FLAG_IS_LOADING) != 0u32
+        sched.enqueue_with(task.world_id, task.cx, task.cz, st, task.ticket_level, dist, task.lock_radius, is_loading) is .Some(_)
+    }
+}

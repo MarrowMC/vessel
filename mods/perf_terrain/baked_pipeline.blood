@@ -1,0 +1,1118 @@
+namespace perf_terrain
+
+// Baked-model chunk-section meshing pipeline and generation-tracked build queue.
+//
+// Wires directly to `chunk.BakedModelChunkMesher` (`chunk.mesh_section_baked`),
+// `chunk.RegionOriginTable`, `chunk.PaddedSection`, and `chunk.MultiDrawBatch`
+// so arbitrary baked block models (full cubes, slabs, stairs, foliage, fluids)
+// mesh into compact 16-byte `TerrainVertex` streams with 28 `(pass, facing)`
+// slices and region-relative multi-draw dispatch.
+//
+// `SectionBuildQueue` separates `BUCKET_IMMEDIATE` (player block edits and
+// camera-adjacent sections), `BUCKET_NEAR`, and `BUCKET_FAR`, sorts each bucket
+// by squared camera distance (`dist_sq`), deduplicates queued coordinates in
+// O(1), and tracks monotonic per-section `generation` plus `global_epoch`
+// cancellation with zero ABA reuse even after unloading/forgetting sections.
+
+/// Minimum valid `generation` assigned to a `SectionBuildTask` (`0` = invalid/untracked).
+pub const BUILD_GEN_NONE: u64 = 0u64
+
+/// Initial `global_epoch` assigned to a freshly constructed `SectionBuildQueue`.
+pub const BUILD_EPOCH_INITIAL: u64 = 1u64
+
+/// Maximum number of section slots in one `8x4x8` `chunk.RegionOriginTable`.
+pub const REGION_ORIGIN_SLOTS: u64 = 256u64
+
+/// One scheduled section build request emitted by `SectionBuildQueue.drain_frame`.
+@derive(Copy, Eq)
+pub struct SectionBuildTask {
+    /// World section X coordinate.
+    pub sx: i32,
+    /// World section Y coordinate.
+    pub sy: i32,
+    /// World section Z coordinate.
+    pub sz: i32,
+    /// Assigned priority bucket (`BUCKET_IMMEDIATE`, `BUCKET_NEAR`, or `BUCKET_FAR`).
+    pub bucket: u8,
+    /// `DIRTY_FLAG_*` bitmask (`DIRTY_FLAG_PLAYER_EDIT`, `DIRTY_FLAG_NEIGHBOR_BORDER`).
+    pub flags: u8,
+    /// Squared Euclidean section distance from the camera section at drain time.
+    pub dist_sq: u64,
+    /// Globally monotonic generation stamp for `(sx, sy, sz)` (non-zero when valid).
+    pub generation: u64,
+    /// Queue-wide cancellation epoch captured when this task was dequeued.
+    pub epoch: u64,
+}
+
+/// Returns a zero-initialized invalid `SectionBuildTask` for pre-sizing output slices.
+pub fn SectionBuildTask.empty() -> SectionBuildTask {
+    SectionBuildTask {
+        sx: 0i32,
+        sy: 0i32,
+        sz: 0i32,
+        bucket: BUCKET_FAR,
+        flags: 0u8,
+        dist_sq: 0u64,
+        generation: BUILD_GEN_NONE,
+        epoch: 0u64,
+    }
+}
+
+/// Fixed-capacity SoA generation-tracked section build queue.
+///
+/// Pre-allocates all pending slots, deduplication index, generation tracking
+/// table, and sort scratch at construction so `enqueue`, `cancel`,
+/// `invalidate_section`, `forget_section`, `reprioritize`, `is_task_current`,
+/// and `drain_frame` execute with zero heap allocations.
+pub struct SectionBuildQueue {
+    /// World section X coordinates (`0..len` live pending).
+    pub sx: Vec<i32>,
+    /// World section Y coordinates (`0..len` live pending).
+    pub sy: Vec<i32>,
+    /// World section Z coordinates (`0..len` live pending).
+    pub sz: Vec<i32>,
+    /// Per-entry `DIRTY_FLAG_*` bitmask (`0..len` live pending).
+    pub flags: Vec<u8>,
+    /// Per-entry priority bucket (`0..len` live pending).
+    pub bucket: Vec<u8>,
+    /// Per-entry monotonic enqueue sequence for FIFO tie-breaking.
+    pub seq: Vec<u64>,
+    /// Per-entry cached squared distance from the last camera section.
+    pub dist_sq: Vec<u64>,
+    /// Per-entry globally monotonic generation stamp (`0..len` live pending).
+    pub gen: Vec<u64>,
+    /// Fixed maximum number of pending unique sections.
+    pub cap: u32,
+    /// Current number of pending unique sections.
+    pub len: u32,
+    /// Next monotonic enqueue sequence number.
+    pub next_seq: u64,
+    /// Next globally monotonic generation number (prevents ABA across reloads).
+    pub next_gen: u64,
+    /// Queue-wide epoch bumped by `cancel_all` to invalidate all prior tasks in O(1).
+    pub global_epoch: u64,
+    /// Cumulative enqueue attempts dropped or evicted because the queue was full.
+    pub dropped_full: u64,
+    /// Cumulative explicit section cancellations and invalidations.
+    pub cancelled_count: u64,
+    /// Cumulative completed builds accepted as still current.
+    pub completed_count: u64,
+    /// Cumulative completed builds discarded because their generation or epoch was stale.
+    pub stale_dropped_count: u64,
+    /// Last camera section X coordinate used for classification.
+    pub last_cam_sx: i32,
+    /// Last camera section Y coordinate used for classification.
+    pub last_cam_sy: i32,
+    /// Last camera section Z coordinate used for classification.
+    pub last_cam_sz: i32,
+    /// Whether `last_cam_*` has been initialized.
+    priv has_cam: bool,
+    /// Open-addressed pending hash table storing `entry_index + 1` (`0` = empty).
+    priv hash_slots: Vec<u32>,
+    /// `hash_slots.len() - 1` (power of two minus one when `cap > 0`).
+    priv hash_mask: u32,
+    /// Pre-allocated index permutation scratch for zero-allocation bucket sorting.
+    priv order: Vec<u32>,
+    /// Open-addressed active generation table: occupancy (`0` = empty, `1` = live).
+    priv gen_occ: Vec<u8>,
+    /// Generation table keys: world section X.
+    priv gen_sx: Vec<i32>,
+    /// Generation table keys: world section Y.
+    priv gen_sy: Vec<i32>,
+    /// Generation table keys: world section Z.
+    priv gen_sz: Vec<i32>,
+    /// Generation table values: current generation stamp for the live section.
+    priv gen_val: Vec<u64>,
+    /// Maximum live entries allowed in the generation table (<= 50% load factor).
+    priv gen_cap: u32,
+    /// Current number of live entries in the generation table.
+    priv gen_len: u32,
+    /// `gen_occ.len() - 1` (power of two minus one when `cap > 0`).
+    priv gen_mask: u32,
+}
+
+priv fn sbq_next_pow2_u32(v: u32) -> u32 {
+    let p: u32 = 8u32
+    while p < v && p < 0x8000_0000u32 {
+        p = p << 1u32
+    }
+    p
+}
+
+/// Allocates a fixed-capacity `SectionBuildQueue` (capped at `MAX_DIRTY_QUEUE_CAP`).
+/// Tracks up to `capacity * 2` simultaneous in-flight/queued section generations.
+pub fn SectionBuildQueue.new(capacity: u32) -> SectionBuildQueue {
+    let cap: u32 = if capacity > MAX_DIRTY_QUEUE_CAP { MAX_DIRTY_QUEUE_CAP } else { capacity }
+    let cap64: u64 = cap.to_u64()
+    let table_len: u32 = if cap == 0u32 { 0u32 } else { sbq_next_pow2_u32(cap * 2u32) }
+    let gen_cap: u32 = if cap == 0u32 { 0u32 } else { cap * 2u32 }
+    let gen_table_len: u32 = if gen_cap == 0u32 { 0u32 } else { sbq_next_pow2_u32(gen_cap * 2u32) }
+    let gt64: u64 = gen_table_len.to_u64()
+    SectionBuildQueue {
+        sx: Vec.filled<i32>(cap64, 0i32),
+        sy: Vec.filled<i32>(cap64, 0i32),
+        sz: Vec.filled<i32>(cap64, 0i32),
+        flags: Vec.filled<u8>(cap64, 0u8),
+        bucket: Vec.filled<u8>(cap64, 0u8),
+        seq: Vec.filled<u64>(cap64, 0u64),
+        dist_sq: Vec.filled<u64>(cap64, 0u64),
+        gen: Vec.filled<u64>(cap64, 0u64),
+        cap: cap,
+        len: 0u32,
+        next_seq: 1u64,
+        next_gen: 1u64,
+        global_epoch: BUILD_EPOCH_INITIAL,
+        dropped_full: 0u64,
+        cancelled_count: 0u64,
+        completed_count: 0u64,
+        stale_dropped_count: 0u64,
+        last_cam_sx: 0i32,
+        last_cam_sy: 0i32,
+        last_cam_sz: 0i32,
+        has_cam: false,
+        hash_slots: Vec.filled<u32>(table_len.to_u64(), 0u32),
+        hash_mask: if table_len > 0u32 { table_len - 1u32 } else { 0u32 },
+        order: Vec.filled<u32>(cap64, 0u32),
+        gen_occ: Vec.filled<u8>(gt64, 0u8),
+        gen_sx: Vec.filled<i32>(gt64, 0i32),
+        gen_sy: Vec.filled<i32>(gt64, 0i32),
+        gen_sz: Vec.filled<i32>(gt64, 0i32),
+        gen_val: Vec.filled<u64>(gt64, 0u64),
+        gen_cap: gen_cap,
+        gen_len: 0u32,
+        gen_mask: if gen_table_len > 0u32 { gen_table_len - 1u32 } else { 0u32 },
+    }
+}
+
+priv fn sbq_alloc_gen(mut q: SectionBuildQueue) -> u64 {
+    let g: u64 = if q.next_gen == BUILD_GEN_NONE { 1u64 } else { q.next_gen }
+    q.next_gen = if g == std.u64.MAX {
+        q.global_epoch = if q.global_epoch == std.u64.MAX { 1u64 } else { q.global_epoch + 1u64 }
+        1u64
+    } else {
+        g + 1u64
+    }
+    g
+}
+
+priv fn sbq_gen_find(q: SectionBuildQueue, sx: i32, sy: i32, sz: i32) -> (bool, u32) {
+    let mask: u32 = q.gen_mask
+    let pos: u32 = (hash_section_coord(sx, sy, sz) & mask.to_u64()).to_u32()
+    loop {
+        let p64: u64 = pos.to_u64()
+        if q.gen_occ[p64] == 0u8 {
+            return (false, pos)
+        }
+        if q.gen_sx[p64] == sx && q.gen_sy[p64] == sy && q.gen_sz[p64] == sz {
+            return (true, pos)
+        }
+        pos = (pos + 1u32) & mask
+    }
+}
+
+priv fn sbq_gen_set(mut q: SectionBuildQueue, sx: i32, sy: i32, sz: i32, g: u64) -> bool {
+    if q.gen_cap == 0u32 {
+        return false
+    }
+    let (found, pos): (bool, u32) = sbq_gen_find(q, sx, sy, sz)
+    if found {
+        q.gen_val[pos.to_u64()] = g
+        return true
+    }
+    if q.gen_len >= q.gen_cap {
+        return false
+    }
+    let p64: u64 = pos.to_u64()
+    q.gen_occ[p64] = 1u8
+    q.gen_sx[p64] = sx
+    q.gen_sy[p64] = sy
+    q.gen_sz[p64] = sz
+    q.gen_val[p64] = g
+    q.gen_len += 1u32
+    true
+}
+
+priv fn sbq_gen_erase_at(mut q: SectionBuildQueue, start_pos: u32) {
+    let mask: u32 = q.gen_mask
+    let hole: u32 = start_pos
+    let cur: u32 = (hole + 1u32) & mask
+    loop {
+        let c64: u64 = cur.to_u64()
+        if q.gen_occ[c64] == 0u8 {
+            q.gen_occ[hole.to_u64()] = 0u8
+            q.gen_val[hole.to_u64()] = BUILD_GEN_NONE
+            return
+        }
+        let home: u32 = (hash_section_coord(q.gen_sx[c64], q.gen_sy[c64], q.gen_sz[c64]) & mask.to_u64()).to_u32()
+        let dist_cur: u32 = (cur + (mask + 1u32) - home) & mask
+        let dist_hole: u32 = (hole + (mask + 1u32) - home) & mask
+        if dist_hole < dist_cur {
+            let h64: u64 = hole.to_u64()
+            q.gen_occ[h64] = 1u8
+            q.gen_sx[h64] = q.gen_sx[c64]
+            q.gen_sy[h64] = q.gen_sy[c64]
+            q.gen_sz[h64] = q.gen_sz[c64]
+            q.gen_val[h64] = q.gen_val[c64]
+            hole = cur
+        }
+        cur = (cur + 1u32) & mask
+    }
+}
+
+priv fn sbq_find_slot(q: SectionBuildQueue, sx: i32, sy: i32, sz: i32) -> (bool, u32) {
+    let mask: u32 = q.hash_mask
+    let pos: u32 = (hash_section_coord(sx, sy, sz) & mask.to_u64()).to_u32()
+    loop {
+        let cur: u32 = q.hash_slots[pos.to_u64()]
+        if cur == 0u32 {
+            return (false, pos)
+        }
+        let idx: u64 = (cur - 1u32).to_u64()
+        if q.sx[idx] == sx && q.sy[idx] == sy && q.sz[idx] == sz {
+            return (true, pos)
+        }
+        pos = (pos + 1u32) & mask
+    }
+}
+
+priv fn sbq_hash_remove_at(mut q: SectionBuildQueue, start_pos: u32) {
+    let mask: u32 = q.hash_mask
+    let hole: u32 = start_pos
+    let cur: u32 = (hole + 1u32) & mask
+    loop {
+        let val: u32 = q.hash_slots[cur.to_u64()]
+        if val == 0u32 {
+            q.hash_slots[hole.to_u64()] = 0u32
+            return
+        }
+        let idx: u64 = (val - 1u32).to_u64()
+        let home: u32 = (hash_section_coord(q.sx[idx], q.sy[idx], q.sz[idx]) & mask.to_u64()).to_u32()
+        let dist_cur: u32 = (cur + (mask + 1u32) - home) & mask
+        let dist_hole: u32 = (hole + (mask + 1u32) - home) & mask
+        if dist_hole < dist_cur {
+            q.hash_slots[hole.to_u64()] = val
+            hole = cur
+        }
+        cur = (cur + 1u32) & mask
+    }
+}
+
+priv fn sbq_swap_remove(mut q: SectionBuildQueue, idx: u32) {
+    let i64v: u64 = idx.to_u64()
+    let (found, hpos): (bool, u32) = sbq_find_slot(q, q.sx[i64v], q.sy[i64v], q.sz[i64v])
+    if found {
+        sbq_hash_remove_at(mut q, hpos)
+    }
+    let last: u32 = q.len - 1u32
+    if idx != last {
+        let l64: u64 = last.to_u64()
+        let lx: i32 = q.sx[l64]
+        let ly: i32 = q.sy[l64]
+        let lz: i32 = q.sz[l64]
+        q.sx[i64v] = lx
+        q.sy[i64v] = ly
+        q.sz[i64v] = lz
+        q.flags[i64v] = q.flags[l64]
+        q.bucket[i64v] = q.bucket[l64]
+        q.seq[i64v] = q.seq[l64]
+        q.dist_sq[i64v] = q.dist_sq[l64]
+        q.gen[i64v] = q.gen[l64]
+        let (lf, lpos): (bool, u32) = sbq_find_slot(q, lx, ly, lz)
+        if lf {
+            q.hash_slots[lpos.to_u64()] = idx + 1u32
+        }
+    }
+    q.len = last
+}
+
+/// Returns the number of currently pending unique dirty sections in `q`.
+pub fn SectionBuildQueue.pending_count(q: SectionBuildQueue) -> u32 {
+    q.len
+}
+
+/// Returns the number of live tracked section generation entries in `q`.
+pub fn SectionBuildQueue.tracked_generations(q: SectionBuildQueue) -> u32 {
+    q.gen_len
+}
+
+/// Returns `true` when `(sx, sy, sz)` currently has a pending build in `q`.
+pub fn SectionBuildQueue.contains(q: SectionBuildQueue, sx: i32, sy: i32, sz: i32) -> bool {
+    if q.cap == 0u32 || q.len == 0u32 {
+        return false
+    }
+    sbq_find_slot(q, sx, sy, sz).0
+}
+
+/// Returns the current generation stamp for `(sx, sy, sz)`, or `BUILD_GEN_NONE` (`0`)
+/// when the section has never been enqueued, was forgotten, or was evicted.
+pub fn SectionBuildQueue.current_generation(q: SectionBuildQueue, sx: i32, sy: i32, sz: i32) -> u64 {
+    if q.gen_cap == 0u32 || q.gen_len == 0u32 {
+        return BUILD_GEN_NONE
+    }
+    let (found, pos): (bool, u32) = sbq_gen_find(q, sx, sy, sz)
+    if found { q.gen_val[pos.to_u64()] } else { BUILD_GEN_NONE }
+}
+
+/// Returns `true` iff `(sx, sy, sz)` at `generation` is still the latest active
+/// build generation in `q`.
+pub fn SectionBuildQueue.is_current(q: SectionBuildQueue, sx: i32, sy: i32, sz: i32, generation: u64) -> bool {
+    generation != BUILD_GEN_NONE && q.current_generation(sx, sy, sz) == generation
+}
+
+/// Returns `true` iff `task` matches `q.global_epoch` and the latest generation for
+/// `(task.sx, task.sy, task.sz)`.
+pub fn SectionBuildQueue.is_task_current(q: SectionBuildQueue, task: SectionBuildTask) -> bool {
+    task.epoch == q.global_epoch && q.is_current(task.sx, task.sy, task.sz, task.generation)
+}
+
+/// Checks whether a completed worker build `task` is still current.
+/// Increments `completed_count` and returns `true` when current; otherwise
+/// increments `stale_dropped_count` and returns `false` without altering generation state.
+pub fn SectionBuildQueue.try_accept_completed(mut q: SectionBuildQueue, task: SectionBuildTask) -> bool {
+    if q.is_task_current(task) {
+        q.completed_count = sat_add_u64(q.completed_count, 1u64)
+        true
+    } else {
+        q.stale_dropped_count = sat_add_u64(q.stale_dropped_count, 1u64)
+        false
+    }
+}
+
+/// Cancels any pending build for `(sx, sy, sz)` and advances its generation so any
+/// already-dispatched worker build becomes stale.
+/// Returns `true` if a pending entry was removed from the queue.
+pub fn SectionBuildQueue.cancel(mut q: SectionBuildQueue, sx: i32, sy: i32, sz: i32) -> bool {
+    if q.cap == 0u32 {
+        return false
+    }
+    let removed: bool = false
+    if q.len > 0u32 {
+        let (found, hpos): (bool, u32) = sbq_find_slot(q, sx, sy, sz)
+        if found {
+            let idx: u32 = q.hash_slots[hpos.to_u64()] - 1u32
+            sbq_swap_remove(mut q, idx)
+            removed = true
+        }
+    }
+    let (gf, gpos): (bool, u32) = sbq_gen_find(q, sx, sy, sz)
+    if gf {
+        let next_g: u64 = sbq_alloc_gen(mut q)
+        q.gen_val[gpos.to_u64()] = next_g
+    }
+    if removed || gf {
+        q.cancelled_count = sat_add_u64(q.cancelled_count, 1u64)
+    }
+    removed
+}
+
+/// Removes any pending build for `(sx, sy, sz)` and erases its generation tracking slot
+/// (for example on chunk section unload). Any in-flight task with a prior generation
+/// immediately fails `is_task_current`, and a future reload receives a strictly higher
+/// monotonic generation with zero ABA risk.
+pub fn SectionBuildQueue.forget_section(mut q: SectionBuildQueue, sx: i32, sy: i32, sz: i32) -> bool {
+    if q.cap == 0u32 {
+        return false
+    }
+    let removed: bool = false
+    if q.len > 0u32 {
+        let (found, hpos): (bool, u32) = sbq_find_slot(q, sx, sy, sz)
+        if found {
+            let idx: u32 = q.hash_slots[hpos.to_u64()] - 1u32
+            sbq_swap_remove(mut q, idx)
+            removed = true
+        }
+    }
+    let (gf, gpos): (bool, u32) = sbq_gen_find(q, sx, sy, sz)
+    if gf {
+        sbq_gen_erase_at(mut q, gpos)
+        q.gen_len -= 1u32
+    }
+    if removed || gf {
+        q.cancelled_count = sat_add_u64(q.cancelled_count, 1u64)
+    }
+    removed || gf
+}
+
+/// Clears all pending builds and generation entries and increments `global_epoch`,
+/// invalidating every previously dispatched `SectionBuildTask` in one call.
+pub fn SectionBuildQueue.cancel_all(mut q: SectionBuildQueue) {
+    let dropped: u64 = q.len.to_u64()
+    if dropped > 0u64 {
+        q.cancelled_count = sat_add_u64(q.cancelled_count, dropped)
+    }
+    let i: u64 = 0u64
+    while i < q.hash_slots.len() {
+        q.hash_slots[i] = 0u32
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < q.gen_occ.len() {
+        q.gen_occ[j] = 0u8
+        q.gen_val[j] = BUILD_GEN_NONE
+        j += 1u64
+    }
+    q.len = 0u32
+    q.gen_len = 0u32
+    q.global_epoch = if q.global_epoch == std.u64.MAX { 1u64 } else { q.global_epoch + 1u64 }
+}
+
+/// Recomputes `bucket` and `dist_sq` for every pending entry relative to `(cam_sx, cam_sy, cam_sz)`.
+pub fn SectionBuildQueue.reprioritize(mut q: SectionBuildQueue, cam_sx: i32, cam_sy: i32, cam_sz: i32) {
+    let i: u64 = 0u64
+    let n: u64 = q.len.to_u64()
+    while i < n {
+        let (b, d2): (u8, u64) = classify_dirty_section(q.sx[i], q.sy[i], q.sz[i], q.flags[i], cam_sx, cam_sy, cam_sz)
+        q.bucket[i] = b
+        q.dist_sq[i] = d2
+        i += 1u64
+    }
+    q.last_cam_sx = cam_sx
+    q.last_cam_sy = cam_sy
+    q.last_cam_sz = cam_sz
+    q.has_cam = true
+}
+
+priv fn sbq_find_farthest_non_immediate(q: SectionBuildQueue) -> Option<u32> {
+    let best_found: bool = false
+    let best_idx: u32 = 0u32
+    let best_bucket: u8 = 0u8
+    let best_dist: u64 = 0u64
+    let best_seq: u64 = 0u64
+    let i: u32 = 0u32
+    while i < q.len {
+        let i64v: u64 = i.to_u64()
+        let b: u8 = q.bucket[i64v]
+        if b != BUCKET_IMMEDIATE {
+            let d: u64 = q.dist_sq[i64v]
+            let s: u64 = q.seq[i64v]
+            if !best_found || b > best_bucket || (b == best_bucket && (d > best_dist || (d == best_dist && s > best_seq))) {
+                best_found = true
+                best_idx = i
+                best_bucket = b
+                best_dist = d
+                best_seq = s
+            }
+        }
+        i += 1u32
+    }
+    if best_found { .Some(best_idx) } else { .None }
+}
+
+/// Inserts or updates `(sx, sy, sz)` in `q`, assigning a fresh globally monotonic
+/// generation stamp (so any already-dispatched build for the same section is
+/// immediately canceled). Duplicate pending entries merge `flags` (promoting
+/// `Near`/`Far` into `BUCKET_IMMEDIATE` on `DIRTY_FLAG_PLAYER_EDIT`).
+///
+/// When full, a `DIRTY_FLAG_PLAYER_EDIT` evicts the farthest non-immediate pending
+/// section; otherwise drops the insert and increments `dropped_full`.
+/// Returns `.Some(generation)` when queued/updated, or `.None` if dropped.
+pub fn SectionBuildQueue.enqueue(
+    mut q: SectionBuildQueue,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    flags: u8,
+    cam_sx: i32,
+    cam_sy: i32,
+    cam_sz: i32,
+) -> Option<u64> {
+    if q.cap == 0u32 {
+        q.dropped_full = sat_add_u64(q.dropped_full, 1u64)
+        return .None
+    }
+    let (found, hpos): (bool, u32) = sbq_find_slot(q, sx, sy, sz)
+    if found {
+        let idx: u64 = (q.hash_slots[hpos.to_u64()] - 1u32).to_u64()
+        let merged: u8 = q.flags[idx] | flags
+        let (b, d2): (u8, u64) = classify_dirty_section(sx, sy, sz, merged, cam_sx, cam_sy, cam_sz)
+        let g: u64 = sbq_alloc_gen(mut q)
+        if !sbq_gen_set(mut q, sx, sy, sz, g) {
+            q.dropped_full = sat_add_u64(q.dropped_full, 1u64)
+            return .None
+        }
+        q.flags[idx] = merged
+        q.bucket[idx] = b
+        q.dist_sq[idx] = d2
+        q.gen[idx] = g
+        return .Some(g)
+    }
+
+    // Ensure generation table has room (or already tracks `(sx, sy, sz)`) before inserting.
+    let (gen_exists, _gpos): (bool, u32) = sbq_gen_find(q, sx, sy, sz)
+    let insert_pos: u32 = hpos
+    if q.len >= q.cap {
+        if (flags & DIRTY_FLAG_PLAYER_EDIT) != 0u8 {
+            if sbq_find_farthest_non_immediate(q) is .Some(victim) {
+                sbq_swap_remove(mut q, victim)
+                q.dropped_full = sat_add_u64(q.dropped_full, 1u64)
+                insert_pos = sbq_find_slot(q, sx, sy, sz).1
+            } else {
+                q.dropped_full = sat_add_u64(q.dropped_full, 1u64)
+                return .None
+            }
+        } else {
+            q.dropped_full = sat_add_u64(q.dropped_full, 1u64)
+            return .None
+        }
+    }
+    if !gen_exists && q.gen_len >= q.gen_cap {
+        q.dropped_full = sat_add_u64(q.dropped_full, 1u64)
+        return .None
+    }
+
+    let g: u64 = sbq_alloc_gen(mut q)
+    if !sbq_gen_set(mut q, sx, sy, sz, g) {
+        q.dropped_full = sat_add_u64(q.dropped_full, 1u64)
+        return .None
+    }
+    let idx: u32 = q.len
+    let i64v: u64 = idx.to_u64()
+    let (b, d2): (u8, u64) = classify_dirty_section(sx, sy, sz, flags, cam_sx, cam_sy, cam_sz)
+    q.sx[i64v] = sx
+    q.sy[i64v] = sy
+    q.sz[i64v] = sz
+    q.flags[i64v] = flags
+    q.bucket[i64v] = b
+    q.seq[i64v] = q.next_seq
+    q.dist_sq[i64v] = d2
+    q.gen[i64v] = g
+    q.next_seq = sat_add_u64(q.next_seq, 1u64)
+    q.hash_slots[insert_pos.to_u64()] = idx + 1u32
+    q.len = idx + 1u32
+    if !q.has_cam {
+        q.last_cam_sx = cam_sx
+        q.last_cam_sy = cam_sy
+        q.last_cam_sz = cam_sz
+        q.has_cam = true
+    }
+    .Some(g)
+}
+
+/// Returns `(immediate_count, near_count, far_count)` for currently pending entries.
+pub fn SectionBuildQueue.bucket_counts(q: SectionBuildQueue) -> (u32, u32, u32) {
+    let imm: u32 = 0u32
+    let near: u32 = 0u32
+    let far: u32 = 0u32
+    let i: u64 = 0u64
+    let n: u64 = q.len.to_u64()
+    while i < n {
+        let b: u8 = q.bucket[i]
+        if b == BUCKET_IMMEDIATE {
+            imm += 1u32
+        } else if b == BUCKET_NEAR {
+            near += 1u32
+        } else {
+            far += 1u32
+        }
+        i += 1u64
+    }
+    (imm, near, far)
+}
+
+priv fn sbq_less(q: SectionBuildQueue, a: u32, b: u32) -> bool {
+    let ai: u64 = a.to_u64()
+    let bi: u64 = b.to_u64()
+    let ba: u8 = q.bucket[ai]
+    let bb: u8 = q.bucket[bi]
+    if ba != bb {
+        return ba < bb
+    }
+    if ba == BUCKET_IMMEDIATE {
+        let ea: bool = (q.flags[ai] & DIRTY_FLAG_PLAYER_EDIT) != 0u8
+        let eb: bool = (q.flags[bi] & DIRTY_FLAG_PLAYER_EDIT) != 0u8
+        if ea != eb {
+            return ea
+        }
+    }
+    let da: u64 = q.dist_sq[ai]
+    let db: u64 = q.dist_sq[bi]
+    if da != db {
+        return da < db
+    }
+    q.seq[ai] < q.seq[bi]
+}
+
+priv fn sbq_sift_down(mut q: SectionBuildQueue, start: u64, end: u64, base: u64) {
+    let root: u64 = start
+    loop {
+        let child: u64 = root * 2u64 + 1u64
+        if child >= end {
+            return
+        }
+        let swap_i: u64 = root
+        if sbq_less(q, q.order[base + swap_i], q.order[base + child]) {
+            swap_i = child
+        }
+        let right: u64 = child + 1u64
+        if right < end && sbq_less(q, q.order[base + swap_i], q.order[base + right]) {
+            swap_i = right
+        }
+        if swap_i == root {
+            return
+        }
+        let tmp: u32 = q.order[base + root]
+        q.order[base + root] = q.order[base + swap_i]
+        q.order[base + swap_i] = tmp
+        root = swap_i
+    }
+}
+
+priv fn sbq_heapsort_range(mut q: SectionBuildQueue, base: u64, count: u64) {
+    if count <= 1u64 {
+        return
+    }
+    let start: u64 = count / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sbq_sift_down(mut q, start, count, base)
+    }
+    let end: u64 = count
+    while end > 1u64 {
+        end -= 1u64
+        let tmp: u32 = q.order[base]
+        q.order[base] = q.order[base + end]
+        q.order[base + end] = tmp
+        sbq_sift_down(mut q, 0u64, end, base)
+    }
+}
+
+priv fn sbq_emit_range(
+    mut q: SectionBuildQueue,
+    base: u64,
+    take: u32,
+    bucket_tag: u8,
+    mut written: u32,
+    mut out: [SectionBuildTask],
+) -> u32 {
+    let t: u32 = 0u32
+    while t < take {
+        let idx: u64 = q.order[base + t.to_u64()].to_u64()
+        out[written.to_u64()] = SectionBuildTask {
+            sx: q.sx[idx],
+            sy: q.sy[idx],
+            sz: q.sz[idx],
+            bucket: bucket_tag,
+            flags: q.flags[idx],
+            dist_sq: q.dist_sq[idx],
+            generation: q.gen[idx],
+            epoch: q.global_epoch,
+        }
+        q.bucket[idx] = 255u8
+        written += 1u32
+        t += 1u32
+    }
+    take
+}
+
+/// Drains up to `budget.max_immediate` `BUCKET_IMMEDIATE` tasks and up to
+/// `budget.max_async` `BUCKET_NEAR`-then-`BUCKET_FAR` tasks into `out`, sorted by
+/// `(player_edit_first, dist_sq ASC, seq ASC)`. Reprioritizes automatically when
+/// the camera moved to a new section. Strictly zero heap allocations.
+pub fn SectionBuildQueue.drain_frame(
+    mut q: SectionBuildQueue,
+    cam_sx: i32,
+    cam_sy: i32,
+    cam_sz: i32,
+    budget: RebuildBudget,
+    mut out: [SectionBuildTask],
+) -> DrainStats {
+    if q.len == 0u32 {
+        q.last_cam_sx = cam_sx
+        q.last_cam_sy = cam_sy
+        q.last_cam_sz = cam_sz
+        q.has_cam = true
+        return DrainStats.empty()
+    }
+    if !q.has_cam || q.last_cam_sx != cam_sx || q.last_cam_sy != cam_sy || q.last_cam_sz != cam_sz {
+        q.reprioritize(cam_sx, cam_sy, cam_sz)
+    }
+    let out_cap: u32 = if out.len() > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { out.len().to_u32() }
+    if out_cap == 0u32 || (budget.max_immediate == 0u32 && budget.max_async == 0u32) {
+        return DrainStats {
+            immediate_popped: 0u32,
+            near_popped: 0u32,
+            far_popped: 0u32,
+            remaining: q.len,
+        }
+    }
+
+    let n: u64 = q.len.to_u64()
+    let c_imm: u64 = 0u64
+    let c_near: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = q.bucket[i]
+        if b == BUCKET_IMMEDIATE { c_imm += 1u64 }
+        else if b == BUCKET_NEAR { c_near += 1u64 }
+        i += 1u64
+    }
+    let c_far: u64 = n - c_imm - c_near
+
+    let p_imm: u64 = 0u64
+    let p_near: u64 = c_imm
+    let p_far: u64 = c_imm + c_near
+    let k: u32 = 0u32
+    while k < q.len {
+        let b: u8 = q.bucket[k.to_u64()]
+        if b == BUCKET_IMMEDIATE {
+            q.order[p_imm] = k
+            p_imm += 1u64
+        } else if b == BUCKET_NEAR {
+            q.order[p_near] = k
+            p_near += 1u64
+        } else {
+            q.order[p_far] = k
+            p_far += 1u64
+        }
+        k += 1u32
+    }
+
+    let written: u32 = 0u32
+    let imm_pop: u32 = 0u32
+    let near_pop: u32 = 0u32
+    let far_pop: u32 = 0u32
+
+    if c_imm > 0u64 && budget.max_immediate > 0u32 && written < out_cap {
+        sbq_heapsort_range(mut q, 0u64, c_imm)
+        let take: u32 = std.num.min<u32>(c_imm.to_u32(), std.num.min<u32>(budget.max_immediate, out_cap - written))
+        imm_pop = sbq_emit_range(mut q, 0u64, take, BUCKET_IMMEDIATE, mut written, mut out)
+    }
+
+    let async_rem: u32 = budget.max_async
+    if c_near > 0u64 && async_rem > 0u32 && written < out_cap {
+        sbq_heapsort_range(mut q, c_imm, c_near)
+        let take: u32 = std.num.min<u32>(c_near.to_u32(), std.num.min<u32>(async_rem, out_cap - written))
+        near_pop = sbq_emit_range(mut q, c_imm, take, BUCKET_NEAR, mut written, mut out)
+        async_rem -= take
+    }
+
+    if c_far > 0u64 && async_rem > 0u32 && written < out_cap {
+        sbq_heapsort_range(mut q, c_imm + c_near, c_far)
+        let take: u32 = std.num.min<u32>(c_far.to_u32(), std.num.min<u32>(async_rem, out_cap - written))
+        far_pop = sbq_emit_range(mut q, c_imm + c_near, take, BUCKET_FAR, mut written, mut out)
+    }
+
+    if written > 0u32 {
+        let ci: u32 = 0u32
+        while ci < q.len {
+            if q.bucket[ci.to_u64()] == 255u8 {
+                sbq_swap_remove(mut q, ci)
+            } else {
+                ci += 1u32
+            }
+        }
+    }
+
+    DrainStats {
+        immediate_popped: imm_pop,
+        near_popped: near_pop,
+        far_popped: far_pop,
+        remaining: q.len,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Baked-model chunk-section meshing wired to `chunk.BakedModelChunkMesher`
+// and `chunk.RegionOriginTable`
+// ---------------------------------------------------------------------------
+
+/// Result of meshing one `chunk.PaddedSection` with `chunk.BakedModelChunkMesher`,
+/// computing its 6-face visibility matrix, and upserting into `chunk.RegionOriginTable`.
+@derive(Copy, Eq)
+pub struct BakedRemeshResult {
+    /// Emitted per-pass quad counts and culled-face count from `chunk.mesh_section_baked`.
+    pub stats: chunk.MeshStats,
+    /// Packed `SectionVisMatrix` bitmask written into the caller's `SectionGrid`.
+    pub vis_bits: u32,
+    /// Assigned region slot (`0..=255`) inside `chunk.RegionOriginTable`, or
+    /// `chunk.REGION_SLOT_INVALID` (`0xFFFF`) on failure or cancellation.
+    pub slot: u16,
+    /// Starting vertex index reserved in the shared region VBO.
+    pub vertex_start: u32,
+    /// Number of `chunk.TerrainVertex` records reserved for this section.
+    pub vertex_count: u32,
+    /// Starting `u32` index reserved in the shared region EBO.
+    pub index_start: u32,
+    /// Number of `u32` indices reserved for this section.
+    pub index_count: u32,
+    /// `true` when the task was rejected because its generation or epoch was stale.
+    pub cancelled: bool,
+    /// `true` when meshing and `chunk.region_origin_table_upsert` both succeeded.
+    pub ok: bool,
+    /// Emitted quad count in `chunk.BAKED_PASS_TRIPWIRE` (`3`, buckets `21..28`).
+    pub tripwire_quads: u32 = 0u32,
+}
+
+/// Returns a failed/empty `BakedRemeshResult`.
+pub fn BakedRemeshResult.empty() -> BakedRemeshResult {
+    BakedRemeshResult {
+        stats: chunk.MeshStats { solid: 0u32, cutout: 0u32, translucent: 0u32, culled_faces: 0u32 },
+        vis_bits: VIS_NONE,
+        slot: chunk.REGION_SLOT_INVALID,
+        vertex_start: 0u32,
+        vertex_count: 0u32,
+        index_start: 0u32,
+        index_count: 0u32,
+        cancelled: false,
+        ok: false,
+        tripwire_quads: 0u32,
+    }
+}
+
+/// Extracts the `4,096`-bit occluder bitset from a `chunk.PaddedSection` using the
+/// packed `is_full_opaque` bitset inside `chunk.BakedModelTable`.
+/// Only states marked `BakedOcclusion.FullOpaque` occlude visibility graph traversal.
+pub fn build_opaque_bits_from_baked_padded(
+    sec: chunk.PaddedSection,
+    is_full_opaque: [u8],
+) -> [u64; 64] {
+    let bits: [u64; 64] = [0u64; 64]
+    if sec.non_air_count == 0u16 || is_full_opaque.len() == 0u64 || !chunk.padded_section_is_valid(sec) {
+        return bits
+    }
+    let states: [u16] = sec.states.view_of()
+    let y: u32 = 0u32
+    while y < chunk.SECTION_SIZE {
+        let z: u32 = 0u32
+        while z < chunk.SECTION_SIZE {
+            let p_row: u64 = chunk.padded_idx(1u32, y + 1u32, z + 1u32).to_u64()
+            let s_row: u32 = chunk.section_idx(0u32, y, z)
+            let w: u64 = (s_row >> 6u32).to_u64()
+            let base_bit: u32 = s_row & 63u32
+            let acc: u64 = bits[w]
+            let x: u32 = 0u32
+            while x < chunk.SECTION_SIZE {
+                let sid: u32 = states[p_row + x.to_u64()].to_u32()
+                if chunk.baked_model_is_full_opaque(is_full_opaque, sid) {
+                    acc = acc | (1u64 << (base_bit + x).to_u64())
+                }
+                x += 1u32
+            }
+            bits[w] = acc
+            z += 1u32
+        }
+        y += 1u32
+    }
+    bits
+}
+
+/// Meshes `padded` at world section `(sx, sy, sz)` directly through
+/// `chunk.BakedModelChunkMesher`, computes its 6-face visibility matrix from
+/// `mesher.models.is_full_opaque`, updates `grid`, and atomically upserts the
+/// resulting `chunk.BakedSectionMesh` into `origin_table`.
+///
+/// The `section_id` embedded into every emitted `chunk.TerrainVertex` is stamped to
+/// `chunk.region_section_slot(sx, sy, sz)` so vertex origins match `origin_table`.
+/// If `origin_table` lacks contiguous VBO/EBO space, `origin_table` preserves any
+/// previous slot entry untouched and returns `ok = false`.
+pub fn mesh_baked_section(
+    mesher: chunk.BakedModelChunkMesher,
+    padded: chunk.PaddedSection,
+    tints: [u32],
+    tint_mode: chunk.BakedTintMode,
+    uniform_tints: [u32; 4],
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    mut mesh_out: chunk.BakedSectionMesh,
+    mut vis_queue: [u16; 4096],
+    mut vis_visited: [u64; 64],
+    mut grid: SectionGrid,
+    mut origin_table: chunk.RegionOriginTable,
+) -> BakedRemeshResult {
+    let slot: u16 = chunk.region_section_slot(sx, sy, sz)
+    let opts: chunk.BakedMeshOptions = chunk.BakedMeshOptions {
+        section_id: slot,
+        tint_mode: tint_mode,
+        uniform_tints: uniform_tints,
+    }
+    let stats: chunk.MeshStats = mesher.mesh_section(padded, tints, opts, mut mesh_out)
+    let tripwire_q: u32 = chunk.baked_mesh_pass_quad_count(mesh_out, chunk.BAKED_PASS_TRIPWIRE)
+    let opaque: [u64; 64] = build_opaque_bits_from_baked_padded(padded, mesher.models.is_full_opaque.view_of())
+    let vis_bits: u32 = compute_section_visibility_into(opaque, mut vis_queue, mut vis_visited)
+    match chunk.region_origin_table_upsert(mut origin_table, sx, sy, sz, mesh_out) {
+        .Some(assigned_slot) => {
+            grid.set_section(sx, sy, sz, vis_bits)
+            let entry: chunk.RegionSectionEntry = origin_table.entries[assigned_slot.to_u64()]
+            BakedRemeshResult {
+                stats: stats,
+                vis_bits: vis_bits,
+                slot: assigned_slot,
+                vertex_start: entry.vertex_span_start,
+                vertex_count: entry.vertex_span_len,
+                index_start: entry.index_span_start,
+                index_count: entry.index_span_len,
+                cancelled: false,
+                ok: true,
+                tripwire_quads: tripwire_q,
+            }
+        },
+        .None => {
+            let res: BakedRemeshResult = BakedRemeshResult.empty()
+            res.stats = stats
+            res.vis_bits = vis_bits
+            res.tripwire_quads = tripwire_q
+            res
+        },
+    }
+}
+
+/// Checks `task` against `queue` for exact generation cancellation before committing
+/// a baked section remesh into `grid` and `origin_table`.
+///
+/// If `task` is stale (`!queue.is_task_current(task)`), returns immediately with
+/// `cancelled = true, ok = false` without touching `mesh_out`, `grid`, or
+/// `origin_table`, and increments `queue.stale_dropped_count`.
+pub fn mesh_baked_section_for_task(
+    mut queue: SectionBuildQueue,
+    task: SectionBuildTask,
+    mesher: chunk.BakedModelChunkMesher,
+    padded: chunk.PaddedSection,
+    tints: [u32],
+    tint_mode: chunk.BakedTintMode,
+    uniform_tints: [u32; 4],
+    mut mesh_out: chunk.BakedSectionMesh,
+    mut vis_queue: [u16; 4096],
+    mut vis_visited: [u64; 64],
+    mut grid: SectionGrid,
+    mut origin_table: chunk.RegionOriginTable,
+) -> BakedRemeshResult {
+    if !queue.try_accept_completed(task) {
+        let res: BakedRemeshResult = BakedRemeshResult.empty()
+        res.cancelled = true
+        return res
+    }
+    mesh_baked_section(
+        mesher,
+        padded,
+        tints,
+        tint_mode,
+        uniform_tints,
+        task.sx,
+        task.sy,
+        task.sz,
+        mut mesh_out,
+        mut vis_queue,
+        mut vis_visited,
+        mut grid,
+        mut origin_table,
+    )
+}
+
+/// Commits an already-meshed worker `chunk.BakedSectionMesh` and `vis_bits` into
+/// `grid` and `origin_table` only if `task` is still the active generation in `queue`.
+pub fn commit_baked_section_if_current(
+    mut queue: SectionBuildQueue,
+    task: SectionBuildTask,
+    mesh: chunk.BakedSectionMesh,
+    vis_bits: u32,
+    mut grid: SectionGrid,
+    mut origin_table: chunk.RegionOriginTable,
+) -> BakedRemeshResult {
+    if !queue.try_accept_completed(task) {
+        let res: BakedRemeshResult = BakedRemeshResult.empty()
+        res.cancelled = true
+        return res
+    }
+    let tripwire_q: u32 = chunk.baked_mesh_pass_quad_count(mesh, chunk.BAKED_PASS_TRIPWIRE)
+    match chunk.region_origin_table_upsert(mut origin_table, task.sx, task.sy, task.sz, mesh) {
+        .Some(assigned_slot) => {
+            grid.set_section(task.sx, task.sy, task.sz, vis_bits)
+            let entry: chunk.RegionSectionEntry = origin_table.entries[assigned_slot.to_u64()]
+            BakedRemeshResult {
+                stats: mesh.stats,
+                vis_bits: vis_bits,
+                slot: assigned_slot,
+                vertex_start: entry.vertex_span_start,
+                vertex_count: entry.vertex_span_len,
+                index_start: entry.index_span_start,
+                index_count: entry.index_span_len,
+                cancelled: false,
+                ok: true,
+                tripwire_quads: tripwire_q,
+            }
+        },
+        .None => {
+            let res: BakedRemeshResult = BakedRemeshResult.empty()
+            res.stats = mesh.stats
+            res.vis_bits = vis_bits
+            res.tripwire_quads = tripwire_q
+            res
+        },
+    }
+}
+
+/// Removes section `(sx, sy, sz)` from `grid`, `origin_table` (releasing and
+/// coalescing its VBO/EBO spans), and forgets its generation slot in `queue`.
+/// Returns `true` if the section was occupied in `origin_table`.
+pub fn remove_baked_section(
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    mut queue: SectionBuildQueue,
+    mut grid: SectionGrid,
+    mut origin_table: chunk.RegionOriginTable,
+) -> bool {
+    let _ = queue.forget_section(sx, sy, sz)
+    grid.clear_section(sx, sy, sz)
+    let slot: u16 = chunk.region_section_slot(sx, sy, sz)
+    chunk.region_origin_table_remove(mut origin_table, slot)
+}
+
+/// Extracts the 7 `SectionFacingRanges` (in quads, `vertex_count / 4`) for `pass`
+/// (`0..=3`) from `mesh.buckets` (28 buckets = `4` passes x `7` faces), shifted by
+/// `base_quad`. Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn baked_mesh_facing_ranges(
+    mesh: chunk.BakedSectionMesh,
+    pass: RenderPass,
+    base_quad: u32,
+) -> SectionFacingRanges {
+    let out: SectionFacingRanges = SectionFacingRanges.empty()
+    let p_u8: u8 = pass.to_u8()
+    let f: u8 = 0u8
+    while f < 7u8 {
+        let r: chunk.BakedBucketRange = mesh.buckets[chunk.baked_mesh_bucket_index(p_u8, f)]
+        let fi: u64 = f.to_u64()
+        out.first[fi] = sat_add_u32(base_quad, r.first_vertex / chunk.TERRAIN_VERTS_PER_QUAD)
+        out.count[fi] = r.vertex_count / chunk.TERRAIN_VERTS_PER_QUAD
+        f += 1u8
+    }
+    out
+}
+
+/// Computes per-slot 7-bit facing masks via `section_visible_face_mask_for_pass` for
+/// every occupied section in `origin_table` across all 4 passes (`0..=3`) and emits
+/// `glMultiDrawElementsBaseVertex` parallel draw slices into `out` via
+/// `chunk.region_origin_table_emit_pass`.
+///
+/// `RenderPass.Tripwire` always receives `FACE_MASK_ALL` (`0x7F`) on occupied slots so
+/// tripwire is never backface-culled from side views. Strictly zero heap allocations when
+/// `out` is pre-reserved. Returns `draw_count`.
+pub fn emit_region_pass_batch(
+    origin_table: chunk.RegionOriginTable,
+    pass: RenderPass,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    mut face_masks: [u8; 256],
+    mut out: chunk.MultiDrawBatch,
+) -> u32 {
+    if origin_table.entries.len() < REGION_ORIGIN_SLOTS {
+        out.counts.clear()
+        out.byte_offsets.clear()
+        out.base_vertices.clear()
+        return 0u32
+    }
+    let slot: u64 = 0u64
+    while slot < REGION_ORIGIN_SLOTS {
+        let e: chunk.RegionSectionEntry = origin_table.entries[slot]
+        if e.occupied {
+            face_masks[slot] = section_visible_face_mask_for_pass(pass, e.sx, e.sy, e.sz, cam_x, cam_y, cam_z)
+        } else {
+            face_masks[slot] = 0u8
+        }
+        slot += 1u64
+    }
+    chunk.region_origin_table_emit_pass(origin_table, pass.to_u8(), face_masks, mut out)
+}

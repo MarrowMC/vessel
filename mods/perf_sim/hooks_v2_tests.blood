@@ -1,0 +1,329 @@
+namespace perf_sim
+
+test "perf_sim_hooks_v2_zero_arg_under_sim_host_v2" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.frame = 5u64 })
+    let processed: u64 = provide { marrow.SimHostV2(sim) } { on_server_tick() }
+    assert processed == 1u64
+    assert provide { marrow.SimHostV2(sim) } { on_shutdown() }
+}
+
+test "perf_sim_hooks_v2_holder_persists_state_across_calls" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let h: PerfSimV2Holder = PerfSimV2Holder.new()
+    let peer: PerfSimV2Holder = h.share()
+    defer peer.release()
+    defer h.release()
+
+    let _ = h.schedule_tick(0u64, 1i32, 64i32, 2i32, 9u32)
+    provide { marrow.SimHostV2(sim) } {
+        assert h.on_server_tick() == 1u64
+        assert peer.on_server_tick() == 2u64
+    }
+
+    let snap: PerfSimV2Snapshot = h.snapshot()
+    assert snap.ticks_processed == 2u64
+    assert snap.scheduled_drained == 1u64
+    assert snap.last_origin_allowed
+}
+
+test "perf_sim_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        let h1: u64 = marrow.Core.state_handle_get()
+        assert h1 != 0u64
+        assert live_generation() == 1u64
+        assert live_enabled()
+        assert on_server_tick() == 1u64
+        assert on_server_tick() == 2u64
+        assert marrow.Core.state_handle_get() == h1
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert("vessel.enabled", "false")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let h_before: u64 = marrow.Core.state_handle_get()
+        assert !on_config_reload()
+        assert live_generation() == 2u64
+        assert !live_enabled()
+        assert on_server_tick() == 2u64
+        assert on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert !std.hot.try_box_drop<PerfSimLiveBox>(h_before)
+        assert on_shutdown()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ps_budget_server_tick() -> u64 needs { marrow.Core } {
+    on_server_tick()
+}
+
+test "perf_sim_hooks_v2_live_camera_anchor_and_budget" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 320.0f64,
+            y: 70.0f64,
+            z: -160.0f64,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            partial_tick: 0.5f32,
+            dim: 0i32,
+            pad: 0u64,
+        })
+        assert on_server_tick() == 1u64
+        assert ps_budget_server_tick() == 2u64
+        assert on_shutdown()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ps_budget_dormant_cycle() -> (bool, bool, u64, bool) needs { marrow.Core } {
+    let init_ok: bool = on_init()
+    let rel_ok: bool = on_config_reload()
+    let ticks: u64 = on_server_tick()
+    let shut_ok: bool = on_shutdown()
+    (init_ok, rel_ok, ticks, shut_ok)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ps_budget_dormant_anchored() -> (bool, u64, bool, u64) needs { marrow.Core } {
+    let rel_ok: bool = on_config_reload()
+    let ticks_rel: u64 = on_server_tick()
+    let init_ok: bool = on_init()
+    let ticks_init: u64 = on_server_tick()
+    (rel_ok, ticks_rel, init_ok, ticks_init)
+}
+
+test "perf_sim_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 5u64
+        s.config.insert("vessel.enabled", "false")
+        s.config.insert("perf_sim.enabled", "true")
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        let (init_ok, rel_ok, ticks, shut_ok): (bool, bool, u64, bool) = ps_budget_dormant_cycle()
+        assert init_ok
+        assert !rel_ok
+        assert ticks == 0u64
+        assert shut_ok
+        assert marrow.Core.state_handle_get() == 0u64
+        assert live_generation() == 0u64
+        assert live_snapshot().is_none()
+        assert !live_enabled()
+
+        marrow.Save.cfg_set("vessel.enabled", "  Off ")
+        let (i2, r2, t2, s2): (bool, bool, u64, bool) = ps_budget_dormant_cycle()
+        assert i2 && !r2 && t2 == 0u64 && s2
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+
+    let logs_off: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_off == 0u64
+
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        assert on_init()
+        assert marrow.Core.state_handle_get() != 0u64
+        assert live_enabled()
+        assert on_server_tick() == 1u64
+    }
+
+    let logs_on: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_on == 1u64
+
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        let (rel_off, ticks_rel, init_off, ticks_init): (bool, u64, bool, u64) = ps_budget_dormant_anchored()
+        assert !rel_off
+        assert ticks_rel == 1u64
+        assert init_off
+        assert ticks_init == 0u64
+        assert live_generation() == 3u64
+        assert !live_enabled()
+        assert on_shutdown()
+    }
+
+    let logs_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs_after == 1u64
+}
+
+test "the master switch beats the perf_sim key, which beats the profile" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    // vessel.enabled, vessel.profile, perf_sim.enabled
+    let cases: [([str; 3], bool); 11] = [
+        (["", "", ""], true),
+        (["", "safe", ""], true),
+        (["", "off", "true"], false),
+        (["", "vanilla_parity", "true"], false),
+        (["true", " OFF\t", ""], false),
+        (["true", "vanilla_parity", ""], false),
+        (["true", "off", "on"], true),
+        (["\tFALSE ", "", "true"], false),
+        (["true", "", "0"], false),
+        (["", "", "No"], false),
+        (["", "", "maybe"], true),
+    ]
+    provide { marrow.SimHostV2(sim) } {
+        for i in 0u64..cases.len() {
+            let (values, enabled): ([str; 3], bool) = cases[i]
+            marrow.Save.cfg_set("vessel.enabled", values[0u64])
+            marrow.Save.cfg_set("vessel.profile", values[1u64])
+            marrow.Save.cfg_set("perf_sim.enabled", values[2u64])
+            assert (i, psk_is_enabled()) == (i, enabled)
+        }
+    }
+}
+
+test "chunks tick around the camera, or around the event chunk when there is no camera" {
+    assert psk_coord_to_chunk(15.9f64) == 0i32
+    assert psk_coord_to_chunk(16.0f64) == 1i32
+    assert psk_coord_to_chunk(-0.1f64) == -1i32
+    assert psk_coord_to_chunk(-16.0f64) == -1i32
+    assert psk_coord_to_chunk(-16.1f64) == -2i32
+    assert psk_coord_to_chunk(std.f64.NAN) == 0i32
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHostV2(sim) } {
+        let ev: marrow.EventContext = marrow.event_context_empty()
+        ev.hook_id = 23u16
+        ev.dim = -1i32
+        ev.cx = 7i32
+        ev.cz = -3i32
+        marrow.sim_set_event_context(sim, ev)
+        assert psk_resolve_anchor() == (-1i32, 7i32, -3i32)
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 320.0f64,
+            y: 70.0f64,
+            z: -160.5f64,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            partial_tick: 0.0f32,
+            dim: 1i32,
+            pad: 0u64,
+        })
+        assert psk_resolve_anchor() == (1i32, 20i32, -11i32)
+    }
+}
+
+@derive(Copy)
+priv struct PsMockVtableState {
+    pub cfg_calls: u32
+    pub other_calls: u32
+}
+
+priv layer PsDisabledVtableInvoker(
+    st: std.sync.Shared<std.sync.Mutex<PsMockVtableState>>,
+): marrow.VtableInvoker {
+    fn call(_ctx: marrow.VtableCallCtx, _svc_id: u32, op: u32, _in_bytes: [u8], mut out: [u8]) -> i32 {
+        if op == marrow.OP_CORE_CFG_GET_STR {
+            std.sync.Shared.with_mutex<PsMockVtableState, ()>(st, |mut s: PsMockVtableState| {
+                s.cfg_calls += 1u32
+            })
+            let resp: Vec<u8> = marrow.encode_opt_str_resp(.Some("false"))
+            let i: u64 = 0u64
+            while i < resp.len() {
+                out[i] = resp[i]
+                i += 1u64
+            }
+            return resp.len().to_i32()
+        }
+        std.sync.Shared.with_mutex<PsMockVtableState, ()>(st, |mut s: PsMockVtableState| {
+            s.other_calls += 1u32
+        })
+        0i32
+    }
+}
+
+test "perf_sim_hooks_v2_vanilla_parity_cold_and_holder_gate" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert("vessel.enabled", "true")
+        s.config.insert("vessel.profile", "vanilla_parity")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert on_init()
+        assert !on_config_reload()
+        assert on_server_tick() == 0u64
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // Explicit per-mod disable under default profile stays cold.
+        marrow.Save.cfg_set("vessel.profile", "")
+        marrow.Save.cfg_set("perf_sim.enabled", "false")
+        assert on_init()
+        assert !on_config_reload()
+        assert on_server_tick() == 0u64
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // Turning it on by reload alone, without on_init, starts it.
+        marrow.Save.cfg_set("perf_sim.enabled", "true")
+        assert on_config_reload() && live_enabled()
+        // Starting again while it is switched off stops it.
+        marrow.Save.cfg_set("perf_sim.enabled", "false")
+        assert on_init() && !live_enabled()
+        assert on_shutdown()
+    }
+    let logs0: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
+    assert logs0 == 0u64
+
+    let h: PerfSimV2Holder = PerfSimV2Holder.new()
+    defer h.release()
+    let _ = h.schedule_tick(0u64, 1i32, 64i32, 2i32, 9u32)
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set("perf_sim.enabled", "")
+        assert h.on_server_tick() == 1u64
+        let before: PerfSimV2Snapshot = h.snapshot()
+
+        marrow.Save.cfg_set("vessel.enabled", "false")
+        assert h.on_server_tick() == 0u64
+        assert h.snapshot() == before
+
+        marrow.Save.cfg_set("vessel.enabled", "true")
+        marrow.Save.cfg_set("vessel.profile", "vanilla_parity")
+        assert h.on_server_tick() == 0u64
+        assert h.snapshot() == before
+    }
+
+    let before_vt: PerfSimV2Snapshot = h.snapshot()
+    let mst: std.sync.Shared<std.sync.Mutex<PsMockVtableState>> =
+        std.sync.Shared.new_mutex<PsMockVtableState>(PsMockVtableState { cfg_calls: 0u32, other_calls: 0u32 })
+    defer std.sync.Shared.release_mutex<PsMockVtableState>(move mst)
+    let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+        vtable_addr: 0x1000u64,
+        host_ctx: 0x2000u64,
+        mod_slot: 0u32,
+        granted_caps: std.u64.MAX,
+    }
+    provide { marrow.VtableInvoker = PsDisabledVtableInvoker(mst) } {
+        provide { marrow.Core = marrow.BmodCoreLayer(ctx) } {
+            assert h.on_server_tick() == 0u64
+        }
+    }
+    assert h.snapshot() == before_vt
+    let (cfg_c, other_c): (u32, u32) =
+        std.sync.Shared.with_mutex<PsMockVtableState, (u32, u32)>(mst, |mut s: PsMockVtableState| -> (u32, u32) {
+            (s.cfg_calls, s.other_calls)
+        })
+    assert cfg_c == 1u32
+    assert other_c == 0u32
+}

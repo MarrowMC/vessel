@@ -1,0 +1,16 @@
+// Unofficial MIT port of malte0811/FerriteCore (v7.0.3, MIT).
+// AOT JVM contract metadata, pure mixed-radix math, and HotSpot savings telemetry
+// matching host-core's VesselAotRuntime (zero FFM bridge, zero duplicate JVM heap).
+Mod {
+    id: "ferrite"
+    name: "FerriteCore (Unofficial Marrow Port)"
+    version: "0.1.0"
+    side: .Both
+    mc: ["1.7.10", "1.21.1", "26.1.2"]
+    caps: []
+    hooks: [.Init, .Shutdown, .ConfigReload]
+    deps: []
+    license: "MIT"
+    authors: ["malte0811", "Marrow Contributors"]
+    repo: "https://github.com/MarrowMC/vessel"
+}
