@@ -12,5 +12,5 @@ Mod {
     deps: []
     license: "MIT"
     authors: ["malte0811", "Marrow Contributors"]
-    repo: "https://github.com/Hona/marrow"
+    repo: "https://github.com/MarrowMC/marrow"
 }
