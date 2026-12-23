@@ -27,6 +27,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -164,8 +166,15 @@ public final class WorldLoadAccel {
     private static final AtomicLong LAST_PREFETCH_NS = new AtomicLong();
     private static final ThreadLocal<Boolean> ALLOW_KEYPAIR_INIT = new ThreadLocal<Boolean>();
 
+    private static final String DESC_BRIDGE_WORLD_LOADER_LOAD =
+        "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;"
+            + "Ljava/util/concurrent/Executor;Ljava/util/concurrent/Executor;)"
+            + "Ljava/util/concurrent/CompletableFuture;";
+
     private static final Object ASYNC_EXEC_LOCK = new Object();
     private static volatile ExecutorService asyncPublishExec;
+    private static final Object PREWARMER_LOCK = new Object();
+    private static volatile WorldStemPrewarmer activeWorldStemPrewarmer;
 
     private WorldLoadAccel() {}
 
@@ -219,6 +228,57 @@ public final class WorldLoadAccel {
         }
         if (exec != null) {
             exec.shutdownNow();
+        }
+    }
+
+    /** Returns the currently installed {@link WorldStemPrewarmer}, or {@code null}. */
+    static WorldStemPrewarmer worldStemPrewarmer() {
+        return activeWorldStemPrewarmer;
+    }
+
+    /** Installs the active {@link WorldStemPrewarmer}. */
+    static void setWorldStemPrewarmer(WorldStemPrewarmer prewarmer) {
+        synchronized (PREWARMER_LOCK) {
+            activeWorldStemPrewarmer = prewarmer;
+        }
+    }
+
+    /** Restores {@code previous} iff {@code installed} is still active, then shuts down {@code installed}. */
+    static void restoreWorldStemPrewarmerIfOwned(WorldStemPrewarmer installed, WorldStemPrewarmer previous) {
+        if (installed == null) {
+            return;
+        }
+        synchronized (PREWARMER_LOCK) {
+            if (activeWorldStemPrewarmer == installed) {
+                activeWorldStemPrewarmer = previous;
+            }
+        }
+        installed.shutdown();
+    }
+
+    /** Triggers a low-priority background {@code WorldStem} pre-warm when enabled and installed. */
+    public static boolean requestWorldStemPrewarm(ClassLoader gameClassLoader) {
+        WorldStemPrewarmer pw = activeWorldStemPrewarmer;
+        return pw != null && pw.requestPrewarm(gameClassLoader);
+    }
+
+    /** Evicts and closes any buffered unconsumed {@code WorldStem} entry on resource reload. */
+    public static void invalidateWorldStemPrewarmer() {
+        WorldStemPrewarmer pw = activeWorldStemPrewarmer;
+        if (pw != null) {
+            pw.invalidate();
+        }
+    }
+
+    /** Shuts down the active {@link WorldStemPrewarmer} and closes any unconsumed resource manager. */
+    public static void shutdownWorldStemPrewarmer() {
+        WorldStemPrewarmer pw;
+        synchronized (PREWARMER_LOCK) {
+            pw = activeWorldStemPrewarmer;
+            activeWorldStemPrewarmer = null;
+        }
+        if (pw != null) {
+            pw.shutdown();
         }
     }
 
@@ -484,6 +544,58 @@ public final class WorldLoadAccel {
             }
         }
 
+        String wlInternal = symbols.findClass(WorldStemPrewarmer.MOJANG_WORLD_LOADER);
+        SymbolTable.Entry wlLoad = symbols.findMethod(
+            WorldStemPrewarmer.MOJANG_WORLD_LOADER, "load", WorldStemPrewarmer.DESC_WORLD_LOADER_LOAD
+        );
+        String wlLoadDesc = resolveDesc(wlLoad, symbols, WorldStemPrewarmer.DESC_WORLD_LOADER_LOAD);
+        if (wlInternal != null && !wlInternal.isEmpty()
+                && wlLoad != null && !wlLoad.name().isEmpty()
+                && wlLoadDesc != null) {
+            String wofInternal = symbols.findClass(WorldStemPrewarmer.MOJANG_WORLD_OPEN_FLOWS);
+            if (wofInternal != null && !wofInternal.isEmpty()) {
+                SymbolTable.Entry loadBlocking = symbols.findMethod(
+                    WorldStemPrewarmer.MOJANG_WORLD_OPEN_FLOWS,
+                    "loadWorldDataBlocking",
+                    WorldStemPrewarmer.DESC_LOAD_WORLD_DATA_BLOCKING
+                );
+                String lbDesc = resolveDesc(loadBlocking, symbols, WorldStemPrewarmer.DESC_LOAD_WORLD_DATA_BLOCKING);
+                if (loadBlocking != null && !loadBlocking.name().isEmpty() && lbDesc != null) {
+                    out.put(wofInternal, Collections.singletonList(ClassFilePatcherV2.MethodHook.redirectInvoke(
+                        loadBlocking.name(),
+                        lbDesc,
+                        wlInternal,
+                        wlLoad.name(),
+                        wlLoadDesc,
+                        BRIDGE_INTERNAL_NAME,
+                        "invokeWorldLoaderLoad",
+                        DESC_BRIDGE_WORLD_LOADER_LOAD
+                    )));
+                }
+            }
+            String cwsInternal = symbols.findClass(WorldStemPrewarmer.MOJANG_CREATE_WORLD_SCREEN);
+            if (cwsInternal != null && !cwsInternal.isEmpty()) {
+                SymbolTable.Entry openFresh = symbols.findMethod(
+                    WorldStemPrewarmer.MOJANG_CREATE_WORLD_SCREEN,
+                    "openFresh",
+                    WorldStemPrewarmer.DESC_CREATE_WORLD_OPEN_FRESH
+                );
+                String ofDesc = resolveDesc(openFresh, symbols, WorldStemPrewarmer.DESC_CREATE_WORLD_OPEN_FRESH);
+                if (openFresh != null && !openFresh.name().isEmpty() && ofDesc != null) {
+                    out.put(cwsInternal, Collections.singletonList(ClassFilePatcherV2.MethodHook.redirectInvoke(
+                        openFresh.name(),
+                        ofDesc,
+                        wlInternal,
+                        wlLoad.name(),
+                        wlLoadDesc,
+                        BRIDGE_INTERNAL_NAME,
+                        "invokeWorldLoaderLoad",
+                        DESC_BRIDGE_WORLD_LOADER_LOAD
+                    )));
+                }
+            }
+        }
+
         return out.isEmpty()
             ? Collections.<String, List<ClassFilePatcherV2.MethodHook>>emptyMap()
             : Collections.unmodifiableMap(out);
@@ -529,22 +641,34 @@ public final class WorldLoadAccel {
         final PhaseTracker phases,
         final HostDiagRing diag
     ) {
+        return createBridgeHook(symbols, phases, diag, null);
+    }
+
+    /** Creates a {@link MarrowBridge.WorldLoadHook} bound to {@code symbols}, {@code phases}, {@code diag}, and an optional {@link WorldStemPrewarmer}. */
+    static MarrowBridge.WorldLoadHook createBridgeHook(
+        final SymbolTable symbols,
+        final PhaseTracker phases,
+        final HostDiagRing diag,
+        final WorldStemPrewarmer prewarmer
+    ) {
         Objects.requireNonNull(symbols, "symbols");
         final PhaseTracker tracker = phases != null ? phases : GLOBAL_PHASES;
-        return new BridgeHookImpl(symbols, tracker, diag);
+        return new BridgeHookImpl(symbols, tracker, diag, prewarmer);
     }
 
     private static final class BridgeHookImpl implements MarrowBridge.WorldLoadHook {
         private final SymbolTable symbols;
         private final PhaseTracker phases;
         private final HostDiagRing diag;
+        private final WorldStemPrewarmer prewarmer;
         private volatile ServerHandles cachedHandles;
         private final Object keyPairLock = new Object();
 
-        BridgeHookImpl(SymbolTable symbols, PhaseTracker phases, HostDiagRing diag) {
+        BridgeHookImpl(SymbolTable symbols, PhaseTracker phases, HostDiagRing diag, WorldStemPrewarmer prewarmer) {
             this.symbols = symbols;
             this.phases = phases;
             this.diag = diag;
+            this.prewarmer = prewarmer;
         }
 
         private ServerHandles handlesFor(Object target) {
@@ -734,6 +858,19 @@ public final class WorldLoadAccel {
         @Override
         public void onServerCantKeepUp() {
             phases.incrementCantKeepUp();
+        }
+
+        @Override
+        public CompletableFuture<?> invokeWorldLoaderLoad(
+            Object initConfig, Object dataSupplier, Object resultFactory, Executor backgroundExecutor, Executor gameExecutor
+        ) {
+            if (prewarmer != null) {
+                return prewarmer.loadOrFallback(initConfig, dataSupplier, resultFactory, backgroundExecutor, gameExecutor);
+            }
+            phases.recordResourcesCacheHit(false);
+            return WorldStemPrewarmer.invokeVanillaDirect(
+                symbols, diag, initConfig, dataSupplier, resultFactory, backgroundExecutor, gameExecutor
+            );
         }
 
         private Object readSpawnChunkRadiusRule(ServerHandles h, Object server) {
@@ -949,6 +1086,8 @@ public final class WorldLoadAccel {
         private boolean printedFirstWorldFrame;
         private boolean printedReceivingClosed;
         private long cantKeepUpCount;
+        private int resourcesCacheHit;
+        private int pendingResourcesCacheHit = -1;
         private long worldGeneration;
         private long activeWorldStartGen = -1L;
 
@@ -994,6 +1133,12 @@ public final class WorldLoadAccel {
                 printedFirstWorldFrame = false;
                 printedReceivingClosed = false;
                 cantKeepUpCount = 0L;
+                if (pendingResourcesCacheHit >= 0) {
+                    resourcesCacheHit = pendingResourcesCacheHit;
+                    pendingResourcesCacheHit = -1;
+                } else {
+                    resourcesCacheHit = 0;
+                }
                 deltasNs[PHASE_WORLD_LOAD_START] = Math.max(0L, clock.getAsLong() - originNs);
             }
         }
@@ -1031,6 +1176,15 @@ public final class WorldLoadAccel {
             }
         }
 
+        /** Records whether {@code WorldLoader.load} served the current/upcoming world from the pre-warmed slot. */
+        public void recordResourcesCacheHit(boolean hit) {
+            synchronized (lock) {
+                int v = hit ? 1 : 0;
+                resourcesCacheHit = v;
+                pendingResourcesCacheHit = v;
+            }
+        }
+
         /** Marks {@code first_world_frame} and returns the formatted stdout line once, or {@code null} if already emitted. */
         public String markFirstWorldFrameAndFormat() {
             synchronized (lock) {
@@ -1041,6 +1195,7 @@ public final class WorldLoadAccel {
                     return null;
                 }
                 printedFirstWorldFrame = true;
+                pendingResourcesCacheHit = -1;
                 if (deltasNs[PHASE_RECEIVING_SCREEN_CLOSED] != UNSET) {
                     printedReceivingClosed = true;
                 }
@@ -1083,6 +1238,13 @@ public final class WorldLoadAccel {
             }
         }
 
+        /** Returns {@code 1} when the current world load hit the pre-warmed {@code WorldStem} slot, else {@code 0}. */
+        public int resourcesCacheHit() {
+            synchronized (lock) {
+                return resourcesCacheHit;
+            }
+        }
+
         /** Formats all phases into a single machine-parseable {@code [Marrow] phase_ms: ...} line. */
         public String formatPhaseMs() {
             synchronized (lock) {
@@ -1113,6 +1275,7 @@ public final class WorldLoadAccel {
                 }
             }
             sb.append(" cant_keep_up=").append(cantKeepUpCount);
+            sb.append(" resources_cache_hit=").append(resourcesCacheHit);
             return sb.toString();
         }
     }
