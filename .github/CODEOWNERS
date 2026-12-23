@@ -1,2 +1,14 @@
-# All changes require owner approval before merging to main.
-* @Hona
+# Core collaborators may merge normal code PRs via squash-merge.
+# CI, workflows, CODEOWNERS, and scripts always require owner approval.
+/.github/ @Hona
+/CODEOWNERS @Hona
+/docs/CODEOWNERS @Hona
+/AGENTS.md @Hona
+*.yml @Hona
+*.yaml @Hona
+*.ps1 @Hona
+*.sh @Hona
+*.bat @Hona
+*.cmd @Hona
+Makefile @Hona
+Dockerfile @Hona
