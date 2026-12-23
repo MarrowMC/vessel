@@ -140,6 +140,24 @@ test "perf_batch_hooks_v2_dim_switch_and_budget" {
     }
 }
 
+test "draws queued in one dimension are not drawn in the next" {
+    let st: PerfBatchV2State = PerfBatchV2State.new()
+    let _ = st.apply_frame_begin_in_dim(1u64, 0i32)
+    let _ = st.multi.submit(mb_draw(mb_opaque_key(1u64, 1u32), 0u32, 64u32, 4u32, 0u32))
+    let _ = st.apply_frame_begin_in_dim(2u64, 1i32)
+    assert st.multi.pending_total() == 0u32 && st.multi.pending_emitted() == 0u32
+}
+
+test "each frame writes vertices into the ring slot its fence guards" {
+    let st: PerfBatchV2State = PerfBatchV2State.new()
+    for frame in 0u64..4u64 {
+        let slot: u32 = st.apply_frame_begin(frame)
+        assert (frame, slot) == (frame, (frame % 3u64).to_u32())
+        assert st.ring.alloc(64u32, 16u32) == .Some(slot * SHARED_RING_SLOT_BYTES)
+        let _ = st.apply_frame_end(frame)
+    }
+}
+
 test "perf_batch_hooks_v2_resize_caches_viewport_and_disabled_skips_frame" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
@@ -351,45 +369,50 @@ test "perf_batch_hooks_v2_profile_off_dormant_bisect_and_reload_flush" {
             }
             _ => assert false,
         }
+
+        // Starting again while it is switched off stops it.
+        marrow.Save.cfg_set("vessel.immediate_batch", "true")
+        assert on_config_reload() && live_enabled()
+        marrow.Save.cfg_set("vessel.immediate_batch", "false")
+        assert on_init() && !live_enabled()
         assert on_shutdown()
     }
 }
 
-test "perf_batch_hooks_v2_alias_key_and_precedence" {
+test "the master switch beats the perf_batch keys, which beat the profile" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
-
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
-        s.viewport_w = 1280i32
-        s.viewport_h = 720i32
-        s.config.insert("vessel.enabled", "true")
-        s.config.insert("vessel.profile", "off")
-        s.config.insert("vessel.multi_bucket_batch", "true")
-    })
+    // vessel.enabled, vessel.profile, perf_batch.enabled, vessel.perf_batch, vessel.immediate_batch, vessel.multi_bucket_batch
+    let cases: [([str; 6], bool); 17] = [
+        (["", "", "", "", "", ""], true),
+        (["", "low_memory", "", "", "", ""], true),
+        (["", "safe", "", "", "", ""], false),
+        (["", "  SAFE_MODE ", "", "", "", ""], false),
+        (["", "safe", "", "true", "", ""], true),
+        (["", "off", "true", "", "", ""], false),
+        (["", "vanilla_parity", "true", "", "", ""], false),
+        (["true", " OFF\t", "", "", "", ""], false),
+        (["true", "vanilla_parity", "", "", "", ""], false),
+        (["true", "off", "on", "", "", ""], true),
+        (["\tFALSE ", "", "true", "true", "true", "true"], false),
+        (["", "", "true", "false", "false", "false"], true),
+        (["", "", "0", "true", "true", "true"], false),
+        (["", "", "", "no", "true", "true"], false),
+        (["", "", "", "", "Off", "true"], false),
+        (["", "", "", "", "", "false"], false),
+        (["", "", "maybe", "", "", ""], true),
+    ]
     provide { marrow.SimHostV2(sim) } {
-        assert on_init()
-        assert live_enabled()
-
-        // Bridge alias overrides the legacy alias, matching Vessel control-config order.
-        marrow.Save.cfg_set("vessel.immediate_batch", "false")
-        assert !on_config_reload()
-        assert !live_enabled()
-
-        // Canonical key overrides both aliases.
-        marrow.Save.cfg_set("vessel.perf_batch", "true")
-        assert on_config_reload()
-        assert live_enabled()
-
-        marrow.Save.cfg_set("vessel.immediate_batch", "true")
-        marrow.Save.cfg_set("vessel.perf_batch", "false")
-        assert !on_config_reload()
-        assert !live_enabled()
-
-        // Mod-local key retains top priority.
-        marrow.Save.cfg_set("perf_batch.enabled", "true")
-        assert on_config_reload()
-        assert live_enabled()
-        assert on_shutdown()
+        for i in 0u64..cases.len() {
+            let (values, enabled): ([str; 6], bool) = cases[i]
+            marrow.Save.cfg_set("vessel.enabled", values[0u64])
+            marrow.Save.cfg_set("vessel.profile", values[1u64])
+            marrow.Save.cfg_set("perf_batch.enabled", values[2u64])
+            marrow.Save.cfg_set("vessel.perf_batch", values[3u64])
+            marrow.Save.cfg_set("vessel.immediate_batch", values[4u64])
+            marrow.Save.cfg_set("vessel.multi_bucket_batch", values[5u64])
+            assert (i, pbk_is_enabled()) == (i, enabled)
+        }
     }
 }
 
@@ -504,65 +527,4 @@ test "perf_batch_hooks_v2_vanilla_parity_cold_and_holder_gate" {
         })
     assert cfg_c == 3u32
     assert other_c == 0u32
-}
-
-test "perf_batch_hooks_v2_safe_profile_defaults_and_override" {
-    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
-    defer marrow.sim_close(move sim)
-
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
-        s.viewport_w = 1280i32
-        s.viewport_h = 720i32
-        s.config.insert("vessel.profile", "safe")
-    })
-    provide { marrow.SimHostV2(sim) } {
-        let (i0, r0, a0, sl0, b0, f0, s0): (bool, bool, u64, u32, u64, u64, bool) = pb_budget_dormant_cycle()
-        assert i0 && !r0 && a0 == 0u64 && sl0 == 0u32 && b0 == 0u64 && f0 == 0u64 && s0
-        assert marrow.Core.state_handle_get() == 0u64
-        assert !live_enabled()
-
-        marrow.Save.cfg_set("vessel.profile", "  SAFE_MODE ")
-        let (i1, r1, a1, sl1, b1, f1, s1): (bool, bool, u64, u32, u64, u64, bool) = pb_budget_dormant_cycle()
-        assert i1 && !r1 && a1 == 0u64 && sl1 == 0u32 && b1 == 0u64 && f1 == 0u64 && s1
-        assert marrow.Core.state_handle_get() == 0u64
-
-        // Low-memory preset keeps perf_batch enabled by default.
-        marrow.Save.cfg_set("vessel.profile", "low_memory")
-        assert on_init()
-        assert marrow.Core.state_handle_get() != 0u64
-        assert live_enabled()
-
-        // Reloading an anchored box into safe disables it without an explicit override.
-        marrow.Save.cfg_set("vessel.profile", "safe")
-        assert !on_config_reload()
-        assert !live_enabled()
-
-        // Explicit overrides re-enable perf_batch under safe without vessel.enabled.
-        marrow.Save.cfg_set("vessel.perf_batch", "true")
-        assert on_config_reload()
-        assert live_enabled()
-
-        marrow.Save.cfg_set("vessel.perf_batch", "")
-        marrow.Save.cfg_set("vessel.immediate_batch", "true")
-        assert on_config_reload()
-        assert live_enabled()
-
-        marrow.Save.cfg_set("vessel.immediate_batch", "")
-        marrow.Save.cfg_set("perf_batch.enabled", "true")
-        assert on_config_reload()
-        assert live_enabled()
-        assert on_shutdown()
-    }
-
-    let h: PerfBatchV2Holder = PerfBatchV2Holder.new()
-    defer h.release()
-    provide { marrow.SimHostV2(sim) } {
-        marrow.Save.cfg_set("perf_batch.enabled", "")
-        marrow.Save.cfg_set("vessel.profile", "safe_mode")
-        let before: PerfBatchV2Snapshot = h.snapshot()
-        assert h.on_frame_begin() == 0u32
-        assert h.on_hud_2d() == 0u64
-        assert h.on_frame_end() == 0u64
-        assert h.snapshot() == before
-    }
 }

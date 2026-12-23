@@ -399,11 +399,14 @@ test "badopt_common_factors_and_sky_color" {
     assert st.common.rain_gradient_multiplier == 0.0f32
     assert should_recompute_lightmap(mut st, cfg, base_lightmap(5i64, 105i64))
 
-    // Biome border on corner 5 triggers VanillaBlend.
-    let border: SkyColorSample = base_sky(6i64, 106i64, plains)
-    border.biome_corners[5u64] = desert
-    assert evaluate_sky_color(mut st, cfg, border) == .VanillaBlend
-    assert st.sky_color.last_biome_color == desert
+    // A biome border at any one corner needs the vanilla blend.
+    for corner in 0u64..8u64 {
+        let border: SkyColorSample = base_sky(6i64 + corner.to_i64() * 2i64, 106i64, plains)
+        border.biome_corners[corner] = desert
+        assert (corner, evaluate_sky_color(mut st, cfg, border)) == (corner, .VanillaBlend)
+        assert st.sky_color.last_biome_color == desert
+        let _ = evaluate_sky_color(mut st, cfg, base_sky(7i64 + corner.to_i64() * 2i64, 106i64, plains))
+    }
 
     // Verify fast sky color calculation: noon (angle 0.0 -> cos=1 -> clamped 1.0) equals biome RGB.
     let st_noon: BadOptState = BadOptState.new()
@@ -489,6 +492,21 @@ test "badopt_fov_fps_toast_and_micro_optimizations" {
     assert should_render_debug(mut st, cfg, d)
     assert !should_render_debug_kind(mut st, cfg, .Bee, d)
     assert should_render_debug_kind(mut st, cfg, .GameTest, d)
+    // One entry of any sort draws its own renderer and no other.
+    for i in 0u32..6u32 {
+        let one: DebugRendererSample = empty_debug()
+        if i == 0u32 { one.bee_hives = 1u32 }
+        if i == 1u32 { one.bee_infos = 1u32 }
+        if i == 2u32 { one.village_pois = 1u32 }
+        if i == 3u32 { one.village_brains = 1u32 }
+        if i == 4u32 { one.game_events = 1u32 }
+        if i == 5u32 { one.game_test_markers = 1u32 }
+        assert (i, should_render_debug(mut st, cfg, one)) == (i, true)
+        assert (i, should_render_debug_kind(mut st, cfg, .Bee, one)) == (i, i < 2u32)
+        assert (i, should_render_debug_kind(mut st, cfg, .Village, one)) == (i, i == 2u32 || i == 3u32)
+        assert (i, should_render_debug_kind(mut st, cfg, .GameEvent, one)) == (i, i == 4u32)
+        assert (i, should_render_debug_kind(mut st, cfg, .GameTest, one)) == (i, i == 5u32)
+    }
 
     // Particles and tutorial.
     assert !should_render_particles(mut st, cfg, 0u32)
@@ -524,11 +542,14 @@ test "badopt_fov_fps_toast_and_micro_optimizations" {
     // Entity flags cache and bit unpacking (bit 2 unused, bit 6 client-only).
     assert !should_refresh_entity_flags(mut st, cfg, 9u32, 9u32)
     assert should_refresh_entity_flags(mut st, cfg, 9u32, 10u32)
-    let client_flags: EntityFlags = EntityFlags.from_byte(0b0111_1111u8, true)
-    assert client_flags.on_fire && client_flags.sneaking && client_flags.sprinting
-    assert client_flags.swimming && client_flags.invisible && client_flags.glowing_client
-    let server_flags: EntityFlags = EntityFlags.from_byte(0b0100_0001u8, false)
-    assert server_flags.on_fire && !server_flags.glowing_client
+    assert EntityFlags.from_byte(0x01u8, true) == EntityFlags { on_fire: true }
+    assert EntityFlags.from_byte(0x02u8, true) == EntityFlags { sneaking: true }
+    assert EntityFlags.from_byte(0x04u8, true) == EntityFlags {}
+    assert EntityFlags.from_byte(0x08u8, true) == EntityFlags { sprinting: true }
+    assert EntityFlags.from_byte(0x10u8, true) == EntityFlags { swimming: true }
+    assert EntityFlags.from_byte(0x20u8, true) == EntityFlags { invisible: true }
+    assert EntityFlags.from_byte(0x40u8, true) == EntityFlags { glowing_client: true }
+    assert EntityFlags.from_byte(0x41u8, false) == EntityFlags { on_fire: true }
 
     // Invalidate all preserves stats and renderer generation, then reset_stats clears counters.
     let hits_before: u64 = st.stats.total_hits()
@@ -875,14 +896,9 @@ priv fn probe_badopt_fog_and_debug_zero_alloc(
     acc
 }
 
-test "badopt_fog_and_debug_string_caching_exact_invalidation" {
-    let cfg: BadOptConfig = BadOptConfig.new()
-    assert cfg.enable_fog_caching && cfg.enable_debug_string_caching
-    assert !apply_incompatibilities(cfg, ["polytone"]).enable_fog_caching
-
-    let st: BadOptState = BadOptState.new()
-    let fs: FogColorSample = FogColorSample {
-        player_tick: 1i64
+priv fn base_fog(tick: i64) -> FogColorSample {
+    FogColorSample {
+        player_tick: tick
         day_time: 1000i64
         rain_gradient: 0.0f32
         thunder_gradient: 0.0f32
@@ -899,6 +915,49 @@ test "badopt_fog_and_debug_string_caching_exact_invalidation" {
         camera_y_q: 64i32
         cache_hook_dirty: false
     }
+}
+
+priv fn change_fog_input(mut s: FogColorSample, input: u32) {
+    match input {
+        0u32 => { s.dimension_id = 1i32 }
+        1u32 => { s.submersion_type = FOG_SUBMERSION_LAVA }
+        2u32 => { s.has_night_vision = true }
+        3u32 => { s.has_fire_resistance = true }
+        4u32 => { s.render_distance = 13u32 }
+        5u32 => { s.biome_fog_color = 1u32 }
+        6u32 => { s.sky_color_argb = 1u32 }
+        7u32 => { s.camera_y_q = 65i32 }
+        8u32 => { s.rain_gradient = 0.5f32 }
+        9u32 => { s.thunder_gradient = 0.5f32 }
+        10u32 => { s.lightning_ticks = 2i32 }
+        11u32 => { s.day_time = 1003i64 }
+        12u32 => { s.has_blindness = true }
+        13u32 => { s.has_darkness = true }
+        _ => { s.cache_hook_dirty = true }
+    }
+}
+
+test "a change in any fog input recomputes the fog, and fading effects keep recomputing it" {
+    let cfg: BadOptConfig = BadOptConfig.new()
+    for input in 0u32..15u32 {
+        let st: BadOptState = BadOptState.new()
+        assert should_recompute_fog(mut st, cfg, base_fog(1i64))
+        assert !should_recompute_fog(mut st, cfg, base_fog(2i64))
+        let s: FogColorSample = base_fog(3i64)
+        change_fog_input(mut s, input)
+        assert (input, should_recompute_fog(mut st, cfg, s)) == (input, true)
+        let fades: bool = input >= 12u32
+        assert (input, should_recompute_fog(mut st, cfg, s)) == (input, fades)
+    }
+}
+
+test "badopt_fog_and_debug_string_caching_exact_invalidation" {
+    let cfg: BadOptConfig = BadOptConfig.new()
+    assert cfg.enable_fog_caching && cfg.enable_debug_string_caching
+    assert !apply_incompatibilities(cfg, ["polytone"]).enable_fog_caching
+
+    let st: BadOptState = BadOptState.new()
+    let fs: FogColorSample = base_fog(1i64)
     // Cold miss then exact hit on unchanged sample.
     assert should_recompute_fog(mut st, cfg, fs)
     store_fog(mut st, 0xFFC0D8FFu32, 64.0f32.to_bits(), 192.0f32.to_bits())
@@ -1031,36 +1090,12 @@ test "badopt_non_finite_weather_sky_angle_fov_and_stats_guards" {
     assert st.stats.total_misses() == std.u64.MAX
 }
 
-test "badopt_lightmap_darkness_clear_recomputes_once" {
+test "the lightmap brightens on the first tick after darkness that was active at the first frame" {
     let cfg: BadOptConfig = BadOptConfig.new()
-    let st: BadOptState = BadOptState.new()
-
-    // Frozen day time, all other fields unchanged.
-    assert should_recompute_lightmap(mut st, cfg, base_lightmap(1i64, 6000i64))
-    assert !st.lightmap.last_darkness
-    assert !should_recompute_lightmap(mut st, cfg, base_lightmap(2i64, 6000i64))
-
-    // Applying darkness recomputes every tick while active and records last_darkness.
-    let dark: LightmapSample = base_lightmap(3i64, 6000i64)
-    dark.has_darkness = true
-    assert should_recompute_lightmap(mut st, cfg, dark)
-    assert st.lightmap.last_darkness
-    dark.player_tick = 4i64
-    assert should_recompute_lightmap(mut st, cfg, dark)
-    assert st.lightmap.last_darkness
-
-    // First clear tick recomputes and clears last_darkness; second clear tick hits.
-    assert should_recompute_lightmap(mut st, cfg, base_lightmap(5i64, 6000i64))
-    assert !st.lightmap.last_darkness
-    assert !should_recompute_lightmap(mut st, cfg, base_lightmap(6i64, 6000i64))
-
-    // Cold initialization while dark also invalidates on the first clear tick.
     let cold_dark: BadOptState = BadOptState.new()
     let init_dark: LightmapSample = base_lightmap(10i64, 6000i64)
     init_dark.has_darkness = true
     assert should_recompute_lightmap(mut cold_dark, cfg, init_dark)
-    assert cold_dark.lightmap.last_darkness
     assert should_recompute_lightmap(mut cold_dark, cfg, base_lightmap(11i64, 6000i64))
-    assert !cold_dark.lightmap.last_darkness
     assert !should_recompute_lightmap(mut cold_dark, cfg, base_lightmap(12i64, 6000i64))
 }

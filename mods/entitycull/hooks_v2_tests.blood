@@ -22,7 +22,46 @@ test "entitycull_hooks_v2_zero_arg_persists_edit_gen_via_save" {
     assert evaluated == 1u64
     assert g1 == 1u64
     assert g2 == 2u64
+    assert provide { marrow.SimHostV2(sim) } { load_saved_edit_gen() } == 2u64
     assert provide { marrow.SimHostV2(sim) } { on_shutdown() }
+}
+
+// Camera at (0.5, 65.5, 0.5) and one player 4 blocks east of it, with a wall on x = 2 in between.
+priv fn ec_state_with_player_behind_wall() -> EntityCullV2State {
+    let st: EntityCullV2State = EntityCullV2State.new()
+    let _ = st.apply_chunk_load_at(1u64, 0i32, 0i32, 4i32, 0i32, true, 0u32)
+    st.grid.fill_box(2i32, 63i32, -2i32, 2i32, 67i32, 2i32, true)
+    st
+}
+
+priv fn ec_player_is_drawn(mut st: EntityCullV2State) -> bool {
+    let players: [u32; 1] = [7u32]
+    let _ = st.apply_frame_begin_at(1u64, 0u64, 0i32, 0.5f64, 65.5f64, 0.5f64, 0.0f32, 0.0f32, players)
+    st.last_visible == 1u64
+}
+
+test "a player behind a wall appears in the same tick the wall is broken" {
+    let st: EntityCullV2State = ec_state_with_player_behind_wall()
+    assert !ec_player_is_drawn(mut st)
+    let _ = st.apply_block_change_at(1u64, 0u64, 0i32, 2i32, 65i32, 0i32, 0u32)
+    assert ec_player_is_drawn(mut st)
+}
+
+test "a player behind a wall appears in the same tick the wall's chunk unloads" {
+    let st: EntityCullV2State = ec_state_with_player_behind_wall()
+    assert !ec_player_is_drawn(mut st)
+    assert st.apply_chunk_unload_at(1u64, 0i32, 0i32, 4i32, -1i32, false, -4i32, 19i32)
+    assert st.apply_chunk_unload_at(1u64, 0i32, 0i32, 4i32, 0i32, false, -4i32, 19i32)
+    assert ec_player_is_drawn(mut st)
+}
+
+test "unloading a column also drops the reported section outside the version's height range" {
+    let st: EntityCullV2State = EntityCullV2State.new()
+    for sy in [-5i32, 20i32] {
+        let _ = st.apply_chunk_load_at(1u64, 0i32, 3i32, sy, 3i32, true, 1u32)
+        assert st.apply_chunk_unload_at(1u64, 0i32, 3i32, sy, 3i32, false, -4i32, 19i32)
+        assert (sy, st.grid.section_count()) == (sy, 0u64)
+    }
 }
 
 test "entitycull_hooks_v2_holder_persists_opacity_grid" {
@@ -139,6 +178,8 @@ test "entitycull_hooks_v2_live_camera_event_context_tall_beacon_and_budget" {
 
     // Cross-version section bounds: 1.7.10 (0..=15), 1.21.1 (-4..=19), 26.1.2 (-4..=19).
     assert eck_section_y_bounds(10710u32) == (0i32, 15i32)
+    assert eck_section_y_bounds(11701u32) == (0i32, 15i32)
+    assert eck_section_y_bounds(11800u32) == (-4i32, 19i32)
     assert eck_section_y_bounds(12101u32) == (-4i32, 19i32)
     assert eck_section_y_bounds(260102u32) == (-4i32, 19i32)
 
@@ -290,6 +331,30 @@ test "entitycull_hooks_v2_idle_frame_cache_and_invalidation" {
         let _ = marrow.sim_add_player(sim, 3u32, 0i32, marrow.Vec3d { x: 12.0f64, y: 64.0f64, z: 0.0f64 })
         assert on_block_place() == 1u64
         assert on_frame_begin() == 3u64
+
+        // So does any change of the camera pose within the tick.
+        let pose: marrow.CameraPose = marrow.CameraPose {
+            x: 1.0f64,
+            y: 65.0f64,
+            z: 1.0f64,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            partial_tick: 0.0f32,
+            dim: 0i32,
+            pad: 0u64,
+        }
+        marrow.sim_set_camera_pose(sim, pose)
+        assert on_frame_begin() == 3u64
+        for moved in 0u32..5u32 {
+            if moved == 0u32 { pose.x = 2.0f64 }
+            if moved == 1u32 { pose.y = 66.0f64 }
+            if moved == 2u32 { pose.z = 2.0f64 }
+            if moved == 3u32 { pose.yaw = 5.0f32 }
+            if moved == 4u32 { pose.pitch = 5.0f32 }
+            let _ = marrow.sim_add_player(sim, 10u32 + moved, 0i32, marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 0.0f64 })
+            marrow.sim_set_camera_pose(sim, pose)
+            assert (moved, on_frame_begin()) == (moved, 4u64 + moved.to_u64())
+        }
         assert on_shutdown()
     }
 }
@@ -411,39 +476,40 @@ test "entitycull_hooks_v2_profile_off_dormant_and_bisect" {
     }
 }
 
-test "entitycull_hooks_v2_alias_key_and_precedence" {
+test "the master switch beats the entitycull keys, which beat the profile" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
-
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
-        s.config.insert("vessel.enabled", "true")
-        s.config.insert("vessel.profile", "off")
-        s.config.insert("vessel.bfs_entity_cull", "true")
-    })
+    // vessel.enabled, vessel.profile, entitycull.enabled, vessel.entity_cull_bfs, vessel.entity_cull, vessel.bfs_entity_cull
+    let cases: [([str; 6], bool); 17] = [
+        (["", "", "", "", "", ""], true),
+        (["", "low_memory", "", "", "", ""], true),
+        (["", "safe", "", "", "", ""], false),
+        (["", "  SAFE_MODE ", "", "", "", ""], false),
+        (["", "safe", "", "true", "", ""], true),
+        (["", "off", "true", "", "", ""], false),
+        (["", "vanilla_parity", "true", "", "", ""], false),
+        (["true", " OFF\t", "", "", "", ""], false),
+        (["true", "vanilla_parity", "", "", "", ""], false),
+        (["true", "off", "on", "", "", ""], true),
+        (["\tFALSE ", "", "true", "true", "true", "true"], false),
+        (["", "", "true", "false", "false", "false"], true),
+        (["", "", "0", "true", "true", "true"], false),
+        (["", "", "", "no", "true", "true"], false),
+        (["", "", "", "", "Off", "true"], false),
+        (["", "", "", "", "", "false"], false),
+        (["", "", "maybe", "", "", ""], true),
+    ]
     provide { marrow.SimHostV2(sim) } {
-        assert on_init()
-        assert live_enabled()
-
-        // Bridge alias overrides the legacy alias, matching Vessel control-config order.
-        marrow.Save.cfg_set("vessel.entity_cull", "false")
-        assert !on_config_reload()
-        assert !live_enabled()
-
-        // Canonical key overrides both aliases.
-        marrow.Save.cfg_set("vessel.entity_cull_bfs", "true")
-        assert on_config_reload()
-        assert live_enabled()
-
-        marrow.Save.cfg_set("vessel.entity_cull", "true")
-        marrow.Save.cfg_set("vessel.entity_cull_bfs", "false")
-        assert !on_config_reload()
-        assert !live_enabled()
-
-        // Mod-local key retains top priority.
-        marrow.Save.cfg_set("entitycull.enabled", "true")
-        assert on_config_reload()
-        assert live_enabled()
-        assert on_shutdown()
+        for i in 0u64..cases.len() {
+            let (values, enabled): ([str; 6], bool) = cases[i]
+            marrow.Save.cfg_set("vessel.enabled", values[0u64])
+            marrow.Save.cfg_set("vessel.profile", values[1u64])
+            marrow.Save.cfg_set("entitycull.enabled", values[2u64])
+            marrow.Save.cfg_set("vessel.entity_cull_bfs", values[3u64])
+            marrow.Save.cfg_set("vessel.entity_cull", values[4u64])
+            marrow.Save.cfg_set("vessel.bfs_entity_cull", values[5u64])
+            assert (i, eck_is_enabled()) == (i, enabled)
+        }
     }
 }
 

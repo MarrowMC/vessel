@@ -299,7 +299,7 @@ public final class VesselLightSimTest {
         testSkyLightExternalHeightmapAndLazyInference();
         testSkyLightStoreIdentityHeightmapIsolation();
         testSkyLightDeferredUniformFillMaterialization();
-        testLightThroughputSanity();
+        testTorchRelightIsExactAndBounded();
         testCollideAxisCubeAndBroadphase();
         testFastTickQueueOrderDedupAndStress();
         testCompactSineLutParity();
@@ -1338,7 +1338,12 @@ public final class VesselLightSimTest {
         engine.initSkyLightColumn(sOpen, 0, 0);
         checkEq(15, sOpen.getSkyLight(8, 8, 8), "stale dense 0 array under open sky becomes 15");
     }
-    private static void testLightThroughputSanity() {
+
+    /**
+     * Invariant: in open air a torch lights every cell with 14 minus its taxicab distance, breaking it leaves no light
+     * behind, and one relight does work proportional to the cells it lights.
+     */
+    private static void testTorchRelightIsExactAndBounded() {
         VesselLightEngine engine = new VesselLightEngine(0, 2);
         TestLightStore store = new TestLightStore(0, 2);
         for (int cz = -1; cz <= 1; cz++) {
@@ -1349,17 +1354,20 @@ public final class VesselLightSimTest {
         engine.resetStats();
 
         Random rng = new Random(0x5EED1234L);
-        long startNs = System.nanoTime();
         for (int i = 0; i < 1000; i++) {
             int x = rng.nextInt(16);
             int y = 16 + rng.nextInt(16); // Center section (0,1,0) inside 3x3x3 neighborhood.
             int z = rng.nextInt(16);
             store.setBlock(x, y, z, 14, 0, 0);
             engine.updateBlockLight(store, x, y, z);
+            int px = rng.nextInt(48) - 16;
+            int py = rng.nextInt(48);
+            int pz = rng.nextInt(48) - 16;
+            int distance = Math.abs(px - x) + Math.abs(py - y) + Math.abs(pz - z);
+            checkEq(Math.max(0, 14 - distance), store.getBlockLight(px, py, pz), "torch light at distance " + distance);
             store.setBlock(x, y, z, 0, 0, 0);
             engine.updateBlockLight(store, x, y, z);
         }
-        long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
 
         // Verify entire 3x3x3 block light field is clean 0.
         int residual = 0;
@@ -1376,11 +1384,10 @@ public final class VesselLightSimTest {
         checkEq(0, residual, "1000 place+break torch relights across 3x3x3 leave 0 residual light");
         checkEq(2000L, stats.blockUpdates(), "throughput stats blockUpdates == 2000");
         checkEq(0L, stats.skyUpdates(), "throughput stats skyUpdates == 0");
-        check(stats.nodesVisited() > 100_000L, "throughput stats nodesVisited populated");
+        // A level 14 torch lights the 3303 cells within distance 13: (2n + 1)(2n^2 + 2n + 3) / 3 for n = 13.
+        check(stats.nodesVisited() <= 1000L * 2L * 3303L,
+            "each lit cell is visited at most once per place and once per break, visited " + stats.nodesVisited());
         check(stats.sectionsTouched() >= 2000L, "throughput stats sectionsTouched populated");
-        check(elapsedMs < 15_000L, "1000 place+break relights finished cleanly (" + elapsedMs + " ms)");
-        System.out.println(
-            "[VesselLightSimTest] 1000 place+break 3x3x3 torch relights in " + elapsedMs + " ms (" + stats + ")");
     }
 
     // -------------------------------------------------------------------------

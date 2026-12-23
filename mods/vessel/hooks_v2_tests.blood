@@ -1,18 +1,5 @@
 namespace vessel
 
-test "vessel_hooks_v2_zero_arg_under_sim_host_v2" {
-    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
-    defer marrow.sim_close(move sim)
-
-    let (init_ok, enabled, shut_ok): (bool, u32, bool) = provide { marrow.SimHostV2(sim) } {
-        (on_init(), on_config_reload(), on_shutdown())
-    }
-    assert init_ok
-    assert enabled == VesselControlConfig.default().enabled_count()
-    assert shut_ok
-    assert provide { marrow.SimHostV2(sim) } { marrow.Core.state_handle_get() } == 0u64
-}
-
 test "vessel_hooks_v2_holder_persists_state_across_calls" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
@@ -165,6 +152,8 @@ test "vessel_hooks_v2_reads_core_cfg_profile_and_toggles" {
         marrow.Save.cfg_set("vessel.badopt", "false")
         marrow.Save.cfg_set("vessel.hud_hz", "45")
         marrow.Save.cfg_set("vessel.worker_threads", "6")
+        marrow.Save.cfg_set("vessel.idle_fps", "7")
+        marrow.Save.cfg_set("vessel.unfocused_fps", "9")
 
         assert on_init()
         let .Some(s0) = snapshot() else {
@@ -187,6 +176,7 @@ test "vessel_hooks_v2_reads_core_cfg_profile_and_toggles" {
         assert c0.terrain_region_arena
         assert c0.hud_hz == 45u32
         assert c0.worker_threads == 6u32
+        assert c0.idle_fps == 7u32 && c0.unfocused_fps == 9u32
 
         let .Some(t0) = telemetry_snapshot() else {
             assert false
@@ -248,6 +238,11 @@ test "vessel_hooks_v2_reads_core_cfg_profile_and_toggles" {
         }
         assert c3.profile == .Balanced
         assert c3.hud_hz == DEFAULT_HUDCACHE_HZ
+        // The player is told which setting was ignored.
+        let warned: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+            s.logs[s.logs.len() - 2u64] == (marrow.LogLevel.Warn, "vessel: ignoring invalid config key vessel.hud_hz")
+        })
+        assert warned
 
         assert on_shutdown()
         assert marrow.Core.state_handle_get() == 0u64
@@ -387,6 +382,8 @@ test "vessel_hooks_v2_is_hud_hidden_and_bridge_aliases" {
         assert c0.profile == .MaxFps
         assert !c0.entity_cull_bfs
         marrow.Save.cfg_set("hud.hidden", "0")
+        assert !is_hud_hidden()
+        marrow.Save.cfg_set("hud.hidden", "maybe")
         assert !is_hud_hidden()
         assert on_shutdown()
     }

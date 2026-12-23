@@ -13,7 +13,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -103,7 +102,6 @@ public final class VesselPerfBenchTest {
         final int total = unique * repeats;
         int[][] pinned = new int[unique][];
 
-        long startNs = System.nanoTime();
         for (int r = 0; r < repeats; r++) {
             for (int u = 0; u < unique; u++) {
                 int[] quad = makeQuad(u, 32);
@@ -116,38 +114,26 @@ public final class VesselPerfBenchTest {
                 }
             }
         }
-        long elapsedNs = System.nanoTime() - startNs;
 
         StatsSnapshot quadStats = interner.stats(PoolKind.QUAD_VERTICES);
         checkEq((long) total, quadStats.totalRequests(), "quad totalRequests");
         checkEq(80_000L, quadStats.hits(), "quad hits");
+        check(quadStats.hitRate() == 0.8, "quad hitRate is 80,000 of 100,000, got " + quadStats.hitRate());
         checkEq(20_000L, quadStats.misses(), "quad misses");
         checkEq(20_000L, quadStats.liveEntries(), "quad liveEntries");
-        check(quadStats.hitRate() >= 0.79, "quad hitRate >= 0.79, got " + quadStats.hitRate());
+
         check(
             quadStats.estimatedBytesSaved() > 10L * 1024L * 1024L,
             "quad estimatedBytesSaved > 10 MiB, got " + quadStats.estimatedBytesSaved()
         );
-        // Spot-check pinned content and prevent premature JIT dead-store elimination.
-        int checksum = 0;
+
         for (int u = 0; u < unique; u += 997) {
             int[] expected = makeQuad(u, 32);
             if (!Arrays.equals(expected, pinned[u])) {
                 fail("pinned quad content corrupted at u=" + u);
                 return;
             }
-            checksum ^= pinned[u][0];
         }
-        check(checksum != Integer.MIN_VALUE, "pinned checksum guard");
-
-        double ms = (double) elapsedNs / 1_000_000.0;
-        System.out.println(String.format(
-            Locale.ROOT,
-            "[bench] quad intern 100k (20k unique): %.2f ms, hitRate=%.3f, saved=%.2f MiB",
-            Double.valueOf(ms),
-            Double.valueOf(quadStats.hitRate()),
-            Double.valueOf((double) quadStats.estimatedBytesSaved() / (1024.0 * 1024.0))
-        ));
     }
 
     private static void testQuadArbitraryLengthsDefensiveCopyAndMethodHandle() throws Exception {
@@ -392,10 +378,8 @@ public final class VesselPerfBenchTest {
             worker.start();
         }
         check(ready.await(10L, TimeUnit.SECONDS), "stress workers ready");
-        long startNs = System.nanoTime();
         go.countDown();
         check(done.await(60L, TimeUnit.SECONDS), "stress workers finished");
-        long elapsedNs = System.nanoTime() - startNs;
 
         Throwable err = firstError.get();
         if (err != null) {
@@ -408,14 +392,6 @@ public final class VesselPerfBenchTest {
         checkEq((long) unique, snap.misses(), "stress misses == unique");
         checkEq(expectedTotal - (long) unique, snap.hits(), "stress hits");
         checkEq((long) unique, snap.liveEntries(), "stress liveEntries == unique");
-
-        double ms = (double) elapsedNs / 1_000_000.0;
-        System.out.println(String.format(
-            Locale.ROOT,
-            "[bench] 8-thread stress 800k ops: %.2f ms (%.0f ops/s)",
-            Double.valueOf(ms),
-            Double.valueOf((double) expectedTotal / (ms / 1000.0))
-        ));
     }
 
     private static void testInternerConcurrentReloadRace() throws Exception {

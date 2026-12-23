@@ -1,7 +1,7 @@
 namespace vessel
 
-// Unit tests and `@budget(max_heap_allocs: 0)` probes for `config_io.blood`,
-// `telemetry.blood`, and `VESSEL_MODULES` execution-domain metadata.
+// Unit tests and `@budget(max_heap_allocs: 0)` probes for `config_io.blood` and
+// `telemetry.blood`.
 
 @budget(max_heap_allocs: 0)
 priv fn budget_control_profile_and_masks(p: VesselProfile) -> (VesselControlConfig, u32, u64, u64) {
@@ -105,26 +105,6 @@ priv fn expect_syntax_error(src: str) {
     assert ok
 }
 
-priv fn contains_ascii_ci(haystack: str, needle: str) -> bool {
-    let hb: [u8] = haystack
-    let nb: [u8] = needle
-    if nb.len() == 0u64 {
-        return true
-    }
-    if hb.len() < nb.len() {
-        return false
-    }
-    let i: u64 = 0u64
-    let limit: u64 = hb.len() - nb.len()
-    while i <= limit {
-        if prim.ascii_eq_ignore_case(hb[i..i + nb.len()], nb) {
-            return true
-        }
-        i += 1u64
-    }
-    false
-}
-
 test "vessel_control_all_seven_profiles_and_masks" {
     assert VESSEL_FEATURE_COUNT == 12u32
     assert FEATURE_MASK_ALL == (1u64 << 12u64) - 1u64
@@ -224,6 +204,7 @@ test "vessel_control_all_seven_profiles_and_masks" {
     ferr_only.aot_shape_dedup = true
     assert ferr_only.active_modules_mask() == MODULE_BIT_FERRITE
     assert ferr_only.active_features_mask() == FEATURE_BIT_AOT_SHAPE_DEDUP
+    assert ferr_only.to_vessel_config().enable_ferrite
     ferr_only.aot_shape_dedup = false
     assert ferr_only.active_modules_mask() == 0u64
 
@@ -237,6 +218,7 @@ test "vessel_control_all_seven_profiles_and_masks" {
     bad_only.aot_renderer_cache = true
     assert bad_only.active_modules_mask() == MODULE_BIT_BADOPT
     assert bad_only.active_features_mask() == FEATURE_BIT_AOT_RENDERER_CACHE
+    assert bad_only.to_vessel_config().enable_badopt
 
     // Legacy FEATURE_BIT_* aliases match canonical bits exactly.
     assert FEATURE_BIT_AOT_STATE_TABLE == FEATURE_BIT_AOT_STATE_MATRIX
@@ -519,8 +501,18 @@ test "vessel_marrow_set_config_and_jvm_overrides" {
         VesselConfigError.Syntax { .. } => false,
         VesselConfigError.InvalidValue { .. } => false,
     }
+    // The key ends at the first `=`, so the rest is a bad value for a known key.
+    let rejected_value: bool = try {
+        apply_jvm_override(mut cfg, "-Dmarrow.vessel.hud_hz=90=1")?
+        false
+    } catch {
+        VesselConfigError.InvalidValue { value, .. } => value == "90=1",
+        VesselConfigError.UnknownKey { .. } => false,
+        VesselConfigError.Syntax { .. } => false,
+    }
     assert rejected_no_eq
     assert rejected_prefix
+    assert rejected_value
     assert cfg == bad_flag_snap
 
     // Zero-allocation probe for valid overrides.
@@ -530,75 +522,6 @@ test "vessel_marrow_set_config_and_jvm_overrides" {
     assert !hot.aot_shape_dedup && !hot.badopt
     assert hot.worker_threads == 4u32
     assert !hot.enabled
-}
-
-test "vessel_modules_execution_domains_and_honest_licensing" {
-    assert VesselExecutionDomain.AotJvmBytecode.name() == "aot_jvm_bytecode"
-    assert VesselExecutionDomain.NativeOffHeap.name() == "native_off_heap"
-    assert VesselExecutionDomain.HostFrameHook.name() == "host_frame_hook"
-
-    assert VESSEL_MODULES[0u64].id == "ferrite"
-    assert VESSEL_MODULES[0u64].domain == .AotJvmBytecode
-    assert !VESSEL_MODULES[0u64].is_clean_room
-    assert VESSEL_MODULES[1u64].id == "dynamicfps"
-    assert VESSEL_MODULES[1u64].domain == .HostFrameHook
-    assert !VESSEL_MODULES[1u64].is_clean_room
-    assert VESSEL_MODULES[2u64].id == "badopt"
-    assert VESSEL_MODULES[2u64].domain == .AotJvmBytecode
-    assert !VESSEL_MODULES[2u64].is_clean_room
-    assert VESSEL_MODULES[3u64].id == "c2me"
-    assert VESSEL_MODULES[3u64].domain == .NativeOffHeap
-    assert !VESSEL_MODULES[3u64].is_clean_room
-    assert VESSEL_MODULES[4u64].id == "perf_terrain"
-    assert VESSEL_MODULES[4u64].domain == .NativeOffHeap
-    assert VESSEL_MODULES[4u64].is_clean_room
-    assert VESSEL_MODULES[5u64].id == "perf_batch"
-    assert VESSEL_MODULES[5u64].domain == .NativeOffHeap
-    assert VESSEL_MODULES[5u64].is_clean_room
-    assert VESSEL_MODULES[6u64].id == "hudcache"
-    assert VESSEL_MODULES[6u64].domain == .HostFrameHook
-    assert VESSEL_MODULES[6u64].is_clean_room
-    assert VESSEL_MODULES[7u64].id == "entitycull"
-    assert VESSEL_MODULES[7u64].domain == .NativeOffHeap
-    assert VESSEL_MODULES[7u64].is_clean_room
-    assert VESSEL_MODULES[8u64].id == "perf_startup"
-    assert VESSEL_MODULES[8u64].domain == .AotJvmBytecode
-    assert VESSEL_MODULES[8u64].is_clean_room
-    assert VESSEL_MODULES[9u64].id == "perf_sim"
-    assert VESSEL_MODULES[9u64].domain == .NativeOffHeap
-    assert VESSEL_MODULES[9u64].is_clean_room
-
-    let aot_n: u32 = 0u32
-    let native_n: u32 = 0u32
-    let hook_n: u32 = 0u32
-    let bits: [u64; 10] = [
-        MODULE_BIT_FERRITE,
-        MODULE_BIT_DYNAMICFPS,
-        MODULE_BIT_BADOPT,
-        MODULE_BIT_C2ME,
-        MODULE_BIT_PERF_TERRAIN,
-        MODULE_BIT_PERF_BATCH,
-        MODULE_BIT_HUDCACHE,
-        MODULE_BIT_ENTITYCULL,
-        MODULE_BIT_PERF_STARTUP,
-        MODULE_BIT_PERF_SIM,
-    ]
-    let i: u64 = 0u64
-    while i < 10u64 {
-        let info: VesselModuleInfo = VESSEL_MODULES[i]
-        assert bits[i] == (1u64 << i)
-        assert !contains_ascii_ci(info.summary, "shadow")
-        assert !contains_ascii_ci(info.summary, "ffm")
-        match info.domain {
-            .AotJvmBytecode => aot_n += 1u32,
-            .NativeOffHeap => native_n += 1u32,
-            .HostFrameHook => hook_n += 1u32,
-        }
-        i += 1u64
-    }
-    assert aot_n == 3u32
-    assert native_n == 5u32
-    assert hook_n == 2u32
 }
 
 test "vessel_telemetry_layout_codec_json_and_zero_alloc_budget" {

@@ -168,6 +168,37 @@ test "state_cache tracks 16 texture units, unknown active unit, and deletions" {
     assert !c.is_tex_2d_valid(16u32)
 }
 
+// Factors as OpenGL enum values, in glBlendFuncSeparate order: source rgb, destination rgb, source alpha, destination alpha.
+priv fn blend_factors(c: GlStateCache) -> [u32; 4] {
+    [c.blend_src_rgb, c.blend_dst_rgb, c.blend_src_a, c.blend_dst_a]
+}
+
+test "each translucent blend mode sends its own GL factors" {
+    let c: GlStateCache = GlStateCache.new()
+    let _ = c.apply_blend_mode(BlendMode.Alpha)
+    assert blend_factors(c) == [0x0302u32, 0x0303u32, 1u32, 0x0303u32]
+    let _ = c.apply_blend_mode(BlendMode.Premultiplied)
+    assert blend_factors(c) == [1u32, 0x0303u32, 1u32, 0x0303u32]
+    let _ = c.apply_blend_mode(BlendMode.Additive)
+    assert blend_factors(c) == [1u32, 1u32, 1u32, 1u32]
+    let _ = c.apply_blend_mode(BlendMode.Multiply)
+    assert blend_factors(c) == [0x0306u32, 0u32, 0x0304u32, 0u32]
+}
+
+test "invalidating one slot sends only that slot again" {
+    let c: GlStateCache = GlStateCache.new()
+    let _ = c.use_program(5u32)
+    let _ = c.bind_vao(6u32)
+    let _ = c.bind_tex_2d_unit(1u32, 11u32)
+    let _ = c.bind_tex_2d_unit(2u32, 12u32)
+    c.invalidate_bits(VALID_PROGRAM)
+    c.invalidate_tex_2d(1u32)
+    assert c.use_program(5u32)
+    assert !c.bind_vao(6u32)
+    assert c.bind_tex_2d_unit(1u32, 11u32).issue_bind
+    assert !c.bind_tex_2d_unit(2u32, 12u32).issue_bind
+}
+
 test "state_cache invalidate_all, viewport guard, blend modes, and object delete" {
     let c: GlStateCache = GlStateCache.new()
     assert c.use_program(10u32)
@@ -217,6 +248,7 @@ test "state_cache invalidate_all, viewport guard, blend modes, and object delete
     assert c.calls_issued == 0u64 && c.calls_saved == 0u64 && c.invalidations == 0u64
     assert !c.set_viewport(1i32, 2i32, 1280i32, 720i32)
     assert c.calls_saved == 1u64
+    assert c.set_viewport(1i32, 2i32, 1280i32, 721i32)
 }
 
 // ---------------------------------------------------------------------------
@@ -417,6 +449,20 @@ test "draw_batcher indexed draws, overflow guards, and capacity flush_required" 
     let idx_cmd: DrawCmd = match b.get_cmd(0u32) { .Some(v) => v, .None => DrawCmd.empty() }
     assert idx_cmd.index_count == 12u32 && idx_cmd.vertex_count == 8u32
 
+    let edge: DrawBatcher = DrawBatcher.with_capacity(8u32)
+    let _ = edge.submit(make_req(k1, DrawDomain.Hud, Primitive.Triangles, 0u64, 0u64, 64u64, 0u32, 4u32, 0u32, 0u32))
+    // Plain after indexed and indexed after plain never merge, even when every range lines up.
+    assert edge.submit(make_req(k1, DrawDomain.Hud, Primitive.Triangles, 0u64, 64u64, 64u64, 4u32, 4u32, 0u32, 6u32))
+        == SubmitResult.Started { cmd_index: 1u32 }
+    assert edge.submit(make_req(k1, DrawDomain.Hud, Primitive.Triangles, 0u64, 128u64, 64u64, 8u32, 4u32, 6u32, 0u32))
+        == SubmitResult.Started { cmd_index: 2u32 }
+    // Bytes line up but one vertex is skipped.
+    assert edge.submit(make_req(k1, DrawDomain.Hud, Primitive.Triangles, 0u64, 192u64, 64u64, 13u32, 4u32, 0u32, 0u32))
+        == SubmitResult.Started { cmd_index: 3u32 }
+    // An indexed draw that reuses earlier vertices still draws.
+    assert edge.submit(make_req(k1, DrawDomain.Hud, Primitive.Triangles, 0u64, 256u64, 0u64, 0u32, 0u32, 0u32, 6u32))
+        == SubmitResult.Started { cmd_index: 4u32 }
+
     assert b.submit(make_req(k2, DrawDomain.Hud, Primitive.Triangles, 0u64, 128u64, 48u64, 8u32, 3u32, 0u32, 0u32))
         == SubmitResult.Started { cmd_index: 1u32 }
     assert b.is_full()
@@ -616,18 +662,22 @@ test "fuzz_256 state_cache matches shadow GL oracle" {
             if op == 0u64 {
                 let v: u32 = rng.below(6u64).to_u32()
                 if c.use_program(v) { s.program = v }
+                assert s.program == v
                 logical_calls += 1u64
             } else if op == 1u64 {
                 let v: u32 = rng.below(6u64).to_u32()
                 if c.bind_vao(v) { s.vao = v }
+                assert s.vao == v
                 logical_calls += 1u64
             } else if op == 2u64 {
                 let v: u32 = rng.below(6u64).to_u32()
                 if c.bind_vbo(v) { s.vbo = v }
+                assert s.vbo == v
                 logical_calls += 1u64
             } else if op == 3u64 {
                 let u: u32 = rng.below(19u64).to_u32()
                 if c.set_active_tex_unit(u) { s.active_tex = u }
+                assert s.active_tex == u
                 logical_calls += 1u64
             } else if op == 4u64 {
                 let t: u32 = rng.below(8u64).to_u32()
@@ -650,6 +700,7 @@ test "fuzz_256 state_cache matches shadow GL oracle" {
             } else if op == 6u64 {
                 let v: bool = (rng.next() & 1u64) != 0u64
                 if c.set_blend_enabled(v) { s.blend_en = v }
+                assert s.blend_en == v
                 logical_calls += 1u64
             } else if op == 7u64 {
                 let a: u32 = rng.below(4u64).to_u32()
@@ -662,22 +713,27 @@ test "fuzz_256 state_cache matches shadow GL oracle" {
                     s.src_a = e
                     s.dst_a = f
                 }
+                assert (s.src_rgb, s.dst_rgb, s.src_a, s.dst_a) == (a, b, e, f)
                 logical_calls += 1u64
             } else if op == 8u64 {
                 let v: bool = (rng.next() & 1u64) != 0u64
                 if c.set_depth_test(v) { s.depth_test = v }
+                assert s.depth_test == v
                 logical_calls += 1u64
             } else if op == 9u64 {
                 let v: bool = (rng.next() & 1u64) != 0u64
                 if c.set_depth_mask(v) { s.depth_mask = v }
+                assert s.depth_mask == v
                 logical_calls += 1u64
             } else if op == 10u64 {
                 let v: bool = (rng.next() & 1u64) != 0u64
                 if c.set_cull_face(v) { s.cull_face = v }
+                assert s.cull_face == v
                 logical_calls += 1u64
             } else if op == 11u64 {
                 let v: bool = (rng.next() & 1u64) != 0u64
                 if c.set_scissor_enabled(v) { s.scissor = v }
+                assert s.scissor == v
                 logical_calls += 1u64
             } else if op == 12u64 {
                 let x: i32 = rng.below(8u64).to_i32() - 2i32
@@ -688,15 +744,18 @@ test "fuzz_256 state_cache matches shadow GL oracle" {
                     s.viewport = [x, y, w, h]
                 }
                 if w >= 0i32 && h >= 0i32 {
+                    assert s.viewport == [x, y, w, h]
                     logical_calls += 1u64
                 }
             } else if op == 13u64 {
                 let m: u8 = rng.below(256u64).to_u8()
                 if c.set_color_mask(m) { s.color_mask = m & COLOR_MASK_ALL }
+                assert s.color_mask == (m & COLOR_MASK_ALL)
                 logical_calls += 1u64
             } else if op == 14u64 {
                 let v: u32 = rng.below(6u64).to_u32()
                 if c.bind_fbo(v) { s.fbo = v }
+                assert s.fbo == v
                 logical_calls += 1u64
             } else if op == 15u64 {
                 // Simulate vanilla GPU mutations followed by invalidate_all.

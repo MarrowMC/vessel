@@ -205,6 +205,18 @@ test "c2me_config_bcfg_roundtrip" {
     assert parsed == custom.normalized()
     assert parsed.max_in_flight() == 12u32
 
+    // Each switch is saved under its own key.
+    for flag in 0u32..6u32 {
+        let one: C2meConfig = cfg
+        if flag == 0u32 { one.async_serialization = !cfg.async_serialization }
+        if flag == 1u32 { one.recover_from_errors = !cfg.recover_from_errors }
+        if flag == 2u32 { one.allow_poi_unloading = !cfg.allow_poi_unloading }
+        if flag == 3u32 { one.sync_player_tickets = !cfg.sync_player_tickets }
+        if flag == 4u32 { one.low_memory_mode = !cfg.low_memory_mode }
+        if flag == 5u32 { one.use_legacy_scheduling = !cfg.use_legacy_scheduling }
+        assert (flag, C2meConfig.parse_bcfg(bcfg.encode(one.to_bcfg()), small_env)) == (flag, one)
+    }
+
     // Default placeholder and out-of-range normalization.
     let raw: str = "globalExecutorParallelism = default\nthreadPoolPriority = 99\nlockStripes = 17\n[generalOptimizations.autoSave]\nmode = \"VANILLA\"\n"
     let p2: C2meConfig = C2meConfig.parse_bcfg(raw, win_env)
@@ -302,6 +314,21 @@ test "c2me_lock_canonical_order_and_halos" {
     let tiny: ChunkRadiusLockTable = ChunkRadiusLockTable.with_capacity(8u32, 16u32)
     assert tiny.try_acquire_radius_for(0u32, .WorldGen, 0i32, 0i32, 1u32, 1u64) == .TableFull
     assert tiny.locked_count() == 0u32
+}
+
+test "the same chunks locked in several dimensions keep separate owners" {
+    // Full, so that the entries of different dimensions share probe runs.
+    let tbl: ChunkRadiusLockTable = ChunkRadiusLockTable.with_capacity(2312u32, 64u32)
+    for dim in 0u32..8u32 {
+        assert tbl.try_acquire_radius_for(dim, .WorldGen, 0i32, 0i32, 8u32, dim.to_u64() + 1u64) is .Acquired
+    }
+    for dim in 0u32..8u32 {
+        for cx in -8i32..9i32 {
+            for cz in -8i32..9i32 {
+                assert (dim, cx, cz, tbl.owner_of(dim, .WorldGen, cx, cz)) == (dim, cx, cz, .Some(dim.to_u64() + 1u64))
+            }
+        }
+    }
 }
 
 test "c2me_lock_backward_shift_integrity" {
@@ -418,6 +445,87 @@ test "c2me_scheduler_priority_and_sync_load" {
     assert sched.locks.locked_count() == 0u32
 }
 
+test "queued chunks are taken in the order the player needs them now" {
+    for change in 0u32..6u32 {
+        let sched: ChunkGenScheduler = ChunkGenScheduler.new(C2meConfig.default(4u32))
+        sched.set_enforce_dependencies(false)
+        for cx in [0i32, 10i32, 20i32, 28i32] {
+            assert sched.enqueue(0u32, cx, 0i32, .Empty, FULL_CHUNK_LEVEL).is_some()
+        }
+        // Taking the nearest chunk first sorts the queue, so each change below has to sort it again.
+        let .Some(nearest) = sched.try_pop_ready(0u32) else { assert false; return }
+        assert nearest.cx == 0i32 && sched.complete_ticket(nearest, true)
+
+        let next: i32 = 20i32
+        if change == 0u32 { next = 10i32 }
+        if change == 1u32 { sched.set_focus(20i32, 0i32) }
+        if change == 2u32 { assert sched.update_ticket_level(0u32, 20i32, 0i32, ENTITY_TICKING_LEVEL) == 1u32 }
+        if change == 3u32 {
+            sched.set_sync_load(0u32, 20i32, 0i32)
+            // Chunk 28 is raised to level 8, but a ticket that is already more urgent keeps its level.
+            assert sched.effective_level(0u32, 28i32, 0i32, FULL_CHUNK_LEVEL) == 8i32
+            assert sched.effective_level(0u32, 28i32, 0i32, 3i32) == 3i32
+        }
+        if change == 4u32 {
+            // A thread that waits for a chunk in another dimension changes nothing here.
+            sched.set_sync_load(1u32, 20i32, 0i32)
+            next = 10i32
+        }
+        if change == 5u32 {
+            sched.set_sync_load(0u32, 20i32, 0i32)
+            let .Some(waited) = sched.try_pop_ready(0u32) else { assert false; return }
+            assert waited.cx == 20i32 && sched.complete_ticket(waited, true)
+            sched.clear_sync_load()
+            next = 10i32
+        }
+        let .Some(popped) = sched.try_pop_ready(0u32) else { assert false; return }
+        assert (change, popped.cx) == (change, next)
+    }
+}
+
+test "a chunk never goes back a stage, and failed work does not advance it" {
+    let sched: ChunkGenScheduler = ChunkGenScheduler.new(C2meConfig.default(4u32))
+    sched.set_enforce_dependencies(false)
+    assert sched.set_chunk_status(0u32, 0i32, 0i32, .Full)
+    assert sched.enqueue(0u32, 0i32, 0i32, .Noise, FULL_CHUNK_LEVEL).is_some()
+    let .Some(late) = sched.try_pop_ready(0u32) else { assert false; return }
+    assert sched.complete_ticket(late, true)
+    assert sched.chunk_status(0u32, 0i32, 0i32) == .Some(.Full)
+
+    assert sched.enqueue(0u32, 1i32, 0i32, .Noise, FULL_CHUNK_LEVEL).is_some()
+    let .Some(broken) = sched.try_pop_ready(0u32) else { assert false; return }
+    assert sched.complete_ticket(broken, false)
+    assert sched.chunk_status(0u32, 1i32, 0i32).is_none()
+    assert sched.failed_count == 1u64
+}
+
+test "work cancelled while a worker runs it is never applied" {
+    let cfg: C2meConfig = C2meConfig.default(4u32)
+    cfg.max_pending_tickets = 4u32
+    cfg.lock_table_capacity = 32u32
+    let sched: ChunkGenScheduler = ChunkGenScheduler.new(cfg)
+    sched.set_enforce_dependencies(false)
+    // Leaving the world drops the running task and gives every queue slot back.
+    for round in 0u32..2u32 {
+        for cx in 0i32..4i32 {
+            assert (round, cx, sched.enqueue(0u32, cx, 0i32, .Empty, FULL_CHUNK_LEVEL).is_some()) == (round, cx, true)
+        }
+        assert sched.enqueue(0u32, 4i32, 0i32, .Empty, FULL_CHUNK_LEVEL).is_none()
+        let .Some(task) = sched.try_pop_worker_task(0u32, 0u32) else { assert false; return }
+        assert sched.cancel_all() == 3u32
+        assert !sched.is_task_current(task)
+        assert sched.complete_worker_task(task, WP_STATUS_OK)
+        assert sched.chunk_status(0u32, 0i32, 0i32).is_none()
+    }
+
+    // More chunks unload during one task than the 8192 slots that remember them.
+    assert sched.enqueue(0u32, 0i32, 0i32, .Empty, FULL_CHUNK_LEVEL).is_some()
+    let .Some(task) = sched.try_pop_worker_task(0u32, 0u32) else { assert false; return }
+    for cx in 1i32..8200i32 { let _ = sched.cancel_chunk(0u32, cx, 0i32) }
+    let _ = sched.cancel_chunk(0u32, 0i32, 0i32)
+    assert !sched.is_task_current(task)
+}
+
 test "c2me_scheduler_per_worker_cap_and_no_hol_block" {
     let cfg: C2meConfig = C2meConfig.default(4u32)
     cfg.global_executor_parallelism = 2u32
@@ -482,8 +590,17 @@ test "c2me_scheduler_dependency_radius_pipeline" {
     let _ = sched.set_chunk_status(0u32, 8i32, 8i32, .Empty)
     assert sched.try_pop_ready(0u32) is .None
 
-    // Satisfy corner (8,8): Features becomes ready!
+    // The corner is ready, but the chunk itself is a stage behind.
     let _ = sched.set_chunk_status(0u32, 8i32, 8i32, .StructureStarts)
+    let _ = sched.set_chunk_status(0u32, 0i32, 0i32, .Surface)
+    assert sched.try_pop_ready(0u32) is .None
+
+    // A mesh only needs its locks, so it does not wait for generation.
+    assert sched.enqueue_mesh(0u32, 200i32, 4i32, 0i32, 33i32, 200u32, 1u32).is_some()
+    let .Some(mesh) = sched.try_pop_ready(0u32) else { assert false; return }
+    assert mesh.job_kind == .ChunkMesh && sched.complete_ticket(mesh, true)
+
+    let _ = sched.set_chunk_status(0u32, 0i32, 0i32, .Carvers)
     let tf: Option<ChunkTicket> = sched.try_pop_ready(0u32)
     assert tf is .Some(_)
     if tf is .Some(t) {
@@ -793,12 +910,14 @@ test "c2me_sorted_dim_cx_cz_batch_locks_and_meshing_usage" {
     assert tbl.locked_count() == 3u32
     assert tbl.max_stripe_load() >= 1u32
 
-    // Contending on (0, -1, 4, Meshing) reports first conflict in sorted (dim, cx, cz, usage) order and rolls back.
-    let clash: [ChunkLockKey; 2] = [
+    // Contending on (0, -1, 4, Meshing) reports first conflict in sorted (dim, cx, cz, usage) order
+    // and gives back the free lock taken just before it.
+    let clash: [ChunkLockKey; 3] = [
         ChunkLockKey { dim: 1u32, cx: 2i32, cz: 3i32, usage: .WorldGen },
         ChunkLockKey { dim: 0u32, cx: -1i32, cz: 4i32, usage: .Meshing },
+        ChunkLockKey { dim: 0u32, cx: -9i32, cz: 0i32, usage: .WorldGen },
     ]
-    let sc2: [ChunkLockKey; 2] = clash
+    let sc2: [ChunkLockKey; 3] = clash
     assert tbl.try_acquire_batch_sorted(clash, mut sc2, 20u64) == .Contended { cx: -1i32, cz: 4i32, owner: 10u64 }
     assert tbl.locked_count() == 3u32
     assert tbl.release_batch(keys, 10u64) == 3u32

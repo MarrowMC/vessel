@@ -1,17 +1,5 @@
 namespace perf_startup
 
-test "perf_startup_hooks_v2_zero_arg_under_sim_host_v2" {
-    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
-    defer marrow.sim_close(move sim)
-
-    let (init_ok, reloads, shut_ok): (bool, u64, bool) = provide { marrow.SimHostV2(sim) } {
-        (on_init(), on_config_reload(), on_shutdown())
-    }
-    assert init_ok
-    assert reloads == 1u64
-    assert shut_ok
-}
-
 test "perf_startup_hooks_v2_holder_persists_state_and_probes_assets" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)

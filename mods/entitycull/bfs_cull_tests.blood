@@ -61,6 +61,8 @@ test "section_vis_bitset_layout_and_packing" {
     vis.recenter(10i32, 0i32, -10i32)
     assert vis.origin() == section_pos(10i32, 0i32, -10i32)
     assert vis.visible_count() == 0u64
+    vis.set_all()
+    assert vis.visible_count() == 100u64
 
     // set_all fills exact section_count bits (also verify multiple-of-64 volume).
     let vis64: SectionVisBitset = SectionVisBitset.with_dims(0i32, 0i32, 0i32, 4u32, 4u32, 4u32)
@@ -233,6 +235,7 @@ test "adaptive_cull_cache_ttl_tiers_and_invalidation" {
     assert cache.query(2u64, vec3d(48.25f64, 64.375f64, 0.0f64), cam, 100u64, 7u64) == .Some(.Culled)
     assert cache.query(2u64, vec3d(48.51f64, 64.0f64, 0.0f64), cam, 100u64, 7u64) is .None
     assert cache.query(2u64, vec3d(48.4f64, 64.4f64, 0.0f64), cam, 100u64, 7u64) is .None
+    assert cache.query(2u64, vec3d(48.0f64, 64.0f64, 0.6f64), cam, 100u64, 7u64) is .None
     assert cache.query(2u64, vec3d(nan, 64.0f64, 0.0f64), cam, 100u64, 7u64) is .None
 
     // Camera moving closer within the same section tightens TTL from 6 to 2 immediately.
@@ -244,6 +247,8 @@ test "adaptive_cull_cache_ttl_tiers_and_invalidation" {
     // Tiny camera step crossing chunk section 0 -> 1 invalidates immediately (even without sync_context).
     assert cache.query(2u64, p_mid, vec3d(15.9f64, 64.0f64, 0.0f64), 100u64, 7u64) == .Some(.Culled)
     assert cache.query(2u64, p_mid, vec3d(16.1f64, 64.0f64, 0.0f64), 100u64, 7u64) is .None
+    assert cache.query(2u64, p_mid, vec3d(0.0f64, 80.1f64, 0.0f64), 100u64, 7u64) is .None
+    assert cache.query(2u64, p_mid, vec3d(0.0f64, 64.0f64, 16.1f64), 100u64, 7u64) is .None
 
     // world_edit_gen increment invalidates immediately (even without sync_context).
     assert cache.query(2u64, p_mid, cam, 100u64, 8u64) is .None
@@ -344,7 +349,7 @@ test "async_dda_batch_collection_execution_and_staleness" {
 
     // Simulate sharded worker-pool execution across 2 threads.
     batch.execute_range(grid, 0u64, 1u64)
-    batch.execute_range(grid, 1u64, 2u64)
+    batch.execute_range(grid, 1u64, std.u64.MAX)
     batch.mark_completed()
     assert batch.is_completed()
     let .Some(r0) = batch.result_at(0u64) else {
@@ -391,6 +396,8 @@ test "async_dda_batch_collection_execution_and_staleness" {
     assert s4.dropped_async == 2u64
     assert tiny.is_full()
     assert tiny.dropped() == 2u64
+    tiny.reset(cam, cam_sec, 13u64, 2u64, 128u32)
+    assert tiny.dropped() == 0u64 && !tiny.is_full()
     assert short_out[0u64]
 
     // Zero-capacity batch drops everything safely.
@@ -437,14 +444,18 @@ test "adaptive_cache_eviction_and_batch_manual_results" {
     assert h1.generation == 1u64 && h1.max_steps == 64u32 && h1.capacity == 4u32
     assert b.push(CullTarget { id: 40u64, min_p: vec3d(99.5f64, -0.5f64, -0.5f64), max_p: vec3d(100.5f64, 0.5f64, 0.5f64) }, 0u32)
     assert b.push(CullTarget { id: 41u64, min_p: vec3d(99.5f64, -0.5f64, -0.5f64), max_p: vec3d(100.5f64, 0.5f64, 0.5f64) }, 1u32)
+    assert b.push(CullTarget { id: 42u64, min_p: vec3d(99.5f64, -0.5f64, -0.5f64), max_p: vec3d(100.5f64, 0.5f64, 0.5f64) }, 2u32)
     assert b.set_result(0u64, DDA_OUTCOME_CULLED)
-    assert !b.set_result(2u64, DDA_OUTCOME_VISIBLE)
+    assert !b.set_result(3u64, DDA_OUTCOME_VISIBLE)
+    // Workers write results from C: one stamped for another entity must not hide entity 42.
+    b.results[2u64] = AsyncDdaResult { entity_id: 999u64, target_index: 2u32, outcome: DDA_OUTCOME_CULLED, reserved0: 0u8, reserved1: 0u16 }
     b.mark_completed()
     // Only job 0 is resolved; job 1 stays DDA_OUTCOME_PENDING and is skipped.
     let cache: AdaptiveCullCache = AdaptiveCullCache.with_capacity(16u64)
     assert b.apply_results(mut cache, sec, 1u64) == 1u64
     assert cache.query(40u64, pos, cam, 20u64, 1u64) == .Some(.Culled)
     assert cache.query(41u64, pos, cam, 20u64, 1u64) is .None
+    assert cache.query(42u64, pos, cam, 20u64, 1u64) is .None
     b.reset(cam, sec, 21u64, 1u64, 64u32)
     assert b.header().generation == 2u64 && b.is_empty()
 }
@@ -554,6 +565,9 @@ test "camera_cell_and_exempt_entities_are_never_culled" {
     let cam_sec: SectionPos = section_pos(-2i32, -1i32, 0i32)
     assert bfs_cull_entity_aabb_with_cam(vis, cam_sec, -30.0f64, -10.0f64, 1.0f64, -29.0f64, -9.0f64, 2.0f64)
     assert !bfs_cull_entity_aabb(vis, -30.0f64, -10.0f64, 1.0f64, -29.0f64, -9.0f64, 2.0f64)
+    // A box one section short of the camera section along Y or Z does not count as inside it.
+    assert !bfs_cull_entity_aabb_with_cam(vis, cam_sec, -30.0f64, -30.0f64, 1.0f64, -29.0f64, -29.0f64, 2.0f64)
+    assert !bfs_cull_entity_aabb_with_cam(vis, cam_sec, -30.0f64, -10.0f64, -20.0f64, -29.0f64, -9.0f64, -18.0f64)
     // Boundary: [-16.0, -15.0] is section -1, NOT section -2.
     assert !bfs_cull_entity_aabb_with_cam(vis, cam_sec, -16.0f64, -10.0f64, 1.0f64, -15.0f64, -9.0f64, 2.0f64)
     // Straddling -16.0001..-15.5 touches section -2 -> kept visible by BFS!
@@ -685,6 +699,8 @@ test "opacity_grid_chunk_ingest_record_sync_and_ring_drain" {
     assert g.sync_ingest_record(r_slab, flags.view_of(), mut scratch, -4i32, 19i32)
         == .Ok(IngestSyncOutcome.Loaded { sx: -1i32, sy: -2i32, sz: -3i32, generation: 3u32, opaque_count: 0u32 })
     assert !g.is_opaque(-1i32, -17i32, -33i32)
+    assert g.edit_generation() != gen_after_load
+    let gen_before_palette: u64 = g.edit_generation()
 
     // Indirect paletted (bpe = 1, palette = [0, 1], 64 longs = 512 B, total = 32 + 8 + 512 = 552 B).
     let ind: Vec<u8> = Vec.filled<u8>(552u64, 0u8)
@@ -709,6 +725,7 @@ test "opacity_grid_chunk_ingest_record_sync_and_ring_drain" {
     assert prim.write_u64_le(mut ind.view_of_mut(), 40u64 + 63u64 * 8u64, 1u64 << 63u64)
     assert g.sync_ingest_record(ind.view_of(), flags.view_of(), mut scratch, -4i32, 19i32)
         == .Ok(IngestSyncOutcome.Loaded { sx: 2i32, sy: 0i32, sz: -1i32, generation: 10u32, opaque_count: 2u32 })
+    assert g.edit_generation() != gen_before_palette
     assert g.is_opaque(32i32, 0i32, -16i32)
     assert g.is_opaque(47i32, 15i32, -1i32)
     assert !g.is_opaque(33i32, 0i32, -16i32)

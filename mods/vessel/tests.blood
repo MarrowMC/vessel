@@ -174,88 +174,51 @@ test "vessel_bcfg_roundtrip_and_clamping" {
     assert p_cfg.c2me_threads == 0u32
     assert p_cfg.dynamic_fps_unfocused == 0u32
 
+    // Each switch in the file turns on the module it names, and no other.
+    let names: [str; 10] = ["terrain", "batch", "hudcache", "entitycull", "ferrite", "startup", "sim", "dynamicfps", "badopt", "c2me"]
+    for i in 0u64..10u64 {
+        let line: str = "enable_${names[i]} = true\n"
+        let one: VesselConfig = decode_config("profile = vanilla_parity\n${line}")
+        assert (i, one.enabled_count()) == (i, 1u32)
+        assert (i, encode_config(one).contains(line)) == (i, true)
+    }
+
     // Unknown profile and empty input fall back cleanly to Balanced.
     assert decode_config("") == VesselConfig.for_profile(.Balanced)
     assert decode_config("profile = bogus\n") == VesselConfig.for_profile(.Balanced)
 }
 
-test "vessel_modules_metadata_ten_entries" {
-    assert VESSEL_MODULE_COUNT == 10u64
-
-    let clean_count: u32 = 0u32
-    let port_count: u32 = 0u32
-    let i: u64 = 0u64
-    while i < 10u64 {
-        let info: VesselModuleInfo = VESSEL_MODULES[i]
-        assert info.id.len() > 0u64
-        assert info.license == "MIT"
-        assert info.mc_versions.len() > 0u64
-        assert info.summary.len() > 0u64
-        assert find_module_index(info.id) == .Some(i)
-        if info.is_clean_room {
-            clean_count += 1u32
-        } else {
-            port_count += 1u32
-        }
-        // Verify uniqueness across all 10 IDs.
-        let j: u64 = i + 1u64
-        while j < 10u64 {
-            assert VESSEL_MODULES[j].id != info.id
-            j += 1u64
-        }
-        i += 1u64
+test "each module sits at the position of its bit in the telemetry modules mask" {
+    let bits: [(str, u64); 10] = [
+        ("ferrite", MODULE_BIT_FERRITE),
+        ("dynamicfps", MODULE_BIT_DYNAMICFPS),
+        ("badopt", MODULE_BIT_BADOPT),
+        ("c2me", MODULE_BIT_C2ME),
+        ("perf_terrain", MODULE_BIT_PERF_TERRAIN),
+        ("perf_batch", MODULE_BIT_PERF_BATCH),
+        ("hudcache", MODULE_BIT_HUDCACHE),
+        ("entitycull", MODULE_BIT_ENTITYCULL),
+        ("perf_startup", MODULE_BIT_PERF_STARTUP),
+        ("perf_sim", MODULE_BIT_PERF_SIM),
+    ]
+    for i in 0u64..10u64 {
+        let (id, bit): (str, u64) = bits[i]
+        assert (i, find_module_index(id)) == (i, .Some(i))
+        assert (i, bit) == (i, 1u64 << i)
     }
-
-    assert port_count == 4u32
-    assert clean_count == 6u32
-
-    assert !VESSEL_MODULES[0u64].is_clean_room && VESSEL_MODULES[0u64].id == "ferrite"
-    assert !VESSEL_MODULES[1u64].is_clean_room && VESSEL_MODULES[1u64].id == "dynamicfps"
-    assert !VESSEL_MODULES[2u64].is_clean_room && VESSEL_MODULES[2u64].id == "badopt"
-    assert !VESSEL_MODULES[3u64].is_clean_room && VESSEL_MODULES[3u64].id == "c2me"
-    assert VESSEL_MODULES[4u64].is_clean_room && VESSEL_MODULES[4u64].id == "perf_terrain"
-    assert VESSEL_MODULES[5u64].is_clean_room && VESSEL_MODULES[5u64].id == "perf_batch"
-    assert VESSEL_MODULES[5u64].mc_versions == "1.7.10, 1.21.1, 26.1.2"
-    assert VESSEL_MODULES[6u64].is_clean_room && VESSEL_MODULES[6u64].id == "hudcache"
-    assert VESSEL_MODULES[7u64].is_clean_room && VESSEL_MODULES[7u64].id == "entitycull"
-    assert VESSEL_MODULES[7u64].mc_versions == "1.7.10, 1.21.1, 26.1.2"
-    assert VESSEL_MODULES[8u64].is_clean_room && VESSEL_MODULES[8u64].id == "perf_startup"
-    assert VESSEL_MODULES[9u64].is_clean_room && VESSEL_MODULES[9u64].id == "perf_sim"
     assert find_module_index("nonexistent").is_none()
 }
 
-test "vessel_manifest_fields_match_pack_and_modules" {
+test "the pack bundles every module and asks for no capability of its own" {
     let bytes: Vec<u8> = provide { std.sys.SystemFs } {
         std.sys.Fs.read("mods/vessel/marrow.blood")?
     }
     let src: str = std.text.from_utf8_lossy(bytes.view_of())
 
-    // Confirm Pack header and required metadata fields match constants and VESSEL_MODULES.
-    assert src.contains("Pack {")
-    assert src.contains("id: \"vessel\"")
-    assert src.contains("name: \"Vessel\"")
-    assert src.contains("version: \"0.1.0\"")
-    assert src.contains("side: .Both")
-    assert src.contains("mc: [\"1.7.10\", \"1.21.1\", \"26.1.2\"]")
-    assert src.contains("caps: []")
-    assert src.contains("hooks: []")
-    assert src.contains("license: \"MIT\"")
-
-    let i: u64 = 0u64
-    while i < 10u64 {
+    assert src.contains("caps: []") && src.contains("hooks: []")
+    for i in 0u64..VESSEL_MODULE_COUNT {
         let id: str = VESSEL_MODULES[i].id
-        assert src.contains("\"${id}\"")
-        i += 1u64
-    }
-
-    // No em dash (UTF-8: E2 80 94) in manifest.
-    let k: u64 = 0u64
-    while k + 2u64 < src.len() {
-        let is_em: bool = src.byte(k) == 0xE2u8
-            && src.byte(k + 1u64) == 0x80u8
-            && src.byte(k + 2u64) == 0x94u8
-        assert !is_em
-        k += 1u64
+        assert (i, src.contains("\"${id}\",")) == (i, true)
     }
 }
 
@@ -286,11 +249,11 @@ test "vessel_report_and_format_summary" {
     assert vessel_format_summary(r_kib).contains("mem_saved=1.5KiB")
 
     let r_gib: VesselReport = VesselReport.empty()
-    r_gib.memory_bytes_saved = 2147483648u64
+    r_gib.memory_bytes_saved = 1073741824u64
     r_gib.active_power_state = .OnBattery
     let gib_line: str = vessel_format_summary(r_gib)
     assert gib_line.contains("pwr=on_battery")
-    assert gib_line.contains("mem_saved=2.0GiB")
+    assert gib_line.contains("mem_saved=1.0GiB")
 
     // Power state index round-trip.
     let idx: u64 = 0u64

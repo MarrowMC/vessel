@@ -747,6 +747,12 @@ test "perf_terrain_hooks_v2_block_change_rebuilds_without_unload_and_halo_neighb
         assert live_resident_section_count() == 1u32
         assert on_vessel_terrain_draw() == 6u32
 
+        // Swapping it for another block keeps the count, and still needs a new mesh.
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 8u32)
+        assert on_client_tick() == 1u32
+        assert on_frame_begin() == 1u32
+        assert on_vessel_terrain_rebuild() == 1u32
+
         // Cross-border edit without unloading re-enqueues the neighbor section sharing the halo face.
         marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 4i32, 0u32)
         marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, true)
@@ -805,6 +811,65 @@ test "perf_terrain_hooks_v2_block_change_rebuilds_without_unload_and_halo_neighb
         marrow.sim_set_event_context(sim, marrow.event_context_empty())
         assert on_block_break() == 0u32
         assert on_shutdown()
+    }
+}
+
+// Section of the block, then the range of neighbours to rebuild on X, Y and Z.
+priv fn rebuild_range(x: i32, y: i32, z: i32) -> [i32; 9] {
+    let (sx, sy, sz, dx0, dx1, dy0, dy1, dz0, dz1): (i32, i32, i32, i32, i32, i32, i32, i32, i32) = prk_block_neighbor_bounds(x, y, z)
+    [sx, sy, sz, dx0, dx1, dy0, dy1, dz0, dz1]
+}
+
+test "a block on a section border also changes the sections that touch it" {
+    assert rebuild_range(20i32, 20i32, 20i32) == [1i32, 1i32, 1i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32]
+    assert rebuild_range(16i32, 31i32, -1i32) == [1i32, 1i32, -1i32, -1i32, 0i32, 0i32, 1i32, 0i32, 1i32]
+    assert rebuild_range(31i32, 16i32, -16i32) == [1i32, 1i32, -1i32, 0i32, 1i32, -1i32, 0i32, -1i32, 0i32]
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        let empty: PrkSectionDigest = prk_compute_section_digest(0i32, 0i32, 0i32, 0i32)
+        let border: [(i32, i32, i32); 6] =
+            [(0i32, 5i32, 5i32), (15i32, 5i32, 5i32), (5i32, 0i32, 5i32), (5i32, 15i32, 5i32), (5i32, 5i32, 0i32), (5i32, 5i32, 15i32)]
+        for face in 0u64..6u64 {
+            let (x, y, z): (i32, i32, i32) = border[face]
+            marrow.WorldWrite.set_block(0i32, x, y, z, 1u32)
+            let d: PrkSectionDigest = prk_compute_section_digest(0i32, 0i32, 0i32, 0i32)
+            marrow.WorldWrite.set_block(0i32, x, y, z, 0u32)
+            let changed: [bool; 6] = [
+                d.face_neg_x != empty.face_neg_x,
+                d.face_pos_x != empty.face_pos_x,
+                d.face_neg_y != empty.face_neg_y,
+                d.face_pos_y != empty.face_pos_y,
+                d.face_neg_z != empty.face_neg_z,
+                d.face_pos_z != empty.face_pos_z,
+            ]
+            for other in 0u64..6u64 { assert (face, other, changed[other]) == (face, other, other == face) }
+        }
+    }
+}
+
+test "a section is sampled with the light of each block next to its own blocks" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 6i32, 42u32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            // Block light 5 and sky light 9 to the west, 7 and 2 to the east.
+            s.dims[0u64].lights.insert(marrow.pack_block_pos(3i32, 68i32, 6i32), 0x95u8)
+            s.dims[0u64].lights.insert(marrow.pack_block_pos(5i32, 68i32, 6i32), 0x27u8)
+        })
+        let mesher: chunk.BakedModelChunkMesher = prk_build_default_mesher()
+        let pad: chunk.PaddedSection = chunk.padded_section_new()
+        let (nonempty, _): (bool, PrkSectionDigest) = prk_sample_padded_section(0i32, 0i32, 4i32, 0i32, mesher.models, mut pad)
+        assert nonempty
+        // Padded coordinates start one block before the section.
+        let west: u64 = chunk.padded_idx(4u32, 5u32, 7u32).to_u64()
+        let east: u64 = chunk.padded_idx(6u32, 5u32, 7u32).to_u64()
+        assert (pad.block_light[west], pad.sky_light[west]) == (5u8, 9u8)
+        assert (pad.block_light[east], pad.sky_light[east]) == (7u8, 2u8)
     }
 }
 

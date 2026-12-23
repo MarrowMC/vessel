@@ -14,6 +14,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Pure Java 8 verification suite for {@link VesselCullBridge}.
@@ -162,7 +163,7 @@ public final class VesselCullBridgeTest {
             concurrent.shutdown(2_000L);
         }
 
-        // 3. awaitDrain returns false promptly if the worker dies from an Error, without hanging.
+        // 3. awaitDrain gives up when the worker dies from an Error, whatever its own timeout.
         final CountDownLatch crashStarted = new CountDownLatch(1);
         final CountDownLatch allowCrash = new CountDownLatch(1);
         VesselCullBridge crashing = new VesselCullBridge();
@@ -195,12 +196,23 @@ public final class VesselCullBridgeTest {
             crashing.isEntityVisibleFast(20, 0, 40.0, 72.0, 8.0, 41.0, 73.0, 9.0, 0, 1L);
             check(crashStarted.await(2L, TimeUnit.SECONDS), "crash job started");
             crashing.isEntityVisibleFast(21, 0, 44.0, 72.0, 8.0, 45.0, 73.0, 9.0, 0, 1L);
-            long startNs = System.nanoTime();
+            final AtomicReference<Boolean> drainResult = new AtomicReference<Boolean>();
+            Thread drainer = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        // This timeout never expires, so only noticing the dead worker can end the wait.
+                        drainResult.set(Boolean.valueOf(crashing.awaitDrain(Long.MAX_VALUE)));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            });
+            drainer.setDaemon(true);
+            drainer.start();
             allowCrash.countDown();
-            boolean ok = crashing.awaitDrain(10_000L);
-            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
-            check(!ok, "awaitDrain returns false when worker died before draining second job");
-            check(elapsedMs < 3_000L, "awaitDrain exited promptly after worker death: " + elapsedMs + "ms");
+            drainer.join(30_000L);
+            checkEq(Boolean.FALSE, drainResult.get(), "awaitDrain reports false once the worker died before the second job");
         } finally {
             allowCrash.countDown();
             crashing.shutdown(2_000L);

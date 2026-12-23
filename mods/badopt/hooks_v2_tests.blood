@@ -312,6 +312,9 @@ test "badopt_hooks_v2_profile_off_dormant_and_bisect" {
         marrow.Save.cfg_set("vessel.badopt", "true")
         assert on_config_reload()
         assert live_enabled()
+        // Starting again while it is switched off stops it.
+        marrow.Save.cfg_set("vessel.badopt", "false")
+        assert on_init() && !live_enabled()
         assert on_shutdown()
 
         // Explicit per-mod disable under the default profile also avoids cold box allocation.
@@ -413,58 +416,84 @@ test "badopt_hooks_v2_holder_respects_disabled_gate" {
     assert other_c == 0u32
 }
 
-test "badopt_hooks_v2_safe_profile_defaults_and_override" {
+test "the master switch beats the badopt keys, which beat the profile" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
-
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
-        s.mc_version = 12101u32
-        s.config.insert("vessel.profile", "safe")
-    })
+    // vessel.enabled, vessel.profile, badopt.enabled, vessel.badopt
+    let cases: [([str; 4], bool); 16] = [
+        (["", "", "", ""], true),
+        (["", "low_memory", "", ""], true),
+        (["", "safe", "", ""], false),
+        (["", "  SAFE_MODE\t", "", ""], false),
+        (["", "safe", "", "true"], true),
+        (["", "safe", "true", ""], true),
+        (["", "off", "true", ""], false),
+        (["", "vanilla_parity", "true", ""], false),
+        (["true", " OFF ", "", ""], false),
+        (["true", "vanilla_parity", "", ""], false),
+        (["true", "off", "on", ""], true),
+        (["\tFALSE ", "", "true", "true"], false),
+        (["", "", "true", "false"], true),
+        (["", "", "0", "true"], false),
+        (["", "", "", "No"], false),
+        (["", "", "maybe", ""], true),
+    ]
     provide { marrow.SimHostV2(sim) } {
-        let (i0, r0, t0, f0, s0): (bool, bool, i64, bool, bool) = bd_budget_dormant_cycle()
-        assert i0 && !r0 && t0 == 0i64 && f0 && s0
-        assert marrow.Core.state_handle_get() == 0u64
-        assert !live_enabled()
-
-        marrow.Save.cfg_set("vessel.profile", "  SAFE_MODE\t")
-        let (i1, r1, t1, f1, s1): (bool, bool, i64, bool, bool) = bd_budget_dormant_cycle()
-        assert i1 && !r1 && t1 == 0i64 && f1 && s1
-        assert marrow.Core.state_handle_get() == 0u64
-
-        // Low-memory preset keeps badopt enabled by default.
-        marrow.Save.cfg_set("vessel.profile", "low_memory")
-        assert on_init()
-        assert marrow.Core.state_handle_get() != 0u64
-        assert live_enabled()
-
-        // Reloading an anchored box into safe profile disables it without an override.
-        marrow.Save.cfg_set("vessel.profile", "safe")
-        assert !on_config_reload()
-        assert !live_enabled()
-
-        // Explicit vessel and mod-local overrides activate badopt under safe without vessel.enabled.
-        marrow.Save.cfg_set("vessel.badopt", "true")
-        assert on_config_reload()
-        assert live_enabled()
-
-        marrow.Save.cfg_set("vessel.badopt", "")
-        marrow.Save.cfg_set("badopt.enabled", "true")
-        assert on_config_reload()
-        assert live_enabled()
-        assert on_shutdown()
+        for i in 0u64..cases.len() {
+            let (values, enabled): ([str; 4], bool) = cases[i]
+            marrow.Save.cfg_set("vessel.enabled", values[0u64])
+            marrow.Save.cfg_set("vessel.profile", values[1u64])
+            marrow.Save.cfg_set("badopt.enabled", values[2u64])
+            marrow.Save.cfg_set("vessel.badopt", values[3u64])
+            assert (i, bdk_is_enabled()) == (i, enabled)
+        }
     }
+}
 
-    let h: BadOptV2Holder = BadOptV2Holder.new()
-    defer h.release()
-    provide { marrow.SimHostV2(sim) } {
-        marrow.Save.cfg_set("badopt.enabled", "")
-        marrow.Save.cfg_set("vessel.badopt", "")
-        marrow.Save.cfg_set("vessel.profile", "safe_mode")
-        let before: BadOptV2Snapshot = h.snapshot()
-        assert h.on_client_tick() == 0i64
-        assert h.on_frame_begin()
-        assert h.snapshot() == before
+test "a new biome, light level, roof or height marks the cached sky, fog and lightmap dirty" {
+    for change in 0u32..6u32 {
+        let st: BadOptV2State = BadOptV2State.new()
+        for _ in 0u32..2u32 {
+            let _ = st.apply_client_tick_at(0i32, 0i32, 64i32, 0i32, 0.0f32, 0.0f32, 1u32, 7u8, 15u8, true)
+        }
+        st.state.fog.initialized = true
+        let _ = st.apply_client_tick_at(
+            0i32,
+            0i32,
+            if change == 1u32 { 65i32 } else { 64i32 },
+            0i32,
+            0.0f32,
+            0.0f32,
+            if change == 2u32 { 2u32 } else { 1u32 },
+            if change == 3u32 { 8u8 } else { 7u8 },
+            if change == 4u32 { 14u8 } else { 15u8 },
+            change != 5u32,
+        )
+        let moved: bool = change != 0u32
+        assert (change, st.state.common.sky_color.dirty) == (change, moved)
+        assert (change, st.state.common.fog.dirty) == (change, moved)
+        assert (change, st.state.common.lightmap.dirty) == (change, moved)
+        assert (change, st.state.fog.initialized) == (change, change != 1u32)
+    }
+}
+
+test "nothing cached in one dimension is reused in the next" {
+    for by_frame in [true, false] {
+        let st: BadOptV2State = BadOptV2State.new()
+        let _ = st.apply_client_tick_at(0i32, 0i32, 64i32, 0i32, 0.0f32, 0.0f32, 1u32, 7u8, 15u8, true)
+        st.state.lightmap.initialized = true
+        st.state.sky_color.initialized = true
+        st.state.fog.initialized = true
+        st.state.sky_angle.initialized = true
+        st.state.fov.cached_modifier = 0.5f32
+        if by_frame {
+            let _ = st.apply_frame_begin_at(1u64, 1i32, 0i32, 64i32, 0i32, 0.0f32, 0.0f32)
+        } else {
+            let _ = st.apply_client_tick_at(1i32, 0i32, 64i32, 0i32, 0.0f32, 0.0f32, 1u32, 7u8, 15u8, true)
+            assert !st.state.sky_angle.initialized
+        }
+        assert !st.state.lightmap.initialized && !st.state.sky_color.initialized && !st.state.fog.initialized
+        assert st.state.fov.cached_modifier == FOV_NEUTRAL_MODIFIER
     }
 }
 

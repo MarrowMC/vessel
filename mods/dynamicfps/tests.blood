@@ -366,7 +366,8 @@ test "idle_timeout_and_instant_wake_on_mouse_key_focus" {
     let t0: u64 = 1_000_000_000u64
     let st: DynamicFpsState = DynamicFpsState.new(t0)
 
-    // 4.999... s -> still Focused.
+    // 4.999... s -> still Focused, and an input stamped before the last one does not move the start back.
+    let _ = st.on_activity(cfg, t0 - 1u64)
     assert st.on_client_tick(cfg, t0 + 5u64 * NS_PER_SEC - 1u64) is .None
     assert st.power_state == .Focused
     assert idle_time_sec(st, t0 + 5u64 * NS_PER_SEC - 1u64) == 4u64
@@ -376,6 +377,9 @@ test "idle_timeout_and_instant_wake_on_mouse_key_focus" {
     assert tr_idle.previous == .Focused
     assert tr_idle.current == .Abandoned
     assert st.target_fps() == 10u32
+    // At 10 FPS it still looks for input 15 times a second.
+    assert st.should_render_frame(t0 + 5u64 * NS_PER_SEC)
+    assert st.frame_sleep_ns(t0 + 5u64 * NS_PER_SEC) == POLL_SLEEP_INTERVAL_NS
 
     // Instant wake on KeyDown.
     let .Some(tr_key) = st.on_window_event(cfg, .KeyDown, t0 + 6u64 * NS_PER_SEC) else { assert false; return }
@@ -412,9 +416,17 @@ test "idle_timeout_and_instant_wake_on_mouse_key_focus" {
     assert b2.alert == .Draining
     assert st.power_state == .Abandoned
 
+    // A longer timeout wakes it on the next tick.
+    cfg.idle.abandoned_after_sec = 600u32
+    assert st.on_client_tick(cfg, t0 + 42u64 * NS_PER_SEC) is .Some(_)
+    assert st.power_state == .Focused
+
     // abandoned_after_sec = 0 disables idle detection.
+    cfg.idle.abandoned_after_sec = 5u32
+    assert st.on_client_tick(cfg, t0 + 47u64 * NS_PER_SEC) is .Some(_)
+    assert st.power_state == .Abandoned
     cfg.idle.abandoned_after_sec = 0u32
-    assert st.on_config_changed(cfg, t0 + 42u64 * NS_PER_SEC) is .Some(_)
+    assert st.on_config_changed(cfg, t0 + 48u64 * NS_PER_SEC) is .Some(_)
     assert st.power_state == .Focused
 }
 
@@ -468,6 +480,17 @@ test "all_ten_volume_channels_and_smooth_transitions" {
     }
     assert approx_f32(st.smoothed_volume_multiplier(cfg, .Master), 0.25f32, 0.0001f32)
     assert !st.smooth_volume.needs_updating
+
+    // A step that does not divide the distance still lands on the target, without a dip below it.
+    let uneven: SmoothVolumeState = SmoothVolumeState.new()
+    uneven.needs_updating = true
+    let rate: VolumeTransitionConfig = VolumeTransitionConfig.default()
+    rate.set_down(0.7f32)
+    for tick in 0u32..30u32 {
+        let _ = uneven.tick(StateConfig.default_for(.Unfocused), rate)
+        assert (tick, uneven.current.raw(.Master) >= 0.25f32) == (tick, true)
+    }
+    assert uneven.current.raw(.Master) == 0.25f32 && !uneven.needs_updating
 
     // Immediate transition snaps straight to 0.0 on Invisible.
     cfg.volume_transition = VolumeTransitionConfig.immediate()
@@ -910,12 +933,16 @@ test "dynamicfps_state_machine_chunk_uploads_gc_cooldown_and_zero_frame_wake" {
     let .Some(t3) = st.on_window_event(cfg, .MouseLeave, 5_000_000_000u64) else { assert false; return }
     assert t3.current == .Unfocused && !t3.run_gc && st.gc_requests_throttled == 1u64
 
-    // Instant 0-frame wake on KeyDown while still Unfocused (1 FPS) mid-second.
+    // Every kind of input draws a frame at once while still Unfocused (1 FPS).
     assert st.should_render_frame(5_000_000_000u64)
-    assert !st.should_render_frame(5_200_000_000u64)
-    let _ = st.on_window_event(cfg, .KeyDown, 5_200_000_001u64)
-    assert st.next_frame_wait_ns(5_200_000_001u64) == 0u64
-    assert st.should_render_frame(5_200_000_001u64)
+    let inputs: [WindowEvent; 5] = [.MouseMove, .MouseButtonDown, .MouseWheel, .KeyDown, .GamepadOrJoystick]
+    for i in 0u64..5u64 {
+        let now: u64 = 5_200_000_000u64 + i * 100_000_000u64
+        assert (i, st.should_render_frame(now)) == (i, false)
+        let _ = st.on_window_event(cfg, inputs[i], now)
+        assert (i, st.next_frame_wait_ns(now)) == (i, 0u64)
+        assert (i, st.should_render_frame(now)) == (i, true)
+    }
 
     // Iconify -> Invisible (0 FPS, 0 chunk uploads).
     let .Some(t4) = st.on_window_event(cfg, .Iconified, 6_000_000_000u64) else { assert false; return }
@@ -928,6 +955,8 @@ test "dynamicfps_state_machine_chunk_uploads_gc_cooldown_and_zero_frame_wake" {
     assert t_rest.current == .Unfocused && t_rest.run_gc && st.gc_requests_emitted == 2u64
     let _ = st.on_window_event(cfg, .FocusGained, 40_000_000_000u64)
     let bu: BatteryStatusUpdate = st.on_battery_status_changed(cfg, .Discharging, 40_000_000_000u64)
+    // Starting on battery is not a change the player has to hear about.
+    assert bu.alert == .Silent
     assert bu.transition is .Some(_) && st.power_state.is_battery()
     assert st.effective_chunk_upload_budget(16u32) == DEFAULT_CHUNK_UPLOADS_ON_BATTERY
 

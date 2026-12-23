@@ -409,48 +409,71 @@ test "hudcache_hooks_v2_profile_off_dormant_and_bisect" {
         } else {
             assert false
         }
+        // Starting again while it is switched off stops it.
+        marrow.Save.cfg_set("vessel.hud_cache", "false")
+        assert on_init() && !live_enabled()
         assert on_shutdown()
     }
 }
 
-test "hudcache_hooks_v2_alias_key_and_precedence" {
+test "the master switch beats the hudcache keys, which beat the profile" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
-
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
-        s.viewport_w = 1280i32
-        s.viewport_h = 720i32
-        s.time_ns = 1_000_000u64
-        s.config.insert("vessel.enabled", "true")
-        s.config.insert("vessel.profile", "off")
-        s.config.insert("vessel.hud_fbo_cache", "true")
-    })
+    // vessel.enabled, vessel.profile, hudcache.enabled, vessel.hud_cache, vessel.hud_fbo_cache
+    let cases: [([str; 5], bool); 17] = [
+        (["", "", "", "", ""], true),
+        (["", "balanced", "", "", ""], true),
+        (["", "safe", "", "", ""], false),
+        (["", " Safe_Mode ", "", "", ""], false),
+        (["", "LOW_MEMORY", "", "", ""], false),
+        (["", "low_memory", "", "true", ""], true),
+        (["", "off", "true", "", ""], false),
+        (["", "vanilla_parity", "true", "", ""], false),
+        (["true", " OFF\t", "", "", ""], false),
+        (["true", "vanilla_parity", "", "", ""], false),
+        (["true", "off", "on", "", ""], true),
+        (["\tFALSE ", "", "true", "true", "true"], false),
+        (["", "", "true", "false", "false"], true),
+        (["", "", "0", "true", "true"], false),
+        (["", "", "", "no", "true"], false),
+        (["", "", "", "", "Off"], false),
+        (["", "", "maybe", "", ""], true),
+    ]
     provide { marrow.SimHostV2(sim) } {
-        assert on_init()
-        assert live_enabled()
-        assert on_hud_2d() == HUD_ACTION_REDRAW
+        for i in 0u64..cases.len() {
+            let (values, enabled): ([str; 5], bool) = cases[i]
+            marrow.Save.cfg_set("vessel.enabled", values[0u64])
+            marrow.Save.cfg_set("vessel.profile", values[1u64])
+            marrow.Save.cfg_set("hudcache.enabled", values[2u64])
+            marrow.Save.cfg_set("vessel.hud_cache", values[3u64])
+            marrow.Save.cfg_set("vessel.hud_fbo_cache", values[4u64])
+            assert (i, hck_is_enabled()) == (i, enabled)
+        }
+    }
+}
 
-        // Canonical key overrides the legacy alias in both directions.
-        marrow.Save.cfg_set("vessel.hud_cache", "false")
-        assert !on_config_reload()
-        assert !live_enabled()
-        assert on_hud_2d() == HUD_ACTION_BYPASS
-
-        marrow.Save.cfg_set("vessel.hud_fbo_cache", "false")
-        marrow.Save.cfg_set("vessel.hud_cache", "true")
-        assert on_config_reload()
-        assert live_enabled()
-
-        // Clearing canonical falls back to the alias; mod-local key retains top priority.
-        marrow.Save.cfg_set("vessel.hud_cache", "")
-        assert !on_config_reload()
-        assert !live_enabled()
-
-        marrow.Save.cfg_set("vessel.hud_cache", "false")
-        marrow.Save.cfg_set("hudcache.enabled", "true")
-        assert on_config_reload()
-        assert live_enabled()
-        assert on_shutdown()
+test "config options reach the compositor and the refresh rate is clamped" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let st: HudCacheV2State = HudCacheV2State.new()
+    provide { marrow.SimHostV2(sim) } {
+        // hudcache.refresh_hz, vessel.hud_hz, resulting rate
+        let rates: [(str, str, u32); 6] =
+            [("", "", 20u32), ("", "60", 60u32), ("30", "60", 30u32), ("0", "", 1u32), ("9999", "", 240u32), ("fast", "", 20u32)]
+        for i in 0u64..rates.len() {
+            marrow.Save.cfg_set("hudcache.refresh_hz", rates[i].0)
+            marrow.Save.cfg_set("vessel.hud_hz", rates[i].1)
+            let _ = hck_apply_cfg(mut st)
+            assert (i, st.compositor.state.refresh_hz) == (i, rates[i].2)
+        }
+        assert st.compositor.state.bypass_when_screen_open && !st.compositor.state.bypass_when_debug_open
+        assert st.compositor.state.enable_batch_blit
+        marrow.Save.cfg_set("hudcache.bypass_when_screen_open", "false")
+        marrow.Save.cfg_set("hudcache.bypass_when_debug_open", "true")
+        marrow.Save.cfg_set("hudcache.enable_batch_blit", "false")
+        let _ = hck_apply_cfg(mut st)
+        assert !st.compositor.state.bypass_when_screen_open && st.compositor.state.bypass_when_debug_open
+        assert !st.compositor.state.enable_batch_blit
     }
 }
 
@@ -526,71 +549,5 @@ test "hudcache_hooks_v2_first_enable_reload_vanilla_parity_and_disabled_telemetr
         assert !on_config_reload()
         assert on_hud_2d() == HUD_ACTION_BYPASS
         assert marrow.Core.state_handle_get() == 0u64
-    }
-}
-
-test "hudcache_hooks_v2_safe_and_low_memory_defaults_and_override" {
-    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
-    defer marrow.sim_close(move sim)
-
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
-        s.viewport_w = 1280i32
-        s.viewport_h = 720i32
-        s.time_ns = 1_000_000u64
-        s.config.insert("vessel.profile", "safe")
-    })
-    provide { marrow.SimHostV2(sim) } {
-        let (i0, r0, a0, act0, s0): (bool, bool, u64, u8, bool) = hc_budget_dormant_cycle()
-        assert i0 && !r0 && a0 == 0u64 && act0 == HUD_ACTION_BYPASS && s0
-        assert marrow.Core.state_handle_get() == 0u64
-
-        marrow.Save.cfg_set("vessel.profile", " safe_mode ")
-        let (i1, r1, a1, act1, s1): (bool, bool, u64, u8, bool) = hc_budget_dormant_cycle()
-        assert i1 && !r1 && a1 == 0u64 && act1 == HUD_ACTION_BYPASS && s1
-        assert marrow.Core.state_handle_get() == 0u64
-
-        marrow.Save.cfg_set("vessel.profile", "LOW_MEMORY")
-        let (i2, r2, a2, act2, s2): (bool, bool, u64, u8, bool) = hc_budget_dormant_cycle()
-        assert i2 && !r2 && a2 == 0u64 && act2 == HUD_ACTION_BYPASS && s2
-        assert marrow.Core.state_handle_get() == 0u64
-
-        // Balanced enables HUD caching; switching to low_memory disables the anchored box.
-        marrow.Save.cfg_set("vessel.profile", "balanced")
-        assert on_init()
-        assert live_enabled()
-        marrow.Save.cfg_set("vessel.profile", "low_memory")
-        assert !on_config_reload()
-        assert !live_enabled()
-        assert on_hud_2d() == HUD_ACTION_BYPASS
-
-        // Explicit overrides enable HUD caching under low_memory and safe_mode without vessel.enabled.
-        marrow.Save.cfg_set("vessel.hud_cache", "true")
-        assert on_config_reload()
-        assert live_enabled()
-
-        marrow.Save.cfg_set("vessel.hud_cache", "")
-        marrow.Save.cfg_set("vessel.profile", "safe_mode")
-        assert !on_config_reload()
-        assert !live_enabled()
-        marrow.Save.cfg_set("vessel.hud_fbo_cache", "true")
-        assert on_config_reload()
-        assert live_enabled()
-
-        marrow.Save.cfg_set("vessel.hud_fbo_cache", "")
-        marrow.Save.cfg_set("hudcache.enabled", "true")
-        assert on_config_reload()
-        assert live_enabled()
-        assert on_shutdown()
-    }
-
-    let h: HudCacheV2Holder = HudCacheV2Holder.new()
-    defer h.release()
-    provide { marrow.SimHostV2(sim) } {
-        marrow.Save.cfg_set("hudcache.enabled", "")
-        marrow.Save.cfg_set("vessel.profile", "low_memory")
-        let before: HudCacheV2Snapshot = h.snapshot()
-        assert h.on_resize() == 0u64
-        assert h.on_hud_2d() == HUD_ACTION_BYPASS
-        assert h.snapshot() == before
     }
 }

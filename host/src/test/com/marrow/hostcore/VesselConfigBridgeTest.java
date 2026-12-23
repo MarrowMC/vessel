@@ -5,10 +5,7 @@ import com.marrow.hostcore.VesselPatchHooks.FramePacer;
 import com.marrow.hostcore.VesselPatchHooks.QuadInterner;
 import com.marrow.hostcore.VesselPatchHooks.RenderFactorCache;
 import com.marrow.hostcore.VesselPatchHooks.TelemetrySnapshot;
-import java.io.BufferedReader;
 import java.io.File;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -719,24 +716,7 @@ public final class VesselConfigBridgeTest {
             SUBPROCESS_ARG
         );
         pb.environment().put("MARROW_BENCH_AB", "1");
-        pb.redirectErrorStream(true);
-        Process proc = pb.start();
-        StringBuilder out = new StringBuilder();
-        try (BufferedReader br = new BufferedReader(
-            new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8)
-        )) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                out.append(line).append('\n');
-            }
-        }
-        boolean exited = proc.waitFor(30L, TimeUnit.SECONDS);
-        if (!exited) {
-            proc.destroyForcibly();
-        }
-        check(exited, "subprocess exited in time");
-        checkEq(0, exited ? proc.exitValue() : -1, "subprocess exit 0: " + out);
-        String text = out.toString();
+        String text = HostSuite.runProcess(30, pb);
         int expectedMask = VesselPatchHooks.MASK_ALL & ~VesselPatchHooks.MASK_CAVE_GRAPH;
         check(text.contains("APPLIED=4\n"), "subprocess APPLIED=4: " + text);
         check(text.contains("BENCH=true\n"), "subprocess BENCH=true: " + text);

@@ -337,6 +337,77 @@ test "multi_bucket barrier flushes deterministically and blocks cross-barrier me
     assert st.barrier_flushes == 1u64
 }
 
+test "draws whose keys share a hash still land in separate buckets" {
+    let b: MultiBucketBatcher = MultiBucketBatcher.new()
+    let other: BucketKey = mb_opaque_key(1u64, 2u32)
+    let _ = b.submit(mb_draw(mb_opaque_key(1u64, 1u32), 0u32, 64u32, 4u32, 0u32))
+    b.bucket_hashes[0u64] = other.hash()
+    assert b.submit(mb_draw(other, 64u32, 64u32, 4u32, 0u32)) == BucketSubmit.Opened { bucket_index: 1u32 }
+}
+
+test "a gap between two merged draws is still counted when the draws around it touch" {
+    let b: MultiBucketBatcher = MultiBucketBatcher.new()
+    for off in [0u32, 256u32, 320u32] {
+        let _ = b.submit(mb_draw(mb_opaque_key(1u64, 1u32), off, 64u32, 4u32, 0u32))
+    }
+    let _ = b.flush()
+    let batch: EmittedBatch = mb_expect_batch(b, 0u32)
+    assert batch.merged_count == 3u32 && batch.span_count == 2u32 && !batch.is_contiguous
+}
+
+test "a bucket opened by eviction merges and sorts by its own draws" {
+    let b: MultiBucketBatcher = MultiBucketBatcher.new()
+    for i in 0u32..MULTI_BUCKET_CAP {
+        let _ = b.submit(mb_draw(mb_opaque_key(1u64, i), i * 64u32, 64u32, 4u32, 0u32).with_depth(10u32))
+    }
+    let newcomer: BucketKey = mb_opaque_key(1u64, 200u32)
+    assert b.submit(mb_draw(newcomer, 8192u32, 64u32, 4u32, 0u32).with_depth(90u32)) is BucketSubmit.EvictedAndOpened { .. }
+    assert b.submit(mb_draw(newcomer, 8256u32, 64u32, 4u32, 0u32).with_depth(95u32)) is BucketSubmit.Merged { .. }
+    let _ = b.clear_emitted()
+    assert b.flush() == 64u32
+    let last: EmittedBatch = mb_expect_batch(b, 63u32)
+    assert last.key == newcomer && last.depth_key == 90u32
+}
+
+test "reset drops queued translucent draws" {
+    let b: MultiBucketBatcher = MultiBucketBatcher.new()
+    let glass: BucketKey = mb_key(1u64, 1u32, TOPO_QUADS, BlendMode.Alpha.code(), false)
+    let _ = b.submit_sorted(mb_draw(glass, 0u32, 64u32, 4u32, 0u32))
+    b.reset()
+    assert b.flush() == 0u32
+}
+
+test "applying a batch leaves GL in the state the batch was submitted with" {
+    let ctx: BatchContext = BatchContext.with_config(4096u64, 16u32)
+    let glass: BucketKey = mb_key(1u64, 7u32, TOPO_QUADS, BlendMode.Additive.code(), false)
+    let _ = ctx.submit_bucket(mb_draw(glass, 0u32, 64u32, 4u32, 0u32))
+    let _ = ctx.flush_buckets_and_apply(5u32)
+    assert ctx.state.program == 5u32 && ctx.state.tex_2d[0u64] == 7u32
+    assert ctx.state.blend_enabled && ctx.state.blend_src_rgb == GL_ONE && ctx.state.blend_dst_rgb == GL_ONE
+    assert !ctx.state.depth_mask
+
+    let _ = ctx.submit_bucket(mb_draw(mb_opaque_key(1u64, 8u32), 64u32, 64u32, 4u32, 0u32))
+    let _ = ctx.flush_buckets_and_apply(5u32)
+    assert !ctx.state.blend_enabled && ctx.state.depth_mask && ctx.state.tex_2d[0u64] == 8u32
+
+    // An unknown blend code is drawn blended, never as an opaque hole.
+    let _ = ctx.submit_bucket(mb_draw(mb_key(1u64, 9u32, TOPO_QUADS, 77u8, false), 128u32, 64u32, 4u32, 0u32))
+    let _ = ctx.flush_buckets_and_apply(5u32)
+    assert ctx.state.blend_enabled && ctx.state.blend_src_rgb == GL_SRC_ALPHA
+}
+
+test "draws on both sides of a vanilla boundary never merge" {
+    let ctx: BatchContext = BatchContext.with_config(4096u64, 16u32)
+    let bucket: BucketKey = mb_opaque_key(1u64, 1u32)
+    let adjacent: BatchKey = make_key(1u64, 1u32, BlendMode.Opaque, true)
+    let _ = ctx.submit_bucket(mb_draw(bucket, 0u32, 64u32, 4u32, 0u32))
+    let _ = ctx.submit(make_req(adjacent, DrawDomain.Hud, Primitive.Quads, 0u64, 0u64, 64u64, 0u32, 4u32, 0u32, 0u32))
+    ctx.on_vanilla_boundary()
+    assert ctx.submit_bucket(mb_draw(bucket, 64u32, 64u32, 4u32, 0u32)) is BucketSubmit.Opened { .. }
+    assert ctx.submit(make_req(adjacent, DrawDomain.Hud, Primitive.Quads, 0u64, 64u64, 64u64, 4u32, 4u32, 0u32, 0u32))
+        is SubmitResult.Started { .. }
+}
+
 test "multi_bucket evicts and flushes the largest bucket on 65th distinct key" {
     let b: MultiBucketBatcher = MultiBucketBatcher.new()
     let i: u32 = 0u32
@@ -1102,7 +1173,7 @@ test "depth_key_from_f32 orders strictly and submit_sorted flushes opaque F2B an
     }
     let _ = b.submit_sorted(BucketDraw.new_at_depth(oc, 16u32, 32u32, 4u32, 0u32, depth_key_from_f32(80.0f32)))
     let _ = b.submit_sorted(BucketDraw.new_at_depth(ta, 48u32, 20u32, 4u32, 0u32, d_t_far))
-    let _ = b.submit_sorted(BucketDraw.new_at_depth(ob, 68u32, 32u32, 4u32, 0u32, depth_key_from_f32(50.0f32)))
+    let _ = b.submit_sorted(BucketDraw.new_at_depth(ob, 68u32, 32u32, 4u32, 0u32, depth_key_from_f32(70.0f32)))
     // Equal-depth translucent pair: seq order (byte_len 24 then 28) must be preserved.
     let _ = b.submit_sorted(BucketDraw.new_at_depth(ta, 100u32, 24u32, 4u32, 0u32, d_t_mid))
     let _ = b.submit_sorted(BucketDraw.new_at_depth(ta, 124u32, 28u32, 4u32, 0u32, d_t_mid))
@@ -1171,6 +1242,8 @@ test "depth_key_from_f32 orders strictly and submit_sorted flushes opaque F2B an
     c2.enabled = false
     let _ = c2.submit_bucket_sorted(BucketDraw.new_at_depth(oa, 96u32, 32u32, 4u32, 0u32, 10u32))
     assert c2.multi.open_count() == 0u32 && c2.multi.pending_emitted() == 1u32
+    let _ = c2.submit_bucket(BucketDraw.new_at_depth(oa, 128u32, 32u32, 4u32, 0u32, 10u32))
+    assert c2.multi.open_count() == 0u32 && c2.multi.pending_emitted() == 2u32
     let _ = c2.end_frame()
 
     // Zero-alloc budget probe covering hashing, sorted flush, and BatchContext multi-bucket path.

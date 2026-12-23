@@ -713,6 +713,26 @@ test "model_cache_fuzz_256_cases" {
     assert case_i == FUZZ_CASES
 }
 
+test "a model that grows while the arena compacts never overwrites another model" {
+    let c: DynamicModelCache = DynamicModelCache.new(64u32)
+    for id in 0u32..64u32 {
+        let _ = c.insert(id, make_quads(4u32, QUAD_STRIDE_BYTES, id).view_of(), QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    }
+    // Half of the 8 KiB arena is free, but only in gaps that are too small for the bigger model.
+    for id in 0u32..32u32 { assert c.invalidate_state(id * 2u32) }
+    let _ = c.insert(1u32, make_quads(5u32, QUAD_STRIDE_BYTES, 1u32).view_of(), QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    let _ = c.insert(0u32, make_quads(4u32, QUAD_STRIDE_BYTES, 0u32).view_of(), QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+
+    assert c.stats().arena_bytes < 8192u64
+    for id in 0u32..64u32 {
+        if id == 0u32 || id % 2u32 == 1u32 {
+            let quads: u32 = if id == 1u32 { 5u32 } else { 4u32 }
+            let model: BakedModel = cache_get(mut c, id)
+            assert (id, slice_eq(c.quads(model), make_quads(quads, QUAD_STRIDE_BYTES, id).view_of())) == (id, true)
+        }
+    }
+}
+
 test "model_cache_auto_compaction_bounds_arena" {
     let c: DynamicModelCache = DynamicModelCache.new(16u32)
     let i: u32 = 0u32
@@ -790,11 +810,30 @@ test "lazy_asset_index_deferred_build_and_overrides" {
     assert asset_lookup(idx, r, "minecraft", "bare_model.json").is_some()
     assert asset_lookup(idx, r, "minecraft", "missing.json").is_none()
 
+    // Packs added after the first lookup are found by the next one.
+    assert idx.register_nul_list(3u16, "minecraft:late_list.json")
+    idx.ensure_built(mut r, true)
+    assert asset_lookup(idx, r, "minecraft", "late_list.json").is_some()
+    assert idx.register_entry(3u16, "minecraft", "late_entry.json", 0u32, 1u32)
+    idx.ensure_built(mut r, true)
+    assert asset_lookup(idx, r, "minecraft", "late_entry.json").is_some()
+
     // Invalidate resets built state and sources.
     idx.invalidate()
     assert !idx.is_built()
     assert idx.len() == 0u32
     assert idx.source_count() == 0u32
+
+    // The packs of the next resource reload are read in full, whatever was there before.
+    let reloaded: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..20u64 {
+        reloaded.push_bytes(make_numbered_path("minecraft:models/reloaded_", i).view_of())
+        reloaded.push_byte(0u8)
+    }
+    assert idx.register_nul_list(0u16, reloaded.view_of())
+    idx.ensure_built(mut r, true)
+    assert idx.len() == 20u32
+    idx.invalidate()
 
     // Verify intern_enabled == false works without populating interner.
     let r2: ResourceInterner = ResourceInterner.new()
@@ -905,7 +944,7 @@ priv fn shared_worker_resolve(h: SharedAssetIndex, count: u64) -> u64 {
     found
 }
 
-test "shared_asset_index_parallel_lazy_build" {
+test "handles to one shared asset index build it once and find the same assets" {
     let shared: SharedAssetIndex = SharedAssetIndex.new(true)
     defer shared.release()
 
@@ -1124,6 +1163,41 @@ test "perf_startup_mcpt1_34_target_config_toggles_and_build" {
     assert verify_vessel_mcpt_superset(blob_all.view_of())
     assert !verify_vessel_mcpt_superset(active_blob.view_of())
     assert !verify_vessel_mcpt_superset(blob_empty.view_of())
+}
+
+test "each switch turns off the game patches it is named after, and no others" {
+    for group in 0u32..7u32 {
+        let cfg: McptToggleConfig = McptToggleConfig.default()
+        let off: u64 = match group {
+            0u32 => { cfg.aot_state_table = false; PATCH_GROUP_STATE_TABLE.to_u64() }
+            1u32 => { cfg.aot_quad_dedup = false; PATCH_GROUP_QUAD_DEDUP.to_u64() }
+            2u32 => { cfg.aot_lazy_dfu = false; PATCH_GROUP_LAZY_DFU.to_u64() }
+            3u32 => { cfg.aot_renderer_cache = false; PATCH_GROUP_RENDERER_CACHE.to_u64() }
+            4u32 => { cfg.terrain_draw_veto = false; PATCH_GROUP_TERRAIN_VETO.to_u64() }
+            5u32 => { cfg.render_gate = false; PATCH_GROUP_RENDER_GATE.to_u64() }
+            _ => { cfg.hot_loop_gate = false; PATCH_GROUP_HOT_LOOP_GATE_64 }
+        }
+        assert (group, cfg.effective_mask_64()) == (group, VESSEL_MCPT1_ALL_MASK_64 ^ off)
+    }
+
+    let single: [(u32, str); 7] = [
+        (PATCH_BIT_SECTION_SCHEDULE, "schedule"),
+        (PATCH_BIT_BUFFER_END_BATCH, "endBatch"),
+        (PATCH_BIT_LIGHT_CHECK_BLOCK, "checkBlock"),
+        (PATCH_BIT_LIGHT_RUN_UPDATES, "runLightUpdates"),
+        (PATCH_BIT_HOPPER_PUSH_TICK, "pushItemsTick"),
+        (PATCH_BIT_RECIPE_GET_FOR, "getRecipeFor"),
+        (PATCH_BIT_ENTITY_SHOULD_RENDER, "shouldRender"),
+    ]
+    for i in 0u64..7u64 {
+        let cfg: McptToggleConfig = McptToggleConfig.default()
+        cfg.set_target_enabled(single[i].0, false)
+        let left: Vec<patch.PatchTarget> = select_mcpt_targets(cfg, 0u32)
+        assert (i, left.len()) == (i, 33u64)
+        for t in 0u64..left.len() {
+            assert (i, left[t].member_mojang == single[i].1) == (i, false)
+        }
+    }
 }
 
 test "perf_startup_mcpt_superset_accepts_extra_and_rejects_mutated_gate" {

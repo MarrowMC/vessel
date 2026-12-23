@@ -1,123 +1,67 @@
 namespace entitycull
 
-// Unit, edge-case, 256-case seeded correctness (seed 0x6D6172726F77), and
-// `@budget(max_heap_allocs: 0)` tests for `mods/entitycull`.
-
-priv const CANONICAL_SEED: u64 = 0x6D6172726F77u64
-
-// Independent naive DDA reference without section-slot caching to cross-check
-// `dda_is_occluded` directly against `OpacityGrid.is_opaque`.
-priv fn ref_dda_is_occluded(
-    grid: OpacityGrid,
-    cam_x: f64,
-    cam_y: f64,
-    cam_z: f64,
-    dst_x: f64,
-    dst_y: f64,
-    dst_z: f64,
-    max_steps: u32,
-) -> bool {
-    if max_steps == 0u32 {
-        return false
-    }
-    let vx: i32 = std.f64.floor(cam_x).to_i32()
-    let vy: i32 = std.f64.floor(cam_y).to_i32()
-    let vz: i32 = std.f64.floor(cam_z).to_i32()
-    let tx: i32 = std.f64.floor(dst_x).to_i32()
-    let ty: i32 = std.f64.floor(dst_y).to_i32()
-    let tz: i32 = std.f64.floor(dst_z).to_i32()
-    if vx == tx && vy == ty && vz == tz {
-        return false
-    }
-    let dx: f64 = dst_x - cam_x
-    let dy: f64 = dst_y - cam_y
-    let dz: f64 = dst_z - cam_z
-
-    let sx: i32 = if vx == tx { 0i32 } else if dx > 0.0f64 { 1i32 } else { -1i32 }
-    let sy: i32 = if vy == ty { 0i32 } else if dy > 0.0f64 { 1i32 } else { -1i32 }
-    let sz: i32 = if vz == tz { 0i32 } else if dz > 0.0f64 { 1i32 } else { -1i32 }
-
-    let tdx: f64 = if sx == 0i32 { std.f64.INFINITY } else { 1.0f64 / std.f64.abs(dx) }
-    let tdy: f64 = if sy == 0i32 { std.f64.INFINITY } else { 1.0f64 / std.f64.abs(dy) }
-    let tdz: f64 = if sz == 0i32 { std.f64.INFINITY } else { 1.0f64 / std.f64.abs(dz) }
-
-    let tmx: f64 = if sx > 0i32 {
-        (vx.to_f64() + 1.0f64 - cam_x) * tdx
-    } else if sx < 0i32 {
-        (cam_x - vx.to_f64()) * tdx
-    } else {
-        std.f64.INFINITY
-    }
-    let tmy: f64 = if sy > 0i32 {
-        (vy.to_f64() + 1.0f64 - cam_y) * tdy
-    } else if sy < 0i32 {
-        (cam_y - vy.to_f64()) * tdy
-    } else {
-        std.f64.INFINITY
-    }
-    let tmz: f64 = if sz > 0i32 {
-        (vz.to_f64() + 1.0f64 - cam_z) * tdz
-    } else if sz < 0i32 {
-        (cam_z - vz.to_f64()) * tdz
-    } else {
-        std.f64.INFINITY
-    }
-
-    let step: u32 = 0u32
-    while step < max_steps {
-        let tm: f64 = std.f64.min(tmx, std.f64.min(tmy, tmz))
-        if !std.f64.is_finite(tm) {
-            return false
-        }
-        let tol: f64 = tm + 1.0e-12f64
-        if sx != 0i32 && tmx <= tol {
-            vx += sx
-            if vx == tx { sx = 0i32; tmx = std.f64.INFINITY } else { tmx += tdx }
-        }
-        if sy != 0i32 && tmy <= tol {
-            vy += sy
-            if vy == ty { sy = 0i32; tmy = std.f64.INFINITY } else { tmy += tdy }
-        }
-        if sz != 0i32 && tmz <= tol {
-            vz += sz
-            if vz == tz { sz = 0i32; tmz = std.f64.INFINITY } else { tmz += tdz }
-        }
-        if vx == tx && vy == ty && vz == tz {
-            return false
-        }
-        if grid.is_opaque(vx, vy, vz) {
-            return true
-        }
-        step += 1u32
-    }
-    false
+@derive(Copy)
+priv struct Block {
+    pub x: i32
+    pub y: i32
+    pub z: i32
 }
 
-priv fn build_wall_on_axis(
-    mut grid: OpacityGrid,
-    axis: u64,
-    plane: i32,
-    c1: i32,
-    c2: i32,
-    half: i32,
-) {
-    if axis == 0u64 {
-        grid.fill_box(plane, c1 - half, c2 - half, plane, c1 + half, c2 + half, true)
-    } else if axis == 1u64 {
-        grid.fill_box(c1 - half, plane, c2 - half, c1 + half, plane, c2 + half, true)
-    } else {
-        grid.fill_box(c1 - half, c2 - half, plane, c1 + half, c2 + half, plane, true)
-    }
+priv fn block_containing(p: Vec3d) -> Block {
+    Block { x: std.f64.floor(p.x).to_i32(), y: std.f64.floor(p.y).to_i32(), z: std.f64.floor(p.z).to_i32() }
 }
 
-priv fn make_axis_vec(axis: u64, along: f64, u: f64, v: f64) -> Vec3d {
-    if axis == 0u64 {
-        vec3d(along, u, v)
-    } else if axis == 1u64 {
-        vec3d(u, along, v)
-    } else {
-        vec3d(u, v, along)
+priv fn same_block(a: Block, b: Block) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+// Fraction range `(enter, leave)` of the segment `from..to` that lies between the planes `lo` and `lo + 1`.
+priv fn slab_range(from: f64, to: f64, lo: f64) -> (f64, f64) {
+    let a: f64 = (lo - from) / (to - from)
+    let b: f64 = (lo + 1.0f64 - from) / (to - from)
+    (std.f64.min(a, b), std.f64.max(a, b))
+}
+
+// Slab intersection of a segment with one unit cube: a different method than the voxel walk under test.
+priv fn segment_passes_through(from: Vec3d, to: Vec3d, b: Block) -> bool {
+    let (x0, x1): (f64, f64) = slab_range(from.x, to.x, b.x.to_f64())
+    let (y0, y1): (f64, f64) = slab_range(from.y, to.y, b.y.to_f64())
+    let (z0, z1): (f64, f64) = slab_range(from.z, to.z, b.z.to_f64())
+    let enter: f64 = std.f64.max(0.0f64, std.f64.max(x0, std.f64.max(y0, z0)))
+    let leave: f64 = std.f64.min(1.0f64, std.f64.min(x1, std.f64.min(y1, z1)))
+    leave - enter > 1.0e-9f64
+}
+
+priv fn line_of_sight(blocks: [Block], eye: Vec3d, point: Vec3d) -> bool {
+    for b in blocks {
+        if !same_block(b, block_containing(eye)) && !same_block(b, block_containing(point))
+            && segment_passes_through(eye, point, b)
+        {
+            return false
+        }
     }
+    true
+}
+
+priv fn random_point(mut rng: std.rand.Rng, lo: f64, size: f64) -> Vec3d {
+    vec3d(lo + rng.unit() * size, lo + rng.unit() * size, lo + rng.unit() * size)
+}
+
+// Random blocks in the cube `[-extent, extent)`, which straddles the corner where eight sections meet.
+priv fn scatter_blocks(mut rng: std.rand.Rng, mut grid: OpacityGrid, count: u64, extent: i32) -> Vec<Block> {
+    let blocks: Vec<Block> = Vec.with_capacity<Block>(count)
+    let span: u64 = extent.to_u64() * 2u64
+    grid.clear()
+    for _ in 0u64..count {
+        let b: Block = Block {
+            x: rng.below(span).to_i32() - extent
+            y: rng.below(span).to_i32() - extent
+            z: rng.below(span).to_i32() - extent
+        }
+        grid.set_opaque(b.x, b.y, b.z, true)
+        blocks.push(b)
+    }
+    blocks
 }
 
 test "grid_coords_and_unloaded_transparent" {
@@ -355,6 +299,8 @@ test "aabb_fast_paths_peephole_pillar_and_wall" {
     assert !aabb_is_visible(g, cam, vec3d(5.2f64, 1.2f64, 1.2f64), vec3d(21.2f64, 1.8f64, 1.8f64), 128u32)
     assert aabb_is_visible(g, cam, vec3d(5.2f64, 1.2f64, 1.2f64), vec3d(21.201f64, 1.8f64, 1.8f64), 128u32)
     assert aabb_is_visible(g, cam, vec3d(5.2f64, 1.2f64, 1.2f64), vec3d(5.8f64, 20.0f64, 1.8f64), 128u32)
+    assert !aabb_should_skip(cam, vec3d(5.2f64, 1.2f64, 1.2f64), vec3d(5.8f64, 1.8f64, 17.2f64), 2.0f64, 16.0f64)
+    assert aabb_should_skip(cam, vec3d(5.2f64, 1.2f64, 1.2f64), vec3d(5.8f64, 1.8f64, 17.3f64), 2.0f64, 16.0f64)
 
     // 1-block peephole in the 3x3 wall reveals entity behind it.
     g.set_opaque(3i32, 1i32, 1i32, false)
@@ -484,145 +430,125 @@ test "cache_and_batch_stats" {
     assert s4.cache_misses == 2u64
 }
 
-test "seeded_256_correctness" {
-    let rng: std.rand.Rng = std.rand.seeded(CANONICAL_SEED)
+test "a ray is occluded exactly when it passes through an opaque block" {
+    let rng: std.rand.Rng = std.rand.seeded(1u64)
     let g: OpacityGrid = OpacityGrid.with_capacity(256u64)
-
-    let open_vis: u64 = 0u64
-    let wall_culled: u64 = 0u64
-    let inside_vis: u64 = 0u64
-    let hole_vis: u64 = 0u64
-    let pillar_hidden: u64 = 0u64
-    let pillar_peek_vis: u64 = 0u64
-    let oracle_matches: u64 = 0u64
-
-    let case_idx: u64 = 0u64
-    while case_idx < 256u64 {
-        let axis: u64 = rng.below(3u64)
-        let sign: i32 = if rng.below(2u64) == 0u64 { 1i32 } else { -1i32 }
-        let ox: i32 = rng.below(128u64).to_i32() - 64i32
-        let oy: i32 = rng.below(128u64).to_i32() - 64i32
-        let oz: i32 = rng.below(128u64).to_i32() - 64i32
-        let base_along: i32 = if axis == 0u64 { ox } else if axis == 1u64 { oy } else { oz }
-        let base_u: i32 = if axis == 0u64 { oy } else { ox }
-        let base_v: i32 = if axis == 2u64 { oy } else { oz }
-
-        // (a) Open air: zero false-culls across random positions and box sizes.
-        g.clear()
-        let cam_open: Vec3d = vec3d(
-            (ox.to_f64() + rng.unit() * 40.0f64 - 20.0f64),
-            (oy.to_f64() + rng.unit() * 40.0f64 - 20.0f64),
-            (oz.to_f64() + rng.unit() * 40.0f64 - 20.0f64),
-        )
-        let ex: f64 = ox.to_f64() + rng.unit() * 60.0f64 - 30.0f64
-        let ey: f64 = oy.to_f64() + rng.unit() * 60.0f64 - 30.0f64
-        let ez: f64 = oz.to_f64() + rng.unit() * 60.0f64 - 30.0f64
-        let bw: f64 = 0.2f64 + rng.unit() * 2.5f64
-        let bh: f64 = 0.2f64 + rng.unit() * 2.5f64
-        let bd: f64 = 0.2f64 + rng.unit() * 2.5f64
-        if aabb_is_visible(g, cam_open, vec3d(ex, ey, ez), vec3d(ex + bw, ey + bh, ez + bd), 256u32) {
-            open_vis += 1u64
-        }
-
-        // Shared wall geometry along chosen axis/sign:
-        // wall at `plane = base_along`, camera 2..5 blocks in front, target 2..4 blocks behind.
-        let plane: i32 = base_along
-        let cam_dist: i32 = 2i32 + rng.below(4u64).to_i32()
-        let ent_dist: i32 = 2i32 + rng.below(3u64).to_i32()
-        let cam_along: f64 = (plane - sign * cam_dist).to_f64() + 0.2f64 + rng.unit() * 0.6f64
-        let ent_along: f64 = (plane + sign * ent_dist).to_f64() + 0.2f64 + rng.unit() * 0.4f64
-        let cu: f64 = base_u.to_f64() + 0.25f64 + rng.unit() * 0.5f64
-        let cv: f64 = base_v.to_f64() + 0.25f64 + rng.unit() * 0.5f64
-        let cam_w: Vec3d = make_axis_vec(axis, cam_along, cu, cv)
-        let ent_min_u: f64 = base_u.to_f64() + 0.2f64
-        let ent_max_u: f64 = base_u.to_f64() + 0.8f64
-        let ent_min_v: f64 = base_v.to_f64() + 0.2f64
-        let ent_max_v: f64 = base_v.to_f64() + 0.8f64
-        let ent_min: Vec3d = make_axis_vec(axis, ent_along, ent_min_u, ent_min_v)
-        let ent_max: Vec3d = make_axis_vec(axis, ent_along + 0.35f64, ent_max_u, ent_max_v)
-
-        // (b) Solid 3x3 wall: 100% culled across all 256 cases.
-        g.clear()
-        build_wall_on_axis(mut g, axis, plane, base_u, base_v, 1i32)
-        if !aabb_is_visible(g, cam_w, ent_min, ent_max, 128u32) {
-            wall_culled += 1u64
-        }
-
-        // (c) Entity inside the solid wall voxel itself (skip_dist=0 to exercise DDA): 0 false-culls.
-        let wall_min: Vec3d = make_axis_vec(
-            axis,
-            plane.to_f64() + 0.1f64,
-            base_u.to_f64() + 0.15f64,
-            base_v.to_f64() + 0.15f64,
-        )
-        let wall_max: Vec3d = make_axis_vec(
-            axis,
-            plane.to_f64() + 0.9f64,
-            base_u.to_f64() + 0.85f64,
-            base_v.to_f64() + 0.85f64,
-        )
-        if aabb_is_visible_with(g, cam_w, wall_min, wall_max, 0.0f64, 16.0f64, 128u32) {
-            inside_vis += 1u64
-        }
-
-        // (d) 1-block peephole punched at center of the 3x3 wall: 0 false-culls.
-        let hole: Vec3d = make_axis_vec(axis, plane.to_f64(), base_u.to_f64(), base_v.to_f64())
-        g.set_opaque(hole.x.to_i32(), hole.y.to_i32(), hole.z.to_i32(), false)
-        if aabb_is_visible(g, cam_w, ent_min, ent_max, 128u32) {
-            hole_vis += 1u64
-        }
-
-        // (e) 1-block pillar: hidden when fully behind, visible when one corner clears its umbra.
-        // Extending 4.0 blocks past the pillar edge keeps side length 4.8 (<= 16.0) while
-        // clearing the pillar's perspective shadow for every cam_dist in 2..=5 and ent_dist in 2..=4.
-        g.clear()
-        g.set_opaque(hole.x.to_i32(), hole.y.to_i32(), hole.z.to_i32(), true)
-        if !aabb_is_visible(g, cam_w, ent_min, ent_max, 128u32) {
-            pillar_hidden += 1u64
-        }
-        let peek_side: f64 = if rng.below(2u64) == 0u64 { 1.0f64 } else { -1.0f64 }
-        let peek_min_u: f64 = if peek_side > 0.0f64 { ent_min_u } else { base_u.to_f64() - 4.0f64 }
-        let peek_max_u: f64 = if peek_side > 0.0f64 { base_u.to_f64() + 5.0f64 } else { ent_max_u }
-        let peek_min: Vec3d = make_axis_vec(axis, ent_along, peek_min_u, ent_min_v)
-        let peek_max: Vec3d = make_axis_vec(axis, ent_along + 0.35f64, peek_max_u, ent_max_v)
-        if aabb_is_visible(g, cam_w, peek_min, peek_max, 128u32) {
-            pillar_peek_vis += 1u64
-        }
-
-        // (f) Sparse random voxel field across section boundaries: fast cached-slot DDA
-        // matches the independent uncached `ref_dda_is_occluded` oracle on every ray.
-        g.clear()
-        let k: u64 = 0u64
-        while k < 12u64 {
-            let rx: i32 = ox + rng.below(36u64).to_i32() - 18i32
-            let ry: i32 = oy + rng.below(36u64).to_i32() - 18i32
-            let rz: i32 = oz + rng.below(36u64).to_i32() - 18i32
-            g.set_opaque(rx, ry, rz, true)
-            k += 1u64
-        }
-        let sx0: f64 = ox.to_f64() + rng.unit() * 32.0f64 - 16.0f64
-        let sy0: f64 = oy.to_f64() + rng.unit() * 32.0f64 - 16.0f64
-        let sz0: f64 = oz.to_f64() + rng.unit() * 32.0f64 - 16.0f64
-        let dx0: f64 = ox.to_f64() + rng.unit() * 32.0f64 - 16.0f64
-        let dy0: f64 = oy.to_f64() + rng.unit() * 32.0f64 - 16.0f64
-        let dz0: f64 = oz.to_f64() + rng.unit() * 32.0f64 - 16.0f64
-        let cap: u32 = 8u32 + rng.below(96u64).to_u32()
-        if dda_is_occluded(g, sx0, sy0, sz0, dx0, dy0, dz0, cap)
-            == ref_dda_is_occluded(g, sx0, sy0, sz0, dx0, dy0, dz0, cap)
-        {
-            oracle_matches += 1u64
-        }
-
-        case_idx += 1u64
+    let occluded: u64 = 0u64
+    for case in 0u64..400u64 {
+        let blocks: Vec<Block> = scatter_blocks(mut rng, mut g, 40u64, 6i32)
+        let eye: Vec3d = random_point(mut rng, -6.0f64, 12.0f64)
+        let point: Vec3d = random_point(mut rng, -6.0f64, 12.0f64)
+        let blocked: bool = dda_is_occluded(g, eye.x, eye.y, eye.z, point.x, point.y, point.z, 256u32)
+        assert (case, blocked) == (case, !line_of_sight(blocks.view_of(), eye, point))
+        occluded += if blocked { 1u64 } else { 0u64 }
     }
+    assert occluded > 40u64 && occluded < 360u64
+}
 
-    assert open_vis == 256u64
-    assert wall_culled == 256u64
-    assert inside_vis == 256u64
-    assert hole_vis == 256u64
-    assert pillar_hidden == 256u64
-    assert pillar_peek_vis == 256u64
-    assert oracle_matches == 256u64
+test "an entity is hidden only when its center, quarter heights and corners are all blocked" {
+    let rng: std.rand.Rng = std.rand.seeded(2u64)
+    let g: OpacityGrid = OpacityGrid.with_capacity(256u64)
+    let hidden: u64 = 0u64
+    for case in 0u64..250u64 {
+        let blocks: Vec<Block> = scatter_blocks(mut rng, mut g, 180u64, 6i32)
+        let eye: Vec3d = random_point(mut rng, -6.0f64, 2.0f64)
+        let lo: Vec3d = random_point(mut rng, 2.0f64, 2.0f64)
+        let height: f64 = 0.5f64 + rng.unit() * 3.5f64
+        let hi: Vec3d = vec3d(lo.x + 0.9f64, lo.y + height, lo.z + 0.9f64)
+        let mid_x: f64 = (lo.x + hi.x) * 0.5f64
+        let mid_z: f64 = (lo.z + hi.z) * 0.5f64
+        let any_seen: bool = line_of_sight(blocks.view_of(), eye, vec3d(mid_x, lo.y + height * 0.5f64, mid_z))
+        if height > 2.0f64 {
+            any_seen = any_seen
+                || line_of_sight(blocks.view_of(), eye, vec3d(mid_x, lo.y + height * 0.25f64, mid_z))
+                || line_of_sight(blocks.view_of(), eye, vec3d(mid_x, lo.y + height * 0.75f64, mid_z))
+        }
+        for corner in 0u64..8u64 {
+            let x: f64 = if (corner & 1u64) == 0u64 { lo.x } else { hi.x }
+            let y: f64 = if (corner & 2u64) == 0u64 { lo.y } else { hi.y }
+            let z: f64 = if (corner & 4u64) == 0u64 { lo.z } else { hi.z }
+            any_seen = any_seen || line_of_sight(blocks.view_of(), eye, vec3d(x, y, z))
+        }
+        assert (case, aabb_rays_visible(g, eye, lo, hi, 256u32)) == (case, any_seen)
+        hidden += if any_seen { 0u64 } else { 1u64 }
+    }
+    assert hidden > 40u64 && hidden < 210u64
+}
+
+test "a tall entity seen only at a quarter of its height stays visible" {
+    let g: OpacityGrid = OpacityGrid.with_capacity(16u64)
+    let eye: Vec3d = vec3d(0.5f64, 4.5f64, 1.5f64)
+    // Each hole in the wall lets one of the two quarter-height rays through and no center or corner ray.
+    for hole_y in [3i32, 5i32] {
+        g.fill_box(3i32, -2i32, -4i32, 3i32, 11i32, 7i32, true)
+        assert !aabb_rays_visible(g, eye, vec3d(4.2f64, 2.5f64, 1.2f64), vec3d(4.8f64, 6.5f64, 1.8f64), 64u32)
+        g.set_opaque(3i32, hole_y, 1i32, false)
+        assert (hole_y, aabb_rays_visible(g, eye, vec3d(4.2f64, 2.5f64, 1.2f64), vec3d(4.8f64, 6.5f64, 1.8f64), 64u32)) == (hole_y, true)
+    }
+}
+
+test "a ray through shared block edges ignores the blocks it only touches" {
+    let g: OpacityGrid = OpacityGrid.with_capacity(16u64)
+    for i in 0i32..4i32 {
+        g.set_opaque(i + 1i32, -i, 0i32, true)
+        g.set_opaque(i, -i - 1i32, 0i32, true)
+    }
+    // The two axes reach each edge at the same moment, but rounding splits the tie for most offsets.
+    for k in 1u32..40u32 {
+        let off: f64 = k.to_f64() / 40.0f64
+        assert (k, dda_is_occluded(g, off, 1.0f64 - off, 0.5f64, off + 4.0f64, -3.0f64 - off, 0.5f64, 64u32)) == (k, false)
+    }
+}
+
+test "a ray leaving a loaded section does not reuse its blocks in the next unloaded one" {
+    let g: OpacityGrid = OpacityGrid.with_capacity(16u64)
+    // At x = 19 the ray is in local cell (3, 2, 0) of the unloaded section, the same cell as this block.
+    g.set_opaque(3i32, 2i32, 0i32, true)
+    assert !dda_is_occluded(g, 0.5f64, 0.5f64, 0.5f64, 30.5f64, 3.5f64, 0.5f64, 64u32)
+    g.set_opaque(19i32, 2i32, 0i32, true)
+    assert dda_is_occluded(g, 0.5f64, 0.5f64, 0.5f64, 30.5f64, 3.5f64, 0.5f64, 64u32)
+}
+
+test "an entity box overlaps the camera block only when all three axes do" {
+    let lo: Vec3d = vec3d(1.5f64, 1.5f64, 1.5f64)
+    let hi: Vec3d = vec3d(3.5f64, 3.5f64, 3.5f64)
+    assert aabb_intersects_voxel(lo, hi, 1i32, 1i32, 1i32)
+    assert aabb_intersects_voxel(lo, hi, 3i32, 3i32, 3i32)
+    assert !aabb_intersects_voxel(lo, hi, 0i32, 2i32, 2i32) && !aabb_intersects_voxel(lo, hi, 4i32, 2i32, 2i32)
+    assert !aabb_intersects_voxel(lo, hi, 2i32, 0i32, 2i32) && !aabb_intersects_voxel(lo, hi, 2i32, 4i32, 2i32)
+    assert !aabb_intersects_voxel(lo, hi, 2i32, 2i32, 0i32) && !aabb_intersects_voxel(lo, hi, 2i32, 2i32, 4i32)
+}
+
+// Cached occlusion answers are only dropped when this counter moves, so a missed bump hides entities.
+test "every edit that can change visibility moves the edit generation, and a no-op does not" {
+    let g: OpacityGrid = OpacityGrid.with_capacity(16u64)
+    let gen: u64 = g.edit_generation()
+    let solid: [u64; 64] = [std.u64.MAX; 64]
+
+    g.set_opaque(1i32, 2i32, 3i32, true)
+    assert g.edit_generation() != gen
+    gen = g.edit_generation()
+    g.set_opaque(1i32, 2i32, 3i32, true)
+    assert g.edit_generation() == gen
+
+    g.set_opaque(1i32, 2i32, 3i32, false)
+    assert g.edit_generation() != gen
+    gen = g.edit_generation()
+
+    assert g.load_section(0i32, 0i32, 0i32, solid)
+    assert g.edit_generation() != gen
+    gen = g.edit_generation()
+
+    assert g.unload_section(0i32, 0i32, 0i32)
+    assert g.edit_generation() != gen
+    gen = g.edit_generation()
+    assert !g.unload_section(0i32, 0i32, 0i32)
+    assert g.edit_generation() == gen
+
+    assert g.load_section(0i32, 0i32, 0i32, solid)
+    gen = g.edit_generation()
+    g.clear()
+    assert g.edit_generation() != gen
 }
 
 @budget(max_heap_allocs: 0)
@@ -711,6 +637,8 @@ test "entitycull_exempt_flags_parity_stride_and_direct_nan_fail_open" {
 
     // Direct aabb_rays_visible also fails open on inverted, NaN, and Inf AABBs.
     assert aabb_rays_visible(g, cam, vec3d(7.0f64, 5.0f64, 5.0f64), vec3d(6.0f64, 6.0f64, 6.0f64), 32u32)
+    assert aabb_rays_visible(g, cam, vec3d(6.0f64, 6.0f64, 5.0f64), vec3d(7.0f64, 5.0f64, 6.0f64), 32u32)
+    assert aabb_rays_visible(g, cam, vec3d(6.0f64, 5.0f64, 6.0f64), vec3d(7.0f64, 6.0f64, 5.0f64), 32u32)
     assert aabb_rays_visible(g, cam, vec3d(nan, 5.0f64, 5.0f64), vec3d(6.8f64, 6.0f64, 6.0f64), 32u32)
     assert aabb_rays_visible(g, cam, vec3d(6.2f64, 5.0f64, 5.0f64), vec3d(std.f64.INFINITY, 6.0f64, 6.0f64), 32u32)
 }

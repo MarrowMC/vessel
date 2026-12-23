@@ -200,6 +200,15 @@ test "dynamicfps_hooks_v2_disabled_fast_path_and_typed_char_activity" {
             s.time_ns = 2_000_000u64
         })
         assert on_input()
+        // Turning the wheel or holding a modifier alone also counts.
+        for wheel in [true, false] {
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+                s.typed_chars.clear()
+                s.scroll = if wheel { -1.0f32 } else { 0.0f32 }
+                s.key_mods = if wheel { 0u8 } else { marrow.MOD_SHIFT }
+            })
+            assert (wheel, on_input()) == (wheel, true)
+        }
         // Disabled fast path keeps frame rendering enabled and reports inactive input.
         std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
             s.config.insert("vessel.dynamic_fps", "false")
@@ -334,40 +343,83 @@ test "dynamicfps_hooks_v2_profile_off_dormant_and_bisect" {
     }
 }
 
-test "dynamicfps_hooks_v2_alias_key_and_precedence" {
+test "the master switch beats the dynamicfps keys, which beat the profile" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
-
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
-        s.time_ns = 1_000_000u64
-        s.config.insert("vessel.enabled", "true")
-        s.config.insert("vessel.profile", "off")
-        s.config.insert("vessel.dynamic_fps_idle", "true")
-    })
+    // vessel.enabled, vessel.profile, dynamicfps.enabled, vessel.dynamic_fps, vessel.frame_pacer, vessel.dynamic_fps_idle
+    let cases: [([str; 6], bool); 14] = [
+        (["", "", "", "", "", ""], true),
+        (["", "safe", "", "", "", ""], true),
+        (["", "off", "true", "", "", ""], false),
+        (["", "vanilla_parity", "true", "", "", ""], false),
+        (["true", " OFF\t", "", "", "", ""], false),
+        (["true", "vanilla_parity", "", "", "", ""], false),
+        (["true", "off", "on", "", "", ""], true),
+        (["\tFALSE ", "", "true", "true", "true", "true"], false),
+        (["", "", "true", "false", "false", "false"], true),
+        (["", "", "0", "true", "true", "true"], false),
+        (["", "", "", "no", "true", "true"], false),
+        (["", "", "", "", "Off", "true"], false),
+        (["", "", "", "", "", "false"], false),
+        (["", "", "maybe", "", "", ""], true),
+    ]
     provide { marrow.SimHostV2(sim) } {
-        assert on_init()
-        assert live_enabled()
+        for i in 0u64..cases.len() {
+            let (values, enabled): ([str; 6], bool) = cases[i]
+            marrow.Save.cfg_set("vessel.enabled", values[0u64])
+            marrow.Save.cfg_set("vessel.profile", values[1u64])
+            marrow.Save.cfg_set("dynamicfps.enabled", values[2u64])
+            marrow.Save.cfg_set("vessel.dynamic_fps", values[3u64])
+            marrow.Save.cfg_set("vessel.frame_pacer", values[4u64])
+            marrow.Save.cfg_set("vessel.dynamic_fps_idle", values[5u64])
+            assert (i, dfk_is_enabled()) == (i, enabled)
+        }
+    }
+}
 
-        // Bridge alias overrides the legacy alias, matching Vessel control-config order.
-        marrow.Save.cfg_set("vessel.frame_pacer", "false")
-        let _ = on_config_reload()
-        assert !live_enabled()
+test "any input or camera movement lifts the idle frame rate cap on the next frame" {
+    for wake in 0u32..12u32 {
+        let st: DynamicFpsV2State = DynamicFpsV2State.new()
+        assert st.apply_init(0u64)
+        let cam: marrow.CameraPose = marrow.CameraPose {
+            x: 1.0f64,
+            y: 64.0f64,
+            z: 1.0f64,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            partial_tick: 0.0f32,
+            dim: 0i32,
+            pad: 0u64,
+        }
+        assert !st.apply_input(0u64, 10.0f32, 20.0f32, 0u32, 0.0f32, 0u8, 0u32)
+        assert !st.apply_camera_pose(0u64, cam)
 
-        // Canonical key overrides both aliases.
-        marrow.Save.cfg_set("vessel.dynamic_fps", "true")
-        let _ = on_config_reload()
-        assert live_enabled()
+        let idle_at: u64 = 300u64 * NS_PER_SEC
+        assert st.apply_client_tick(idle_at) == 10u32
+        assert st.apply_frame_begin(idle_at)
+        assert !st.apply_frame_begin(idle_at + 1u64)
+        let now: u64 = idle_at + 2u64
+        assert !st.apply_input(now, 10.0f32, 20.0f32, 0u32, 0.0f32, 0u8, 0u32)
+        assert !st.apply_camera_pose(now, cam)
+        assert !st.apply_frame_begin(now)
 
-        marrow.Save.cfg_set("vessel.frame_pacer", "true")
-        marrow.Save.cfg_set("vessel.dynamic_fps", "false")
-        let _ = on_config_reload()
-        assert !live_enabled()
-
-        // Mod-local key retains top priority.
-        marrow.Save.cfg_set("dynamicfps.enabled", "true")
-        let _ = on_config_reload()
-        assert live_enabled()
-        assert on_shutdown()
+        let x: f32 = if wake == 0u32 { 11.0f32 } else { 10.0f32 }
+        let y: f32 = if wake == 1u32 { 21.0f32 } else { 20.0f32 }
+        let buttons: u32 = if wake == 2u32 { 1u32 } else { 0u32 }
+        let scroll: f32 = if wake == 3u32 { -1.0f32 } else { 0.0f32 }
+        let mods: u8 = if wake == 4u32 { 1u8 } else { 0u8 }
+        let typed: u32 = if wake == 5u32 { 1u32 } else { 0u32 }
+        if wake == 6u32 { cam.x = 2.0f64 }
+        if wake == 7u32 { cam.y = 65.0f64 }
+        if wake == 8u32 { cam.z = 2.0f64 }
+        if wake == 9u32 { cam.yaw = 1.0f32 }
+        if wake == 10u32 { cam.pitch = 1.0f32 }
+        if wake == 11u32 { cam.dim = 1i32 }
+        let by_input: bool = st.apply_input(now, x, y, buttons, scroll, mods, typed)
+        let by_camera: bool = st.apply_camera_pose(now, cam)
+        assert (wake, by_input, by_camera) == (wake, wake < 6u32, wake >= 6u32)
+        assert (wake, st.apply_frame_begin(now)) == (wake, true)
+        assert (wake, st.state.target_fps()) == (wake, NO_FRAME_RATE_LIMIT)
     }
 }
 

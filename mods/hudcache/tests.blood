@@ -139,99 +139,63 @@ test "hudcache_cold_start_steady_blit_and_cadence" {
     assert st.total_frames() == 5u64
 }
 
-test "hudcache_dirty_fields_trigger_immediate_redraw" {
-    let st: HudCacheState = HudCacheState.new()
-    let snap: HudSnapshot = base_snapshot()
-    assert st.evaluate_frame(1_000_000u64, snap) == .RedrawIntoFbo
+priv const HUD_FIELDS: u32 = 32u32
+priv const FIRST_BYPASS_FIELD: u32 = 27u32
 
-    // Resize (width) forces redraw and increments fbo_recreates.
-    snap.fb_w = 2560u32
-    assert st.evaluate_frame(2_000_000u64, snap) == .RedrawIntoFbo
-    assert st.last_dirty_mask == DIRTY_FRAMEBUFFER
-    assert st.fbo_needs_recreate
-    assert st.fbo_recreates == 2u64
+// Changes one of the 32 fields of `HudSnapshot` and returns the region that must be reported dirty.
+priv fn change_field(mut s: HudSnapshot, field: u32) -> u32 {
+    match field {
+        0u32 => { s.fb_w = 2560u32; DIRTY_FRAMEBUFFER }
+        1u32 => { s.fb_h = 1440u32; DIRTY_FRAMEBUFFER }
+        2u32 => { s.resize_hash = 9u64; DIRTY_FRAMEBUFFER }
+        3u32 => { s.gui_scale = 4u32; DIRTY_GUI_SCALE }
+        4u32 => { s.selected_slot = 5u8; DIRTY_HOTBAR }
+        5u32 => { s.hotbar_hash = 9u64; DIRTY_HOTBAR }
+        6u32 => { s.offhand_hash = 9u64; DIRTY_HOTBAR }
+        7u32 => { s.health_bits = 18.5f32.to_bits(); DIRTY_HEALTH }
+        8u32 => { s.absorption_bits = 4.0f32.to_bits(); DIRTY_HEALTH }
+        9u32 => { s.max_health_bits = 40.0f32.to_bits(); DIRTY_HEALTH }
+        10u32 => { s.food = 19i32; DIRTY_FOOD }
+        11u32 => { s.armor = 12i32; DIRTY_ARMOR }
+        12u32 => { s.air = -20i32; DIRTY_AIR }
+        13u32 => { s.xp_level = 8i32; DIRTY_XP }
+        14u32 => { s.xp_progress_bits = 0.75f32.to_bits(); DIRTY_XP }
+        15u32 => { s.chat_hash = 9u64; DIRTY_CHAT }
+        16u32 => { s.bossbar_hash = 9u64; DIRTY_BOSSBAR }
+        17u32 => { s.scoreboard_hash = 9u64; DIRTY_SCOREBOARD }
+        18u32 => { s.debug_open = true; DIRTY_DEBUG }
+        19u32 => { s.effects_hash = 9u64; DIRTY_EFFECTS }
+        20u32 => { s.in_water = true; DIRTY_EFFECTS }
+        21u32 => { s.crosshair_state = 2u32; DIRTY_CROSSHAIR }
+        22u32 => { s.time_of_day = 20i64; DIRTY_TIME_OF_DAY }
+        23u32 => { s.overlay_message_active = true; DIRTY_OVERLAY }
+        24u32 => { s.subtitle_hash = 9u64; DIRTY_OVERLAY }
+        25u32 => { s.gamma_bits = 1.0f32.to_bits(); DIRTY_OVERLAY }
+        26u32 => { s.animated_sprite_present = true; DIRTY_OVERLAY }
+        27u32 => { s.screen_open = true; DIRTY_SCREEN }
+        28u32 => { s.chat_open = true; DIRTY_CHAT }
+        29u32 => { s.hit_flash_active = true; DIRTY_EFFECTS }
+        30u32 => { s.in_portal = true; DIRTY_EFFECTS }
+        _ => { s.hide_gui = true; DIRTY_HIDE_GUI }
+    }
+}
 
-    // Resize (height) forces redraw and increments fbo_recreates.
-    snap.fb_h = 1440u32
-    assert st.evaluate_frame(3_000_000u64, snap) == .RedrawIntoFbo
-    assert st.last_dirty_mask == DIRTY_FRAMEBUFFER
-    assert st.fbo_recreates == 3u64
+test "a change in any HUD field is on screen in the next frame, never the cached image" {
+    for field in 0u32..HUD_FIELDS {
+        let st: HudCacheState = HudCacheState.new()
+        let snap: HudSnapshot = base_snapshot()
+        let _ = st.evaluate_frame(0u64, snap)
+        assert st.evaluate_frame(1_000_000u64, snap) == .BlitCachedFbo
 
-    // GUI scale change redraws without recreating FBO.
-    snap.gui_scale = 4u32
-    assert st.evaluate_frame(4_000_000u64, snap) == .RedrawIntoFbo
-    assert st.last_dirty_mask == DIRTY_GUI_SCALE
-    assert !st.fbo_needs_recreate
-    assert st.fbo_recreates == 3u64
-
-    // Selected slot change redraws immediately with DIRTY_HOTBAR.
-    snap.selected_slot = 5u8
-    assert st.evaluate_frame(5_000_000u64, snap) == .RedrawIntoFbo
-    assert st.last_dirty_mask == DIRTY_HOTBAR
-
-    // Hotbar hash change redraws immediately with DIRTY_HOTBAR.
-    snap.hotbar_hash = 0x9999u64
-    assert st.evaluate_frame(6_000_000u64, snap) == .RedrawIntoFbo
-    assert st.last_dirty_mask == DIRTY_HOTBAR
-
-    // Health change redraws immediately with DIRTY_HEALTH (part of DIRTY_VITALS).
-    snap.health_bits = 18.5f32.to_bits()
-    assert st.evaluate_frame(7_000_000u64, snap) == .RedrawIntoFbo
-    assert st.last_dirty_mask == DIRTY_HEALTH
-    assert st.last_dirty_has(DIRTY_VITALS)
-
-    // Food, armor, air (including negative drowning air ticks).
-    snap.food = 19i32
-    assert st.evaluate_frame(8_000_000u64, snap) == .RedrawIntoFbo
-    assert st.last_dirty_mask == DIRTY_FOOD
-
-    snap.armor = 12i32
-    assert st.evaluate_frame(9_000_000u64, snap) == .RedrawIntoFbo
-    assert st.last_dirty_mask == DIRTY_ARMOR
-
-    snap.air = -20i32
-    assert st.evaluate_frame(10_000_000u64, snap) == .RedrawIntoFbo
-    assert st.last_dirty_mask == DIRTY_AIR
-
-    // XP level and progress bits.
-    snap.xp_level = 8i32
-    assert st.evaluate_frame(11_000_000u64, snap) == .RedrawIntoFbo
-    assert st.last_dirty_mask == DIRTY_XP
-
-    snap.xp_progress_bits = 0.75f32.to_bits()
-    assert st.evaluate_frame(12_000_000u64, snap) == .RedrawIntoFbo
-    assert st.last_dirty_mask == DIRTY_XP
-
-    // Chat, bossbar, scoreboard, debug, effects, crosshair.
-    snap.chat_hash = 0x1112u64
-    assert st.evaluate_frame(13_000_000u64, snap) == .RedrawIntoFbo
-    assert st.last_dirty_mask == DIRTY_CHAT
-
-    snap.bossbar_hash = 0x2223u64
-    assert st.evaluate_frame(14_000_000u64, snap) == .RedrawIntoFbo
-    assert st.last_dirty_mask == DIRTY_BOSSBAR
-
-    snap.scoreboard_hash = 0x3334u64
-    assert st.evaluate_frame(15_000_000u64, snap) == .RedrawIntoFbo
-    assert st.last_dirty_mask == DIRTY_SCOREBOARD
-
-    snap.debug_open = true
-    assert st.evaluate_frame(16_000_000u64, snap) == .RedrawIntoFbo
-    assert st.last_dirty_mask == DIRTY_DEBUG
-
-    snap.effects_hash = 0x5556u64
-    assert st.evaluate_frame(17_000_000u64, snap) == .RedrawIntoFbo
-    assert st.last_dirty_mask == DIRTY_EFFECTS
-
-    snap.crosshair_state = 2u32
-    assert st.evaluate_frame(18_000_000u64, snap) == .RedrawIntoFbo
-    assert st.last_dirty_mask == DIRTY_CROSSHAIR
-
-    // Next unchanged frame within 50 ms hits the cache.
-    assert st.evaluate_frame(19_000_000u64, snap) == .BlitCachedFbo
-    assert st.frames_redrawn == 18u64
-    assert st.frames_cached == 1u64
-    assert st.fbo_recreates == 3u64
+        let before: u64 = snap.fingerprint()
+        let dirty: u32 = change_field(mut snap, field)
+        let drawn: HudCacheAction = if field < FIRST_BYPASS_FIELD { .RedrawIntoFbo } else { .BypassDirect }
+        assert (field, st.evaluate_frame(2_000_000u64, snap)) == (field, drawn)
+        assert (field, st.last_dirty_mask) == (field, dirty)
+        assert (field, snap.fingerprint() == before) == (field, false)
+        let extent_changed: bool = field < 2u32
+        assert (field, st.fbo_recreates) == (field, if extent_changed { 2u64 } else { 1u64 })
+    }
 }
 
 test "hudcache_bypass_screen_debug_and_zero_extent" {
@@ -689,6 +653,13 @@ test "hudcache_time_of_day_resize_hash_and_fbo_compositor" {
         let r6: HudFrameBeginResult = comp.begin_frame(35_000_000u64, snap, 0u32, 800i32, 600i32)
         assert r6 == .BypassDirect
         assert comp.state.hud_cache_misses() == misses_before
+
+        // Frame 7 (same HUD, memory is back) and frame 8 (the GPU image was dropped) have nothing to show, so they draw.
+        assert comp.begin_frame(36_000_000u64, snap, 0u32, 800i32, 600i32) == .RedrawPrepared
+        assert comp.end_redraw_and_blit(0u32, 800i32, 600i32)
+        comp.fbo.invalidate()
+        assert comp.begin_frame(37_000_000u64, snap, 0u32, 800i32, 600i32) == .RedrawPrepared
+        assert comp.end_redraw_and_blit(0u32, 800i32, 600i32)
 
         comp.destroy_gpu()
     }

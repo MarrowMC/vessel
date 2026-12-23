@@ -55,6 +55,9 @@ test "ferrite_contract_metadata_and_mcpt1_bijection" {
     let only_ded_cfg: FerriteConfig = FerriteConfig.disabled()
     only_ded_cfg.enable_shape_cache = true
     assert ferrite_mcpt_targets(only_ded_cfg).len() == 6u64
+    only_ded_cfg.enable_shape_cache = false
+    only_ded_cfg.enable_string_dedup = true
+    assert ferrite_mcpt_targets(only_ded_cfg).len() == 6u64
 
     assert ferrite_mcpt_targets(FerriteConfig.disabled()).len() == 0u64
 }
@@ -111,6 +114,9 @@ test "shared_state_matrix_row_major_mixed_radix_and_bounds" {
     let short_buf: [u32; 2] = [0u32; 2]
     assert !m.decode_into(0u32, mut short_buf)
     assert m.encode(short_buf).is_none()
+    // The second property has 3 values, so value 3 must not turn into a state of the first one.
+    let past_end: [u32; 5] = [0u32, 3u32, 0u32, 0u32, 0u32]
+    assert m.encode(past_end).is_none()
 
     // Error paths: zero cardinality, overflow, too many properties.
     let zero_c: [u32; 2] = [2u32, 0u32]
@@ -215,9 +221,16 @@ test "startup_deduplicator_reload_lifecycle_and_sim_host" {
 
     let sim = marrow.sim_new()
     let st: FerriteState = FerriteState.new()
+    let keys: [str; 6] = [CFG_ENABLE_FAST_MAP, CFG_ENABLE_STRING_DEDUP, CFG_COMPACT_FAST_MAP, CFG_POPULATE_NEIGHBOR_TABLE, CFG_ENABLE_NEIGHBOR_TABLE, CFG_ENABLE_SHAPE_CACHE]
     provide { marrow.SimHost(sim) } {
-        marrow.Host.set_cfg(CFG_ENABLE_SHAPE_CACHE, "false")
-        FerriteState.on_init(mut st)
+        for off in 0u64..6u64 {
+            for i in 0u64..6u64 { marrow.Host.set_cfg(keys[i], if i == off { "false" } else { "true" }) }
+            FerriteState.on_init(mut st)
+            let c: FerriteConfig = st.config
+            // The fast map needs the neighbour table, so it goes off with it.
+            let on: [bool; 6] = [c.enable_fast_map || off == 4u64, c.enable_string_dedup, c.compact_fast_map, c.populate_neighbor_table, c.enable_neighbor_table, c.enable_shape_cache]
+            for i in 0u64..6u64 { assert (off, i, on[i]) == (off, i, i != off) }
+        }
     }
     marrow.sim_close(move sim)
     assert st.initialized && !st.config.enable_shape_cache
@@ -234,6 +247,8 @@ test "startup_deduplicator_reload_lifecycle_and_sim_host" {
     assert rep.dedup_bytes_saved == 144u64
     assert rep.total_bytes_saved == rep.state_table_bytes_saved + 144i64
     assert rep.reload_count == 1u64
+    st.config.enable_neighbor_table = false
+    assert st.report().state_table_bytes_saved == 0i64
 
     st.on_shutdown()
     assert !st.initialized && st.state_matrices == 0u32
