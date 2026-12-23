@@ -211,7 +211,7 @@ test "each module sits at the position of its bit in the telemetry modules mask"
 
 test "the pack bundles every module and asks for no capability of its own" {
     let bytes: Vec<u8> = provide { std.sys.SystemFs } {
-        std.sys.Fs.read("mods/vessel/marrow.blood")?
+        std.sys.Fs.read("marrow.blood")?
     }
     let src: str = std.text.from_utf8_lossy(bytes.view_of())
 

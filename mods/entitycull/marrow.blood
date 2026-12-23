@@ -13,5 +13,5 @@ Mod {
     deps: []
     license: "MIT"
     authors: ["Marrow Contributors"]
-    repo: "https://github.com/MarrowMC/marrow"
+    repo: "https://github.com/MarrowMC/vessel"
 }
