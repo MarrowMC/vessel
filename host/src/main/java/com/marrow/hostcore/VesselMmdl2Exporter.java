@@ -1626,6 +1626,60 @@ public final class VesselMmdl2Exporter {
         }
     }
 
+    /**
+     * Builds a new {@link ExportResult} keeping the header, state, variant, and quad tables from
+     * {@code existing} byte-for-byte while replacing the trailing {@code BiomeColorEntry} table
+     * with {@code biomes}.
+     */
+    public static ExportResult replaceBiomes(byte[] existing, BiomeColorEntry[] biomes, ExportStats prevStats) {
+        Objects.requireNonNull(existing, "existing");
+        Header hdr = decodeHeader(existing);
+        if (hdr.totalBytes() != existing.length) {
+            throw new IllegalArgumentException(
+                "MMD2 length mismatch: declared=" + hdr.totalBytes() + ", actual=" + existing.length);
+        }
+        long prefixLong = HEADER_BYTES
+            + hdr.stateCount() * STATE_ENTRY_BYTES
+            + hdr.variantCount() * VARIANT_ENTRY_BYTES
+            + hdr.quadCount() * QUAD_ENTRY_BYTES;
+        int biomeCount = biomes == null ? 0 : biomes.length;
+        long totalLong = prefixLong + (long) biomeCount * BIOME_ENTRY_BYTES;
+        if (prefixLong > existing.length || totalLong > Integer.MAX_VALUE || totalLong > U32_MAX) {
+            throw new IllegalArgumentException("MMD2 biome replacement exceeds size limit: " + totalLong);
+        }
+        int prefixLen = (int) prefixLong;
+        int total = (int) totalLong;
+        byte[] out = new byte[total];
+        System.arraycopy(existing, 0, out, 0, prefixLen);
+        Xxh64.putLe32(out, 24, biomeCount);
+        Xxh64.putLe32(out, 28, total);
+        int cursor = prefixLen;
+        for (int i = 0; i < biomeCount; i++) {
+            BiomeColorEntry entry = biomes[i];
+            int g = entry != null ? entry.grassAbgr8() : DEFAULT_BIOME_COLOR_ABGR8;
+            int f = entry != null ? entry.foliageAbgr8() : DEFAULT_BIOME_COLOR_ABGR8;
+            int w = entry != null ? entry.waterAbgr8() : DEFAULT_BIOME_COLOR_ABGR8;
+            Xxh64.putLe32(out, cursor, g);
+            Xxh64.putLe32(out, cursor + 4, f);
+            Xxh64.putLe32(out, cursor + 8, w);
+            cursor += BIOME_ENTRY_BYTES;
+        }
+        Header nextHdr = decodeHeader(out);
+        ExportStats nextStats = new ExportStats(
+            (int) hdr.stateCount(),
+            (int) hdr.variantCount(),
+            (int) hdr.quadCount(),
+            biomeCount,
+            total,
+            prevStats != null ? prevStats.inputVariantCount() : hdr.variantCount(),
+            prevStats != null ? prevStats.inputQuadCount() : hdr.quadCount(),
+            prevStats != null ? prevStats.dedupedVariantSpans() : 0L,
+            prevStats != null ? prevStats.dedupedQuadRuns() : 0L,
+            prevStats != null ? prevStats.savedBytes() : 0L
+        );
+        return new ExportResult(out, nextHdr, nextStats);
+    }
+
     /** Computes the standard IEEE CRC-32 over the entire byte array. */
     public static int computeCrc32(byte[] data) {
         Objects.requireNonNull(data, "data");
@@ -3190,6 +3244,96 @@ public final class VesselMmdl2Exporter {
                 null,
                 handles
             );
+        }
+
+        static BiomeColorEntry[] exportBiomesOnly(
+            int mcVersion,
+            SymbolTable symbols,
+            ClassLoader loader,
+            List<?> biomes,
+            HostDiagRing diag
+        ) {
+            int count = biomes == null ? 0 : biomes.size();
+            BiomeColorEntry[] out = new BiomeColorEntry[count];
+            if (count == 0) {
+                return out;
+            }
+            Binder b = new Binder(symbols, loader, MethodHandles.publicLookup(), diag);
+            boolean isLegacy = mcVersion == HostAbi.MC_1_7_10;
+            MethodHandle mGrass = isLegacy
+                ? b.bindMethod(CLS_LEGACY_BIOME, "getBiomeGrassColor", "(III)I", false)
+                : b.bindMethod(CLS_BIOME, "getGrassColor", "(DD)I", false);
+            MethodHandle mFoliage = isLegacy
+                ? b.bindMethod(CLS_LEGACY_BIOME, "getBiomeFoliageColor", "(III)I", false)
+                : b.bindMethod(CLS_BIOME, "getFoliageColor", "()I", false);
+            MethodHandle mWater = isLegacy
+                ? b.bindMethod(CLS_LEGACY_BIOME, "getWaterColorMultiplier", "()I", false)
+                : b.bindMethod(CLS_BIOME, "getWaterColor", "()I", false);
+            MethodHandle gLegacyWater = isLegacy
+                ? b.bindFieldGetter(CLS_LEGACY_BIOME, "waterColorMultiplier", false)
+                : null;
+            MethodHandle mEffects = isLegacy
+                ? null
+                : b.bindMethod(CLS_BIOME, "getSpecialEffects", "()L" + CLS_BIOME_EFFECTS + ";", false);
+            MethodHandle mEffectsWater = isLegacy
+                ? null
+                : b.bindMethod(CLS_BIOME_EFFECTS, "getWaterColor", "()I", false);
+            for (int i = 0; i < count; i++) {
+                Object biome = biomes.get(i);
+                if (biome == null) {
+                    out[i] = new BiomeColorEntry(DEFAULT_BIOME_COLOR_ABGR8, DEFAULT_BIOME_COLOR_ABGR8, DEFAULT_BIOME_COLOR_ABGR8);
+                    continue;
+                }
+                int grass = DEFAULT_BIOME_COLOR_ABGR8;
+                int foliage = DEFAULT_BIOME_COLOR_ABGR8;
+                int water = DEFAULT_BIOME_COLOR_ABGR8;
+                try {
+                    if (mGrass != null) {
+                        Object r = isLegacy
+                            ? mGrass.invokeWithArguments(biome, Integer.valueOf(0), Integer.valueOf(64), Integer.valueOf(0))
+                            : mGrass.invokeWithArguments(biome, Double.valueOf(0.0), Double.valueOf(0.0));
+                        if (r instanceof Number) {
+                            grass = rgbToAbgr8(((Number) r).intValue());
+                        }
+                    }
+                    if (mFoliage != null) {
+                        Object r = isLegacy
+                            ? mFoliage.invokeWithArguments(biome, Integer.valueOf(0), Integer.valueOf(64), Integer.valueOf(0))
+                            : mFoliage.invokeWithArguments(biome);
+                        if (r instanceof Number) {
+                            foliage = rgbToAbgr8(((Number) r).intValue());
+                        }
+                    }
+                    if (mWater != null) {
+                        Object r = mWater.invokeWithArguments(biome);
+                        if (r instanceof Number) {
+                            water = rgbToAbgr8(((Number) r).intValue());
+                        }
+                    } else if (isLegacy && gLegacyWater != null) {
+                        Object r = gLegacyWater.invokeWithArguments(biome);
+                        if (r instanceof Number) {
+                            water = rgbToAbgr8(((Number) r).intValue());
+                        }
+                    } else if (!isLegacy && mEffects != null && mEffectsWater != null) {
+                        Object fx = mEffects.invokeWithArguments(biome);
+                        if (fx != null) {
+                            Object r = mEffectsWater.invokeWithArguments(fx);
+                            if (r instanceof Number) {
+                                water = rgbToAbgr8(((Number) r).intValue());
+                            }
+                        }
+                    }
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    if (diag != null) {
+                        diag.warn("MMDL2_BIOME_ERR", "Biome export failed: " + t);
+                    }
+                }
+                out[i] = new BiomeColorEntry(grass, foliage, water);
+            }
+            return out;
         }
 
         static ReflectiveModelExportSource createIfReady(
