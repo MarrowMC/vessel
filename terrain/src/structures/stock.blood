@@ -1,0 +1,158 @@
+/// What building must know about block states: the names of `terrain.blocks`, how states turn, what water
+/// does to them, and how they answer to neighbours. Numbers are those of `terrain.world.World`.
+namespace terrain.structures
+
+/// Facts about a state, one bit each.
+pub const IS_AIR: u8 = 1
+/// Holds water that does not flow.
+pub const IS_WATER: u8 = 2
+/// Any fluid that does not flow, also inside a block.
+pub const IS_SOURCE: u8 = 4
+/// The block can take up water.
+pub const TAKES_WATER: u8 = 8
+pub const HAS_ENTITY: u8 = 16
+/// The block entity rolls its content from a loot table and a seed.
+pub const HAS_LOOT: u8 = 32
+/// A block of water or lava.
+pub const IS_LIQUID: u8 = 64
+/// Pillars and floors of coded pieces take its place: air, fluids and what grows in the way.
+pub const GIVES_WAY: u8 = 128
+
+/// All block states by number. It never changes.
+pub struct Stock {
+    blocks: terrain.blocks.Blocks
+    facts: Vec<u8>
+    /// The state after 0 to 3 quarter turns, and the state mirrored as `LEFT_RIGHT` or `FRONT_BACK` says.
+    turned: [Vec<u16>; 4]
+    mirrored: [Vec<u16>; 3]
+    /// The state with water in it, or the same.
+    wet: Vec<u16>
+    /// Hides all that is behind it, and what a pillar can stand on or a chain hang from.
+    solid: terrain.blocks.Set
+    floor: terrain.blocks.Set
+    hook: terrain.blocks.Set
+    /// By direction: states whose face on that side is whole.
+    whole: Vec<terrain.blocks.Set>
+    /// Coded pieces let the game look at these again once the chunk is finished.
+    checked: terrain.blocks.Set
+    /// Holds any fluid.
+    wets: terrain.blocks.Set
+    /// Blocks that only editors see: of structures, and joints.
+    editors: terrain.blocks.Set
+    jigsaws: terrain.blocks.Set
+    spawner: u32
+    joints: Joints
+}
+
+const NO_STATE: u32 = 0xffff_ffff
+
+/// Reads what a host says under `states`:
+/// - `blocks`: the text of the document that `terrain.feature.compile` gets, at least its part about blocks,
+///   with more marks: `rolls loot` (its entity is filled from a loot table), `falls`, `center down` (something can hang from
+///   its middle), `looked at again` (the game does so with those that coded pieces have put, once the chunk is finished),
+///   `waits` (it answers otherwise while an update is due), `door`, `wall`, `wall reaches north` and so on: what the arm of a wall on that side holds on to, and
+///   `presses post`, `presses north` and so on: it lies on the post or an arm of a wall below it
+/// - `turn_1` to `turn_3`, `mirror_1`, `mirror_2`, `wet`: numbers of states
+fn Stock.read(d: [u8], t: terrain.structures.nbt.Tag) -> Stock fails { terrain.Unsupported } {
+    let (from, to) = terrain.structures.nbt.octets(d, terrain.structures.nbt.need(d, t, "blocks")?)
+    let text = try { std.text.from_utf8_slice(d[from..to])? } catch { std.Malformed { .. } => { fail terrain.Unsupported { why: "the block states are not text" } } }
+    let doc = std.json.Value.parse(text) catch { std.json.Bad { .. } => { fail terrain.Unsupported { why: "the block states are not JSON" } } }
+    let b = terrain.blocks.Blocks.read(doc)?
+    let n = b.many
+    let facts: Vec<u8> = std.Vec.filled(n, 0u8)
+    let source = b.mark("source")?
+    let liquid = b.mark("liquid")?
+    let gives = b.mark("air")?.or(liquid).or(b.block("glow_lichen")?).or(b.block("seagrass")?).or(b.block("tall_seagrass")?)
+    let changed = [numbers(d, t, name, n)? for name in ["turn_1", "turn_2", "turn_3", "mirror_1", "mirror_2", "wet"]]
+    let wet: view Vec<u16> = changed[5]
+    let sets = [b.mark("air")?, b.mark("fluid minecraft:water")?.and(source), source, b.none(), b.mark("entity")?, b.mark("rolls loot")?, liquid, gives]
+    for i in 0..n {
+        for k in 0..8u64 { if sets[k].has(i.to_u16()) { facts[i] = facts[i] | (1u8 << k.to_u8()) } }
+        if wet[i] != i.to_u16() || (b.value(i.to_u16(), "waterlogged") ?? "") == "true" { facts[i] = facts[i] | TAKES_WATER }
+    }
+    Stock.of(move b, move facts, move changed)?
+}
+
+/// `changed`: the states after one to three turns, after either way to mirror, and with water.
+priv fn Stock.of(move b: terrain.blocks.Blocks, move facts: Vec<u8>, move changed: Vec<Vec<u16>>) -> Stock fails { terrain.Unsupported } {
+    let same: Vec<u16> = [i.to_u16() for i in 0..b.many]
+    Stock {
+        editors: b.block("structure_block")?, jigsaws: b.block("jigsaw")?
+        wets: b.mark("dry")?.not(), spawner: b.named("spawner")?.default.to_u32()
+        joints: Joints.read(b)?, solid: b.mark("solid render")?, floor: b.mark("sturdy up")?, hook: b.mark("center down")?.and(b.mark("falls")?.not())
+        whole: [b.mark("sturdy ${WAY_NAMES[i]}")? for i in 0..6u64], checked: b.mark("looked at again")?
+        turned: [same.clone(), changed[0].clone(), changed[1].clone(), changed[2].clone()], mirrored: [same, changed[3].clone(), changed[4].clone()], wet: changed[5].clone()
+        blocks: move b, facts: move facts
+    }
+}
+
+/// Writes everything for `Stock.open`.
+fn Stock.write(s: Stock, mut out: std.bytes.Bytes) {
+    s.blocks.write(mut out)
+    terrain.page.put_bytes(mut out, s.facts)
+    for i in 1..4u64 { terrain.page.put_shorts(mut out, s.turned[i]) }
+    for i in 1..3u64 { terrain.page.put_shorts(mut out, s.mirrored[i]) }
+    terrain.page.put_shorts(mut out, s.wet)
+}
+
+fn Stock.open(d: [u8], mut at: u64) -> Stock fails { terrain.Unsupported } {
+    let b = terrain.blocks.open(d, mut at)
+    let facts = terrain.page.octets(d, mut at)
+    let changed: Vec<Vec<u16>> = []
+    for _ in 0..6u64 { changed.push(terrain.page.shorts(d, mut at)) }
+    Stock.of(move b, move facts, move changed)?
+}
+
+/// A copy without the names of blocks, which nobody needs any more once a pack is read.
+fn Stock.lean(s: Stock) -> Stock {
+    Stock {
+        blocks: terrain.blocks.empty(), facts: s.facts.clone(), turned: s.turned.clone(), mirrored: s.mirrored.clone(), wet: s.wet.clone(), solid: s.solid.clone(), floor: s.floor.clone(), hook: s.hook.clone()
+        whole: s.whole.clone(), checked: s.checked.clone(), wets: s.wets.clone(), editors: s.editors.clone(), jigsaws: s.jigsaws.clone(), spawner: s.spawner, joints: s.joints.clone()
+    }
+}
+
+/// A list with one state for every state.
+priv fn numbers(d: [u8], t: terrain.structures.nbt.Tag, name: str, many: u64) -> Vec<u16> fails { terrain.Unsupported } {
+    let out: Vec<u16> = [v.to_u16() for v in terrain.structures.nbt.wholes(d, terrain.structures.nbt.need(d, t, name)?)]
+    if out.len() != many { fail terrain.Unsupported { why: "the block states do not fit together" } }
+    out
+}
+
+/// In the order of the directions here.
+const WAY_NAMES: [str; 6] = ["south", "west", "north", "east", "up", "down"]
+
+/// The number of a state from a tag with `id` and `properties`, or from a name alone.
+fn Stock.state(s: Stock, d: [u8], t: terrain.structures.nbt.Tag) -> u32 fails { terrain.Unsupported } {
+    let state = s.blocks.named(terrain.structures.nbt.text(d, t) ?? (terrain.structures.nbt.text_of(d, t, "id") ?? ""))?.default
+    if terrain.structures.nbt.find(d, t, "properties") is .Some(p) {
+        for e in terrain.structures.nbt.entries(d, p) { state = s.blocks.must(state, e.0, terrain.structures.nbt.text(d, e.1) ?? "")? }
+    }
+    state.to_u32()
+}
+
+/// The number of a state from text such as `oak_stairs[facing=east]`. Properties that are left out have
+/// their default.
+fn Stock.parse(s: Stock, text: str) -> u32 fails { terrain.Unsupported } {
+    let bare = text.split("{")
+    let parts = bare[0].replace("]", "").split("[")
+    let state = s.blocks.named(parts[0].trim())?.default
+    if parts.len() > 1 {
+        for q in parts[1].split(",") { let kv = q.split("="); if kv.len() == 2 { state = s.blocks.must(state, kv[0].trim(), kv[1].trim())? } }
+    }
+    state.to_u32()
+}
+
+/// The states that a tag, a name or a list of names or states means. A state stands for its whole block.
+fn Stock.meant(s: Stock, d: [u8], t: terrain.structures.nbt.Tag) -> terrain.blocks.Set fails { terrain.Unsupported } {
+    if terrain.structures.nbt.text(d, t) is .Some(name) { return if name.starts_with("#") { s.blocks.tag(name.replace("#", ""))? } else { s.blocks.block(name)? } }
+    let out = s.blocks.none()
+    for x in terrain.structures.nbt.items(d, t) { out = out.or(s.blocks.block(terrain.structures.nbt.text(d, x) ?? (terrain.structures.nbt.text_of(d, x, "id") ?? ""))?) }
+    out
+}
+
+@inline(always)
+fn Stock.fact(s: Stock, state: u32, fact: u8) -> bool { s.facts[state.to_u64()] & fact != 0 }
+
+/// A state as a template or a coded piece turns it: mirrored first.
+@inline(always)
+fn Stock.laid(s: Stock, state: u32, mirror: i32, turns: i32) -> u32 { s.turned[turns.to_u64()][s.mirrored[mirror.to_u64()][state.to_u64()].to_u64()].to_u32() }

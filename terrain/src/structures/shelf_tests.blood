@@ -1,0 +1,38 @@
+namespace terrain.structures
+
+/// A shelf with one template of 3 x 4 x 5 blocks and no block states.
+priv fn small() -> Vec<u8> fails { terrain.Unsupported } {
+    let w = terrain.structures.nbt.Writer.new()
+    w.open("")
+    w.list("templates", terrain.structures.nbt.COMPOUND, 1)
+    w.text("id", "test:hut")
+    w.open("value")
+    w.ints("size", [3, 4, 5])
+    w.close()
+    w.close()
+    w.close()
+    make_shelf(w.out.view_of())?.view_of().to_vec()
+}
+
+test "a shelf gives back what it was made from" {
+    let shelf = Shelf.open(small()?)?
+    assert shelf.templates.len() == 2
+    assert shelf.templates[1].id == "test:hut"
+    assert shelf.templates[1].size == (Spot { x: 3, y: 4, z: 5 })
+    // Nobody can build with it, because nobody has told about block states.
+    let built = try { let _ = shelf.stamp(1)?; true } catch { terrain.Unsupported { .. } => false }
+    assert !built
+}
+
+/// A host that finds such a file makes a new one.
+test "a shelf that is cut off or from another engine is refused" {
+    let good = small()?
+    let odd = good.clone()
+    odd[3] = odd[3] ^ 1
+    let cut = good.clone()
+    cut.truncate(good.len() - 1)
+    for bad in [move cut, move odd, []] {
+        let opened = try { let _ = Shelf.open(bad)?; true } catch { terrain.Unsupported { .. } => false }
+        assert !opened
+    }
+}

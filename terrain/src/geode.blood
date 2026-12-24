@@ -1,0 +1,252 @@
+/// Amethyst geodes: shells around a few points, with a crack and crystals.
+namespace terrain.geode
+
+pub struct Geode {
+    /// States that are never replaced, count against a place, let crystals in, are a source, hold a fluid.
+    pub kept: terrain.blocks.Set
+    pub invalid: terrain.blocks.Set
+    pub open: terrain.blocks.Set
+    pub source: terrain.blocks.Set
+    pub fluid: terrain.blocks.Set
+    pub filling: u16
+    pub inner: u16
+    pub budding: u16
+    pub middle: u16
+    pub outer: u16
+    /// For each kind of crystal its states: by face (down, up, north, south, west, east), dry and then in water.
+    pub crystals: Vec<[u16; 12]>
+    pub layers: [f64; 4]
+    pub crack_chance: f64
+    pub crack_size: f64
+    pub crack_offset: i32
+    pub crystal_chance: f64
+    pub budding_chance: f64
+    pub only_budding: bool
+    pub wall: terrain.amount.Amount
+    pub points: terrain.amount.Amount
+    pub offset: terrain.amount.Amount
+    pub from: i32
+    pub to: i32
+    pub roughness: f64
+    pub threshold: i32
+    pub noises: terrain.noise.Noises
+}
+
+/// The game's own noise for geodes: one octave of a size of 16 blocks, the same everywhere in a world.
+pub fn noise(seed: u64) -> terrain.noise.Noises {
+    let third: f64 = 0.3333333333333333
+    let root = std.f64.sqrt(2.0)
+    // The amplitude that makes the new way to scale a noise give what the old one gave.
+    let spread: f64 = 0.2702247831245211
+    let fresh = third / (std.f64.sqrt(spread * spread) * root)
+    let old = 0.5 * third / (0.1 * (1.0 + 1.0))
+    let amplitude = old / fresh
+    let d = spread * std.f64.abs(amplitude)
+    let factor = amplitude * third / (std.f64.sqrt(d * d) * root)
+    let amp = (factor * amplitude).to_f32()
+    let r = terrain.random.Rng.legacy(seed)
+    let one = r.fork()
+    let two = r.fork()
+    let ns = terrain.noise.Noises { octaves: [], perms: [] }
+    let a = one.named("octave_-4")
+    ns.push(mut a, 0.0625, amp, 0.0)
+    let b = two.named("octave_-4")
+    ns.push(mut b, 0.0625 * 1.0181268882175227, amp, 0.0)
+    ns
+}
+
+@inline(always)
+priv fn near(x: i32, y: i32, z: i32, p: [i32; 3], more: i32) -> f64 {
+    let a = (x - p[0]).to_f64()
+    let b = (y - p[1]).to_f64()
+    let c = (z - p[2]).to_f64()
+    1.0 / std.f64.sqrt(a * a + b * b + c * c + more.to_f64())
+}
+
+/// What the points add up to at sixteen blocks in a row, without the noise.
+@overflow(wrap)
+priv fn row(points: Vec<[i32; 3]>, extra: Vec<i32>, x: i32, y: i32, z: i32) -> [f64; 16] {
+    let one = std.simd.f64x4.splat(1.0)
+    let out: [f64; 16] = [0.0; 16]
+    for g in 0..4u64 {
+        let sum = std.simd.f64x4.splat(0.0)
+        let along = std.simd.f64x4.splat((x + (4 * g).to_i32()).to_f64()) + std.simd.f64x4.from_array([0.0, 1.0, 2.0, 3.0])
+        for i in 0..points.len() {
+            let p = points[i]
+            let (dy, dz) = (y - p[1], z - p[2])
+            let dx = along - std.simd.f64x4.splat(p[0].to_f64())
+            sum = sum + one / std.simd.f64x4.sqrt(dx * dx + std.simd.f64x4.splat((dy * dy + dz * dz + extra[i]).to_f64()))
+        }
+        std.simd.f64x4.store_slice(sum, mut out, 4 * g)
+    }
+    out
+}
+
+/// The noise at sixteen blocks in a row.
+@overflow(wrap)
+priv fn rows(ns: terrain.noise.Noises, x: i32, y: i32, z: i32) -> [f32; 16] {
+    let out: [f32; 16] = [0.0; 16]
+    let along: [f64; 16] = [0.0; 16]
+    for i in 0..16u64 { along[i] = (x + i.to_i32()).to_f64() }
+    for i in 0..ns.octaves.len() { ns.sixteen(i, along, [y.to_f64(); 16], [z.to_f64(); 16], mut out, 0) }
+    out
+}
+
+/// Places one geode, unless too much of its place is bad. Random numbers are drawn exactly as the game
+/// draws them.
+@overflow(wrap)
+pub fn place(g: Geode, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    let many = g.points.draw(mut d)
+    let more = many.to_f64() / g.wall.most().to_f64()
+    let air = 1.0 / std.f64.sqrt(g.layers[0])
+    let inner = 1.0 / std.f64.sqrt(g.layers[1] + more)
+    let middle = 1.0 / std.f64.sqrt(g.layers[2] + more)
+    let outer = 1.0 / std.f64.sqrt(g.layers[3] + more)
+    let crack = 1.0 / std.f64.sqrt(g.crack_size + d.unit64() / 2.0 + (if many > 3 { more } else { 0.0 }))
+    let cracked = d.unit32().to_f64() < g.crack_chance
+    let points: Vec<[i32; 3]> = []
+    let extra: Vec<i32> = []
+    let bad: i32 = 0
+    for _ in 0..many {
+        let px = x + g.wall.draw(mut d)
+        let py = y + g.wall.draw(mut d)
+        let pz = z + g.wall.draw(mut d)
+        let s = w.get(px, py, pz)
+        if w.is_air(s) || g.invalid.has(s) {
+            bad = bad + 1
+            if bad > g.threshold { return false }
+        }
+        points.push([px, py, pz])
+        extra.push(g.offset.draw(mut d))
+    }
+    let slit: [[i32; 3]; 3] = [[0i32; 3]; 3]
+    if cracked {
+        let side = d.below(4)
+        let far = many * 2 + 1
+        let cx = if side == 0 || side == 2 { x + far } else { x }
+        let cz = if side == 1 || side == 2 { z + far } else { z }
+        slit = [[cx, y + 7, cz], [cx, y + 5, cz], [cx, y + 1, cz]]
+    }
+    let buds: Vec<[i32; 3]> = []
+    // The noise is the expensive part, so it is asked only where it can decide something: it adds at most
+    // `sway` in all. And a block that is further than `far` from every point is outside whatever it adds.
+    let most: f64 = 0.0
+    for o in g.noises.octaves { most = most + std.f32.abs(o.amp).to_f64() * 1.05 }
+    let n = points.len().to_f64()
+    let sway = n * most * std.f64.abs(g.roughness) + 0.000000001
+    let far = if outer > sway { terrain.ore.floor(n / (outer - sway)) + 1 } else { 64 }
+    let (first, last) = ([x + g.from, y + g.from, z + g.from], [x + g.to, y + g.to, z + g.to])
+    for i in 0..3u64 {
+        let (low, high) = (points[0][i], points[0][i])
+        for p in points { low = std.num.min(low, p[i]); high = std.num.max(high, p[i]) }
+        first[i] = std.num.max(first[i], low - far)
+        last[i] = std.num.min(last[i], high + far)
+    }
+    // Both are worked out for sixteen blocks in a row, the noise only if one of them needs it.
+    let bare: [f64; 16] = [0.0; 16]
+    let noise: [f32; 16] = [0.0; 16]
+    for pz in first[2]..=last[2] {
+        for py in first[1]..=last[1] {
+            for px in first[0]..=last[0] {
+                let lane = ((px - first[0]) & 15).to_u64()
+                if lane == 0 {
+                    bare = row(points, extra, px, py, pz)
+                    let near: f64 = 0.0
+                    for b in bare { near = std.num.max(near, b) }
+                    if near + sway >= outer { noise = rows(g.noises, px, py, pz) }
+                }
+                if bare[lane] + sway < outer { continue }
+                if bare[lane] - sway >= air { put(g, mut w, px, py, pz, g.filling); continue }
+                let rough = noise[lane].to_f64() * g.roughness
+                let shell: f64 = 0.0
+                for i in 0..points.len() { shell = shell + (near(px, py, pz, points[i], extra[i]) + rough) }
+                if shell < outer { continue }
+                if shell >= air { put(g, mut w, px, py, pz, g.filling); continue }
+                let open: f64 = 0.0
+                if cracked { for p in slit { open = open + (near(px, py, pz, p, g.crack_offset) + rough) } }
+                if cracked && open >= crack {
+                    put(g, mut w, px, py, pz, 0)
+                    for side in 0..6u64 {
+                        let (ax, ay, az) = terrain.world.beside(px, py, pz, side)
+                        let s = w.get(ax, ay, az)
+                        if g.fluid.has(s) { w.ticks.push(terrain.world.Tick { x: ax, y: ay, z: az, state: s, fluid: true }) }
+                    }
+                } else if shell >= inner {
+                    let budding = d.unit32().to_f64() < g.budding_chance
+                    put(g, mut w, px, py, pz, if budding { g.budding } else { g.inner })
+                    if (!g.only_budding || budding) && d.unit32().to_f64() < g.crystal_chance { buds.push([px, py, pz]) }
+                } else { put(g, mut w, px, py, pz, if shell >= middle { g.middle } else { g.outer }) }
+            }
+        }
+    }
+    for b in buds {
+        let kind = d.below(g.crystals.len().to_i32()).to_u64()
+        for side in 0..6u64 {
+            let (ax, ay, az) = terrain.world.beside(b[0], b[1], b[2], side)
+            let s = w.get(ax, ay, az)
+            if g.open.has(s) {
+                put(g, mut w, ax, ay, az, g.crystals[kind][if g.source.has(s) { side + 6 } else { side }])
+                break
+            }
+        }
+    }
+    true
+}
+
+pub fn read(doc: std.json.Value, n: terrain.check.Names, seed: u64, v: std.json.Value) -> Geode fails { terrain.Unsupported } {
+    let b = n.blocks
+    let blocks = terrain.amount.part(v, "blocks")?
+    let layers = terrain.amount.part(v, "layers")?
+    let crack = terrain.amount.part(v, "crack")?
+    let crystals: Vec<[u16; 12]> = []
+    let list = terrain.amount.part(blocks, "inner_placements")?
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(c) {
+            let plain = b.state(c)?
+            let faces: [u16; 12] = [0u16; 12]
+            for side in 0..6u64 {
+                let turned = b.must(plain, "facing", terrain.provider.WAYS[side])?
+                faces[side] = b.must(turned, "waterlogged", "false")?
+                faces[side + 6] = b.must(turned, "waterlogged", "true")?
+            }
+            crystals.push(faces)
+        }
+    }
+    if crystals.is_empty() { fail terrain.Unsupported { why: "a geode without crystals" } }
+    let from = terrain.tree.whole(v, "min_gen_offset", .Some(-16))?
+    let to = terrain.tree.whole(v, "max_gen_offset", .Some(16))?
+    if from < -16 || to > 16 { fail terrain.Unsupported { why: "a geode that leaves the chunks around" } }
+    let only = terrain.plants.truth(v, "placements_require_layer0_alternate", true)?
+    Geode {
+        kept: b.set(terrain.amount.part(blocks, "cannot_replace")?)?, invalid: b.set(terrain.amount.part(blocks, "invalid_blocks")?)?
+        open: b.mark("crystals grow")?, source: b.mark("source")?, fluid: b.mark("dry")?.not()
+        filling: simple(doc, n, blocks, "filling_provider")?, inner: simple(doc, n, blocks, "inner_layer_provider")?
+        budding: simple(doc, n, blocks, "alternate_inner_layer_provider")?, middle: simple(doc, n, blocks, "middle_layer_provider")?
+        outer: simple(doc, n, blocks, "outer_layer_provider")?, crystals
+        layers: [number(layers, "filling", 1.7)?, number(layers, "inner_layer", 2.2)?, number(layers, "middle_layer", 3.2)?, number(layers, "outer_layer", 4.2)?]
+        crack_chance: number(crack, "generate_crack_chance", 1.0)?, crack_size: number(crack, "base_crack_size", 2.0)?
+        crack_offset: terrain.tree.whole(crack, "crack_point_offset", .Some(2))?
+        crystal_chance: number(v, "use_potential_placements_chance", 0.35)?, budding_chance: number(v, "use_alternate_layer0_chance", 0.0)?, only_budding: only
+        wall: amount(v, "outer_wall_distance", 4, 5)?, points: amount(v, "distribution_points", 3, 4)?, offset: amount(v, "point_offset", 1, 2)?
+        from, to, roughness: number(v, "noise_multiplier", 0.05)?, threshold: terrain.tree.whole(v, "invalid_blocks_threshold", .None)?, noises: noise(seed)
+    }
+}
+
+priv fn number(v: std.json.Value, key: str, or: f64) -> f64 fails { terrain.Unsupported } { terrain.tree.double(v, key, .Some(or))? }
+
+priv fn amount(v: std.json.Value, key: str, lo: i32, hi: i32) -> terrain.amount.Amount fails { terrain.Unsupported } {
+    if v.get_view(key) is .Some(a) { return terrain.amount.read(a)? }
+    .Between { lo, hi }
+}
+
+/// The state of a provider that always gives the same one.
+priv fn simple(doc: std.json.Value, n: terrain.check.Names, v: std.json.Value, key: str) -> u16 fails { terrain.Unsupported } {
+    if terrain.provider.read(doc, n, terrain.amount.part(v, key)?)? is .Same { state } { return state }
+    fail terrain.Unsupported { why: "a geode of changing blocks" }
+}
+
+/// Sets a block unless what is there must stay.
+@inline(always)
+priv fn put(g: Geode, mut w: terrain.world.World, x: i32, y: i32, z: i32, state: u16) {
+    if !g.kept.has(w.get(x, y, z)) { w.set(x, y, z, state) }
+}

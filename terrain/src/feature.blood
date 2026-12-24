@@ -1,0 +1,687 @@
+/// Placed features: where the data pack puts trees, ores and plants, and what it puts there.
+///
+/// A placed feature is a list of placement steps and a feature. Each step turns one position into none,
+/// one or many; the feature is placed at every position that comes out at the end. All steps draw from
+/// one stream, so the order counts: a position goes all the way through before the next one starts, but
+/// a step finds all its positions before the first of them goes on.
+namespace terrain.feature
+
+/// One step of a placement.
+priv enum Step {
+    Count { of: terrain.amount.Amount }
+    /// As many as a noise over the land says.
+    NoiseCount { ratio: i32, factor: f64, offset: f64 }
+    /// One number where that noise is below `level`, another above.
+    NoiseSplit { level: f64, below: i32, above: i32 }
+    /// Some on every floor of a column, from the highest down, until a floor is found nowhere.
+    Layers { it: terrain.nether_layers.Layers }
+    /// `Count` and `Offset` in one, for a `Filter` that follows.
+    Scatter { it: terrain.nether_scatter.Scatter }
+    /// Goes on with this chance.
+    Chance { chance: f32 }
+    InSquare
+    Height { of: terrain.amount.Range }
+    /// Goes on if the biome at the position has this feature.
+    Biome
+    /// To the first free height of a map, unless the column is empty.
+    OnMap { map: u64 }
+    /// Goes on near the first free height of a map.
+    Around { map: u64, lo: i64, hi: i64 }
+    /// Goes on where the water is no deeper.
+    Shallow { depth: i32 }
+    Filter { need: terrain.check.Test }
+    /// Up or down to where the first test holds, as long as the second one does.
+    Scan { up: i32, target: terrain.check.Test, through: terrain.check.Test, steps: i32 }
+    Offset { x: terrain.amount.Amount, y: terrain.amount.Amount, z: terrain.amount.Amount }
+    /// Those of some fixed places that lie in this chunk.
+    Fixed { at: Vec<[i32; 3]> }
+    Cuboid { wide: terrain.amount.Amount, tall: terrain.amount.Amount, edges: bool, inside: bool }
+    OneOf { of: Vec<Step> }
+}
+
+/// What is placed.
+priv enum Body {
+    Nothing
+    /// Not known here. `Worker.reached` tells that a position has come to it.
+    Unknown
+    Ore { it: terrain.ore.Ore }
+    Geode { it: terrain.geode.Geode }
+    Single { it: terrain.plants.Single }
+    Column { it: terrain.plants.Column }
+    Disc { it: terrain.plants.Disc }
+    Spring { it: terrain.plants.Spring }
+    Pile { it: terrain.plants.Pile }
+    Boulder { it: terrain.plants.Boulder }
+    Bamboo { it: terrain.plants.Bamboo }
+    Vines { it: terrain.plants.Vines }
+    Magma { it: terrain.plants.Magma }
+    Patch { it: terrain.patch.Patch }
+    /// `moss` is what spreads around its trunk, if anything does.
+    Tree { it: terrain.tree_feature.Tree, moss: Vec<Placed> }
+    Fallen { it: terrain.tree_feature.Fallen }
+    Mushroom { it: terrain.tree_feature.Mushroom }
+    Frost { it: terrain.frost.Frost }
+    Lake { it: terrain.rooms.Lake }
+    Room { it: terrain.rooms.Room }
+    Growth { it: terrain.lichen.Growth }
+    Sculk { it: terrain.sculk.Sculk }
+    Spike { it: terrain.spikes.Single }
+    Spikes { it: terrain.spikes.Field }
+    LargeSpike { it: terrain.spikes.Large }
+    Roots { it: terrain.roots.Roots }
+    CoralTree { part: Vec<Placed> }
+    CoralClaw { part: Vec<Placed> }
+    IceSpike { it: terrain.ice.Spike }
+    BlueIce { it: terrain.ice.Blue }
+    Iceberg { it: terrain.ice.Berg }
+    Crevasse { it: terrain.crevasse.Crevasse }
+    Nether { it: terrain.nether_feature.Nether }
+    /// `cap` holds what is placed on the last block, if anything.
+    Pillar { it: terrain.nether_pillar.Pillar, cap: Vec<Placed> }
+    End { it: terrain.end_feature.End }
+    /// The first whose chance comes true, else the last.
+    First { chances: Vec<f32>, of: Vec<Placed> }
+    Even { of: Vec<Placed> }
+    Weighted { ends: Vec<i32>, of: Vec<Placed> }
+    /// All of them, until one is not placed.
+    Sequence { of: Vec<Placed> }
+    Overlay { of: Vec<Placed> }
+}
+
+pub struct Placed {
+    steps: Vec<Step>
+    body: Body
+    /// The biomes that have this feature.
+    biomes: terrain.world.Biomes
+    /// The biome is asked for before a position can leave the chunk: then only the chunk's own biomes count.
+    homely: bool
+}
+
+/// Why a feature is not placed here, and the steps that lead to it, if those are known: most of the time none
+/// leads to the end, and then nobody has to know what stands there.
+priv struct Refused { why: str, way: Option<Placed> }
+
+pub struct Program {
+    seed: u64
+    forest: terrain.tree_feature.Forest
+    weather: Option<terrain.cold.Cold>
+    /// Where chunks get their second stream from, see `terrain.world.World`.
+    loose: terrain.random.Place
+    /// What the world must know about each state, see `terrain.world.World`.
+    kinds: Vec<u8>
+    airs: u16
+    void: u16
+    /// By generation step, then in the order of the game. A feature that is not known has the reason instead.
+    steps: Vec<Vec<Result<Placed, Refused>>>
+    /// The biomes that have each of them.
+    homes: Vec<Vec<terrain.world.Biomes>>
+    /// For proofs: where each state of the document's list `survive` can live, or why nobody knows.
+    lives: Vec<Result<terrain.check.Test, str>>
+}
+
+/// Memory of one thread.
+pub struct Worker {
+    ore: terrain.ore.Scratch
+    floors: terrain.nether_layers.Floors
+    pub set: terrain.java_set.Scratch
+    /// Its noise over the land decides how many flowers grow. Nothing, if no step asks.
+    weather: Option<terrain.cold.Cold>
+    /// The normal number that the last feature of this chunk left for the next one.
+    pub spare: Option<f64>
+    reached: bool
+    /// One, except while a tree is placed: then none.
+    pub trees: Vec<terrain.tree_feature.Scratch>
+}
+
+pub fn Worker.new(p: Program) -> Worker {
+    Worker { ore: terrain.ore.Scratch.new(), floors: terrain.nether_layers.Floors.new(), set: terrain.java_set.Scratch.new(), weather: p.weather.clone(), spare: .None, reached: false, trees: [terrain.tree_feature.Scratch.new(p.forest)] }
+}
+
+priv fn Worker.over_land(k: Worker, x: f64, z: f64) -> f64 { if k.weather is .Some(it) { it.over_land(x, z).to_f64() } else { 0.0 } }
+
+/// Prepares the features of a dimension.
+///
+/// The document holds `min_y` and `height` of the terrain, `gen_depth` (how high the generator builds, also
+/// where the world ends before that) and `sea_level`; `states` (how many numbers
+/// there are) and `airs` (how many of the first are air); `blocks`, by name with `default`, `states`,
+/// `properties` (the same as text); `asked` (see `terrain.asked`); `tags` (tag name to numbers);
+/// `marks` (what the game says about states, name to numbers); `biome` (name to number), `biome_tags` and `climate`
+/// (by number `temperature`, `frozen` for the modifier of that name, and `has_precipitation`);
+/// the registries `feature`, `placed_feature` and `provider`; and `steps`: for each generation step the
+/// placed features in the game's own order, each with `biomes`, the numbers of the biomes that have it. `facts` holds what no
+/// data pack does, see `terrain.facts`.
+pub fn compile(document: str, seed: i64) -> Program fails { terrain.Unsupported } {
+    let doc = std.json.Value.parse(document) catch { std.json.Bad { .. } => { fail terrain.Unsupported { why: "the document is not JSON" } } }
+    let n = names(doc)?
+    let p = Program { seed: seed.to_u64(), kinds: kinds(n.blocks)?, airs: n.blocks.airs, void: n.blocks.void, steps: [], homes: [], lives: [], forest: terrain.tree_feature.Forest.new(n.blocks)?, weather: if n.weather is .Ok(it) { .Some(it.clone()) } else { .None }, loose: loose(doc, seed.to_u64()) }
+    if doc.get_view("survive") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(s) {
+                let state = (s.as_i64() ?? 0).to_u16()
+                let rule: Result<terrain.check.Test, str> = try { .Ok(terrain.asked.ground(n.blocks, state)?) } catch { terrain.Unsupported { why } => .Err(why) }
+                p.lives.push(move rule)
+            }
+        }
+    }
+    let steps = terrain.amount.part(doc, "steps")?
+    for s in 0..steps.len() {
+        let row: Vec<Result<Placed, Refused>> = []
+        let homes: Vec<terrain.world.Biomes> = []
+        if steps.at_view(s) is .Some(list) {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(v) {
+                    let home = homes_of(v)?
+                    let made: Result<Placed, Refused> = try { .Ok(read(doc, n, p.seed, v, .Some(home))?) } catch { terrain.Unsupported { why } => .Err(Refused { why, way: way_to(n, v, home) }) }
+                    row.push(move made)
+                    homes.push(home)
+                }
+            }
+        }
+        p.steps.push(move row)
+        p.homes.push(move homes)
+    }
+    p
+}
+
+priv fn loose(doc: std.json.Value, seed: u64) -> terrain.random.Place {
+    let world = terrain.random.Rng.of_world(seed, if doc.get_view("legacy_random") is .Some(l) { l.as_bool() ?? false } else { false })
+    let named = world.fork().named("minecraft:worldgen_region_random")
+    named.fork()
+}
+
+/// An empty world for this program.
+pub fn Program.world(p: Program) -> terrain.world.World { terrain.world.World.new(p.kinds, p.airs, p.void, p.loose) }
+
+/// Why a placed feature can not be placed here, or nothing if it can.
+pub fn Program.refusal(p: Program, step: u64, index: u64) -> str {
+    if step >= p.steps.len() || index >= p.steps[step].len() { return "no such feature" }
+    match p.steps[step][index] { .Ok(_) => "", .Err(r) => r.why.clone() }
+}
+
+/// Places one feature for the chunk that the world is at, in the way the game decorates it. Returns
+/// false if the feature is refused.
+pub fn Program.place(p: Program, mut k: Worker, mut w: terrain.world.World, step: u64, index: u64) -> bool {
+    match p.steps[step][index] {
+        .Ok(it) => {
+            let (x, z) = (w.cx * 16, w.cz * 16)
+            let d = terrain.dice.Dice.of_feature(terrain.dice.decoration_seed(p.seed, x, z), index, step, k.spare)
+            let y = w.min_y
+            let _ = it.go(mut k, mut w, mut d, 0, x, y, z)
+            k.spare = d.spare
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+/// For proofs: whether state `which` of the document's list `survive` can live at positions, x, y, z after
+/// each other. The answer is 0, 1, or 2 where nobody here knows. Says false if its rule is refused.
+pub fn Program.survives(p: Program, mut w: terrain.world.World, which: u64, at: [i32], mut out: [u8]) -> bool {
+    let .Ok(rule) = p.lives[which] else { return false }
+    for i in 0..out.len() {
+        w.strayed = false
+        let yes = rule.holds(mut w, at[3 * i], at[3 * i + 1], at[3 * i + 2])
+        out[i] = if w.strayed { 2 } else if yes { 1 } else { 0 }
+    }
+    true
+}
+
+/// Whether all features that the game would try in the chunk that the world is at are known.
+pub fn Program.knows(p: Program, w: terrain.world.World) -> bool {
+    for s in 0..p.steps.len() { for i in 0..p.steps[s].len() { if p.steps[s][i] is .Err(_) { if w.has_any(p.homes[s][i]) { return false } } } }
+    true
+}
+
+/// The features of one generation step from number `first` on, for the chunk that the world is at. `k.spare`
+/// must be empty before the first step of a chunk. Stops at a feature that is refused here and that the game
+/// would try, and returns its number.
+pub fn Program.decorate(p: Program, mut k: Worker, mut w: terrain.world.World, step: u64, first: u64) -> Option<u64> {
+    if step >= p.steps.len() { return .None }
+    let own = w.present_at(0, 0)
+    for i in first..p.steps[step].len() { if p.tries(w, own, step, i) && !p.place(mut k, mut w, step, i) && p.leads(mut k, mut w, step, i) { return .Some(i) } }
+    .None
+}
+
+/// As `decorate`, but stops also where something in the way of a feature is not known, and takes back what that one did. So
+/// the game can place it alone, and all others stay here.
+pub fn Program.decorate_surely(p: Program, mut k: Worker, mut w: terrain.world.World, step: u64, first: u64) -> Option<u64> {
+    if step >= p.steps.len() { return .None }
+    let own = w.present_at(0, 0)
+    for i in first..p.steps[step].len() {
+        if !p.tries(w, own, step, i) { continue }
+        let (before, spare) = (w.mark(), k.spare)
+        if !p.place(mut k, mut w, step, i) && p.leads(mut k, mut w, step, i) { return .Some(i) }
+        if !w.sure() {
+            w.undo_to(before)
+            k.spare = spare
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Whether the game would try a feature in the chunk that the world is at, whose own biomes are `own`.
+@inline
+priv fn Program.tries(p: Program, w: terrain.world.World, own: terrain.world.Biomes, step: u64, i: u64) -> bool {
+    let homely = if p.steps[step][i] is .Ok(it) { it.homely } else { false }
+    if homely { p.homes[step][i].meet(own) } else { w.has_any(p.homes[step][i]) }
+}
+
+/// Whether the steps of a refused feature lead anywhere in the chunk that the world is at. They change no
+/// block, so the game can take them again.
+@cold
+priv fn Program.leads(p: Program, mut k: Worker, mut w: terrain.world.World, step: u64, index: u64) -> bool {
+    let .Err(r) = p.steps[step][index] else { return true }
+    let .Some(way) = r.way else { return true }
+    let d = terrain.dice.Dice.of_feature(terrain.dice.decoration_seed(p.seed, w.cx * 16, w.cz * 16), index, step, k.spare)
+    k.reached = false
+    let (x, y, z) = (w.cx * 16, w.min_y, w.cz * 16)
+    let _ = way.go(mut k, mut w, mut d, 0, x, y, z)
+    if !k.reached { k.spare = d.spare }
+    k.reached
+}
+
+/// Whether a list of steps asks for the biome before a position can leave the chunk and before it can leave
+/// a normal number for the next feature.
+priv fn asks_at_home(steps: Vec<Step>) -> bool {
+    for s in steps {
+        match s {
+            .Biome => { return true }
+            .Count { of } => { if of is .Normal { .. } | .Clamped { .. } | .Weighted { .. } { return false } }
+            .Chance { .. } | .InSquare | .Height { .. } | .OnMap { .. } | .Filter { .. } | .Layers { .. } | .NoiseCount { .. } | .NoiseSplit { .. } => {}
+            _ => { return false }
+        }
+    }
+    false
+}
+
+pub fn Program.step_count(p: Program) -> u64 { p.steps.len() }
+
+/// Places a feature inside another one. Says whether the game counts it as placed.
+pub fn Placed.set_down(it: Placed, mut k: Worker, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool { it.go(mut k, mut w, mut d, 0, x, y, z) }
+
+/// Takes a position through the steps from number `at` on.
+@overflow(wrap)
+priv fn Placed.go(it: Placed, mut k: Worker, mut w: terrain.world.World, mut d: terrain.dice.Dice, at: u64, x0: i32, y0: i32, z0: i32) -> bool {
+    let x = x0
+    let y = y0
+    let z = z0
+    for i in at..it.steps.len() {
+        let many: i32 = 1
+        match it.steps[i] {
+            .Count { of } => { many = of.draw(mut d) }
+            .NoiseCount { ratio, factor, offset } => {
+                many = ceil((k.over_land(x.to_f64() / factor, z.to_f64() / factor) + offset) * ratio.to_f64())
+            }
+            .NoiseSplit { level, below, above } => {
+                many = if k.over_land(x.to_f64() / 200.0, z.to_f64() / 200.0) < level { below } else { above }
+            }
+            .Chance { chance } => { if !(d.unit32() < chance) { return false } }
+            .InSquare => { x = x + d.below(16); z = z + d.below(16) }
+            .Height { of } => { y = of.draw(mut d) }
+            .Biome => { if !it.biomes.has(w.biome(x, y, z).to_u64()) { return false } }
+            .OnMap { map } => { y = w.top(map, x, z); if y <= w.min_y { return false } }
+            .Around { map, lo, hi } => {
+                let ground = w.top(map, x, z).to_i64()
+                if y.to_i64() < ground + lo || y.to_i64() > ground + hi { return false }
+            }
+            .Shallow { depth } => { if w.top(terrain.world.SURFACE, x, z) - w.top(terrain.world.FLOOR, x, z) > depth { return false } }
+            .Filter { need } => { if !need.holds(mut w, x, y, z) { return false } }
+            .Scan { up, target, through, steps } => {
+                if scan(mut w, up, target, through, steps, x, y, z) is .Some(found) { y = found } else { return false }
+            }
+            .Offset { x: dx, y: dy, z: dz } => { x = x + dx.draw(mut d); y = y + dy.draw(mut d); z = z + dz.draw(mut d) }
+            _ => {
+                let all: Vec<[i32; 3]> = []
+                it.steps[i].spread(mut k, mut w, mut d, x, y, z, mut all)
+                let any = false
+                for p in all { if it.go(mut k, mut w, mut d, i + 1, p[0], p[1], p[2]) { any = true } }
+                return any
+            }
+        }
+        if many != 1 {
+            let any = false
+            for _ in 0..many { if it.go(mut k, mut w, mut d, i + 1, x, y, z) { any = true } }
+            return any
+        }
+    }
+    it.body.place(mut k, mut w, mut d, x, y, z)
+}
+
+@overflow(wrap)
+priv fn scan(mut w: terrain.world.World, up: i32, target: terrain.check.Test, through: terrain.check.Test, steps: i32, x: i32, y0: i32, z: i32) -> Option<i32> {
+    let y = y0
+    if !through.holds(mut w, x, y, z) { return .None }
+    for _ in 0..steps {
+        if target.holds(mut w, x, y, z) { return .Some(y) }
+        y = y + up
+        if !w.inside(y) { return .None }
+        if !through.holds(mut w, x, y, z) { break }
+    }
+    if target.holds(mut w, x, y, z) { .Some(y) } else { .None }
+}
+
+/// All positions that a step makes of one.
+@overflow(wrap)
+priv fn Step.spread(s: Step, mut k: Worker, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, mut all: Vec<[i32; 3]>) {
+    match s {
+        .Layers { it } => it.spread(mut k.floors, mut w, mut d, x, z, mut all)
+        .Scatter { it } => it.spread(w, mut d, x, y, z, mut all)
+        .Fixed { at } => { for p in at { if (p[0] >> 4) == (x >> 4) && (p[2] >> 4) == (z >> 4) { all.push(p) } } }
+        .Cuboid { wide, tall, edges, inside } => {
+            let ny = tall.draw(mut d)
+            let nx = wide.draw(mut d)
+            let nz = wide.draw(mut d)
+            for i in 0..nx { for j in 0..ny { for l in 0..nz {
+                let (fx, fy, fz) = (i == 0 || i == nx - 1, j == 0 || j == ny - 1, l == 0 || l == nz - 1)
+                let edge = (fx && fy) || (fz && fy) || (fx && fz)
+                if (edges || !edge) && (inside || fx || fy || fz) { all.push([x + i, y + j, z + l]) }
+            } } }
+        }
+        .OneOf { of } => {
+            // A placed feature of one step and no body says where that step leads.
+            let one = of[d.below(of.len().to_i32()).to_u64()]
+            one.alone(mut k, mut w, mut d, x, y, z, mut all)
+        }
+        _ => s.alone(mut k, mut w, mut d, x, y, z, mut all)
+    }
+}
+
+/// The positions of a step inside a choice of steps. The biome does not count there, as nothing says of
+/// which feature.
+@overflow(wrap)
+priv fn Step.alone(s: Step, mut k: Worker, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, mut all: Vec<[i32; 3]>) {
+    match s {
+        .Count { of } => { for _ in 0..of.draw(mut d) { all.push([x, y, z]) } }
+        .Chance { chance } => { if d.unit32() < chance { all.push([x, y, z]) } }
+        .InSquare => { let px = x + d.below(16); all.push([px, y, z + d.below(16)]) }
+        .Height { of } => all.push([x, of.draw(mut d), z])
+        .OnMap { map } => { let top = w.top(map, x, z); if top > w.min_y { all.push([x, top, z]) } }
+        .Filter { need } => { if need.holds(mut w, x, y, z) { all.push([x, y, z]) } }
+        .Scan { up, target, through, steps } => { if scan(mut w, up, target, through, steps, x, y, z) is .Some(found) { all.push([x, found, z]) } }
+        .Offset { x: dx, y: dy, z: dz } => { let px = x + dx.draw(mut d); let py = y + dy.draw(mut d); all.push([px, py, z + dz.draw(mut d)]) }
+        .Layers { .. } | .Fixed { .. } | .Cuboid { .. } | .OneOf { .. } => s.spread(mut k, mut w, mut d, x, y, z, mut all)
+        // `read_step` lets no other step into a choice.
+        _ => { w.strayed = true }
+    }
+}
+
+priv fn ceil(x: f64) -> i32 { -terrain.ore.floor(-x) }
+
+/// Places the feature itself. Says whether the game counts it as placed.
+priv fn Body.place(b: Body, mut k: Worker, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    match b {
+        .Nothing => true
+        .Unknown => { k.reached = true; false }
+        .Ore { it } => terrain.ore.place(it, mut k.ore, mut w, mut d, x, y, z)
+        .Geode { it } => terrain.geode.place(it, mut w, mut d, x, y, z)
+        .Single { it } => it.place(mut w, mut d, x, y, z)
+        .Column { it } => it.place(mut w, mut d, x, y, z)
+        .Disc { it } => it.place(mut w, mut d, x, y, z)
+        .Spring { it } => it.place(mut w, x, y, z)
+        .Pile { it } => it.place(mut w, mut d, x, y, z)
+        .Boulder { it } => it.place(mut w, mut d, x, y, z)
+        .Bamboo { it } => it.place(mut w, mut d, x, y, z)
+        .Vines { it } => it.place(mut w, x, y, z)
+        .Magma { it } => it.place(mut w, mut d, x, y, z)
+        .Patch { it } => it.place(mut k, mut w, mut d, x, y, z)
+        .Tree { it, moss } => it.place(moss, mut k, mut w, mut d, x, y, z)
+        .Fallen { it } => it.place(mut k.trees[0], mut w, mut d, x, y, z)
+        .Mushroom { it } => it.place(k.trees[0], mut w, mut d, x, y, z)
+        .Frost { it } => it.place(mut w, x, z)
+        .Lake { it } => it.place(mut w, mut d, x, y, z)
+        .Room { it } => it.place(mut w, mut d, x, y, z)
+        .Growth { it } => it.place(mut w, mut d, x, y, z)
+        .Sculk { it } => it.place(mut w, mut d, x, y, z)
+        .Spike { it } => it.place(mut w, mut d, x, y, z)
+        .Spikes { it } => it.place(mut w, mut d, x, y, z)
+        .LargeSpike { it } => it.place(mut w, mut d, x, y, z)
+        .Roots { it } => it.place(mut k, mut w, mut d, x, y, z)
+        .CoralTree { part } => terrain.coral.tree(part[0], mut k, mut w, mut d, x, y, z)
+        .CoralClaw { part } => terrain.coral.claw(part[0], mut k, mut w, mut d, x, y, z)
+        .IceSpike { it } => it.place(mut w, mut d, x, y, z)
+        .BlueIce { it } => it.place(mut w, mut d, x, y, z)
+        .Iceberg { it } => it.place(mut w, mut d, x, y, z)
+        .Crevasse { it } => it.place(mut w, mut d, x, y, z)
+        .Nether { it } => it.place(mut w, mut d, x, y, z)
+        .Pillar { it, cap } => { let end = it.place(mut w, mut d, x, y, z); for c in cap { let _ = c.set_down(mut k, mut w, mut d, x, end, z) }; true }
+        .End { it } => it.place(mut w, mut d, x, y, z)
+        .First { chances, of } => {
+            for i in 0..chances.len() { if d.unit32() < chances[i] { return of[i].set_down(mut k, mut w, mut d, x, y, z) } }
+            of[chances.len()].set_down(mut k, mut w, mut d, x, y, z)
+        }
+        .Even { of } => of[d.below(of.len().to_i32()).to_u64()].set_down(mut k, mut w, mut d, x, y, z)
+        .Weighted { ends, of } => of[terrain.amount.pick(ends, mut d)].set_down(mut k, mut w, mut d, x, y, z)
+        .Sequence { of } => { for one in of { if !one.set_down(mut k, mut w, mut d, x, y, z) { return false } }; true }
+        .Overlay { of } => { let any = false; for one in of { if one.set_down(mut k, mut w, mut d, x, y, z) { any = true } }; any }
+    }
+}
+
+// ---- reading ----
+
+priv fn weather(doc: std.json.Value) -> Result<terrain.cold.Cold, str> { try { .Ok(terrain.cold.read(doc)?) } catch { terrain.Unsupported { why } => .Err(why) } }
+
+priv fn names(doc: std.json.Value) -> terrain.check.Names fails { terrain.Unsupported } {
+    let span = terrain.amount.Span { min_y: terrain.tree.whole(doc, "min_y", .None)?, height: terrain.tree.whole(doc, "height", .None)?, sea: terrain.tree.whole(doc, "sea_level", .None)? }
+    let n = terrain.check.Names { blocks: terrain.blocks.Blocks.read(doc)?, span, biomes: Map.new(), biome_tags: Map.new(), weather: weather(doc) }
+    if terrain.amount.part(doc, "biome")? is .Object { keys, values } { for i in 0..keys.len() { n.biomes.insert(keys[i].clone(), (values[i].as_i64() ?? 0).to_u64()) } }
+    if n.biomes.len() > 256 { fail terrain.Unsupported { why: "more than 256 biomes" } }
+    if terrain.amount.part(doc, "biome_tags")? is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let of: Vec<u64> = []
+            for j in 0..values[i].len() { if values[i].at_view(j) is .Some(b) { of.push((b.as_i64() ?? 0).to_u64()) } }
+            n.biome_tags.insert(keys[i].clone(), move of)
+        }
+    }
+    n
+}
+
+/// One byte for each state, see `terrain.world`.
+priv fn kinds(b: terrain.blocks.Blocks) -> Vec<u8> fails { terrain.Unsupported } {
+    let sets = [
+        b.mark("air")?.not(), b.mark("in floor map")?, b.mark("in motion map")?, b.mark("in no leaves map")?
+        b.mark("dry")?.not(), b.mark("later")?, b.mark("later above")?, b.mark("entity")?
+    ]
+    let out: Vec<u8> = std.Vec.filled(b.many, 0u8)
+    for s in 0..b.many { for i in 0..8u64 { if sets[i].has(s.to_u16()) { out[s] = out[s] | (1u8 << i.to_u8()) } } }
+    out
+}
+
+priv fn homes_of(v: std.json.Value) -> terrain.world.Biomes fails { terrain.Unsupported } {
+    let homes = terrain.world.Biomes.of([])
+    let has = terrain.amount.part(v, "biomes")?
+    for i in 0..has.len() { if has.at_view(i) is .Some(b) { homes.add((b.as_i64() ?? 0).to_u64()) } }
+    homes
+}
+
+/// Reads a placed feature. `homes` is missing for one inside another feature.
+pub fn read(doc: std.json.Value, n: terrain.check.Names, seed: u64, v: std.json.Value, homes: Option<terrain.world.Biomes>) -> Placed fails { terrain.Unsupported } {
+    if v.as_str() is .Some(name) {
+        if terrain.tree.entry(doc, "placed_feature", terrain.tree.full(name)) is .Some(e) { return read(doc, n, seed, e, homes)? }
+        fail terrain.Unsupported { why: "placed feature $name is not in the document" }
+    }
+    let steps: Vec<Step> = []
+    let list = terrain.amount.part(v, "placement")?
+    for i in 0..list.len() { if list.at_view(i) is .Some(m) { steps.push(read_step(n, m, homes is .None)?) } }
+    let f = terrain.amount.part(v, "feature")?
+    let biomes = homes ?? terrain.world.Biomes.of([])
+    let homely = asks_at_home(steps)
+    if f.as_str() is .Some(name) {
+        if terrain.tree.entry(doc, "feature", terrain.tree.full(name)) is .Some(e) { let body = read_body(doc, n, seed, e)?; return Placed { steps: gathered(n.blocks, move steps, body), body, biomes, homely } }
+        fail terrain.Unsupported { why: "feature $name is not in the document" }
+    }
+    let body = read_body(doc, n, seed, f)?
+    Placed { steps: gathered(n.blocks, move steps, body), body, biomes, homely }
+}
+
+/// The steps of a feature that is not known, or nothing if one of them is not known either.
+priv fn way_to(n: terrain.check.Names, v: std.json.Value, biomes: terrain.world.Biomes) -> Option<Placed> {
+    try {
+        let steps: Vec<Step> = []
+        let list = terrain.amount.part(v, "placement")?
+        for i in 0..list.len() { if list.at_view(i) is .Some(m) { steps.push(read_step(n, m, false)?) } }
+        .Some(Placed { homely: asks_at_home(steps), steps, body: .Unknown, biomes })
+    } catch { terrain.Unsupported { .. } => .None }
+}
+
+/// The same steps, with the many tries for a single block joined, see `terrain.nether_scatter`.
+priv fn gathered(b: terrain.blocks.Blocks, move steps: Vec<Step>, body: Body) -> Vec<Step> {
+    let n = steps.len()
+    if n < 3 { return steps }
+    let joined: Option<terrain.nether_scatter.Scatter> = .None
+    if body is .Single { it } { if it.certain() is .Some(plan) {
+        if steps[n - 3] is .Count { of } { if steps[n - 2] is .Offset { x, y, z } { if steps[n - 1] is .Filter { need } {
+            joined = terrain.nether_scatter.of(b, of, x, y, z, [need.clone(), plan.lives.clone()], plan.places())
+        } } }
+    } }
+    if joined is .Some(it) {
+        let last = steps.pop() catch { NotFound => .Biome }
+        steps.truncate(n - 3)
+        steps.push(.Scatter { it: it.clone() })
+        steps.push(move last)
+    }
+    steps
+}
+
+priv fn read_step(n: terrain.check.Names, m: std.json.Value, inner: bool) -> Step fails { terrain.Unsupported } {
+    let k = terrain.amount.kind(m, "type")
+    if k == "noise_based_count" || k == "noise_threshold_count" { if n.weather is .Err(why) { fail terrain.Unsupported { why: why.clone() } } }
+    match k {
+        "count" => .Count { of: terrain.amount.read(terrain.amount.part(m, "count")?)? }
+        "noise_based_count" => .NoiseCount {
+            ratio: terrain.tree.whole(m, "noise_to_count_ratio", .None)?, factor: terrain.tree.double(m, "noise_factor", .None)?, offset: terrain.tree.double(m, "noise_offset", .Some(0.0))?
+        }
+        "noise_threshold_count" => .NoiseSplit { level: terrain.tree.double(m, "noise_level", .None)?, below: terrain.tree.whole(m, "below_noise", .None)?, above: terrain.tree.whole(m, "above_noise", .None)? }
+        "count_on_every_layer" => .Layers { it: terrain.nether_layers.read(n.blocks, m)? }
+        "rarity_filter" => .Chance { chance: 1.0f32 / terrain.tree.whole(m, "chance", .None)?.to_f32() }
+        "random_chance" => .Chance { chance: terrain.tree.float(m, "chance")? }
+        "in_square" => .InSquare
+        "height_range" => .Height { of: terrain.amount.read_range(n.span, terrain.amount.part(m, "height")?)? }
+        "biome" => { if inner { fail terrain.Unsupported { why: "a biome filter in a feature inside another one" } }; .Biome }
+        "heightmap" => .OnMap { map: terrain.check.height_map(terrain.tree.text(m, "heightmap"))? }
+        "surface_relative_threshold_filter" => .Around {
+            map: terrain.check.height_map(terrain.tree.text(m, "heightmap"))?
+            lo: terrain.tree.whole(m, "min_inclusive", .Some(-2147483648))?.to_i64(), hi: terrain.tree.whole(m, "max_inclusive", .Some(2147483647))?.to_i64()
+        }
+        "surface_water_depth_filter" => .Shallow { depth: terrain.tree.whole(m, "max_water_depth", .None)? }
+        "block_predicate_filter" => .Filter { need: terrain.check.read(n, terrain.amount.part(m, "predicate")?)? }
+        "environment_scan" => .Scan {
+            up: if terrain.tree.text(m, "direction_of_search") == "up" { 1 } else { -1 }, target: terrain.check.read(n, terrain.amount.part(m, "target_condition")?)?
+            through: if m.get_view("allowed_search_condition") is .Some(t) { terrain.check.read(n, t)? } else { .Always }, steps: terrain.tree.whole(m, "max_steps", .None)?
+        }
+        "offset" => .Offset {
+            x: terrain.amount.read(terrain.amount.part(m, "x")?)?, y: terrain.amount.read(terrain.amount.part(m, "y")?)?, z: terrain.amount.read(terrain.amount.part(m, "z")?)?
+        }
+        "fixed_placement" => {
+            let at: Vec<[i32; 3]> = []
+            let list = terrain.amount.part(m, "positions")?
+            for i in 0..list.len() { if list.at_view(i) is .Some(p) { at.push(terrain.check.triple(p)?) } }
+            .Fixed { at: move at }
+        }
+        "cuboid" => .Cuboid {
+            wide: terrain.amount.read(terrain.amount.part(m, "xz_size")?)?, tall: terrain.amount.read(terrain.amount.part(m, "y_size")?)?
+            edges: terrain.plants.truth(m, "include_edges", true)?, inside: terrain.plants.truth(m, "include_interior", true)?
+        }
+        "randomly_selected" => {
+            let of: Vec<Step> = []
+            let list = terrain.amount.part(m, "placements")?
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(p) {
+                    let one = read_step(n, p, true)?
+                    if one is .NoiseCount { .. } | .NoiseSplit { .. } | .Around { .. } | .Shallow { .. } { fail terrain.Unsupported { why: "placement ${terrain.amount.kind(p, "type")} in a choice" } }
+                    of.push(move one)
+                }
+            }
+            .OneOf { of: move of }
+        }
+        _ => { fail terrain.Unsupported { why: "placement $k" } }
+    }
+}
+
+priv fn read_body(doc: std.json.Value, n: terrain.check.Names, seed: u64, v: std.json.Value) -> Body fails { terrain.Unsupported } {
+    let k = terrain.amount.kind(v, "type")
+    match k {
+        "no_op" => .Nothing
+        "ore" | "scattered_ore" => .Ore { it: terrain.ore.read(n.blocks, v, k == "scattered_ore")? }
+        "geode" => .Geode { it: terrain.geode.read(doc, n, seed, v)? }
+        "simple_block" => .Single { it: terrain.plants.read_single(doc, n, v)? }
+        "block_column" => .Column { it: terrain.plants.read_column(doc, n, v)? }
+        "disk" => .Disc { it: terrain.plants.read_disc(doc, n, v)? }
+        "spring_feature" => .Spring { it: terrain.plants.read_spring(n, v)? }
+        "block_pile" => .Pile { it: terrain.plants.read_pile(doc, n, v)? }
+        "block_blob" => .Boulder { it: terrain.plants.read_boulder(n, v)? }
+        "bamboo" => .Bamboo { it: terrain.plants.read_bamboo(n, v)? }
+        "vines" => .Vines { it: terrain.plants.read_vines(n)? }
+        "underwater_magma" => .Magma { it: terrain.plants.read_magma(n, v)? }
+        "vegetation_patch" | "waterlogged_vegetation_patch" => .Patch { it: terrain.patch.read(doc, n, seed, v, k == "waterlogged_vegetation_patch")? }
+        "tree" => {
+            let it = terrain.tree_feature.read_tree(doc, n, v)?
+            let moss: Vec<Placed> = []
+            if it.has_moss() {
+                let .Some(patch) = terrain.tree.entry(doc, "feature", "minecraft:pale_moss_patch") else { fail terrain.Unsupported { why: "pale moss without a patch" } }
+                moss.push(Placed { steps: [], body: read_body(doc, n, seed, patch)?, biomes: terrain.world.Biomes.of([]), homely: false })
+            }
+            .Tree { it, moss }
+        }
+        "fallen_tree" => .Fallen { it: terrain.tree_feature.read_fallen(doc, n, v)? }
+        "huge_red_mushroom" | "huge_brown_mushroom" => .Mushroom { it: terrain.tree_feature.read_mushroom(doc, n, v)? }
+        "freeze_top_layer" => .Frost { it: terrain.frost.read(doc, n)? }
+        "lake" => .Lake { it: terrain.rooms.read_lake(doc, n, v)? }
+        "monster_room" => .Room { it: terrain.rooms.read_room(doc, n)? }
+        "multiface_growth" => .Growth { it: terrain.lichen.read(n, v)? }
+        "sculk_patch" => .Sculk { it: terrain.sculk.read(n, v)? }
+        "speleothem" => .Spike { it: terrain.spikes.read_single(n, v)? }
+        "speleothem_cluster" => .Spikes { it: terrain.spikes.read_field(n, v)? }
+        "large_speleothem" => .LargeSpike { it: terrain.spikes.read_large(n, v)? }
+        "coral_tree" => .CoralTree { part: [read(doc, n, seed, terrain.amount.part(v, "feature")?, .None)?] }
+        "coral_claw" => .CoralClaw { part: [read(doc, n, seed, terrain.amount.part(v, "feature")?, .None)?] }
+        "spike" => .IceSpike { it: terrain.ice.read_spike(n, v)? }
+        "blue_ice" => .BlueIce { it: terrain.ice.read_blue(n)? }
+        "iceberg" => .Iceberg { it: terrain.ice.read_berg(n, v)? }
+        "crevasse" => .Crevasse { it: terrain.crevasse.read(doc, n, v)? }
+        "root_system" => .Roots { it: terrain.roots.read(doc, n, seed, v)? }
+        "random_selector" => {
+            let chances: Vec<f32> = []
+            let of: Vec<Placed> = []
+            let list = terrain.amount.part(v, "features")?
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(e) {
+                    chances.push(terrain.tree.float(e, "chance")?)
+                    of.push(read(doc, n, seed, terrain.amount.part(e, "feature")?, .None)?)
+                }
+            }
+            of.push(read(doc, n, seed, terrain.amount.part(v, "default")?, .None)?)
+            .First { chances: move chances, of: move of }
+        }
+        "simple_random_selector" => .Even { of: read_all(doc, n, seed, terrain.amount.part(v, "features")?)? }
+        // Heads means the first of the two, and a draw below 2 is 1 for heads.
+        "random_boolean_selector" => .Even { of: [read(doc, n, seed, terrain.amount.part(v, "feature_false")?, .None)?, read(doc, n, seed, terrain.amount.part(v, "feature_true")?, .None)?] }
+        "weighted_random_selector" => {
+            let list = terrain.amount.part(v, "features")?
+            let of: Vec<Placed> = []
+            for i in 0..list.len() { if list.at_view(i) is .Some(e) { of.push(read(doc, n, seed, terrain.amount.part(e, "data")?, .None)?) } }
+            .Weighted { ends: terrain.amount.weights(list)?, of: move of }
+        }
+        "sequence" => .Sequence { of: read_all(doc, n, seed, terrain.amount.part(v, "features")?)? }
+        "overlay" => .Overlay { of: read_all(doc, n, seed, terrain.amount.part(v, "features")?)? }
+        "single_block_pillar" => {
+            let cap: Vec<Placed> = []
+            if v.get_view("cap_feature") is .Some(c) { cap.push(read(doc, n, seed, c, .None)?) }
+            .Pillar { it: terrain.nether_pillar.read(n, terrain.provider.read(doc, n, terrain.amount.part(v, "block")?)?, v)?, cap }
+        }
+        "netherrack_replace_blobs" | "stepped_column_cluster" | "delta_feature" | "huge_fungus" | "random_neighbor_spread" | "projected_random_patchy_square" => .Nether { it: terrain.nether_feature.read(doc, n, k, v)? }
+        "chorus_plant" | "end_island" | "end_gateway" | "end_platform" | "end_spike" => .End { it: terrain.end_feature.read(doc, n, k, v)? }
+        _ => { fail terrain.Unsupported { why: "feature $k" } }
+    }
+}
+
+/// A list of placed features, or one alone.
+priv fn read_all(doc: std.json.Value, n: terrain.check.Names, seed: u64, v: std.json.Value) -> Vec<Placed> fails { terrain.Unsupported } {
+    if v.as_str() is .Some(name) {
+        if name.starts_with("#") { fail terrain.Unsupported { why: "a tag of placed features" } }
+        return [read(doc, n, seed, v, .None)?]
+    }
+    let of: Vec<Placed> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(e) { of.push(read(doc, n, seed, e, .None)?) } }
+    of
+}

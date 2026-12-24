@@ -1,0 +1,130 @@
+/// Huge crimson and warped fungi: `huge_fungus`.
+namespace terrain.nether_fungus
+
+pub struct Fungus {
+    /// The ground it needs, in any state.
+    base: terrain.blocks.Set
+    stem: u16
+    hat: u16
+    decor: u16
+    /// The question of the data pack about plants.
+    plants: terrain.check.Test
+    planted: bool
+    /// `gen_depth`: how many blocks the generator builds in all.
+    ceiling: i32
+    /// What anybody could build over.
+    soft: terrain.blocks.Set
+    /// The block of the hat in any state, and whether vines like to grow on it.
+    hats: terrain.blocks.Set
+    viny: bool
+    vine: u16
+    /// The lower ends of vines, from the youngest.
+    vine_ends: [u16; 3]
+}
+
+pub fn read(n: terrain.check.Names, ceiling: i32, v: std.json.Value) -> Fungus fails { terrain.Unsupported } {
+    let b = n.blocks
+    let hat = b.owner(b.state(terrain.amount.part(v, "hat_state")?)?).name.clone()
+    let end = b.named("weeping_vines")?.default
+    Fungus {
+        soft: b.mark("replaceable")?, hats: b.block(hat)?, viny: hat == "minecraft:nether_wart_block", vine: b.named("weeping_vines_plant")?.default
+        vine_ends: [b.must(end, "age", "23")?, b.must(end, "age", "24")?, b.must(end, "age", "25")?]
+        base: b.block(b.owner(b.state(terrain.amount.part(v, "valid_base_block")?)?).name)?
+        stem: b.state(terrain.amount.part(v, "stem_state")?)?, hat: b.state(terrain.amount.part(v, "hat_state")?)?, decor: b.state(terrain.amount.part(v, "decor_state")?)?
+        plants: terrain.check.read(n, terrain.amount.part(v, "replaceable_blocks")?)?, planted: terrain.plants.truth(v, "planted", false)?, ceiling
+    }
+}
+
+/// How likely a block of the hat becomes a lamp, else hat, and then gets vines.
+@derive(Copy)
+priv struct Chances { lamp: f32, hat: f32, vines: f32 }
+
+const INSIDE: Chances = Chances { lamp: 0.1, hat: 0.2, vines: 0.1 }
+const EDGE: Chances = Chances { lamp: 0.0005, hat: 0.98, vines: 0.07 }
+const CORNER: Chances = Chances { lamp: 0.01, hat: 0.7, vines: 0.083 }
+
+/// How many of the lowest layers of a hat are only a rim.
+const HANGING: i32 = 3
+
+/// A huge fungus: a stem, and around its upper part a hat that is hollow below.
+@overflow(wrap)
+pub fn Fungus.place(g: Fungus, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    if !g.base.has(w.get(x, y - 1, z)) { return false }
+    let height = d.between(4, 13)
+    if d.below(12) == 0 { height = height * 2 }
+    // The game compares a height with an amount here.
+    if !g.planted && y + height + 1 >= g.ceiling { return false }
+    let extra: i32 = if !g.planted && d.unit32() < 0.06 { 1 } else { 0 }
+    w.set(x, y, z, 0)
+    g.grow_stem(mut w, mut d, x, y, z, height, extra)
+    g.grow_hat(mut w, mut d, x, y, z, height, extra)
+    true
+}
+
+@overflow(wrap)
+priv fn Fungus.grow_stem(g: Fungus, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, height: i32, radius: i32) {
+    for dx in -radius..=radius { for dz in -radius..=radius {
+        let corner = dx != 0 && dz != 0
+        for py in y..y + height {
+            if !g.soft.has(w.get(x + dx, py, z + dz)) && !g.plants.holds(mut w, x + dx, py, z + dz) { continue }
+            if !corner || d.unit32() < 0.1 { w.set(x + dx, py, z + dz, g.stem) }
+        }
+    } }
+}
+
+/// The hat of a stem of `height` blocks. `extra` widens every layer.
+@overflow(wrap)
+priv fn Fungus.grow_hat(g: Fungus, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, height: i32, extra: i32) {
+    let depth = std.num.min(5 + d.below(1 + height / 3), height)
+    let lowest = height - depth
+    for layer in lowest..=height {
+        let narrow = layer >= height - d.below(3)
+        let r = extra + (if depth > 8 && layer < lowest + 4 { 3 } else if narrow { 1 } else { 2 })
+        for dx in -r..=r { for dz in -r..=r {
+            let (px, py, pz) = (x + dx, y + layer, z + dz)
+            let old = w.get(px, py, pz)
+            if !g.soft.has(old) { continue }
+            if g.planted && !w.is_air(old) && !w.is_air(w.get(px, py - 1, pz)) { w.set(px, py, pz, 0) }
+            let (rim_x, rim_z) = (dx == -r || dx == r, dz == -r || dz == r)
+            if layer < lowest + HANGING {
+                if rim_x || rim_z { g.hang(mut w, mut d, px, py, pz) }
+            } else {
+                g.fill(mut w, mut d, px, py, pz, if rim_x && rim_z { CORNER } else if rim_x || rim_z || layer == height { EDGE } else { INSIDE })
+            }
+        } }
+    }
+}
+
+/// A block of the rim that hangs down: it follows the hat below it, or begins by chance.
+@overflow(wrap)
+priv fn Fungus.hang(g: Fungus, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) {
+    if g.hats.has(w.get(x, y - 1, z)) { w.set(x, y, z, g.hat); return }
+    if d.unit32().to_f64() >= 0.15 { return }
+    w.set(x, y, z, g.hat)
+    if g.viny && d.below(11) == 0 { g.hang_vines(mut w, mut d, x, y - 1, z) }
+}
+
+@overflow(wrap)
+priv fn Fungus.fill(g: Fungus, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, c: Chances) {
+    if d.unit32() < c.lamp { w.set(x, y, z, g.decor); return }
+    if d.unit32() >= c.hat { return }
+    w.set(x, y, z, g.hat)
+    // The draw is made for every hat.
+    let vines = d.unit32() < c.vines
+    if vines && g.viny { g.hang_vines(mut w, mut d, x, y - 1, z) }
+}
+
+/// Vines from `(x, top, z)` down. They pass over blocks in their way.
+@overflow(wrap)
+priv fn Fungus.hang_vines(g: Fungus, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, top: i32, z: i32) {
+    if !w.is_air(w.get(x, top, z)) { return }
+    let length = d.between(1, 5)
+    if d.below(7) == 0 { length = length * 2 }
+    let end = top - length
+    for down in 0..=length {
+        let y = top - down
+        if !w.is_air(w.get(x, y, z)) { continue }
+        if y == end || !w.is_air(w.get(x, y - 1, z)) { w.set(x, y, z, g.vine_ends[d.below(3).to_u64()]); return }
+        w.set(x, y, z, g.vine)
+    }
+}

@@ -1,0 +1,66 @@
+/// The parts of basalt pillars: `single_block_pillar` and `projected_random_patchy_square`.
+namespace terrain.nether_pillar
+
+pub struct Pillar {
+    block: terrain.provider.Provider
+    open: terrain.check.Test
+    /// 1 up, -1 down.
+    step: i32
+    chance: f32
+}
+
+pub fn read(n: terrain.check.Names, move block: terrain.provider.Provider, v: std.json.Value) -> Pillar fails { terrain.Unsupported } {
+    let way = terrain.tree.text(v, "direction")
+    if way != "up" && way != "down" { fail terrain.Unsupported { why: "a pillar that goes $way" } }
+    Pillar {
+        block: move block, step: if way == "up" { 1 } else { -1 }
+        open: if v.get_view("can_replace") is .Some(t) { terrain.check.read(n, t)? } else { .Always }
+        chance: if v.get_view("chance_to_continue") is .Some(_) { terrain.tree.float(v, "chance_to_continue")? } else { 1.0 }
+    }
+}
+
+/// Grows until something is in the way or luck runs out. Returns the height of the last block.
+pub fn Pillar.place(p: Pillar, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> i32 {
+    let at = y
+    while p.open.holds(mut w, x, at, z) {
+        if !(d.unit32() < p.chance) || !w.inside(at) { break }
+        let s = p.block.certain(mut w, mut d, x, at, z)
+        w.set(x, at, z, s)
+        at = at + p.step
+    }
+    at - p.step
+}
+
+/// A square with holes, denser in the middle and along the axes, whose blocks fall down onto the ground.
+pub struct Square {
+    block: terrain.provider.Provider
+    through: terrain.check.Test
+    size: terrain.amount.Amount
+    fall: i32
+}
+
+pub fn read_square(n: terrain.check.Names, move block: terrain.provider.Provider, v: std.json.Value) -> Square fails { terrain.Unsupported } {
+    Square {
+        block: move block, through: terrain.check.read(n, terrain.amount.part(v, "project_through")?)?
+        size: terrain.amount.read(terrain.amount.part(v, "size")?)?, fall: terrain.tree.whole(v, "max_projection_height", .None)?
+    }
+}
+
+pub fn Square.place(p: Square, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) {
+    let r = p.size.draw(mut d)
+    let odds = r * r + 1
+    for px in -r..r + 1 {
+        for pz in -r..r + 1 {
+            if d.below(odds) >= odds - px.abs() * pz.abs() { continue }
+            let at = y
+            let left = p.fall
+            // At least one step, whatever the data pack says.
+            while p.through.holds(mut w, x + px, at - 1, z + pz) {
+                at = at - 1
+                left = left - 1
+                if left <= 0 { break }
+            }
+            if p.block.draw(mut w, mut d, x + px, at, z + pz) is .Some(s) { w.set(x + px, at, z + pz, s) }
+        }
+    }
+}

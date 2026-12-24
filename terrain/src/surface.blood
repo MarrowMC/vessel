@@ -1,0 +1,1053 @@
+/// Gives every solid block of a chunk its final state: the material rules, the blocks that carvers
+/// remove, and the height maps.
+///
+/// The game walks down each column and asks the whole rule tree once per block. Here it is the other way
+/// round: each rule is asked once, for all pieces of columns that are still open. Most conditions cut a
+/// piece at one height, so a rule is a short loop over some hundred pieces. The chunk itself is the
+/// record of what is settled: a block still carries a code of the noise stage until a rule gives it a
+/// state, and later rules pass over settled blocks.
+///
+/// Heights in this file count from the lowest block of the chunk.
+namespace terrain.surface
+
+/// Where a chunk is and where its biomes are.
+@derive(Copy)
+pub struct Site {
+    /// The lowest block of the chunk.
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub height: i32
+    /// The biome cell of the first number in the list of biomes, and how many cells a column has. The
+    /// list is that of `terrain.zoom.choose`.
+    pub cell_x: i32
+    pub cell_y: i32
+    pub cell_z: i32
+    pub cells: u64
+    pub seed: i64
+}
+
+/// A piece of a column that a rule is asked for: `lo..hi`.
+@derive(Copy)
+priv struct Piece {
+    lo: i32
+    hi: i32
+    column: u32
+    /// The piece this one was cut from. What stays open here stays open there.
+    from: u32
+    /// If the piece is part of a single run of rock: the highest block of the run, and one above the
+    /// water over it or `DRY`. The game counts rock from the last air down and passes over fluids, so rock
+    /// above a fluid above the run adds to `top`.
+    top: i32
+    water: i32
+}
+
+/// Heights from `lo` to before `hi`.
+@derive(Copy)
+priv struct Stretch {
+    lo: i32
+    hi: i32
+}
+
+/// From height `from` up the rest of the rules is node `rest`, or `MIXED` where cells of several kinds of
+/// biomes meet.
+@derive(Copy)
+priv struct Layer {
+    from: i32
+    rest: u32
+}
+
+/// The memory of one thread.
+pub struct Skin {
+    priv at: Site
+    /// How many words of 64 blocks a column has.
+    priv words: u64
+    /// The highest block of each column that is not air, or -1: before the rules, and now.
+    priv top: [i32; 256]
+    priv high: [i32; 256]
+    /// Which blocks were rock and which air before the rules, 64 per word, column by column.
+    priv rock: Vec<u64>
+    priv air: Vec<u64>
+    /// Which blocks carry an ore vein code of the noise stage, and which columns have any.
+    priv veins: Vec<u64>
+    priv veined: [bool; 256]
+    /// The rock that carvers removed, and the holes they found.
+    priv passed: Vec<u64>
+    /// What the random draws of a column have in common.
+    priv key: [i64; 256]
+    /// The surface depth of each column, and the lowest height of its surface.
+    priv depth: [i32; 256]
+    priv land: [i32; 256]
+    /// The noises of `Rules.planes` for this chunk, each computed when a rule first asks.
+    priv planes: Vec<[f32; 256]>
+    priv drawn: Vec<bool>
+    /// The noises of `Rules.lines`: a value for every block, and for each column the heights that are known.
+    priv lines: Vec<Vec<f32>>
+    priv known: Vec<[Stretch; 256]>
+    /// For each plain rule with draws and each column the bytes to write from `Plain.first` up, 16 at a
+    /// time, `terrain.rules.OPEN` for none. Drawn when a rule first asks.
+    priv draws: Vec<Vec<u8>>
+    priv thrown: Vec<bool>
+    /// The biome kind of every cell, of each group of columns that has only one (else -1), and whether
+    /// some biome near a group has something extra.
+    priv kinds: Vec<u8>
+    priv same: [i32; 25]
+    priv odd: [bool; 25]
+    /// For each table and each group of columns, the rules by height: where in `layers` they are.
+    priv layers: Vec<Layer>
+    priv sorted: Vec<Stretch>
+    /// The highest block of the chunk that rules can see.
+    priv peak: i32
+    priv corners: terrain.zoom.Corners
+    /// The byte to write for each block state.
+    priv code: [u8; 128]
+    /// Which numbers are any kind of air, and which are water.
+    priv airy: [bool; 128]
+    priv water: [bool; 128]
+    /// The noise codes of the chunk, kept for carvers unless `Rules.ores_first`.
+    priv before: Vec<u8>
+    /// The pieces of all rules at work, each rule behind the one that asks for it.
+    priv pieces: Vec<Piece>
+    priv used: u64
+    /// For the pieces that `by_biome` cuts, the rest of the rules.
+    priv goals: Vec<u32>
+    /// The blocks that a carver would remove, by place in the chunk, and what fills each of them then.
+    pub digs: Vec<u32>
+    pub fill: Vec<u8>
+    /// Two ore vein rules claim a block.
+    priv conflict: bool
+    /// The first number that is a block state and not a code of the noise stage.
+    priv first: u8
+}
+
+const DRY: i32 = std.i32.MIN
+const NONE: Stretch = Stretch { lo: std.i32.MAX, hi: std.i32.MIN }
+const NOTHING: Piece = Piece { lo: 0, hi: 0, column: 0, from: 0, top: 0, water: 0 }
+/// How far the surface reaches below the height that the noise promises.
+const BELOW_LAND: i32 = 8
+
+pub fn Skin.new(g: terrain.rules.Rules, height: i32) -> Skin {
+    let words = (height.to_u64() + 63) / 64
+    let airy: [bool; 128] = [false; 128]
+    let water: [bool; 128] = [false; 128]
+    for n in 0..g.states.len() {
+        airy[n & 127] = g.states.is_air(n.to_u8())
+        water[n & 127] = g.states.is_block(n, "minecraft:water")
+    }
+    Skin {
+        at: Site { x: 0, y: 0, z: 0, height, cell_x: 0, cell_y: 0, cell_z: 0, cells: 0, seed: 0 }, words
+        top: [0i32; 256], high: [0i32; 256], rock: std.Vec.filled(256 * words, 0u64), air: std.Vec.filled(256 * words, 0u64)
+        veins: std.Vec.filled(256 * words, 0u64), veined: [false; 256], passed: std.Vec.filled(256 * words, 0u64), key: [0i64; 256], depth: [0i32; 256], land: [0i32; 256]
+        planes: [[0.0f32; 256] for _ in g.planes], drawn: [false for _ in g.planes], lines: [[] for _ in g.lines], known: [[NONE; 256] for _ in g.lines]
+        draws: [std.Vec.filled(4096 * p.steps, terrain.rules.OPEN) for p in g.plains], thrown: [false for _ in g.plains]
+        kinds: [], same: [-1i32; 25], odd: [false; 25], layers: [], sorted: std.Vec.filled(25 * g.tables.len(), NONE), peak: 0
+        corners: terrain.zoom.Corners.new(), code: [0u8; 128], airy, water, before: [], pieces: std.Vec.filled(4096, NOTHING), used: 0, goals: [], digs: [], fill: []
+        conflict: false, first: (terrain.level.FIRST_FREE + 3 * g.veins.len()).to_u8()
+    }
+}
+
+/// Applies the rules to all blocks of a chunk.
+///
+/// `land` has the level of the land for each column as the game's functions give it, z fastest.
+/// `cave` has the bits of `terrain.caves` for this chunk, or nothing. Afterwards `digs` lists the
+/// blocks that a carver would remove. Give the block that fills each of them to `fill` and call
+/// `finish`. Returns false if only the game's own rules can decide a block of this chunk.
+@overflow(wrap)
+pub fn Skin.paint(
+    mut s: Skin, g: terrain.rules.Rules, t: terrain.tree.Tree, at: Site, land: [f32], ids: [u16], facts: [u8], cave: [u64], mut blocks: [u8]
+) -> bool {
+    assert blocks.len() == 256 * at.height.to_u64() && land.len() == 256 && ids.len() == 36 * at.cells
+    assert facts.len() >= g.states.len() && at.height == s.at.height && (cave.is_empty() || cave.len() == 256 * s.words)
+    s.start(g, t, at, land, ids, facts, mut blocks)
+    if !cave.is_empty() && !g.ores_first {
+        s.before.clear()
+        for b in blocks { s.before.push(b) }
+    }
+    for c in 0..256u32 { if s.high[c] >= 0 { s.push(Piece { lo: 0, hi: s.high[c] + 1, column: c, from: 0, top: 0, water: DRY }) } }
+    let all = s.used
+    s.rule(g, t, g.root, 0, all, false, mut blocks)
+    // What no rule wants is left out of the world.
+    for i in 0..all { let p = s.pieces[i]; if p.lo < p.hi { s.put(p, terrain.AIR, mut blocks) } }
+    s.used = 0
+    if !cave.is_empty() {
+        let ny = at.height.to_u64()
+        for w in 0..256 * s.words {
+            let bits = cave[w] & s.rock[w]
+            while bits != 0 {
+                let i = w / s.words * ny + w % s.words * 64 + std.u64.trailing_zeros(bits)
+                bits = bits & (bits - 1)
+                if (facts[(blocks[i] & 127).to_u64()] & terrain.level.HARD) == 0 { s.digs.push(i.to_u32()) }
+            }
+        }
+    }
+    !s.conflict
+}
+
+/// Removes what the carvers remove, puts grass on bare ground below, adds icebergs, and measures the
+/// height maps.
+///
+/// `heights` gets four maps of 256 columns, z fastest: for each bit of `terrain.level.OPAQUE` one above
+/// the highest block whose state has it, or 0.
+@overflow(wrap)
+pub fn Skin.finish(mut s: Skin, g: terrain.rules.Rules, t: terrain.tree.Tree, facts: [u8], cave: [u64], mut blocks: [u8], mut heights: [u16]) {
+    assert heights.len() == 1024 && s.fill.len() == s.digs.len()
+    let ny = s.at.height.to_u64()
+    for w in 0..cave.len() { s.passed[w] = cave[w] & ~s.rock[w] }
+    for d in 0..s.digs.len() {
+        // Rock that holds back a fluid stays.
+        if s.fill[d] == terrain.SOLID { continue }
+        let i = s.digs[d].to_u64()
+        blocks[i] = s.fill[d]
+        let w = i / ny * s.words + i % ny / 64
+        s.passed[w] = s.passed[w] | (1u64 << (i % ny & 63).to_u32())
+    }
+    if !s.digs.is_empty() { s.regrow(g, t, mut blocks) }
+    for c in 0..256u32 {
+        if !s.odd[group(c)] { continue }
+        let k = s.kind_at(c, s.top[c] + 1)
+        if g.kinds[k].extra is .Icebergs { s.icebergs(g, t, c, k, cave, mut blocks) }
+    }
+    s.measure(facts, blocks, mut heights)
+}
+
+// ---- once per chunk ----
+
+@overflow(wrap)
+priv fn Skin.start(mut s: Skin, g: terrain.rules.Rules, t: terrain.tree.Tree, at: Site, land: [f32], ids: [u16], facts: [u8], mut blocks: [u8]) {
+    s.at = at
+    s.conflict = false
+    s.used = 0
+    s.digs.clear()
+    s.fill.clear()
+    for d in mut s.drawn { d = false }
+    for d in mut s.thrown { d = false }
+    for l in 0..g.lines.len() { s.known[l] = [NONE; 256] }
+    for n in 0..g.states.len() { s.code[n & 127] = n.to_u8() | (if (facts[n] & terrain.level.WET) != 0 { terrain.FLOWS } else { 0u8 }) }
+    s.sort_cells(g, ids)
+    s.draw(g, t, terrain.rules.DEPTH)
+    s.peak = -1
+    for c in 0..256u32 {
+        s.top[c] = s.look(c, blocks)
+        s.high[c] = s.top[c]
+        if s.odd[group(c)] {
+            let k = s.kind_at(c, s.top[c] + 1)
+            if g.kinds[k].extra is .Pillars {
+                s.high[c] = s.pillars(g, t, c, mut blocks)
+                let _ = s.look(c, blocks)
+            }
+        }
+        if s.high[c] > s.peak { s.peak = s.high[c] }
+        let (x, z) = (s.x(c), s.z(c))
+        s.key[c] = terrain.random.column_key(x, z)
+        let r = g.depth_at.at(x, 0, z)
+        let d = (s.planes[terrain.rules.DEPTH][c].to_f64() * 2.75 + 3.0 + r.unit64() * 0.25).to_i32()
+        s.depth[c] = d
+        s.land[c] = std.f32.floor(land[c]).to_i32() + d - BELOW_LAND - at.y
+    }
+}
+
+/// Notes which blocks of a column are rock and which are air. Returns the highest that is not air, or -1.
+@overflow(wrap)
+priv fn Skin.look(mut s: Skin, c: u32, blocks: [u8]) -> i32 {
+    let ny = s.at.height.to_u64()
+    let top: i32 = -1
+    let some: u64 = 0
+    for w in 0..s.words {
+        let from = c.to_u64() * ny + w * 64
+        let rock: u64 = 0
+        let vein: u64 = 0
+        let air: u64 = std.u64.MAX
+        if w * 64 + 64 <= ny {
+            let x = std.simd.u8x64.load_slice(blocks, from)
+            air = std.simd.boolx64.bitmask(x == std.simd.u8x64.splat(terrain.AIR))
+            if air != std.u64.MAX {
+                vein = std.simd.boolx64.bitmask(std.simd.u8x64.in_range(x, terrain.VEIN, terrain.VEIN_CONFLICT))
+                rock = vein | std.simd.boolx64.bitmask(x == std.simd.u8x64.splat(terrain.SOLID))
+            }
+        } else {
+            // What lies above the chunk is air.
+            for i in 0..ny - w * 64 {
+                let x = blocks[from + i]
+                if x >= terrain.VEIN && x <= terrain.VEIN_CONFLICT { vein = vein | (1u64 << i.to_u32()) }
+                if x == terrain.SOLID { rock = rock | (1u64 << i.to_u32()) }
+                if x != terrain.AIR { air = air ^ (1u64 << i.to_u32()) }
+            }
+        }
+        rock = rock | vein
+        some = some | vein
+        s.veins[c.to_u64() * s.words + w] = vein
+        s.rock[c.to_u64() * s.words + w] = rock
+        s.air[c.to_u64() * s.words + w] = air
+        if air != std.u64.MAX { top = (w * 64 + 63 - std.u64.leading_zeros(~air)).to_i32() }
+    }
+    s.veined[c & 255] = some != 0
+    top
+}
+
+/// Sorts the biome cells into kinds and finds the groups of columns where all cells are of one kind.
+priv fn Skin.sort_cells(mut s: Skin, g: terrain.rules.Rules, ids: [u16]) {
+    let n = s.at.cells
+    if s.kinds.len() != ids.len() { s.kinds = std.Vec.zeroed_u8(ids.len()) }
+    s.corners.start(ids.len())
+    s.layers.clear()
+    for l in mut s.sorted { l = NONE }
+    let one: [i32; 36] = [-1i32; 36]
+    let extra: [bool; 36] = [false; 36]
+    for col in 0..36u64 {
+        let first = g.kind_of[ids[col * n]]
+        let last: i32 = -1
+        let even = true
+        for i in col * n..(col + 1) * n {
+            let k = g.kind_of[ids[i]]
+            s.kinds[i] = k
+            if k.to_i32() != last {
+                last = k.to_i32()
+                extra[col] = extra[col] || !(g.kinds[k].extra is .None)
+            }
+            even = even && k == first
+        }
+        if even { one[col] = first.to_i32() }
+    }
+    for gx in 0..5u64 {
+        for gz in 0..5u64 {
+            let i = gx * 6 + gz
+            let k = one[i]
+            s.same[gx * 5 + gz] = if k == one[i + 1] && k == one[i + 6] && k == one[i + 7] { k } else { -1 }
+            s.odd[gx * 5 + gz] = extra[i] || extra[i + 1] || extra[i + 6] || extra[i + 7]
+        }
+    }
+}
+
+/// Makes the draws of a plain rule for all columns of the chunk.
+@inline(never)
+@overflow(wrap)
+priv fn Skin.throw(mut s: Skin, g: terrain.rules.Rules, plain: u32) {
+    s.thrown[plain] = true
+    let p = g.plains[plain]
+    let n = 16 * p.steps
+    for d in p.draws {
+        let y = s.at.y + d.y
+        let place = g.fades[d.fade].place
+        let odds = g.fades[d.fade].odds[(y - g.fades[d.fade].from).to_u64()]
+        let yes = if d.yes == terrain.rules.OPEN { d.yes } else { s.code[(d.yes & 127).to_u64()] }
+        let no = if d.no == terrain.rules.OPEN { d.no } else { s.code[(d.no & 127).to_u64()] }
+        let row = (d.y - p.first).to_u64()
+        for c in 0..256u64 {
+            s.draws[plain][c * n + row] = if place.first24(s.key[c], y) < odds { yes } else { no }
+        }
+    }
+}
+
+/// Computes a noise plane if no rule has asked for it in this chunk.
+priv fn Skin.draw(mut s: Skin, g: terrain.rules.Rules, t: terrain.tree.Tree, plane: u32) {
+    if s.drawn[plane] { return }
+    s.drawn[plane] = true
+    terrain.spot.plane(t.noises, t.stacks[g.planes[plane].to_u64()], s.at.x, s.at.z, mut s.planes[plane])
+}
+
+// ---- columns ----
+
+@inline(always)
+@overflow(wrap)
+priv fn Skin.x(s: Skin, c: u32) -> i32 { s.at.x + (c >> 4).to_i32() }
+
+@inline(always)
+@overflow(wrap)
+priv fn Skin.z(s: Skin, c: u32) -> i32 { s.at.z + (c & 15).to_i32() }
+
+/// Turns a search for a one into a search for a zero.
+const ZEROS: u64 = 0xffff_ffff_ffff_ffff
+
+/// The highest place of a one at or below `at` in the column from word `base` on, or -1.
+@overflow(wrap)
+priv fn down(words: Vec<u64>, base: u64, at: i32, flip: u64) -> i32 {
+    if at < 0 { return -1 }
+    let w = at.to_u64() / 64
+    let bits = (words[base + w] ^ flip) & (std.u64.MAX >> (63 - (at & 63)).to_u32())
+    loop {
+        if bits != 0 { return (w * 64 + 63 - std.u64.leading_zeros(bits)).to_i32() }
+        if w == 0 { return -1 }
+        w = w - 1
+        bits = words[base + w] ^ flip
+    }
+}
+
+/// The lowest place of a one at or above `at` in a column of `count` words, or its end.
+@overflow(wrap)
+priv fn up(words: Vec<u64>, base: u64, count: u64, at: i32, flip: u64) -> i32 {
+    let w = at.to_u64() / 64
+    if w >= count { return at }
+    let bits = (words[base + w] ^ flip) & (std.u64.MAX << (at & 63).to_u32())
+    loop {
+        if bits != 0 { return (w * 64 + std.u64.trailing_zeros(bits)).to_i32() }
+        w = w + 1
+        if w >= count { return (w * 64).to_i32() }
+        bits = words[base + w] ^ flip
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bit(words: [u64], base: u64, at: i32) -> bool { ((words[base + at.to_u64() / 64] >> (at & 63).to_u32()) & 1) == 1 }
+
+/// The run of rock around height `y`, as a piece without heights.
+@overflow(wrap)
+priv fn Skin.run_at(s: Skin, c: u32, y: i32) -> Piece {
+    let base = c.to_u64() * s.words
+    let top = up(s.rock, base, s.words, y, ZEROS) - 1
+    // The first fluid on the way down from the nearest air counts, also with rock in between.
+    let high = up(s.air, base, s.words, top + 1, 0) - 1
+    let w = high
+    while w > top && bit(s.rock, base, w) { w = down(s.rock, base, w, ZEROS) }
+    let p = Piece { lo: 0, hi: 0, column: c, from: 0, top, water: DRY }
+    if w <= top { return p }
+    let k = top + 1
+    while k <= high {
+        let word = k.to_u64() / 64
+        let last = if high.to_u64() / 64 == word { high & 63 } else { 63 }
+        let bits = (s.rock[base + word] >> (k & 63).to_u32()) << (63 - last + (k & 63)).to_u32()
+        p.top = p.top + std.u64.popcount(bits).to_i32()
+        k = (word * 64 + 64).to_i32()
+    }
+    p.water = w + 1
+    p
+}
+
+/// Which group of columns shares its biome cells with column `c`.
+@inline(always)
+priv fn group(c: u32) -> u64 { ((((c >> 4) & 15) + 2) / 4 * 5 + ((c & 15) + 2) / 4).to_u64() }
+
+/// The kind of the biome at height `y`, which may lie just outside the chunk.
+@overflow(wrap)
+priv fn Skin.kind_at(mut s: Skin, c: u32, y: i32) -> u64 {
+    let same = s.same[group(c)]
+    if same >= 0 { return same.to_u64() }
+    let i = s.cell(c, y)
+    let k = s.kinds[i]
+    let even = true
+    for q in around(i, s.at.cells) { even = even && s.kinds[q] == k }
+    if even { return k.to_u64() }
+    let near = s.nearest(c, i)
+    s.kinds[near[(s.above_cells(y) & 3).to_u64()]].to_u64()
+}
+
+/// The biome cells of the four blocks of column `c` between eight cells, of which `i` is the lowest.
+priv fn Skin.nearest(mut s: Skin, c: u32, i: u64) -> [u64; 4] {
+    s.corners.nearest(i, s.at.cells, s.at.cell_x, s.at.cell_y, s.at.cell_z, (s.x(c) + 2) & 3, (s.z(c) + 2) & 3, s.at.seed)
+}
+
+/// The other seven cells around a block, given the lowest.
+@inline(always)
+@overflow(wrap)
+priv fn around(i: u64, n: u64) -> [u64; 7] { [i + 1, i + n, i + n + 1, i + 6 * n, i + 6 * n + 1, i + 7 * n, i + 7 * n + 1] }
+
+/// The height `y` counted from the middle of the lowest biome cell of the list. The world's heights
+/// bound it, as they do in the game.
+@overflow(wrap)
+priv fn Skin.above_cells(s: Skin, y: i32) -> i32 {
+    let h = s.at.y + y - (s.at.cell_y + 1) * 4
+    let most = (s.at.cells.to_i32() - 2) * 4 - 1
+    (if h < 0 { 0 } else if h > most { most } else { h }) + 2
+}
+
+/// The lowest of the eight biome cells around height `y` of column `c`.
+@overflow(wrap)
+priv fn Skin.cell(s: Skin, c: u32, y: i32) -> u64 {
+    ((((c >> 4) & 15) + 2) / 4 * 6 + ((c & 15) + 2) / 4).to_u64() * s.at.cells + (s.above_cells(y) >> 2).to_u64()
+}
+
+// ---- writing ----
+
+/// Whether no rule has settled a block with this code yet.
+@inline(always)
+priv fn Skin.is_open(s: Skin, code: u8) -> bool {
+    code == terrain.SOLID || (code >= terrain.VEIN && code < s.first) || code == terrain.VEIN_CONFLICT
+}
+
+/// `y` where `x` is the code of an open block, else `x`.
+@inline(always)
+priv fn Skin.settle(s: Skin, x: simd<u8, 16>, y: simd<u8, 16>) -> simd<u8, 16> {
+    let new = std.simd.u8x16.select(x == std.simd.u8x16.splat(terrain.SOLID), y, x)
+    if s.first == terrain.VEIN { return new }
+    new = std.simd.u8x16.select(std.simd.u8x16.in_range(x, terrain.VEIN, s.first - 1), y, new)
+    std.simd.u8x16.select(x == std.simd.u8x16.splat(terrain.VEIN_CONFLICT), y, new)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Skin.base(s: Skin, c: u32) -> u64 { c.to_u64() * s.at.height.to_u64() }
+
+/// Settles the open blocks of a piece.
+@inline(always)
+priv fn Skin.put(s: Skin, p: Piece, state: u8, mut blocks: [u8]) { s.fill_up(p.column, p.lo, p.hi, s.code[(state & 127).to_u64()], mut blocks) }
+
+/// Writes `code` to the open blocks among `lo..hi`.
+@inline(always)
+@overflow(wrap)
+priv fn Skin.fill_up(s: Skin, c: u32, lo: i32, hi: i32, code: u8, mut blocks: [u8]) {
+    let i = s.base(c) + lo.to_u64()
+    let end = s.base(c) + hi.to_u64()
+    if i + 16 > end {
+        while i < end {
+            if s.is_open(blocks[i]) { blocks[i] = code }
+            i = i + 1
+        }
+        return
+    }
+    let new = std.simd.u8x16.splat(code)
+    loop {
+        std.simd.u8x16.store_slice(s.settle(std.simd.u8x16.load_slice(blocks, i), new), mut blocks, i)
+        if i + 16 >= end { return }
+        // The last step may cover settled blocks again.
+        i = if i + 32 <= end { i + 16 } else { end - 16 }
+    }
+}
+
+/// Gives the blocks of a piece that the noise stage marked for the ore vein rules `rules` their states.
+@overflow(wrap)
+priv fn Skin.ores(mut s: Skin, g: terrain.rules.Rules, rules: u64, p: Piece, mut blocks: [u8]) {
+    for w in p.lo.to_u64() / 64..(p.hi.to_u64() + 63) / 64 {
+        let bits = s.veins[p.column.to_u64() * s.words + w]
+        while bits != 0 {
+            let y = (w * 64 + std.u64.trailing_zeros(bits)).to_i32()
+            bits = bits & (bits - 1)
+            if y < p.lo || y >= p.hi { continue }
+            let i = s.base(p.column) + y.to_u64()
+            let x = blocks[i]
+            if x == terrain.VEIN_CONFLICT { s.conflict = true }
+            if x >= terrain.VEIN && x < s.first {
+                let rule = (x - terrain.VEIN) / 3
+                if ((rules >> rule.to_u32()) & 1) == 1 { blocks[i] = s.code[(g.veins[rule][(x - terrain.VEIN - 3 * rule).to_u64()] & 127).to_u64()] }
+            }
+        }
+    }
+}
+
+/// Writes the answers of a plain rule.
+@inline(never)
+@overflow(wrap)
+priv fn Skin.plain(s: Skin, g: terrain.rules.Rules, plain: u32, piece: Piece, mut blocks: [u8]) {
+    let p = g.plains[plain]
+    let (lo, hi) = (piece.lo, piece.hi)
+    if p.steps > 0 && lo < p.first + 16 * p.steps.to_i32() && hi > p.first {
+        let from = piece.column.to_u64() * 16 * p.steps
+        let base = s.base(piece.column) + p.first.to_u64()
+        for k in 0..p.steps {
+            let first = p.first + 16 * k.to_i32()
+            let i = base + 16 * k
+            let x = std.simd.u8x16.load_slice(blocks, i)
+            let y = std.simd.u8x16.load_slice(s.draws[plain], from + 16 * k)
+            y = std.simd.u8x16.select(y == std.simd.u8x16.splat(terrain.rules.OPEN), x, y)
+            if first < lo || first + 16 > hi {
+                let place = std.simd.u8x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+                if first < lo { y = std.simd.u8x16.select(place < std.simd.u8x16.splat(least_of(lo - first)), x, y) }
+                if first + 16 > hi { y = std.simd.u8x16.select(place < std.simd.u8x16.splat(least_of(hi - first)), y, x) }
+            }
+            std.simd.u8x16.store_slice(s.settle(x, y), mut blocks, i)
+        }
+    }
+    for part in p.parts {
+        let from = if part.from > lo { part.from } else { lo }
+        let to = if part.to < hi { part.to } else { hi }
+        if from < to { s.fill_up(piece.column, from, to, s.code[(part.state & 127).to_u64()], mut blocks) }
+    }
+}
+
+/// A number of lanes from 0 to 16.
+@inline(always)
+priv fn least_of(n: i32) -> u8 { if n < 0 { 0 } else if n > 16 { 16 } else { n.to_u8() } }
+
+// ---- rules ----
+
+/// Makes room for `n` more pieces.
+priv fn Skin.room(mut s: Skin, n: u64) { while s.used + n > s.pieces.len() { s.pieces.push(NOTHING) } }
+
+priv fn Skin.push(mut s: Skin, p: Piece) {
+    s.room(1)
+    s.pieces[s.used] = p
+    s.used = s.used + 1
+}
+
+/// Applies rule `node` to the pieces `a..b`. Afterwards a piece holds the heights that are still open,
+/// or nothing if `lo >= hi`. `runs` says that every piece is part of one run of rock.
+@overflow(wrap)
+priv fn Skin.rule(mut s: Skin, g: terrain.rules.Rules, t: terrain.tree.Tree, node: u32, a: u64, b: u64, runs: bool, mut blocks: [u8]) {
+    if a == b { return }
+    let mark = s.used
+    if !runs && g.runs[node] {
+        s.cut_runs(a, b)
+        s.finish_with(g, t, node, a, b, mark, true, mut blocks)
+        return
+    }
+    match g.nodes[node] {
+        .Nothing => {}
+        .Block { state } => { for i in a..b { let p = s.pieces[i]; s.put(p, state, mut blocks); s.pieces[i].hi = p.lo } }
+        .Bands => { for i in a..b { let p = s.pieces[i]; s.bands(g, t, p, mut blocks); s.pieces[i].hi = p.lo } }
+        .Veins { rules } => { for i in a..b { let p = s.pieces[i]; if s.veined[p.column & 255] { s.ores(g, rules, p, mut blocks) } } }
+        .Plain { plain } => {
+            if g.plains[plain].steps > 0 && !s.thrown[plain] { s.throw(g, plain) }
+            for i in a..b {
+                let p = s.pieces[i]
+                s.plain(g, plain, p, mut blocks)
+                if g.plains[plain].total { s.pieces[i].hi = p.lo }
+            }
+        }
+        .Seq { list } => {
+            // The pieces that are still open, without gaps.
+            s.room(b - a)
+            for i in a..b {
+                s.pieces[mark + i - a] = Piece { from: i.to_u32(), ..s.pieces[i] }
+                s.pieces[i].hi = s.pieces[i].lo
+            }
+            let end = mark + b - a
+            for k in 0..g.lists[list].len() {
+                s.used = end
+                s.rule(g, t, g.lists[list][k], mark, end, runs, mut blocks)
+                let open = mark
+                for i in mark..end {
+                    let p = s.pieces[i]
+                    s.pieces[open] = p
+                    if p.lo < p.hi { open = open + 1 }
+                }
+                end = open
+            }
+            for i in mark..end {
+                let p = s.pieces[i]
+                s.pieces[p.from].lo = p.lo
+                s.pieces[p.from].hi = p.hi
+            }
+        }
+        .If { ask, not, then } => {
+            s.room(b - a)
+            s.ask(g, t, ask, not, a, b, blocks)
+            s.finish_with(g, t, then, a, b, mark, runs, mut blocks)
+        }
+        .ByBiome { table } => {
+            let only = s.same[0]
+            for k in s.same { if k != only { only = -1 } }
+            if only >= 0 { s.rule(g, t, g.tables[table][only.to_u64()], a, b, runs, mut blocks) } else { s.by_biome(g, t, table, a, b, runs, mut blocks) }
+        }
+    }
+    s.used = mark
+}
+
+/// Applies rule `node` to the pieces that were cut from `a..b` and are now from `mark` on. What stays open
+/// of them is added to the pieces they were cut from.
+@overflow(wrap)
+priv fn Skin.finish_with(mut s: Skin, g: terrain.rules.Rules, t: terrain.tree.Tree, node: u32, a: u64, b: u64, mark: u64, runs: bool, mut blocks: [u8]) {
+    let end = s.used
+    s.rule(g, t, node, mark, end, runs, mut blocks)
+    for i in mark..end {
+        let p = s.pieces[i]
+        if p.lo >= p.hi { continue }
+        let q = s.pieces[p.from]
+        if q.lo >= q.hi { q = p }
+        s.pieces[p.from].lo = if p.lo < q.lo { p.lo } else { q.lo }
+        s.pieces[p.from].hi = if p.hi > q.hi { p.hi } else { q.hi }
+    }
+    s.used = mark
+}
+
+/// Cuts the pieces `a..b` into runs of rock.
+@overflow(wrap)
+priv fn Skin.cut_runs(mut s: Skin, a: u64, b: u64) {
+    for i in a..b {
+        let p = s.pieces[i]
+        let base = p.column.to_u64() * s.words
+        let y = down(s.rock, base, p.hi - 1, 0)
+        while y >= p.lo {
+            let bottom = down(s.rock, base, y, ZEROS) + 1
+            s.push(Piece { lo: if bottom > p.lo { bottom } else { p.lo }, hi: y + 1, from: i.to_u32(), ..s.run_at(p.column, y) })
+            y = down(s.rock, base, bottom - 1, 0)
+        }
+        s.pieces[i].hi = p.lo
+    }
+}
+
+/// Cuts the part of piece `i` where a condition holds, `lo..hi`, and leaves `keep..end` open in it.
+@inline(always)
+priv fn Skin.cut(mut s: Skin, i: u64, p: Piece, lo: i32, hi: i32, keep: i32, end: i32) {
+    s.pieces[s.used] = Piece { lo, hi, from: i.to_u32(), ..p }
+    if lo < hi { s.used = s.used + 1 }
+    s.pieces[i].lo = keep
+    s.pieces[i].hi = end
+}
+
+/// Cuts a piece at height `at`: the condition holds from there up, or below if `not`.
+@inline(always)
+priv fn Skin.cut_at(mut s: Skin, i: u64, p: Piece, at: i32, not: bool) {
+    let k = if at < p.lo { p.lo } else if at > p.hi { p.hi } else { at }
+    if not { s.cut(i, p, p.lo, k, k, p.hi) } else { s.cut(i, p, k, p.hi, p.lo, k) }
+}
+
+/// Takes a piece as a whole if the condition holds, or leaves it.
+@inline(always)
+priv fn Skin.take(mut s: Skin, i: u64, p: Piece, yes: bool) { s.cut(i, p, p.lo, if yes { p.hi } else { p.lo }, p.lo, if yes { p.lo } else { p.hi }) }
+
+/// Cuts the pieces `a..b` where a condition holds, or does not if `not`. There is room for one new piece
+/// for each.
+@overflow(wrap)
+priv fn Skin.ask(mut s: Skin, g: terrain.rules.Rules, t: terrain.tree.Tree, ask: terrain.rules.Ask, not: bool, a: u64, b: u64, blocks: [u8]) {
+    match ask {
+        .Hole => { for i in a..b { let p = s.pieces[i]; s.take(i, p, (s.depth[p.column] <= 0) != not) } }
+        .Steep => { for i in a..b { let p = s.pieces[i]; s.take(i, p, s.is_steep(p.column.to_u64()) != not) } }
+        .Land => { for i in a..b { let p = s.pieces[i]; s.cut_at(i, p, s.land[p.column], not) } }
+        .Flat { plane, lo, hi } => {
+            s.draw(g, t, plane)
+            for i in a..b {
+                let p = s.pieces[i]
+                let v = s.planes[plane][p.column].to_f64()
+                s.take(i, p, (v >= std.f64.from_bits(lo) && v <= std.f64.from_bits(hi)) != not)
+            }
+        }
+        .Floor { reach, depth, range } => {
+            if range != 0 { s.draw(g, t, terrain.rules.SECOND) }
+            for i in a..b { let p = s.pieces[i]; s.cut_at(i, p, p.top - s.reach(p.column, reach, depth, range), not) }
+        }
+        .Ceiling { reach, depth, range } => {
+            if range != 0 { s.draw(g, t, terrain.rules.SECOND) }
+            for i in a..b {
+                let p = s.pieces[i]
+                let bottom = down(s.rock, p.column.to_u64() * s.words, p.lo, ZEROS) + 1
+                // Rock that goes on to the end of the chunk has no bottom.
+                s.cut_at(i, p, if bottom == 0 { 0 } else { bottom + s.reach(p.column, reach, depth, range) + 1 }, !not)
+            }
+        }
+        .Height { y, times, stone } => {
+            for i in a..b {
+                let p = s.pieces[i]
+                let level = y - s.at.y + s.depth[p.column] * times
+                if stone { s.take(i, p, (p.top + 1 >= level) != not) } else { s.cut_at(i, p, level, not) }
+            }
+        }
+        .Water { offset, times, stone } => {
+            for i in a..b {
+                let p = s.pieces[i]
+                let level = p.water + offset + s.depth[p.column] * times
+                if stone || p.water == DRY { s.take(i, p, (p.water == DRY || p.top + 1 >= level) != not) } else { s.cut_at(i, p, level, not) }
+            }
+        }
+        // Tables have answered these.
+        .Biome { .. } => {}
+        .Fade { .. } | .Deep { .. } | .Cold { .. } => {
+            for i in a..b {
+                let p = s.pieces[i]
+                if ask is .Deep { line, .. } { s.know(g, t, line, p) }
+                let base = s.base(p.column)
+                for y in p.lo..p.hi {
+                    if s.is_open(blocks[base + y.to_u64()]) && s.holds(g, ask, p.column, y) != not { s.push(Piece { lo: y, hi: y + 1, from: i.to_u32(), ..p }) }
+                }
+            }
+        }
+    }
+}
+
+priv fn Skin.is_steep(s: Skin, c: u64) -> bool {
+    let (x, z) = ((c >> 4) & 15, c & 15)
+    let west = s.top[((if x > 0 { x - 1 } else { 0 }) * 16 + z) & 255]
+    let east = s.top[((if x < 15 { x + 1 } else { 15 }) * 16 + z) & 255]
+    let north = s.top[(x * 16 + (if z > 0 { z - 1 } else { 0 })) & 255]
+    let south = s.top[(x * 16 + (if z < 15 { z + 1 } else { 15 })) & 255]
+    east - west <= -4 || south - north >= 4
+}
+
+/// How many blocks beside the first one a stone depth condition reaches.
+@inline(always)
+@overflow(wrap)
+priv fn Skin.reach(s: Skin, c: u32, reach: i32, deep: bool, range: i32) -> i32 {
+    let r = if deep { reach + s.depth[c] } else { reach }
+    if range == 0 { return r }
+    r + (0.0 + (s.planes[terrain.rules.SECOND][c].to_f64() + 1.0) / 2.0 * (range.to_f64() - 0.0)).to_i32()
+}
+
+/// Computes a noise in space for the heights of a piece, unless they are known.
+@overflow(wrap)
+priv fn Skin.know(mut s: Skin, g: terrain.rules.Rules, t: terrain.tree.Tree, line: u32, p: Piece) {
+    let k = s.known[line][p.column]
+    if p.lo >= k.lo && p.hi <= k.hi { return }
+    // One line per column, with room for the last group of eight.
+    let ny = s.at.height.to_u64() + 8
+    if s.lines[line].is_empty() { s.lines[line] = std.Vec.filled(256 * ny, 0.0f32) }
+    let lo = if k.lo < p.lo { k.lo } else { p.lo }
+    let hi = if k.hi > p.hi { k.hi } else { p.hi }
+    let from = p.column.to_u64() * ny
+    terrain.spot.line(
+        t.noises, t.stacks[g.lines[line].to_u64()], s.x(p.column), s.at.y + lo, s.z(p.column), (hi - lo).to_u64(), mut s.lines[line].items.slice_mut(from + lo.to_u64(), from + ny)
+    )
+    s.known[line][p.column] = Stretch { lo, hi }
+}
+
+/// Answers a condition that has to be asked for every block.
+@overflow(wrap)
+priv fn Skin.holds(s: Skin, g: terrain.rules.Rules, ask: terrain.rules.Ask, c: u32, y: i32) -> bool {
+    match ask {
+        .Fade { fade } => {
+            let wy = s.at.y + y
+            if wy < g.fades[fade].from { return true }
+            if wy >= g.fades[fade].until { return false }
+            g.fades[fade].place.first24(s.key[c], wy) < g.fades[fade].odds[(wy - g.fades[fade].from).to_u64()]
+        }
+        .Deep { line, lo, hi } => {
+            let v = s.lines[line][c.to_u64() * (s.at.height.to_u64() + 8) + y.to_u64()].to_f64()
+            v >= std.f64.from_bits(lo) && v <= std.f64.from_bits(hi)
+        }
+        .Cold { kind } => {
+            if g.cold is .Some(cold) { let k = g.kinds[kind]; return !(cold.temperature(k.warmth, k.patchy, s.x(c), s.at.y + y, s.z(c), g.sea) >= 0.15) }
+            false
+        }
+        _ => false
+    }
+}
+
+@overflow(wrap)
+priv fn Skin.bands(mut s: Skin, g: terrain.rules.Rules, t: terrain.tree.Tree, p: Piece, mut blocks: [u8]) {
+    s.draw(g, t, terrain.rules.SHIFT)
+    let shift = std.f64.floor((s.planes[terrain.rules.SHIFT][p.column] * 4.0).to_f64() + 0.5).to_i32()
+    let base = s.base(p.column)
+    let count = g.bands.len().to_i32()
+    for y in p.lo..p.hi {
+        let i = base + y.to_u64()
+        if s.is_open(blocks[i]) { blocks[i] = s.code[(g.bands[((s.at.y + y + shift + count) % count).to_u64()] & 127).to_u64()] }
+    }
+}
+
+// ---- rules by biome ----
+
+const MIXED: u32 = std.u32.MAX
+const NOWHERE: u32 = std.u32.MAX - 1
+
+/// Applies the rules of `table` to pieces with different biomes.
+@overflow(wrap)
+priv fn Skin.by_biome(mut s: Skin, g: terrain.rules.Rules, t: terrain.tree.Tree, table: u32, a: u64, b: u64, runs: bool, mut blocks: [u8]) {
+    let mark = s.used
+    // Cut the pieces where the rest of the rules changes, with the rest of each in `goals`.
+    let goals = std.mem.take(mut s.goals)
+    goals.clear()
+    for i in a..b {
+        let p = s.pieces[i]
+        s.pieces[i].hi = p.lo
+        let same = s.same[group(p.column)]
+        if same >= 0 {
+            s.push(Piece { from: i.to_u32(), ..p })
+            goals.push(g.tables[table][same.to_u64()])
+        } else { s.cut_layers(g, table, i, p, mut goals) }
+    }
+    let end = s.used
+    // One rest after the other, in the order in which they turn up.
+    for k in 0..goals.len() {
+        let goal = goals[k]
+        if goal == NOWHERE { continue }
+        s.used = end
+        for j in k..goals.len() {
+            if goals[j] != goal { continue }
+            goals[j] = NOWHERE
+            let p = s.pieces[mark + j]
+            s.push(p)
+        }
+        s.finish_with(g, t, goal, a, b, end, runs, mut blocks)
+    }
+    s.goals = move goals
+    s.used = mark
+}
+
+/// Cuts piece `i` where cells of several kinds of biomes meet around its column.
+@overflow(wrap)
+priv fn Skin.cut_layers(mut s: Skin, g: terrain.rules.Rules, table: u32, i: u64, p: Piece, mut goals: Vec<u32>) {
+    let all = s.sorted[table.to_u64() * 25 + group(p.column)]
+    if all.lo > all.hi { all = s.sort_layers(g, table, p.column) }
+    let from = p.lo
+    let now = NOWHERE
+    for k in all.lo.to_u64()..all.hi.to_u64() {
+        let l = s.layers[k]
+        let end = if k + 1 < all.hi.to_u64() && s.layers[k + 1].from < p.hi { s.layers[k + 1].from } else { p.hi }
+        let y = if l.from > p.lo { l.from } else { p.lo }
+        while y < end {
+            // Up to four blocks at a time, or the whole layer if it is not mixed.
+            let near: [u64; 4] = [0u64; 4]
+            let r = (s.above_cells(y) & 3).to_u64()
+            if l.rest == MIXED { near = s.nearest(p.column, s.cell(p.column, y)) }
+            loop {
+                let rest = if l.rest == MIXED { g.tables[table][s.kinds[near[r & 3]]] } else { l.rest }
+                if rest != now {
+                    if now != NOWHERE { s.push(Piece { lo: from, hi: y, from: i.to_u32(), ..p }); goals.push(now) }
+                    now = rest
+                    from = y
+                }
+                y = if l.rest == MIXED { y + 1 } else { end }
+                r = r + 1
+                if y >= end || r == 4 { break }
+            }
+        }
+    }
+    s.push(Piece { lo: from, hi: p.hi, from: i.to_u32(), ..p })
+    goals.push(now)
+}
+
+/// Finds the layers of `table` for the group of columns around column `c`. Returns where they are.
+@overflow(wrap)
+priv fn Skin.sort_layers(mut s: Skin, g: terrain.rules.Rules, table: u32, c: u32) -> Stretch {
+    let lo = s.layers.len().to_i32()
+    let base = s.cell(c, 0) - (s.above_cells(0) >> 2).to_u64()
+    let last = NOWHERE
+    for up in (s.above_cells(0) >> 2)..(s.above_cells(s.peak) >> 2) + 1 {
+        let i = base + up.to_u64()
+        let rest = g.tables[table][s.kinds[i]]
+        for q in around(i, s.at.cells) { if g.tables[table][s.kinds[q]] != rest { rest = MIXED } }
+        if rest != last {
+            last = rest
+            s.layers.push(Layer { from: up * 4 - 2 + (s.at.cell_y + 1) * 4 - s.at.y, rest })
+        }
+    }
+    let all = Stretch { lo, hi: s.layers.len().to_i32() }
+    s.sorted[table.to_u64() * 25 + group(c)] = all
+    all
+}
+
+// ---- carvers ----
+
+/// Where a carver has laid the ground bare, the game asks the rules again for the first dirt below, as
+/// if nothing was above it.
+@overflow(wrap)
+priv fn Skin.regrow(mut s: Skin, g: terrain.rules.Rules, t: terrain.tree.Tree, mut blocks: [u8]) {
+    s.used = 0
+    let last = MIXED
+    for d in 0..s.digs.len() {
+        if s.fill[d] == terrain.SOLID { continue }
+        let i = s.digs[d]
+        let c = i / s.at.height.to_u32()
+        let y = (i % s.at.height.to_u32()).to_i32()
+        let base = c.to_u64() * s.words
+        // Only a first block of rock lays the ground bare.
+        if (y + 1 < s.at.height && bit(s.rock, base, y + 1)) || s.run_at(c, y).top != y { continue }
+        let ground = down(s.passed, base, y, ZEROS)
+        if ground < 0 || !bit(s.rock, base, ground) { continue }
+        let at = s.base(c) + ground.to_u64()
+        if at.to_u32() == last || !g.states.is_block((blocks[at] & 127).to_u64(), "minecraft:dirt") { continue }
+        last = at.to_u32()
+        // The code from before the rules.
+        blocks[at] = if g.ores_first { terrain.SOLID } else { s.before[at] }
+        let p = s.run_at(c, ground)
+        s.push(Piece { lo: ground, hi: ground + 1, top: ground, ..p })
+    }
+    let all = s.used
+    s.rule(g, t, g.root, 0, all, true, mut blocks)
+    for i in 0..all { let p = s.pieces[i]; if p.lo < p.hi { s.put(p, terrain.AIR, mut blocks) } }
+    s.used = 0
+}
+
+// ---- extras ----
+
+/// How pillars of rock and icebergs swell out of the ground: where two noises are strong they stand, a third one
+/// cuts them off at a roof.
+@derive(Copy)
+priv struct Swelling {
+    /// The factors on x and z for the noises of the pillar and the roof.
+    pillar: f64
+    roof: f64
+    /// There is nothing unless the size is above this.
+    least: f64
+    steepness: f64
+    /// How far the noise lifts the roof above the lowest one.
+    lift: f64
+    lowest_roof: f64
+}
+
+const PILLARS: Swelling = Swelling { pillar: 0.2, roof: 0.75, least: 0.0, steepness: 2.5, lift: 50.0, lowest_roof: 24.0 }
+const ICEBERGS: Swelling = Swelling { pillar: 1.28, roof: 1.17, least: 1.8, steepness: 1.2, lift: 40.0, lowest_roof: 14.0 }
+
+/// The height of the pillars of the eroded badlands is counted from here, in the world.
+const PILLAR_FOOT: f64 = 64.0
+
+/// The height at a column of the world, or 0 where there is nothing. `noises` are surface, pillar and roof.
+priv fn Swelling.height(w: Swelling, t: terrain.tree.Tree, noises: [i32; 3], x: i32, z: i32) -> f64 {
+    // The pillar noise goes first: where it is not positive the other two are not needed.
+    let pillar = (sample(t, noises[1], x, z, w.pillar) * 15.0).to_f64()
+    if pillar <= w.least { return 0.0 }
+    let size = std.num.min(std.f64.abs(sample(t, noises[0], x, z, 1.0).to_f64() * 8.25), pillar)
+    if size <= w.least { return 0.0 }
+    let roof = std.f64.ceil(std.f64.abs(sample(t, noises[2], x, z, w.roof).to_f64() * 1.5) * w.lift) + w.lowest_roof
+    std.num.min(size * size * w.steepness, roof)
+}
+
+priv fn sample(t: terrain.tree.Tree, noise: i32, x: i32, z: i32, scale: f64) -> f32 {
+    t.noises.point(t.stacks[noise.to_u64()], x.to_f64() * scale, 0.0, z.to_f64() * scale)
+}
+
+/// Raises the pillars of the eroded badlands in column `c`. Returns the new top of the column.
+@overflow(wrap)
+priv fn Skin.pillars(s: Skin, g: terrain.rules.Rules, t: terrain.tree.Tree, c: u32, mut blocks: [u8]) -> i32 {
+    let old = s.top[c]
+    let height = PILLARS.height(t, g.pillars, s.x(c), s.z(c))
+    if height <= 0.0 { return old }
+    let top = std.num.min(std.f64.floor(PILLAR_FOOT + height).to_i32() - s.at.y, s.at.height - 1)
+    if old >= top { return old }
+    let base = s.base(c)
+    // No pillar stands in water.
+    for i in down(s.rock, c.to_u64() * s.words, old, 0) + 1..=old { if s.water[(blocks[base + i.to_u64()] & 127).to_u64()] { return old } }
+    for i in old + 1..=top { blocks[base + i.to_u64()] = terrain.SOLID }
+    top
+}
+
+/// Builds the icebergs of the frozen oceans in column `c`, whose biome is of kind `kind`.
+@overflow(wrap)
+priv fn Skin.icebergs(mut s: Skin, g: terrain.rules.Rules, t: terrain.tree.Tree, c: u32, kind: u64, cave: [u64], mut blocks: [u8]) {
+    let (x, z) = (s.x(c), s.z(c))
+    let height = ICEBERGS.height(t, g.icebergs, x, z)
+    if height <= 0.0 { return }
+    if s.is_mild(g, kind, x, z) { height = height - 2.0 }
+    if height <= 2.0 { return }
+    let sea = g.sea - s.at.y
+    let tip = (g.sea.to_f64() + height).to_i32() - s.at.y
+    let foot = (g.sea.to_f64() - height - 7.0).to_i32() - s.at.y
+    let r = g.depth_at.at(x, 0, z)
+    let snow = 3 + r.below(4).to_i32()
+    let snow_line = sea + 18 + r.below(10).to_i32()
+    let base = s.base(c)
+    let caves = c.to_u64() * s.words
+    let lowest = std.num.max(s.land[c], 0i32)
+    let y = std.num.max(s.top[c], tip) + 1
+    while y >= lowest {
+        let inside = y < s.at.height
+        let old = if inside { blocks[base + y.to_u64()] } else { terrain.AIR }
+        let number = (old & 127).to_u64()
+        let freezes = if s.airy[number] { y < tip && r.unit64() > 0.01 } else { s.water[number] && y > foot && y < sea && r.unit64() > 0.15 }
+        if freezes {
+            let snowy = snow > 0 && y > snow_line
+            if snowy { snow = snow - 1 }
+            // What a carver has dug stays open, but the ice there was drawn and its snow is used up.
+            if inside && (cave.is_empty() || !bit(cave, caves, y)) {
+                let new = s.code[(if snowy { g.snow } else { g.ice }).to_u64()]
+                blocks[base + y.to_u64()] = new | (old & terrain.FLOWS)
+                if y > s.high[c] { s.high[c] = y }
+            }
+        }
+        y = y - 1
+    }
+}
+
+/// Whether the sea is warm enough at a column to make icebergs smaller.
+priv fn Skin.is_mild(s: Skin, g: terrain.rules.Rules, kind: u64, x: i32, z: i32) -> bool {
+    let k = g.kinds[kind]
+    if g.cold is .Some(c) { return c.temperature(k.warmth, k.patchy, x, g.sea, z, g.sea) > 0.1 }
+    false
+}
+
+// ---- height maps ----
+
+@overflow(wrap)
+priv fn Skin.measure(s: Skin, facts: [u8], blocks: [u8], mut heights: [u16]) {
+    let ny = s.at.height.to_u64()
+    for c in 0..256u64 {
+        for m in 0..terrain.level.MAPS { heights[m * 256 + c] = 0 }
+        let y = s.high[c]
+        let seen: u8 = 0
+        while y >= 0 && seen != terrain.level.OPAQUE {
+            let new = facts[(blocks[c * ny + y.to_u64()] & 127).to_u64()] & terrain.level.OPAQUE & ~seen
+            if new != 0 {
+                for m in 0..terrain.level.MAPS { if ((new >> m.to_u8()) & 1) == 1 { heights[m * 256 + c] = (y + 1).to_u16() } }
+                seen = seen | new
+            }
+            y = y - 1
+        }
+    }
+}

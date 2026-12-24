@@ -1,0 +1,274 @@
+/// The block states of the game by number, as features need to know them while a data pack is read.
+///
+/// Nothing here is asked while chunks are made: whoever reads a data pack turns names, tags and
+/// properties into numbers and sets once.
+namespace terrain.blocks
+
+/// Some block states.
+pub struct Set { words: Vec<u64> }
+
+/// 1 if the state is in the set, else 0: to join several questions into one branch.
+@inline(always)
+pub fn Set.bit(s: Set, state: u16) -> u64 { (s.words[(state >> 6).to_u64()] >> (state & 63).to_u32()) & 1 }
+
+@inline(always)
+pub fn Set.has(s: Set, state: u16) -> bool { (s.words[(state >> 6).to_u64()] >> (state & 63).to_u32()) & 1 == 1 }
+
+pub fn Set.add(mut s: Set, state: u16) {
+    let i = (state >> 6).to_u64()
+    s.words[i] = s.words[i] | (1u64 << (state & 63).to_u32())
+}
+
+pub fn Set.and(a: Set, b: Set) -> Set { let s = a.clone(); for i in 0..s.words.len() { s.words[i] = s.words[i] & b.words[i] }; s }
+pub fn Set.or(a: Set, b: Set) -> Set { let s = a.clone(); for i in 0..s.words.len() { s.words[i] = s.words[i] | b.words[i] }; s }
+pub fn Set.not(a: Set) -> Set { let s = a.clone(); for w in mut s.words { w = ~w }; s }
+pub fn Set.same(a: Set, b: Set) -> bool { for i in 0..a.words.len() { if a.words[i] != b.words[i] { return false } }; true }
+
+/// One block.
+pub struct Block {
+    pub name: str
+    pub default: u16
+    /// Its states, and the properties of each as text: `age=3,waterlogged=false`, sorted by name.
+    pub states: Vec<u16>
+    pub texts: Vec<str>
+}
+
+pub struct Blocks {
+    /// How many states there are, and how many of the first are air.
+    pub many: u64
+    pub airs: u16
+    /// The state above and below the world.
+    pub void: u16
+    list: Vec<Block>
+    places: Map<str, u32>
+    /// For each state the place of its block in `list`, and its own place among the states of that block.
+    of: Vec<u32>
+    nth: Vec<u16>
+    tags: Map<str, Vec<u16>>
+    marks: Map<str, Vec<u16>>
+    /// The same as sets: some rules ask for them once for every state.
+    tag_sets: Map<str, Set>
+    mark_sets: Map<str, Set>
+    /// Where they can stay, and what they answer to their neighbours.
+    pub asked: terrain.asked.Asked
+}
+
+/// Reads `states`, `airs`, `blocks`, `tags`, `marks` and `asked` of the document, see `terrain.feature.compile`.
+pub fn Blocks.read(doc: std.json.Value) -> Blocks fails { terrain.Unsupported } {
+    let many = terrain.tree.whole(doc, "states", .None)?.to_u64()
+    if many > 65536 { fail terrain.Unsupported { why: "more than 65536 block states" } }
+    let b = Blocks.of(many, terrain.tree.whole(doc, "airs", .None)?.to_u16(), terrain.asked.read(terrain.amount.part(doc, "asked")?, many)?, lists(doc, "tags")?, lists(doc, "marks")?)
+    if doc.get_view("blocks") is .Some(all) {
+        if all is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let v = values[i]
+                let texts: Vec<str> = []
+                if v.get_view("properties") is .Some(list) { for k in 0..list.len() { if list.at_view(k) is .Some(t) { texts.push(t.as_str() ?? "") } } }
+                b.add(Block { name: keys[i].clone(), default: terrain.tree.whole(v, "default", .None)?.to_u16(), states: numbers(v, "states"), texts })
+            }
+        }
+    }
+    b.void = b.named("minecraft:void_air")?.default
+    if b.named("minecraft:air")?.default != 0 { fail terrain.Unsupported { why: "air that is not state number 0" } }
+    b
+}
+
+/// Without any block yet.
+priv fn Blocks.of(many: u64, airs: u16, move asked: terrain.asked.Asked, move tags: Map<str, Vec<u16>>, move marks: Map<str, Vec<u16>>) -> Blocks {
+    let b = Blocks {
+        many, asked: move asked, airs, void: 0, list: [], places: Map.new(), of: std.Vec.filled(many, 0u32), nth: std.Vec.filled(many, 0u16)
+        tags: move tags, marks: move marks, tag_sets: Map.new(), mark_sets: Map.new()
+    }
+    b.tag_sets = b.sets_of(b.tags)
+    b.mark_sets = b.sets_of(b.marks)
+    b
+}
+
+priv fn Blocks.add(mut b: Blocks, move one: Block) {
+    b.asked.block(one.states)
+    for i in 0..one.states.len() { b.of[one.states[i].to_u64()] = b.list.len().to_u32(); b.nth[one.states[i].to_u64()] = i.to_u16() }
+    b.places.insert(one.name.clone(), b.list.len().to_u32())
+    b.list.push(move one)
+}
+
+/// Writes them for `open`, which is far quicker than `read`.
+pub fn Blocks.write(b: Blocks, mut out: std.bytes.Bytes) {
+    out.push_u32_be(b.many.to_u32())
+    out.push_u32_be(b.airs.to_u32())
+    out.push_u32_be(b.void.to_u32())
+    b.asked.write(mut out)
+    put_listed(b.tags, mut out)
+    put_listed(b.marks, mut out)
+    out.push_u32_be(b.list.len().to_u32())
+    for o in b.list {
+        terrain.page.put_text(mut out, o.name)
+        out.push_u32_be(o.default.to_u32())
+        terrain.page.put_shorts(mut out, o.states)
+        terrain.page.put_text(mut out, std.text.join(o.texts, ";"))
+    }
+}
+
+/// No blocks at all.
+pub fn empty() -> Blocks { Blocks.of(0, 0, terrain.asked.none(), Map.new(), Map.new()) }
+
+pub fn open(d: [u8], mut at: u64) -> Blocks {
+    let many = terrain.page.whole(d, mut at).to_u64()
+    let airs = terrain.page.whole(d, mut at).to_u16()
+    let void = terrain.page.whole(d, mut at).to_u16()
+    let asked = terrain.asked.open(d, mut at)
+    let tags = listed(d, mut at)
+    let marks = listed(d, mut at)
+    let b = Blocks.of(many, airs, move asked, move tags, move marks)
+    b.void = void
+    for _ in 0..terrain.page.whole(d, mut at) {
+        let name = terrain.page.text(d, mut at)
+        let default = terrain.page.whole(d, mut at).to_u16()
+        let states = terrain.page.shorts(d, mut at)
+        b.add(Block { name, default, states, texts: terrain.page.text(d, mut at).split(";") })
+    }
+    b
+}
+
+priv fn put_listed(all: Map<str, Vec<u16>>, mut out: std.bytes.Bytes) {
+    out.push_u32_be(all.len().to_u32())
+    for e in all.entries() { terrain.page.put_text(mut out, e.0); terrain.page.put_shorts(mut out, e.1) }
+}
+
+priv fn listed(d: [u8], mut at: u64) -> Map<str, Vec<u16>> {
+    let out: Map<str, Vec<u16>> = Map.new()
+    for _ in 0..terrain.page.whole(d, mut at) { let name = terrain.page.text(d, mut at); out.insert(move name, terrain.page.shorts(d, mut at)) }
+    out
+}
+
+priv fn numbers(v: std.json.Value, key: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    if v.get_view(key) is .Some(list) { for k in 0..list.len() { if list.at_view(k) is .Some(n) { out.push((n.as_i64() ?? 0).to_u16()) } } }
+    out
+}
+
+priv fn lists(doc: std.json.Value, key: str) -> Map<str, Vec<u16>> fails { terrain.Unsupported } {
+    let out: Map<str, Vec<u16>> = Map.new()
+    if doc.get_view(key) is .Some(all) { if all is .Object { keys, .. } { for i in 0..keys.len() { out.insert(keys[i].clone(), numbers(all, keys[i])) } } }
+    out
+}
+
+/// The block with this name.
+pub fn Blocks.named(b: Blocks, name: str) -> view Block fails { terrain.Unsupported } {
+    let full = terrain.tree.full(name)
+    if b.places.lookup(full) is .Some(i) { return b.list[i.to_u64()] }
+    fail terrain.Unsupported { why: "$name is not a block" }
+}
+
+/// The block of a state.
+pub fn Blocks.owner(b: Blocks, state: u16) -> view Block { b.list[b.of[state.to_u64()].to_u64()] }
+
+/// The properties of a state as text.
+pub fn Blocks.text(b: Blocks, state: u16) -> str { b.owner(state).texts[b.nth[state.to_u64()].to_u64()].clone() }
+
+/// The value of a property, or nothing if the block does not have it.
+pub fn Blocks.value(b: Blocks, state: u16, key: str) -> Option<str> {
+    for part in b.text(state).split(",") { if part.starts_with("$key=") { return .Some(part.replace("$key=", "")) } }
+    .None
+}
+
+/// The state with one property changed, or nothing if the block has no such property or value.
+pub fn Blocks.with(b: Blocks, state: u16, key: str, value: str) -> Option<u16> {
+    let parts = b.text(state).split(",")
+    let found = false
+    for part in mut parts { if part.starts_with("$key=") { part = "$key=$value"; found = true } }
+    if !found { return .None }
+    let wanted = std.text.join(parts, ",")
+    let o = b.owner(state)
+    for i in 0..o.states.len() { if o.texts[i] == wanted { return .Some(o.states[i]) } }
+    .None
+}
+
+/// As `with`, for a property that the block must have.
+pub fn Blocks.must(b: Blocks, state: u16, key: str, value: str) -> u16 fails { terrain.Unsupported } {
+    if b.with(state, key, value) is .Some(s) { return s }
+    fail terrain.Unsupported { why: "${b.owner(state).name} without $key=$value" }
+}
+
+/// A state from a data pack: the name of a block, or an object with `id` and `properties`.
+pub fn Blocks.state(b: Blocks, v: std.json.Value) -> u16 fails { terrain.Unsupported } {
+    if v.as_str() is .Some(name) { return b.named(name)?.default }
+    let s = b.named(terrain.tree.text(v, "id"))?.default
+    if v.get_view("properties") is .Some(p) {
+        if p is .Object { keys, values } { for i in 0..keys.len() { s = b.must(s, keys[i], values[i].as_str() ?? "")? } }
+    }
+    s
+}
+
+pub fn Blocks.none(b: Blocks) -> Set { Set { words: std.Vec.filled((b.many + 63) / 64, 0u64) } }
+
+priv fn Blocks.of_list(b: Blocks, states: Vec<u16>) -> Set { let s = b.none(); for n in states { s.add(n) }; s }
+
+pub fn Blocks.states(b: Blocks, block: Block) -> Set { b.of_list(block.states) }
+
+/// The states of a block where a property has this value.
+pub fn Blocks.having(b: Blocks, block: Block, key: str, value: str) -> Set {
+    let s = b.none()
+    for i in 0..block.states.len() { for part in block.texts[i].split(",") { if part == "$key=$value" { s.add(block.states[i]) } } }
+    s
+}
+
+/// For every state the same one with a property changed (`from` and `to` as `waterlogged=false` and
+/// `waterlogged=true`), or itself if it has no such property or value.
+pub fn Blocks.changed(b: Blocks, from: str, to: str) -> Vec<u16> {
+    let out: Vec<u16> = std.Vec.filled(b.many, 0u16)
+    for i in 0..b.many { out[i] = i.to_u16() }
+    for o in b.list {
+        for i in 0..o.states.len() {
+            let parts = o.texts[i].split(",")
+            if !parts.contains(from) { continue }
+            for part in mut parts { if part == from { part = to.clone() } }
+            let text = std.text.join(parts, ",")
+            for j in 0..o.states.len() { if o.texts[j] == text { out[o.states[i].to_u64()] = o.states[j]; break } }
+        }
+    }
+    out
+}
+
+/// All states of a block.
+pub fn Blocks.block(b: Blocks, name: str) -> Set fails { terrain.Unsupported } { b.of_list(b.named(name)?.states) }
+
+/// All states of the blocks of a tag.
+pub fn Blocks.tag(b: Blocks, name: str) -> Set fails { terrain.Unsupported } {
+    if b.tag_sets.get_view(terrain.tree.full(name)) is .Some(s) { return s.to_owned() }
+    fail terrain.Unsupported { why: "block tag $name is not in the document" }
+}
+
+priv fn Blocks.sets_of(b: Blocks, lists: Map<str, Vec<u16>>) -> Map<str, Set> {
+    let out: Map<str, Set> = Map.new()
+    for e in lists.entries() { out.insert(e.0.clone(), b.of_list(e.1)) }
+    out
+}
+
+/// What the game says about states, see `marks` in `terrain.feature.compile`.
+pub fn Blocks.mark(b: Blocks, name: str) -> Set fails { terrain.Unsupported } {
+    if b.mark_sets.get_view(name) is .Some(s) { return s.to_owned() }
+    fail terrain.Unsupported { why: "mark $name is not in the document" }
+}
+
+/// A set of blocks as data packs write it: a tag, a block or a list of blocks.
+pub fn Blocks.set(b: Blocks, v: std.json.Value) -> Set fails { terrain.Unsupported } {
+    if v.as_str() is .Some(name) { return if name.starts_with("#") { b.tag(name.replace("#", ""))? } else { b.block(name)? } }
+    let s = b.none()
+    for i in 0..v.len() { if v.at_view(i) is .Some(one) { s = s.or(b.block(one.as_str() ?? "")?) } }
+    s
+}
+
+/// The default states of the blocks of such a set, in the order of the game, for draws from it.
+pub fn Blocks.defaults(b: Blocks, v: std.json.Value) -> Vec<u16> fails { terrain.Unsupported } {
+    let out: Vec<u16> = []
+    if v.as_str() is .Some(name) {
+        if !name.starts_with("#") { return [b.named(name)?.default] }
+        if b.tags.get_view(terrain.tree.full(name.replace("#", ""))) is .Some(list) {
+            for s in list.view_of() { let o = b.owner(s); if o.states[0] == s { out.push(o.default) } }
+            return out
+        }
+        fail terrain.Unsupported { why: "block tag $name is not in the document" }
+    }
+    for i in 0..v.len() { if v.at_view(i) is .Some(one) { out.push(b.named(one.as_str() ?? "")?.default) } }
+    out
+}

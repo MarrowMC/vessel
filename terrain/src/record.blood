@@ -1,0 +1,420 @@
+/// Packs chunks into the records that the game's side of the handover reads, see `handover/README.md`.
+namespace terrain.record
+
+/// What is known about a block state, one byte per state: not air, holds a fluid, random ticks of the
+/// block and of the fluid, whether villagers, bees or portals look for it, and whether it has a block entity.
+const FILLED: u8 = 1
+const FLUID: u8 = 2
+const TICKS: u8 = 4
+const FLUID_TICKS: u8 = 8
+const SOUGHT: u8 = 16
+const ENTITY: u8 = 32
+
+/// The words of a height map: 9 bits per column, 7 columns in a word.
+const MAP: u64 = 37
+const PER_WORD: u64 = 7
+/// The highest world whose heights fit.
+pub const TALLEST: i32 = 511
+
+/// How the game numbers what is in a chunk. Lists by block state are in the order of `terrain.light.Table`.
+pub struct Names {
+    /// The number of each terrain state (see `terrain.level`) in the order of light.
+    pub number: Vec<u16>
+    /// For each number of light the game's own, and what is known about the state.
+    id: Vec<u32>
+    known: Vec<u8>
+    /// The number of light by the game's.
+    pub place: Vec<u16>
+    /// The game's numbers of block and fluid of a state, and the name of its block entity, by its place in `words`.
+    block: Vec<u32>
+    fluid: Vec<u32>
+    entity: Vec<u16>
+    /// Names of the game: of block entities, then from `mobs` on those of the mobs in monster rooms, and last the loot of their chests.
+    words: Vec<str>
+    mobs: u64
+    /// The game's numbers of the biomes of the program, and those that features use.
+    biome: Vec<u32>
+    pub climate: Vec<u8>
+    /// What `terrain.Worker.finish` wants to know.
+    pub facts: Vec<u8>
+    /// How the game packs blocks and biomes.
+    blocks: terrain.pack.Rule
+    biomes: terrain.pack.Rule
+}
+
+/// The lists by terrain state, block state and biome come one after another in `shorts` and `ints`, as many of each as the sizes
+/// say: terrain states, block states, biomes, and which word is the first mob.
+pub fn Names.new(sizes: [i64], shorts: [u16], ints: [u32], known: [u8], climate: [u8], facts: [u8], words: str) -> Names {
+    let (terrain_states, states, biomes, mobs) = (sizes[0].to_u64(), sizes[1].to_u64(), sizes[2].to_u64(), sizes[3].to_u64())
+    let place: Vec<u16> = std.Vec.filled(states, 0u16)
+    for i in 0..states { place[ints[i].to_u64()] = i.to_u16() }
+    Names {
+        number: shorts[0..terrain_states].to_vec(), entity: shorts[terrain_states..terrain_states + states].to_vec(), id: ints[0..states].to_vec()
+        block: ints[states..2 * states].to_vec(), fluid: ints[2 * states..3 * states].to_vec(), biome: ints[3 * states..3 * states + biomes].to_vec()
+        known: known.to_vec(), climate: climate.to_vec(), facts: facts.to_vec(), place: move place, words: words.lines(), mobs
+        blocks: terrain.pack.Rule { least: sizes[4].to_u64(), most: sizes[5].to_u64(), whole: sizes[6].to_u64() }
+        biomes: terrain.pack.Rule { least: sizes[7].to_u64(), most: sizes[8].to_u64(), whole: sizes[9].to_u64() }
+    }
+}
+
+pub fn Names.has_entity(n: Names, state: u16) -> bool { (n.known[state.to_u64()] & ENTITY) != 0 }
+pub fn Names.entity_name(n: Names, state: u16) -> view str { n.words[n.entity[state.to_u64()].to_u64()] }
+pub fn Names.mob(n: Names, i: i32) -> view str { n.words[n.mobs + i.to_u64()] }
+pub fn Names.dungeon_loot(n: Names) -> view str { n.words[n.words.len() - 1] }
+
+/// The game's number of what a tick is for: the block or the fluid of a state.
+pub fn Names.ticked(n: Names, t: terrain.world.Tick) -> u32 { if t.fluid { n.fluid[t.state.to_u64()] } else { n.block[t.state.to_u64()] } }
+
+/// A growing list of words that is written from front to back.
+pub struct Record { pub words: Vec<u64>, pub used: u64 }
+
+pub fn Record.new() -> Record { Record { words: [], used: 0 } }
+
+/// Room for `n` more words, all zero. Returns where they start.
+@overflow(wrap)
+pub fn Record.room(mut r: Record, n: u64) -> u64 {
+    let at = r.used
+    if r.words.len() < at + n { r.words.append_copy(std.Vec.filled(std.num.max(at + n, 1u64 << 16), 0u64)) }
+    let fresh = r.words.slice_mut(at, at + n)
+    fresh.fill(0)
+    r.used = at + n
+    at
+}
+
+/// Writes 32 bit number `i` of a list that starts at word `at` and is still 0 there.
+@inline(always)
+@overflow(wrap)
+pub fn Record.half(mut r: Record, at: u64, i: u64, x: u32) { r.words[at + i / 2] = r.words[at + i / 2] | (x.to_u64() << (i % 2 * 32)) }
+
+/// Copies words to the end.
+@overflow(wrap)
+pub fn Record.add(mut r: Record, words: [u64]) {
+    let at = r.room(words.len())
+    let to = r.words.slice_mut(at, at + words.len())
+    let _ = std.slice.copy_from(mut to, words)
+}
+
+/// Adds 16 bit numbers, filled up to a whole word.
+@overflow(wrap)
+pub fn Record.shorts(mut r: Record, list: [u16]) {
+    let at = r.room((list.len() + 3) / 4)
+    for i in 0..list.len() { r.words[at + i / 4] = r.words[at + i / 4] | (list[i].to_u64() << (i % 4 * 16)) }
+}
+
+/// Adds bytes, filled up to a whole word.
+@overflow(wrap)
+pub fn Record.bytes(mut r: Record, list: [u8]) {
+    let at = r.room((list.len() + 7) / 8)
+    for i in 0..list.len() { r.words[at + i / 8] = r.words[at + i / 8] | (list[i].to_u64() << (i % 8 * 8)) }
+}
+
+/// Sets column `i` of a map that is still 0 there.
+@inline(always)
+@overflow(wrap)
+priv fn Record.column(mut r: Record, map: u64, i: u64, h: u16) {
+    r.words[map + i / PER_WORD] = r.words[map + i / PER_WORD] | (h.to_u64() << (i % PER_WORD * 9))
+}
+
+/// Begins a record: the place of the chunk, its four height maps, and the map of the open sky, from what light says about
+/// each column.
+@overflow(wrap)
+pub fn Record.head(mut r: Record, plot: terrain.plot.Plot, min_y: i32, x: i32, z: i32, stops: [u32]) {
+    let at = r.room(1 + 5 * MAP)
+    r.words[at] = x.to_u32().to_u64() | (z.to_u32().to_u64() << 32)
+    for m in 0..terrain.level.MAPS {
+        for c in 0..256u64 { r.column(at + 1 + m * MAP, c / 16 + c % 16 * 16, (plot.heights[c * terrain.plot.MAPS + m].to_i32() - min_y).to_u16()) }
+    }
+    for i in 0..256u64 {
+        // Light counts from one section below the world, the game from one block below it.
+        if stops[i] > 15 { r.column(at + 1 + 4 * MAP, i, (stops[i] - 15).to_u16()) }
+    }
+}
+
+/// The light of a chunk, first the sky's: a byte per section, 0 for nothing stored, 1 and 16 for all dark and all bright, 17 for
+/// 2,048 bytes that follow. `kinds` and `lit` are those of `terrain.light.Light.region` for this chunk.
+@overflow(wrap)
+pub fn Record.light(mut r: Record, kinds: [u8], lit: [u8]) {
+    let sections = kinds.len() / 2
+    for layer in 0..2u64 {
+        let first = layer * sections
+        let at = r.room((sections + 7) / 8)
+        for s in 0..sections {
+            let kind = kinds[first + s]
+            let code: u64 = if kind == terrain.light.MIXED { 17 } else if kind == terrain.light.BRIGHT { 16 } else if kind == terrain.light.DARK { 1 } else { 0 }
+            r.words[at + s / 8] = r.words[at + s / 8] | (code << (s % 8 * 8))
+        }
+        for s in 0..sections {
+            if kinds[first + s] != terrain.light.MIXED { continue }
+            let to = r.room(terrain.light.SECTION / 8)
+            for w in 0..terrain.light.SECTION / 16 {
+                let v = std.simd.u32x4.to_array(std.simd.u32x4.load(lit, (first + s) * terrain.light.SECTION + w * 16))
+                r.words[to + 2 * w] = v[0].to_u64() | (v[1].to_u64() << 32)
+                r.words[to + 2 * w + 1] = v[2].to_u64() | (v[3].to_u64() << 32)
+            }
+        }
+    }
+}
+
+/// Ticks of blocks or of fluids, how many are said elsewhere. The game's delay and priority are both 0.
+@overflow(wrap)
+pub fn Record.tick(mut r: Record, t: terrain.world.Tick, kind: u32) {
+    let at = r.room(2)
+    r.words[at] = (t.x.to_i64() & 0x3ffffff).to_u64() << 38 | (t.z.to_i64() & 0x3ffffff).to_u64() << 12 | (t.y.to_i64() & 0xfff).to_u64()
+    r.words[at + 1] = kind.to_u64()
+}
+
+/// A list of tags as the game writes them, one after another.
+pub fn Record.tags(mut r: Record, many: u64, tags: [u8]) {
+    let at = r.room(1)
+    r.words[at] = many | (tags.len() << 32)
+    r.bytes(tags)
+}
+
+// ---- blocks and biomes ----
+
+/// The memory of one thread for packing.
+pub struct Press {
+    packer: terrain.pack.Packer
+    corners: terrain.zoom.Corners
+    /// The biome cells of a chunk with one around, as `terrain.zoom.choose` wants them.
+    pub cells: Vec<u16>
+    /// One section on its way into the record: blocks, biomes, and their palettes in the game's numbers.
+    values: Vec<i16>
+    words: Vec<u64>
+    climate_words: Vec<u64>
+    palette: Vec<u32>
+    climate: Vec<u32>
+    /// The biomes of the section as a `terrain.plot.Plot` keeps them, with the program's numbers.
+    rows: [u64; 256]
+    kinds: Vec<u16>
+}
+
+pub fn Press.new(world_height: i32) -> Press {
+    Press {
+        packer: terrain.pack.Packer.new(), corners: terrain.zoom.Corners.new(), cells: std.Vec.filled(36 * (world_height / 4 + 2).to_u64(), 0u16)
+        values: std.Vec.filled(4096, 0i16), words: std.Vec.filled(2048, 0u64), climate_words: std.Vec.filled(2048, 0u64), palette: [], climate: []
+        rows: [0u64; 256], kinds: []
+    }
+}
+
+/// The same 16 bits, as `terrain.pack` takes them.
+@inline(always)
+@overflow(wrap)
+priv fn signed(x: u16) -> i16 { ((x ^ 0x8000).to_i32() - 0x8000).to_i16() }
+
+/// How many words the game uses for a section with `bits` bits per block.
+priv fn length(bits: u64) -> u64 {
+    if bits == 0 { return 0 }
+    let per = 64 / bits
+    (terrain.pack.COUNT + per - 1) / per
+}
+
+/// Packs all sections of a chunk into `out`, with the biomes that `biomes` has packed before. Returns one bit for each
+/// section that has a block entity.
+@overflow(wrap)
+pub fn Press.sections(mut l: Press, names: Names, blocks: [u16], top: i32, climate: [u64], mut out: Record) -> u32 {
+    let tall = blocks.len() / 256
+    let from: u64 = 0
+    let entities: u32 = 0
+    for s in 0..tall / 16 {
+        let (bits, counts, traits) = l.pack_blocks(names, blocks, tall, s, s >= top.to_u64())
+        if (traits & ENTITY) != 0 { entities = entities | (1u32 << s.to_u32()) }
+        let (climate_bits, climates) = (climate[from] & 255, climate[from] >> 8)
+        let kinds = l.palette.len()
+        let at = out.room(2 + (kinds + climates + 1) / 2)
+        out.words[at] = counts
+        out.words[at + 1] = bits | (climate_bits << 8) | ((if (traits & SOUGHT) != 0 { 1u64 } else { 0 }) << 16) | (kinds << 32) | (climates << 48)
+        for i in 0..kinds { out.half(at + 2, i, l.palette[i]) }
+        for i in 0..climates { out.half(at + 2, kinds + i, climate[from + 1 + i].to_u32()) }
+        out.add(l.words.view_of()[0..length(bits)])
+        from = from + 1 + climates
+        out.add(climate[from..from + length(climate_bits)])
+        from = from + length(climate_bits)
+    }
+    entities
+}
+
+/// Packs the blocks of section `s` into `words` and `palette`. Returns the bits per block, how many blocks
+/// are filled, hold a fluid and get random ticks, 16 bits each, and what is true for any of the blocks.
+@overflow(wrap)
+priv fn Press.pack_blocks(mut l: Press, names: Names, blocks: [u16], tall: u64, s: u64, empty: bool) -> (u64, u64, u8) {
+    l.palette.clear()
+    if empty {
+        l.palette.push(names.id[names.number[terrain.AIR.to_u64()].to_u64()])
+        return (0, 0, 0)
+    }
+    for c in 0..256u64 {
+        let from = c * tall + s * 16
+        let one = blocks[from]
+        if std.simd.boolx16.all(std.simd.u16x16.load_slice(blocks, from) == std.simd.u16x16.splat(one)) {
+            std.simd.i16x16.store_slice(std.simd.i16x16.splat(signed(one)), mut l.values, c * 16)
+            continue
+        }
+        for y in 0..16u64 { l.values[c * 16 + y] = signed(blocks[from + y]) }
+    }
+    let bits = terrain.pack.section(mut l.packer, l.values, 16, 0, names.blocks, mut l.words)
+    let counts: u64 = 0
+    let any: u8 = 0
+    for i in 0..l.packer.palette.len() {
+        let known = names.known[l.packer.palette[i].to_u64()]
+        for b in 0..4u64 { if (known >> b.to_u8() & 1) == 1 { counts = counts + (l.packer.count[i].to_u64() << (b * 16)) } }
+        any = any | known
+    }
+    if bits > names.blocks.most {
+        // Without a palette the game writes its own numbers.
+        for c in 0..256u64 { for y in 0..16u64 { l.values[c * 16 + y] = signed(names.id[blocks[c * tall + s * 16 + y].to_u64()].to_u16()) } }
+        return (terrain.pack.section(mut l.packer, l.values, 16, 0, names.blocks, mut l.words), counts, any)
+    }
+    for v in l.packer.palette { l.palette.push(names.id[v.to_u64()]) }
+    (bits, counts, any)
+}
+
+/// Works out the biome of every block of a chunk from `cells`. `plot` gets them for the features, `out` packed for the
+/// record: for each section the bits per block and from bit 8 on how many kinds, then the kinds in the game's numbers, and
+/// the packed words. Returns false if a section has more kinds than a plot can hold.
+@overflow(wrap)
+pub fn Press.biomes(mut l: Press, names: Names, seed: i64, x: i32, z: i32, min_y: i32, mut plot: terrain.plot.Plot, mut out: Vec<u64>) -> bool {
+    out.clear()
+    let n = l.cells.len() / 36
+    let one = true
+    for id in l.cells { if id != l.cells[0] { one = false; break } }
+    if !one { l.corners.start(l.cells.len()) }
+    let first = [x * 4 - 1, (min_y >> 2) - 1, z * 4 - 1]
+    for s in 0..(n - 2) / 4 {
+        let low = s * 4
+        if one || l.alike(n, low) {
+            plot.one_biome(names.climate[l.cells[low].to_u64()])
+            out.push(1 << 8)
+            out.push(names.biome[l.cells[low].to_u64()].to_u64())
+            continue
+        }
+        let bits = l.pack_biomes(names, first, n, low, seed)
+        if l.kinds.len() > terrain.plot.KINDS { return false }
+        let own = [names.climate[k.to_u64()] for k in l.kinds]
+        if own.len() == 1 { plot.one_biome(own[0]) } else { plot.mixed_biomes(l.rows, own) }
+        out.push(bits | (l.climate.len() << 8))
+        for c in l.climate { out.push(c.to_u64()) }
+        for w in 0..length(bits) { out.push(l.climate_words[w]) }
+    }
+    true
+}
+
+/// Whether all blocks of the section from row `low` of `cells` on have the same biome. A block looks at the
+/// rows around it, one below and one above the section.
+@overflow(wrap)
+priv fn Press.alike(l: Press, n: u64, low: u64) -> bool {
+    let id = l.cells[low]
+    for c in 0..36u64 { for y in low..low + 6 { if l.cells[c * n + y] != id { return false } } }
+    true
+}
+
+/// Packs the biome of every block of a section into `climate_words` and `climate`. Returns the bits per block.
+///
+/// `first` is the place of the first of the `cells` in the world, `n` how many a column has, and `low` the
+/// row below the section.
+@overflow(wrap)
+priv fn Press.pack_biomes(mut l: Press, names: Names, first: [i32; 3], n: u64, low: u64, seed: i64) -> u64 {
+    let mixed: [u16; 64] = [0u16; 64]
+    l.rows = [0u64; 256]
+    l.kinds.clear()
+    l.climate.clear()
+    for cx in 0..5u64 { for cz in 0..5u64 { for cy in 0..5u64 {
+        // The blocks between eight cells. The section begins in the middle of the first ones.
+        let i = (cx * 6 + cz) * n + low + cy
+        let j = i + 6 * n
+        let id = l.cells[i]
+        let even = l.cells[i + 1] == id && l.cells[i + n] == id && l.cells[i + n + 1] == id
+            && l.cells[j] == id && l.cells[j + 1] == id && l.cells[j + n] == id && l.cells[j + n + 1] == id
+        if !even { l.corners.mix(l.cells, i, n, first[0], first[1], first[2], seed, mut mixed) }
+        let (x0, x1) = inside(cx)
+        let (z0, z1) = inside(cz)
+        let (y0, y1) = inside(cy)
+        if even {
+            let code = place_of(mut l.kinds, id)
+            if code == 0 { continue }
+            let four = ((code & 15) * 0x1111) >> ((4 - x1 + x0) * 4).to_u32() << ((cx * 4 + x0 - 2) * 4).to_u32()
+            for y in y0..y1 { for z in z0..z1 {
+                let row = (cy * 4 + y - 2) * 16 + cz * 4 + z - 2
+                l.rows[row] = l.rows[row] | four
+            } }
+            continue
+        }
+        for x in x0..x1 { for z in z0..z1 { for y in y0..y1 {
+            let code = place_of(mut l.kinds, mixed[x * 16 + z * 4 + y])
+            let row = (cy * 4 + y - 2) * 16 + cz * 4 + z - 2
+            l.rows[row] = l.rows[row] | ((code & 15) << ((cx * 4 + x - 2) * 4).to_u32())
+        } } }
+    } } }
+    let count = l.kinds.len()
+    if count > 8 { return l.pack_many_biomes(names) }
+    for k in l.kinds { l.climate.push(names.biome[k.to_u64()]) }
+    if count == 1 { return 0 }
+    let bits: u64 = if count <= 2 { 1 } else if count <= 4 { 2 } else { 3 }
+    squeeze(l.rows, bits, mut l.climate_words)
+    bits
+}
+
+/// Which of four blocks between two cells are in the section: the section begins and ends in the middle.
+@inline(always)
+priv fn inside(cell: u64) -> (u64, u64) { (if cell == 0 { 2 } else { 0 }, if cell == 4 { 2 } else { 4 }) }
+
+/// The place of a biome among the kinds, which grow if it is new.
+@inline(always)
+@overflow(wrap)
+priv fn place_of(mut kinds: Vec<u16>, id: u16) -> u64 {
+    let k: u64 = 0
+    while k < kinds.len() { if kinds[k] == id { return k }; k = k + 1 }
+    kinds.push(id)
+    k
+}
+
+/// Writes 256 rows of sixteen numbers, four bits each, with one, two or three bits each. As in the game
+/// no number crosses two words.
+@overflow(wrap)
+priv fn squeeze(rows: [u64; 256], bits: u64, mut out: [u64]) {
+    let per = 64 / bits
+    let word: u64 = 0
+    let used: u64 = 0
+    let to: u64 = 0
+    for r in rows {
+        let x = r
+        if bits == 1 {
+            x = (x | (x >> 3)) & 0x0303030303030303
+            x = (x | (x >> 6)) & 0x000f000f000f000f
+            x = (x | (x >> 12)) & 0x000000ff000000ff
+            x = (x | (x >> 24)) & 0xffff
+        } else if bits == 2 {
+            x = (x | (x >> 2)) & 0x0f0f0f0f0f0f0f0f
+            x = (x | (x >> 4)) & 0x00ff00ff00ff00ff
+            x = (x | (x >> 8)) & 0x0000ffff0000ffff
+            x = (x | (x >> 16)) & 0xffffffff
+        } else {
+            x = (x & 0x0707070707070707) | ((x >> 1) & 0x3838383838383838)
+            x = (x & 0x003f003f003f003f) | ((x >> 2) & 0x0fc00fc00fc00fc0)
+            x = (x & 0x00000fff00000fff) | ((x >> 4) & 0x00fff00000fff000)
+            x = (x & 0xffffff) | ((x >> 8) & 0xffffff000000)
+        }
+        word = word | (x << (used * bits).to_u32())
+        used = used + 16
+        if used < per { continue }
+        out[to] = if bits == 3 { word & 0x7fffffffffffffff } else { word }
+        to = to + 1
+        used = used - per
+        word = if used == 0 { 0 } else { x >> ((16 - used) * bits).to_u32() }
+    }
+    if used != 0 { out[to] = word }
+}
+
+/// The end of `pack_biomes` for a section with more than eight biomes: the game writes its own numbers for each block.
+@cold
+@overflow(wrap)
+priv fn Press.pack_many_biomes(mut l: Press, names: Names) -> u64 {
+    if l.kinds.len() > terrain.plot.KINDS { return 0 }
+    for y in 0..16u64 { for z in 0..16u64 { for x in 0..16u64 {
+        let k = (l.rows[y * 16 + z] >> (x * 4).to_u32()) & 15
+        l.values[(x * 16 + z) * 16 + y] = signed(names.biome[l.kinds[k].to_u64()].to_u16())
+    } } }
+    let bits = terrain.pack.section(mut l.packer, l.values, 16, 0, names.biomes, mut l.climate_words)
+    if bits <= names.biomes.most { for v in l.packer.palette { l.climate.push(v.to_u32()) } }
+    bits
+}

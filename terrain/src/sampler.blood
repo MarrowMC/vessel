@@ -1,0 +1,952 @@
+/// Runs a tree of samplers over a grid or at one point.
+///
+/// A cached function remembers the grid it was last sampled on. A later single point that lies on
+/// that grid gets the remembered value, which can differ in the last bit from the value the point
+/// formula gives. Everything here keeps that difference, because the game's terrain depends on it.
+namespace terrain.sampler
+
+/// What a cached function remembers.
+pub struct Cell {
+    priv live: bool
+    priv grid: terrain.Volume
+    priv have: Vec<terrain.Span>
+    priv data: Vec<f32>
+    priv key: u64
+    priv value: f32
+    priv known: bool
+}
+
+/// Reusable memory for one thread.
+pub struct Memory {
+    pub m: Vec<f32>
+    priv top: u64
+    priv cells: Vec<Cell>
+    pub rows: terrain.noise.Rows
+    /// Terrain shaping around structures, one value per block of the chunk, or empty.
+    pub beard: Vec<f32>
+    /// Functions that ignore the height, kept between chunks.
+    pub tiles: terrain.land.Tiles
+}
+
+/// What may be left out when only some rows of a function are wanted.
+pub struct Marks {
+    /// The function has a cache that single points read later, so every row must be computed.
+    pub whole: Vec<bool>
+    /// The function has such a cache somewhere below.
+    pub watched: Vec<bool>
+    /// The function is part of one that is asked for at single points.
+    pub read: Vec<bool>
+}
+
+const NOWHERE: terrain.Volume = terrain.Volume { nx: 0, ny: 0, nz: 0, x: 0, y: 0, z: 0, sx: 1, sy: 1, sz: 1 }
+const FULL_FLAT: terrain.Span = terrain.Span { lo: 0, hi: 1 }
+
+pub fn Memory.new(cells: u32, move tiles: terrain.land.Tiles) -> Memory {
+    let w = Memory { m: [], top: 0, cells: [], rows: terrain.noise.Rows.new(), beard: [], tiles }
+    for _ in 0..cells {
+        w.cells.push(Cell { live: false, grid: NOWHERE, have: [], data: [], key: 0, value: 0.0, known: false })
+    }
+    w
+}
+
+/// Forgets every cached value.
+pub fn Memory.reset(mut w: Memory) {
+    w.top = 0
+    for c in mut w.cells {
+        c.live = false
+        c.known = false
+    }
+}
+
+/// Fills cache `cell` with the values of its function on the grid `v`.
+pub fn Memory.hold(mut w: Memory, cell: i32, v: terrain.Volume, values: Vec<f32>) {
+    let i = cell.to_u64()
+    if w.cells[i].data.len() < v.size() { w.cells[i].data = std.Vec.filled(v.size(), 0.0f32) }
+    for k in 0..v.size() { w.cells[i].data[k] = values[k] }
+    w.cells[i].live = true
+    w.cells[i].grid = v
+}
+
+/// Space for `n` floats with a spare group of eight. Give it back with `free`.
+pub fn Memory.room(mut w: Memory, n: u64) -> u64 {
+    let at = w.top
+    w.top = (at + n + 15) & ~7u64
+    if w.top > w.m.len() {
+        let more: Vec<f32> = std.Vec.filled(w.top + 65536, 0.0f32)
+        for i in 0..w.m.len() { more[i] = w.m[i] }
+        w.m = more
+    }
+    at
+}
+
+/// Gives back everything from `at` on.
+pub fn Memory.free(mut w: Memory, at: u64) { w.top = at }
+
+/// Marks the functions whose rows may not be left out, given the functions that are asked for at
+/// single points.
+pub fn marks(t: terrain.tree.Tree, points: [u32]) -> Marks {
+    let n = t.nodes.len()
+    let seen: Vec<bool> = std.Vec.filled(n, false)
+    for p in points { reach(t, p, mut seen) }
+    let whole: Vec<bool> = std.Vec.filled(n, false)
+    let watched: Vec<bool> = std.Vec.filled(n, false)
+    for id in 0..n {
+        let node = t.nodes[id]
+        let kids: Vec<u32> = []
+        inputs(t, node, mut kids)
+        for k in kids {
+            if k.to_u64() < id {
+                watched[id] = watched[id] || watched[k]
+                whole[id] = whole[id] || whole[k]
+            }
+        }
+        match node.op {
+            .Cell => { if seen[id] { whole[id] = true; watched[id] = true } }
+            .Slice => { if node.i0 == 2 { whole[id] = false } }
+            .Choose | .Select | .Spline => { if watched[id] { whole[id] = true } }
+            _ => {}
+        }
+    }
+    Marks { whole, watched, read: seen }
+}
+
+priv fn reach(t: terrain.tree.Tree, id: u32, mut seen: Vec<bool>) {
+    if seen[id] { return }
+    seen[id] = true
+    let kids: Vec<u32> = []
+    inputs(t, t.nodes[id], mut kids)
+    for k in kids { reach(t, k, mut seen) }
+}
+
+/// Appends the functions a lowered function reads.
+pub fn inputs(t: terrain.tree.Tree, n: terrain.tree.Node, mut out: Vec<u32>) {
+    match n.op {
+        .Const | .Ref | .BlendAlpha | .BlendOffset | .Beard | .Noise | .Blended | .Islands | .Distance => {}
+        .Gradient | .Ramp | .ShiftA | .ShiftB | .Shift => {}
+        .Add | .Sub | .Mul | .Div | .Min | .Max | .Pow | .Round | .Top | .LerpFirstK | .LerpSecondK => { out.push(n.a); out.push(n.b) }
+        .Lerp | .Choose | .Shifted3 => { out.push(n.a); out.push(n.b); out.push(n.c) }
+        .Shifted2 => { out.push(n.a); out.push(n.c) }
+        .Select => {
+            out.push(n.a)
+            let l = t.lists[n.b]
+            for k in l[0].to_u64() + 1..l.len() { out.push(l[k]) }
+        }
+        .Spline => spline_inputs(t.lists[n.a], 0, mut out)
+        _ => out.push(n.a)
+    }
+}
+
+priv fn spline_inputs(l: Vec<u32>, at: u64, mut out: Vec<u32>) {
+    if l[at] == 0 { return }
+    out.push(l[at + 1])
+    for i in 0..l[at + 2].to_u64() { spline_inputs(l, l[at + 5 + i * 3].to_u64(), mut out) }
+}
+
+priv fn f(bits: u32) -> f32 { std.f32.from_bits(bits) }
+
+@inline(always)
+priv fn lerp(t: f32, a: f32, b: f32) -> f32 { a + t * (b - a) }
+
+/// Java's `Math.max`: 0 beats -0, NaN beats all.
+priv fn larger(a: f32, b: f32) -> f32 {
+    if a > b || a != a { a } else if b > a || b != b { b } else if a.to_bits() == 0x8000_0000 { b } else { a }
+}
+
+/// Java's `Math.min`: -0 beats 0, NaN beats all.
+priv fn smaller(a: f32, b: f32) -> f32 {
+    if a < b || a != a { a } else if b < a || b != b { b } else if a.to_bits() == 0x8000_0000 { a } else { b }
+}
+
+priv fn floor_div(a: i32, b: i32) -> i32 {
+    let q = a / b
+    if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+/// The value of a gradient at a coordinate.
+@overflow(wrap)
+pub fn ramp(n: terrain.tree.Node, at: i32) -> f32 {
+    let from = n.i2
+    let range = n.i3 - from
+    if n.i1 == 0 {
+        let lo = if range < 0 { n.i3 } else { from }
+        let hi = if range < 0 { from } else { n.i3 }
+        let c = if at < lo { lo } else if at > hi { hi } else { at }
+        return f(n.f0) + (c - from).to_f32() * f(n.f1)
+    }
+    let tile = floor_div(at - from, range)
+    let local = at - from - tile * range
+    if n.i1 == 2 && (tile & 1) != 0 { local = range - local }
+    f(n.f0) + local.to_f32() * f(n.f1)
+}
+
+priv fn distance(n: terrain.tree.Node, x: i32, y: i32, z: i32) -> f32 {
+    let a = n.i0.wrapping_sub(x).to_f32()
+    let b = n.i1.wrapping_sub(y).to_f32()
+    let c = n.i2.wrapping_sub(z).to_f32()
+    let sum = a * a + b * b + c * c
+    if n.i3 == 0 { return std.f32.sqrt(sum) }
+    if n.i3 == 1 { return sum }
+    let i = std.f32.abs(a)
+    let j = std.f32.abs(b)
+    let k = std.f32.abs(c)
+    if n.i3 == 2 { i + j + k } else { larger(larger(i, j), k) }
+}
+
+/// The point of a spline segment.
+pub fn curve(l: Vec<u32>, p: u64, x: f32, y1: f32, y2: f32) -> f32 {
+    let x1 = f(l[p])
+    let x2 = f(l[p + 3])
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let t = (x - x1) / dx
+    let a = f(l[p + 1]) * dx - dy
+    let b = -f(l[p + 4]) * dx + dy
+    lerp(t, y1, y2) + t * (1.0 - t) * lerp(t, a, b)
+}
+
+/// Where `x` falls in a spline: the segment's first point, or an end.
+@derive(Copy)
+pub enum Place { Before, After, Between { point: u64 } }
+
+pub fn locate(l: Vec<u32>, at: u64, x: f32) -> Place {
+    let n = l[at + 2].to_u64()
+    if x <= f(l[at + 3]) { return .Before }
+    if x >= f(l[at + 3 + (n - 1) * 3]) { return .After }
+    let i: u64 = 1
+    while i < n - 1 && !(x < f(l[at + 3 + i * 3])) { i = i + 1 }
+    .Between { point: at + 3 + (i - 1) * 3 }
+}
+
+// ---- points ----
+
+/// The key the game remembers a point under.
+@overflow(wrap)
+priv fn point_key(x: i32, y: i32, z: i32) -> u64 {
+    ((x.to_u32().to_u64() & 0x3ff_ffff) << 38) | ((z.to_u32().to_u64() & 0x3ff_ffff) << 12) | (y.to_u32().to_u64() & 0xfff)
+}
+
+/// The value at one block.
+@overflow(wrap)
+pub fn point(t: terrain.tree.Tree, k: Marks, mut w: Memory, id: u32, x: i32, y: i32, z: i32) -> f32 {
+    let n = t.nodes[id]
+    match n.op {
+        .Const => f(n.f0)
+        .Beard => 0.0
+        .Noise => {
+            let xz = std.f64.from_bits(n.d0)
+            t.noises.point(t.stacks[n.i0.to_u64()], x.to_f64() * xz, y.to_f64() * std.f64.from_bits(n.d1), z.to_f64() * xz)
+        }
+        .ShiftB => t.noises.point(t.stacks[n.i0.to_u64()], z.to_f64() * 0.25, x.to_f64() * 0.25, 0.0) * 4.0
+        .Shifted2 | .Shifted3 => {
+            let xz = std.f64.from_bits(n.d0)
+            let px = x.to_f64() * xz + point(t, k, mut w, n.a, x, y, z).to_f64()
+            let py = y.to_f64() * std.f64.from_bits(n.d1)
+            if n.op is .Shifted3 { py = py + point(t, k, mut w, n.b, x, y, z).to_f64() }
+            let pz = z.to_f64() * xz + point(t, k, mut w, n.c, x, y, z).to_f64()
+            t.noises.point(t.stacks[n.i0.to_u64()], px, py, pz)
+        }
+        .Blended => {
+            let b = t.blends[n.i0.to_u64()]
+            let px = x.to_f64()
+            let py = y.to_f64()
+            let pz = z.to_f64()
+            let mix = t.noises.point(b.mix, px * b.mix_xz, py * b.mix_y, pz * b.mix_xz) + 0.5
+            if mix <= 0.0 { return t.noises.point(b.low, px * b.xz, py * b.y, pz * b.xz) }
+            let high = t.noises.point(b.high, px * b.xz, py * b.y, pz * b.xz)
+            if mix >= 1.0 { return high }
+            lerp(mix, t.noises.point(b.low, px * b.xz, py * b.y, pz * b.xz), high)
+        }
+        .Islands => t.noises.islands(n.i0.to_u64(), x, z)
+        .Distance => distance(n, x, y, z)
+        .Ramp => ramp(n, if n.i0 == 1 { x } else if n.i0 == 2 { y } else { z })
+        .AddK => point(t, k, mut w, n.a, x, y, z) + f(n.f0)
+        .MulK => point(t, k, mut w, n.a, x, y, z) * f(n.f0)
+        .SubFrom => f(n.f0) - point(t, k, mut w, n.a, x, y, z)
+        .DivInto => f(n.f0) / point(t, k, mut w, n.a, x, y, z)
+        .MinK => smaller(point(t, k, mut w, n.a, x, y, z), f(n.f0))
+        .MaxK => larger(point(t, k, mut w, n.a, x, y, z), f(n.f0))
+        .Abs => std.f32.abs(point(t, k, mut w, n.a, x, y, z))
+        .Negate => -point(t, k, mut w, n.a, x, y, z)
+        .Square => { let v = point(t, k, mut w, n.a, x, y, z); v * v }
+        .Cube => { let v = point(t, k, mut w, n.a, x, y, z); v * v * v }
+        .Sqrt => std.f32.sqrt(point(t, k, mut w, n.a, x, y, z))
+        .Inverse => 1.0 / point(t, k, mut w, n.a, x, y, z)
+        .Leak => { let v = point(t, k, mut w, n.a, x, y, z); if v > 0.0 { v } else { v * f(n.f0) } }
+        .Squeeze => terrain.tree.squeeze(point(t, k, mut w, n.a, x, y, z))
+        .Sign => terrain.tree.sign(point(t, k, mut w, n.a, x, y, z))
+        .Clamp => smaller(f(n.f1), larger(point(t, k, mut w, n.a, x, y, z), f(n.f0)))
+        .RoundOne => terrain.tree.round(n.i0, point(t, k, mut w, n.a, x, y, z))
+        .Round => {
+            let v = point(t, k, mut w, n.a, x, y, z)
+            let m = point(t, k, mut w, n.b, x, y, z)
+            if m == 0.0 { v } else { terrain.tree.round(n.i0, v / m) * m }
+        }
+        .Add => { let v = point(t, k, mut w, n.a, x, y, z); v + point(t, k, mut w, n.b, x, y, z) }
+        .Sub => { let v = point(t, k, mut w, n.a, x, y, z); v - point(t, k, mut w, n.b, x, y, z) }
+        .Mul => { let v = point(t, k, mut w, n.a, x, y, z); if v == 0.0 { 0.0 } else { v * point(t, k, mut w, n.b, x, y, z) } }
+        .Div => { let v = point(t, k, mut w, n.a, x, y, z); if v == 0.0 { 0.0 } else { v / point(t, k, mut w, n.b, x, y, z) } }
+        .Min => { let v = point(t, k, mut w, n.a, x, y, z); if v <= f(n.f0) { v } else { smaller(v, point(t, k, mut w, n.b, x, y, z)) } }
+        .Max => { let v = point(t, k, mut w, n.a, x, y, z); if v >= f(n.f0) { v } else { larger(v, point(t, k, mut w, n.b, x, y, z)) } }
+        .Lerp | .LerpFirstK | .LerpSecondK => {
+            let v = point(t, k, mut w, n.a, x, y, z)
+            let last = if n.op is .Lerp { n.c } else { n.b }
+            if v == 1.0 { return if n.op is .LerpSecondK { f(n.f0) } else { point(t, k, mut w, last, x, y, z) } }
+            let first = if n.op is .LerpFirstK { f(n.f0) } else { point(t, k, mut w, n.b, x, y, z) }
+            if v == 0.0 { return first }
+            lerp(v, first, if n.op is .LerpSecondK { f(n.f0) } else { point(t, k, mut w, last, x, y, z) })
+        }
+        .Choose => {
+            let v = point(t, k, mut w, n.a, x, y, z)
+            point(t, k, mut w, if v >= f(n.f0) && v < f(n.f1) { n.b } else { n.c }, x, y, z)
+        }
+        .ChooseK => { let v = point(t, k, mut w, n.a, x, y, z); if v >= f(n.f0) && v < f(n.f1) { f(n.f2) } else { f(n.f3) } }
+        .Select => { let v = point(t, k, mut w, n.a, x, y, z); point(t, k, mut w, selected(t.lists[n.b], v), x, y, z) }
+        .Spline => spline_point(t, k, mut w, n.a, 0, x, y, z)
+        .Cell => cell_point(t, k, mut w, n, x, y, z)
+        .Slice => point(t, k, mut w, n.a, if n.i0 == 1 { n.i1 } else { x }, if n.i0 == 2 { n.i1 } else { y }, if n.i0 == 4 { n.i1 } else { z })
+        .SliceXz => point(t, k, mut w, n.a, n.i0, y, n.i1)
+        .Nearest => {
+            let cx = floor_div(x, n.i0) * n.i0
+            let cy = floor_div(y, n.i1) * n.i1
+            point(t, k, mut w, n.a, cx, cy, floor_div(z, n.i2) * n.i2)
+        }
+        .Upscale => scaled_point(t, k, mut w, n, x, y, z)
+        .Top => {
+            let bound = point(t, k, mut w, n.b, x, y, z)
+            surface(t, k, mut w, n, x, z, bound)
+        }
+        _ => { assert false; 0.0 }
+    }
+}
+
+priv fn selected(l: Vec<u32>, v: f32) -> u32 {
+    let n = l[0].to_u64()
+    for i in 0..n { if v < f(l[i + 1]) { return l[n + 1 + i] } }
+    l[n + 1 + n]
+}
+
+priv fn cell_point(t: terrain.tree.Tree, k: Marks, mut w: Memory, n: terrain.tree.Node, x: i32, y: i32, z: i32) -> f32 {
+    let i = n.i0.to_u64()
+    let key = point_key(x, y, z)
+    if w.cells[i].known && w.cells[i].key == key { return w.cells[i].value }
+    if w.cells[i].live {
+        if w.cells[i].grid.find(x, y, z) is .Some(at) { return w.cells[i].data[at] }
+    }
+    let v = point(t, k, mut w, n.a, x, y, z)
+    w.cells[i].known = v == v
+    w.cells[i].key = key
+    w.cells[i].value = v
+    v
+}
+
+/// The highest step at or below `bound` where the density is positive.
+@overflow(wrap)
+priv fn surface(t: terrain.tree.Tree, k: Marks, mut w: Memory, n: terrain.tree.Node, x: i32, z: i32, bound: f32) -> f32 {
+    let step = n.i1
+    let y = std.f32.floor(bound / step.to_f32()).to_i32() * step
+    while y > n.i0 {
+        if point(t, k, mut w, n.a, x, y, z) > 0.0 { return y.to_f32() }
+        y = y - step
+    }
+    n.i0.to_f32()
+}
+
+priv fn spline_point(t: terrain.tree.Tree, k: Marks, mut w: Memory, list: u32, at: u64, x: i32, y: i32, z: i32) -> f32 {
+    let l = t.lists[list]
+    if l[at] == 0 { return f(l[at + 1]) }
+    let v = point(t, k, mut w, l[at + 1], x, y, z)
+    if v != v { return v }
+    match locate(l, at, v) {
+        .Before => terrain.tree.extend(v, f(l[at + 3]), spline_point(t, k, mut w, list, l[at + 5].to_u64(), x, y, z), f(l[at + 4]))
+        .After => {
+            let p = at + 3 + (l[at + 2].to_u64() - 1) * 3
+            terrain.tree.extend(v, f(l[p]), spline_point(t, k, mut w, list, l[p + 2].to_u64(), x, y, z), f(l[p + 1]))
+        }
+        .Between { point: p } => {
+            let y1 = spline_point(t, k, mut w, list, l[p + 2].to_u64(), x, y, z)
+            let y2 = spline_point(t, k, mut w, list, l[p + 5].to_u64(), x, y, z)
+            curve(l, p, v, y1, y2)
+        }
+    }
+}
+
+// ---- grids ----
+
+/// The rows of `spans` where the value stored at `at` passes `keep`, column by column.
+priv fn where_rows(w: Memory, v: terrain.Volume, spans: [terrain.Span], at: u64, keep: f32 -> bool) -> Vec<terrain.Span> {
+    let out: Vec<terrain.Span> = Vec.with_capacity(spans.len())
+    let base = at
+    for s in spans {
+        let lo = s.lo
+        let hi = s.hi
+        while lo < hi && !keep(w.m[base + lo.to_u64()]) { lo = lo + 1 }
+        while hi > lo && !keep(w.m[base + hi.to_u64() - 1]) { hi = hi - 1 }
+        out.push(terrain.Span { lo, hi })
+        base = base + v.ny.to_u64()
+    }
+    out
+}
+
+priv fn none(spans: [terrain.Span]) -> bool {
+    for s in spans { if s.lo < s.hi { return false } }
+    true
+}
+
+/// Fits the wanted rows of input `id` to its marks. `asked` says whether the game computes the input
+/// even if no row of it is used.
+priv fn fit(k: Marks, id: u32, spans: [terrain.Span], move wanted: Vec<terrain.Span>, asked: bool) -> Vec<terrain.Span> {
+    let empty = none(wanted.view_of())
+    if k.whole[id] && (asked || !empty) { return spans.to_vec() }
+    if empty && asked && k.watched[id] { return spans.to_vec() }
+    wanted
+}
+
+/// Computes the wanted rows of a grid into the memory at `out`. Other rows hold rubbish.
+@overflow(wrap)
+pub fn grid(t: terrain.tree.Tree, k: Marks, mut w: Memory, id: u32, v: terrain.Volume, spans: [terrain.Span], out: u64) {
+    let n = t.nodes[id]
+    let size = v.size()
+    let mark = w.top
+    match n.op {
+        .Const => terrain.lanes.fill(mut w.m.view_of_mut(), out, size, f(n.f0))
+        .Beard => {
+            if w.beard.len() == size {
+                for i in 0..size { w.m[out + i] = w.beard[i] }
+            } else { terrain.lanes.fill(mut w.m.view_of_mut(), out, size, 0.0) }
+        }
+        .Noise => {
+            terrain.lanes.fill(mut w.m.view_of_mut(), out, size, 0.0)
+            let xz = std.f64.from_bits(n.d0)
+            t.noises.add(t.stacks[n.i0.to_u64()], v, spans, xz, std.f64.from_bits(n.d1), 1.0, mut w.rows, mut w.m.view_of_mut(), out)
+        }
+        .ShiftB => turned(t, mut w, n, v, out)
+        .Shifted2 | .Shifted3 => shifted(t, k, mut w, n, v, spans, out)
+        .Blended => blended(t, mut w, t.blends[n.i0.to_u64()], v, spans, out)
+        .Islands => {
+            let col = out
+            for ix in 0..v.nx {
+                for iz in 0..v.nz {
+                    let value = t.noises.islands(n.i0.to_u64(), v.x + ix * v.sx, v.z + iz * v.sz)
+                    for i in 0..v.ny.to_u64() { w.m[col + i] = value }
+                    col = col + v.ny.to_u64()
+                }
+            }
+        }
+        .Ramp if n.i0 == 2 => {
+            for r in 0..v.ny { w.m[out + r.to_u64()] = ramp(n, v.y + r * v.sy) }
+            let ny = v.ny.to_u64()
+            for c in 1..v.columns() { terrain.lanes.copy_exact(mut w.m.view_of_mut(), out + c * ny, out, ny) }
+        }
+        .Distance | .Ramp => {
+            let i = out
+            for ix in 0..v.nx {
+                let x = v.x + ix * v.sx
+                for iz in 0..v.nz {
+                    let z = v.z + iz * v.sz
+                    for iy in 0..v.ny {
+                        let y = v.y + iy * v.sy
+                        w.m[i] = if n.op is .Distance { distance(n, x, y, z) } else { ramp(n, if n.i0 == 1 { x } else if n.i0 == 2 { y } else { z }) }
+                        i = i + 1
+                    }
+                }
+            }
+        }
+        .AddK | .MulK | .SubFrom | .DivInto | .MinK | .MaxK | .Abs | .Negate | .Square | .Cube | .Sqrt | .Inverse | .Leak | .Clamp | .Squeeze | .Sign => {
+            grid(t, k, mut w, n.a, v, spans, out)
+            terrain.lanes.one(n.op, mut w.m.view_of_mut(), out, out, size, f(n.f0), f(n.f1))
+        }
+        .RoundOne => {
+            grid(t, k, mut w, n.a, v, spans, out)
+            for i in out..out + size { w.m[i] = terrain.tree.round(n.i0, w.m[i]) }
+        }
+        .Add | .Sub | .Mul | .Div | .Min | .Max => {
+            grid(t, k, mut w, n.a, v, spans, out)
+            let b = w.room(size)
+            grid(t, k, mut w, n.b, v, spans, b)
+            terrain.lanes.two(n.op, mut w.m.view_of_mut(), out, out, b, size)
+        }
+        .Round => {
+            grid(t, k, mut w, n.a, v, spans, out)
+            let b = w.room(size)
+            grid(t, k, mut w, n.b, v, spans, b)
+            for i in 0..size {
+                let m = w.m[b + i]
+                if m != 0.0 { w.m[out + i] = terrain.tree.round(n.i0, w.m[out + i] / m) * m }
+            }
+        }
+        .Lerp | .LerpFirstK | .LerpSecondK => {
+            grid(t, k, mut w, n.a, v, spans, out)
+            let b = w.room(size)
+            let c = w.room(size)
+            if n.op is .LerpFirstK { terrain.lanes.fill(mut w.m.view_of_mut(), b, size, f(n.f0)) } else {
+                let want = fit(k, n.b, spans, where_rows(w, v, spans, out) { x => x != 1.0 }, true)
+                if !none(want.view_of()) { grid(t, k, mut w, n.b, v, want.view_of(), b) }
+            }
+            if n.op is .LerpSecondK { terrain.lanes.fill(mut w.m.view_of_mut(), c, size, f(n.f0)) } else {
+                let last = if n.op is .Lerp { n.c } else { n.b }
+                let want = fit(k, last, spans, where_rows(w, v, spans, out) { x => x != 0.0 }, true)
+                if !none(want.view_of()) { grid(t, k, mut w, last, v, want.view_of(), c) }
+            }
+            terrain.lanes.mix(mut w.m.view_of_mut(), out, out, b, c, size)
+        }
+        .Choose => {
+            grid(t, k, mut w, n.a, v, spans, out)
+            let lo = f(n.f0)
+            let hi = f(n.f1)
+            let b = w.room(size)
+            let c = w.room(size)
+            let inside = fit(k, n.b, spans, where_rows(w, v, spans, out) { x => x >= lo && x < hi }, false)
+            let outside = fit(k, n.c, spans, where_rows(w, v, spans, out) { x => !(x >= lo && x < hi) }, false)
+            if !none(inside.view_of()) { grid(t, k, mut w, n.b, v, inside.view_of(), b) }
+            if !none(outside.view_of()) { grid(t, k, mut w, n.c, v, outside.view_of(), c) }
+            terrain.lanes.choose(mut w.m.view_of_mut(), out, out, b, c, size, lo, hi)
+        }
+        .ChooseK => {
+            grid(t, k, mut w, n.a, v, spans, out)
+            terrain.lanes.choose_constant(mut w.m.view_of_mut(), out, out, size, f(n.f0), f(n.f1), f(n.f2), f(n.f3))
+        }
+        .Select => {
+            let input = w.room(size)
+            grid(t, k, mut w, n.a, v, spans, input)
+            let l = t.lists[n.b]
+            let count = l[0].to_u64()
+            let b = w.room(size)
+            let below: f32 = std.f32.NEG_INFINITY
+            for i in 0..=count {
+                let above = if i < count { f(l[i + 1]) } else { std.f32.INFINITY }
+                let last = i == count
+                let from = below
+                let first = i == 0
+                // A value goes to the first threshold above it, NaN to the last function.
+                let rows = where_rows(w, v, spans, input) { x => (first || !(x < from)) && (last || x < above) }
+                let kid = l[count + 1 + i]
+                let want = fit(k, kid, spans, move rows, false)
+                if !none(want.view_of()) {
+                    grid(t, k, mut w, kid, v, want.view_of(), b)
+                    for c in 0..want.len() {
+                        let s = want[c]
+                        let base = c * v.ny.to_u64()
+                        for r in s.lo.to_u64()..s.hi.to_u64() {
+                            let x = w.m[input + base + r]
+                            if (first || !(x < from)) && (last || x < above) { w.m[out + base + r] = w.m[b + base + r] }
+                        }
+                    }
+                }
+                below = above
+            }
+        }
+        .Spline => spline(t, k, mut w, n.a, v, spans, out)
+        .Cell => cell(t, k, mut w, n, v, spans, out)
+        .Slice | .SliceXz => slice(t, k, mut w, n, v, spans, out)
+        .Nearest => nearest(t, k, mut w, n, v, spans, out)
+        .Upscale => scaled(t, k, mut w, n, v, spans, out)
+        .Top => {
+            assert v.ny == 1
+            grid(t, k, mut w, n.b, v, spans, out)
+            let i = out
+            for ix in 0..v.nx {
+                for iz in 0..v.nz {
+                    let bound = w.m[i]
+                    w.m[i] = surface(t, k, mut w, n, v.x + ix * v.sx, v.z + iz * v.sz, bound)
+                    i = i + 1
+                }
+            }
+        }
+        _ => { assert false }
+    }
+    w.free(mark)
+}
+
+/// The shift noise that swaps x and z.
+@overflow(wrap)
+priv fn turned(t: terrain.tree.Tree, mut w: Memory, n: terrain.tree.Node, v: terrain.Volume, out: u64) {
+    let g = terrain.Volume { nx: v.nz, ny: v.nx, nz: 1, x: v.z, y: v.x, z: 0, sx: v.sz, sy: v.sx, sz: 1 }
+    let b = w.room(g.size())
+    terrain.lanes.fill(mut w.m.view_of_mut(), b, g.size(), 0.0)
+    let all: Vec<terrain.Span> = std.Vec.filled(g.columns(), terrain.Span { lo: 0, hi: g.ny.to_u32() })
+    let quarter: f64 = 0.25
+    t.noises.add(t.stacks[n.i0.to_u64()], g, all.view_of(), quarter, quarter, 4.0, mut w.rows, mut w.m.view_of_mut(), b)
+    let i = out
+    for ix in 0..v.nx.to_u64() {
+        for iz in 0..v.nz.to_u64() {
+            let value = w.m[b + ix + iz * g.ny.to_u64()]
+            for _ in 0..v.ny { w.m[i] = value; i = i + 1 }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn shifted(t: terrain.tree.Tree, k: Marks, mut w: Memory, n: terrain.tree.Node, v: terrain.Volume, spans: [terrain.Span], out: u64) {
+    let size = v.size()
+    grid(t, k, mut w, n.a, v, spans, out)
+    let by = w.room(size)
+    if n.op is .Shifted3 { grid(t, k, mut w, n.b, v, spans, by) }
+    let bz = w.room(size)
+    grid(t, k, mut w, n.c, v, spans, bz)
+    let xz = std.f64.from_bits(n.d0)
+    let ys = std.f64.from_bits(n.d1)
+    let s = t.stacks[n.i0.to_u64()]
+    let col: u64 = 0
+    for ix in 0..v.nx {
+        let x = (v.x + ix * v.sx).to_f64() * xz
+        for iz in 0..v.nz {
+            let z = (v.z + iz * v.sz).to_f64() * xz
+            let base = col * v.ny.to_u64()
+            for r in spans[col].lo.to_u64()..spans[col].hi.to_u64() {
+                let i = base + r
+                let y = (v.y + r.to_i32() * v.sy).to_f64() * ys
+                if n.op is .Shifted3 { y = y + w.m[by + i].to_f64() }
+                w.m[out + i] = t.noises.point(s, x + w.m[out + i].to_f64(), y, z + w.m[bz + i].to_f64())
+            }
+            col = col + 1
+        }
+    }
+}
+
+/// The old terrain noise. Where the third noise picks one side, the other side is not computed.
+@overflow(wrap)
+priv fn blended(t: terrain.tree.Tree, mut w: Memory, b: terrain.tree.Blended, v: terrain.Volume, spans: [terrain.Span], out: u64) {
+    let size = v.size()
+    let m1 = w.room(size)
+    let m2 = w.room(size)
+    terrain.lanes.fill(mut w.m.view_of_mut(), out, size, 0.0)
+    terrain.lanes.fill(mut w.m.view_of_mut(), m1, size, 0.0)
+    terrain.lanes.fill(mut w.m.view_of_mut(), m2, size, 0.0)
+    t.noises.add(b.mix, v, spans, b.mix_xz, b.mix_y, 1.0, mut w.rows, mut w.m.view_of_mut(), out)
+    terrain.lanes.one(.AddK, mut w.m.view_of_mut(), out, out, size, 0.5, 0.0)
+    terrain.lanes.one(.Clamp, mut w.m.view_of_mut(), out, out, size, 0.0, 1.0)
+    let low = where_rows(w, v, spans, out) { x => x != 1.0 }
+    let high = where_rows(w, v, spans, out) { x => x != 0.0 }
+    t.noises.add(b.low, v, low.view_of(), b.xz, b.y, 1.0, mut w.rows, mut w.m.view_of_mut(), m1)
+    t.noises.add(b.high, v, high.view_of(), b.xz, b.y, 1.0, mut w.rows, mut w.m.view_of_mut(), m2)
+    terrain.lanes.mix(mut w.m.view_of_mut(), out, out, m1, m2, size)
+}
+
+priv fn cell(t: terrain.tree.Tree, k: Marks, mut w: Memory, n: terrain.tree.Node, v: terrain.Volume, spans: [terrain.Span], out: u64) {
+    let i = n.i0.to_u64()
+    let size = v.size()
+    let same = w.cells[i].live && w.cells[i].grid == v
+    let missing: Vec<terrain.Span> = Vec.with_capacity(spans.len())
+    let have: Vec<terrain.Span> = Vec.with_capacity(spans.len())
+    for c in 0..spans.len() {
+        let s = spans[c]
+        let old = if same { w.cells[i].have[c] } else { terrain.Span { lo: 0, hi: 0 } }
+        let all = old.hull(s)
+        have.push(all)
+        if old.covers(s) { missing.push(terrain.Span { lo: 0, hi: 0 }) }
+        else if old.lo < old.hi && all.lo == old.lo { missing.push(terrain.Span { lo: old.hi, hi: all.hi }) }
+        else if old.lo < old.hi && all.hi == old.hi { missing.push(terrain.Span { lo: all.lo, hi: old.lo }) }
+        else { missing.push(all) }
+    }
+    if !same || !none(missing.view_of()) {
+        let b = w.room(size)
+        w.cells[i].live = false
+        if !none(missing.view_of()) { grid(t, k, mut w, n.a, v, missing.view_of(), b) }
+        if w.cells[i].data.len() < size { w.cells[i].data = std.Vec.filled(size, 0.0f32) }
+        for c in 0..missing.len() {
+            let s = missing[c]
+            let base = c * v.ny.to_u64()
+            for r in base + s.lo.to_u64()..base + s.hi.to_u64() { w.cells[i].data[r] = w.m[b + r] }
+        }
+        w.cells[i].live = true
+        w.cells[i].grid = v
+        w.cells[i].have = have
+    }
+    for r in 0..size { w.m[out + r] = w.cells[i].data[r] }
+}
+
+@overflow(wrap)
+priv fn slice(t: terrain.tree.Tree, k: Marks, mut w: Memory, n: terrain.tree.Node, v: terrain.Volume, spans: [terrain.Span], out: u64) {
+    let g = if n.op is .SliceXz { terrain.Volume { nx: 1, nz: 1, x: n.i0, z: n.i1, ..v } }
+        else if n.i0 == 1 { terrain.Volume { nx: 1, x: n.i1, ..v } }
+        else if n.i0 == 2 { v.flat(n.i1) }
+        else { terrain.Volume { nz: 1, z: n.i1, ..v } }
+    if g == v { grid(t, k, mut w, n.a, v, spans, out); return }
+    let nz = v.nz.to_u64()
+    let ny = v.ny.to_u64()
+    let want: Vec<terrain.Span> = std.Vec.filled(g.columns(), if g.ny == v.ny { terrain.Span { lo: 0, hi: 0 } } else { FULL_FLAT })
+    let narrow = g.ny == v.ny
+    if narrow {
+        for c in 0..spans.len() {
+            let s = spans[c]
+            let to = (if g.nx == 1 { 0 } else { c / nz }) * g.nz.to_u64() + (if g.nz == 1 { 0 } else { c % nz })
+            want[to] = want[to].hull(s)
+        }
+    }
+    let b = w.room(g.size())
+    grid(t, k, mut w, n.a, g, want.view_of(), b)
+    for c in 0..v.columns() {
+        let from = b + ((if g.nx == 1 { 0 } else { c / nz }) * g.nz.to_u64() + (if g.nz == 1 { 0 } else { c % nz })) * g.ny.to_u64()
+        if narrow { for r in 0..ny { w.m[out + c * ny + r] = w.m[from + r] } }
+        else {
+            let value = w.m[from]
+            for r in 0..ny { w.m[out + c * ny + r] = value }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Input { id: u32, at: u64 }
+
+@overflow(wrap)
+priv fn spline(t: terrain.tree.Tree, k: Marks, mut w: Memory, list: u32, v: terrain.Volume, spans: [terrain.Span], out: u64) {
+    let read: Vec<Input> = []
+    for c in 0..spans.len() {
+        let s = spans[c]
+        let base = c * v.ny.to_u64()
+        for r in base + s.lo.to_u64()..base + s.hi.to_u64() {
+            w.m[out + r] = spline_at(t, k, mut w, t.lists[list], 0, r, v, spans, mut read)
+        }
+    }
+}
+
+/// Coordinates are computed for the whole grid when the first value needs them, as in the game.
+priv fn spline_at(
+    t: terrain.tree.Tree, k: Marks, mut w: Memory, l: Vec<u32>, at: u64, i: u64,
+    v: terrain.Volume, spans: [terrain.Span], mut read: Vec<Input>
+) -> f32 {
+    if l[at] == 0 { return f(l[at + 1]) }
+    let id = l[at + 1]
+    let from: Option<u64> = .None
+    for r in read { if r.id == id { from = .Some(r.at) } }
+    let base = if from is .Some(a) { a } else {
+        let a = w.room(v.size())
+        grid(t, k, mut w, id, v, spans, a)
+        read.push(Input { id, at: a })
+        a
+    }
+    let x = w.m[base + i]
+    if x != x { return x }
+    match locate(l, at, x) {
+        .Before => terrain.tree.extend(x, f(l[at + 3]), spline_at(t, k, mut w, l, l[at + 5].to_u64(), i, v, spans, mut read), f(l[at + 4]))
+        .After => {
+            let p = at + 3 + (l[at + 2].to_u64() - 1) * 3
+            terrain.tree.extend(x, f(l[p]), spline_at(t, k, mut w, l, l[p + 2].to_u64(), i, v, spans, mut read), f(l[p + 1]))
+        }
+        .Between { point: p } => {
+            let y1 = spline_at(t, k, mut w, l, l[p + 2].to_u64(), i, v, spans, mut read)
+            let y2 = spline_at(t, k, mut w, l, l[p + 5].to_u64(), i, v, spans, mut read)
+            curve(l, p, x, y1, y2)
+        }
+    }
+}
+
+// ---- scaling ----
+
+@overflow(wrap)
+priv fn nearest(t: terrain.tree.Tree, k: Marks, mut w: Memory, n: terrain.tree.Node, v: terrain.Volume, spans: [terrain.Span], out: u64) {
+    let x0 = floor_div(v.x, n.i0)
+    let y0 = floor_div(v.y, n.i1)
+    let z0 = floor_div(v.z, n.i2)
+    let g = terrain.Volume {
+        nx: floor_div(v.x + (v.nx - 1) * v.sx, n.i0) - x0 + 1, ny: floor_div(v.y + (v.ny - 1) * v.sy, n.i1) - y0 + 1
+        nz: floor_div(v.z + (v.nz - 1) * v.sz, n.i2) - z0 + 1
+        x: x0 * n.i0, y: y0 * n.i1, z: z0 * n.i2, sx: n.i0, sy: n.i1, sz: n.i2
+    }
+    let b = w.room(g.size())
+    let _ = spans
+    let all: Vec<terrain.Span> = std.Vec.filled(g.columns(), terrain.Span { lo: 0, hi: g.ny.to_u32() })
+    grid(t, k, mut w, n.a, g, all.view_of(), b)
+    let i = out
+    for ix in 0..v.nx {
+        let cx = floor_div(v.x + ix * v.sx, n.i0) - x0
+        for iz in 0..v.nz {
+            let col = (cx * g.nz + floor_div(v.z + iz * v.sz, n.i2) - z0) * g.ny
+            for iy in 0..v.ny {
+                w.m[i] = w.m[b + (col + floor_div(v.y + iy * v.sy, n.i1) - y0).to_u64()]
+                i = i + 1
+            }
+        }
+    }
+}
+
+/// How one axis of a grid is filled from cells.
+@derive(Copy)
+priv struct Plan {
+    exact: bool
+    mode: i32
+    count: i32
+    from: i32
+    step: i32
+    /// Where the first cell starts, in steps of the output, and how many steps a cell has.
+    first: i32
+    size: i32
+}
+
+/// None if the output does not line up with the cells.
+@overflow(wrap)
+priv fn plan(mode_size: i32, at: i32, n: i32, step0: i32) -> Option<Plan> {
+    let mode = mode_size & 255
+    let cell = mode_size >> 8
+    let step = if n == 1 { cell } else { step0 }
+    let last = at + (n - 1) * step
+    let on_vertex = mode != terrain.tree.B_SPLINE
+    if step % cell == 0 && at % cell == 0 && on_vertex {
+        return .Some(Plan { exact: true, mode: 0, count: n, from: at, step, first: 0, size: 1 })
+    }
+    if cell % step != 0 { return .None }
+    let c0 = floor_div(at, cell)
+    let c1 = floor_div(last, cell)
+    let wide = mode >= terrain.tree.CUBIC
+    let before: i32 = if wide { 1 } else { 0 }
+    let after: i32 = if wide { 2 } else if mode == 0 { 0 } else { 1 }
+    if on_vertex && last % cell == 0 { after = after - 1 }
+    if after < 0 { after = 0 }
+    let first = c0 * cell - at
+    let size = cell
+    if step != 1 && n != 1 {
+        if first % step != 0 { return .None }
+        first = first / step
+        size = cell / step
+    }
+    .Some(Plan { exact: false, mode, count: c1 + after - c0 + before + 1, from: (c0 - before) * cell, step: cell, first, size })
+}
+
+@overflow(wrap)
+priv fn scaled(t: terrain.tree.Tree, k: Marks, mut w: Memory, n: terrain.tree.Node, v: terrain.Volume, spans: [terrain.Span], out: u64) {
+    if plan(n.i0, v.x, v.nx, v.sx) is .Some(x) {
+        if plan(n.i1, v.y, v.ny, v.sy) is .Some(y) {
+            if plan(n.i2, v.z, v.nz, v.sz) is .Some(z) {
+                scale_grid(t, k, mut w, n, v, spans, out, x, y, z)
+                return
+            }
+        }
+    }
+    // The output does not line up with the cells: compute every block and pick.
+    let g = terrain.Volume { nx: (v.nx - 1) * v.sx + 1, ny: (v.ny - 1) * v.sy + 1, nz: (v.nz - 1) * v.sz + 1, sx: 1, sy: 1, sz: 1, ..v }
+    let all: Vec<terrain.Span> = std.Vec.filled(g.columns(), terrain.Span { lo: 0, hi: g.ny.to_u32() })
+    let b = w.room(g.size())
+    scaled(t, k, mut w, n, g, all.view_of(), b)
+    let i = out
+    for ix in 0..v.nx {
+        for iz in 0..v.nz {
+            for iy in 0..v.ny {
+                w.m[i] = w.m[b + ((ix * v.sx * g.nz + iz * v.sz) * g.ny + iy * v.sy).to_u64()]
+                i = i + 1
+            }
+        }
+    }
+}
+
+priv fn least(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// `d = weights * runs`, where run `i` starts at `from + min(first + i, last) * stride`.
+priv fn weigh(mut w: Memory, mode: i32, t: f32, d: u64, from: u64, stride: u64, first: u64, last: u64, n: u64) {
+    if mode == 0 {
+        terrain.lanes.copy(mut w.m.view_of_mut(), d, from + least(first, last) * stride, n)
+        return
+    }
+    let c = terrain.tree.weights(mode, t)
+    let a0 = from + least(first, last) * stride
+    let a1 = from + least(first + 1, last) * stride
+    terrain.lanes.weigh(mut w.m.view_of_mut(), d, a0, a1, n, c[0], c[1])
+    if mode >= terrain.tree.CUBIC {
+        let a2 = from + least(first + 2, last) * stride
+        let a3 = from + least(first + 3, last) * stride
+        for i in 0..n { w.m[d + i] = w.m[d + i] + c[2] * w.m[a2 + i] + c[3] * w.m[a3 + i] }
+    }
+}
+
+/// The samples that a scaled grid is made from.
+priv fn cells_of(v: terrain.Volume, x: Plan, y: Plan, z: Plan) -> terrain.Volume {
+    let _ = v
+    terrain.Volume { nx: x.count, ny: y.count, nz: z.count, x: x.from, y: y.from, z: z.from, sx: x.step, sy: y.step, sz: z.step }
+}
+
+@overflow(wrap)
+priv fn scale_grid(
+    t: terrain.tree.Tree, k: Marks, mut w: Memory, n: terrain.tree.Node, v: terrain.Volume, spans: [terrain.Span],
+    out: u64, x: Plan, y: Plan, z: Plan
+) {
+    if x.exact && y.exact && z.exact { grid(t, k, mut w, n.a, v, spans, out); return }
+    let g = cells_of(v, x, y, z)
+    let all: Vec<terrain.Span> = std.Vec.filled(g.columns(), terrain.Span { lo: 0, hi: g.ny.to_u32() })
+    let samples = w.room(g.size())
+    grid(t, k, mut w, n.a, g, all.view_of(), samples)
+    let ny = g.ny.to_u64()
+    let nz = g.nz.to_u64()
+    let sheet = w.room(ny * nz)
+    let column = w.room(ny)
+    let at = out
+    for ix in 0..v.nx {
+        let cx = floor_div(ix - x.first, x.size)
+        let tx = (ix - x.first - cx * x.size).to_f32() / x.size.to_f32()
+        weigh(mut w, x.mode, tx, sheet, samples, ny * nz, cx.to_u64(), g.nx.to_u64() - 1, ny * nz)
+        for iz in 0..v.nz {
+            let cz = floor_div(iz - z.first, z.size)
+            let inside = iz - z.first - cz * z.size
+            if z.mode == terrain.tree.LINEAR && y.mode == 0 {
+                // The game steps along z here instead of weighing both ends.
+                for i in 0..ny {
+                    let v0 = w.m[sheet + least(cz.to_u64(), nz - 1) * ny + i]
+                    let v1 = w.m[sheet + least(cz.to_u64() + 1, nz - 1) * ny + i]
+                    w.m[column + i] = v0 + (v1 - v0) * (1.0 / z.size.to_f32()) * inside.to_f32()
+                }
+            } else {
+                weigh(mut w, z.mode, inside.to_f32() / z.size.to_f32(), column, sheet, ny, cz.to_u64(), nz - 1, ny)
+            }
+            expand(mut w, y, column, ny, v.ny, at)
+            at = at + v.ny.to_u64()
+        }
+    }
+}
+
+/// Fills a column of blocks from a column of samples.
+@overflow(wrap)
+priv fn expand(mut w: Memory, y: Plan, column: u64, ny: u64, n: i32, out: u64) {
+    let inverse = 1.0f32 / y.size.to_f32()
+    for iy in 0..n {
+        let c = floor_div(iy - y.first, y.size)
+        let inside = iy - y.first - c * y.size
+        let v0 = w.m[column + least(c.to_u64(), ny - 1)]
+        let i = out + iy.to_u64()
+        if y.mode == 0 { w.m[i] = v0 } else {
+            let v1 = w.m[column + least(c.to_u64() + 1, ny - 1)]
+            if y.mode == terrain.tree.LINEAR { w.m[i] = v0 + (v1 - v0) * inverse * inside.to_f32() } else {
+                let q = terrain.tree.weights(y.mode, inside.to_f32() / y.size.to_f32())
+                let v2 = w.m[column + least(c.to_u64() + 2, ny - 1)]
+                w.m[i] = q[0] * v0 + q[1] * v1 + q[2] * v2 + q[3] * w.m[column + least(c.to_u64() + 3, ny - 1)]
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn scaled_point(t: terrain.tree.Tree, k: Marks, mut w: Memory, n: terrain.tree.Node, x: i32, y: i32, z: i32) -> f32 {
+    let mark = w.top
+    let at: [i32; 3] = [x, y, z]
+    let how: [i32; 3] = [n.i0, n.i1, n.i2]
+    let inside: [i32; 3] = [0, 0, 0]
+    let exact = true
+    for i in 0..3u64 {
+        let size = how[i] >> 8
+        inside[i] = at[i] - floor_div(at[i], size) * size
+        exact = exact && inside[i] == 0 && (how[i] & 255) != terrain.tree.B_SPLINE
+    }
+    if exact { return point(t, k, mut w, n.a, x, y, z) }
+    let count: [u64; 3] = [0, 0, 0]
+    let from: [i32; 3] = [0, 0, 0]
+    for i in 0..3u64 {
+        let mode = how[i] & 255
+        count[i] = terrain.tree.taps(mode)
+        from[i] = at[i] - inside[i] - (if mode >= terrain.tree.CUBIC { how[i] >> 8 } else { 0 })
+    }
+    let g = terrain.Volume {
+        nx: count[0].to_i32(), ny: count[1].to_i32(), nz: count[2].to_i32(), x: from[0], y: from[1], z: from[2]
+        sx: n.i0 >> 8, sy: n.i1 >> 8, sz: n.i2 >> 8
+    }
+    let b = w.room(g.size())
+    let all: Vec<terrain.Span> = std.Vec.filled(g.columns(), terrain.Span { lo: 0, hi: g.ny.to_u32() })
+    grid(t, k, mut w, n.a, g, all.view_of(), b)
+    let ny = count[1]
+    let nz = count[2]
+    let sheet = w.room(ny * nz)
+    let column = w.room(ny)
+    let last = w.room(1)
+    weigh(mut w, n.i0 & 255, inside[0].to_f32() / (n.i0 >> 8).to_f32(), sheet, b, ny * nz, 0, 3, ny * nz)
+    weigh(mut w, n.i2 & 255, inside[2].to_f32() / (n.i2 >> 8).to_f32(), column, sheet, ny, 0, 3, ny)
+    weigh(mut w, n.i1 & 255, inside[1].to_f32() / (n.i1 >> 8).to_f32(), last, column, 1, 0, 3, 1)
+    let v = w.m[last]
+    w.free(mark)
+    v
+}

@@ -1,0 +1,225 @@
+/// Thin crusts on the faces of blocks, glow lichen and sculk veins: how they are put on a face and spread
+/// from there.
+namespace terrain.lichen
+
+/// A block that has any of six faces, by direction as in `terrain.world.beside`.
+pub struct Crust {
+    /// Its states by faces, one bit each, plus 64 in water; and the other way round, `NONE` for other blocks.
+    states: Vec<u16>
+    faces: Vec<u8>
+    /// By direction: neighbours there hold a crust on their face towards it, and are closed there.
+    holds: Vec<terrain.blocks.Set>
+    sturdy: Vec<terrain.blocks.Set>
+    /// Water, still water of any block, and what a crust may take the place of.
+    pub water: terrain.blocks.Set
+    pub source: terrain.blocks.Set
+    room: terrain.blocks.Set
+    /// Set for sculk veins, which spread by other rules: no crust grows on these blocks.
+    bare: Option<terrain.blocks.Set>
+}
+
+pub const NONE: u8 = 255
+const WET: u8 = 64
+/// The opposite direction.
+pub const BACK: [u64; 6] = [1, 0, 3, 2, 5, 4]
+/// North, east, south, west.
+pub const ROUND: [u64; 4] = [2, 5, 3, 4]
+
+pub fn crust(b: terrain.blocks.Blocks, name: str) -> Crust fails { terrain.Unsupported } {
+    let block = b.named(name)?
+    let vein = block.name == "minecraft:sculk_vein"
+    if !vein && block.name != "minecraft:glow_lichen" { fail terrain.Unsupported { why: "a crust of ${block.name}" } }
+    let c = Crust {
+        states: std.Vec.filled(128, 0u16), faces: std.Vec.filled(b.many, NONE), holds: [], sturdy: []
+        water: b.block("water")?, source: b.mark("fluid minecraft:water")?.and(b.mark("source")?), room: b.none(), bare: .None
+    }
+    c.room = if vein {
+        // Anything that can be replaced, but no fire and no flowing water.
+        b.mark("dry")?.or(c.source).and(b.tag("fire")?.not()).and(b.mark("replaceable")?.or(b.mark("air")?).or(b.states(block)).or(c.water))
+    } else { b.mark("air")?.or(b.states(block)).or(c.water.and(c.source)) }
+    if vein { c.bare = .Some(b.block("sculk")?.or(b.block("sculk_catalyst")?).or(b.block("moving_piston")?)) }
+    for s in block.states {
+        let bits: u8 = if (b.value(s, "waterlogged") ?? "") == "true" { WET } else { 0 }
+        for side in 0..6u64 { if (b.value(s, terrain.provider.WAYS[side]) ?? "") == "true" { bits = bits | (1u8 << side.to_u8()) } }
+        c.states[bits.to_u64()] = s
+        c.faces[s.to_u64()] = bits
+    }
+    for side in 0..6u64 {
+        c.holds.push(b.mark("holds ${terrain.provider.WAYS[BACK[side]]}")?)
+        c.sturdy.push(b.mark("sturdy ${terrain.provider.WAYS[BACK[side]]}")?)
+    }
+    c
+}
+
+/// The faces of a state, or `NONE` for another block.
+@inline(always)
+pub fn Crust.of(c: Crust, state: u16) -> u8 { let f = c.faces[state.to_u64()]; if f == NONE { NONE } else { f & 63 } }
+
+/// The state with these faces.
+pub fn Crust.state(c: Crust, faces: u8, wet: bool) -> u16 { c.states[(if wet { faces | WET } else { faces }).to_u64()] }
+
+/// Whether the neighbour in a direction holds a crust.
+pub fn Crust.clings(c: Crust, mut w: terrain.world.World, x: i32, y: i32, z: i32, side: u64) -> bool {
+    let (ax, ay, az) = terrain.world.beside(x, y, z, side)
+    c.holds[side].has(w.get(ax, ay, az))
+}
+
+/// Whether a state in a direction is closed towards here.
+pub fn Crust.closed(c: Crust, state: u16, side: u64) -> bool { c.sturdy[side].has(state) }
+
+/// What a state becomes with one face more, if the neighbour there holds it.
+pub fn Crust.grown(c: Crust, mut w: terrain.world.World, old: u16, x: i32, y: i32, z: i32, side: u64) -> Option<u16> {
+    let bit = 1u8 << side.to_u8()
+    let faces = c.faces[old.to_u64()]
+    if faces != NONE && (faces & bit) != 0 { return .None }
+    if !c.clings(mut w, x, y, z, side) { return .None }
+    if faces != NONE { return .Some(c.states[(faces | bit).to_u64()]) }
+    .Some(c.state(bit, c.source.has(old)))
+}
+
+/// Spreads from face `from` of the block at a position towards a direction: to that face of the same
+/// block, to the next block, or around the corner. Without `far` only the first. Returns whether it did.
+@overflow(wrap)
+pub fn Crust.spread(c: Crust, mut w: terrain.world.World, state: u16, x: i32, y: i32, z: i32, from: u64, to: u64, far: bool) -> bool {
+    if from >> 1 == to >> 1 { return false }
+    let faces = c.of(state)
+    // Veins spread from every other block, too.
+    let any = c.bare is .Some(_) && faces == NONE
+    if !any && (faces == NONE || (faces >> from.to_u8()) & 1 == 0 || (faces >> to.to_u8()) & 1 == 1) { return false }
+    let (nx, ny, nz) = terrain.world.beside(x, y, z, to)
+    let (cx, cy, cz) = terrain.world.beside(nx, ny, nz, from)
+    if c.settle(mut w, x, y, z, to, .None) { return true }
+    if !far { return false }
+    if c.settle(mut w, nx, ny, nz, from, .None) { return true }
+    // Around a corner the way must be open.
+    let (sx, sy, sz) = terrain.world.beside(x, y, z, to)
+    c.settle(mut w, cx, cy, cz, BACK[to], .Some([sx, sy, sz]))
+}
+
+/// `spread` from every face of a block in every direction. Says whether any did. For veins, which try this
+/// again and again where nothing is left to grow on, so the blocks around are looked at once and first.
+@overflow(wrap)
+pub fn Crust.spread_all(c: Crust, mut w: terrain.world.World, state: u16, x: i32, y: i32, z: i32, far: bool) -> bool {
+    // Where a crust may be: a bit for each neighbour, then one for each block around a corner. A new crust
+    // leaves its place as it was in this.
+    let own = c.room.has(w.get(x, y, z))
+    let room: u64 = 0
+    if far {
+        for a in 0..6u64 {
+            let (ax, ay, az) = terrain.world.beside(x, y, z, a)
+            if c.room.has(w.get(ax, ay, az)) { room = room | (1u64 << a) }
+            for b in (a | 1) + 1..6 {
+                let (bx, by, bz) = terrain.world.beside(ax, ay, az, b)
+                if c.room.has(w.get(bx, by, bz)) { room = room | (1u64 << (6 + 6 * a + b)) | (1u64 << (6 + 6 * b + a)) }
+            }
+        }
+    }
+    if !own && room == 0 { return false }
+    let faces = c.of(state)
+    let any = false
+    for from in 0..6u64 {
+        if faces != NONE && (faces >> from.to_u8()) & 1 == 0 { continue }
+        for to in 0..6u64 {
+            if from >> 1 == to >> 1 || (faces != NONE && (faces >> to.to_u8()) & 1 == 1) { continue }
+            if own { if c.settle(mut w, x, y, z, to, .None) { any = true; continue } }
+            let (nx, ny, nz) = terrain.world.beside(x, y, z, to)
+            if (room >> to) & 1 == 1 { if c.settle(mut w, nx, ny, nz, from, .None) { any = true; continue } }
+            if (room >> (6 + 6 * to + from)) & 1 == 0 { continue }
+            let (cx, cy, cz) = terrain.world.beside(nx, ny, nz, from)
+            if c.settle(mut w, cx, cy, cz, BACK[to], .Some([nx, ny, nz])) { any = true }
+        }
+    }
+    any
+}
+
+/// Puts a crust on the side of a block if that is allowed. The game looks at it later.
+priv fn Crust.settle(c: Crust, mut w: terrain.world.World, x: i32, y: i32, z: i32, side: u64, corner: Option<[i32; 3]>) -> bool {
+    // First what is asked most often in vain.
+    let old = w.get(x, y, z)
+    if !c.room.has(old) { return false }
+    let faces = c.of(old)
+    if faces != NONE && (faces >> side.to_u8()) & 1 == 1 { return false }
+    if c.bare is .Some(bare) {
+        let (ax, ay, az) = terrain.world.beside(x, y, z, side)
+        if bare.has(w.get(ax, ay, az)) { return false }
+        if corner is .Some(p) { if c.sturdy[BACK[side]].has(w.get(p[0], p[1], p[2])) { return false } }
+    }
+    let .Some(state) = c.grown(mut w, old, x, y, z, side) else { return false }
+    w.look_later(x, y, z)
+    w.set(x, y, z, state)
+    true
+}
+
+/// The six directions in a drawn order, as the game shuffles them.
+pub fn shuffled(mut d: terrain.dice.Dice) -> [u64; 6] {
+    let all: [u64; 6] = [0, 1, 2, 3, 4, 5]
+    for k in 0..5u64 {
+        let i = 5 - k
+        let j = d.below(i.to_i32() + 1).to_u64()
+        let old = all[i]
+        all[i] = all[j]
+        all[j] = old
+    }
+    all
+}
+
+// ---- the feature ----
+
+pub struct Growth { crust: Crust, sides: Vec<u64>, chance: f32, ground: terrain.blocks.Set, free: terrain.blocks.Set }
+
+pub fn Growth.place(it: Growth, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    if !it.free.has(w.get(x, y, z)) { return false }
+    let ways = it.sides.clone()
+    shuffle(mut ways, mut d)
+    if it.settle(mut w, mut d, x, y, z, ways) { return true }
+    for way in ways {
+        let rest: Vec<u64> = []
+        for s in it.sides { if s != BACK[way] { rest.push(s) } }
+        shuffle(mut rest, mut d)
+        // The game means to search further in this direction, but always looks at the first block.
+        let (ax, ay, az) = terrain.world.beside(x, y, z, way)
+        let s = w.get(ax, ay, az)
+        if !it.free.has(s) && it.crust.of(s) == NONE { continue }
+        if it.settle(mut w, mut d, ax, ay, az, rest) { return true }
+    }
+    false
+}
+
+/// Tries the sides of a block in this order.
+priv fn Growth.settle(it: Growth, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, ways: Vec<u64>) -> bool {
+    for way in ways {
+        let (ax, ay, az) = terrain.world.beside(x, y, z, way)
+        if !it.ground.has(w.get(ax, ay, az)) { continue }
+        let old = w.get(x, y, z)
+        let .Some(state) = it.crust.grown(mut w, old, x, y, z, way) else { return false }
+        w.set(x, y, z, state)
+        w.look_later(x, y, z)
+        if d.unit32() < it.chance { for to in shuffled(mut d) { if it.crust.spread(mut w, state, x, y, z, way, to, true) { break } } }
+        return true
+    }
+    false
+}
+
+/// Puts a list into a drawn order, as the game shuffles.
+pub fn shuffle(mut all: Vec<u64>, mut d: terrain.dice.Dice) {
+    let i = all.len()
+    while i > 1 {
+        let j = d.below(i.to_i32()).to_u64()
+        i = i - 1
+        let old = all[i]
+        all[i] = all[j]
+        all[j] = old
+    }
+}
+
+pub fn read(n: terrain.check.Names, v: std.json.Value) -> Growth fails { terrain.Unsupported } {
+    let b = n.blocks
+    let sides: Vec<u64> = []
+    if terrain.plants.truth(v, "can_place_on_ceiling", false)? { sides.push(1) }
+    if terrain.plants.truth(v, "can_place_on_floor", false)? { sides.push(0) }
+    if terrain.plants.truth(v, "can_place_on_wall", false)? { for side in ROUND { sides.push(side) } }
+    Growth {
+        crust: crust(b, terrain.tree.text(v, "block"))?, sides, chance: if v.get_view("chance_of_spreading") is .Some(_) { terrain.tree.float(v, "chance_of_spreading")? } else { 0.5 }
+        ground: b.set(terrain.amount.part(v, "can_be_placed_on")?)?, free: b.mark("air")?.or(b.block("water")?)
+    }
+}

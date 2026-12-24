@@ -1,0 +1,574 @@
+/// The world as features see it: blocks, height maps and biomes of a rectangle of chunks, and what is to
+/// happen to them later.
+///
+/// Decorating a chunk reads and changes the 3 x 3 chunks around it and nothing else. That is what makes
+/// threads safe, so a read outside is not answered: `strayed` tells it, and the host lets the game do
+/// that chunk. A block set outside is dropped, as the game drops it.
+namespace terrain.world
+
+/// The height maps. The first four follow every block; their order is that of `terrain.level.OPAQUE`.
+/// The last two stay as the terrain left them.
+pub const SURFACE: u64 = 0
+pub const FLOOR: u64 = 1
+pub const MOTION: u64 = 2
+pub const NO_LEAVES: u64 = 3
+pub const SURFACE_WG: u64 = 4
+pub const FLOOR_WG: u64 = 5
+const LIVE: u64 = 4
+const MAPS: u64 = terrain.plot.MAPS
+
+/// The place of a block is the number of its chunk, and from bit 17 down the block in it: 256 columns of up to 512.
+const CHUNK: u32 = 17
+const INSIDE: u64 = 0x1ffff
+pub const TALLEST: i32 = 512
+
+/// What the world must know about a state: the first four bits say which height maps count it.
+pub const WET: u8 = 0x10
+/// The game looks at the block itself, or at the one above it, once the chunk is finished.
+pub const LATER: u8 = 0x20
+pub const LATER_ABOVE: u8 = 0x40
+/// The state has a block entity.
+pub const ENTITY: u8 = 0x80
+
+/// A fluid or a block that the game must update as soon as the chunk is in the world. How long a block
+/// asks to wait plays no part: the game forgets it while the terrain is made.
+@derive(Copy)
+pub struct Tick { pub x: i32, pub y: i32, pub z: i32, pub state: u16, pub fluid: bool }
+
+/// What blocks alone can not say: block entities that are more than their block, and an entity.
+@derive(Copy)
+pub enum Extra {
+    /// An end crystal on a block, turned by `yaw` degrees, with a beam to a block.
+    Crystal { at: [i32; 3], yaw: f32, beam: Option<[i32; 3]>, invulnerable: bool }
+    /// An end gateway that leads to a block, exactly there or near it.
+    Gateway { at: [i32; 3], exit: Option<[i32; 3]>, exact: bool }
+    /// A dungeon chest with the seed of its loot.
+    Chest { at: [i32; 3], seed: u64 }
+    /// A spawner with an entry of the game's list of mobs in monster rooms.
+    Spawner { at: [i32; 3], mob: i32 }
+    /// The bees of a nest: how many in the lowest two bits, then ten bits for each, the ticks it has been inside.
+    Nest { at: [i32; 3], bees: u32 }
+    /// The block entity that was here is gone with its block. What was said of it before no longer counts.
+    Gone { at: [i32; 3] }
+}
+
+priv fn Extra.place(e: Extra) -> Option<[i32; 3]> {
+    match e {
+        // This is no block entity.
+        .Crystal { .. } => .None
+        .Gateway { at, .. } => .Some(at)
+        .Chest { at, .. } => .Some(at)
+        .Spawner { at, .. } => .Some(at)
+        .Nest { at, .. } => .Some(at)
+        .Gone { at } => .Some(at)
+    }
+}
+
+/// Some biomes by number, one bit each.
+@derive(Copy)
+pub struct Biomes { bits: [u64; 4] }
+
+pub fn Biomes.of(numbers: [u64]) -> Biomes {
+    let s = Biomes { bits: [0u64; 4] }
+    for b in numbers { s.add(b) }
+    s
+}
+
+@inline(always)
+pub fn Biomes.add(mut s: Biomes, b: u64) { s.bits[b >> 6] = s.bits[b >> 6] | (1u64 << (b & 63).to_u32()) }
+
+@inline(always)
+pub fn Biomes.has(s: Biomes, b: u64) -> bool { (s.bits[b >> 6] >> (b & 63).to_u32()) & 1 == 1 }
+
+/// Whether a biome is in both.
+@inline(always)
+pub fn Biomes.meet(a: Biomes, b: Biomes) -> bool { ((a.bits[0] & b.bits[0]) | (a.bits[1] & b.bits[1]) | (a.bits[2] & b.bits[2]) | (a.bits[3] & b.bits[3])) != 0 }
+
+/// What a structure must remember from one chunk to the next: something that the first chunk decided and all
+/// others follow. It belongs to the ground of the chunk that decided, `cx` and `cz`: whoever keeps that must keep the note, and
+/// whoever forgets it must forget the note, or the same chunk comes out differently when it is made again.
+/// `x` and `z` are the chunk where the structure starts, `what` and `piece` its number and that of its piece.
+@derive(Copy, Eq)
+pub struct Note { pub x: i32, pub z: i32, pub what: u32, pub piece: u32, pub value: i32, pub cx: i32, pub cz: i32 }
+
+/// Notes of structures that start further away than this from the ground, in chunks, are forgotten. It is as
+/// much as the largest area of structures.
+const NOTED: i32 = 104
+
+pub struct World {
+    /// The chunks of the rectangle, z before x.
+    plots: Vec<terrain.plot.Plot>
+    /// What is known about each state, one byte.
+    kinds: Vec<u8>
+    /// States below this are air.
+    airs: u16
+    void: u16
+    pub min_y: i32
+    pub ny: i32
+    /// The first chunk of the rectangle and how many there are.
+    x: i32
+    z: i32
+    nx: i32
+    nz: i32
+    /// The chunk that is decorated.
+    pub cx: i32
+    pub cz: i32
+    /// The first block of the 3 x 3 chunks.
+    near_x: i32
+    near_z: i32
+    /// Terrain heights of chunks further away, see `ground`.
+    pub far: Vec<Far>
+    /// Since `at` something outside the 3 x 3 chunks was read, or a rule was met that is not known here.
+    /// The host must let the game do this chunk.
+    pub strayed: bool
+    /// Fluids and blocks to update, and blocks to look at later, in the game's order. One may be there twice.
+    pub ticks: Vec<Tick>
+    pub later: Vec<[i32; 3]>
+    pub extras: Vec<Extra>
+    pub notes: Vec<Note>
+    /// The game's second stream of random numbers for a chunk, which some blocks use and features do not.
+    pub loose: terrain.random.Rng
+    loose_from: terrain.random.Place
+    /// Where `loose` stood when the game's own code began to draw from it, which nobody here can follow.
+    lost: Option<terrain.random.Rng>
+    /// Nothing was decorated since `load`.
+    fresh: bool
+    past: Past
+}
+
+/// The first free heights above the terrain of a chunk outside the rectangle, by map and column.
+pub struct Far { pub x: i32, pub z: i32, pub heights: Vec<i16> }
+
+/// What `undo` needs: the blocks and heights that were written since `begin`, as they were before.
+priv struct Past {
+    /// Where blocks were written and how many, and the blocks one after another.
+    runs: Vec<(u32, u32)>
+    blocks: Vec<u16>
+    used: u64
+    heights: Vec<(u32, i16)>
+    start: Mark
+}
+
+/// A moment to which `undo_to` can go back: how long all lists were.
+@derive(Copy)
+pub struct Mark { runs: u64, used: u64, heights: u64, ticks: u64, later: u64, extras: u64, notes: u64, loose: terrain.random.Rng }
+
+/// An empty world. `kinds` tells one byte for each state.
+pub fn World.new(kinds: [u8], airs: u16, void: u16, loose_from: terrain.random.Place) -> World {
+    World {
+        plots: [], kinds: kinds.to_vec(), airs, void, min_y: 0, ny: 0, x: 0, z: 0, nx: 0, nz: 0
+        cx: 0, cz: 0, near_x: 0, near_z: 0, far: [], strayed: false, ticks: [], later: [], extras: [], notes: []
+        loose: loose_from.at(0, 0, 0), loose_from, lost: .None, fresh: true
+        past: Past { runs: [], blocks: [], used: 0, heights: [], start: Mark { runs: 0, used: 0, heights: 0, ticks: 0, later: 0, extras: 0, notes: 0, loose: loose_from.at(0, 0, 0) } }
+    }
+}
+
+/// Takes over a rectangle of chunks. `surface` and `floor` hold for every column the first free height
+/// above the terrain without its features: SURFACE_WG and FLOOR_WG.
+pub fn World.load(mut w: World, x: i32, z: i32, nx: i32, nz: i32, min_y: i32, ny: i32, blocks: [u16], surface: [i16], floor: [i16], biomes: [u8]) {
+    let columns = (nx * nz).to_u64() * 256
+    assert blocks.len() == columns * ny.to_u64() && biomes.len() == blocks.len() && surface.len() == columns && floor.len() == columns
+    assert ny <= TALLEST && ny % 16 == 0
+    w.x = x
+    w.z = z
+    w.nx = nx
+    w.nz = nz
+    w.min_y = min_y
+    w.ny = ny
+    w.plots.truncate((nx * nz).to_u64())
+    while w.plots.len() < (nx * nz).to_u64() { w.plots.push(terrain.plot.Plot.new()) }
+    let size = 256 * ny.to_u64()
+    for k in 0..w.plots.len() {
+        w.plots[k].reset(ny.to_u64())
+        let _ = std.slice.copy_from(mut w.plots[k].blocks, blocks[k * size..(k + 1) * size])
+        for s in 0..ny.to_u64() / 16 { sort_biomes(mut w.plots[k], biomes[k * size..(k + 1) * size], ny.to_u64(), s) }
+        w.plots[k].top = ny / 16
+        for c in 0..256u64 {
+            let i = k * 256 + c
+            w.plots[k].peak = std.num.max(w.plots[k].peak, floor[i])
+            w.plots[k].heights[c * MAPS + SURFACE_WG] = surface[i]
+            w.plots[k].heights[c * MAPS + FLOOR_WG] = floor[i]
+            // Every map ends where the first one does, or below.
+            let top = w.below(i, ny, 1u8 << SURFACE.to_u8())
+            w.plots[k].heights[c * MAPS + SURFACE] = top
+            for m in 1..LIVE { w.plots[k].heights[c * MAPS + m] = w.below(i, top.to_i32() - min_y, 1u8 << m.to_u8()) }
+        }
+    }
+    w.far.clear()
+    w.ticks.clear()
+    w.later.clear()
+    w.extras.clear()
+    let old = std.mem.take(mut w.notes)
+    for n in old { if n.x >= x - NOTED && n.x < x + nx + NOTED && n.z >= z - NOTED && n.z < z + nz + NOTED { w.notes.push(n) } }
+    w.fresh = true
+    w.begin()
+}
+
+/// Makes the 3 x 3 chunks around chunk `(cx, cz)` the whole world. The caller then puts them in with `trade`.
+@overflow(wrap)
+pub fn World.around(mut w: World, cx: i32, cz: i32, min_y: i32, ny: i32) {
+    assert ny <= TALLEST && ny % 16 == 0
+    w.x = cx - 1
+    w.z = cz - 1
+    w.nx = 3
+    w.nz = 3
+    w.min_y = min_y
+    w.ny = ny
+    w.plots.truncate(9)
+    while w.plots.len() < 9 { w.plots.push(terrain.plot.Plot.new()) }
+    w.fresh = true
+}
+
+/// Gives plot number `k` of the world for another one.
+pub fn World.trade(mut w: World, k: u64, move p: terrain.plot.Plot) -> terrain.plot.Plot { std.mem.replace(mut w.plots[k], move p) }
+
+/// The blocks of chunk number `k` of the world.
+pub fn World.plot(w: World, k: u64) -> view terrain.plot.Plot { w.plots[k] }
+pub fn World.many(w: World) -> u64 { w.plots.len() }
+
+/// The block at a place, see `first`.
+@inline(always)
+pub fn World.block(w: World, at: u64) -> u16 { w.plots[at >> CHUNK].blocks[at & INSIDE] }
+
+/// Sets the block at a place, after `keep`. Height maps and all else stay as they are.
+@inline(always)
+pub fn World.write(mut w: World, at: u64, state: u16) { w.plots[at >> CHUNK].blocks[at & INSIDE] = state }
+
+/// Sixteen blocks above each other. All must be in the chunk, see `has_sixteen`.
+@inline(always)
+pub fn World.sixteen(w: World, at: u64) -> simd<u16, 16> { std.simd.u16x16.load_slice(w.plots[at >> CHUNK].blocks, at & INSIDE) }
+
+@inline(always)
+pub fn World.write_sixteen(mut w: World, at: u64, states: simd<u16, 16>) { std.simd.u16x16.store_slice(states, mut w.plots[at >> CHUNK].blocks, at & INSIDE) }
+
+@inline(always)
+@overflow(wrap)
+pub fn World.has_sixteen(w: World, at: u64) -> bool { (at & INSIDE) + 16 <= w.plots[at >> CHUNK].blocks.len() }
+
+/// The biomes of one of the 3 x 3 chunks: `dx` and `dz` are 0 for the one that is decorated.
+@overflow(wrap)
+pub fn World.present_at(w: World, dx: i32, dz: i32) -> Biomes { w.plots[((w.cx + dx - w.x) * w.nz + w.cz + dz - w.z).to_u64()].present }
+
+/// Whether one of the 3 x 3 chunks has one of these biomes.
+pub fn World.has_any(w: World, biomes: Biomes) -> bool {
+    for dx in -1i32..2 { for dz in -1i32..2 { if biomes.meet(w.present_at(dx, dz)) { return true } } }
+    false
+}
+
+/// Adds section `s` of a chunk whose biomes come block by block, in the order of its blocks.
+priv fn sort_biomes(mut p: terrain.plot.Plot, biomes: [u8], ny: u64, s: u64) {
+    let rows: [u64; 256] = [0u64; 256]
+    let kinds: Vec<u8> = []
+    for c in 0..256u64 {
+        for y in 0..16u64 {
+            let b = biomes[c * ny + s * 16 + y]
+            let k: u64 = 0
+            while k < kinds.len() && kinds[k] != b { k = k + 1 }
+            if k == kinds.len() { kinds.push(b) }
+            rows[y * 16 + c % 16] = rows[y * 16 + c % 16] | (k << (c / 16 * 4).to_u32())
+        }
+    }
+    assert kinds.len() <= terrain.plot.KINDS
+    if kinds.len() == 1 { p.one_biome(kinds[0]) } else { p.mixed_biomes(rows, kinds) }
+}
+
+/// Goes to the chunk that is decorated next. The chunks around it must be in the rectangle.
+pub fn World.at(mut w: World, cx: i32, cz: i32) {
+    assert cx > w.x && cz > w.z && cx + 1 < w.x + w.nx && cz + 1 < w.z + w.nz
+    if w.fresh || cx != w.cx || cz != w.cz { w.loose = w.loose_from.at(cx * 16, 0, cz * 16); w.lost = .None }
+    w.fresh = false
+    w.cx = cx
+    w.cz = cz
+    w.near_x = (cx - 1) * 16
+    w.near_z = (cz - 1) * 16
+    w.strayed = false
+}
+
+/// Starts what `undo` takes back.
+pub fn World.begin(mut w: World) {
+    w.past.runs.clear()
+    w.past.used = 0
+    w.past.heights.clear()
+    w.past.start = w.mark()
+}
+
+pub fn World.mark(w: World) -> Mark {
+    Mark { runs: w.past.runs.len(), used: w.past.used, heights: w.past.heights.len(), ticks: w.ticks.len(), later: w.later.len(), extras: w.extras.len(), notes: w.notes.len(), loose: w.loose }
+}
+
+/// Takes back everything since `begin`, so that the game can decorate the chunk instead.
+pub fn World.undo(mut w: World) { let start = w.past.start; w.undo_to(start) }
+
+/// Takes back everything since a mark that was made after `begin`. Then all is known again.
+pub fn World.undo_to(mut w: World, m: Mark) {
+    let end = w.past.used
+    for r in 0..w.past.runs.len() - m.runs {
+        let (first, many) = w.past.runs[w.past.runs.len() - 1 - r]
+        end = end - many.to_u64()
+        for i in 0..many.to_u64() { let old = w.past.blocks[end + i]; w.write(first.to_u64() + i, old) }
+    }
+    for h in 0..w.past.heights.len() - m.heights {
+        let (at, old) = w.past.heights[w.past.heights.len() - 1 - h]
+        w.plots[at.to_u64() / (256 * MAPS)].heights[at.to_u64() % (256 * MAPS)] = old
+    }
+    w.past.runs.truncate(m.runs)
+    w.past.used = m.used
+    w.past.heights.truncate(m.heights)
+    w.ticks.truncate(m.ticks)
+    w.later.truncate(m.later)
+    w.extras.truncate(m.extras)
+    w.notes.truncate(m.notes)
+    w.loose = m.loose
+    w.strayed = false
+}
+
+/// Remembers `many` blocks from place `first` on for `undo`, before they are written.
+@inline(always)
+pub fn World.keep(mut w: World, first: u64, many: u64) {
+    w.past.runs.push((first.to_u32(), many.to_u32()))
+    let to = w.past.used
+    w.past.used = to + many
+    // Sixteen at once: nearly always that is enough.
+    if to + many + 16 > w.past.blocks.len() { w.past.widen(many) }
+    if w.has_sixteen(first) {
+        std.simd.u16x16.store_slice(w.sixteen(first), mut w.past.blocks, to)
+        for i in 16..many { w.past.blocks[to + i] = w.block(first + i) }
+    } else { for i in 0..many { w.past.blocks[to + i] = w.block(first + i) } }
+}
+
+@cold
+priv fn Past.widen(mut p: Past, many: u64) { for _ in 0..p.blocks.len() + many + 1024 { p.blocks.push(0) } }
+
+@inline(always)
+priv fn World.height(w: World, column: u64, map: u64) -> i16 { w.plots[column >> 8].heights[(column & 255) * MAPS + map] }
+
+@inline(always)
+priv fn World.set_top(mut w: World, column: u64, map: u64, top: i16) {
+    w.past.heights.push(((column * MAPS + map).to_u32(), w.height(column, map)))
+    w.plots[column >> 8].heights[(column & 255) * MAPS + map] = top
+}
+
+/// The first free height above the highest block that counts for `bit`, among the lowest `h` blocks of a column.
+@overflow(wrap)
+priv fn World.below(w: World, column: u64, h: i32, bit: u8) -> i16 {
+    let first = w.lowest(column)
+    let i = h.to_u64()
+    while i > 0 && (w.kinds[w.block(first + i - 1).to_u64()] & bit) == 0 { i = i - 1 }
+    (w.min_y + i.to_i32()).to_i16()
+}
+
+/// Whether a column is in the 3 x 3 chunks.
+@inline(always)
+@overflow(wrap)
+pub fn World.near(w: World, x: i32, z: i32) -> bool { (x - w.near_x).to_u32() < 48 && (z - w.near_z).to_u32() < 48 }
+
+/// The number of a column.
+@inline(always)
+@overflow(wrap)
+pub fn World.column(w: World, x: i32, z: i32) -> u64 {
+    let c = ((x >> 4) - w.x) * w.nz + (z >> 4) - w.z
+    (c * 256 + (x & 15) * 16 + (z & 15)).to_u64()
+}
+
+/// The place of the lowest block of a column, for `block` and `write`. Those above follow it, also those of the next
+/// columns in the same chunk.
+@inline(always)
+@overflow(wrap)
+pub fn World.first(w: World, x: i32, z: i32) -> u64 {
+    let c = ((x >> 4) - w.x) * w.nz + (z >> 4) - w.z
+    (c.to_u64() << CHUNK) + ((x & 15) * 16 + (z & 15)).to_u64() * w.ny.to_u64()
+}
+
+/// The same by the number of the column.
+@inline(always)
+@overflow(wrap)
+priv fn World.lowest(w: World, column: u64) -> u64 { ((column >> 8) << CHUNK) + (column & 255) * w.ny.to_u64() }
+
+@inline(always)
+@overflow(wrap)
+pub fn World.inside(w: World, y: i32) -> bool { (y - w.min_y).to_u32() < w.ny.to_u32() }
+
+/// The state of a block.
+@inline
+@overflow(wrap)
+pub fn World.get(mut w: World, x: i32, y: i32, z: i32) -> u16 {
+    if !w.near(x, z) { w.strayed = true; return w.void }
+    if !w.inside(y) { return w.void }
+    let s = w.block(w.first(x, z) + (y - w.min_y).to_u64())
+    // The game reads all kinds of air as plain air where a section has nothing else.
+    if s != 0 && s < w.airs && w.only_air(w.column(x, z), y - w.min_y) { return 0 }
+    s
+}
+
+/// The state that is stored for a block, whatever the game would read there.
+@overflow(wrap)
+pub fn World.held(w: World, x: i32, y: i32, z: i32) -> u16 { if w.near(x, z) && w.inside(y) { w.block(w.first(x, z) + (y - w.min_y).to_u64()) } else { w.void } }
+
+/// States with a number below this are air.
+@inline(always)
+pub fn World.airs(w: World) -> u16 { w.airs }
+
+/// Whether number `i` of `extras` still holds: the block may have been taken away since, and another one put there.
+pub fn World.is_current(w: World, i: u64) -> bool {
+    if w.extras[i] is .Gone { .. } { return false }
+    let .Some(at) = w.extras[i].place() else { return true }
+    for k in i + 1..w.extras.len() { if w.extras[k] is .Gone { at: gone } { if gone == at { return false } } }
+    true
+}
+
+/// Whether a state is one of the three kinds of air.
+@inline(always)
+pub fn World.is_air(w: World, state: u16) -> bool { state < w.airs }
+
+/// Whether one state can become the other by a write to `blocks` alone: the same height maps count both,
+/// and the game does not look at the new one later.
+pub fn World.alike(w: World, old: u16, new: u16) -> bool {
+    let k = w.kinds[new.to_u64()]
+    ((w.kinds[old.to_u64()] ^ k) & 0x0f) == 0 && (k & (LATER | LATER_ABOVE)) == 0
+}
+
+/// Sets a block as most features do: height maps follow, neighbours are not told.
+@overflow(wrap)
+pub fn World.set(mut w: World, x: i32, y: i32, z: i32, state: u16) {
+    if !w.near(x, z) { return }
+    let kind = w.kinds[state.to_u64()]
+    if (kind & (LATER | LATER_ABOVE)) != 0 { w.look_later(x, if (kind & LATER) != 0 { y } else { y + 1 }, z) }
+    w.put(x, y, z, state)
+}
+
+/// As `set`, but the game does not look at the block later.
+@overflow(wrap)
+pub fn World.put(mut w: World, x: i32, y: i32, z: i32, state: u16) {
+    if !w.near(x, z) || !w.inside(y) { return }
+    let c = w.column(x, z)
+    let h = y - w.min_y
+    let i = w.lowest(c) + h.to_u64()
+    let old = w.block(i)
+    // The game does not turn other kinds of air into plain air where a section has nothing else.
+    if state == 0 && old != 0 && old < w.airs && w.only_air(c, h) { return }
+    w.keep(i, 1)
+    w.write(i, state)
+    if h >> 4 >= w.plots[c >> 8].top && state != 0 { w.plots[c >> 8].top = (h >> 4) + 1 }
+    let kind = w.kinds[state.to_u64()]
+    if (w.kinds[old.to_u64()] & ENTITY) > (kind & ENTITY) { w.extras.push(Extra.Gone { at: [x, y, z] }) }
+    for m in 0..LIVE {
+        let top = w.height(c, m).to_i32()
+        if y < top - 1 { continue }
+        let bit = 1u8 << m.to_u8()
+        if (kind & bit) != 0 { if y >= top { w.set_top(c, m, (y + 1).to_i16()) } } else if y == top - 1 { let low = w.below(c, h, bit); w.set_top(c, m, low) }
+    }
+}
+
+/// Whether the 16 x 16 x 16 blocks around height `h` of a column are all air.
+@cold
+@overflow(wrap)
+priv fn World.only_air(w: World, column: u64, h: i32) -> bool {
+    let (from, low) = (column & ~255u64, (h & ~15).to_u64())
+    for c in from..from + 256 { for k in low..low + 16 { if w.block(w.lowest(c) + k) >= w.airs { return false } } }
+    true
+}
+
+/// The game's own code draws from its copy of `loose` from now on. Returns whether that copy is right, as it
+/// is if nothing here has drawn in this chunk. What stands in the chunk stays right as long as nothing
+/// here draws after that, see `sure`.
+pub fn World.guest_draws(mut w: World) -> bool {
+    if w.lost is .None { w.lost = .Some(w.loose) }
+    alike(w.loose, w.loose_from.at(w.cx * 16, 0, w.cz * 16))
+}
+
+/// Whether all that was done in this chunk is what the game does.
+pub fn World.sure(w: World) -> bool {
+    if w.strayed { return false }
+    if w.lost is .Some(then) { alike(w.loose, then) } else { true }
+}
+
+/// Whether two streams go on alike.
+priv fn alike(a: terrain.random.Rng, b: terrain.random.Rng) -> bool {
+    match a {
+        .Xoro { lo, hi } => if b is .Xoro { lo: l, hi: h } { lo == l && hi == h } else { false }
+        .Legacy { seed } => if b is .Legacy { seed: s } { seed == s } else { false }
+    }
+}
+
+/// What was noted about a piece of a structure, or nothing.
+pub fn World.note_of(w: World, x: i32, z: i32, what: u32, piece: u32) -> Option<i32> {
+    for n in w.notes { if n.x == x && n.z == z && n.what == what && n.piece == piece { return .Some(n.value) } }
+    .None
+}
+
+/// Notes a block that the game must look at once the chunk is finished.
+pub fn World.look_later(mut w: World, x: i32, y: i32, z: i32) { if w.inside(y) { w.later.push([x, y, z]) } }
+
+/// The first free height of a column in one of the six maps.
+@inline
+@overflow(wrap)
+pub fn World.top(mut w: World, map: u64, x: i32, z: i32) -> i32 {
+    if !w.near(x, z) { w.strayed = true; return w.min_y }
+    w.height(w.column(x, z), map).to_i32()
+}
+
+/// The first free height above the terrain without its features, in SURFACE_WG or FLOOR_WG. As nothing
+/// changes these two, they may be asked for in the whole rectangle and in the chunks of `far`.
+@overflow(wrap)
+pub fn World.ground(mut w: World, map: u64, x: i32, z: i32) -> i32 {
+    let (cx, cz) = (x >> 4, z >> 4)
+    if cx >= w.x && cx < w.x + w.nx && cz >= w.z && cz < w.z + w.nz { return w.height(w.column(x, z), map).to_i32() }
+    for f in w.far { if f.x == cx && f.z == cz { return f.heights[(map - SURFACE_WG) * 256 + ((x & 15) * 16 + (z & 15)).to_u64()].to_i32() } }
+    w.strayed = true
+    w.min_y
+}
+
+/// The biome of a block. Above and below the world it is that of the nearest height.
+@overflow(wrap)
+pub fn World.biome(mut w: World, x: i32, y: i32, z: i32) -> u8 {
+    if !w.near(x, z) { w.strayed = true; return 0 }
+    let c = w.column(x, z)
+    let h = std.num.max(0i32, std.num.min(y - w.min_y, w.ny - 1)).to_u64()
+    w.plots[c >> 8].biome(c & 255, h)
+}
+
+/// True if one of the six blocks around is air.
+@overflow(wrap)
+pub fn World.beside_air(w: World, x: i32, y: i32, z: i32) -> bool {
+    let h = y - w.min_y
+    if h <= 0 || h + 1 >= w.ny { return true }
+    let up = h.to_u64()
+    let own = w.first(x, z) + up
+    w.block(own - 1) < w.airs || w.block(own + 1) < w.airs
+        || w.block(w.first(x - 1, z) + up) < w.airs || w.block(w.first(x + 1, z) + up) < w.airs
+        || w.block(w.first(x, z - 1) + up) < w.airs || w.block(w.first(x, z + 1) + up) < w.airs
+}
+
+/// True if the terrain reaches height `y` somewhere in a square of columns.
+@overflow(wrap)
+pub fn World.ground_reaches(w: World, x: i32, z: i32, side: i32, y: i32) -> bool {
+    // Chunk by chunk: most squares in the air are far above the highest column of all their chunks.
+    let (end_x, end_z) = (x + side, z + side)
+    for cx in (x >> 4)..((end_x - 1) >> 4) + 1 {
+        for cz in (z >> 4)..((end_z - 1) >> 4) + 1 {
+            let c = ((cx - w.x) * w.nz + cz - w.z).to_u64()
+            if w.plots[c].peak.to_i32() < y { continue }
+            for i in std.num.max(x, cx * 16)..std.num.min(end_x, cx * 16 + 16) {
+                for k in std.num.max(z, cz * 16)..std.num.min(end_z, cz * 16 + 16) {
+                    if w.height(w.column(i, k), FLOOR_WG).to_i32() >= y { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The four height maps of all columns that follow the blocks, for proofs: map after map.
+pub fn World.tops(w: World, mut out: [i16]) {
+    let columns = w.plots.len() * 256
+    assert out.len() == LIVE * columns
+    for m in 0..LIVE { for c in 0..columns { out[m * columns + c] = w.height(c, m) } }
+}
+
+/// The block in a direction: down, up, north, south, west, east.
+@inline(always)
+pub fn beside(x: i32, y: i32, z: i32, side: u64) -> (i32, i32, i32) {
+    match side {
+        0 => (x, y - 1, z), 1 => (x, y + 1, z), 2 => (x, y, z - 1), 3 => (x, y, z + 1), 4 => (x - 1, y, z), _ => (x + 1, y, z)
+    }
+}

@@ -1,0 +1,167 @@
+/// How blocks of a template and the blocks around it answer to each other. The answers are the game's, see
+/// `terrain.asked`. Only walls and doors have too many states and cases for the host to ask about, so they
+/// are worked out here.
+namespace terrain.structures
+
+const WALL: u8 = 1
+const LOWER_HALF: u8 = 2
+const UPPER_HALF: u8 = 3
+/// Its answer changes once it waits for an update, and the trees of the host do not know that.
+const WAITS: u8 = 4
+
+struct Joints {
+    edges: terrain.tree_edge.Edges
+    /// For each state whether it is worked out here, as one of the numbers above, else 0.
+    own: Vec<u8>
+    /// For a wall its place in `walls`, counted over all rows. For a door the state of its other half.
+    row: Vec<u32>
+    /// By kind of wall: dry, then wet, each by arms (north, east, south, west in base 3), then without and with a post.
+    walls: Vec<[u16; 324]>
+    /// By arm: what a wall reaches out to.
+    reach: Vec<terrain.blocks.Set>
+    /// Lies on the post of a wall below, or on its arm to the north, east, south, west.
+    presses: Vec<terrain.blocks.Set>
+    /// A post stands under it whatever the arms are.
+    posts: terrain.blocks.Set
+    /// Carries a door.
+    floor: terrain.blocks.Set
+}
+
+const ARMS: [str; 3] = ["none", "low", "tall"]
+/// The arms of a wall in the order of `Joints.walls`, by name and as `terrain.world.beside` counts sides.
+const ARM_NAMES: [str; 4] = ["north", "east", "south", "west"]
+const ARM_SIDES: [u64; 4] = [2, 5, 3, 4]
+
+fn Joints.read(b: terrain.blocks.Blocks) -> Joints fails { terrain.Unsupported } {
+    let j = Joints {
+        edges: terrain.tree_edge.read(b)?, own: std.Vec.filled(b.many, 0u8), row: std.Vec.filled(b.many, 0u32), floor: b.mark("sturdy up")?, walls: [], reach: [b.mark("wall reaches $s")? for s in ARM_NAMES]
+        presses: [b.mark("presses $s")? for s in ["post", "north", "east", "south", "west"]], posts: b.tag("wall_post_override")?
+    }
+    let doors = b.mark("door")?
+    for i in 0..b.many {
+        let s = i.to_u16()
+        if !doors.has(s) { continue }
+        let upper = (b.value(s, "half") ?? "") == "upper"
+        j.own[i] = if upper { UPPER_HALF } else { LOWER_HALF }
+        j.row[i] = b.must(s, "half", if upper { "lower" } else { "upper" })?.to_u32()
+    }
+    let waiting = b.mark("waits")?
+    for i in 0..b.many { if waiting.has(i.to_u16()) { j.own[i] = WAITS } }
+    let walls = b.mark("wall")?
+    // All walls list their states in one order, so it is worked out once.
+    let order: Vec<u64> = []
+    for o in b.list {
+        if !walls.has(o.states[0]) { continue }
+        if order.is_empty() {
+            for i in 0..324u64 {
+                let arms = i / 2 % 81
+                let text = "east=${ARMS[arms / 9 % 3]},north=${ARMS[arms / 27]},south=${ARMS[arms / 3 % 3]},up=${if i % 2 == 1 { "true" } else { "false" }},waterlogged=${if i >= 162 { "true" } else { "false" }},west=${ARMS[arms % 3]}"
+                for k in 0..o.texts.len() { if o.texts[k] == text { order.push(k) } }
+            }
+        }
+        if order.len() != 324 || o.states.len() != 324 { fail terrain.Unsupported { why: "${o.name} is an unusual wall" } }
+        let row: [u16; 324] = [0; 324]
+        for i in 0..324u64 {
+            row[i] = o.states[order[i]]
+            j.own[row[i].to_u64()] = WALL
+            j.row[row[i].to_u64()] = (j.walls.len() * 324 + i).to_u32()
+        }
+        j.walls.push(row)
+    }
+    j
+}
+
+/// What the block `s` becomes now that the neighbour on `side` is `other`.
+@inline
+fn Joints.meet(j: Joints, mut w: terrain.world.World, at: Spot, side: u64, s: u16, other: u16) -> u16 {
+    match j.own[s.to_u64()] {
+        0 => j.edges.answer(mut w, at.x, at.y, at.z, side, s, other)
+        1 => j.wall(mut w, at, side, s, other)
+        4 => {
+            for t in w.ticks { if !t.fluid && t.x == at.x && t.y == at.y && t.z == at.z { w.strayed = true; return s } }
+            j.edges.answer(mut w, at.x, at.y, at.z, side, s, other)
+        }
+        _ => j.door(side, s, other)
+    }
+}
+
+/// One half of a door follows the other, and the lower one falls without a floor.
+priv fn Joints.door(j: Joints, side: u64, s: u16, other: u16) -> u16 {
+    let half = j.own[s.to_u64()]
+    let beside = j.own[other.to_u64()]
+    if side == (if half == UPPER_HALF { 0u64 } else { 1 }) { return if beside + half == LOWER_HALF + UPPER_HALF { j.row[other.to_u64()].to_u16() } else { 0 } }
+    if side == 0 && !j.floor.has(other) { 0 } else { s }
+}
+
+priv fn Joints.at_side(j: Joints, mut w: terrain.world.World, at: Spot, side: u64) -> u16 { let (x, y, z) = terrain.world.beside(at.x, at.y, at.z, side); w.get(x, y, z) }
+
+/// A wall reaches out to what is beside it, higher where something lies on it.
+@overflow(wrap)
+priv fn Joints.wall(j: Joints, mut w: terrain.world.World, at: Spot, side: u64, s: u16, other: u16) -> u16 {
+    let place = j.row[s.to_u64()].to_u64()
+    let wet = place % 324 >= 162
+    if wet { w.ticks.push(terrain.world.Tick { x: at.x, y: at.y, z: at.z, state: s, fluid: true }) }
+    if side == 0 { return s }
+    let above = if side == 1 { other } else { w.get(at.x, at.y + 1, at.z) }
+    let old = place % 324 / 2 % 81
+    let arms: [u64; 4] = [old / 27, old / 9 % 3, old / 3 % 3, old % 3]
+    for i in 0..4u64 {
+        let on = if ARM_SIDES[i] == side { j.reach[i].has(other) } else { arms[i] != 0 }
+        arms[i] = if !on { 0 } else if j.presses[i + 1].has(above) { 2 } else { 1 }
+    }
+    let post = j.own[above.to_u64()] == WALL && j.row[above.to_u64()] % 2 == 1
+    if !post {
+        let (n, e, s, t) = (arms[0], arms[1], arms[2], arms[3])
+        let bend = n + e + s + t == 0 || (n == 0) != (s == 0) || (t == 0) != (e == 0)
+        post = bend || (!(n == 2 && s == 2 || e == 2 && t == 2) && (j.posts.has(above) || j.presses[0].has(above)))
+    }
+    j.walls[place / 324][(arms[0] * 27 + arms[1] * 9 + arms[2] * 3 + arms[3]) * 2 + (if post { 1 } else { 0 }) + (if wet { 162 } else { 0 })]
+}
+
+/// The first step after a template is placed: the blocks inside and outside its surface answer to each
+/// other, side by side along z, then y, then x. `full` tells which places of `box` the template filled.
+@overflow(wrap)
+fn Joints.surface(j: Joints, mut w: terrain.world.World, box: Box, full: [bool]) {
+    let size: [i32; 3] = [box.wide(), box.tall(), box.deep()]
+    // Along z for each x and y; along y for each z and x; along x for each y and z.
+    for (along, outer, inner) in [(2u64, 0u64, 1u64), (1, 2, 0), (0, 1, 2)] {
+        for a in 0..size[outer] {
+            for b in 0..size[inner] {
+                let was = false
+                for c in 0..=size[along] {
+                    let p: [i32; 3] = [0; 3]
+                    p[outer] = a
+                    p[inner] = b
+                    p[along] = c
+                    let now = c < size[along] && full[((p[0] * size[2] + p[2]) * size[1] + p[1]).to_u64()]
+                    let low = [4u64, 0, 2][along]
+                    if now && !was { j.face(mut w, Spot { x: box.x0 + p[0], y: box.y0 + p[1], z: box.z0 + p[2] }, low) }
+                    if was && !now {
+                        p[along] = c - 1
+                        j.face(mut w, Spot { x: box.x0 + p[0], y: box.y0 + p[1], z: box.z0 + p[2] }, low ^ 1)
+                    }
+                    was = now
+                }
+            }
+        }
+    }
+}
+
+/// Two blocks answer to each other.
+priv fn Joints.face(j: Joints, mut w: terrain.world.World, at: Spot, side: u64) {
+    let (nx, ny, nz) = terrain.world.beside(at.x, at.y, at.z, side)
+    let s = w.get(at.x, at.y, at.z)
+    let other = w.get(nx, ny, nz)
+    let now = j.meet(mut w, at, side, s, other)
+    if now != s { w.set(at.x, at.y, at.z, now) }
+    let then = j.meet(mut w, Spot { x: nx, y: ny, z: nz }, side ^ 1, other, now)
+    if then != other { w.set(nx, ny, nz, then) }
+}
+
+/// The second step: a block that was placed looks at all its neighbours.
+fn Joints.settle(j: Joints, mut w: terrain.world.World, at: Spot) {
+    let s = w.get(at.x, at.y, at.z)
+    let now = s
+    for side in [4u64, 5, 2, 3, 0, 1] { let other = j.at_side(mut w, at, side); now = j.meet(mut w, at, side, now, other) }
+    if now != s { w.put(at.x, at.y, at.z, now) }
+}

@@ -1,0 +1,48 @@
+/// The world of a handle of `terrain.feature_abi` for the game's own code, which builds in it block by block.
+/// Everything happens in the chunk that was decorated last and the eight around it.
+namespace terrain.guest_abi
+
+/// Goes to chunk `(x, z)` before its first step, so that `undo` can come back to here.
+@export("vessel_terrain_guest_begin")
+pub fn begin(features: u64, x: i32, z: i32) -> i32 { terrain.feature_abi.lend_world(features) { mut w => w.at(x, z); w.begin(); 1 } }
+
+/// Leaves the world as it was at `begin`.
+@export("vessel_terrain_guest_undo")
+pub fn undo(features: u64) -> i32 { terrain.feature_abi.lend_world(features) { mut w => w.undo(); 1 } }
+
+/// Copies the blocks of a chunk out. Returns 1.
+@export("vessel_terrain_guest_blocks")
+pub fn blocks(features: u64, x: i32, z: i32, mut out: [u16]) -> i32 {
+    terrain.feature_abi.lend_world(features) { mut w =>
+        let _ = std.slice.copy_from(mut out, w.plot(w.column(x * 16, z * 16) >> 8).blocks)
+        1
+    }
+}
+
+/// Sets a block, and the height maps follow. Returns the state that is there now.
+@export("vessel_terrain_guest_set")
+pub fn set(features: u64, x: i32, y: i32, z: i32, state: i32) -> i32 {
+    terrain.feature_abi.lend_world(features) { mut w => w.put(x, y, z, state.to_u16()); w.held(x, y, z).to_i32() }
+}
+
+/// Notes what is to happen once the chunk is finished: the game looks at a block (kind 0), or updates a
+/// block (1) or a fluid (2) of this state.
+@export("vessel_terrain_guest_note")
+pub fn note(features: u64, x: i32, y: i32, z: i32, state: i32, kind: i32) -> i32 {
+    terrain.feature_abi.lend_world(features) { mut w =>
+        if kind == 0 { w.look_later(x, y, z) } else { w.ticks.push(terrain.world.Tick { x, y, z, state: state.to_u16(), fluid: kind == 2 }) }
+        1
+    }
+}
+
+/// The first free height of a column in one of the six maps of `terrain.world`.
+@export("vessel_terrain_guest_top")
+pub fn top(features: u64, map: i32, x: i32, z: i32) -> i32 { terrain.feature_abi.lend_world(features) { mut w => w.top(map.to_u64(), x, z) } }
+
+@export("vessel_terrain_guest_biome")
+pub fn biome(features: u64, x: i32, y: i32, z: i32) -> i32 { terrain.feature_abi.lend_world(features) { mut w => w.biome(x, y, z).to_i32() } }
+
+/// Must be asked before the game's code draws from its random numbers of the chunk. Returns 1 if they are
+/// right, or 0 if something here has drawn from them; then the game must decorate the chunk.
+@export("vessel_terrain_guest_draws")
+pub fn draws(features: u64) -> i32 { terrain.feature_abi.lend_world(features) { mut w => if w.guest_draws() { 1 } else { 0 } } }

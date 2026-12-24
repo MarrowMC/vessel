@@ -1,0 +1,65 @@
+/// How blocks answer to a new neighbour, for `terrain.tree_rim`, which asks as little as it can.
+///
+/// The answers come from the game, see `terrain.asked`. Where the host found none, a tree that meets the
+/// block strays: the host redoes the chunk. Only the carpet of pale moss has code of its own.
+namespace terrain.tree_edge
+
+pub struct Edges {
+    asked: terrain.asked.Asked
+    /// For each state what `nature` answers.
+    natures: Vec<u8>
+    /// What a leaf schedules beside air, `LOOK` if more happens then.
+    wakes: Vec<u32>
+    futures: terrain.asked.Futures
+    carpets: terrain.tree_moss.Carpets
+}
+
+// Bits of `nature`. A neighbour can matter to the state:
+pub const HEARS: u8 = 1
+/// Some leaf tells it apart from air.
+pub const NEAR: u8 = 2
+/// `rests` may say that nothing can happen to it.
+pub const MAY_REST: u8 = 4
+
+const LOOK: u32 = std.u32.MAX
+
+pub fn read(b: terrain.blocks.Blocks) -> Edges fails { terrain.Unsupported } {
+    let leaves = b.mark("distance")?
+    let e = Edges { asked: b.asked.clone(), natures: std.Vec.filled(b.many, 0u8), wakes: std.Vec.filled(b.many, LOOK), futures: b.asked.futures(), carpets: terrain.tree_moss.read(b)? }
+    let near = b.asked.told_apart(leaves, b.many)
+    for i in 0..b.many {
+        let s = i.to_u16()
+        let n: u8 = if near[i] { NEAR } else { 0 }
+        if b.asked.hears(s) {
+            n = n | HEARS
+            // Leaves far from a log always want something.
+            if !leaves.has(s) && b.asked.knows(s) { n = n | MAY_REST }
+        }
+        e.natures[i] = n
+        if b.asked.beside_air(s) is .Some(wishes) { e.wakes[i] = wishes }
+    }
+    e
+}
+
+/// What the block `s` becomes now that the neighbour on `side` is `other`.
+@inline
+pub fn Edges.answer(e: Edges, mut w: terrain.world.World, x: i32, y: i32, z: i32, side: u64, s: u16, other: u16) -> u16 {
+    if e.natures[s.to_u64()] & HEARS == 0 { return s }
+    if e.carpets.has(s) { return e.carpets.answer(mut w, x, y, z, s) }
+    e.asked.answer(mut w, x, y, z, side, s, other)
+}
+
+@inline(always)
+pub fn Edges.nature(e: Edges, s: u16) -> u8 { e.natures[s.to_u64()] }
+
+/// Whether nothing at all will happen to a block while a tree is finished: what holds it is there and
+/// stays there. `above`: this was found out for the block above it.
+@inline
+pub fn Edges.rests(e: Edges, mut w: terrain.world.World, x: i32, y: i32, z: i32, s: u16, above: bool) -> bool { e.asked.rests(e.futures, mut w, x, y, z, s, above) }
+
+/// What a leaf does whose neighbour is to it like air.
+@inline
+pub fn Edges.wake_leaf(e: Edges, mut w: terrain.world.World, x: i32, y: i32, z: i32, s: u16) {
+    let wishes = e.wakes[s.to_u64()]
+    if wishes != LOOK { terrain.asked.wish(mut w, x, y, z, s, wishes) } else { let _ = e.asked.answer(mut w, x, y, z, 0, s, 0) }
+}

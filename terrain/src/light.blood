@@ -1,0 +1,891 @@
+/// Sky and block light of a finished region in one go.
+///
+/// Light loses at least one level per block, so it can be drawn level by level: all blocks of level 15,
+/// then all of 14, and so on. A level is a set of blocks and a set is bits: one word holds 32 blocks of
+/// a column, and one step of light is a few shifts. Nothing is queued and no block is visited twice.
+///
+/// Heights count from the bottom of the light, one section (16 blocks) below the world. A cell is
+/// 16 x 32 x 16 blocks: 256 words, x runs fastest, then z. Most cells are all dark or all open to the
+/// sky and are never touched.
+namespace terrain.light
+
+const CELL: u64 = 256
+/// A row of a cell with one word of each neighbour at its ends, and the rows of a cell with one more before and after.
+const ROW: u64 = 18
+const FRAMED: u64 = 324
+/// Bytes per block state in the table a host gives.
+pub const STATE: u64 = 12
+/// Bytes of light per section.
+pub const SECTION: u64 = 2048
+
+/// What the results say about one section.
+pub const ABSENT: u8 = 0
+pub const DARK: u8 = 1
+pub const BRIGHT: u8 = 2
+pub const MIXED: u8 = 3
+
+/// What a block means for light. The states of a game are numbered in this order, so that a few
+/// comparisons sort sixteen blocks at once.
+const AIR: u64 = 0
+/// Not air, but light passes as if it were.
+const CLEAR: u64 = 1
+/// Stops the sky from shining straight down and is otherwise like air: water, leaves.
+const DIM: u64 = 2
+const SOLID: u64 = 3
+/// Gives light or has an outline: needs a look at its state.
+const ODD: u64 = 4
+
+const WEST: u64 = 0
+const EAST: u64 = 1
+const DOWN: u64 = 2
+const UP: u64 = 3
+const NORTH: u64 = 4
+const SOUTH: u64 = 5
+
+/// `Light.slot_of` for a cell that is all sky.
+const OPEN: u32 = 0xffff_ffff
+
+/// The block states of a game, prepared for light.
+pub struct Table {
+    /// The first number of each kind.
+    first: [u16; 5]
+    states: Vec<u8>
+    closed: Vec<u8>
+    outlines: u64
+}
+
+/// The light of one cell while it spreads.
+priv struct Slot {
+    cell: u64
+    /// The blocks that got the last level and the ones that get the next, framed. They swap every level.
+    front: [[u32; 324]; 2]
+    /// The level each front holds; any other level means it is empty.
+    level: [u32; 2]
+    /// Bits by direction: where each front touches the side of the cell.
+    sides: [u32; 2]
+    /// Blocks that take no more light: solid, outside the stored sections, or lit already.
+    shut: [u32; 256]
+    /// The four bits of the levels.
+    planes: [[u32; 256]; 4]
+}
+
+/// For each direction, the blocks light can not enter from there because of the outlines of two blocks.
+priv struct Walls { into: [[u32; 256]; 6] }
+
+/// A block with an outline or its own light.
+@derive(Copy)
+priv struct Lamp { cell: u32, at: u32, blocks: u32 }
+
+@derive(Copy)
+priv struct Shaped { cell: u32, column: u32, blocks: u32, state: u32 }
+
+/// Below an island the game stores no light for sections far from any block. Light at the last stored row
+/// above such a hole falls through it, and enters the next chunk along the whole height of the hole.
+@derive(Copy)
+priv struct Chute {
+    from_cell: u64
+    to_cell: u64
+    to_chunk: u64
+    side: u64
+    /// The height of the row inside its cell.
+    bit: u32
+    /// The sections of the other chunk that open to the hole.
+    sections: u32
+}
+
+/// The memory of one thread. Everything in it is about the last region.
+pub struct Light {
+    nx: u64
+    nz: u64
+    /// Cells per chunk.
+    high: u64
+    solid: Vec<u32>
+    /// For each column the lowest height from which the sky is straight above.
+    stops: Vec<u32>
+    /// The lowest and highest stop of a chunk.
+    lowest: Vec<u32>
+    highest: Vec<u32>
+    /// Bits by section: has blocks; is stored by the game, which is every section next to one with blocks.
+    filled: Vec<u32>
+    stored: Vec<u32>
+    lamps: Vec<Vec<Lamp>>
+    shaped: Vec<Shaped>
+    wall_of: Vec<u32>
+    walls: Vec<Walls>
+    walls_used: u64
+    slot_of: Vec<u32>
+    slots: Vec<Slot>
+    slots_used: u64
+    chutes: Vec<Chute>
+    active: Vec<u32>
+    next: Vec<u32>
+    /// The level for which a cell was last looked at.
+    seen: Vec<u8>
+}
+
+@inline(always)
+priv fn at(m: [u32], i: u64) -> simd<u32, 8> { std.simd.u32x8.load_slice(m, i) }
+
+@inline(always)
+priv fn put(mut m: [u32], i: u64, x: simd<u32, 8>) { std.simd.u32x8.store_slice(x, mut m, i) }
+
+@inline(always)
+priv fn all(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+
+/// Takes `STATE` bytes per block state: light given, light taken, 1 for air, 0, the numbers of the
+/// outlines of its faces west, east, down, up, north and south (0 is none), 0, 0. `closed` says for each
+/// pair of outlines whether the two together stop light.
+///
+/// The host numbers the states so that all air comes first, then what light passes unhindered, then what
+/// takes one level, then what stops all light, and last all states with an outline or a light of their own.
+pub fn Table.new(states: [u8], closed: [u8]) -> Table fails { terrain.Unsupported } {
+    let n = states.len() / STATE
+    let outlines: u64 = 1
+    while outlines * outlines < closed.len() { outlines = outlines + 1 }
+    // A number no block has stands for a kind that is missing.
+    let first: [u16; 5] = [0u16; 5]
+    let last = AIR
+    if n > 65535 { fail terrain.Unsupported { why: "more than 65535 block states" } }
+    for i in 0..n {
+        let s = states[i * STATE..(i + 1) * STATE]
+        if s[1] > 1 && s[1] != 15 { fail terrain.Unsupported { why: "a block state that takes ${s[1].to_u64()} levels of light" } }
+        let odd = s[0] != 0
+        for f in 4..10u64 {
+            if s[f] != 0 { odd = true }
+            if s[f].to_u64() >= outlines { fail terrain.Unsupported { why: "an outline without a row in the table" } }
+        }
+        let kind = if odd { ODD } else if s[1] == 15 { SOLID } else if s[1] == 1 { DIM } else if s[2] == 1 { AIR } else { CLEAR }
+        if kind < last { fail terrain.Unsupported { why: "block states that are not numbered by what they mean for light" } }
+        while last < kind { last = last + 1; first[last] = i.to_u16() }
+    }
+    while last < ODD { last = last + 1; first[last] = n.to_u16() }
+    Table { first, states: states.to_vec(), closed: closed.to_vec(), outlines }
+}
+
+pub fn Light.new() -> Light {
+    let lamps: Vec<Vec<Lamp>> = []
+    for _ in 0..16u64 { lamps.push([]) }
+    Light {
+        nx: 0, nz: 0, high: 0, solid: [], stops: [], lowest: [], highest: [], filled: [], stored: [], lamps: move lamps, shaped: [],
+        wall_of: [], walls: [], walls_used: 0, slot_of: [], slots: [], slots_used: 0, chutes: [], active: [], next: [], seen: [],
+    }
+}
+
+/// Sections of light in a column of a world `ny` blocks high: one more below and above.
+pub fn sections(ny: u64) -> u64 { ny / 16 + 2 }
+
+/// Lights `nx` x `nz` chunks. The outermost ring of chunks is only read, results are for the others, in
+/// the same order: x, then z.
+///
+/// `blocks` holds 256 * `ny` block states per chunk: y runs fastest, then z, then x. `tops` says for each
+/// chunk above how many sections there is only air; those are not read. `kinds` gets one byte per section,
+/// first the sky's, then the blocks' own light. `light` has room for all sections in the same order, half
+/// a byte per block, x fastest, then z, then y; only `MIXED` sections are written.
+@overflow(wrap)
+pub fn Light.region(mut l: Light, t: Table, blocks: [u16], tops: [u8], nx: u64, nz: u64, ny: u64, sky: bool, mut kinds: [u8], mut light: [u8]) {
+    assert blocks.len() == nx * nz * ny * 256 && tops.len() == nx * nz
+    l.start(nx, nz, sections(ny) / 2)
+    for c in 0..nx * nz { l.read(t, blocks[c * ny * 256..(c + 1) * ny * 256], c, ny, std.num.min(tops[c].to_u64(), ny / 16)) }
+    l.build_walls(t, ny) { c, i => blocks[c * 256 * ny + i] }
+    l.draw(ny, sky, mut kinds, mut light)
+}
+
+/// The same for chunks that do not lie one after another in memory: chunk `(x, z)` is `plots[first + x * wide + z]`.
+@overflow(wrap)
+pub fn Light.plots(mut l: Light, t: Table, plots: Vec<terrain.plot.Plot>, first: u64, wide: u64, nx: u64, nz: u64, ny: u64, sky: bool, mut kinds: [u8], mut light: [u8]) {
+    l.start(nx, nz, sections(ny) / 2)
+    for c in 0..nx * nz {
+        let p: view terrain.plot.Plot = plots[first + c / nz * wide + c % nz]
+        l.read(t, p.blocks, c, ny, std.num.min(p.top.to_u64(), ny / 16))
+    }
+    l.build_walls(t, ny) { c, i => plots[first + c / nz * wide + c % nz].blocks[i] }
+    l.draw(ny, sky, mut kinds, mut light)
+}
+
+/// For each column of a chunk of the last region, x fastest, the lowest height that the sky shines on from straight above.
+pub fn Light.stops_of(l: Light, chunk: u64) -> [u32] { l.stops.view_of()[chunk * CELL..(chunk + 1) * CELL] }
+
+/// Whether light can be worked out in a world of this height.
+pub fn fits(ny: i32) -> bool { ny > 0 && ny % 32 == 0 && sections(ny.to_u64()) <= 32 }
+
+/// Lights the chunks that have been read.
+priv fn Light.draw(mut l: Light, ny: u64, sky: bool, mut kinds: [u8], mut light: [u8]) {
+    let (nx, nz) = (l.nx, l.nz)
+    let inner = (nx - 2) * (nz - 2) * sections(ny) * 2
+    assert ny % 16 == 0 && sections(ny) % 2 == 0 && sections(ny) <= 32
+    assert kinds.len() == inner && light.len() == inner * SECTION
+    l.store(sections(ny))
+    l.forget()
+    l.spread(true)
+    l.write(1, false, mut kinds, mut light)
+    if sky {
+        l.forget()
+        l.dig_chutes(sections(ny))
+        l.shine()
+        l.fall(15)
+        l.spread(false)
+        l.write(0, true, mut kinds, mut light)
+    } else {
+        for c in 0..(nx - 2) * (nz - 2) { for s in 0..sections(ny) { kinds[c * 2 * sections(ny) + s] = ABSENT } }
+    }
+}
+
+// ---- blocks to bits ----
+
+priv fn Light.start(mut l: Light, nx: u64, nz: u64, high: u64) {
+    let chunks = nx * nz
+    if l.nx != nx || l.nz != nz || l.high != high {
+        l.nx = nx
+        l.nz = nz
+        l.high = high
+        l.solid = std.Vec.filled(chunks * high * CELL, 0u32)
+        l.stops = std.Vec.filled(chunks * CELL, 0u32)
+        l.lowest = std.Vec.filled(chunks, 0u32)
+        l.highest = std.Vec.filled(chunks, 0u32)
+        l.filled = std.Vec.filled(chunks, 0u32)
+        l.stored = std.Vec.filled(chunks, 0u32)
+        l.wall_of = std.Vec.filled(chunks * high, 0u32)
+        l.slot_of = std.Vec.filled(chunks * high, 0u32)
+        l.seen = std.Vec.filled(chunks * high, 0u8)
+    }
+    zero(mut l.wall_of)
+    l.walls_used = 0
+    l.shaped.clear()
+    for v in mut l.lamps { v.clear() }
+}
+
+priv fn zero(mut v: Vec<u32>) {
+    let m = v.view_of_mut()
+    m.fill(0)
+}
+
+/// Bits `from..to` of a word, for `to` up to 32.
+@inline(always)
+@overflow(wrap)
+priv fn span(from: u32, to: u32) -> u32 { (0xffff_ffffu32 << from) & (0xffff_ffffu32 >> (32 - to)) }
+
+/// Turns the blocks of a chunk into bits, sixteen at a time from the top down.
+@overflow(wrap)
+priv fn Light.read(mut l: Light, t: Table, blocks: [u16], chunk: u64, ny: u64, top: u64) {
+    let filled: u32 = 0
+    let lowest: u32 = 0xffff
+    let highest: u32 = 0
+    let cells = chunk * l.high * CELL
+    // Light starts one section below the world.
+    let k = cells + (top + 2) / 2 * CELL
+    while k < cells + l.high * CELL { put(mut l.solid, k, all(0)); k = k + 8 }
+    let clear = std.simd.u16x16.splat(t.first[CLEAR])
+    let dim = std.simd.u16x16.splat(t.first[DIM])
+    let solid = std.simd.u16x16.splat(t.first[SOLID])
+    let odd = std.simd.u16x16.splat(t.first[ODD])
+    for x in 0..16u64 {
+        for z in 0..16u64 {
+            let column = z * 16 + x
+            let b = blocks[(x * 16 + z) * ny..(x * 16 + z + 1) * ny]
+            let stop: u32 = 0
+            let word: u32 = 0
+            let s = top
+            while s > 0 {
+                // Section `s` of the light is section `s - 1` of the blocks.
+                let v = std.simd.u16x16.load_slice(b, (s - 1) * 16)
+                let odds = (v >= odd).bitmask()
+                let full = (v >= solid).bitmask() & ~odds
+                let shift = (s % 2 * 16).to_u32()
+                if (filled >> s.to_u32()) & 1 == 0 && (v >= clear).bitmask() != 0 { filled = filled | (1u32 << s.to_u32()) }
+                let stops: u32 = if stop == 0 { (v >= dim).bitmask() & ~odds } else { 0 }
+                while odds != 0 {
+                    let state = b[(s - 1) * 16 + odds.trailing_zeros().to_u64()]
+                    let same = (v == std.simd.u16x16.splat(state)).bitmask()
+                    odds = odds & ~same
+                    let taken = l.look_at(t, chunk, column, state, s / 2, same << shift)
+                    if taken != 0 { stops = stops | same }
+                    if taken == 15 { full = full | same }
+                }
+                if stop == 0 && stops != 0 { stop = s.to_u32() * 16 + 32 - stops.leading_zeros() }
+                word = word | (full << shift)
+                if shift == 0 {
+                    l.solid[cells + s / 2 * CELL + column] = word
+                    word = 0
+                }
+                s = s - 1
+            }
+            l.solid[cells + column] = word
+            l.stops[chunk * CELL + column] = stop
+            lowest = std.num.min(lowest, stop)
+            highest = std.num.max(highest, stop)
+        }
+    }
+    l.filled[chunk] = filled
+    l.lowest[chunk] = lowest
+    l.highest[chunk] = highest
+}
+
+/// Notes the light and the outline of some equal blocks. Returns how much light they take.
+@overflow(wrap)
+priv fn Light.look_at(mut l: Light, t: Table, chunk: u64, column: u64, state: u16, w: u64, blocks: u32) -> u8 {
+    let s = t.states[state.to_u64() * STATE..state.to_u64() * STATE + STATE]
+    let cell = (chunk * l.high + w).to_u32()
+    if s[0] != 0 { l.lamps[s[0].to_u64()].push(Lamp { cell, at: column.to_u32(), blocks }) }
+    if (s[4] | s[5] | s[6] | s[7] | s[8] | s[9]) != 0 { l.shaped.push(Shaped { cell, column: column.to_u32(), blocks, state: state.to_u32() }) }
+    s[1]
+}
+
+/// Closes the ways between blocks whose outlines meet: slabs, stairs, snow, farmland. `block` tells the state at a place of a
+/// chunk.
+@overflow(wrap)
+@inline(always)
+priv fn Light.build_walls(mut l: Light, t: Table, ny: u64, block: (u64, u64) -> u16) {
+    let many = l.shaped.len()
+    for i in 0..many {
+        let b = l.shaped[i]
+        let cx = b.cell.to_u64() / l.high / l.nz
+        let cz = b.cell.to_u64() / l.high % l.nz
+        let x = cx * 16 + b.column.to_u64() % 16
+        let z = cz * 16 + b.column.to_u64() / 16
+        let left = b.blocks
+        while left != 0 {
+            let h = b.cell.to_u64() % l.high * 32 + left.trailing_zeros().to_u64()
+            left = left & (left - 1)
+            for side in 0..6u64 {
+                let mine = t.states[b.state.to_u64() * STATE + 4 + side].to_u64()
+                if mine == 0 { continue }
+                let nx = if side == WEST { x - 1 } else if side == EAST { x + 1 } else { x }
+                let nz = if side == NORTH { z - 1 } else if side == SOUTH { z + 1 } else { z }
+                let nh = if side == DOWN { h - 1 } else if side == UP { h + 1 } else { h }
+                // Beyond the region nobody asks. Below and above the world there is air.
+                if nx >= l.nx * 16 || nz >= l.nz * 16 { continue }
+                let other: u64 = 0
+                if nh >= 16 && nh < ny + 16 {
+                    let c = nx / 16 * l.nz + nz / 16
+                    let state = block(c, (nx % 16 * 16 + nz % 16) * ny + nh - 16).to_u64()
+                    other = t.states[state * STATE + 4 + (side ^ 1)].to_u64()
+                }
+                if t.closed[mine * t.outlines + other] == 0 { continue }
+                l.wall(x, z, h, side)
+                l.wall(nx, nz, nh, side ^ 1)
+                // The sky does not shine down through a closed face.
+                if side == DOWN && nh >= 16 { l.raise(x, z, h) }
+                if side == UP { l.raise(x, z, nh) }
+            }
+        }
+    }
+}
+
+/// Light can not enter this block from `side`.
+priv fn Light.wall(mut l: Light, x: u64, z: u64, h: u64, side: u64) {
+    let cell = (x / 16 * l.nz + z / 16) * l.high + h / 32
+    if l.wall_of[cell] == 0 {
+        let none = Walls { into: [[0u32; 256]; 6] }
+        if l.walls_used == l.walls.len() { l.walls.push(move none) } else { l.walls[l.walls_used] = move none }
+        l.walls_used = l.walls_used + 1
+        l.wall_of[cell] = l.walls_used.to_u32()
+    }
+    let w = l.wall_of[cell].to_u64() - 1
+    let i = z % 16 * 16 + x % 16
+    l.walls[w].into[side][i] = l.walls[w].into[side][i] | (1u32 << (h % 32).to_u32())
+}
+
+/// The sky of a column ends at height `h` or above.
+priv fn Light.raise(mut l: Light, x: u64, z: u64, h: u64) {
+    let chunk = x / 16 * l.nz + z / 16
+    let i = chunk * CELL + z % 16 * 16 + x % 16
+    let old = l.stops[i]
+    if h.to_u32() <= old { return }
+    l.stops[i] = h.to_u32()
+    l.highest[chunk] = std.num.max(l.highest[chunk], h.to_u32())
+    if old == l.lowest[chunk] {
+        let low = h.to_u32()
+        for k in 0..CELL { low = std.num.min(low, l.stops[chunk * CELL + k]) }
+        l.lowest[chunk] = low
+    }
+}
+
+/// Finds the sections the game stores light for.
+@overflow(wrap)
+priv fn Light.store(mut l: Light, sections: u64) {
+    for x in 0..l.nx {
+        for z in 0..l.nz {
+            let near: u32 = 0
+            for i in 0..3u64 { for j in 0..3u64 { if x + i - 1 < l.nx && z + j - 1 < l.nz { near = near | l.filled[(x + i - 1) * l.nz + z + j - 1] } } }
+            l.stored[x * l.nz + z] = (near | (near << 1) | (near >> 1)) & span(0, sections.to_u32())
+        }
+    }
+}
+
+/// The stored blocks of a cell, as bits of any of its columns.
+@inline(always)
+@overflow(wrap)
+priv fn Light.stored_in(l: Light, chunk: u64, w: u64) -> u32 {
+    let two = l.stored[chunk] >> (w * 2).to_u32()
+    ((two & 1) * 0xffff) | (((two >> 1) & 1) * 0xffff_0000)
+}
+
+// ---- cells ----
+
+/// Leaves no light.
+priv fn Light.forget(mut l: Light) {
+    zero(mut l.slot_of)
+    let seen = l.seen.view_of_mut()
+    seen.fill(0)
+    l.slots_used = 0
+    l.active.clear()
+    l.next.clear()
+    l.chutes.clear()
+}
+
+/// The slot of a cell; a new one starts dark, or with the open sky.
+@overflow(wrap)
+priv fn Light.slot(mut l: Light, cell: u64, sky: bool) -> u64 {
+    let old = l.slot_of[cell]
+    if old != 0 { return old.to_u64() - 1 }
+    if l.slots_used == l.slots.len() {
+        l.slots.push(Slot { cell: 0, front: [[0u32; 324]; 2], level: [0u32; 2], sides: [0u32; 2], shut: [0u32; 256], planes: [[0u32; 256]; 4] })
+    }
+    let i = l.slots_used
+    l.slots_used = i + 1
+    l.slot_of[cell] = (i + 1).to_u32()
+    let chunk = cell / l.high
+    let w = cell % l.high
+    let outside = all(~l.stored_in(chunk, w))
+    let k: u64 = 0
+    while k < CELL {
+        let open = if sky { above(at(l.stops, chunk * CELL + k), w) } else { all(0) }
+        put(mut l.slots[i].shut, k, at(l.solid, cell * CELL + k) | outside | open)
+        for p in 0..4u64 { put(mut l.slots[i].planes[p], k, open) }
+        k = k + 8
+    }
+    l.slots[i].cell = cell
+    l.slots[i].level = [0u32; 2]
+    i
+}
+
+/// For columns with these stops, the bits of cell `w` that lie in the open sky.
+@inline(always)
+@overflow(wrap)
+priv fn above(stops: simd<u32, 8>, w: u64) -> simd<u32, 8> {
+    let n = std.simd.u32x8.min(std.simd.u32x8.sat_sub(stops, all((w * 32).to_u32())), all(32))
+    // A shift by 32 is not defined, two halves are.
+    let half = n >> all(1)
+    (all(0xffff_ffff) << half) << (n - half)
+}
+
+/// Adds the light of a few blocks of one column at the level that is being drawn.
+@overflow(wrap)
+priv fn Light.add(mut l: Light, cell: u64, column: u64, blocks: u32, level: u32, sky: bool) {
+    if l.slot_of[cell] == OPEN { return }
+    let i = l.slot(cell, sky)
+    let b = (level & 1).to_u64()
+    if l.slots[i].level[b] != level {
+        l.slots[i].front[b] = [0u32; 324]
+        l.slots[i].level[b] = level
+        l.slots[i].sides[b] = 0
+        l.active.push(i.to_u32())
+    }
+    let lit: u32 = 0
+    for p in 0..4u64 { lit = lit | l.slots[i].planes[p][column] }
+    let new = blocks & ~lit
+    if new == 0 { return }
+    let p = (column / 16 + 1) * ROW + column % 16 + 1
+    l.slots[i].front[b][p] = l.slots[i].front[b][p] | new
+    l.slots[i].shut[column] = l.slots[i].shut[column] | new
+    for q in 0..4u64 { if (level >> q.to_u32()) & 1 != 0 { l.slots[i].planes[q][column] = l.slots[i].planes[q][column] | new } }
+    let sides = l.slots[i].sides[b]
+    if column % 16 == 0 { sides = sides | (1 << WEST.to_u32()) }
+    if column % 16 == 15 { sides = sides | (1 << EAST.to_u32()) }
+    if new & 1 != 0 { sides = sides | (1 << DOWN.to_u32()) }
+    if new >> 31 != 0 { sides = sides | (1 << UP.to_u32()) }
+    if column / 16 == 0 { sides = sides | (1 << NORTH.to_u32()) }
+    if column / 16 == 15 { sides = sides | (1 << SOUTH.to_u32()) }
+    l.slots[i].sides[b] = sides
+}
+
+// ---- spreading ----
+
+/// Draws the levels below the highest one. `own` is the blocks' own light, otherwise it is the sky.
+@overflow(wrap)
+priv fn Light.spread(mut l: Light, own: bool) {
+    let level: u32 = if own { 15 } else { 14 }
+    if own { l.light_lamps(15) }
+    while level > 1 {
+        // The cells the last level can reach, each once.
+        l.next.clear()
+        let b = (level & 1).to_u64()
+        for k in 0..l.active.len() {
+            let s = l.active[k].to_u64()
+            let cell = l.slots[s].cell
+            let sides = l.slots[s].sides[b]
+            l.look(cell, level)
+            for side in 0..6u64 { if (sides >> side.to_u32()) & 1 != 0 { if l.beside(cell, side) is .Some(n) { l.look(n, level) } } }
+        }
+        l.active.clear()
+        for k in 0..l.next.len() { l.grow(l.next[k].to_u64(), level, !own) }
+        if !own { l.fall(level) }
+        level = level - 1
+        if own { l.light_lamps(level) }
+    }
+}
+
+priv fn Light.light_lamps(mut l: Light, level: u32) {
+    for k in 0..l.lamps[level.to_u64()].len() {
+        let lamp = l.lamps[level.to_u64()][k]
+        l.add(lamp.cell.to_u64(), lamp.at.to_u64(), lamp.blocks, level, false)
+    }
+}
+
+@inline(always)
+priv fn Light.look(mut l: Light, cell: u64, level: u32) {
+    if l.seen[cell] == level.to_u8() { return }
+    l.seen[cell] = level.to_u8()
+    if l.slot_of[cell] != OPEN { l.next.push(cell.to_u32()) }
+}
+
+/// The next cell in a direction, if it is in the region.
+@inline(always)
+@overflow(wrap)
+priv fn Light.beside(l: Light, cell: u64, side: u64) -> Option<u64> {
+    let w = cell % l.high
+    let c = cell / l.high
+    let x = c / l.nz
+    let z = c % l.nz
+    if side == WEST { return if x > 0 { .Some(cell - l.nz * l.high) } else { .None } }
+    if side == EAST { return if x + 1 < l.nx { .Some(cell + l.nz * l.high) } else { .None } }
+    if side == DOWN { return if w > 0 { .Some(cell - 1) } else { .None } }
+    if side == UP { return if w + 1 < l.high { .Some(cell + 1) } else { .None } }
+    if side == NORTH { return if z > 0 { .Some(cell - l.high) } else { .None } }
+    if z + 1 < l.nz { .Some(cell + l.high) } else { .None }
+}
+
+/// The slot beside a cell if its front holds `level`.
+@inline(always)
+priv fn Light.lit_beside(l: Light, cell: u64, side: u64, level: u32) -> Option<u64> {
+    if l.beside(cell, side) is .Some(n) {
+        let s = l.slot_of[n]
+        if s != 0 && s != OPEN && l.slots[s.to_u64() - 1].level[(level & 1).to_u64()] == level { return .Some(s.to_u64() - 1) }
+    }
+    .None
+}
+
+/// Draws level `level - 1` in one cell from level `level` in and around it.
+@overflow(wrap)
+priv fn Light.grow(mut l: Light, cell: u64, level: u32, sky: bool) {
+    let i = l.slot(cell, sky)
+    let b = (level & 1).to_u64()
+    if l.slots[i].level[b] != level { l.slots[i].front[b] = [0u32; 324] }
+    let west = l.lit_beside(cell, WEST, level)
+    let east = l.lit_beside(cell, EAST, level)
+    let north = l.lit_beside(cell, NORTH, level)
+    let south = l.lit_beside(cell, SOUTH, level)
+    for z in 1..17u64 {
+        l.slots[i].front[b][z * ROW] = if west is .Some(n) { l.slots[n].front[b][z * ROW + 16] } else { 0 }
+        l.slots[i].front[b][z * ROW + 17] = if east is .Some(n) { l.slots[n].front[b][z * ROW + 1] } else { 0 }
+    }
+    for x in 1..17u64 {
+        l.slots[i].front[b][x] = if north is .Some(n) { l.slots[n].front[b][16 * ROW + x] } else { 0 }
+        l.slots[i].front[b][17 * ROW + x] = if south is .Some(n) { l.slots[n].front[b][ROW + x] } else { 0 }
+    }
+    let below: [u32; 256] = [0u32; 256]
+    let over: [u32; 256] = [0u32; 256]
+    if l.lit_beside(cell, DOWN, level) is .Some(n) { for z in 0..16u64 { for x in 0..16u64 { below[z * 16 + x] = l.slots[n].front[b][(z + 1) * ROW + x + 1] >> 31 } } }
+    if l.lit_beside(cell, UP, level) is .Some(n) { for z in 0..16u64 { for x in 0..16u64 { over[z * 16 + x] = l.slots[n].front[b][(z + 1) * ROW + x + 1] << 31 } } }
+    let walls = l.wall_of[cell]
+    let sides = if walls == 0 { step(mut l.slots[i], b, below, over) } else { step_walled(mut l.slots[i], b, below, over, l.walls[walls.to_u64() - 1]) }
+    if sides == 0 { return }
+    let new = level - 1
+    l.slots[i].level[1 - b] = new
+    l.slots[i].sides[1 - b] = sides
+    for p in 0..4u64 { if (new >> p.to_u32()) & 1 != 0 { keep(mut l.slots[i], p, 1 - b) } }
+    l.active.push(i.to_u32())
+}
+
+/// One step of light in a cell without outlines. Returns the sides the new front touches, and a bit above
+/// them if there is a front at all.
+@overflow(wrap)
+priv fn step(mut s: Slot, b: u64, below: [u32; 256], over: [u32; 256]) -> u32 {
+    let one = all(1)
+    let seen = [all(0), all(0)]
+    let first = all(0)
+    let last = all(0)
+    for z in 0..16u64 {
+        for h in 0..2u64 {
+            let i = z * 16 + h * 8
+            let p = (z + 1) * ROW + h * 8 + 1
+            let c = at(s.front[b], p)
+            let from = (c << one) | (c >> one) | at(below, i) | at(over, i)
+                | at(s.front[b], p - 1) | at(s.front[b], p + 1) | at(s.front[b], p - ROW) | at(s.front[b], p + ROW)
+            let shut = at(s.shut, i)
+            let new = from & ~shut
+            put(mut s.shut, i, shut | new)
+            put(mut s.front[1 - b], p, new)
+            seen[h] = seen[h] | new
+            if z == 0 { first = first | new }
+            if z == 15 { last = last | new }
+        }
+    }
+    touched(seen[0], seen[1], first, last)
+}
+
+/// `step` for a cell where outlines close some ways.
+@overflow(wrap)
+priv fn step_walled(mut s: Slot, b: u64, below: [u32; 256], over: [u32; 256], w: Walls) -> u32 {
+    let one = all(1)
+    let seen = [all(0), all(0)]
+    let first = all(0)
+    let last = all(0)
+    for z in 0..16u64 {
+        for h in 0..2u64 {
+            let i = z * 16 + h * 8
+            let p = (z + 1) * ROW + h * 8 + 1
+            let c = at(s.front[b], p)
+            let from = (((c << one) | at(below, i)) & ~at(w.into[DOWN], i)) | (((c >> one) | at(over, i)) & ~at(w.into[UP], i))
+                | (at(s.front[b], p - 1) & ~at(w.into[WEST], i)) | (at(s.front[b], p + 1) & ~at(w.into[EAST], i))
+                | (at(s.front[b], p - ROW) & ~at(w.into[NORTH], i)) | (at(s.front[b], p + ROW) & ~at(w.into[SOUTH], i))
+            let shut = at(s.shut, i)
+            let new = from & ~shut
+            put(mut s.shut, i, shut | new)
+            put(mut s.front[1 - b], p, new)
+            seen[h] = seen[h] | new
+            if z == 0 { first = first | new }
+            if z == 15 { last = last | new }
+        }
+    }
+    touched(seen[0], seen[1], first, last)
+}
+
+@inline(always)
+priv fn touched(west: simd<u32, 8>, east: simd<u32, 8>, first: simd<u32, 8>, last: simd<u32, 8>) -> u32 {
+    let any = west | east
+    let sides: u32 = 0
+    if std.simd.u32x8.reduce_max(any) == 0 { return 0 }
+    if std.simd.u32x8.lane(west, 0) != 0 { sides = sides | (1 << WEST.to_u32()) }
+    if std.simd.u32x8.lane(east, 7) != 0 { sides = sides | (1 << EAST.to_u32()) }
+    if std.simd.u32x8.reduce_max(any & all(1)) != 0 { sides = sides | (1 << DOWN.to_u32()) }
+    if std.simd.u32x8.reduce_max(any) >> 31 != 0 { sides = sides | (1 << UP.to_u32()) }
+    if std.simd.u32x8.reduce_max(first) != 0 { sides = sides | (1 << NORTH.to_u32()) }
+    if std.simd.u32x8.reduce_max(last) != 0 { sides = sides | (1 << SOUTH.to_u32()) }
+    sides | 64
+}
+
+/// Adds a front to one of the four bits of the levels.
+priv fn keep(mut s: Slot, plane: u64, b: u64) {
+    for z in 0..16u64 {
+        for h in 0..2u64 {
+            let i = z * 16 + h * 8
+            let sum = at(s.planes[plane], i) | at(s.front[b], (z + 1) * ROW + h * 8 + 1)
+            put(mut s.planes[plane], i, sum)
+        }
+    }
+}
+
+// ---- the sky ----
+
+/// Draws level 14: the blocks beside and below the open sky.
+@overflow(wrap)
+priv fn Light.shine(mut l: Light) {
+    for chunk in 0..l.nx * l.nz {
+        let near: [u64; 6] = [chunk; 6]
+        let low = l.lowest[chunk]
+        for side in 0..6u64 {
+            if l.beside(chunk * l.high, side) is .Some(n) { if side != UP && side != DOWN { near[side] = n / l.high; low = std.num.min(low, l.lowest[n / l.high]) } }
+            else { near[side] = 0xffff_ffff }
+        }
+        let stops: [u32; 324] = [0xffffu32; 324]
+        for z in 0..16u64 { for x in 0..16u64 { stops[(z + 1) * ROW + x + 1] = l.stops[chunk * CELL + z * 16 + x] } }
+        for k in 0..16u64 {
+            if near[WEST] != 0xffff_ffff { stops[(k + 1) * ROW] = l.stops[near[WEST] * CELL + k * 16 + 15] }
+            if near[EAST] != 0xffff_ffff { stops[(k + 1) * ROW + 17] = l.stops[near[EAST] * CELL + k * 16] }
+            if near[NORTH] != 0xffff_ffff { stops[k + 1] = l.stops[near[NORTH] * CELL + 240 + k] }
+            if near[SOUTH] != 0xffff_ffff { stops[17 * ROW + k + 1] = l.stops[near[SOUTH] * CELL + k] }
+        }
+        for w in 0..l.high {
+            let cell = chunk * l.high + w
+            if l.highest[chunk].to_u64() <= w * 32 { l.slot_of[cell] = OPEN; continue }
+            if low.to_u64() > w * 32 + 32 { continue }
+            l.shine_in(cell, near, stops)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn Light.shine_in(mut l: Light, cell: u64, near: [u64; 6], stops: [u32; 324]) {
+    let w = cell % l.high
+    let open: [u32; 324] = [0u32; 324]
+    for z in 0..18u64 {
+        put(mut open, z * ROW, above(at(stops, z * ROW), w))
+        put(mut open, z * ROW + 8, above(at(stops, z * ROW + 8), w))
+        for x in 16..18u64 {
+            let s = stops[z * ROW + x].to_u64()
+            open[z * ROW + x] = if s <= w * 32 { 0xffff_ffff } else if s >= w * 32 + 32 { 0 } else { 0xffff_ffffu32 << (s - w * 32).to_u32() }
+        }
+    }
+    // Sky in a section the game does not store shines sideways only through `chutes`.
+    let gate: [u32; 6] = [0u32; 6]
+    for side in 0..6u64 { if near[side] != 0xffff_ffff { gate[side] = l.stored_in(near[side], w) } }
+    for k in 1..17u64 {
+        open[k * ROW] = open[k * ROW] & gate[WEST]
+        open[k * ROW + 17] = open[k * ROW + 17] & gate[EAST]
+        open[k] = open[k] & gate[NORTH]
+        open[17 * ROW + k] = open[17 * ROW + k] & gate[SOUTH]
+    }
+    let fresh: [u32; 256] = [0u32; 256]
+    let any = all(0)
+    let outside = all(~l.stored_in(cell / l.high, w))
+    let walls = l.wall_of[cell]
+    for z in 0..16u64 {
+        for h in 0..2u64 {
+            let i = z * 16 + h * 8
+            let p = (z + 1) * ROW + h * 8 + 1
+            let mine = at(open, p)
+            // The block under the last open one: the sky as if every stop were one lower.
+            let down = above(std.simd.u32x8.sat_sub(at(stops, p), all(1)), w)
+            let from = if walls == 0 { down | at(open, p - 1) | at(open, p + 1) | at(open, p - ROW) | at(open, p + ROW) } else {
+                let m = walls.to_u64() - 1
+                (down & ~at(l.walls[m].into[UP], i)) | (at(open, p - 1) & ~at(l.walls[m].into[WEST], i)) | (at(open, p + 1) & ~at(l.walls[m].into[EAST], i))
+                    | (at(open, p - ROW) & ~at(l.walls[m].into[NORTH], i)) | (at(open, p + ROW) & ~at(l.walls[m].into[SOUTH], i))
+            }
+            let new = from & ~(mine | at(l.solid, cell * CELL + i) | outside)
+            any = any | new
+            put(mut fresh, i, new)
+        }
+    }
+    if std.simd.u32x8.reduce_max(any) == 0 { return }
+    let s = l.slot(cell, true)
+    let seen = [all(0), all(0)]
+    let first = all(0)
+    let last = all(0)
+    for z in 0..16u64 {
+        for h in 0..2u64 {
+            let i = z * 16 + h * 8
+            let new = at(fresh, i)
+            put(mut l.slots[s].front[0], (z + 1) * ROW + h * 8 + 1, new)
+            let shut = at(l.slots[s].shut, i) | new
+            put(mut l.slots[s].shut, i, shut)
+            seen[h] = seen[h] | new
+            if z == 0 { first = first | new }
+            if z == 15 { last = last | new }
+        }
+    }
+    l.slots[s].level[0] = 14
+    l.slots[s].sides[0] = touched(seen[0], seen[1], first, last)
+    for p in 1..4u64 { keep(mut l.slots[s], p, 0) }
+    l.active.push(s.to_u32())
+}
+
+/// Finds the holes below islands, see `Chute`.
+@overflow(wrap)
+priv fn Light.dig_chutes(mut l: Light, sections: u64) {
+    for chunk in 0..l.nx * l.nz {
+        let mine = l.stored[chunk]
+        // Stored with a section that is not stored right below.
+        let roofs = mine & ~(mine << 1) & ~1u32
+        while roofs != 0 {
+            let s = roofs.trailing_zeros()
+            roofs = roofs & (roofs - 1)
+            let hole: u32 = 0
+            let k = s
+            while k > 0 && (mine >> (k - 1)) & 1 == 0 { k = k - 1; hole = hole | (1u32 << k) }
+            let cell = chunk * l.high + (s / 2).to_u64()
+            for side in 0..6u64 {
+                if side == UP || side == DOWN { continue }
+                if l.beside(cell, side) is .Some(n) {
+                    let theirs = l.stored[n / l.high]
+                    if (theirs >> s) & 1 == 0 || theirs & hole == 0 { continue }
+                    l.chutes.push(Chute { from_cell: cell, to_cell: n, to_chunk: n / l.high, side, bit: s % 2 * 16, sections: theirs & hole })
+                }
+            }
+        }
+    }
+}
+
+/// Lets light of `level` through the holes, one level darker on the other side.
+@overflow(wrap)
+priv fn Light.fall(mut l: Light, level: u32) {
+    let new = level - 1
+    for c in 0..l.chutes.len() {
+        let h = l.chutes[c]
+        let there = l.slot_of[h.to_cell]
+        if there == 0 || there == OPEN || l.slots[there.to_u64() - 1].level[(new & 1).to_u64()] != new { continue }
+        for k in 0..16u64 {
+            let (a, b) = if h.side == WEST { (k * 16, k * 16 + 15) } else if h.side == EAST { (k * 16 + 15, k * 16) } else if h.side == NORTH { (k, 240 + k) } else { (240 + k, k) }
+            let reached = l.slots[there.to_u64() - 1].front[(new & 1).to_u64()][(b / 16 + 1) * ROW + b % 16 + 1]
+            if (reached >> h.bit) & 1 == 0 || !l.shines(h.from_cell, a, h.bit, level) { continue }
+            let left = h.sections
+            while left != 0 {
+                let s = left.trailing_zeros()
+                left = left & (left - 1)
+                l.add(h.to_chunk * l.high + (s / 2).to_u64(), b, 0xffffu32 << (s % 2 * 16), new, true)
+            }
+        }
+    }
+}
+
+/// True if this block has exactly this level and is on the front.
+@overflow(wrap)
+priv fn Light.shines(l: Light, cell: u64, column: u64, bit: u32, level: u32) -> bool {
+    if level == 15 { return l.stops[cell / l.high * CELL + column].to_u64() <= cell % l.high * 32 + bit.to_u64() }
+    let s = l.slot_of[cell]
+    if s == 0 || s == OPEN { return false }
+    let b = (level & 1).to_u64()
+    if l.slots[s.to_u64() - 1].level[b] != level { return false }
+    (l.slots[s.to_u64() - 1].front[b][(column / 16 + 1) * ROW + column % 16 + 1] >> bit) & 1 != 0
+}
+
+// ---- bits to nibbles ----
+
+/// Writes the results of the inner chunks. `layer` is 0 for the sky and 1 for the blocks' own light.
+@overflow(wrap)
+priv fn Light.write(l: Light, layer: u64, sky: bool, mut kinds: [u8], mut light: [u8]) {
+    let many = l.high * 2
+    for x in 1..l.nx - 1 {
+        for z in 1..l.nz - 1 {
+            let chunk = x * l.nz + z
+            for s in 0..many {
+                let i = (((x - 1) * (l.nz - 2) + z - 1) * 2 + layer) * many + s
+                let cell = chunk * l.high + s / 2
+                let slot = l.slot_of[cell]
+                let shift = (s % 2 * 16).to_u32()
+                kinds[i] = if (l.stored[chunk] >> s.to_u32()) & 1 == 0 { ABSENT }
+                    else if slot == OPEN { BRIGHT }
+                    else if slot != 0 { nibbles(l.slots[slot.to_u64() - 1].planes, shift, mut light[i * SECTION..(i + 1) * SECTION]) }
+                    else if !sky || l.lowest[chunk].to_u64() >= s * 16 + 16 { DARK }
+                    else {
+                        let open: [u32; 256] = [0u32; 256]
+                        let k: u64 = 0
+                        while k < CELL { put(mut open, k, above(at(l.stops, chunk * CELL + k), s / 2)); k = k + 8 }
+                        nibbles([open, open, open, open], shift, mut light[i * SECTION..(i + 1) * SECTION])
+                    }
+            }
+        }
+    }
+}
+
+/// Writes one section from the 16 bits at `shift` of each column.
+@overflow(wrap)
+priv fn nibbles(planes: [[u32; 256]; 4], shift: u32, mut out: [u8]) -> u8 {
+    let any = all(0)
+    let full = all(0xffff_ffff)
+    let k: u64 = 0
+    while k < CELL {
+        let a = at(planes[0], k)
+        let b = at(planes[1], k)
+        let c = at(planes[2], k)
+        let d = at(planes[3], k)
+        any = any | a | b | c | d
+        full = full & a & b & c & d
+        k = k + 8
+    }
+    let half = all(0xffffu32 << shift)
+    if std.simd.u32x8.reduce_max(any & half) == 0 { return DARK }
+    if std.simd.u32x8.reduce_max(~full & half) == 0 { return BRIGHT }
+    for z in 0..16u64 {
+        for y in 0..16u64 {
+            let v: u64 = 0
+            for x in 0..16u64 {
+                let n: u64 = 0
+                for p in 0..4u64 { n = n | (((planes[p][z * 16 + x] >> (shift + y.to_u32())) & 1).to_u64() << p.to_u32()) }
+                v = v | (n << (4 * x).to_u32())
+            }
+            for i in 0..8u64 { out[y * 128 + z * 8 + i] = ((v >> (8 * i).to_u32()) & 255).to_u8() }
+        }
+    }
+    MIXED
+}

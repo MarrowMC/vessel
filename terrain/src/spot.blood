@@ -1,0 +1,201 @@
+/// Noise as the game computes it at single points, for a whole plane or line of points at a time.
+///
+/// `terrain.noise` works on grids and rounds as the game does there. The material rules ask for one
+/// point at a time, which rounds differently: x, y and z are added up in this order. Within a chunk
+/// most layers stay in one or two lattice cells, so the gradients are looked up per cell and not per
+/// point.
+namespace terrain.spot
+
+const GX: [f32; 16] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0]
+const GY: [f32; 16] = [1.0, 1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]
+const GZ: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 0.0, 1.0, 0.0, -1.0]
+const WRAP: f64 = 33554432.0
+const HALF: f64 = 16777215.999999998
+
+@inline(always)
+priv fn wrap(x: f64) -> f64 {
+    if x >= -HALF && x < HALF { x } else { x - std.f64.floor(x / WRAP + 0.5) * WRAP }
+}
+
+@inline(always)
+priv fn fade(x: f32) -> f32 { x * x * x * (x * (x * 6.0 - 15.0) + 10.0) }
+
+@inline(always)
+priv fn all(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+@inline(always)
+priv fn lerp(t: simd<f32, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { a + t * (b - a) }
+
+@inline(always)
+priv fn fades(x: simd<f32, 8>) -> simd<f32, 8> { x * x * x * (x * (x * all(6.0) - all(15.0)) + all(10.0)) }
+
+/// Where a coordinate lies in the lattice: the cell and the place inside it.
+@inline(always)
+priv fn split(at: f64, shift: f64, mut cell: i32) -> f32 {
+    let x = wrap(at) + shift
+    let f = std.f64.floor(x)
+    cell = f.to_i32() & 255
+    (x - f).to_f32()
+}
+
+/// The gradients at the eight corners of a cell: x fastest, then y, then z.
+@inline(always)
+priv fn corners(p: [u8; 512], cx: i32, cy: i32, cz: i32) -> [u8; 8] {
+    let (x, y, z) = (cx.to_u64(), cy.to_u64(), cz.to_u64())
+    let xa = p[x & 511].to_u64() + y
+    let xb = p[(x + 1) & 511].to_u64() + y
+    let aa = p[xa & 511].to_u64() + z
+    let ab = p[(xa + 1) & 511].to_u64() + z
+    let ba = p[xb & 511].to_u64() + z
+    let bb = p[(xb + 1) & 511].to_u64() + z
+    [
+        p[aa & 511] & 15, p[ba & 511] & 15, p[ab & 511] & 15, p[bb & 511] & 15
+        p[(aa + 1) & 511] & 15, p[(ba + 1) & 511] & 15, p[(ab + 1) & 511] & 15, p[(bb + 1) & 511] & 15
+    ]
+}
+
+/// The noise at height 0 for the 16 x 16 blocks from `(x0, z0)`, z fastest.
+@overflow(wrap)
+pub fn plane(ns: terrain.noise.Noises, s: terrain.noise.Stack, x0: i32, z0: i32, mut out: [f32; 256]) {
+    for i in 0..256u64 { out[i] = 0.0 }
+    for i in s.from..s.to {
+        let o = ns.octaves[i]
+        let cy: i32 = 0
+        let ry = split(0.0, o.oy, mut cy)
+        let ty = all(fade(ry))
+        let cz: [i32; 16] = [0i32; 16]
+        let rz: [f32; 16] = [0.0f32; 16]
+        for k in 0..16u64 {
+            let c: i32 = 0
+            rz[k] = split((z0 + k.to_i32()).to_f64() * o.freq, o.oz, mut c)
+            cz[k] = c
+        }
+        let last: i32 = -1
+        // The cells of the row, at most one per block, each with its gradients.
+        let ends: [u64; 16] = [0u64; 16]
+        let found: [[u8; 8]; 16] = [[0u8; 8]; 16]
+        let cells: u64 = 0
+        for ix in 0..16u64 {
+            let cx: i32 = 0
+            let rx = split((x0 + ix.to_i32()).to_f64() * o.freq, o.ox, mut cx)
+            if cx != last {
+                last = cx
+                cells = 0
+                let from: u64 = 0
+                while from < 16 {
+                    let to = from + 1
+                    while to < 16 && cz[to] == cz[from] { to = to + 1 }
+                    ends[cells & 15] = to
+                    found[cells & 15] = corners(ns.perms[o.perm], cx, cy, cz[from])
+                    cells = cells + 1
+                    from = to
+                }
+            }
+            let from: u64 = 0
+            for c in 0..cells {
+                let to = ends[c & 15]
+                row(found[c & 15], rx, ry, ty, rz, o.amp, from, to, mut out, ix * 16)
+                from = to
+            }
+        }
+    }
+}
+
+/// Adds one lattice cell of a layer to the points `from..to` of a row.
+@inline(always)
+priv fn row(h: [u8; 8], rx: f32, ry: f32, ty: simd<f32, 8>, rz: [f32; 16], amp: f32, from: u64, to: u64, mut out: [f32; 256], at: u64) {
+    let tx = all(fade(rx))
+    let flat: [f32; 8] = [0.0f32; 8]
+    for k in 0..8u64 {
+        let g = (h[k] & 15).to_u64()
+        let x = if (k & 1) == 0 { rx } else { rx - 1.0 }
+        let y = if (k & 2) == 0 { ry } else { ry - 1.0 }
+        flat[k] = GX[g] * x + GY[g] * y
+    }
+    let i = from & ~7u64
+    while i < to {
+        let z = std.simd.f32x8.load_slice(rz, i)
+        let u = z - all(1.0)
+        let d0 = all(flat[0]) + all(GZ[(h[0] & 15).to_u64()]) * z
+        let d1 = all(flat[1]) + all(GZ[(h[1] & 15).to_u64()]) * z
+        let d2 = all(flat[2]) + all(GZ[(h[2] & 15).to_u64()]) * z
+        let d3 = all(flat[3]) + all(GZ[(h[3] & 15).to_u64()]) * z
+        let d4 = all(flat[4]) + all(GZ[(h[4] & 15).to_u64()]) * u
+        let d5 = all(flat[5]) + all(GZ[(h[5] & 15).to_u64()]) * u
+        let d6 = all(flat[6]) + all(GZ[(h[6] & 15).to_u64()]) * u
+        let d7 = all(flat[7]) + all(GZ[(h[7] & 15).to_u64()]) * u
+        let near = lerp(ty, lerp(tx, d0, d1), lerp(tx, d2, d3))
+        let far = lerp(ty, lerp(tx, d4, d5), lerp(tx, d6, d7))
+        let old = std.simd.f32x8.load_slice(out, at + i)
+        let new = old + all(amp) * lerp(fades(z), near, far)
+        std.simd.f32x8.store_slice(if i >= from && i + 8 <= to { new } else { within(i, from, to, new, old) }, mut out, at + i)
+        i = i + 8
+    }
+}
+
+/// `new` in the lanes whose place is in `from..to`, `old` in the others.
+@inline(always)
+priv fn within(i: u64, from: u64, to: u64, new: simd<f32, 8>, old: simd<f32, 8>) -> simd<f32, 8> {
+    let place = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]) + all(i.to_f32())
+    std.simd.f32x8.select(place >= all(from.to_f32()), std.simd.f32x8.select(place < all(to.to_f32()), new, old), old)
+}
+
+/// The noise for the heights `y0..y0 + n` of one block column. `out` has room for `n` rounded up to 8.
+@overflow(wrap)
+pub fn line(ns: terrain.noise.Noises, s: terrain.noise.Stack, x: i32, y0: i32, z: i32, n: u64, mut out: [f32]) {
+    let i: u64 = 0
+    while i < n { std.simd.f32x8.store_slice(all(0.0), mut out, i); i = i + 8 }
+    for k in s.from..s.to {
+        let o = ns.octaves[k]
+        let cx: i32 = 0
+        let cz: i32 = 0
+        let rx = split(x.to_f64() * o.freq, o.ox, mut cx)
+        let rz = split(z.to_f64() * o.freq, o.oz, mut cz)
+        let from: u64 = 0
+        let ys: [f32; 8] = [0.0f32; 8]
+        let cells: [i32; 8] = [0i32; 8]
+        while from < n {
+            for j in 0..8u64 {
+                let c: i32 = 0
+                ys[j] = split((y0 + (from + j).to_i32()).to_f64() * o.freq, o.oy, mut c)
+                cells[j] = c
+            }
+            let j: u64 = 0
+            while j < 8 {
+                let end = j + 1
+                while end < 8 && cells[end] == cells[j] { end = end + 1 }
+                rows(corners(ns.perms[o.perm], cx, cells[j], cz), rx, rz, ys, o.amp, from + j, from + end, mut out, from)
+                j = end
+            }
+            from = from + 8
+        }
+    }
+}
+
+/// Adds one lattice cell of a layer to the heights `from..to` of the eight heights from `at` on.
+@inline(always)
+priv fn rows(h: [u8; 8], rx: f32, rz: f32, ys: [f32; 8], amp: f32, from: u64, to: u64, mut out: [f32], at: u64) {
+    let y = std.simd.f32x8.load_slice(ys, 0)
+    let u = y - all(1.0)
+    let tx = all(fade(rx))
+    let ty = fades(y)
+    let d0 = corner(h[0], rx, y, rz)
+    let d1 = corner(h[1], rx - 1.0, y, rz)
+    let d2 = corner(h[2], rx, u, rz)
+    let d3 = corner(h[3], rx - 1.0, u, rz)
+    let d4 = corner(h[4], rx, y, rz - 1.0)
+    let d5 = corner(h[5], rx - 1.0, y, rz - 1.0)
+    let d6 = corner(h[6], rx, u, rz - 1.0)
+    let d7 = corner(h[7], rx - 1.0, u, rz - 1.0)
+    let near = lerp(ty, lerp(tx, d0, d1), lerp(tx, d2, d3))
+    let far = lerp(ty, lerp(tx, d4, d5), lerp(tx, d6, d7))
+    let old = std.simd.f32x8.load_slice(out, at)
+    let new = old + all(amp) * lerp(all(fade(rz)), near, far)
+    std.simd.f32x8.store_slice(within(at, from, to, new, old), mut out, at)
+}
+
+@inline(always)
+priv fn corner(g: u8, x: f32, y: simd<f32, 8>, z: f32) -> simd<f32, 8> {
+    let k = (g & 15).to_u64()
+    all(GX[k] * x) + all(GY[k]) * y + all(GZ[k] * z)
+}

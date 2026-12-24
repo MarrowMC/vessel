@@ -1,0 +1,81 @@
+/// Ice on water and snow on the land where it is cold: `freeze_top_layer`, and the ice of lakes.
+///
+/// The game also asks how bright the light of lamps is. While features are placed no chunk is lit, so the
+/// answer is always dark.
+namespace terrain.frost
+
+/// What a biome says about the weather.
+@derive(Copy)
+priv struct Climate {
+    warmth: f32
+    /// Cold only in patches.
+    patchy: bool
+    snows: bool
+}
+
+pub struct Frost {
+    climates: Vec<Climate>
+    weather: terrain.cold.Cold
+    sea: i32
+    /// Still water, ice, a layer of snow, and what it can lie on.
+    water: terrain.blocks.Set
+    ice: u16
+    snow: u16
+    free: terrain.blocks.Set
+    holds: terrain.check.Test
+    /// Every state as it is under snow.
+    snowy: Vec<u16>
+}
+
+/// Rain falls from here on.
+const RAIN: f32 = 0.15
+
+pub fn read(doc: std.json.Value, n: terrain.check.Names) -> Frost fails { terrain.Unsupported } {
+    let b = n.blocks
+    let climates: Vec<Climate> = []
+    let list = terrain.amount.part(doc, "climate")?
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(c) {
+            climates.push(Climate { warmth: terrain.tree.float(c, "temperature")?, patchy: terrain.plants.truth(c, "frozen", false)?, snows: terrain.plants.truth(c, "has_precipitation", true)? })
+        }
+    }
+    let snow = b.named("snow")?.default
+    Frost {
+        climates, weather: terrain.cold.read(doc)?, sea: n.span.sea, water: b.block("water")?.and(b.mark("source")?), ice: b.named("ice")?.default, snow
+        free: b.mark("air")?.or(b.block("snow")?), holds: terrain.asked.ground(b, snow)?, snowy: b.changed("snowy=false", "snowy=true")
+    }
+}
+
+/// Whether it is too cold for rain at a block. It gets colder with the height above the sea.
+@overflow(wrap)
+priv fn Frost.cold(f: Frost, c: Climate, x: i32, y: i32, z: i32) -> bool {
+    let up = (y - f.sea - 17).to_f32()
+    // The noise adds less than nine blocks of height, so most of a warm land needs no noise.
+    if !c.patchy && c.warmth - (std.num.max(0.0f32, up) + 9.0) * 0.05 / 40.0 >= RAIN { return false }
+    f.weather.temperature(c.warmth, c.patchy, x, y, z, f.sea) < RAIN
+}
+
+/// Whether water freezes at a block in the biome of block `(x, by, z)`.
+pub fn Frost.freezes(f: Frost, mut w: terrain.world.World, x: i32, y: i32, z: i32, by: i32) -> bool {
+    f.water.has(w.get(x, y, z)) && f.cold(f.climates[w.biome(x, by, z).to_u64()], x, y, z)
+}
+
+pub fn Frost.ice(f: Frost) -> u16 { f.ice }
+
+/// Ice and snow on the whole chunk whose lowest corner is at `(x0, z0)`.
+@overflow(wrap)
+pub fn Frost.place(f: Frost, mut w: terrain.world.World, x0: i32, z0: i32) -> bool {
+    for x in x0..x0 + 16 {
+        for z in z0..z0 + 16 {
+            let y = w.top(terrain.world.MOTION, x, z)
+            if f.freezes(mut w, x, y - 1, z, y) { w.set(x, y - 1, z, f.ice) }
+            let c = f.climates[w.biome(x, y, z).to_u64()]
+            if !c.snows || !w.inside(y) || !f.cold(c, x, y, z) || !f.free.has(w.get(x, y, z)) || !f.holds.holds(mut w, x, y, z) { continue }
+            w.set(x, y, z, f.snow)
+            let below = w.get(x, y - 1, z)
+            let white = f.snowy[below.to_u64()]
+            if white != below { w.set(x, y - 1, z, white) }
+        }
+    }
+    true
+}

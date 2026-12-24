@@ -1,0 +1,39 @@
+/// The material rules compare noise with bounds, so a wrong last bit almost never changes a block. The
+/// planes and lines are therefore compared bit for bit with the formula for single points, which
+/// `prove.py` compares with the game.
+namespace terrain.spot_tests
+
+/// A noise with a layer that stays in one lattice cell for a whole chunk and layers that change it often.
+priv fn layers() -> terrain.noise.Noises {
+    let ns = terrain.noise.Noises { octaves: [], perms: [] }
+    let r = terrain.random.Rng.of_world(11, false)
+    for freq in [0.00390625f64, 0.03181646506929758, 0.25, 0.7, 3.3] { ns.push(mut r, freq, 0.8, 0.0) }
+    ns
+}
+
+const PLACES: [(i32, i32); 6] = [(0, 0), (-16, 16), (-1600, 3200), (512016, -77776), (29999984, -29999984), (-30000000, 128)]
+
+test "a plane has the bits of single points" {
+    let ns = layers()
+    let s = terrain.noise.Stack { from: 0, to: 5 }
+    let out: [f32; 256] = [0.0f32; 256]
+    for p in PLACES {
+        terrain.spot.plane(ns, s, p.0, p.1, mut out)
+        for c in 0..256u64 {
+            let want = ns.point(s, (p.0 + (c >> 4).to_i32()).to_f64(), 0.0, (p.1 + (c & 15).to_i32()).to_f64())
+            assert out[c].to_bits() == want.to_bits()
+        }
+    }
+}
+
+test "a line has the bits of single points" {
+    let ns = layers()
+    let s = terrain.noise.Stack { from: 0, to: 5 }
+    let out: Vec<f32> = std.Vec.filled(104, 0.0f32)
+    for p in PLACES {
+        for n in [1u64, 8, 97] {
+            terrain.spot.line(ns, s, p.0, -61, p.1, n, mut out.view_of_mut())
+            for i in 0..n { assert out[i].to_bits() == ns.point(s, p.0.to_f64(), (i.to_i32() - 61).to_f64(), p.1.to_f64()).to_bits() }
+        }
+    }
+}

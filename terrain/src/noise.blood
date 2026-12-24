@@ -1,0 +1,794 @@
+/// Gradient noise, bit for bit as the game computes it, over whole columns at a time.
+///
+/// The game has two formulas that round differently: one for grids (x and z products first) and one
+/// for single points (x, y, z in order). Both are here, and callers must ask for the right one.
+namespace terrain.noise
+
+/// One layer of lattice noise.
+@derive(Copy)
+pub struct Octave {
+    pub ox: f64
+    pub oy: f64
+    pub oz: f64
+    pub freq: f64
+    pub amp: f32
+    /// Height of the terraces of the old terrain noise, 0 for plain noise.
+    pub smear: f64
+    pub perm: u64
+}
+
+/// A sum of layers, `from..to` in `Noises.octaves`.
+@derive(Copy)
+pub struct Stack {
+    pub from: u64
+    pub to: u64
+}
+
+/// Every seeded noise of a world.
+pub struct Noises {
+    pub octaves: Vec<Octave>
+    /// For each layer the shuffled 0..256, twice.
+    pub perms: Vec<[u8; 512]>
+}
+
+/// Reusable memory for one thread: the part of the work that all columns of a grid share.
+pub struct Rows {
+    /// The lattice cell of each row.
+    priv cell: Vec<u8>
+    /// The height inside the cell.
+    priv rel: Vec<f32>
+    priv fade: Vec<f32>
+}
+
+const GX: [f32; 16] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0]
+const GY: [f32; 16] = [1.0, 1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]
+const GZ: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 0.0, 1.0, 0.0, -1.0]
+/// The 16 gradients as x, y, z and a spare number.
+const GRADIENTS: [f32; 64] = [
+    1.0, 1.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, -1.0, -1.0, 0.0, 0.0
+    1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0, 0.0
+    0.0, 1.0, 1.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, -1.0, -1.0, 0.0
+    1.0, 1.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0, -1.0, -1.0, 0.0
+]
+/// How many rows are looked up at once.
+const BLOCK: u64 = 64
+const WRAP: f64 = 33554432.0
+const HALF: f64 = 16777215.999999998
+
+pub fn Rows.new() -> Rows { Rows { cell: [], rel: [], fade: [] } }
+
+priv fn Rows.reserve(mut w: Rows, rows: u64) {
+    if rows + 4 <= w.cell.len() { return }
+    w.cell = std.Vec.zeroed_u8(rows + 8)
+    w.rel = std.Vec.filled(rows + 8, 0.0f32)
+    w.fade = std.Vec.filled(rows + 8, 0.0f32)
+}
+
+@inline(always)
+priv fn wrap(x: f64) -> f64 {
+    if x >= -HALF && x < HALF { x } else { x - std.f64.floor(x / WRAP + 0.5) * WRAP }
+}
+
+@inline(always)
+priv fn fade(x: f32) -> f32 { x * x * x * (x * (x * 6.0 - 15.0) + 10.0) }
+
+@inline(always)
+priv fn lerp(t: f32, a: f32, b: f32) -> f32 { a + t * (b - a) }
+
+@inline(always)
+priv fn lerp4(t: simd<f32, 4>, a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { a + t * (b - a) }
+
+/// Adds a seeded layer and returns its number.
+pub fn Noises.push(mut ns: Noises, mut r: terrain.random.Rng, freq: f64, amp: f32, smear: f64) {
+    let ox = r.unit64() * 256.0
+    let oy = r.unit64() * 256.0
+    let oz = r.unit64() * 256.0
+    let perm = ns.perms.len()
+    let p: [u8; 512] = [0u8; 512]
+    for i in 0..256u64 { p[i] = i.to_u8() }
+    for i in 0..256u64 {
+        let j = i + r.below(256 - i.to_u32()).to_u64()
+        let old = p[i]
+        p[i] = p[j]
+        p[j] = old
+    }
+    for i in 0..256u64 { p[i + 256] = p[i] }
+    ns.perms.push(p)
+    ns.octaves.push(Octave { ox, oy, oz, freq, amp, smear, perm })
+}
+
+/// How far a point is moved down so that the old terrain noise forms terraces.
+@inline(always)
+priv fn terrace(smear: f64, original: f64, rel: f64) -> f64 {
+    let limit = if original >= 0.0 && original < rel { original } else { rel }
+    std.f64.floor(limit / smear + 0.00000010000000116860974).to_i32().to_f64() * smear
+}
+
+/// The value of one layer at one point. `grid` picks the rounding of the grid formula.
+@overflow(wrap)
+priv fn octave_at(p: [u8; 512], o: Octave, x0: f64, y0: f64, z0: f64, grid: bool) -> f32 {
+    let x = wrap(x0) + o.ox
+    let y = wrap(y0) + o.oy
+    let z = wrap(z0) + o.oz
+    let fx = std.f64.floor(x)
+    let fy = std.f64.floor(y)
+    let fz = std.f64.floor(z)
+    let rx = (x - fx).to_f32()
+    let rz = (z - fz).to_f32()
+    let wide = y - fy
+    let ry = if o.smear == 0.0 { wide.to_f32() } else { (wide - terrace(o.smear, y0, wide)).to_f32() }
+    let cx = (fx.to_i32() & 255).to_u64()
+    let cy = (fy.to_i32() & 255).to_u64()
+    let cz = (fz.to_i32() & 255).to_u64()
+    // Every index is below 512 already. The masks let the compiler see it.
+    let xa = p[cx].to_u64() + cy
+    let xb = p[cx + 1].to_u64() + cy
+    let aa = p[xa & 511].to_u64() + cz
+    let ab = p[(xa + 1) & 511].to_u64() + cz
+    let ba = p[xb & 511].to_u64() + cz
+    let bb = p[(xb + 1) & 511].to_u64() + cz
+    let h: [u64; 8] = [
+        (p[aa & 511] & 15).to_u64(), (p[ba & 511] & 15).to_u64(), (p[ab & 511] & 15).to_u64(), (p[bb & 511] & 15).to_u64(),
+        (p[(aa + 1) & 511] & 15).to_u64(), (p[(ba + 1) & 511] & 15).to_u64(), (p[(ab + 1) & 511] & 15).to_u64(), (p[(bb + 1) & 511] & 15).to_u64()
+    ]
+    let ux = rx - 1.0
+    let uy = ry - 1.0
+    let uz = rz - 1.0
+    let gx = std.simd.f32x8.from_array([GX[h[0]], GX[h[1]], GX[h[2]], GX[h[3]], GX[h[4]], GX[h[5]], GX[h[6]], GX[h[7]]])
+    let gy = std.simd.f32x8.from_array([GY[h[0]], GY[h[1]], GY[h[2]], GY[h[3]], GY[h[4]], GY[h[5]], GY[h[6]], GY[h[7]]])
+    let gz = std.simd.f32x8.from_array([GZ[h[0]], GZ[h[1]], GZ[h[2]], GZ[h[3]], GZ[h[4]], GZ[h[5]], GZ[h[6]], GZ[h[7]]])
+    let px = gx * std.simd.f32x8.from_array([rx, ux, rx, ux, rx, ux, rx, ux])
+    let py = gy * std.simd.f32x8.from_array([ry, ry, uy, uy, ry, ry, uy, uy])
+    let pz = gz * std.simd.f32x8.from_array([rz, rz, rz, rz, uz, uz, uz, uz])
+    let d = std.simd.f32x8.to_array(if grid { px + pz + py } else { px + py + pz })
+    let tx = fade(rx)
+    let ty = fade(wide.to_f32())
+    let tz = fade(rz)
+    lerp(tz, lerp(ty, lerp(tx, d[0], d[1]), lerp(tx, d[2], d[3])), lerp(ty, lerp(tx, d[4], d[5]), lerp(tx, d[6], d[7])))
+}
+
+/// The sum of all layers at a point, with the rounding the game uses for single points.
+pub fn Noises.point(ns: Noises, s: Stack, x: f64, y: f64, z: f64) -> f32 {
+    let sum: f32 = 0.0
+    for i in s.from..s.to {
+        let o = ns.octaves[i]
+        sum = sum + o.amp * octave_at(ns.perms[o.perm], o, x * o.freq, y * o.freq, z * o.freq, false)
+    }
+    sum
+}
+
+/// Adds `amp` times the noise to every wanted value of the grid stored at `out`, with the rounding the game uses for grids.
+@overflow(wrap)
+pub fn Noises.add(
+    ns: Noises, s: Stack, v: terrain.Volume, spans: [terrain.Span], xz: f64, ys: f64, amp: f32,
+    mut w: Rows, mut m: [f32], out: u64
+) {
+    let want = terrain.Span { lo: 0, hi: 0 }
+    for c in spans { want = want.hull(c) }
+    if want.lo >= want.hi { return }
+    w.reserve(v.ny.to_u64())
+    for i in s.from..s.to {
+        let o = ns.octaves[i]
+        let sx = xz * o.freq
+        let sy = ys * o.freq
+        let a = amp * o.amp
+        if want.hi - want.lo < 4 { sparse(ns, o, v, spans, sx, sy, a, mut m, out) } else {
+            rows(o, v, want, sy, mut w)
+            layer(ns.perms[o.perm], o, v, spans, sx, a, mut w, mut m, out)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn sparse(ns: Noises, o: Octave, v: terrain.Volume, spans: [terrain.Span], sx: f64, sy: f64, a: f32, mut m: [f32], out: u64) {
+    let col: u64 = 0
+    for ix in 0..v.nx {
+        let x = (v.x + ix * v.sx).to_f64() * sx
+        for iz in 0..v.nz {
+            let z = (v.z + iz * v.sz).to_f64() * sx
+            let c = spans[col]
+            for iy in c.lo..c.hi {
+                let y = (v.y + iy.to_i32() * v.sy).to_f64() * sy
+                let at = out + col * v.ny.to_u64() + iy.to_u64()
+                m[at] = m[at] + a * octave_at(ns.perms[o.perm], o, x, y, z, true)
+            }
+            col = col + 1
+        }
+    }
+}
+
+/// The part of the work that every column shares: lattice cell, offset in it and fade per row.
+@overflow(wrap)
+priv fn rows(o: Octave, v: terrain.Volume, want: terrain.Span, sy: f64, mut w: Rows) {
+    for i in want.lo.to_u64()..want.hi.to_u64() {
+        let original = (v.y + i.to_i32() * v.sy).to_f64() * sy
+        let y = wrap(original) + o.oy
+        let f = std.f64.floor(y)
+        let wide = y - f
+        w.cell[i] = f.to_i32().to_u8()
+        w.fade[i] = fade(wide.to_f32())
+        w.rel[i] = if o.smear == 0.0 { wide.to_f32() } else { (wide - terrace(o.smear, original, wide)).to_f32() }
+    }
+}
+
+/// Adds one layer to all columns.
+@overflow(wrap)
+priv fn layer(p: [u8; 512], o: Octave, v: terrain.Volume, spans: [terrain.Span], sx: f64, a: f32, mut w: Rows, mut m: [f32], out: u64) {
+    let ny = v.ny.to_u64()
+    let first: [u8; 256] = [0u8; 256]
+    let from: u64 = 0
+    while from < ny {
+        let end = if from + BLOCK < ny { from + BLOCK } else { ny }
+        let col: u64 = 0
+        for ix in 0..v.nx {
+            let x = wrap((v.x + ix * v.sx).to_f64() * sx) + o.ox
+            let fx = std.f64.floor(x)
+            let rx = (x - fx).to_f32()
+            let cx = (fx.to_i32() & 255).to_u64()
+            // The first lookups depend on x and the row only.
+            let xa = p[cx].to_u64()
+            let xb = p[cx + 1].to_u64()
+            for i in from..end {
+                let y = w.cell[i].to_u64()
+                let k = i & 63
+                first[k] = p[(xa + y) & 511]
+                first[k + 64] = p[(xb + y) & 511]
+                first[k + 128] = p[(xa + y + 1) & 511]
+                first[k + 192] = p[(xb + y + 1) & 511]
+            }
+            for iz in 0..v.nz {
+                let lo = spans[col].lo.to_u64()
+                let hi = spans[col].hi.to_u64()
+                if lo < from { lo = from }
+                if hi > end { hi = end }
+                if lo < hi {
+                    let z = wrap((v.z + iz * v.sz).to_f64() * sx) + o.oz
+                    let fz = std.f64.floor(z)
+                    column(p, first, w, (fz.to_i32() & 255).to_u64(), rx, (z - fz).to_f32(), a, lo & ~3u64, hi, ny, mut m, out + col * ny)
+                }
+                col = col + 1
+            }
+        }
+        from = end
+    }
+}
+
+/// The gradients of one corner for four rows: the part that does not depend on the height inside the
+/// cell, and the factor of that height.
+@inline(always)
+@overflow(wrap)
+priv fn corner(
+    p: [u8; 512], i0: u64, i1: u64, i2: u64, i3: u64, x: simd<f32, 4>, z: simd<f32, 4>, mut up: simd<f32, 4>
+) -> simd<f32, 4> {
+    let a = std.simd.f32x4.load_slice(GRADIENTS, (p[i0 & 511] & 15).to_u64() * 4)
+    let b = std.simd.f32x4.load_slice(GRADIENTS, (p[i1 & 511] & 15).to_u64() * 4)
+    let c = std.simd.f32x4.load_slice(GRADIENTS, (p[i2 & 511] & 15).to_u64() * 4)
+    let d = std.simd.f32x4.load_slice(GRADIENTS, (p[i3 & 511] & 15).to_u64() * 4)
+    let gx = std.simd.f32x4.from_array([std.simd.f32x4.lane(a, 0), std.simd.f32x4.lane(b, 0), std.simd.f32x4.lane(c, 0), std.simd.f32x4.lane(d, 0)])
+    up = std.simd.f32x4.from_array([std.simd.f32x4.lane(a, 1), std.simd.f32x4.lane(b, 1), std.simd.f32x4.lane(c, 1), std.simd.f32x4.lane(d, 1)])
+    let gz = std.simd.f32x4.from_array([std.simd.f32x4.lane(a, 2), std.simd.f32x4.lane(b, 2), std.simd.f32x4.lane(c, 2), std.simd.f32x4.lane(d, 2)])
+    gx * x + gz * z
+}
+
+/// Adds one layer to rows `lo..hi` of the column at `out`, four rows at a time. `lo` is a multiple of
+/// four; rows before the wanted ones may be written, rows of the next column are not.
+@overflow(wrap)
+priv fn column(
+    p: [u8; 512], first: [u8; 256], w: Rows, cz: u64, rx: f32, rz: f32, amp: f32, lo: u64, hi: u64, ny: u64, mut m: [f32], out: u64
+) {
+    let x0 = std.simd.f32x4.splat(rx)
+    let x1 = std.simd.f32x4.splat(rx - 1.0)
+    let z0 = std.simd.f32x4.splat(rz)
+    let z1 = std.simd.f32x4.splat(rz - 1.0)
+    let tx = std.simd.f32x4.splat(fade(rx))
+    let tz = std.simd.f32x4.splat(fade(rz))
+    let va = std.simd.f32x4.splat(amp)
+    let one = std.simd.f32x4.splat(1.0)
+    let none = std.simd.f32x4.splat(0.0)
+    let (f0, f1, f2, f3, f4, f5, f6, f7) = (none, none, none, none, none, none, none, none)
+    let (u0, u1, u2, u3, u4, u5, u6, u7) = (none, none, none, none, none, none, none, none)
+    let same = 256u32
+    let i = lo
+    while i < hi {
+        let c0 = w.cell[i].to_u32()
+        let level = c0 == w.cell[i + 1].to_u32() && c0 == w.cell[i + 2].to_u32() && c0 == w.cell[i + 3].to_u32()
+        // Slow layers stay in one lattice cell for many rows and need its gradients once.
+        if !level || c0 != same {
+            let k = i & 63
+            let a0 = first[k].to_u64() + cz
+            let a1 = first[(k + 1) & 63].to_u64() + cz
+            let a2 = first[(k + 2) & 63].to_u64() + cz
+            let a3 = first[(k + 3) & 63].to_u64() + cz
+            let b0 = first[k + 64].to_u64() + cz
+            let b1 = first[((k + 1) & 63) + 64].to_u64() + cz
+            let b2 = first[((k + 2) & 63) + 64].to_u64() + cz
+            let b3 = first[((k + 3) & 63) + 64].to_u64() + cz
+            let d0 = first[k + 128].to_u64() + cz
+            let d1 = first[((k + 1) & 63) + 128].to_u64() + cz
+            let d2 = first[((k + 2) & 63) + 128].to_u64() + cz
+            let d3 = first[((k + 3) & 63) + 128].to_u64() + cz
+            let e0 = first[k + 192].to_u64() + cz
+            let e1 = first[((k + 1) & 63) + 192].to_u64() + cz
+            let e2 = first[((k + 2) & 63) + 192].to_u64() + cz
+            let e3 = first[((k + 3) & 63) + 192].to_u64() + cz
+            f0 = corner(p, a0, a1, a2, a3, x0, z0, mut u0)
+            f1 = corner(p, b0, b1, b2, b3, x1, z0, mut u1)
+            f2 = corner(p, d0, d1, d2, d3, x0, z0, mut u2)
+            f3 = corner(p, e0, e1, e2, e3, x1, z0, mut u3)
+            f4 = corner(p, a0 + 1, a1 + 1, a2 + 1, a3 + 1, x0, z1, mut u4)
+            f5 = corner(p, b0 + 1, b1 + 1, b2 + 1, b3 + 1, x1, z1, mut u5)
+            f6 = corner(p, d0 + 1, d1 + 1, d2 + 1, d3 + 1, x0, z1, mut u6)
+            f7 = corner(p, e0 + 1, e1 + 1, e2 + 1, e3 + 1, x1, z1, mut u7)
+            same = if level { c0 } else { 256 }
+        }
+        let y = std.simd.f32x4.load_slice(w.rel, i)
+        let u = y - one
+        let ty = std.simd.f32x4.load_slice(w.fade, i)
+        let near = lerp4(ty, lerp4(tx, f0 + u0 * y, f1 + u1 * y), lerp4(tx, f2 + u2 * u, f3 + u3 * u))
+        let far = lerp4(ty, lerp4(tx, f4 + u4 * y, f5 + u5 * y), lerp4(tx, f6 + u6 * u, f7 + u7 * u))
+        let add = va * lerp4(tz, near, far)
+        if i + 4 <= ny {
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(m, out + i) + add, mut m, out + i)
+        } else {
+            let last = std.simd.f32x4.to_array(add)
+            for k in 0..ny - i { m[out + i + k] = m[out + i + k] + last[k] }
+        }
+        i = i + 4
+    }
+}
+
+// ---- layers in batches ----
+
+/// One layer of a noise on a fixed set of rows.
+@derive(Copy)
+pub struct Layer {
+    priv ox: f64
+    priv oz: f64
+    priv freq: f64
+    priv amp: f32
+    priv perm: u64
+    /// Where its rows start in `Levels`.
+    priv at: u64
+    priv terraced: bool
+}
+
+/// What a layer needs to know about the rows, for all layers one after the other.
+pub struct Levels {
+    /// The lattice cell of each row.
+    priv cell: Vec<u8>
+    /// Half of the height in the cell, and half of the way to its upper side.
+    priv near: Vec<f32>
+    priv far: Vec<f32>
+    priv fade: Vec<f32>
+    /// Whether four rows share a lattice cell.
+    priv level: Vec<bool>
+}
+
+/// A grid of columns.
+@derive(Copy, Eq)
+pub struct Columns {
+    pub x: i32
+    pub z: i32
+    pub step_x: i32
+    pub step_z: i32
+}
+
+/// Four rows of one column of a grid.
+@derive(Copy, Eq)
+pub struct Group {
+    pub ix: u8
+    pub iz: u8
+    /// The first row, divided by four.
+    pub row: u8
+    /// Free for the user.
+    pub tag: u8
+}
+
+pub fn Levels.new() -> Levels { Levels { cell: [], near: [], far: [], fade: [], level: [] } }
+
+/// Prepares octave `i` for rows from `y` on, `step` blocks apart, of a noise with the given scales.
+@overflow(wrap)
+pub fn Levels.add(mut w: Levels, ns: Noises, i: u64, xz: f64, ys: f64, y: i32, step: i32, rows: u32) -> Layer {
+    let o = ns.octaves[i]
+    let at = w.cell.len()
+    let sy = ys * o.freq
+    let r: i32 = 0
+    while r < rows.to_i32() || r % 4 != 0 {
+        let original = (y + r * step).to_f64() * sy
+        let up = wrap(original) + o.oy
+        let floor = std.f64.floor(up)
+        let wide = up - floor
+        w.cell.push(floor.to_i32().to_u8())
+        w.fade.push(fade(wide.to_f32()))
+        let rel = if o.smear == 0.0 { wide.to_f32() } else { (wide - terrace(o.smear, original, wide)).to_f32() }
+        w.near.push(rel * 0.5)
+        w.far.push((rel - 1.0) * 0.5)
+        if r % 4 == 3 {
+            let k = w.cell.len() - 4
+            w.level.push(w.cell[k] == w.cell[k + 1] && w.cell[k] == w.cell[k + 2] && w.cell[k] == w.cell[k + 3])
+        }
+        r = r + 1
+    }
+    Layer { ox: o.ox, oz: o.oz, freq: xz * o.freq, amp: o.amp, perm: o.perm, at, terraced: o.smear != 0.0 }
+}
+
+/// No value of the layer is further from 0. The largest sum of eight faded gradients is 1.037, and
+/// 1.536 if terraces move the height away from the one that fades.
+pub fn Layer.reach(l: Layer) -> f32 { std.f32.abs(l.amp) * (if l.terraced { 1.55 } else { 1.05 }) }
+
+/// How far the layer can be, in one row, from the values at four columns `step` blocks apart around it.
+/// A function whose second derivative stays below `m` leaves the line between two points by less than
+/// `m * step * step / 8`, once for x and once for z. The largest second derivative along an axis is
+/// 12.04, with terraces 17.72.
+pub fn Layer.bend(l: Layer, step: f32) -> f32 {
+    let w = l.freq.to_f32() * step
+    std.f32.abs(l.amp) * (if l.terraced { 19.0 } else { 13.0 }) * w * w / 4.0
+}
+
+/// One coordinate of up to eight columns on the lattice of a layer.
+@derive(Copy)
+priv struct Axis {
+    cell: [u8; 8]
+    /// Half of the place in the cell, and half of the way to its far side, see `gradients`.
+    near: [f32; 8]
+    far: [f32; 8]
+    fade: [f32; 8]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn axis(at: i32, step: i32, freq: f64, offset: f64, used: u32) -> Axis {
+    let a = Axis { cell: [0u8; 8], near: [0.0f32; 8], far: [0.0f32; 8], fade: [0.0f32; 8] }
+    let left = used
+    while left != 0 {
+        let i = std.u32.trailing_zeros(left)
+        left = left & (left - 1)
+        let x = wrap((at + i.to_i32() * step).to_f64() * freq) + offset
+        let floor = std.f64.floor(x)
+        let r = (x - floor).to_f32()
+        let k = (i & 7).to_u64()
+        a.cell[k] = (floor.to_i32() & 255).to_u8()
+        a.near[k] = r * 0.5
+        a.far[k] = (r - 1.0) * 0.5
+        a.fade[k] = fade(r)
+    }
+    a
+}
+
+/// Puts the sum of layers for every group into the memory at `out`, four values per group, with the
+/// rounding the game uses for grids. Groups of one column should follow each other.
+@overflow(wrap)
+pub fn Noises.batch(ns: Noises, layers: Vec<Layer>, w: Levels, c: Columns, groups: [Group], mut m: [f32], out: u64) {
+    let used_x: u32 = 0
+    let used_z: u32 = 0
+    for g in groups { used_x = used_x | 1u32 << (g.ix & 7).to_u32()
+                used_z = used_z | 1u32 << (g.iz & 7).to_u32() }
+    for i in 0..groups.len() { std.simd.f32x4.store_slice(std.simd.f32x4.splat(0.0), mut m, out + i * 4) }
+    for l in layers {
+        let x = axis(c.x, c.step_x, l.freq, l.ox, used_x)
+        let z = axis(c.z, c.step_z, l.freq, l.oz, used_z)
+        batch_layer(ns.perms[l.perm], l, w, x, z, groups, mut m, out)
+    }
+}
+
+/// The last byte of twice each gradient as a float: 2, -2 or 0. All other bytes of these are 0, so one
+/// look into a table of bytes gives four gradients. The factor 2 is taken back by half coordinates, which are
+/// exact, so every product has the bits it would have without.
+const TWICE_X: [u8; 16] = [0x40, 0xc0, 0x40, 0xc0, 0x40, 0xc0, 0x40, 0xc0, 0, 0, 0, 0, 0x40, 0, 0xc0, 0]
+const TWICE_Y: [u8; 16] = [0x40, 0x40, 0xc0, 0xc0, 0, 0, 0, 0, 0x40, 0xc0, 0x40, 0xc0, 0x40, 0xc0, 0x40, 0xc0]
+const TWICE_Z: [u8; 16] = [0, 0, 0, 0, 0x40, 0x40, 0xc0, 0xc0, 0x40, 0x40, 0xc0, 0xc0, 0, 0x40, 0, 0xc0]
+const LAST: [u8; 16] = [240, 240, 240, 15, 240, 240, 240, 15, 240, 240, 240, 15, 240, 240, 240, 15]
+
+/// Twice the gradients of four lattice corners.
+@derive(Copy)
+priv struct Gradients {
+    x: simd<f32, 4>
+    y: simd<f32, 4>
+    z: simd<f32, 4>
+}
+
+@inline(always)
+priv fn gradients(a: u8, b: u8, c: u8, d: u8) -> Gradients {
+    // A table gives 0 for the bytes that are not a hash.
+    let h = std.simd.u8x16.from_array([255, 255, 255, a, 255, 255, 255, b, 255, 255, 255, c, 255, 255, 255, d]) & std.simd.u8x16.load_slice(LAST, 0)
+    Gradients { x: twice(TWICE_X, h), y: twice(TWICE_Y, h), z: twice(TWICE_Z, h) }
+}
+
+@inline(always)
+priv fn twice(table: [u8; 16], h: simd<u8, 16>) -> simd<f32, 4> {
+    let bytes = std.simd.u8x16.to_array(std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(table, 0), h))
+    std.simd.f32x4.load(bytes, 0)
+}
+
+/// The hashes of the eight corners of a lattice cell: x fastest, then y, then z.
+@inline(always)
+@overflow(wrap)
+priv fn eight(p: [u8; 512], xa: u8, xb: u8, y: u8, z: u8) -> (u8, u8, u8, u8, u8, u8, u8, u8) {
+    // Sums of two bytes and 1 stay below 512.
+    let aa = p[xa.to_u64() + y.to_u64()].to_u64() + z.to_u64()
+    let ba = p[xb.to_u64() + y.to_u64()].to_u64() + z.to_u64()
+    let ab = p[xa.to_u64() + y.to_u64() + 1].to_u64() + z.to_u64()
+    let bb = p[xb.to_u64() + y.to_u64() + 1].to_u64() + z.to_u64()
+    (p[aa], p[ba], p[ab], p[bb], p[aa + 1], p[ba + 1], p[ab + 1], p[bb + 1])
+}
+
+@overflow(wrap)
+priv fn batch_layer(p: [u8; 512], l: Layer, w: Levels, x: Axis, z: Axis, groups: [Group], mut m: [f32], out: u64) {
+    let va = std.simd.f32x4.splat(l.amp)
+    let none = std.simd.f32x4.splat(0.0)
+    let (f0, f1, f2, f3, f4, f5, f6, f7) = (none, none, none, none, none, none, none, none)
+    let (u0, u1, u2, u3, u4, u5, u6, u7) = (none, none, none, none, none, none, none, none)
+    let (x0, x1, xs, z0, z1, tx, tz) = (none, none, none, none, none, none, none)
+    let (xa, xb, cz) = (0u8, 0u8, 0u8)
+    let column: u32 = std.u32.MAX
+    // The lattice cell of the gradients above. Slow layers stay in one for many rows.
+    let same: u32 = std.u32.MAX
+    let i: u64 = 0
+    while i < groups.len() {
+        let g = groups[i]
+        let now = g.ix.to_u32() << 8 | g.iz.to_u32()
+        if now != column {
+            column = now
+            same = std.u32.MAX
+            let ix = (g.ix & 7).to_u64()
+            let iz = (g.iz & 7).to_u64()
+            x0 = std.simd.f32x4.splat(x.near[ix])
+            x1 = std.simd.f32x4.splat(x.far[ix])
+            xs = std.simd.f32x4.from_array([x.near[ix], x.far[ix], x.near[ix], x.far[ix]])
+            z0 = std.simd.f32x4.splat(z.near[iz])
+            z1 = std.simd.f32x4.splat(z.far[iz])
+            tx = std.simd.f32x4.splat(x.fade[ix])
+            tz = std.simd.f32x4.splat(z.fade[iz])
+            xa = p[x.cell[ix].to_u64()]
+            xb = p[x.cell[ix].to_u64() + 1]
+            cz = z.cell[iz]
+        }
+        let r = l.at + g.row.to_u64() * 4
+        let cy = w.cell[r]
+        if w.level[r >> 2] {
+            if cy.to_u32() != same {
+                same = cy.to_u32()
+                let h = eight(p, xa, xb, cy, cz)
+                let n = gradients(h.0, h.1, h.2, h.3)
+                let q = gradients(h.4, h.5, h.6, h.7)
+                let near = std.simd.f32x4.to_array(n.x * xs + n.z * z0)
+                let far = std.simd.f32x4.to_array(q.x * xs + q.z * z1)
+                let un = std.simd.f32x4.to_array(n.y)
+                let uf = std.simd.f32x4.to_array(q.y)
+                f0 = std.simd.f32x4.splat(near[0])
+                f1 = std.simd.f32x4.splat(near[1])
+                f2 = std.simd.f32x4.splat(near[2])
+                f3 = std.simd.f32x4.splat(near[3])
+                f4 = std.simd.f32x4.splat(far[0])
+                f5 = std.simd.f32x4.splat(far[1])
+                f6 = std.simd.f32x4.splat(far[2])
+                f7 = std.simd.f32x4.splat(far[3])
+                u0 = std.simd.f32x4.splat(un[0])
+                u1 = std.simd.f32x4.splat(un[1])
+                u2 = std.simd.f32x4.splat(un[2])
+                u3 = std.simd.f32x4.splat(un[3])
+                u4 = std.simd.f32x4.splat(uf[0])
+                u5 = std.simd.f32x4.splat(uf[1])
+                u6 = std.simd.f32x4.splat(uf[2])
+                u7 = std.simd.f32x4.splat(uf[3])
+            }
+        } else {
+            same = std.u32.MAX
+            let a = eight(p, xa, xb, cy, cz)
+            let b = eight(p, xa, xb, w.cell[r + 1], cz)
+            let c = eight(p, xa, xb, w.cell[r + 2], cz)
+            let d = eight(p, xa, xb, w.cell[r + 3], cz)
+            let g0 = gradients(a.0, b.0, c.0, d.0)
+            f0 = g0.x * x0 + g0.z * z0
+            u0 = g0.y
+            let g1 = gradients(a.1, b.1, c.1, d.1)
+            f1 = g1.x * x1 + g1.z * z0
+            u1 = g1.y
+            let g2 = gradients(a.2, b.2, c.2, d.2)
+            f2 = g2.x * x0 + g2.z * z0
+            u2 = g2.y
+            let g3 = gradients(a.3, b.3, c.3, d.3)
+            f3 = g3.x * x1 + g3.z * z0
+            u3 = g3.y
+            let g4 = gradients(a.4, b.4, c.4, d.4)
+            f4 = g4.x * x0 + g4.z * z1
+            u4 = g4.y
+            let g5 = gradients(a.5, b.5, c.5, d.5)
+            f5 = g5.x * x1 + g5.z * z1
+            u5 = g5.y
+            let g6 = gradients(a.6, b.6, c.6, d.6)
+            f6 = g6.x * x0 + g6.z * z1
+            u6 = g6.y
+            let g7 = gradients(a.7, b.7, c.7, d.7)
+            f7 = g7.x * x1 + g7.z * z1
+            u7 = g7.y
+        }
+        let y = std.simd.f32x4.load_slice(w.near, r)
+        let u = std.simd.f32x4.load_slice(w.far, r)
+        let ty = std.simd.f32x4.load_slice(w.fade, r)
+        let near = lerp4(ty, lerp4(tx, f0 + u0 * y, f1 + u1 * y), lerp4(tx, f2 + u2 * u, f3 + u3 * u))
+        let far = lerp4(ty, lerp4(tx, f4 + u4 * y, f5 + u5 * y), lerp4(tx, f6 + u6 * u, f7 + u7 * u))
+        let at = out + i * 4
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(m, at) + va * lerp4(tz, near, far), mut m, at)
+        i = i + 1
+    }
+}
+
+// ---- 16 columns ----
+
+/// Adds `amp` times layer `i` at 16 points of a grid, with the rounding the game uses for grids.
+@overflow(wrap)
+pub fn Noises.sixteen_of_grid(ns: Noises, i: u64, x: [f64; 16], y: [f64; 16], z: [f64; 16], xz: f64, ys: f64, amp: f32, mut m: [f32], out: u64) {
+    let o = ns.octaves[i]
+    points(ns.perms[o.perm], o, spot(x, xz * o.freq, o.ox), spot(y, ys * o.freq, o.oy), spot(z, xz * o.freq, o.oz), amp * o.amp, true, mut m, out)
+}
+
+/// Adds layer `i` at any 16 points, with the rounding the game uses for single points.
+pub fn Noises.sixteen(ns: Noises, i: u64, x: [f64; 16], y: [f64; 16], z: [f64; 16], mut m: [f32], out: u64) {
+    let o = ns.octaves[i]
+    points(ns.perms[o.perm], o, spot(x, o.freq, o.ox), spot(y, o.freq, o.oy), spot(z, o.freq, o.oz), o.amp, false, mut m, out)
+}
+
+/// One coordinate of 16 points on a lattice.
+@derive(Copy)
+priv struct Spot {
+    cell: [u32; 16]
+    rel: [f32; 16]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn spot(x: [f64; 16], freq: f64, offset: f64) -> Spot {
+    let s = Spot { cell: [0u32; 16], rel: [0.0f32; 16] }
+    for i in 0..16u64 {
+        let at = wrap(x[i] * freq) + offset
+        let floor = std.f64.floor(at)
+        s.cell[i] = (floor.to_i32() & 255).to_u32()
+        s.rel[i] = (at - floor).to_f32()
+    }
+    s
+}
+
+/// The gradients of one corner for four points.
+@derive(Copy)
+priv struct Slope {
+    x: simd<f32, 4>
+    y: simd<f32, 4>
+    z: simd<f32, 4>
+}
+
+@inline(always)
+priv fn slope(h: [u64; 4]) -> Slope {
+    let a = std.simd.f32x4.load_slice(GRADIENTS, (h[0] & 15) * 4)
+    let b = std.simd.f32x4.load_slice(GRADIENTS, (h[1] & 15) * 4)
+    let c = std.simd.f32x4.load_slice(GRADIENTS, (h[2] & 15) * 4)
+    let d = std.simd.f32x4.load_slice(GRADIENTS, (h[3] & 15) * 4)
+    Slope {
+        x: std.simd.f32x4.from_array([std.simd.f32x4.lane(a, 0), std.simd.f32x4.lane(b, 0), std.simd.f32x4.lane(c, 0), std.simd.f32x4.lane(d, 0)])
+        y: std.simd.f32x4.from_array([std.simd.f32x4.lane(a, 1), std.simd.f32x4.lane(b, 1), std.simd.f32x4.lane(c, 1), std.simd.f32x4.lane(d, 1)])
+        z: std.simd.f32x4.from_array([std.simd.f32x4.lane(a, 2), std.simd.f32x4.lane(b, 2), std.simd.f32x4.lane(c, 2), std.simd.f32x4.lane(d, 2)])
+    }
+}
+
+@inline(always)
+priv fn dot(s: Slope, x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4>, grid: bool) -> simd<f32, 4> {
+    if grid { s.x * x + s.z * z + s.y * y } else { s.x * x + s.y * y + s.z * z }
+}
+
+@inline(always)
+priv fn fade4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let k = std.simd.f32x4.splat(6.0)
+    x * x * x * (x * (x * k - std.simd.f32x4.splat(15.0)) + std.simd.f32x4.splat(10.0))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn points(p: [u8; 512], o: Octave, x: Spot, y: Spot, z: Spot, amp: f32, grid: bool, mut m: [f32], out: u64) {
+    assert o.smear == 0.0
+    let none = std.simd.f32x4.splat(0.0)
+    let flat = Slope { x: none, y: none, z: none }
+    let s: [Slope; 8] = [flat; 8]
+    let one = std.simd.f32x4.splat(1.0)
+    let same = std.u32.MAX
+    for g in 0..4u64 {
+        let i = g * 4
+        // Points in the lattice cell of the four before have the same gradients.
+        let first = x.cell[i] | y.cell[i] << 8 | z.cell[i] << 16
+        let level = true
+        for k in 1..4u64 { level = level && first == (x.cell[i + k] | y.cell[i + k] << 8 | z.cell[i + k] << 16) }
+        if !level || first != same {
+            let h: [[u64; 4]; 8] = [[0u64; 4]; 8]
+            for k in 0..4u64 {
+                let (cx, cy, cz) = (x.cell[i + k].to_u64(), y.cell[i + k].to_u64(), z.cell[i + k].to_u64())
+                let xa = p[cx & 511].to_u64() + cy
+                let xb = p[(cx + 1) & 511].to_u64() + cy
+                let aa = p[xa & 511].to_u64() + cz
+                let ab = p[(xa + 1) & 511].to_u64() + cz
+                let ba = p[xb & 511].to_u64() + cz
+                let bb = p[(xb + 1) & 511].to_u64() + cz
+                h[0][k] = p[aa & 511].to_u64()
+                h[1][k] = p[ba & 511].to_u64()
+                h[2][k] = p[ab & 511].to_u64()
+                h[3][k] = p[bb & 511].to_u64()
+                h[4][k] = p[(aa + 1) & 511].to_u64()
+                h[5][k] = p[(ba + 1) & 511].to_u64()
+                h[6][k] = p[(ab + 1) & 511].to_u64()
+                h[7][k] = p[(bb + 1) & 511].to_u64()
+            }
+            for k in 0..8u64 { s[k] = slope(h[k]) }
+            same = if level { first } else { std.u32.MAX }
+        }
+        let rx = std.simd.f32x4.load_slice(x.rel, i)
+        let ry = std.simd.f32x4.load_slice(y.rel, i)
+        let rz = std.simd.f32x4.load_slice(z.rel, i)
+        let (ux, uy, uz) = (rx - one, ry - one, rz - one)
+        let (tx, ty, tz) = (fade4(rx), fade4(ry), fade4(rz))
+        let near = lerp4(ty, lerp4(tx, dot(s[0], rx, ry, rz, grid), dot(s[1], ux, ry, rz, grid)), lerp4(tx, dot(s[2], rx, uy, rz, grid), dot(s[3], ux, uy, rz, grid)))
+        let far = lerp4(ty, lerp4(tx, dot(s[4], rx, ry, uz, grid), dot(s[5], ux, ry, uz, grid)), lerp4(tx, dot(s[6], rx, uy, uz, grid), dot(s[7], ux, uy, uz, grid)))
+        let sum = std.simd.f32x4.load_slice(m, out + i) + std.simd.f32x4.splat(amp) * lerp4(tz, near, far)
+        std.simd.f32x4.store_slice(sum, mut m, out + i)
+    }
+}
+
+/// Two dimensional simplex noise with the shuffle of a layer: the islands of the outer End, and how many
+/// flowers grow.
+@overflow(wrap)
+pub fn simplex(p: [u8; 512], x: f64, z: f64) -> f32 {
+    let root = std.f64.sqrt(3.0)
+    let f2 = 0.5 * (root - 1.0)
+    let g2 = (3.0 - root) / 6.0
+    let s = (x + z) * f2
+    let i = std.f64.floor(x + s).to_i32()
+    let j = std.f64.floor(z + s).to_i32()
+    let t = (i + j).to_f64() * g2
+    let x0 = x - (i.to_f64() - t)
+    let z0 = z - (j.to_f64() - t)
+    let i1: i32 = if x0 > z0 { 1 } else { 0 }
+    let j1 = 1 - i1
+    let x1 = x0 - i1.to_f64() + g2
+    let z1 = z0 - j1.to_f64() + g2
+    let x2 = x0 - 1.0 + 2.0 * g2
+    let z2 = z0 - 1.0 + 2.0 * g2
+    let ii = i & 255
+    let jj = j & 255
+    let n0 = simplex_corner(p, ii, jj, x0, z0)
+    let n1 = simplex_corner(p, ii + i1, jj + j1, x1, z1)
+    let n2 = simplex_corner(p, ii + 1, jj + 1, x2, z2)
+    (70.0 * (n0 + n1 + n2)).to_f32()
+}
+
+@overflow(wrap)
+priv fn simplex_corner(p: [u8; 512], i: i32, j: i32, x: f64, z: f64) -> f64 {
+    let h = (p[((i + p[(j & 255).to_u64()].to_i32()) & 255).to_u64()] % 12).to_u64()
+    let t = 0.5 - x * x - z * z - 0.0 * 0.0
+    if t < 0.0 { return 0.0 }
+    let q = t * t
+    q * q * (GX[h].to_f64() * x + GY[h].to_f64() * z + GZ[h].to_f64() * 0.0)
+}
+
+/// The height term of the End's outer islands around a block column.
+@overflow(wrap)
+pub fn Noises.islands(ns: Noises, perm: u64, bx: i32, bz: i32) -> f32 {
+    let sx = bx / 8
+    let sz = bz / 8
+    let cx = sx / 2
+    let cz = sz / 2
+    let ox = sx % 2
+    let oz = sz % 2
+    let best: f32 = -100.0
+    for a in -12i32..13 {
+        for b in -12i32..13 {
+            let x = (cx + a).to_i64()
+            let z = (cz + b).to_i64()
+            if x * x + z * z > 4096 && simplex(ns.perms[perm], x.to_f64(), z.to_f64()) < -0.9 {
+                let size = (std.f32.abs(x.to_f32()) * 3439.0 + std.f32.abs(z.to_f32()) * 147.0) % 13.0 + 9.0
+                let dx = (ox - a * 2).to_f32()
+                let dz = (oz - b * 2).to_f32()
+                let d = 100.0 - std.f32.sqrt(dx * dx + dz * dz) * size
+                let bounded = if d < -100.0 { -100.0 } else if d > 80.0 { 80.0 } else { d }
+                if bounded > best { best = bounded }
+            }
+        }
+    }
+    (best - 8.0) / 128.0
+}

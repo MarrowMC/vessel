@@ -1,0 +1,443 @@
+/// Small features: single blocks and plants, columns, discs, springs, piles and boulders.
+///
+/// Every `place` draws its random numbers exactly as the game does and says whether the game counts the
+/// feature as placed.
+namespace terrain.plants
+
+// ---- single blocks ----
+
+/// A block that is set if it can live at its place.
+pub struct Single {
+    state: terrain.provider.Provider
+    plans: Vec<Plan>
+    /// The game updates the block once the chunk is in the world.
+    tick: bool
+    water: terrain.blocks.Set
+    /// How moss carpets climb, if the provider has one.
+    carpets: Vec<terrain.tree_moss.Carpets>
+}
+
+/// What to do with one of the states of a provider.
+pub struct Plan {
+    state: u16
+    pub lives: terrain.check.Test
+    /// It is a moss carpet, which climbs.
+    mossy: bool
+    /// For a plant of two blocks its lower half dry and in water, then the upper one, and what may be where
+    /// the upper half goes.
+    halves: Option<[u16; 4]>
+    room: terrain.blocks.Set
+}
+
+/// The plan, if the provider always gives the same state and nothing is drawn for it.
+pub fn Single.certain(it: Single) -> Option<view Plan> { if it.state is .Same { .. } && !it.plans[0].mossy { .Some(it.plans[0]) } else { .None } }
+
+/// All states that the plan can place.
+pub fn Plan.places(p: Plan) -> Vec<u16> { if p.halves is .Some(h) { [h[0], h[1], h[2], h[3]] } else { [p.state] } }
+
+pub fn Single.place(it: Single, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    let .Some(state) = it.state.draw(mut w, mut d, x, y, z) else { return false }
+    for p in it.plans {
+        if p.state != state { continue }
+        if !p.lives.holds(mut w, x, y, z) { return false }
+        if p.halves is .Some(h) {
+            if !p.room.has(w.get(x, y + 1, z)) { return false }
+            let low = if it.water.has(w.get(x, y, z)) { h[1] } else { h[0] }
+            w.set(x, y, z, low)
+            let high = if it.water.has(w.get(x, y + 1, z)) { h[3] } else { h[2] }
+            w.set(x, y + 1, z, high)
+        } else if p.mossy { it.carpets[0].lay(mut w, x, y, z) } else { w.set(x, y, z, state) }
+        if it.tick { let now = w.get(x, y, z); w.ticks.push(terrain.world.Tick { x, y, z, state: now, fluid: false }) }
+        return true
+    }
+    // Every state that the provider can give has a plan.
+    w.strayed = true
+    false
+}
+
+pub fn read_single(doc: std.json.Value, n: terrain.check.Names, v: std.json.Value) -> Single fails { terrain.Unsupported } {
+    let b = n.blocks
+    let state = terrain.provider.read(doc, n, terrain.amount.part(v, "to_place")?)?
+    let plans: Vec<Plan> = []
+    let double = b.mark("double")?
+    let mossy = b.mark("mossy")?
+    let carpets: Vec<terrain.tree_moss.Carpets> = []
+    for s in state.states() {
+        if mossy.has(s) && carpets.is_empty() { carpets.push(terrain.tree_moss.read(b)?) }
+        let halves: Option<[u16; 4]> = .None
+        let room = b.none()
+        if double.has(s) {
+            let low = b.must(s, "half", "lower")?
+            let high = b.must(s, "half", "upper")?
+            halves = .Some([b.with(low, "waterlogged", "false") ?? low, b.with(low, "waterlogged", "true") ?? low, b.with(high, "waterlogged", "false") ?? high, b.with(high, "waterlogged", "true") ?? high])
+            let same = if b.mark("dry")?.has(s) { b.mark("dry")? } else if b.mark("still water")?.has(s) { b.mark("still water")? } else { fail terrain.Unsupported { why: "a plant of two blocks in a strange fluid" } }
+            room = b.mark("air")?.or(same.and(b.mark("replaceable")?))
+        }
+        plans.push(Plan { state: s, mossy: mossy.has(s), lives: terrain.asked.ground(b, s)?, halves, room })
+    }
+    Single { state: move state, plans: move plans, tick: truth(v, "schedule_tick", false)?, water: b.mark("fluid #minecraft:water")?, carpets: move carpets }
+}
+
+/// Yes or no under `key`.
+pub fn truth(v: std.json.Value, key: str, or: bool) -> bool fails { terrain.Unsupported } {
+    if v.get_view(key) is .Some(t) { if t.as_bool() is .Some(b) { return b }; fail terrain.Unsupported { why: "$key is neither true nor false" } }
+    or
+}
+
+// ---- columns ----
+
+/// Layers of drawn heights, one after another in a direction. What does not fit is cut from one end.
+pub struct Column {
+    heights: Vec<terrain.amount.Amount>
+    states: Vec<terrain.provider.Provider>
+    side: u64
+    allowed: terrain.check.Test
+    keep_tip: bool
+}
+
+@overflow(wrap)
+pub fn Column.place(it: Column, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    let n = it.heights.len()
+    let tall: Vec<i32> = []
+    let sum: i32 = 0
+    for h in it.heights { let t = h.draw(mut d); tall.push(t); sum = sum + t }
+    if sum == 0 { return false }
+    let (px, py, pz) = terrain.world.beside(x, y, z, it.side)
+    for i in 0..sum {
+        if !it.allowed.holds(mut w, px, py, pz) {
+            let extra = sum - i
+            for k in 0..n {
+                let l = if it.keep_tip { k } else { n - 1 - k }
+                let cut = std.num.min(tall[l], extra)
+                extra = extra - cut
+                tall[l] = tall[l] - cut
+            }
+            break
+        }
+        let (ax, ay, az) = terrain.world.beside(px, py, pz, it.side)
+        px = ax
+        py = ay
+        pz = az
+    }
+    px = x
+    py = y
+    pz = z
+    for l in 0..n {
+        for _ in 0..tall[l] {
+            let s = it.states[l].certain(mut w, mut d, px, py, pz)
+            w.set(px, py, pz, s)
+            let (ax, ay, az) = terrain.world.beside(px, py, pz, it.side)
+            px = ax
+            py = ay
+            pz = az
+        }
+    }
+    true
+}
+
+pub fn read_column(doc: std.json.Value, n: terrain.check.Names, v: std.json.Value) -> Column fails { terrain.Unsupported } {
+    let heights: Vec<terrain.amount.Amount> = []
+    let states: Vec<terrain.provider.Provider> = []
+    let list = terrain.amount.part(v, "layers")?
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(l) {
+            heights.push(terrain.amount.read(terrain.amount.part(l, "height")?)?)
+            states.push(terrain.provider.read(doc, n, terrain.amount.part(l, "provider")?)?)
+        }
+    }
+    Column { heights, states, side: side(terrain.tree.text(v, "direction"))?, allowed: terrain.check.read(n, terrain.amount.part(v, "allowed_placement")?)?, keep_tip: truth(v, "prioritize_tip", false)? }
+}
+
+/// The number of a direction, see `terrain.world.beside`.
+pub fn side(name: str) -> u64 fails { terrain.Unsupported } {
+    for i in 0..6u64 { if terrain.provider.WAYS[i] == name { return i } }
+    fail terrain.Unsupported { why: "direction $name" }
+}
+
+// ---- discs ----
+
+pub struct Disc { state: terrain.provider.Provider, target: terrain.check.Test, radius: terrain.amount.Amount, half: i32 }
+
+@overflow(wrap)
+pub fn Disc.place(it: Disc, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    let r = it.radius.draw(mut d)
+    let any = false
+    for dz in -r..=r {
+        for dx in -r..=r {
+            if dx * dx + dz * dz > r * r { continue }
+            let joined = false
+            let py = y + it.half
+            while py >= y - it.half {
+                if it.target.holds(mut w, x + dx, py, z + dz) {
+                    if it.state.draw(mut w, mut d, x + dx, py, z + dz) is .Some(s) {
+                        w.set(x + dx, py, z + dz, s)
+                        if !joined { look_above(mut w, x + dx, py, z + dz) }
+                        any = true
+                        joined = true
+                    }
+                } else { joined = false }
+                py = py - 1
+            }
+        }
+    }
+    any
+}
+
+/// The game looks later at what stands on a block that was replaced, at most two blocks high.
+@overflow(wrap)
+pub fn look_above(mut w: terrain.world.World, x: i32, y: i32, z: i32) {
+    for up in 1..=2i32 {
+        let s = w.get(x, y + up, z)
+        if w.is_air(s) { return }
+        w.look_later(x, y + up, z)
+    }
+}
+
+pub fn read_disc(doc: std.json.Value, n: terrain.check.Names, v: std.json.Value) -> Disc fails { terrain.Unsupported } {
+    Disc {
+        state: terrain.provider.read(doc, n, terrain.amount.part(v, "state_provider")?)?, target: terrain.check.read(n, terrain.amount.part(v, "target")?)?
+        radius: terrain.amount.read(terrain.amount.part(v, "radius")?)?, half: terrain.tree.whole(v, "half_height", .None)?
+    }
+}
+
+// ---- springs ----
+
+pub struct Spring { state: u16, rock: terrain.blocks.Set, floor: bool, rocks: i32, holes: i32 }
+
+@overflow(wrap)
+pub fn Spring.place(it: Spring, mut w: terrain.world.World, x: i32, y: i32, z: i32) -> bool {
+    if !it.rock.has(w.get(x, y + 1, z)) { return false }
+    if it.floor && !it.rock.has(w.get(x, y - 1, z)) { return false }
+    let here = w.get(x, y, z)
+    if !w.is_air(here) && !it.rock.has(here) { return false }
+    let rocks: i32 = 0
+    let holes: i32 = 0
+    // All sides but the one above.
+    for side in [0u64, 2, 3, 4, 5] {
+        let (ax, ay, az) = terrain.world.beside(x, y, z, side)
+        let s = w.get(ax, ay, az)
+        if it.rock.has(s) { rocks = rocks + 1 }
+        if w.is_air(s) { holes = holes + 1 }
+    }
+    if rocks != it.rocks || holes != it.holes { return false }
+    w.set(x, y, z, it.state)
+    w.ticks.push(terrain.world.Tick { x, y, z, state: it.state, fluid: true })
+    true
+}
+
+pub fn read_spring(n: terrain.check.Names, v: std.json.Value) -> Spring fails { terrain.Unsupported } {
+    let b = n.blocks
+    let fluid = terrain.amount.part(v, "state")?
+    let name = if fluid.as_str() is .Some(s) { s.clone() } else { terrain.tree.text(fluid, "id") }
+    let source = true
+    let falling = false
+    let amount: i32 = 8
+    if fluid.get_view("properties") is .Some(p) {
+        if p.get_view("source") is .Some(t) { source = (t.as_str() ?? "") == "true" }
+        falling = terrain.tree.text(p, "falling") == "true"
+        if p.get_view("level") is .Some(t) { amount = (std.num.parse_i64(t.as_str() ?? "8") catch { _ => 8 }).to_i32() }
+    }
+    let level = if source { 0 } else { 8 - amount + (if falling { 8 } else { 0 }) }
+    Spring {
+        state: b.must(b.named(name)?.default, "level", "$level")?, rock: b.set(terrain.amount.part(v, "valid_blocks")?)?
+        floor: truth(v, "requires_block_below", true)?, rocks: terrain.tree.whole(v, "rock_count", .Some(4))?, holes: terrain.tree.whole(v, "hole_count", .Some(1))?
+    }
+}
+
+// ---- piles and boulders ----
+
+/// A heap of blocks on the ground.
+pub struct Pile { state: terrain.provider.Provider, path: terrain.blocks.Set, sturdy: terrain.blocks.Set }
+
+/// Two layers of blocks, dense in the middle and ragged at the rim. Those of the upper layer lie on the ground or on
+/// the lower layer.
+@overflow(wrap)
+pub fn Pile.place(it: Pile, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    if y < w.min_y + 5 { return false }
+    let half_x = d.between(2, 3)
+    let half_z = d.between(2, 3)
+    for dz in -half_z..=half_z { for py in y..y + 2 { for dx in -half_x..=half_x {
+        if !in_pile(mut d, dx * dx + dz * dz) || !it.has_room(mut w, mut d, x + dx, py, z + dz) { continue }
+        let state = it.state.certain(mut w, mut d, x + dx, py, z + dz)
+        w.set(x + dx, py, z + dz, state)
+    } } }
+    true
+}
+
+/// Whether a place belongs to a pile, by the square of its distance from the middle. A few do that lie too far out.
+priv fn in_pile(mut d: terrain.dice.Dice, square: i32) -> bool {
+    // Two statements, because the order of the draws counts.
+    let reach = d.unit32() * 10.0
+    reach = reach - d.unit32() * 6.0
+    square.to_f32() <= reach || d.unit32().to_f64() < 0.031
+}
+
+/// Whether a place is free and the block below carries something. A path does so only half the time.
+@overflow(wrap)
+priv fn Pile.has_room(it: Pile, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    let here = w.get(x, y, z)
+    if !w.is_air(here) { return false }
+    let below = w.get(x, y - 1, z)
+    if it.path.has(below) { d.flip() } else { it.sturdy.has(below) }
+}
+
+pub fn read_pile(doc: std.json.Value, n: terrain.check.Names, v: std.json.Value) -> Pile fails { terrain.Unsupported } {
+    Pile { state: terrain.provider.read(doc, n, terrain.amount.part(v, "state_provider")?)?, path: n.blocks.block("dirt_path")?, sturdy: n.blocks.mark("sturdy up")? }
+}
+
+/// A rock that lies on the ground.
+pub struct Boulder { state: u16, ground: terrain.check.Test }
+
+/// Three small lumps, each a step beside the last one and often a step lower.
+@overflow(wrap)
+pub fn Boulder.place(it: Boulder, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    let .Some(start) = it.rest(mut w, x, y, z) else { return false }
+    let (mx, my, mz) = (x, start, z)
+    for _ in 0..3 {
+        it.lump(mut w, mut d, mx, my, mz)
+        mx = mx + d.below(2) - 1
+        my = my - d.below(2)
+        mz = mz + d.below(2) - 1
+    }
+    true
+}
+
+/// The height at which a boulder that falls from `y` comes to rest, unless that is too close to the bottom of the world.
+@overflow(wrap)
+priv fn Boulder.rest(it: Boulder, mut w: terrain.world.World, x: i32, y: i32, z: i32) -> Option<i32> {
+    let py = y
+    while py > w.min_y + 3 {
+        if it.ground.holds(mut w, x, py - 1, z) { return .Some(py) }
+        py = py - 1
+    }
+    .None
+}
+
+/// A ball in a box of up to 3 x 3 x 3 blocks, whatever is there.
+@overflow(wrap)
+priv fn Boulder.lump(it: Boulder, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) {
+    let half_x = d.below(2)
+    let half_y = d.below(2)
+    let half_z = d.below(2)
+    let reach = (half_x + half_y + half_z).to_f32() * 0.333 + 0.5
+    let most = reach * reach
+    for dz in -half_z..=half_z { for dy in -half_y..=half_y { for dx in -half_x..=half_x {
+        if (dx * dx + dy * dy + dz * dz).to_f32() <= most { w.set(x + dx, y + dy, z + dz, it.state) }
+    } } }
+}
+
+pub fn read_boulder(n: terrain.check.Names, v: std.json.Value) -> Boulder fails { terrain.Unsupported } {
+    Boulder { state: n.blocks.state(terrain.amount.part(v, "state")?)?, ground: terrain.check.read(n, terrain.amount.part(v, "can_place_on")?)? }
+}
+
+// ---- bamboo and vines ----
+
+pub struct Bamboo { chance: f32, ground: terrain.check.Test, soil: terrain.blocks.Set, podzol: u16, trunk: u16, small: u16, large: u16, tip: u16 }
+
+@overflow(wrap)
+pub fn Bamboo.place(it: Bamboo, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    let here = w.get(x, y, z)
+    if !w.is_air(here) { return false }
+    // The game counts it as placed even if it could not grow.
+    if !it.ground.holds(mut w, x, y, z) { return true }
+    let tall = d.below(12) + 5
+    if d.unit32() < it.chance {
+        let r = d.below(4) + 1
+        for px in x - r..=x + r { for pz in z - r..=z + r {
+            if (px - x) * (px - x) + (pz - z) * (pz - z) > r * r { continue }
+            let py = w.top(terrain.world.SURFACE, px, pz) - 1
+            if it.soil.has(w.get(px, py, pz)) { w.set(px, py, pz, it.podzol) }
+        } }
+    }
+    let py = y
+    for _ in 0..tall {
+        let s = w.get(x, py, z)
+        if !w.is_air(s) { break }
+        w.set(x, py, z, it.trunk)
+        py = py + 1
+    }
+    if py - y >= 3 {
+        w.set(x, py, z, it.tip)
+        w.set(x, py - 1, z, it.large)
+        w.set(x, py - 2, z, it.small)
+    }
+    true
+}
+
+pub fn read_bamboo(n: terrain.check.Names, v: std.json.Value) -> Bamboo fails { terrain.Unsupported } {
+    let b = n.blocks
+    let plain = b.named("bamboo")?.default
+    let trunk = b.must(b.must(b.must(plain, "age", "1")?, "leaves", "none")?, "stage", "0")?
+    let large = b.must(trunk, "leaves", "large")?
+    Bamboo {
+        chance: terrain.tree.float(v, "probability")?, ground: terrain.asked.ground(b, plain)?, soil: b.tag("beneath_bamboo_podzol_replaceable")?
+        podzol: b.named("podzol")?.default, trunk, small: b.must(trunk, "leaves", "small")?, large, tip: b.must(large, "stage", "1")?
+    }
+}
+
+/// One vine on the first face around that holds it.
+pub struct Vines { holds: Vec<terrain.blocks.Set>, states: Vec<u16> }
+
+/// The sides a vine can hang on, in the order the game tries them, and the opposite ones.
+const HOLDS: [u64; 5] = [1, 2, 3, 4, 5]
+const BACK: [u64; 6] = [1, 0, 3, 2, 5, 4]
+
+pub fn Vines.place(it: Vines, mut w: terrain.world.World, x: i32, y: i32, z: i32) -> bool {
+    let here = w.get(x, y, z)
+    if !w.is_air(here) { return false }
+    for i in 0..5u64 {
+        let (ax, ay, az) = terrain.world.beside(x, y, z, HOLDS[i])
+        if it.holds[i].has(w.get(ax, ay, az)) { w.set(x, y, z, it.states[i]); return true }
+    }
+    false
+}
+
+pub fn read_vines(n: terrain.check.Names) -> Vines fails { terrain.Unsupported } {
+    let it = Vines { holds: [], states: [] }
+    let plain = n.blocks.named("vine")?.default
+    for side in HOLDS {
+        it.holds.push(n.blocks.mark("holds ${terrain.provider.WAYS[BACK[side]]}")?)
+        it.states.push(n.blocks.must(plain, terrain.provider.WAYS[side], "true")?)
+    }
+    it
+}
+
+// ---- magma under water ----
+
+pub struct Magma { search: i32, radius: i32, chance: f32, state: u16, water: terrain.blocks.Set, covers: Vec<terrain.blocks.Set> }
+
+@overflow(wrap)
+pub fn Magma.place(it: Magma, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    if !it.water.has(w.get(x, y, z)) { return false }
+    let floor = y
+    let i: i32 = 1
+    while i < it.search && it.water.has(w.get(x, floor, z)) { floor = floor - 1; i = i + 1 }
+    if it.water.has(w.get(x, floor, z)) { return false }
+    let any = false
+    let r = it.radius
+    for pz in z - r..=z + r { for py in floor - r..=floor + r { for px in x - r..=x + r {
+        if d.unit32() < it.chance && it.fits(mut w, px, py, pz) { w.set(px, py, pz, it.state); any = true }
+    } } }
+    any
+}
+
+/// A block below ground whose sides and floor are closed.
+@overflow(wrap)
+priv fn Magma.fits(it: Magma, mut w: terrain.world.World, x: i32, y: i32, z: i32) -> bool {
+    let here = w.get(x, y, z)
+    if w.is_air(here) || it.water.has(here) || !it.covers[1].has(w.get(x, y - 1, z)) { return false }
+    for side in [2u64, 5, 3, 4] {
+        let (ax, ay, az) = terrain.world.beside(x, y, z, side)
+        if !it.covers[BACK[side]].has(w.get(ax, ay, az)) { return false }
+    }
+    true
+}
+
+pub fn read_magma(n: terrain.check.Names, v: std.json.Value) -> Magma fails { terrain.Unsupported } {
+    let covers: Vec<terrain.blocks.Set> = []
+    for side in terrain.provider.WAYS { covers.push(n.blocks.mark("covers $side")?) }
+    Magma {
+        search: terrain.tree.whole(v, "floor_search_range", .None)?, radius: terrain.tree.whole(v, "placement_radius_around_floor", .None)?
+        chance: terrain.tree.float(v, "placement_probability_per_valid_position")?, state: n.blocks.named("magma_block")?.default, water: n.blocks.block("water")?, covers
+    }
+}

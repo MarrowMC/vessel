@@ -1,0 +1,399 @@
+/// What hangs on a tree and lies under it: vines, cocoa, nests, moss, mushrooms, litter.
+///
+/// The game's decorators go through logs and leaves in the order of `Grove.sorted`, and draw as they go.
+/// That order costs more than the rest, so it is found out only for those that need it.
+namespace terrain.tree_decor
+
+pub enum Decor {
+    Beehive { chance: f32 }
+    Cocoa { chance: f32 }
+    TrunkVines
+    LeafVines { chance: f32 }
+    Heart { chance: f32 }
+    Shelves { chance: f32 }
+    Ground { of: terrain.provider.Provider }
+    Litter { tries: i32, radius: i32, height: i32, of: terrain.provider.Provider }
+    OnLogs { chance: f32, of: terrain.provider.Provider, ways: Vec<u64> }
+    OnLeaves { chance: f32, wide: i32, high: i32, of: terrain.provider.Provider, room: i32, ways: Vec<u64> }
+    /// `ground` is how likely moss grows around the trunk. That is a feature of its own, see `moss_root`.
+    Moss { leaves: f32, trunk: f32, ground: f32 }
+}
+
+/// Memory for the lists.
+pub struct Scratch { logs: Vec<u32>, leaves: Vec<u32>, mixed: Vec<u32>, ground: Vec<u32>, far: Vec<[i32; 3]>, has_logs: bool, has_leaves: bool }
+
+pub fn Scratch.new() -> Scratch { Scratch { logs: [], leaves: [], mixed: [], ground: [], far: [], has_logs: false, has_leaves: false } }
+
+/// Forgets the lists of the last tree.
+pub fn Scratch.begin(mut s: Scratch) { s.has_logs = false; s.has_leaves = false }
+
+priv fn Scratch.sort_logs(mut s: Scratch, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove) {
+    if s.has_logs { return }
+    s.has_logs = true
+    if !g.sorted(.Log, mut s.logs) { w.strayed = true }
+}
+
+priv fn Scratch.sort_leaves(mut s: Scratch, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove) {
+    if s.has_leaves { return }
+    s.has_leaves = true
+    if !g.sorted(.Leaf, mut s.leaves) { w.strayed = true }
+}
+
+@inline
+priv fn put(mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, x: i32, y: i32, z: i32, s: u16) { terrain.tree_trunk.put(mut w, mut g, .Other, x, y, z, s) }
+
+@inline
+priv fn air(mut w: terrain.world.World, x: i32, y: i32, z: i32) -> bool { let s = w.get(x, y, z); w.is_air(s) }
+
+/// Tries to put something on the ground in a box, given by its lowest corner and its size.
+///
+/// Most tries hit air or stone. So for every column of the box its good heights are found first, as bits,
+/// and a try is one look at them: the processor can not foresee the answers of single blocks.
+@overflow(wrap)
+priv fn litter(k: terrain.tree_kit.Kit, mut ground: Vec<u32>, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice, from: [i32; 3], size: [i32; 3], tries: i32, of: terrain.provider.Provider) {
+    ground.clear()
+    for a in 0..size[0] { for c in 0..size[2] { ground.push(open_ground(k, mut w, from[0] + a, from[1], from[2] + c, size[1])) } }
+    let wide = terrain.dice.Bound.new(size[0])
+    let high = terrain.dice.Bound.new(size[1])
+    let deep = terrain.dice.Bound.new(size[2])
+    for _ in 0..tries {
+        let a = d.within(wide)
+        let y = d.within(high)
+        let c = d.within(deep)
+        let column = (a * size[2] + c).to_u64()
+        if (ground[column] >> y.to_u32()) & 1 == 0 { continue }
+        let x = from[0] + a
+        let z = from[2] + c
+        let state = of.certain(mut w, mut d, x, from[1] + y + 1, z)
+        put(mut w, mut g, x, from[1] + y + 1, z, state)
+        ground[column] = open_ground(k, mut w, x, from[1], z, size[1])
+    }
+}
+
+/// The heights from `y` on, a bit each, where the ground is solid and nothing lies on it or hangs over it.
+@overflow(wrap)
+priv fn open_ground(k: terrain.tree_kit.Kit, mut w: terrain.world.World, x: i32, y: i32, z: i32, high: i32) -> u32 {
+    // Nothing below the highest block that is no leaf counts.
+    let lowest = std.num.max(0, w.top(terrain.world.NO_LEAVES, x, z) - 1 - y)
+    let out: u32 = 0
+    if lowest >= high || !w.near(x, z) { return out }
+    let whole = w.inside(y) && w.inside(y + high)
+    let first = if whole { w.first(x, z) + (y - w.min_y).to_u64() } else { 0 }
+    let solid: u32 = 0
+    let open: u32 = 0
+    for i in lowest..high + 1 {
+        let bits = k.bits[(if whole { w.block(first + i.to_u64()) } else { w.get(x, y + i, z) }).to_u64()]
+        solid = solid | ((bits / terrain.tree_kit.SOLID) & 1) << i.to_u32()
+        open = open | (if bits & (terrain.tree_kit.AIR | terrain.tree_kit.VINE) != 0 { 1u32 } else { 0 }) << i.to_u32()
+    }
+    solid & (open >> 1)
+}
+
+/// The game's shuffle.
+priv fn shuffle(mut list: Vec<u32>, mut d: terrain.dice.Dice) {
+    let i = list.len()
+    while i > 1 {
+        let to = d.below(i.to_i32()).to_u64()
+        let held = list[i - 1]
+        list[i - 1] = list[to]
+        list[to] = held
+        i = i - 1
+    }
+}
+
+priv fn copy(mut to: Vec<u32>, from: Vec<u32>) { to.clear(); for x in from { to.push(x) } }
+
+/// A vine reaches for the leaf or the log from the west, the east, the north and the south, in this order.
+const REACH: [[i32; 2]; 4] = [[-1, 0], [1, 0], [0, -1], [0, 1]]
+/// The face with which it holds on, as a side: east, west, south, north.
+const HOLD: [u64; 4] = [1, 3, 2, 0]
+
+/// Places one kind of decoration.
+@overflow(wrap)
+pub fn Decor.place(it: Decor, k: terrain.tree_kit.Kit, mut s: Scratch, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice) {
+    match it {
+        .Beehive { chance } => beehive(chance, k, mut s, mut w, mut g, mut d)
+        .Cocoa { chance } => {
+            if d.unit32() >= chance || g.logs.list.is_empty() { return }
+            s.sort_logs(mut w, mut g)
+            let (low, _) = g.span(s.logs)
+            for spot in s.logs {
+                let (x, y, z) = g.block(spot)
+                if y - low > 2 { break }
+                for side in 0..4u64 {
+                    if d.unit32() > 0.25f32 { continue }
+                    let px = x - terrain.tree_kit.SIDE_X[side]
+                    let pz = z - terrain.tree_kit.SIDE_Z[side]
+                    if air(mut w, px, y, pz) { let age = d.below(3).to_u64(); put(mut w, mut g, px, y, pz, k.cocoa[age][side]) }
+                }
+            }
+        }
+        .TrunkVines => {
+            s.sort_logs(mut w, mut g)
+            for spot in s.logs {
+                let (x, y, z) = g.block(spot)
+                for i in 0..4u64 {
+                    if d.below(3) > 0 && air(mut w, x + REACH[i][0], y, z + REACH[i][1]) { put(mut w, mut g, x + REACH[i][0], y, z + REACH[i][1], k.vine[HOLD[i]]) }
+                }
+            }
+        }
+        .LeafVines { chance } => {
+            s.sort_leaves(mut w, mut g)
+            for spot in s.leaves {
+                let (x, y, z) = g.block(spot)
+                for i in 0..4u64 {
+                    if !(d.unit32() < chance) { continue }
+                    let px = x + REACH[i][0]
+                    let pz = z + REACH[i][1]
+                    if !air(mut w, px, y, pz) { continue }
+                    put(mut w, mut g, px, y, pz, k.vine[HOLD[i]])
+                    // It hangs down four more blocks if nothing is in the way.
+                    for down in 1..5i32 {
+                        if !air(mut w, px, y - down, pz) { break }
+                        put(mut w, mut g, px, y - down, pz, k.vine[HOLD[i]])
+                    }
+                }
+            }
+        }
+        .Heart { chance } => {
+            if g.logs.list.is_empty() || d.unit32() >= chance { return }
+            s.sort_logs(mut w, mut g)
+            copy(mut s.mixed, s.logs)
+            shuffle(mut s.mixed, mut d)
+            for spot in s.mixed {
+                let (x, y, z) = g.block(spot)
+                let inside = true
+                for side in 0..6u64 {
+                    let (nx, ny, nz) = terrain.world.beside(x, y, z, side)
+                    if !k.is(w.get(nx, ny, nz), terrain.tree_kit.LOG) { inside = false; break }
+                }
+                if inside { put(mut w, mut g, x, y, z, k.heart); return }
+            }
+        }
+        .Shelves { chance } => {
+            if d.unit32() >= chance || g.logs.list.is_empty() { return }
+            s.sort_logs(mut w, mut g)
+            shelves(k, s.logs, mut w, mut g, mut d)
+        }
+        .Ground { of } => {
+            s.sort_logs(mut w, mut g)
+            lowest(mut s, mut w, mut g)
+            for spot in s.mixed {
+                let (x, y, z) = g.block(spot)
+                circle(of, mut w, mut g, mut d, x - 1, y, z - 1)
+                circle(of, mut w, mut g, mut d, x + 2, y, z - 1)
+                circle(of, mut w, mut g, mut d, x - 1, y, z + 2)
+                circle(of, mut w, mut g, mut d, x + 2, y, z + 2)
+                for _ in 0..5i32 {
+                    let at = d.below(64)
+                    let a = at % 8
+                    let c = at / 8
+                    if a == 0 || a == 7 || c == 0 || c == 7 { circle(of, mut w, mut g, mut d, x - 3 + a, y, z - 3 + c) }
+                }
+            }
+        }
+        .Litter { tries, radius, height, of } => {
+            let .Some(f) = footprint(g) else { return }
+            litter(k, mut s.ground, mut w, mut g, mut d, [f[0] - radius, f[4] - height, f[1] - radius], [f[2] - f[0] + 2 * radius + 1, 2 * height + 1, f[3] - f[1] + 2 * radius + 1], tries, of)
+        }
+        .OnLogs { chance, of, ways } => {
+            s.sort_logs(mut w, mut g)
+            copy(mut s.mixed, s.logs)
+            shuffle(mut s.mixed, mut d)
+            for spot in s.mixed {
+                let (x, y, z) = g.block(spot)
+                let (px, py, pz) = terrain.world.beside(x, y, z, ways[d.below(ways.len().to_i32()).to_u64()])
+                if d.unit32() <= chance && air(mut w, px, py, pz) { let state = of.certain(mut w, mut d, px, py, pz); put(mut w, mut g, px, py, pz, state) }
+            }
+        }
+        .OnLeaves { chance, wide, high, of, room, ways } => {
+            s.sort_leaves(mut w, mut g)
+            copy(mut s.mixed, s.leaves)
+            shuffle(mut s.mixed, mut d)
+            s.far.clear()
+            for spot in s.mixed {
+                let (x, y, z) = g.block(spot)
+                let way = ways[d.below(ways.len().to_i32()).to_u64()]
+                let (px, py, pz) = terrain.world.beside(x, y, z, way)
+                if near(s.far, px, py, pz, wide, high) || !(d.unit32() < chance) { continue }
+                let free = true
+                let at = [x, y, z]
+                for _ in 0..room {
+                    let (nx, ny, nz) = terrain.world.beside(at[0], at[1], at[2], way)
+                    if !air(mut w, nx, ny, nz) { free = false; break }
+                    at = [nx, ny, nz]
+                }
+                if !free { continue }
+                s.far.push([px, py, pz])
+                let state = of.certain(mut w, mut d, px, py, pz)
+                put(mut w, mut g, px, py, pz, state)
+            }
+        }
+        .Moss { leaves, trunk, .. } => {
+            if s.logs.is_empty() { return }
+            for spot in s.logs { hang_moss(k, trunk, mut w, mut g, mut d, spot) }
+            s.sort_leaves(mut w, mut g)
+            for spot in s.leaves { hang_moss(k, leaves, mut w, mut g, mut d, spot) }
+        }
+    }
+}
+
+/// The first part of `Moss`: draws the block of the trunk above which moss spreads, or nothing.
+pub fn moss_root(ground: f32, mut s: Scratch, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice) -> Option<[i32; 3]> {
+    s.sort_logs(mut w, mut g)
+    copy(mut s.mixed, s.logs)
+    shuffle(mut s.mixed, mut d)
+    if s.mixed.is_empty() { return .None }
+    let low = s.mixed[0]
+    for spot in s.mixed { if (spot >> 12) < (low >> 12) { low = spot } }
+    if !(d.unit32() < ground) { return .None }
+    let (x, y, z) = g.block(low)
+    .Some([x, y + 1, z])
+}
+
+@overflow(wrap)
+priv fn hang_moss(k: terrain.tree_kit.Kit, chance: f32, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice, spot: u32) {
+    if !(d.unit32() < chance) { return }
+    let (x, y0, z) = g.block(spot)
+    let y = y0 - 1
+    if !air(mut w, x, y, z) { return }
+    while air(mut w, x, y - 1, z) && !(d.unit32() < 0.5f32) {
+        put(mut w, mut g, x, y, z, k.moss[0])
+        y = y - 1
+        // Below the world there is only air.
+        if !w.inside(y) { w.strayed = true; return }
+    }
+    put(mut w, mut g, x, y, z, k.moss[1])
+}
+
+priv fn near(all: Vec<[i32; 3]>, x: i32, y: i32, z: i32, wide: i32, high: i32) -> bool {
+    for p in all { if std.num.max(x - p[0], p[0] - x) <= wide && std.num.max(z - p[2], p[2] - z) <= wide && std.num.max(y - p[1], p[1] - y) <= high { return true } }
+    false
+}
+
+@overflow(wrap)
+priv fn beehive(chance: f32, k: terrain.tree_kit.Kit, mut s: Scratch, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice) {
+    if g.logs.list.is_empty() || d.unit32() >= chance { return }
+    let (low, high) = g.span(g.logs.list)
+    let y = if g.leaves.list.is_empty() { std.num.min(low + 1 + d.below(3), high) } else { let (first, _) = g.span(g.leaves.list); std.num.max(first - 1, low + 1) }
+    s.sort_logs(mut w, mut g)
+    // Three sides of each log at this height; the nest looks to the south.
+    s.mixed.clear()
+    for spot in s.logs { let (_, at, _) = g.block(spot); if at == y { for side in 1..4u32 { s.mixed.push((spot << 2) | side) } } }
+    if s.mixed.is_empty() { return }
+    shuffle(mut s.mixed, mut d)
+    for m in s.mixed {
+        let (x, _, z) = g.block((m >> 2) & 0x3_ffff)
+        let px = x + terrain.tree_kit.SIDE_X[(m & 3).to_u64()]
+        let pz = z + terrain.tree_kit.SIDE_Z[(m & 3).to_u64()]
+        if !air(mut w, px, y, pz) || !air(mut w, px, y, pz + 1) { continue }
+        put(mut w, mut g, px, y, pz, k.nest)
+        let bees = 2 + d.below(2)
+        let all = bees.to_u32()
+        for i in 0..bees { all = all | (d.below(599).to_u32() << (2 + 10 * i).to_u32()) }
+        w.extras.push(terrain.world.Extra.Nest { at: [px, y, pz], bees: all })
+        return
+    }
+}
+
+@overflow(wrap)
+priv fn shelves(k: terrain.tree_kit.Kit, logs: Vec<u32>, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice) {
+    let (x0, low, _) = g.block(logs[0])
+    let (x1, high, _) = g.block(logs[logs.len() - 1])
+    if low == high {
+        // A fallen log. Mushrooms grow on its long sides, never next to each other.
+        let sides: [u64; 2] = if x0 != x1 { [0, 2] } else { [1, 3] }
+        for spot in logs {
+            let (x, y, z) = g.block(spot)
+            for side in sides {
+                if d.unit32() > 0.25f32 { continue }
+                let px = x + terrain.tree_kit.SIDE_X[side]
+                let pz = z + terrain.tree_kit.SIDE_Z[side]
+                if !takes_shelf(k, mut w, px, y, pz) || beside(k, mut w, px, y, pz, terrain.tree_kit.SHELF) || beside(k, mut w, x, y, z, terrain.tree_kit.SHELF) { continue }
+                let age = d.below(2).to_u64()
+                put(mut w, mut g, px, y, pz, k.shelf[age][side])
+            }
+        }
+        return
+    }
+    let first = d.below(4).to_u64()
+    for spot in logs {
+        let (x, y, z) = g.block(spot)
+        if y - low < 1 || y - low > 4 { continue }
+        for side in [first, (first + 1) & 3] {
+            if d.unit32() > 0.25f32 { continue }
+            let px = x + terrain.tree_kit.SIDE_X[side]
+            let pz = z + terrain.tree_kit.SIDE_Z[side]
+            if !takes_shelf(k, mut w, px, y, pz) || k.is(w.get(px, y - 1, pz), terrain.tree_kit.SHELF) { continue }
+            let age = d.below(2).to_u64()
+            put(mut w, mut g, px, y, pz, k.shelf[age][side])
+            break
+        }
+    }
+}
+
+/// Whether one of the four blocks beside is such a one.
+priv fn beside(k: terrain.tree_kit.Kit, mut w: terrain.world.World, x: i32, y: i32, z: i32, bits: u32) -> bool {
+    for i in 0..4u64 { if k.is(w.get(x + terrain.tree_kit.SIDE_X[i], y, z + terrain.tree_kit.SIDE_Z[i]), bits) { return true } }
+    false
+}
+
+priv fn takes_shelf(k: terrain.tree_kit.Kit, mut w: terrain.world.World, x: i32, y: i32, z: i32) -> bool {
+    let s = w.get(x, y, z)
+    k.is(s, terrain.tree_kit.LOOSE) && !k.is(s, terrain.tree_kit.WATER) && !beside(k, mut w, x, y, z, terrain.tree_kit.WATER)
+}
+
+/// Whether the lowest blocks of a tree are its logs, its roots, or both.
+priv fn feet(g: terrain.tree_grove.Grove) -> (bool, bool) {
+    if g.roots.list.is_empty() { return (true, false) }
+    if g.logs.list.is_empty() { return (false, true) }
+    let (logs, _) = g.span(g.logs.list)
+    let (roots, _) = g.span(g.roots.list)
+    (logs == roots, true)
+}
+
+/// The rectangle over which the lowest blocks of a tree stand, from x, z to x, z, and their height.
+priv fn footprint(g: terrain.tree_grove.Grove) -> Option<[i32; 5]> {
+    let (logs, roots) = feet(g)
+    let low: u32 = 64
+    if logs { for s in g.logs.list { low = std.num.min(low, s >> 12) } }
+    if roots { for s in g.roots.list { low = std.num.min(low, s >> 12) } }
+    if low == 64 { return .None }
+    let out: [i32; 5] = [2147483647, 2147483647, -2147483648, -2147483648, 0]
+    if logs { for s in g.logs.list { if s >> 12 == low { widen(mut out, g.block(s)) } } }
+    if roots { for s in g.roots.list { if s >> 12 == low { widen(mut out, g.block(s)) } } }
+    .Some(out)
+}
+
+priv fn widen(mut f: [i32; 5], at: (i32, i32, i32)) {
+    let (x, y, z) = at
+    f = [std.num.min(f[0], x), std.num.min(f[1], z), std.num.max(f[2], x), std.num.max(f[3], z), y]
+}
+
+/// Fills `mixed` with the lowest blocks of a tree in the game's order. The logs are in order already.
+priv fn lowest(mut s: Scratch, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove) {
+    let (logs, roots) = feet(g)
+    s.mixed.clear()
+    if logs { for spot in s.logs { if spot >> 12 == s.logs[0] >> 12 { s.mixed.push(spot) } } }
+    if roots {
+        if !g.sorted(.Root, mut s.leaves) { w.strayed = true }
+        s.has_leaves = false
+        for spot in s.leaves { if spot >> 12 == s.leaves[0] >> 12 { s.mixed.push(spot) } }
+    }
+}
+
+/// Changes the ground in a circle of five blocks without its corners.
+@overflow(wrap)
+priv fn circle(of: terrain.provider.Provider, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) {
+    for a in -2..3i32 {
+        for c in -2..3i32 {
+            if (a == 2 || a == -2) && (c == 2 || c == -2) { continue }
+            let i: i32 = 2
+            while i >= -3 {
+                if of.draw(mut w, mut d, x + a, y + i, z + c) is .Some(s) { put(mut w, mut g, x + a, y + i, z + c, s); break }
+                if i < 0 && !air(mut w, x + a, y + i, z + c) { break }
+                i = i - 1
+            }
+        }
+    }
+}

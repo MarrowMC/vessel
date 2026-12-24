@@ -1,0 +1,190 @@
+/// Shapes the ground around structures: fills it up below houses, and digs or closes it around rooms.
+/// The noise stage adds these numbers to its density.
+///
+/// The sums are 32 bit floats, so their last bits depend on the order of the pieces. The game takes the
+/// structures of a chunk from a map without a fixed order. Here it is the order of the pack, and within a
+/// structure the game's own order.
+namespace terrain.structures
+
+/// How far a piece reaches, and how far a box around all of them.
+const REACH: i32 = 12
+const MARGIN: i32 = 24
+const WIDTH: u64 = 24
+
+/// What a piece adds at a distance, worked out once. The distances are -12 to 11 in z, x and y, y fastest.
+struct Beards {
+    /// A piece on a beard, where the ground is the bottom of the kernel, and a joint.
+    thin: Vec<f32>
+    joint: Vec<f32>
+    /// The kernel alone, for pieces that hold the ground at their whole height.
+    kernel: Vec<f32>
+    bury: Vec<f32>
+    enclose: Vec<f32>
+}
+
+/// The game's fast approximation of 1 / sqrt(x), with its error.
+@overflow(wrap)
+priv fn rough_inverse_root(x: f64) -> f64 {
+    let half = 0.5 * x
+    let y = std.f64.from_bits(6910469410427058090 - (x.to_bits() >> 1))
+    y * (1.5 - half * y * y)
+}
+
+/// How much a block at this distance gets, without the kernel.
+priv fn slope(dx: f32, dz: f32, above: i32) -> f32 {
+    let dy = above.to_f32() + 0.5
+    let far = dx * dx + dy * dy + dz * dz
+    -dy * rough_inverse_root((far / 2.0).to_f64()).to_f32() / 2.0
+}
+
+/// Fades to nothing within 6 blocks.
+priv fn fade(dx: f32, dy: f32, dz: f32) -> f32 {
+    let far = dx * dx + dy * dy + dz * dz
+    if far >= 36.0 { 0.0 } else { 1.0 - std.f64.sqrt(far.to_f64()).to_f32() / 6.0 }
+}
+
+fn Beards.new() -> Beards {
+    let b = Beards { thin: [], joint: [], kernel: [], bury: [], enclose: [] }
+    for zi in 0..24i32 {
+        for xi in 0..24i32 {
+            for yi in 0..24i32 {
+                let (x, y, z) = (xi - REACH, yi - REACH, zi - REACH)
+                let (dx, dy, dz) = (x.to_f64(), y.to_f64() + 0.5, z.to_f64())
+                let k = std.f64.pow(std.f64.E, 0.0 - (dx * dx + dy * dy + dz * dz) / 16.0).to_f32()
+                let v = slope(x.to_f32(), z.to_f32(), y) * k
+                b.kernel.push(k)
+                b.thin.push(v * 0.8)
+                b.joint.push(v * 0.4)
+                b.bury.push(fade(x.to_f32(), y.to_f32() / 2.0, z.to_f32()))
+                b.enclose.push(fade(x.to_f32() / 2.0, y.to_f32() / 2.0, z.to_f32() / 2.0) * 0.8)
+            }
+        }
+    }
+    b
+}
+
+/// The blocks of a chunk that a sum is made for.
+@derive(Copy)
+priv struct Field { x: i32, y: i32, z: i32, tall: i32, clip: Box }
+
+/// Fills `out` with what the noise stage adds to its density in a chunk of the last area, in the order of
+/// `terrain.Worker.blocks`. Returns false and leaves `out` alone if there is nothing to add.
+@overflow(wrap)
+pub fn Mason.beard(mut m: Mason, pack: Pack, p: terrain.Program, cx: i32, cz: i32, mut out: [f32]) -> bool {
+    let (x, z) = (cx * 16, cz * 16)
+    m.touching(pack, cx, cz)
+    let clip = Box.none()
+    let any = false
+    // Every piece that counts, before the first number: the box around them cuts off what lies further out.
+    for pass in 0..2u64 {
+        let f = Field { x, y: p.min_y, z, tall: p.height, clip: Box { x0: clip.x0 - MARGIN, y0: clip.y0 - MARGIN, z0: clip.z0 - MARGIN, x1: clip.x1 + MARGIN, y1: clip.y1 + MARGIN, z1: clip.z1 + MARGIN } }
+        if pass == 1 {
+            if !any { return false }
+            out.fill(0.0)
+        }
+        for kinds in 0..2u64 {
+            for i in m.near {
+                let s = m.starts[i]
+                let adapt = pack.structures[s.what].adapt
+                if adapt == .None { continue }
+                for k in s.from..s.to {
+                    let q = m.tiles[s.home].draft.pieces[k]
+                    let b = q.box
+                    if b.x1 < x - REACH || b.x0 > x + 15 + REACH || b.z1 < z - REACH || b.z0 > z + 15 + REACH { continue }
+                    let (joined, rigid) = match q.kind { .Jigsaw => (true, pack.elements[q.what.to_u64()].rigid), .Given { joined, rigid } => (joined, rigid), _ => (false, true) }
+                    if kinds == 0 && (!joined || rigid) {
+                        if pass == 0 { clip = clip.join(b); any = true } else { m.beards.piece(b, adapt, if joined { q.ground } else { 0 }, f, mut out) }
+                    }
+                    if kinds == 1 && joined {
+                        let l = q.first
+                        while l != NONE {
+                            let j = m.tiles[s.home].draft.links[l.to_u64()]
+                            l = j.next
+                            if j.at.x <= x - REACH || j.at.z <= z - REACH || j.at.x >= x + 15 + REACH || j.at.z >= z + 15 + REACH { continue }
+                            if pass == 0 { clip = clip.join(Box.at(j.at.x, j.at.y, j.at.z)); any = true } else {
+                                add(m.beards.joint, Box.at(j.at.x, j.at.y, j.at.z), j.at.y, j.at.y, true, f, mut out)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Adds one piece.
+@overflow(wrap)
+priv fn Beards.piece(t: Beards, b: Box, adapt: Adapt, delta: i32, f: Field, mut out: [f32]) {
+    let ground = b.y0 + delta
+    match adapt {
+        .None => {}
+        .Bury => add(t.bury, b, ground, ground, false, f, mut out)
+        .Thin => add(t.thin, b, ground, ground, false, f, mut out)
+        .Encapsulate => add(t.enclose, b, b.y0, b.y1, false, f, mut out)
+        .Box => t.hold(b, ground, f, mut out)
+    }
+}
+
+/// Adds a table around a box: what lies between `low` and `high` has no distance in y. The tables reach one
+/// block further to the negative side, which only a `joint` can use.
+@overflow(wrap)
+priv fn add(table: Vec<f32>, b: Box, low: i32, high: i32, joint: bool, f: Field, mut out: [f32]) {
+    let y0 = most(most(low - REACH, f.y), f.clip.y0)
+    let y1 = least(least(high + REACH - 1, f.y + f.tall - 1), f.clip.y1)
+    if y0 > y1 { return }
+    for x in most(most(f.x, f.clip.x0), b.x0 - REACH)..=least(least(f.x + 15, f.clip.x1), b.x1 + REACH) {
+        let dx = if joint { x - b.x0 } else { most(0, most(b.x0 - x, x - b.x1)) }
+        if dx < 0 - REACH || dx >= REACH { continue }
+        for z in most(most(f.z, f.clip.z0), b.z0 - REACH)..=least(least(f.z + 15, f.clip.z1), b.z1 + REACH) {
+            let dz = if joint { z - b.z0 } else { most(0, most(b.z0 - z, z - b.z1)) }
+            if dz < 0 - REACH || dz >= REACH { continue }
+            let row = (((dz + REACH) * 24 + dx + REACH) * 24 + REACH).to_u64()
+            let at = (((x - f.x) * 16 + z - f.z) * f.tall - f.y).to_i64()
+            // The middle of a row is its largest value.
+            if table[row] == 0.0 { continue }
+            let y = y0
+            if y < low {
+                let n = least(low - y, y1 - y + 1)
+                pour(table, row - (low - y).to_u64(), mut out, (at + y.to_i64()).to_u64(), n.to_u64())
+                y = low
+            }
+            while y <= high && y <= y1 { let i = (at + y.to_i64()).to_u64(); out[i] = out[i] + table[row]; y = y + 1 }
+            if y <= y1 { pour(table, row + (y - high).to_u64(), mut out, (at + y.to_i64()).to_u64(), (y1 - y + 1).to_u64()) }
+        }
+    }
+}
+
+/// Adds `n` numbers of a table to `out` from `at` on.
+@overflow(wrap)
+priv fn pour(table: Vec<f32>, from: u64, mut out: [f32], at: u64, n: u64) {
+    let i = 0u64
+    while i + 4 <= n {
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(out, at + i) + std.simd.f32x4.load_slice(table, from + i), mut out, at + i)
+        i = i + 4
+    }
+    while i < n { out[at + i] = out[at + i] + table[from + i]; i = i + 1 }
+}
+
+/// Adds a piece that keeps its ground up to its top.
+@overflow(wrap)
+priv fn Beards.hold(t: Beards, b: Box, ground: i32, f: Field, mut out: [f32]) {
+    let y0 = most(most(ground - REACH + 1, f.y), f.clip.y0)
+    let y1 = least(least(most(b.y1, ground) + REACH - 1, f.y + f.tall - 1), f.clip.y1)
+    for x in most(f.x, f.clip.x0)..=least(f.x + 15, f.clip.x1) {
+        let dx = most(0, most(b.x0 - x, x - b.x1))
+        if dx >= REACH { continue }
+        for z in most(f.z, f.clip.z0)..=least(f.z + 15, f.clip.z1) {
+            let dz = most(0, most(b.z0 - z, z - b.z1))
+            if dz >= REACH { continue }
+            let row = ((dz + REACH) * 24 + dx + REACH).to_u64() * WIDTH
+            let at = (((x - f.x) * 16 + z - f.z) * f.tall - f.y).to_i64()
+            for y in y0..=y1 {
+                let dy = most(0, most(ground - y, y - b.y1))
+                if dy >= REACH { continue }
+                let i = (at + y.to_i64()).to_u64()
+                out[i] = out[i] + slope(dx.to_f32(), dz.to_f32(), y - ground) * t.kernel[row + (dy + REACH).to_u64()] * 0.8
+            }
+        }
+    }
+}

@@ -1,0 +1,761 @@
+/// Runs a tape for one chunk: from noise to the values on every block that needs one.
+///
+/// Three passes, each on smaller boxes, and each only where the one before could not decide:
+/// 1. all rows of the whole chunk, bounded from noise at its four corner columns,
+/// 2. quarters of the chunk, bounded from nine columns,
+/// 3. single interpolation cells, bounded from the exact values at their corners.
+/// After each pass the steps that cannot change the result any more are dropped, see `terrain.bounds`.
+namespace terrain.cells
+
+/// What a chunk is asked for.
+@derive(Copy, Eq)
+pub enum Goal {
+    /// The sign of function 0.
+    Sign
+    /// The values of functions 2 i and 2 i + 1 where 2 i is above 0.
+    Positive
+}
+
+/// The state of a tape for one chunk. Boxes come in six places: the chunk, its quarters, and the
+/// column of cells that is looked at.
+pub struct Field {
+    /// Corner columns.
+    priv columns: terrain.noise.Columns
+    priv nx: i32
+    priv nz: i32
+    /// The column of cells that is looked at.
+    priv at_x: i32
+    priv at_z: i32
+    /// Per flat function the value at each corner column.
+    priv flat: Vec<f32>
+    /// Bounds by place, step and row.
+    priv lo: Vec<f32>
+    priv hi: Vec<f32>
+    /// The rows in which a step matters, by place and step.
+    priv need: Vec<u64>
+    /// The rows in which some step reads it, though its value may not matter.
+    priv read: Vec<u64>
+    /// The rows of boxes with an open question, by place.
+    priv open: [u64; 6]
+    /// The rows in which function 0 is above 0 everywhere, by place.
+    priv solid: [u64; 6]
+    /// What is true for every chunk without structures: the rows that can be open, and the solid ones.
+    priv ever: u64
+    priv always: u64
+    /// Four rows each: the corners that are computed, and those that one step needs.
+    priv groups: Vec<terrain.noise.Group>
+    priv some: Vec<terrain.noise.Group>
+    priv places: Vec<u32>
+    /// Values by slot of the corner steps and by group.
+    priv value: Vec<f32>
+    priv sum: Vec<f32>
+    /// Values by stretched step, corner column and row.
+    priv corner: Vec<f32>
+    /// Samples of the noises on columns 16 and 8 blocks apart, and corners on the border between chunks.
+    /// Neighbours need them too.
+    priv rough: [terrain.shelf.Shelf; 2]
+    priv border: terrain.shelf.Shelf
+    /// Values by block step, for the last cell of `values`, and where each step has them: a step that only
+    /// passes on another has none of its own.
+    priv block: Vec<f32>
+    priv place: Vec<u64>
+}
+
+const WHOLE: u64 = 0
+const QUARTER: u64 = 1
+const CELL: u64 = 5
+const PLACES: u64 = 6
+/// Where the bounds of steps are that are the same in every chunk.
+const FIXED: u64 = 6
+
+pub fn Field.new() -> Field {
+    Field {
+        columns: terrain.noise.Columns { x: 0, z: 0, step_x: 1, step_z: 1 }, nx: 0, nz: 0, at_x: 0, at_z: 0, flat: [], lo: [], hi: [], need: [], read: []
+        open: [0u64; 6], solid: [0u64; 6], ever: 0, always: 0, groups: [], some: [], places: [], value: [], sum: [], corner: [], block: [], place: []
+        rough: [terrain.shelf.Shelf.none(), terrain.shelf.Shelf.none()], border: terrain.shelf.Shelf.none()
+    }
+}
+
+/// Rows of one step, rounded up to whole groups of eight.
+@inline(always)
+priv fn stride(t: terrain.tape.Tape) -> u64 { (t.rows.to_u64() + 7) & ~7u64 }
+
+/// Where the bounds of a step for a place are.
+@inline(always)
+@overflow(wrap)
+priv fn row(t: terrain.tape.Tape, place: u64, step: u32) -> u64 { ((if t.steps[step].fixed { FIXED } else { place }) * t.steps.len() + step.to_u64()) * stride(t) }
+
+@inline(always)
+priv fn Field.pair(c: Field, at: u64) -> terrain.bounds.Pair { terrain.bounds.load(c.lo, c.hi, at) }
+
+@inline(always)
+priv fn Field.keep(mut c: Field, at: u64, p: terrain.bounds.Pair) { terrain.bounds.store(mut c.lo, mut c.hi, at, p) }
+
+/// Rows from the first to the last one in `rows`, as whole groups of eight.
+priv fn window(rows: u64) -> (u64, u64) { (std.u64.trailing_zeros(rows) & ~7u64, (64 - std.u64.leading_zeros(rows) + 7) & ~7u64) }
+
+/// Computes what is needed to answer `goal` for the chunk of the last `flats`. `beard` says whether structures shape
+/// the land of this chunk. `held` gets a box of blocks (x, z and its width along both, from the corner
+/// of the chunk) and the rows in which function 0 is not above 0 there, and says in which of them its
+/// values matter all the same.
+@overflow(wrap)
+pub fn Field.sample(
+    mut c: Field, t: terrain.tape.Tape, ns: terrain.noise.Noises, goal: Goal, beard: bool, held: (i32, i32, i32, i32, u64) -> u64
+) {
+    let boxes = (1u64 << (t.rows - 1).to_u64()) - 1
+    // First with nothing known about the noises but their size.
+    c.widen(t)
+    let rows = if beard { boxes } else { c.ever }
+    c.decide(t, WHOLE, rows, goal, beard, held)
+    let solid = c.solid[0] | c.always & ~rows
+    if goal is .Sign {
+        let low = boxes & ~rows & ~solid
+        if low != 0 && held(0, 0, 16, 16, low) != 0 { c.decide(t, WHOLE, boxes, goal, beard, held) }
+    }
+    c.solid[0] = solid
+    if c.open[0] == 0 { return }
+    c.roughen(t, ns, WHOLE)
+    c.decide(t, WHOLE, c.open[0], goal, beard, held)
+    c.solid[0] = c.solid[0] | solid
+    if c.open[0] == 0 { return }
+    c.roughen(t, ns, QUARTER)
+    let any: u64 = 0
+    for q in QUARTER..CELL {
+        c.decide(t, q, c.open[0], goal, beard, held)
+        any = any | c.open[q]
+    }
+    if any != 0 { c.exact(t, ns) }
+}
+
+/// Forgets the noises in the whole chunk.
+@overflow(wrap)
+priv fn Field.widen(mut c: Field, t: terrain.tape.Tape) {
+    for s in 0..t.corners {
+        if t.steps[s].op is .Noise {
+            let r = t.noises[t.steps[s].leaf].reach
+            let at = row(t, WHOLE, s)
+            for i in at..at + stride(t) { c.lo[i] = -r; c.hi[i] = r }
+        }
+    }
+}
+
+/// Finds out what is true for every chunk.
+priv fn Field.learn(mut c: Field, t: terrain.tape.Tape, goal: Goal) {
+    let all = stride(t)
+    c.scan(t, FIXED, 0, 0, all, false)
+    c.widen(t)
+    // Any flat function can have any value.
+    for i in 0..c.flat.len() { c.flat[i] = std.f32.NAN }
+    c.decide(t, WHOLE, (1u64 << (t.rows - 1).to_u64()) - 1, goal, false) { _, _, _, _, _ => 0 }
+    c.ever = c.open[0]
+    c.always = c.solid[0]
+}
+
+/// The quarter that a block column or cell column at `(x, z)` belongs to.
+@inline(always)
+priv fn quarter(x: i32, z: i32) -> u64 { QUARTER + (if x < 8 { 0 } else { 2 }) + (if z < 8 { 0 } else { 1 }) }
+
+@overflow(wrap)
+priv fn Field.reserve(mut c: Field, t: terrain.tape.Tape, v: terrain.Volume, goal: Goal) {
+    c.columns = terrain.noise.Columns { x: v.x, z: v.z, step_x: t.sx, step_z: t.sz }
+    c.nx = v.nx / t.sx + 1
+    c.nz = v.nz / t.sz + 1
+    let n = (FIXED + 1) * t.steps.len() * stride(t)
+    if c.lo.len() < n {
+        c.lo = std.Vec.filled(n, 0.0f32)
+        c.hi = std.Vec.filled(n, 0.0f32)
+        c.need = std.Vec.filled(PLACES * t.steps.len(), 0u64)
+        c.read = std.Vec.filled(PLACES * t.steps.len(), 0u64)
+        c.place = std.Vec.filled(t.steps.len(), 0u64)
+        c.corner = std.Vec.filled(t.corners.to_u64() * (c.nx * c.nz).to_u64() * stride(t), 0.0f32)
+        c.block = std.Vec.filled((t.steps.len() - t.corners.to_u64()) * block_run(t), 0.0f32)
+        c.flat = std.Vec.filled(t.flats.len() * (c.nx * c.nz).to_u64(), 0.0f32)
+        c.rough = [terrain.shelf.Shelf.new(t.noises.len(), stride(t), 5, 2), terrain.shelf.Shelf.new(t.noises.len(), stride(t), 6, 3)]
+        c.border = terrain.shelf.Shelf.new(t.leaves.len(), stride(t), 7, 4)
+        c.learn(t, goal)
+    }
+}
+
+/// Starts the chunk at `v`: samples the functions that ignore the height on the corner columns.
+@overflow(wrap)
+pub fn Field.flats(mut c: Field, t: terrain.tape.Tape, tree: terrain.tree.Tree, k: terrain.sampler.Marks, mut w: terrain.sampler.Memory, v: terrain.Volume, goal: Goal) {
+    c.reserve(t, v, goal)
+    let n = (c.nx * c.nz).to_u64()
+    let to: u64 = 0
+    let all: Vec<terrain.Span> = std.Vec.filled(n, terrain.Span { lo: 0, hi: 1 })
+    for f in t.flats {
+        let g = terrain.Volume { nx: c.nx, ny: 1, nz: c.nz, x: v.x, y: f.1, z: v.z, sx: t.sx, sy: t.sy, sz: t.sz }
+        let at = w.room(n)
+        terrain.sampler.grid(tree, k, mut w, f.0, g, all.view_of(), at)
+        for i in 0..n { c.flat[to + i] = w.m[at + i] }
+        w.free(at)
+        to = to + n
+    }
+}
+
+/// `flats` from functions that are kept between chunks.
+pub fn Field.flats_of(mut c: Field, t: terrain.tape.Tape, l: terrain.land.Land, tree: terrain.tree.Tree, mut tiles: terrain.land.Tiles, v: terrain.Volume, goal: Goal) {
+    c.reserve(t, v, goal)
+    tiles.corners(l, tree, c.corner_columns(t), mut c.flat)
+}
+
+/// The corner columns of the chunk, at height 0.
+pub fn Field.corner_columns(c: Field, t: terrain.tape.Tape) -> terrain.Volume {
+    terrain.Volume { nx: c.nx, ny: 1, nz: c.nz, x: c.columns.x, y: 0, z: c.columns.z, sx: t.sx, sy: t.sy, sz: t.sz }
+}
+
+/// The bounds of flat function `f` on the corner columns of a place.
+@overflow(wrap)
+priv fn Field.flat_bounds(c: Field, t: terrain.tape.Tape, place: u64, f: u32) -> (f32, f32) {
+    let (x0, x1, z0, z1) = (0i32, c.nx, 0i32, c.nz)
+    if place != WHOLE {
+        let q = (place - QUARTER).to_i32()
+        x0 = q / 2 * (8 / t.sx)
+        z0 = q % 2 * (8 / t.sz)
+        x1 = x0 + 8 / t.sx + 1
+        z1 = z0 + 8 / t.sz + 1
+    }
+    let lo = std.f32.INFINITY
+    let hi = std.f32.NEG_INFINITY
+    let from = f.to_u64() * (c.nx * c.nz).to_u64()
+    for x in x0..x1 {
+        for z in z0..z1 {
+            let y = c.flat[from + (x * c.nz + z).to_u64()]
+            if y < lo { lo = y }
+            if y > hi { hi = y }
+            if y != y { return (-terrain.bounds.ANY, terrain.bounds.ANY) }
+        }
+    }
+    (lo, hi)
+}
+
+/// Bounds all steps in the boxes `rows` of a place and works out which steps still matter there.
+priv fn Field.decide(mut c: Field, t: terrain.tape.Tape, place: u64, rows: u64, goal: Goal, beard: bool, held: (i32, i32, i32, i32, u64) -> u64) {
+    let (r0, r1) = window(rows | rows << 1)
+    c.scan(t, place, 0, r0, r1, beard)
+    c.demand(t, place, rows, r0, r1, goal, held)
+}
+
+@overflow(wrap)
+priv fn Field.scan(mut c: Field, t: terrain.tape.Tape, place: u64, from: u32, r0: u64, r1: u64, beard: bool) {
+    let any = terrain.bounds.ANY
+    let rows = terrain.bounds.Rows { from: r0, to: r1 }
+    for i in from..t.steps.len().to_u32() {
+        let s = t.steps[i]
+        if s.fixed != (place == FIXED) { continue }
+        let at = row(t, place, i)
+        match s.op {
+            .Noise => {}
+            .Const => { for r in at + r0..at + r1 { c.lo[r] = s.k[0]; c.hi[r] = s.k[0] } }
+            .Beard => { for r in at + r0..at + r1 { c.lo[r] = if beard { -any } else { 0.0 }; c.hi[r] = if beard { any } else { 0.0 } } }
+            .Slice => {
+                let (lo, hi) = c.flat_bounds(t, place, s.leaf)
+                for r in at + r0..at + r1 { c.lo[r] = lo; c.hi[r] = hi }
+            }
+            .Ramp => {
+                let r = r0
+                while r < r1 {
+                    c.keep(at + r, terrain.bounds.Pair { lo: std.simd.f32x8.load_slice(t.ramps[s.leaf].lo, r), hi: std.simd.f32x8.load_slice(t.ramps[s.leaf].hi, r) })
+                    r = r + 8
+                }
+            }
+            .Upscale => {
+                if place < CELL {
+                    // A box reaches from one row of corners to the next.
+                    let a = row(t, place, s.a)
+                    let r = r0
+                    while r < r1 {
+                        let p = c.pair(a + r)
+                        let q = c.pair(a + r + 1)
+                        c.keep(at + r, terrain.bounds.loose(terrain.bounds.least(p.lo, q.lo), terrain.bounds.most(p.hi, q.hi)))
+                        r = r + 8
+                    }
+                }
+            }
+            _ => {
+                let (a, b, d) = (row(t, place, s.a), row(t, place, s.b), row(t, place, s.c))
+                terrain.bounds.bound(s, mut c.lo.view_of_mut(), mut c.hi.view_of_mut(), at, a, b, d, rows)
+            }
+        }
+    }
+}
+
+/// Finds the open boxes among `rows` and the steps that matter for them. For a quarter this stops at
+/// the corners, because quarters share some, see `share`.
+@overflow(wrap)
+priv fn Field.demand(mut c: Field, t: terrain.tape.Tape, place: u64, rows: u64, r0: u64, r1: u64, goal: Goal, held: (i32, i32, i32, i32, u64) -> u64) {
+    let base = place * t.steps.len()
+    for i in base..base + t.steps.len() { c.need[i] = 0; c.read[i] = 0 }
+    c.open[place] = 0
+    if goal is .Sign {
+        let (above, may) = terrain.bounds.above_zero(c.lo, c.hi, row(t, place, t.roots[0]), terrain.bounds.Rows { from: r0, to: r1 })
+        c.solid[place] = above & rows
+        let low = rows & ~may
+        if low != 0 {
+            let (x, z, wx, wz) = if place == WHOLE { (0i32, 0i32, 16i32, 16i32) } else if place == CELL { (c.at_x * t.sx, c.at_z * t.sz, t.sx, t.sz) }
+                else { ((place - QUARTER).to_i32() / 2 * 8, (place - QUARTER).to_i32() % 2 * 8, 8i32, 8i32) }
+            low = held(x, z, wx, wz, low)
+        }
+        c.open[place] = may & ~above & rows | low
+        c.need[base + t.roots[0].to_u64()] = c.open[place]
+    } else {
+        for i in 0..t.roots.len() / 2 {
+            let (_, may) = terrain.bounds.above_zero(c.lo, c.hi, row(t, place, t.roots[i * 2]), terrain.bounds.Rows { from: r0, to: r1 })
+            may = may & rows
+            c.open[place] = c.open[place] | may
+            c.need[base + t.roots[i * 2].to_u64()] = c.need[base + t.roots[i * 2].to_u64()] | may
+            c.need[base + t.roots[i * 2 + 1].to_u64()] = c.need[base + t.roots[i * 2 + 1].to_u64()] | may
+        }
+    }
+    if c.open[place] != 0 { c.trace(t, place, t.corners, t.steps.len().to_u32(), r0, r1) }
+    if place == WHOLE && c.open[place] != 0 { c.trace(t, place, 0, t.corners, r0, r1) }
+}
+
+/// Follows the needs of steps `from..to` to their inputs.
+@overflow(wrap)
+priv fn Field.trace(mut c: Field, t: terrain.tape.Tape, place: u64, from: u32, to: u32, r0: u64, r1: u64) {
+    let base = place * t.steps.len()
+    let i = to
+    while i > from {
+        i = i - 1
+        let n = c.need[base + i.to_u64()]
+        if n == 0 { continue }
+        let s = t.steps[i]
+        if s.op is .Upscale {
+            if place < CELL { c.need[base + s.a.to_u64()] = c.need[base + s.a.to_u64()] | n | n << 1 }
+            continue
+        }
+        if s.op is .Const | .Beard | .Ramp | .Slice | .Noise { continue }
+        for k in [s.a, s.b, s.c] { c.read[base + k.to_u64()] = c.read[base + k.to_u64()] | n }
+        let r = terrain.bounds.needs(s, c.lo, c.hi, row(t, place, s.a), row(t, place, s.b), row(t, place, s.c), terrain.bounds.Rows { from: r0, to: r1 }, n)
+        if r.a != 0 { c.need[base + s.a.to_u64()] = c.need[base + s.a.to_u64()] | r.a }
+        if r.b != 0 { c.need[base + s.b.to_u64()] = c.need[base + s.b.to_u64()] | r.b }
+        if r.c != 0 { c.need[base + s.c.to_u64()] = c.need[base + s.c.to_u64()] | r.c }
+    }
+}
+
+/// Bounds the noises of the whole chunk, or of its quarters, from samples around them, in the rows where
+/// the whole chunk needs them.
+@overflow(wrap)
+priv fn Field.roughen(mut c: Field, t: terrain.tape.Tape, ns: terrain.noise.Noises, level: u64) {
+    let which: u64 = if level == WHOLE { 0 } else { 1 }
+    let wide = if level == WHOLE { 16i32 } else { 8 }
+    let side = (16 / wide + 1).to_u64()
+    let spread = terrain.noise.Columns { x: c.columns.x, z: c.columns.z, step_x: wide, step_z: wide }
+    let at: [u64; 9] = [0u64; 9]
+    for ix in 0..side { for iz in 0..side { at[ix * side + iz] = c.rough[which].column(spread.x / wide + ix.to_i32(), spread.z / wide + iz.to_i32()) } }
+    let (r0, r1) = window(c.open[0] | c.open[0] << 1)
+    for i in 0..t.corners {
+        let s = t.steps[i]
+        if !(s.op is .Noise) { continue }
+        let n = fours(c.need[i])
+        let from = row(t, WHOLE, i)
+        if level != WHOLE {
+            for q in QUARTER..CELL {
+                let to = row(t, q, i)
+                let r = r0
+                while r < r1 { c.keep(to + r, c.pair(from + r)); r = r + 8 }
+            }
+        }
+        if n == 0 || t.noises[s.leaf].rough[which].layers.is_empty() { continue }
+        let run = s.leaf.to_u64()
+        c.some.clear()
+        for k in 0..side * side {
+            let missing = n & ~c.rough[which].filled(at[k], run)
+            while missing != 0 {
+                let r = std.u64.trailing_zeros(missing)
+                missing = missing & ~(15u64 << r)
+                c.some.push(terrain.noise.Group { ix: (k / side).to_u8(), iz: (k % side).to_u8(), row: (r / 4).to_u8(), tag: k.to_u8() })
+            }
+        }
+        if !c.some.is_empty() {
+            if c.sum.len() < c.some.len() * 4 + 8 { c.sum = std.Vec.filled(c.some.len() * 4 + 512, 0.0f32) }
+            ns.batch(t.noises[s.leaf].rough[which].layers, t.levels, spread, c.some.view_of(), mut c.sum.view_of_mut(), 0)
+            for j in 0..c.some.len() {
+                let g = c.some[j]
+                let to = c.rough[which].at(at[g.tag], run) + g.row.to_u64() * 4
+                c.rough[which].store(to, std.simd.f32x4.load_slice(c.sum, j * 4))
+            }
+            for k in 0..side * side { c.rough[which].fill(at[k], run, n) }
+        }
+        let slack = std.simd.f32x4.splat(t.noises[s.leaf].rough[which].slack)
+        for q in 0..(side - 1) * (side - 1) {
+            // The four columns around the place.
+            let first = q / (side - 1) * side + q % (side - 1)
+            let (a, b) = (c.rough[which].at(at[first], run), c.rough[which].at(at[first + 1], run))
+            let (d, e) = (c.rough[which].at(at[first + side], run), c.rough[which].at(at[first + side + 1], run))
+            let to = row(t, if level == WHOLE { WHOLE } else { QUARTER + q }, i)
+            let left = n
+            while left != 0 {
+                let r = std.u64.trailing_zeros(left)
+                left = left & ~(15u64 << r)
+                let (w, x) = (c.rough[which].load(a + r), c.rough[which].load(b + r))
+                let (y, z) = (c.rough[which].load(d + r), c.rough[which].load(e + r))
+                std.simd.f32x4.store_slice(std.simd.f32x4.min(std.simd.f32x4.min(w, x), std.simd.f32x4.min(y, z)) - slack, mut c.lo, to + r)
+                std.simd.f32x4.store_slice(std.simd.f32x4.max(std.simd.f32x4.max(w, x), std.simd.f32x4.max(y, z)) + slack, mut c.hi, to + r)
+            }
+        }
+    }
+}
+
+/// Rows, rounded up to whole groups of four.
+@inline(always)
+@overflow(wrap)
+priv fn fours(rows: u64) -> u64 {
+    let any = rows | rows >> 1
+    ((any | any >> 2) & 0x1111_1111_1111_1111) * 15
+}
+
+/// Computes the corners of all open boxes.
+@overflow(wrap)
+priv fn Field.exact(mut c: Field, t: terrain.tape.Tape, ns: terrain.noise.Noises) {
+    let n = t.steps.len()
+    let (r0, r1) = window(c.open[0] | c.open[0] << 1)
+    // A corner between quarters belongs to the last one, which must know what the others need there.
+    let asked: [[u64; 8]; 6] = [[0u64; 8]; 6]
+    for i in 0..t.leaves.len() {
+        let at = t.leaves[i].to_u64()
+        let (a, b, d, e) = (c.need[n + at], c.need[2 * n + at], c.need[3 * n + at], c.need[4 * n + at])
+        asked[1][i] = a
+        asked[2][i] = b
+        asked[3][i] = d
+        asked[4][i] = e
+        c.need[2 * n + at] = a | b
+        c.need[3 * n + at] = a | d
+        c.need[4 * n + at] = a | b | d | e
+    }
+    c.groups.clear()
+    let used: [bool; 6] = [false; 6]
+    for ix in 0..c.nx {
+        for iz in 0..c.nz {
+            let (x, z) = (ix * t.sx, iz * t.sz)
+            let shared = ix == 0 || iz == 0 || x == 16 || z == 16
+            let column: u64 = if shared { c.border.column(c.columns.x / t.sx + ix, c.columns.z / t.sz + iz) } else { 0 }
+            let rows: u64 = 0
+            for i in 0..t.leaves.len() {
+                let own: u64 = 0
+                if x <= 8 && z <= 8 { own = own | asked[1][i] }
+                if x <= 8 && z >= 8 { own = own | asked[2][i] }
+                if x >= 8 && z <= 8 { own = own | asked[3][i] }
+                if x >= 8 && z >= 8 { own = own | asked[4][i] }
+                if own == 0 { continue }
+                if shared {
+                    let have = c.border.filled(column, i)
+                    let left = fours(own & have)
+                    let from = c.border.at(column, i)
+                    let to = c.corner_at(t, t.leaves[i], ix, iz)
+                    while left != 0 {
+                        let r = std.u64.trailing_zeros(left)
+                        left = left & ~(15u64 << r)
+                        std.simd.f32x4.store_slice(c.border.load(from + r), mut c.corner, to + r)
+                    }
+                    own = own & ~have
+                }
+                rows = rows | own
+            }
+            rows = fours(rows)
+            if rows != 0 { used[quarter(x, z)] = true }
+            while rows != 0 {
+                let r = std.u64.trailing_zeros(rows)
+                rows = rows & ~(15u64 << r)
+                c.groups.push(terrain.noise.Group { ix: ix.to_u8(), iz: iz.to_u8(), row: (r / 4).to_u8(), tag: quarter(x, z).to_u8() })
+            }
+        }
+    }
+    if c.groups.is_empty() { return }
+    for q in QUARTER..CELL { if used[q] { c.trace(t, q, 0, t.corners, r0, r1) } }
+    let count = c.groups.len()
+    let run = (count * 4 + 15) & ~7u64
+    if c.value.len() < t.slots.to_u64() * run { c.value = std.Vec.filled(t.slots.to_u64() * run * 5 / 4, 0.0f32) }
+    if c.sum.len() < run { c.sum = std.Vec.filled(run + 512, 0.0f32) }
+    for i in 0..t.corners {
+        let s = t.steps[i]
+        let at = i.to_u64()
+        let (a, b, d, e) = (c.need[n + at], c.need[2 * n + at], c.need[3 * n + at], c.need[4 * n + at])
+        if a | b | d | e != 0 { c.compute(t, ns, i, s, run) }
+        if s.guarded { c.patch(t, i, run) }
+    }
+    for i in 0..t.leaves.len() {
+        let l = t.leaves[i]
+        for g in 0..count {
+            let p = c.groups[g]
+            let need = c.need[p.tag.to_u64() * n + l.to_u64()] >> (p.row.to_u64() * 4) & 15
+            if need == 0 { continue }
+            let to = c.corner_at(t, l, p.ix.to_i32(), p.iz.to_i32()) + p.row.to_u64() * 4
+            let from = t.steps[l].slot.to_u64() * run + g * 4
+            // Rows that do not matter hold a bound, and may hold a neighbour's value already.
+            if need == 15 { std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(c.value, from), mut c.corner, to) } else {
+                for j in 0..4u64 { if (need >> j & 1) != 0 { c.corner[to + j] = c.value[from + j] } }
+            }
+            let (x, z) = (p.ix.to_i32() * t.sx, p.iz.to_i32() * t.sz)
+            if x % 16 == 0 || z % 16 == 0 {
+                let column = c.border.column(c.columns.x / t.sx + p.ix.to_i32(), c.columns.z / t.sz + p.iz.to_i32())
+                let at = c.border.at(column, i) + p.row.to_u64() * 4
+                for j in 0..4u64 { if (need >> j & 1) != 0 { c.border.put(at + j, c.value[from + j]) } }
+                c.border.fill(column, i, need << (p.row.to_u64() * 4))
+            }
+        }
+    }
+}
+
+/// Where the values of stretched step `l` start for a corner column.
+@inline(always)
+@overflow(wrap)
+priv fn Field.corner_at(c: Field, t: terrain.tape.Tape, l: u32, ix: i32, iz: i32) -> u64 {
+    (l.to_u64() * (c.nx * c.nz).to_u64() + (ix * c.nz + iz).to_u64()) * stride(t)
+}
+
+/// Computes corner step `i` for all groups, rubbish where it does not matter.
+@overflow(wrap)
+priv fn Field.compute(mut c: Field, t: terrain.tape.Tape, ns: terrain.noise.Noises, i: u32, s: terrain.tape.Step, run: u64) {
+    let count = c.groups.len()
+    let d = s.slot.to_u64() * run
+    let (a, b, e) = (t.steps[s.a].slot.to_u64() * run, t.steps[s.b].slot.to_u64() * run, t.steps[s.c].slot.to_u64() * run)
+    let k = count * 4
+    match s.op {
+        .Noise => {
+            c.some.clear()
+            c.places.clear()
+            for g in 0..count {
+                let p = c.groups[g]
+                if (c.need[p.tag.to_u64() * t.steps.len() + i.to_u64()] >> (p.row.to_u64() * 4) & 15) == 0 { continue }
+                if s.gate != 0 {
+                    let q = t.steps[s.gate - 1].slot.to_u64() * run + g * 4
+                    if c.value[q] == s.shut && c.value[q + 1] == s.shut && c.value[q + 2] == s.shut && c.value[q + 3] == s.shut { continue }
+                }
+                c.some.push(p)
+                c.places.push(g.to_u32())
+            }
+            ns.batch(t.noises[s.leaf].all, t.levels, c.columns, c.some.view_of(), mut c.sum.view_of_mut(), 0)
+            for j in 0..c.places.len() {
+                std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(c.sum, j * 4), mut c.value, d + c.places[j].to_u64() * 4)
+            }
+        }
+        .Const => terrain.lanes.fill(mut c.value.view_of_mut(), d, k, s.k[0])
+        .Slice => {
+            let from = s.leaf.to_u64() * (c.nx * c.nz).to_u64()
+            for g in 0..count {
+                let p = c.groups[g]
+                std.simd.f32x4.store_slice(std.simd.f32x4.splat(c.flat[from + (p.ix.to_i32() * c.nz + p.iz.to_i32()).to_u64()]), mut c.value, d + g * 4)
+            }
+        }
+        .Ramp => {
+            for g in 0..count { std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(t.ramps[s.leaf].rows, c.groups[g].row.to_u64() * 4), mut c.value, d + g * 4) }
+        }
+        _ => arithmetic(s, mut c.value.view_of_mut(), d, a, b, e, k)
+    }
+}
+
+/// Runs a step without a source of its own on `n` values.
+priv fn arithmetic(s: terrain.tape.Step, mut m: [f32], d: u64, a: u64, b: u64, c: u64, n: u64) {
+    match s.op {
+        .Add | .Sub | .Mul | .Div | .Min | .Max => terrain.lanes.two(s.op, mut m, d, a, b, n)
+        .Lerp => terrain.lanes.mix(mut m, d, a, b, c, n)
+        .LerpFirstK => terrain.lanes.mix_from(mut m, d, a, s.k[0], b, n)
+        .Choose => terrain.lanes.choose(mut m, d, a, b, c, n, s.k[0], s.k[1])
+        .ChooseK => terrain.lanes.choose_constant(mut m, d, a, n, s.k[0], s.k[1], s.k[2], s.k[3])
+        _ => terrain.lanes.one(s.op, mut m, d, a, n, s.k[0], s.k[1])
+    }
+}
+
+/// Puts the lower bound where corner step `i` does not matter.
+@overflow(wrap)
+priv fn Field.patch(mut c: Field, t: terrain.tape.Tape, i: u32, run: u64) {
+    for g in 0..c.groups.len() {
+        let p = c.groups[g]
+        let at = p.tag.to_u64() * t.steps.len() + i.to_u64()
+        let rest = (c.read[at] & ~c.need[at]) >> (p.row.to_u64() * 4) & 15
+        if rest == 0 { continue }
+        let from = row(t, p.tag.to_u64(), i) + p.row.to_u64() * 4
+        let to = t.steps[i].slot.to_u64() * run + g * 4
+        for j in 0..4u64 { if (rest >> j & 1) != 0 { c.value[to + j] = c.lo[from + j] } }
+    }
+}
+
+/// Looks at the column of cells at `(x, z)`. Afterwards `solid` and `open` speak about it. The last
+/// arguments are those of `sample`.
+@overflow(wrap)
+pub fn Field.focus(mut c: Field, t: terrain.tape.Tape, x: i32, z: i32, goal: Goal, beard: bool, held: (i32, i32, i32, i32, u64) -> u64) {
+    c.at_x = x
+    c.at_z = z
+    let q = quarter(x * t.sx, z * t.sz)
+    let n = t.steps.len()
+    c.solid[CELL] = c.solid[0]
+    c.open[CELL] = 0
+    let rows = c.open[0]
+    if rows == 0 { return }
+    c.solid[CELL] = c.solid[0] & ~rows | c.solid[q] & rows
+    rows = c.open[q]
+    if rows == 0 { return }
+    let (r0, r1) = window(rows)
+    let side = stride(t)
+    for i in t.corners..n.to_u32() {
+        let s = t.steps[i]
+        if !(s.op is .Upscale) { continue }
+        let to = row(t, CELL, i)
+        let from = row(t, q, i)
+        let need = c.need[q * n + i.to_u64()]
+        let a = (s.a.to_u64() * (c.nx * c.nz).to_u64() + (x * c.nz + z).to_u64()) * side
+        let e = a + c.nz.to_u64() * side
+        let r = r0
+        while r < r1 {
+            if (need >> r & 255) == 0 { c.keep(to + r, c.pair(from + r)) } else {
+                let (k0, k1) = (c.near(a + r), c.near(a + side + r))
+                let (k2, k3) = (c.near(e + r), c.near(e + side + r))
+                let lo = terrain.bounds.least(terrain.bounds.least(k0.lo, k1.lo), terrain.bounds.least(k2.lo, k3.lo))
+                let hi = terrain.bounds.most(terrain.bounds.most(k0.hi, k1.hi), terrain.bounds.most(k2.hi, k3.hi))
+                c.keep(to + r, terrain.bounds.loose(lo, hi))
+            }
+            r = r + 8
+        }
+        let rest = rows & ~need
+        while rest != 0 {
+            let r = std.u64.trailing_zeros(rest)
+            rest = rest & (rest - 1)
+            c.lo[to + r] = c.lo[from + r]
+            c.hi[to + r] = c.hi[from + r]
+        }
+    }
+    let before = c.solid[CELL]
+    c.scan(t, CELL, t.corners, r0, r1, beard)
+    c.demand(t, CELL, rows, r0, r1, goal, held)
+    c.solid[CELL] = before & ~rows | c.solid[CELL] & rows
+}
+
+/// Bounds of the corners in one column between a row and the next.
+@inline(always)
+@overflow(wrap)
+priv fn Field.near(c: Field, at: u64) -> terrain.bounds.Pair {
+    let a = std.simd.f32x8.load_slice(c.corner, at)
+    let b = std.simd.f32x8.load_slice(c.corner, at + 1)
+    terrain.bounds.Pair { lo: terrain.bounds.least(a, b), hi: terrain.bounds.most(a, b) }
+}
+
+/// The rows of cells, in the column of the last `focus`, that need values.
+@inline
+pub fn Field.open(c: Field) -> u64 { c.open[CELL] }
+
+/// The rows of cells, in the column of the last `focus`, where function 0 is above 0 in every block.
+@inline
+pub fn Field.solid(c: Field) -> u64 { c.solid[CELL] }
+
+/// The rows of cells where function `which` may be above 0.
+@overflow(wrap)
+pub fn Field.wants(c: Field, t: terrain.tape.Tape, which: u64) -> u64 { c.need[CELL * t.steps.len() + t.roots[which].to_u64()] & c.open[CELL] }
+
+priv fn block_run(t: terrain.tape.Tape) -> u64 { (t.sx * t.sy * t.sz).to_u64() + 8 }
+
+/// Computes the functions for every block of an open cell of the last `focus`, at row `y`. Read them with
+/// `get`.
+@overflow(wrap)
+pub fn Field.values(mut c: Field, t: terrain.tape.Tape, beard: [f32], y: i32, height: i32) {
+    let (x, z) = (c.at_x, c.at_z)
+    let run = block_run(t)
+    let count = run - 8
+    let base = CELL * t.steps.len()
+    let rows = stride(t)
+    for i in t.corners..t.steps.len().to_u32() {
+        if (c.need[base + i.to_u64()] >> y.to_u64() & 1) == 0 { continue }
+        let s = t.steps[i]
+        let d = (i - t.corners).to_u64() * run
+        c.place[i] = d
+        match s.op {
+            .Const => terrain.lanes.fill(mut c.block.view_of_mut(), d, count, s.k[0])
+            .Beard => {
+                if beard.is_empty() { terrain.lanes.fill(mut c.block.view_of_mut(), d, count, 0.0) } else {
+                    let i = d
+                    for ix in 0..t.sx {
+                        for iz in 0..t.sz {
+                            let from = (((x * t.sx + ix) * 16 + z * t.sz + iz) * height + t.from + y * t.sy).to_u64()
+                            for iy in 0..t.sy.to_u64() { c.block[i] = beard[from + iy]; i = i + 1 }
+                        }
+                    }
+                }
+            }
+            .Upscale => {
+                let a = c.corner_at(t, s.a, x, z) + y.to_u64()
+                stretch(c.corner, a, a + rows, a + c.nz.to_u64() * rows, a + (c.nz.to_u64() + 1) * rows, t, mut c.block.view_of_mut(), d)
+            }
+            .Ramp => {
+                let from = (y * t.sy).to_u64()
+                let i: u64 = 0
+                while i < count { terrain.lanes.copy_between(t.ramps[s.leaf].rows, from, mut c.block.view_of_mut(), d + i, t.sy.to_u64()); i = i + t.sy.to_u64() }
+            }
+            _ => {
+                if c.passes(t, s, y.to_u64(), beard.is_empty()) is .Some(from) { c.place[i] = c.place[from] } else {
+                    let (a, b, e) = (c.input(t, s.a, y.to_u64(), run), c.input(t, s.b, y.to_u64(), run), c.input(t, s.c, y.to_u64(), run))
+                    arithmetic(s, mut c.block.view_of_mut(), d, a, b, e, count)
+                }
+            }
+        }
+    }
+}
+
+/// The step whose values step `s` passes on in cell `y` without a change, if there is one.
+@inline(always)
+@overflow(wrap)
+priv fn Field.passes(c: Field, t: terrain.tape.Tape, s: terrain.tape.Step, y: u64, flat: bool) -> Option<u32> {
+    let base = CELL * t.steps.len()
+    match s.op {
+        .Min | .Max => {
+            if (c.need[base + s.a.to_u64()] >> y & 1) == 0 { return .Some(s.b) }
+            if (c.need[base + s.b.to_u64()] >> y & 1) == 0 { return .Some(s.a) }
+        }
+        .Choose => {
+            if (c.need[base + s.a.to_u64()] >> y & 1) == 0 {
+                let v = c.lo[row(t, CELL, s.a) + y]
+                return .Some(if v >= s.k[0] && v < s.k[1] { s.b } else { s.c })
+            }
+        }
+        .Add => {
+            // Without structures their share is 0.
+            if flat && t.steps[s.b].op is .Beard { return .Some(s.a) }
+            if flat && t.steps[s.a].op is .Beard { return .Some(s.b) }
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// Where the values of a step for cell `y` are, a bound if they do not matter.
+@inline(always)
+@overflow(wrap)
+priv fn Field.input(mut c: Field, t: terrain.tape.Tape, i: u32, y: u64, run: u64) -> u64 {
+    if i < t.corners { return 0 }
+    if (c.need[CELL * t.steps.len() + i.to_u64()] >> y & 1) == 0 {
+        c.place[i] = (i - t.corners).to_u64() * run
+        let bound = c.lo[row(t, CELL, i) + y]
+        terrain.lanes.fill(mut c.block.view_of_mut(), c.place[i], run - 8, bound)
+    }
+    c.place[i]
+}
+
+/// Where in `at` the values of function `which` for the last cell of `values` start: y runs fastest, then
+/// z, then x.
+@inline(always)
+pub fn Field.start(c: Field, t: terrain.tape.Tape, which: u64) -> u64 { c.place[t.roots[which]] }
+
+@inline(always)
+pub fn Field.at(c: Field, i: u64) -> f32 { c.block[i] }
+
+/// Which of the eight values from `i` on are above 0, as bits.
+@inline(always)
+pub fn Field.above_zero(c: Field, i: u64) -> u32 { std.simd.boolx8.bitmask(std.simd.f32x8.load_slice(c.block, i) > std.simd.f32x8.splat(0.0)) }
+
+/// Stretches the corners at `a`, `b` (next z), `e` (next x) and `f`, each with the one above it, to blocks.
+/// The order is the game's: x, z, y.
+@overflow(wrap)
+priv fn stretch(m: [f32], a: u64, b: u64, e: u64, f: u64, t: terrain.tape.Tape, mut out: [f32], d: u64) {
+    let near = std.simd.f32x4.from_array([m[a], m[a + 1], m[b], m[b + 1]])
+    let far = std.simd.f32x4.from_array([m[e], m[e + 1], m[f], m[f + 1]])
+    let at = d
+    for ix in 0..t.sx {
+        let tx = ix.to_f32() / t.sx.to_f32()
+        let k = std.simd.f32x4.to_array(std.simd.f32x4.splat(1.0 - tx) * near + std.simd.f32x4.splat(tx) * far)
+        for iz in 0..t.sz {
+            let tz = iz.to_f32() / t.sz.to_f32()
+            terrain.lanes.climb(mut out, at, (1.0 - tz) * k[0] + tz * k[2], (1.0 - tz) * k[1] + tz * k[3], t.sy.to_u64())
+            at = at + t.sy.to_u64()
+        }
+    }
+}

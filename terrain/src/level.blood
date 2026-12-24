@@ -1,0 +1,86 @@
+/// The numbers of the block states of a level.
+///
+/// A level has one list of block states, and the number of a state is its place in that list. The
+/// terrain steps write one byte per block: the number, plus `terrain.FLOWS` where the game must ask the
+/// fluid to flow once the chunk is in the world. The first places are the codes of the noise stage, so its bytes stay valid. Later
+/// steps append their own states and use the same numbers.
+namespace terrain.level
+
+/// Terrain states must fit below `terrain.FLOWS`, and the last place is `terrain.VEIN_CONFLICT`.
+const LIMIT: u64 = 127
+
+/// The places of the ore vein codes of the noise stage. They say what the noise found, not which block
+/// it is, and are never in a finished chunk. Neither is `terrain.SOLID`.
+pub const FIRST_FREE: u64 = 8
+
+/// The block states of a level by number. A place that no finished block has is empty.
+pub struct States {
+    priv names: Vec<str>
+    priv places: Map<str, u8>
+}
+
+/// A list with air, the dimension's fluid and lava, and room for the codes of `veins` ore vein rules.
+pub fn States.new(fluid: str, veins: u64) -> States {
+    let s = States { names: ["minecraft:air", "", fluid.clone(), "minecraft:lava"], places: Map.new() }
+    s.places.insert("minecraft:air", terrain.AIR)
+    s.places.insert("minecraft:lava", terrain.LAVA)
+    // The noise stage writes the dimension's fluid with this code, also if that is lava.
+    if fluid != "minecraft:air" { s.places.insert(fluid.clone(), terrain.SEA) }
+    while s.names.len() < FIRST_FREE + 3 * veins { s.names.push("") }
+    s
+}
+
+/// The number of a state, written as `name` or `name[key=value,..]`. A new state gets the next number.
+pub fn States.number(mut s: States, state: str) -> u8 fails { terrain.Unsupported } {
+    if s.places.lookup_str(state) is .Some(n) { return n }
+    if s.names.len() >= LIMIT { fail terrain.Unsupported { why: "$LIMIT or more block states in the material rules" } }
+    let n = s.names.len().to_u8()
+    s.names.push(state.clone())
+    s.places.insert(state.clone(), n)
+    n
+}
+
+/// The number of a state from a data pack: its name, or an object with `id` and `properties`.
+pub fn States.read(mut s: States, v: std.json.Value) -> u8 fails { terrain.Unsupported } {
+    if v.as_str() is .Some(name) { return s.number(terrain.tree.full(name))? }
+    let name = terrain.tree.text(v, "id")
+    if name.is_empty() { fail terrain.Unsupported { why: "a block state without a name" } }
+    let all: Vec<str> = []
+    if v.get_view("properties") is .Some(p) {
+        match p {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    if values[i].as_str() is .Some(x) { all.push("${keys[i]}=$x") } else { fail terrain.Unsupported { why: "a property of $name is not text" } }
+                }
+            }
+            _ => { fail terrain.Unsupported { why: "the properties of $name are not an object" } }
+        }
+    }
+    if all.is_empty() { return s.number(terrain.tree.full(name))? }
+    s.number("${terrain.tree.full(name)}[${std.text.join(all, ",")}]")?
+}
+
+/// How many numbers are in use.
+pub fn States.len(s: States) -> u64 { s.names.len() }
+
+/// The states by number.
+pub fn States.names(s: States) -> view Vec<str> { s.names }
+
+/// Whether a number is a state of block `name`.
+pub fn States.is_block(s: States, n: u64, name: str) -> bool { s.names[n] == name || s.names[n].starts_with("$name[") }
+
+/// Whether a number is one of the three kinds of air.
+pub fn States.is_air(s: States, n: u8) -> bool {
+    n == terrain.AIR || s.names[n] == "minecraft:cave_air" || s.names[n] == "minecraft:void_air"
+}
+
+/// What the level's owner knows about each state, one byte per number. The rules, height maps and
+/// carvers need no more than this.
+pub const OPAQUE: u8 = 0x0f
+/// The bits of `OPAQUE`: the state counts for WORLD_SURFACE, OCEAN_FLOOR, MOTION_BLOCKING and
+/// MOTION_BLOCKING_NO_LEAVES.
+pub const MAPS: u64 = 4
+/// The state holds a fluid, so the block must be asked to flow.
+pub const WET: u8 = 0x10
+/// Carvers leave the state alone.
+pub const HARD: u8 = 0x20

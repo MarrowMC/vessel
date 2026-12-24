@@ -1,0 +1,419 @@
+/// Density functions of a chunk as one list of steps.
+///
+/// The steps before `corners` have a value on the corners of the interpolation cells, the others on
+/// every block. Every step has its own number, so bounds, needs and values of all steps can be kept
+/// side by side: `terrain.cells` first bounds all steps for large boxes, then works out which of them
+/// can still change the result, and computes only those.
+namespace terrain.tape
+
+/// One step. `op` keeps its meaning from `terrain.tree.Op`, except: `Noise` sums the layers of
+/// `Tape.noises[leaf]`, `Slice` is function `Tape.flats[leaf]`, which ignores the height, `Ramp` is
+/// `Tape.ramps[leaf]`, and `Upscale` stretches the corner step `a`.
+@derive(Copy)
+pub struct Step {
+    pub op: terrain.tree.Op
+    pub a: u32 = 0
+    pub b: u32 = 0
+    pub c: u32 = 0
+    pub leaf: u32 = 0
+    pub k: [f32; 4] = [0.0f32; 4]
+    /// A user of this step may ignore its value, see `terrain.bounds`.
+    pub guarded: bool = false
+    /// Not needed where step `gate - 1` is exactly `shut`.
+    pub gate: u32 = 0
+    pub shut: f32 = 0.0
+    /// Depends on the height only, so its bounds are the same in every chunk.
+    pub fixed: bool = false
+    /// Where a corner step keeps its values. A place is used again when nobody reads it any more, so that
+    /// all of them stay in the nearest cache.
+    pub slot: u32 = 0
+}
+
+/// A gradient along y: its value per row, and its bounds from one row of corners to the next.
+pub struct Ramp {
+    pub rows: Vec<f32>
+    pub lo: Vec<f32>
+    pub hi: Vec<f32>
+}
+
+/// A noise on the corners.
+pub struct Noise {
+    pub all: Vec<terrain.noise.Layer>
+    /// No value is further from 0.
+    pub reach: f32
+    /// The strongest layers, for columns 16 and 8 blocks apart. Between four columns the noise stays
+    /// within `slack` of the values at them.
+    pub rough: [Rough; 2]
+}
+
+pub struct Rough {
+    pub layers: Vec<terrain.noise.Layer>
+    pub slack: f32
+}
+
+pub struct Tape {
+    pub steps: Vec<Step>
+    /// How many steps belong to the corners.
+    pub corners: u32
+    /// The step of each function.
+    pub roots: Vec<u32>
+    /// Functions of the tree that ignore the height, and the height they are asked at.
+    pub flats: Vec<(u32, i32)>
+    pub noises: Vec<Noise>
+    pub ramps: Vec<Ramp>
+    /// The corner steps that are stretched.
+    pub leaves: Vec<u32>
+    /// How many different slots there are.
+    pub slots: u32
+    /// How far above the lowest block of the chunk the tape starts.
+    pub from: i32
+    /// Rows of corners.
+    pub rows: u32
+    pub levels: terrain.noise.Levels
+    pub beard: bool
+    pub sx: i32
+    pub sy: i32
+    pub sz: i32
+}
+
+priv struct Builder {
+    tape: Tape
+    /// Steps that are being added, corners and blocks apart.
+    corner: Vec<Step>
+    block: Vec<Step>
+    corner_ids: Map<u32, u32>
+    block_ids: Map<u32, u32>
+    min_y: i32
+    height: i32
+    /// Flat functions the game always computes, and those with a cache that single points read later.
+    sure: Vec<u32>
+    read: Vec<u32>
+}
+
+priv fn f(bits: u32) -> f32 { std.f32.from_bits(bits) }
+
+/// How many cells above each other one tape has at most: a set of rows is one number of 64 bits.
+const TALLEST: i32 = 56
+
+/// Lines functions up for a chunk of blocks, one tape for every 56 cells of height. Empty if one of the
+/// functions does not fit the shape: noise on one regular grid of corners, stretched to blocks, and
+/// arithmetic.
+pub fn build(t: terrain.tree.Tree, m: terrain.sampler.Marks, roots: [u32], min_y: i32, height: i32) -> Vec<Tape> {
+    let tapes: Vec<Tape> = []
+    let from: i32 = 0
+    while from < height {
+        let left = height - from
+        if section(t, m, roots, min_y + from, left) is .Some(made) {
+            let made = move made
+            made.from = from
+            from = from + (made.rows.to_i32() - 1) * made.sy
+            tapes.push(move made)
+        } else { return [] }
+    }
+    tapes
+}
+
+/// The tape from `min_y` up, over `most` blocks or as many as one can have.
+priv fn section(t: terrain.tree.Tree, m: terrain.sampler.Marks, roots: [u32], min_y: i32, most: i32) -> Option<Tape> {
+    let b = Builder {
+        tape: Tape {
+            steps: [], corners: 0, roots: [], flats: [], noises: [], ramps: [], leaves: [], slots: 0, from: 0, rows: 0
+            levels: terrain.noise.Levels.new(), beard: false, sx: 0, sy: 0, sz: 0
+        }
+        corner: [], block: [], corner_ids: Map.new(), block_ids: Map.new(), min_y, height: most, sure: [], read: []
+    }
+    if !b.find_cells(t, roots) { return .None }
+    let s = b.tape.sy
+    if min_y % s != 0 || most % s != 0 { return .None }
+    if most / s > TALLEST { b.height = TALLEST * s }
+    b.tape.rows = (b.height / s + 1).to_u32()
+    let made: Vec<u32> = []
+    for id in roots {
+        if b.add(t, m, id, true, false) is .Some(at) { made.push(at) } else { return .None }
+    }
+    // Computing a function that the game leaves out would show in its caches.
+    for id in b.read { if !b.sure.contains(id) { return .None } }
+    // Block steps come after the corner steps.
+    let shift = b.corner.len().to_u32()
+    b.tape.corners = shift
+    for s in b.corner { b.tape.steps.push(s) }
+    for s in b.block {
+        let moved = s
+        if s.op is .Upscale { if !b.tape.leaves.contains(s.a) { b.tape.leaves.push(s.a) } } else {
+            moved.a = s.a + shift
+            moved.b = s.b + shift
+            moved.c = s.c + shift
+        }
+        if s.gate != 0 { moved.gate = s.gate + shift }
+        b.tape.steps.push(moved)
+    }
+    if b.tape.leaves.len() > 8 { return .None }
+    for r in made { b.tape.roots.push(r + shift) }
+    b.tape.guard()
+    b.tape.share_slots()
+    let Builder { tape, .. } = move b
+    .Some(move tape)
+}
+
+/// Finds the size of the cells. All stretched functions must share it.
+priv fn Builder.find_cells(mut b: Builder, t: terrain.tree.Tree, roots: [u32]) -> bool {
+    let todo: Vec<u32> = roots.to_vec()
+    let done: Set<u32> = Set.new()
+    while !todo.is_empty() {
+        let id = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if done.contains(id) { continue }
+        done.insert(id)
+        let n = t.nodes[id]
+        if n.op is .Upscale {
+            let linear = terrain.tree.LINEAR
+            if (n.i0 & 255) != linear || (n.i1 & 255) != linear || (n.i2 & 255) != linear { return false }
+            if b.tape.sx == 0 { b.tape.sx = n.i0 >> 8; b.tape.sy = n.i1 >> 8; b.tape.sz = n.i2 >> 8 }
+            if b.tape.sx != n.i0 >> 8 || b.tape.sy != n.i1 >> 8 || b.tape.sz != n.i2 >> 8 { return false }
+        } else { terrain.sampler.inputs(t, n, mut todo) }
+    }
+    let (sx, sy, sz) = (b.tape.sx, b.tape.sy, b.tape.sz)
+    if sx < 4 || sz < 4 || 8 % sx != 0 || 8 % sz != 0 { return false }
+    sx * sy * sz % 8 == 0 && sy <= 8
+}
+
+/// Whether a function is plain arithmetic that gives the same value anywhere along `axes`, so that
+/// cutting it there changes nothing.
+pub fn ignores(t: terrain.tree.Tree, id: u32, axes: i32) -> bool {
+    let n = t.nodes[id]
+    if n.op is .Const { return true }
+    if n.op is .Ramp { return (n.i0 & axes) == 0 }
+    if n.op is .Slice | .SliceXz | .Upscale | .Nearest | .Top | .Noise | .Blended | .Islands | .Distance | .ShiftB | .Beard { return false }
+    let kids: Vec<u32> = []
+    terrain.sampler.inputs(t, n, mut kids)
+    for k in kids { if !ignores(t, k, axes) { return false } }
+    true
+}
+
+/// Notes the flat functions that the game is sure to compute when it computes corner function `id`.
+priv fn Builder.note(mut b: Builder, t: terrain.tree.Tree, id: u32) {
+    let n = t.nodes[id]
+    if n.op is .Slice && n.i0 == 2 {
+        if !b.sure.contains(id) { b.sure.push(id) }
+        return
+    }
+    let kids: Vec<u32> = []
+    terrain.sampler.inputs(t, n, mut kids)
+    if n.op is .Choose | .Select { b.note(t, kids[0]) } else { for k in kids { b.note(t, k) } }
+}
+
+priv fn Builder.push(mut b: Builder, id: Option<u32>, s: Step, block: bool) -> u32 {
+    let at: u32 = 0
+    if block { at = b.block.len().to_u32(); b.block.push(s) } else { at = b.corner.len().to_u32(); b.corner.push(s) }
+    if id is .Some(i) { if block { b.block_ids.insert(i, at) } else { b.corner_ids.insert(i, at) } }
+    at
+}
+
+/// Adds the steps of function `id` and returns the number of the last one. `maybe` says that the
+/// game may leave out what is stretched below it.
+priv fn Builder.add(mut b: Builder, t: terrain.tree.Tree, m: terrain.sampler.Marks, id: u32, block: bool, maybe: bool) -> Option<u32> {
+    let known = if block { b.block_ids.lookup(id) } else { b.corner_ids.lookup(id) }
+    let n = t.nodes[id]
+    if known is .Some(at) { return .Some(at) }
+    let s = Step { op: n.op, k: [f(n.f0), f(n.f1), f(n.f2), f(n.f3)] }
+    match n.op {
+        .Const => {}
+        .Beard => {
+            if !block { return .None }
+            b.tape.beard = true
+        }
+        .Ramp => {
+            if n.i0 != 2 { return .None }
+            s.leaf = b.ramp(n, block)
+        }
+        .Upscale => {
+            if !block { return .None }
+            if !maybe { b.note(t, n.a) }
+            s.a = b.add(t, m, n.a, false, maybe)?
+        }
+        .Slice | .SliceXz => {
+            if n.op is .Slice && n.i0 == 2 && !block {
+                if m.watched[id] { b.read.push(id) }
+                s.op = .Slice
+                s.leaf = b.tape.flats.len().to_u32()
+                b.tape.flats.push((n.a, n.i1))
+            } else {
+                if !ignores(t, n.a, if n.op is .Slice { n.i0 } else { 5 }) { return .None }
+                return b.add(t, m, n.a, block, maybe)
+            }
+        }
+        .Cell => {
+            if if block { m.watched[id] } else { m.read[id] } { return .None }
+            return b.add(t, m, n.a, block, maybe)
+        }
+        .Noise => {
+            if block { return .None }
+            s.leaf = b.noise(t, t.stacks[n.i0.to_u64()], std.f64.from_bits(n.d0), std.f64.from_bits(n.d1))
+        }
+        .Blended => {
+            if block { return .None }
+            return .Some(b.blended(t, id, t.blends[n.i0.to_u64()]))
+        }
+        .AddK | .MulK | .SubFrom | .DivInto | .MinK | .MaxK | .Abs | .Negate | .Square | .Cube | .Sqrt | .Inverse | .Leak | .Clamp | .Squeeze | .ChooseK => {
+            s.a = b.add(t, m, n.a, block, maybe)?
+        }
+        .Add | .Sub | .Mul | .Div | .Min | .Max | .LerpFirstK => {
+            s.a = b.add(t, m, n.a, block, maybe)?
+            s.b = b.add(t, m, n.b, block, maybe)?
+        }
+        .Choose => {
+            // The game skips an unused side, which would show in caches read later.
+            if block && (m.watched[n.b] || m.watched[n.c]) { return .None }
+            s.a = b.add(t, m, n.a, block, maybe)?
+            s.b = b.add(t, m, n.b, block, true)?
+            s.c = b.add(t, m, n.c, block, true)?
+        }
+        .Select => return b.select(t, m, id, block, maybe)
+        _ => { return .None }
+    }
+    if !terrain.bounds.knows(n.op) { return .None }
+    .Some(b.push(.Some(id), s, block))
+}
+
+/// A choice by thresholds is a chain of choices: a value goes to the first threshold above it.
+priv fn Builder.select(mut b: Builder, t: terrain.tree.Tree, m: terrain.sampler.Marks, id: u32, block: bool, maybe: bool) -> Option<u32> {
+    let l = t.lists[t.nodes[id].b]
+    let n = l[0].to_u64()
+    let a = b.add(t, m, t.nodes[id].a, block, maybe)?
+    let kids: Vec<u32> = []
+    for i in 0..=n {
+        if block && m.watched[l[n + 1 + i]] { return .None }
+        kids.push(b.add(t, m, l[n + 1 + i], block, true)?)
+    }
+    let rest = kids[n]
+    let i = n
+    while i > 0 {
+        i = i - 1
+        let k: [f32; 4] = [std.f32.NEG_INFINITY, f(l[i + 1]), 0.0, 0.0]
+        rest = b.push(if i == 0 { .Some(id) } else { .None }, Step { op: .Choose, a, b: kids[i], c: rest, k }, block)
+    }
+    .Some(rest)
+}
+
+priv fn Builder.ramp(mut b: Builder, n: terrain.tree.Node, block: bool) -> u32 {
+    let s = b.tape.sy
+    let boxes = (b.height / s).to_u64()
+    let rows = if block { [terrain.sampler.ramp(n, b.min_y + i) for i in 0..b.height] } else { [terrain.sampler.ramp(n, b.min_y + i * s) for i in 0..b.height / s + 1] }
+    let lo: Vec<f32> = []
+    let hi: Vec<f32> = []
+    if block {
+        lo = std.Vec.filled(boxes + 8, std.f32.INFINITY)
+        hi = std.Vec.filled(boxes + 8, std.f32.NEG_INFINITY)
+        for i in 0..rows.len() {
+            let c = i / s.to_u64()
+            if rows[i] < lo[c] { lo[c] = rows[i] }
+            if rows[i] > hi[c] { hi[c] = rows[i] }
+        }
+    } else {
+        while rows.len() % 8 != 0 { rows.push(0.0) }
+        lo = rows.clone()
+        hi = rows.clone()
+    }
+    b.tape.ramps.push(Ramp { rows, lo, hi })
+    b.tape.ramps.len().to_u32() - 1
+}
+
+/// The old terrain noise as steps: a third noise mixes two others.
+priv fn Builder.blended(mut b: Builder, t: terrain.tree.Tree, id: u32, n: terrain.tree.Blended) -> u32 {
+    let mix = b.noise(t, n.mix, n.mix_xz, n.mix_y)
+    let low = b.noise(t, n.low, n.xz, n.y)
+    let high = b.noise(t, n.high, n.xz, n.y)
+    let a = b.push(.None, Step { op: .Noise, leaf: mix }, false)
+    a = b.push(.None, Step { op: .AddK, a, k: [0.5, 0.0, 0.0, 0.0] }, false)
+    a = b.push(.None, Step { op: .Clamp, a, k: [0.0, 1.0, 0.0, 0.0] }, false)
+    let first = b.push(.None, Step { op: .Noise, leaf: low, gate: a + 1, shut: 1.0 }, false)
+    let second = b.push(.None, Step { op: .Noise, leaf: high, gate: a + 1, shut: 0.0 }, false)
+    b.push(.Some(id), Step { op: .Lerp, a, b: first, c: second }, false)
+}
+
+/// Layers whose bounds add less than this part of the whole are not worth a sample.
+const FINE: f32 = 0.06
+
+priv fn Builder.noise(mut b: Builder, t: terrain.tree.Tree, s: terrain.noise.Stack, xz: f64, ys: f64) -> u32 {
+    let all: Vec<terrain.noise.Layer> = []
+    let reach: f32 = 0.0
+    for i in s.from..s.to {
+        let l = b.tape.levels.add(t.noises, i, xz, ys, b.min_y, b.tape.sy, b.tape.rows)
+        reach = reach + l.reach()
+        all.push(l)
+    }
+    let r0 = rough(all, reach, 16.0)
+    let r1 = rough(all, reach, 8.0)
+    b.tape.noises.push(Noise { all, reach: reach * 1.00001, rough: [move r0, move r1] })
+    b.tape.noises.len().to_u32() - 1
+}
+
+/// Picks the layers worth sampling on columns `step` blocks apart, the strongest first.
+priv fn rough(all: Vec<terrain.noise.Layer>, reach: f32, step: f32) -> Rough {
+    let left = all.clone()
+    let picked: Vec<terrain.noise.Layer> = []
+    let slack = reach * 0.00001
+    let rest = reach
+    while !left.is_empty() {
+        let best: u64 = 0
+        for i in 0..left.len() { if left[i].reach() > left[best].reach() { best = i } }
+        let l = left[best]
+        left[best] = left[left.len() - 1]
+        left.truncate(left.len() - 1)
+        let whole = l.reach()
+        let bend = l.bend(step)
+        rest = rest - whole
+        if bend < whole * 0.6 && (whole + rest) > reach * FINE { picked.push(l); slack = slack + bend } else { slack = slack + whole }
+    }
+    Rough { layers: picked, slack }
+}
+
+/// Gives every corner step a slot.
+priv fn Tape.share_slots(mut t: Tape) {
+    let n = t.corners.to_u64()
+    // The last reader of each step. Stretched steps are read at the end.
+    let last: Vec<u64> = std.Vec.filled(n, 0u64)
+    for i in 0..n {
+        let s = t.steps[i]
+        last[i] = if t.leaves.contains(i.to_u32()) { n } else if last[i] < i { i } else { last[i] }
+        let inputs: Vec<u32> = match s.op {
+            .Const | .Ramp | .Slice | .Noise => []
+            .Choose | .Lerp => [s.a, s.b, s.c]
+            .Add | .Sub | .Mul | .Min | .Max | .LerpFirstK => [s.a, s.b]
+            _ => [s.a]
+        }
+        for k in inputs { if last[k] < i { last[k] = i } }
+        if s.gate != 0 && last[s.gate - 1] < i { last[s.gate - 1] = i }
+    }
+    let free: Vec<u64> = []
+    for i in 0..n {
+        let found: Option<u64> = .None
+        for k in 0..free.len() { if found.is_none() && free[k] < i { found = .Some(k) } }
+        let slot = found ?? free.len()
+        if slot == free.len() { free.push(0) }
+        free[slot] = last[i]
+        t.steps[i].slot = slot.to_u32()
+    }
+    t.slots = free.len().to_u32()
+}
+
+/// Marks the steps that a user may ignore, and those that depend on the height only.
+priv fn Tape.guard(mut t: Tape) {
+    for i in 0..t.steps.len() {
+        let s = t.steps[i]
+        t.steps[i].fixed = match s.op {
+            .Const | .Ramp => true
+            .Beard | .Slice | .Noise | .Upscale => false
+            .Add | .Sub | .Mul | .Min | .Max | .LerpFirstK => t.steps[s.a].fixed && t.steps[s.b].fixed
+            .Choose | .Lerp => t.steps[s.a].fixed && t.steps[s.b].fixed && t.steps[s.c].fixed
+            _ => t.steps[s.a].fixed
+        }
+        match s.op {
+            .Min | .Max => { t.steps[s.a].guarded = true; t.steps[s.b].guarded = true }
+            .MinK | .MaxK | .Clamp | .Squeeze | .ChooseK => { t.steps[s.a].guarded = true }
+            .Choose | .Lerp => { t.steps[s.a].guarded = true; t.steps[s.b].guarded = true; t.steps[s.c].guarded = true }
+            .LerpFirstK => { t.steps[s.b].guarded = true }
+            _ => {}
+        }
+    }
+}

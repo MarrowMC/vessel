@@ -1,0 +1,223 @@
+/// Block state providers: which state a feature puts at a position.
+namespace terrain.provider
+
+pub enum Provider {
+    Same { state: u16 }
+    /// `ends` are the sums of the weights so far.
+    Weighted { ends: Vec<i32>, of: Vec<u16> }
+    /// One of these, or none if there are none.
+    Block { of: Vec<u16> }
+    Noise { by: Field, of: Vec<u16> }
+    /// A slow noise says how many of the states grow around here, a fast one which of them stands there.
+    TwoNoises { by: Field, slow: Field, lo: i32, hi: i32, of: Vec<u16> }
+    Threshold { by: Field, limit: f32, chance: f32, or: u16, low: Vec<u16>, high: Vec<u16> }
+    /// Draws a property: for each state of the source the states by drawn number, starting at the least one.
+    Number { source: Vec<Provider>, values: terrain.amount.Amount, from: Vec<u16>, to: Vec<Vec<u16>> }
+    /// Turns the state of the source: for each its six directions. `side` is 6 if the direction is drawn.
+    Turned { source: Vec<Provider>, side: u64, from: Vec<u16>, to: Vec<[u16; 6]> }
+    /// The first rule that holds and gives a state, else the last provider if there is one.
+    Rules { tests: Vec<terrain.check.Test>, then: Vec<Provider>, or: Vec<Provider> }
+}
+
+/// A noise of the game and how far apart it is asked.
+pub struct Field { noises: terrain.noise.Noises, stack: terrain.noise.Stack, scale: f64 }
+
+@overflow(wrap)
+priv fn Field.at(f: Field, x: i32, y: i32, z: i32) -> f32 { f.noises.point(f.stack, x.to_f64() * f.scale, y.to_f64() * f.scale, z.to_f64() * f.scale) }
+
+/// The same with places rounded to 32 bits, as the game does it for the slow one of two noises. Far out it is another number.
+@overflow(wrap)
+priv fn Field.roughly_at(f: Field, x: i32, y: i32, z: i32) -> f32 {
+    let scale = f.scale.to_f32()
+    f.noises.point(f.stack, (x.to_f32() * scale).to_f64(), (y.to_f32() * scale).to_f64(), (z.to_f32() * scale).to_f64())
+}
+
+priv fn choose(of: Vec<u16>, noise: f32) -> u16 {
+    let v = (1.0 + noise) / 2.0
+    let bounded: f32 = if v < 0.0 { 0.0 } else if v > 0.9999 { 0.9999 } else { v }
+    of[(bounded * of.len().to_f32()).to_u64()]
+}
+
+/// The state for a position, or nothing if the block there stays as it is.
+@overflow(wrap)
+pub fn Provider.draw(p: Provider, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> Option<u16> {
+    match p {
+        .Same { state } => .Some(state)
+        .Weighted { ends, of } => .Some(of[terrain.amount.pick(ends, mut d)])
+        .Block { of } => if of.is_empty() { .None } else { .Some(of[d.below(of.len().to_i32()).to_u64()]) }
+        .Noise { by, of } => .Some(choose(of, by.at(x, y, z)))
+        .TwoNoises { by, slow, lo, hi, of } => {
+            // How far the slow noise is between -1 and 1, spread over the numbers of states.
+            let t = (slow.roughly_at(x, y, z).to_f64() + 1.0) / 2.0
+            let from = lo.to_f64()
+            let to = (hi + 1).to_f64()
+            let many = (if t < 0.0 { from } else if t > 1.0 { to } else { from + t * (to - from) }).to_i32()
+            let near: Vec<u16> = []
+            for i in 0..many { near.push(choose(of, slow.roughly_at(x + i * 54545, y, z + i * 34234))) }
+            .Some(choose(near, by.at(x, y, z)))
+        }
+        .Threshold { by, limit, chance, or, low, high } => {
+            if by.at(x, y, z) < limit { return .Some(low[d.below(low.len().to_i32()).to_u64()]) }
+            .Some(if d.unit32() < chance { high[d.below(high.len().to_i32()).to_u64()] } else { or })
+        }
+        .Number { source, values, from, to } => {
+            let s = source[0].certain(mut w, mut d, x, y, z)
+            let i = place(from, s)
+            if to[i].is_empty() { return .Some(s) }
+            .Some(to[i][(values.draw(mut d) - values.least()).to_u64()])
+        }
+        .Turned { source, side, from, to } => {
+            let way = if side == 6 { d.below(6).to_u64() } else { side }
+            let s = source[0].certain(mut w, mut d, x, y, z)
+            .Some(to[place(from, s)][way])
+        }
+        .Rules { tests, then, or } => {
+            for i in 0..tests.len() { if tests[i].holds(mut w, x, y, z) { if then[i].draw(mut w, mut d, x, y, z) is .Some(s) { return .Some(s) } } }
+            if or.is_empty() { .None } else { or[0].draw(mut w, mut d, x, y, z) }
+        }
+    }
+}
+
+/// The state for a position; the one that is there if the provider has none.
+pub fn Provider.certain(p: Provider, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> u16 {
+    if p.draw(mut w, mut d, x, y, z) is .Some(s) { s } else { w.get(x, y, z) }
+}
+
+priv fn place(all: Vec<u16>, s: u16) -> u64 {
+    for i in 0..all.len() { if all[i] == s { return i } }
+    0
+}
+
+/// Whether the provider can leave a block as it is.
+pub fn Provider.may_be_none(p: Provider) -> bool {
+    match p {
+        .Block { of } => of.is_empty()
+        .Rules { or, .. } => or.is_empty() || or[0].may_be_none()
+        _ => false
+    }
+}
+
+/// All states that the provider can give, each once.
+pub fn Provider.states(p: Provider) -> Vec<u16> {
+    let out: Vec<u16> = []
+    match p {
+        .Same { state } => add(mut out, [state])
+        .Weighted { of, .. } | .Block { of } | .Noise { of, .. } | .TwoNoises { of, .. } => add(mut out, of)
+        .Threshold { or, low, high, .. } => { add(mut out, [or]); add(mut out, low); add(mut out, high) }
+        .Number { from, to, .. } => { for i in 0..to.len() { if to[i].is_empty() { add(mut out, [from[i]]) } else { add(mut out, to[i]) } } }
+        .Turned { to, side, .. } => { for t in to { if side == 6 { add(mut out, t) } else { add(mut out, [t[side]]) } } }
+        .Rules { then, or, .. } => { for q in then { add(mut out, q.states()) }; for q in or { add(mut out, q.states()) } }
+    }
+    out
+}
+
+priv fn add(mut out: Vec<u16>, more: [u16]) { for s in more { if !out.contains(s) { out.push(s) } } }
+
+// ---- reading ----
+
+/// Reads a provider, or the state that stands for one that always gives the same. A name alone means an
+/// entry of the registry `provider` of the document.
+pub fn read(doc: std.json.Value, n: terrain.check.Names, v: std.json.Value) -> Provider fails { terrain.Unsupported } {
+    let b = n.blocks
+    if v.as_str() is .Some(name) {
+        if terrain.tree.entry(doc, "provider", terrain.tree.full(name)) is .Some(e) { return read(doc, n, e)? }
+        fail terrain.Unsupported { why: "block state provider $name is not in the document" }
+    }
+    if v.get_view("type") is .None { return .Same { state: b.state(v)? } }
+    let k = terrain.amount.kind(v, "type")
+    match k {
+        "simple" => .Same { state: b.state(terrain.amount.part(v, "state")?)? }
+        "weighted" => {
+            let list = terrain.amount.part(v, "entries")?
+            let of: Vec<u16> = []
+            for i in 0..list.len() { if list.at_view(i) is .Some(e) { of.push(b.state(terrain.amount.part(e, "data")?)?) } }
+            .Weighted { ends: terrain.amount.weights(list)?, of: move of }
+        }
+        "random_block" => .Block { of: b.defaults(terrain.amount.part(v, "blocks")?)? }
+        "noise" => .Noise { by: field(v, v, "noise", "scale")?, of: states(b, v, "states")? }
+        "dual_noise" => {
+            let variety = terrain.amount.part(v, "variety")?
+            let (lo, hi) = if variety.at_view(0) is .Some(_) { let r = terrain.check.pair(variety)?; (r[0], r[1]) } else { (terrain.tree.whole(variety, "min_inclusive", .None)?, terrain.tree.whole(variety, "max_inclusive", .None)?) }
+            .TwoNoises { by: field(v, v, "noise", "scale")?, slow: field(v, v, "slow_noise", "slow_scale")?, lo, hi, of: states(b, v, "states")? }
+        }
+        "noise_threshold" => .Threshold {
+            by: field(v, v, "noise", "scale")?, limit: terrain.tree.float(v, "threshold")?, chance: terrain.tree.float(v, "high_chance")?
+            or: b.state(terrain.amount.part(v, "default_state")?)?, low: states(b, v, "low_states")?, high: states(b, v, "high_states")?
+        }
+        "randomized_int" => {
+            let source = steady(doc, n, v, "source")?
+            let values = terrain.amount.read(terrain.amount.part(v, "values")?)?
+            let key = terrain.tree.text(v, "property")
+            let from = source.states()
+            let to: Vec<Vec<u16>> = []
+            for s in from {
+                let row: Vec<u16> = []
+                // A state without the property stays as it is and draws nothing.
+                if b.value(s, key) is .Some(_) { for i in values.least()..=values.most() { row.push(b.must(s, key, "$i")?) } }
+                to.push(move row)
+            }
+            .Number { source: [move source], values, from, to }
+        }
+        "rotated" => {
+            let source = steady(doc, n, v, "state")?
+            let side: u64 = 6
+            if v.get_view("direction") is .Some(d) { for i in 0..6u64 { if (d.as_str() ?? "") == WAYS[i] { side = i } } }
+            let from = source.states()
+            let to: Vec<[u16; 6]> = []
+            for s in from {
+                let turned: [u16; 6] = [0u16; 6]
+                for i in 0..6u64 { turned[i] = turn(b, s, i) }
+                to.push(turned)
+            }
+            .Turned { source: [move source], side, from, to }
+        }
+        "rule_based" => {
+            let tests: Vec<terrain.check.Test> = []
+            let then: Vec<Provider> = []
+            let list = terrain.amount.part(v, "rules")?
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(r) {
+                    tests.push(terrain.check.read(n, terrain.amount.part(r, "if_true")?)?)
+                    then.push(read(doc, n, terrain.amount.part(r, "then")?)?)
+                }
+            }
+            let or: Vec<Provider> = []
+            if v.get_view("fallback") is .Some(f) { or.push(read(doc, n, f)?) }
+            .Rules { tests: move tests, then: move then, or: move or }
+        }
+        _ => { fail terrain.Unsupported { why: "block state provider $k" } }
+    }
+}
+
+/// A provider under `key` that always gives a state.
+priv fn steady(doc: std.json.Value, n: terrain.check.Names, v: std.json.Value, key: str) -> Provider fails { terrain.Unsupported } {
+    let p = read(doc, n, terrain.amount.part(v, key)?)?
+    if p.may_be_none() { fail terrain.Unsupported { why: "a block state provider that changes what is there" } }
+    p
+}
+
+priv fn states(b: terrain.blocks.Blocks, v: std.json.Value, key: str) -> Vec<u16> fails { terrain.Unsupported } {
+    let list = terrain.amount.part(v, key)?
+    let of: Vec<u16> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(s) { of.push(b.state(s)?) } }
+    if of.is_empty() { fail terrain.Unsupported { why: "$key is empty" } }
+    of
+}
+
+priv fn field(v: std.json.Value, p: std.json.Value, key: str, scale: str) -> Field fails { terrain.Unsupported } {
+    let seed = terrain.amount.part(v, "seed")?.as_i64() ?? 0
+    let noises = terrain.noise.Noises { octaves: [], perms: [] }
+    let r = terrain.random.Rng.legacy(seed.to_u64())
+    let stack = terrain.tree.seed_layers(mut noises, mut r, terrain.amount.part(p, key)?)?
+    Field { noises, stack, scale: terrain.tree.float(v, scale)?.to_f64() }
+}
+
+/// The directions in the order of the game.
+pub const WAYS: [str; 6] = ["down", "up", "north", "south", "west", "east"]
+
+/// A state turned to a direction, by whichever of the properties the block has.
+priv fn turn(b: terrain.blocks.Blocks, state: u16, way: u64) -> u16 {
+    let axis = if way < 2 { "y" } else if way < 4 { "z" } else { "x" }
+    let s = b.with(state, "axis", axis) ?? state
+    b.with(s, "facing", WAYS[way]) ?? s
+}

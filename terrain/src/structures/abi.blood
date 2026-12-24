@@ -1,0 +1,273 @@
+/// Structures for a host that is not written in Blood. Handles work as in `terrain.abi`.
+///
+/// One thread asks with `area` what is built in some chunks, and then for each chunk of that area what the
+/// game must know (`chunk`) and how the ground is shaped (`beard`).
+namespace terrain.structures.abi
+
+/// What threads share.
+priv linear struct Site {
+    program: Shared<terrain.Program>
+    pack: Shared<terrain.structures.Pack>
+}
+
+/// What one thread owns.
+priv linear struct Bench {
+    program: Shared<terrain.Program>
+    pack: Shared<terrain.structures.Pack>
+    mason: terrain.structures.Mason
+    saved: terrain.structures.nbt.Writer
+}
+
+/// Makes a shelf, see `terrain.structures.make_shelf`. That takes a second, so a host keeps the bytes. Returns how many
+/// there are, or 0 with the reason in `why`. They are only there if they fit into `out`; `document` is always larger.
+@export("vessel_terrain_shelf_make")
+pub fn make(document: [u8], mut out: [u8], mut why: [u8]) -> i64 {
+    try {
+        let made = terrain.structures.make_shelf(document)?
+        if made.len() <= out.len() { let v = made.view_of(); for i in 0..v.len() { out[i] = v[i] } }
+        made.len().to_i64()
+    } catch { terrain.Unsupported { why: reason } => { terrain.abi.say(mut why, reason); 0 } }
+}
+
+/// Opens a shelf for `vessel_terrain_structures`. It copies `bytes`. Returns a handle, or 0 with the reason in `why`.
+@export("vessel_terrain_shelf_open")
+pub fn open(bytes: [u8], mut why: [u8]) -> u64 {
+    let read = try terrain.structures.Shelf.open(bytes)
+    match move read {
+        .Ok(shelf) => {
+            match std.hot.try_box_new_shared(Shared.new(move shelf)) {
+                .Ok(handle) => handle
+                .Err(s) => { Shared.release(move s); 0 }
+            }
+        }
+        .Err(e) => { terrain.abi.say(mut why, e.why); 0 }
+    }
+}
+
+/// Closes a shelf. All structures and threads that use it must be closed before.
+@export("vessel_terrain_shelf_close")
+pub fn close_shelf(handle: u64) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Shared<terrain.structures.Shelf>>()) {
+        .Claimed(held) => { let (lease, s) = move held; std.hot.box_retire(move lease); Shared.release(move s); 1 }
+        .Invalid => terrain.abi.INVALID
+        .Busy => terrain.abi.BUSY
+    }
+}
+
+/// Reads the structures of a pack for a program of `vessel_terrain_compile`. `document` is described at
+/// `terrain.structures.Pack.read`. Returns a handle, or 0 with the reason in `why`.
+@export("vessel_terrain_structures")
+pub fn structures(program: u64, shelf: u64, document: [u8], mut why: [u8]) -> u64 {
+    let .Some(h) = terrain.structures.shelf_of(shelf) else { terrain.abi.say(mut why, "no such shelf"); return 0 }
+    let .Some(p) = terrain.abi.shared(program) else { Shared.release(move h); terrain.abi.say(mut why, "no such program"); return 0 }
+    let read = p.with { q => h.with { s => try terrain.structures.Pack.read(document.to_vec(), s, shelf, q) } }
+    Shared.release(move h)
+    match move read {
+        .Ok(pack) => {
+            match std.hot.try_box_new_shared(Site { program: move p, pack: Shared.new(move pack) }) {
+                .Ok(handle) => handle
+                .Err(s) => { drop_site(move s); 0 }
+            }
+        }
+        .Err(e) => { Shared.release(move p); terrain.abi.say(mut why, e.why); 0 }
+    }
+}
+
+/// Makes the memory for one thread. Returns a handle, or 0.
+@export("vessel_terrain_mason")
+pub fn mason(site: u64, seed: i64) -> u64 {
+    loop {
+        match std.hot.try_box_lease(site, std.hot.box_key<Site>()) {
+            .Claimed(held) => {
+                let (lease, s) = move held
+                let Site { program, pack } = move s
+                let mine = program.share()
+                let plan = pack.share()
+                std.hot.box_restore(move lease, Site { program: move program, pack: move pack })
+                let made = mine.with { p => plan.with { q => terrain.structures.Mason.new(q, p, seed) } }
+                let b = Bench { program: move mine, pack: move plan, mason: move made, saved: terrain.structures.nbt.Writer.new() }
+                return match std.hot.try_box_new_shared(move b) {
+                    .Ok(handle) => handle
+                    .Err(x) => { drop_bench(move x); 0 }
+                }
+            }
+            .Invalid => return 0
+            .Busy => terrain.abi.pause()
+        }
+    }
+}
+
+/// One more owner of the structures of a pack.
+pub fn shared(site: u64) -> Option<Shared<terrain.structures.Pack>> {
+    loop {
+        match std.hot.try_box_lease(site, std.hot.box_key<Site>()) {
+            .Claimed(held) => {
+                let (lease, s) = move held
+                let mine = s.pack.share()
+                std.hot.box_restore(move lease, move s)
+                return .Some(move mine)
+            }
+            .Invalid => return .None
+            .Busy => terrain.abi.pause()
+        }
+    }
+}
+
+/// Lends the memory of a thread to `work`. `handle` may also be a lane of `terrain.region_abi`.
+priv fn lend(
+    handle: u64, work: (terrain.structures.Pack, terrain.Program, mut terrain.structures.Mason, mut terrain.structures.nbt.Writer) -> i64
+) -> i64 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Bench>()) {
+        .Claimed(held) => {
+            let (lease, b) = move held
+            let Bench { program, pack, mason: m, saved } = move b
+            let n = program.with { p => pack.with { q => work(q, p, mut m, mut saved) } }
+            std.hot.box_restore(move lease, Bench { program: move program, pack: move pack, mason: move m, saved: move saved })
+            n
+        }
+        .Invalid => terrain.region_abi.lend_mason(handle) { q, p, mut m, mut w => work(q, p, mut m, mut w) }
+        .Busy => terrain.abi.BUSY.to_i64()
+    }
+}
+
+/// Finds everything that is built in the chunks from `x0`, `z0` to `x1`, `z1`, both inside.
+///
+/// Returns how many questions are left for the game, see `asks`.
+@export("vessel_terrain_area")
+pub fn area(handle: u64, x0: i32, z0: i32, x1: i32, z1: i32) -> i64 {
+    lend(handle) { q, p, mut m, mut _ =>
+        m.area(q, p, x0, z0, x1, z1)
+        let n = 0i64
+        for s in m.starts { if s.asks { n = n + 1 } }
+        n
+    }
+}
+
+/// Writes three numbers for each question the last area left open: the number of a set in the document,
+/// and the x and z of a chunk. The set came to a structure that only the game's code can lay out, so the game
+/// itself must find out what starts there. `handover/StartMaker.java` does it. Until each question has its
+/// answer, chunks that such a start could reach, at most 8 away, belong to the game as well.
+@export("vessel_terrain_asks")
+pub fn asks(handle: u64, mut out: [i32]) -> i64 {
+    lend(handle) { q, p, mut m, mut _ =>
+        let k = 0u64
+        for s in m.starts {
+            if !s.asks || k + 3 > out.len() { continue }
+            out[k] = s.what.to_i32()
+            out[k + 1] = s.x
+            out[k + 2] = s.z
+            k = k + 3
+        }
+        (k / 3).to_i64()
+    }
+}
+
+/// Answers a question of the last area: in chunk `(x, z)` the set starts structure number `what` of the document, or
+/// nothing for -1. `saved` is the start as the game saves it, a compound with a name. Then `area` must be asked again.
+/// Returns 1, or 0 if there was no such question or the start cannot be read.
+@export("vessel_terrain_answer")
+pub fn answer(handle: u64, set: i32, x: i32, z: i32, what: i32, saved: [u8]) -> i64 {
+    lend(handle) { q, p, mut m, mut _ => if m.answer(q, p, set.to_u64(), x, z, if what < 0 { .None } else { .Some(what.to_u64()) }, saved) { 1 } else { 0 } }
+}
+
+/// Prepares what the game saves under `structures` in a chunk of the last area: what starts there, and
+/// which starts reach into it. Returns how many bytes `vessel_terrain_saved` will write.
+@export("vessel_terrain_chunk")
+pub fn chunk(handle: u64, cx: i32, cz: i32) -> i64 {
+    lend(handle) { q, p, mut m, mut w =>
+        w.out.clear()
+        m.save_chunk(q, cx, cz, mut w)
+        w.out.len().to_i64()
+    }
+}
+
+/// Copies what the last `vessel_terrain_chunk` prepared. Returns 1, or 0 if `out` has another size.
+@export("vessel_terrain_saved")
+pub fn saved(handle: u64, mut out: [u8]) -> i64 {
+    lend(handle) { q, p, mut m, mut w =>
+        let ok = out.len() == w.out.len()
+        if ok { out.copy_from(w.out.view_of()) }
+        if ok { 1 } else { 0 }
+    }
+}
+
+/// Fills `out` with the shaping of the ground for `vessel_terrain_blocks` in a chunk of the last area.
+/// Returns 1, or 0 if there is none; `out` is not touched then.
+@export("vessel_terrain_beard")
+pub fn beard(handle: u64, cx: i32, cz: i32, mut out: [f32]) -> i64 {
+    lend(handle) { q, p, mut m, mut _ => if m.beard(q, p, cx, cz, mut out) { 1 } else { 0 } }
+}
+
+/// Puts the structures of one step of decoration into chunk `(x, z)` of the last area, which is in the world of
+/// `features`, a handle of `vessel_terrain_features_open`. A lane of `terrain.region_abi` is both, and at its chunk already. In the game they come before the features of
+/// that step.
+///
+/// Begins behind structure number `after`, or with the first one for -1. Returns 0 if the step is done.
+/// Else the game's own pieces must build one structure in this chunk now: returns how many starts of it
+/// there are, and writes the number of the structure in the document and the x and z of a chunk to `left`
+/// for each. The host lets them build in the world of `features`, see `terrain.guest_abi`, and calls again
+/// with the number of that structure as `after`. Returns `terrain.feature_abi.UNSURE` if something in the way is not known
+/// here; then the world is not to be used, and the game must decorate this chunk.
+@export("vessel_terrain_build")
+pub fn build(handle: u64, features: u64, x: i32, z: i32, step: i32, after: i32, mut left: [i32]) -> i64 {
+    if handle == features { return terrain.region_abi.build(handle, step, after, mut left) }
+    lend(handle) { q, p, mut m, mut _ =>
+        let open: Vec<u64> = []
+        let n = terrain.feature_abi.lend_world(features) { mut w =>
+            w.at(x, z)
+            m.build(q, step, after, false, mut w, mut open)
+            if w.sure() { open.len().to_i32() } else { terrain.feature_abi.UNSURE }
+        }
+        for i in 0..open.len() {
+            if i * 3 + 3 > left.len() { break }
+            let s = m.starts[open[i]]
+            left[i * 3] = s.what.to_i32()
+            left[i * 3 + 1] = s.x
+            left[i * 3 + 2] = s.z
+        }
+        n.to_i64()
+    }
+}
+
+/// Prepares what building since the last call left for the host: contents of blocks and entities, see
+/// `terrain.structures.Mason.save_works`. Returns how many bytes `vessel_terrain_saved` will write.
+@export("vessel_terrain_works")
+pub fn works(handle: u64) -> i64 {
+    lend(handle) { q, p, mut m, mut w =>
+        w.out.clear()
+        m.save_works(q, mut w)
+        w.out.len().to_i64()
+    }
+}
+
+/// Frees the memory of a thread.
+@export("vessel_terrain_close_mason")
+pub fn close_mason(handle: u64) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Bench>()) {
+        .Claimed(held) => { let (lease, b) = move held; std.hot.box_retire(move lease); drop_bench(move b); 1 }
+        .Invalid => terrain.abi.INVALID
+        .Busy => terrain.abi.BUSY
+    }
+}
+
+/// Frees the structures of a pack.
+@export("vessel_terrain_close_structures")
+pub fn close(handle: u64) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Site>()) {
+        .Claimed(held) => { let (lease, s) = move held; std.hot.box_retire(move lease); drop_site(move s); 1 }
+        .Invalid => terrain.abi.INVALID
+        .Busy => terrain.abi.BUSY
+    }
+}
+
+priv fn drop_site(move s: Site) {
+    let Site { program, pack } = move s
+    Shared.release(move program)
+    Shared.release(move pack)
+}
+
+priv fn drop_bench(move b: Bench) {
+    let Bench { program, pack, .. } = move b
+    Shared.release(move program)
+    Shared.release(move pack)
+}

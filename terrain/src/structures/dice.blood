@@ -1,0 +1,90 @@
+/// The random numbers of structures. All of them come from the 48 bit generator of `java.util.Random`,
+/// in every world. `terrain.random` has the streams of the noise.
+namespace terrain.structures
+
+pub struct Dice { priv seed: u64 }
+
+const STEP: u64 = 0x5_deec_e66d
+const MASK: u64 = 0xffff_ffff_ffff
+
+pub fn Dice.new(seed: i64) -> Dice { let s = seed.to_u64(); Dice { seed: (s ^ STEP) & MASK } }
+
+/// The stream of a chunk from which structures draw.
+@overflow(wrap)
+pub fn Dice.of_chunk(seed: i64, cx: i32, cz: i32) -> Dice {
+    let d = Dice.new(seed)
+    let x = cx.to_i64() * d.long()
+    let z = cz.to_i64() * d.long()
+    Dice.new(x ^ z ^ seed)
+}
+
+/// The stream of a cell of a placement grid.
+@overflow(wrap)
+pub fn Dice.of_cell(seed: i64, x: i32, z: i32, salt: i32) -> Dice {
+    Dice.new(x.to_i64() * 341873128712 + z.to_i64() * 132897987541 + seed + salt.to_i64())
+}
+
+/// The game's number for a block position.
+@overflow(wrap)
+pub fn block_seed(x: i32, y: i32, z: i32) -> i64 {
+    let h = (x * 3129871).to_i64() ^ (z.to_i64() * 116129781) ^ y.to_i64()
+    (h * h * 42317861 + h * 11) >> 16
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Dice.next(mut d: Dice, bits: u32) -> u64 {
+    d.seed = (d.seed * STEP + 11) & MASK
+    d.seed >> (48 - bits)
+}
+
+@overflow(wrap)
+pub fn Dice.int(mut d: Dice) -> i32 { d.next(32).to_u32().to_i32() }
+
+@overflow(wrap)
+pub fn Dice.long(mut d: Dice) -> i64 {
+    let high = d.int().to_i64() << 32
+    high + d.int().to_i64()
+}
+
+/// A whole number in `0..bound`. `bound` must be above 0.
+@overflow(wrap)
+pub fn Dice.below(mut d: Dice, bound: i32) -> i32 {
+    if (bound & (bound - 1)) == 0 { return ((bound.to_u64() * d.next(31)) >> 31).to_i32() }
+    loop {
+        let sample = d.next(31).to_i32()
+        let rest = sample % bound
+        if sample - rest + (bound - 1) >= 0 { return rest }
+    }
+}
+
+/// A whole number in `low..=high`.
+@overflow(wrap)
+pub fn Dice.between(mut d: Dice, low: i32, high: i32) -> i32 { d.below(high - low + 1) + low }
+
+pub fn Dice.flag(mut d: Dice) -> bool { d.next(1) != 0 }
+
+pub fn Dice.unit32(mut d: Dice) -> f32 { d.next(24).to_f32() * 0.000000059604645 }
+
+@overflow(wrap)
+pub fn Dice.unit64(mut d: Dice) -> f64 {
+    let high = d.next(26) << 27
+    let scale: f32 = 0.0000000000000001110223
+    (high + d.next(27)).to_f64() * scale.to_f64()
+}
+
+/// Draws what a shuffle of `n` things draws.
+pub fn Dice.burn(mut d: Dice, n: u64) {
+    let i = n.to_i32()
+    while i > 1 { let _ = d.below(i); i = i - 1 }
+}
+
+/// Shuffles as the game does: from the last place down.
+pub fn Dice.shuffle<T: Copy>(mut d: Dice, mut list: Vec<T>) {
+    let i = list.len()
+    while i > 1 {
+        let j = d.below(i.to_i32()).to_u64()
+        i = i - 1
+        list.swap(i, j)
+    }
+}

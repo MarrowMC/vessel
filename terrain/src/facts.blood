@@ -1,0 +1,35 @@
+/// What the game knows only in its code. The host reads it from the running game when a level opens and puts
+/// it under `facts` in the document, see `proof/Facts.java`. No such fact is written down in Blood.
+///
+/// Whoever needs a fact asks for it here while reading the document. If the host did not find it, the
+/// feature that asks is refused with the host's reason.
+namespace terrain.facts
+
+/// The fact `name`:
+///
+/// - `land_around`: x and z of the chunks whose land counts for an aquifer, its own first
+/// - `bands`: the layers of the badlands from the bottom up, by name
+/// - `end_biomes`: `middle`, the biome up to the squared distance `near` in chunks; further out
+///   `biomes`, each from the density on that `from` holds one place before it
+/// - `weather`: the noises `height`, `patches` and `land`, see `terrain.cold`
+/// - `delta_keeps`: blocks that pools in basalt deltas leave alone
+/// - `room_mobs`: how many mobs a monster room draws from
+/// - `gateway`, `platform`: what is built, see `terrain.end_ground.Shape`
+/// - `spikes`: the `own` ones of the level and those that its data packs have `asked` for
+pub fn find(doc: std.json.Value, name: str) -> view std.json.Value fails { terrain.Unsupported } {
+    if doc.get_view("facts") is .Some(all) {
+        if all.get_view(name) is .Some(fact) { return fact }
+        if all.get_view("missing") is .Some(why) { if why.get_view(name) is .Some(text) { fail terrain.Unsupported { why: "$name is not where the game had it: ${text.as_str() ?? ""}" } } }
+    }
+    fail terrain.Unsupported { why: "the host does not say $name" }
+}
+
+/// A list of whole numbers.
+pub fn numbers(v: std.json.Value) -> Vec<i32> fails { terrain.Unsupported } {
+    let out: Vec<i32> = Vec.with_capacity(v.len())
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(n) { if n.as_i64() is .Some(k) { out.push(k.to_i32()); continue } }
+        fail terrain.Unsupported { why: "a list of facts with something that is no whole number" }
+    }
+    out
+}

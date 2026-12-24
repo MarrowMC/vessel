@@ -1,0 +1,315 @@
+/// All templates of the game, and what building must know about block states, in a form that is read in no time.
+///
+/// It takes seconds to make: the game has to read each template and the host to ask about each state. It is the same
+/// for all dimensions and all worlds with the same files, so a host makes it once and keeps it in a file, see
+/// `handover/Shelf.java`. Where a template has its blocks, they are read only when somebody builds with it.
+namespace terrain.structures
+
+pub struct Shelf {
+    /// As it was written: blocks of templates are read from here.
+    pages: Vec<u8>
+    /// One, or none if the host said nothing about block states. Then no blocks can be placed.
+    stock: Vec<Stock>
+    names: Names
+    /// Number 0 is the empty template that the game takes for one that is missing.
+    templates: Vec<Template>
+    /// Their joints. `pool` is the number of a name here.
+    joints: Vec<Jigsaw>
+}
+
+struct Template {
+    id: str
+    size: Spot
+    /// Its joints, in the game's order.
+    from: u32
+    to: u32
+    /// It has joints and several lists of block states, of which the game picks one by chance.
+    mixed: bool
+    /// Where its blocks begin in the shelf.
+    at: u64
+}
+
+const MARK: u32 = 0x5653_4801
+
+/// Makes a shelf. `doc` is a compound with `templates`, a list with an `id` and a `value` each as the game saves them after
+/// an update to this version, and `states`, see `Stock.read`.
+pub fn make_shelf(doc: [u8]) -> std.bytes.Bytes fails { terrain.Unsupported } {
+    if doc.len() < 4 || doc[0] != terrain.structures.nbt.COMPOUND { fail terrain.Unsupported { why: "the templates are not in a compound" } }
+    let root = terrain.structures.nbt.pick(doc, terrain.structures.nbt.root(doc), ["templates", "states"])
+    // One, or none.
+    let stock: Vec<Stock> = []
+    if root[1] is .Some(t) { stock.push(Stock.read(doc, t)?) }
+    let names = Names { ids: Map.new<str, u32>(), all: [] }
+    let joints: Vec<Jigsaw> = []
+    // What follows the head: the blocks of all templates.
+    let pages = std.bytes.Bytes.new()
+    let templates: Vec<Template> = [Template { id: "", size: Spot { x: 0, y: 0, z: 0 }, from: 0, to: 0, mixed: false, at: 0 }]
+    write_blocks(doc, .None, stock, mut pages)
+    if root[0] is .Some(list) {
+        for t in terrain.structures.nbt.items(doc, list) {
+            let parts = terrain.structures.nbt.pick(doc, t, ["id", "value"])
+            let .Some(value) = parts[1] else { fail terrain.Unsupported { why: "a template without a value" } }
+            let one = read_outline(doc, full(if parts[0] is .Some(x) { terrain.structures.nbt.text(doc, x) ?? "" } else { "" }), value, mut names, mut joints)
+            one.at = pages.len()
+            write_blocks(doc, .Some(value), stock, mut pages)
+            templates.push(move one)
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(MARK)
+    // Filled in at the end: how long the file is, and where the blocks begin.
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(stock.len().to_u32())
+    for s in stock { s.write(mut out) }
+    terrain.page.put_text(mut out, std.text.join(names.all, "\n"))
+    out.push_u32_be(joints.len().to_u32())
+    for j in joints { for v in [j.at.x, j.at.y, j.at.z, j.front, j.top, if j.rolls { 1 } else { 0 }, j.name.to_i32(), j.pool.to_i32(), j.target.to_i32(), j.early, j.first] { put(mut out, v) } }
+    out.push_u32_be(templates.len().to_u32())
+    for t in templates {
+        terrain.page.put_text(mut out, t.id)
+        for v in [t.size.x, t.size.y, t.size.z, t.from.to_i32(), t.to.to_i32(), if t.mixed { 1 } else { 0 }, t.at.to_i32()] { put(mut out, v) }
+    }
+    let head = out.len()
+    let whole = std.bytes.Bytes.new()
+    whole.push_u32_be(MARK)
+    whole.push_u32_be((head + pages.len()).to_u32())
+    whole.push_u32_be(head.to_u32())
+    whole.push_bytes(out.view_of()[12..head])
+    whole.push_bytes(pages.view_of())
+    whole
+}
+
+@overflow(wrap)
+priv fn put(mut out: std.bytes.Bytes, v: i32) { out.push_u32_be(v.to_u32()) }
+
+pub fn Shelf.open(d: [u8]) -> Shelf fails { terrain.Unsupported } {
+    let at = 0u64
+    if d.len() < 16 { fail terrain.Unsupported { why: "the shelf is empty" } }
+    if terrain.page.whole(d, mut at) != MARK { fail terrain.Unsupported { why: "the shelf was made by another engine" } }
+    if terrain.page.whole(d, mut at).to_u64() != d.len() { fail terrain.Unsupported { why: "the shelf is cut off" } }
+    let blocks = terrain.page.whole(d, mut at).to_u64()
+    let stock: Vec<Stock> = []
+    for _ in 0..terrain.page.whole(d, mut at) { stock.push(Stock.open(d, mut at)?) }
+    let names = Names { ids: Map.new<str, u32>(), all: [] }
+    for name in terrain.page.text(d, mut at).split("\n") { let _ = names.of(name) }
+    let many = terrain.page.whole(d, mut at)
+    let joints: Vec<Jigsaw> = Vec.with_capacity(many.to_u64())
+    for _ in 0..many {
+        let v: [i32; 11] = [0; 11]
+        for i in 0..11u64 { v[i] = terrain.page.signed(d, mut at) }
+        joints.push(Jigsaw { at: Spot { x: v[0], y: v[1], z: v[2] }, front: v[3], top: v[4], rolls: v[5] == 1, name: v[6].to_u32(), pool: v[7].to_u32(), target: v[8].to_u32(), early: v[9], first: v[10] })
+    }
+    let templates: Vec<Template> = []
+    for _ in 0..terrain.page.whole(d, mut at) {
+        let id = terrain.page.text(d, mut at)
+        let v: [i32; 7] = [0; 7]
+        for i in 0..7u64 { v[i] = terrain.page.signed(d, mut at) }
+        templates.push(Template { id: move id, size: Spot { x: v[0], y: v[1], z: v[2] }, from: v[3].to_u32(), to: v[4].to_u32(), mixed: v[5] == 1, at: blocks + v[6].to_u64() })
+    }
+    Shelf { pages: d.to_vec(), stock: move stock, names: move names, templates: move templates, joints: move joints }
+}
+
+/// One more owner of a shelf that a host has opened. Another thread holds it only while it counts itself in.
+pub fn shelf_of(handle: u64) -> Option<Shared<Shelf>> {
+    loop {
+        match std.hot.try_box_lease(handle, std.hot.box_key<Shared<Shelf>>()) {
+            .Claimed(held) => {
+                let (lease, s) = move held
+                let mine = s.share()
+                std.hot.box_restore(move lease, move s)
+                return .Some(move mine)
+            }
+            .Invalid => return .None
+            .Busy => terrain.abi.pause()
+        }
+    }
+}
+
+// ---- outlines ----
+
+/// The directions of a jigsaw: the way it looks and its top.
+priv fn joint(name: str) -> (i32, i32) {
+    let parts = name.split("_")
+    if parts.len() != 2 { return (NORTH, UP) }
+    (way_of(parts[0]), way_of(parts[1]))
+}
+
+priv fn way_of(name: str) -> i32 { match name { "south" => SOUTH, "west" => WEST, "north" => NORTH, "east" => EAST, "up" => UP, _ => DOWN } }
+
+/// Reads the size and the joints of a template.
+priv fn read_outline(d: [u8], move id: str, t: terrain.structures.nbt.Tag, mut names: Names, mut out: Vec<Jigsaw>) -> Template {
+    let parts = terrain.structures.nbt.pick(d, t, ["size", "palette", "palettes", "blocks"])
+    let size = [0i32; 3]
+    if parts[0] is .Some(s) { let v = terrain.structures.nbt.wholes(d, s); if v.len() == 3 { size = [v[0], v[1], v[2]] } }
+    let from = out.len().to_u32()
+    // The joints by their number in the list of block states.
+    let palette = parts[1]
+    let several = false
+    if parts[2] is .Some(many) {
+        let all = terrain.structures.nbt.items(d, many)
+        if !all.is_empty() { palette = .Some(all[0]) }
+        several = all.len() > 1
+    }
+    let ways: Vec<Option<(i32, i32)>> = []
+    let any = false
+    if palette is .Some(p) {
+        for s in terrain.structures.nbt.items(d, p) {
+            let found: Option<(i32, i32)> = .None
+            if (terrain.structures.nbt.text_of(d, s, "id") ?? "") == "minecraft:jigsaw" {
+                let way = "north_up"
+                if terrain.structures.nbt.find(d, s, "properties") is .Some(q) { way = terrain.structures.nbt.text_of(d, q, "orientation") ?? "north_up" }
+                found = .Some(joint(way))
+                any = true
+            }
+            ways.push(found)
+        }
+    }
+    if any {
+        if parts[3] is .Some(blocks) {
+            for b in terrain.structures.nbt.items(d, blocks) {
+                let state = (terrain.structures.nbt.whole_of(d, b, "state") ?? 0).to_u64()
+                if state >= ways.len() { continue }
+                let .Some(way) = ways[state] else { continue }
+                let (front, top) = way
+                let .Some(place) = terrain.structures.nbt.find(d, b, "pos") else { continue }
+                let v = terrain.structures.nbt.wholes(d, place)
+                let nbt = terrain.structures.nbt.find(d, b, "nbt") ?? b
+                let kind = terrain.structures.nbt.text_of(d, nbt, "joint") ?? ""
+                out.push(Jigsaw {
+                    at: Spot { x: v[0], y: v[1], z: v[2] }, front, top
+                    rolls: if kind == "rollable" { true } else if kind == "aligned" { false } else { front >= UP }
+                    name: names.of(full(terrain.structures.nbt.text_of(d, nbt, "name") ?? "empty")), target: names.of(full(terrain.structures.nbt.text_of(d, nbt, "target") ?? "empty"))
+                    pool: names.of(full(terrain.structures.nbt.text_of(d, nbt, "pool") ?? "empty"))
+                    early: (terrain.structures.nbt.whole_of(d, nbt, "placement_priority") ?? 0).to_i32()
+                    first: (terrain.structures.nbt.whole_of(d, nbt, "selection_priority") ?? 0).to_i32()
+                })
+            }
+        }
+    }
+    Template { id: move id, size: Spot { x: size[0], y: size[1], z: size[2] }, from, to: out.len().to_u32(), mixed: any && several, at: 0 }
+}
+
+// ---- blocks ----
+
+/// A template with the numbers of its states.
+struct Stamp {
+    /// One list of states for each variant of the template.
+    looks: Vec<Vec<u32>>
+    cells: Vec<Cell>
+    /// What is written with its blocks: compounds without their names, one after another.
+    contents: Vec<u8>
+    /// The blocks where its entities stand.
+    beings: Vec<Spot>
+    /// Places with a note for the builder, and what it says.
+    marks: Vec<(Spot, str)>
+}
+
+@derive(Copy)
+struct Cell {
+    x: i16
+    y: i16
+    z: i16
+    /// Its place in the list of states.
+    look: u16
+    /// The content of its block entity: a place in `contents`, or `NONE`.
+    nbt: u32
+    /// For a joint: the state it turns into, or `NO_STATE` if it vanishes.
+    into: u32
+    joint: bool
+}
+
+/// Writes the blocks of a template, or why nobody can build with it.
+priv fn write_blocks(d: [u8], value: Option<terrain.structures.nbt.Tag>, stock: Vec<Stock>, mut out: std.bytes.Bytes) {
+    let made: Result<Stamp, str> = if !stock.is_empty() {
+        if value is .Some(t) { try { .Ok(read_blocks(d, stock[0], t)?) } catch { terrain.Unsupported { why } => .Err(why) } } else { .Ok(Stamp.new()) }
+    } else { .Err("nobody told about block states") }
+    let t = match move made {
+        .Err(why) => { terrain.page.put_text(mut out, why); return }
+        .Ok(t) => move t
+    }
+    terrain.page.put_text(mut out, "")
+    terrain.page.put_bytes(mut out, t.contents)
+    out.push_u32_be(t.looks.len().to_u32())
+    for l in t.looks { terrain.page.put_wholes(mut out, l) }
+    out.push_u32_be(t.cells.len().to_u32())
+    for c in t.cells {
+        out.push_u16_be(c.x.to_u16())
+        out.push_u16_be(c.y.to_u16())
+        out.push_u16_be(c.z.to_u16())
+        out.push_u16_be(c.look)
+        out.push_u32_be(c.nbt)
+        if c.joint { terrain.page.put_wholes(mut out, [c.into]) } else { out.push_u32_be(0) }
+    }
+    out.push_u32_be(t.beings.len().to_u32())
+    for b in t.beings { for v in [b.x, b.y, b.z] { put(mut out, v) } }
+    out.push_u32_be(t.marks.len().to_u32())
+    for m in t.marks { for v in [m.0.x, m.0.y, m.0.z] { put(mut out, v) }; terrain.page.put_text(mut out, m.1) }
+}
+
+priv fn Stamp.new() -> Stamp { Stamp { looks: [], cells: [], contents: [], beings: [], marks: [] } }
+
+priv fn read_blocks(d: [u8], s: Stock, t: terrain.structures.nbt.Tag) -> Stamp fails { terrain.Unsupported } {
+    let out = Stamp.new()
+    let lists: Vec<terrain.structures.nbt.Tag> = []
+    if terrain.structures.nbt.find(d, t, "palettes") is .Some(many) { lists = terrain.structures.nbt.items(d, many) } else if terrain.structures.nbt.find(d, t, "palette") is .Some(one) { lists.push(one) }
+    for l in lists {
+        let look: Vec<u32> = []
+        for x in terrain.structures.nbt.items(d, l) { look.push(s.state(d, x)?) }
+        out.looks.push(move look)
+    }
+    if terrain.structures.nbt.find(d, t, "blocks") is .Some(list) {
+        for b in terrain.structures.nbt.items(d, list) {
+            let v = terrain.structures.nbt.wholes(d, terrain.structures.nbt.need(d, b, "pos")?)
+            let look = (terrain.structures.nbt.whole_of(d, b, "state") ?? 0).to_u16()
+            let c = Cell { x: v[0].to_i16(), y: v[1].to_i16(), z: v[2].to_i16(), look, nbt: NONE, into: NO_STATE, joint: false }
+            if terrain.structures.nbt.find(d, b, "nbt") is .Some(n) {
+                c.nbt = out.contents.len().to_u32()
+                for x in d[n.at..terrain.structures.nbt.end(d, n)] { out.contents.push(x) }
+                let state = out.looks[0][look.to_u64()].to_u16()
+                if s.jigsaws.has(state) {
+                    c.joint = true
+                    let into = terrain.structures.nbt.text_of(d, n, "final_state") ?? "minecraft:air"
+                    if !into.contains("structure_void") { c.into = s.parse(into)? }
+                }
+                if s.editors.has(state) && (terrain.structures.nbt.text_of(d, n, "mode") ?? "") == "DATA" {
+                    out.marks.push((Spot { x: v[0], y: v[1], z: v[2] }, terrain.structures.nbt.text_of(d, n, "metadata") ?? ""))
+                }
+            }
+            out.cells.push(c)
+        }
+    }
+    if terrain.structures.nbt.find(d, t, "entities") is .Some(list) {
+        for b in terrain.structures.nbt.items(d, list) {
+            let v = terrain.structures.nbt.wholes(d, terrain.structures.nbt.need(d, b, "blockPos")?)
+            out.beings.push(Spot { x: v[0], y: v[1], z: v[2] })
+        }
+    }
+    out
+}
+
+/// Reads the blocks of a template from the shelf.
+@overflow(wrap)
+fn Shelf.stamp(shelf: Shelf, template: u32) -> Stamp fails { terrain.Unsupported } {
+    let d: [u8] = shelf.pages
+    let at = shelf.templates[template.to_u64()].at
+    let why = terrain.page.text(d, mut at)
+    if !why.is_empty() { fail terrain.Unsupported { why } }
+    let out = Stamp.new()
+    out.contents = terrain.page.octets(d, mut at)
+    for _ in 0..terrain.page.whole(d, mut at) { out.looks.push(terrain.page.wholes(d, mut at)) }
+    let many = terrain.page.whole(d, mut at)
+    out.cells = Vec.with_capacity(many.to_u64())
+    for _ in 0..many {
+        let c = Cell { x: terrain.page.short(d, mut at).to_i16(), y: terrain.page.short(d, mut at).to_i16(), z: terrain.page.short(d, mut at).to_i16(), look: terrain.page.short(d, mut at), nbt: terrain.page.whole(d, mut at), into: NO_STATE, joint: false }
+        if terrain.page.whole(d, mut at) == 1 { c.joint = true; c.into = terrain.page.whole(d, mut at) }
+        out.cells.push(c)
+    }
+    for _ in 0..terrain.page.whole(d, mut at) { out.beings.push(Spot { x: terrain.page.signed(d, mut at), y: terrain.page.signed(d, mut at), z: terrain.page.signed(d, mut at) }) }
+    for _ in 0..terrain.page.whole(d, mut at) {
+        let place = Spot { x: terrain.page.signed(d, mut at), y: terrain.page.signed(d, mut at), z: terrain.page.signed(d, mut at) }
+        out.marks.push((place, terrain.page.text(d, mut at)))
+    }
+    out
+}
