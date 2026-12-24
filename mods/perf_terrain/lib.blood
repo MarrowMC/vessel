@@ -13,7 +13,7 @@ namespace perf_terrain
 pub const MOD_ID: str = "perf_terrain"
 
 /// Canonical mod semantic version string.
-pub const MOD_VERSION: str = "0.1.0"
+pub const MOD_VERSION: str = "0.0.1"
 
 /// Sentinel face index representing "no entry face" (used for the camera root section).
 pub const FACE_NONE: u8 = 255u8
