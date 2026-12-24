@@ -104,7 +104,7 @@ test "perf_batch_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn pb_budget_frame_cycle() -> u64 needs { marrow.Core, marrow.Ui } {
+priv fn pb_budget_frame_cycle() -> u64 needs { marrow.Core, marrow.Gpu, marrow.Ui } {
     let _ = on_frame_begin()
     let _ = on_hud_2d()
     on_frame_end()
@@ -208,7 +208,7 @@ test "perf_batch_hooks_v2_resize_caches_viewport_and_disabled_skips_frame" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn pb_budget_dormant_cycle() -> (bool, bool, u64, u32, u64, u64, bool) needs { marrow.Core, marrow.Ui } {
+priv fn pb_budget_dormant_cycle() -> (bool, bool, u64, u32, u64, u64, bool) needs { marrow.Core, marrow.Gpu, marrow.Ui } {
     let init_ok: bool = on_init()
     let rel_ok: bool = on_config_reload()
     let area: u64 = on_resize()
@@ -220,7 +220,7 @@ priv fn pb_budget_dormant_cycle() -> (bool, bool, u64, u32, u64, u64, bool) need
 }
 
 @budget(max_heap_allocs: 0)
-priv fn pb_budget_dormant_anchored() -> (bool, bool, u64, u32, u64, u64) needs { marrow.Core, marrow.Ui } {
+priv fn pb_budget_dormant_anchored() -> (bool, bool, u64, u32, u64, u64) needs { marrow.Core, marrow.Gpu, marrow.Ui } {
     let rel_ok: bool = on_config_reload()
     let init_ok: bool = on_init()
     let area: u64 = on_resize()
@@ -514,7 +514,7 @@ test "perf_batch_hooks_v2_vanilla_parity_cold_and_holder_gate" {
         granted_caps: std.u64.MAX,
     }
     provide { marrow.VtableInvoker = PbDisabledVtableInvoker(mst) } {
-        provide { marrow.Core = marrow.BmodCoreLayer(ctx), marrow.Ui = marrow.BmodUiLayer(ctx) } {
+        provide { marrow.Core = marrow.BmodCoreLayer(ctx), marrow.Gpu = marrow.BmodGpuLayer(ctx), marrow.Ui = marrow.BmodUiLayer(ctx) } {
             assert h.on_frame_begin() == 0u32
             assert h.on_hud_2d() == 0u64
             assert h.on_frame_end() == 0u64

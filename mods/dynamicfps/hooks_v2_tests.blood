@@ -144,7 +144,7 @@ test "dynamicfps_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn df_budget_tick_and_frame() -> (u32, bool) needs { marrow.Core } {
+priv fn df_budget_tick_and_frame() -> (u32, bool) needs { marrow.Core, marrow.Gpu } {
     (on_client_tick(), on_frame_begin())
 }
 
@@ -222,7 +222,7 @@ test "dynamicfps_hooks_v2_disabled_fast_path_and_typed_char_activity" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn df_budget_dormant_cycle() -> (bool, u32, u32, bool, bool, bool) needs { marrow.Core, marrow.Input } {
+priv fn df_budget_dormant_cycle() -> (bool, u32, u32, bool, bool, bool) needs { marrow.Core, marrow.Gpu, marrow.Input } {
     let init_ok: bool = on_init()
     let rel_fps: u32 = on_config_reload()
     let tick_fps: u32 = on_client_tick()
@@ -233,7 +233,7 @@ priv fn df_budget_dormant_cycle() -> (bool, u32, u32, bool, bool, bool) needs { 
 }
 
 @budget(max_heap_allocs: 0)
-priv fn df_budget_dormant_anchored() -> (u32, bool, u32, bool, bool) needs { marrow.Core, marrow.Input } {
+priv fn df_budget_dormant_anchored() -> (u32, bool, u32, bool, bool) needs { marrow.Core, marrow.Gpu, marrow.Input } {
     let rel_fps: u32 = on_config_reload()
     let init_ok: bool = on_init()
     let tick_fps: u32 = on_client_tick()
@@ -558,7 +558,7 @@ test "dynamicfps_hooks_v2_holder_respects_disabled_gate" {
         granted_caps: std.u64.MAX,
     }
     provide { marrow.VtableInvoker = DfDisabledVtableInvoker(mst) } {
-        provide { marrow.Core = marrow.BmodCoreLayer(ctx), marrow.Input = marrow.BmodInputLayer(ctx) } {
+        provide { marrow.Core = marrow.BmodCoreLayer(ctx), marrow.Gpu = marrow.BmodGpuLayer(ctx), marrow.Input = marrow.BmodInputLayer(ctx) } {
             assert h.on_client_tick() == NO_FRAME_RATE_LIMIT
             assert h.on_frame_begin()
             assert !h.on_input()

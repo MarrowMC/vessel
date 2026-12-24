@@ -140,7 +140,7 @@ test "badopt_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn bd_budget_tick_and_frame() -> (i64, bool) needs { marrow.Core, marrow.WorldRead } {
+priv fn bd_budget_tick_and_frame() -> (i64, bool) needs { marrow.Core, marrow.Gpu, marrow.WorldRead } {
     (on_client_tick(), on_frame_begin())
 }
 
@@ -191,7 +191,7 @@ test "badopt_hooks_v2_live_camera_dim_invalidation_and_budget" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn bd_budget_dormant_cycle() -> (bool, bool, i64, bool, bool) needs { marrow.Core, marrow.WorldRead } {
+priv fn bd_budget_dormant_cycle() -> (bool, bool, i64, bool, bool) needs { marrow.Core, marrow.Gpu, marrow.WorldRead } {
     let init_ok: bool = on_init()
     let rel_ok: bool = on_config_reload()
     let tick_rc: i64 = on_client_tick()
@@ -201,7 +201,7 @@ priv fn bd_budget_dormant_cycle() -> (bool, bool, i64, bool, bool) needs { marro
 }
 
 @budget(max_heap_allocs: 0)
-priv fn bd_budget_dormant_anchored() -> (bool, bool, i64, bool) needs { marrow.Core, marrow.WorldRead } {
+priv fn bd_budget_dormant_anchored() -> (bool, bool, i64, bool) needs { marrow.Core, marrow.Gpu, marrow.WorldRead } {
     let rel_ok: bool = on_config_reload()
     let init_ok: bool = on_init()
     let tick_rc: i64 = on_client_tick()
@@ -402,7 +402,7 @@ test "badopt_hooks_v2_holder_respects_disabled_gate" {
         granted_caps: std.u64.MAX,
     }
     provide { marrow.VtableInvoker = BdDisabledVtableInvoker(mst) } {
-        provide { marrow.Core = marrow.BmodCoreLayer(ctx), marrow.WorldRead = marrow.BmodWorldReadLayer(ctx) } {
+        provide { marrow.Core = marrow.BmodCoreLayer(ctx), marrow.Gpu = marrow.BmodGpuLayer(ctx), marrow.WorldRead = marrow.BmodWorldReadLayer(ctx) } {
             assert h.on_client_tick() == 0i64
             assert h.on_frame_begin()
         }

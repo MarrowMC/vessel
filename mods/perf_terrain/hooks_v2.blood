@@ -989,7 +989,7 @@ pub fn PerfTerrainV2Holder.snapshot(h: PerfTerrainV2Holder) -> PerfTerrainV2Snap
 }
 
 /// Runs the stateful `.FrameBegin` hook against `h` using `marrow.Core` and `marrow.WorldRead`.
-pub fn PerfTerrainV2Holder.on_frame_begin(h: PerfTerrainV2Holder) -> u32 needs { marrow.Core, marrow.WorldRead } {
+pub fn PerfTerrainV2Holder.on_frame_begin(h: PerfTerrainV2Holder) -> u32 needs { marrow.Core, marrow.Gpu, marrow.WorldRead } {
     let tick: u64 = marrow.Core.tick()
     let (dim, cx, cy, cz, yaw, pitch): (i32, f64, f64, f64, f32, f32) = prk_resolve_camera()
     let cam_sx: i32 = world_to_section_f64(cx)
@@ -1001,7 +1001,7 @@ pub fn PerfTerrainV2Holder.on_frame_begin(h: PerfTerrainV2Holder) -> u32 needs {
 }
 
 /// Runs the stateful `.ClientTick` hook against `h` using `marrow.Core` and `marrow.WorldRead`.
-pub fn PerfTerrainV2Holder.on_client_tick(h: PerfTerrainV2Holder) -> u32 needs { marrow.Core, marrow.WorldRead } {
+pub fn PerfTerrainV2Holder.on_client_tick(h: PerfTerrainV2Holder) -> u32 needs { marrow.Core, marrow.Gpu, marrow.WorldRead } {
     let tick: u64 = marrow.Core.tick()
     let (dim, cx, cy, cz, _yaw, _pitch): (i32, f64, f64, f64, f32, f32) = prk_resolve_camera()
     let cam_sx: i32 = world_to_section_f64(cx)

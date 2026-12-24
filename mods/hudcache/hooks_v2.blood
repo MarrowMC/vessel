@@ -285,7 +285,7 @@ pub fn HudCacheV2Holder.on_resize(h: HudCacheV2Holder) -> u64 needs { marrow.Cor
 }
 
 /// Runs the stateful `.Hud2d` hook against `h` using `marrow.Core` and `marrow.Ui`.
-pub fn HudCacheV2Holder.on_hud_2d(h: HudCacheV2Holder) -> u8 needs { marrow.Core, marrow.Ui } {
+pub fn HudCacheV2Holder.on_hud_2d(h: HudCacheV2Holder) -> u8 needs { marrow.Core, marrow.Gpu, marrow.Ui } {
     if !hck_is_enabled() {
         return HUD_ACTION_BYPASS
     }

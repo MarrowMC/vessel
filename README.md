@@ -1,6 +1,6 @@
 # Vessel
 
-The performance mod for [Marrow](https://github.com/MarrowMC/marrow), for Minecraft 1.7.10, 1.21.1 and 26.1.2. All performance work for Marrow lives here.
+The performance mod for [Marrow](https://github.com/MarrowMC/marrow), for Minecraft 26.4.1. All performance work for Marrow lives here.
 
 **Status: moved, not finished.** This is the code as it was in Marrow, so that Marrow can be only the core. It will be rebuilt piece by piece.
 
@@ -20,7 +20,7 @@ You need a Marrow checkout next to this one and its `marrow` command on your pat
 
 ```sh
 marrow test mods/perf_terrain --sdk ../marrow
-marrow fuse --compile mods/perf_terrain --mc 26.1.2 -o perf_terrain.clot
+marrow fuse --compile mods/perf_terrain --mc 26.4.1 -o perf_terrain.clot
 ```
 
 ## License

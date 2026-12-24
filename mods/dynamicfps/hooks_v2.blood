@@ -307,7 +307,7 @@ pub fn DynamicFpsV2Holder.on_client_tick(h: DynamicFpsV2Holder) -> u32 needs { m
 }
 
 /// Runs the stateful `.FrameBegin` hook against `h` using `marrow.Core`.
-pub fn DynamicFpsV2Holder.on_frame_begin(h: DynamicFpsV2Holder) -> bool needs { marrow.Core } {
+pub fn DynamicFpsV2Holder.on_frame_begin(h: DynamicFpsV2Holder) -> bool needs { marrow.Core, marrow.Gpu } {
     if !dfk_is_enabled() {
         return true
     }

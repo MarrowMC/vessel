@@ -390,7 +390,7 @@ test "vessel_hooks_v2_is_hud_hidden_and_bridge_aliases" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn v2_budget_dormant_cycle() -> (bool, u32, bool, bool, bool, bool) needs { marrow.Core } {
+priv fn v2_budget_dormant_cycle() -> (bool, u32, bool, bool, bool, bool) needs { marrow.Core, marrow.Gpu } {
     let init_ok: bool = on_init()
     let reloaded: u32 = on_config_reload()
     let no_cam: bool = sync_camera_dim() is .None
@@ -401,7 +401,7 @@ priv fn v2_budget_dormant_cycle() -> (bool, u32, bool, bool, bool, bool) needs {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn v2_budget_dormant_reload_anchored() -> (u32, bool) needs { marrow.Core } {
+priv fn v2_budget_dormant_reload_anchored() -> (u32, bool) needs { marrow.Core, marrow.Gpu } {
     let reloaded: u32 = on_config_reload()
     let no_cam: bool = sync_camera_dim() is .None
     (reloaded, no_cam)
@@ -752,6 +752,7 @@ priv layer V2ZeroAllocDormantCore(
     fn tick() -> u64 { 11u64 }
     fn dt() -> f32 { 0.05f32 }
     fn wall_time_ns() -> u64 { 0u64 }
+    fn monotonic_ns() -> u64 { 0u64 }
     fn mc_code() -> u32 { 12101u32 }
     fn host_caps_mask() -> u64 { 1u64 }
     fn log(_level: marrow.LogLevel, _msg: str) {}
@@ -776,13 +777,14 @@ priv layer V2ZeroAllocDormantCore(
         })
     }
     fn event_context() -> marrow.EventContext { marrow.event_context_empty() }
-    fn gui_screen_open() -> bool { false }
-    fn gui_screen_id() -> u32 { 0u32 }
-    fn camera_pose() -> marrow.CameraPose { marrow.camera_pose_empty() }
+    fn command_text() -> str { "" }
+    fn cancel_event() {}
+    fn combat_info() -> marrow.CombatEventInfo { marrow.combat_event_info_empty() }
+    fn suppress_vanilla_drops() {}
 }
 
 @budget(max_heap_allocs: 0)
-priv fn v2_budget_bmod_dormant_queries() -> (bool, bool, bool, bool) needs { marrow.Core } {
+priv fn v2_budget_bmod_dormant_queries() -> (bool, bool, bool, bool) needs { marrow.Core, marrow.Gpu } {
     (
         snapshot() is .None,
         effective_bridge_config() is .None,
@@ -843,7 +845,7 @@ test "vessel_hooks_v2_dormant_bmod_core_single_cfg_probe_and_budget" {
 
     // Live BmodCoreLayer dormant read-only queries and shutdown are strictly zero-alloc.
     provide { marrow.VtableInvoker = V2ZeroAllocBmodEmptyInvoker() } {
-        provide { marrow.Core = marrow.BmodCoreLayer(ctx) } {
+        provide { marrow.Core = marrow.BmodCoreLayer(ctx), marrow.Gpu = marrow.BmodGpuLayer(ctx) } {
             assert v2_budget_bmod_dormant_queries() == (true, true, true, true)
         }
     }

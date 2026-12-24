@@ -120,12 +120,6 @@ priv fn budget_all_micro_checks(mut st: BadOptState, cfg: BadOptConfig) -> u32 {
     acc
 }
 
-@budget(max_heap_allocs: 0)
-priv fn budget_sdk_hooks(mut st: BadOptState, cfg: BadOptConfig) needs { marrow.Host, marrow.World } {
-    on_client_tick_v1(mut st)
-    on_frame_begin_v1(mut st, cfg)
-}
-
 // ---------------------------------------------------------------------------
 // Config defaults, `.bcfg` round-trip, upstream `v2.2.3` parser, and incompats
 // ---------------------------------------------------------------------------
@@ -565,10 +559,10 @@ test "badopt_fov_fps_toast_and_micro_optimizations" {
 }
 
 // ---------------------------------------------------------------------------
-// Zero-allocation budget and `marrow.SimHost` hook verification
+// Zero-allocation budget
 // ---------------------------------------------------------------------------
 
-test "badopt_zero_alloc_hot_paths_and_simhost" {
+test "badopt_zero_alloc_hot_paths" {
     let cfg: BadOptConfig = BadOptConfig.new()
     let st: BadOptState = BadOptState.new()
     on_resource_reload(mut st, 1u32, 2u32)
@@ -594,21 +588,6 @@ test "badopt_zero_alloc_hot_paths_and_simhost" {
     assert !budget_recompute_sky_angle(mut st, cfg, 100i64)
 
     assert budget_all_micro_checks(mut st, cfg) == 0u32
-
-    // Exercise SDK hooks under marrow.SimHost with zero heap allocations.
-    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
-    let st_sim: BadOptState = BadOptState.new()
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
-        s.world_time = 6000i64
-    })
-    provide { marrow.SimHost(sim) } {
-        budget_sdk_hooks(mut st_sim, cfg)
-        on_frame_begin_v1(mut st_sim, cfg)
-    }
-    assert st_sim.client_tick == 1i64
-    assert st_sim.sky_angle.initialized && st_sim.sky_angle.last_day_time == 6000i64
-    assert st_sim.stats.sky_angle_misses == 1u64 && st_sim.stats.sky_angle_hits == 1u64
-    marrow.sim_close(move sim)
 }
 
 // ---------------------------------------------------------------------------

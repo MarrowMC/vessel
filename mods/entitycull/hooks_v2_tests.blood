@@ -155,7 +155,7 @@ test "entitycull_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
 priv fn ec_budget_frame_begin_and_apply(
     mut st: EntityCullV2State,
     players: [u32],
-) -> u64 needs { marrow.Core } {
+) -> u64 needs { marrow.Core, marrow.Gpu } {
     let (dim, cx, cy, cz, yaw, pitch): (i32, f64, f64, f64, f32, f32) = eck_resolve_camera()
     st.apply_frame_begin_at(marrow.Core.tick(), 1u64, dim, cx, cy, cz, yaw, pitch, players)
 }
@@ -360,7 +360,7 @@ test "entitycull_hooks_v2_idle_frame_cache_and_invalidation" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn ec_budget_dormant_hot() -> (u64, u64, bool, u64, u64) needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+priv fn ec_budget_dormant_hot() -> (u64, u64, bool, u64, u64) needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.Save } {
     let cl: u64 = on_chunk_load()
     let fb: u64 = on_frame_begin()
     let cu: bool = on_chunk_unload()
@@ -370,7 +370,7 @@ priv fn ec_budget_dormant_hot() -> (u64, u64, bool, u64, u64) needs { marrow.Cor
 }
 
 @budget(max_heap_allocs: 0)
-priv fn ec_budget_dormant_cycle() -> (bool, bool, bool) needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+priv fn ec_budget_dormant_cycle() -> (bool, bool, bool) needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.Save } {
     let init_ok: bool = on_init()
     let rel_ok: bool = on_config_reload()
     let (cl, fb, cu, bp, bb): (u64, u64, bool, u64, u64) = ec_budget_dormant_hot()
@@ -379,7 +379,7 @@ priv fn ec_budget_dormant_cycle() -> (bool, bool, bool) needs { marrow.Core, mar
 }
 
 @budget(max_heap_allocs: 0)
-priv fn ec_budget_dormant_anchored() -> (bool, bool, bool) needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+priv fn ec_budget_dormant_anchored() -> (bool, bool, bool) needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.Save } {
     let rel_ok: bool = on_config_reload()
     let init_ok: bool = on_init()
     let (cl, fb, cu, bp, bb): (u64, u64, bool, u64, u64) = ec_budget_dormant_hot()
@@ -629,6 +629,7 @@ test "entitycull_hooks_v2_vanilla_parity_cold_and_reload_dormant" {
         provide { marrow.VtableInvoker = EcDisabledVtableInvoker(mst) } {
             provide {
                 marrow.Core = marrow.BmodCoreLayer(ctx),
+                marrow.Gpu = marrow.BmodGpuLayer(ctx),
                 marrow.WorldRead = marrow.BmodWorldReadLayer(ctx),
                 marrow.Save = marrow.BmodSaveLayer(ctx),
             } {
@@ -695,6 +696,7 @@ test "entitycull_hooks_v2_holder_respects_disabled_gate" {
     provide { marrow.VtableInvoker = EcDisabledVtableInvoker(mst) } {
         provide {
             marrow.Core = marrow.BmodCoreLayer(ctx),
+            marrow.Gpu = marrow.BmodGpuLayer(ctx),
             marrow.WorldRead = marrow.BmodWorldReadLayer(ctx),
             marrow.Save = marrow.BmodSaveLayer(ctx),
         } {
@@ -771,6 +773,7 @@ test "entitycull_hooks_v2_safe_profile_defaults_dormant_and_override" {
         provide { marrow.VtableInvoker = EcDisabledVtableInvoker(mst) } {
             provide {
                 marrow.Core = marrow.BmodCoreLayer(ctx),
+                marrow.Gpu = marrow.BmodGpuLayer(ctx),
                 marrow.WorldRead = marrow.BmodWorldReadLayer(ctx),
                 marrow.Save = marrow.BmodSaveLayer(ctx),
             } {
@@ -966,6 +969,7 @@ priv fn ec_builtin_mod_info() -> marrow.ModInfo {
 @budget(max_heap_allocs: 0)
 priv fn ec_budget_live_cycle() -> (u64, u64, bool, u64, u64) needs {
     marrow.Core,
+    marrow.Gpu,
     marrow.WorldRead,
     marrow.Save,
 } {
@@ -999,6 +1003,7 @@ test "entitycull_hooks_v2_live_host_skips_vtable_polling_and_zero_alloc" {
     provide { marrow.VtableInvoker = EcLiveVtableInvoker(mst) } {
         provide {
             marrow.Core = marrow.BmodCoreLayer(ctx),
+            marrow.Gpu = marrow.BmodGpuLayer(ctx),
             marrow.WorldRead = marrow.BmodWorldReadLayer(ctx),
             marrow.Save = marrow.BmodSaveLayer(ctx),
         } {

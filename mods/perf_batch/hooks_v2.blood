@@ -182,7 +182,7 @@ pub fn PerfBatchV2Holder.snapshot(h: PerfBatchV2Holder) -> PerfBatchV2Snapshot {
 }
 
 /// Runs the stateful `.FrameBegin` hook against `h` using `marrow.Core`.
-pub fn PerfBatchV2Holder.on_frame_begin(h: PerfBatchV2Holder) -> u32 needs { marrow.Core } {
+pub fn PerfBatchV2Holder.on_frame_begin(h: PerfBatchV2Holder) -> u32 needs { marrow.Core, marrow.Gpu } {
     if !pbk_is_enabled() {
         return 0u32
     }
