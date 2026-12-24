@@ -12,7 +12,7 @@ The performance mod for [Marrow](https://github.com/MarrowMC/marrow), for Minecr
   - `hudcache` subscribes to `.VesselHudCache` (bit 43) without `.Hud2d` and with legacy `gl_api` and `gpu` dependencies removed.
   - `perf_batch` subscribes to `.VesselStateDedup` (bit 44) without `.FrameBegin`, `.Hud2d`, or `.FrameEnd`.
   - `badopt` runs dirty tracking on `.ClientTick` and `.ConfigReload` (no `.FrameBegin`).
-  - `dynamicfps` runs on `.ClientTick` and `.Input` (no `.FrameBegin`) and never throttles when headless (`marrow.headless` / `host.headless`) or active.
+  - `dynamicfps` runs on `.ClientTick` and `.Input` (no `.FrameBegin`) and stays disabled when headless (`marrow.headless` / `host.headless`). On 26.4.1, `dynamicfps` does not limit the frame rate yet: it works out a limit, but Marrow has no call to apply it.
   - `perf_startup` drops the archived `MCPT1` toggle table (`mcpt.blood`) and keeps location interning, dynamic model caching, and lazy asset indexing.
   - `c2me` omits `.ChunkGen` from `marrow.blood` because `.ChunkGen` is `SimHost`-only on Minecraft 26.4.1 (not dispatched by the live host). Its pure-Blood scheduler, lock-striping helpers, and unit tests remain intact.
   - `ferrite` and `perf_sim` keep their lifecycle and simulation modules.
