@@ -1091,8 +1091,13 @@ test "entitycull_hooks_v2_live_host_skips_vtable_polling_and_zero_alloc" {
     }
 }
 @budget(max_heap_allocs: 0)
-priv fn ec_budget_vessel_entity_cull() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Gpu } {
+priv fn ec_budget_vessel_entity_cull_live() -> u64 needs { marrow.Core, marrow.Gpu } {
     on_vessel_entity_cull()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ec_budget_vessel_entity_cull() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Gpu } {
+    on_vessel_entity_cull_with_world()
 }
 
 test "entitycull_hooks_v2_on_vessel_entity_cull_zero_alloc" {
@@ -1102,6 +1107,7 @@ test "entitycull_hooks_v2_on_vessel_entity_cull_zero_alloc" {
     let _ = marrow.sim_add_player(sim, 11u32, 0i32, marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 0.0f64 })
     provide { marrow.SimHost(sim) } {
         // Cold before on_init returns 0 without allocating a live box.
+        assert ec_budget_vessel_entity_cull_live() == 0u64
         assert ec_budget_vessel_entity_cull() == 0u64
         assert marrow.Core.state_handle_get() == 0u64
 

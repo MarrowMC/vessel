@@ -2,8 +2,8 @@ namespace entitycull
 
 // SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `entitycull`.
 //
-// Declared manifest capabilities: `[.Render, .WorldRead]` (grants
-// `marrow.Core`, `marrow.Gpu`, `marrow.WorldRead`, `marrow.Data`).
+// Declared manifest capabilities: `[.Render]` (grants `marrow.Core`, `marrow.Gpu`,
+// `marrow.Data`). `WorldRead` helpers stay available for `SimHost` tests.
 // Declared manifest hooks: `[.Init, .Shutdown, .ConfigReload, .VesselEntityCull]`.
 //
 // `EntityCullV2Holder` persists state for explicit host drivers and `SimHost`
@@ -1071,10 +1071,60 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
 /// Standalone 0-argument `.VesselEntityCull` (hook bit 42) entrypoint for fused `.bmod` dispatch.
 ///
 /// Immediately returns `0` with zero heap allocations when uninitialized, busy, disabled, or
-/// host-owned. Otherwise synchronizes `AdaptiveCullCache` (`bfs_cull.blood`) and `CullCache`
-/// against the live camera pose and runs zero-allocation 3D DDA `cull_batch` over sampled targets
-/// without requiring `marrow.Save` or `marrow.WorldWrite`.
-pub fn on_vessel_entity_cull() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Gpu } {
+/// host-owned (`render.accel.host` on 26.4.1). Does not request `marrow.WorldRead`, `marrow.Save`,
+/// or `marrow.WorldWrite` so the host skips chunk ingestion and entity mirroring.
+pub fn on_vessel_entity_cull() -> u64 needs { marrow.Core, marrow.Gpu } {
+    match eck_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: EntityCullLiveBox = move slot
+            let out: u64 = if box_val.enabled && !box_val.host_owned {
+                let tick: u64 = marrow.Core.tick()
+                let (dim, cx, cy, cz, yaw, pitch): (i32, f64, f64, f64, f32, f32) = eck_resolve_camera()
+                if box_val.has_eval
+                    && tick == box_val.last_eval_tick
+                    && box_val.last_eval_edit_gen == box_val.state.world_edit_gen
+                    && box_val.state.has_camera
+                    && dim == box_val.state.last_dim
+                    && cx == box_val.state.last_cam_x
+                    && cy == box_val.state.last_cam_y
+                    && cz == box_val.state.last_cam_z
+                    && yaw == box_val.state.last_yaw
+                    && pitch == box_val.state.last_pitch
+                {
+                    box_val.last_eval_count
+                } else {
+                    let players: [u32; 1] = [0u32; 1]
+                    let edit_gen: u64 = box_val.state.world_edit_gen
+                    let evaluated: u64 = box_val.state.apply_frame_begin_at(
+                        tick,
+                        edit_gen,
+                        dim,
+                        cx,
+                        cy,
+                        cz,
+                        yaw,
+                        pitch,
+                        players[0u64..0u64],
+                    )
+                    box_val.has_eval = true
+                    box_val.last_eval_tick = tick
+                    box_val.last_eval_edit_gen = box_val.state.world_edit_gen
+                    box_val.last_eval_count = evaluated
+                    evaluated
+                }
+            } else {
+                0u64
+            }
+            eck_release_live_box(handle, persisted, move box_val)
+            out
+        }
+        .Busy => 0u64,
+        .Missing => 0u64,
+    }
+}
+
+/// `SimHost` helper running `.VesselEntityCull` with `marrow.WorldRead` player-list sampling.
+pub fn on_vessel_entity_cull_with_world() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Gpu } {
     match eck_try_claim_existing() {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: EntityCullLiveBox = move slot
