@@ -2,7 +2,7 @@
 Mod {
     id: "perf_terrain"
     name: "Perf Terrain"
-    version: "0.0.1"
+    version: "0.0.2"
     side: .Client
     sdk: "^0.3.1"
     mc: ["26.4.1"]

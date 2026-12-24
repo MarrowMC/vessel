@@ -11,7 +11,7 @@ namespace vessel
 pub const VESSEL_MOD_ID: str = "vessel"
 
 /// Semantic version string for Vessel.
-pub const VESSEL_VERSION: str = "0.0.1"
+pub const VESSEL_VERSION: str = "0.0.2"
 
 /// Total number of bundled performance modules declared by Vessel.
 pub const VESSEL_MODULE_COUNT: u64 = 10u64

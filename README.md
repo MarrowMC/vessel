@@ -8,7 +8,7 @@ The performance mod for [Marrow](https://github.com/MarrowMC/marrow), for Minecr
 
 - `mods/` holds eleven Blood mods: ten features and `vessel`, the umbrella pack that bundles them.
   - `perf_terrain` subscribes to `.VesselTerrainRebuild` (bit 40) and `.VesselTerrainDraw` (bit 41), without per-frame `.FrameBegin` or server-only `.ChunkUnload`.
-  - `entitycull` subscribes to `.VesselEntityCull` (bit 42) with `caps: [.Render, .WorldRead]` (no `.WorldWrite`, no `.BlockPlace`/`.BlockBreak`/`.ChunkLoad`/`.ChunkUnload`, no `.FrameBegin`).
+  - `entitycull` subscribes to `.VesselEntityCull` (bit 42) with `caps: [.Render]` (no `.WorldRead`, no `.WorldWrite`, no `.BlockPlace`/`.BlockBreak`/`.ChunkLoad`/`.ChunkUnload`, no `.FrameBegin`).
   - `hudcache` subscribes to `.VesselHudCache` (bit 43) without `.Hud2d` and with legacy `gl_api` and `gpu` dependencies removed.
   - `perf_batch` subscribes to `.VesselStateDedup` (bit 44) without `.FrameBegin`, `.Hud2d`, or `.FrameEnd`.
   - `badopt` runs dirty tracking on `.ClientTick` and `.ConfigReload` (no `.FrameBegin`).
