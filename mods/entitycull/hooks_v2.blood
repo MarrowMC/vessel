@@ -717,8 +717,9 @@ priv fn eck_resolve_gate() -> (bool, bool) needs { marrow.Core } {
 // built-in) from default `SimHost` (empty mod table) while returning `false` whenever bit 0
 // (`HCAP_TERRAIN_HOOK`) is clear.
 priv fn eck_host_owns_culling() -> bool needs { marrow.Core } {
-    (marrow.Core.host_caps_mask() & V2_HCAP_TERRAIN_HOOK) != 0u64
-        && marrow.Core.mod_meta(0u32).is_builtin
+    marrow.Core.cfg_get_str("render.accel.host", "") == "1"
+        || ((marrow.Core.host_caps_mask() & V2_HCAP_TERRAIN_HOOK) != 0u64
+            && marrow.Core.mod_meta(0u32).is_builtin)
 }
 
 priv fn eck_is_enabled() -> bool needs { marrow.Core } {
