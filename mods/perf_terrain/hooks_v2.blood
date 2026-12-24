@@ -1686,8 +1686,9 @@ priv fn prk_apply_cfg(mut st: PerfTerrainV2State) -> bool needs { marrow.Core } 
 // built-in) from default `SimHost` (empty mod table) while returning `false` whenever bit 0
 // (`HCAP_TERRAIN_HOOK`) is clear.
 priv fn prk_host_owns_terrain() -> bool needs { marrow.Core } {
-    (marrow.Core.host_caps_mask() & V2_HCAP_TERRAIN_HOOK) != 0u64
-        && marrow.Core.mod_meta(0u32).is_builtin
+    marrow.Core.cfg_get_str("render.accel.host", "") == "1"
+        || ((marrow.Core.host_caps_mask() & V2_HCAP_TERRAIN_HOOK) != 0u64
+            && marrow.Core.mod_meta(0u32).is_builtin)
 }
 
 // Precedence for Blood MDI hooks: canonical `vessel.mdi_terrain` > fallback
