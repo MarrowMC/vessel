@@ -6,6 +6,7 @@ Mod {
     name: "C2ME (Unofficial Marrow Port)"
     version: "0.1.0"
     side: .Both
+    sdk: "^0.3.1"
     mc: ["26.4.1"]
     caps: [.Gen]
     hooks: [.Init, .Shutdown, .ServerTick, .ChunkGen, .ConfigReload]
