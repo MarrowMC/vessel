@@ -7,7 +7,7 @@ Mod {
     sdk: "^0.3.1"
     mc: ["26.4.1"]
     caps: [.Render, .WorldRead]
-    hooks: [.Init, .Shutdown, .ClientTick, .FrameBegin, .ConfigReload]
+    hooks: [.Init, .Shutdown, .ClientTick, .ConfigReload]
     deps: []
     license: "MIT"
     authors: ["Thosea", "Marrow Contributors"]

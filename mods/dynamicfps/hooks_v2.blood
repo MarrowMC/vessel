@@ -442,6 +442,13 @@ priv fn dfk_is_enabled() -> bool needs { marrow.Core } {
     if master_opt is .Some(false) {
         return false
     }
+    // Never throttle headless runs.
+    if dfk_cfg_opt_bool("marrow.headless") is .Some(true)
+        || dfk_cfg_opt_bool("headless") is .Some(true)
+        || dfk_cfg_opt_bool("host.headless") is .Some(true)
+    {
+        return false
+    }
     let profile_off: bool = dfk_is_profile_off()
     if master_opt is .None && profile_off {
         return false

@@ -676,3 +676,26 @@ test "dynamicfps_hooks_v2_reenable_resets_activity_baseline" {
         assert on_shutdown()
     }
 }
+test "dynamicfps_hooks_v2_never_throttles_when_headless" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    provide { marrow.SimHost(sim) } {
+        marrow.Save.cfg_set("marrow.headless", "true")
+        assert on_init()
+        assert !live_enabled()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.time_ns = 1000u64 * NS_PER_SEC
+        })
+        assert on_client_tick() == NO_FRAME_RATE_LIMIT
+        assert on_config_reload() == NO_FRAME_RATE_LIMIT
+        assert !live_enabled()
+
+        marrow.Save.cfg_set("marrow.headless", "false")
+        marrow.Save.cfg_set("host.headless", "true")
+        assert on_config_reload() == NO_FRAME_RATE_LIMIT
+        assert !live_enabled()
+        assert on_client_tick() == NO_FRAME_RATE_LIMIT
+        assert on_shutdown()
+    }
+}

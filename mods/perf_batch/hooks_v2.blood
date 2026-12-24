@@ -682,3 +682,35 @@ pub fn on_frame_end() -> u64 needs { marrow.Core } {
         .Missing => 0u64,
     }
 }
+
+/// Standalone 0-argument `.VesselStateDedup` (hook bit 44) entrypoint for fused `.bmod` dispatch.
+///
+/// Immediately returns `0` with zero heap allocations when uninitialized, busy, or disabled.
+/// Otherwise synchronizes the active dimension and tick, flushing queued multi-bucket state on
+/// dimension transitions, and returns `1` to indicate render-state deduplication is active.
+pub fn on_vessel_state_dedup() -> u32 needs { marrow.Core, marrow.Gpu } {
+    match pbk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: PerfBatchLiveBox = move slot
+            let out: u32 = if box_val.enabled {
+                let tick: u64 = marrow.Core.tick()
+                let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+                if box_val.state.has_dim && cam.dim != box_val.state.last_dim {
+                    let _ = box_val.state.multi.flush()
+                    let _ = box_val.state.multi.clear_emitted()
+                    box_val.state.ctx.on_vanilla_boundary()
+                }
+                box_val.state.has_dim = true
+                box_val.state.last_dim = cam.dim
+                box_val.state.last_tick = tick
+                1u32
+            } else {
+                0u32
+            }
+            pbk_release_live_box(handle, persisted, move box_val)
+            out
+        }
+        .Busy => 0u32,
+        .Missing => 0u32,
+    }
+}

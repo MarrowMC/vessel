@@ -7,10 +7,8 @@ Mod {
     side: .Client
     sdk: "^0.3.1"
     mc: ["26.4.1"]
-    // .WorldWrite is required by manifest.hook_required_caps for vetoable .BlockPlace/.BlockBreak;
-    // hooks_v2 only requests marrow.Core and marrow.WorldRead to update OpacityGrid.
-    caps: [.Render, .WorldRead, .WorldWrite]
-    hooks: [.Init, .Shutdown, .ConfigReload, .FrameBegin, .ChunkLoad, .ChunkUnload, .BlockPlace, .BlockBreak]
+    caps: [.Render, .WorldRead]
+    hooks: [.Init, .Shutdown, .ConfigReload, .VesselEntityCull]
     deps: []
     license: "MIT"
     authors: ["Marrow Contributors"]

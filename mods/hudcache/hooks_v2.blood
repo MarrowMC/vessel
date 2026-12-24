@@ -711,7 +711,15 @@ pub fn on_resize() -> u64 needs { marrow.Core, marrow.Ui } {
     }
 }
 
-/// Standalone 0-argument `.Hud2d` entrypoint for fused `.bmod` dispatch.
+/// Standalone 0-argument `.VesselHudCache` (hook bit 43) entrypoint for fused `.bmod` dispatch.
+///
+/// Evaluates the live HUD dirty-state tracker and returns `HUD_ACTION_REDRAW`, `HUD_ACTION_BLIT`,
+/// or `HUD_ACTION_BYPASS` without subscribing to per-frame `.Hud2d`.
+pub fn on_vessel_hud_cache() -> u8 needs { marrow.Core, marrow.Ui, marrow.Gpu } {
+    on_hud_2d()
+}
+
+/// Standalone 0-argument `.Hud2d` entrypoint kept for `SimHost` tests and `on_vessel_hud_cache`.
 pub fn on_hud_2d() -> u8 needs { marrow.Core, marrow.Ui, marrow.Gpu } {
     let claim: HudCacheLiveClaim = match hck_try_claim_existing() {
         .Ready { handle, persisted, fresh, slot } => {

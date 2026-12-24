@@ -7,7 +7,7 @@ Mod {
     sdk: "^0.3.1"
     mc: ["26.4.1"]
     caps: [.Render, .WorldRead]
-    hooks: [.Init, .Shutdown, .ConfigReload, .FrameBegin, .ClientTick, .ChunkUnload, .WorldLoad, .VesselTerrainRebuild, .VesselTerrainDraw]
+    hooks: [.Init, .Shutdown, .ConfigReload, .ClientTick, .WorldLoad, .VesselTerrainRebuild, .VesselTerrainDraw]
     deps: []
     license: "MIT"
     authors: ["Marrow Contributors"]

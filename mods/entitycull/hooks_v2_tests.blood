@@ -1090,3 +1090,29 @@ test "entitycull_hooks_v2_live_host_skips_vtable_polling_and_zero_alloc" {
         assert on_shutdown()
     }
 }
+@budget(max_heap_allocs: 0)
+priv fn ec_budget_vessel_entity_cull() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Gpu } {
+    on_vessel_entity_cull()
+}
+
+test "entitycull_hooks_v2_on_vessel_entity_cull_zero_alloc" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let _ = marrow.sim_add_player(sim, 11u32, 0i32, marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 0.0f64 })
+    provide { marrow.SimHost(sim) } {
+        // Cold before on_init returns 0 without allocating a live box.
+        assert ec_budget_vessel_entity_cull() == 0u64
+        assert marrow.Core.state_handle_get() == 0u64
+
+        assert on_init()
+        assert ec_budget_vessel_entity_cull() == 1u64
+        // Same tick and pose hits the cached evaluation count with zero allocations.
+        assert ec_budget_vessel_entity_cull() == 1u64
+
+        marrow.Save.cfg_set("entitycull.enabled", "false")
+        assert !on_config_reload()
+        assert ec_budget_vessel_entity_cull() == 0u64
+        assert on_shutdown()
+    }
+}
