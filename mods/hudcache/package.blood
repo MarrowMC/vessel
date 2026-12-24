@@ -3,8 +3,6 @@ Package {
     caps: []
     unloaded: ["mods/hudcache/marrow.blood"]
     deps: [
-        Dep { name: "gl_api", caps: [] },
-        Dep { name: "gpu", caps: [] },
         Dep { name: "marrow", caps: [] },
     ]
 }

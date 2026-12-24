@@ -781,13 +781,13 @@ pub fn HudCacheState.blit_plan(st: HudCacheState) -> HudBlitPlan {
 /// Telemetry snapshot exported by `HudCacheState` and `HudCacheCompositor`.
 @derive(Copy, Eq)
 pub struct HudCacheTelemetry {
-    /// Total frames served directly from the cached `gpu.HudFbo` without redrawing.
+    /// Total frames served directly from the cached HUD cache target without redrawing.
     pub hud_cache_hits: u64
-    /// Total frames that triggered a full `gpu.HudFbo` redraw due to dirty state or timer.
+    /// Total frames that triggered a full HUD cache target redraw due to dirty state or timer.
     pub hud_cache_misses: u64
     /// Total frames that bypassed the offscreen cache directly to the main framebuffer.
     pub hud_cache_bypasses: u64
-    /// Total times the offscreen `gpu.HudFbo` was created or resized.
+    /// Total times the offscreen HUD cache target was created or resized.
     pub fbo_recreates: u64
     /// Cache hit ratio among non-bypassed frames in basis points (`0..=10000`).
     pub hit_ratio_bps: u32
@@ -817,65 +817,169 @@ pub fn HudCacheState.telemetry(st: HudCacheState) -> HudCacheTelemetry {
     }
 }
 
+/// Maximum supported width or height in pixels for a cached HUD surface.
+pub const HUD_CACHE_MAX_DIM: i32 = 16384i32
+
+/// Returns `true` when `(w, h)` is a positive HUD extent within `HUD_CACHE_MAX_DIM`.
+pub fn hud_cache_dims_valid(w: i32, h: i32) -> bool {
+    w > 0i32 && h > 0i32 && w <= HUD_CACHE_MAX_DIM && h <= HUD_CACHE_MAX_DIM
+}
+
+/// Backend-agnostic logical HUD cache target tracking allocation, validity, and replay counts.
+///
+/// Replaces the retired OpenGL `gpu.HudFbo` wrapper so `hudcache` carries zero `gl_api` or `gpu`
+/// dependencies on Renderpearl / `MRHI`.
+@derive(Copy, Eq)
+pub struct HudCacheTarget {
+    /// Whether the backing target is currently allocated at `(width, height)`.
+    pub ready: bool
+    /// Whether the backing target currently holds valid, up-to-date HUD contents.
+    pub valid_contents: bool
+    /// Allocated target width in pixels.
+    pub width: i32
+    /// Allocated target height in pixels.
+    pub height: i32
+    /// Cumulative capture/redraw passes completed.
+    pub redraws: u64
+    /// Cumulative cached replay/blit passes completed.
+    pub blits: u64
+    /// Cumulative target allocations or resizes.
+    pub recreates: u64
+    /// Test/host fault-injection flag causing the next `ensure_size` call to fail once.
+    pub fail_next_alloc: bool
+}
+
+/// Creates an unallocated `HudCacheTarget`.
+pub fn HudCacheTarget.new() -> HudCacheTarget {
+    HudCacheTarget {
+        ready: false,
+        valid_contents: false,
+        width: 0i32,
+        height: 0i32,
+        redraws: 0u64,
+        blits: 0u64,
+        recreates: 0u64,
+        fail_next_alloc: false,
+    }
+}
+
+/// Marks cached contents stale without releasing the allocation.
+pub fn HudCacheTarget.invalidate(mut t: HudCacheTarget) {
+    t.valid_contents = false
+}
+
+/// Ensures the target is allocated at `(w, h)`, returning `false` on invalid dims or injected failure.
+pub fn HudCacheTarget.ensure_size(mut t: HudCacheTarget, w: i32, h: i32) -> bool {
+    if !hud_cache_dims_valid(w, h) {
+        return false
+    }
+    if t.ready && t.width == w && t.height == h {
+        return true
+    }
+    if t.fail_next_alloc {
+        t.fail_next_alloc = false
+        t.ready = false
+        t.valid_contents = false
+        t.width = 0i32
+        t.height = 0i32
+        return false
+    }
+    t.ready = true
+    t.valid_contents = false
+    t.width = w
+    t.height = h
+    t.recreates = sat_add_u64(t.recreates, 1u64)
+    true
+}
+
+/// Begins a redraw capture into `t`, returning `true` when `t` is ready.
+pub fn HudCacheTarget.begin_capture(mut t: HudCacheTarget) -> bool {
+    if !t.ready {
+        return false
+    }
+    t.valid_contents = false
+    true
+}
+
+/// Completes a redraw capture and marks `t` valid.
+pub fn HudCacheTarget.end_capture(mut t: HudCacheTarget) {
+    if t.ready {
+        t.valid_contents = true
+        t.redraws = sat_add_u64(t.redraws, 1u64)
+    }
+}
+
+/// Records a replay of `t` onto a target of size `(main_w, main_h)`.
+pub fn HudCacheTarget.replay(mut t: HudCacheTarget, main_w: i32, main_h: i32) -> bool {
+    if !t.ready || !t.valid_contents || !hud_cache_dims_valid(main_w, main_h) {
+        return false
+    }
+    t.blits = sat_add_u64(t.blits, 1u64)
+    true
+}
+
+/// Releases the logical target allocation while preserving cumulative counters.
+pub fn HudCacheTarget.destroy(mut t: HudCacheTarget) {
+    t.ready = false
+    t.valid_contents = false
+    t.width = 0i32
+    t.height = 0i32
+}
+
 /// Outcome returned by `HudCacheCompositor.begin_frame`.
 @derive(Copy, Eq)
 pub enum HudFrameBeginResult {
-    /// The offscreen `gpu.HudFbo` is bound and cleared; caller must render the 2D HUD
-    /// and then call `HudCacheCompositor.end_redraw_and_blit`.
+    /// The cache target is ready for capture; caller renders the 2D HUD and then calls
+    /// `HudCacheCompositor.end_redraw_and_blit`.
     RedrawPrepared
-    /// HUD state was unchanged; the cached `gpu.HudFbo` texture was already blitted onto
-    /// `main_fbo` and the caller skips full HUD rendering for this frame.
+    /// HUD state was unchanged; the cached target was replayed and the caller skips rebuilding.
     CachedBlitDone
-    /// Offscreen cache was bypassed (or could not allocate); caller must draw directly
-    /// onto `main_fbo` without calling `end_redraw_and_blit`.
+    /// Cache was bypassed (or could not allocate); caller draws directly without calling
+    /// `end_redraw_and_blit`.
     BypassDirect
 }
 
-/// Live offscreen HUD compositor pairing `HudCacheState` dirty tracking with `gpu.HudFbo`.
-///
-/// Pure to construct (`HudCacheCompositor.new` performs zero GL calls); only frame
-/// execution (`begin_frame`, `end_redraw_and_blit`, `destroy_gpu`) requires
-/// `gl_api.GlDispatch` so tests run cleanly under `gl_api.MockGlDispatch`.
+/// Pure, backend-agnostic HUD cache compositor pairing `HudCacheState` with `HudCacheTarget`.
 @derive(Eq)
 pub struct HudCacheCompositor {
     /// Dirty-state tracker, cadence timer, and hit/miss telemetry counters.
     pub state: HudCacheState
-    /// Owned offscreen `GL_RGBA8` HUD framebuffer and blit shader program.
-    pub fbo: gpu.HudFbo
+    /// Logical cached HUD target metadata (no OpenGL dependency).
+    pub target: HudCacheTarget
 }
 
-/// Creates a `HudCacheCompositor` with default settings and an unallocated `gpu.HudFbo`.
+/// Creates a `HudCacheCompositor` with default settings and an unallocated `HudCacheTarget`.
 pub fn HudCacheCompositor.new() -> HudCacheCompositor {
     HudCacheCompositor {
         state: HudCacheState.new(),
-        fbo: gpu.HudFbo.new(),
+        target: HudCacheTarget.new(),
     }
 }
 
-/// Marks both the dirty tracker and the cached `gpu.HudFbo` pixels stale.
+/// Marks both the dirty tracker and the cached target contents stale.
 pub fn HudCacheCompositor.invalidate(mut c: HudCacheCompositor) {
     c.state.invalidate()
-    c.fbo.invalidate()
+    c.target.invalidate()
 }
 
-/// Records a framebuffer resize notification and invalidates `fbo` when the extent changed.
+/// Records a framebuffer resize notification and invalidates `target` when the extent changed.
 pub fn HudCacheCompositor.on_resize(mut c: HudCacheCompositor, fb_w: u32, fb_h: u32) {
     let was_valid: bool = c.state.fbo_valid
     c.state.on_resize(fb_w, fb_h)
     if was_valid && !c.state.fbo_valid {
-        c.fbo.invalidate()
+        c.target.invalidate()
     }
 }
 
-/// Clears CPU-side tracking after an OpenGL context loss without invoking GL delete calls.
+/// Clears CPU-side tracking after a surface/device loss.
 pub fn HudCacheCompositor.on_fbo_lost(mut c: HudCacheCompositor) {
     c.state.on_fbo_lost()
-    c.fbo = gpu.HudFbo.new()
+    c.target = HudCacheTarget.new()
 }
 
-/// Releases all OpenGL resources owned by `c.fbo` and resets tracked FBO allocation state.
-pub fn HudCacheCompositor.destroy_gpu(mut c: HudCacheCompositor) needs { gl_api.GlDispatch } {
-    c.fbo.destroy_gpu()
+/// Releases the logical cached target and resets tracked allocation state.
+pub fn HudCacheCompositor.destroy(mut c: HudCacheCompositor) {
+    c.target.destroy()
     c.state.on_fbo_lost()
 }
 
@@ -885,52 +989,44 @@ pub fn HudCacheCompositor.telemetry(c: HudCacheCompositor) -> HudCacheTelemetry 
 }
 
 priv fn hud_snap_dims_i32(snap: HudSnapshot) -> (bool, i32, i32) {
-    let max_u32: u32 = gpu.HUD_FBO_MAX_DIM.to_u32()
+    let max_u32: u32 = HUD_CACHE_MAX_DIM.to_u32()
     if snap.fb_w == 0u32 || snap.fb_h == 0u32 || snap.fb_w > max_u32 || snap.fb_h > max_u32 {
         return (false, 0i32, 0i32)
     }
     let w: i32 = snap.fb_w.to_i32()
     let h: i32 = snap.fb_h.to_i32()
-    (gpu.hud_fbo_dims_valid(w, h), w, h)
+    (hud_cache_dims_valid(w, h), w, h)
 }
 
-/// Evaluates `snap` at `now_ns` and drives `c.fbo` accordingly.
-///
-/// - When unchanged, skips `HudFbo.begin_capture` and composites the cached texture via
-///   `HudFbo.blit_to_screen`, returning `.CachedBlitDone`.
-/// - When dirty or due, resizes/creates `c.fbo` via `HudFbo.ensure_size` and binds it via
-///   `HudFbo.begin_capture`, returning `.RedrawPrepared`.
-/// - When bypassed, invalid extent, or GL allocation/capture fails, reconciles counters
-///   honestly and returns `.BypassDirect` so the caller renders straight to `main_fbo`.
+/// Evaluates `snap` at `now_ns` and advances `c.target` accordingly.
 pub fn HudCacheCompositor.begin_frame(
     mut c: HudCacheCompositor,
     now_ns: u64,
     snap: HudSnapshot,
-    main_fbo: u32,
     main_w: i32,
     main_h: i32,
-) -> HudFrameBeginResult needs { gl_api.GlDispatch } {
+) -> HudFrameBeginResult {
     let action: HudCacheAction = c.state.evaluate_frame(now_ns, snap)
     match action {
         .BypassDirect => .BypassDirect,
         .BlitCachedFbo => {
             let (ok_dims, w, h): (bool, i32, i32) = hud_snap_dims_i32(snap)
             if ok_dims
-                && c.fbo.ready
-                && c.fbo.valid_contents
-                && c.fbo.width == w
-                && c.fbo.height == h
-                && c.fbo.blit_to_screen(main_fbo, main_w, main_h)
+                && c.target.ready
+                && c.target.valid_contents
+                && c.target.width == w
+                && c.target.height == h
+                && c.target.replay(main_w, main_h)
             {
                 return .CachedBlitDone
             }
-            // Cached pixels were unexpectedly unavailable on the GPU: fall through to redraw.
+            // Cached target was unexpectedly unavailable: fall through to redraw.
             if c.state.frames_cached > 0u64 {
                 c.state.frames_cached -= 1u64
             }
             c.state.frames_redrawn = sat_add_u64(c.state.frames_redrawn, 1u64)
             c.state.last_action = .RedrawIntoFbo
-            if ok_dims && c.fbo.ensure_size(w, h) && c.fbo.begin_capture() {
+            if ok_dims && c.target.ensure_size(w, h) && c.target.begin_capture() {
                 .RedrawPrepared
             } else {
                 if c.state.frames_redrawn > 0u64 {
@@ -944,7 +1040,7 @@ pub fn HudCacheCompositor.begin_frame(
         },
         .RedrawIntoFbo => {
             let (ok_dims, w, h): (bool, i32, i32) = hud_snap_dims_i32(snap)
-            if ok_dims && c.fbo.ensure_size(w, h) && c.fbo.begin_capture() {
+            if ok_dims && c.target.ensure_size(w, h) && c.target.begin_capture() {
                 .RedrawPrepared
             } else {
                 if c.state.frames_redrawn > 0u64 {
@@ -959,15 +1055,12 @@ pub fn HudCacheCompositor.begin_frame(
     }
 }
 
-/// Finishes an active HUD capture started by `.RedrawPrepared`, restores `main_fbo`,
-/// and blits the freshly captured texture onto `main_fbo` `(main_w, main_h)`.
-/// Returns `true` when the composite blit succeeded.
+/// Finishes an active HUD capture started by `.RedrawPrepared` and records replay onto `(main_w, main_h)`.
 pub fn HudCacheCompositor.end_redraw_and_blit(
     mut c: HudCacheCompositor,
-    main_fbo: u32,
     main_w: i32,
     main_h: i32,
-) -> bool needs { gl_api.GlDispatch } {
-    c.fbo.end_capture(main_fbo, main_w, main_h)
-    c.fbo.blit_to_screen(main_fbo, main_w, main_h)
+) -> bool {
+    c.target.end_capture()
+    c.target.replay(main_w, main_h)
 }

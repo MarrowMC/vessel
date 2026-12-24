@@ -70,8 +70,6 @@ test "perf_startup_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
         assert !live_enabled()
         match std.hot.try_box_claim<PerfStartupLiveBox>(h_before) {
             .Claimed { value } => {
-                assert value.state.state.mcpt == McptToggleConfig.all_disabled()
-                assert value.state.state.mcpt.effective_mask_64() == 0u64
                 assert !value.state.state.assets.is_built()
                 let _: Option<PerfStartupLiveBox> = std.hot.try_box_put<PerfStartupLiveBox>(h_before, move value)
             }
@@ -138,7 +136,7 @@ priv fn ptk_budget_dormant_anchored() -> (u64, bool) needs { marrow.Core, marrow
     (reloads, init_ok)
 }
 
-test "perf_startup_hooks_v2_disabled_skips_probes_and_clears_mcpt" {
+test "perf_startup_hooks_v2_disabled_skips_probes_and_clears_toggles" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
 
@@ -171,8 +169,6 @@ test "perf_startup_hooks_v2_disabled_skips_probes_and_clears_mcpt" {
             assert !hsnap.manifest_interned
             assert holder.on_config_reload() == 1u64
             std.sync.Shared.with_mutex<PerfStartupV2State, ()>(holder.inner, |mut st: PerfStartupV2State| {
-                assert st.state.mcpt == McptToggleConfig.all_disabled()
-                assert st.state.mcpt.effective_mask_64() == 0u64
                 assert !st.state.assets.is_built()
             })
 
@@ -207,7 +203,7 @@ test "perf_startup_hooks_v2_disabled_skips_probes_and_clears_mcpt" {
     let logs_off: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
     assert logs_off == 0u64
 
-    // Enabling initializes once, probes manifest, and sets all 34 MCPT1 bits; disabling clears them in place.
+    // Enabling initializes once, probes manifest; disabling clears them in place.
     provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("vessel.profile", "")
         marrow.Save.cfg_set("perf_startup.enabled", "true")
@@ -225,7 +221,7 @@ test "perf_startup_hooks_v2_disabled_skips_probes_and_clears_mcpt" {
         }
         match std.hot.try_box_claim<PerfStartupLiveBox>(h) {
             .Claimed { value } => {
-                assert value.state.state.mcpt.effective_mask_64() == VESSEL_MCPT1_ALL_MASK_64
+                assert value.state.state.dynamic_resources && value.state.state.intern_locations && value.state.state.compact_quads
                 let _: Option<PerfStartupLiveBox> = std.hot.try_box_put<PerfStartupLiveBox>(h, move value)
             }
             .Busy => assert false,
@@ -241,9 +237,6 @@ test "perf_startup_hooks_v2_disabled_skips_probes_and_clears_mcpt" {
             assert live_generation() == 3u64
             match std.hot.try_box_claim<PerfStartupLiveBox>(h) {
                 .Claimed { value } => {
-                    assert value.state.state.mcpt == McptToggleConfig.all_disabled()
-                    assert value.state.state.mcpt.effective_mask_64() == 0u64
-                    assert value.state.state.mcpt.enabled_count() == 0u32
                     assert !value.state.state.dynamic_resources
                     assert !value.state.state.intern_locations
                     assert !value.state.state.compact_quads
@@ -261,13 +254,13 @@ test "perf_startup_hooks_v2_disabled_skips_probes_and_clears_mcpt" {
             }
         }
 
-        // Re-enabling via config reload restores enabled state and default MCPT1 toggles.
+        // Re-enabling via config reload restores enabled state and default toggles.
         marrow.Save.cfg_set("vessel.enabled", "true")
         assert on_config_reload() == 1u64
         assert live_enabled()
         match std.hot.try_box_claim<PerfStartupLiveBox>(h) {
             .Claimed { value } => {
-                assert value.state.state.mcpt.effective_mask_64() == VESSEL_MCPT1_ALL_MASK_64
+                assert value.state.state.dynamic_resources && value.state.state.intern_locations && value.state.state.compact_quads
                 let _: Option<PerfStartupLiveBox> = std.hot.try_box_put<PerfStartupLiveBox>(h, move value)
             }
             .Busy => assert false,
@@ -386,7 +379,7 @@ test "perf_startup_hooks_v2_first_enable_on_reload_initializes_and_holder_restor
                 assert value.state.state.dynamic_resources
                 assert value.state.state.intern_locations
                 assert value.state.state.compact_quads
-                assert value.state.state.mcpt.effective_mask_64() == VESSEL_MCPT1_ALL_MASK_64
+                assert value.state.state.dynamic_resources && value.state.state.intern_locations && value.state.state.compact_quads
                 let _: Option<PerfStartupLiveBox> = std.hot.try_box_put<PerfStartupLiveBox>(h_live, move value)
             }
             .Busy => assert false,
@@ -431,7 +424,7 @@ test "perf_startup_hooks_v2_first_enable_on_reload_initializes_and_holder_restor
         assert on_shutdown()
     }
 
-    // PerfStartupV2Holder restores configured toggles and MCPT mask after disable -> enable reload.
+    // PerfStartupV2Holder restores configured toggles after disable -> enable reload.
     let holder: PerfStartupV2Holder = PerfStartupV2Holder.new()
     defer holder.release()
     provide { marrow.SimHost(sim) } {
@@ -444,8 +437,6 @@ test "perf_startup_hooks_v2_first_enable_on_reload_initializes_and_holder_restor
             assert !st.state.dynamic_resources
             assert !st.state.intern_locations
             assert !st.state.compact_quads
-            assert st.state.mcpt == McptToggleConfig.all_disabled()
-            assert st.state.mcpt.effective_mask_64() == 0u64
         })
 
         marrow.Save.cfg_set("vessel.enabled", "true")
@@ -455,7 +446,6 @@ test "perf_startup_hooks_v2_first_enable_on_reload_initializes_and_holder_restor
             assert st.state.dynamic_resources
             assert st.state.intern_locations
             assert !st.state.compact_quads
-            assert st.state.mcpt.effective_mask_64() == VESSEL_MCPT1_ALL_MASK_64
         })
 
         marrow.Save.cfg_set("perf_startup.compact_quads", "true")
@@ -464,7 +454,6 @@ test "perf_startup_hooks_v2_first_enable_on_reload_initializes_and_holder_restor
             assert st.state.dynamic_resources
             assert st.state.intern_locations
             assert st.state.compact_quads
-            assert st.state.mcpt.effective_mask_64() == VESSEL_MCPT1_ALL_MASK_64
         })
     }
 
@@ -525,7 +514,6 @@ test "perf_startup_hooks_v2_first_enable_on_reload_initializes_and_holder_restor
             assert st.state.dynamic_resources
             assert st.state.intern_locations
             assert !st.state.compact_quads
-            assert st.state.mcpt.effective_mask_64() == VESSEL_MCPT1_ALL_MASK_64
         })
 
         // Subsequent enabled reload skips redundant Data probing.

@@ -551,3 +551,30 @@ test "hudcache_hooks_v2_first_enable_reload_vanilla_parity_and_disabled_telemetr
         assert marrow.Core.state_handle_get() == 0u64
     }
 }
+@budget(max_heap_allocs: 0)
+priv fn hc_budget_vessel_hud_cache() -> u8 needs { marrow.Core, marrow.Ui, marrow.Gpu } {
+    on_vessel_hud_cache()
+}
+
+test "hudcache_hooks_v2_on_vessel_hud_cache_lifecycle" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1920i32
+        s.viewport_h = 1080i32
+        s.time_ns = 5_000_000u64
+        s.frame = 10u64
+    })
+
+    provide { marrow.SimHost(sim) } {
+        assert on_init()
+        assert on_resize() == 1920u64 * 1080u64
+        assert hc_budget_vessel_hud_cache() == HUD_ACTION_REDRAW
+        assert hc_budget_vessel_hud_cache() == HUD_ACTION_BLIT
+        marrow.Save.cfg_set("hudcache.enabled", "false")
+        assert !on_config_reload()
+        assert hc_budget_vessel_hud_cache() == HUD_ACTION_BYPASS
+        assert on_shutdown()
+    }
+}

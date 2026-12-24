@@ -327,7 +327,6 @@ priv fn ptk_disable_in_place(mut st: PerfStartupV2State, reset_state: bool) {
     st.state.dynamic_resources = false
     st.state.intern_locations = false
     st.state.compact_quads = false
-    st.state.mcpt = McptToggleConfig.all_disabled()
     st.state.models.invalidate_all()
     st.state.assets.invalidate()
     if reset_state {
@@ -479,7 +478,6 @@ priv fn ptk_apply_cfg(mut st: PerfStartupV2State) -> bool needs { marrow.Core } 
         st.state.dynamic_resources = false
         st.state.intern_locations = false
         st.state.compact_quads = false
-        st.state.mcpt = McptToggleConfig.all_disabled()
         st.state.models.invalidate_all()
         st.state.assets.invalidate()
         return false
