@@ -8,7 +8,7 @@ test "dynamicfps_hooks_v2_zero_arg_under_sim_host_v2" {
         s.time_ns = 1_000_000u64
     })
 
-    let (init_ok, fps, render, idle_in, reload_fps, shut_ok): (bool, u32, bool, bool, u32, bool) = provide { marrow.SimHostV2(sim) } {
+    let (init_ok, fps, render, idle_in, reload_fps, shut_ok): (bool, u32, bool, bool, u32, bool) = provide { marrow.SimHost(sim) } {
         let a: bool = on_init()
         let b: u32 = on_client_tick()
         let c: bool = on_frame_begin()
@@ -27,9 +27,9 @@ test "dynamicfps_hooks_v2_zero_arg_under_sim_host_v2" {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.mouse_buttons = 1u32
     })
-    let active_in: bool = provide { marrow.SimHostV2(sim) } { on_input() }
+    let active_in: bool = provide { marrow.SimHost(sim) } { on_input() }
     assert active_in
-    assert provide { marrow.SimHostV2(sim) } { on_shutdown() }
+    assert provide { marrow.SimHost(sim) } { on_shutdown() }
 }
 
 test "dynamicfps_hooks_v2_holder_persists_state_across_calls" {
@@ -47,7 +47,7 @@ test "dynamicfps_hooks_v2_holder_persists_state_across_calls" {
         s.pointer_y = 20.0f32
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert h.on_init()
         assert h.on_frame_begin()
         assert !h.on_input()
@@ -57,7 +57,7 @@ test "dynamicfps_hooks_v2_holder_persists_state_across_calls" {
         s.pointer_x = 42.0f32
         s.time_ns = 10_000_000u64
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert peer.on_input()
         let _ = peer.on_client_tick()
         let _ = h.on_config_reload()
@@ -69,7 +69,7 @@ test "dynamicfps_hooks_v2_holder_persists_state_across_calls" {
     assert snap.activity_events == 1u64
     assert snap.reloads == 1u64
 
-    assert provide { marrow.SimHostV2(sim) } { h.on_shutdown() }
+    assert provide { marrow.SimHost(sim) } { h.on_shutdown() }
     assert !peer.snapshot().initialized
 }
 
@@ -83,7 +83,7 @@ test "dynamicfps_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
         s.pointer_y = 20.0f32
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         let h1: u64 = marrow.Core.state_handle_get()
         assert h1 != 0u64
@@ -98,7 +98,7 @@ test "dynamicfps_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
         s.pointer_x = 55.0f32
         s.time_ns = 5_000_000u64
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_input()
         assert on_frame_begin()
         if live_snapshot() is .Some(snap) {
@@ -113,7 +113,7 @@ test "dynamicfps_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.config.insert("vessel.dynamic_fps", "off")
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let h_before: u64 = marrow.Core.state_handle_get()
         assert on_config_reload() == NO_FRAME_RATE_LIMIT
         assert live_generation() == 2u64
@@ -156,7 +156,7 @@ test "dynamicfps_hooks_v2_camera_motion_activity_and_budget" {
         s.time_ns = 1_000_000u64
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         assert on_frame_begin()
         let (_, r0): (u32, bool) = df_budget_tick_and_frame()
@@ -191,7 +191,7 @@ test "dynamicfps_hooks_v2_disabled_fast_path_and_typed_char_activity" {
         s.time_ns = 1_000_000u64
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         assert !on_input()
         // Idle pointer still reads typed_chars when no pointer/button/scroll/mod activity fired.
@@ -261,7 +261,7 @@ test "dynamicfps_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
     let holder: DynamicFpsV2Holder = DynamicFpsV2Holder.new()
     defer holder.release()
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let (init_ok, rel_fps, tick_fps, frame_ok, input_act, shut_ok): (bool, u32, u32, bool, bool, bool) = df_budget_dormant_cycle()
         assert init_ok
         assert rel_fps == NO_FRAME_RATE_LIMIT
@@ -284,7 +284,7 @@ test "dynamicfps_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
     let logs_off: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
     assert logs_off == 0u64
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("vessel.enabled", "true")
         assert on_init()
         assert marrow.Core.state_handle_get() != 0u64
@@ -295,7 +295,7 @@ test "dynamicfps_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
     let logs_on: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
     assert logs_on == 1u64
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("vessel.enabled", "false")
         let (rel_off, init_off, tick_off, frame_off, in_off): (u32, bool, u32, bool, bool) = df_budget_dormant_anchored()
         assert rel_off == NO_FRAME_RATE_LIMIT
@@ -320,7 +320,7 @@ test "dynamicfps_hooks_v2_profile_off_dormant_and_bisect" {
         s.time_ns = 1_000_000u64
         s.config.insert("vessel.profile", "\tVanilla_Parity ")
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let (i0, r0, t0, f0, in0, s0): (bool, u32, u32, bool, bool, bool) = df_budget_dormant_cycle()
         assert i0 && r0 == NO_FRAME_RATE_LIMIT && t0 == NO_FRAME_RATE_LIMIT && f0 && !in0 && s0
         assert marrow.Core.state_handle_get() == 0u64
@@ -363,7 +363,7 @@ test "the master switch beats the dynamicfps keys, which beat the profile" {
         (["", "", "", "", "", "false"], false),
         (["", "", "maybe", "", "", ""], true),
     ]
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         for i in 0u64..cases.len() {
             let (values, enabled): ([str; 6], bool) = cases[i]
             marrow.Save.cfg_set("vessel.enabled", values[0u64])
@@ -432,7 +432,7 @@ test "dynamicfps_hooks_v2_first_enable_reload_starts_focused_at_301s" {
         s.config.insert("vessel.enabled", "false")
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         assert marrow.Core.state_handle_get() == 0u64
 
@@ -478,7 +478,7 @@ test "dynamicfps_hooks_v2_first_enable_reload_starts_focused_at_301s" {
     // Fresh holder enabled via on_config_reload at 301s also initializes focused.
     let h: DynamicFpsV2Holder = DynamicFpsV2Holder.new()
     defer h.release()
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("dynamicfps.enabled", "")
         assert h.on_config_reload() == NO_FRAME_RATE_LIMIT
     }
@@ -527,7 +527,7 @@ test "dynamicfps_hooks_v2_holder_respects_disabled_gate" {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.time_ns = 1_000_000u64
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert h.on_init()
         assert h.on_frame_begin()
         let before: DynamicFpsV2Snapshot = h.snapshot()
@@ -584,7 +584,7 @@ test "dynamicfps_hooks_v2_reenable_resets_activity_baseline" {
     })
     let h: DynamicFpsV2Holder = DynamicFpsV2Holder.new()
     defer h.release()
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert h.on_init()
         std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
             s.time_ns = 301u64 * NS_PER_SEC
@@ -626,7 +626,7 @@ test "dynamicfps_hooks_v2_reenable_resets_activity_baseline" {
         s.time_ns = 0u64
         s.config.insert("vessel.enabled", "true")
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         assert live_enabled()
 

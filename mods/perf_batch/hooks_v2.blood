@@ -3,10 +3,10 @@ namespace perf_batch
 // SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `perf_batch`.
 //
 // Declared manifest capabilities: `[.Render, .Hud]` (grants `marrow.Core`,
-// `marrow.UiV2`, `marrow.GpuV2`).
+// `marrow.Ui`, `marrow.Gpu`).
 // Declared manifest hooks: `[.Init, .Shutdown, .ConfigReload, .Resize, .FrameBegin, .Hud2d, .FrameEnd]`.
 //
-// `PerfBatchV2Holder` persists state for explicit host drivers and `SimHostV2`
+// `PerfBatchV2Holder` persists state for explicit host drivers and `SimHost`
 // tests. The 0-arg `on_*()` entrypoints persist `PerfBatchV2State` in a type- and
 // generation-tagged `std.hot` shared box anchored via `marrow.Core.state_handle_get`
 // and `state_handle_set` (zero `.WorldWrite` required).
@@ -64,7 +64,7 @@ pub struct PerfBatchV2State {
     pub frames_completed: u64
     /// Whether a dimension identifier has been observed yet.
     pub has_dim: bool = false
-    /// Latest dimension identifier synced from `marrow.Core.camera_pose()`.
+    /// Latest dimension identifier synced from `marrow.Gpu.camera_pose()`.
     pub last_dim: i32 = 0i32
 }
 
@@ -187,14 +187,14 @@ pub fn PerfBatchV2Holder.on_frame_begin(h: PerfBatchV2Holder) -> u32 needs { mar
         return 0u32
     }
     let tick: u64 = marrow.Core.tick()
-    let cam: marrow.CameraPose = marrow.Core.camera_pose()
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
     std.sync.Shared.with_mutex(h.inner) { mut st =>
         st.apply_frame_begin_in_dim(tick, cam.dim)
     }
 }
 
-/// Runs the stateful `.Hud2d` hook against `h` using `marrow.Core` and `marrow.UiV2`.
-pub fn PerfBatchV2Holder.on_hud_2d(h: PerfBatchV2Holder) -> u64 needs { marrow.Core, marrow.UiV2 } {
+/// Runs the stateful `.Hud2d` hook against `h` using `marrow.Core` and `marrow.Ui`.
+pub fn PerfBatchV2Holder.on_hud_2d(h: PerfBatchV2Holder) -> u64 needs { marrow.Core, marrow.Ui } {
     if !pbk_is_enabled() {
         return 0u64
     }
@@ -204,7 +204,7 @@ pub fn PerfBatchV2Holder.on_hud_2d(h: PerfBatchV2Holder) -> u64 needs { marrow.C
         }
     }
     let tick: u64 = marrow.Core.tick()
-    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
     let w: u32 = clamp_vp_u32(vw)
     let hh: u32 = clamp_vp_u32(vh)
     std.sync.Shared.with_mutex(h.inner) { mut st =>
@@ -570,12 +570,12 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
 }
 
 /// Standalone 0-argument `.Resize` entrypoint caching logical viewport dimensions for `.Hud2d`.
-pub fn on_resize() -> u64 needs { marrow.Core, marrow.UiV2 } {
+pub fn on_resize() -> u64 needs { marrow.Core, marrow.Ui } {
     match pbk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfBatchLiveBox = move slot
             let area: u64 = if box_val.enabled {
-                let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+                let (vw, vh): (f32, f32) = marrow.Ui.viewport()
                 let w: u32 = clamp_vp_u32(vw)
                 let hh: u32 = clamp_vp_u32(vh)
                 box_val.state.last_viewport_w = w
@@ -595,13 +595,13 @@ pub fn on_resize() -> u64 needs { marrow.Core, marrow.UiV2 } {
 }
 
 /// Standalone 0-argument `.FrameBegin` entrypoint for fused `.bmod` dispatch.
-pub fn on_frame_begin() -> u32 needs { marrow.Core } {
+pub fn on_frame_begin() -> u32 needs { marrow.Core, marrow.Gpu } {
     match pbk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfBatchLiveBox = move slot
             let out: u32 = if box_val.enabled {
                 let tick: u64 = marrow.Core.tick()
-                let cam: marrow.CameraPose = marrow.Core.camera_pose()
+                let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
                 box_val.in_frame = true
                 box_val.state.apply_frame_begin_in_dim(tick, cam.dim)
             } else {
@@ -617,7 +617,7 @@ pub fn on_frame_begin() -> u32 needs { marrow.Core } {
 }
 
 /// Standalone 0-argument `.Hud2d` entrypoint for fused `.bmod` dispatch.
-pub fn on_hud_2d() -> u64 needs { marrow.Core, marrow.UiV2 } {
+pub fn on_hud_2d() -> u64 needs { marrow.Core, marrow.Ui } {
     let claim: PerfBatchLiveClaim = match pbk_try_claim_existing() {
         .Ready { handle, persisted, fresh, slot } => {
             .Ready { handle, persisted, fresh, slot: move slot }
@@ -642,7 +642,7 @@ pub fn on_hud_2d() -> u64 needs { marrow.Core, marrow.UiV2 } {
                 let (w, hh): (u32, u32) = if box_val.has_viewport {
                     (box_val.state.last_viewport_w, box_val.state.last_viewport_h)
                 } else {
-                    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+                    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
                     box_val.has_viewport = true
                     (clamp_vp_u32(vw), clamp_vp_u32(vh))
                 }

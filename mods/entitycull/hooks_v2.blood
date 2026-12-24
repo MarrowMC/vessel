@@ -3,11 +3,11 @@ namespace entitycull
 // SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `entitycull`.
 //
 // Declared manifest capabilities: `[.Render, .WorldRead, .WorldWrite]` (grants
-// `marrow.Core`, `marrow.GpuV2`, `marrow.WorldRead`, `marrow.WorldWrite`,
-// `marrow.Save`, `marrow.DataV2`).
+// `marrow.Core`, `marrow.Gpu`, `marrow.WorldRead`, `marrow.WorldWrite`,
+// `marrow.Save`, `marrow.Data`).
 // Declared manifest hooks: `[.Init, .Shutdown, .ConfigReload, .FrameBegin, .ChunkLoad, .ChunkUnload, .BlockPlace, .BlockBreak]`.
 //
-// `EntityCullV2Holder` persists state for explicit host drivers and `SimHostV2`
+// `EntityCullV2Holder` persists state for explicit host drivers and `SimHost`
 // tests. The 0-arg `on_*()` entrypoints persist full `EntityCullV2State`
 // (`OpacityGrid`, `CullCache`, `AdaptiveCullCache`) in a type- and
 // generation-tagged `std.hot` shared box anchored via `marrow.Core.state_handle_get`
@@ -49,8 +49,8 @@ priv fn eck_section_y_bounds(mc_code: u32) -> (i32, i32) {
     }
 }
 
-priv fn eck_resolve_camera() -> (i32, f64, f64, f64, f32, f32) needs { marrow.Core } {
-    let cam: marrow.CameraPose = marrow.Core.camera_pose()
+priv fn eck_resolve_camera() -> (i32, f64, f64, f64, f32, f32) needs { marrow.Core, marrow.Gpu } {
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
     if std.f64.is_finite(cam.x) && std.f64.is_finite(cam.y) && std.f64.is_finite(cam.z)
         && cam != marrow.camera_pose_empty()
     {
@@ -136,7 +136,7 @@ pub struct EntityCullV2State {
     pub last_skipped: u64
     /// Whether a live camera pose has been synced into `st`.
     pub has_camera: bool = false
-    /// Active dimension identifier synced from `marrow.Core.camera_pose()`.
+    /// Active dimension identifier synced from `marrow.Gpu.camera_pose()`.
     pub last_dim: i32 = 0i32
     /// Latest camera world X coordinate in blocks.
     pub last_cam_x: f64 = 0.0f64
@@ -712,9 +712,9 @@ priv fn eck_resolve_gate() -> (bool, bool) needs { marrow.Core } {
 
 // Returns `true` when the active host runtime owns entity occlusion culling (`VesselCullBridge`).
 // `Core.host_caps_mask()` carries `abi_vtable.SVC_BIT_*` (`SVC_ALL_MASK = 0x07FF` on both
-// `RuntimeCore` and default `SimHostV2`), sharing bit 0 with `wire.HCAP_TERRAIN_HOOK`.
+// `RuntimeCore` and default `SimHost`), sharing bit 0 with `wire.HCAP_TERRAIN_HOOK`.
 // Requiring `mod_meta(0).is_builtin` separates live `RuntimeCore` (slot 0 is always marked
-// built-in) from default `SimHostV2` (empty mod table) while returning `false` whenever bit 0
+// built-in) from default `SimHost` (empty mod table) while returning `false` whenever bit 0
 // (`HCAP_TERRAIN_HOOK`) is clear.
 priv fn eck_host_owns_culling() -> bool needs { marrow.Core } {
     (marrow.Core.host_caps_mask() & V2_HCAP_TERRAIN_HOOK) != 0u64
@@ -1068,7 +1068,7 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
 }
 
 /// Standalone 0-argument `.FrameBegin` entrypoint for fused `.bmod` dispatch.
-pub fn on_frame_begin() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+pub fn on_frame_begin() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Save, marrow.Gpu } {
     match eck_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: EntityCullLiveBox = move slot

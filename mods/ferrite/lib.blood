@@ -159,15 +159,20 @@ pub fn FerriteConfig.normalized(cfg: FerriteConfig) -> FerriteConfig {
 }
 
 /// Loads `FerriteConfig` from `marrow.Host` keys, normalizing flag dependencies.
-pub fn FerriteConfig.load() -> FerriteConfig needs { marrow.Host } {
+priv fn ferrite_cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str(key, "")
+    if raw == "true" || raw == "1" { true } else if raw == "false" || raw == "0" { false } else { fallback }
+}
+
+pub fn FerriteConfig.load() -> FerriteConfig needs { marrow.Core } {
     let base: FerriteConfig = FerriteConfig.default()
     let raw: FerriteConfig = FerriteConfig {
-        enable_neighbor_table: marrow.cfg_bool(CFG_ENABLE_NEIGHBOR_TABLE, base.enable_neighbor_table)
-        enable_fast_map: marrow.cfg_bool(CFG_ENABLE_FAST_MAP, base.enable_fast_map)
-        enable_string_dedup: marrow.cfg_bool(CFG_ENABLE_STRING_DEDUP, base.enable_string_dedup)
-        enable_shape_cache: marrow.cfg_bool(CFG_ENABLE_SHAPE_CACHE, base.enable_shape_cache)
-        compact_fast_map: marrow.cfg_bool(CFG_COMPACT_FAST_MAP, base.compact_fast_map)
-        populate_neighbor_table: marrow.cfg_bool(CFG_POPULATE_NEIGHBOR_TABLE, base.populate_neighbor_table)
+        enable_neighbor_table: ferrite_cfg_bool(CFG_ENABLE_NEIGHBOR_TABLE, base.enable_neighbor_table)
+        enable_fast_map: ferrite_cfg_bool(CFG_ENABLE_FAST_MAP, base.enable_fast_map)
+        enable_string_dedup: ferrite_cfg_bool(CFG_ENABLE_STRING_DEDUP, base.enable_string_dedup)
+        enable_shape_cache: ferrite_cfg_bool(CFG_ENABLE_SHAPE_CACHE, base.enable_shape_cache)
+        compact_fast_map: ferrite_cfg_bool(CFG_COMPACT_FAST_MAP, base.compact_fast_map)
+        populate_neighbor_table: ferrite_cfg_bool(CFG_POPULATE_NEIGHBOR_TABLE, base.populate_neighbor_table)
     }
     FerriteConfig.normalized(raw)
 }
@@ -794,13 +799,13 @@ pub fn FerriteState.with_config(cfg: FerriteConfig) -> FerriteState {
 }
 
 /// Marrow `.Init` lifecycle hook: loads host config and marks `st` initialized.
-pub fn FerriteState.on_init(mut st: FerriteState) needs { marrow.Host } {
+pub fn FerriteState.on_init(mut st: FerriteState) needs { marrow.Core } {
     st.config = FerriteConfig.load()
     st.initialized = true
 }
 
 /// Marrow `.ConfigReload` lifecycle hook: reloads and normalizes host config.
-pub fn FerriteState.on_config_reload(mut st: FerriteState) needs { marrow.Host } {
+pub fn FerriteState.on_config_reload(mut st: FerriteState) needs { marrow.Core } {
     st.config = FerriteConfig.load()
 }
 
@@ -877,128 +882,8 @@ pub fn FerriteState.report(st: FerriteState) -> MemorySavingsReport {
     }
 }
 
-priv fn is_state_matrix_target(t: patch.PatchTarget) -> bool {
-    t.owner_mojang == "net/minecraft/world/level/block/state/StateHolder"
-        && (t.member_mojang == "populateNeighbours" || t.member_mojang == "initializeNeighbors")
-}
 
-priv fn is_dedup_target(t: patch.PatchTarget) -> bool {
-    (t.owner_mojang == "net/minecraft/client/renderer/block/model/FaceBakery" && t.member_mojang == "bakeQuad")
-        || (t.owner_mojang == "net/minecraft/client/resources/model/cuboid/FaceBakery" && t.member_mojang == "bakeQuad")
-        || (t.owner_mojang == "net/minecraft/world/phys/shapes/Shapes" && t.member_mojang == "create")
-        || (t.owner_mojang == "net/minecraft/world/phys/shapes/VoxelShape" && t.member_mojang == "optimize")
-        || (t.owner_mojang == "net/minecraft/client/resources/model/ModelManager" && t.member_mojang == "apply")
-}
 
-/// Returns the Ferrite-owned subset of `patch.vessel_aot_patch_set()` enabled by `cfg`
-/// (up to `2` `SharedStateMatrix` targets + `6` `StartupDeduplicator` targets = `8` total).
-pub fn ferrite_mcpt_targets(cfg: FerriteConfig) -> Vec<patch.PatchTarget> {
-    let all: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
-    let out: Vec<patch.PatchTarget> = Vec.with_capacity<patch.PatchTarget>(FERRITE_MCPT1_TARGET_COUNT.to_u64())
-    let dedup_on: bool = cfg.enable_shape_cache || cfg.enable_string_dedup
-    let i: u64 = 0u64
-    while i < all.len() {
-        let t: patch.PatchTarget = all[i]
-        let keep: bool = (cfg.enable_neighbor_table && is_state_matrix_target(t))
-            || (dedup_on && is_dedup_target(t))
-        if keep {
-            out.push(t.clone())
-        }
-        i += 1u64
-    }
-    out
-}
 
-/// Verifies that `patch.vessel_aot_patch_set()` contains the exact `2` `SharedStateMatrix`
-/// targets and `6` `StartupDeduplicator` targets declared by this contract (`8` total).
-pub fn verify_ferrite_mcpt_contract() -> bool {
-    let all: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
-    let mat_n: u32 = 0u32
-    let ded_n: u32 = 0u32
-    let i: u64 = 0u64
-    while i < all.len() {
-        let t: patch.PatchTarget = all[i]
-        if is_state_matrix_target(t) {
-            mat_n += 1u32
-        } else if is_dedup_target(t) {
-            ded_n += 1u32
-        }
-        i += 1u64
-    }
-    mat_n == SHARED_STATE_MATRIX_TARGET_COUNT && ded_n == STARTUP_DEDUP_TARGET_COUNT
-}
 
-priv fn ferrite_span_eq(raw: [u8], span: patch.PatchSpan, expected: str) -> bool {
-    let .Some(bytes) = patch.mcpt_span_bytes(raw, span) else {
-        return false
-    }
-    let exp_bytes: [u8] = expected
-    std.bytes.eq(bytes, exp_bytes)
-}
 
-priv fn ferrite_entry_matches_target(raw: [u8], e: patch.PatchEntry, t: patch.PatchTarget) -> bool {
-    e.mc_min == t.mc_min
-        && e.mc_max == t.mc_max
-        && e.priority == t.priority
-        && e.kind == t.kind
-        && e.flags == t.flags
-        && ferrite_span_eq(raw, e.owner, t.owner_mojang)
-        && ferrite_span_eq(raw, e.member, t.member_mojang)
-        && ferrite_span_eq(raw, e.desc, t.desc_mojang)
-        && ferrite_span_eq(raw, e.helper_class, t.helper_class)
-        && ferrite_span_eq(raw, e.helper_method, t.helper_method)
-        && ferrite_span_eq(raw, e.helper_desc, t.helper_desc)
-}
-
-/// Verifies that an encoded `MCPT1` table `raw` is valid and contains a superset of
-/// all `8` baseline Ferrite targets from `patch.vessel_aot_patch_set()` (`2`
-/// `SharedStateMatrix` plus `6` `StartupDeduplicator`), including exact descriptors,
-/// version ranges, helper bindings, and flags (such as the `26.1.2`
-/// `StateHolder.initializeNeighbors` entry, ungated from `0x003D` to `0x0031` in
-/// `c9e8044`).
-///
-/// Accepts Ferrite-only (`8`), full Vessel (`20`), and extended (`>= 20`) tables
-/// while rejecting malformed buffers, missing baseline targets, or altered metadata.
-pub fn verify_ferrite_mcpt_superset(raw: [u8]) -> bool {
-    if !patch.mcpt_verify(raw) {
-        return false
-    }
-    let count: u32 = patch.mcpt_count(raw)
-    if count < FERRITE_MCPT1_TARGET_COUNT {
-        return false
-    }
-    let baseline: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
-    let mat_n: u32 = 0u32
-    let ded_n: u32 = 0u32
-    let i: u64 = 0u64
-    while i < baseline.len() {
-        let t: patch.PatchTarget = baseline[i]
-        let is_ferrite: bool = if is_state_matrix_target(t) {
-            mat_n += 1u32
-            true
-        } else if is_dedup_target(t) {
-            ded_n += 1u32
-            true
-        } else {
-            false
-        }
-        if is_ferrite {
-            let found: bool = false
-            let j: u32 = 0u32
-            while j < count {
-                if patch.mcpt_read_entry(raw, j) is .Some(e) {
-                    if ferrite_entry_matches_target(raw, e, t) {
-                        found = true
-                        break
-                    }
-                }
-                j += 1u32
-            }
-            if !found {
-                return false
-            }
-        }
-        i += 1u64
-    }
-    mat_n == SHARED_STATE_MATRIX_TARGET_COUNT && ded_n == STARTUP_DEDUP_TARGET_COUNT
-}

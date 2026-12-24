@@ -354,7 +354,7 @@ pub struct VesselState {
     pub loaded_mod_count: u32
     /// Cumulative number of configuration reloads processed.
     pub reload_count: u64
-    /// Latest dimension identifier observed from `marrow.Core.camera_pose()`.
+    /// Latest dimension identifier observed from `marrow.Gpu.camera_pose()`.
     pub last_cam_dim: i32 = 0i32
     /// Latest HUD hidden state read from host config `hud.hidden` (`F1`).
     pub hud_hidden: bool = false
@@ -908,7 +908,7 @@ pub fn sync_effective_config() -> u32 needs { marrow.Core, marrow.Save } {
     }
 }
 
-/// Synchronizes the active camera dimension from `marrow.Core.camera_pose()` and returns it.
+/// Synchronizes the active camera dimension from `marrow.Gpu.camera_pose()` and returns it.
 ///
 /// Returns `.None` without querying `camera_pose()` when no holder is anchored, the holder is
 /// dormant (`!control.enabled`), or the box is stale or busy.
@@ -923,7 +923,7 @@ pub fn sync_camera_dim() -> Option<i32> needs { marrow.Core } {
                 v2_release_hot_slot(h, true, move value)
                 return .None
             }
-            let cam: marrow.CameraPose = marrow.Core.camera_pose()
+            let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
             value.set_camera_dim(cam.dim)
             v2_release_hot_slot(h, true, move value)
             .Some(cam.dim)

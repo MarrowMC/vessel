@@ -30,7 +30,7 @@ test "vessel_hooks_v2_holder_persists_state_across_calls" {
     defer peer.release()
     defer h.release()
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert h.on_init()
         let enabled: u32 = peer.on_config_reload()
         assert enabled == VesselControlConfig.default().enabled_count()
@@ -43,7 +43,7 @@ test "vessel_hooks_v2_holder_persists_state_across_calls" {
     assert snap.reload_count == 1u64
     assert snap.active_modules_mask != 0u64
 
-    assert provide { marrow.SimHostV2(sim) } { h.on_shutdown() }
+    assert provide { marrow.SimHost(sim) } { h.on_shutdown() }
     let end: VesselV2Snapshot = peer.snapshot()
     assert !end.initialized
     assert end.active_modules_mask == 0u64
@@ -66,7 +66,7 @@ test "vessel_hooks_v2_hot_box_handle_stability_and_reload_counter" {
         })
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert marrow.Core.state_handle_get() == 0u64
         assert snapshot() is .None
         assert control_snapshot() is .None
@@ -145,7 +145,7 @@ test "vessel_hooks_v2_reads_core_cfg_profile_and_toggles" {
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         // Low-memory preset disables hud_cache and c2me_workers (10 enabled);
         // disabling badopt drops to 9.
         marrow.Save.cfg_set("vessel.profile", "low_memory")
@@ -265,7 +265,7 @@ test "vessel_hooks_v2_slot_isolation_foreign_and_busy_handles" {
     }
 
     marrow.sim_set_active_mod_slot(sim, 3u16)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Core.state_handle_set(foreign_h)
         assert snapshot() is .None
         assert marrow.Core.state_handle_get() == foreign_h
@@ -282,7 +282,7 @@ test "vessel_hooks_v2_slot_isolation_foreign_and_busy_handles" {
 
     // Distinct mod slot owns an independent resident handle.
     marrow.sim_set_active_mod_slot(sim, 4u16)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert marrow.Core.state_handle_get() == 0u64
         assert on_init()
         let h_slot4: u64 = marrow.Core.state_handle_get()
@@ -314,7 +314,7 @@ test "vessel_hooks_v2_slot_isolation_foreign_and_busy_handles" {
 
     // Slot 3 remained resident with reload_count == 1 across slot 4's shutdown.
     marrow.sim_set_active_mod_slot(sim, 3u16)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let .Some(s3) = snapshot() else {
             assert false
             return
@@ -336,7 +336,7 @@ test "vessel_hooks_v2_cross_version_and_camera_dim_sync" {
             s.mc_version = mc
             s.frame = i + 1u64
         })
-        provide { marrow.SimHostV2(sim) } {
+        provide { marrow.SimHost(sim) } {
             assert on_init()
             if snapshot() is .Some(snap) {
                 assert snap.mc_code == mc
@@ -368,7 +368,7 @@ test "vessel_hooks_v2_is_hud_hidden_and_bridge_aliases" {
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert !is_hud_hidden()
         marrow.Save.cfg_set("hud.hidden", "1")
         assert is_hud_hidden()
@@ -423,7 +423,7 @@ test "vessel_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
         s.config.insert("hud.hidden", "1")
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let (init_ok, reloaded, no_cam, no_snap, no_bridge, shut_ok): (bool, u32, bool, bool, bool, bool) = v2_budget_dormant_cycle()
         assert init_ok
         assert reloaded == 0u32
@@ -442,7 +442,7 @@ test "vessel_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
     assert log_count_off == 0u64
 
     // Re-enabling anchors the holder, publishes effective bridge config, and emits a summary log.
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("vessel.enabled", "true")
         assert on_init()
         assert marrow.Core.state_handle_get() != 0u64
@@ -460,7 +460,7 @@ test "vessel_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
     assert log_count_on == 1u64
 
     // Disabling an already-anchored holder stays zero-alloc, preserves reload_count, and emits no new log.
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("vessel.enabled", "false")
         let (reloaded_off, no_cam_off): (u32, bool) = v2_budget_dormant_reload_anchored()
         assert reloaded_off == 0u32
@@ -502,7 +502,7 @@ test "vessel_hooks_v2_bridge_config_projection_and_save_publish" {
     assert !safe_b.mdi_terrain
     assert safe_b.feature_mask == BRIDGE_MASK_FRAME_PACER
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("vessel.profile", "low_memory")
         marrow.Save.cfg_set("vessel.terrain_mdi", "false")
         marrow.Save.cfg_set("vessel.badopt", "false")
@@ -602,7 +602,7 @@ test "vessel_hooks_v2_first_enable_by_reload_initializes_holder" {
         })
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         assert marrow.Core.state_handle_get() == 0u64
         assert snapshot() is .None
@@ -898,7 +898,7 @@ test "vessel_hooks_v2_profile_off_dormant_and_bisect" {
         s.mc_version = 12101u32
         s.config.insert("vessel.profile", "  OFF\t")
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert v2_budget_dormant_init_and_reload() == (true, 0u32)
         assert marrow.Core.state_handle_get() == 0u64
         assert snapshot().is_none()
@@ -908,7 +908,7 @@ test "vessel_hooks_v2_profile_off_dormant_and_bisect" {
     assert logs_off == 0u64
 
     // Explicit vessel.enabled=true with vessel.profile=off + vessel.entity_cull=true keeps only entity_cull on.
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("vessel.enabled", "true")
         marrow.Save.cfg_set("vessel.profile", "off")
         marrow.Save.cfg_set("vessel.entity_cull", "true")
@@ -932,7 +932,7 @@ test "vessel_hooks_v2_mixed_case_off_profile_with_explicit_master_bisect" {
         s.config.insert("vessel.enabled", "true")
         s.config.insert("vessel.entity_cull", "true")
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         let .Some(c0) = control_snapshot() else {
             assert false
@@ -955,7 +955,7 @@ test "vessel_hooks_v2_mixed_case_off_profile_with_explicit_master_bisect" {
     assert logs0 == 1u64
 
     // Mixed-case vanilla_parity with explicit master and no overrides keeps all subsystems off without warnings.
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("vessel.profile", "\tVanilla_Parity ")
         marrow.Save.cfg_set("vessel.entity_cull", "")
         assert on_config_reload() == 0u32
@@ -1009,7 +1009,7 @@ test "vessel_hooks_v2_vanilla_parity_explicit_master_cold_and_sync_noop" {
     let h: VesselV2Holder = VesselV2Holder.new()
     defer h.release()
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         assert marrow.Core.state_handle_get() == 0u64
         assert snapshot().is_none()
@@ -1049,7 +1049,7 @@ test "vessel_hooks_v2_vanilla_parity_explicit_master_cold_and_sync_noop" {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim2, |mut s: marrow.SimState| {
         s.config.insert("vessel.profile", "off")
     })
-    provide { marrow.SimHostV2(sim2) } {
+    provide { marrow.SimHost(sim2) } {
         assert marrow.Core.state_handle_get() == 0u64
         assert sync_effective_config() == 0u32
         assert marrow.Save.cfg_get("vessel.enabled", "") == ""
@@ -1098,7 +1098,7 @@ test "vessel_hooks_v2_sync_after_profile_off_keeps_reload_reversible" {
         s.mc_version = 12101u32
         s.config.insert("vessel.profile", "balanced")
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         assert marrow.Core.state_handle_get() != 0u64
         if snapshot() is .Some(s0) {

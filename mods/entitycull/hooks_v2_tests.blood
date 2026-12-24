@@ -6,11 +6,11 @@ test "entitycull_hooks_v2_zero_arg_persists_edit_gen_via_save" {
 
     marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
     let _ = marrow.sim_add_player(sim, 7u32, 0i32, marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 0.0f64 })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 1u32)
     }
 
-    let (sections, evaluated, g1, g2): (u64, u64, u64, u64) = provide { marrow.SimHostV2(sim) } {
+    let (sections, evaluated, g1, g2): (u64, u64, u64, u64) = provide { marrow.SimHost(sim) } {
         let s: u64 = on_chunk_load()
         let e: u64 = on_frame_begin()
         let a: u64 = on_block_place()
@@ -22,8 +22,8 @@ test "entitycull_hooks_v2_zero_arg_persists_edit_gen_via_save" {
     assert evaluated == 1u64
     assert g1 == 1u64
     assert g2 == 2u64
-    assert provide { marrow.SimHostV2(sim) } { load_saved_edit_gen() } == 2u64
-    assert provide { marrow.SimHostV2(sim) } { on_shutdown() }
+    assert provide { marrow.SimHost(sim) } { load_saved_edit_gen() } == 2u64
+    assert provide { marrow.SimHost(sim) } { on_shutdown() }
 }
 
 // Camera at (0.5, 65.5, 0.5) and one player 4 blocks east of it, with a wall on x = 2 in between.
@@ -69,7 +69,7 @@ test "entitycull_hooks_v2_holder_persists_opacity_grid" {
     defer marrow.sim_close(move sim)
 
     marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 1u32)
     }
 
@@ -78,7 +78,7 @@ test "entitycull_hooks_v2_holder_persists_opacity_grid" {
     defer peer.release()
     defer h.release()
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert h.on_chunk_load() == 1u64
         assert peer.on_block_place() == 1u64
     }
@@ -87,14 +87,14 @@ test "entitycull_hooks_v2_holder_persists_opacity_grid" {
     assert mid.origin_opaque
     assert mid.world_edit_gen == 1u64
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 0u32)
         assert h.on_block_break() == 2u64
     }
     assert !peer.snapshot().origin_opaque
 
     marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, false)
-    assert provide { marrow.SimHostV2(sim) } { h.on_chunk_unload() }
+    assert provide { marrow.SimHost(sim) } { h.on_chunk_unload() }
     assert peer.snapshot().section_count == 0u64
 }
 
@@ -104,7 +104,7 @@ test "entitycull_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
 
     marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
     let _ = marrow.sim_add_player(sim, 7u32, 0i32, marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 0.0f64 })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 1u32)
         assert on_init()
         let h1: u64 = marrow.Core.state_handle_get()
@@ -128,7 +128,7 @@ test "entitycull_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.config.insert("entitycull.enabled", "0")
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert !on_config_reload()
         assert live_generation() == 2u64
         assert !live_enabled()
@@ -136,7 +136,7 @@ test "entitycull_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
     }
 
     marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, false)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let h_before: u64 = marrow.Core.state_handle_get()
         assert on_chunk_unload()
         if live_snapshot() is .Some(snap) {
@@ -185,7 +185,7 @@ test "entitycull_hooks_v2_live_camera_event_context_tall_beacon_and_budget" {
 
     marrow.sim_set_chunk_loaded(sim, 0i32, 10i32, -5i32, true)
     let _ = marrow.sim_add_player(sim, 99u32, 0i32, marrow.Vec3d { x: 164.0f64, y: 80.0f64, z: -76.0f64 })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.WorldWrite.set_block(0i32, 160i32, 80i32, -80i32, 1u32)
         assert on_init()
 
@@ -312,7 +312,7 @@ test "entitycull_hooks_v2_idle_frame_cache_and_invalidation" {
         s.frame = 5u64
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         assert on_chunk_load() == 1u64
         assert on_frame_begin() == 1u64
@@ -397,7 +397,7 @@ test "entitycull_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
         s.config.insert("entitycull.enabled", "true")
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let (life_ok, rel_off, hot_zero): (bool, bool, bool) = ec_budget_dormant_cycle()
         assert life_ok
         assert rel_off
@@ -416,7 +416,7 @@ test "entitycull_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
     let logs_off: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
     assert logs_off == 0u64
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("vessel.enabled", "true")
         assert on_init()
         assert marrow.Core.state_handle_get() != 0u64
@@ -429,7 +429,7 @@ test "entitycull_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
     let logs_on: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
     assert logs_on == 1u64
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("vessel.enabled", "false")
         let (rel_off, init_off, hot_zero): (bool, bool, bool) = ec_budget_dormant_anchored()
         assert rel_off
@@ -457,7 +457,7 @@ test "entitycull_hooks_v2_profile_off_dormant_and_bisect" {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.config.insert("vessel.profile", "off")
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let (life_ok, rel_off, hot_zero): (bool, bool, bool) = ec_budget_dormant_cycle()
         assert life_ok && rel_off && hot_zero
         assert marrow.Core.state_handle_get() == 0u64
@@ -499,7 +499,7 @@ test "the master switch beats the entitycull keys, which beat the profile" {
         (["", "", "", "", "", "false"], false),
         (["", "", "maybe", "", "", ""], true),
     ]
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         for i in 0u64..cases.len() {
             let (values, enabled): ([str; 6], bool) = cases[i]
             marrow.Save.cfg_set("vessel.enabled", values[0u64])
@@ -564,7 +564,7 @@ test "entitycull_hooks_v2_vanilla_parity_cold_and_reload_dormant" {
         s.config.insert("vessel.entity_cull_bfs", "false")
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 1u32)
         assert on_init()
         assert !on_config_reload()
@@ -592,7 +592,7 @@ test "entitycull_hooks_v2_vanilla_parity_cold_and_reload_dormant" {
     assert blobs0 == 0u64
 
     // Anchored box reloaded to vanilla_parity without opt-in becomes dormant and skips Save/WorldRead.
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("entitycull.enabled", "")
         marrow.Save.cfg_set("vessel.profile", "vanilla_parity")
         marrow.Save.cfg_set("vessel.entity_cull_bfs", "true")
@@ -659,7 +659,7 @@ test "entitycull_hooks_v2_holder_respects_disabled_gate" {
     let h: EntityCullV2Holder = EntityCullV2Holder.new()
     defer h.release()
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 1u32)
         assert h.on_chunk_load() == 1u64
         assert h.on_block_place() == 1u64
@@ -722,7 +722,7 @@ test "entitycull_hooks_v2_safe_profile_defaults_dormant_and_override" {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.config.insert("vessel.profile", "safe")
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 1u32)
         let (life0, rel0, hot0): (bool, bool, bool) = ec_budget_dormant_cycle()
         assert life0 && rel0 && hot0
@@ -809,7 +809,7 @@ test "entitycull_hooks_v2_holder_invalidates_stale_opacity_after_reenable" {
     defer peer.release()
     defer h.release()
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 1u32)
         assert h.on_chunk_load() == 1u64
         assert h.on_frame_begin() == 1u64
@@ -1030,7 +1030,7 @@ test "entitycull_hooks_v2_live_host_skips_vtable_polling_and_zero_alloc" {
     assert snap.save_calls == 0u32
     assert snap.other_calls == 0u32
 
-    // SimHostV2 with host_caps_mask == 0 (or bit 0 clear with builtin mod) keeps local mode,
+    // SimHost with host_caps_mask == 0 (or bit 0 clear with builtin mod) keeps local mode,
     // reloads into silent host-owned mode (even with entitycull.enabled = false), and restores cleanly.
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
@@ -1039,7 +1039,7 @@ test "entitycull_hooks_v2_live_host_skips_vtable_polling_and_zero_alloc" {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.host_caps_mask = 0u64
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 1u32)
         assert on_init()
         assert on_chunk_load() == 1u64

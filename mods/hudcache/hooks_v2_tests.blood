@@ -11,7 +11,7 @@ test "hudcache_hooks_v2_zero_arg_under_sim_host_v2" {
         s.frame = 5u64
     })
 
-    let (init_ok, area, act, shut_ok): (bool, u64, u8, bool) = provide { marrow.SimHostV2(sim) } {
+    let (init_ok, area, act, shut_ok): (bool, u64, u8, bool) = provide { marrow.SimHost(sim) } {
         let a: bool = on_init()
         let b: u64 = on_resize()
         let c: u8 = on_hud_2d()
@@ -28,9 +28,9 @@ test "hudcache_hooks_v2_zero_arg_under_sim_host_v2" {
         s.viewport_w = 0i32
         s.viewport_h = 0i32
     })
-    let bypass: u8 = provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    let bypass: u8 = provide { marrow.SimHost(sim) } { on_hud_2d() }
     assert bypass == HUD_ACTION_BYPASS
-    assert provide { marrow.SimHostV2(sim) } { on_shutdown() }
+    assert provide { marrow.SimHost(sim) } { on_shutdown() }
 }
 
 test "hudcache_hooks_v2_holder_persists_state_across_calls" {
@@ -49,7 +49,7 @@ test "hudcache_hooks_v2_holder_persists_state_across_calls" {
     defer peer.release()
     defer h.release()
 
-    let (a1, a2): (u8, u8) = provide { marrow.SimHostV2(sim) } {
+    let (a1, a2): (u8, u8) = provide { marrow.SimHost(sim) } {
         assert h.on_init()
         let first: u8 = h.on_hud_2d()
         let second: u8 = peer.on_hud_2d()
@@ -68,13 +68,13 @@ test "hudcache_hooks_v2_holder_persists_state_across_calls" {
         s.viewport_w = 1920i32
         s.viewport_h = 1080i32
     })
-    let a3: u8 = provide { marrow.SimHostV2(sim) } {
+    let a3: u8 = provide { marrow.SimHost(sim) } {
         assert h.on_resize() == 1920u64 * 1080u64
         h.on_hud_2d()
     }
     assert a3 == HUD_ACTION_REDRAW
 
-    assert provide { marrow.SimHostV2(sim) } { h.on_shutdown() }
+    assert provide { marrow.SimHost(sim) } { h.on_shutdown() }
     assert !peer.snapshot().initialized
 }
 
@@ -89,7 +89,7 @@ test "hudcache_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
         s.frame = 50u64
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         let h1: u64 = marrow.Core.state_handle_get()
         assert h1 != 0u64
@@ -110,7 +110,7 @@ test "hudcache_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
         s.config.insert("vessel.hud_cache", "no")
         s.config.insert("vessel.hud_hz", "60")
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let h_before: u64 = marrow.Core.state_handle_get()
         assert !on_config_reload()
         assert live_generation() == 2u64
@@ -124,7 +124,7 @@ test "hudcache_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn hc_budget_hud_2d() -> u8 needs { marrow.Core, marrow.UiV2 } {
+priv fn hc_budget_hud_2d() -> u8 needs { marrow.Core, marrow.Ui } {
     on_hud_2d()
 }
 
@@ -139,7 +139,7 @@ test "hudcache_hooks_v2_screen_open_dim_switch_and_budget" {
         s.frame = 50u64
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         assert on_hud_2d() == HUD_ACTION_REDRAW
         assert hc_budget_hud_2d() == HUD_ACTION_BLIT
@@ -180,7 +180,7 @@ test "hudcache_hooks_v2_caches_viewport_until_resize_and_skips_when_disabled" {
         s.frame = 1u64
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         assert on_hud_2d() == HUD_ACTION_REDRAW
         // Viewport mutation without on_resize hits the cached viewport and blits without redraw.
@@ -207,7 +207,7 @@ test "hudcache_hooks_v2_honors_hud_hidden_config_key" {
         s.frame = 5u64
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         assert on_hud_2d() == HUD_ACTION_REDRAW
         assert on_hud_2d() == HUD_ACTION_BLIT
@@ -226,7 +226,7 @@ test "hudcache_hooks_v2_honors_hud_hidden_config_key" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn hc_budget_dormant_cycle() -> (bool, bool, u64, u8, bool) needs { marrow.Core, marrow.UiV2 } {
+priv fn hc_budget_dormant_cycle() -> (bool, bool, u64, u8, bool) needs { marrow.Core, marrow.Ui } {
     let init_ok: bool = on_init()
     let rel_ok: bool = on_config_reload()
     let area: u64 = on_resize()
@@ -236,7 +236,7 @@ priv fn hc_budget_dormant_cycle() -> (bool, bool, u64, u8, bool) needs { marrow.
 }
 
 @budget(max_heap_allocs: 0)
-priv fn hc_budget_dormant_anchored() -> (bool, bool, u64, u8) needs { marrow.Core, marrow.UiV2 } {
+priv fn hc_budget_dormant_anchored() -> (bool, bool, u64, u8) needs { marrow.Core, marrow.Ui } {
     let rel_ok: bool = on_config_reload()
     let init_ok: bool = on_init()
     let area: u64 = on_resize()
@@ -245,19 +245,19 @@ priv fn hc_budget_dormant_anchored() -> (bool, bool, u64, u8) needs { marrow.Cor
 }
 
 @budget(max_heap_allocs: 0)
-priv fn hc_budget_holder_dormant_init(h: HudCacheV2Holder) -> bool needs { marrow.Core, marrow.UiV2 } {
+priv fn hc_budget_holder_dormant_init(h: HudCacheV2Holder) -> bool needs { marrow.Core, marrow.Ui } {
     h.on_init()
 }
 
 @budget(max_heap_allocs: 0)
-priv fn hc_budget_holder_dormant_step(h: HudCacheV2Holder) -> (u64, u8) needs { marrow.Core, marrow.UiV2 } {
+priv fn hc_budget_holder_dormant_step(h: HudCacheV2Holder) -> (u64, u8) needs { marrow.Core, marrow.Ui } {
     let area: u64 = h.on_resize()
     let act: u8 = h.on_hud_2d()
     (area, act)
 }
 
 @budget(max_heap_allocs: 0)
-priv fn hc_budget_holder_hud_2d(h: HudCacheV2Holder) -> u8 needs { marrow.Core, marrow.UiV2 } {
+priv fn hc_budget_holder_hud_2d(h: HudCacheV2Holder) -> u8 needs { marrow.Core, marrow.Ui } {
     h.on_hud_2d()
 }
 
@@ -277,7 +277,7 @@ test "hudcache_hooks_v2_disabled_arm_b_and_hud_hidden_case_insensitive" {
     let holder: HudCacheV2Holder = HudCacheV2Holder.new()
     defer holder.release()
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let (init_ok, rel_ok, area, act, shut_ok): (bool, bool, u64, u8, bool) = hc_budget_dormant_cycle()
         assert init_ok
         assert !rel_ok
@@ -301,7 +301,7 @@ test "hudcache_hooks_v2_disabled_arm_b_and_hud_hidden_case_insensitive" {
     assert logs_off == 0u64
 
     // Before live state exists, truthy hud.hidden stays zero-alloc and does not allocate a box.
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("vessel.enabled", "true")
         marrow.Save.cfg_set(HUD_HIDDEN_CFG_KEY, "  YeS\t ")
         assert hc_budget_hud_2d() == HUD_ACTION_BYPASS
@@ -357,7 +357,7 @@ test "hudcache_hooks_v2_disabled_arm_b_and_hud_hidden_case_insensitive" {
         pad: 0u64,
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("vessel.enabled", "false")
         marrow.Save.cfg_set(HUD_HIDDEN_CFG_KEY, "1")
         let (rel_off, init_off, area_off, act_off): (bool, bool, u64, u8) = hc_budget_dormant_anchored()
@@ -391,7 +391,7 @@ test "hudcache_hooks_v2_profile_off_dormant_and_bisect" {
         s.viewport_h = 720i32
         s.config.insert("vessel.profile", " OFF ")
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let (i0, r0, a0, act0, s0): (bool, bool, u64, u8, bool) = hc_budget_dormant_cycle()
         assert i0 && !r0 && a0 == 0u64 && act0 == HUD_ACTION_BYPASS && s0
         assert marrow.Core.state_handle_get() == 0u64
@@ -439,7 +439,7 @@ test "the master switch beats the hudcache keys, which beat the profile" {
         (["", "", "", "", "Off"], false),
         (["", "", "maybe", "", ""], true),
     ]
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         for i in 0u64..cases.len() {
             let (values, enabled): ([str; 5], bool) = cases[i]
             marrow.Save.cfg_set("vessel.enabled", values[0u64])
@@ -456,7 +456,7 @@ test "config options reach the compositor and the refresh rate is clamped" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
     let st: HudCacheV2State = HudCacheV2State.new()
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         // hudcache.refresh_hz, vessel.hud_hz, resulting rate
         let rates: [(str, str, u32); 6] =
             [("", "", 20u32), ("", "60", 60u32), ("30", "60", 30u32), ("0", "", 1u32), ("9999", "", 240u32), ("fast", "", 20u32)]
@@ -494,7 +494,7 @@ test "hudcache_hooks_v2_first_enable_reload_vanilla_parity_and_disabled_telemetr
     let h: HudCacheV2Holder = HudCacheV2Holder.new()
     defer h.release()
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         assert !on_config_reload()
         assert on_resize() == 0u64

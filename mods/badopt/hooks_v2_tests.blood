@@ -9,7 +9,7 @@ test "badopt_hooks_v2_zero_arg_under_sim_host_v2" {
         s.mc_version = 12101u32
     })
 
-    let (tick_rc, recomputed, reload_ok): (i64, bool, bool) = provide { marrow.SimHostV2(sim) } {
+    let (tick_rc, recomputed, reload_ok): (i64, bool, bool) = provide { marrow.SimHost(sim) } {
         let a: i64 = on_client_tick()
         let b: bool = on_frame_begin()
         let c: bool = on_config_reload()
@@ -18,7 +18,7 @@ test "badopt_hooks_v2_zero_arg_under_sim_host_v2" {
     assert tick_rc == 1i64
     assert recomputed
     assert reload_ok
-    assert provide { marrow.SimHostV2(sim) } { on_shutdown() }
+    assert provide { marrow.SimHost(sim) } { on_shutdown() }
 }
 
 test "badopt_hooks_v2_holder_persists_state_across_calls" {
@@ -34,7 +34,7 @@ test "badopt_hooks_v2_holder_persists_state_across_calls" {
     defer peer.release()
     defer h.release()
 
-    let (t1, f1, f2, t2): (i64, bool, bool, i64) = provide { marrow.SimHostV2(sim) } {
+    let (t1, f1, f2, t2): (i64, bool, bool, i64) = provide { marrow.SimHost(sim) } {
         let a: i64 = h.on_client_tick()
         let b: bool = h.on_frame_begin()
         let c: bool = peer.on_frame_begin()
@@ -49,7 +49,7 @@ test "badopt_hooks_v2_holder_persists_state_across_calls" {
     assert mid.sky_angle_misses == 1u64
     assert mid.sky_angle_hits == 1u64
 
-    assert provide { marrow.SimHostV2(sim) } { h.on_config_reload() }
+    assert provide { marrow.SimHost(sim) } { h.on_config_reload() }
     let end: BadOptV2Snapshot = peer.snapshot()
     assert !end.sky_angle_initialized
     assert end.reloads == 1u64
@@ -64,7 +64,7 @@ test "badopt_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
         s.mc_version = 12101u32
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert marrow.Core.state_handle_get() == 0u64
         assert live_generation() == 0u64
         assert live_snapshot().is_none()
@@ -95,7 +95,7 @@ test "badopt_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.config.insert("vessel.badopt", "false")
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert !on_config_reload()
         assert live_generation() == 2u64
         assert !live_enabled()
@@ -109,7 +109,7 @@ test "badopt_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.config.insert("badopt.enabled", "true")
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let h_before: u64 = marrow.Core.state_handle_get()
         assert on_config_reload()
         assert live_generation() == 3u64
@@ -153,7 +153,7 @@ test "badopt_hooks_v2_live_camera_dim_invalidation_and_budget" {
         s.mc_version = 10710u32
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         marrow.sim_set_camera_pose(sim, marrow.CameraPose {
             x: 100.5f64,
@@ -228,7 +228,7 @@ test "badopt_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
     let holder: BadOptV2Holder = BadOptV2Holder.new()
     defer holder.release()
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let (init_ok, rel_ok, tick_rc, frame_ok, shut_ok): (bool, bool, i64, bool, bool) = bd_budget_dormant_cycle()
         assert init_ok
         assert !rel_ok
@@ -250,7 +250,7 @@ test "badopt_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
     let logs_off: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
     assert logs_off == 0u64
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("vessel.enabled", "true")
         assert on_init()
         let h_on: u64 = marrow.Core.state_handle_get()
@@ -263,7 +263,7 @@ test "badopt_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
     let logs_on: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
     assert logs_on == 1u64
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("vessel.enabled", "false")
         let (rel_off, init_off, tick_off, frame_off): (bool, bool, i64, bool) = bd_budget_dormant_anchored()
         assert !rel_off
@@ -291,7 +291,7 @@ test "badopt_hooks_v2_profile_off_dormant_and_bisect" {
         s.mc_version = 12101u32
         s.config.insert("vessel.profile", "  OFF\t")
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let (i0, r0, t0, f0, s0): (bool, bool, i64, bool, bool) = bd_budget_dormant_cycle()
         assert i0 && !r0 && t0 == 0i64 && f0 && s0
         assert marrow.Core.state_handle_get() == 0u64
@@ -371,7 +371,7 @@ test "badopt_hooks_v2_holder_respects_disabled_gate" {
     let h: BadOptV2Holder = BadOptV2Holder.new()
     defer h.release()
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert h.on_client_tick() == 1i64
         assert h.on_frame_begin()
         let before: BadOptV2Snapshot = h.snapshot()
@@ -438,7 +438,7 @@ test "the master switch beats the badopt keys, which beat the profile" {
         (["", "", "", "No"], false),
         (["", "", "maybe", ""], true),
     ]
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         for i in 0u64..cases.len() {
             let (values, enabled): ([str; 4], bool) = cases[i]
             marrow.Save.cfg_set("vessel.enabled", values[0u64])
@@ -506,7 +506,7 @@ test "badopt_hooks_v2_skips_reload_when_unrelated_config_changes" {
         s.mc_version = 12101u32
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         assert on_frame_begin()
         if live_snapshot() is .Some(s0) {
@@ -535,7 +535,7 @@ test "badopt_hooks_v2_skips_reload_when_unrelated_config_changes" {
     let logs1: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
     assert logs1 == 1u64
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         // Real badopt setting change invalidates caches, increments generation/reloads, and logs once.
         marrow.Save.cfg_set("badopt.enable_fog_caching", "false")
         assert on_config_reload()
@@ -587,7 +587,7 @@ test "badopt_hooks_v2_skips_reload_when_unrelated_config_changes" {
     })
     let h: BadOptV2Holder = BadOptV2Holder.new()
     defer h.release()
-    provide { marrow.SimHostV2(sim_h) } {
+    provide { marrow.SimHost(sim_h) } {
         assert h.on_frame_begin()
         assert h.on_config_reload()
         assert h.on_frame_begin()

@@ -4,6 +4,5 @@ Package {
     unloaded: ["mods/ferrite/marrow.blood"]
     deps: [
         Dep { name: "marrow", caps: [] },
-        Dep { name: "patch", caps: [] },
     ]
 }

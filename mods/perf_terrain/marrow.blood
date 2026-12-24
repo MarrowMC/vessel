@@ -4,7 +4,7 @@ Mod {
     name: "Perf Terrain"
     version: "0.1.0"
     side: .Client
-    mc: ["1.7.10", "1.21.1", "26.1.2"]
+    mc: ["26.4.1"]
     caps: [.Render, .WorldRead]
     hooks: [.Init, .Shutdown, .ConfigReload, .FrameBegin, .ClientTick, .ChunkUnload, .WorldLoad, .VesselTerrainRebuild, .VesselTerrainDraw]
     deps: []

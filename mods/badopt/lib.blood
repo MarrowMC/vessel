@@ -1827,26 +1827,7 @@ pub fn should_refresh_entity_flags(
 // Marrow SDK lifecycle hooks
 // ---------------------------------------------------------------------------
 
-/// Legacy SDK v1 hook: advances `st.client_tick` and refreshes weather factors from `marrow.World`.
-/// Renamed from `on_client_tick` because Blood 0.0.12 forbids overloading the 0-arg SDK v2 hook name.
-pub fn on_client_tick_v1(mut st: BadOptState) needs { marrow.Host, marrow.World } {
-    st.client_tick += 1i64
-    let dim: i32 = marrow.Host.dim()
-    let rain: f32 = marrow.World.rain(dim)
-    let thunder: f32 = marrow.World.thunder(dim)
-    tick_common_color_factors(mut st.common, st.client_tick, rain, thunder, 0i32, false)
-}
 
-/// Legacy SDK v1 hook: records the host frame index and refreshes the cached sky angle when day time changes.
-/// Renamed from `on_frame_begin` because Blood 0.0.12 forbids overloading the 0-arg SDK v2 hook name.
-pub fn on_frame_begin_v1(mut st: BadOptState, cfg: BadOptConfig) needs { marrow.Host, marrow.World } {
-    st.last_frame = marrow.Host.frame()
-    let day_time: i64 = marrow.Host.world_time()
-    if should_recompute_sky_angle(mut st, cfg, day_time) {
-        let dim: i32 = marrow.Host.dim()
-        store_sky_angle(mut st, marrow.World.time01(dim))
-    }
-}
 
 /// Decodes raw `.bcfg` configuration text and applies built-in mod incompatibility filters.
 /// Renamed from `on_config_reload` because Blood 0.0.12 forbids overloading the 0-arg SDK v2 hook name.

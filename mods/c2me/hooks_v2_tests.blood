@@ -10,7 +10,7 @@ test "c2me_hooks_v2_zero_arg_under_sim_host_v2" {
         s.rng_seed = 42u64
     })
 
-    let (init_ok, pending, gen_ok, canceled): (bool, u32, bool, u32) = provide { marrow.SimHostV2(sim) } {
+    let (init_ok, pending, gen_ok, canceled): (bool, u32, bool, u32) = provide { marrow.SimHost(sim) } {
         let a: bool = on_init()
         let b: u32 = on_server_tick()
         let c: bool = on_chunk_gen()
@@ -41,7 +41,7 @@ test "c2me_hooks_v2_holder_persists_state_across_calls" {
     defer peer.release()
     defer h.release()
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert h.on_init()
         assert h.enqueue(1i32, 2i32, ChunkStatus.StructureStarts).is_some()
         assert h.enqueue(3i32, 4i32, ChunkStatus.Noise).is_some()
@@ -56,7 +56,7 @@ test "c2me_hooks_v2_holder_persists_state_across_calls" {
     assert mid.ticks_run == 1u64
     assert mid.chunks_processed == 1u64
 
-    let canceled: u32 = provide { marrow.SimHostV2(sim) } { h.on_shutdown() }
+    let canceled: u32 = provide { marrow.SimHost(sim) } { h.on_shutdown() }
     let end: C2meV2Snapshot = h.snapshot()
     assert !end.initialized
     assert end.shutdown_canceled == canceled
@@ -73,7 +73,7 @@ test "c2me_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
         s.rng_seed = 42u64
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert marrow.Core.state_handle_get() == 0u64
         assert on_init()
         let h1: u64 = marrow.Core.state_handle_get()
@@ -98,7 +98,7 @@ test "c2me_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.config.insert("c2me.enabled", "false")
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert !on_config_reload()
         assert live_generation() == 2u64
         assert !live_enabled()
@@ -109,7 +109,7 @@ test "c2me_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
         s.config.insert("c2me.enabled", "true")
         s.config.insert("c2me.worker_threads", "2")
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let h_before: u64 = marrow.Core.state_handle_get()
         assert on_config_reload()
         assert live_generation() == 3u64
@@ -150,7 +150,7 @@ test "c2me_hooks_v2_live_camera_focus_event_chunk_and_budget" {
         s.rng_seed = 123u64
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         marrow.sim_set_camera_pose(sim, marrow.CameraPose {
             x: 160.0f64,
@@ -182,7 +182,7 @@ test "c2me_hooks_v2_live_camera_focus_event_chunk_and_budget" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn c2_budget_dormant_cycle() -> (bool, bool, u32, bool, u32) needs { marrow.Core, marrow.DataV2 } {
+priv fn c2_budget_dormant_cycle() -> (bool, bool, u32, bool, u32) needs { marrow.Core, marrow.Data } {
     let init_ok: bool = on_init()
     let rel_ok: bool = on_config_reload()
     let pending: u32 = on_server_tick()
@@ -192,7 +192,7 @@ priv fn c2_budget_dormant_cycle() -> (bool, bool, u32, bool, u32) needs { marrow
 }
 
 @budget(max_heap_allocs: 0)
-priv fn c2_budget_dormant_anchored() -> (bool, bool, u32, bool) needs { marrow.Core, marrow.DataV2 } {
+priv fn c2_budget_dormant_anchored() -> (bool, bool, u32, bool) needs { marrow.Core, marrow.Data } {
     let rel_ok: bool = on_config_reload()
     let init_ok: bool = on_init()
     let pending: u32 = on_server_tick()
@@ -201,12 +201,12 @@ priv fn c2_budget_dormant_anchored() -> (bool, bool, u32, bool) needs { marrow.C
 }
 
 @budget(max_heap_allocs: 0)
-priv fn c2_budget_holder_dormant_init(h: C2meV2Holder) -> bool needs { marrow.Core, marrow.DataV2 } {
+priv fn c2_budget_holder_dormant_init(h: C2meV2Holder) -> bool needs { marrow.Core, marrow.Data } {
     h.on_init()
 }
 
 @budget(max_heap_allocs: 0)
-priv fn c2_budget_holder_dormant_step(h: C2meV2Holder) -> (u32, bool) needs { marrow.Core, marrow.DataV2 } {
+priv fn c2_budget_holder_dormant_step(h: C2meV2Holder) -> (u32, bool) needs { marrow.Core, marrow.Data } {
     let pending: u32 = h.on_server_tick()
     let gen_ok: bool = h.on_chunk_gen()
     (pending, gen_ok)
@@ -227,7 +227,7 @@ test "c2me_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
     let holder: C2meV2Holder = C2meV2Holder.new()
     defer holder.release()
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let (init_ok, rel_ok, pending, gen_ok, canceled): (bool, bool, u32, bool, u32) = c2_budget_dormant_cycle()
         assert init_ok
         assert !rel_ok
@@ -264,7 +264,7 @@ test "c2me_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
     let logs_off: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
     assert logs_off == 0u64
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("vessel.enabled", "true")
         assert on_init()
         assert marrow.Core.state_handle_get() != 0u64
@@ -284,7 +284,7 @@ test "c2me_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
         s.rng_seed = 999u64
         s.recipe_count = 200u32
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("c2me.worker_threads", "2")
         marrow.Save.cfg_set("vessel.enabled", "false")
         let (rel_off, init_off, pend_off, gen_off): (bool, bool, u32, bool) = c2_budget_dormant_anchored()
@@ -313,7 +313,7 @@ test "c2me_hooks_v2_profile_off_dormant_bisect_and_reload_cancel" {
         s.mc_version = 12101u32
         s.config.insert("vessel.profile", " OFF ")
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let (i0, r0, p0, g0, c0): (bool, bool, u32, bool, u32) = c2_budget_dormant_cycle()
         assert i0 && !r0 && p0 == 0u32 && !g0 && c0 == 0u32
         assert marrow.Core.state_handle_get() == 0u64
@@ -366,7 +366,7 @@ test "the master switch beats the c2me keys, which beat the profile" {
         (["", "", "", "", "Off"], false),
         (["", "", "maybe", "", ""], true),
     ]
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         for i in 0u64..cases.len() {
             let (values, enabled): ([str; 5], bool) = cases[i]
             marrow.Save.cfg_set("vessel.enabled", values[0u64])
@@ -386,7 +386,7 @@ test "the worker count comes from c2me.worker_threads, then vessel.worker_thread
     // 4 cores and 4 GiB on a server give 3 workers when nothing is set, or when 0 asks for the default.
     let cases: [(str, str, u32); 6] =
         [("", "", 3u32), ("", "2", 2u32), ("5", "2", 5u32), ("0", "2", 3u32), ("many", "2", 2u32), ("18446744073709551615", "", 32767u32)]
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         for i in 0u64..cases.len() {
             marrow.Save.cfg_set("c2me.worker_threads", cases[i].0)
             marrow.Save.cfg_set("vessel.worker_threads", cases[i].1)
@@ -413,7 +413,7 @@ test "c2me_hooks_v2_vanilla_parity_stays_cold_and_first_reload_initializes" {
     let holder: C2meV2Holder = C2meV2Holder.new()
     defer holder.release()
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         // Explicit master with vanilla_parity and module off stays dormant and allocates no box.
         let (i0, r0, p0, g0, c0): (bool, bool, u32, bool, u32) = c2_budget_dormant_cycle()
         assert i0 && !r0 && p0 == 0u32 && !g0 && c0 == 0u32
@@ -496,7 +496,7 @@ test "c2me_hooks_v2_vanilla_parity_stays_cold_and_first_reload_initializes" {
         s.recipe_count = 519u32
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("c2me.enabled", "true")
         marrow.Save.cfg_set("c2me.worker_threads", "4")
         assert on_config_reload()

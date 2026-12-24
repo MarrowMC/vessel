@@ -3,13 +3,13 @@ namespace perf_terrain
 // SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `perf_terrain`.
 //
 // Declared manifest capabilities: `[.Render, .WorldRead]` (grants `marrow.Core`,
-// `marrow.GpuV2`, `marrow.WorldRead`, `marrow.DataV2`).
+// `marrow.Gpu`, `marrow.WorldRead`, `marrow.Data`).
 // Declared manifest hooks: `[.Init, .Shutdown, .ConfigReload, .FrameBegin, .ClientTick, .VesselTerrainRebuild, .VesselTerrainDraw]`.
 // Note: `packages/core/manifest/caps.blood` names bits 40 and 41 `.VesselTerrainRebuild`
 // and `.VesselTerrainDraw` (matching `wire.HOOK_TERRAIN_REBUILD` and `wire.HOOK_TERRAIN_DRAW`
 // and dispatching `on_vessel_terrain_rebuild()` / `on_vessel_terrain_draw()`).
 //
-// `PerfTerrainV2Holder` persists state for explicit host drivers and `SimHostV2`
+// `PerfTerrainV2Holder` persists state for explicit host drivers and `SimHost`
 // tests. The 0-arg `on_*()` entrypoints persist `PerfTerrainV2State` in a type- and
 // generation-tagged `std.hot` shared box anchored via `marrow.Core.state_handle_get`
 // and `state_handle_set` (zero `.WorldWrite` required).
@@ -66,8 +66,8 @@ priv fn prk_sanitize_angle(a: f32) -> f32 {
     if std.f32.is_finite(a) { a } else { 0.0f32 }
 }
 
-priv fn prk_resolve_camera() -> (i32, f64, f64, f64, f32, f32) needs { marrow.Core } {
-    let cam: marrow.CameraPose = marrow.Core.camera_pose()
+priv fn prk_resolve_camera() -> (i32, f64, f64, f64, f32, f32) needs { marrow.Core, marrow.Gpu } {
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
     if std.f64.is_finite(cam.x) && std.f64.is_finite(cam.y) && std.f64.is_finite(cam.z)
         && cam != marrow.camera_pose_empty()
     {
@@ -120,7 +120,7 @@ pub struct PerfTerrainV2State {
     pub last_origin_block: u32
     /// Whether a live camera pose has been synchronized into `st`.
     pub has_camera: bool = false
-    /// Active dimension identifier synced from `marrow.Core.camera_pose()`.
+    /// Active dimension identifier synced from `marrow.Gpu.camera_pose()`.
     pub last_dim: i32 = 0i32
     /// Latest camera world X coordinate in blocks.
     pub last_cam_x: f64 = 0.0f64
@@ -1681,9 +1681,9 @@ priv fn prk_apply_cfg(mut st: PerfTerrainV2State) -> bool needs { marrow.Core } 
 
 // Returns `true` when the active host runtime owns terrain meshing and draw submission.
 // `Core.host_caps_mask()` carries `abi_vtable.SVC_BIT_*` (`SVC_ALL_MASK = 0x07FF` on both
-// `RuntimeCore` and default `SimHostV2`), sharing bit 0 with `wire.HCAP_TERRAIN_HOOK`.
+// `RuntimeCore` and default `SimHost`), sharing bit 0 with `wire.HCAP_TERRAIN_HOOK`.
 // Requiring `mod_meta(0).is_builtin` separates live `RuntimeCore` (slot 0 is always marked
-// built-in) from default `SimHostV2` (empty mod table) while returning `false` whenever bit 0
+// built-in) from default `SimHost` (empty mod table) while returning `false` whenever bit 0
 // (`HCAP_TERRAIN_HOOK`) is clear.
 priv fn prk_host_owns_terrain() -> bool needs { marrow.Core } {
     (marrow.Core.host_caps_mask() & V2_HCAP_TERRAIN_HOOK) != 0u64
@@ -2513,7 +2513,7 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
 }
 
 /// Standalone 0-argument `.FrameBegin` entrypoint for fused `.bmod` dispatch.
-pub fn on_frame_begin() -> u32 needs { marrow.Core, marrow.WorldRead } {
+pub fn on_frame_begin() -> u32 needs { marrow.Core, marrow.WorldRead, marrow.Gpu } {
     match prk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfTerrainLiveBox = move slot
@@ -2582,7 +2582,7 @@ pub fn on_frame_begin() -> u32 needs { marrow.Core, marrow.WorldRead } {
 }
 
 /// Standalone 0-argument `.ClientTick` entrypoint for fused `.bmod` dispatch.
-pub fn on_client_tick() -> u32 needs { marrow.Core, marrow.WorldRead } {
+pub fn on_client_tick() -> u32 needs { marrow.Core, marrow.WorldRead, marrow.Gpu } {
     match prk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfTerrainLiveBox = move slot
@@ -2653,14 +2653,14 @@ pub fn on_vessel_terrain_rebuild() -> u32 needs { marrow.Core, marrow.WorldRead 
     }
 }
 
-priv fn prk_dispatch_terrain_host_pass(pass_id: u8) -> u32 needs { marrow.GpuV2 } {
+priv fn prk_dispatch_terrain_host_pass(pass_id: u8) -> u32 needs { marrow.Gpu } {
     if pass_id > marrow.GPU_TERRAIN_MAX_PASS_ID {
         return 0u32
     }
     // `terrain_host_pass` only queues a request (`1` = accepted, `0` = inactive/rejected)
     // and does not report rendered draw counts. Never call `Core.cancel_event()` here; the
     // runtime must veto vanilla rendering only after issuing positive draws for the pass.
-    marrow.GpuV2.terrain_host_pass(pass_id)
+    marrow.Gpu.terrain_host_pass(pass_id)
 }
 
 @budget(max_heap_allocs: 0)
@@ -2672,7 +2672,7 @@ priv fn prk_selected_terrain_pass_mask(ev: marrow.EventContext) -> u32 {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn prk_dispatch_terrain_host_pass_mask(mask: u32) -> u32 needs { marrow.GpuV2 } {
+priv fn prk_dispatch_terrain_host_pass_mask(mask: u32) -> u32 needs { marrow.Gpu } {
     let masked: u32 = mask & V2_TERRAIN_HOST_PASS_MASK
     if masked == 0u32 {
         return 0u32
@@ -2697,16 +2697,16 @@ priv fn prk_dispatch_terrain_host_pass_mask(mask: u32) -> u32 needs { marrow.Gpu
 ///
 /// Immediately returns `0` with zero heap allocations when uninitialized, busy, disabled, or
 /// when canonical `vessel.mdi_terrain` (or fallback `vessel.terrain_mdi` /
-/// `vessel.terrain_region_arena`) is off, without calling `marrow.GpuV2.terrain_host_pass` or
+/// `vessel.terrain_region_arena`) is off, without calling `marrow.Gpu.terrain_host_pass` or
 /// `marrow.Core.cancel_event`. On live host-owned terrain (`host_terrain_owned`), skips local
 /// CPU `MultiDrawBatch` emission and returns `0`. Otherwise emits each of the four render
 /// passes (`Solid`, `Cutout`, `Translucent`, `Tripwire`) into its own retained pre-reserved
 /// `MultiDrawBatch` and returns the total emitted draw count. When `Core.event_context()`
 /// carries `hook_id == 41`, forwards each set bit of `flags & 0x0F` (`Solid -> 0`,
 /// `Cutout -> 1`, `CutoutMipped -> 2`, `Translucent -> 3`; `Tripwire` bit 4 stays unrequested)
-/// to `marrow.GpuV2.terrain_host_pass` after releasing the resident box, leaving post-draw
+/// to `marrow.Gpu.terrain_host_pass` after releasing the resident box, leaving post-draw
 /// cancellation to the runtime.
-pub fn on_vessel_terrain_draw() -> u32 needs { marrow.Core, marrow.GpuV2 } {
+pub fn on_vessel_terrain_draw() -> u32 needs { marrow.Core, marrow.Gpu } {
     match prk_try_claim_existing() {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfTerrainLiveBox = move slot

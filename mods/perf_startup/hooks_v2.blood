@@ -3,10 +3,10 @@ namespace perf_startup
 // SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `perf_startup`.
 //
 // Declared manifest capabilities: `[.Assets]` (grants `marrow.Core`,
-// `marrow.Assets`, `marrow.DataV2`).
+// `marrow.Assets`, `marrow.Data`).
 // Declared manifest hooks: `[.Init, .Shutdown, .ConfigReload]`.
 //
-// `PerfStartupV2Holder` persists state for explicit host drivers and `SimHostV2`
+// `PerfStartupV2Holder` persists state for explicit host drivers and `SimHost`
 // tests. The 0-arg `on_*()` entrypoints persist `PerfStartupV2State` in a type- and
 // generation-tagged `std.hot` shared box anchored via `marrow.Core.state_handle_get`
 // and `state_handle_set` (zero `.WorldWrite` required).
@@ -20,7 +20,7 @@ pub struct PerfStartupV2Snapshot {
     pub initialized: bool
     /// Packed Minecraft version code recorded from `marrow.Core`.
     pub mc_code: u32
-    /// Latest recipe count observed from `marrow.DataV2`.
+    /// Latest recipe count observed from `marrow.Data`.
     pub recipe_count: u32
     /// Whether the optional `perf_startup:manifest.json` asset existed on last probe.
     pub manifest_present: bool
@@ -36,7 +36,7 @@ pub struct PerfStartupV2State {
     pub state: StartupState
     /// Packed Minecraft version code recorded at init.
     pub mc_code: u32
-    /// Recipe count observed from `marrow.DataV2` at init.
+    /// Recipe count observed from `marrow.Data` at init.
     pub recipe_count: u32
     /// Whether `perf_startup:manifest.json` existed in `marrow.Assets`.
     pub manifest_present: bool
@@ -156,7 +156,7 @@ pub fn PerfStartupV2Holder.snapshot(h: PerfStartupV2Holder) -> PerfStartupV2Snap
 pub fn PerfStartupV2Holder.on_init(h: PerfStartupV2Holder) -> bool needs {
     marrow.Core,
     marrow.Assets,
-    marrow.DataV2,
+    marrow.Data,
 } {
     if !ptk_is_enabled() {
         let mc_off: u32 = marrow.Core.mc_code()
@@ -170,7 +170,7 @@ pub fn PerfStartupV2Holder.on_init(h: PerfStartupV2Holder) -> bool needs {
     }
     let mc: u32 = marrow.Core.mc_code()
     let tick: u64 = marrow.Core.tick()
-    let recipes: u32 = marrow.DataV2.recipe_count()
+    let recipes: u32 = marrow.Data.recipe_count()
     let hash: u64 = std.hash.xxh64(V2_MANIFEST_ASSET_PATH, 0u64)
     let present: bool = marrow.Assets.asset_exists(hash)
     let ok: bool = std.sync.Shared.with_mutex(h.inner) { mut st =>
@@ -196,7 +196,7 @@ pub fn PerfStartupV2Holder.on_shutdown(h: PerfStartupV2Holder) -> bool needs { m
 pub fn PerfStartupV2Holder.on_config_reload(h: PerfStartupV2Holder) -> u64 needs {
     marrow.Core,
     marrow.Assets,
-    marrow.DataV2,
+    marrow.Data,
 } {
     let .Some(cfg) = ptk_read_cfg() else {
         let tick_off: u64 = marrow.Core.tick()
@@ -221,7 +221,7 @@ pub fn PerfStartupV2Holder.on_config_reload(h: PerfStartupV2Holder) -> u64 needs
         return reloads
     }
     let mc: u32 = marrow.Core.mc_code()
-    let recipes: u32 = marrow.DataV2.recipe_count()
+    let recipes: u32 = marrow.Data.recipe_count()
     std.sync.Shared.with_mutex(h.inner) { mut st =>
         st.state.apply_config(cfg)
         if !st.state.initialized {
@@ -489,7 +489,7 @@ priv fn ptk_apply_cfg(mut st: PerfStartupV2State) -> bool needs { marrow.Core } 
 }
 
 /// Standalone 0-argument `.Init` entrypoint for fused `.bmod` dispatch.
-pub fn on_init() -> bool needs { marrow.Core, marrow.Assets, marrow.DataV2 } {
+pub fn on_init() -> bool needs { marrow.Core, marrow.Assets, marrow.Data } {
     if !ptk_is_enabled() {
         return match ptk_try_claim_existing() {
             .Ready { handle, persisted, fresh: _, slot } => {
@@ -510,7 +510,7 @@ pub fn on_init() -> bool needs { marrow.Core, marrow.Assets, marrow.DataV2 } {
     }
     let mc: u32 = marrow.Core.mc_code()
     let tick: u64 = marrow.Core.tick()
-    let recipes: u32 = marrow.DataV2.recipe_count()
+    let recipes: u32 = marrow.Data.recipe_count()
     let hash: u64 = std.hash.xxh64(V2_MANIFEST_ASSET_PATH, 0u64)
     let present: bool = marrow.Assets.asset_exists(hash)
     match ptk_acquire_live_box(false) {
@@ -557,7 +557,7 @@ pub fn on_shutdown() -> bool needs { marrow.Core } {
 }
 
 /// Standalone 0-argument `.ConfigReload` entrypoint for fused `.bmod` dispatch.
-pub fn on_config_reload() -> u64 needs { marrow.Core, marrow.Assets, marrow.DataV2 } {
+pub fn on_config_reload() -> u64 needs { marrow.Core, marrow.Assets, marrow.Data } {
     if !ptk_is_enabled() {
         return match ptk_try_claim_existing() {
             .Ready { handle, persisted, fresh: _, slot } => {
@@ -588,7 +588,7 @@ pub fn on_config_reload() -> u64 needs { marrow.Core, marrow.Assets, marrow.Data
             let reloads: u64 = if box_val.enabled {
                 if !box_val.state.state.initialized {
                     let mc: u32 = marrow.Core.mc_code()
-                    let recipes: u32 = marrow.DataV2.recipe_count()
+                    let recipes: u32 = marrow.Data.recipe_count()
                     let _init_ok: bool = ptk_init_state(mut box_val.state, mc, tick, recipes, present)
                 }
                 box_val.state.apply_config_reload(tick, present)

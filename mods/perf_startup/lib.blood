@@ -887,7 +887,3 @@ pub fn StartupState.aot_lazy_dfu_enabled(st: StartupState) -> bool {
     (st.mcpt.effective_mask() & PATCH_GROUP_LAZY_DFU) != 0u32
 }
 
-/// Encodes the active `MCPT1` binary table for `st.mcpt` filtered to `mc_code` (`0` = all).
-pub fn StartupState.build_active_mcpt_table(st: StartupState, mc_code: u32) -> Vec<u8> fails { patch.PatchError } {
-    build_mcpt_table(st.mcpt, mc_code)?
-}

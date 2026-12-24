@@ -2,10 +2,10 @@ namespace c2me
 
 // SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `c2me`.
 //
-// Declared manifest capabilities: `[.Gen]` (grants `marrow.Core`, `marrow.DataV2`).
+// Declared manifest capabilities: `[.Gen]` (grants `marrow.Core`, `marrow.Data`).
 // Declared manifest hooks: `[.Init, .Shutdown, .ServerTick, .ChunkGen, .ConfigReload]`.
 //
-// `C2meV2Holder` persists state for explicit host drivers and `SimHostV2`
+// `C2meV2Holder` persists state for explicit host drivers and `SimHost`
 // tests. The 0-arg `on_*()` entrypoints persist `C2meV2State` in a type- and
 // generation-tagged `std.hot` shared box anchored via `marrow.Core.state_handle_get`
 // and `state_handle_set` (zero `.WorldWrite` required).
@@ -28,12 +28,6 @@ priv fn cmk_coord_to_chunk(v: f64) -> i32 {
 }
 
 priv fn cmk_resolve_focus() -> Option<(i32, i32, i32)> needs { marrow.Core } {
-    let cam: marrow.CameraPose = marrow.Core.camera_pose()
-    if std.f64.is_finite(cam.x) && std.f64.is_finite(cam.y) && std.f64.is_finite(cam.z)
-        && cam != marrow.camera_pose_empty()
-    {
-        return .Some((cam.dim, cmk_coord_to_chunk(cam.x), cmk_coord_to_chunk(cam.z)))
-    }
     let ev: marrow.EventContext = marrow.Core.event_context()
     if ev.hook_id != 0u16 {
         return .Some((ev.dim, ev.cx, ev.cz))
@@ -65,7 +59,7 @@ pub struct C2meV2Snapshot {
     pub chunks_processed: u64
     /// Number of queued tickets canceled during the latest `shutdown`.
     pub shutdown_canceled: u32
-    /// Recipe count reported by `marrow.DataV2.recipe_count`.
+    /// Recipe count reported by `marrow.Data.recipe_count`.
     pub recipe_count: u32
     /// Number of tickets currently queued in `ChunkGenScheduler`.
     pub pending_count: u32
@@ -91,7 +85,7 @@ pub struct C2meV2State {
     pub chunks_processed: u64
     /// Tickets canceled on the latest shutdown call.
     pub shutdown_canceled: u32
-    /// Latest recipe count observed from `marrow.DataV2`.
+    /// Latest recipe count observed from `marrow.Data`.
     pub recipe_count: u32
     /// Latest scheduler focus chunk X coordinate.
     pub last_focus_x: i32 = 0i32
@@ -271,8 +265,8 @@ pub fn C2meV2Holder.snapshot(h: C2meV2Holder) -> C2meV2Snapshot {
     }
 }
 
-/// Runs the stateful `.Init` hook against `h` using `marrow.Core` and `marrow.DataV2`.
-pub fn C2meV2Holder.on_init(h: C2meV2Holder) -> bool needs { marrow.Core, marrow.DataV2 } {
+/// Runs the stateful `.Init` hook against `h` using `marrow.Core` and `marrow.Data`.
+pub fn C2meV2Holder.on_init(h: C2meV2Holder) -> bool needs { marrow.Core, marrow.Data } {
     if !cmk_is_enabled() {
         let mc_off: u32 = marrow.Core.mc_code()
         let tick_off: u64 = marrow.Core.tick()
@@ -288,7 +282,7 @@ pub fn C2meV2Holder.on_init(h: C2meV2Holder) -> bool needs { marrow.Core, marrow
     let mc: u32 = marrow.Core.mc_code()
     let seed: u64 = marrow.Core.rng_seed()
     let tick: u64 = marrow.Core.tick()
-    let recipes: u32 = marrow.DataV2.recipe_count()
+    let recipes: u32 = marrow.Data.recipe_count()
     let ok: bool = std.sync.Shared.with_mutex(h.inner) { mut st =>
         st.apply_init(mc, seed, tick, recipes)
     }
@@ -321,14 +315,14 @@ pub fn C2meV2Holder.on_server_tick(h: C2meV2Holder) -> u32 needs { marrow.Core }
     }
 }
 
-/// Runs the stateful `.ChunkGen` hook against `h` using `marrow.Core` and `marrow.DataV2`.
-pub fn C2meV2Holder.on_chunk_gen(h: C2meV2Holder) -> bool needs { marrow.Core, marrow.DataV2 } {
+/// Runs the stateful `.ChunkGen` hook against `h` using `marrow.Core` and `marrow.Data`.
+pub fn C2meV2Holder.on_chunk_gen(h: C2meV2Holder) -> bool needs { marrow.Core, marrow.Data } {
     if !cmk_is_enabled() {
         return false
     }
     let tick: u64 = marrow.Core.tick()
     let seed: u64 = marrow.Core.rng_seed()
-    let recipes: u32 = marrow.DataV2.recipe_count()
+    let recipes: u32 = marrow.Data.recipe_count()
     let ev_chunk: Option<(i32, i32, i32)> = cmk_resolve_chunk_event()
     std.sync.Shared.with_mutex(h.inner) { mut st =>
         match ev_chunk {
@@ -628,7 +622,7 @@ priv fn cmk_apply_cfg(mut st: C2meV2State) -> bool needs { marrow.Core } {
 }
 
 /// Standalone 0-argument `.Init` entrypoint for fused `.bmod` dispatch.
-pub fn on_init() -> bool needs { marrow.Core, marrow.DataV2 } {
+pub fn on_init() -> bool needs { marrow.Core, marrow.Data } {
     if !cmk_is_enabled() {
         return match cmk_try_claim_existing() {
             .Ready { handle, persisted, fresh: _, slot } => {
@@ -650,7 +644,7 @@ pub fn on_init() -> bool needs { marrow.Core, marrow.DataV2 } {
     let mc: u32 = marrow.Core.mc_code()
     let seed: u64 = marrow.Core.rng_seed()
     let tick: u64 = marrow.Core.tick()
-    let recipes: u32 = marrow.DataV2.recipe_count()
+    let recipes: u32 = marrow.Data.recipe_count()
     match cmk_acquire_live_box(false) {
         .Ready { handle, persisted, fresh, slot } => {
             let box_val: C2meLiveBox = move slot
@@ -695,10 +689,10 @@ pub fn on_shutdown() -> u32 needs { marrow.Core } {
 
 /// Standalone 0-argument config-reload entrypoint updating resident `C2meV2State` toggles.
 ///
-/// Keeps disabled reloads dormant without allocating a cold box or probing `marrow.DataV2`.
+/// Keeps disabled reloads dormant without allocating a cold box or probing `marrow.Data`.
 /// On the first enabled reload while uninitialized, runs `apply_init` once before applying
 /// configuration overrides so `initialized`, `rng_seed`, and `recipe_count` are populated.
-pub fn on_config_reload() -> bool needs { marrow.Core, marrow.DataV2 } {
+pub fn on_config_reload() -> bool needs { marrow.Core, marrow.Data } {
     if !cmk_is_enabled() {
         return match cmk_try_claim_existing() {
             .Ready { handle, persisted, fresh: _, slot } => {
@@ -726,7 +720,7 @@ pub fn on_config_reload() -> bool needs { marrow.Core, marrow.DataV2 } {
             let was_init: bool = box_val.state.initialized
             if !was_init {
                 let seed: u64 = marrow.Core.rng_seed()
-                let recipes: u32 = marrow.DataV2.recipe_count()
+                let recipes: u32 = marrow.Data.recipe_count()
                 let _init_ok: bool = box_val.state.apply_init(mc, seed, tick, recipes)
             } else {
                 box_val.state.mc_code = mc
@@ -779,14 +773,14 @@ pub fn on_server_tick() -> u32 needs { marrow.Core } {
 }
 
 /// Standalone 0-argument `.ChunkGen` entrypoint for fused `.bmod` dispatch.
-pub fn on_chunk_gen() -> bool needs { marrow.Core, marrow.DataV2 } {
+pub fn on_chunk_gen() -> bool needs { marrow.Core, marrow.Data } {
     match cmk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: C2meLiveBox = move slot
             let ok: bool = if box_val.enabled {
                 let tick: u64 = marrow.Core.tick()
                 let seed: u64 = marrow.Core.rng_seed()
-                let recipes: u32 = marrow.DataV2.recipe_count()
+                let recipes: u32 = marrow.Data.recipe_count()
                 match cmk_resolve_chunk_event() {
                     .Some((dim, cx, cz)) => box_val.state.apply_chunk_gen_at(tick, seed, recipes, dim.to_u32(), cx, cz),
                     .None => box_val.state.apply_chunk_gen(tick, seed, recipes),

@@ -5,9 +5,9 @@ test "perf_sim_hooks_v2_zero_arg_under_sim_host_v2" {
     defer marrow.sim_close(move sim)
 
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.frame = 5u64 })
-    let processed: u64 = provide { marrow.SimHostV2(sim) } { on_server_tick() }
+    let processed: u64 = provide { marrow.SimHost(sim) } { on_server_tick() }
     assert processed == 1u64
-    assert provide { marrow.SimHostV2(sim) } { on_shutdown() }
+    assert provide { marrow.SimHost(sim) } { on_shutdown() }
 }
 
 test "perf_sim_hooks_v2_holder_persists_state_across_calls" {
@@ -20,7 +20,7 @@ test "perf_sim_hooks_v2_holder_persists_state_across_calls" {
     defer h.release()
 
     let _ = h.schedule_tick(0u64, 1i32, 64i32, 2i32, 9u32)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert h.on_server_tick() == 1u64
         assert peer.on_server_tick() == 2u64
     }
@@ -35,7 +35,7 @@ test "perf_sim_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         let h1: u64 = marrow.Core.state_handle_get()
         assert h1 != 0u64
@@ -49,7 +49,7 @@ test "perf_sim_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.config.insert("vessel.enabled", "false")
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let h_before: u64 = marrow.Core.state_handle_get()
         assert !on_config_reload()
         assert live_generation() == 2u64
@@ -71,7 +71,7 @@ test "perf_sim_hooks_v2_live_camera_anchor_and_budget" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         marrow.sim_set_camera_pose(sim, marrow.CameraPose {
             x: 320.0f64,
@@ -117,7 +117,7 @@ test "perf_sim_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
         s.config.insert("perf_sim.enabled", "true")
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let (init_ok, rel_ok, ticks, shut_ok): (bool, bool, u64, bool) = ps_budget_dormant_cycle()
         assert init_ok
         assert !rel_ok
@@ -137,7 +137,7 @@ test "perf_sim_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
     let logs_off: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
     assert logs_off == 0u64
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("vessel.enabled", "true")
         assert on_init()
         assert marrow.Core.state_handle_get() != 0u64
@@ -148,7 +148,7 @@ test "perf_sim_hooks_v2_disabled_arm_b_is_dormant_and_zero_alloc" {
     let logs_on: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
     assert logs_on == 1u64
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("vessel.enabled", "false")
         let (rel_off, ticks_rel, init_off, ticks_init): (bool, u64, bool, u64) = ps_budget_dormant_anchored()
         assert !rel_off
@@ -181,7 +181,7 @@ test "the master switch beats the perf_sim key, which beats the profile" {
         (["", "", "No"], false),
         (["", "", "maybe"], true),
     ]
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         for i in 0u64..cases.len() {
             let (values, enabled): ([str; 3], bool) = cases[i]
             marrow.Save.cfg_set("vessel.enabled", values[0u64])
@@ -202,7 +202,7 @@ test "chunks tick around the camera, or around the event chunk when there is no 
 
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let ev: marrow.EventContext = marrow.event_context_empty()
         ev.hook_id = 23u16
         ev.dim = -1i32
@@ -261,7 +261,7 @@ test "perf_sim_hooks_v2_vanilla_parity_cold_and_holder_gate" {
         s.config.insert("vessel.enabled", "true")
         s.config.insert("vessel.profile", "vanilla_parity")
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         assert !on_config_reload()
         assert on_server_tick() == 0u64
@@ -289,7 +289,7 @@ test "perf_sim_hooks_v2_vanilla_parity_cold_and_holder_gate" {
     let h: PerfSimV2Holder = PerfSimV2Holder.new()
     defer h.release()
     let _ = h.schedule_tick(0u64, 1i32, 64i32, 2i32, 9u32)
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("perf_sim.enabled", "")
         assert h.on_server_tick() == 1u64
         let before: PerfSimV2Snapshot = h.snapshot()

@@ -3,10 +3,10 @@ namespace dynamicfps
 // SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `dynamicfps`.
 //
 // Declared manifest capabilities: `[.Render, .Input]` (grants `marrow.Core`,
-// `marrow.Input`, `marrow.GpuV2`).
+// `marrow.Input`, `marrow.Gpu`).
 // Declared manifest hooks: `[.Init, .Shutdown, .ClientTick, .FrameBegin, .Input, .ConfigReload]`.
 //
-// `DynamicFpsV2Holder` persists state for explicit host drivers and `SimHostV2`
+// `DynamicFpsV2Holder` persists state for explicit host drivers and `SimHost`
 // tests. The 0-arg `on_*()` entrypoints persist `DynamicFpsV2State` in a type- and
 // generation-tagged `std.hot` shared box anchored via `marrow.Core.state_handle_get`
 // and `state_handle_set` (zero `.WorldWrite` required).
@@ -312,7 +312,7 @@ pub fn DynamicFpsV2Holder.on_frame_begin(h: DynamicFpsV2Holder) -> bool needs { 
         return true
     }
     let now_ns: u64 = marrow.Core.wall_time_ns()
-    let cam: marrow.CameraPose = marrow.Core.camera_pose()
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
     std.sync.Shared.with_mutex(h.inner) { mut st =>
         let _ = st.apply_camera_pose(now_ns, cam)
         st.apply_frame_begin(now_ns)
@@ -678,13 +678,13 @@ pub fn on_client_tick() -> u32 needs { marrow.Core } {
 }
 
 /// Standalone 0-argument `.FrameBegin` entrypoint for fused `.bmod` dispatch.
-pub fn on_frame_begin() -> bool needs { marrow.Core } {
+pub fn on_frame_begin() -> bool needs { marrow.Core, marrow.Gpu } {
     match dfk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: DynamicFpsLiveBox = move slot
             let render: bool = if box_val.enabled {
                 let now_ns: u64 = marrow.Core.wall_time_ns()
-                let cam: marrow.CameraPose = marrow.Core.camera_pose()
+                let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
                 let _ = box_val.state.apply_camera_pose(now_ns, cam)
                 box_val.state.apply_frame_begin(now_ns)
             } else {

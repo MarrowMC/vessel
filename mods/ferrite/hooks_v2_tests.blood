@@ -14,7 +14,7 @@ test "ferrite_hooks_v2_holder_persists_state_across_calls" {
     defer peer.release()
     defer h.release()
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert h.on_init()
         assert peer.on_config_reload()
         assert h.on_config_reload()
@@ -26,7 +26,7 @@ test "ferrite_hooks_v2_holder_persists_state_across_calls" {
     assert mid.reload_count == 2u64
     assert mid.config_valid
 
-    assert provide { marrow.SimHostV2(sim) } { h.on_shutdown() }
+    assert provide { marrow.SimHost(sim) } { h.on_shutdown() }
     assert !h.snapshot().initialized
 }
 
@@ -39,7 +39,7 @@ test "ferrite_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
         s.frame = 3u64
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         let h1: u64 = marrow.Core.state_handle_get()
         assert h1 != 0u64
@@ -61,7 +61,7 @@ test "ferrite_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.config.insert(CFG_ENABLE_NEIGHBOR_TABLE.clone(), "false")
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_config_reload()
         if live_config() is .Some(cfg) {
             assert !cfg.enable_neighbor_table
@@ -74,7 +74,7 @@ test "ferrite_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.config.insert("ferrite.enabled", "false")
     })
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let h_before: u64 = marrow.Core.state_handle_get()
         assert on_config_reload()
         assert !live_enabled()
@@ -157,7 +157,7 @@ test "ferrite_hooks_v2_disabled_arm_b_and_profile_off_dormant_zero_alloc" {
     let holder: FerriteV2Holder = FerriteV2Holder.new()
     defer holder.release()
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         let (i0, r0, s0): (bool, bool, bool) = fe_budget_dormant_cycle()
         assert i0 && !r0 && s0
         assert marrow.Core.state_handle_get() == 0u64
@@ -179,7 +179,7 @@ test "ferrite_hooks_v2_disabled_arm_b_and_profile_off_dormant_zero_alloc" {
     assert logs_off == 0u64
 
     // Single-feature bisect: vessel.enabled=true + vessel.profile=off stays cold unless explicitly enabled.
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("vessel.enabled", "true")
         marrow.Save.cfg_set("vessel.profile", "off")
         marrow.Save.cfg_set("ferrite.enabled", "")
@@ -202,7 +202,7 @@ test "ferrite_hooks_v2_disabled_arm_b_and_profile_off_dormant_zero_alloc" {
     assert logs_on == 0u64
 
     // Anchored box transitions dormant in place with 0 allocs and no extra logs.
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("vessel.enabled", "false")
         let (rel_off, init_off): (bool, bool) = fe_budget_dormant_anchored()
         assert !rel_off && init_off
@@ -231,7 +231,7 @@ test "ferrite_hooks_v2_first_enable_reload_and_vanilla_parity_cold" {
         s.config.insert("vessel.profile", "vanilla_parity")
     })
 
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         assert on_init()
         assert !on_config_reload()
         assert marrow.Core.state_handle_get() == 0u64
@@ -276,7 +276,7 @@ test "ferrite_hooks_v2_first_enable_reload_and_vanilla_parity_cold" {
 
     let h: FerriteV2Holder = FerriteV2Holder.new()
     defer h.release()
-    provide { marrow.SimHostV2(sim) } {
+    provide { marrow.SimHost(sim) } {
         marrow.Save.cfg_set("ferrite.enabled", "")
         assert h.on_config_reload()
     }

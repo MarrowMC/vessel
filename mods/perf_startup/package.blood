@@ -4,7 +4,6 @@ Package {
     unloaded: ["mods/perf_startup/marrow.blood"]
     deps: [
         Dep { name: "wire", caps: [] },
-        Dep { name: "patch", caps: [] },
         Dep { name: "marrow", caps: [] },
     ]
 }
