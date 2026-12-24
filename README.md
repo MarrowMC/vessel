@@ -2,11 +2,11 @@
 
 The performance mod for [Marrow](https://github.com/MarrowMC/marrow), for Minecraft 26.4.1. All performance work for Marrow lives here.
 
-**Status: moved, not finished.** This is the code as it was in Marrow, so that Marrow can be only the core. It will be rebuilt piece by piece.
+**Status: early preview, no live speedup on 26.4.1 yet.** This is the code as it was moved out of Marrow so Marrow can stay core-only. It is being rebuilt piece by piece for `Renderpearl` / `MRHI`.
 
 ## What is here
 
-- `mods/` holds eleven Blood mods: ten features and `vessel`, the pack that bundles them. Today only `perf_terrain` changes anything in the game: it switches on Marrow's native terrain renderer. The other nine compute values that nothing reads yet.
+- `mods/` holds eleven Blood mods: ten features and `vessel`, the pack that bundles them. On Minecraft 26.4.1 none of them deliver a live speedup yet: the legacy OpenGL terrain pipeline is retired, and the hooks needed by `perf_terrain` (`.VesselTerrainRebuild`, `.VesselTerrainDraw`, `.ChunkUnload`), `entitycull` (`.ChunkLoad`, `.ChunkUnload`), and `c2me` (`.ChunkGen`) are currently `SimHost`-only (not dispatched by the 26.4.1 host).
 - `java/` holds the Java performance suite from Marrow's host, with its tests. It does not build here, because it needs Marrow's host classes. It was off by default, and about three quarters of it was never reached in a running game.
 - `bench/ab_parity.json` holds the parity result table (still empty).
 
