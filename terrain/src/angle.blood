@@ -1,0 +1,91 @@
+/// Sine and cosine to the last bit as Java's `StrictMath` gives them, for angles up to about 30.
+///
+/// The method is the one of FreeBSD's msun (fdlibm, by Sun Microsystems, free to use): take off a multiple
+/// of a quarter turn, then two polynomials. Its notice: Copyright (C) 1993 by Sun Microsystems, Inc. All
+/// rights reserved. Developed at SunPro, a Sun Microsystems, Inc. business. Permission to use, copy, modify,
+/// and distribute this software is freely granted, provided that this notice is preserved.
+///
+/// The game calls `Math.sin`, and there Java may use the processor's own version: on ARM the last bit is
+/// another one for 11% of the angles, so the game itself does not promise the same bit on two machines.
+/// It moves the end of an ore by 1e-15 blocks, which once in a while decides a block. We always give the
+/// answer of `StrictMath`, which is the same everywhere.
+namespace terrain.angle
+
+const QUARTER: f64 = 1.57079632673412561417
+const QUARTER_REST: f64 = 0.0000000000607710050650619224932
+const QUARTER_2: f64 = 0.0000000000607710050630396597660
+const QUARTER_2_REST: f64 = 0.00000000000000000000202226624879595063154
+const PER_QUARTER: f64 = 0.636619772367581382433
+
+/// The upper half of the bits, without the sign.
+priv fn top(x: f64) -> u32 { (std.f64.to_bits(x) >> 32).to_u32() & 0x7fff_ffff }
+
+/// `whole` says that `y` is 0 because nothing was taken off; the last bit depends on it.
+priv fn sine(x: f64, y: f64, whole: bool) -> f64 {
+    if top(x) < 0x3e40_0000 { return x }
+    let z = x * x
+    let v = z * x
+    let r = 0.00833333333332248946124 + z * (-0.000198412698298579493134 + z * (0.00000275573137070700676789
+        + z * (-0.0000000250507602534068634195 + z * 0.000000000158969099521155010221)))
+    if whole { return x + v * (-0.166666666666666324348 + z * r) }
+    x - ((z * (0.5 * y - v * r) - y) - v * -0.166666666666666324348)
+}
+
+priv fn cosine(x: f64, y: f64) -> f64 {
+    let ix = top(x)
+    if ix < 0x3e40_0000 { return 1.0 }
+    let z = x * x
+    let r = z * (0.0416666666666666019037 + z * (-0.00138888888888741095749 + z * (0.0000248015872894767294178
+        + z * (-0.000000275573143513906633035 + z * (0.00000000208757232129817482790 + z * -0.0000000000113596475577881948265)))))
+    if ix < 0x3fd3_3333 { return 1.0 - (0.5 * z - (z * r - x * y)) }
+    let q = if ix > 0x3fe9_0000 { 0.28125 } else { std.f64.from_bits((ix - 0x0020_0000).to_u64() << 32) }
+    let h = 0.5 * z - q
+    (1.0 - q) - (h - (z * r - x * y))
+}
+
+/// The quarter turn an angle is nearest to, and the angle from there in two parts.
+priv fn reduce(x: f64) -> (i32, f64, f64) {
+    let ix = top(x)
+    if ix <= 0x3fe9_21fb { return (0, x, 0.0) }
+    let n = if ix < 0x4002_d97c { 1 } else { (x * PER_QUARTER + 0.5).to_i32() }
+    let k = n.to_f64()
+    let r = x - k * QUARTER
+    let w = k * QUARTER_REST
+    let y = r - w
+    // Close to a multiple of a quarter turn too many bits have cancelled.
+    if (ix >> 20).to_i32() - (top(y) >> 20).to_i32() > 16 {
+        let t = r
+        w = k * QUARTER_2
+        r = t - w
+        w = k * QUARTER_2_REST - ((t - r) - w)
+        y = r - w
+    }
+    (n, y, (r - y) - w)
+}
+
+pub fn sin(x: f64) -> f64 {
+    if x < 0.0 { return -sin(-x) }
+    let (n, a, b) = reduce(x)
+    match n & 3 { 0 => sine(a, b, n == 0), 1 => cosine(a, b), 2 => -sine(a, b, false), _ => -cosine(a, b) }
+}
+
+pub fn cos(x: f64) -> f64 {
+    let (n, a, b) = reduce(std.f64.abs(x))
+    match n & 3 { 0 => cosine(a, b), 1 => -sine(a, b, false), 2 => -cosine(a, b), _ => sine(a, b, false) }
+}
+
+/// The game's own coarse sine: a table of 65,536 steps for a full turn.
+pub fn table() -> Vec<f32> {
+    let t: Vec<f32> = std.Vec.filled(65536, 0.0f32)
+    for i in 0..65536u64 { t[i] = sin(i.to_f64() / 10430.378350470453).to_f32() }
+    t[0] = 0.0
+    t[16384] = 1.0
+    t[32768] = 0.0
+    t[49152] = -1.0
+    t
+}
+
+/// The game's sine of an angle that is not negative.
+@inline(always)
+@overflow(wrap)
+pub fn coarse(t: Vec<f32>, x: f64) -> f32 { t[((x * 10430.378350470453 + 0.5).to_i64() & 65535).to_u64()] }

@@ -1,0 +1,55 @@
+/// How warm the land is at a block, and the noises behind that. They are the same in every world, and the host
+/// takes them from the game.
+namespace terrain.cold
+
+/// A layer of simplex noise with the order of its gradients, twice.
+priv struct Layer { frequency: f64, weight: f32, order: [u8; 512] }
+
+pub struct Cold { priv height: Vec<Layer>, priv patches: Vec<Layer>, priv land: Vec<Layer> }
+
+/// Reads the noises from the document, see `terrain.facts`.
+pub fn read(doc: std.json.Value) -> Cold fails { terrain.Unsupported } {
+    let v = terrain.facts.find(doc, "weather")?
+    Cold { height: layers(v, "height")?, patches: layers(v, "patches")?, land: layers(v, "land")? }
+}
+
+priv fn layers(v: std.json.Value, name: str) -> Vec<Layer> fails { terrain.Unsupported } {
+    let out: Vec<Layer> = []
+    let list = terrain.amount.part(v, name)?
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(l) {
+            let order: [u8; 512] = [0u8; 512]
+            let all = terrain.facts.numbers(terrain.amount.part(l, "order")?)?
+            if all.len() != 256 { fail terrain.Unsupported { why: "a noise of the weather with ${all.len()} gradients" } }
+            for k in 0..512u64 { order[k] = all[k & 255].to_u8() }
+            out.push(Layer { frequency: terrain.tree.double(l, "frequency", .None)?, weight: terrain.tree.float(l, "weight")?, order })
+        }
+    }
+    if out.is_empty() { fail terrain.Unsupported { why: "a noise of the weather without layers" } }
+    out
+}
+
+priv fn sum(of: Vec<Layer>, x: f64, z: f64) -> f32 {
+    let all: f32 = 0.0
+    for l in of { all = all + l.weight * terrain.noise.simplex(l.order, x * l.frequency, z * l.frequency) }
+    all
+}
+
+/// The noise over the land that also decides how many flowers grow.
+pub fn Cold.over_land(c: Cold, x: f64, z: f64) -> f32 { sum(c.land, x, z) }
+
+/// The temperature at a block of a biome that is as warm as `warmth`, in frozen biomes with `patchy` only in
+/// places. It falls with the height above the sea.
+@overflow(wrap)
+pub fn Cold.temperature(c: Cold, warmth: f32, patchy: bool, x: i32, y: i32, z: i32, sea: i32) -> f32 {
+    let (wx, wz) = (x.to_f64(), z.to_f64())
+    let t = warmth
+    if patchy {
+        let patch = (sum(c.patches, wx * 0.05, wz * 0.05) * 7.0).to_f64() + sum(c.land, wx * 0.2, wz * 0.2).to_f64()
+        if patch < 0.3 && sum(c.land, wx * 0.09, wz * 0.09).to_f64() < 0.8 { t = 0.2 }
+    }
+    let level = sea + 17
+    if y <= level { return t }
+    let shift = sum(c.height, (x.to_f32() / 8.0).to_f64(), (z.to_f32() / 8.0).to_f64()) * 8.0
+    t - (shift + y.to_f32() - level.to_f32()) * 0.05 / 40.0
+}

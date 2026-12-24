@@ -1,0 +1,64 @@
+namespace terrain.pack_tests
+
+const BLOCKS: terrain.pack.Rule = terrain.pack.Rule { least: 4, most: 8, whole: 16 }
+const BIOMES: terrain.pack.Rule = terrain.pack.Rule { least: 1, most: 3, whole: 7 }
+
+/// Reads a block back as the game does.
+priv fn read(m: terrain.pack.Packer, words: [u64], rule: terrain.pack.Rule, bits: u64, x: u64, y: u64, z: u64) -> u16 {
+    if bits == 0 { return m.palette[0] }
+    let n = y * 256 + z * 16 + x
+    let per = 64 / bits
+    let code = (words[n / per] >> (n % per * bits)) & ((1u64 << bits) - 1)
+    if bits > rule.most { code.to_u16() } else { m.palette[code] }
+}
+
+/// Fills a chunk of two sections with `kinds` values, `step` apart from `first` on, and reads the upper one back.
+@overflow(wrap)
+priv fn back(kinds: u64, rule: terrain.pack.Rule, first: u32, step: u32) -> u64 {
+    let r = terrain.random.Rng.legacy(kinds)
+    let values = [(r.below(kinds.to_u32()) * step + first).to_i16() for i in 0..8192u64]
+    // Every value occurs in the upper section.
+    for k in 0..kinds { values[(k * 5 % 256) * 32 + 16 + k / 256] = (k.to_u32() * step + first).to_i16() }
+    let out: Vec<u64> = std.Vec.filled(1024, 0xffff_ffff_ffff_ffffu64)
+    let m = terrain.pack.Packer.new()
+    // A second use must not see anything of the first.
+    terrain.pack.section(mut m, values, 32, 0, rule, mut out)
+    let bits = terrain.pack.section(mut m, values, 32, 16, rule, mut out)
+    assert m.palette.len() == kinds
+    let counts: Vec<u32> = std.Vec.filled(kinds, 0u32)
+    for x in 0..16u64 { for z in 0..16u64 { for y in 0..16u64 {
+        let v = values[(x * 16 + z) * 32 + 16 + y].to_u16()
+        assert read(m, out, rule, bits, x, y, z) == v
+        for k in 0..kinds { if m.palette[k] == v { counts[k] = counts[k] + 1 } }
+    } } }
+    for k in 0..kinds { assert m.count[k] == counts[k] }
+    bits
+}
+
+test "blocks come back at every number of bits" {
+    // Some values are beyond the signed range.
+    assert back(1, BLOCKS, 32000, 7) == 0
+    assert back(2, BLOCKS, 32000, 7) == 4
+    assert back(16, BLOCKS, 32000, 7) == 4
+    assert back(17, BLOCKS, 32000, 7) == 5
+    assert back(33, BLOCKS, 32000, 7) == 6
+    assert back(100, BLOCKS, 32000, 7) == 7
+    assert back(200, BLOCKS, 32000, 7) == 8
+}
+
+test "the last code of a palette and the first section without one" {
+    assert back(254, BLOCKS, 32000, 7) == 8
+    assert back(255, BLOCKS, 32000, 7) == 8
+    assert back(256, BLOCKS, 32000, 7) == 8
+    assert back(257, BLOCKS, 32000, 7) == 16
+    assert back(400, BLOCKS, 32000, 7) == 16
+}
+
+test "biomes come back at every number of bits" {
+    assert back(1, BIOMES, 0, 3) == 0
+    assert back(2, BIOMES, 0, 3) == 1
+    assert back(4, BIOMES, 0, 3) == 2
+    assert back(8, BIOMES, 0, 3) == 3
+    assert back(9, BIOMES, 0, 3) == 7
+    assert back(40, BIOMES, 0, 3) == 7
+}

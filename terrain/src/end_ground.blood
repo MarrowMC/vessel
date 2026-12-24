@@ -1,0 +1,96 @@
+/// What stands in the End besides chorus plants: small islands, gateways, the platform where players arrive,
+/// and the obsidian spikes with their crystals.
+///
+/// All but the islands always look the same, so the host lets the game build each once in an empty world
+/// and hands over what stands there.
+namespace terrain.end_ground
+
+/// A small island: discs that get smaller downwards.
+pub fn island(mut w: terrain.world.World, mut d: terrain.dice.Dice, stone: u16, x: i32, y: i32, z: i32) {
+    let r = d.below(3).to_f32() + 4.0f32
+    let at = y
+    while r > 0.5 {
+        let least = terrain.ore.floor(-r.to_f64())
+        for px in least..1 - least {
+            for pz in least..1 - least { if (px * px + pz * pz).to_f32() <= (r + 1.0) * (r + 1.0) { w.set(x + px, at, z + pz, stone) } }
+        }
+        r = r - (d.below(2).to_f32() + 0.5)
+        at = at - 1
+    }
+}
+
+/// Equal blocks above each other: the lowest one, how many, and their state.
+@derive(Copy)
+priv struct Run { x: i32, y: i32, z: i32, many: i32, state: u16 }
+
+/// Something that the game has built, in the order in which it did that.
+pub struct Shape { runs: Vec<Run> }
+
+/// Reads runs of blocks: x, y, z, how many upwards, and the state, one after the other.
+pub fn read_shape(b: terrain.blocks.Blocks, v: std.json.Value) -> Shape fails { terrain.Unsupported } {
+    let all = terrain.facts.numbers(v)?
+    let s = Shape { runs: [] }
+    for i in 0..all.len() / 5 {
+        let state = all[5 * i + 4]
+        if state < 0 || state.to_u64() >= b.many { fail terrain.Unsupported { why: "a shape with a block that has no number" } }
+        s.runs.push(Run { x: all[5 * i], y: all[5 * i + 1], z: all[5 * i + 2], many: all[5 * i + 3], state: state.to_u16() })
+    }
+    if s.runs.is_empty() { fail terrain.Unsupported { why: "a shape without blocks" } }
+    s
+}
+
+/// Builds it around a block.
+@overflow(wrap)
+pub fn Shape.place(s: Shape, mut w: terrain.world.World, x: i32, y: i32, z: i32) {
+    for r in s.runs { for up in 0..r.many { w.set(x + r.x, y + r.y + up, z + r.z, r.state) } }
+}
+
+priv struct Spike { x: i32, z: i32, blocks: Shape, crystal: i32 }
+
+pub struct Spikes {
+    all: Vec<Spike>
+    /// What the crystals on top are told.
+    beam: Option<[i32; 3]>
+    invulnerable: bool
+}
+
+/// Finds the spikes of a data pack among the fact `spikes`, or takes the level's own if `list` names none.
+pub fn read_spikes(b: terrain.blocks.Blocks, fact: std.json.Value, beam: Option<[i32; 3]>, invulnerable: bool, list: std.json.Value) -> Spikes fails { terrain.Unsupported } {
+    let all: Vec<Spike> = []
+    if list.len() == 0 {
+        let own = terrain.amount.part(fact, "own")?
+        for i in 0..own.len() { if own.at_view(i) is .Some(made) { all.push(read_spike(b, made)?) } }
+    }
+    let asked = terrain.amount.part(fact, "asked")?
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(v) {
+            let found = false
+            for k in 0..asked.len() {
+                if asked.at_view(k) is .Some(made) { if !found && same(v, made)? { all.push(read_spike(b, made)?); found = true } }
+            }
+            if !found { fail terrain.Unsupported { why: "a spike that the host did not build" } }
+        }
+    }
+    Spikes { all, beam, invulnerable }
+}
+
+priv fn read_spike(b: terrain.blocks.Blocks, v: std.json.Value) -> Spike fails { terrain.Unsupported } {
+    Spike {
+        x: terrain.tree.whole(v, "centerX", .None)?, z: terrain.tree.whole(v, "centerZ", .None)?
+        blocks: read_shape(b, terrain.amount.part(v, "blocks")?)?, crystal: terrain.tree.whole(v, "crystal", .None)?
+    }
+}
+
+priv fn same(a: std.json.Value, b: std.json.Value) -> bool fails { terrain.Unsupported } {
+    for key in ["centerX", "centerZ", "radius", "height"] { if terrain.tree.whole(a, key, .Some(0))? != terrain.tree.whole(b, key, .Some(0))? { return false } }
+    terrain.plants.truth(a, "guarded", false)? == terrain.plants.truth(b, "guarded", false)?
+}
+
+/// Builds the spikes whose middle is in the chunk.
+pub fn Spikes.place(s: Spikes, mut w: terrain.world.World, mut d: terrain.dice.Dice) {
+    for one in s.all {
+        if one.x >> 4 != w.cx || one.z >> 4 != w.cz { continue }
+        one.blocks.place(mut w, one.x, 0, one.z)
+        w.extras.push(terrain.world.Extra.Crystal { at: [one.x, one.crystal, one.z], yaw: d.unit32() * 360.0f32, beam: s.beam, invulnerable: s.invulnerable })
+    }
+}

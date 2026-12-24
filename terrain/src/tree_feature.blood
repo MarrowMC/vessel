@@ -1,0 +1,491 @@
+/// Trees, fallen trees and huge mushrooms as data packs describe them.
+///
+/// A tree is a trunk, leaves around the crowns that the trunk leaves behind, and decorations. All parts
+/// change the world at once, because each looks at what the last one did; only the box of
+/// `terrain.tree_grove` knows what belongs to the tree. When it stands, its edges are settled once.
+namespace terrain.tree_feature
+
+pub struct Tree {
+    wood: terrain.tree_trunk.Wood
+    trunk: terrain.tree_trunk.Trunk
+    leaves: terrain.tree_leaves.Leaves
+    roots: Option<Roots>
+    size: Size
+    decor: Vec<terrain.tree_decor.Decor>
+    /// Vines are no hindrance.
+    past_vines: bool
+}
+
+/// How much room a tree needs at each height, as a distance from its trunk.
+@derive(Copy)
+priv struct Size {
+    limit: i32
+    /// So many blocks from the top the last number counts.
+    upper_limit: i32
+    lower: i32
+    middle: i32
+    upper: i32
+    /// With less room it grows lower, but not lower than this. Less than 0 if it does not grow then.
+    clipped: i32
+}
+
+priv fn Size.at(s: Size, tall: i32, y: i32) -> i32 { if y < s.limit { s.lower } else if y >= tall - s.upper_limit { s.upper } else { s.middle } }
+
+/// The roots of a mangrove.
+priv struct Roots {
+    up: terrain.amount.Amount
+    of: terrain.tree_kit.Stuff
+    above: Option<terrain.tree_kit.Stuff>
+    above_chance: f32
+    through: terrain.blocks.Set
+    mud: terrain.blocks.Set
+    muddy: terrain.tree_kit.Stuff
+    width: i32
+    length: i32
+    skew: f32
+}
+
+pub struct Fallen {
+    log: terrain.tree_kit.Stuff
+    length: terrain.amount.Amount
+    stump: Vec<terrain.tree_decor.Decor>
+    lying: Vec<terrain.tree_decor.Decor>
+}
+
+pub struct Mushroom {
+    red: bool
+    cap: terrain.provider.Provider
+    stem: terrain.provider.Provider
+    radius: i32
+    ground: terrain.check.Test
+    /// For each state of the cap its variants: a bit each for up, north, east, south, west.
+    caps: Vec<Vec<u16>>
+    cap_states: Vec<u16>
+}
+
+/// What all trees of a data pack share.
+pub struct Forest { kit: terrain.tree_kit.Kit, edges: terrain.tree_edge.Edges }
+
+/// What a thread needs to place trees: its own copy of the forest, and memory.
+pub struct Scratch { f: Forest, grove: terrain.tree_grove.Grove, decor: terrain.tree_decor.Scratch, rim: terrain.tree_rim.Rim, spots: Vec<[i32; 3]>, line: Vec<[i32; 3]> }
+
+pub fn Scratch.new(f: Forest) -> Scratch { Scratch { f: f.clone(), grove: terrain.tree_grove.Grove.new(), decor: terrain.tree_decor.Scratch.new(), rim: terrain.tree_rim.Rim.new(), spots: [], line: [] } }
+
+pub fn Forest.new(b: terrain.blocks.Blocks) -> Forest fails { terrain.Unsupported } {
+    Forest { kit: terrain.tree_kit.Kit.new(b)?, edges: terrain.tree_edge.read(b)? }
+}
+
+/// For proofs: what the block at a position answers to the one on `side`. The state it becomes, plus
+/// 0x10000 if it wants an update and 0x20000 if its fluid does, or -1 if its rule is not known.
+pub fn Scratch.answer(s: Scratch, mut w: terrain.world.World, x: i32, y: i32, z: i32, side: u64) -> i32 {
+    w.strayed = false
+    w.ticks.clear()
+    let (nx, ny, nz) = terrain.world.beside(x, y, z, side)
+    let state = w.get(x, y, z)
+    let other = w.get(nx, ny, nz)
+    let out = s.f.edges.answer(mut w, x, y, z, side, state, other).to_i32()
+    for t in w.ticks { out = out | (if t.fluid { 0x20000 } else { 0x10000 }) }
+    w.ticks.clear()
+    if w.strayed { -1 } else { out }
+}
+
+// ---- trees ----
+
+/// How high the tree can grow here without touching anything.
+@overflow(wrap)
+priv fn Tree.room(t: Tree, k: terrain.tree_kit.Kit, mut w: terrain.world.World, tall: i32, x: i32, y: i32, z: i32) -> i32 {
+    for i in 0..tall + 2 {
+        let r = t.size.at(tall, i)
+        for a in -r..r + 1 {
+            for c in -r..r + 1 {
+                let s = w.get(x + a, y + i, z + c)
+                if !t.wood.passes(k, s) || !t.past_vines && k.is(s, terrain.tree_kit.VINE) { return i - 2 }
+            }
+        }
+    }
+    tall
+}
+
+/// Whether moss grows around the trunk, which is a feature of its own: `place` needs it.
+pub fn Tree.has_moss(t: Tree) -> bool { for it in t.decor { if it is .Moss { .. } { return true } }; false }
+
+/// Grows a tree on the block below `x`, `y`, `z`. Returns whether the game takes it for placed.
+pub fn Tree.place(t: Tree, moss: Vec<terrain.feature.Placed>, mut k: terrain.feature.Worker, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    // The moss is placed with the same worker, so the memory of the tree is taken out meanwhile.
+    let s = k.trees.pop() catch { std.NotFound => { w.strayed = true; return false } }
+    let done = t.grow(moss, mut k, mut s, mut w, mut d, x, y, z)
+    k.trees.push(move s)
+    done
+}
+
+@overflow(wrap)
+priv fn Tree.grow(t: Tree, moss: Vec<terrain.feature.Placed>, mut k: terrain.feature.Worker, mut s: Scratch, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    let tall = t.trunk.height(mut d)
+    let leafy = t.leaves.height(mut d, tall)
+    let wide = t.leaves.width(mut d, tall - leafy)
+    let foot = if t.roots is .Some(r) { y + r.up.draw(mut d) } else { y }
+    if std.num.min(y, foot) < w.min_y + 1 || std.num.max(y, foot) + tall + 1 > w.min_y + w.ny { return false }
+    let room = t.room(s.f.kit, mut w, tall, x, foot, z)
+    if room < tall && (t.size.clipped < 0 || room < t.size.clipped) { return false }
+    s.grove.begin(x, y, z)
+    s.decor.begin()
+    if t.roots is .Some(r) { if !r.place(s.f.kit, mut s.grove, mut s.spots, mut s.line, mut w, mut d, x, y, z, foot) { return false } }
+    t.trunk.place(t.wood, s.f.kit, mut w, mut s.grove, mut d, room, x, foot, z)
+    let crowns = std.mem.take(mut s.grove.crowns)
+    for c in crowns { t.leaves.place(t.wood, s.f.kit, mut w, mut s.grove, mut d, c, leafy, wide) }
+    s.grove.crowns = move crowns
+    if s.grove.logs.list.is_empty() && s.grove.leaves.list.is_empty() { return false }
+    for it in t.decor {
+        if it is .Moss { ground, .. } {
+            if terrain.tree_decor.moss_root(ground, mut s.decor, mut w, mut s.grove, mut d) is .Some(p) { let _ = moss[0].set_down(mut k, mut w, mut d, p[0], p[1], p[2]) }
+        }
+        it.place(s.f.kit, mut s.decor, mut w, mut s.grove, mut d)
+    }
+    s.rim.finish(s.f.edges, s.f.kit, mut w, s.grove)
+    true
+}
+
+priv fn Roots.fits(r: Roots, k: terrain.tree_kit.Kit, s: u16) -> bool { k.is(s, terrain.tree_kit.FREE) || r.through.has(s) }
+
+/// Places the roots below a trunk that starts at height `foot`. False if they find no hold.
+@overflow(wrap)
+priv fn Roots.place(r: Roots, k: terrain.tree_kit.Kit, mut g: terrain.tree_grove.Grove, mut spots: Vec<[i32; 3]>, mut line: Vec<[i32; 3]>, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, foot: i32) -> bool {
+    for i in y..foot { if !r.fits(k, w.get(x, i, z)) { return false } }
+    spots.clear()
+    spots.push([x, foot - 1, z])
+    for side in 0..4u64 {
+        let start = [x + terrain.tree_kit.SIDE_X[side], foot, z + terrain.tree_kit.SIDE_Z[side]]
+        line.clear()
+        if !r.grow(k, mut line, mut w, mut d, start, side, [x, foot, z], 0) { return false }
+        for p in line { spots.push(p) }
+        spots.push(start)
+    }
+    for p in spots { r.put(k, mut g, mut w, mut d, p[0], p[1], p[2]) }
+    true
+}
+
+/// Follows a root from a block on. False if it becomes too long.
+@overflow(wrap)
+priv fn Roots.grow(r: Roots, k: terrain.tree_kit.Kit, mut line: Vec<[i32; 3]>, mut w: terrain.world.World, mut d: terrain.dice.Dice, p: [i32; 3], side: u64, from: [i32; 3], layer: i32) -> bool {
+    if layer == r.length || line.len().to_i32() > r.length { return false }
+    let below = [p[0], p[1] - 1, p[2]]
+    let beside = [p[0] + terrain.tree_kit.SIDE_X[side], p[1], p[2] + terrain.tree_kit.SIDE_Z[side]]
+    let far = gap(p[0], from[0]) + gap(p[1], from[1]) + gap(p[2], from[2])
+    let next = below
+    let more: Option<[i32; 3]> = .None
+    if far > r.width - 3 && far <= r.width {
+        if d.unit32() < r.skew { more = .Some([beside[0], beside[1] - 1, beside[2]]) }
+    } else if far <= r.width && !(d.unit32() < r.skew) && d.flip() { next = beside }
+    if r.fits(k, w.get(next[0], next[1], next[2])) {
+        line.push(next)
+        if !r.grow(k, mut line, mut w, mut d, next, side, from, layer + 1) { return false }
+    }
+    if more is .Some(q) {
+        if r.fits(k, w.get(q[0], q[1], q[2])) {
+            line.push(q)
+            if !r.grow(k, mut line, mut w, mut d, q, side, from, layer + 1) { return false }
+        }
+    }
+    true
+}
+
+priv fn gap(a: i32, b: i32) -> i32 { std.num.max(a - b, b - a) }
+
+@overflow(wrap)
+priv fn Roots.put(r: Roots, k: terrain.tree_kit.Kit, mut g: terrain.tree_grove.Grove, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) {
+    let there = w.get(x, y, z)
+    if r.mud.has(there) {
+        let s = r.muddy.draw(mut w, mut d, x, y, z)
+        terrain.tree_trunk.put(mut w, mut g, .Root, x, y, z, r.muddy.soaked(s, k.is(there, terrain.tree_kit.WET)))
+        return
+    }
+    if !r.fits(k, there) { return }
+    let s = r.of.draw(mut w, mut d, x, y, z)
+    terrain.tree_trunk.put(mut w, mut g, .Root, x, y, z, r.of.soaked(s, k.is(there, terrain.tree_kit.WET)))
+    if r.above is .Some(over) {
+        // The game draws first and looks then.
+        if !(d.unit32() < r.above_chance) || !k.is(w.get(x, y + 1, z), terrain.tree_kit.AIR) { return }
+        let top = over.draw(mut w, mut d, x, y + 1, z)
+        terrain.tree_trunk.put(mut w, mut g, .Root, x, y + 1, z, over.soaked(top, false))
+    }
+}
+
+// ---- fallen trees ----
+
+@overflow(wrap)
+pub fn Fallen.place(t: Fallen, mut s: Scratch, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    s.grove.begin(x, y, z)
+    s.decor.begin()
+    t.log_at(s.f.kit, mut s.grove, mut w, mut d, x, y, z, 1)
+    for it in t.stump { it.place(s.f.kit, mut s.decor, mut w, mut s.grove, mut d) }
+    let side = d.below(4).to_u64()
+    let dx = terrain.tree_kit.SIDE_X[side]
+    let dz = terrain.tree_kit.SIDE_Z[side]
+    let long = t.length.draw(mut d) - 2
+    let gap = 2 + d.below(2)
+    let px = x + dx * gap
+    let pz = z + dz * gap
+    // It comes to lie on the first ground from one block above to four below; without ground it stays one lower.
+    let py = y + 1
+    for _ in 0..6i32 {
+        if s.f.kit.is(w.get(px, py, pz), terrain.tree_kit.FREE) && s.f.kit.is(w.get(px, py - 1, pz), terrain.tree_kit.STURDY) { break }
+        py = py - 1
+    }
+    let loose: i32 = 0
+    for i in 0..long {
+        if !s.f.kit.is(w.get(px + dx * i, py, pz + dz * i), terrain.tree_kit.FREE) { return true }
+        if s.f.kit.is(w.get(px + dx * i, py - 1, pz + dz * i), terrain.tree_kit.STURDY) { loose = 0 } else { loose = loose + 1; if loose > 2 { return true } }
+    }
+    s.grove.begin(x, y, z)
+    s.decor.begin()
+    for i in 0..long { t.log_at(s.f.kit, mut s.grove, mut w, mut d, px + dx * i, py, pz + dz * i, if side & 1 == 1 { 0 } else { 2 }) }
+    for it in t.lying { it.place(s.f.kit, mut s.decor, mut w, mut s.grove, mut d) }
+    true
+}
+
+priv fn Fallen.log_at(t: Fallen, k: terrain.tree_kit.Kit, mut g: terrain.tree_grove.Grove, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, axis: u64) {
+    let state = t.log.draw(mut w, mut d, x, y, z)
+    // An upright log is as the provider gives it.
+    if !g.note(.Log, x, y, z) { w.strayed = true }
+    w.set(x, y, z, if axis == 1 { state } else { t.log.turned(state, axis) })
+    for i in 1..3i32 {
+        if k.is(w.get(x, y + i, z), terrain.tree_kit.AIR) { return }
+        w.look_later(x, y + i, z)
+    }
+}
+
+// ---- mushrooms ----
+
+@overflow(wrap)
+pub fn Mushroom.place(m: Mushroom, s: Scratch, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    let k = s.f.kit
+    let tall = d.below(3) + 4
+    if d.below(12) == 0 { tall = tall * 2 }
+    if y < w.min_y + 1 || y + tall + 1 > w.min_y + w.ny - 1 { return false }
+    if !m.ground.holds(mut w, x, y - 1, z) { return false }
+    // The game asks with a height that no mushroom has, so a red one needs room for its stem only.
+    let r = m.radius
+    for i in 0..tall + 1 {
+        let reach = if m.red || i <= 3 { 0 } else { r }
+        for a in -reach..reach + 1 {
+            for c in -reach..reach + 1 { if !k.is(w.get(x + a, y + i, z + c), terrain.tree_kit.AIR | terrain.tree_kit.LEAF) { return false } }
+        }
+    }
+    if m.red {
+        for i in tall - 3..tall + 1 {
+            let reach = if i < tall { r } else { r - 1 }
+            let middle = r - 2
+            for a in -reach..reach + 1 {
+                for c in -reach..reach + 1 {
+                    let ex = a == -reach || a == reach
+                    let ez = c == -reach || c == reach
+                    if i < tall && ex == ez { continue }
+                    m.cap_at(k, mut w, mut d, x, y, z, a, i, c, i >= tall - 1, c < -middle, a > middle, c > middle, a < -middle)
+                }
+            }
+        }
+    } else {
+        for a in -r..r + 1 {
+            for c in -r..r + 1 {
+                let ex = a == -r || a == r
+                let ez = c == -r || c == r
+                if ex && ez { continue }
+                m.cap_at(k, mut w, mut d, x, y, z, a, tall, c, true, c == -r || ex && c == 1 - r, a == r || ez && a == r - 1, c == r || ex && c == r - 1, a == -r || ez && a == 1 - r)
+            }
+        }
+    }
+    for i in 0..tall {
+        let s = m.stem.certain(mut w, mut d, x, y, z)
+        if k.is(w.get(x, y + i, z), terrain.tree_kit.AIR | terrain.tree_kit.SOFT) { w.set(x, y + i, z, s) }
+    }
+    true
+}
+
+/// One block of a cap, `a`, `i`, `c` from the foot. The provider is asked for the foot, whatever the block.
+priv fn Mushroom.cap_at(m: Mushroom, k: terrain.tree_kit.Kit, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, a: i32, i: i32, c: i32, up: bool, north: bool, east: bool, south: bool, west: bool) {
+    let s = m.cap.certain(mut w, mut d, x, y, z)
+    if !k.is(w.get(x + a, y + i, z + c), terrain.tree_kit.AIR | terrain.tree_kit.SOFT) { return }
+    let faces: u64 = 0
+    for on in [west, south, east, north, up] { faces = faces * 2 + (if on { 1 } else { 0 }) }
+    for n in 0..m.cap_states.len() { if m.cap_states[n] == s { s = m.caps[n][faces]; break } }
+    w.set(x + a, y + i, z + c, s)
+}
+
+// ---- reading ----
+
+priv fn provider(doc: std.json.Value, n: terrain.check.Names, v: std.json.Value, key: str) -> terrain.provider.Provider fails { terrain.Unsupported } { terrain.provider.read(doc, n, terrain.amount.part(v, key)?)? }
+
+priv fn stuff(doc: std.json.Value, n: terrain.check.Names, v: std.json.Value, key: str) -> terrain.tree_kit.Stuff fails { terrain.Unsupported } { terrain.tree_kit.Stuff.new(n.blocks, provider(doc, n, v, key)?) }
+
+priv fn number(v: std.json.Value, key: str) -> terrain.amount.Amount fails { terrain.Unsupported } { terrain.amount.read(terrain.amount.part(v, key)?)? }
+
+priv fn whole(v: std.json.Value, key: str, or: i32) -> i32 fails { terrain.Unsupported } { terrain.tree.whole(v, key, .Some(or))? }
+
+pub fn read_tree(doc: std.json.Value, n: terrain.check.Names, v: std.json.Value) -> Tree fails { terrain.Unsupported } {
+    let b = n.blocks
+    let trunk = terrain.amount.part(v, "trunk_placer")?
+    let leaves = terrain.amount.part(v, "foliage_placer")?
+    let size = terrain.amount.part(v, "minimum_size")?
+    let kind = terrain.amount.kind(trunk, "type")
+    let shape: terrain.tree_trunk.Shape = match kind {
+        "straight_trunk_placer" => .Straight { width: if trunk.get_view("trunk_width") is .Some(a) { terrain.amount.read(a)? } else { .Same { n: 1 } } }
+        "forking_trunk_placer" => .Forking
+        "giant_trunk_placer" => .Giant
+        "mega_jungle_trunk_placer" => .MegaJungle
+        "dark_oak_trunk_placer" => .DarkOak
+        "fancy_trunk_placer" => .Fancy
+        "bending_trunk_placer" => .Bending { leaves_from: whole(trunk, "min_height_for_leaves", 1)?, length: number(trunk, "bend_length")? }
+        "poplar_trunk_placer" => .Poplar { above: number(trunk, "trunk_height_above_branches")?, branches: number(trunk, "branch_amount")? }
+        "upwards_branching_trunk_placer" => .Upwards { steps: number(trunk, "extra_branch_steps")?, chance: terrain.tree.float(trunk, "place_branch_per_log_probability")?, length: number(trunk, "extra_branch_length")? }
+        "cherry_trunk_placer" => {
+            let start = terrain.amount.part(trunk, "branch_start_offset_from_top")?
+            .Cherry {
+                branches: number(trunk, "branch_count")?, length: number(trunk, "branch_horizontal_length")?
+                start: [terrain.tree.whole(start, "min_inclusive", .None)?, terrain.tree.whole(start, "max_inclusive", .None)?], end: number(trunk, "branch_end_offset_from_top")?
+            }
+        }
+        _ => { fail terrain.Unsupported { why: "trunk $kind" } }
+    }
+    let through: Option<terrain.blocks.Set> = .None
+    if kind == "upwards_branching_trunk_placer" { through = .Some(b.set(terrain.amount.part(trunk, "can_grow_through")?)?) }
+    let decor = read_decor(doc, n, v, "decorators")?
+    let t = Tree {
+        wood: terrain.tree_trunk.Wood { logs: stuff(doc, n, v, "trunk_provider")?, below: provider(doc, n, v, "below_trunk_provider")?, through }
+        trunk: terrain.tree_trunk.Trunk { base: terrain.tree.whole(trunk, "base_height", .None)?, more_a: terrain.tree.whole(trunk, "height_rand_a", .None)?, more_b: terrain.tree.whole(trunk, "height_rand_b", .None)?, shape }
+        leaves: terrain.tree_leaves.Leaves { radius: number(leaves, "radius")?, offset: number(leaves, "offset")?, shape: read_leaves(leaves)?, of: stuff(doc, n, v, "foliage_provider")? }
+        roots: .None, size: read_size(size)?, decor, past_vines: if v.get_view("ignore_vines") is .Some(y) { y.as_bool() ?? false } else { false }
+    }
+    if v.get_view("root_placer") is .Some(r) { t.roots = .Some(read_roots(doc, n, r)?) }
+    // The box around a tree has this much room above its foot.
+    let up = if t.roots is .Some(r) { r.up.most() } else { 0 }
+    let most = t.trunk.base + t.trunk.more_a + t.trunk.more_b
+    if most + up > 36 { fail terrain.Unsupported { why: "a tree of ${most + up} blocks" } }
+    t
+}
+
+priv fn read_leaves(v: std.json.Value) -> terrain.tree_leaves.Shape fails { terrain.Unsupported } {
+    let kind = terrain.amount.kind(v, "type")
+    match kind {
+        "blob_foliage_placer" => .Blob { height: terrain.tree.whole(v, "height", .None)? }
+        "fancy_foliage_placer" => .Fancy { height: terrain.tree.whole(v, "height", .None)? }
+        "bush_foliage_placer" => .Bush { height: terrain.tree.whole(v, "height", .None)? }
+        "jungle_foliage_placer" => .MegaJungle { height: terrain.tree.whole(v, "height", .None)? }
+        "spruce_foliage_placer" => .Spruce { trunk: number(v, "trunk_height")? }
+        "pine_foliage_placer" => .Pine { height: number(v, "height")? }
+        "mega_pine_foliage_placer" => .MegaPine { height: number(v, "crown_height")? }
+        "acacia_foliage_placer" => .Acacia
+        "dark_oak_foliage_placer" => .DarkOak
+        "random_spread_foliage_placer" => {
+            if number(v, "radius")?.least() < 1 { fail terrain.Unsupported { why: "scattered leaves without a radius" } }
+            .Scattered { height: number(v, "foliage_height")?, tries: terrain.tree.whole(v, "leaf_placement_attempts", .None)? }
+        }
+        "cherry_foliage_placer" => .Cherry {
+            height: number(v, "height")?, hole: terrain.tree.float(v, "wide_bottom_layer_hole_chance")?, corner: terrain.tree.float(v, "corner_hole_chance")?
+            hanging: terrain.tree.float(v, "hanging_leaves_chance")?, longer: terrain.tree.float(v, "hanging_leaves_extension_chance")?
+        }
+        "poplar_foliage_placer" => .Poplar { height: number(v, "height")?, hole: terrain.tree.float(v, "side_hole_chance")? }
+        _ => { fail terrain.Unsupported { why: "leaves $kind" } }
+    }
+}
+
+priv fn read_size(v: std.json.Value) -> Size fails { terrain.Unsupported } {
+    let kind = terrain.amount.kind(v, "type")
+    let s = Size { limit: whole(v, "limit", 1)?, upper_limit: -1000, lower: whole(v, "lower_size", 0)?, middle: 0, upper: whole(v, "upper_size", 1)?, clipped: whole(v, "min_clipped_height", -1)? }
+    match kind {
+        "two_layers_feature_size" => { s.middle = s.upper }
+        "three_layers_feature_size" => {
+            s.middle = whole(v, "middle_size", 1)?
+            s.upper_limit = whole(v, "upper_limit", 1)?
+        }
+        _ => { fail terrain.Unsupported { why: "tree size $kind" } }
+    }
+    s
+}
+
+priv fn read_roots(doc: std.json.Value, n: terrain.check.Names, v: std.json.Value) -> Roots fails { terrain.Unsupported } {
+    let kind = terrain.amount.kind(v, "type")
+    if kind != "mangrove_root_placer" { fail terrain.Unsupported { why: "roots $kind" } }
+    let m = terrain.amount.part(v, "mangrove_root_placement")?
+    let r = Roots {
+        up: number(v, "trunk_offset_y")?, of: stuff(doc, n, v, "root_provider")?, above: .None, above_chance: 0.0
+        through: n.blocks.set(terrain.amount.part(m, "can_grow_through")?)?, mud: n.blocks.set(terrain.amount.part(m, "muddy_roots_in")?)?, muddy: stuff(doc, n, m, "muddy_roots_provider")?
+        width: terrain.tree.whole(m, "max_root_width", .None)?, length: terrain.tree.whole(m, "max_root_length", .None)?, skew: terrain.tree.float(m, "random_skew_chance")?
+    }
+    if v.get_view("above_root_placement") is .Some(a) {
+        r.above = .Some(stuff(doc, n, a, "above_root_provider")?)
+        r.above_chance = terrain.tree.float(a, "above_root_placement_chance")?
+    }
+    if r.up.least() < 0 || r.length > 18 { fail terrain.Unsupported { why: "roots that reach too far down" } }
+    r
+}
+
+priv fn read_ways(v: std.json.Value) -> Vec<u64> fails { terrain.Unsupported } {
+    let list = terrain.amount.part(v, "directions")?
+    let out: Vec<u64> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(w) { for k in 0..6u64 { if terrain.provider.WAYS[k] == (w.as_str() ?? "") { out.push(k) } } } }
+    if out.is_empty() { fail terrain.Unsupported { why: "a decorator without directions" } }
+    out
+}
+
+priv fn read_decor(doc: std.json.Value, n: terrain.check.Names, v: std.json.Value, key: str) -> Vec<terrain.tree_decor.Decor> fails { terrain.Unsupported } {
+    let list = terrain.amount.part(v, key)?
+    let out: Vec<terrain.tree_decor.Decor> = []
+    for i in 0..list.len() {
+        let .Some(e) = list.at_view(i) else { continue }
+        let kind = terrain.amount.kind(e, "type")
+        out.push(match kind {
+            "beehive" => .Beehive { chance: terrain.tree.float(e, "probability")? }
+            "cocoa" => .Cocoa { chance: terrain.tree.float(e, "probability")? }
+            "trunk_vine" => .TrunkVines
+            "leave_vine" => .LeafVines { chance: terrain.tree.float(e, "probability")? }
+            "creaking_heart" => .Heart { chance: terrain.tree.float(e, "probability")? }
+            "shelf_mushroom" => .Shelves { chance: terrain.tree.float(e, "probability")? }
+            "alter_ground" => .Ground { of: provider(doc, n, e, "provider")? }
+            "place_on_ground" => {
+                let (radius, height) = (whole(e, "radius", 2)?, whole(e, "height", 1)?)
+                if radius > 16 || height > 15 { fail terrain.Unsupported { why: "litter spread over $radius by $height blocks" } }
+                .Litter { tries: whole(e, "tries", 128)?, radius, height, of: provider(doc, n, e, "block_state_provider")? }
+            }
+            "attached_to_logs" => .OnLogs { chance: terrain.tree.float(e, "probability")?, of: provider(doc, n, e, "block_provider")?, ways: read_ways(e)? }
+            "attached_to_leaves" => .OnLeaves {
+                chance: terrain.tree.float(e, "probability")?, wide: terrain.tree.whole(e, "exclusion_radius_xz", .None)?, high: terrain.tree.whole(e, "exclusion_radius_y", .None)?
+                of: provider(doc, n, e, "block_provider")?, room: terrain.tree.whole(e, "required_empty_blocks", .None)?, ways: read_ways(e)?
+            }
+            "pale_moss" => .Moss { leaves: terrain.tree.float(e, "leaves_probability")?, trunk: terrain.tree.float(e, "trunk_probability")?, ground: terrain.tree.float(e, "ground_probability")? }
+            _ => { fail terrain.Unsupported { why: "tree decorator $kind" } }
+        })
+    }
+    out
+}
+
+pub fn read_fallen(doc: std.json.Value, n: terrain.check.Names, v: std.json.Value) -> Fallen fails { terrain.Unsupported } {
+    let length = number(v, "log_length")?
+    if length.most() > 16 { fail terrain.Unsupported { why: "a fallen tree of more than 16 blocks" } }
+    Fallen { log: stuff(doc, n, v, "trunk_provider")?, length, stump: read_decor(doc, n, v, "stump_decorators")?, lying: read_decor(doc, n, v, "log_decorators")? }
+}
+
+pub fn read_mushroom(doc: std.json.Value, n: terrain.check.Names, v: std.json.Value) -> Mushroom fails { terrain.Unsupported } {
+    let b = n.blocks
+    let red = terrain.amount.kind(v, "type") == "huge_red_mushroom"
+    let m = Mushroom {
+        red, cap: terrain.provider.read(doc, n, terrain.amount.part(v, "cap_provider")?)?, stem: terrain.provider.read(doc, n, terrain.amount.part(v, "stem_provider")?)?
+        radius: whole(v, "foliage_radius", 2)?, ground: terrain.check.read(n, terrain.amount.part(v, "can_place_on")?)?, caps: [], cap_states: []
+    }
+    if m.radius < 1 || m.radius > 16 { fail terrain.Unsupported { why: "a mushroom with a radius of ${m.radius}" } }
+    for s in m.cap.states() {
+        let row: Vec<u16> = []
+        for faces in 0..32u32 {
+            let t = s
+            for i in 0..5u64 {
+                // Only a red cap sets its upper face.
+                if i == 0 && !red { continue }
+                let on = if (faces >> i.to_u32()) & 1 == 1 { "true" } else { "false" }
+                t = b.with(t, ["up", "north", "east", "south", "west"][i], on) ?? t
+            }
+            row.push(t)
+        }
+        m.caps.push(move row)
+        m.cap_states.push(s)
+    }
+    m
+}

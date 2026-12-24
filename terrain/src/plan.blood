@@ -1,0 +1,599 @@
+/// What is to be done for some finished chunks, and in which order. Knows nothing of blocks.
+///
+/// ## The order of decoration
+///
+/// Decorating a chunk reads and changes the 3 x 3 chunks around it, so of two chunks at most two apart the later
+/// one sees what the earlier one did. The game leaves their order to chance. Here it is fixed: every chunk has a
+/// turn by its place in a square of 4 x 4, and of two chunks that close the one with the lower turn is first,
+/// whatever is asked for first. So a seed always gives the same world. Chunks further apart do not matter to each other.
+///
+/// The turns are those with the smallest rim: a chunk waits for 22 others, none more than 5 away. With 3 x 3 turns
+/// the best order waits for 94, up to 8 away. Found by trying many orders, see `perf-ledger-region.md`.
+///
+/// ## Tasks
+///
+/// A task is taken by one thread. It is offered only when all it needs is there, and no two tasks that are out
+/// at once touch the same chunk, so nobody ever waits for a certain other thread.
+namespace terrain.plan
+
+const SIDE: i32 = 4
+const TURN: [u8; 16] = [0, 1, 7, 6, 12, 14, 10, 8, 15, 13, 11, 9, 3, 2, 5, 4]
+/// No chunk waits for one further away.
+const REACH: i32 = 5
+
+/// When a chunk is decorated.
+@overflow(wrap)
+pub fn turn(x: i32, z: i32) -> u8 { TURN[((x & (SIDE - 1)) * SIDE + (z & (SIDE - 1))).to_u64()] }
+
+/// Tells a host the order, for proofs: `out` gets the turns of a square, x first, z fastest. Returns its side in the low 16
+/// bits, and above them how many chunks away the furthest one is that a chunk waits for.
+@export("vessel_region_turns")
+pub fn turns(mut out: [i32]) -> i32 {
+    for i in 0..TURN.len() { out[i] = TURN[i].to_i32() }
+    SIDE | REACH << 16
+}
+
+/// How far a chunk is.
+pub const NONE: u8 = 0
+pub const BARE: u8 = 1
+/// It has had its turn. Its blocks are final when all eight around it have, too.
+pub const DONE: u8 = 2
+
+/// Finds the structures that start in 8 x 8 chunks.
+pub const STARTS: u8 = 4
+/// Walks the carvers of 16 x 16 chunks.
+pub const CAVES: u8 = 3
+/// Makes bare chunks of a square of `TILE`.
+pub const LAND: u8 = 2
+pub const DECORATE: u8 = 1
+/// Lights and packs finished chunks of a square of `TILE`.
+pub const FINISH: u8 = 0
+
+/// Chunks along a side of a task of land and of light.
+pub const TILE: i32 = 4
+const START: i32 = 8
+const CAVE: i32 = 16
+/// So far away structures begin that reach a chunk.
+const FARTHEST: i32 = 8
+/// Room around the wanted chunks: light, decorations beside it, those before them, and land beside those.
+const RIM: i32 = 2 + REACH + 1
+
+/// Something for one thread. `order` tells for how near a chunk it is.
+@derive(Copy)
+pub struct Task { pub kind: u8, pub x: i32, pub z: i32, pub order: u32 }
+
+const NEVER: u32 = 0xffff_ffff
+
+/// Tasks of one kind, one for each square of a grid.
+priv struct Grid {
+    side: i32
+    x: i32
+    z: i32
+    nx: i32
+    nz: i32
+    /// For how near a chunk it is needed, or `NEVER`.
+    order: Vec<u32>
+    /// It has been offered to the threads.
+    out: Vec<bool>
+    there: Vec<bool>
+}
+
+@overflow(wrap)
+priv fn Grid.new(side: i32, x: i32, z: i32, nx: i32, nz: i32, more: i32) -> Grid {
+    let (gx, gz, mx, mz) = (x / side - more, z / side - more, nx / side + 2 * more, nz / side + 2 * more)
+    let n = (mx * mz).to_u64()
+    Grid { side, x: gx, z: gz, nx: mx, nz: mz, order: std.Vec.filled(n, NEVER), out: std.Vec.filled(n, false), there: std.Vec.filled(n, false) }
+}
+
+/// The place of the square with chunk `(x, z)`. The shift is a division that rounds down.
+@inline(always)
+@overflow(wrap)
+priv fn Grid.at(g: Grid, x: i32, z: i32) -> u64 {
+    let by = std.u32.trailing_zeros(g.side.to_u32()).to_i32()
+    (((x >> by) - g.x) * g.nz + (z >> by) - g.z).to_u64()
+}
+
+priv fn Grid.need(mut g: Grid, at: u64, order: u32) { g.order[at] = std.num.min(g.order[at], order) }
+
+/// The task for square `i`, which is out from now on.
+@overflow(wrap)
+priv fn Grid.hand_out(mut g: Grid, kind: u8, i: u64) -> Task {
+    let n = i.to_i32()
+    g.out[i] = true
+    Task { kind, x: (g.x + n / g.nz) * g.side, z: (g.z + n % g.nz) * g.side, order: g.order[i] }
+}
+
+pub struct Plan {
+    /// The chunks that are known: a rectangle whose sides are multiples of 16.
+    pub x: i32
+    pub z: i32
+    pub nx: i32
+    pub nz: i32
+    stage: Vec<u8>
+    /// It will not have its turn: only the game can do that, or something that comes before.
+    gone: Vec<bool>
+    /// Its blocks are here.
+    held: Vec<bool>
+    /// A thread has it now.
+    lent: Vec<bool>
+    finished: Vec<bool>
+    /// For how near a chunk it must be decorated or finished, or `NEVER`.
+    decorate: Vec<u32>
+    finish: Vec<u32>
+    land: Vec<u32>
+    offered: Vec<bool>
+    starts: Grid
+    caves: Grid
+    lands: Grid
+    lights: Grid
+    /// By squares of land: what the carvers remove is no longer there.
+    spent: Vec<bool>
+    pub has_caves: bool
+    ready: Vec<Task>
+    /// Tasks that are not done yet.
+    pub open: u64
+    /// Wanted chunks that only the game can make, x then z.
+    pub lost: Vec<i32>
+}
+
+pub fn Plan.new(has_caves: bool) -> Plan { sized(has_caves, 0, 0, 0, 0) }
+
+priv fn sized(has_caves: bool, x: i32, z: i32, nx: i32, nz: i32) -> Plan {
+    let n = (nx * nz).to_u64()
+    Plan {
+        spent: std.Vec.filled(n / (TILE * TILE).to_u64(), false)
+        x, z, nx, nz, stage: std.Vec.filled(n, NONE), gone: std.Vec.filled(n, false), held: std.Vec.filled(n, false), lent: std.Vec.filled(n, false), finished: std.Vec.filled(n, false)
+        decorate: std.Vec.filled(n, NEVER), finish: std.Vec.filled(n, NEVER), land: std.Vec.filled(n, NEVER), offered: std.Vec.filled(n, false)
+        starts: Grid.new(START, x, z, nx, nz, 1), caves: Grid.new(CAVE, x, z, nx, nz, 0), lands: Grid.new(TILE, x, z, nx, nz, 0), lights: Grid.new(TILE, x, z, nx, nz, 0)
+        has_caves, ready: [], open: 0, lost: []
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Plan.has(p: Plan, x: i32, z: i32) -> bool { x >= p.x && z >= p.z && x < p.x + p.nx && z < p.z + p.nz }
+
+/// The number of a chunk.
+@inline(always)
+@overflow(wrap)
+pub fn Plan.at(p: Plan, x: i32, z: i32) -> u64 { ((x - p.x) * p.nz + z - p.z).to_u64() }
+
+/// The number of the square of a task among those of its kind.
+pub fn Plan.start_at(p: Plan, x: i32, z: i32) -> u64 { p.starts.at(x, z) }
+pub fn Plan.land_at(p: Plan, x: i32, z: i32) -> u64 { p.lands.at(x, z) }
+pub fn Plan.start_count(p: Plan) -> u64 { p.starts.order.len() }
+/// The first chunk of a square of starts, and whether a chunk is in one of them.
+@overflow(wrap)
+pub fn Plan.start_place(p: Plan, i: u64) -> (i32, i32) { ((p.starts.x + i.to_i32() / p.starts.nz) * START, (p.starts.z + i.to_i32() % p.starts.nz) * START) }
+@overflow(wrap)
+pub fn Plan.has_start(p: Plan, x: i32, z: i32) -> bool { x >= p.x - START && z >= p.z - START && x < p.x + p.nx + START && z < p.z + p.nz + START }
+
+/// Whether the land of a chunk is still to be made.
+pub fn Plan.wants_land(p: Plan, x: i32, z: i32) -> bool { let i = p.at(x, z); p.stage[i] == NONE && p.land[i] != NEVER }
+
+/// Whether a chunk belongs to the wanted ones that are not finished.
+pub fn Plan.wants_finish(p: Plan, x: i32, z: i32) -> bool { let i = p.at(x, z); p.finish[i] != NEVER && !p.finished[i] }
+
+pub fn Plan.is_held(p: Plan, x: i32, z: i32) -> bool { p.has(x, z) && p.held[p.at(x, z)] }
+
+/// Whether a chunk has had its turn, and what it left still counts. If not, it will be decorated again before anything needs it.
+pub fn Plan.is_done(p: Plan, x: i32, z: i32) -> bool { p.has(x, z) && p.stage[p.at(x, z)] == DONE }
+
+pub fn Plan.is_lent(p: Plan, x: i32, z: i32) -> bool { p.lent[p.at(x, z)] }
+
+@overflow(wrap)
+priv fn down(x: i32) -> i32 { x & -CAVE }
+
+/// The rectangle that a plan for these chunks needs, together with the one of `p` if that knows any.
+@overflow(wrap)
+priv fn frame(p: Plan, wanted: [i32]) -> (i32, i32, i32, i32) {
+    let (x0, z0, x1, z1) = (std.i32.MAX, std.i32.MAX, std.i32.MIN, std.i32.MIN)
+    if p.nx > 0 { x0 = p.x; z0 = p.z; x1 = p.x + p.nx - 1; z1 = p.z + p.nz - 1 }
+    for i in 0..wanted.len() / 2 {
+        let (x, z) = (wanted[2 * i], wanted[2 * i + 1])
+        x0 = std.num.min(x0, x - RIM)
+        z0 = std.num.min(z0, z - RIM)
+        x1 = std.num.max(x1, x + RIM)
+        z1 = std.num.max(z1, z + RIM)
+    }
+    (down(x0), down(z0), down(x1) + CAVE - down(x0), down(z1) + CAVE - down(z0))
+}
+
+/// Plans these chunks, x then z. What stands first is done first. Returns the new plan, which knows what the old one
+/// did, and whether everything has to begin anew: then something that is needed was thrown away, and nothing
+/// that is left can be used. No task may be out.
+pub fn Plan.next(p: Plan, wanted: [i32]) -> (Plan, bool) {
+    let (x, z, nx, nz) = frame(p, wanted)
+    let q = sized(p.has_caves, x, z, nx, nz)
+    for i in 0..p.nx {
+        for j in 0..p.nz {
+            let (from, to) = (p.at(p.x + i, p.z + j), q.at(p.x + i, p.z + j))
+            q.stage[to] = p.stage[from]
+            q.held[to] = p.held[from]
+            q.finished[to] = p.finished[from]
+        }
+    }
+    copy(p.starts, mut q.starts)
+    copy(p.caves, mut q.caves)
+    p.tell_spent(mut q)
+    if q.want(wanted) { q.offer_first(); return (move q, false) }
+    let fresh = Plan.new(p.has_caves)
+    let (fx, fz, fnx, fnz) = frame(fresh, wanted)
+    let r = sized(p.has_caves, fx, fz, fnx, fnz)
+    let _ = r.want(wanted)
+    r.offer_first()
+    (move r, true)
+}
+
+/// Takes over which squares are there.
+@overflow(wrap)
+priv fn copy(old: Grid, mut new: Grid) {
+    for i in 0..old.nx {
+        for j in 0..old.nz {
+            let (x, z) = (old.x + i, old.z + j)
+            if x < new.x || z < new.z || x >= new.x + new.nx || z >= new.z + new.nz { continue }
+            new.there[((x - new.x) * new.nz + z - new.z).to_u64()] = old.there[(i * old.nz + j).to_u64()]
+        }
+    }
+}
+
+/// Forgets the blocks of all chunks outside a rectangle. Which ones have been decorated stays known a little further, because
+/// they have written into those that are kept.
+@overflow(wrap)
+pub fn Plan.keep(p: Plan, x: i32, z: i32, nx: i32, nz: i32) -> Plan {
+    let x0 = down(std.num.max(x - 2, p.x))
+    let z0 = down(std.num.max(z - 2, p.z))
+    let x1 = down(std.num.min(x + nx + 1, p.x + p.nx - 1)) + CAVE
+    let z1 = down(std.num.min(z + nz + 1, p.z + p.nz - 1)) + CAVE
+    if x1 <= x0 || z1 <= z0 { return Plan.new(p.has_caves) }
+    let q = sized(p.has_caves, x0, z0, x1 - x0, z1 - z0)
+    for i in x0..x1 {
+        for j in z0..z1 {
+            let (from, to) = (p.at(i, j), q.at(i, j))
+            let inside = i >= x && j >= z && i < x + nx && j < z + nz
+            q.stage[to] = p.stage[from]
+            q.finished[to] = p.finished[from]
+            q.held[to] = p.held[from] && inside
+            if !q.held[to] && q.stage[to] != DONE { q.stage[to] = NONE }
+        }
+    }
+    copy(p.starts, mut q.starts)
+    copy(p.caves, mut q.caves)
+    p.tell_spent(mut q)
+    q
+}
+
+@overflow(wrap)
+priv fn Plan.tell_spent(p: Plan, mut q: Plan) {
+    for i in 0..p.nx / TILE {
+        for j in 0..p.nz / TILE {
+            let (x, z) = (p.x + i * TILE, p.z + j * TILE)
+            if q.has(x, z) { let to = q.lands.at(x, z); q.spent[to] = p.spent[p.lands.at(x, z)] }
+        }
+    }
+}
+
+/// Works out all that the wanted chunks need. Returns false if that can not be done with what is left.
+@overflow(wrap)
+priv fn Plan.want(mut p: Plan, wanted: [i32]) -> bool {
+    let next: Vec<(i32, i32)> = []
+    for i in 0..wanted.len() / 2 {
+        let (x, z) = (wanted[2 * i], wanted[2 * i + 1])
+        let at = p.at(x, z)
+        let order = i.to_u32()
+        if p.finish[at] != NEVER { continue }
+        if p.finished[at] { return false }
+        p.finish[at] = order
+        for dx in -2i32..=2 { for dz in -2i32..=2 { next.push((x + dx, z + dz)) } }
+        for dx in -1i32..=1 { for dz in -1i32..=1 { if p.stage[p.at(x + dx, z + dz)] == DONE && !p.held[p.at(x + dx, z + dz)] { return false } } }
+        while !next.is_empty() {
+            let (cx, cz) = next.pop() ?? (0, 0)
+            let c = p.at(cx, cz)
+            if p.decorate[c] != NEVER || p.stage[c] == DONE { continue }
+            p.decorate[c] = order
+            for dx in -2i32..=2 {
+                for dz in -2i32..=2 {
+                    let (qx, qz) = (cx + dx, cz + dz)
+                    if dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1 && !p.want_land(qx, qz, order) { return false }
+                    if turn(qx, qz) < turn(cx, cz) { next.push((qx, qz)) }
+                }
+            }
+        }
+        p.lights.need(p.lights.at(x, z), order)
+    }
+    true
+}
+
+/// Notes that a chunk's blocks are needed. Returns false if they were thrown away, or if they would lack what decorated
+/// chunks have written into them.
+@overflow(wrap)
+priv fn Plan.want_land(mut p: Plan, x: i32, z: i32, order: u32) -> bool {
+    let at = p.at(x, z)
+    if p.stage[at] != NONE { return p.held[at] }
+    if p.land[at] != NEVER { return true }
+    for dx in -1i32..=1 { for dz in -1i32..=1 { if p.has(x + dx, z + dz) && p.stage[p.at(x + dx, z + dz)] == DONE { return false } } }
+    p.land[at] = order
+    p.lands.need(p.lands.at(x, z), order)
+    if p.has_caves {
+        let cave = p.caves.at(x, z)
+        p.caves.need(cave, order)
+        if p.spent[p.lands.at(x, z)] { p.caves.there[cave] = false }
+    }
+    for i in -1i32..=1 { for j in -1i32..=1 { p.starts.need(p.starts.at(x + i * FARTHEST, z + j * FARTHEST), order) } }
+    true
+}
+
+/// Counts the tasks and offers those that need nothing else.
+@overflow(wrap)
+priv fn Plan.offer_first(mut p: Plan) {
+    for i in 0..p.starts.order.len() { if p.starts.order[i] != NEVER && !p.starts.there[i] { p.open = p.open + 1; p.offer(STARTS, i) } }
+    for i in 0..p.caves.order.len() { if p.caves.order[i] != NEVER && !p.caves.there[i] { p.open = p.open + 1; p.offer(CAVES, i) } }
+    for i in 0..p.lands.order.len() { if p.lands.order[i] != NEVER { p.open = p.open + 1; p.look_at_land(i) } }
+    for i in 0..p.lights.order.len() { if p.lights.order[i] != NEVER { p.open = p.open + 1; p.look_at_light(i) } }
+    for i in 0..p.nx { for j in 0..p.nz { if p.decorate[(i * p.nz + j).to_u64()] != NEVER { p.open = p.open + 1; p.look_at_chunk(p.x + i, p.z + j) } } }
+}
+
+/// Offers square `i` of a grid.
+priv fn Plan.offer(mut p: Plan, kind: u8, i: u64) {
+    let t = match kind { STARTS => p.starts.hand_out(kind, i), CAVES => p.caves.hand_out(kind, i), LAND => p.lands.hand_out(kind, i), _ => p.lights.hand_out(kind, i) }
+    p.ready.push(t)
+}
+
+/// Offers a square of land if its caves and all structures that can reach it are there.
+@overflow(wrap)
+priv fn Plan.look_at_land(mut p: Plan, i: u64) {
+    if p.lands.order[i] == NEVER || p.lands.out[i] || p.lands.there[i] { return }
+    let (x, z) = ((p.lands.x + i.to_i32() / p.lands.nz) * TILE, (p.lands.z + i.to_i32() % p.lands.nz) * TILE)
+    if p.has_caves && !p.caves.there[p.caves.at(x, z)] { return }
+    for dx in -1i32..=1 { for dz in -1i32..=1 { if !p.starts.there[p.starts.at(x + dx * FARTHEST, z + dz * FARTHEST)] { return } } }
+    p.offer(LAND, i)
+}
+
+/// Offers the decoration of a chunk if all is there and all that come before it are done.
+@overflow(wrap)
+priv fn Plan.look_at_chunk(mut p: Plan, x: i32, z: i32) {
+    if !p.has(x, z) { return }
+    let at = p.at(x, z)
+    if p.decorate[at] == NEVER || p.offered[at] || p.stage[at] != BARE { return }
+    for dx in -2i32..=2 {
+        for dz in -2i32..=2 {
+            let c = p.at(x + dx, z + dz)
+            if dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1 && (!p.held[c] || p.lent[c]) { return }
+            if turn(x + dx, z + dz) < turn(x, z) && p.stage[c] != DONE { return }
+        }
+    }
+    p.offered[at] = true
+    p.ready.push(Task { kind: DECORATE, x, z, order: p.decorate[at] })
+}
+
+/// Offers a square of light if the blocks of its chunks and of those beside are final. Two squares beside each other
+/// need the same chunks, so `take` still has to look whether they are here.
+@overflow(wrap)
+priv fn Plan.look_at_light(mut p: Plan, i: u64) {
+    if p.lights.order[i] == NEVER || p.lights.out[i] || p.lights.there[i] { return }
+    let (x, z) = ((p.lights.x + i.to_i32() / p.lights.nz) * TILE, (p.lights.z + i.to_i32() % p.lights.nz) * TILE)
+    for k in 0..TILE * TILE {
+        let (cx, cz) = (x + k / TILE, z + k % TILE)
+        if !p.wants_finish(cx, cz) { continue }
+        for dx in -2i32..=2 {
+            for dz in -2i32..=2 {
+                let c = p.at(cx + dx, cz + dz)
+                if p.stage[c] != DONE { return }
+            }
+        }
+    }
+    p.offer(FINISH, i)
+}
+
+/// Whether no other thread has what a square of light needs.
+@overflow(wrap)
+priv fn Plan.is_free(p: Plan, t: Task) -> bool {
+    if t.kind != FINISH { return true }
+    for x in t.x - 1..t.x + TILE + 1 { for z in t.z - 1..t.z + TILE + 1 { if p.needs(t, x, z) && p.lent[p.at(x, z)] { return false } } }
+    true
+}
+
+/// Whether a task works with the blocks of a chunk. Ask before the task changes anything.
+@overflow(wrap)
+pub fn Plan.needs(p: Plan, t: Task, x: i32, z: i32) -> bool {
+    for dx in -1i32..=1 {
+        for dz in -1i32..=1 {
+            let (cx, cz) = (x + dx, z + dz)
+            if t.kind == DECORATE && cx == t.x && cz == t.z { return true }
+            if t.kind == FINISH && cx >= t.x && cz >= t.z && cx < t.x + TILE && cz < t.z + TILE && p.wants_finish(cx, cz) { return true }
+        }
+    }
+    false
+}
+
+/// The task for the nearest chunk comes first, and of those the one that is furthest on the way. No two are equal, so which one a
+/// thread gets depends on what is done and what is out, and not on how it came to that.
+priv fn Task.is_before(a: Task, b: Task) -> bool {
+    if a.order != b.order { return a.order < b.order }
+    if a.kind != b.kind { return a.kind < b.kind }
+    if a.x != b.x { a.x < b.x } else { a.z < b.z }
+}
+
+/// Takes the first task that a thread can do now. Nothing may mean that there will be one as soon as another thread is done.
+///
+/// From this moment on the chunks that it `needs` belong to the thread, whenever that comes to fetch them. If they were only
+/// marked then, two threads could take tasks that need the same ones.
+@overflow(wrap)
+pub fn Plan.take(mut p: Plan) -> Option<Task> {
+    let best = p.ready.len()
+    for i in 0..p.ready.len() {
+        let a = p.ready[i]
+        let sooner = if best == p.ready.len() { true } else { a.is_before(p.ready[best]) }
+        if sooner && p.is_free(a) { best = i }
+    }
+    if best == p.ready.len() { return .None }
+    let t = p.ready[best]
+    let last = p.ready.len() - 1
+    p.ready[best] = p.ready[last]
+    p.ready.truncate(last)
+    if t.kind <= DECORATE {
+        for x in t.x - 1..t.x + TILE + 1 {
+            for z in t.z - 1..t.z + TILE + 1 {
+                if !p.needs(t, x, z) { continue }
+                let at = p.at(x, z)
+                assert p.held[at] && !p.lent[at]
+                p.lent[at] = true
+            }
+        }
+    }
+    .Some(t)
+}
+
+/// How many tasks wait for a thread. Some may need what another thread has.
+pub fn Plan.waiting(p: Plan) -> u64 { p.ready.len() }
+
+/// A thread has brought the blocks of a chunk back.
+pub fn Plan.back(mut p: Plan, x: i32, z: i32) {
+    let at = p.at(x, z)
+    assert p.held[at] && p.lent[at]
+    p.lent[at] = false
+}
+
+/// What the carvers remove from a square of land is used up. If any of it is ever made again, they must be walked again.
+pub fn Plan.spend_caves(mut p: Plan, x: i32, z: i32) { let i = p.lands.at(x, z); p.spent[i] = true }
+
+/// The task is done. For land say before which chunks are there, with `made`.
+@overflow(wrap)
+pub fn Plan.done(mut p: Plan, t: Task) {
+    p.open = p.open - 1
+    match t.kind {
+        STARTS => {
+            p.starts.there[p.starts.at(t.x, t.z)] = true
+            p.look_around(t.x - FARTHEST, t.z - FARTHEST, START + 2 * FARTHEST, LAND)
+        }
+        CAVES => {
+            p.caves.there[p.caves.at(t.x, t.z)] = true
+            for i in 0..CAVE / TILE { for j in 0..CAVE / TILE { let k = p.lands.at(t.x + i * TILE, t.z + j * TILE); p.spent[k] = false } }
+            p.look_around(t.x, t.z, CAVE, LAND)
+        }
+        LAND => {
+            p.lands.there[p.lands.at(t.x, t.z)] = true
+            for x in t.x - 1..t.x + TILE + 1 { for z in t.z - 1..t.z + TILE + 1 { p.look_at_chunk(x, z) } }
+        }
+        DECORATE => {
+            p.stage[p.at(t.x, t.z)] = DONE
+            for x in t.x - 2..=t.x + 2 { for z in t.z - 2..=t.z + 2 { p.look_at_chunk(x, z) } }
+            p.look_around(t.x - 2, t.z - 2, 5, FINISH)
+        }
+        _ => {
+            p.lights.there[p.lights.at(t.x, t.z)] = true
+        }
+    }
+}
+
+/// Looks at all squares of land or light that touch a square of chunks.
+@overflow(wrap)
+priv fn Plan.look_around(mut p: Plan, x: i32, z: i32, side: i32, kind: u8) {
+    let i = x & -TILE
+    while i < x + side {
+        let j = z & -TILE
+        while j < z + side {
+            if p.has(i, j) { if kind == LAND { p.look_at_land(p.lands.at(i, j)) } else { p.look_at_light(p.lights.at(i, j)) } }
+            j = j + TILE
+        }
+        i = i + TILE
+    }
+}
+
+/// Whether nothing in this plan needs the blocks of a chunk any more once task `t` is done, and yet they are kept for the next plan.
+/// Ask while `t` has the chunk: what else needs it can then neither begin nor end.
+@overflow(wrap)
+pub fn Plan.rests_after(p: Plan, t: Task, x: i32, z: i32) -> bool {
+    let kept = false
+    for dx in -1i32..=1 {
+        for dz in -1i32..=1 {
+            let (cx, cz) = (x + dx, z + dz)
+            if !p.has(cx, cz) { kept = true; continue }
+            let c = p.at(cx, cz)
+            let now = t.kind == DECORATE && cx == t.x && cz == t.z
+            if p.decorate[c] != NEVER && p.stage[c] != DONE && !now { return false }
+            let lit = t.kind == FINISH && cx >= t.x && cz >= t.z && cx < t.x + TILE && cz < t.z + TILE
+            if p.wants_finish(cx, cz) && !lit { return false }
+            kept = kept || !(p.finished[c] || p.finish[c] != NEVER)
+        }
+    }
+    kept
+}
+
+/// The land of a chunk is there.
+pub fn Plan.made(mut p: Plan, x: i32, z: i32) {
+    let at = p.at(x, z)
+    p.stage[at] = BARE
+    p.held[at] = true
+}
+
+/// A chunk is finished. Returns true for each of the 3 x 3 chunks around it, z before x, whose blocks nobody needs any more.
+@overflow(wrap)
+pub fn Plan.finished(mut p: Plan, x: i32, z: i32) -> [bool; 9] {
+    p.finished[p.at(x, z)] = true
+    let free: [bool; 9] = [false; 9]
+    for k in 0..9i32 {
+        let (cx, cz) = (x + k / 3 - 1, z + k % 3 - 1)
+        let c = p.at(cx, cz)
+        if !p.held[c] || p.lent[c] || p.stage[c] != DONE { continue }
+        let all = true
+        for dx in -1i32..=1 { for dz in -1i32..=1 { all = all && p.has(cx + dx, cz + dz) && p.finished[p.at(cx + dx, cz + dz)] } }
+        if all { p.held[c] = false; free[k.to_u64()] = true }
+    }
+    free
+}
+
+/// Only the game can make or decorate this chunk. So it must also do all that would need it.
+@overflow(wrap)
+pub fn Plan.lose(mut p: Plan, x: i32, z: i32) {
+    let at = p.at(x, z)
+    p.gone[at] = true
+    if p.decorate[at] != NEVER && !p.offered[at] { p.decorate[at] = NEVER; p.open = p.open - 1 }
+    let more = true
+    while more {
+        more = false
+        for i in 0..p.nx {
+            for j in 0..p.nz {
+                let (cx, cz) = (p.x + i, p.z + j)
+                let c = p.at(cx, cz)
+                if p.decorate[c] == NEVER || p.gone[c] || p.stage[c] == DONE || p.offered[c] || !p.misses(cx, cz) { continue }
+                p.gone[c] = true
+                p.decorate[c] = NEVER
+                p.open = p.open - 1
+                more = true
+            }
+        }
+    }
+    for i in 0..p.nx {
+        for j in 0..p.nz {
+            let (cx, cz) = (p.x + i, p.z + j)
+            if !p.wants_finish(cx, cz) { continue }
+            let gone = false
+            for dx in -2i32..=2 { for dz in -2i32..=2 { gone = gone || p.gone[p.at(cx + dx, cz + dz)] } }
+            if !gone { continue }
+            p.finish[p.at(cx, cz)] = NEVER
+            p.lost.push(cx)
+            p.lost.push(cz)
+        }
+    }
+    // A square of light without any chunk left is done, the others may be ready now.
+    for i in 0..p.lights.order.len() { p.look_at_light(i) }
+}
+
+/// A task that could not be done is over, see `lose`.
+pub fn Plan.give_up(mut p: Plan) { p.open = p.open - 1 }
+
+/// Whether something that a chunk needs before its turn is lost.
+@overflow(wrap)
+priv fn Plan.misses(p: Plan, x: i32, z: i32) -> bool {
+    for dx in -2i32..=2 {
+        for dz in -2i32..=2 {
+            let c = p.at(x + dx, z + dz)
+            if !p.gone[c] { continue }
+            // A chunk that has land but no turn can still be written into by those before it.
+            let empty = p.stage[c] == NONE && p.lands.there[p.lands.at(x + dx, z + dz)]
+            if turn(x + dx, z + dz) < turn(x, z) || (empty && dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1) { return true }
+        }
+    }
+    false
+}

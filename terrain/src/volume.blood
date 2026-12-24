@@ -1,0 +1,54 @@
+/// The grid of points a function is sampled on, and the rows of each column that are wanted.
+namespace terrain
+
+/// A regular grid of block positions. Values are stored column by column: y runs fastest, then z, then x.
+@derive(Copy, Eq)
+pub struct Volume {
+    pub nx: i32
+    pub ny: i32
+    pub nz: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub sx: i32
+    pub sy: i32
+    pub sz: i32
+}
+
+/// The wanted rows of one column, `lo..hi`.
+@derive(Copy, Eq)
+pub struct Span {
+    pub lo: u32
+    pub hi: u32
+}
+
+/// How many points the grid has.
+pub fn Volume.size(v: Volume) -> u64 { v.nx.to_u64() * v.ny.to_u64() * v.nz.to_u64() }
+
+/// How many columns the grid has.
+pub fn Volume.columns(v: Volume) -> u64 { v.nx.to_u64() * v.nz.to_u64() }
+
+/// The same grid with a single row at height `y`.
+pub fn Volume.flat(v: Volume, y: i32) -> Volume { Volume { ny: 1, y, ..v } }
+
+/// Where a block position is stored, if the grid has it.
+@overflow(wrap)
+pub fn Volume.find(v: Volume, x: i32, y: i32, z: i32) -> Option<u64> {
+    let dx = x - v.x
+    let dy = y - v.y
+    let dz = z - v.z
+    if dx < 0 || dy < 0 || dz < 0 { return .None }
+    if dx >= v.nx * v.sx || dy >= v.ny * v.sy || dz >= v.nz * v.sz { return .None }
+    if dx % v.sx != 0 || dy % v.sy != 0 || dz % v.sz != 0 { return .None }
+    .Some(((dx / v.sx * v.nz + dz / v.sz) * v.ny + dy / v.sy).to_u64())
+}
+
+/// The smallest range that holds both.
+pub fn Span.hull(a: Span, b: Span) -> Span {
+    if a.lo >= a.hi { return b }
+    if b.lo >= b.hi { return a }
+    Span { lo: if a.lo < b.lo { a.lo } else { b.lo }, hi: if a.hi > b.hi { a.hi } else { b.hi } }
+}
+
+/// Whether every row of `b` is in `a`.
+pub fn Span.covers(a: Span, b: Span) -> bool { b.lo >= b.hi || (a.lo <= b.lo && b.hi <= a.hi) }

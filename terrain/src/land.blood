@@ -1,0 +1,618 @@
+/// Functions of the land that ignore the height, such as continents or the height of the ground.
+///
+/// They are wanted every four blocks, for biomes, density and aquifers alike, and by neighbouring
+/// chunks. So they are computed once, for the 16 columns of a chunk together, and kept.
+namespace terrain.land
+
+/// One step on 16 columns. `op` keeps its meaning from `terrain.tree.Op`, with `a`, `b` and `c` as steps.
+@derive(Copy)
+priv struct Step {
+    op: terrain.tree.Op
+    a: u32 = 0
+    b: u32 = 0
+    c: u32 = 0
+    /// The function in the tree.
+    node: u32 = 0
+    /// The spline in `Land.splines`, or the search in `Land.searches`.
+    leaf: u32 = 0
+    k: [f32; 4] = [0.0f32; 4]
+    /// The caches of `Land.caches` that the game always fills when it computes this function.
+    fills: u32 = 0
+    /// How far the formulas for single points can be from the values here. Infinite if it depends on the
+    /// column, see `Tiles.drift_at`.
+    drift: f32 = 0.0
+    /// Where step `zero` is 0 everywhere, this step up to step `until` are not needed.
+    zero: u32 = 0
+    until: u32 = 0
+}
+
+/// A cached function that single points read later.
+@derive(Copy)
+priv struct Cache {
+    node: u32
+    /// Its number in `terrain.sampler.Memory`.
+    cell: i32
+    kept: u32
+}
+
+/// The functions of one dimension.
+pub struct Land {
+    priv steps: Vec<Step>
+    priv ids: Map<u32, u32>
+    /// Splines as in `terrain.tree.Tree.lists`, but with steps as coordinates.
+    priv splines: Vec<Vec<u32>>
+    /// Densities whose top is searched: steps on each other, with `Slice` for land step `a`.
+    priv searches: Vec<Vec<Step>>
+    /// Kept steps, and which place each has in a tile.
+    priv kept: Vec<u32>
+    priv caches: Vec<Cache>
+    /// The functions for the corners of the density, and for the ground of the aquifers.
+    priv density: Vec<u32>
+    priv ground: Option<u32>
+}
+
+/// The land of the chunks asked for last.
+pub struct Tiles {
+    priv keys: Vec<(i32, i32)>
+    priv data: Vec<f32>
+    priv work: Vec<f32>
+    /// The caches that the game fills for a column, for the density and for the ground.
+    priv filled: Vec<[u32; 2]>
+    /// The same per step, for splines.
+    priv touched: Vec<u32>
+    /// Whether the ground of a column is the same by the formulas for single points, for the last run and
+    /// by tile.
+    priv firm: u32
+    /// The drift of splines, by step and column.
+    priv drift: Vec<f32>
+    priv firm_of: Vec<u32>
+}
+
+/// Tiles along x and z before their places are used again.
+const WIDE: i32 = 64
+const DEEP: i32 = 8
+const SIZE: u64 = 16
+
+/// The land that a dimension asks for: the flat functions of its density and the ground around its
+/// aquifers. None if some of it is not known here, and `terrain.sampler` must be used.
+pub fn build(t: terrain.tree.Tree, m: terrain.sampler.Marks, density: Vec<(u32, i32)>, ground: Option<u32>) -> Option<Land> {
+    let l = Land { steps: [], ids: Map.new(), splines: [], searches: [], kept: [], caches: [], density: [], ground: .None }
+    for d in density {
+        if d.1 != 0 { return .None }
+        if m.watched[d.0] && !l.find_caches(t, m, d.0) { return .None }
+    }
+    // Every cache of the ground must be one of the density's, or its values would outlive it.
+    let known = l.caches.len()
+    if ground is .Some(g) { if !l.find_caches(t, m, g) || l.caches.len() != known { return .None } }
+    for i in 0..known { l.caches[i].kept = l.keep(t, l.caches[i].node)? }
+    for d in density { l.density.push(l.keep(t, d.0)?) }
+    if ground is .Some(g) { l.ground = .Some(l.keep(t, g)?) }
+    .Some(move l)
+}
+
+/// Notes the caches below a function that single points read. False if the game may leave one out in a
+/// way that is not followed here.
+priv fn Land.find_caches(mut l: Land, t: terrain.tree.Tree, m: terrain.sampler.Marks, id: u32) -> bool {
+    if !m.watched[id] { return true }
+    let n = t.nodes[id]
+    if n.op is .Choose | .Select { return false }
+    if n.op is .Cell && m.read[id] {
+        let new = true
+        for c in l.caches { if c.node == id { new = false } }
+        if new { l.caches.push(Cache { node: id, cell: n.i0, kept: 0 }) }
+    }
+    let kids: Vec<u32> = []
+    terrain.sampler.inputs(t, n, mut kids)
+    for k in kids { if !l.find_caches(t, m, k) || (n.op is .Spline && has_spline(t, k)) { return false } }
+    l.caches.len() <= 32
+}
+
+priv fn has_spline(t: terrain.tree.Tree, id: u32) -> bool {
+    let n = t.nodes[id]
+    let kids: Vec<u32> = []
+    terrain.sampler.inputs(t, n, mut kids)
+    for k in kids { if has_spline(t, k) { return true } }
+    n.op is .Spline
+}
+
+
+/// No land.
+pub fn Tiles.none() -> Tiles { Tiles { keys: [], data: [], work: [], filled: [], touched: [], firm: 0, drift: [], firm_of: [] } }
+
+pub fn Tiles.new(l: Land) -> Tiles {
+    let n = (WIDE * DEEP).to_u64()
+    Tiles {
+        keys: std.Vec.filled(n, (std.i32.MIN, 0i32))
+        data: std.Vec.filled(n * l.kept.len() * SIZE, 0.0f32)
+        work: std.Vec.filled((l.steps.len() + 2) * SIZE, 0.0f32)
+        filled: std.Vec.filled(n * SIZE, [0u32; 2])
+        touched: std.Vec.filled(l.steps.len() * SIZE, 0u32)
+        firm: 0, drift: std.Vec.filled(l.steps.len() * SIZE, 0.0f32), firm_of: std.Vec.filled(n, 0u32)
+    }
+}
+
+priv fn f(bits: u32) -> f32 { std.f32.from_bits(bits) }
+
+/// Keeps function `id`, as sampled on a grid at height 0, and returns its number, or none if it is
+/// something this file does not know. Nothing may be added after the first `Tiles.new`.
+pub fn Land.keep(mut l: Land, t: terrain.tree.Tree, id: u32) -> Option<u32> {
+    let at = l.add(t, id)?
+    // A kept step is needed always.
+    for i in 0..l.steps.len() { if l.steps[i].until != 0 && at.to_u64() >= i && at < l.steps[i].until { l.steps[i].until = 0 } }
+    for i in 0..l.kept.len() { if l.kept[i] == at { return .Some(i.to_u32()) } }
+    l.kept.push(at)
+    .Some(l.kept.len().to_u32() - 1)
+}
+
+priv fn Land.add(mut l: Land, t: terrain.tree.Tree, id: u32) -> Option<u32> {
+    if l.ids.lookup(id) is .Some(at) { return .Some(at) }
+    let n = t.nodes[id]
+    let s = Step { op: n.op, node: id, k: [f(n.f0), f(n.f1), f(n.f2), f(n.f3)] }
+    match n.op {
+        .Const | .ShiftB | .Noise => {}
+        .Ramp => {
+            if n.i0 != 2 { return .None }
+            s.op = .Const
+            s.k[0] = terrain.sampler.ramp(n, 0)
+        }
+        .Cell => {
+            let at = l.add(t, n.a)?
+            for i in 0..l.caches.len() { if l.caches[i].node == id { l.steps[at].fills = l.steps[at].fills | 1u32 << i.to_u32() } }
+            l.ids.insert(id, at)
+            return .Some(at)
+        }
+        .Slice => {
+            if n.i0 != 2 || n.i1 != 0 { return .None }
+            return l.add(t, n.a)
+        }
+        .Shifted2 => { s.a = l.add(t, n.a)?; s.c = l.add(t, n.c)? }
+        .Spline => {
+            let kids: Vec<u32> = []
+            terrain.sampler.inputs(t, n, mut kids)
+            for k in kids { let _ = l.add(t, k)? }
+            let code = t.lists[n.a].clone()
+            l.point_to_steps(mut code, 0)
+            s.leaf = l.splines.len().to_u32()
+            l.splines.push(move code)
+        }
+        .Lerp => { s.a = l.add(t, n.a)?; s.b = l.add(t, n.b)?; s.c = l.add(t, n.c)? }
+        .Choose => { s.a = l.add(t, n.a)?; s.b = l.add(t, n.b)?; s.c = l.add(t, n.c)? }
+        .Mul => {
+            s.a = l.add(t, n.a)?
+            let from = l.steps.len()
+            s.b = l.add(t, n.b)?
+            // The jaggedness of most land is 0, and its noise the most expensive one.
+            let plain = true
+            for i in from..l.steps.len() { if l.steps[i].op is .Spline { plain = false } }
+            if plain && s.b.to_u64() + 1 == l.steps.len() && s.b.to_u64() >= from { l.steps[from].zero = s.a; l.steps[from].until = s.b }
+        }
+        .Add | .Sub | .Div | .Min | .Max | .LerpFirstK => { s.a = l.add(t, n.a)?; s.b = l.add(t, n.b)? }
+        .AddK | .MulK | .SubFrom | .DivInto | .MinK | .MaxK | .Abs | .Negate | .Square | .Cube | .Sqrt | .Inverse | .Leak | .Clamp | .Squeeze | .ChooseK => {
+            s.a = l.add(t, n.a)?
+        }
+        .Top => {
+            s.b = l.add(t, n.b)?
+            let steps: Vec<Step> = []
+            let _ = l.search(t, n.b, n.a, mut steps)?
+            s.leaf = l.searches.len().to_u32()
+            l.searches.push(move steps)
+        }
+        _ => { return .None }
+    }
+    s.drift = l.drift(t, s, n)
+    let at = l.steps.len().to_u32()
+    // A step that something new reads is needed always.
+    for i in 0..l.steps.len() {
+        let end = l.steps[i].until
+        if end != 0 && end + 1 < at && l.reads(s, i.to_u32(), end) { l.steps[i].until = 0 }
+    }
+    match n.op {
+        .Const | .ShiftB | .Noise | .Ramp | .Spline => { s.a = at; s.b = at; s.c = at }
+        .Lerp | .Choose => {}
+        .Shifted2 => { s.b = s.a }
+        .Add | .Sub | .Mul | .Div | .Min | .Max | .LerpFirstK => { s.c = s.a }
+        .Top => { s.a = s.b; s.c = s.b }
+        _ => { s.b = s.a; s.c = s.a }
+    }
+    for k in [s.a, s.b, s.c] { if k != at { s.fills = s.fills | l.steps[k].fills } }
+    l.steps.push(s)
+    l.ids.insert(id, at)
+    .Some(at)
+}
+
+/// How far apart the two formulas of a layer with height 1 are, both sums of three products and seven
+/// steps of mixing: a few units in the last place of numbers below 2.
+const APART: f32 = 0.000002
+/// A layer with height 1 changes by less than this per lattice cell along one axis. The largest slope is
+/// 3.75.
+const STEEP: f32 = 4.0
+
+/// The drift of a new step from that of its inputs.
+priv fn Land.drift(l: Land, t: terrain.tree.Tree, s: Step, n: terrain.tree.Node) -> f32 {
+    let last = l.steps.len().to_u32()
+    let a = if s.a < last { l.steps[s.a].drift } else { 0.0 }
+    match s.op {
+        .Const => 0.0
+        .Noise | .ShiftB | .Shifted2 => {
+            let far = if s.op is .Shifted2 { a + l.steps[s.c].drift } else { 0.0 }
+            let r = t.stacks[n.i0.to_u64()]
+            let sum: f32 = 0.0
+            for i in r.from..r.to {
+                let o = t.noises.octaves[i]
+                sum = sum + std.f32.abs(o.amp) * (APART + STEEP * std.f64.abs(o.freq).to_f32() * far)
+            }
+            if s.op is .ShiftB { sum * 4.0 } else { sum }
+        }
+        .AddK | .Abs | .Negate => a + 0.000001
+        .MulK => (a + 0.000001) * std.f32.abs(s.k[0])
+        _ => std.f32.INFINITY
+    }
+}
+
+priv fn larger(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+/// Whether a new step reads one of the steps `from..=to`.
+priv fn Land.reads(l: Land, s: Step, from: u32, to: u32) -> bool {
+    match s.op {
+        .Const | .ShiftB | .Noise => false
+        .Spline => reads_spline(l.splines[s.leaf], 0, from, to)
+        .Top => {
+            for p in l.searches[s.leaf] { if p.op is .Slice && p.a >= from && p.a <= to { return true } }
+            s.b >= from && s.b <= to
+        }
+        _ => (s.a >= from && s.a <= to) || (s.b >= from && s.b <= to) || (s.c >= from && s.c <= to)
+    }
+}
+
+priv fn reads_spline(code: Vec<u32>, at: u64, from: u32, to: u32) -> bool {
+    if code[at] == 0 { return false }
+    if code[at + 1] >= from && code[at + 1] <= to { return true }
+    for i in 0..code[at + 2].to_u64() { if reads_spline(code, code[at + 5 + i * 3].to_u64(), from, to) { return true } }
+    false
+}
+
+priv fn Land.point_to_steps(l: Land, mut code: Vec<u32>, at: u64) {
+    if code[at] == 0 { return }
+    code[at + 1] = l.ids.lookup(code[at + 1]) ?? 0
+    for i in 0..code[at + 2].to_u64() { l.point_to_steps(mut code, code[at + 5 + i * 3].to_u64()) }
+}
+
+/// Adds the steps of a density that is searched from `bound` down: arithmetic on the height and on
+/// cached functions. The search reads those at single points, and gets what a grid holds only if `bound`
+/// has filled it.
+priv fn Land.search(l: Land, t: terrain.tree.Tree, bound: u32, id: u32, mut steps: Vec<Step>) -> Option<u32> {
+    let n = t.nodes[id]
+    let s = Step { op: n.op, node: id, k: [f(n.f0), f(n.f1), f(n.f2), f(n.f3)] }
+    match n.op {
+        .Const => {}
+        .Ramp => { if n.i0 != 2 { return .None } }
+        .SliceXz => {
+            if !terrain.tape.ignores(t, n.a, 5) { return .None }
+            return l.search(t, bound, n.a, mut steps)
+        }
+        .Slice => {
+            if n.i0 != 2 || n.i1 != 0 || !(t.nodes[n.a].op is .Cell) || !always(t, bound, n.a) { return .None }
+            s.a = l.ids.lookup(n.a)?
+        }
+        .Add | .Sub | .Mul | .LerpFirstK => { s.a = l.search(t, bound, n.a, mut steps)?; s.b = l.search(t, bound, n.b, mut steps)? }
+        .AddK | .MulK | .SubFrom | .Leak | .Clamp | .MinK | .MaxK => { s.a = l.search(t, bound, n.a, mut steps)? }
+        _ => { return .None }
+    }
+    steps.push(s)
+    if steps.len() > 32 { return .None }
+    .Some(steps.len().to_u32() - 1)
+}
+
+/// Whether the game always computes `id` when it computes `from`.
+priv fn always(t: terrain.tree.Tree, from: u32, id: u32) -> bool {
+    if from == id { return true }
+    let n = t.nodes[from]
+    if n.op is .Choose | .Select | .Spline | .Top { return false }
+    let kids: Vec<u32> = []
+    terrain.sampler.inputs(t, n, mut kids)
+    for k in kids { if always(t, k, id) { return true } }
+    false
+}
+
+/// Where the values of the chunk at `(cx, cz)` start, computed now if need be. Function `i` has 16
+/// values from `16 * i` on, z runs fastest.
+@overflow(wrap)
+pub fn Tiles.find(mut w: Tiles, l: Land, t: terrain.tree.Tree, cx: i32, cz: i32) -> u64 {
+    let slot = ((cx & (WIDE - 1)) * DEEP + (cz & (DEEP - 1))).to_u64()
+    let at = slot * l.kept.len() * SIZE
+    if w.keys[slot].0 != cx || w.keys[slot].1 != cz {
+        w.run(l, t, cx, cz)
+        for i in 0..l.kept.len() { terrain.lanes.copy_between(w.work, l.kept[i].to_u64() * SIZE, mut w.data, at + i * SIZE, SIZE) }
+        w.note_filled(l, slot)
+        w.firm_of[slot] = w.firm
+        w.keys[slot] = (cx, cz)
+    }
+    at
+}
+
+@inline
+pub fn Tiles.get(w: Tiles, at: u64) -> f32 { w.data[at] }
+
+/// Which caches the game fills for each column of the last run.
+@overflow(wrap)
+priv fn Tiles.note_filled(mut w: Tiles, l: Land, slot: u64) {
+    for k in 0..SIZE {
+        let all: [u32; 2] = [0, 0]
+        for d in l.density { all[0] = all[0] | w.touched[l.kept[d].to_u64() * SIZE + k] }
+        if l.ground is .Some(g) { all[1] = w.touched[l.kept[g].to_u64() * SIZE + k] }
+        w.filled[slot * SIZE + k] = all
+    }
+}
+
+/// Collects a function on a square of columns, one every four blocks: `n` along x and z from column
+/// `(x, z)` on, in steps of `sx` and `sz` columns, z fastest.
+@overflow(wrap)
+priv fn Tiles.square(mut w: Tiles, l: Land, t: terrain.tree.Tree, i: u32, x: i32, z: i32, nx: i32, nz: i32, sx: i32, sz: i32, mut out: Vec<f32>, to: u64) {
+    let at = to
+    for ix in 0..nx {
+        for iz in 0..nz {
+            let (qx, qz) = (x + ix * sx, z + iz * sz)
+            out[at] = w.data[w.find(l, t, qx >> 2, qz >> 2) + i.to_u64() * SIZE + ((qx & 3) * 4 + (qz & 3)).to_u64()]
+            at = at + 1
+        }
+    }
+}
+
+/// The flat functions of the density on the corner columns `v`, one function after the other.
+@overflow(wrap)
+pub fn Tiles.corners(mut w: Tiles, l: Land, t: terrain.tree.Tree, v: terrain.Volume, mut out: Vec<f32>) {
+    let to: u64 = 0
+    for d in l.density {
+        w.square(l, t, d, v.x >> 2, v.z >> 2, v.nx, v.nz, v.sx >> 2, v.sz >> 2, mut out, to)
+        to = to + v.columns()
+    }
+}
+
+/// The ground on the columns `v`.
+@overflow(wrap)
+pub fn Tiles.ground(mut w: Tiles, l: Land, t: terrain.tree.Tree, v: terrain.Volume, mut out: Vec<f32>) {
+    w.square(l, t, l.ground ?? 0, v.x >> 2, v.z >> 2, v.nx, v.nz, 1, 1, mut out, 0)
+}
+
+/// The ground of a block column, if it is certain that the formulas for single points give the same.
+@overflow(wrap)
+pub fn Tiles.sure_ground(mut w: Tiles, l: Land, t: terrain.tree.Tree, x: i32, z: i32) -> Option<i32> {
+    let at = w.find(l, t, x >> 4, z >> 4)
+    let slot = (((x >> 4) & (WIDE - 1)) * DEEP + ((z >> 4) & (DEEP - 1))).to_u64()
+    let k = (x >> 2 & 3) * 4 + (z >> 2 & 3)
+    if (w.firm_of[slot] >> k.to_u32() & 1) == 0 { return .None }
+    .Some(std.f32.floor(w.data[at + (l.ground ?? 0).to_u64() * SIZE + k.to_u64()]).to_i32())
+}
+
+/// Leaves behind what the game's caches hold after it sampled the ground on `ground` and then the density
+/// on `corners`. Later single points read that.
+@overflow(wrap)
+pub fn remember(l: Land, t: terrain.tree.Tree, ground: terrain.Volume, corners: terrain.Volume, mut m: terrain.sampler.Memory) {
+    let values: Vec<f32> = std.Vec.filled(ground.size() + corners.size() + 8, 0.0f32)
+    let left = if l.caches.is_empty() { 0u32 } else { std.u32.MAX >> (32 - l.caches.len().to_u32()) }
+    for which in 0..2u64 {
+        let v = if which == 0 { corners } else { ground }
+        if left == 0 || v.nx == 0 { return }
+        let all: u32 = 0
+        for ix in 0..v.nx {
+            for iz in 0..v.nz {
+                let (qx, qz) = ((v.x + ix * v.sx) >> 2, (v.z + iz * v.sz) >> 2)
+                let _ = m.tiles.find(l, t, qx >> 2, qz >> 2)
+                let slot = (((qx >> 2) & (WIDE - 1)) * DEEP + ((qz >> 2) & (DEEP - 1))).to_u64()
+                all = all | m.tiles.filled[slot * SIZE + ((qx & 3) * 4 + (qz & 3)).to_u64()][which]
+            }
+        }
+        for i in 0..l.caches.len() {
+            if (all & left & 1u32 << i.to_u32()) == 0 { continue }
+            let c = l.caches[i]
+            m.tiles.square(l, t, c.kept, v.x >> 2, v.z >> 2, v.nx, v.nz, v.sx >> 2, v.sz >> 2, mut values, 0)
+            m.hold(c.cell, v, values)
+        }
+        left = left & ~all
+    }
+}
+
+/// Computes all steps for the chunk at `(cx, cz)`.
+@overflow(wrap)
+priv fn Tiles.run(mut w: Tiles, l: Land, t: terrain.tree.Tree, cx: i32, cz: i32) {
+    let bx: [f64; 16] = [0.0; 16]
+    let bz: [f64; 16] = [0.0; 16]
+    let none: [f64; 16] = [0.0; 16]
+    for i in 0..16i32 {
+        bx[i.to_u64()] = (cx * 16 + (i >> 2) * 4).to_f64()
+        bz[i.to_u64()] = (cz * 16 + (i & 3) * 4).to_f64()
+    }
+    let i: u64 = 0
+    while i < l.steps.len() {
+        let s = l.steps[i]
+        let d = i * SIZE
+        let (a, b, c) = (s.a.to_u64() * SIZE, s.b.to_u64() * SIZE, s.c.to_u64() * SIZE)
+        if s.until != 0 && w.still(s.zero) {
+            i = s.until.to_u64()
+            terrain.lanes.fill(mut w.work.view_of_mut(), i * SIZE, SIZE, 0.0)
+            for k in 0..SIZE { w.touched[i * SIZE + k] = 0 }
+            i = i + 1
+            continue
+        }
+        for k in 0..SIZE { w.touched[d + k] = 0 }
+        for k in 0..SIZE { w.touched[d + k] = s.fills | w.touched[a + k] | w.touched[b + k] | w.touched[c + k] }
+        let n = t.nodes[s.node]
+        match s.op {
+            .Const => terrain.lanes.fill(mut w.work.view_of_mut(), d, SIZE, s.k[0])
+            .Noise => {
+                terrain.lanes.fill(mut w.work.view_of_mut(), d, SIZE, 0.0)
+                let r = t.stacks[n.i0.to_u64()]
+                for o in r.from..r.to { t.noises.sixteen_of_grid(o, bx, none, bz, std.f64.from_bits(n.d0), std.f64.from_bits(n.d1), 1.0, mut w.work.view_of_mut(), d) }
+            }
+            // This noise swaps the axes.
+            .ShiftB => {
+                terrain.lanes.fill(mut w.work.view_of_mut(), d, SIZE, 0.0)
+                let r = t.stacks[n.i0.to_u64()]
+                for o in r.from..r.to { t.noises.sixteen_of_grid(o, bz, bx, none, 0.25, 0.25, 4.0, mut w.work.view_of_mut(), d) }
+            }
+            .Shifted2 => {
+                terrain.lanes.fill(mut w.work.view_of_mut(), d, SIZE, 0.0)
+                let xz = std.f64.from_bits(n.d0)
+                let x = none
+                let z = none
+                for k in 0..16u64 {
+                    x[k] = bx[k] * xz + w.work[a + k].to_f64()
+                    z[k] = bz[k] * xz + w.work[c + k].to_f64()
+                }
+                let r = t.stacks[n.i0.to_u64()]
+                for o in r.from..r.to { t.noises.sixteen(o, x, none, z, mut w.work.view_of_mut(), d) }
+            }
+            .Spline => {
+                for k in 0..SIZE {
+                    let touched = s.fills
+                    let drift: f32 = 0.0
+                    w.work[d + k] = spline(l, l.splines[s.leaf], w.work, w.touched, 0, k, mut touched, mut drift)
+                    w.drift[d + k] = drift
+                    w.touched[d + k] = touched
+                }
+            }
+            .Lerp => terrain.lanes.mix(mut w.work.view_of_mut(), d, a, b, c, SIZE)
+            .LerpFirstK => terrain.lanes.mix_from(mut w.work.view_of_mut(), d, a, s.k[0], b, SIZE)
+            .Choose => terrain.lanes.choose(mut w.work.view_of_mut(), d, a, b, c, SIZE, s.k[0], s.k[1])
+            .ChooseK => terrain.lanes.choose_constant(mut w.work.view_of_mut(), d, a, SIZE, s.k[0], s.k[1], s.k[2], s.k[3])
+            .Add | .Sub | .Mul | .Div | .Min | .Max => terrain.lanes.two(s.op, mut w.work.view_of_mut(), d, a, b, SIZE)
+            .Top => {
+                w.firm = 0
+                for k in 0..SIZE {
+                    let off = w.drift_at(l, s.b, k)
+                    let firm = true
+                    w.work[d + k] = surface(w, l, l.searches[s.leaf], t, n, k, w.work[b + k], off, mut firm)
+                    if firm { w.firm = w.firm | 1u32 << k.to_u32() }
+                }
+            }
+            _ => terrain.lanes.one(s.op, mut w.work.view_of_mut(), d, a, SIZE, s.k[0], s.k[1])
+        }
+        i = i + 1
+    }
+}
+
+/// Whether a step is 0 in all columns.
+priv fn Tiles.still(w: Tiles, step: u32) -> bool {
+    for k in 0..SIZE { if w.work[step.to_u64() * SIZE + k] != 0.0 { return false } }
+    true
+}
+
+/// The value of a spline for column `k`. `filled` collects the caches it reads, `drift` gets how far the
+/// value by the formulas for single points can be from it.
+@overflow(wrap)
+priv fn spline(l: Land, code: Vec<u32>, m: Vec<f32>, touched: Vec<u32>, at: u64, k: u64, mut filled: u32, mut drift: f32) -> f32 {
+    if code[at] == 0 { drift = 0.0; return f(code[at + 1]) }
+    let from = code[at + 1].to_u64() * SIZE + k
+    let x = m[from]
+    let off = l.steps[code[at + 1]].drift
+    filled = filled | touched[from]
+    if x != x { return x }
+    match terrain.sampler.locate(code, at, x) {
+        .Before => {
+            let v = spline(l, code, m, touched, code[at + 5].to_u64(), k, mut filled, mut drift)
+            drift = if f(code[at + 3]) - x > off { drift + std.f32.abs(f(code[at + 4])) * off + 0.000001 } else { std.f32.INFINITY }
+            terrain.tree.extend(x, f(code[at + 3]), v, f(code[at + 4]))
+        }
+        .After => {
+            let p = at + 3 + (code[at + 2].to_u64() - 1) * 3
+            let v = spline(l, code, m, touched, code[p + 2].to_u64(), k, mut filled, mut drift)
+            drift = if x - f(code[p]) > off { drift + std.f32.abs(f(code[p + 1])) * off + 0.000001 } else { std.f32.INFINITY }
+            terrain.tree.extend(x, f(code[p]), v, f(code[p + 1]))
+        }
+        .Between { point: p } => {
+            let y1 = spline(l, code, m, touched, code[p + 2].to_u64(), k, mut filled, mut drift)
+            let more: f32 = 0.0
+            let y2 = spline(l, code, m, touched, code[p + 5].to_u64(), k, mut filled, mut more)
+            // The steepest part of a cubic between two points, which `x` must not leave.
+            let (x1, x2) = (f(code[p]), f(code[p + 3]))
+            let ends = std.f32.abs(f(code[p + 1])) + std.f32.abs(f(code[p + 4]))
+            let slope = (std.f32.abs(y2 - y1) + drift + more) / (x2 - x1) * 1.5 + ends
+            drift = if x - x1 > off && x2 - x > off { larger(drift, more) + slope * off + 0.000001 * (1.0 + std.f32.abs(y1) + std.f32.abs(y2)) } else { std.f32.INFINITY }
+            terrain.sampler.curve(code, p, x, y1, y2)
+        }
+    }
+}
+
+/// How far column `k` of a step can be from the formulas for single points.
+@overflow(wrap)
+priv fn Tiles.drift_at(w: Tiles, l: Land, step: u32, k: u64) -> f32 {
+    let s = l.steps[step]
+    if s.drift < std.f32.INFINITY { return s.drift }
+    if s.op is .Spline { return w.drift[step.to_u64() * SIZE + k] }
+    let v = std.f32.abs(w.work[step.to_u64() * SIZE + k])
+    let x = std.f32.abs(w.work[s.a.to_u64() * SIZE + k])
+    match s.op {
+        .AddK => w.drift_at(l, s.a, k) + 0.000001 * (v + x)
+        .MulK => (w.drift_at(l, s.a, k) + 0.000001 * x) * std.f32.abs(s.k[0])
+        .Add | .Sub => w.drift_at(l, s.a, k) + w.drift_at(l, s.b, k) + 0.000001 * (v + x)
+        .DivInto => { let d = w.drift_at(l, s.a, k); if d < x { std.f32.abs(s.k[0]) * d / (x * (x - d)) + 0.000001 * v } else { std.f32.INFINITY } }
+        .Clamp | .MinK | .MaxK => w.drift_at(l, s.a, k)
+        // Without old terrain to blend with, all of it is the last function.
+        .Lerp | .LerpFirstK if l.steps[s.a].op is .Const && l.steps[s.a].k[0] == 1.0 => w.drift_at(l, if s.op is .Lerp { s.c } else { s.b }, k)
+        _ => std.f32.INFINITY
+    }
+}
+
+/// The highest step at or below `bound` where the density is positive. `firm` turns false if the drift
+/// `off` of the bound, or that of the density, could lead to another step.
+@overflow(wrap)
+priv fn surface(w: Tiles, l: Land, steps: Vec<Step>, t: terrain.tree.Tree, n: terrain.tree.Node, k: u64, bound: f32, off: f32, mut firm: bool) -> f32 {
+    let at = bound / n.i1.to_f32()
+    let y = std.f32.floor(at).to_i32() * n.i1
+    let room = off / n.i1.to_f32() + 0.00001
+    if !(at - std.f32.floor(at) > room && std.f32.floor(at) + 1.0 - at > room) { firm = false }
+    while y > n.i0 {
+        let (d, drift) = density(w, l, steps, t, k, y)
+        if !(std.f32.abs(d) > drift) { firm = false }
+        if d > 0.0 { return y.to_f32() }
+        y = y - n.i1
+    }
+    n.i0.to_f32()
+}
+
+/// A searched density at one height of column `k`, and its drift.
+@overflow(wrap)
+priv fn density(w: Tiles, l: Land, steps: Vec<Step>, t: terrain.tree.Tree, k: u64, y: i32) -> (f32, f32) {
+    let r: [f32; 32] = [0.0f32; 32]
+    let e: [f32; 32] = [0.0f32; 32]
+    let i: u64 = 0
+    for s in steps {
+        let a = r[(s.a & 31).to_u64()]
+        let b = r[(s.b & 31).to_u64()]
+        let (da, db) = (e[(s.a & 31).to_u64()], e[(s.b & 31).to_u64()])
+        let v = match s.op {
+            .Const => s.k[0]
+            .Ramp => terrain.sampler.ramp(t.nodes[s.node], y)
+            .Slice => w.work[s.a.to_u64() * SIZE + k]
+            .Add => a + b
+            .Sub => a - b
+            .Mul => a * b
+            .AddK => a + s.k[0]
+            .MulK => a * s.k[0]
+            .SubFrom => s.k[0] - a
+            .Leak => if a > 0.0 { a } else { a * s.k[0] }
+            .MinK => if s.k[0] < a { s.k[0] } else { a }
+            .MaxK => if s.k[0] > a { s.k[0] } else { a }
+            .Clamp => {
+                let c = if s.k[0] > a { s.k[0] } else { a }
+                if s.k[1] < c { s.k[1] } else { c }
+            }
+            .LerpFirstK => if a == 0.0 { s.k[0] } else if a == 1.0 { b } else { s.k[0] + a * (b - s.k[0]) }
+            _ => 0.0
+        }
+        r[i & 31] = v
+        let rounding = 0.000001 * std.f32.abs(v)
+        e[i & 31] = match s.op {
+            .Const | .Ramp => 0.0
+            .Slice => w.drift_at(l, s.a, k)
+            .Mul => std.f32.abs(a) * db + std.f32.abs(b) * da + da * db + rounding
+            .MulK => da * std.f32.abs(s.k[0]) + rounding
+            // Known only for a share between 0 and 1 that is the same both ways.
+            .LerpFirstK => if da == 0.0 && a >= 0.0 && a <= 1.0 { db + 0.000001 * std.f32.abs(s.k[0]) + rounding } else { std.f32.INFINITY }
+            .Leak => da * larger(1.0, std.f32.abs(s.k[0])) + rounding
+            _ => da + db + 0.000001 * (std.f32.abs(a) + std.f32.abs(b) + std.f32.abs(s.k[0])) + rounding
+        }
+        i = i + 1
+    }
+    (r[(i - 1) & 31], e[(i - 1) & 31])
+}

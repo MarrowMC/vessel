@@ -1,0 +1,196 @@
+/// Arithmetic on runs of floats, eight at a time.
+///
+/// Every function works on one slab of memory: `d` is where the result goes, the other places are the
+/// operands, and one of them may be `d` too. All runs have room for the last group of eight.
+namespace terrain.lanes
+
+@inline(always)
+priv fn at(m: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(m, i) }
+
+@inline(always)
+priv fn put(mut m: [f32], i: u64, x: simd<f32, 8>) { std.simd.f32x8.store_slice(x, mut m, i) }
+
+@inline(always)
+priv fn all(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+@inline(always)
+priv fn pick(m: simd<bool, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, a, b) }
+
+@overflow(wrap)
+pub fn fill(mut m: [f32], d: u64, n: u64, x: f32) {
+    let v = all(x)
+    let i: u64 = 0
+    while i < n { put(mut m, d + i, v); i = i + 8 }
+}
+
+@overflow(wrap)
+pub fn copy(mut m: [f32], d: u64, b: u64, n: u64) {
+    let i: u64 = 0
+    while i < n { put(mut m, d + i, at(m, b + i)); i = i + 8 }
+}
+
+/// `copy` that leaves everything behind the run alone.
+@overflow(wrap)
+pub fn copy_exact(mut m: [f32], d: u64, b: u64, n: u64) {
+    let i: u64 = 0
+    while i + 8 <= n { put(mut m, d + i, at(m, b + i)); i = i + 8 }
+    while i < n { m[d + i] = m[b + i]; i = i + 1 }
+}
+
+/// Copies `n` floats, rounded up to eight, from one slab to another.
+@overflow(wrap)
+pub fn copy_between(from: [f32], b: u64, mut m: [f32], d: u64, n: u64) {
+    let i: u64 = 0
+    while i < n { put(mut m, d + i, at(from, b + i)); i = i + 8 }
+}
+
+/// `d = op(a)`, where `k` and `k2` are the constants of the operation.
+@overflow(wrap)
+pub fn one(op: terrain.tree.Op, mut m: [f32], d: u64, a: u64, n: u64, k: f32, k2: f32) {
+    let v = all(k)
+    let u = all(k2)
+    let i: u64 = 0
+    match op {
+        .AddK => { while i < n { put(mut m, d + i, at(m, a + i) + v); i = i + 8 } }
+        .MulK => { while i < n { put(mut m, d + i, at(m, a + i) * v); i = i + 8 } }
+        .SubFrom => { while i < n { put(mut m, d + i, v - at(m, a + i)); i = i + 8 } }
+        .DivInto => { while i < n { put(mut m, d + i, v / at(m, a + i)); i = i + 8 } }
+        .MinK => { while i < n { let x = at(m, a + i); put(mut m, d + i, pick(v < x, v, x)); i = i + 8 } }
+        .MaxK => { while i < n { let x = at(m, a + i); put(mut m, d + i, pick(v > x, v, x)); i = i + 8 } }
+        .Abs => { while i < n { put(mut m, d + i, std.simd.f32x8.abs(at(m, a + i))); i = i + 8 } }
+        .Negate => { while i < n { put(mut m, d + i, -at(m, a + i)); i = i + 8 } }
+        .Square => { while i < n { let x = at(m, a + i); put(mut m, d + i, x * x); i = i + 8 } }
+        .Cube => { while i < n { let x = at(m, a + i); put(mut m, d + i, x * x * x); i = i + 8 } }
+        .Sqrt => { while i < n { put(mut m, d + i, std.simd.f32x8.sqrt(at(m, a + i))); i = i + 8 } }
+        .Inverse => { let e = all(1.0); while i < n { put(mut m, d + i, e / at(m, a + i)); i = i + 8 } }
+        .Leak => { let z = all(0.0); while i < n { let x = at(m, a + i); put(mut m, d + i, pick(x > z, x, x * v)); i = i + 8 } }
+        .Clamp => {
+            // Java's clamp turns -0 into 0 when the lower bound is 0.
+            let z = all(0.0)
+            let lift = k == 0.0
+            while i < n {
+                let x = at(m, a + i)
+                let r = pick(x < v, v, x)
+                r = pick(u < r, u, r)
+                put(mut m, d + i, if lift { r + z } else { r })
+                i = i + 8
+            }
+        }
+        .Squeeze => {
+            let lo = all(-1.0)
+            let hi = all(1.0)
+            let two = all(2.0)
+            let many = all(24.0)
+            while i < n {
+                let x = at(m, a + i)
+                let c = pick(x < lo, lo, x)
+                c = pick(hi < c, hi, c)
+                put(mut m, d + i, c / two - c * c * c / many)
+                i = i + 8
+            }
+        }
+        .Sign => { while i < n { m[d + i] = terrain.tree.sign(m[a + i]); i = i + 1 } }
+        _ => { assert false }
+    }
+}
+
+/// `d = op(a, b)`.
+@overflow(wrap)
+pub fn two(op: terrain.tree.Op, mut m: [f32], d: u64, a: u64, b: u64, n: u64) {
+    let i: u64 = 0
+    match op {
+        .Add => { while i < n { put(mut m, d + i, at(m, a + i) + at(m, b + i)); i = i + 8 } }
+        .Sub => { while i < n { put(mut m, d + i, at(m, a + i) - at(m, b + i)); i = i + 8 } }
+        .Mul => { while i < n { put(mut m, d + i, at(m, a + i) * at(m, b + i)); i = i + 8 } }
+        .Div => { while i < n { put(mut m, d + i, at(m, a + i) / at(m, b + i)); i = i + 8 } }
+        .Min => { while i < n { let x = at(m, a + i); let y = at(m, b + i); put(mut m, d + i, pick(y < x, y, x)); i = i + 8 } }
+        .Max => { while i < n { let x = at(m, a + i); let y = at(m, b + i); put(mut m, d + i, pick(y > x, y, x)); i = i + 8 } }
+        _ => { assert false }
+    }
+}
+
+/// `d = b + t * (c - b)`, and exactly `b` or `c` where `t` is 0 or 1.
+@overflow(wrap)
+pub fn mix(mut m: [f32], d: u64, t: u64, b: u64, c: u64, n: u64) {
+    let zero = all(0.0)
+    let one = all(1.0)
+    let i: u64 = 0
+    while i < n {
+        let s = at(m, t + i)
+        let x = at(m, b + i)
+        let y = at(m, c + i)
+        put(mut m, d + i, pick(s == zero, x, pick(s == one, y, x + s * (y - x))))
+        i = i + 8
+    }
+}
+
+/// `mix` from the constant `k` towards `c`.
+@overflow(wrap)
+pub fn mix_from(mut m: [f32], d: u64, t: u64, k: f32, c: u64, n: u64) {
+    let zero = all(0.0)
+    let one = all(1.0)
+    let x = all(k)
+    let i: u64 = 0
+    while i < n {
+        let s = at(m, t + i)
+        let y = at(m, c + i)
+        put(mut m, d + i, pick(s == zero, x, pick(s == one, y, x + s * (y - x))))
+        i = i + 8
+    }
+}
+
+/// `d = b` where `lo <= t < hi`, else `c`.
+@overflow(wrap)
+pub fn choose(mut m: [f32], d: u64, t: u64, b: u64, c: u64, n: u64, lo: f32, hi: f32) {
+    let l = all(lo)
+    let h = all(hi)
+    let i: u64 = 0
+    while i < n {
+        let s = at(m, t + i)
+        put(mut m, d + i, pick(s >= l, pick(s < h, at(m, b + i), at(m, c + i)), at(m, c + i)))
+        i = i + 8
+    }
+}
+
+/// `d = x` where `lo <= t < hi`, else `y`.
+@overflow(wrap)
+pub fn choose_constant(mut m: [f32], d: u64, t: u64, n: u64, lo: f32, hi: f32, x: f32, y: f32) {
+    let l = all(lo)
+    let h = all(hi)
+    let vx = all(x)
+    let vy = all(y)
+    let i: u64 = 0
+    while i < n {
+        let s = at(m, t + i)
+        put(mut m, d + i, pick(s >= l, pick(s < h, vx, vy), vy))
+        i = i + 8
+    }
+}
+
+/// `d = t0 * b + t1 * c`.
+@overflow(wrap)
+pub fn weigh(mut m: [f32], d: u64, b: u64, c: u64, n: u64, t0: f32, t1: f32) {
+    let u = all(t0)
+    let v = all(t1)
+    let i: u64 = 0
+    while i < n {
+        put(mut m, d + i, u * at(m, b + i) + v * at(m, c + i))
+        i = i + 8
+    }
+}
+
+/// Fills `n` steps from `from` towards `to`, with the game's rounding.
+@inline(always)
+@overflow(wrap)
+pub fn climb(mut m: [f32], d: u64, from: f32, to: f32, n: u64) {
+    let slope = all((to - from) * (1.0 / n.to_f32()))
+    let start = all(from)
+    let steps = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let eight = all(8.0)
+    let i: u64 = 0
+    while i < n {
+        put(mut m, d + i, start + slope * steps)
+        steps = steps + eight
+        i = i + 8
+    }
+}

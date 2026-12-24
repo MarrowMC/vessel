@@ -1,0 +1,133 @@
+/// The stream of random numbers that features draw from. Same bits as the game's `WorldgenRandom`, which
+/// takes the highest bits of one xoroshiro128++ number for every draw.
+namespace terrain.dice
+
+@derive(Copy)
+pub struct Dice {
+    lo: u64
+    hi: u64
+    /// Normal numbers are made in pairs. The game keeps the second one for the next draw, even if that
+    /// belongs to another feature of the same chunk.
+    pub spare: Option<f64>
+}
+
+const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15
+const SILVER: u64 = 0x6a09_e667_f3bc_c909
+
+@overflow(wrap)
+priv fn mix(z0: u64) -> u64 {
+    let z = (z0 ^ (z0 >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+@overflow(wrap)
+pub fn Dice.new(seed: u64) -> Dice {
+    let lo = seed ^ SILVER
+    let d = Dice { lo: mix(lo), hi: mix(lo + GOLDEN), spare: .None }
+    if (d.lo | d.hi) == 0 { Dice { lo: GOLDEN, hi: SILVER, spare: .None } } else { d }
+}
+
+/// The seed from which all features of the chunk at block `x`, `z` get theirs.
+@overflow(wrap)
+pub fn decoration_seed(world: u64, x: i32, z: i32) -> u64 {
+    let d = Dice.new(world)
+    let a = d.long() | 1
+    let b = d.long() | 1
+    (x.to_i64().to_u64() * a + z.to_i64().to_u64() * b) ^ world
+}
+
+/// The stream of feature `index` in `step`. `spare` is what the feature before it in this chunk left.
+@overflow(wrap)
+pub fn Dice.of_feature(decoration: u64, index: u64, step: u64, spare: Option<f64>) -> Dice {
+    let d = Dice.new(decoration + index + 10000 * step)
+    d.spare = spare
+    d
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Dice.bits(mut d: Dice, n: u32) -> u64 {
+    let out = (d.lo + d.hi).rotate_left(17) + d.lo
+    let x = d.hi ^ d.lo
+    d.lo = d.lo.rotate_left(49) ^ x ^ (x << 21)
+    d.hi = x.rotate_left(28)
+    out >> (64 - n)
+}
+
+/// All 64 bits, as the game's `nextLong`.
+@overflow(wrap)
+pub fn Dice.long(mut d: Dice) -> u64 {
+    let high = d.bits(32) << 32
+    // Java adds the low half as a signed number.
+    high + d.bits(32).to_u32().to_i32().to_i64().to_u64()
+}
+
+/// A whole number in `0..bound`.
+@inline
+@overflow(wrap)
+pub fn Dice.below(mut d: Dice, bound: i32) -> i32 {
+    let n = bound.to_u32()
+    if (n & (n - 1)) == 0 { return ((n.to_u64() * d.bits(31)) >> 31).to_i32() }
+    loop {
+        let sample = d.bits(31).to_i32()
+        let rest = sample % bound
+        if sample - rest + (bound - 1) >= 0 { return rest }
+    }
+}
+
+/// A bound for many draws: division by it has become a multiplication.
+@derive(Copy)
+pub struct Bound { n: u64, factor: u64, shift: u64 }
+
+pub fn Bound.new(n: i32) -> Bound {
+    let bits: u64 = 0
+    while (1u64 << bits) < n.to_u64() { bits = bits + 1 }
+    // Exact for all numbers below 2^31, see Granlund and Montgomery, Division by Invariant Integers.
+    Bound { n: n.to_u64(), factor: (1u64 << (31 + bits)) / n.to_u64() + 1, shift: 31 + bits }
+}
+
+/// The same number as `below` gives.
+@inline(always)
+@overflow(wrap)
+pub fn Dice.within(mut d: Dice, b: Bound) -> i32 {
+    if (b.n & (b.n - 1)) == 0 { return ((b.n * d.bits(31)) >> 31).to_i32() }
+    loop {
+        let sample = d.bits(31)
+        let whole = ((sample * b.factor) >> b.shift) * b.n
+        if whole + (b.n - 1) < 0x8000_0000 { return (sample - whole).to_i32() }
+    }
+}
+
+/// A whole number from `lo` to `hi`, both included.
+@overflow(wrap)
+pub fn Dice.between(mut d: Dice, lo: i32, hi: i32) -> i32 { d.below(hi - lo + 1) + lo }
+
+/// Heads or tails.
+@inline(always)
+pub fn Dice.flip(mut d: Dice) -> bool { d.bits(1) != 0 }
+
+/// A number of the normal distribution around 0.
+pub fn Dice.normal(mut d: Dice) -> f64 {
+    if d.spare is .Some(x) { d.spare = .None; return x }
+    loop {
+        let x = 2.0 * d.unit64() - 1.0
+        let y = 2.0 * d.unit64() - 1.0
+        let r = x * x + y * y
+        if r >= 1.0 || r == 0.0 { continue }
+        let scale = std.f64.sqrt(-2.0 * terrain.curve.ln(r) / r)
+        d.spare = .Some(y * scale)
+        return x * scale
+    }
+}
+
+@inline(always)
+pub fn Dice.unit32(mut d: Dice) -> f32 { d.bits(24).to_f32() * 0.000000059604645 }
+
+@inline(always)
+@overflow(wrap)
+pub fn Dice.unit64(mut d: Dice) -> f64 {
+    let high = d.bits(26) << 27
+    let scale: f32 = 0.0000000000000001110223
+    (high + d.bits(27)).to_f64() * scale.to_f64()
+}

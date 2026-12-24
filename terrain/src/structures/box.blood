@@ -1,0 +1,131 @@
+/// Boxes of blocks, directions and turns.
+namespace terrain.structures
+
+@inline(always)
+fn least(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+@inline(always)
+fn most(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+/// A box of blocks, both corners inside.
+@derive(Copy, Eq)
+pub struct Box { pub x0: i32, pub y0: i32, pub z0: i32, pub x1: i32, pub y1: i32, pub z1: i32 }
+
+pub fn Box.at(x: i32, y: i32, z: i32) -> Box { Box { x0: x, y0: y, z0: z, x1: x, y1: y, z1: z } }
+
+/// The box between two corners in any order.
+pub fn Box.of(a: Spot, b: Spot) -> Box {
+    Box {
+        x0: least(a.x, b.x), y0: least(a.y, b.y), z0: least(a.z, b.z)
+        x1: most(a.x, b.x), y1: most(a.y, b.y), z1: most(a.z, b.z)
+    }
+}
+
+/// A box that every other one makes larger.
+pub fn Box.none() -> Box {
+    Box { x0: std.i32.MAX, y0: std.i32.MAX, z0: std.i32.MAX, x1: std.i32.MIN, y1: std.i32.MIN, z1: std.i32.MIN }
+}
+
+@inline(always)
+pub fn Box.hits(a: Box, b: Box) -> bool {
+    a.x1 >= b.x0 && a.x0 <= b.x1 && a.z1 >= b.z0 && a.z0 <= b.z1 && a.y1 >= b.y0 && a.y0 <= b.y1
+}
+
+@inline(always)
+pub fn Box.holds(a: Box, b: Box) -> bool {
+    a.x0 <= b.x0 && a.x1 >= b.x1 && a.y0 <= b.y0 && a.y1 >= b.y1 && a.z0 <= b.z0 && a.z1 >= b.z1
+}
+
+/// What two boxes have in common, if they touch.
+pub fn Box.meet(a: Box, b: Box) -> Box {
+    Box {
+        x0: most(a.x0, b.x0), y0: most(a.y0, b.y0), z0: most(a.z0, b.z0)
+        x1: least(a.x1, b.x1), y1: least(a.y1, b.y1), z1: least(a.z1, b.z1)
+    }
+}
+
+pub fn Box.has(a: Box, p: Spot) -> bool { a.holds(Box.at(p.x, p.y, p.z)) }
+
+pub fn Box.moved(b: Box, x: i32, y: i32, z: i32) -> Box {
+    Box { x0: b.x0 + x, y0: b.y0 + y, z0: b.z0 + z, x1: b.x1 + x, y1: b.y1 + y, z1: b.z1 + z }
+}
+
+pub fn Box.join(a: Box, b: Box) -> Box {
+    Box {
+        x0: least(a.x0, b.x0), y0: least(a.y0, b.y0), z0: least(a.z0, b.z0)
+        x1: most(a.x1, b.x1), y1: most(a.y1, b.y1), z1: most(a.z1, b.z1)
+    }
+}
+
+pub fn Box.wide(b: Box) -> i32 { b.x1 - b.x0 + 1 }
+pub fn Box.tall(b: Box) -> i32 { b.y1 - b.y0 + 1 }
+pub fn Box.deep(b: Box) -> i32 { b.z1 - b.z0 + 1 }
+
+pub fn Box.centre(b: Box) -> Spot { Spot { x: b.x0 + b.wide() / 2, y: b.y0 + b.tall() / 2, z: b.z0 + b.deep() / 2 } }
+
+/// A block.
+@derive(Copy, Eq)
+pub struct Spot { pub x: i32, pub y: i32, pub z: i32 }
+
+pub fn Spot.plus(a: Spot, b: Spot) -> Spot { Spot { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn Spot.minus(a: Spot, b: Spot) -> Spot { Spot { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+/// Directions as the game numbers the flat ones, clockwise.
+pub const SOUTH: i32 = 0
+pub const WEST: i32 = 1
+pub const NORTH: i32 = 2
+pub const EAST: i32 = 3
+pub const UP: i32 = 4
+pub const DOWN: i32 = 5
+
+/// Pieces without a direction.
+pub const NOWHERE: i32 = -1
+
+pub fn opposite(d: i32) -> i32 { if d >= 4 { 9 - d } else { (d + 2) % 4 } }
+
+/// The place next to `p` in direction `d`.
+pub fn Spot.beside(p: Spot, d: i32) -> Spot {
+    match d {
+        0 => Spot { z: p.z + 1, ..p }
+        1 => Spot { x: p.x - 1, ..p }
+        2 => Spot { z: p.z - 1, ..p }
+        3 => Spot { x: p.x + 1, ..p }
+        4 => Spot { y: p.y + 1, ..p }
+        _ => Spot { y: p.y - 1, ..p }
+    }
+}
+
+/// One of the four flat directions, drawn in the game's order.
+pub fn Dice.facing(mut d: Dice) -> i32 {
+    let order: [i32; 4] = [NORTH, EAST, SOUTH, WEST]
+    order[d.below(4).to_u64()]
+}
+
+/// A quarter turn count clockwise, 0 to 3, in the order of the game's `Rotation`.
+pub fn turned(d: i32, turns: i32) -> i32 { if d >= 4 { d } else { (d + turns) % 4 } }
+
+pub const PLAIN: i32 = 0
+/// Mirrored in z.
+pub const LEFT_RIGHT: i32 = 1
+/// Mirrored in x.
+pub const FRONT_BACK: i32 = 2
+
+/// Where a block of a template lands, relative to the template's place: mirrored, then turned around
+/// the pivot.
+pub fn Spot.turn(p: Spot, mirror: i32, turns: i32, px: i32, pz: i32) -> Spot {
+    let x = if mirror == FRONT_BACK { -p.x } else { p.x }
+    let z = if mirror == LEFT_RIGHT { -p.z } else { p.z }
+    match turns {
+        1 => Spot { x: px + pz - z, y: p.y, z: pz - px + x }
+        2 => Spot { x: px + px - x, y: p.y, z: pz + pz - z }
+        3 => Spot { x: px - pz + z, y: p.y, z: px + pz - x }
+        _ => Spot { x, y: p.y, z }
+    }
+}
+
+/// The box of a template of `size` at `p`.
+pub fn Spot.covers(p: Spot, size: Spot, mirror: i32, turns: i32, px: i32, pz: i32) -> Box {
+    let a = Spot { x: 0, y: 0, z: 0 }.turn(mirror, turns, px, pz)
+    let b = Spot { x: size.x - 1, y: size.y - 1, z: size.z - 1 }.turn(mirror, turns, px, pz)
+    Box.of(a, b).moved(p.x, p.y, p.z)
+}

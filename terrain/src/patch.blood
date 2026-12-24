@@ -1,0 +1,151 @@
+/// Vegetation patches: ground that is replaced on the floor or ceiling of a cave, with plants on it, and
+/// the same with a pool of water in it.
+namespace terrain.patch
+
+pub struct Patch {
+    replaceable: terrain.blocks.Set
+    ground: terrain.provider.Provider
+    /// For each state the ground can have, all states of its block: such ground is left as it is.
+    own: Vec<(u16, terrain.blocks.Set)>
+    plants: Vec<terrain.feature.Placed>
+    /// Down for a floor, up for a ceiling.
+    inwards: i32
+    depth: terrain.amount.Amount
+    deeper: f32
+    reach: i32
+    chance: f32
+    radius: terrain.amount.Amount
+    edge: f32
+    /// Faces of the ground that are closed towards the open side.
+    sturdy: terrain.blocks.Set
+    /// Set if the patch becomes a pool.
+    pool: Option<Pool>
+}
+
+priv struct Pool {
+    water: u16
+    /// By direction of the neighbour (north, east, south, west, down): its face towards the pool is closed.
+    walls: Vec<terrain.blocks.Set>
+    /// Every state as it is in water.
+    soaked: Vec<u16>
+}
+
+@overflow(wrap)
+pub fn Patch.place(it: Patch, mut k: terrain.feature.Worker, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    let rx = it.radius.draw(mut d) + 1
+    let rz = it.radius.draw(mut d) + 1
+    let found = it.replace(mut w, mut d, x, y, z, rx, rz)
+    found = java_order(mut k, mut w, found)
+    if it.pool is .Some(pool) {
+        let inner: Vec<[i32; 3]> = []
+        for p in found { if pool.closed(mut w, p) { inner.push(p) } }
+        inner = java_order(mut k, mut w, inner)
+        for p in inner { w.set(p[0], p[1], p[2], pool.water) }
+        found = move inner
+    }
+    for p in found {
+        if !(it.chance > 0.0 && d.unit32() < it.chance) { continue }
+        // Plants of a pool stand in the water itself.
+        let py = p[1] - it.inwards - (if it.pool is .Some(_) { 1 } else { 0 })
+        if !it.plants[0].set_down(mut k, mut w, mut d, p[0], py, p[2]) { continue }
+        if it.pool is .Some(pool) {
+            let s = w.get(p[0], p[1], p[2])
+            let wet = pool.soaked[s.to_u64()]
+            if wet != s { w.set(p[0], p[1], p[2], wet) }
+        }
+    }
+    !found.is_empty()
+}
+
+/// Replaces the ground. Returns the places on the surface in the order in which the game finds them.
+@overflow(wrap)
+priv fn Patch.replace(it: Patch, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, rx: i32, rz: i32) -> Vec<[i32; 3]> {
+    let found: Vec<[i32; 3]> = []
+    for dx in -rx..=rx {
+        for dz in -rz..=rz {
+            let (at_x, at_z) = (dx == -rx || dx == rx, dz == -rz || dz == rz)
+            if at_x && at_z { continue }
+            if (at_x || at_z) && (it.edge == 0.0 || d.unit32() > it.edge) { continue }
+            let (px, pz) = (x + dx, z + dz)
+            let py = y
+            let i: i32 = 0
+            while i < it.reach && open(mut w, px, py, pz) { py = py + it.inwards; i = i + 1 }
+            i = 0
+            while i < it.reach && !open(mut w, px, py, pz) { py = py - it.inwards; i = i + 1 }
+            let gy = py + it.inwards
+            let ground = w.get(px, gy, pz)
+            if !open(mut w, px, py, pz) || !it.sturdy.has(ground) { continue }
+            let depth = it.depth.draw(mut d)
+            if it.deeper > 0.0 && d.unit32() < it.deeper { depth = depth + 1 }
+            if it.dig(mut w, mut d, px, gy, pz, depth) { found.push([px, gy, pz]) }
+        }
+    }
+    found
+}
+
+priv fn open(mut w: terrain.world.World, x: i32, y: i32, z: i32) -> bool { let s = w.get(x, y, z); w.is_air(s) }
+
+/// Replaces up to `depth` blocks. Says whether the first one could be.
+@overflow(wrap)
+priv fn Patch.dig(it: Patch, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y0: i32, z: i32, depth: i32) -> bool {
+    let y = y0
+    for i in 0..depth {
+        let s = it.ground.certain(mut w, mut d, x, y, z)
+        let old = w.get(x, y, z)
+        let same = false
+        for o in it.own { if o.0 == s { same = o.1.has(old) } }
+        if same { continue }
+        if !it.replaceable.has(old) { return i != 0 }
+        w.set(x, y, z, s)
+        y = y + it.inwards
+    }
+    true
+}
+
+/// Water stays if all sides but the upper one are closed.
+@overflow(wrap)
+priv fn Pool.closed(p: Pool, mut w: terrain.world.World, at: [i32; 3]) -> bool {
+    for i in 0..5u64 {
+        let (ax, ay, az) = terrain.world.beside(at[0], at[1], at[2], WALLS[i])
+        if !p.walls[i].has(w.get(ax, ay, az)) { return false }
+    }
+    true
+}
+
+/// The directions in which a pool is tested, and the opposite ones.
+const WALLS: [u64; 5] = [2, 5, 3, 4, 0]
+const FACES: [str; 5] = ["south", "west", "north", "east", "up"]
+
+/// Positions in the order in which the game goes through them after it has put them into a set.
+priv fn java_order(mut k: terrain.feature.Worker, mut w: terrain.world.World, all: Vec<[i32; 3]>) -> Vec<[i32; 3]> {
+    let hashes: Vec<u32> = []
+    for p in all { hashes.push(terrain.java_set.hash(p[0], p[1], p[2])) }
+    let places: Vec<u32> = []
+    if !terrain.java_set.order(mut k.set, hashes, mut places) { w.strayed = true }
+    let out: Vec<[i32; 3]> = []
+    for i in places { out.push(all[i.to_u64()]) }
+    out
+}
+
+pub fn read(doc: std.json.Value, n: terrain.check.Names, seed: u64, v: std.json.Value, wet: bool) -> Patch fails { terrain.Unsupported } {
+    let b = n.blocks
+    let ground = terrain.provider.read(doc, n, terrain.amount.part(v, "ground_state")?)?
+    if ground.may_be_none() { fail terrain.Unsupported { why: "a patch whose ground may stay as it is" } }
+    let own: Vec<(u16, terrain.blocks.Set)> = []
+    for s in ground.states() { own.push((s, b.states(b.owner(s)))) }
+    let floor = terrain.tree.text(v, "surface") != "ceiling"
+    let pool: Option<Pool> = .None
+    if wet {
+        let walls: Vec<terrain.blocks.Set> = []
+        for face in FACES { walls.push(b.mark("sturdy $face")?) }
+        pool = .Some(Pool { water: b.named("water")?.default, walls, soaked: b.changed("waterlogged=false", "waterlogged=true") })
+    }
+    Patch {
+        replaceable: b.set(terrain.amount.part(v, "replaceable")?)?, ground: move ground, own
+        plants: [terrain.feature.read(doc, n, seed, terrain.amount.part(v, "vegetation_feature")?, .None)?]
+        inwards: if floor { -1 } else { 1 }, depth: terrain.amount.read(terrain.amount.part(v, "depth")?)?, deeper: terrain.tree.float(v, "extra_bottom_block_chance")?
+        reach: terrain.tree.whole(v, "vertical_range", .None)?, chance: terrain.tree.float(v, "vegetation_chance")?
+        radius: terrain.amount.read(terrain.amount.part(v, "xz_radius")?)?, edge: terrain.tree.float(v, "extra_edge_column_chance")?
+        sturdy: b.mark(if floor { "sturdy up" } else { "sturdy down" })?, pool
+    }
+}

@@ -1,0 +1,392 @@
+/// Finds the biome whose climate is nearest.
+///
+/// The game keeps biomes in a tree of boxes and starts every search from the last result of the same
+/// thread. When two biomes are equally near, that last result decides, so it is carried along here.
+namespace terrain.biome
+
+/// A box in climate space and, for a leaf, its biome.
+priv struct Box {
+    lo: [i64; 7]
+    hi: [i64; 7]
+    leaf: i32
+    kids: Vec<u32>
+}
+
+/// The search tree, depth first, each box with the place just after its last descendant.
+pub struct Index {
+    priv bounds: Vec<i64>
+    priv after: Vec<u32>
+    priv leaf: Vec<i32>
+    /// The same biomes by the depth they want.
+    priv layers: Vec<Layer>
+}
+
+/// Biomes that want the same depth. In one climate column the nearest of them is the same at every
+/// height, so a column needs one search per layer and not one per cell.
+priv struct Layer {
+    /// Places in the tree, in its order.
+    leaves: Vec<u32>
+    /// For large layers the places along each axis where a biome begins or ends. Between them the same
+    /// biomes hold a climate completely.
+    edges: Vec<Vec<i64>>
+    /// Where the cells between the edges start in `Finder.held`.
+    at: u64
+}
+
+/// A biome that is the nearest of its layer for one climate column.
+@derive(Copy)
+priv struct Best {
+    rest: i64
+    leaf: u32
+    lo: i64
+    hi: i64
+}
+
+/// Searches climate columns. It remembers for each cell between the edges of a layer the first biome
+/// that holds it.
+pub struct Finder {
+    priv held: Vec<u32>
+    priv best: Vec<Best>
+    /// The old way, for climates outside of all biomes of a layer.
+    priv slow: Column
+}
+
+/// Distances without the depth, kept for one climate column. Biome cells above each other differ in
+/// depth only, and their searches visit mostly the same boxes.
+pub struct Column {
+    priv now: u32
+    priv seen: Vec<u32>
+    priv rest: Vec<i64>
+}
+
+const WIDTH: u64 = 19
+const DEPTH: u64 = 4
+
+pub fn Column.new() -> Column { Column { now: 0, seen: [], rest: [] } }
+
+/// Forgets the distances. Call it whenever something other than the depth changes.
+pub fn Column.next(mut c: Column, x: Index) {
+    if c.seen.len() != x.leaf.len() || c.now == std.u32.MAX {
+        c.seen = std.Vec.filled(x.leaf.len(), 0u32)
+        c.rest = std.Vec.filled(x.leaf.len(), 0i64)
+        c.now = 0
+    }
+    c.now = c.now + 1
+}
+
+priv fn center(b: Box, d: u64) -> i64 { (b.lo[d] + b.hi[d]) / 2 }
+
+priv fn size(x: i64) -> i64 { if x < 0 { -x } else { x } }
+
+/// Orders by the centers of all axes, starting with axis `first`.
+priv fn sort(mut ids: Vec<u32>, all: Vec<Box>, first: u64, absolute: bool) {
+    ids.sort_by { a, b =>
+        let order = Ordering.Equal
+        for k in 0..7u64 {
+            let d = (first + k) % 7
+            let x = center(all[a], d)
+            let y = center(all[b], d)
+            if absolute { x = size(x); y = size(y) }
+            if order is .Equal && x != y { order = if x < y { Ordering.Less } else { Ordering.Greater } }
+        }
+        order
+    }
+}
+
+/// Makes a box around `kids`.
+priv fn around(mut all: Vec<Box>, move kids: Vec<u32>) -> u32 {
+    let lo: [i64; 7] = [std.i64.MAX; 7]
+    let hi: [i64; 7] = [std.i64.MIN; 7]
+    for k in kids {
+        for d in 0..7u64 {
+            if all[k].lo[d] < lo[d] { lo[d] = all[k].lo[d] }
+            if all[k].hi[d] > hi[d] { hi[d] = all[k].hi[d] }
+        }
+    }
+    all.push(Box { lo, hi, leaf: -1, kids })
+    all.len().to_u32() - 1
+}
+
+/// Groups boxes the way the game does. The shape decides which of two equally near biomes is seen
+/// first.
+priv fn build(mut all: Vec<Box>, move ids: Vec<u32>) -> u32 {
+    let n = ids.len()
+    if n == 1 { return ids[0] }
+    if n <= WIDTH {
+        ids.sort_by { a, b =>
+            let x: i64 = 0
+            let y: i64 = 0
+            for d in 0..7u64 { x = x + size(center(all[a], d)); y = y + size(center(all[b], d)) }
+            if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { Ordering.Equal }
+        }
+        return around(mut all, move ids)
+    }
+    let chunk: u64 = 1
+    while chunk * WIDTH < n { chunk = chunk * WIDTH }
+    let best = std.i64.MAX
+    let axis: u64 = 0
+    let groups: Vec<u32> = []
+    for d in 0..7u64 {
+        sort(mut ids, all, d, false)
+        let made: Vec<u32> = []
+        let cost: i64 = 0
+        let i: u64 = 0
+        while i < n {
+            let end = if i + chunk < n { i + chunk } else { n }
+            let g = around(mut all, ids.slice(i, end))
+            for k in 0..7u64 { cost = cost + size(all[g].hi[k] - all[g].lo[k]) }
+            made.push(g)
+            i = end
+        }
+        if best > cost {
+            best = cost
+            axis = d
+            groups = made
+        }
+    }
+    sort(mut groups, all, axis, true)
+    let kids: Vec<u32> = []
+    for g in groups {
+        let own = all[g].kids.clone()
+        kids.push(build(mut all, move own))
+    }
+    around(mut all, move kids)
+}
+
+priv fn flatten(mut x: Index, all: Vec<Box>, id: u32) {
+    let at = x.leaf.len()
+    for d in 0..7u64 { x.bounds.push(all[id].lo[d]); x.bounds.push(all[id].hi[d]) }
+    x.leaf.push(all[id].leaf)
+    x.after.push(0)
+    for k in all[id].kids { flatten(mut x, all, k) }
+    x.after[at] = x.leaf.len().to_u32()
+}
+
+/// Builds the tree. Each point has 13 numbers: from and to for temperature, humidity,
+/// continentalness, erosion, depth and weirdness, then the offset, all times 10,000.
+pub fn Index.new(points: Vec<i64>) -> Index {
+    let all: Vec<Box> = []
+    let ids: Vec<u32> = []
+    for i in 0..points.len() / 13 {
+        let lo: [i64; 7] = [0i64; 7]
+        let hi: [i64; 7] = [0i64; 7]
+        for d in 0..6u64 { lo[d] = points[i * 13 + d * 2]; hi[d] = points[i * 13 + d * 2 + 1] }
+        lo[6] = points[i * 13 + 12]
+        hi[6] = lo[6]
+        all.push(Box { lo, hi, leaf: i.to_i32(), kids: [] })
+        ids.push(i.to_u32())
+    }
+    let root = build(mut all, move ids)
+    let x = Index { bounds: [], after: [], leaf: [], layers: [] }
+    flatten(mut x, all, root)
+    x.sort_layers()
+    x
+}
+
+/// The axes without the depth.
+const CLIMATE: [u64; 5] = [0, 1, 2, 3, 5]
+/// Up to this many biomes a layer is searched one by one.
+const FEW: u64 = 8
+
+/// Sorts the biomes by depth, unless there are too many depths or cells for this to pay.
+priv fn Index.sort_layers(mut x: Index) {
+    let cells: u64 = 0
+    for i in 0..x.leaf.len() {
+        if x.leaf[i] < 0 { continue }
+        let found: Option<u64> = .None
+        for k in 0..x.layers.len() {
+            let first = x.layers[k].leaves[0].to_u64()
+            // Layers share the offset too, which has no other effect on the distance.
+            if [d for d in [DEPTH * 2, DEPTH * 2 + 1, 12] if x.bounds[first * 14 + d] != x.bounds[i * 14 + d]].is_empty() { found = .Some(k) }
+        }
+        if found is .Some(k) { x.layers[k].leaves.push(i.to_u32()) } else { x.layers.push(Layer { leaves: [i.to_u32()], edges: [], at: 0 }) }
+    }
+    for k in 0..x.layers.len() {
+        if x.layers[k].leaves.len() <= FEW { continue }
+        let size: u64 = 1
+        for d in CLIMATE {
+            let edges: Vec<i64> = []
+            for l in x.layers[k].leaves { edges.push(x.bounds[l.to_u64() * 14 + d * 2]); edges.push(x.bounds[l.to_u64() * 14 + d * 2 + 1]) }
+            edges.sort()
+            let own: Vec<i64> = []
+            for e in edges { if own.is_empty() || own[own.len() - 1] != e { own.push(e) } }
+            size = size * (own.len() + 1)
+            if size > 1000000 { x.layers.clear(); return }
+            x.layers[k].edges.push(own)
+        }
+        x.layers[k].at = cells
+        cells = cells + size
+    }
+    if x.layers.len() > 12 { x.layers.clear() }
+}
+
+/// How many cells between edges all layers have.
+priv fn Index.cells(x: Index) -> u64 {
+    let n: u64 = 0
+    for l in x.layers {
+        if l.edges.is_empty() { continue }
+        let size: u64 = 1
+        for e in l.edges { size = size * (e.len() + 1) }
+        n = l.at + size
+    }
+    n
+}
+
+const UNSEEN: u32 = std.u32.MAX
+const NOBODY: u32 = std.u32.MAX - 1
+
+pub fn Finder.new(x: Index) -> Finder { Finder { held: std.Vec.filled(x.cells(), UNSEEN), best: [], slow: Column.new() } }
+
+/// Finds the nearest biome for one climate and many depths, the highest first in most cases. `out` gets
+/// places in the tree from `at` on, always the first of equally near ones. Returns from which cell on all have the
+/// last result.
+@overflow(wrap)
+pub fn Finder.column(mut f: Finder, x: Index, climate: [i64; 6], depths: [i64], mut out: Vec<u32>, at: u64) -> u64 {
+    if !f.pick(x, climate) {
+        f.slow.next(x)
+        let target = climate
+        for i in 0..depths.len() {
+            target[DEPTH] = depths[i]
+            // Without a last result the search returns the first of equals.
+            out[at + i] = x.nearest(mut f.slow, target, -1).to_u32()
+        }
+        return depths.len()
+    }
+    let top = f.best[0]
+    for b in f.best { if b.lo < top.lo { top = b } }
+    let i: u64 = 0
+    while i < depths.len() {
+        let d = depths[i]
+        let near = std.i64.MAX
+        let leaf: u32 = 0
+        let alone = true
+        for b in f.best {
+            let far = b.rest + gap(b.lo, b.hi, d)
+            if far < near || (far == near && b.leaf < leaf) { leaf = b.leaf }
+            alone = if far == near { false } else { alone || far < near }
+            if far < near { near = far }
+        }
+        out[at + i] = leaf
+        // The same depth gives the same biome. And below all layers the first one gains on the others with
+        // every step down.
+        let wins = d <= top.lo && leaf == top.leaf && alone
+        let from = i
+        while i + 1 < depths.len() && (depths[i + 1] == d || (wins && depths[i + 1] < d)) { i = i + 1; out[at + i] = leaf }
+        if i + 1 == depths.len() { return from }
+        i = i + 1
+    }
+    depths.len()
+}
+
+/// Finds the nearest biome of every layer. False if a layer has none that holds the climate.
+@overflow(wrap)
+priv fn Finder.pick(mut f: Finder, x: Index, climate: [i64; 6]) -> bool {
+    if x.layers.is_empty() { return false }
+    f.best.clear()
+    for l in x.layers {
+        let b = l.leaves[0].to_u64() * 14
+        let (lo, hi) = (x.bounds[b + DEPTH * 2], x.bounds[b + DEPTH * 2 + 1])
+        if l.edges.is_empty() {
+            let best = Best { rest: std.i64.MAX, leaf: 0, lo, hi }
+            for leaf in l.leaves {
+                let far = x.rest_of(leaf, climate)
+                if far < best.rest { best.rest = far; best.leaf = leaf }
+            }
+            f.best.push(best)
+            continue
+        }
+        // Beyond the last edge every biome is at least as far away as the edge, so those that hold the
+        // nearest climate inside are the nearest.
+        let inside = climate
+        let cell: u64 = 0
+        for k in 0..5u64 {
+            let i: u64 = 0
+            let last = l.edges[k].len() - 1
+            if inside[CLIMATE[k]] < l.edges[k][0] { inside[CLIMATE[k]] = l.edges[k][0] }
+            if inside[CLIMATE[k]] >= l.edges[k][last] { inside[CLIMATE[k]] = l.edges[k][last] - 1 }
+            let at = inside[CLIMATE[k]]
+            for e in l.edges[k] { if at >= e { i = i + 1 } }
+            cell = cell * (l.edges[k].len() + 1) + i
+        }
+        let leaf = f.held[l.at + cell]
+        let offset = gap(x.bounds[b + 12], x.bounds[b + 13], 0)
+        if leaf == UNSEEN {
+            leaf = NOBODY
+            for i in 0..l.leaves.len() { if leaf == NOBODY && x.rest_of(l.leaves[i], inside) == offset { leaf = l.leaves[i] } }
+            f.held[l.at + cell] = leaf
+        }
+        if leaf == NOBODY { return false }
+        f.best.push(Best { rest: if inside == climate { offset } else { x.rest_of(leaf, climate) }, leaf, lo, hi })
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Index.rest_of(x: Index, leaf: u32, climate: [i64; 6]) -> i64 {
+    let b = leaf.to_u64() * 14
+    rest(x.bounds.view_of()[b..b + 14], climate)
+}
+
+/// Whether two biomes are equally near.
+@overflow(wrap)
+pub fn Index.ties(x: Index, a: u32, b: u32, climate: [i64; 6], depth: i64) -> bool { x.far(a, climate, depth) == x.far(b, climate, depth) }
+
+@inline(always)
+@overflow(wrap)
+priv fn Index.far(x: Index, leaf: u32, climate: [i64; 6], depth: i64) -> i64 {
+    let b = leaf.to_u64() * 14 + DEPTH * 2
+    x.rest_of(leaf, climate) + gap(x.bounds[b], x.bounds[b + 1], depth)
+}
+
+/// The squared distance of a value from a range. The game counts the upper end as one step away.
+@inline(always)
+@overflow(wrap)
+priv fn gap(lo: i64, hi: i64, at: i64) -> i64 {
+    let above = at - hi + 1
+    let below = lo - at
+    let d = if above > 0 { above } else if below > 0 { below } else { 0 }
+    d * d
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn distance(x: Index, mut c: Column, at: u64, target: [i64; 6]) -> i64 {
+    let b = at * 14
+    if c.seen[at] != c.now {
+        c.seen[at] = c.now
+        c.rest[at] = rest(x.bounds.view_of()[b..b + 14], target)
+    }
+    c.rest[at] + gap(x.bounds[b + DEPTH * 2], x.bounds[b + DEPTH * 2 + 1], target[DEPTH])
+}
+
+@overflow(wrap)
+priv fn rest(b: [i64], target: [i64; 6]) -> i64 {
+    // The offset of a target is always 0.
+    let sum = gap(b[12], b[13], 0)
+    for d in 0..6u64 { if d != DEPTH { sum = sum + gap(b[d * 2], b[d * 2 + 1], target[d]) } }
+    sum
+}
+
+/// The place in the tree of the nearest biome. `last` is the previous result, or -1.
+pub fn Index.nearest(x: Index, mut c: Column, target: [i64; 6], last: i64) -> i64 {
+    let best = std.i64.MAX
+    let found = last
+    if last >= 0 { best = distance(x, mut c, last.to_u64(), target) }
+    let i: u64 = 0
+    let n = x.leaf.len()
+    while i < n {
+        let d = distance(x, mut c, i, target)
+        if d < best {
+            if x.leaf[i] >= 0 {
+                best = d
+                found = i.to_i64()
+            }
+            i = i + 1
+        } else { i = x.after[i].to_u64() }
+    }
+    found
+}
+
+/// The number of the biome at a place in the tree, as given to `new`.
+pub fn Index.biome(x: Index, at: i64) -> u16 { x.leaf[at.to_u64()].to_u16() }

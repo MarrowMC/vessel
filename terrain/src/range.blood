@@ -1,0 +1,101 @@
+/// The value ranges the game computes for functions. It drops a `min`, `max` or `clamp` when they
+/// say it cannot matter, so the same arithmetic is needed to build the same tree.
+namespace terrain.range
+
+/// All values from `lo` to `hi`. Both are NaN when nothing is known.
+@derive(Copy)
+pub struct Range {
+    pub lo: f32
+    pub hi: f32
+}
+
+pub const ALL: Range = Range { lo: std.f32.NEG_INFINITY, hi: std.f32.INFINITY }
+pub const UNKNOWN: Range = Range { lo: std.f32.NAN, hi: std.f32.NAN }
+
+pub fn Range.exact(x: f32) -> Range { Range { lo: x, hi: x } }
+
+pub fn Range.unknown(r: Range) -> bool { r.lo != r.lo }
+
+priv fn low(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+
+priv fn high(a: f32, b: f32) -> f32 { if b > a { b } else { a } }
+
+/// From two bounds in any order. A NaN bound is ignored.
+pub fn Range.between(a: f32, b: f32) -> Range {
+    if a != a && b != b { return UNKNOWN }
+    if a != a { return Range.exact(b) }
+    if b != b { return Range.exact(a) }
+    Range { lo: low(a, b), hi: high(a, b) }
+}
+
+pub fn Range.join(a: Range, b: Range) -> Range {
+    if a.unknown() { return b }
+    if b.unknown() { return a }
+    Range { lo: low(a.lo, b.lo), hi: high(a.hi, b.hi) }
+}
+
+priv fn checked(lo: f32, hi: f32) -> Range { if lo != lo || hi != hi { UNKNOWN } else { Range { lo, hi } } }
+
+pub fn Range.add(a: Range, b: Range) -> Range { checked(a.lo + b.lo, a.hi + b.hi) }
+
+pub fn Range.sub(a: Range, b: Range) -> Range { checked(a.lo - b.hi, a.hi - b.lo) }
+
+priv fn times(a: f32, b: f32) -> f32 { if a != 0.0 && b != 0.0 { a * b } else { 0.0 } }
+
+pub fn Range.mul(a: Range, b: Range) -> Range {
+    if a.unknown() || b.unknown() { return UNKNOWN }
+    Range.between(times(a.lo, b.lo), times(a.lo, b.hi)).join(Range.between(times(a.hi, b.lo), times(a.hi, b.hi)))
+}
+
+pub fn Range.holds(r: Range, x: f32) -> bool { x >= r.lo && x <= r.hi }
+
+pub fn Range.inverse(r: Range) -> Range {
+    if r.unknown() || (r.lo == 0.0 && r.hi == 0.0) { return UNKNOWN }
+    if !r.holds(0.0) { return Range { lo: 1.0 / r.hi, hi: 1.0 / r.lo } }
+    if r.hi == 0.0 { return Range { lo: std.f32.NEG_INFINITY, hi: 1.0 / r.lo } }
+    if r.lo == 0.0 { Range { lo: 1.0 / r.hi, hi: std.f32.INFINITY } } else { ALL }
+}
+
+pub fn Range.min(a: Range, b: Range) -> Range {
+    if a.unknown() || b.unknown() { UNKNOWN } else { Range { lo: low(a.lo, b.lo), hi: low(a.hi, b.hi) } }
+}
+
+pub fn Range.max(a: Range, b: Range) -> Range {
+    if a.unknown() || b.unknown() { UNKNOWN } else { Range { lo: high(a.lo, b.lo), hi: high(a.hi, b.hi) } }
+}
+
+pub fn Range.clamp(r: Range, lo: f32, hi: f32) -> Range {
+    if r.unknown() { return UNKNOWN }
+    if r.lo >= hi { return Range.exact(hi) }
+    if r.hi <= lo { return Range.exact(lo) }
+    Range { lo: high(r.lo, lo), hi: low(r.hi, hi) }
+}
+
+/// The range of a function that is `f(|x|)` for a rising `f`, given `f(|lo|)` and `f(|hi|)`.
+pub fn Range.even(r: Range, at_lo: f32, at_hi: f32) -> Range {
+    if r.unknown() { return UNKNOWN }
+    Range { lo: if r.holds(0.0) { 0.0 } else { low(at_lo, at_hi) }, hi: high(at_lo, at_hi) }
+}
+
+priv fn mix_bound(t: f32, a: f32, b: f32) -> f32 {
+    if std.f32.is_finite(a) && std.f32.is_finite(b) { return a + times(t, b - a) }
+    let first = times(1.0 - t, a)
+    let second = times(t, b)
+    if std.f32.is_finite(first) || std.f32.is_finite(second) { return first + second }
+    if t <= 0.0 { return if b > a { std.f32.NEG_INFINITY } else { std.f32.INFINITY } }
+    if t >= 1.0 { return if b > a { std.f32.INFINITY } else { std.f32.NEG_INFINITY } }
+    std.f32.NAN
+}
+
+priv fn mix_one(t: Range, a: f32, b: f32) -> Range {
+    if a == b && !std.f32.is_finite(a) { return Range.exact(a) }
+    let lo = mix_bound(t.lo, a, b)
+    let hi = mix_bound(t.hi, a, b)
+    let finite = std.f32.is_finite(a) && std.f32.is_finite(b)
+    if !finite && (lo != lo || hi != hi) { UNKNOWN } else { Range.between(lo, hi) }
+}
+
+pub fn Range.mix(t: Range, a: Range, b: Range) -> Range {
+    if t.unknown() || a.unknown() || b.unknown() { return UNKNOWN }
+    mix_one(t, a.lo, b.lo).join(mix_one(t, a.hi, b.lo)).join(mix_one(t, a.lo, b.hi)).join(mix_one(t, a.hi, b.hi))
+}

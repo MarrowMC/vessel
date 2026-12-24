@@ -1,0 +1,191 @@
+/// A chunk on its way, with all that belongs to it besides its blocks.
+namespace terrain.chunk
+
+/// What a block entity is more than its block, as the tag that the game saves.
+priv struct Content { at: [i32; 3], tag: Vec<u8> }
+
+pub struct Chunk {
+    pub plot: terrain.plot.Plot
+    /// The biome cells of the chunk alone, as `terrain.Worker.biomes` gives them, or empty.
+    pub cells: Vec<u16>
+    /// Its biomes, packed, see `terrain.record.Press.biomes`.
+    pub climate: Vec<u64>
+    /// Blocks that the game must look at once the chunk is live, by section: `x | y << 4 | z << 8`, in the game's order.
+    pub flows: Vec<Vec<u16>>
+    /// Fluids and blocks to update.
+    ticks: Vec<terrain.world.Tick>
+    contents: Vec<Content>
+    /// Things that live, one tag after another, and how many. A tag with `vessel` in it still has to be made by the game.
+    beings: std.bytes.Bytes
+    lives: u64
+}
+
+pub fn Chunk.new() -> Chunk { Chunk { plot: terrain.plot.Plot.new(), cells: [], climate: [], flows: [], ticks: [], contents: [], beings: std.bytes.Bytes.new(), lives: 0 } }
+
+/// Whether a block of the world is in chunk `(x, z)`.
+@inline(always)
+@overflow(wrap)
+priv fn inside(at: [i32; 3], x: i32, z: i32) -> bool { (at[0] >> 4) == x && (at[2] >> 4) == z }
+
+/// Gives a chunk what a decoration has left in it. Its tags come in `more`.
+@overflow(wrap)
+pub fn Chunk.receive(mut c: Chunk, names: terrain.record.Names, w: terrain.world.World, more: Belongings, x: i32, z: i32) {
+    for at in w.later { if inside(at, x, z) { c.look_at(at, w.min_y) } }
+    for t in w.ticks {
+        if !inside([t.x, t.y, t.z], x, z) { continue }
+        let known = false
+        for o in c.ticks { if o.x == t.x && o.y == t.y && o.z == t.z && o.fluid == t.fluid && names.ticked(o) == names.ticked(t) { known = true; break } }
+        if !known { c.ticks.push(t) }
+    }
+    // What an earlier decoration put into a block is gone with it.
+    for e in w.extras { if e is .Gone { at } { if inside(at, x, z) { c.empty(at) } } }
+    for t in more.tags {
+        if !inside(t.at, x, z) { continue }
+        let tag = more.bytes.view_of()[t.from..t.to]
+        if t.lives {
+            c.beings.push_bytes(tag)
+            c.lives = c.lives + 1
+        } else { c.contents.push(Content { at: t.at, tag: tag.to_vec() }) }
+    }
+}
+
+priv fn Chunk.empty(mut c: Chunk, at: [i32; 3]) { c.contents.retain() { o => o.at != at } }
+
+@overflow(wrap)
+priv fn Chunk.look_at(mut c: Chunk, at: [i32; 3], min_y: i32) {
+    let h = at[1] - min_y
+    c.flows[(h >> 4).to_u64()].push(((at[0] & 15) | (h & 15) << 4 | (at[2] & 15) << 8).to_u16())
+}
+
+/// Writes the end of a chunk's record: what is to flow, ticks, structures, block entities and what lives. `structures` holds the
+/// words about them, `starts` the tag with those that begin here, or nothing. `blocks` are those of the chunk, and `entities` has a
+/// bit for each section of them with block entities.
+@overflow(wrap)
+pub fn Chunk.write_tail(c: Chunk, names: terrain.record.Names, blocks: [u16], min_y: i32, x: i32, z: i32, entities: u32, structures: [u64], starts: [u8], mut w: terrain.structures.nbt.Writer, mut out: terrain.record.Record) {
+    let at = out.room((c.flows.len() + 1) / 2)
+    let all: Vec<u16> = []
+    for s in 0..c.flows.len() { out.half(at, s, c.flows[s].len().to_u32()); for f in c.flows[s] { all.push(f) } }
+    out.shorts(all)
+    let fluids: u64 = 0
+    for t in c.ticks { if t.fluid { fluids = fluids + 1 } }
+    let to = out.room(1)
+    out.words[to] = (c.ticks.len() - fluids) | (fluids << 32)
+    for fluid in [false, true] { for t in c.ticks { if t.fluid == fluid { out.tick(t, names.ticked(t)) } } }
+    out.add(structures)
+    out.tags(if starts.is_empty() { 0 } else { 1 }, starts)
+    w.out.clear()
+    let many: u64 = 0
+    let tall = blocks.len() / 256
+    for s in 0..tall / 16 {
+        if (entities >> s.to_u32()) & 1 == 0 { continue }
+        for k in 0..256u64 {
+            for y in s * 16..s * 16 + 16 {
+                if !names.has_entity(blocks[k * tall + y]) { continue }
+                c.write_entity([x * 16 + (k / 16).to_i32(), min_y + y.to_i32(), z * 16 + (k % 16).to_i32()], mut w)
+                many = many + 1
+            }
+        }
+    }
+    out.tags(many, w.out.view_of())
+    out.tags(c.lives, c.beings.view_of())
+}
+
+/// The tag of a block entity. If nobody said what is in it, the game makes it from the block once the chunk is live.
+priv fn Chunk.write_entity(c: Chunk, at: [i32; 3], mut w: terrain.structures.nbt.Writer) {
+    let i = c.contents.len()
+    while i > 0 {
+        i = i - 1
+        if c.contents[i].at == at { w.out.push_bytes(c.contents[i].tag); return }
+    }
+    w.open("")
+    place(at, mut w)
+    w.text("id", "DUMMY")
+    w.close()
+}
+
+priv fn place(at: [i32; 3], mut w: terrain.structures.nbt.Writer) { w.int("x", at[0]); w.int("y", at[1]); w.int("z", at[2]) }
+
+// ---- what a decoration leaves ----
+
+priv struct Tagged { at: [i32; 3], from: u64, to: u64, lives: bool }
+
+/// Tags that belong to blocks, and things that live.
+pub struct Belongings { tags: Vec<Tagged>, bytes: std.bytes.Bytes, w: terrain.structures.nbt.Writer }
+
+pub fn Belongings.new() -> Belongings { Belongings { tags: [], bytes: std.bytes.Bytes.new(), w: terrain.structures.nbt.Writer.new() } }
+
+pub fn Belongings.clear(mut b: Belongings) { b.tags.clear(); b.bytes.clear() }
+
+/// Adds the tag of a block entity, or of something that lives, at a block.
+pub fn Belongings.put(mut b: Belongings, at: [i32; 3], lives: bool, tag: [u8]) {
+    let from = b.bytes.len()
+    b.bytes.push_bytes(tag)
+    b.tags.push(Tagged { at, from, to: b.bytes.len(), lives })
+}
+
+/// Collects what structures have built since the last call.
+pub fn Belongings.of_structures(mut b: Belongings, names: terrain.record.Names, mut m: terrain.structures.Mason, pack: terrain.structures.Pack) {
+    m.tell_works(pack, { at, state, mut w => place(at, mut w); w.text("id", names.entity_name(state)) }, { at, lives, tag => b.put(at, lives, tag) })
+}
+
+/// Collects what features have left in the world.
+@overflow(wrap)
+pub fn Belongings.of_features(mut b: Belongings, names: terrain.record.Names, w: terrain.world.World) {
+    for i in 0..w.extras.len() {
+        if !w.is_current(i) { continue }
+        b.w.out.clear()
+        b.w.open("")
+        let (at, lives) = match w.extras[i] {
+            .Gone { .. } => { continue }
+            .Crystal { at, yaw, beam, invulnerable } => {
+                b.w.text("id", "minecraft:end_crystal")
+                b.w.place("Pos", [at[0].to_f64() + 0.5, at[1].to_f64(), at[2].to_f64() + 0.5])
+                b.w.list("Rotation", terrain.structures.nbt.FLOAT, 2)
+                b.w.out.push_u32_be(yaw.to_bits())
+                b.w.out.push_u32_be(0)
+                if beam is .Some(to) { b.w.ints("beam_target", to) }
+                b.w.flag("Invulnerable", invulnerable)
+                (at, true)
+            }
+            .Gateway { at, exit, exact } => {
+                b.entity(names, w, at)
+                if exit is .Some(to) { b.w.ints("exit_portal", to) }
+                b.w.flag("ExactTeleport", exact)
+                (at, false)
+            }
+            .Chest { at, seed } => {
+                b.entity(names, w, at)
+                b.w.text("LootTable", names.dungeon_loot())
+                b.w.long("LootTableSeed", seed.to_i64())
+                (at, false)
+            }
+            .Spawner { at, mob } => {
+                b.entity(names, w, at)
+                terrain.structures.save_mob(names.mob(mob), mut b.w)
+                (at, false)
+            }
+            .Nest { at, bees } => {
+                b.entity(names, w, at)
+                let many = bees & 3
+                b.w.list("bees", terrain.structures.nbt.COMPOUND, many.to_u64())
+                for i in 0..many {
+                    b.w.open("entity_data")
+                    b.w.text("id", "minecraft:bee")
+                    b.w.close()
+                    b.w.int("ticks_in_hive", (bees >> (2 + 10 * i) & 1023).to_i32())
+                    b.w.int("min_ticks_in_hive", 600)
+                    b.w.close()
+                }
+                (at, false)
+            }
+        }
+        b.w.close()
+        let tag = b.w.out.view_of().to_vec()
+        b.put(at, lives, tag)
+    }
+}
+
+priv fn Belongings.entity(mut b: Belongings, names: terrain.record.Names, w: terrain.world.World, at: [i32; 3]) {
+    place(at, mut b.w)
+    b.w.text("id", names.entity_name(w.held(at[0], at[1], at[2])))
+}

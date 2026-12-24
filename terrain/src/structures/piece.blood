@@ -1,0 +1,109 @@
+/// The pieces a structure is made of, before any block is placed.
+namespace terrain.structures
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Jigsaw, Portal, Ruin, Shipwreck, Igloo, Fossil
+    Treasure, SwampHut, JungleTemple, DesertPyramid, Monument
+    ShaftRoom, ShaftCorridor, ShaftCrossing, ShaftStairs
+    /// The game made it, see `Mason.answer`. It belongs to a pool if `joined`, and then keeps its height if `rigid`.
+    Given { joined: bool, rigid: bool }
+}
+
+/// One piece. What `flags`, `number` and `what` mean depends on the kind, see `save`.
+@derive(Copy)
+pub struct Piece {
+    pub kind: Kind
+    pub box: Box
+    /// The way a coded piece looks, or `NOWHERE`.
+    pub facing: i32
+    pub depth: i32
+    pub flags: u32 = 0
+    pub number: i32 = 0
+    /// Where a template is put, before it is turned.
+    pub spot: Spot = Spot { x: 0, y: 0, z: 0 }
+    pub turns: i32 = 0
+    pub mirror: i32 = 0
+    /// A template or an element of a pool.
+    pub what: u32 = 0
+    /// How far the ground lies above the lowest block.
+    pub ground: i32 = 0
+    /// Its links, oldest first.
+    pub first: u32 = NONE
+    pub last: u32 = NONE
+}
+
+pub const NONE: u32 = 0xffff_ffff
+
+/// A joint between two jigsaw pieces, or the box of a door of a mineshaft room.
+@derive(Copy)
+pub struct Link {
+    pub at: Spot
+    pub rise: i32
+    pub rigid: bool
+    pub door: Box
+    pub next: u32
+}
+
+/// Pieces in the order the game makes them.
+pub struct Draft {
+    pub pieces: Vec<Piece>
+    pub links: Vec<Link>
+    /// Starts as the game saves them, if the game made them.
+    pub given: std.bytes.Bytes
+    /// Where the structure that is being built begins in `pieces`.
+    pub from: u64
+}
+
+pub fn Draft.new() -> Draft { Draft { pieces: [], links: [], given: std.bytes.Bytes.new(), from: 0 } }
+
+/// The place of the first piece the box touches, or -1.
+pub fn Draft.touched(d: Draft, b: Box) -> i64 {
+    for i in d.from..d.pieces.len() { if d.pieces[i].box.hits(b) { return i.to_i64() } }
+    -1
+}
+
+/// The box around the structure that is being built.
+pub fn Draft.around(d: Draft) -> Box {
+    let b = Box.none()
+    for i in d.from..d.pieces.len() { b = b.join(d.pieces[i].box) }
+    b
+}
+
+/// Moves the structure that is being built up by `dy`.
+pub fn Draft.lift(mut d: Draft, dy: i32) {
+    for i in d.from..d.pieces.len() {
+        let box = d.pieces[i].box.moved(0, dy, 0)
+        let y = d.pieces[i].spot.y + dy
+        d.pieces[i].box = box
+        d.pieces[i].spot.y = y
+        let k = d.pieces[i].first
+        while k != NONE {
+            let door = d.links[k.to_u64()].door.moved(0, dy, 0)
+            d.links[k.to_u64()].door = door
+            k = d.links[k.to_u64()].next
+        }
+    }
+}
+
+/// Puts the structure below the sea by chance and tells how far it moved.
+pub fn Draft.sink(mut d: Draft, mut r: Dice, sea: i32, min_y: i32, gap: i32) -> i32 {
+    let top = sea - gap
+    let b = d.around()
+    let y = b.tall() + min_y + 1
+    if y < top { y = y + r.below(top - y) }
+    let dy = y - b.y1
+    d.lift(dy)
+    dy
+}
+
+pub fn Draft.link(mut d: Draft, piece: u64, move l: Link) {
+    let id = d.links.len().to_u32()
+    d.links.push(l)
+    let last = d.pieces[piece].last
+    if last == NONE { d.pieces[piece].first = id } else { d.links[last.to_u64()].next = id }
+    d.pieces[piece].last = id
+}
+
+/// Forgets the structure that is being built.
+pub fn Draft.drop(mut d: Draft) { d.pieces.truncate(d.from) }

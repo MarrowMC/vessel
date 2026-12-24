@@ -1,0 +1,55 @@
+/// Biomes of a single column, for whoever asks about a place and not about a chunk.
+namespace terrain
+
+/// Fills `out` with the numbers of the biomes above each other from cell `qy` on. A cell is 4 blocks wide.
+/// They are the same as those of `Worker.biomes`, but of two equally near biomes this always takes the
+/// first, because the game's own choice depends on what its thread did before.
+@overflow(wrap)
+pub fn Worker.biome_column(mut w: Worker, p: Program, qx: i32, qy: i32, qz: i32, mut out: Vec<u32>) {
+    let ny = out.len()
+    w.mem.reset()
+    match p.climate {
+        .None => {}
+        .End => {
+            let (cx, cz) = (qx >> 2, qz >> 2)
+            let far = cx.to_i64() * cx.to_i64() + cz.to_i64() * cz.to_i64() > 4096
+            for i in 0..ny {
+                let id: u32 = 0
+                if far {
+                    let h = terrain.sampler.point(p.tree, p.marks, mut w.mem, p.router[3], (cx * 2 + 1) * 8, (qy + i.to_i32()) * 4, (cz * 2 + 1) * 8)
+                    id = if h > 0.25 { 1 } else if h >= -0.0625 { 2 } else if h < -0.21875 { 3 } else { 4 }
+                }
+                out[i] = id
+            }
+        }
+        .Nearest { index } => {
+            let v = terrain.Volume { nx: 1, ny: ny.to_i32(), nz: 1, x: qx * 4, y: qy * 4, z: qz * 4, sx: 4, sy: 4, sz: 4 }
+            let mark = w.mem.room(0)
+            let at: [u64; 6] = [0u64; 6]
+            // How many values a column has: functions that ignore the height need one.
+            let rows: [u64; 6] = [ny; 6]
+            for i in 0..6u64 {
+                let k = p.tree.nodes[p.router[i]]
+                let cut = k.op is .Slice && k.i0 == 2
+                let level = cut || k.op is .Const
+                if level { rows[i] = 1 }
+                let area = if level { v.flat(k.i1) } else { v }
+                at[i] = w.mem.room(area.size())
+                whole(mut w, p, if cut { k.a } else { p.router[i] }, area, at[i])
+            }
+            let .Some(finder) = std.mem.take(mut w.finder) else { return }
+            let depths: Vec<i64> = std.Vec.filled(ny, 0i64)
+            let steady = rows[0] == 1 && rows[1] == 1 && rows[2] == 1 && rows[3] == 1 && rows[5] == 1
+            for y in 0..ny {
+                let climate: [i64; 6] = [0i64; 6]
+                for i in 0..6u64 { climate[i] = (w.mem.m[at[i] + (if rows[i] == 1 { 0 } else { y })] * 10000.0).to_i64() }
+                depths[y] = climate[4]
+                if !steady { let _ = finder.column(index, climate, depths.view_of()[y..y + 1], mut out, y) }
+                if steady && y + 1 == ny { let _ = finder.column(index, climate, depths.view_of(), mut out, 0) }
+            }
+            for y in 0..ny { out[y] = index.biome(out[y].to_i64()).to_u32() }
+            w.finder = .Some(move finder)
+            w.mem.free(mark)
+        }
+    }
+}

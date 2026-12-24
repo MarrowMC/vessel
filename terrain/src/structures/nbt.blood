@@ -1,0 +1,248 @@
+/// Minecraft's binary tags. The game hands its registries and templates over in them and takes finished
+/// structures back in them, so that no other format is needed.
+///
+/// A document must be well formed, as the game writes it.
+namespace terrain.structures.nbt
+
+pub const END: u8 = 0
+pub const BYTE: u8 = 1
+pub const SHORT: u8 = 2
+pub const INT: u8 = 3
+pub const LONG: u8 = 4
+pub const FLOAT: u8 = 5
+pub const DOUBLE: u8 = 6
+pub const BYTES: u8 = 7
+pub const TEXT: u8 = 8
+pub const LIST: u8 = 9
+pub const COMPOUND: u8 = 10
+pub const INTS: u8 = 11
+pub const LONGS: u8 = 12
+
+/// A place in a document: the kind of a tag and where its content starts.
+@derive(Copy)
+pub struct Tag { pub kind: u8, pub at: u64 }
+
+@inline(always)
+priv fn wide(d: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in at..at + n { v = (v << 8) | d[i].to_u64() }
+    v
+}
+
+@overflow(wrap)
+priv fn int_at(d: [u8], at: u64) -> i32 { wide(d, at, 4).to_u32().to_i32() }
+
+/// The outermost tag. The game writes it with an empty name or without one; this is the form with one.
+pub fn root(d: [u8]) -> Tag { Tag { kind: d[0], at: 3 + wide(d, 1, 2) } }
+
+/// How many bytes a value of a fixed size takes, or 0.
+priv fn width(kind: u8) -> u64 {
+    match kind { 1 => 1, 2 => 2, 3 => 4, 4 => 8, 5 => 4, 6 => 8, _ => 0 }
+}
+
+/// Where the content of a tag ends.
+pub fn end(d: [u8], t: Tag) -> u64 {
+    let w = width(t.kind)
+    if w != 0 { return t.at + w }
+    if t.kind == BYTES { return t.at + 4 + wide(d, t.at, 4) }
+    if t.kind == INTS { return t.at + 4 + wide(d, t.at, 4) * 4 }
+    if t.kind == LONGS { return t.at + 4 + wide(d, t.at, 4) * 8 }
+    if t.kind == TEXT { return t.at + 2 + wide(d, t.at, 2) }
+    let at = t.at
+    if t.kind == LIST {
+        let kind = d[at]
+        let n = wide(d, at + 1, 4)
+        at = at + 5
+        if width(kind) != 0 { return at + n * width(kind) }
+        for _ in 0..n { at = end(d, Tag { kind, at }) }
+        return at
+    }
+    if t.kind == COMPOUND {
+        while d[at] != END { at = end(d, Tag { kind: d[at], at: at + 3 + wide(d, at + 1, 2) }) }
+        return at + 1
+    }
+    at
+}
+
+/// The entry `name` of a compound.
+pub fn find(d: [u8], t: Tag, name: str) -> Option<Tag> {
+    if t.kind != COMPOUND { return .None }
+    let want: [u8] = name
+    let at = t.at
+    while d[at] != END {
+        let n = wide(d, at + 1, 2)
+        let inner = Tag { kind: d[at], at: at + 3 + n }
+        if n == want.len() && d[at + 3..at + 3 + n] == want { return .Some(inner) }
+        at = end(d, inner)
+    }
+    .None
+}
+
+/// Several entries of a compound in one go. For large ones: every search has to pass over all that lies
+/// before its goal.
+pub fn pick(d: [u8], t: Tag, names: [str]) -> Vec<Option<Tag>> {
+    let out: Vec<Option<Tag>> = std.Vec.filled(names.len(), Option<Tag>.None)
+    if t.kind != COMPOUND { return out }
+    let at = t.at
+    while d[at] != END {
+        let n = wide(d, at + 1, 2)
+        let inner = Tag { kind: d[at], at: at + 3 + n }
+        for i in 0..names.len() {
+            let want: [u8] = names[i]
+            if n == want.len() && d[at + 3..at + 3 + n] == want { out[i] = .Some(inner) }
+        }
+        at = end(d, inner)
+    }
+    out
+}
+
+/// An entry of a compound that must be there.
+pub fn need(d: [u8], t: Tag, name: str) -> Tag fails { terrain.Unsupported } {
+    if find(d, t, name) is .Some(x) { return x }
+    fail terrain.Unsupported { why: "$name is missing" }
+}
+
+/// The entries of a list. Lists of mixed kinds hold compounds with one nameless entry each, which this
+/// takes off.
+pub fn items(d: [u8], t: Tag) -> Vec<Tag> {
+    let out: Vec<Tag> = []
+    if t.kind != LIST { return out }
+    let kind = d[t.at]
+    let at = t.at + 5
+    for _ in 0..wide(d, t.at + 1, 4) {
+        let x = Tag { kind, at }
+        at = end(d, x)
+        if kind == COMPOUND && d[x.at] != END && wide(d, x.at + 1, 2) == 0 {
+            let inner = Tag { kind: d[x.at], at: x.at + 3 }
+            if d[end(d, inner)] == END { x = inner }
+        }
+        out.push(x)
+    }
+    out
+}
+
+/// Names and entries of a compound.
+pub fn entries(d: [u8], t: Tag) -> Vec<(str, Tag)> {
+    let out: Vec<(str, Tag)> = []
+    if t.kind != COMPOUND { return out }
+    let at = t.at
+    while d[at] != END {
+        let n = wide(d, at + 1, 2)
+        let inner = Tag { kind: d[at], at: at + 3 + n }
+        out.push((characters(d[at + 3..at + 3 + n]), inner))
+        at = end(d, inner)
+    }
+    out
+}
+
+priv fn characters(b: [u8]) -> str { try { std.text.from_utf8_slice(b)? } catch { std.Malformed { .. } => "" } }
+
+/// The text of a tag, or nothing.
+pub fn text(d: [u8], t: Tag) -> Option<str> {
+    if t.kind != TEXT { return .None }
+    .Some(characters(d[t.at + 2..t.at + 2 + wide(d, t.at, 2)]))
+}
+
+/// A number of any kind.
+@overflow(wrap)
+pub fn number(d: [u8], t: Tag) -> Option<f64> {
+    if t.kind == FLOAT { return .Some(std.f32.from_bits(wide(d, t.at, 4).to_u32()).to_f64()) }
+    if t.kind == DOUBLE { return .Some(std.f64.from_bits(wide(d, t.at, 8))) }
+    if whole(d, t) is .Some(v) { .Some(v.to_f64()) } else { .None }
+}
+
+/// A whole number, also from a float that holds one.
+@overflow(wrap)
+pub fn whole(d: [u8], t: Tag) -> Option<i64> {
+    match t.kind {
+        1 => .Some(d[t.at].to_i8().to_i64())
+        2 => .Some(wide(d, t.at, 2).to_u16().to_i16().to_i64())
+        3 => .Some(int_at(d, t.at).to_i64())
+        4 => .Some(wide(d, t.at, 8).to_i64())
+        5 => .Some(std.f32.from_bits(wide(d, t.at, 4).to_u32()).to_i64())
+        6 => .Some(std.f64.from_bits(wide(d, t.at, 8)).to_i64())
+        _ => .None
+    }
+}
+
+pub fn text_of(d: [u8], t: Tag, name: str) -> Option<str> { if find(d, t, name) is .Some(x) { text(d, x) } else { .None } }
+
+pub fn whole_of(d: [u8], t: Tag, name: str) -> Option<i64> { if find(d, t, name) is .Some(x) { whole(d, x) } else { .None } }
+
+pub fn number_of(d: [u8], t: Tag, name: str) -> Option<f64> { if find(d, t, name) is .Some(x) { number(d, x) } else { .None } }
+
+pub fn flag_of(d: [u8], t: Tag, name: str) -> bool { (whole_of(d, t, name) ?? 0) != 0 }
+
+/// Where the bytes of an array of bytes begin and end.
+pub fn octets(d: [u8], t: Tag) -> (u64, u64) { if t.kind == BYTES { (t.at + 4, t.at + 4 + wide(d, t.at, 4)) } else { (0, 0) } }
+
+/// The whole numbers of a list or an array of numbers.
+pub fn wholes(d: [u8], t: Tag) -> Vec<i32> {
+    let out: Vec<i32> = []
+    if t.kind == INTS { for i in 0..wide(d, t.at, 4) { out.push(int_at(d, t.at + 4 + i * 4)) } }
+    for x in items(d, t) { out.push((whole(d, x) ?? 0).to_i32()) }
+    out
+}
+
+// ---- writing ----
+
+/// Writes tags. Every `open` needs its `close`; a list is told its length first.
+pub struct Writer { pub out: std.bytes.Bytes }
+
+pub fn Writer.new() -> Writer { Writer { out: std.bytes.Bytes.new() } }
+
+pub fn Writer.head(mut w: Writer, kind: u8, name: str) {
+    w.out.push_byte(kind)
+    let b: [u8] = name
+    w.out.push_u16_be(b.len().to_u16())
+    w.out.push_bytes(b)
+}
+
+pub fn Writer.open(mut w: Writer, name: str) { w.head(COMPOUND, name) }
+
+pub fn Writer.close(mut w: Writer) { w.out.push_byte(END) }
+
+/// Starts a list of `n` entries without names. An empty list has the kind `END`, as in the game.
+pub fn Writer.list(mut w: Writer, name: str, kind: u8, n: u64) {
+    w.head(LIST, name)
+    w.out.push_byte(if n == 0 { END } else { kind })
+    w.out.push_u32_be(n.to_u32())
+}
+
+@overflow(wrap)
+pub fn Writer.int(mut w: Writer, name: str, v: i32) { w.head(INT, name); w.out.push_u32_be(v.to_u32()) }
+
+@overflow(wrap)
+pub fn Writer.long(mut w: Writer, name: str, v: i64) { w.head(LONG, name); w.out.push_u64_be(v.to_u64()) }
+
+pub fn Writer.float(mut w: Writer, name: str, v: f32) { w.head(FLOAT, name); w.out.push_u32_be(v.to_bits()) }
+
+/// A place in the world, as things that live have it.
+pub fn Writer.place(mut w: Writer, name: str, v: [f64]) { w.list(name, DOUBLE, v.len()); for x in v { w.out.push_u64_be(x.to_bits()) } }
+
+pub fn Writer.flag(mut w: Writer, name: str, v: bool) { w.byte(name, if v { 1 } else { 0 }) }
+
+pub fn Writer.byte(mut w: Writer, name: str, v: u8) { w.head(BYTE, name); w.out.push_byte(v) }
+
+pub fn Writer.text(mut w: Writer, name: str, v: str) { w.head(TEXT, name); w.item_text(v) }
+
+pub fn Writer.item_text(mut w: Writer, v: str) {
+    let b: [u8] = v
+    w.out.push_u16_be(b.len().to_u16())
+    w.out.push_bytes(b)
+}
+
+/// An array of whole numbers without a name, as an entry of a list.
+@overflow(wrap)
+pub fn Writer.item_ints(mut w: Writer, v: [i32]) {
+    w.out.push_u32_be(v.len().to_u32())
+    for x in v { w.out.push_u32_be(x.to_u32()) }
+}
+
+pub fn Writer.ints(mut w: Writer, name: str, v: [i32]) { w.head(INTS, name); w.item_ints(v) }
+
+/// Copies a tag of a document as it is.
+pub fn Writer.quote(mut w: Writer, name: str, d: [u8], t: Tag) {
+    w.head(t.kind, name)
+    w.out.push_bytes(d[t.at..end(d, t)])
+}

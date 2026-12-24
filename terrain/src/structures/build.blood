@@ -1,0 +1,165 @@
+/// Puts all structures of a decoration step into a chunk, as the game does it between the features.
+///
+/// Those that are common and made of templates or of simple steps are placed here. For all others the host
+/// lets the game's own pieces build in the same world, in the place of the order where they belong.
+///
+/// A piece is placed chunk by chunk, and each chunk has random numbers of its own. The first chunk of a
+/// piece may decide something for all others, such as its height: that goes into `World.notes`. So the
+/// result depends on the order of chunks, as in the game.
+namespace terrain.structures
+
+/// States and sets that builders use, worked out when the pack is read.
+struct Lore {
+    /// Of oak and of dark oak.
+    timber: [Timber; 2]
+    /// A chest under water, and dry.
+    sunk_chest: u32
+    dry_chest: u32
+    waters: terrain.blocks.Set
+    ice: terrain.blocks.Set
+    /// A dried ghast in every turn.
+    ghast: [u32; 4]
+}
+
+fn Lore.read(s: Stock) -> Lore fails { terrain.Unsupported } {
+    let b: view terrain.blocks.Blocks = s.blocks
+    let ghast = s.parse("dried_ghast")?
+    Lore {
+        timber: [s.timber("oak")?, s.timber("dark_oak")?], sunk_chest: s.parse("chest[waterlogged=true]")?, dry_chest: s.parse("chest[waterlogged=false]")?
+        waters: b.mark("fluid #minecraft:water")?, ice: b.tag("ice")?
+        ghast: [ghast, s.laid(ghast, PLAIN, 1), s.laid(ghast, PLAIN, 2), s.laid(ghast, PLAIN, 3)]
+    }
+}
+
+/// Builds what the structures of one decoration step put into the chunk that the world is at, beginning
+/// behind structure number `after`, or with the first one for -1. The chunk must lie in the last area.
+///
+/// Stops where the game must build a structure in this chunk itself: the numbers of its starts in `starts`
+/// go to `left`, in the order in which they are built. Then the host goes on behind that structure. If
+/// `left` stays empty, the step is done. As with features, the result only counts if `World.sure` says so.
+/// `alone`: nothing is built here, the game does it all.
+@overflow(wrap)
+pub fn Mason.build(mut m: Mason, pack: Pack, step: i32, after: i32, alone: bool, mut w: terrain.world.World, mut left: Vec<u64>) {
+    // Without block states nobody here can build anything.
+    let .Some(s) = pack.stock else { w.strayed = true; return }
+    let (cx, cz) = (w.cx, w.cz)
+    let box = Box { x0: cx * 16, y0: w.min_y + 1, z0: cz * 16, x1: cx * 16 + 15, y1: w.min_y + w.ny - 1, z1: cz * 16 + 15 }
+    m.touching(pack, cx, cz)
+    let seed = terrain.dice.decoration_seed(m.seed.to_u64(), cx * 16, cz * 16)
+    let from = 0u64
+    while from < m.near.len() {
+        let what = m.starts[m.near[from]].what
+        let rule = pack.structures[what]
+        let to = from
+        while to < m.near.len() && m.starts[m.near[to]].what == what { to = to + 1 }
+        if rule.step == step && what.to_i32() > after {
+            let ours = !alone
+            for k in from..to { ours = ours && m.can_build(pack, s, m.starts[m.near[k]], box) }
+            if !ours {
+                for k in from..to { left.push(m.near[k]) }
+                return
+            }
+            let lot = terrain.dice.Dice.of_feature(seed, rule.index.to_u64(), step.to_u64(), .None)
+            for k in from..to { m.raise(pack, s, m.starts[m.near[k]], box, mut lot, mut w) }
+        }
+        from = to
+    }
+}
+
+/// Steps of decoration that structures can belong to.
+pub const DECORATIONS: i32 = 11
+
+/// Who must build the structures of a chunk in one step of decoration.
+@derive(Copy)
+pub enum Builders {
+    /// There are none.
+    Nobody
+    Engine
+    /// The game's pieces must build at least one.
+    Game
+}
+
+/// Says for the chunk of `at` what `build` will find in a step.
+@overflow(wrap)
+pub fn Mason.what_builds(mut m: Mason, pack: Pack, step: i32, cx: i32, cz: i32, min_y: i32, ny: i32) -> Builders {
+    if m.starts.is_empty() { return .Nobody }
+    m.touching(pack, cx, cz)
+    let box = Box { x0: cx * 16, y0: min_y + 1, z0: cz * 16, x1: cx * 16 + 15, y1: min_y + ny - 1, z1: cz * 16 + 15 }
+    let any = false
+    for i in 0..m.near.len() {
+        let start = m.starts[m.near[i]]
+        if pack.structures[start.what].step != step { continue }
+        any = true
+        let .Some(s) = pack.stock else { return .Game }
+        if !m.can_build(pack, s, start, box) { return .Game }
+    }
+    if any { .Engine } else { .Nobody }
+}
+
+/// The chunks, x then z, whose terrain heights a chunk's structures may ask for although they are not beside it.
+@overflow(wrap)
+pub fn Mason.looks_at(mut m: Mason, pack: Pack, cx: i32, cz: i32, mut out: Vec<(i32, i32)>) {
+    out.clear()
+    if m.starts.is_empty() { return }
+    m.touching(pack, cx, cz)
+    let here = Box { x0: cx * 16, y0: std.i32.MIN, z0: cz * 16, x1: cx * 16 + 15, y1: std.i32.MAX, z1: cz * 16 + 15 }
+    for i in m.near {
+        let start = m.starts[i]
+        for k in start.from..start.to {
+            let p = m.tiles[start.home].draft.pieces[k]
+            if !p.box.hits(here) { continue }
+            let (wide, deep) = match p.kind {
+                .Shipwreck => { let size = pack.templates[p.what.to_u64()].size; (size.x, size.z) }
+                .Ruin => (1i32, 1i32)
+                _ => { continue }
+            }
+            for x in p.spot.x >> 4..((p.spot.x + wide - 1) >> 4) + 1 {
+                for z in p.spot.z >> 4..((p.spot.z + deep - 1) >> 4) + 1 {
+                    if std.i32.abs(x - cx) <= 1 && std.i32.abs(z - cz) <= 1 { continue }
+                    if !out.contains((x, z)) { out.push((x, z)) }
+                }
+            }
+        }
+    }
+}
+
+/// Whether all pieces of a start in the box can be placed here. Reads their templates on the way.
+fn Mason.can_build(mut m: Mason, pack: Pack, s: Stock, start: Start, box: Box) -> bool {
+    for i in start.from..start.to {
+        let p = m.tiles[start.home].draft.pieces[i]
+        if !p.box.hits(box) { continue }
+        let fine = match p.kind {
+            .ShaftRoom | .ShaftCorridor | .ShaftCrossing | .ShaftStairs => true
+            .Jigsaw => m.ready(pack, s, pack.elements[p.what.to_u64()]) is .None
+            .Shipwreck | .Fossil => m.read_template(pack, p.what) is .None
+            .Ruin => m.read_template(pack, p.what) is .None && m.empty_ruin(p, box)
+            _ => false
+        }
+        if !fine { return false }
+    }
+    true
+}
+
+/// Places the pieces of a start that touch the box.
+@overflow(wrap)
+priv fn Mason.raise(mut m: Mason, pack: Pack, s: Stock, start: Start, box: Box, mut lot: terrain.dice.Dice, mut w: terrain.world.World) {
+    let first = m.tiles[start.home].draft.pieces[start.from].box
+    let middle = Spot { y: first.y0, ..first.centre() }
+    for i in start.from..start.to {
+        let p = m.tiles[start.home].draft.pieces[i]
+        if !p.box.hits(box) { continue }
+        let note = (i - start.from).to_u32()
+        match p.kind {
+            .Jigsaw => { let _ = m.stamp(pack, s, pack.elements[p.what.to_u64()], p, box, middle, mut lot, mut w) }
+            .ShaftRoom | .ShaftCorridor | .ShaftCrossing | .ShaftStairs => {
+                let had = p.flags & SPIDERS != 0 && w.note_of(start.x, start.z, start.what.to_u32(), note) is .Some(_)
+                if m.dig(pack, s, start.home, p, box, had, mut lot, mut w) && !had { w.notes.push(terrain.world.Note { x: start.x, z: start.z, what: start.what.to_u32(), piece: note, value: 1, cx: w.cx, cz: w.cz }) }
+            }
+            .Shipwreck => m.shipwreck(pack, s, start, p, note, box, middle, mut lot, mut w)
+            .Ruin => m.sunk_ruin(pack, s, p, box, middle, mut lot, mut w)
+            .Fossil => m.fossil(pack, s, p, box, middle, mut lot, mut w)
+            // `can_build` leaves these to the game.
+            _ => {}
+        }
+    }
+}

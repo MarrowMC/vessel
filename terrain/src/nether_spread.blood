@@ -1,0 +1,42 @@
+/// Glowstone and wart that grow from one block: `random_neighbor_spread`.
+namespace terrain.nether_spread
+
+pub struct Spread {
+    block: terrain.provider.Provider
+    /// A place is taken if exactly one of the six blocks around it is one of these.
+    near: terrain.blocks.Set
+    open: terrain.check.Test
+    tries: terrain.amount.Amount
+    aside: terrain.amount.Amount
+    up: terrain.amount.Amount
+}
+
+pub fn read(n: terrain.check.Names, move block: terrain.provider.Provider, v: std.json.Value) -> Spread fails { terrain.Unsupported } {
+    Spread {
+        block: move block, near: n.blocks.set(terrain.amount.part(v, "accepted_neighbors")?)?, open: terrain.check.read(n, terrain.amount.part(v, "can_replace")?)?
+        tries: terrain.amount.read(terrain.amount.part(v, "attempts")?)?
+        aside: terrain.amount.read(terrain.amount.part(v, "xz_offset")?)?, up: terrain.amount.read(terrain.amount.part(v, "y_offset")?)?
+    }
+}
+
+pub fn Spread.place(s: Spread, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) {
+    let first = s.block.certain(mut w, mut d, x, y, z)
+    w.set(x, y, z, first)
+    for _ in 0..s.tries.draw(mut d) {
+        let px = x + s.aside.draw(mut d)
+        let py = y + s.up.draw(mut d)
+        let pz = z + s.aside.draw(mut d)
+        if s.open.holds(mut w, px, py, pz) && s.touches_one(mut w, px, py, pz) {
+            let state = s.block.certain(mut w, mut d, px, py, pz)
+            w.set(px, py, pz, state)
+        }
+    }
+}
+
+priv fn Spread.touches_one(s: Spread, mut w: terrain.world.World, x: i32, y: i32, z: i32) -> bool {
+    let n: i32 = 0
+    for state in [w.get(x, y - 1, z), w.get(x, y + 1, z), w.get(x, y, z - 1), w.get(x, y, z + 1), w.get(x - 1, y, z), w.get(x + 1, y, z)] {
+        if s.near.has(state) { n = n + 1 }
+    }
+    n == 1
+}

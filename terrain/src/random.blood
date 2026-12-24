@@ -1,0 +1,206 @@
+/// The random number streams that decide where noise, aquifers and ore veins sit. Same bits as Java.
+namespace terrain.random
+
+/// A sequential stream: the 48 bit generator of old worlds or xoroshiro128++.
+@derive(Copy)
+pub enum Rng {
+    Legacy { seed: u64 }
+    Xoro { lo: u64, hi: u64 }
+}
+
+/// A family of streams, one per position or per name.
+@derive(Copy)
+pub struct Place {
+    pub legacy: bool
+    pub lo: u64
+    pub hi: u64
+}
+
+const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15
+const SILVER: u64 = 0x6a09_e667_f3bc_c909
+const MASK48: u64 = 0xffff_ffff_ffff
+const UNIT_F32: f32 = 0.000000059604645
+const UNIT_F64: f32 = 0.0000000000000001110223
+
+/// The 48 bit generator of `java.util.Random`.
+pub fn Rng.legacy(seed: u64) -> Rng { Rng.Legacy { seed: (seed ^ 0x5_deec_e66d) & MASK48 } }
+
+@overflow(wrap)
+priv fn mix(z0: u64) -> u64 {
+    let z = (z0 ^ (z0 >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+priv fn xoro(lo: u64, hi: u64) -> Rng {
+    if (lo | hi) == 0 { Rng.Xoro { lo: GOLDEN, hi: SILVER } } else { Rng.Xoro { lo, hi } }
+}
+
+/// The root stream of a world.
+@overflow(wrap)
+pub fn Rng.of_world(seed: u64, legacy: bool) -> Rng {
+    if legacy { return Rng.legacy(seed) }
+    let lo = seed ^ SILVER
+    xoro(mix(lo), mix(lo + GOLDEN))
+}
+
+/// The next 64 bits of a xoroshiro stream, or the next `bits` of a legacy one in the low end.
+@overflow(wrap)
+priv fn step(mut r: Rng, bits: u32) -> u64 {
+    match r {
+        .Legacy { seed } => {
+            let next = (seed * 0x5_deec_e66d + 11) & MASK48
+            r = Rng.Legacy { seed: next }
+            next >> (48 - bits)
+        }
+        .Xoro { lo, hi } => {
+            let out = (lo + hi).rotate_left(17) + lo
+            let x = hi ^ lo
+            r = Rng.Xoro { lo: lo.rotate_left(49) ^ x ^ (x << 21), hi: x.rotate_left(28) }
+            out
+        }
+    }
+}
+
+/// A whole number in `0..bound`.
+@overflow(wrap)
+pub fn Rng.below(mut r: Rng, bound: u32) -> u32 {
+    if r is .Legacy { .. } {
+        if (bound & (bound - 1)) == 0 { return ((bound.to_u64() * step(mut r, 31)) >> 31).to_u32() }
+        loop {
+            let sample = step(mut r, 31).to_i32()
+            let rest = sample % bound.to_i32()
+            if sample - rest + (bound.to_i32() - 1) >= 0 { return rest.to_u32() }
+        }
+    }
+    let wide = (step(mut r, 64) & 0xffff_ffff) * bound.to_u64()
+    if (wide & 0xffff_ffff) < bound.to_u64() {
+        let floor = ((~bound) + 1) % bound
+        while (wide & 0xffff_ffff) < floor.to_u64() {
+            wide = (step(mut r, 64) & 0xffff_ffff) * bound.to_u64()
+        }
+    }
+    (wide >> 32).to_u32()
+}
+
+/// Heads or tails: the highest bit of a legacy stream, the lowest of a xoroshiro one.
+pub fn Rng.flip(mut r: Rng) -> bool { if r is .Legacy { .. } { step(mut r, 1) != 0 } else { step(mut r, 64) & 1 != 0 } }
+
+/// A fraction with 24 random bits.
+pub fn Rng.unit32(mut r: Rng) -> f32 {
+    let bits = if r is .Legacy { .. } { step(mut r, 24) } else { step(mut r, 64) >> 40 }
+    bits.to_f32() * UNIT_F32
+}
+
+/// A fraction with 53 random bits.
+@overflow(wrap)
+pub fn Rng.unit64(mut r: Rng) -> f64 {
+    let bits = if r is .Legacy { .. } {
+        let high = step(mut r, 26)
+        (high << 27) + step(mut r, 27)
+    } else {
+        step(mut r, 64) >> 11
+    }
+    bits.to_f64() * UNIT_F64.to_f64()
+}
+
+/// The generator of `java.util.Random` alone, for code that draws many numbers from it.
+@derive(Copy)
+pub struct Old { priv seed: u64 }
+
+@inline(always)
+pub fn Old.new(seed: u64) -> Old { Old { seed: (seed ^ 0x5_deec_e66d) & MASK48 } }
+
+@inline(always)
+@overflow(wrap)
+priv fn Old.bits(mut r: Old, n: u32) -> i32 {
+    r.seed = (r.seed * 0x5_deec_e66d + 11) & MASK48
+    (r.seed >> (48 - n)).to_u32().to_i32()
+}
+
+/// A whole number in `0..bound`.
+@inline(always)
+@overflow(wrap)
+pub fn Old.below(mut r: Old, bound: i32) -> i32 {
+    if (bound & (bound - 1)) == 0 { return ((bound.to_i64() * r.bits(31).to_i64()) >> 31).to_i32() }
+    loop {
+        let sample = r.bits(31)
+        let rest = sample % bound
+        if sample - rest + (bound - 1) >= 0 { return rest }
+    }
+}
+
+/// A fraction with 24 random bits.
+@inline(always)
+pub fn Old.unit(mut r: Old) -> f32 { r.bits(24).to_f32() * UNIT_F32 }
+
+/// 64 random bits.
+@inline(always)
+@overflow(wrap)
+pub fn Old.whole(mut r: Old) -> i64 {
+    let high = r.bits(32).to_i64() << 32
+    high + r.bits(32).to_i64()
+}
+
+/// Throws `n` draws away.
+pub fn Rng.skip(mut r: Rng, n: u64) {
+    for _ in 0..n { let _ = step(mut r, 32) }
+}
+
+/// Splits off a family of streams.
+@overflow(wrap)
+pub fn Rng.fork(mut r: Rng) -> Place {
+    if r is .Legacy { .. } {
+        let high = step(mut r, 32) << 32
+        let low = step(mut r, 32).to_u32().to_i32().to_i64().to_u64()
+        return Place { legacy: true, lo: high + low, hi: 0 }
+    }
+    let lo = step(mut r, 64)
+    Place { legacy: false, lo, hi: step(mut r, 64) }
+}
+
+/// The stream of a block position.
+@overflow(wrap)
+pub fn Place.at(p: Place, x: i32, y: i32, z: i32) -> Rng {
+    let h = (x * 3129871).to_i64() ^ (z.to_i64() * 116129781) ^ y.to_i64()
+    h = h * h * 42317861 + h * 11
+    let seed = (h >> 16).to_u64() ^ p.lo
+    if p.legacy { Rng.legacy(seed) } else { xoro(seed, p.hi) }
+}
+
+/// What `Place.first24` needs of a block column.
+@inline(always)
+@overflow(wrap)
+pub fn column_key(x: i32, z: i32) -> i64 { (x * 3129871).to_i64() ^ (z.to_i64() * 116129781) }
+
+/// The first 24 bits of the stream of a block position: what `unit32` makes a fraction of. `key` is the
+/// `column_key` of the block.
+@inline(always)
+@overflow(wrap)
+pub fn Place.first24(p: Place, key: i64, y: i32) -> u32 {
+    let h = key ^ y.to_i64()
+    h = h * h * 42317861 + h * 11
+    let lo = (h >> 16).to_u64() ^ p.lo
+    if p.legacy { return ((((lo ^ 0x5_deec_e66d) * 0x5_deec_e66d + 11) & MASK48) >> 24).to_u32() }
+    if (lo | p.hi) == 0 { return (((GOLDEN + SILVER).rotate_left(17) + GOLDEN) >> 40).to_u32() }
+    (((lo + p.hi).rotate_left(17) + lo) >> 40).to_u32()
+}
+
+/// The stream of a name such as `minecraft:offset`.
+@overflow(wrap)
+pub fn Place.named(p: Place, name: str) -> Rng {
+    let bytes: [u8] = name
+    if p.legacy {
+        let h: i32 = 0
+        for b in bytes { h = h * 31 + b.to_i32() }
+        return Rng.legacy(h.to_i64().to_u64() ^ p.lo)
+    }
+    let sum = std.crypto.md5(bytes)
+    let lo: u64 = 0
+    let hi: u64 = 0
+    for i in 0..8u64 {
+        lo = (lo << 8) | sum[i].to_u64()
+        hi = (hi << 8) | sum[i + 8].to_u64()
+    }
+    xoro(lo ^ p.lo, hi ^ p.hi)
+}

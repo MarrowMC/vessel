@@ -1,0 +1,151 @@
+/// Mineshafts: a room, and tunnels that grow out of it depth first.
+namespace terrain.structures
+
+/// Bits of `Piece.flags`.
+pub const MESA: u32 = 1
+pub const RAILS: u32 = 2
+pub const SPIDERS: u32 = 4
+/// A crossing with two floors.
+pub const TWO_FLOORS: u32 = 8
+
+const SHAFT_DEPTH: i32 = 8
+const SHAFT_REACH: i32 = 80
+
+/// Builds the pieces of the mineshaft of a chunk, not yet at their final height.
+@overflow(wrap)
+fn Draft.shaft(mut d: Draft, mut r: Dice, cx: i32, cz: i32, mesa: bool) {
+    let (x, z) = (cx * 16 + 2, cz * 16 + 2)
+    let x1 = x + 7 + r.below(6)
+    let y1 = 54 + r.below(6)
+    let room = Box { x0: x, y0: 50, z0: z, x1, y1, z1: z + 7 + r.below(6) }
+    let kind = if mesa { MESA } else { 0u32 }
+    d.pieces.push(Piece { kind: .ShaftRoom, box: room, facing: NOWHERE, depth: 0, flags: kind })
+    let tall = room.tall() - 4
+    if tall <= 0 { tall = 1 }
+    for side in [NORTH, SOUTH, WEST, EAST] {
+        let flat = side == NORTH || side == SOUTH
+        let span = if flat { room.wide() } else { room.deep() }
+        let at = 0i32
+        while at < span {
+            at = at + r.below(span)
+            if at + 3 > span { break }
+            let y = room.y0 + r.below(tall) + 1
+            let p = ahead(if flat { Box { x0: room.x0 + at, ..room } } else { Box { z0: room.z0 + at, ..room } }, side, y)
+            if d.dig(mut r, room, p, side, 0, kind) is .Some(b) {
+                let door = match side {
+                    2 => Box { z0: room.z0, z1: room.z0 + 1, ..b }
+                    0 => Box { z0: room.z1 - 1, z1: room.z1, ..b }
+                    1 => Box { x0: room.x0, x1: room.x0 + 1, ..b }
+                    _ => Box { x0: room.x1 - 1, x1: room.x1, ..b }
+                }
+                let first = d.from
+                d.link(first, Link { at: p, rise: 0, rigid: false, door, next: NONE })
+            }
+            at = at + 4
+        }
+    }
+}
+
+/// A box that starts at `p` and runs `length` blocks in direction `side`.
+@overflow(wrap)
+fn along(p: Spot, side: i32, low: i32, high: i32, y0: i32, y1: i32, length: i32) -> Box {
+    let far = length - 1
+    let b = match side {
+        0 => Box { x0: low, y0, z0: 0, x1: high, y1, z1: far }
+        1 => Box { x0: 0 - far, y0, z0: low, x1: 0, y1, z1: high }
+        3 => Box { x0: 0, y0, z0: low, x1: far, y1, z1: high }
+        _ => Box { x0: low, y0, z0: 0 - far, x1: high, y1, z1: 0 }
+    }
+    b.moved(p.x, p.y, p.z)
+}
+
+/// The first block past a box in direction `side`, at the low end of that side.
+@overflow(wrap)
+fn ahead(b: Box, side: i32, y: i32) -> Spot {
+    match side {
+        0 => Spot { x: b.x0, y, z: b.z1 + 1 }
+        1 => Spot { x: b.x0 - 1, y, z: b.z0 }
+        3 => Spot { x: b.x1 + 1, y, z: b.z0 }
+        _ => Spot { x: b.x0, y, z: b.z0 - 1 }
+    }
+}
+
+/// Adds one piece at `p` and all that grows out of it. Returns the box of the piece.
+@overflow(wrap)
+priv fn Draft.dig(mut d: Draft, mut r: Dice, room: Box, p: Spot, side: i32, depth: i32, kind: u32) -> Option<Box> {
+    if depth > SHAFT_DEPTH || std.i32.abs(p.x - room.x0) > SHAFT_REACH || std.i32.abs(p.z - room.z0) > SHAFT_REACH { return .None }
+    let pick = r.below(100)
+    if pick >= 80 {
+        let two = r.below(4) == 0
+        let b = along(p, side, -1, 3, 0, if two { 6 } else { 2 }, 5)
+        if d.touched(b) >= 0 { return .None }
+        // The game keeps the direction of a crossing apart from that of other pieces.
+        d.pieces.push(Piece { kind: .ShaftCrossing, box: b, facing: NOWHERE, depth: depth + 1, flags: kind | (if two { TWO_FLOORS } else { 0 }), number: side })
+        d.crossing(mut r, room, b, side, depth + 1, kind, two)
+        return .Some(b)
+    }
+    if pick >= 70 {
+        let b = along(p, side, 0, 2, -5, 2, 9)
+        if d.touched(b) >= 0 { return .None }
+        d.pieces.push(Piece { kind: .ShaftStairs, box: b, facing: side, depth: depth + 1, flags: kind })
+        let _ = d.dig(mut r, room, ahead(b, side, b.y0), side, depth + 1, kind)
+        return .Some(b)
+    }
+    let sections = r.below(3) + 2
+    while sections > 0 {
+        let b = along(p, side, 0, 2, 0, 2, sections * 5)
+        if d.touched(b) < 0 {
+            let rails = r.below(3) == 0
+            let spiders = !rails && r.below(23) == 0
+            let flags = kind | (if rails { RAILS } else { 0 }) | (if spiders { SPIDERS } else { 0 })
+            d.pieces.push(Piece { kind: .ShaftCorridor, box: b, facing: side, depth: depth + 1, flags, number: sections })
+            d.corridor(mut r, room, b, side, depth + 1, kind)
+            return .Some(b)
+        }
+        sections = sections - 1
+    }
+    .None
+}
+
+/// What grows out of a corridor: one piece at its end, and some on its sides.
+@overflow(wrap)
+priv fn Draft.corridor(mut d: Draft, mut r: Dice, room: Box, b: Box, side: i32, depth: i32, kind: u32) {
+    let end = r.below(4)
+    let y = b.y0 - 1 + r.below(3)
+    let flat = side == NORTH || side == SOUTH
+    let (low, high) = if flat { (WEST, EAST) } else { (NORTH, SOUTH) }
+    if end <= 1 { let _ = d.dig(mut r, room, ahead(b, side, y), side, depth, kind) } else {
+        let last = Box { x0: if side == EAST { b.x1 - 3 } else { b.x0 }, z0: if side == SOUTH { b.z1 - 3 } else { b.z0 }, ..b }
+        let turn = if end == 2 { low } else { high }
+        let _ = d.dig(mut r, room, ahead(last, turn, y), turn, depth, kind)
+    }
+    if depth >= SHAFT_DEPTH { return }
+    let i = 3 + (if flat { b.z0 } else { b.x0 })
+    let stop = if flat { b.z1 } else { b.x1 }
+    while i + 3 <= stop {
+        let pick = r.below(5)
+        if pick <= 1 {
+            let turn = if pick == 0 { low } else { high }
+            let _ = d.dig(mut r, room, ahead(if flat { Box { z0: i, ..b } } else { Box { x0: i, ..b } }, turn, b.y0), turn, depth + 1, kind)
+        }
+        i = i + 5
+    }
+}
+
+@overflow(wrap)
+priv fn Draft.crossing(mut d: Draft, mut r: Dice, room: Box, b: Box, side: i32, depth: i32, kind: u32, two: bool) {
+    for way in [NORTH, SOUTH, WEST, EAST] {
+        if way != opposite(side) { let _ = d.dig(mut r, room, inner_door(b, way, b.y0), way, depth, kind) }
+    }
+    if !two { return }
+    for way in [NORTH, WEST, EAST, SOUTH] {
+        if r.flag() { let _ = d.dig(mut r, room, inner_door(b, way, b.y0 + 4), way, depth, kind) }
+    }
+}
+
+/// The door of a crossing, one block in from the low end of a side.
+@overflow(wrap)
+priv fn inner_door(b: Box, way: i32, y: i32) -> Spot {
+    let p = ahead(b, way, y)
+    if way == NORTH || way == SOUTH { Spot { x: p.x + 1, ..p } } else { Spot { z: p.z + 1, ..p } }
+}

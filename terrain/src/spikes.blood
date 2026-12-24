@@ -1,0 +1,419 @@
+/// Dripstone and its kin (sulfur spikes, icicles): single ones, fields of them, and the large columns.
+namespace terrain.spikes
+
+/// The pointed block, the block it grows on, and what may become that.
+pub struct Stuff {
+    base: u16
+    bases: terrain.blocks.Set
+    replaceable: terrain.blocks.Set
+    pointed: terrain.blocks.Set
+    /// The pointed block by direction (down, up), part and water: `[side][part * 2 + wet]`.
+    states: [[u16; 10]; 2]
+    /// The first piece of a column, where it is another state.
+    first: [[u16; 10]; 2]
+    /// Air and water, the same with lava, and lava.
+    open: terrain.blocks.Set
+    melt: terrain.blocks.Set
+    lava: terrain.blocks.Set
+    water: terrain.blocks.Set
+    wet: terrain.blocks.Set
+    air: terrain.blocks.Set
+}
+
+const PARTS: [str; 5] = ["tip", "tip_merge", "frustum", "middle", "base"]
+const DOWN: u64 = 0
+const UP: u64 = 1
+
+priv fn stuff(b: terrain.blocks.Blocks, v: std.json.Value, attached: bool) -> Stuff fails { terrain.Unsupported } {
+    let base = b.state(terrain.amount.part(v, "base_block")?)?
+    let air = b.mark("air")?
+    let water = b.block("water")?
+    let lava = b.block("lava")?
+    let it = Stuff {
+        base: b.owner(base).default, bases: b.states(b.owner(base)), replaceable: b.set(terrain.amount.part(v, "replaceable_blocks")?)?, pointed: b.none()
+        states: [[0u16; 10]; 2], first: [[0u16; 10]; 2], open: air.or(water), melt: air.or(water).or(lava), lava, water, wet: b.mark("fluid #minecraft:water")?, air
+    }
+    if v.get_view("pointed_block") is .Some(p) {
+        let block = b.owner(b.state(p)?)
+        it.pointed = b.states(block)
+        for side in 0..2u64 { for part in 0..5u64 { for wet in 0..2u64 {
+            let s = b.must(b.must(block.default, "vertical_direction", terrain.provider.WAYS[side])?, "thickness", PARTS[part])?
+            s = b.must(s, "waterlogged", if wet == 1 { "true" } else { "false" })?
+            it.states[side][part * 2 + wet] = s
+            it.first[side][part * 2 + wet] = if attached { b.with(s, "attached", "true") ?? s } else { s }
+        } } }
+    }
+    it
+}
+
+priv fn Stuff.is_base(it: Stuff, state: u16) -> bool { it.bases.has(state) || it.replaceable.has(state) }
+
+/// Turns a block into the base block if it may become that.
+priv fn Stuff.harden(it: Stuff, mut w: terrain.world.World, x: i32, y: i32, z: i32) -> bool {
+    if !it.replaceable.has(w.get(x, y, z)) { return false }
+    w.set(x, y, z, it.base)
+    true
+}
+
+/// Grows a pointed column from `y` on, if there is something to hold it.
+@overflow(wrap)
+priv fn Stuff.grow(it: Stuff, mut w: terrain.world.World, x: i32, y: i32, z: i32, side: u64, tall: i32, merged: bool) {
+    let step: i32 = if side == UP { 1 } else { -1 }
+    if !it.is_base(w.get(x, y - step, z)) { return }
+    for i in 0..tall {
+        let left = tall - i
+        let part: u64 = if left == 2 { 2 } else if left == 1 { if merged { 1 } else { 0 } } else if i == 0 { 4 } else { 3 }
+        let py = y + i * step
+        let k = part * 2 + (if it.wet.has(w.get(x, py, z)) { 1 } else { 0 })
+        w.set(x, py, z, if i == 0 { it.first[side][k] } else { it.states[side][k] })
+    }
+}
+
+// ---- single ones ----
+
+pub struct Single { of: Stuff, taller: f32, spread: f32, far: f32, farther: f32 }
+
+@overflow(wrap)
+pub fn Single.place(it: Single, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    let above = it.of.is_base(w.get(x, y + 1, z))
+    let below = it.of.is_base(w.get(x, y - 1, z))
+    if !above && !below { return false }
+    let side = if above && below { if d.flip() { DOWN } else { UP } } else if above { DOWN } else { UP }
+    let step: i32 = if side == UP { 1 } else { -1 }
+    let root = y - step
+    let _ = it.of.harden(mut w, x, root, z)
+    for way in terrain.lichen.ROUND {
+        if d.unit32() > it.spread { continue }
+        let (ax, ay, az) = terrain.world.beside(x, root, z, way)
+        let _ = it.of.harden(mut w, ax, ay, az)
+        if d.unit32() > it.far { continue }
+        let (bx, by, bz) = terrain.world.beside(ax, ay, az, d.below(6).to_u64())
+        let _ = it.of.harden(mut w, bx, by, bz)
+        if d.unit32() > it.farther { continue }
+        let (cx, cy, cz) = terrain.world.beside(bx, by, bz, d.below(6).to_u64())
+        let _ = it.of.harden(mut w, cx, cy, cz)
+    }
+    let tall: i32 = if d.unit32() < it.taller && it.of.open.has(w.get(x, y + step, z)) { 2 } else { 1 }
+    it.of.grow(mut w, x, y, z, side, tall, false)
+    true
+}
+
+pub fn read_single(n: terrain.check.Names, v: std.json.Value) -> Single fails { terrain.Unsupported } {
+    Single {
+        of: stuff(n.blocks, v, false)?, taller: chance(v, "chance_of_taller_generation", 0.2)?, spread: chance(v, "chance_of_directional_spread", 0.7)?
+        far: chance(v, "chance_of_spread_radius2", 0.5)?, farther: chance(v, "chance_of_spread_radius3", 0.5)?
+    }
+}
+
+priv fn chance(v: std.json.Value, key: str, or: f32) -> f32 fails { terrain.Unsupported } { if v.get_view(key) is .Some(_) { terrain.tree.float(v, key)? } else { or } }
+
+// ---- fields ----
+
+/// Which ends of a cave get spikes.
+priv enum Ends { Both, Floor, Ceiling }
+
+pub struct Field {
+    of: Stuff
+    search: i32
+    height: terrain.amount.Amount
+    radius: terrain.amount.Amount
+    differ: i32
+    deviation: f32
+    layer: terrain.amount.Amount
+    density: terrain.amount.Share
+    wetness: terrain.amount.Share
+    edge_chance: f32
+    edge: i32
+    middle: i32
+    ends: Ends
+    /// Where spikes may be: in air, and in water if the data pack allows it.
+    room: terrain.blocks.Set
+    /// What can be floor or ceiling: neither air nor water.
+    rock: terrain.blocks.Set
+    /// For pools: the water, what never becomes one, and what keeps the water in.
+    pool: u16
+    dry: terrain.blocks.Set
+    tight: terrain.blocks.Set
+}
+
+/// Looks from a block in a direction for the end of what is open. The end must be in `edge`.
+@overflow(wrap)
+priv fn look(mut w: terrain.world.World, open: terrain.blocks.Set, edge: terrain.blocks.Set, range: i32, x: i32, y: i32, z: i32, step: i32) -> Option<i32> {
+    let py = y
+    let i: i32 = 1
+    while i < range && open.has(w.get(x, py, z)) { py = py + step; i = i + 1 }
+    if edge.has(w.get(x, py, z)) { .Some(py) } else { .None }
+}
+
+/// `a` where `t` is 0, `b` where it is 1.
+priv fn blend(t: f32, a: f32, b: f32) -> f32 { if t < 0.0 { a } else if t > 1.0 { b } else { a + t * (b - a) } }
+
+@overflow(wrap)
+pub fn Field.place(it: Field, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    if !it.of.open.has(w.get(x, y, z)) { return false }
+    let tall = it.height.draw(mut d)
+    let wetness = it.wetness.draw(mut d)
+    let density = it.density.draw(mut d)
+    let rx = it.radius.draw(mut d)
+    let rz = it.radius.draw(mut d)
+    for dx in -rx..=rx {
+        for dz in -rz..=rz {
+            let (ax, az) = (std.num.max(dx, -dx), std.num.max(dz, -dz))
+            let edge = std.num.min(rx - ax, rz - az)
+            let odds = blend(edge.to_f32() / it.edge.to_f32(), it.edge_chance, 1.0).to_f64()
+            it.column(mut w, mut d, x + dx, y, z + dz, ax + az, wetness, odds, tall, density)
+        }
+    }
+    true
+}
+
+/// Up to two spikes that grow towards each other, from the ceiling and from the floor of the cave at `y`, and
+/// perhaps a pool in the floor. `away` is how far the column is from the middle of the field, `odds` the chance
+/// of a spike.
+@overflow(wrap)
+priv fn Field.column(it: Field, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, away: i32, wetness: f32, odds: f64, tall: i32, density: f32) {
+    if !it.room.has(w.get(x, y, z)) { return }
+    let ceiling = look(mut w, it.room, it.rock, it.search, x, y, z, 1)
+    let floor = look(mut w, it.room, it.rock, it.search, x, y, z, -1)
+    let most = tall
+    if !(it.ends is .Both) {
+        if ceiling is .Some(top) { if floor is .Some(low) { most = std.num.min(tall, top - low - 1) } }
+        if it.ends is .Floor { ceiling = .None } else { floor = .None }
+    }
+    if ceiling is .None && floor is .None { return }
+
+    let wet = d.unit32() < wetness
+    if floor is .Some(low) { if wet && it.holds_water(mut w, x, low, z) { w.set(x, low, z, it.pool); floor = .Some(low - 1) } }
+
+    // How long both spikes want to be.
+    let hang: i32 = 0
+    let grows = d.unit64() < odds
+    if ceiling is .Some(top) { if grows && it.takes_root(mut w, mut d, x, top, z, 1) {
+        // One more than the gap, so that a spike can fill all of it.
+        let limit = if floor is .Some(low) { std.num.min(most, top - low) } else { most }
+        hang = it.length(mut d, away, density, limit)
+    } }
+    let stand: i32 = 0
+    grows = d.unit64() < odds
+    if floor is .Some(low) { if grows && it.takes_root(mut w, mut d, x, low, z, -1) {
+        stand = if ceiling is .Some(_) { std.num.max(0i32, hang + d.between(-it.differ, it.differ)) } else { it.length(mut d, away, density, most) }
+    } }
+    // Spikes that would run into each other are cut at a drawn height between their tips. Without both ends there is no
+    // gap that they could fill.
+    let gap: i32 = -1
+    if ceiling is .Some(top) { if floor is .Some(low) {
+        gap = top - low - 1
+        if hang + stand > gap {
+            let tip = d.between(std.num.max(top - hang, low + 1), std.num.min(low + stand + 1, top))
+            hang = top - tip
+            stand = tip - 1 - low
+        }
+    } }
+
+    if ceiling is .Some(top) { hang = it.fitting(mut w, x, top, z, -1, hang) }
+    if floor is .Some(low) { stand = it.fitting(mut w, x, low, z, 1, stand) }
+    let merged = d.flip() && hang > 0 && stand > 0 && hang + stand == gap
+    if ceiling is .Some(top) { if hang > 0 { it.of.grow(mut w, x, top - 1, z, DOWN, hang, merged) } }
+    if floor is .Some(low) { if stand > 0 { it.of.grow(mut w, x, low + 1, z, UP, stand, merged) } }
+}
+
+/// Whether a block of the floor can become water that does not run away.
+priv fn Field.holds_water(it: Field, mut w: terrain.world.World, x: i32, y: i32, z: i32) -> bool {
+    if it.dry.has(w.get(x, y, z)) || it.of.wet.has(w.get(x, y + 1, z)) { return false }
+    // All sides but the one above.
+    for side in [0u64, 2, 3, 4, 5] {
+        let (ax, ay, az) = terrain.world.beside(x, y, z, side)
+        if !it.tight.has(w.get(ax, ay, az)) { return false }
+    }
+    true
+}
+
+/// Lays base blocks from the root at `y` into the rock, in the direction of `step`. On lava no spike grows.
+@overflow(wrap)
+priv fn Field.takes_root(it: Field, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, step: i32) -> bool {
+    if it.of.lava.has(w.get(x, y, z)) { return false }
+    for i in 0..it.layer.draw(mut d) { if !it.of.harden(mut w, x, y + i * step, z) { break } }
+    true
+}
+
+/// How long a spike wants to be, at most `limit`: about half of that in the middle of the field, less further out.
+priv fn Field.length(it: Field, mut d: terrain.dice.Dice, away: i32, density: f32, limit: i32) -> i32 {
+    if d.unit32() > density { return 0 }
+    let half = limit.to_f64() / 2.0
+    let mean = if away >= it.middle { 0.0 } else { half + away.to_f64() / it.middle.to_f64() * (0.0 - half) }
+    let long = d.normal().to_f32() * it.deviation + mean.to_f32()
+    std.num.max(0.0f32, std.num.min(long, limit.to_f32())).to_i32()
+}
+
+/// How much of a spike has room, from its root at `y` in the direction of `step`.
+@overflow(wrap)
+priv fn Field.fitting(it: Field, mut w: terrain.world.World, x: i32, y: i32, z: i32, step: i32, long: i32) -> i32 {
+    for i in 0..long { if !it.room.has(w.get(x, y + (i + 1) * step, z)) { return i } }
+    long
+}
+
+pub fn read_field(n: terrain.check.Names, v: std.json.Value) -> Field fails { terrain.Unsupported } {
+    let b = n.blocks
+    let ends = Ends.Both
+    let attached = false
+    let water = true
+    if v.get_view("placement_options") is .Some(o) {
+        match terrain.tree.text(o, "placement_mode") {
+            "floor_and_ceiling" => {}
+            "floor_only" => { ends = .Floor }
+            "ceiling_only" => { ends = .Ceiling }
+            _ => { fail terrain.Unsupported { why: "a field of spikes in a strange place" } }
+        }
+        attached = terrain.tree.text(o, "base_block_transformer") == "set_attached"
+        water = terrain.plants.truth(o, "allow_water_placement", true)?
+    }
+    let of = stuff(b, v, attached)?
+    let room = if water { of.open.clone() } else { of.air.clone() }
+    let rock = of.open.not()
+    let dry = of.water.or(of.bases).or(of.pointed)
+    let tight = b.tag("base_stone_overworld")?.or(of.wet)
+    Field {
+        rock, pool: b.named("water")?.default, dry, tight, of, search: terrain.tree.whole(v, "floor_to_ceiling_search_range", .None)?, height: terrain.amount.read(terrain.amount.part(v, "height")?)?
+        radius: terrain.amount.read(terrain.amount.part(v, "radius")?)?, differ: terrain.tree.whole(v, "max_stalagmite_stalactite_height_diff", .None)?
+        deviation: terrain.tree.float(v, "height_deviation")?, layer: terrain.amount.read(terrain.amount.part(v, "speleothem_block_layer_thickness")?)?
+        density: terrain.amount.read_share(terrain.amount.part(v, "density")?)?, wetness: terrain.amount.read_share(terrain.amount.part(v, "wetness")?)?
+        edge_chance: terrain.tree.float(v, "chance_of_speleothem_at_max_distance_from_center")?, edge: terrain.tree.whole(v, "max_distance_from_edge_affecting_chance_of_speleothem", .None)?
+        middle: terrain.tree.whole(v, "max_distance_from_center_affecting_height_bias", .None)?, ends, room
+    }
+}
+
+// ---- large ones ----
+
+pub struct Large {
+    of: Stuff
+    search: i32
+    radius: terrain.amount.Amount
+    scale: terrain.amount.Share
+    ratio: f32
+    hang: terrain.amount.Share
+    stand: terrain.amount.Share
+    wind: terrain.amount.Share
+    wind_radius: i32
+    wind_blunt: f32
+    /// Where the block may end, and where it stops once it has left the rock.
+    edge: terrain.blocks.Set
+    stone: terrain.blocks.Set
+    sines: Vec<f32>
+}
+
+/// One of the two cones.
+@derive(Copy)
+priv struct Cone { y: i32, up: bool, radius: i32, blunt: f64, scale: f64 }
+
+/// How far wind moves a block for every block below a height.
+@derive(Copy)
+priv struct Wind { y: i32, x: f64, z: f64, most: i32 }
+
+@overflow(wrap)
+priv fn Wind.at(v: Wind, x: i32, y: i32, z: i32) -> (i32, i32) {
+    let down = (v.y - y).to_f64()
+    let dx = terrain.ore.floor(v.x * down)
+    let dz = terrain.ore.floor(v.z * down)
+    (x + std.num.max(-v.most, std.num.min(dx, v.most)), z + std.num.max(-v.most, std.num.min(dz, v.most)))
+}
+
+/// The height of a cone at a distance from its middle.
+priv fn Cone.height(c: Cone, away: f64) -> i32 {
+    let r = std.num.max(away, c.blunt) / c.radius.to_f64() * 0.384
+    let a = 0.75 * terrain.curve.pow(r, 1.3333333333333333)
+    let b = terrain.curve.pow(r, 0.6666666666666666)
+    let e = 0.3333333333333333 * terrain.curve.ln(r)
+    let h = c.scale * (a - b - e)
+    (std.num.max(h, 0.0f64) / 0.384 * c.radius.to_f64()).to_i32()
+}
+
+@overflow(wrap)
+pub fn Large.place(it: Large, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    if !it.of.open.has(w.get(x, y, z)) { return false }
+    let .Some(ceiling) = look(mut w, it.of.open, it.edge, it.search, x, y, z, 1) else { return false }
+    let .Some(floor) = look(mut w, it.of.open, it.edge, it.search, x, y, z, -1) else { return false }
+    let tall = ceiling - floor - 1
+    if tall < 4 { return false }
+    let least = it.radius.least()
+    let most = std.num.max(least, std.num.min((tall.to_f32() * it.ratio).to_i32(), it.radius.most()))
+    let radius = d.between(least, most)
+    let hang = Cone { y: ceiling - 1, up: false, radius, blunt: it.hang.draw(mut d).to_f64(), scale: it.scale.draw(mut d).to_f64() }
+    let stand = Cone { y: floor + 1, up: true, radius, blunt: it.stand.draw(mut d).to_f64(), scale: it.scale.draw(mut d).to_f64() }
+    let wind = Wind { y, x: 0.0, z: 0.0, most: 0 }
+    let blunt = it.wind_blunt.to_f64()
+    if radius >= it.wind_radius && hang.blunt >= blunt && stand.blunt >= blunt {
+        let speed = it.wind.draw(mut d)
+        let way = (d.unit32() * (3.1415927 - 0.0) + 0.0).to_f64()
+        wind = Wind { y, x: (it.cos(way) * speed).to_f64(), z: (terrain.angle.coarse(it.sines, way) * speed).to_f64(), most: 16 - radius }
+    }
+    let hangs = it.sink(mut w, mut hang, wind, x, z)
+    let stands = it.sink(mut w, mut stand, wind, x, z)
+    if hangs { it.build(mut w, mut d, hang, wind, x, z) }
+    if stands { it.build(mut w, mut d, stand, wind, x, z) }
+    true
+}
+
+priv fn Large.cos(it: Large, x: f64) -> f32 { it.sines[((x * 10430.378350470453 + 16384.0 + 0.5).to_i64() & 65535).to_u64()] }
+
+/// Moves a cone into the rock until its base is hidden, or makes it thinner.
+@overflow(wrap)
+priv fn Large.sink(it: Large, mut w: terrain.world.World, mut c: Cone, wind: Wind, x: i32, z: i32) -> bool {
+    while c.radius > 1 {
+        let y = c.y
+        for _ in 0..std.num.min(10i32, c.height(0.0)) {
+            if it.of.lava.has(w.get(x, y, z)) { return false }
+            let (px, pz) = wind.at(x, y, z)
+            if it.hidden(mut w, px, y, pz, c.radius) { c.y = y; return true }
+            y = if c.up { y - 1 } else { y + 1 }
+        }
+        c.radius = c.radius / 2
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn Large.hidden(it: Large, mut w: terrain.world.World, x: i32, y: i32, z: i32, radius: i32) -> bool {
+    if it.of.melt.has(w.get(x, y, z)) { return false }
+    let step: f32 = 6.0 / radius.to_f32()
+    let angle: f32 = 0.0
+    while angle < 6.2831855 {
+        let dx = (it.cos(angle.to_f64()) * radius.to_f32()).to_i32()
+        let dz = (terrain.angle.coarse(it.sines, angle.to_f64()) * radius.to_f32()).to_i32()
+        if it.of.melt.has(w.get(x + dx, y, z + dz)) { return false }
+        angle = angle + step
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn Large.build(it: Large, mut w: terrain.world.World, mut d: terrain.dice.Dice, c: Cone, wind: Wind, x: i32, z: i32) {
+    for dx in -c.radius..=c.radius { for dz in -c.radius..=c.radius {
+        let away = std.f32.sqrt((dx * dx + dz * dz).to_f32())
+        if away > c.radius.to_f32() { continue }
+        let tall = c.height(away.to_f64())
+        if tall <= 0 { continue }
+        if d.unit32().to_f64() < 0.2 { tall = (tall.to_f32() * (d.unit32() * (1.0f32 - 0.8f32) + 0.8)).to_i32() }
+        let limit = if c.up { w.top(terrain.world.SURFACE_WG, x + dx, z + dz) } else { 2147483647 }
+        let y = c.y
+        let out = false
+        for _ in 0..tall {
+            if y >= limit { break }
+            let (px, pz) = wind.at(x + dx, y, z + dz)
+            let s = w.get(px, y, pz)
+            if it.of.melt.has(s) { out = true; w.set(px, y, pz, it.of.base) } else if out && it.stone.has(s) { break }
+            y = if c.up { y + 1 } else { y - 1 }
+        }
+    } }
+}
+
+pub fn read_large(n: terrain.check.Names, v: std.json.Value) -> Large fails { terrain.Unsupported } {
+    let of = stuff(n.blocks, v, false)?
+    let edge = of.bases.or(of.replaceable).or(of.lava)
+    Large {
+        of, search: terrain.tree.whole(v, "floor_to_ceiling_search_range", .Some(30))?, radius: terrain.amount.read(terrain.amount.part(v, "column_radius")?)?
+        scale: terrain.amount.read_share(terrain.amount.part(v, "height_scale")?)?, ratio: terrain.tree.float(v, "max_column_radius_to_cave_height_ratio")?
+        hang: terrain.amount.read_share(terrain.amount.part(v, "stalactite_bluntness")?)?, stand: terrain.amount.read_share(terrain.amount.part(v, "stalagmite_bluntness")?)?
+        wind: terrain.amount.read_share(terrain.amount.part(v, "wind_speed")?)?, wind_radius: terrain.tree.whole(v, "min_radius_for_wind", .None)?
+        wind_blunt: terrain.tree.float(v, "min_bluntness_for_wind")?, edge, stone: n.blocks.tag("base_stone_overworld")?, sines: terrain.angle.table()
+    }
+}

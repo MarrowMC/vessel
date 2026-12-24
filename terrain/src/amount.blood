@@ -1,0 +1,217 @@
+/// Whole numbers and heights that a data pack lets the game draw.
+namespace terrain.amount
+
+/// A whole number that may be drawn.
+pub enum Amount {
+    Same { n: i32 }
+    Between { lo: i32, hi: i32 }
+    /// The first of two draws bounds the second, so low numbers are likelier.
+    Low { lo: i32, hi: i32 }
+    /// The sum of two draws: the middle is likelier.
+    Tent { lo: i32, hi: i32, flat: i32 }
+    /// A tent around 0, which the game draws in its own way.
+    Even { reach: i32 }
+    Normal { mean: f32, spread: f32, lo: i32, hi: i32 }
+    Clamped { of: Vec<Amount>, lo: i32, hi: i32 }
+    /// `ends` are the sums of the weights so far.
+    Weighted { ends: Vec<i32>, of: Vec<Amount> }
+}
+
+/// The place whose weight a draw hits.
+pub fn pick(ends: Vec<i32>, mut d: terrain.dice.Dice) -> u64 {
+    let hit = d.below(ends[ends.len() - 1])
+    let i: u64 = 0
+    while hit >= ends[i] { i = i + 1 }
+    i
+}
+
+pub fn Amount.draw(a: Amount, mut d: terrain.dice.Dice) -> i32 {
+    match a {
+        .Same { n } => n
+        .Between { lo, hi } => d.between(lo, hi)
+        .Low { lo, hi } => lo + { let top = d.below(hi - lo + 1); d.below(top + 1) }
+        .Tent { lo, hi, flat } => tent(lo, hi, flat, mut d)
+        .Even { reach } => { let a = d.below(reach + 1); a - d.below(reach + 1) }
+        .Normal { mean, spread, lo, hi } => {
+            let x = mean + d.normal().to_f32() * spread
+            std.num.max(lo.to_f32(), std.num.min(x, hi.to_f32())).to_i32()
+        }
+        .Clamped { of, lo, hi } => std.num.max(lo, std.num.min(of[0].draw(mut d), hi))
+        .Weighted { ends, of } => of[pick(ends, mut d)].draw(mut d)
+    }
+}
+
+priv fn tent(lo: i32, hi: i32, flat: i32, mut d: terrain.dice.Dice) -> i32 {
+    let range = hi - lo
+    if flat >= range { return d.between(lo, hi) }
+    let start = (range - flat) / 2
+    let first = d.between(0, range - start)
+    lo + first + d.between(0, start)
+}
+
+pub fn Amount.least(a: Amount) -> i32 {
+    match a {
+        .Same { n } => n
+        .Between { lo, .. } | .Low { lo, .. } | .Tent { lo, .. } | .Normal { lo, .. } => lo
+        .Even { reach } => -reach
+        .Clamped { of, lo, .. } => std.num.max(lo, of[0].least())
+        .Weighted { of, .. } => { let m = of[0].least(); for n in of { m = std.num.min(m, n.least()) }; m }
+    }
+}
+
+pub fn Amount.most(a: Amount) -> i32 {
+    match a {
+        .Same { n } => n
+        .Between { hi, .. } | .Low { hi, .. } | .Tent { hi, .. } | .Normal { hi, .. } => hi
+        .Even { reach } => reach
+        .Clamped { of, hi, .. } => std.num.min(hi, of[0].most())
+        .Weighted { of, .. } => { let m = of[0].most(); for n in of { m = std.num.max(m, n.most()) }; m }
+    }
+}
+
+pub fn read(v: std.json.Value) -> Amount fails { terrain.Unsupported } {
+    if v.as_i64() is .Some(n) { return .Same { n: n.to_i32() } }
+    let k = kind(v, "type")
+    match k {
+        "constant" => .Same { n: terrain.tree.whole(v, "value", .None)? }
+        "uniform" => .Between { lo: terrain.tree.whole(v, "min_inclusive", .None)?, hi: terrain.tree.whole(v, "max_inclusive", .None)? }
+        "biased_to_bottom" => .Low { lo: terrain.tree.whole(v, "min_inclusive", .None)?, hi: terrain.tree.whole(v, "max_inclusive", .None)? }
+        "trapezoid" => {
+            let lo = terrain.tree.whole(v, "min", .None)?
+            let hi = terrain.tree.whole(v, "max", .None)?
+            let flat = terrain.tree.whole(v, "plateau", .None)?
+            if flat == 0 && hi == -lo { .Even { reach: hi } } else { .Tent { lo, hi, flat } }
+        }
+        "clamped_normal" => .Normal {
+            mean: terrain.tree.float(v, "mean")?, spread: terrain.tree.float(v, "deviation")?
+            lo: terrain.tree.whole(v, "min_inclusive", .None)?, hi: terrain.tree.whole(v, "max_inclusive", .None)?
+        }
+        "clamped" => .Clamped { of: [read(part(v, "source")?)?], lo: terrain.tree.whole(v, "min_inclusive", .None)?, hi: terrain.tree.whole(v, "max_inclusive", .None)? }
+        "weighted_list" => {
+            let list = part(v, "distribution")?
+            let of: Vec<Amount> = []
+            for i in 0..list.len() { if list.at_view(i) is .Some(e) { of.push(read(part(e, "data")?)?) } }
+            .Weighted { ends: weights(list)?, of: move of }
+        }
+        _ => { fail terrain.Unsupported { why: "number $k" } }
+    }
+}
+
+/// The sums of the weights of a weighted list so far.
+pub fn weights(list: std.json.Value) -> Vec<i32> fails { terrain.Unsupported } {
+    let ends: Vec<i32> = []
+    let sum: i32 = 0
+    for i in 0..list.len() { if list.at_view(i) is .Some(e) { sum = sum + terrain.tree.whole(e, "weight", .None)?; ends.push(sum) } }
+    if sum <= 0 { fail terrain.Unsupported { why: "a weighted list without weight" } }
+    ends
+}
+
+/// The entry under `key`, which must be there.
+pub fn part(v: std.json.Value, key: str) -> view std.json.Value fails { terrain.Unsupported } {
+    if v.get_view(key) is .Some(p) { return p }
+    fail terrain.Unsupported { why: "$key is missing" }
+}
+
+/// The type of an entry without the game's own name space, so that messages stay short.
+pub fn kind(v: std.json.Value, key: str) -> str { terrain.tree.full(terrain.tree.text(v, key)).replace("minecraft:", "") }
+
+// ---- fractions ----
+
+/// A number that need not be whole.
+pub enum Share {
+    Same { x: f32 }
+    Between { lo: f32, hi: f32 }
+    Normal { mean: f32, spread: f32, lo: f32, hi: f32 }
+    Tent { lo: f32, hi: f32, flat: f32 }
+}
+
+pub fn Share.draw(s: Share, mut d: terrain.dice.Dice) -> f32 {
+    match s {
+        .Same { x } => x
+        .Between { lo, hi } => d.unit32() * (hi - lo) + lo
+        .Normal { mean, spread, lo, hi } => std.num.max(lo, std.num.min(mean + d.normal().to_f32() * spread, hi))
+        .Tent { lo, hi, flat } => {
+            let start = (hi - lo - flat) / 2.0
+            let end = hi - lo - start
+            let first = lo + d.unit32() * end
+            first + d.unit32() * start
+        }
+    }
+}
+
+pub fn read_share(v: std.json.Value) -> Share fails { terrain.Unsupported } {
+    if v.get_view("type") is .None { return .Same { x: terrain.tree.as_float(v)? } }
+    let k = kind(v, "type")
+    match k {
+        "constant" => .Same { x: terrain.tree.float(v, "value")? }
+        "uniform" => .Between { lo: terrain.tree.float(v, "min_inclusive")?, hi: terrain.tree.float(v, "max_exclusive")? }
+        "clamped_normal" => .Normal { mean: terrain.tree.float(v, "mean")?, spread: terrain.tree.float(v, "deviation")?, lo: terrain.tree.float(v, "min")?, hi: terrain.tree.float(v, "max")? }
+        "trapezoid" => .Tent { lo: terrain.tree.float(v, "min")?, hi: terrain.tree.float(v, "max")?, flat: terrain.tree.float(v, "plateau")? }
+        _ => { fail terrain.Unsupported { why: "number $k" } }
+    }
+}
+
+// ---- heights ----
+
+/// The heights that a data pack may refer to: of the terrain, or of the whole dimension.
+@derive(Copy)
+pub struct Span { pub min_y: i32, pub height: i32, pub sea: i32 }
+
+pub enum Range {
+    Even { lo: i32, hi: i32 }
+    Tent { lo: i32, hi: i32, flat: i32 }
+    Low { lo: i32, hi: i32, inner: i32 }
+    VeryLow { lo: i32, hi: i32, inner: i32 }
+    Weighted { ends: Vec<i32>, of: Vec<Range> }
+}
+
+pub fn Range.draw(r: Range, mut d: terrain.dice.Dice) -> i32 {
+    match r {
+        .Even { lo, hi } => if lo > hi { lo } else { d.between(lo, hi) }
+        .Tent { lo, hi, flat } => if lo > hi { lo } else { tent(lo, hi, flat, mut d) }
+        .Low { lo, hi, inner } => {
+            if hi - lo - inner + 1 <= 0 { return lo }
+            let top = d.below(hi - lo - inner + 1)
+            d.below(top + inner) + lo
+        }
+        .VeryLow { lo, hi, inner } => {
+            if hi - lo - inner + 1 <= 0 { return lo }
+            let top = some(lo + inner, hi, mut d)
+            let next = some(lo, top - 1, mut d)
+            some(lo, next - 1 + inner, mut d)
+        }
+        .Weighted { ends, of } => of[pick(ends, mut d)].draw(mut d)
+    }
+}
+
+/// Draws nothing if there is no choice.
+priv fn some(lo: i32, hi: i32, mut d: terrain.dice.Dice) -> i32 { if lo >= hi { lo } else { d.between(lo, hi) } }
+
+pub fn read_range(s: Span, v: std.json.Value) -> Range fails { terrain.Unsupported } {
+    // A height alone is a constant one.
+    if v.get_view("type") is .None { let y = s.anchor(v)?; return .Even { lo: y, hi: y } }
+    let k = kind(v, "type")
+    if k == "weighted_list" {
+        let list = part(v, "distribution")?
+        let of: Vec<Range> = []
+        for i in 0..list.len() { if list.at_view(i) is .Some(e) { of.push(read_range(s, part(e, "data")?)?) } }
+        return .Weighted { ends: weights(list)?, of: move of }
+    }
+    let lo = s.anchor(part(v, "min_inclusive")?)?
+    let hi = s.anchor(part(v, "max_inclusive")?)?
+    match k {
+        "uniform" => .Even { lo, hi }
+        "trapezoid" => .Tent { lo, hi, flat: terrain.tree.whole(v, "plateau", .Some(0))? }
+        "biased_to_bottom" => .Low { lo, hi, inner: terrain.tree.whole(v, "inner", .Some(1))? }
+        "very_biased_to_bottom" => .VeryLow { lo, hi, inner: terrain.tree.whole(v, "inner", .Some(1))? }
+        _ => { fail terrain.Unsupported { why: "height $k" } }
+    }
+}
+
+pub fn Span.anchor(s: Span, v: std.json.Value) -> i32 fails { terrain.Unsupported } {
+    if v.get_view("absolute") is .Some(_) { return terrain.tree.whole(v, "absolute", .None)? }
+    if v.get_view("above_bottom") is .Some(_) { return s.min_y + terrain.tree.whole(v, "above_bottom", .None)? }
+    if v.get_view("below_top") is .Some(_) { return s.min_y + s.height - 1 - terrain.tree.whole(v, "below_top", .None)? }
+    if v.get_view("relative_to_sea_level") is .Some(_) { return s.sea + terrain.tree.whole(v, "relative_to_sea_level", .None)? }
+    fail terrain.Unsupported { why: "a height that is measured from nothing known" }
+}

@@ -1,0 +1,54 @@
+/// Numbers and texts one after another, for files that only this engine writes and reads. The highest byte comes first.
+/// A reader keeps its place in `at`.
+namespace terrain.page
+
+pub fn put_bytes(mut out: std.bytes.Bytes, v: [u8]) { out.push_u32_be(v.len().to_u32()); out.push_bytes(v) }
+
+pub fn put_shorts(mut out: std.bytes.Bytes, v: [u16]) { out.push_u32_be(v.len().to_u32()); for x in v { out.push_u16_be(x) } }
+
+pub fn put_wholes(mut out: std.bytes.Bytes, v: [u32]) { out.push_u32_be(v.len().to_u32()); for x in v { out.push_u32_be(x) } }
+
+pub fn put_text(mut out: std.bytes.Bytes, v: str) { let b: [u8] = v; put_bytes(mut out, b) }
+
+@inline(always)
+pub fn short(d: [u8], mut at: u64) -> u16 {
+    let v = (d[at].to_u32() << 8) | d[at + 1].to_u32()
+    at = at + 2
+    v.to_u16()
+}
+
+@inline(always)
+pub fn whole(d: [u8], mut at: u64) -> u32 {
+    let v = (d[at].to_u32() << 24) | (d[at + 1].to_u32() << 16) | (d[at + 2].to_u32() << 8) | d[at + 3].to_u32()
+    at = at + 4
+    v
+}
+
+@overflow(wrap)
+pub fn signed(d: [u8], mut at: u64) -> i32 { whole(d, mut at).to_i32() }
+
+pub fn octets(d: [u8], mut at: u64) -> Vec<u8> {
+    let n = whole(d, mut at).to_u64()
+    at = at + n
+    d[at - n..at].to_vec()
+}
+
+pub fn shorts(d: [u8], mut at: u64) -> Vec<u16> {
+    let n = whole(d, mut at).to_u64()
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(short(d, mut at)) }
+    out
+}
+
+pub fn wholes(d: [u8], mut at: u64) -> Vec<u32> {
+    let n = whole(d, mut at).to_u64()
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(whole(d, mut at)) }
+    out
+}
+
+pub fn text(d: [u8], mut at: u64) -> str {
+    let n = whole(d, mut at).to_u64()
+    at = at + n
+    try { std.text.from_utf8_slice(d[at - n..at])? } catch { std.Malformed { .. } => "" }
+}

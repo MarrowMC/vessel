@@ -1,0 +1,297 @@
+/// Places the blocks of mineshafts. Unlike other coded pieces they look at the land all the time: they stay
+/// away from fluids, stand on the ground or hang from the ceiling, and never remove each other's wood.
+namespace terrain.structures
+
+/// What a kind of mineshaft is built of. States that depend on the way a tunnel looks have one for each.
+struct Timber {
+    planks: u32
+    log: u32
+    fence: u32
+    /// Never replaced: the blocks above, and chains.
+    kept: terrain.blocks.Set
+    /// The planks, to see where a floor is.
+    floor: terrain.blocks.Set
+    /// A fence that holds on to the west and to the east, by the way a tunnel looks.
+    left: [u32; 4]
+    right: [u32; 4]
+    cave_air: u32
+    web: u32
+    chain: u32
+    lava: terrain.blocks.Set
+    /// Torches that look south and north, rails along and across, by the way a tunnel looks.
+    torch: [[u32; 4]; 2]
+    rail: [[u32; 4]; 2]
+}
+
+/// How the parts of a coded piece are mirrored and turned, by the way it looks.
+const WAYS: [(i32, i32); 4] = [(LEFT_RIGHT, 0), (LEFT_RIGHT, 1), (PLAIN, 0), (PLAIN, 1)]
+
+/// A state by the way a coded piece looks.
+fn Stock.ways(s: Stock, text: str) -> [u32; 4] fails { terrain.Unsupported } {
+    let state = s.parse(text)?
+    let out: [u32; 4] = [0; 4]
+    for i in 0..4u64 { out[i] = s.laid(state, WAYS[i].0, WAYS[i].1) }
+    out
+}
+
+fn Stock.timber(s: Stock, wood: str) -> Timber fails { terrain.Unsupported } {
+    let b: view terrain.blocks.Blocks = s.blocks
+    let floor = b.block("${wood}_planks")?
+    Timber {
+        planks: s.parse("${wood}_planks")?, log: s.parse("${wood}_log")?, fence: s.parse("${wood}_fence")?, kept: floor.or(b.block("${wood}_log")?).or(b.block("${wood}_fence")?).or(b.block("iron_chain")?), floor
+        left: s.ways("${wood}_fence[west=true]")?, right: s.ways("${wood}_fence[east=true]")?, cave_air: s.parse("cave_air")?, web: s.parse("cobweb")?, chain: s.parse("iron_chain")?, lava: b.block("lava")?
+        torch: [s.ways("wall_torch[facing=south]")?, s.ways("wall_torch[facing=north]")?], rail: [s.ways("rail[shape=north_south]")?, s.ways("rail[shape=east_west]")?]
+    }
+}
+
+/// A place in a coded piece as a place in the world.
+@inline(always)
+@overflow(wrap)
+fn Piece.out(p: Piece, x: i32, y: i32, z: i32) -> Spot {
+    match p.facing {
+        0 => Spot { x: p.box.x0 + x, y: p.box.y0 + y, z: p.box.z0 + z }
+        1 => Spot { x: p.box.x1 - z, y: p.box.y0 + y, z: p.box.z0 + x }
+        2 => Spot { x: p.box.x0 + x, y: p.box.y0 + y, z: p.box.z1 - z }
+        3 => Spot { x: p.box.x0 + z, y: p.box.y0 + y, z: p.box.z0 + x }
+        _ => Spot { x, y, z }
+    }
+}
+
+/// A box in the world as a box in a coded piece.
+@overflow(wrap)
+fn Piece.into(p: Piece, b: Box) -> Box {
+    let (y0, y1) = (b.y0 - p.box.y0, b.y1 - p.box.y0)
+    match p.facing {
+        0 => Box { x0: b.x0 - p.box.x0, x1: b.x1 - p.box.x0, z0: b.z0 - p.box.z0, z1: b.z1 - p.box.z0, y0, y1 }
+        1 => Box { x0: b.z0 - p.box.z0, x1: b.z1 - p.box.z0, z0: p.box.x1 - b.x1, z1: p.box.x1 - b.x0, y0, y1 }
+        2 => Box { x0: b.x0 - p.box.x0, x1: b.x1 - p.box.x0, z0: p.box.z1 - b.z1, z1: p.box.z1 - b.z0, y0, y1 }
+        3 => Box { x0: b.z0 - p.box.z0, x1: b.z1 - p.box.z0, z0: b.x0 - p.box.x0, z1: b.x1 - p.box.x0, y0, y1 }
+        _ => b
+    }
+}
+
+/// One piece of a mineshaft in one chunk.
+priv struct Dig { p: Piece, box: Box, t: view Timber }
+
+/// A block, or air outside the chunk.
+@inline
+priv fn Dig.get(g: Dig, mut w: terrain.world.World, at: Spot) -> u32 { if g.box.has(at) { state_at(mut w, at) } else { 0 } }
+
+@inline
+priv fn Dig.put(g: Dig, s: Stock, mut k: Works, mut w: terrain.world.World, at: Spot, state: u32) {
+    if g.box.has(at) && !g.t.kept.has(state_at(mut w, at).to_u16()) { k.lay(s, mut w, at, state) }
+}
+
+/// Fills a box between two places in the world.
+priv fn Dig.fill(g: Dig, s: Stock, mut k: Works, mut w: terrain.world.World, all: Box, state: u32) {
+    if !all.hits(g.box) { return }
+    let b = all.meet(g.box)
+    for y in b.y0..=b.y1 { for x in b.x0..=b.x1 { for z in b.z0..=b.z1 { g.put(s, mut k, mut w, Spot { x, y, z }, state) } } }
+}
+
+/// The same between two places in the piece.
+priv fn Dig.room(g: Dig, s: Stock, mut k: Works, mut w: terrain.world.World, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state: u32) {
+    g.fill(s, mut k, mut w, Box.of(g.p.out(x0, y0, z0), g.p.out(x1, y1, z1)), state)
+}
+
+/// Whether the land lies above the block over this one.
+@inline
+fn under_ground(mut w: terrain.world.World, box: Box, at: Spot) -> bool { box.has(at.beside(UP)) && at.y + 1 < w.top(terrain.world.FLOOR_WG, at.x, at.z) }
+
+/// Whether there is a fluid around the piece in this chunk, or a biome that wants no mineshafts.
+@overflow(wrap)
+priv fn Dig.unfit(g: Dig, pack: Pack, s: Stock, mut w: terrain.world.World) -> bool {
+    let b = Box { x0: g.p.box.x0 - 1, y0: g.p.box.y0 - 1, z0: g.p.box.z0 - 1, x1: g.p.box.x1 + 1, y1: g.p.box.y1 + 1, z1: g.p.box.z1 + 1 }.meet(g.box)
+    if pack.unmined[w.biome((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2, (b.z0 + b.z1) / 2).to_u64()] { return true }
+    for x in b.x0..=b.x1 {
+        for z in b.z0..=b.z1 {
+            let first = w.first(x, z)
+            let rim = x == b.x0 || x == b.x1 || z == b.z0 || z == b.z1
+            if !rim {
+                if s.fact(w.block(first + (b.y0 - w.min_y).to_u64()).to_u32(), IS_LIQUID) || s.fact(w.block(first + (b.y1 - w.min_y).to_u64()).to_u32(), IS_LIQUID) { return true }
+                continue
+            }
+            for y in b.y0..=b.y1 { if s.fact(w.block(first + (y - w.min_y).to_u64()).to_u32(), IS_LIQUID) { return true } }
+        }
+    }
+    false
+}
+
+/// Planks where the floor would not carry anybody.
+priv fn Dig.floor(g: Dig, s: Stock, mut k: Works, mut w: terrain.world.World, at: Spot) {
+    if under_ground(mut w, g.box, at) && !s.floor.has(state_at(mut w, at).to_u16()) { k.set(s, mut w, at, g.t.planks, false) }
+}
+
+/// Places a piece of a mineshaft. `spiders` tells whether a chunk before has put the spawner of this tunnel.
+fn Mason.dig(mut m: Mason, pack: Pack, s: Stock, home: u64, p: Piece, box: Box, spiders: bool, mut lot: terrain.dice.Dice, mut w: terrain.world.World) -> bool {
+    let g = Dig { p, box, t: pack.lore_of().timber[(p.flags & MESA).to_u64()] }
+    if g.unfit(pack, s, mut w) { return spiders }
+    let air = g.t.cave_air
+    let b = p.box
+    match p.kind {
+        .ShaftRoom => {
+            g.fill(s, mut m.works, mut w, Box { y0: b.y0 + 1, y1: least(b.y0 + 3, b.y1), ..b }, air)
+            let i = p.first
+            while i != NONE {
+                let link = m.tiles[home].draft.links[i.to_u64()]
+                g.fill(s, mut m.works, mut w, Box { y0: link.door.y1 - 2, ..link.door }, air)
+                i = link.next
+            }
+            g.dome(s, mut m.works, mut w, Box { y0: b.y0 + 4, ..b }, air)
+        }
+        .ShaftCrossing => {
+            if p.flags & TWO_FLOORS != 0 {
+                for (low, high) in [(b.y0, b.y0 + 2), (b.y1 - 2, b.y1)] {
+                    g.fill(s, mut m.works, mut w, Box { x0: b.x0 + 1, x1: b.x1 - 1, y0: low, y1: high, ..b }, air)
+                    g.fill(s, mut m.works, mut w, Box { z0: b.z0 + 1, z1: b.z1 - 1, y0: low, y1: high, ..b }, air)
+                }
+                g.fill(s, mut m.works, mut w, Box { x0: b.x0 + 1, x1: b.x1 - 1, y0: b.y0 + 3, y1: b.y0 + 3, z0: b.z0 + 1, z1: b.z1 - 1 }, air)
+            } else {
+                g.fill(s, mut m.works, mut w, Box { x0: b.x0 + 1, x1: b.x1 - 1, ..b }, air)
+                g.fill(s, mut m.works, mut w, Box { z0: b.z0 + 1, z1: b.z1 - 1, ..b }, air)
+            }
+            for (x, z) in [(b.x0 + 1, b.z0 + 1), (b.x0 + 1, b.z1 - 1), (b.x1 - 1, b.z0 + 1), (b.x1 - 1, b.z1 - 1)] {
+                if !s.fact(g.get(mut w, Spot { x, y: b.y1 + 1, z }), IS_AIR) { g.fill(s, mut m.works, mut w, Box { x0: x, x1: x, z0: z, z1: z, ..b }, g.t.planks) }
+            }
+            for x in b.x0..=b.x1 { for z in b.z0..=b.z1 { g.floor(s, mut m.works, mut w, Spot { x, y: b.y0 - 1, z }) } }
+        }
+        .ShaftStairs => {
+            g.room(s, mut m.works, mut w, 0, 5, 0, 2, 7, 1, air)
+            g.room(s, mut m.works, mut w, 0, 0, 7, 2, 2, 8, air)
+            for i in 0..5i32 { g.room(s, mut m.works, mut w, 0, 5 - i - (if i < 4 { 1 } else { 0 }), 2 + i, 2, 7 - i, 2 + i, air) }
+        }
+        _ => { return g.tunnel(pack, s, mut m.works, spiders, mut lot, mut w) }
+    }
+    spiders
+}
+
+/// The upper half of a ball in a box.
+@overflow(wrap)
+priv fn Dig.dome(g: Dig, s: Stock, mut k: Works, mut w: terrain.world.World, b: Box, state: u32) {
+    let (wide, tall, deep) = (b.wide().to_f32(), b.tall().to_f32(), b.deep().to_f32())
+    let (cx, cz) = (b.x0.to_f32() + wide / 2.0, b.z0.to_f32() + deep / 2.0)
+    if !b.hits(g.box) { return }
+    let part = b.meet(g.box)
+    for y in part.y0..=part.y1 {
+        let dy = (y - b.y0).to_f32() / tall
+        for x in part.x0..=part.x1 {
+            let dx = (x.to_f32() - cx) / (wide * 0.5)
+            for z in part.z0..=part.z1 {
+                let dz = (z.to_f32() - cz) / (deep * 0.5)
+                if dx * dx + dy * dy + dz * dz <= 1.05 { g.put(s, mut k, mut w, Spot { x, y, z }, state) }
+            }
+        }
+    }
+}
+
+/// A tunnel: air, supports, webs, now and then a cart with a chest, spiders, rails. Returns whether the
+/// spawner is there now.
+@overflow(wrap)
+priv fn Dig.tunnel(g: Dig, pack: Pack, s: Stock, mut k: Works, had: bool, mut lot: terrain.dice.Dice, mut w: terrain.world.World) -> bool {
+    let p = g.p
+    let way = p.facing.to_u64()
+    let far = p.number * 5 - 1
+    let spiders = had
+    g.room(s, mut k, mut w, 0, 0, 0, 2, 1, far, g.t.cave_air)
+    // Draws count for every block, also for those in other chunks.
+    for x in 0..=2i32 { for z in 0..=far { if !(lot.unit32() > 0.8) { g.put(s, mut k, mut w, p.out(x, 2, z), g.t.cave_air) } } }
+    if p.flags & SPIDERS != 0 {
+        for y in 0..=1i32 { for x in 0..=2i32 { for z in 0..=far {
+            if lot.unit32() > 0.6 || !under_ground(mut w, g.box, p.out(x, y, z)) { continue }
+            g.put(s, mut k, mut w, p.out(x, y, z), g.t.web)
+        } } }
+    }
+    for section in 0..p.number {
+        let z = 2 + section * 5
+        g.support(s, mut k, z, mut lot, mut w)
+        for (chance, dz) in [(0.1f32, -1i32), (0.1, 1), (0.05, -2), (0.05, 2)] { for x in [0i32, 2] { g.web(s, mut k, chance, p.out(x, 2, z + dz), mut lot, mut w) } }
+        if lot.below(100) == 0 { g.cart(pack, s, mut k, p.out(2, 0, z - 1), mut lot, mut w) }
+        if lot.below(100) == 0 { g.cart(pack, s, mut k, p.out(0, 0, z + 1), mut lot, mut w) }
+        if p.flags & SPIDERS != 0 && !spiders {
+            let at = p.out(1, 0, z - 1 + lot.below(3))
+            if g.box.has(at) && under_ground(mut w, g.box, at) {
+                spiders = true
+                k.spawner(s, mut w, at, pack.word("cave_spider"))
+            }
+        }
+    }
+    for x in 0..=2i32 { for z in 0..=far { g.floor(s, mut k, mut w, p.out(x, -1, z)) } }
+    for z in [2i32, far - 2] {
+        if z != 2 && p.number < 2 { break }
+        for x in [0i32, 2] { let at = p.out(x, -1, z); if g.t.floor.has(g.get(mut w, at).to_u16()) { g.pillar(s, mut k, mut w, at) } }
+    }
+    if p.flags & RAILS != 0 {
+        for z in 0..=far {
+            let floor = g.get(mut w, p.out(1, -1, z))
+            if s.fact(floor, IS_AIR) || !s.solid.has(floor.to_u16()) { continue }
+            let at = p.out(1, 0, z)
+            if lot.unit32() < (if under_ground(mut w, g.box, at) { 0.7f32 } else { 0.9 }) { g.put(s, mut k, mut w, at, g.t.rail[0][way]) }
+        }
+    }
+    spiders
+}
+
+/// Two posts and a beam, if there is a ceiling to hold.
+priv fn Dig.support(g: Dig, s: Stock, mut k: Works, z: i32, mut lot: terrain.dice.Dice, mut w: terrain.world.World) {
+    let p = g.p
+    let way = p.facing.to_u64()
+    for x in 0..=2i32 { if s.fact(g.get(mut w, p.out(x, 3, z)), IS_AIR) { return } }
+    g.room(s, mut k, mut w, 0, 0, z, 0, 1, z, g.t.left[way])
+    g.room(s, mut k, mut w, 2, 0, z, 2, 1, z, g.t.right[way])
+    if lot.below(4) == 0 {
+        g.put(s, mut k, mut w, p.out(0, 2, z), g.t.planks)
+        g.put(s, mut k, mut w, p.out(2, 2, z), g.t.planks)
+        return
+    }
+    g.room(s, mut k, mut w, 0, 2, z, 2, 2, z, g.t.planks)
+    if lot.unit32() < 0.05 { g.put(s, mut k, mut w, p.out(1, 2, z - 1), g.t.torch[0][way]) }
+    if lot.unit32() < 0.05 { g.put(s, mut k, mut w, p.out(1, 2, z + 1), g.t.torch[1][way]) }
+}
+
+/// A web between at least two whole faces.
+priv fn Dig.web(g: Dig, s: Stock, mut k: Works, chance: f32, at: Spot, mut lot: terrain.dice.Dice, mut w: terrain.world.World) {
+    if !under_ground(mut w, g.box, at) || !(lot.unit32() < chance) { return }
+    let held = 0i32
+    for d in 0..6i32 { let next = at.beside(d); if g.box.has(next) && s.whole[opposite(d).to_u64()].has(state_at(mut w, next).to_u16()) { held = held + 1 } }
+    if held >= 2 { g.put(s, mut k, mut w, at, g.t.web) }
+}
+
+/// A cart with a chest on a piece of rail.
+priv fn Dig.cart(g: Dig, pack: Pack, s: Stock, mut k: Works, at: Spot, mut lot: terrain.dice.Dice, mut w: terrain.world.World) {
+    if !g.box.has(at) || !s.fact(state_at(mut w, at), IS_AIR) || s.fact(state_at(mut w, at.beside(DOWN)), IS_AIR) { return }
+    g.put(s, mut k, mut w, at, g.t.rail[if lot.flip() { 0u64 } else { 1 }][g.p.facing.to_u64()])
+    k.guests.push(Guest { what: pack.word("chest_minecart"), at, loot: pack.word("chests/abandoned_mineshaft"), seed: lot.long().to_i64() })
+}
+
+/// A log down to the ground if that is near, else a chain up to the ceiling.
+@overflow(wrap)
+priv fn Dig.pillar(g: Dig, s: Stock, mut k: Works, mut w: terrain.world.World, from: Spot) {
+    let far = 1i32
+    let down = true
+    let up = true
+    let high = w.min_y + w.ny - 1
+    while down || up {
+        if down {
+            let y = from.y - far
+            let there = state_at(mut w, Spot { y, ..from })
+            let open = s.fact(there, GIVES_WAY) && !g.t.lava.has(there.to_u16())
+            if !open && s.floor.has(there.to_u16()) {
+                for h in y + 1..from.y { k.set(s, mut w, Spot { y: h, ..from }, g.t.log, false) }
+                return
+            }
+            down = far <= 20 && open && y > w.min_y + 1
+        }
+        if up {
+            let y = from.y + far
+            let there = state_at(mut w, Spot { y, ..from })
+            let open = s.fact(there, GIVES_WAY)
+            if !open && s.hook.has(there.to_u16()) {
+                k.set(s, mut w, Spot { y: from.y + 1, ..from }, g.t.fence, false)
+                for h in from.y + 2..y { k.set(s, mut w, Spot { y: h, ..from }, g.t.chain, false) }
+                return
+            }
+            up = far <= 50 && open && y < high
+        }
+        far = far + 1
+    }
+}

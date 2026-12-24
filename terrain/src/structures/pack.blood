@@ -1,0 +1,749 @@
+/// The structures of a data pack, turned into tables.
+namespace terrain.structures
+
+/// Everything a pack says about structures, for one dimension. It never changes.
+pub struct Pack {
+    /// The document it was made from. Pool elements are saved as copies of it.
+    priv doc: Vec<u8>
+    priv sets: Vec<Group>
+    priv structures: Vec<Structure>
+    priv pools: Vec<Pool>
+    priv elements: Vec<Element>
+    priv templates: Vec<Template>
+    /// The handle of the shelf with their blocks. It must stay open as long as somebody builds.
+    priv shelf: u64
+    /// Every joint four times, once for each turn.
+    priv jigsaws: Vec<[Jigsaw; 4]>
+    priv names: Names
+    priv origin: (i32, i32)
+    /// By number of a biome: whether an ocean monument may stand near it, and how warm it is.
+    priv deep: Vec<bool>
+    priv kinds: Vec<terrain.rules.Kind>
+    /// For placing blocks: the states, the lists of processors, and the blocks that some of those leave out.
+    /// Nothing of this is there if the host gave no block states; then no blocks can be placed.
+    priv stock: Option<Stock>
+    /// One, or none.
+    priv lore: Vec<Lore>
+    priv ways: Ways
+    priv work: Vec<Vec<Step>>
+    /// The numbers of `WORDS`, and by number of a biome in the world whether it wants no mineshafts.
+    priv words: Vec<u32>
+    priv unmined: [bool; 256]
+    /// What the notes in wrecks mean: the number of a loot table for each.
+    priv wreck_loot: Vec<(str, u32)>
+}
+
+fn Pack.lore_of(pack: Pack) -> view Lore { pack.lore[0] }
+
+/// Structures that share a placement. The game calls this a set.
+priv struct Group {
+    id: str
+    place: Placement
+    /// Structures and weights.
+    choices: Vec<(u64, i32)>
+}
+
+priv struct Structure {
+    id: str
+    rule: Rule
+    /// By number of a biome.
+    biomes: Vec<bool>
+    adapt: Adapt
+    /// The step of decoration that places it, and its number among the structures of that step.
+    step: i32
+    index: i32
+}
+
+/// How the ground is shaped around a structure.
+@derive(Copy, Eq)
+pub enum Adapt { None, Bury, Thin, Box, Encapsulate }
+
+@derive(Copy)
+priv enum Side { Nether, Mountain, Underground, Buried, Seafloor, Land }
+
+@derive(Copy)
+priv struct Setup { side: Side, air: f32, moss: f32, overgrown: bool, vines: bool, cold: bool, black: bool, weight: f32 }
+
+/// What builds a structure.
+priv enum Rule {
+    /// The game's own code must decide whether it starts and build it, for this reason.
+    Refused { why: str }
+    /// The game's own code must lay out its pieces, but only where it can stand at all, see `Look`.
+    Asked { look: Look }
+    Treasure, DesertPyramid, JungleTemple, SwampHut, Monument
+    Shaft { mesa: bool }
+    Igloo { bottom: u32, middle: u32, top: u32 }
+    Fossil { height: Height, templates: Vec<u32> }
+    Ruin { warm: bool, large: f32, cluster: f32, small: Vec<u32>, big: Vec<u32>, places: Vec<Nearby> }
+    Shipwreck { beached: bool, templates: Vec<u32> }
+    Portal { setups: Vec<Setup>, templates: Vec<u32>, giants: Vec<u32> }
+    Jigsaw { plan: Village }
+}
+
+/// Where the game looks before it lays out a rare structure.
+@derive(Copy)
+priv enum Look {
+    /// At the biome of the first block of the chunk, at this height.
+    Biome { y: i32 }
+    /// At four corners in the middle of the chunk: they must lie high, in a biome that fits.
+    Corners
+}
+
+/// A place for a small ruin beside a large one: how far away at least, and how many blocks chance can add.
+@derive(Copy)
+priv struct Nearby { x: i32, more_x: i32, z: i32, more_z: i32 }
+
+priv struct Village {
+    start: u32
+    /// The joint that is put at the start of the chunk, if any.
+    anchor: Option<u32>
+    depth: i32
+    height: Height
+    hack: bool
+    /// The first piece stands on the ground: the surface, or the sea floor.
+    ground: Option<bool>
+    wide: i32
+    high: i32
+    aliases: Vec<Alias>
+    bottom: i32
+    top: i32
+    /// Whether waterlogging is left out; the game saves that only if it is not the default.
+    dry: bool
+}
+
+/// Another name for a pool, drawn anew for every structure.
+priv enum Alias {
+    One { from: u32, to: Vec<(u32, i32)>, fixed: bool }
+    Any { groups: Vec<(Vec<Alias>, i32)> }
+}
+
+priv struct Pool {
+    /// Every element as often as its weight.
+    elements: Vec<u32>
+    fallback: u32
+    /// The height of its tallest element.
+    tall: i32
+    /// Whether the document has this pool.
+    known: bool
+    /// It is the pool the game calls empty, whose lack of elements is no mistake.
+    void: bool
+}
+
+struct Element {
+    shape: Shape
+    rigid: bool
+    /// Before it is turned.
+    size: Spot = Spot { x: 0, y: 0, z: 0 }
+    /// Its joints: a range of `Pack.jigsaws`.
+    from: u64 = 0
+    to: u64 = 0
+    /// Its joints have an order in which they are tried, apart from chance.
+    ranked: bool = false
+    /// Its list in `Pack.work`, or `NONE` with the reason why its blocks cannot be placed here.
+    work: u32 = NONE
+    unfit: str = "the host gave no block states"
+    /// Whether it lets water in, if it differs from its structure.
+    water: Option<bool> = .None
+    /// Its text in the document.
+    at: terrain.structures.nbt.Tag
+}
+
+priv enum Shape {
+    Empty
+    Feature
+    Single { template: u32, legacy: bool }
+    List { parts: Vec<Element> }
+    Refused { why: str }
+}
+
+/// A joint of a template, relative to where the template is put.
+@derive(Copy)
+struct Jigsaw {
+    at: Spot
+    front: i32
+    top: i32
+    /// It may meet the other joint in any turn around the way it looks.
+    rolls: bool
+    name: u32
+    pool: u32
+    target: u32
+    /// The order in which its child is worked on.
+    early: i32
+    /// The order in which it is tried.
+    first: i32
+}
+
+/// Numbers for names, so that comparing two is cheap.
+struct Names { ids: Map<str, u32>, all: Vec<str> }
+
+fn Names.of(mut n: Names, name: str) -> u32 {
+    if n.ids.lookup(name) is .Some(id) { return id }
+    let id = n.all.len().to_u32()
+    n.all.push(name.clone())
+    n.ids.insert(name.clone(), id)
+    id
+}
+
+/// A height that is drawn.
+@derive(Copy)
+struct Height { way: HeightWay, low: i32, high: i32, inner: i32 }
+
+@derive(Copy)
+priv enum HeightWay { Fixed, Even, Low, VeryLow, Trapezoid }
+
+@overflow(wrap)
+fn Height.draw(h: Height, mut r: Dice) -> i32 {
+    let span = h.high - h.low
+    match h.way {
+        .Fixed => h.low
+        .Even => if span < 0 { h.low } else { r.between(h.low, h.high) }
+        .Low => if span - h.inner + 1 <= 0 { h.low } else { let limit = r.below(span - h.inner + 1); r.below(limit + h.inner) + h.low }
+        .VeryLow => {
+            if span - h.inner + 1 <= 0 { return h.low }
+            let upper = r.upto(h.low + h.inner, h.high)
+            let lower = r.upto(h.low, upper - 1)
+            r.upto(h.low, lower - 1 + h.inner)
+        }
+        .Trapezoid => {
+            if span < 0 { return h.low }
+            if h.inner >= span { return r.between(h.low, h.high) }
+            let start = (span - h.inner) / 2
+            let rise = r.between(0, span - start)
+            h.low + rise + r.between(0, start)
+        }
+    }
+}
+
+/// A whole number in `low..=high`, or `low` without a draw if there is no choice.
+priv fn Dice.upto(mut r: Dice, low: i32, high: i32) -> i32 { if low >= high { low } else { r.between(low, high) } }
+
+/// What a pack is read with.
+struct Reader {
+    doc: Vec<u8>
+    /// The entries of the document. It is so large that nobody may look for them twice.
+    parts: Map<str, terrain.structures.nbt.Tag>
+    names: Names
+    pools: Map<str, u32>
+    templates: Map<str, u32>
+    min_y: i32
+    height: i32
+    sea: i32
+    /// Whether the host knows how cold it is at a block.
+    weather: bool
+    biomes: Vec<str>
+    tags: Option<terrain.structures.nbt.Tag>
+}
+
+/// An entry of the document that must be there.
+priv fn Reader.part(r: Reader, name: str) -> terrain.structures.nbt.Tag fails { terrain.Unsupported } {
+    r.parts.lookup(name) ?? { fail terrain.Unsupported { why: "$name is missing" } }
+}
+
+/// A name with its namespace.
+priv fn full(name: str) -> str { if name.contains(":") { name.clone() } else { "minecraft:$name" } }
+
+fn Reader.text(r: Reader, t: terrain.structures.nbt.Tag, key: str) -> str fails { terrain.Unsupported } {
+    if terrain.structures.nbt.text_of(r.doc, t, key) is .Some(v) { return full(v) }
+    fail terrain.Unsupported { why: "$key is not a name" }
+}
+
+fn Reader.whole(r: Reader, t: terrain.structures.nbt.Tag, key: str) -> i32 fails { terrain.Unsupported } {
+    if terrain.structures.nbt.whole_of(r.doc, t, key) is .Some(v) { return v.to_i32() }
+    fail terrain.Unsupported { why: "$key is not a number" }
+}
+
+fn Reader.float(r: Reader, t: terrain.structures.nbt.Tag, key: str) -> f32 fails { terrain.Unsupported } {
+    if terrain.structures.nbt.number_of(r.doc, t, key) is .Some(v) { return v.to_f32() }
+    fail terrain.Unsupported { why: "$key is not a number" }
+}
+
+/// Which biomes a tag, a name or a list of names means, by number.
+fn Reader.biomes(r: Reader, t: terrain.structures.nbt.Tag) -> Vec<bool> fails { terrain.Unsupported } {
+    let wanted: Vec<str> = []
+    if terrain.structures.nbt.text(r.doc, t) is .Some(name) {
+        if name.starts_with("#") {
+            let tag = full(name.replace("#", ""))
+            let found = false
+            if r.tags is .Some(all) {
+                if terrain.structures.nbt.find(r.doc, all, tag) is .Some(list) {
+                    found = true
+                    for x in terrain.structures.nbt.items(r.doc, list) { if terrain.structures.nbt.text(r.doc, x) is .Some(n) { wanted.push(full(n)) } }
+                }
+            }
+            if !found { fail terrain.Unsupported { why: "biome tag $tag is missing" } }
+        } else { wanted.push(full(name)) }
+    }
+    for x in terrain.structures.nbt.items(r.doc, t) { if terrain.structures.nbt.text(r.doc, x) is .Some(n) { wanted.push(full(n)) } }
+    let out: Vec<bool> = []
+    for b in r.biomes { out.push(wanted.contains(b)) }
+    out
+}
+
+priv fn Reader.anchor(r: Reader, t: terrain.structures.nbt.Tag) -> i32 fails { terrain.Unsupported } {
+    if terrain.structures.nbt.whole_of(r.doc, t, "absolute") is .Some(v) { return v.to_i32() }
+    if terrain.structures.nbt.whole_of(r.doc, t, "above_bottom") is .Some(v) { return r.min_y + v.to_i32() }
+    if terrain.structures.nbt.whole_of(r.doc, t, "below_top") is .Some(v) { return r.min_y + r.height - 1 - v.to_i32() }
+    if terrain.structures.nbt.whole_of(r.doc, t, "relative_to_sea_level") is .Some(v) { return r.sea + v.to_i32() }
+    fail terrain.Unsupported { why: "a vertical anchor of an unknown kind" }
+}
+
+priv fn Reader.height(r: Reader, t: terrain.structures.nbt.Tag) -> Height fails { terrain.Unsupported } {
+    let kind = full(terrain.structures.nbt.text_of(r.doc, t, "type") ?? "constant")
+    if kind == "minecraft:constant" {
+        let v = r.anchor(terrain.structures.nbt.find(r.doc, t, "value") ?? t)?
+        return Height { way: .Fixed, low: v, high: v, inner: 0 }
+    }
+    let low = r.anchor(terrain.structures.nbt.need(r.doc, t, "min_inclusive")?)?
+    let high = r.anchor(terrain.structures.nbt.need(r.doc, t, "max_inclusive")?)?
+    let inner = (terrain.structures.nbt.whole_of(r.doc, t, "inner") ?? 1).to_i32()
+    match kind {
+        "minecraft:uniform" => Height { way: .Even, low, high, inner: 0 }
+        "minecraft:biased_to_bottom" => Height { way: .Low, low, high, inner }
+        "minecraft:very_biased_to_bottom" => Height { way: .VeryLow, low, high, inner }
+        "minecraft:trapezoid" => Height { way: .Trapezoid, low, high, inner: (terrain.structures.nbt.whole_of(r.doc, t, "plateau") ?? 0).to_i32() }
+        _ => { fail terrain.Unsupported { why: "height provider $kind" } }
+    }
+}
+
+/// The number of a template. The game puts an empty one where one is missing.
+priv fn Reader.template(r: Reader, id: str) -> u32 { r.templates.lookup(full(id)) ?? 0 }
+
+/// What the game keeps in its code, by name, see `lists` at `Pack.read`.
+priv fn Reader.listed(r: Reader, name: str) -> terrain.structures.nbt.Tag fails { terrain.Unsupported } {
+    if r.parts.lookup("lists") is .Some(all) { if terrain.structures.nbt.find(r.doc, all, name) is .Some(t) { return t } }
+    fail terrain.Unsupported { why: "the host does not know $name" }
+}
+
+priv fn Reader.templates_of(r: Reader, name: str) -> Vec<u32> fails { terrain.Unsupported } {
+    let out: Vec<u32> = []
+    for x in terrain.structures.nbt.items(r.doc, r.listed(name)?) { out.push(r.template(terrain.structures.nbt.text(r.doc, x) ?? "")) }
+    if out.is_empty() { fail terrain.Unsupported { why: "$name is empty" } }
+    out
+}
+
+/// Finds the number of a pool, also of one that the pack does not have.
+priv fn Reader.pool(mut r: Reader, mut pools: Vec<Pool>, id: str) -> u32 {
+    let name = full(id)
+    if r.pools.lookup(name) is .Some(k) { return k }
+    let k = pools.len().to_u32()
+    pools.push(Pool { elements: [], fallback: 0, tall: 0, known: false, void: false })
+    r.pools.insert(move name, k)
+    k
+}
+
+priv fn Reader.element(r: Reader, t: terrain.structures.nbt.Tag) -> Element {
+    let shape: Shape = .Empty
+    let rigid = false
+    let kind = full(terrain.structures.nbt.text_of(r.doc, t, "element_type") ?? "")
+    if kind != "minecraft:empty_pool_element" {
+        rigid = (terrain.structures.nbt.text_of(r.doc, t, "projection") ?? "") == "rigid"
+        shape = match kind {
+            "minecraft:feature_pool_element" => .Feature
+            "minecraft:single_pool_element" | "minecraft:legacy_single_pool_element" => {
+                if terrain.structures.nbt.text_of(r.doc, t, "location") is .Some(id) {
+                    Shape.Single { template: r.template(id), legacy: kind == "minecraft:legacy_single_pool_element" }
+                } else { Shape.Refused { why: "a pool element with a template inside" } }
+            }
+            "minecraft:list_pool_element" => {
+                let parts: Vec<Element> = []
+                if terrain.structures.nbt.find(r.doc, t, "elements") is .Some(list) {
+                    for x in terrain.structures.nbt.items(r.doc, list) { parts.push(r.element(x)) }
+                }
+                Shape.List { parts: move parts }
+            }
+            _ => Shape.Refused { why: "pool element $kind" }
+        }
+        if terrain.structures.nbt.find(r.doc, t, "corner_constraint") is .Some(_) { shape = Shape.Refused { why: "a pool element with a corner constraint" } }
+    }
+    Element { shape: move shape, rigid, at: t }
+}
+
+priv fn Reader.alias(mut r: Reader, mut pools: Vec<Pool>, t: terrain.structures.nbt.Tag) -> Alias fails { terrain.Unsupported } {
+    let kind = r.text(t, "type")?
+    if kind == "minecraft:random_group" {
+        let groups: Vec<(Vec<Alias>, i32)> = []
+        for g in terrain.structures.nbt.items(r.doc, terrain.structures.nbt.need(r.doc, t, "groups")?) {
+            let inner: Vec<Alias> = []
+            for x in terrain.structures.nbt.items(r.doc, terrain.structures.nbt.need(r.doc, g, "data")?) { inner.push(r.alias(mut pools, x)?) }
+            groups.push((move inner, r.whole(g, "weight")?))
+        }
+        return Alias.Any { groups: move groups }
+    }
+    let name = r.text(t, "alias")?
+    let from = r.pool(mut pools, name)
+    let to: Vec<(u32, i32)> = []
+    if kind == "minecraft:direct" {
+        let target = r.text(t, "target")?
+        to.push((r.pool(mut pools, target), 1))
+        return Alias.One { from, to: move to, fixed: true }
+    }
+    if kind == "minecraft:random" {
+        for x in terrain.structures.nbt.items(r.doc, terrain.structures.nbt.need(r.doc, t, "targets")?) {
+            let target = r.text(x, "data")?
+            to.push((r.pool(mut pools, target), r.whole(x, "weight")?))
+        }
+        return Alias.One { from, to: move to, fixed: false }
+    }
+    fail terrain.Unsupported { why: "pool alias $kind" }
+}
+
+priv fn Reader.village(mut r: Reader, mut pools: Vec<Pool>, t: terrain.structures.nbt.Tag) -> Village fails { terrain.Unsupported } {
+    let pool = r.text(t, "start_pool")?
+    let ground: Option<bool> = .None
+    if terrain.structures.nbt.text_of(r.doc, t, "project_start_to_heightmap") is .Some(map) {
+        // Only the two maps that count everything that is not air see fluids.
+        ground = .Some(map == "WORLD_SURFACE_WG" || map == "WORLD_SURFACE")
+    }
+    let wide = 0i32
+    let high = 0i32
+    let reach = terrain.structures.nbt.need(r.doc, t, "max_distance_from_center")?
+    if terrain.structures.nbt.whole(r.doc, reach) is .Some(v) { wide = v.to_i32(); high = wide } else {
+        wide = r.whole(reach, "horizontal")?
+        high = (terrain.structures.nbt.whole_of(r.doc, reach, "vertical") ?? 4064).to_i32()
+    }
+    let (bottom, top) = (0i32, 0i32)
+    if terrain.structures.nbt.find(r.doc, t, "dimension_padding") is .Some(p) {
+        if terrain.structures.nbt.whole(r.doc, p) is .Some(v) { bottom = v.to_i32(); top = bottom } else {
+            bottom = (terrain.structures.nbt.whole_of(r.doc, p, "bottom") ?? 0).to_i32()
+            top = (terrain.structures.nbt.whole_of(r.doc, p, "top") ?? 0).to_i32()
+        }
+    }
+    let aliases: Vec<Alias> = []
+    if terrain.structures.nbt.find(r.doc, t, "pool_aliases") is .Some(list) {
+        for x in terrain.structures.nbt.items(r.doc, list) { aliases.push(r.alias(mut pools, x)?) }
+    }
+    let anchor: Option<u32> = .None
+    if terrain.structures.nbt.text_of(r.doc, t, "start_jigsaw_name") is .Some(n) { anchor = .Some(r.names.of(full(n))) }
+    Village {
+        start: r.pool(mut pools, pool), anchor, depth: r.whole(t, "size")?, height: r.height(terrain.structures.nbt.need(r.doc, t, "start_height")?)?
+        hack: terrain.structures.nbt.flag_of(r.doc, t, "use_expansion_hack"), ground, wide, high, aliases: move aliases, bottom, top
+        dry: (terrain.structures.nbt.text_of(r.doc, t, "liquid_settings") ?? "") == "ignore_waterlogging"
+    }
+}
+
+priv fn Reader.rule(mut r: Reader, mut pools: Vec<Pool>, t: terrain.structures.nbt.Tag) -> Rule fails { terrain.Unsupported } {
+    let kind = r.text(t, "type")?
+    match kind {
+        "minecraft:jigsaw" => Rule.Jigsaw { plan: r.village(mut pools, t)? }
+        "minecraft:mineshaft" => Rule.Shaft { mesa: (terrain.structures.nbt.text_of(r.doc, t, "mineshaft_type") ?? "") == "mesa" }
+        "minecraft:buried_treasure" => Rule.Treasure
+        "minecraft:desert_pyramid" => Rule.DesertPyramid
+        "minecraft:jungle_temple" => Rule.JungleTemple
+        "minecraft:swamp_hut" => Rule.SwampHut
+        "minecraft:ocean_monument" => Rule.Monument
+        "minecraft:fortress" => Rule.Asked { look: .Biome { y: 64 } }
+        "minecraft:stronghold" => Rule.Asked { look: .Biome { y: 0 } }
+        "minecraft:end_city" | "minecraft:woodland_mansion" => Rule.Asked { look: .Corners }
+        "minecraft:igloo" => Rule.Igloo { bottom: r.template("igloo/bottom"), middle: r.template("igloo/middle"), top: r.template("igloo/top") }
+        "minecraft:nether_fossil" => {
+            Rule.Fossil {
+                height: r.height(terrain.structures.nbt.need(r.doc, t, "height")?)?
+                templates: r.templates_of("fossils")?
+            }
+        }
+        "minecraft:ocean_ruin" => {
+            let warm = (terrain.structures.nbt.text_of(r.doc, t, "biome_temp") ?? "") == "warm"
+            let places: Vec<Nearby> = []
+            let numbers = terrain.structures.nbt.wholes(r.doc, r.listed("ruin_places")?)
+            for i in 0..numbers.len() / 4 { places.push(Nearby { x: numbers[i * 4], more_x: numbers[i * 4 + 1], z: numbers[i * 4 + 2], more_z: numbers[i * 4 + 3] }) }
+            Rule.Ruin {
+                warm, large: r.float(t, "large_probability")?, cluster: r.float(t, "cluster_probability")?, places: move places
+                small: r.templates_of(if warm { "warm_ruins" } else { "cold_ruins" })?, big: r.templates_of(if warm { "big_warm_ruins" } else { "big_cold_ruins" })?
+            }
+        }
+        "minecraft:shipwreck" => {
+            let beached = terrain.structures.nbt.flag_of(r.doc, t, "is_beached")
+            Rule.Shipwreck { beached, templates: r.templates_of(if beached { "beached_wrecks" } else { "sunken_wrecks" })? }
+        }
+        "minecraft:ruined_portal" => {
+            let setups: Vec<Setup> = []
+            for s in terrain.structures.nbt.items(r.doc, terrain.structures.nbt.need(r.doc, t, "setups")?) {
+                let place = terrain.structures.nbt.text_of(r.doc, s, "placement") ?? ""
+                let side: Side = match place {
+                    "in_nether" => .Nether
+                    "in_mountain" => .Mountain
+                    "underground" => .Underground
+                    "partly_buried" => .Buried
+                    "on_ocean_floor" => .Seafloor
+                    "on_land_surface" => .Land
+                    _ => { fail terrain.Unsupported { why: "portal placement $place" } }
+                }
+                setups.push(Setup {
+                    side, air: r.float(s, "air_pocket_probability")?, moss: r.float(s, "mossiness")?, weight: r.float(s, "weight")?
+                    overgrown: terrain.structures.nbt.flag_of(r.doc, s, "overgrown"), vines: terrain.structures.nbt.flag_of(r.doc, s, "vines")
+                    cold: terrain.structures.nbt.flag_of(r.doc, s, "can_be_cold"), black: terrain.structures.nbt.flag_of(r.doc, s, "replace_with_blackstone")
+                })
+            }
+            if setups.is_empty() { fail terrain.Unsupported { why: "a ruined portal without a setup" } }
+            for s in setups { if s.cold && !r.weather { fail terrain.Unsupported { why: "a ruined portal in unknown weather" } } }
+            Rule.Portal { setups: move setups, templates: r.templates_of("portals")?, giants: r.templates_of("giant_portals")? }
+        }
+        _ => { fail terrain.Unsupported { why: "structure type $kind" } }
+    }
+}
+
+/// Reads the structures of a pack. A structure that uses something unknown is refused alone.
+///
+/// `doc` is a compound that the game writes with its own codecs:
+/// - `structures`, `sets`, `pools`: lists in the order of the registries, with an `id` and a `value` each
+/// - `biomes`: the names of the biomes by the numbers that `terrain.Worker.biomes` gives
+/// - `biome_tags`: lists of names by the name of a tag
+/// - `warmth`: the temperature of each biome as a float, and `patchy`: whether it varies as in frozen oceans
+/// - `processors`, if blocks are to be placed, and `world_biomes`: the names of the biomes by the numbers that
+///   `terrain.world.World` has
+/// - `sea_level`, and `origin` with the x and z of the chunk where players start
+/// - `lists`: what no data pack says, because the game has it in its code. `handover/GameLists.java` reads it from the running
+///   game. Names of templates: `beached_wrecks`, `sunken_wrecks`, `warm_ruins`, `big_warm_ruins`, `cold_ruins` and
+///   `big_cold_ruins` (whole ones, then as many cracked, then as many mossy), `portals`, `giant_portals`, `fossils`;
+///   `wreck_loot`, loot tables by the note in a wreck; and `ruin_places`, four numbers for each, see `Nearby`.
+///   A structure whose list is missing is refused.
+///
+/// `shelf` has the templates, and `handle` is where it can be found later.
+pub fn Pack.read(move doc: Vec<u8>, shelf: Shelf, handle: u64, p: terrain.Program) -> Pack fails { terrain.Unsupported } {
+    if doc.len() < 4 || doc[0] != terrain.structures.nbt.COMPOUND { fail terrain.Unsupported { why: "the structures are not a compound" } }
+    let root = terrain.structures.nbt.root(doc)
+    let parts: Map<str, terrain.structures.nbt.Tag> = Map.new<str, terrain.structures.nbt.Tag>()
+    for e in terrain.structures.nbt.entries(doc, root) { parts.insert(e.0.clone(), e.1) }
+    let r = Reader {
+        names: shelf.names.clone(), pools: Map.new<str, u32>(), templates: Map.new<str, u32>()
+        min_y: p.min_y(), height: p.height(), sea: 0, weather: p.weather is .Some(_), biomes: [], tags: parts.lookup("biome_tags"), parts: move parts, doc: move doc
+    }
+    r.sea = (terrain.structures.nbt.whole(r.doc, r.part("sea_level")?) ?? 0).to_i32()
+    for x in terrain.structures.nbt.items(r.doc, r.part("biomes")?) { r.biomes.push(terrain.structures.nbt.text(r.doc, x) ?? "") }
+    let origin = terrain.structures.nbt.wholes(r.doc, r.part("origin")?)
+    if origin.len() != 2 { fail terrain.Unsupported { why: "origin is not a chunk" } }
+
+    // Names first, because pools point at each other.
+    let pools: Vec<Pool> = []
+    let void = r.pool(mut pools, "empty")
+    pools[void.to_u64()].void = true
+    let pool_tags = terrain.structures.nbt.items(r.doc, r.part("pools")?)
+    for t in pool_tags { let id = r.text(t, "id")?; let k = r.pool(mut pools, id); pools[k.to_u64()].known = true }
+    let templates: view Vec<Template> = shelf.templates
+    for i in 1..templates.len() { r.templates.insert(templates[i].id.clone(), i.to_u32()) }
+    let jigsaws: Vec<Jigsaw> = shelf.joints.clone()
+    for j in mut jigsaws { let name = shelf.names.all[j.pool.to_u64()].clone(); j.pool = r.pool(mut pools, name) }
+    let deep: Vec<bool> = []
+    let sea_tag = "minecraft:required_ocean_monument_surrounding"
+    if r.tags is .Some(all) { if terrain.structures.nbt.find(r.doc, all, sea_tag) is .Some(list) { deep = r.biomes(list)? } }
+    let kinds: Vec<terrain.rules.Kind> = []
+    let warmth = terrain.structures.nbt.items(r.doc, r.part("warmth")?)
+    let patchy = terrain.structures.nbt.wholes(r.doc, r.part("patchy")?)
+    if warmth.len() != r.biomes.len() || patchy.len() != r.biomes.len() || deep.len() != r.biomes.len() { fail terrain.Unsupported { why: "not every biome has a temperature" } }
+    for i in 0..warmth.len() {
+        kinds.push(terrain.rules.Kind { extra: .None, warmth: (terrain.structures.nbt.number(r.doc, warmth[i]) ?? 0.0).to_f32(), patchy: patchy[i] != 0 })
+    }
+
+    let lists: Map<str, terrain.structures.nbt.Tag> = Map.new<str, terrain.structures.nbt.Tag>()
+    if r.parts.lookup("processors") is .Some(all) {
+        for t in terrain.structures.nbt.items(r.doc, all) { lists.insert(r.text(t, "id")?, terrain.structures.nbt.need(r.doc, t, "value")?) }
+    }
+    let work: Vec<Vec<Step>> = [[]]
+    let words: Vec<u32> = [r.names.of(full(name)) for name in WORDS]
+    let lore: Vec<Lore> = []
+    let ways = Ways { airless: 0, ruins: [[0; 4]; 2] }
+    for s in shelf.stock {
+        lore.push(Lore.read(s)?)
+        ways = Ways.read(s, mut r.names, mut work)?
+    }
+    let wreck_loot: Vec<(str, u32)> = []
+    try {
+        for e in terrain.structures.nbt.entries(r.doc, r.listed("wreck_loot")?) { wreck_loot.push((e.0.clone(), r.names.of(full(terrain.structures.nbt.text(r.doc, e.1) ?? "")))) }
+    } catch { terrain.Unsupported { .. } => {} }
+    let unmined: [bool; 256] = [false; 256]
+    if r.parts.lookup("world_biomes") is .Some(list) {
+        let all: Vec<str> = []
+        for x in terrain.structures.nbt.items(r.doc, list) { all.push(terrain.structures.nbt.text(r.doc, x) ?? "") }
+        if all.len() > 256 { fail terrain.Unsupported { why: "more than 256 biomes" } }
+        if r.tags is .Some(tags) {
+            if terrain.structures.nbt.find(r.doc, tags, "minecraft:mineshaft_blocking") is .Some(t) {
+                for x in terrain.structures.nbt.items(r.doc, t) { for i in 0..all.len() { if all[i] == (terrain.structures.nbt.text(r.doc, x) ?? "") { unmined[i] = true } } }
+            }
+        }
+    }
+    let known: Map<str, u32> = Map.new<str, u32>()
+    let elements: Vec<Element> = []
+    for t in pool_tags {
+        let k = r.pool(mut pools, r.text(t, "id")?).to_u64()
+        let value = terrain.structures.nbt.need(r.doc, t, "value")?
+        pools[k].fallback = r.pool(mut pools, r.text(value, "fallback")?)
+        for x in terrain.structures.nbt.items(r.doc, terrain.structures.nbt.need(r.doc, value, "elements")?) {
+            let e = r.element(terrain.structures.nbt.need(r.doc, x, "element")?)
+            for s in shelf.stock { r.equip(s, lists, mut work, mut known, mut e) }
+            e.size = size_of(e, templates)
+            if !(e.shape is .Empty) { pools[k].tall = most(pools[k].tall, Spot { x: 0, y: 0, z: 0 }.covers(e.size, PLAIN, 0, 0, 0).tall()) }
+            match lead(e) {
+                .Joints { template } => {
+                    e.from = templates[template.to_u64()].from.to_u64()
+                    e.to = templates[template.to_u64()].to.to_u64()
+                    for i in e.from..e.to { e.ranked = e.ranked || jigsaws[i].first != 0 }
+                }
+                // A feature hangs below whatever wants it.
+                .Hook => {
+                    e.from = jigsaws.len()
+                    e.to = e.from + 1
+                    jigsaws.push(Jigsaw { at: Spot { x: 0, y: 0, z: 0 }, front: DOWN, top: SOUTH, rolls: true, name: NONE, pool: void, target: NONE, early: 0, first: 0 })
+                }
+                .None => {}
+            }
+            let id = elements.len().to_u32()
+            elements.push(move e)
+            for _ in 0..r.whole(x, "weight")? { pools[k].elements.push(id) }
+        }
+    }
+
+    let structures: Vec<Structure> = []
+    let in_step: [i32; 11] = [0; 11]
+    let numbers: Map<str, u64> = Map.new<str, u64>()
+    for t in terrain.structures.nbt.items(r.doc, r.part("structures")?) {
+        let id = r.text(t, "id")?
+        let value = terrain.structures.nbt.need(r.doc, t, "value")?
+        let rule = try { r.rule(mut pools, value)? } catch { terrain.Unsupported { why } => Rule.Refused { why: move why } }
+        if rule is .Jigsaw { plan } {
+            if refusal(plan, pools, elements, templates, jigsaws) is .Some(why) { rule = Rule.Refused { why: move why } }
+        }
+        let adapt: Adapt = match terrain.structures.nbt.text_of(r.doc, value, "terrain_adaptation") ?? "none" {
+            "bury" => .Bury
+            "beard_thin" => .Thin
+            "beard_box" => .Box
+            "encapsulate" => .Encapsulate
+            _ => .None
+        }
+        numbers.insert(id.clone(), structures.len())
+        let step = 4u64
+        let named = terrain.structures.nbt.text_of(r.doc, value, "step") ?? ""
+        for i in 0..11u64 { if STEPS[i] == named { step = i } }
+        let index = in_step[step]
+        in_step[step] = index + 1
+        structures.push(Structure { step: step.to_i32(), index, id: move id, rule: move rule, adapt, biomes: r.biomes(terrain.structures.nbt.need(r.doc, value, "biomes")?)? })
+    }
+
+    let sets: Vec<Group> = []
+    for t in terrain.structures.nbt.items(r.doc, r.part("sets")?) {
+        let id = r.text(t, "id")?
+        let value = terrain.structures.nbt.need(r.doc, t, "value")?
+        let choices: Vec<(u64, i32)> = []
+        for x in terrain.structures.nbt.items(r.doc, terrain.structures.nbt.need(r.doc, value, "structures")?) {
+            let name = r.text(x, "structure")?
+            let .Some(k) = numbers.lookup(name) else { fail terrain.Unsupported { why: "structure $name is missing" } }
+            choices.push((k, r.whole(x, "weight")?))
+        }
+        sets.push(Group { place: r.placement(terrain.structures.nbt.need(r.doc, value, "placement")?)?, choices: move choices, id: move id })
+    }
+    for i in 0..sets.len() { link_zone(mut sets, i)? }
+    let Reader { doc: kept, names, .. } = move r
+    Pack { doc: move kept, sets: move sets, structures: move structures, pools: move pools, elements: move elements, templates: templates.to_owned(), shelf: handle, jigsaws: [turns_of(j) for j in jigsaws], names: move names, origin: (origin[0], origin[1]), deep: move deep, kinds: move kinds
+        work: move work, stock: if shelf.stock.is_empty() { .None } else { .Some(shelf.stock[0].lean()) }, lore: move lore, ways, words: move words, unmined, wreck_loot: move wreck_loot
+    }
+}
+
+/// The steps of decoration in the game's order.
+const STEPS: [str; 11] = [
+    "raw_generation", "lakes", "local_modifications", "underground_structures", "surface_structures", "strongholds", "underground_ores"
+    "underground_decoration", "fluid_springs", "vegetal_decoration", "top_layer_modification"
+]
+
+/// Reads what happens to the blocks of an element. If that is not known here, only its blocks are left to
+/// the game: where it stands does not depend on them.
+priv fn Reader.equip(
+    mut r: Reader, s: Stock, lists: Map<str, terrain.structures.nbt.Tag>, mut work: Vec<Vec<Step>>, mut known: Map<str, u32>, mut e: Element
+) {
+    let shape = std.mem.replace(mut e.shape, Shape.Empty)
+    match move shape {
+        .List { parts } => {
+            let all: Vec<Element> = move parts
+            for p in mut all { r.equip(s, lists, mut work, mut known, mut p) }
+            e.shape = Shape.List { parts: move all }
+        }
+        .Single { template, legacy } => {
+            e.shape = Shape.Single { template, legacy }
+            if terrain.structures.nbt.text_of(r.doc, e.at, "override_liquid_settings") is .Some(w) { e.water = .Some(w != "ignore_waterlogging") }
+            let .Some(t) = terrain.structures.nbt.find(r.doc, e.at, "processors") else { e.work = 0; return }
+            // Most lists have a name and serve many elements.
+            let name = terrain.structures.nbt.text(r.doc, t)
+            if name is .Some(n) { if known.lookup(n) is .Some(k) { e.work = k; return } }
+            let steps: Vec<Step> = []
+            try { r.steps(s, lists, t, mut steps)? } catch { terrain.Unsupported { why } => { e.unfit = move why; return } }
+            e.work = if steps.is_empty() { 0 } else { work.push(move steps); work.len().to_u32() - 1 }
+            if name is .Some(n) { known.insert(n.clone(), e.work) }
+        }
+        .Feature => { e.shape = Shape.Feature }
+        .Refused { why } => { e.shape = Shape.Refused { why: move why } }
+        .Empty => {}
+    }
+}
+
+/// The size of an element before it is turned.
+fn size_of(e: Element, templates: Vec<Template>) -> Spot {
+    match e.shape {
+        // A feature is a box of one block.
+        .Feature => Spot { x: 1, y: 1, z: 1 }
+        .Single { template, .. } => templates[template.to_u64()].size
+        .List { parts } => {
+            let s = Spot { x: 0, y: 0, z: 0 }
+            for p in parts {
+                if p.shape is .Empty { continue }
+                let q = size_of(p, templates)
+                s = Spot { x: most(s.x, q.x), y: most(s.y, q.y), z: most(s.z, q.z) }
+            }
+            s
+        }
+        _ => Spot { x: 0, y: 0, z: 0 }
+    }
+}
+
+/// Why a jigsaw structure cannot be built here: something unknown in a pool it can reach.
+priv fn refusal(plan: Village, pools: Vec<Pool>, elements: Vec<Element>, templates: Vec<Template>, jigsaws: Vec<Jigsaw>) -> Option<str> {
+    let seen: Vec<bool> = std.Vec.filled(pools.len(), false)
+    let open: Vec<u32> = [plan.start]
+    targets(plan.aliases, mut open)
+    while !open.is_empty() {
+        let k = (open.pop() ?? 0).to_u64()
+        if seen[k] { continue }
+        seen[k] = true
+        open.push(pools[k].fallback)
+        let last = NONE
+        for e in pools[k].elements {
+            if e == last { continue }
+            last = e
+            if elements[e.to_u64()].shape is .Refused { why } { return .Some(why.clone()) }
+            if elements[e.to_u64()].shape is .List { parts } {
+                for p in parts { if p.shape is .Refused { why } { return .Some(why.clone()) } }
+            }
+            if lead(elements[e.to_u64()]) is .Joints { template } {
+                if templates[template.to_u64()].mixed { return .Some("a template with joints and several palettes") }
+            }
+            for j in elements[e.to_u64()].from..elements[e.to_u64()].to { open.push(jigsaws[j].pool) }
+        }
+    }
+    .None
+}
+
+priv fn targets(aliases: Vec<Alias>, mut out: Vec<u32>) {
+    for a in aliases {
+        match a {
+            .One { to, .. } => { for x in to { out.push(x.0) } }
+            .Any { groups } => { for g in groups { targets(g.0, mut out) } }
+        }
+    }
+}
+
+priv enum Lead { None, Hook, Joints { template: u32 } }
+
+/// Whose joints an element has. A list has those of its first part.
+priv fn lead(e: Element) -> Lead {
+    match e.shape {
+        .Single { template, .. } => Lead.Joints { template }
+        .Feature => Lead.Hook
+        .List { parts } => if parts.is_empty() { Lead.None } else { lead(parts[0]) }
+        _ => Lead.None
+    }
+}
+
+priv fn turns_of(j: Jigsaw) -> [Jigsaw; 4] {
+    let out: [Jigsaw; 4] = [j; 4]
+    // A feature hangs the same way in every turn.
+    if j.name == NONE { return out }
+    for t in 1..4i32 { out[t.to_u64()] = Jigsaw { at: j.at.turn(PLAIN, t, 0, 0), front: turned(j.front, t), top: turned(j.top, t), ..j } }
+    out
+}
