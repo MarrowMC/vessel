@@ -8,7 +8,7 @@ namespace perf_sim
 pub const MOD_ID: str = "perf_sim"
 
 /// Semantic version string for this package.
-pub const MOD_VERSION: str = "0.1.0"
+pub const MOD_VERSION: str = "0.0.1"
 
 /// Sentinel `u32` node index indicating an empty link or absent pool slot.
 priv const NONE_IDX: u32 = 0xFFFF_FFFFu32

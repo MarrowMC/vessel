@@ -2,7 +2,7 @@
 Mod {
     id: "perf_sim"
     name: "Perf Sim"
-    version: "0.1.0"
+    version: "0.0.1"
     side: .Both
     sdk: "^0.3.1"
     mc: ["26.4.1"]
