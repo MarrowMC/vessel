@@ -912,7 +912,7 @@ pub fn sync_effective_config() -> u32 needs { marrow.Core, marrow.Save } {
 ///
 /// Returns `.None` without querying `camera_pose()` when no holder is anchored, the holder is
 /// dormant (`!control.enabled`), or the box is stale or busy.
-pub fn sync_camera_dim() -> Option<i32> needs { marrow.Core } {
+pub fn sync_camera_dim() -> Option<i32> needs { marrow.Core, marrow.Gpu } {
     let h: u64 = marrow.Core.state_handle_get()
     if h == 0u64 {
         return .None

@@ -97,7 +97,7 @@ test "perf_terrain_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn pt_budget_frame_and_tick() -> (u32, u32) needs { marrow.Core, marrow.WorldRead } {
+priv fn pt_budget_frame_and_tick() -> (u32, u32) needs { marrow.Core, marrow.Gpu, marrow.WorldRead } {
     (on_client_tick(), on_frame_begin())
 }
 

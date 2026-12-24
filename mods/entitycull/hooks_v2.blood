@@ -491,6 +491,7 @@ pub fn EntityCullV2Holder.snapshot(h: EntityCullV2Holder) -> EntityCullV2Snapsho
 /// Runs the stateful `.FrameBegin` hook against `h`.
 pub fn EntityCullV2Holder.on_frame_begin(h: EntityCullV2Holder) -> u64 needs {
     marrow.Core,
+    marrow.Gpu,
     marrow.WorldRead,
     marrow.Save,
 } {

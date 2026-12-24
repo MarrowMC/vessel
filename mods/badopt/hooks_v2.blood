@@ -10,7 +10,7 @@ namespace badopt
 // tests. The 0-arg `on_*()` entrypoints persist `BadOptV2State` in a type- and
 // generation-tagged `std.hot` shared box anchored via `marrow.Core.state_handle_get`
 // and `state_handle_set` (zero `.WorldWrite` required). Legacy v1 hooks remain
-// available as `on_client_tick_v1`, `on_frame_begin_v1`, and `on_config_reload_bcfg`.
+// available as `on_config_reload_bcfg`.
 
 priv const V2_OVERWORLD_DIM: i32 = 0i32
 priv const V2_DAY_TICKS: u64 = 24000u64
@@ -302,7 +302,7 @@ pub fn BadOptV2Holder.snapshot(h: BadOptV2Holder) -> BadOptV2Snapshot {
 }
 
 /// Runs the stateful `.ClientTick` hook against `h` using `marrow.Core` and `marrow.WorldRead`.
-pub fn BadOptV2Holder.on_client_tick(h: BadOptV2Holder) -> i64 needs { marrow.Core, marrow.WorldRead } {
+pub fn BadOptV2Holder.on_client_tick(h: BadOptV2Holder) -> i64 needs { marrow.Core, marrow.Gpu, marrow.WorldRead } {
     if !bdk_is_enabled() {
         return 0i64
     }
@@ -317,7 +317,7 @@ pub fn BadOptV2Holder.on_client_tick(h: BadOptV2Holder) -> i64 needs { marrow.Co
 }
 
 /// Runs the stateful `.FrameBegin` hook against `h` using `marrow.Core`.
-pub fn BadOptV2Holder.on_frame_begin(h: BadOptV2Holder) -> bool needs { marrow.Core } {
+pub fn BadOptV2Holder.on_frame_begin(h: BadOptV2Holder) -> bool needs { marrow.Core, marrow.Gpu } {
     if !bdk_is_enabled() {
         return true
     }

@@ -124,7 +124,7 @@ test "hudcache_hooks_v2_resident_box_persists_reloads_and_shuts_down" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn hc_budget_hud_2d() -> u8 needs { marrow.Core, marrow.Ui } {
+priv fn hc_budget_hud_2d() -> u8 needs { marrow.Core, marrow.Gpu, marrow.Ui } {
     on_hud_2d()
 }
 
@@ -226,7 +226,7 @@ test "hudcache_hooks_v2_honors_hud_hidden_config_key" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn hc_budget_dormant_cycle() -> (bool, bool, u64, u8, bool) needs { marrow.Core, marrow.Ui } {
+priv fn hc_budget_dormant_cycle() -> (bool, bool, u64, u8, bool) needs { marrow.Core, marrow.Gpu, marrow.Ui } {
     let init_ok: bool = on_init()
     let rel_ok: bool = on_config_reload()
     let area: u64 = on_resize()
@@ -236,7 +236,7 @@ priv fn hc_budget_dormant_cycle() -> (bool, bool, u64, u8, bool) needs { marrow.
 }
 
 @budget(max_heap_allocs: 0)
-priv fn hc_budget_dormant_anchored() -> (bool, bool, u64, u8) needs { marrow.Core, marrow.Ui } {
+priv fn hc_budget_dormant_anchored() -> (bool, bool, u64, u8) needs { marrow.Core, marrow.Gpu, marrow.Ui } {
     let rel_ok: bool = on_config_reload()
     let init_ok: bool = on_init()
     let area: u64 = on_resize()
@@ -250,14 +250,14 @@ priv fn hc_budget_holder_dormant_init(h: HudCacheV2Holder) -> bool needs { marro
 }
 
 @budget(max_heap_allocs: 0)
-priv fn hc_budget_holder_dormant_step(h: HudCacheV2Holder) -> (u64, u8) needs { marrow.Core, marrow.Ui } {
+priv fn hc_budget_holder_dormant_step(h: HudCacheV2Holder) -> (u64, u8) needs { marrow.Core, marrow.Gpu, marrow.Ui } {
     let area: u64 = h.on_resize()
     let act: u8 = h.on_hud_2d()
     (area, act)
 }
 
 @budget(max_heap_allocs: 0)
-priv fn hc_budget_holder_hud_2d(h: HudCacheV2Holder) -> u8 needs { marrow.Core, marrow.Ui } {
+priv fn hc_budget_holder_hud_2d(h: HudCacheV2Holder) -> u8 needs { marrow.Core, marrow.Gpu, marrow.Ui } {
     h.on_hud_2d()
 }
 

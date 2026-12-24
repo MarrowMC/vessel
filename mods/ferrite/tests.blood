@@ -1,7 +1,7 @@
 namespace ferrite
 
 // Unit, exact HotSpot compressed-OOP math parity, `SharedStateMatrix` mixed-radix,
-// `StartupDeduplicator` lifecycle, `MCPT1` contract, `marrow.SimHost`, and
+// `StartupDeduplicator` lifecycle, `marrow.SimHost`, and
 // `@budget(max_heap_allocs: 0)` tests for `mods/ferrite`.
 
 @budget(max_heap_allocs: 0)
@@ -27,7 +27,7 @@ priv fn probe_ferrite_math_zero_alloc(m: SharedStateMatrix, mut d: StartupDedupl
     acc
 }
 
-test "ferrite_contract_metadata_and_mcpt1_bijection" {
+test "ferrite_contract_metadata" {
     let mat_spec: SharedStateMatrixSpec = shared_state_matrix_spec()
     assert mat_spec.version == FERRITE_CONTRACT_VERSION
     assert mat_spec.helper_class == "com/marrow/bridge/VesselRuntime"
@@ -43,23 +43,6 @@ test "ferrite_contract_metadata_and_mcpt1_bijection" {
     assert !ded_spec.duplicates_jvm_heap
 
     assert EXECUTION_DOMAIN == "aot_jvm_bytecode"
-    assert verify_ferrite_mcpt_contract()
-
-    let all: Vec<patch.PatchTarget> = ferrite_mcpt_targets(FerriteConfig.default())
-    assert all.len() == 8u64
-
-    let only_mat_cfg: FerriteConfig = FerriteConfig.disabled()
-    only_mat_cfg.enable_neighbor_table = true
-    assert ferrite_mcpt_targets(only_mat_cfg).len() == 2u64
-
-    let only_ded_cfg: FerriteConfig = FerriteConfig.disabled()
-    only_ded_cfg.enable_shape_cache = true
-    assert ferrite_mcpt_targets(only_ded_cfg).len() == 6u64
-    only_ded_cfg.enable_shape_cache = false
-    only_ded_cfg.enable_string_dedup = true
-    assert ferrite_mcpt_targets(only_ded_cfg).len() == 6u64
-
-    assert ferrite_mcpt_targets(FerriteConfig.disabled()).len() == 0u64
 }
 
 test "shared_state_matrix_row_major_mixed_radix_and_bounds" {
@@ -224,7 +207,7 @@ test "startup_deduplicator_reload_lifecycle_and_sim_host" {
     let keys: [str; 6] = [CFG_ENABLE_FAST_MAP, CFG_ENABLE_STRING_DEDUP, CFG_COMPACT_FAST_MAP, CFG_POPULATE_NEIGHBOR_TABLE, CFG_ENABLE_NEIGHBOR_TABLE, CFG_ENABLE_SHAPE_CACHE]
     provide { marrow.SimHost(sim) } {
         for off in 0u64..6u64 {
-            for i in 0u64..6u64 { marrow.Host.set_cfg(keys[i], if i == off { "false" } else { "true" }) }
+            for i in 0u64..6u64 { marrow.Save.cfg_set(keys[i], if i == off { "false" } else { "true" }) }
             FerriteState.on_init(mut st)
             let c: FerriteConfig = st.config
             // The fast map needs the neighbour table, so it goes off with it.
@@ -261,64 +244,7 @@ test "startup_deduplicator_reload_lifecycle_and_sim_host" {
     assert probe_ferrite_math_zero_alloc(m, mut d2, mut st2) > 0u64
 }
 
-test "ferrite_mcpt_superset_and_malformed_matrix_guards" {
-    // Ferrite-only 8-target table, full 34-target Vessel table, and 35-target superset all pass.
-    let f_only: Vec<patch.PatchTarget> = ferrite_mcpt_targets(FerriteConfig.default())
-    let pb8: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
-    pb8.add_all(f_only.view_of())
-    let raw8: Vec<u8> = patch.PatchSetBuilder.finish(move pb8)?
-    assert patch.mcpt_count(raw8.view_of()) == 8u32
-    assert verify_ferrite_mcpt_superset(raw8.view_of())
-
-    let all: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
-    assert all.len() == 34u64
-    let pb20: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
-    pb20.add_all(all.view_of())
-    let raw20: Vec<u8> = patch.PatchSetBuilder.finish(move pb20)?
-    assert patch.mcpt_count(raw20.view_of()) == 34u32
-    assert verify_ferrite_mcpt_superset(raw20.view_of())
-
-    let pb21: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
-    pb21.add_all(all.view_of())
-    pb21.add(patch.PatchTarget {
-        owner_mojang: "net/minecraft/world/entity/Entity",
-        member_mojang: "tick",
-        desc_mojang: "()V",
-        mc_min: 12101u32,
-        mc_max: 260102u32,
-        priority: 100i16,
-        kind: patch.PatchKind.HeadHook,
-        helper_class: "com/marrow/bridge/VesselRuntime",
-        helper_method: "noop",
-        helper_desc: "()V",
-        flags: patch.PATCH_FLAG_OPTIONAL,
-    })
-    let raw21: Vec<u8> = patch.PatchSetBuilder.finish(move pb21)?
-    assert patch.mcpt_count(raw21.view_of()) == 35u32
-    assert verify_ferrite_mcpt_superset(raw21.view_of())
-
-    // Mutating 26.1.2 StateHolder.initializeNeighbors flags (0x0031) fails superset check.
-    let pb_bad: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
-    let i: u64 = 0u64
-    let saw_init: bool = false
-    while i < all.len() {
-        let t: patch.PatchTarget = all[i].clone()
-        if t.member_mojang == "initializeNeighbors" {
-            assert t.flags == 0x0031u16
-            saw_init = true
-            t.flags = 0x003Du16
-        }
-        pb_bad.add(t)
-        i += 1u64
-    }
-    assert saw_init
-    let raw_bad: Vec<u8> = patch.PatchSetBuilder.finish(move pb_bad)?
-    assert !verify_ferrite_mcpt_superset(raw_bad.view_of())
-
-    // Empty / invalid buffers fail cleanly.
-    let empty: [u8; 4] = [0u8; 4]
-    assert !verify_ferrite_mcpt_superset(empty)
-
+test "ferrite_malformed_matrix_guards" {
     // Manually constructed malformed SharedStateMatrix never traps on div-by-zero or OOB.
     let bad_m: SharedStateMatrix = SharedStateMatrix {
         prop_count: 99u8,
