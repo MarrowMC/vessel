@@ -2,8 +2,8 @@ namespace perf_terrain
 
 // SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `perf_terrain`.
 //
-// Declared manifest capabilities: `[.Render, .WorldRead]` (grants `marrow.Core`,
-// `marrow.Gpu`, `marrow.WorldRead`, `marrow.Data`).
+// Declared manifest capabilities: `[.Render]` (grants `marrow.Core`, `marrow.Gpu`,
+// `marrow.Data`). `WorldRead` helpers stay available for `SimHost` tests.
 // Declared manifest hooks: `[.Init, .Shutdown, .ConfigReload, .FrameBegin, .ClientTick, .VesselTerrainRebuild, .VesselTerrainDraw]`.
 // Note: `packages/core/manifest/caps.blood` names bits 40 and 41 `.VesselTerrainRebuild`
 // and `.VesselTerrainDraw` (matching `wire.HOOK_TERRAIN_REBUILD` and `wire.HOOK_TERRAIN_DRAW`
@@ -2583,7 +2583,30 @@ pub fn on_frame_begin() -> u32 needs { marrow.Core, marrow.WorldRead, marrow.Gpu
 }
 
 /// Standalone 0-argument `.ClientTick` entrypoint for fused `.bmod` dispatch.
-pub fn on_client_tick() -> u32 needs { marrow.Core, marrow.WorldRead, marrow.Gpu } {
+///
+/// Does not request `marrow.WorldRead` so 26.4.1 `render.accel.host` runs avoid server-side
+/// chunk-section ingestion and `ChunkMirror` RSS. Use `on_client_tick_with_world` in `SimHost`.
+pub fn on_client_tick() -> u32 needs { marrow.Core, marrow.Gpu } {
+    match prk_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: PerfTerrainLiveBox = move slot
+            if box_val.enabled && !box_val.host_terrain_owned {
+                let _ = prk_sync_world_seed(mut box_val)
+                let (dim, _cx, _cy, _cz, _yaw, _pitch): (i32, f64, f64, f64, f32, f32) = prk_resolve_camera()
+                if box_val.state.has_camera && dim != box_val.state.last_dim {
+                    prk_reset_live_world(mut box_val)
+                }
+            }
+            prk_release_live_box(handle, persisted, move box_val)
+            0u32
+        }
+        .Busy => 0u32,
+        .Missing => 0u32,
+    }
+}
+
+/// `SimHost` helper running `.ClientTick` with `marrow.WorldRead` ring probing and digest checks.
+pub fn on_client_tick_with_world() -> u32 needs { marrow.Core, marrow.WorldRead, marrow.Gpu } {
     match prk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfTerrainLiveBox = move slot
@@ -2629,10 +2652,29 @@ pub fn on_client_tick() -> u32 needs { marrow.Core, marrow.WorldRead, marrow.Gpu
 ///
 /// Immediately returns `0` with zero heap allocations when uninitialized, busy, disabled, or
 /// when canonical `vessel.mdi_terrain` (or fallback `vessel.terrain_mdi` /
-/// `vessel.terrain_region_arena`) is off. Drains up to 12 staged or queued section tasks,
-/// drops stale generations, removes unloaded or all-air sections, and meshes and commits
-/// current nonempty sections into `origin_table` and `grid` via `mesh_baked_section_for_task`.
-pub fn on_vessel_terrain_rebuild() -> u32 needs { marrow.Core, marrow.WorldRead } {
+/// `vessel.terrain_region_arena`) is off. Does not request `marrow.WorldRead` so 26.4.1
+/// `render.accel.host` runs avoid chunk-section ingestion; use
+/// `on_vessel_terrain_rebuild_with_world` for `SimHost` section meshing.
+pub fn on_vessel_terrain_rebuild() -> u32 needs { marrow.Core } {
+    match prk_try_claim_existing() {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: PerfTerrainLiveBox = move slot
+            if box_val.enabled && box_val.mdi_enabled {
+                box_val.terrain_rebuilds_seen = std.u64.saturating_add(box_val.terrain_rebuilds_seen, 1u64)
+                if !box_val.host_terrain_owned {
+                    let _ = prk_sync_world_seed(mut box_val)
+                }
+            }
+            prk_release_live_box(handle, persisted, move box_val)
+            0u32
+        }
+        .Busy => 0u32,
+        .Missing => 0u32,
+    }
+}
+
+/// `SimHost` helper running `.VesselTerrainRebuild` with `marrow.WorldRead` section meshing.
+pub fn on_vessel_terrain_rebuild_with_world() -> u32 needs { marrow.Core, marrow.WorldRead } {
     match prk_try_claim_existing() {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: PerfTerrainLiveBox = move slot

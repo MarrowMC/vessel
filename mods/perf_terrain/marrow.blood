@@ -6,8 +6,8 @@ Mod {
     side: .Client
     sdk: "^0.3.1"
     mc: ["26.4.1"]
-    caps: [.Render, .WorldRead]
-    hooks: [.Init, .Shutdown, .ConfigReload, .ClientTick, .WorldLoad, .VesselTerrainRebuild, .VesselTerrainDraw]
+    caps: [.Render]
+    hooks: [.Init, .Shutdown, .ConfigReload, .ClientTick, .VesselTerrainRebuild, .VesselTerrainDraw]
     deps: []
     license: "MIT"
     authors: ["Marrow Contributors"]

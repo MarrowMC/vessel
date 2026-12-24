@@ -2,8 +2,8 @@ namespace badopt
 
 // SDK v2 lifecycle hooks and thread-safe `std.sync` state holder for `badopt`.
 //
-// Declared manifest capabilities: `[.Render, .WorldRead]` (grants `marrow.Core`,
-// `marrow.Gpu`, `marrow.WorldRead`, `marrow.Data`).
+// Declared manifest capabilities: `[.Render]` (grants `marrow.Core`, `marrow.Gpu`,
+// `marrow.Data`). `WorldRead` helpers stay available for `SimHost` tests.
 // Declared manifest hooks: `[.Init, .Shutdown, .ClientTick, .FrameBegin, .ConfigReload]`.
 //
 // `BadOptV2Holder` persists state for explicit host drivers and `SimHost`
@@ -707,7 +707,33 @@ pub fn on_shutdown() -> bool needs { marrow.Core } {
 }
 
 /// Standalone 0-argument `.ClientTick` entrypoint for fused `.bmod` dispatch.
-pub fn on_client_tick() -> i64 needs { marrow.Core, marrow.WorldRead, marrow.Gpu } {
+///
+/// Tracks live camera pose and dimension transitions without requesting `marrow.WorldRead`
+/// so the 26.4.1 host never activates chunk-section ingestion on behalf of `badopt`.
+pub fn on_client_tick() -> i64 needs { marrow.Core, marrow.Gpu } {
+    match bdk_acquire_live_box(true) {
+        .Ready { handle, persisted, fresh: _, slot } => {
+            let box_val: BadOptLiveBox = move slot
+            let out: i64 = if box_val.enabled {
+                let (dim, bx, by, bz, yaw, pitch): (i32, i32, i32, i32, f32, f32) = bdk_resolve_camera()
+                let biome: u32 = box_val.state.last_biome
+                let blk_light: u8 = box_val.state.last_block_light
+                let sky_light: u8 = box_val.state.last_sky_light
+                let sees_sky: bool = box_val.state.last_sees_sky
+                box_val.state.apply_client_tick_at(dim, bx, by, bz, yaw, pitch, biome, blk_light, sky_light, sees_sky)
+            } else {
+                box_val.state.state.client_tick
+            }
+            bdk_release_live_box(handle, persisted, move box_val)
+            out
+        }
+        .Busy => 0i64,
+        .Missing => 0i64,
+    }
+}
+
+/// `SimHost` helper running `.ClientTick` with explicit `marrow.WorldRead` biome and light sampling.
+pub fn on_client_tick_with_world() -> i64 needs { marrow.Core, marrow.WorldRead, marrow.Gpu } {
     match bdk_acquire_live_box(true) {
         .Ready { handle, persisted, fresh: _, slot } => {
             let box_val: BadOptLiveBox = move slot
