@@ -8,11 +8,11 @@ The performance mod for [Marrow](https://github.com/MarrowMC/marrow), for Minecr
 
 - `mods/` holds eleven Blood mods: ten features and `vessel`, the pack that bundles them. Today only `perf_terrain` changes anything in the game: it switches on Marrow's native terrain renderer. The other nine compute values that nothing reads yet.
 - `java/` holds the Java performance suite from Marrow's host, with its tests. It does not build here, because it needs Marrow's host classes. It was off by default, and about three quarters of it was never reached in a running game.
-- `docs/parity-plan.md` is the original plan for matching other performance mods, `bench/ab_parity.json` its result table, still empty.
+- `bench/ab_parity.json` holds the parity result table (still empty).
 
 The full history from Marrow, 139 commits, is on the branch [`marrow-history`](https://github.com/MarrowMC/vessel/tree/marrow-history).
 
-Still in Marrow: the native terrain renderer, because shaders draw through it, and the class patches that are on by default in every pack.
+Still in Marrow: the `Renderpearl` / `MRHI` renderer and `Mc264Hooks` host hooks.
 
 ## Build and test
 
