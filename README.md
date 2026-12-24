@@ -20,7 +20,7 @@ You need a Marrow checkout next to this one and its `marrow` command on your pat
 
 ```sh
 marrow test mods/perf_terrain --sdk ../marrow
-marrow fuse --compile mods/perf_terrain --mc 26.4.1 -o perf_terrain.clot
+MARROW_SDK=../marrow marrow fuse --compile mods/perf_terrain --mc 26.4.1 -o perf_terrain.clot
 ```
 
 ## License
