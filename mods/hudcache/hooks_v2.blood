@@ -592,6 +592,10 @@ priv fn hck_apply_cfg(mut st: HudCacheV2State) -> bool needs { marrow.Core } {
 
 /// Standalone 0-argument `.Init` entrypoint for fused `.bmod` dispatch.
 pub fn on_init() -> bool needs { marrow.Core, marrow.Ui } {
+    // The fused `vessel` pack also runs on dedicated servers, which have no `Ui` service or HUD.
+    if (marrow.Core.host_caps_mask() & marrow.CALLER_CAP_UI) == 0u64 {
+        return true
+    }
     if !hck_is_enabled() {
         return match hck_try_claim_existing() {
             .Ready { handle, persisted, fresh: _, slot } => {

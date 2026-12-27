@@ -578,3 +578,22 @@ test "hudcache_hooks_v2_on_vessel_hud_cache_lifecycle" {
         assert on_shutdown()
     }
 }
+test "hudcache_init_does_nothing_on_dedicated_server" {
+    let sim = marrow.sim_new()
+    provide { marrow.SimHost(sim) } {
+        // The fused `vessel` pack runs this hook on dedicated servers, where `Ui` calls trap.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.host_caps_mask = s.host_caps_mask & (std.u64.MAX ^ marrow.CALLER_CAP_UI)
+        })
+        assert on_init()
+        assert marrow.Core.state_handle_get() == 0u64
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.host_caps_mask = s.host_caps_mask | marrow.CALLER_CAP_UI
+        })
+        assert on_init()
+        assert marrow.Core.state_handle_get() != 0u64
+        let _ = on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
