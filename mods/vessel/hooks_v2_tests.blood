@@ -753,6 +753,8 @@ priv layer V2ZeroAllocDormantCore(
     fn dt() -> f32 { 0.05f32 }
     fn wall_time_ns() -> u64 { 0u64 }
     fn monotonic_ns() -> u64 { 0u64 }
+    fn unix_time_s() -> i64 { 0i64 }
+    fn utc_offset_minutes() -> i32 { 0i32 }
     fn mc_code() -> u32 { 12101u32 }
     fn host_caps_mask() -> u64 { 1u64 }
     fn log(_level: marrow.LogLevel, _msg: str) {}
@@ -781,6 +783,48 @@ priv layer V2ZeroAllocDormantCore(
     fn cancel_event() {}
     fn combat_info() -> marrow.CombatEventInfo { marrow.combat_event_info_empty() }
     fn suppress_vanilla_drops() {}
+    fn job_submit(_kind: u32, _priority: u8, _flags: u32, _input: [u8]) -> u64 { 0u64 }
+    fn job_cancel(_id: u64) -> bool { false }
+    fn job_poll(mut _out: [marrow.JobDone]) -> u32 { 0u32 }
+    fn job_take(_id: u64, mut _out: [u8]) -> i64 { -1i64 }
+    fn job_stats() -> marrow.JobStats { marrow.job_stats_empty() }
+    fn terrain_preview_config(_flags: u32, _replace_dims: [i32], _cfg: [u8]) -> bool { false }
+    fn event_hit() -> Option<marrow.EventHit> { .None }
+    fn service_exists(_service_hash: u64) -> bool { false }
+    fn service_call(_service_hash: u64, _op: u16, _req: [u8], mut _out: [u8]) -> i64 { -1i64 }
+    fn service_subscribe(_topic_hash: u64, _enable: bool) -> bool { false }
+    fn service_emit(_topic_hash: u64, _op: u16, _payload: [u8], mut _out: [u8]) -> i64 { 0i64 }
+    fn mod_count() -> u32 { 0u32 }
+    fn self_mod_slot() -> u32 { 0u32 }
+    fn mod_catalog(mut _out: [u8]) -> i64 { -1i64 }
+    fn mod_id(_slot: u32, mut _out: [u8]) -> i64 { -1i64 }
+    fn mod_name(_slot: u32, mut _out: [u8]) -> i64 { -1i64 }
+    fn mod_name_for_namespace(_ns: str, mut _out: [u8]) -> i64 { -1i64 }
+    fn mod_update_info(_mod_id: str, _min_channel: u8, mut _out: [u8]) -> i64 { -1i64 }
+    fn state_handle_get_domain(domain: u32) -> u64 {
+        if domain == 0u32 {
+            std.sync.Shared.with_mutex<V2ZeroAllocCoreState, u64>(st, |mut s: V2ZeroAllocCoreState| -> u64 {
+                s.handle
+            })
+        } else {
+            0u64
+        }
+    }
+    fn state_handle_set_domain(domain: u32, handle: u64) -> bool {
+        if domain == 0u32 {
+            std.sync.Shared.with_mutex<V2ZeroAllocCoreState, ()>(st, |mut s: V2ZeroAllocCoreState| {
+                s.handle = handle
+            })
+            true
+        } else {
+            false
+        }
+    }
+    fn job_state_take() -> Option<u64> { .None }
+    fn job_state_put(_handle: u64) -> bool { false }
+    fn dev_emit(_tag: u32, _payload: [u8]) -> bool { false }
+    fn note_sim_activity() {}
+    fn command_suggestions_set(_command: str, _argument: str, _player_id: u32, _words: str) -> bool { false }
 }
 
 @budget(max_heap_allocs: 0)

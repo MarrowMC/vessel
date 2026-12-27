@@ -1,6 +1,7 @@
 // Clean-room native Blood simulation fast-path module for Marrow.
 Mod {
-    id: "perf_sim"
+    id: "perf-sim"
+    namespaces: ["perf_sim"]
     name: "Perf Sim"
     version: "0.0.2"
     side: .Both

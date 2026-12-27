@@ -119,6 +119,10 @@ priv layer PtkDenyAssets: marrow.Assets {
         assert false
         false
     }
+    fn read_asset_range(_path_hash: u64, _offset: u64, mut _out: [u8]) -> i64 {
+        assert false
+        -1i64
+    }
 }
 
 @budget(max_heap_allocs: 0)

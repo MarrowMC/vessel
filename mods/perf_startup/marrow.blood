@@ -1,7 +1,8 @@
 // Clean-room startup performance mod: ResourceLocation interning, dynamic model cache,
 // and parallel-safe lazy asset index for Marrow.
 Mod {
-    id: "perf_startup"
+    id: "perf-startup"
+    namespaces: ["perf_startup"]
     name: "Perf Startup"
     version: "0.0.2"
     side: .Both

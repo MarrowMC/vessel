@@ -217,7 +217,7 @@ test "the pack bundles every module and asks for no capability of its own" {
 
     assert src.contains("caps: []") && src.contains("hooks: []")
     for i in 0u64..VESSEL_MODULE_COUNT {
-        let id: str = VESSEL_MODULES[i].id
+        let id: str = VESSEL_MODULES[i].id.replace("_", "-")
         assert (i, src.contains("\"${id}\",")) == (i, true)
     }
 }

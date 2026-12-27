@@ -14,12 +14,12 @@ Pack {
         "dynamicfps",
         "badopt",
         "c2me",
-        "perf_terrain",
-        "perf_batch",
+        "perf-terrain",
+        "perf-batch",
         "hudcache",
         "entitycull",
-        "perf_startup",
-        "perf_sim",
+        "perf-startup",
+        "perf-sim",
     ]
     license: "MIT"
     authors: ["Marrow Contributors"]
