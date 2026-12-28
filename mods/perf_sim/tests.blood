@@ -1086,3 +1086,159 @@ test "perf_sim_epsilon_parity_and_counter_saturation" {
     assert th.should_tick_chunk(0i32, 0i32, anchors)
     assert th.chunks_allowed_this_tick == std.u32.MAX
 }
+
+@budget(max_heap_allocs: 0)
+priv fn probe_issue_24_defer_zero_alloc(
+    mut st: PerfSimState,
+    mut th: ChunkTickThrottler,
+    anchors: [ChunkAnchor],
+) -> u64 {
+    let k: u64 = step_server_tick_throttled(mut st, mut th, anchors, 2u64)
+    let _n: u64 = next_phase_due_tick(std.u64.MAX - 1u64, 0u64, 8u64)
+    k
+}
+
+test "issue 24 even and aliasing defer delays never starve active periodic chunks" {
+    let anchors: [ChunkAnchor; 1] = [ChunkAnchor { cx: 0i32, cz: 0i32 }]
+    let cfg: ChunkTickThrottleConfig = ChunkTickThrottleConfig.default()
+
+    // 1. 11x11 grid (-5..=5, 121 chunks: 81 full-rate + 40 half-rate) for defer_delay = 0, 1, 2, 3, 4, 8.
+    let delays: [u64; 6] = [0u64, 1u64, 2u64, 3u64, 4u64, 8u64]
+    for delay in delays {
+        let st: PerfSimState = PerfSimState.with_capacity(0u64, 4u64, 4u64, 256u64, 256u64)
+        let th: ChunkTickThrottler = ChunkTickThrottler.new(cfg)
+        let id: u32 = 0u32
+        let not_due_at_0: u64 = 0u64
+        let cz: i32 = -5i32
+        while cz <= 5i32 {
+            let cx: i32 = -5i32
+            while cx <= 5i32 {
+                let d: u32 = chunk_chebyshev_dist(cx, cz, 0i32, 0i32)
+                if !chunk_should_tick_at_dist(cfg, cx, cz, d, 0u64) {
+                    not_due_at_0 += 1u64
+                }
+                let _ = TickWheel.schedule(mut st.ticks, 0u64, PRIO_NORMAL, cx * 16i32, 64i32, cz * 16i32, id)
+                id += 1u32
+                cx += 1i32
+            }
+            cz += 1i32
+        }
+        assert id == 121u32 && not_due_at_0 > 0u64
+        let runs: [u32; 121] = [0u32; 121]
+        let total_kept: u64 = 0u64
+        let step: u64 = 0u64
+        while step < 32u64 {
+            let kept: u64 = step_server_tick_throttled(mut st, mut th, anchors, delay)
+            total_kept += kept
+            let i: u64 = 0u64
+            while i < st.drained.len() {
+                runs[st.drained[i].target_id.to_u64()] += 1u32
+                i += 1u64
+            }
+            step += 1u64
+        }
+        assert total_kept == 121u64
+        assert TickWheel.len(st.ticks) == 0u64
+        // Every chunk rejected on tick 0 was rescheduled directly onto an eligible phase (deferred once).
+        assert th.stats.ticks_deferred == not_due_at_0
+        let k: u64 = 0u64
+        while k < 121u64 {
+            assert runs[k] == 1u32
+            k += 1u64
+        }
+    }
+
+    // 2. Quarter-rate (interval 4), default far-rate (interval 8), and non-power-of-two far_interval (6, 7).
+    let far_intervals: [u32; 3] = [8u32, 6u32, 7u32]
+    for fi in far_intervals {
+        let fcfg: ChunkTickThrottleConfig = ChunkTickThrottleConfig { far_interval: fi }
+        let st: PerfSimState = PerfSimState.with_capacity(0u64, 4u64, 4u64, 128u64, 128u64)
+        let th: ChunkTickThrottler = ChunkTickThrottler.new(fcfg)
+        let not_due: u64 = 0u64
+        let n: u32 = 0u32
+        // 16 quarter-rate chunks (cz = 10) + 16 far-rate chunks (cz = 20).
+        let cx: i32 = -8i32
+        while cx < 8i32 {
+            let zs: [i32; 2] = [10i32, 20i32]
+            for cz in zs {
+                let d: u32 = chunk_chebyshev_dist(cx, cz, 0i32, 0i32)
+                if !chunk_should_tick_at_dist(fcfg, cx, cz, d, 0u64) {
+                    not_due += 1u64
+                }
+                let _ = TickWheel.schedule(mut st.ticks, 0u64, PRIO_NORMAL, cx * 16i32, 64i32, cz * 16i32, n)
+                n += 1u32
+            }
+            cx += 1i32
+        }
+        let kept_sum: u64 = 0u64
+        let s: u64 = 0u64
+        while s < 32u64 {
+            kept_sum += step_server_tick_throttled(mut st, mut th, anchors, fi.to_u64())
+            s += 1u64
+        }
+        assert kept_sum == 32u64
+        assert TickWheel.len(st.ticks) == 0u64
+        assert th.stats.ticks_deferred == not_due
+    }
+
+    // 3. Suspended chunk (dist 50 > 32) retries at tick + max(1, defer_delay) and runs once an anchor moves close.
+    let st_s: PerfSimState = PerfSimState.with_capacity(0u64, 4u64, 4u64, 16u64, 16u64)
+    let th_s: ChunkTickThrottler = ChunkTickThrottler.new(cfg)
+    let _ = TickWheel.schedule(mut st_s.ticks, 0u64, PRIO_NORMAL, 50i32 * 16i32, 64i32, 0i32, 99u32)
+    assert step_server_tick_throttled(mut st_s, mut th_s, anchors, 4u64) == 0u64
+    assert th_s.stats.suspended == 1u64 && th_s.stats.ticks_deferred == 1u64
+    let near_a: [ChunkAnchor; 1] = [ChunkAnchor { cx: 50i32, cz: 0i32 }]
+    // Ticks 1, 2, 3 are not due yet; tick 4 runs it.
+    assert step_server_tick_throttled(mut st_s, mut th_s, near_a, 4u64) == 0u64
+    assert step_server_tick_throttled(mut st_s, mut th_s, near_a, 4u64) == 0u64
+    assert step_server_tick_throttled(mut st_s, mut th_s, near_a, 4u64) == 0u64
+    assert step_server_tick_throttled(mut st_s, mut th_s, near_a, 4u64) == 1u64
+    assert TickWheel.len(st_s.ticks) == 0u64
+
+    // 4. Empty anchors suspend and defer_delay = 0 clamps to 1.
+    let nobody: [ChunkAnchor; 0] = []
+    let _ = TickWheel.schedule(mut st_s.ticks, 5u64, PRIO_NORMAL, 0i32, 64i32, 0i32, 100u32)
+    assert step_server_tick_throttled(mut st_s, mut th_s, nobody, 0u64) == 0u64
+    assert step_server_tick_throttled(mut st_s, mut th_s, anchors, 0u64) == 1u64
+
+    // 5. next_phase_due_tick: u64 wraparound with non-power-of-two interval 7, and near-MAX saturation.
+    assert next_phase_due_tick(10u64, 123u64, 0u64) == 10u64
+    assert next_phase_due_tick(10u64, 123u64, 1u64) == 10u64
+    // phase = u64.MAX - 10, earliest = 10 -> s0 = u64.MAX (1 mod 7); earliest + 1 wraps s to 0 (0 mod 7).
+    let w_phase: u64 = std.u64.MAX - 10u64
+    assert !phase_due(10u64, w_phase, 7u64)
+    let w_next: u64 = next_phase_due_tick(10u64, w_phase, 7u64)
+    assert w_next == 11u64 && phase_due(w_next, w_phase, 7u64)
+    // Near-MAX saturation: earliest = u64.MAX with phase 0 and interval 2 (u64.MAX is odd -> saturates at MAX).
+    assert next_phase_due_tick(std.u64.MAX, 0u64, 2u64) == std.u64.MAX
+    assert next_phase_due_tick(std.u64.MAX - 1u64, 0u64, 8u64) == std.u64.MAX
+    // Exactness check across a range of (earliest, interval) pairs.
+    let ivs: [u64; 5] = [2u64, 3u64, 4u64, 7u64, 8u64]
+    let ph: u64 = chunk_phase_hash(5i32, -5i32)
+    for iv in ivs {
+        let e: u64 = 0u64
+        while e < 20u64 {
+            let nt: u64 = next_phase_due_tick(e, ph, iv)
+            assert nt >= e && phase_due(nt, ph, iv)
+            let mid: u64 = e
+            while mid < nt {
+                assert !phase_due(mid, ph, iv)
+                mid += 1u64
+            }
+            e += 1u64
+        }
+    }
+
+    // 6. Zero-alloc @budget probe while actually deferring a half-rate chunk tick with defer_delay = 2.
+    let st_z: PerfSimState = PerfSimState.with_capacity(0u64, 4u64, 4u64, 32u64, 32u64)
+    let th_z: ChunkTickThrottler = ChunkTickThrottler.new(cfg)
+    let pick_cx: i32 = 5i32
+    let pick_cz: i32 = -5i32
+    while pick_cz <= 5i32 && chunk_should_tick_at_dist(cfg, pick_cx, pick_cz, 5u32, 0u64) {
+        pick_cz += 1i32
+    }
+    assert !chunk_should_tick_at_dist(cfg, pick_cx, pick_cz, 5u32, 0u64)
+    let _ = TickWheel.schedule(mut st_z.ticks, 0u64, PRIO_NORMAL, pick_cx * 16i32, 64i32, pick_cz * 16i32, 7u32)
+    assert probe_issue_24_defer_zero_alloc(mut st_z, mut th_z, anchors) == 0u64
+    assert th_z.stats.ticks_deferred == 1u64
+}

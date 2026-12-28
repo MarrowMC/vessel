@@ -148,6 +148,27 @@ priv fn phase_due(current_tick: u64, phase: u64, interval: u64) -> bool {
     ((current_tick + phase) % interval) == 0u64
 }
 
+/// Returns the smallest tick `>= earliest` where `phase_due(t, phase, interval)` holds,
+/// in O(1) time with zero heap allocations, saturating at `std.u64.MAX`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn next_phase_due_tick(earliest: u64, phase: u64, interval: u64) -> u64 {
+    if interval <= 1u64 {
+        return earliest
+    }
+    let s0: u64 = earliest + phase
+    let rem: u64 = s0 % interval
+    if rem == 0u64 {
+        return earliest
+    }
+    let step: u64 = interval - rem
+    let to_max: u64 = std.u64.MAX - s0
+    // If `s0 + step` wraps past 2^64, `(earliest + to_max + 1) + phase` wraps to 0,
+    // which satisfies `0 % interval == 0` even for non-power-of-two `far_interval`.
+    let delta: u64 = if to_max < step { to_max + 1u64 } else { step }
+    std.u64.saturating_add(earliest, delta)
+}
+
 /// Returns the tick cadence interval in server ticks for Chebyshev distance `dist`
 /// (`0` means suspended beyond `max_active_radius`; `1` means every tick).
 @budget(max_heap_allocs: 0)
@@ -314,8 +335,10 @@ pub fn ChunkTickThrottler.try_consume_scheduled_tick(mut th: ChunkTickThrottler)
 /// Advances `st` by one server tick under `th`, keeping due ticks whose enclosing chunk
 /// is eligible and within `max_scheduled_ticks_per_tick` inside `st.drained`.
 ///
-/// Any throttled or suspended tick is rescheduled in place onto `cur_tick + max(1, defer_delay)`
-/// so scheduled block and fluid ticks are never silently lost. When `st` was created via
+/// Any deferred tick is rescheduled in place so scheduled block and fluid ticks are never silently
+/// lost: active periodic chunks (`interval > 1`) jump to the next eligible phase tick
+/// `>= cur_tick.saturating_add(max(1, defer_delay))` so retry delays cannot alias against the
+/// chunk phase, while full-rate and suspended chunks use `cur_tick.saturating_add(max(1, defer_delay))`. When `st` was created via
 /// `PerfSimState.with_capacity`, executes with zero heap allocations.
 /// Returns the number of ticks kept in `st.drained`.
 pub fn step_server_tick_throttled(
@@ -352,7 +375,12 @@ pub fn step_server_tick_throttled(
                     th.stats.throttled_distance = std.u64.saturating_add(th.stats.throttled_distance, 1u64)
                 }
             }
-            let target_tick: u64 = std.u64.saturating_add(tick, delay)
+            let earliest: u64 = std.u64.saturating_add(tick, delay)
+            let target_tick: u64 = if interval > 1u32 {
+                next_phase_due_tick(earliest, chunk_phase_hash(cx, cz), interval.to_u64())
+            } else {
+                earliest
+            }
             let _ = TickWheel.schedule(mut st.ticks, target_tick, item.priority, item.x, item.y, item.z, item.target_id)
             th.stats.ticks_deferred = std.u64.saturating_add(th.stats.ticks_deferred, 1u64)
         }
