@@ -121,6 +121,14 @@ pub struct ShapeGrid {
     priv size_y: i64
     priv size_z: i64
     priv ids: Vec<u16>
+    /// Total non-air cells currently stored in `ids`.
+    priv total_non_empty: u64
+    /// Non-air cell count per Z slice (length `size_z`).
+    priv z_counts: Vec<u32>
+    /// Non-air cell count per `(z, y)` row, indexed `z * size_y + y` for contiguous Y scans.
+    priv row_counts: Vec<u32>
+    /// 1-bit-per-voxel occupancy mask parallel to `ids` (length `(vol + 63) >> 6`).
+    priv occ_bits: Vec<u64>
 }
 
 /// Allocates an all-air grid with its lowest block at `(x, y, z)`.
@@ -135,6 +143,8 @@ pub fn ShapeGrid.new(x: i32, y: i32, z: i32, size_x: u32, size_y: u32, size_z: u
     if sy > MAX_GRID_VOXELS / (sx * sz) {
         return .None
     }
+    let vol: u64 = sx * sy * sz
+    let words: u64 = (vol + 63u64) >> 6u64
     .Some(ShapeGrid {
         origin_x: x.to_i64()
         origin_y: y.to_i64()
@@ -142,11 +152,16 @@ pub fn ShapeGrid.new(x: i32, y: i32, z: i32, size_x: u32, size_y: u32, size_z: u
         size_x: sx.to_i64()
         size_y: sy.to_i64()
         size_z: sz.to_i64()
-        ids: Vec.filled<u16>(sx * sy * sz, SHAPE_AIR)
+        ids: Vec.filled<u16>(vol, SHAPE_AIR)
+        total_non_empty: 0u64
+        z_counts: Vec.filled<u32>(sz, 0u32)
+        row_counts: Vec.filled<u32>(sz * sy, 0u32)
+        occ_bits: Vec.filled<u64>(words, 0u64)
     })
 }
 
 /// Sets the shape of the block at `(x, y, z)`. Returns `false` when the block lies outside the grid.
+@budget(max_heap_allocs: 0)
 pub fn ShapeGrid.set(mut g: ShapeGrid, x: i32, y: i32, z: i32, shape: u16) -> bool {
     let lx: i64 = x.to_i64() - g.origin_x
     let ly: i64 = y.to_i64() - g.origin_y
@@ -154,7 +169,31 @@ pub fn ShapeGrid.set(mut g: ShapeGrid, x: i32, y: i32, z: i32, shape: u16) -> bo
     if lx < 0i64 || ly < 0i64 || lz < 0i64 || lx >= g.size_x || ly >= g.size_y || lz >= g.size_z {
         return false
     }
-    g.ids[((ly * g.size_z + lz) * g.size_x + lx).to_u64()] = shape
+    let idx: u64 = ((ly * g.size_z + lz) * g.size_x + lx).to_u64()
+    let prev: u16 = g.ids[idx]
+    if prev == shape {
+        return true
+    }
+    g.ids[idx] = shape
+    let was_solid: bool = prev != SHAPE_AIR
+    let now_solid: bool = shape != SHAPE_AIR
+    if was_solid != now_solid {
+        let zu: u64 = lz.to_u64()
+        let ru: u64 = (lz * g.size_y + ly).to_u64()
+        let wi: u64 = idx >> 6u64
+        let bit: u64 = 1u64 << (idx & 63u64)
+        if now_solid {
+            g.total_non_empty += 1u64
+            g.z_counts[zu] += 1u32
+            g.row_counts[ru] += 1u32
+            g.occ_bits[wi] = g.occ_bits[wi] | bit
+        } else {
+            g.total_non_empty -= 1u64
+            g.z_counts[zu] -= 1u32
+            g.row_counts[ru] -= 1u32
+            g.occ_bits[wi] = g.occ_bits[wi] & (~bit)
+        }
+    }
     true
 }
 
@@ -244,48 +283,77 @@ priv fn collect_hits(g: ShapeGrid, t: ShapeTable, b: Aabb, mut m: MoveScratch) -
     if x0 < 0i64 || y0 < 0i64 || z0 < 0i64 || x1 >= g.size_x || y1 >= g.size_y || z1 >= g.size_z {
         return false
     }
+    if g.total_non_empty == 0u64 {
+        return true
+    }
     let n: u64 = 0u64
+    let sy_u: u64 = g.size_y.to_u64()
     let z: i64 = z0
     while z <= z1 {
+        let zu: u64 = z.to_u64()
+        if g.z_counts[zu] == 0u32 {
+            z += 1i64
+            continue
+        }
         let z_rim: u32 = if z == z0 || z == z1 { 1u32 } else { 0u32 }
+        let z_row_base: u64 = zu * sy_u
         let y: i64 = y0
         while y <= y1 {
+            if g.row_counts[z_row_base + y.to_u64()] == 0u32 {
+                y += 1i64
+                continue
+            }
             let rim: u32 = z_rim + if y == y0 || y == y1 { 1u32 } else { 0u32 }
             let row: i64 = (y * g.size_z + z) * g.size_x
-            let x: i64 = x0
-            while x <= x1 {
-                let id: u16 = g.ids[(row + x).to_u64()]
-                if id == SHAPE_AIR {
-                    x += 1i64
-                    continue
+            let b0: u64 = (row + x0).to_u64()
+            let b1: u64 = (row + x1).to_u64()
+            let w0: u64 = b0 >> 6u64
+            let w1: u64 = b1 >> 6u64
+            let w: u64 = w0
+            while w <= w1 {
+                let word: u64 = g.occ_bits[w]
+                if w == w0 {
+                    word = word & (std.u64.MAX << (b0 & 63u64))
                 }
-                if id.to_u64() >= t.infos.len() {
-                    return false
+                if w == w1 {
+                    word = word & (std.u64.MAX >> (63u64 - (b1 & 63u64)))
                 }
-                let s: ShapeInfo = t.infos[id.to_u64()]
-                let out: u32 = rim + if x == x0 || x == x1 { 1u32 } else { 0u32 }
-                // Outside the box on one axis only tall shapes can reach in; on two or more the game never looks.
-                if out > 1u32 || (out == 1u32 && !s.tall) {
-                    x += 1i64
-                    continue
-                }
-                let wx: f64 = (x + g.origin_x).to_f64()
-                let wy: f64 = (y + g.origin_y).to_f64()
-                let wz: f64 = (z + g.origin_z).to_f64()
-                let hit: bool = if id == SHAPE_CUBE {
-                    b.min_x < wx + 1.0f64 && b.max_x > wx && b.min_y < wy + 1.0f64 && b.max_y > wy
-                        && b.min_z < wz + 1.0f64 && b.max_z > wz
-                } else {
-                    shape_touches(t, s, wx, wy, wz, b)
-                }
-                if hit {
-                    if n == MAX_MOVE_HITS {
+                while word != 0u64 {
+                    let tz: u64 = std.u64.trailing_zeros(word)
+                    word = word & (word - 1u64)
+                    let idx: u64 = (w << 6u64) + tz
+                    let id: u16 = g.ids[idx]
+                    if id == SHAPE_AIR {
+                        continue
+                    }
+                    if id.to_u64() >= t.infos.len() {
                         return false
                     }
-                    m.hits[n] = MoveHit { shape: id, x: wx, y: wy, z: wz }
-                    n += 1u64
+                    let x: i64 = idx.to_i64() - row
+                    let s: ShapeInfo = t.infos[id.to_u64()]
+                    let out: u32 = rim + if x == x0 || x == x1 { 1u32 } else { 0u32 }
+                    // Outside the box on one axis only tall shapes can reach in; on two or more the game never looks.
+                    if out > 1u32 || (out == 1u32 && !s.tall) {
+                        continue
+                    }
+                    let wx: f64 = (x + g.origin_x).to_f64()
+                    let wy: f64 = (y + g.origin_y).to_f64()
+                    let wz: f64 = (z + g.origin_z).to_f64()
+                    let hit: bool = if id == SHAPE_CUBE {
+                        b.min_x < wx + 1.0f64 && b.max_x > wx && b.min_y < wy + 1.0f64 && b.max_y > wy
+                            && b.min_z < wz + 1.0f64 && b.max_z > wz
+                    } else {
+                        shape_touches(t, s, wx, wy, wz, b)
+                    }
+                    if hit {
+                        if n == MAX_MOVE_HITS {
+                            return false
+                        }
+                        m.hits[n] = MoveHit { shape: id, x: wx, y: wy, z: wz }
+                        n += 1u64
+                    }
                 }
-                x += 1i64
+                w += 1u64
             }
             y += 1i64
         }

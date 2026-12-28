@@ -42,6 +42,10 @@ priv fn st_floor() -> ShapeGrid {
             size_y: 0i64
             size_z: 0i64
             ids: Vec.new<u16>()
+            total_non_empty: 0u64
+            z_counts: Vec.new<u32>()
+            row_counts: Vec.new<u32>()
+            occ_bits: Vec.new<u64>()
         }
     }
 }
@@ -193,4 +197,142 @@ test "cube worlds agree with sweep_move, 2000 seeded moves" {
     }
     // Guard against a world so empty that the test proves nothing.
     assert stopped > 500u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn st_set_and_move_zero_alloc(
+    mut g: ShapeGrid,
+    t: ShapeTable,
+    b: Aabb,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    shape: u16,
+    mut m: MoveScratch,
+) -> Option<(f64, f64, f64)> {
+    let ok: bool = ShapeGrid.set(mut g, sx, sy, sz, shape)
+    if !ok {
+        return .None
+    }
+    move_with_step(b, g, t, 0.5f64, 0.0f64, 0.0f64, 0.0f32, false, mut m)
+}
+
+test "issue 20 sparse giant AABB clips to 0.25 at B=29_990_000 for n=16,64,128,256" {
+    let (t, slab, _, _) = st_table()
+    let m: MoveScratch = MoveScratch.new()
+    let base: i32 = 29_990_000i32
+    let base_f: f64 = base.to_f64()
+    let sizes: [u32; 4] = [16u32, 64u32, 128u32, 256u32]
+    for n in sizes {
+        let .Some(g) = ShapeGrid.new(base, 0i32, 0i32, n, n, n) else { assert false; return }
+        let edge: f64 = n.to_f64() - 3.25f64
+        let b: Aabb = Aabb.new(base_f + 2.25f64, 2.25f64, 2.25f64, base_f + edge, edge, edge)
+
+        // Empty grid moves full 0.5, while an out-of-bounds move still returns None.
+        assert move_with_step(b, g, t, 0.5f64, 0.0f64, 0.0f64, 0.0f32, false, mut m) == .Some((0.5f64, 0.0f64, 0.0f64))
+        assert move_with_step(b, g, t, 10.0f64, 0.0f64, 0.0f64, 0.0f32, false, mut m) is .None
+
+        // Single slab clips X to 0.25 with zero heap allocations.
+        let px: i32 = base + n.to_i32() - 3i32
+        let r_slab = st_set_and_move_zero_alloc(mut g, t, b, px, 3i32, 3i32, slab, mut m)
+        assert r_slab == .Some((0.25f64, 0.0f64, 0.0f64))
+        assert g.total_non_empty == 1u64
+
+        // Overwrite non-empty -> SHAPE_CUBE (still 1 occupied cell, still clips X to 0.25).
+        let r_cube = st_set_and_move_zero_alloc(mut g, t, b, px, 3i32, 3i32, SHAPE_CUBE, mut m)
+        assert r_cube == .Some((0.25f64, 0.0f64, 0.0f64))
+        assert g.total_non_empty == 1u64
+
+        // Clear back to SHAPE_AIR -> empty summary and full 0.5 move.
+        let r_air = st_set_and_move_zero_alloc(mut g, t, b, px, 3i32, 3i32, SHAPE_AIR, mut m)
+        assert r_air == .Some((0.5f64, 0.0f64, 0.0f64))
+        assert g.total_non_empty == 0u64
+        assert g.z_counts[3u64] == 0u32
+        assert g.row_counts[(3u64 * n.to_u64()) + 3u64] == 0u32
+    }
+}
+
+test "issue 20 occupancy transitions, zero-size guards, Z/Y/X order across word boundaries, rim, and MAX_MOVE_HITS" {
+    // Zero-dimension and overflow guards.
+    assert ShapeGrid.new(0i32, 0i32, 0i32, 1u32, 0u32, 1u32) is .None
+    assert ShapeGrid.new(0i32, 0i32, 0i32, 1u32, 1u32, 0u32) is .None
+    assert ShapeGrid.new(0i32, 0i32, 0i32, 257u32, 256u32, 256u32) is .None
+
+    let (t, slab, _, fence) = st_table()
+    let m: MoveScratch = MoveScratch.new()
+
+    // Non-64-aligned size_x = 135 so rows straddle u64 word boundaries in occ_bits.
+    let .Some(g) = ShapeGrid.new(0i32, 0i32, 0i32, 135u32, 8u32, 8u32) else { assert false; return }
+    assert ShapeGrid.set(mut g, 5i32, 2i32, 2i32, SHAPE_AIR)
+    assert g.total_non_empty == 0u64
+    assert !ShapeGrid.set(mut g, -1i32, 2i32, 2i32, SHAPE_CUBE)
+    assert !ShapeGrid.set(mut g, 135i32, 2i32, 2i32, SHAPE_CUBE)
+    assert g.total_non_empty == 0u64
+
+    // Insert in reverse/scrambled order; collect_hits must emit strictly Z outer, Y middle, X inner.
+    let pts: [(i32, i32, i32); 8] = [
+        (128i32, 4i32, 5i32),
+        (64i32, 2i32, 3i32),
+        (63i32, 2i32, 3i32),
+        (127i32, 3i32, 3i32),
+        (2i32, 2i32, 3i32),
+        (65i32, 2i32, 3i32),
+        (62i32, 4i32, 5i32),
+        (129i32, 2i32, 4i32),
+    ]
+    for (px, py, pz) in pts {
+        assert ShapeGrid.set(mut g, px, py, pz, SHAPE_CUBE)
+    }
+    // Same-value and different-non-empty overwrites do not change counts.
+    assert ShapeGrid.set(mut g, 64i32, 2i32, 3i32, SHAPE_CUBE)
+    assert ShapeGrid.set(mut g, 64i32, 2i32, 3i32, slab)
+    assert g.total_non_empty == 8u64
+
+    let box_all: Aabb = Aabb.new(1.5f64, 1.5f64, 2.5f64, 131.5f64, 5.5f64, 6.5f64)
+    assert collect_hits(g, t, box_all, mut m)
+    assert m.hit_count == 8u64
+    let expected: [(f64, f64, f64); 8] = [
+        (2.0f64, 2.0f64, 3.0f64),
+        (63.0f64, 2.0f64, 3.0f64),
+        (64.0f64, 2.0f64, 3.0f64),
+        (65.0f64, 2.0f64, 3.0f64),
+        (127.0f64, 3.0f64, 3.0f64),
+        (129.0f64, 2.0f64, 4.0f64),
+        (62.0f64, 4.0f64, 5.0f64),
+        (128.0f64, 4.0f64, 5.0f64),
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert m.hits[i].x == expected[i].0 && m.hits[i].y == expected[i].1 && m.hits[i].z == expected[i].2
+        i += 1u64
+    }
+
+    // Neighbour margin: tall fence at y = 1 (1-block below box min_y = 2.2) reaches up to 2.5 and is hit;
+    // cube at y = 1 is ignored; unknown shape id at a 2-axis rim corner still returns false.
+    let .Some(gr) = ShapeGrid.new(0i32, 0i32, 0i32, 8u32, 8u32, 8u32) else { assert false; return }
+    let br: Aabb = Aabb.new(2.2f64, 2.2f64, 2.2f64, 4.8f64, 4.8f64, 4.8f64)
+    assert ShapeGrid.set(mut gr, 3i32, 1i32, 3i32, SHAPE_CUBE)
+    assert collect_hits(gr, t, br, mut m) && m.hit_count == 0u64
+    assert ShapeGrid.set(mut gr, 3i32, 1i32, 3i32, fence)
+    assert collect_hits(gr, t, br, mut m) && m.hit_count == 1u64
+    // Corner (1, 1, 3) has out == 2 (x == x0, y == y0): unknown id 999 still causes collect_hits to fail.
+    assert ShapeGrid.set(mut gr, 1i32, 1i32, 3i32, 999u16)
+    assert !collect_hits(gr, t, br, mut m)
+
+    // MAX_MOVE_HITS boundary: 256 (16 * 16) hits succeeds, 257 fails with None.
+    let .Some(gm) = ShapeGrid.new(0i32, 0i32, 0i32, 20u32, 6u32, 20u32) else { assert false; return }
+    let z: i32 = 2i32
+    while z < 18i32 {
+        let x: i32 = 2i32
+        while x < 18i32 {
+            assert ShapeGrid.set(mut gm, x, 2i32, z, SHAPE_CUBE)
+            x += 1i32
+        }
+        z += 1i32
+    }
+    let bm: Aabb = Aabb.new(1.5f64, 1.5f64, 1.5f64, 18.2f64, 4.2f64, 18.2f64)
+    assert collect_hits(gm, t, bm, mut m) && m.hit_count == MAX_MOVE_HITS
+    assert ShapeGrid.set(mut gm, 2i32, 3i32, 2i32, SHAPE_CUBE)
+    assert !collect_hits(gm, t, bm, mut m)
+    assert move_with_step(bm, gm, t, 0.1f64, 0.0f64, 0.0f64, 0.0f32, false, mut m) is .None
 }
