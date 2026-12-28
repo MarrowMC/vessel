@@ -814,3 +814,83 @@ test "opacity_grid_chunk_ingest_record_sync_and_ring_drain" {
     let acc: u64 = budget_ingest_sync_and_ring(mut g, mut scratch, mut ring_z.view_of_mut(), flags.view_of(), rs, rst, ru)
     assert acc >= 3u64
 }
+@budget(max_heap_allocs: 0)
+priv fn apply_batch_zero_alloc(
+    batch: AsyncDdaJobBatch,
+    mut cache: AdaptiveCullCache,
+    sec: SectionPos,
+    edit_gen: u64,
+) -> u64 {
+    batch.apply_results(mut cache, sec, edit_gen)
+}
+
+test "async_dda_late_result_does_not_overwrite_newer_tick" {
+    let grid: OpacityGrid = OpacityGrid.with_capacity(64u64)
+    grid.fill_box(8i32, 0i32, 0i32, 8i32, 2i32, 2i32, true)
+
+    let sec0: SectionPos = section_pos(0i32, 0i32, 0i32)
+    let sec1: SectionPos = section_pos(1i32, 0i32, 0i32)
+    let target: CullTarget = CullTarget {
+        id: 7u64
+        min_p: vec3d(99.5f64, 0.5f64, 0.5f64)
+        max_p: vec3d(100.5f64, 1.5f64, 1.5f64)
+    }
+    let center: Vec3d = vec3d(100.0f64, 1.0f64, 1.0f64)
+    let dist_sq: f64 = 9922.0f64
+
+    // Tick 10 (occluded -> Culled) and tick 11 (clear sight -> Visible) in the same context.
+    let b10: AsyncDdaJobBatch = AsyncDdaJobBatch.with_capacity(1u64)
+    b10.reset(vec3d(1.0f64, 1.0f64, 1.0f64), sec0, 10u64, 3u64, 128u32)
+    assert b10.push(target, 0u32)
+    b10.execute_all(grid)
+
+    let b11: AsyncDdaJobBatch = AsyncDdaJobBatch.with_capacity(1u64)
+    b11.reset(vec3d(1.0f64, 1.0f64, 12.0f64), sec0, 11u64, 3u64, 128u32)
+    assert b11.push(target, 0u32)
+    b11.execute_all(grid)
+
+    // In-order completion: 10 -> 11 yields Visible.
+    let c_in_order: AdaptiveCullCache = AdaptiveCullCache.with_capacity(16u64)
+    assert apply_batch_zero_alloc(b10, mut c_in_order, sec0, 3u64) == 1u64
+    assert c_in_order.query_at(7u64, center, sec0, dist_sq, 10u64, 3u64) == .Some(.Culled)
+    assert apply_batch_zero_alloc(b11, mut c_in_order, sec0, 3u64) == 1u64
+    assert c_in_order.query_at(7u64, center, sec0, dist_sq, 11u64, 3u64) == .Some(.Visible)
+
+    // Out-of-order completion: 11 -> 10 ignores the late tick-10 batch and keeps Visible.
+    let c_late: AdaptiveCullCache = AdaptiveCullCache.with_capacity(16u64)
+    assert apply_batch_zero_alloc(b11, mut c_late, sec0, 3u64) == 1u64
+    assert apply_batch_zero_alloc(b10, mut c_late, sec0, 3u64) == 0u64
+    assert c_late.query_at(7u64, center, sec0, dist_sq, 11u64, 3u64) == .Some(.Visible)
+
+    // Equal-tick update in the same context still replaces the entry.
+    let b11_eq: AsyncDdaJobBatch = AsyncDdaJobBatch.with_capacity(1u64)
+    b11_eq.reset(vec3d(1.0f64, 1.0f64, 1.0f64), sec0, 11u64, 3u64, 128u32)
+    assert b11_eq.push(target, 0u32)
+    assert b11_eq.set_result(0u64, DDA_OUTCOME_CULLED)
+    b11_eq.mark_completed()
+    assert apply_batch_zero_alloc(b11_eq, mut c_late, sec0, 3u64) == 1u64
+    assert c_late.query_at(7u64, center, sec0, dist_sq, 11u64, 3u64) == .Some(.Culled)
+
+    // Newer edit_gen replaces the entry even with a smaller tick (e.g. without prior sync_context).
+    let b_gen4: AsyncDdaJobBatch = AsyncDdaJobBatch.with_capacity(1u64)
+    b_gen4.reset(vec3d(1.0f64, 1.0f64, 12.0f64), sec0, 5u64, 4u64, 128u32)
+    assert b_gen4.push(target, 0u32)
+    assert b_gen4.set_result(0u64, DDA_OUTCOME_VISIBLE)
+    b_gen4.mark_completed()
+    assert apply_batch_zero_alloc(b_gen4, mut c_late, sec0, 4u64) == 1u64
+    assert c_late.query_at(7u64, center, sec0, dist_sq, 5u64, 4u64) == .Some(.Visible)
+
+    // Different camera section replaces the entry even with a smaller tick.
+    let b_sec1: AsyncDdaJobBatch = AsyncDdaJobBatch.with_capacity(1u64)
+    b_sec1.reset(vec3d(17.0f64, 1.0f64, 1.0f64), sec1, 2u64, 4u64, 128u32)
+    assert b_sec1.push(target, 0u32)
+    assert b_sec1.set_result(0u64, DDA_OUTCOME_CULLED)
+    b_sec1.mark_completed()
+    assert apply_batch_zero_alloc(b_sec1, mut c_late, sec1, 4u64) == 1u64
+    assert c_late.query_at(7u64, center, sec1, dist_sq, 2u64, 4u64) == .Some(.Culled)
+
+    // Epoch clear (e.g. world/tick reset) allows storing an earlier tick in the same context.
+    c_in_order.clear()
+    assert apply_batch_zero_alloc(b10, mut c_in_order, sec0, 3u64) == 1u64
+    assert c_in_order.query_at(7u64, center, sec0, dist_sq, 10u64, 3u64) == .Some(.Culled)
+}

@@ -881,7 +881,10 @@ pub fn AdaptiveCullCache.query(
 /// Inserts or updates a cached occlusion result for `entity_id` stamped with `pos`,
 /// `cam_section`, `tick`, and `world_edit_gen`.
 ///
-/// Ignores non-finite or out-of-range `pos` so invalid positions are never cached.
+/// Ignores non-finite or out-of-range `pos` and skips writes whose `tick` is older than
+/// an existing active entry for the same `entity_id` and `(cam_section, world_edit_gen)`
+/// context (equal or newer ticks, or entries from a different context/epoch, update normally).
+@budget(max_heap_allocs: 0)
 pub fn AdaptiveCullCache.store(
     mut cache: AdaptiveCullCache,
     entity_id: u64,
@@ -891,8 +894,21 @@ pub fn AdaptiveCullCache.store(
     world_edit_gen: u64,
     result: CullResult,
 ) {
+    let _: bool = adaptive_cache_store_if_fresh(mut cache, entity_id, pos, cam_section, tick, world_edit_gen, result)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn adaptive_cache_store_if_fresh(
+    mut cache: AdaptiveCullCache,
+    entity_id: u64,
+    pos: Vec3d,
+    cam_section: SectionPos,
+    tick: u64,
+    world_edit_gen: u64,
+    result: CullResult,
+) -> bool {
     if !vec_in_range(pos) {
-        return
+        return false
     }
     let base: u64 = std.rand.splitmix_mix(entity_id)
     let mask: u64 = cache.slot_mask
@@ -922,8 +938,15 @@ pub fn AdaptiveCullCache.store(
         let idx: u64 = base.wrapping_add(p) & mask
         if cache.entries[idx].epoch == ep && cache.entries[idx].state != STATE_EMPTY {
             if cache.entries[idx].entity_id == entity_id {
+                let same_ctx: bool = cache.entries[idx].cam_sx == cam_section.sx
+                    && cache.entries[idx].cam_sy == cam_section.sy
+                    && cache.entries[idx].cam_sz == cam_section.sz
+                    && cache.entries[idx].world_edit_gen == world_edit_gen
+                if same_ctx && tick < cache.entries[idx].tick {
+                    return false
+                }
                 cache.entries[idx] = next_entry
-                return
+                return true
             }
             let e_tick: u64 = cache.entries[idx].tick
             if e_tick < victim_tick {
@@ -939,6 +962,7 @@ pub fn AdaptiveCullCache.store(
 
     let chosen: u64 = if free_found { free_idx } else { victim_idx }
     cache.entries[chosen] = next_entry
+    true
 }
 
 /// Removes `entity_id` from `cache` if present. Returns `true` if an active entry was cleared.
@@ -1320,7 +1344,10 @@ pub fn AsyncDdaJobBatch.execute_all(mut batch: AsyncDdaJobBatch, grid: OpacityGr
 ///
 /// Discards the entire batch (returning `0`) when `batch` is not marked completed or
 /// its `(cam_section, world_edit_gen)` no longer matches `(current_cam_section, current_world_edit_gen)`.
-/// Pending entries or mismatched entity IDs are skipped.
+/// Pending entries, mismatched entity IDs, out-of-range positions, and results older than
+/// an already-cached entry for the same entity and context are skipped and excluded from the
+/// returned applied count.
+@budget(max_heap_allocs: 0)
 pub fn AsyncDdaJobBatch.apply_results(
     batch: AsyncDdaJobBatch,
     mut cache: AdaptiveCullCache,
@@ -1355,15 +1382,17 @@ pub fn AsyncDdaJobBatch.apply_results(
                 } else {
                     CullResult.Visible
                 }
-                cache.store(
+                if adaptive_cache_store_if_fresh(
+                    mut cache,
                     job.entity_id,
                     center,
                     batch_sec,
                     batch.header.tick,
                     batch.header.world_edit_gen,
                     cr,
-                )
-                applied += 1u64
+                ) {
+                    applied += 1u64
+                }
             }
         }
         i += 1u64
