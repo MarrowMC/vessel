@@ -106,8 +106,8 @@ priv fn expect_syntax_error(src: str) {
 }
 
 test "vessel_control_all_seven_profiles_and_masks" {
-    assert VESSEL_FEATURE_COUNT == 12u32
-    assert FEATURE_MASK_ALL == (1u64 << 12u64) - 1u64
+    assert VESSEL_FEATURE_COUNT == 14u32
+    assert FEATURE_MASK_ALL == (1u64 << 14u64) - 1u64
     let all_nine_mods: u64 = MODULE_BIT_FERRITE
         | MODULE_BIT_DYNAMICFPS
         | MODULE_BIT_BADOPT
@@ -121,8 +121,9 @@ test "vessel_control_all_seven_profiles_and_masks" {
     let (full, full_n, full_fm, full_mm) = budget_control_profile_and_masks(.Full)
     assert full.profile == .Full
     assert full.enabled
-    assert full_n == 12u32
+    assert full_n == 14u32
     assert full_fm == FEATURE_MASK_ALL
+    assert full.light_accel && full.worldgen_accel
     assert full_mm == all_nine_mods
     assert !full.is_vanilla_parity()
     assert full.effective_profile() == .Full
@@ -132,21 +133,24 @@ test "vessel_control_all_seven_profiles_and_masks" {
     let (bal, bal_n, bal_fm, bal_mm) = budget_control_profile_and_masks(.Balanced)
     assert bal == VesselControlConfig.default()
     assert bal.profile == .Balanced
-    assert bal.enabled && bal_n == 12u32
+    assert bal.enabled && bal_n == 14u32
+    assert bal.light_accel && bal.worldgen_accel
     assert bal_fm == FEATURE_MASK_ALL && bal_mm == all_nine_mods
     assert (bal_mm & MODULE_BIT_PERF_SIM) == 0u64
     assert bal.effective_profile() == .Balanced
 
     let (fps, fps_n, fps_fm, fps_mm) = budget_control_profile_and_masks(.MaxFps)
     assert fps.profile == .MaxFps
-    assert fps_n == 12u32 && fps_fm == FEATURE_MASK_ALL && fps_mm == all_nine_mods
+    assert fps_n == 14u32 && fps_fm == FEATURE_MASK_ALL && fps_mm == all_nine_mods
+    assert fps.light_accel && fps.worldgen_accel
     assert fps.hud_hz == 10u32 && fps.idle_fps == 5u32 && fps.unfocused_fps == 1u32
     assert fps.effective_profile() == .MaxFps
 
     let (mem, mem_n, mem_fm, mem_mm) = budget_control_profile_and_masks(.LowMemory)
     assert mem.profile == .LowMemory
-    assert mem_n == 10u32
+    assert mem_n == 12u32
     assert !mem.hud_cache && !mem.c2me_workers
+    assert mem.light_accel && mem.worldgen_accel
     assert mem.aot_state_matrix && mem.aot_quad_dedup && mem.aot_shape_dedup
     assert mem.aot_lazy_dfu && mem.aot_renderer_cache && mem.badopt
     assert mem.terrain_region_arena && mem.entity_cull_bfs && mem.perf_batch && mem.dynamic_fps
@@ -160,13 +164,13 @@ test "vessel_control_all_seven_profiles_and_masks" {
 
     let (safe, safe_n, safe_fm, safe_mm) = budget_control_profile_and_masks(.SafeMode)
     assert safe.profile == .SafeMode
-    assert safe.enabled && safe_n == 1u32
-    assert safe.dynamic_fps
+    assert safe.enabled && safe_n == 3u32
+    assert safe.dynamic_fps && safe.light_accel && safe.worldgen_accel
     assert !safe.aot_state_matrix && !safe.aot_quad_dedup && !safe.aot_shape_dedup
     assert !safe.aot_lazy_dfu && !safe.aot_renderer_cache && !safe.badopt
     assert !safe.terrain_region_arena && !safe.entity_cull_bfs && !safe.perf_batch
     assert !safe.hud_cache && !safe.c2me_workers
-    assert safe_fm == FEATURE_BIT_DYNAMIC_FPS
+    assert safe_fm == (FEATURE_BIT_DYNAMIC_FPS | FEATURE_BIT_LIGHT_ACCEL | FEATURE_BIT_WORLDGEN_ACCEL)
     assert safe_mm == MODULE_BIT_DYNAMICFPS
     assert !safe.is_vanilla_parity()
     assert safe.effective_profile() == .SafeMode
@@ -174,6 +178,7 @@ test "vessel_control_all_seven_profiles_and_masks" {
     let (van, van_n, van_fm, van_mm) = budget_control_profile_and_masks(.VanillaParity)
     assert van.profile == .VanillaParity
     assert van.enabled && van_n == 0u32 && van_fm == 0u64 && van_mm == 0u64
+    assert !van.light_accel && !van.worldgen_accel
     assert van.is_vanilla_parity()
     assert van.effective_profile() == .VanillaParity
     assert van.worker_threads == 1u32 && van.hud_hz == 20u32
@@ -181,7 +186,7 @@ test "vessel_control_all_seven_profiles_and_masks" {
 
     let (cust, cust_n, cust_fm, cust_mm) = budget_control_profile_and_masks(.Custom)
     assert cust.profile == .Custom
-    assert cust_n == 12u32 && cust_fm == FEATURE_MASK_ALL && cust_mm == all_nine_mods
+    assert cust_n == 14u32 && cust_fm == FEATURE_MASK_ALL && cust_mm == all_nine_mods
     assert cust.effective_profile() == .Custom
     assert cust != full
 
@@ -306,8 +311,8 @@ test "vessel_bcfg_strict_roundtrip_all_12_subsystems_and_aliases" {
     assert vp.active_modules_mask() == 0u64
     assert vp.idle_fps == 260u32 && vp.unfocused_fps == 260u32
 
-    // Every single one of the 12 subsystems toggles independently from vanilla_parity.
-    let keys: [str; 12] = [
+    // Every single one of the 14 subsystems toggles independently from vanilla_parity.
+    let keys: [str; 14] = [
         "aot_state_matrix",
         "aot_quad_dedup",
         "aot_shape_dedup",
@@ -320,8 +325,10 @@ test "vessel_bcfg_strict_roundtrip_all_12_subsystems_and_aliases" {
         "dynamic_fps",
         "badopt",
         "c2me_workers",
+        "light_accel",
+        "worldgen_accel",
     ]
-    let bits: [u64; 12] = [
+    let bits: [u64; 14] = [
         FEATURE_BIT_AOT_STATE_MATRIX,
         FEATURE_BIT_AOT_QUAD_DEDUP,
         FEATURE_BIT_AOT_SHAPE_DEDUP,
@@ -334,9 +341,11 @@ test "vessel_bcfg_strict_roundtrip_all_12_subsystems_and_aliases" {
         FEATURE_BIT_DYNAMIC_FPS,
         FEATURE_BIT_BADOPT,
         FEATURE_BIT_C2ME_WORKERS,
+        FEATURE_BIT_LIGHT_ACCEL,
+        FEATURE_BIT_WORLDGEN_ACCEL,
     ]
     let ki: u64 = 0u64
-    while ki < 12u64 {
+    while ki < 14u64 {
         let k: str = keys[ki]
         let single_on: VesselControlConfig = parse_vessel_bcfg("profile = vanilla_parity\n${k} = true\n")?
         assert single_on.enabled_count() == 1u32
@@ -344,7 +353,7 @@ test "vessel_bcfg_strict_roundtrip_all_12_subsystems_and_aliases" {
         assert single_on.effective_profile() == .Custom
 
         let single_off: VesselControlConfig = parse_vessel_bcfg("profile = full\n${k} = false\n")?
-        assert single_off.enabled_count() == 11u32
+        assert single_off.enabled_count() == 13u32
         assert single_off.active_features_mask() == (FEATURE_MASK_ALL ^ bits[ki])
         assert single_off.effective_profile() == .Custom
         ki += 1u64
@@ -455,13 +464,15 @@ test "vessel_marrow_set_config_and_jvm_overrides" {
     apply_config_override(mut cfg, "vessel.dynamic_fps", "true")?
     apply_config_override(mut cfg, "vessel.badopt", "true")?
     apply_config_override(mut cfg, "vessel.c2me_workers", "true")?
+    apply_config_override(mut cfg, "vessel.light_accel", "true")?
+    apply_config_override(mut cfg, "vessel.worldgen_accel", "true")?
     apply_config_override(mut cfg, "vessel.worker_threads", "6")?
     apply_config_override(mut cfg, "marrow.vessel.hud_hz", "45")?
     apply_config_override(mut cfg, "-Dmarrow.vessel.idle_fps", "12")?
     apply_config_override(mut cfg, "vessel.unfocused_fps", "20")?
     assert cfg.enabled_count() == 0u32
     apply_config_override(mut cfg, "vessel.enabled", "true")?
-    assert cfg.enabled_count() == 12u32
+    assert cfg.enabled_count() == 14u32
     assert cfg.worker_threads == 6u32 && cfg.hud_hz == 45u32
     assert cfg.idle_fps == 12u32 && cfg.unfocused_fps == 20u32
 
@@ -480,7 +491,8 @@ test "vessel_marrow_set_config_and_jvm_overrides" {
     apply_jvm_override(mut cfg, "-Dmarrow.vessel.hud_cache=false")?
     apply_jvm_override(mut cfg, "-Dmarrow.vessel.profile=safe_mode")?
     assert cfg.profile == .SafeMode
-    assert cfg.enabled_count() == 1u32
+    assert cfg.enabled_count() == 3u32
+    assert cfg.light_accel && cfg.worldgen_accel
     apply_jvm_override(mut cfg, "-Dmarrow.vessel.hud_fbo_cache=true")?
     assert cfg.hud_cache
 
@@ -611,7 +623,7 @@ test "vessel_telemetry_layout_codec_json_and_zero_alloc_budget" {
     assert snap.active_profile == PROFILE_CODE_SAFE_MODE
     assert snap.profile() == .Some(.SafeMode)
     assert snap.active_modules_mask == MODULE_BIT_DYNAMICFPS.to_u16()
-    assert snap.active_features_mask == FEATURE_BIT_DYNAMIC_FPS.to_u16()
+    assert snap.active_features_mask == (FEATURE_BIT_DYNAMIC_FPS | FEATURE_BIT_LIGHT_ACCEL | FEATURE_BIT_WORLDGEN_ACCEL).to_u16()
 
     // Cumulative counters subtract saturating; gauges and state fields come from curr/snap.
     assert diff.frame_count == 60u64
@@ -636,7 +648,7 @@ test "vessel_telemetry_layout_codec_json_and_zero_alloc_budget" {
     assert diff.renderer_epoch == 3u32
     assert diff.worker_jobs_done == 9u32
     assert diff.active_modules_mask == MODULE_BIT_DYNAMICFPS.to_u16()
-    assert diff.active_features_mask == FEATURE_BIT_DYNAMIC_FPS.to_u16()
+    assert diff.active_features_mask == (FEATURE_BIT_DYNAMIC_FPS | FEATURE_BIT_LIGHT_ACCEL | FEATURE_BIT_WORLDGEN_ACCEL).to_u16()
     assert diff.dynamic_fps_cap == 15u16
     assert diff.dynamic_fps_state == 2u8
     assert diff.active_profile == PROFILE_CODE_SAFE_MODE
@@ -671,7 +683,7 @@ test "vessel_telemetry_layout_codec_json_and_zero_alloc_budget" {
     assert prim.read_u32_le(raw, 0x70u64) == .Some(3u32)
     assert prim.read_u32_le(raw, 0x74u64) == .Some(19u32)
     assert prim.read_u16_le(raw, 0x78u64) == .Some(MODULE_BIT_DYNAMICFPS.to_u16())
-    assert prim.read_u16_le(raw, 0x7Au64) == .Some(FEATURE_BIT_DYNAMIC_FPS.to_u16())
+    assert prim.read_u16_le(raw, 0x7Au64) == .Some((FEATURE_BIT_DYNAMIC_FPS | FEATURE_BIT_LIGHT_ACCEL | FEATURE_BIT_WORLDGEN_ACCEL).to_u16())
     assert prim.read_u16_le(raw, 0x7Cu64) == .Some(15u16)
     assert prim.read_u8(raw, 0x7Eu64) == .Some(2u8)
     assert prim.read_u8(raw, 0x7Fu64) == .Some(PROFILE_CODE_SAFE_MODE)
@@ -792,7 +804,11 @@ test "vessel_config_bridge_profile_and_toggle_aliases_and_hud_hidden" {
     assert apply_marrow_set_config(mut cfg, "vessel.profile", "safe") == CONFIG_RC_OK
     assert cfg.profile == .SafeMode && cfg.dynamic_fps
     assert apply_marrow_set_config(mut cfg, "vessel.profile", "max") == CONFIG_RC_OK
-    assert cfg.profile == .MaxFps && cfg.enabled_count() == 12u32
+    assert cfg.profile == .MaxFps && cfg.enabled_count() == 14u32
+    assert apply_marrow_set_config(mut cfg, "vessel.light_accel", "false") == CONFIG_RC_OK
+    assert !cfg.light_accel && cfg.worldgen_accel
+    assert apply_marrow_set_config(mut cfg, "vessel.worldgen_accel", "false") == CONFIG_RC_OK
+    assert !cfg.worldgen_accel
     assert apply_marrow_set_config(mut cfg, "vessel.profile", "ultra") == CONFIG_RC_OK
     assert cfg.profile == .MaxFps
 

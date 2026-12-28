@@ -14,10 +14,10 @@ pub const DEFAULT_DYNAMIC_FPS_IDLE: u32 = 10u32
 pub const VESSEL_CONTROL_HEADER: str = "Vessel control-plane configuration (vessel.bcfg)"
 
 /// Total number of individually toggleable Vessel subsystems in `VesselControlConfig`.
-pub const VESSEL_FEATURE_COUNT: u32 = 12u32
+pub const VESSEL_FEATURE_COUNT: u32 = 14u32
 
-/// Bitmask covering all 12 individually toggleable Vessel subsystems.
-pub const FEATURE_MASK_ALL: u64 = (1u64 << 12u64) - 1u64
+/// Bitmask covering all 14 individually toggleable Vessel subsystems.
+pub const FEATURE_MASK_ALL: u64 = (1u64 << 14u64) - 1u64
 
 /// Feature mask bit for AOT JVM `StateHolder` compact neighbor matrices (`aot_state_matrix`).
 pub const FEATURE_BIT_AOT_STATE_MATRIX: u64 = 1u64 << 0u64
@@ -72,6 +72,12 @@ pub const FEATURE_BIT_AOT_SHAPE_DEDUP: u64 = 1u64 << 10u64
 
 /// Feature mask bit for `badopt` lightmap and sky-color dirty-flag caching (`badopt`).
 pub const FEATURE_BIT_BADOPT: u64 = 1u64 << 11u64
+
+/// Feature mask bit for Marrow 26.4.1 host-side lighting acceleration (`light_accel`).
+pub const FEATURE_BIT_LIGHT_ACCEL: u64 = 1u64 << 12u64
+
+/// Feature mask bit for Marrow 26.4.1 host-side worldgen acceleration (`worldgen_accel`).
+pub const FEATURE_BIT_WORLDGEN_ACCEL: u64 = 1u64 << 13u64
 
 /// Module mask bit aligned with `VESSEL_MODULES[0]` (`ferrite`).
 pub const MODULE_BIT_FERRITE: u64 = 1u64 << 0u64
@@ -176,6 +182,10 @@ pub struct VesselControlConfig {
     pub badopt: bool = true
     /// Enables the concurrent chunk worker pool (`c2me`).
     pub c2me_workers: bool = true
+    /// Enables Marrow 26.4.1 host-side lighting acceleration (`LightAccel`, `v0.3.23+`).
+    pub light_accel: bool = true
+    /// Enables Marrow 26.4.1 host-side worldgen acceleration (`WorldgenAccel`, `v0.3.23+`).
+    pub worldgen_accel: bool = true
     /// Worker thread count (`0` selects automatic CPU sizing, or `1..=32767`).
     pub worker_threads: u32 = 0u32
     /// Offscreen HUD refresh cadence in Hertz (`1..=240`).
@@ -212,6 +222,8 @@ priv fn control_all_on(
         dynamic_fps: true,
         badopt: true,
         c2me_workers: true,
+        light_accel: true,
+        worldgen_accel: true,
         worker_threads: 0u32,
         hud_hz: hud_hz,
         idle_fps: idle_fps,
@@ -240,6 +252,8 @@ pub fn VesselControlConfig.for_profile(p: VesselProfile) -> VesselControlConfig 
             dynamic_fps: true,
             badopt: true,
             c2me_workers: false,
+            light_accel: true,
+            worldgen_accel: true,
             worker_threads: 1u32,
             hud_hz: 20u32,
             idle_fps: 1u32,
@@ -260,6 +274,8 @@ pub fn VesselControlConfig.for_profile(p: VesselProfile) -> VesselControlConfig 
             dynamic_fps: true,
             badopt: false,
             c2me_workers: false,
+            light_accel: true,
+            worldgen_accel: true,
             worker_threads: 1u32,
             hud_hz: 20u32,
             idle_fps: DEFAULT_DYNAMIC_FPS_IDLE,
@@ -280,6 +296,8 @@ pub fn VesselControlConfig.for_profile(p: VesselProfile) -> VesselControlConfig 
             dynamic_fps: false,
             badopt: false,
             c2me_workers: false,
+            light_accel: false,
+            worldgen_accel: false,
             worker_threads: 1u32,
             hud_hz: 20u32,
             idle_fps: MAX_DYNAMIC_FPS_UNFOCUSED,
@@ -309,7 +327,7 @@ pub fn VesselControlConfig.normalized(cfg: VesselControlConfig) -> VesselControl
     out
 }
 
-/// Returns the number of active subsystem toggles in `cfg` (`0..=12`), or `0` when `!cfg.enabled`.
+/// Returns the number of active subsystem toggles in `cfg` (`0..=14`), or `0` when `!cfg.enabled`.
 pub fn VesselControlConfig.enabled_count(cfg: VesselControlConfig) -> u32 {
     if !cfg.enabled {
         return 0u32
@@ -327,10 +345,12 @@ pub fn VesselControlConfig.enabled_count(cfg: VesselControlConfig) -> u32 {
     if cfg.dynamic_fps { n += 1u32 }
     if cfg.badopt { n += 1u32 }
     if cfg.c2me_workers { n += 1u32 }
+    if cfg.light_accel { n += 1u32 }
+    if cfg.worldgen_accel { n += 1u32 }
     n
 }
 
-/// Returns the 12-bit `FEATURE_BIT_*` mask for `cfg`, or `0` when `!cfg.enabled`.
+/// Returns the 14-bit `FEATURE_BIT_*` mask for `cfg`, or `0` when `!cfg.enabled`.
 pub fn VesselControlConfig.active_features_mask(cfg: VesselControlConfig) -> u64 {
     if !cfg.enabled {
         return 0u64
@@ -348,6 +368,8 @@ pub fn VesselControlConfig.active_features_mask(cfg: VesselControlConfig) -> u64
     if cfg.dynamic_fps { mask = mask | FEATURE_BIT_DYNAMIC_FPS }
     if cfg.badopt { mask = mask | FEATURE_BIT_BADOPT }
     if cfg.c2me_workers { mask = mask | FEATURE_BIT_C2ME_WORKERS }
+    if cfg.light_accel { mask = mask | FEATURE_BIT_LIGHT_ACCEL }
+    if cfg.worldgen_accel { mask = mask | FEATURE_BIT_WORLDGEN_ACCEL }
     mask
 }
 
@@ -451,6 +473,8 @@ pub fn VesselControlConfig.from_vessel_config(v: VesselConfig) -> VesselControlC
         dynamic_fps: c.enable_dynamicfps,
         badopt: c.enable_badopt,
         c2me_workers: c.enable_c2me,
+        light_accel: base.light_accel,
+        worldgen_accel: base.worldgen_accel,
         worker_threads: c.c2me_threads,
         hud_hz: c.hudcache_hz,
         idle_fps: base.idle_fps,
@@ -477,6 +501,8 @@ pub fn encode_vessel_bcfg_doc(cfg: VesselControlConfig) -> bcfg.BcfgDoc {
     doc.set_bool("dynamic_fps", c.dynamic_fps)
     doc.set_bool("badopt", c.badopt)
     doc.set_bool("c2me_workers", c.c2me_workers)
+    doc.set_bool("light_accel", c.light_accel)
+    doc.set_bool("worldgen_accel", c.worldgen_accel)
     doc.set_i64("worker_threads", c.worker_threads.to_i64())
     doc.set_i64("hud_hz", c.hud_hz.to_i64())
     doc.set_i64("idle_fps", c.idle_fps.to_i64())
@@ -606,6 +632,14 @@ priv fn apply_field(
     }
     if slice_eq_str(name, "c2me_workers") || slice_eq_str(name, "worker_pool_chunks") {
         cfg.c2me_workers = parse_bool_field(full_key, value)?
+        return
+    }
+    if slice_eq_str(name, "light_accel") {
+        cfg.light_accel = parse_bool_field(full_key, value)?
+        return
+    }
+    if slice_eq_str(name, "worldgen_accel") {
+        cfg.worldgen_accel = parse_bool_field(full_key, value)?
         return
     }
     if slice_eq_str(name, "worker_threads") {

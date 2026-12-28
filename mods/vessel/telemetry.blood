@@ -43,7 +43,7 @@ namespace vessel
 /// - `0x70` (`u32`): `renderer_epoch` (state)
 /// - `0x74` (`u32`): `worker_jobs_done`
 /// - `0x78` (`u16`): `active_modules_mask` (state, bits `0..9`)
-/// - `0x7A` (`u16`): `active_features_mask` (state, bits `0..11`)
+/// - `0x7A` (`u16`): `active_features_mask` (state, bits `0..13`)
 /// - `0x7C` (`u16`): `dynamic_fps_cap` (state, FPS target cap)
 /// - `0x7E` (`u8`): `dynamic_fps_state` (state, `VesselPowerState.index`, `0..5`)
 /// - `0x7F` (`u8`): `active_profile` (state, `VesselProfile.code`, `0..6`)
@@ -99,7 +99,7 @@ pub struct VesselTelemetry {
     pub worker_jobs_done: u32 = 0u32
     /// Active `VESSEL_MODULES` bitmask (`MODULE_BIT_*`, bits `0..9`, `0x78`).
     pub active_modules_mask: u16 = 0u16
-    /// Active `vessel.bcfg` subsystem bitmask (`FEATURE_BIT_*`, bits `0..11`, `0x7A`).
+    /// Active `vessel.bcfg` subsystem bitmask (`FEATURE_BIT_*`, bits `0..13`, `0x7A`).
     pub active_features_mask: u16 = 0u16
     /// Active `dynamicfps` frame-rate target cap in FPS (`260` = unlimited, `0x7C`).
     pub dynamic_fps_cap: u16 = 0u16
