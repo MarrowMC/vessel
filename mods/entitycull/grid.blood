@@ -607,18 +607,17 @@ pub fn OpacityGrid.load_states_4096(
     .Some(total)
 }
 
-/// Unloads every resident section in chunk column `(sx, sz)` for `sy` in `[min_sy, max_sy]`,
-/// clamped to at most `MAX_UNLOAD_COLUMN_SECTIONS` (`256`) sections so removal stays O(1)
-/// without scanning the entire grid. Returns the number of resident sections unloaded.
-pub fn OpacityGrid.unload_column(
+@budget(max_heap_allocs: 0)
+priv fn unload_column_with_gen(
     mut grid: OpacityGrid,
     sx: i32,
     sz: i32,
     min_sy: i32,
     max_sy: i32,
-) -> u32 {
+    gen: u32,
+) -> (u32, u32) {
     if min_sy > max_sy || grid.live_count == 0u64 {
-        return 0u32
+        return (0u32, 0u32)
     }
     let lo: i64 = min_sy.to_i64()
     let raw_hi: i64 = max_sy.to_i64()
@@ -629,14 +628,32 @@ pub fn OpacityGrid.unload_column(
         raw_hi
     }
     let removed: u32 = 0u32
+    let skipped_stale: u32 = 0u32
     let sy: i64 = lo
     while sy <= hi {
-        if grid.unload_section(sx, sy.to_i32(), sz) {
+        let sy_i32: i32 = sy.to_i32()
+        if is_stale_generation(grid, sx, sy_i32, sz, gen) {
+            skipped_stale += 1u32
+        } else if grid.unload_section(sx, sy_i32, sz) {
             removed += 1u32
         }
         sy += 1i64
     }
-    removed
+    (removed, skipped_stale)
+}
+
+/// Unloads every resident section in chunk column `(sx, sz)` for `sy` in `[min_sy, max_sy]`,
+/// clamped to at most `MAX_UNLOAD_COLUMN_SECTIONS` (`256`) sections so removal stays O(1)
+/// without scanning the entire grid. Returns the number of resident sections unloaded.
+@budget(max_heap_allocs: 0)
+pub fn OpacityGrid.unload_column(
+    mut grid: OpacityGrid,
+    sx: i32,
+    sz: i32,
+    min_sy: i32,
+    max_sy: i32,
+) -> u32 {
+    unload_column_with_gen(mut grid, sx, sz, min_sy, max_sy, 0u32).0
 }
 
 /// Synchronizes a single validated `ChunkIngestRecord` wire slice into `grid` without
@@ -645,8 +662,11 @@ pub fn OpacityGrid.unload_column(
 /// Supports `INGEST_OP_UNIFORM` (fast-path 64-word fill), `INGEST_OP_INDIRECT_PALETTED`,
 /// `INGEST_OP_DIRECT_GLOBAL`, `INGEST_OP_LEGACY_1710_SPLIT`, `INGEST_OP_UNLOAD_SECTION`,
 /// and `INGEST_OP_UNLOAD_COLUMN`. Non-zero `generation` values strictly older than a
-/// resident section's last ingested generation return `.SkippedStale` without mutating
-/// `grid` or `scratch`. Fails closed on corrupt headers or undersized `scratch`.
+/// resident section's last ingested generation are skipped without mutating that section
+/// (`generation == 0` is unconditional). For `INGEST_OP_UNLOAD_COLUMN`, the guard is
+/// applied per resident section: older/equal sections are evicted, strictly newer ones are
+/// kept, and `.SkippedStale` is returned when at least one section was skipped and none
+/// were unloaded. Fails closed on corrupt headers or undersized `scratch`.
 pub fn OpacityGrid.sync_ingest_record(
     mut grid: OpacityGrid,
     raw: [u8],
@@ -660,7 +680,16 @@ pub fn OpacityGrid.sync_ingest_record(
         .Err(e) => return .Err(e),
     }
     if hdr.op_mode == chunk.INGEST_OP_UNLOAD_COLUMN {
-        let removed: u32 = grid.unload_column(hdr.sx, hdr.sz, min_sy, max_sy)
+        let (removed, skipped_stale): (u32, u32) =
+            unload_column_with_gen(mut grid, hdr.sx, hdr.sz, min_sy, max_sy, hdr.generation)
+        if removed == 0u32 && skipped_stale > 0u32 {
+            return .Ok(IngestSyncOutcome.SkippedStale {
+                sx: hdr.sx,
+                sy: hdr.sy,
+                sz: hdr.sz,
+                generation: hdr.generation,
+            })
+        }
         return .Ok(IngestSyncOutcome.UnloadedColumn {
             sx: hdr.sx,
             sz: hdr.sz,

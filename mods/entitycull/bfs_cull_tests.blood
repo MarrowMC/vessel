@@ -894,3 +894,103 @@ test "async_dda_late_result_does_not_overwrite_newer_tick" {
     assert apply_batch_zero_alloc(b10, mut c_in_order, sec0, 3u64) == 1u64
     assert c_in_order.query_at(7u64, center, sec0, dist_sq, 10u64, 3u64) == .Some(.Culled)
 }
+@budget(max_heap_allocs: 0)
+priv fn sync_record_zero_alloc(
+    mut g: OpacityGrid,
+    raw: [u8],
+    flags: [u8],
+    mut scratch: chunk.PaddedSection,
+) -> Result<IngestSyncOutcome, chunk.IngestError> {
+    g.sync_ingest_record(raw, flags, mut scratch, -4i32, 19i32)
+}
+
+test "opacity_grid_unload_column_respects_generation_guard" {
+    let g: OpacityGrid = OpacityGrid.with_capacity(64u64)
+    let scratch: chunk.PaddedSection = chunk.padded_section_new()
+    let flags: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+    flags[0u64] = chunk.BLOCK_AIR
+    flags[1u64] = OCCLUDER_FLAG_WANT
+
+    let s_a8: [u8; 40] = make_uniform_record(0i32, 0i32, 0i32, 1u16, 8u32)
+    let s_a10: [u8; 40] = make_uniform_record(0i32, 0i32, 0i32, 1u16, 10u32)
+    let s_b10: [u8; 40] = make_uniform_record(0i32, 1i32, 0i32, 1u16, 10u32)
+    let s_adj: [u8; 40] = make_uniform_record(1i32, 0i32, 0i32, 1u16, 1u32)
+
+    let u0: [u8; 32] = make_unload_record(chunk.INGEST_OP_UNLOAD_COLUMN, 0i32, 0i32, 0i32, 0u32)
+    let u9: [u8; 32] = make_unload_record(chunk.INGEST_OP_UNLOAD_COLUMN, 0i32, 0i32, 0i32, 9u32)
+    let u10: [u8; 32] = make_unload_record(chunk.INGEST_OP_UNLOAD_COLUMN, 0i32, 0i32, 0i32, 10u32)
+    let u11: [u8; 32] = make_unload_record(chunk.INGEST_OP_UNLOAD_COLUMN, 0i32, 0i32, 0i32, 11u32)
+
+    // Empty column unload with non-zero gen is a no-op UnloadedColumn(0) and does not bump edit_gen.
+    let eg0: u64 = g.edit_generation()
+    assert sync_record_zero_alloc(mut g, u9, flags.view_of(), mut scratch)
+        == .Ok(IngestSyncOutcome.UnloadedColumn { sx: 0i32, sz: 0i32, unloaded_count: 0u32 })
+    assert g.edit_generation() == eg0
+
+    // Single resident section at gen 10: gen 9 skipped, gen 10 evicts.
+    assert sync_record_zero_alloc(mut g, s_a10, flags.view_of(), mut scratch) is .Ok(_)
+    assert g.is_opaque(1i32, 1i32, 1i32)
+    let eg1: u64 = g.edit_generation()
+    assert sync_record_zero_alloc(mut g, u9, flags.view_of(), mut scratch)
+        == .Ok(IngestSyncOutcome.SkippedStale { sx: 0i32, sy: 0i32, sz: 0i32, generation: 9u32 })
+    assert g.is_opaque(1i32, 1i32, 1i32)
+    assert g.edit_generation() == eg1
+
+    assert sync_record_zero_alloc(mut g, u10, flags.view_of(), mut scratch)
+        == .Ok(IngestSyncOutcome.UnloadedColumn { sx: 0i32, sz: 0i32, unloaded_count: 1u32 })
+    assert !g.is_opaque(1i32, 1i32, 1i32)
+    assert g.edit_generation() != eg1
+
+    // Single resident section at gen 10: gen 11 evicts.
+    assert sync_record_zero_alloc(mut g, s_a10, flags.view_of(), mut scratch) is .Ok(_)
+    assert sync_record_zero_alloc(mut g, u11, flags.view_of(), mut scratch)
+        == .Ok(IngestSyncOutcome.UnloadedColumn { sx: 0i32, sz: 0i32, unloaded_count: 1u32 })
+    assert !g.has_section(0i32, 0i32, 0i32)
+
+    // Single resident section at gen 10: gen 0 unconditionally evicts.
+    assert sync_record_zero_alloc(mut g, s_a10, flags.view_of(), mut scratch) is .Ok(_)
+    assert sync_record_zero_alloc(mut g, u0, flags.view_of(), mut scratch)
+        == .Ok(IngestSyncOutcome.UnloadedColumn { sx: 0i32, sz: 0i32, unloaded_count: 1u32 })
+    assert !g.has_section(0i32, 0i32, 0i32)
+
+    // Mixed generations in one column: A (sy=0, gen 8), B (sy=1, gen 10), adjacent (sx=1, gen 1).
+    assert sync_record_zero_alloc(mut g, s_a8, flags.view_of(), mut scratch) is .Ok(_)
+    assert sync_record_zero_alloc(mut g, s_b10, flags.view_of(), mut scratch) is .Ok(_)
+    assert sync_record_zero_alloc(mut g, s_adj, flags.view_of(), mut scratch) is .Ok(_)
+    let eg_mix: u64 = g.edit_generation()
+
+    // Gen 9 evicts A (8) and preserves B (10) and adjacent column.
+    assert sync_record_zero_alloc(mut g, u9, flags.view_of(), mut scratch)
+        == .Ok(IngestSyncOutcome.UnloadedColumn { sx: 0i32, sz: 0i32, unloaded_count: 1u32 })
+    assert !g.has_section(0i32, 0i32, 0i32)
+    assert g.is_opaque(1i32, 17i32, 1i32)
+    assert g.section_generation(0i32, 1i32, 0i32) == .Some(10u32)
+    assert g.has_section(1i32, 0i32, 0i32)
+    assert g.edit_generation() != eg_mix
+
+    // Repeating gen 9 now skips B without bumping edit_generation.
+    let eg_after_a: u64 = g.edit_generation()
+    assert sync_record_zero_alloc(mut g, u9, flags.view_of(), mut scratch)
+        == .Ok(IngestSyncOutcome.SkippedStale { sx: 0i32, sy: 0i32, sz: 0i32, generation: 9u32 })
+    assert g.has_section(0i32, 1i32, 0i32)
+    assert g.edit_generation() == eg_after_a
+
+    // Gen 10, gen 11, and gen 0 each evict both A (8) and B (10).
+    assert sync_record_zero_alloc(mut g, s_a8, flags.view_of(), mut scratch) is .Ok(_)
+    assert sync_record_zero_alloc(mut g, u10, flags.view_of(), mut scratch)
+        == .Ok(IngestSyncOutcome.UnloadedColumn { sx: 0i32, sz: 0i32, unloaded_count: 2u32 })
+    assert !g.has_section(0i32, 0i32, 0i32) && !g.has_section(0i32, 1i32, 0i32)
+
+    assert sync_record_zero_alloc(mut g, s_a8, flags.view_of(), mut scratch) is .Ok(_)
+    assert sync_record_zero_alloc(mut g, s_b10, flags.view_of(), mut scratch) is .Ok(_)
+    assert sync_record_zero_alloc(mut g, u11, flags.view_of(), mut scratch)
+        == .Ok(IngestSyncOutcome.UnloadedColumn { sx: 0i32, sz: 0i32, unloaded_count: 2u32 })
+    assert !g.has_section(0i32, 0i32, 0i32) && !g.has_section(0i32, 1i32, 0i32)
+
+    assert sync_record_zero_alloc(mut g, s_a8, flags.view_of(), mut scratch) is .Ok(_)
+    assert sync_record_zero_alloc(mut g, s_b10, flags.view_of(), mut scratch) is .Ok(_)
+    assert sync_record_zero_alloc(mut g, u0, flags.view_of(), mut scratch)
+        == .Ok(IngestSyncOutcome.UnloadedColumn { sx: 0i32, sz: 0i32, unloaded_count: 2u32 })
+    assert !g.has_section(0i32, 0i32, 0i32) && !g.has_section(0i32, 1i32, 0i32)
+    assert g.has_section(1i32, 0i32, 0i32)
+}
