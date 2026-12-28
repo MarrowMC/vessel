@@ -1,0 +1,18 @@
+// Optional, default-off server-side flight chunk prefetcher for Vessel (#26).
+// Kept outside `mods/` so the default `vessel.clot` pack retains `caps: 0xb9`
+// (zero `.WorldRead` and zero `.WorldWrite`, avoiding host mirror overhead).
+Mod {
+    id: "flight-prefetch"
+    namespaces: ["flight_prefetch"]
+    name: "Vessel Flight Prefetch"
+    version: "0.0.2"
+    side: .Server
+    sdk: "^0.3.12"
+    mc: ["26.4.1"]
+    caps: [.WorldRead, .WorldWrite]
+    hooks: [.Init, .Shutdown, .ConfigReload, .ServerTick, .WorldLoad, .PlayerLeave]
+    deps: []
+    license: "MIT"
+    authors: ["Marrow Contributors"]
+    repo: "https://github.com/MarrowMC/vessel"
+}

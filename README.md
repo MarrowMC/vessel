@@ -138,6 +138,7 @@ Across all 9 `air` suites, Vessel Metal 3 full-frame MAE is 0.0100-0.2191 (upper
   - `ferrite` (`.Both`, `caps: []`): `.Init`, `.Shutdown`, and `.ConfigReload` for AOT JVM contract metadata, mixed-radix math, and savings telemetry.
   - `perf_sim` (`.Both`, `caps: []`): `.Init`, `.Shutdown`, `.ConfigReload`, and `.ServerTick` for simulation fast paths (collision, shapes, POI, throttling, and tick wheel).
   - `vessel` (`.Both`, `Pack`, `caps: []`, `hooks: []`): umbrella pack declaring all ten feature modules in `deps`.
+- `optional/flight_prefetch/` holds an opt-in, default-off server-side module (`flight-prefetch`, `.Server`, `sdk: "^0.3.12"`, `caps: [.WorldRead, .WorldWrite]`) that prefetches a bounded strip of expiring, non-ticking `WorldWrite.chunk_ticket` leases ahead of sustained flight when `vessel.flight_prefetch=true` (or `flight_prefetch.enabled=true`). It stays outside `mods/` so stock `vessel.clot` keeps `caps: 0xb9` with zero `.WorldRead` and zero `.WorldWrite`. Matched live Minecraft 26.4.1 off/on flight benchmarks are pending.
 - `java/` holds the legacy Java performance suite moved out of Marrow's host, with its tests. It does not build here, because it references retired host classes.
 - `bench/ab_parity.json` holds the compact `marrow.ab_receipt/2` summary of the measured Minecraft 26.4.1 4-device benchmarks.
 
@@ -152,6 +153,8 @@ You need a Marrow checkout next to this one and its `marrow` command on your pat
 ```sh
 marrow test mods/perf_terrain --sdk ../marrow
 MARROW_SDK=../marrow marrow fuse --compile --release --opt=2 mods --mc 26.4.1 -o vessel.clot
+# Optional, default-off server-side flight prefetcher (requires .WorldRead and .WorldWrite):
+MARROW_SDK=../marrow marrow fuse --compile --release --opt=2 optional/flight_prefetch --mc 26.4.1 -o flight-prefetch.clot
 ```
 
 ## License

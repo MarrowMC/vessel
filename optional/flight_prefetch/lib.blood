@@ -1,0 +1,773 @@
+namespace flight_prefetch
+
+// Opt-in, default-off server-side flight chunk prefetcher (#26).
+//
+// Samples one flying, gliding (fall-flying), or spectator player every 4 server
+// ticks, requires 2 consistent motion samples, and requests a bounded strip of
+// expiring, non-ticking `WorldWrite.chunk_ticket` (`marrow:chunk_ticket`)
+// leases ahead of the player. Never calls `chunk_ticket_ticking` or `chunk_force`.
+//
+// Kept in `optional/flight_prefetch/` (outside `mods/`) so stock `vessel.clot`
+// keeps `caps: 0xb9` (zero `.WorldRead` and zero `.WorldWrite`).
+
+/// Hard upper bound on simultaneously tracked chunk tickets (well below `CHUNK_TICKET_MAX_PER_SLOT = 64`).
+pub const MAX_TRACKED_TICKETS: u64 = 32u64
+
+/// Hard upper bound on candidate targets emitted by a single `plan_sample` call.
+pub const MAX_PLAN_TARGETS: u64 = 16u64
+
+/// Default sampling cadence in server ticks.
+pub const DEFAULT_SAMPLE_INTERVAL_TICKS: u64 = 4u64
+
+/// Default number of consecutive consistent motion samples required before projecting.
+pub const DEFAULT_REQUIRED_SAMPLES: u32 = 2u32
+
+/// Default maximum lookahead distance in blocks (14 chunks).
+pub const DEFAULT_MAX_LEAD_BLOCKS: f64 = 224.0f64
+
+/// Default normal-speed lookahead in server ticks.
+pub const DEFAULT_NORMAL_LEAD_TICKS: u32 = 48u32
+
+/// Default high-speed lookahead in server ticks.
+pub const DEFAULT_HIGH_SPEED_LEAD_TICKS: u32 = 64u32
+
+/// Default normal-speed ticket radius in chunks.
+pub const DEFAULT_NORMAL_RADIUS: u8 = 2u8
+
+/// Default high-speed ticket radius in chunks.
+pub const DEFAULT_HIGH_SPEED_RADIUS: u8 = 1u8
+
+/// Default ticket lifetime in server ticks.
+pub const DEFAULT_TICKET_TTL_TICKS: u32 = 60u32
+
+/// Default minimum horizontal speed in blocks per tick (15 blocks/s).
+pub const DEFAULT_MIN_SPEED_BPT: f64 = 0.75f64
+
+/// Default high-speed threshold in blocks per tick (40 blocks/s).
+pub const DEFAULT_HIGH_SPEED_BPT: f64 = 2.0f64
+
+/// Default teleport cutoff in blocks per tick (240 blocks/s).
+pub const DEFAULT_TELEPORT_SPEED_BPT: f64 = 12.0f64
+
+/// Default minimum cosine similarity between consecutive headings (cos 45 deg).
+pub const DEFAULT_MIN_HEADING_COS: f64 = 0.7071067811865476f64
+
+/// Default maximum simultaneously active tickets held by this module.
+pub const DEFAULT_MAX_ACTIVE_TICKETS: u64 = 24u64
+
+/// Default maximum new or refreshed tickets issued in one sample tick.
+pub const DEFAULT_MAX_NEW_PER_SAMPLE: u32 = 6u32
+
+/// Configuration governing `FlightPrefetcher`. Strictly default-off (`enabled: false`).
+@derive(Copy)
+pub struct FlightPrefetchConfig {
+    /// Master opt-in switch (`false` by default).
+    pub enabled: bool = false
+    /// Ticks between player motion samples (`>= 1`).
+    pub sample_interval_ticks: u64 = DEFAULT_SAMPLE_INTERVAL_TICKS
+    /// Consecutive aligned motion samples required before issuing tickets (`>= 1`).
+    pub required_samples: u32 = DEFAULT_REQUIRED_SAMPLES
+    /// Minimum horizontal speed (blocks/tick) to count as sustained flight.
+    pub min_speed_bpt: f64 = DEFAULT_MIN_SPEED_BPT
+    /// Horizontal speed (blocks/tick) at or above which radius narrows and lead widens.
+    pub high_speed_bpt: f64 = DEFAULT_HIGH_SPEED_BPT
+    /// Horizontal speed (blocks/tick) above which a displacement is treated as a teleport.
+    pub teleport_speed_bpt: f64 = DEFAULT_TELEPORT_SPEED_BPT
+    /// Minimum dot product between consecutive unit horizontal headings.
+    pub min_heading_cos: f64 = DEFAULT_MIN_HEADING_COS
+    /// Lookahead in ticks below `high_speed_bpt`.
+    pub normal_lead_ticks: u32 = DEFAULT_NORMAL_LEAD_TICKS
+    /// Lookahead in ticks at or above `high_speed_bpt`.
+    pub high_speed_lead_ticks: u32 = DEFAULT_HIGH_SPEED_LEAD_TICKS
+    /// Ticket radius in chunks below `high_speed_bpt` (clamped to `CHUNK_TICKET_MAX_RADIUS`).
+    pub normal_radius: u8 = DEFAULT_NORMAL_RADIUS
+    /// Ticket radius in chunks at or above `high_speed_bpt` (clamped to `CHUNK_TICKET_MAX_RADIUS`).
+    pub high_speed_radius: u8 = DEFAULT_HIGH_SPEED_RADIUS
+    /// Hard cap on projected distance ahead of the player, in blocks.
+    pub max_lead_blocks: f64 = DEFAULT_MAX_LEAD_BLOCKS
+    /// Expiry duration for each non-ticking chunk ticket, in server ticks.
+    pub ticket_ttl_ticks: u32 = DEFAULT_TICKET_TTL_TICKS
+    /// Maximum concurrently held tickets (clamped to `MAX_TRACKED_TICKETS`).
+    pub max_active_tickets: u64 = DEFAULT_MAX_ACTIVE_TICKETS
+    /// Maximum tickets issued in one sample tick.
+    pub max_new_per_sample: u32 = DEFAULT_MAX_NEW_PER_SAMPLE
+}
+
+/// Returns the default (disabled) `FlightPrefetchConfig`.
+pub fn FlightPrefetchConfig.default() -> FlightPrefetchConfig {
+    FlightPrefetchConfig {}
+}
+
+/// Returns a clamped, safe copy of `cfg`.
+@budget(max_heap_allocs: 0)
+pub fn FlightPrefetchConfig.normalized(cfg: FlightPrefetchConfig) -> FlightPrefetchConfig {
+    let interval: u64 = if cfg.sample_interval_ticks == 0u64 { 1u64 } else { cfg.sample_interval_ticks }
+    let req: u32 = if cfg.required_samples == 0u32 { 1u32 } else { cfg.required_samples }
+    let nr: u8 = if cfg.normal_radius > marrow.CHUNK_TICKET_MAX_RADIUS { marrow.CHUNK_TICKET_MAX_RADIUS } else { cfg.normal_radius }
+    let hr: u8 = if cfg.high_speed_radius > marrow.CHUNK_TICKET_MAX_RADIUS { marrow.CHUNK_TICKET_MAX_RADIUS } else { cfg.high_speed_radius }
+    let ttl0: u32 = if cfg.ticket_ttl_ticks == 0u32 { 1u32 } else { cfg.ticket_ttl_ticks }
+    let ttl: u32 = if ttl0 > marrow.CHUNK_TICKET_MAX_TICKS { marrow.CHUNK_TICKET_MAX_TICKS } else { ttl0 }
+    let max_act: u64 = if cfg.max_active_tickets > MAX_TRACKED_TICKETS { MAX_TRACKED_TICKETS } else { cfg.max_active_tickets }
+    let max_lead: f64 = if !std.f64.is_finite(cfg.max_lead_blocks) || cfg.max_lead_blocks < 0.0f64 {
+        0.0f64
+    } else if cfg.max_lead_blocks > DEFAULT_MAX_LEAD_BLOCKS {
+        DEFAULT_MAX_LEAD_BLOCKS
+    } else {
+        cfg.max_lead_blocks
+    }
+    FlightPrefetchConfig {
+        enabled: cfg.enabled,
+        sample_interval_ticks: interval,
+        required_samples: req,
+        min_speed_bpt: if std.f64.is_finite(cfg.min_speed_bpt) && cfg.min_speed_bpt > 0.0f64 { cfg.min_speed_bpt } else { DEFAULT_MIN_SPEED_BPT },
+        high_speed_bpt: if std.f64.is_finite(cfg.high_speed_bpt) && cfg.high_speed_bpt > 0.0f64 { cfg.high_speed_bpt } else { DEFAULT_HIGH_SPEED_BPT },
+        teleport_speed_bpt: if std.f64.is_finite(cfg.teleport_speed_bpt) && cfg.teleport_speed_bpt > 0.0f64 { cfg.teleport_speed_bpt } else { DEFAULT_TELEPORT_SPEED_BPT },
+        min_heading_cos: if std.f64.is_finite(cfg.min_heading_cos) { cfg.min_heading_cos } else { DEFAULT_MIN_HEADING_COS },
+        normal_lead_ticks: cfg.normal_lead_ticks,
+        high_speed_lead_ticks: cfg.high_speed_lead_ticks,
+        normal_radius: nr,
+        high_speed_radius: hr,
+        max_lead_blocks: max_lead,
+        ticket_ttl_ticks: ttl,
+        max_active_tickets: max_act,
+        max_new_per_sample: cfg.max_new_per_sample,
+    }
+}
+
+/// One horizontal player observation passed to `FlightPrefetcher.plan_sample`.
+@derive(Copy)
+pub struct PlayerFlightSample {
+    /// Online player ID (`0` is invalid).
+    pub player_id: u32
+    /// Dimension ID.
+    pub dim: i32
+    /// World X coordinate in blocks.
+    pub x: f64
+    /// World Z coordinate in blocks.
+    pub z: f64
+    /// `true` when alive and flying, gliding (fall-flying), or in spectator mode.
+    pub eligible: bool
+}
+
+/// One planned non-ticking chunk ticket request.
+@derive(Copy, Eq)
+pub struct PrefetchTarget {
+    /// Dimension ID.
+    pub dim: i32
+    /// Center chunk X coordinate.
+    pub cx: i32
+    /// Center chunk Z coordinate.
+    pub cz: i32
+    /// Ticket radius in chunks (`0..=CHUNK_TICKET_MAX_RADIUS`).
+    pub radius: u8
+    /// Ticket duration in server ticks.
+    pub ticks: u32
+}
+
+/// Returns a zeroed `PrefetchTarget`.
+@budget(max_heap_allocs: 0)
+pub fn prefetch_target_empty() -> PrefetchTarget {
+    PrefetchTarget { dim: 0i32, cx: 0i32, cz: 0i32, radius: 0u8, ticks: 0u32 }
+}
+
+/// One active non-ticking chunk ticket tracked locally for dedup, expiry, and release.
+@derive(Copy, Eq)
+pub struct HeldTicket {
+    /// Dimension ID.
+    pub dim: i32
+    /// Center chunk X coordinate.
+    pub cx: i32
+    /// Center chunk Z coordinate.
+    pub cz: i32
+    /// Active ticket radius in chunks.
+    pub radius: u8
+    /// Server tick at which the ticket expires.
+    pub expires_tick: u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn held_ticket_empty() -> HeldTicket {
+    HeldTicket { dim: 0i32, cx: 0i32, cz: 0i32, radius: 0u8, expires_tick: 0u64 }
+}
+
+/// Cumulative counters recorded by `FlightPrefetcher`.
+@derive(Copy, Eq)
+pub struct PrefetchStats {
+    /// Total motion samples evaluated.
+    pub samples: u64 = 0u64
+    /// Total motion-tracker resets (teleport, reversal, slowdown, pause, dim/player change, disable).
+    pub resets: u64 = 0u64
+    /// Total `chunk_ticket` requests accepted.
+    pub issued: u64 = 0u64
+    /// Total candidate targets suppressed by active or in-batch deduplication.
+    pub deduped: u64 = 0u64
+    /// Total tracked tickets pruned after expiry.
+    pub expired: u64 = 0u64
+    /// Total tracked tickets explicitly released early (`ticks == 0`).
+    pub released: u64 = 0u64
+}
+
+/// Inline, fixed-capacity, zero-allocation flight chunk prefetcher state machine.
+pub struct FlightPrefetcher {
+    /// Active normalized configuration.
+    pub config: FlightPrefetchConfig
+    /// Cumulative counters.
+    pub stats: PrefetchStats
+    priv has_prev: bool
+    priv prev_player_id: u32
+    priv prev_dim: i32
+    priv prev_x: f64
+    priv prev_z: f64
+    priv prev_tick: u64
+    priv has_dir: bool
+    priv dir_x: f64
+    priv dir_z: f64
+    priv streak: u32
+    priv has_sampled: bool
+    priv last_sample_tick: u64
+    priv held: [HeldTicket; 32]
+    priv held_len: u64
+}
+
+/// Constructs a new `FlightPrefetcher` with `cfg.normalized()`.
+pub fn FlightPrefetcher.new(cfg: FlightPrefetchConfig) -> FlightPrefetcher {
+    FlightPrefetcher {
+        config: cfg.normalized(),
+        stats: PrefetchStats {},
+        has_prev: false,
+        prev_player_id: 0u32,
+        prev_dim: 0i32,
+        prev_x: 0.0f64,
+        prev_z: 0.0f64,
+        prev_tick: 0u64,
+        has_dir: false,
+        dir_x: 0.0f64,
+        dir_z: 0.0f64,
+        streak: 0u32,
+        has_sampled: false,
+        last_sample_tick: 0u64,
+        held: [held_ticket_empty(); 32],
+        held_len: 0u64,
+    }
+}
+
+/// Returns the number of currently tracked non-expired tickets.
+@budget(max_heap_allocs: 0)
+pub fn FlightPrefetcher.held_count(fp: FlightPrefetcher) -> u64 {
+    fp.held_len
+}
+
+/// Returns the current consecutive aligned motion-sample streak.
+@budget(max_heap_allocs: 0)
+pub fn FlightPrefetcher.streak(fp: FlightPrefetcher) -> u32 {
+    fp.streak
+}
+
+/// Returns the currently tracked player ID (`0` when none).
+@budget(max_heap_allocs: 0)
+pub fn FlightPrefetcher.tracked_player(fp: FlightPrefetcher) -> u32 {
+    if fp.has_prev { fp.prev_player_id } else { 0u32 }
+}
+
+/// Returns `true` when `vitals` describes a living flying, gliding, or spectator player.
+@budget(max_heap_allocs: 0)
+pub fn vitals_is_flight_eligible(vitals: marrow.PlayerVitals) -> bool {
+    if (vitals.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 {
+        return false
+    }
+    vitals.game_mode == marrow.GAME_MODE_SPECTATOR
+        || (vitals.flags & marrow.PLAYER_FLAG_FLYING) != 0u32
+        || (vitals.flags & marrow.PLAYER_FLAG_FALL_FLYING) != 0u32
+}
+
+/// Resets only the motion-tracking history (leaving held tickets to expire or be released).
+@budget(max_heap_allocs: 0)
+pub fn FlightPrefetcher.reset_motion(mut fp: FlightPrefetcher) {
+    if fp.has_prev || fp.has_dir || fp.streak > 0u32 {
+        fp.stats.resets = std.u64.saturating_add(fp.stats.resets, 1u64)
+    }
+    fp.has_prev = false
+    fp.prev_player_id = 0u32
+    fp.prev_dim = 0i32
+    fp.prev_x = 0.0f64
+    fp.prev_z = 0.0f64
+    fp.prev_tick = 0u64
+    fp.has_dir = false
+    fp.dir_x = 0.0f64
+    fp.dir_z = 0.0f64
+    fp.streak = 0u32
+}
+
+/// Removes tracked tickets whose `expires_tick <= now_tick`.
+@budget(max_heap_allocs: 0)
+pub fn FlightPrefetcher.prune_expired(mut fp: FlightPrefetcher, now_tick: u64) -> u32 {
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < fp.held_len {
+        if now_tick >= fp.held[i].expires_tick {
+            let last: u64 = fp.held_len - 1u64
+            if i != last {
+                fp.held[i] = fp.held[last]
+            }
+            fp.held[last] = held_ticket_empty()
+            fp.held_len = last
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    if removed > 0u32 {
+        fp.stats.expired = std.u64.saturating_add(fp.stats.expired, removed.to_u64())
+    }
+    removed
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fp_find_held(fp: FlightPrefetcher, dim: i32, cx: i32, cz: i32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < fp.held_len {
+        let h: HeldTicket = fp.held[i]
+        if h.dim == dim && h.cx == cx && h.cz == cz {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fp_block_to_chunk(v: f64) -> Option<i32> {
+    if !std.f64.is_finite(v) {
+        return .None
+    }
+    let lim: f64 = marrow.CHUNK_TICKET_MAX_COORD.to_f64()
+    let cf: f64 = std.f64.floor(v / 16.0f64)
+    if cf < -lim || cf > lim {
+        return .None
+    }
+    .Some(cf.to_i64().to_i32())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fp_set_baseline(mut fp: FlightPrefetcher, s: PlayerFlightSample, now_tick: u64) {
+    fp.has_prev = true
+    fp.prev_player_id = s.player_id
+    fp.prev_dim = s.dim
+    fp.prev_x = s.x
+    fp.prev_z = s.z
+    fp.prev_tick = now_tick
+    fp.has_dir = false
+    fp.dir_x = 0.0f64
+    fp.dir_z = 0.0f64
+    fp.streak = 0u32
+}
+
+/// Records an accepted `PrefetchTarget` in `fp`'s local held-ticket table.
+@budget(max_heap_allocs: 0)
+pub fn FlightPrefetcher.record_issued(mut fp: FlightPrefetcher, now_tick: u64, t: PrefetchTarget) -> bool {
+    let exp: u64 = std.u64.saturating_add(now_tick, t.ticks.to_u64())
+    if fp_find_held(fp, t.dim, t.cx, t.cz) is .Some(idx) {
+        if t.radius > fp.held[idx].radius {
+            fp.held[idx].radius = t.radius
+        }
+        if exp > fp.held[idx].expires_tick {
+            fp.held[idx].expires_tick = exp
+        }
+        fp.stats.issued = std.u64.saturating_add(fp.stats.issued, 1u64)
+        return true
+    }
+    if fp.held_len >= MAX_TRACKED_TICKETS || fp.held_len >= fp.config.max_active_tickets {
+        return false
+    }
+    fp.held[fp.held_len] = HeldTicket {
+        dim: t.dim,
+        cx: t.cx,
+        cz: t.cz,
+        radius: t.radius,
+        expires_tick: exp,
+    }
+    fp.held_len += 1u64
+    fp.stats.issued = std.u64.saturating_add(fp.stats.issued, 1u64)
+    true
+}
+
+/// Evaluates one player sample at `now_tick` and writes bounded, deduplicated
+/// non-ticking `PrefetchTarget` entries into `out`, returning the count written.
+@budget(max_heap_allocs: 0)
+pub fn FlightPrefetcher.plan_sample(
+    mut fp: FlightPrefetcher,
+    now_tick: u64,
+    sample: Option<PlayerFlightSample>,
+    mut out: [PrefetchTarget],
+) -> u64 {
+    let _ = fp.prune_expired(now_tick)
+    let cfg: FlightPrefetchConfig = fp.config
+    if !cfg.enabled {
+        fp.reset_motion()
+        return 0u64
+    }
+    fp.stats.samples = std.u64.saturating_add(fp.stats.samples, 1u64)
+    let .Some(s) = sample else {
+        fp.reset_motion()
+        return 0u64
+    }
+    if !s.eligible || s.player_id == 0u32 || !std.f64.is_finite(s.x) || !std.f64.is_finite(s.z) {
+        fp.reset_motion()
+        return 0u64
+    }
+    if !fp.has_prev {
+        fp_set_baseline(mut fp, s, now_tick)
+        return 0u64
+    }
+    if s.player_id != fp.prev_player_id || s.dim != fp.prev_dim || now_tick <= fp.prev_tick {
+        fp.stats.resets = std.u64.saturating_add(fp.stats.resets, 1u64)
+        fp_set_baseline(mut fp, s, now_tick)
+        return 0u64
+    }
+    let dt: u64 = now_tick - fp.prev_tick
+    let max_dt: u64 = std.u64.saturating_mul(cfg.sample_interval_ticks, 4u64)
+    if dt > max_dt {
+        fp.stats.resets = std.u64.saturating_add(fp.stats.resets, 1u64)
+        fp_set_baseline(mut fp, s, now_tick)
+        return 0u64
+    }
+    let dx: f64 = s.x - fp.prev_x
+    let dz: f64 = s.z - fp.prev_z
+    let dist_sq: f64 = dx * dx + dz * dz
+    if !std.f64.is_finite(dist_sq) {
+        fp.stats.resets = std.u64.saturating_add(fp.stats.resets, 1u64)
+        fp_set_baseline(mut fp, s, now_tick)
+        return 0u64
+    }
+    let dist: f64 = std.f64.sqrt(dist_sq)
+    let speed: f64 = dist / dt.to_f64()
+    fp.prev_x = s.x
+    fp.prev_z = s.z
+    fp.prev_tick = now_tick
+    if !std.f64.is_finite(speed) || speed < cfg.min_speed_bpt || speed > cfg.teleport_speed_bpt {
+        if fp.has_dir || fp.streak > 0u32 {
+            fp.stats.resets = std.u64.saturating_add(fp.stats.resets, 1u64)
+        }
+        fp.has_dir = false
+        fp.dir_x = 0.0f64
+        fp.dir_z = 0.0f64
+        fp.streak = 0u32
+        return 0u64
+    }
+    let ux: f64 = dx / dist
+    let uz: f64 = dz / dist
+    if fp.has_dir {
+        let dot: f64 = ux * fp.dir_x + uz * fp.dir_z
+        if dot < cfg.min_heading_cos {
+            // Reversal or sharp turn: reset and require fresh consistent samples.
+            fp.stats.resets = std.u64.saturating_add(fp.stats.resets, 1u64)
+            fp.has_dir = false
+            fp.dir_x = 0.0f64
+            fp.dir_z = 0.0f64
+            fp.streak = 0u32
+            return 0u64
+        }
+        fp.streak = std.u32.saturating_add(fp.streak, 1u32)
+    } else {
+        fp.streak = 1u32
+    }
+    fp.has_dir = true
+    fp.dir_x = ux
+    fp.dir_z = uz
+    if fp.streak < cfg.required_samples {
+        return 0u64
+    }
+
+    let high: bool = speed >= cfg.high_speed_bpt
+    let lead_ticks: u32 = if high { cfg.high_speed_lead_ticks } else { cfg.normal_lead_ticks }
+    let radius: u8 = if high { cfg.high_speed_radius } else { cfg.normal_radius }
+    let raw_lead: f64 = speed * lead_ticks.to_f64()
+    let lead_blocks: f64 = if raw_lead > cfg.max_lead_blocks { cfg.max_lead_blocks } else { raw_lead }
+    if lead_blocks < 16.0f64 || out.len() == 0u64 || cfg.max_new_per_sample == 0u32 || cfg.max_active_tickets == 0u64 {
+        return 0u64
+    }
+
+    let stride: f64 = if radius >= 2u8 { 48.0f64 } else { 32.0f64 }
+    let refresh_after: u64 = std.u64.saturating_add(now_tick, (cfg.ticket_ttl_ticks / 2u32).to_u64())
+    let out_cap: u64 = if out.len() < cfg.max_new_per_sample.to_u64() { out.len() } else { cfg.max_new_per_sample.to_u64() }
+    let written: u64 = 0u64
+    let new_slots: u64 = 0u64
+    let d: f64 = if lead_blocks < 32.0f64 { lead_blocks } else { 32.0f64 }
+    let done_end: bool = false
+    let guard: u32 = 0u32
+    while !done_end && written < out_cap && guard < 16u32 {
+        guard += 1u32
+        let cur_d: f64 = if d >= lead_blocks { done_end = true; lead_blocks } else { d }
+        let px: f64 = s.x + ux * cur_d
+        let pz: f64 = s.z + uz * cur_d
+        if fp_block_to_chunk(px) is .Some(cx) {
+            if fp_block_to_chunk(pz) is .Some(cz) {
+                let dup: bool = false
+                let j: u64 = 0u64
+                while j < written {
+                    if out[j].dim == s.dim && out[j].cx == cx && out[j].cz == cz {
+                        dup = true
+                        break
+                    }
+                    j += 1u64
+                }
+                let is_existing: bool = false
+                if !dup {
+                    if fp_find_held(fp, s.dim, cx, cz) is .Some(hi) {
+                        is_existing = true
+                        let h: HeldTicket = fp.held[hi]
+                        if h.radius >= radius && h.expires_tick > refresh_after {
+                            dup = true
+                        }
+                    }
+                }
+                if dup {
+                    fp.stats.deduped = std.u64.saturating_add(fp.stats.deduped, 1u64)
+                } else if is_existing || fp.held_len + new_slots < cfg.max_active_tickets {
+                    out[written] = PrefetchTarget {
+                        dim: s.dim,
+                        cx: cx,
+                        cz: cz,
+                        radius: radius,
+                        ticks: cfg.ticket_ttl_ticks,
+                    }
+                    written += 1u64
+                    if !is_existing {
+                        new_slots += 1u64
+                    }
+                }
+            }
+        }
+        d += stride
+    }
+    written
+}
+
+/// Explicitly releases all tracked non-ticking tickets (`ticks == 0`) and resets motion state.
+pub fn FlightPrefetcher.release_all(mut fp: FlightPrefetcher) -> u32 needs { marrow.WorldWrite } {
+    let n: u64 = fp.held_len
+    let i: u64 = 0u64
+    while i < n {
+        let h: HeldTicket = fp.held[i]
+        let _ = marrow.WorldWrite.chunk_ticket(h.dim, h.cx, h.cz, 0u8, 0u32)
+        fp.held[i] = held_ticket_empty()
+        i += 1u64
+    }
+    fp.held_len = 0u64
+    if n > 0u64 {
+        fp.stats.released = std.u64.saturating_add(fp.stats.released, n)
+    }
+    fp.reset_motion()
+    fp.has_sampled = false
+    n.to_u32()
+}
+
+priv fn fp_read_sample_for(pid: u32) -> Option<PlayerFlightSample> needs { marrow.WorldRead } {
+    if pid == 0u32 {
+        return .None
+    }
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else {
+        return .None
+    }
+    if !vitals_is_flight_eligible(v) {
+        return .None
+    }
+    let pos: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+    let dim: i32 = marrow.WorldRead.player_dim(pid)
+    .Some(PlayerFlightSample {
+        player_id: pid,
+        dim: dim,
+        x: pos.x,
+        z: pos.z,
+        eligible: true,
+    })
+}
+
+priv fn fp_pick_player_sample(preferred_pid: u32) -> Option<PlayerFlightSample> needs { marrow.WorldRead } {
+    if preferred_pid != 0u32 {
+        if fp_read_sample_for(preferred_pid) is .Some(s) {
+            return .Some(s)
+        }
+    }
+    let pids: [u32; 64] = [0u32; 64]
+    let n: u32 = marrow.WorldRead.player_list(mut pids)
+    let lim: u64 = if n.to_u64() < 64u64 { n.to_u64() } else { 64u64 }
+    let i: u64 = 0u64
+    while i < lim {
+        let pid: u32 = pids[i]
+        if pid != preferred_pid {
+            if fp_read_sample_for(pid) is .Some(s) {
+                return .Some(s)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Runs one server-tick update, sampling every `sample_interval_ticks` and issuing
+/// non-ticking `WorldWrite.chunk_ticket` requests. Returns the number of tickets issued.
+pub fn FlightPrefetcher.step_live(
+    mut fp: FlightPrefetcher,
+    now_tick: u64,
+) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !fp.config.enabled {
+        if fp.held_len > 0u64 {
+            let _ = fp.release_all()
+        } else {
+            fp.reset_motion()
+        }
+        return 0u32
+    }
+    let _ = fp.prune_expired(now_tick)
+    if fp.has_sampled && now_tick >= fp.last_sample_tick
+        && (now_tick - fp.last_sample_tick) < fp.config.sample_interval_ticks
+    {
+        return 0u32
+    }
+    fp.has_sampled = true
+    fp.last_sample_tick = now_tick
+    let pref: u32 = fp.tracked_player()
+    let sample: Option<PlayerFlightSample> = fp_pick_player_sample(pref)
+    let targets: [PrefetchTarget; 16] = [prefetch_target_empty(); 16]
+    let count: u64 = fp.plan_sample(now_tick, sample, mut targets)
+    let issued: u32 = 0u32
+    let i: u64 = 0u64
+    while i < count {
+        let t: PrefetchTarget = targets[i]
+        if marrow.WorldWrite.chunk_ticket(t.dim, t.cx, t.cz, t.radius, t.ticks) {
+            let _ = fp.record_issued(now_tick, t)
+            issued += 1u32
+        }
+        i += 1u64
+    }
+    issued
+}
+
+// ---------------------------------------------------------------------------
+// Config resolution (respects Vessel master switch and vanilla_parity profile)
+// ---------------------------------------------------------------------------
+
+priv fn fp_eq_ascii_lower(a: str, lower_b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = lower_b
+    if ba.len() != bb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ba.len() {
+        let ca: u8 = ba[i]
+        let la: u8 = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        if la != bb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn fp_cfg_opt_bool(key: str) -> Option<bool> needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str(key, "")
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if fp_eq_ascii_lower(trimmed, "true")
+        || fp_eq_ascii_lower(trimmed, "1")
+        || fp_eq_ascii_lower(trimmed, "yes")
+        || fp_eq_ascii_lower(trimmed, "on")
+    {
+        return .Some(true)
+    }
+    if fp_eq_ascii_lower(trimmed, "false")
+        || fp_eq_ascii_lower(trimmed, "0")
+        || fp_eq_ascii_lower(trimmed, "no")
+        || fp_eq_ascii_lower(trimmed, "off")
+    {
+        return .Some(false)
+    }
+    .None
+}
+
+/// Resolves whether flight prefetch is enabled from `Core.cfg_get_str`.
+/// Strictly default-off, and always `false` when `vessel.enabled` is `false`
+/// or `vessel.profile` is `off` or `vanilla_parity`.
+pub fn resolve_enabled() -> bool needs { marrow.Core } {
+    if fp_cfg_opt_bool("vessel.enabled") is .Some(false) {
+        return false
+    }
+    let prof: str = marrow.Core.cfg_get_str("vessel.profile", "").trim()
+    if fp_eq_ascii_lower(prof, "off") || fp_eq_ascii_lower(prof, "vanilla_parity") {
+        return false
+    }
+    if fp_cfg_opt_bool("flight_prefetch.enabled") is .Some(v) {
+        return v
+    }
+    if fp_cfg_opt_bool("vessel.flight_prefetch") is .Some(v) {
+        return v
+    }
+    if fp_cfg_opt_bool("flight_prefetch") is .Some(v) {
+        return v
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Live 0-arg server lifecycle hooks
+// ---------------------------------------------------------------------------
+
+/// Initializes resident server state (default-off unless explicitly enabled).
+pub fn on_init() needs { marrow.Core } {
+    let on: bool = resolve_enabled()
+    let .Some(lease) = marrow.state_claim_server<FlightPrefetcher>(|| -> FlightPrefetcher {
+        FlightPrefetcher.new(FlightPrefetchConfig.default())
+    }) else { return }
+    lease.value.config.enabled = on
+    marrow.state_release<FlightPrefetcher>(move lease)
+}
+
+/// Reloads config toggles and releases all held tickets immediately when disabled.
+pub fn on_config_reload() needs { marrow.Core, marrow.WorldWrite } {
+    let on: bool = resolve_enabled()
+    let .Some(lease) = marrow.state_claim_server<FlightPrefetcher>(|| -> FlightPrefetcher {
+        FlightPrefetcher.new(FlightPrefetchConfig.default())
+    }) else { return }
+    lease.value.config.enabled = on
+    if !on {
+        let _ = lease.value.release_all()
+    }
+    marrow.state_release<FlightPrefetcher>(move lease)
+}
+
+/// Samples flight motion every 4 ticks when enabled and issues bounded non-ticking tickets.
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Ready { lease } = marrow.state_try_claim_server<FlightPrefetcher>() else { return }
+    let _ = lease.value.step_live(marrow.Core.tick())
+    marrow.state_release<FlightPrefetcher>(move lease)
+}
+
+/// Releases all held tickets and resets tracking when a world loads or switches.
+pub fn on_world_load() needs { marrow.Core, marrow.WorldWrite } {
+    let .Ready { lease } = marrow.state_try_claim_server<FlightPrefetcher>() else { return }
+    let _ = lease.value.release_all()
+    marrow.state_release<FlightPrefetcher>(move lease)
+}
+
+/// Releases held tickets and resets tracking when the tracked player leaves.
+pub fn on_player_leave() needs { marrow.Core, marrow.WorldWrite } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let .Ready { lease } = marrow.state_try_claim_server<FlightPrefetcher>() else { return }
+    if lease.value.tracked_player() != 0u32 && lease.value.tracked_player() == ev.player_id {
+        let _ = lease.value.release_all()
+    }
+    marrow.state_release<FlightPrefetcher>(move lease)
+}
+
+/// Releases all held tickets and drops the resident server state box on shutdown.
+pub fn on_shutdown() needs { marrow.Core, marrow.WorldWrite } {
+    if marrow.state_try_claim_server<FlightPrefetcher>() is .Ready { lease } {
+        let _ = lease.value.release_all()
+        marrow.state_release<FlightPrefetcher>(move lease)
+    }
+    marrow.state_drop_server<FlightPrefetcher>()
+}
