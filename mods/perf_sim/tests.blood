@@ -1602,3 +1602,52 @@ test "issue_80_poi_kind_union_bounded_rebuild" {
         step += 1u64
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn probe_issue_81_zero_alloc(idx: PoiSpatialIndex, x: i32, y: i32, z: i32) -> u32 {
+    let (res, stats) = PoiSpatialIndex.find_nearest_in_range_stats(idx, x, y, z, 16i32, POI_BED)
+    if res is .Some(m) && m.dist_sq == 0u64 { stats.entries_checked } else { 0u32 }
+}
+
+test "issue_81_poi_stop_bucket_scan_at_distance_zero" {
+    let idx: PoiSpatialIndex = PoiSpatialIndex.with_capacity(2u64, 64u64)
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let x: i32 = (i % 16u64).to_i32()
+        let z: i32 = (i / 16u64).to_i32()
+        assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(x, 0i32, z, POI_BED, i.to_u32()))
+        i += 1u64
+    }
+
+    // Last inserted (i = 63, (15, 0, 3)) is at bucket head: stops after checking 1 entry.
+    assert probe_issue_81_zero_alloc(idx, 15i32, 0i32, 3i32) == 1u32
+    let (mh, sh) = PoiSpatialIndex.find_nearest_in_range_stats(idx, 15i32, 0i32, 3i32, 16i32, POI_BED)
+    assert mh == .Some(PoiMatch { entry: PoiEntry.new(15i32, 0i32, 3i32, POI_BED, 63u32), dist_sq: 0u64 })
+    assert sh.entries_checked == 1u32 && sh.shells_checked == 1u32 && sh.sections_probed == 1u32
+
+    // Middle entry (i = 32, (0, 0, 2)) is 32nd from head.
+    let (mm, sm) = PoiSpatialIndex.find_nearest_in_range_stats(idx, 0i32, 0i32, 2i32, 16i32, POI_BED)
+    assert mm == .Some(PoiMatch { entry: PoiEntry.new(0i32, 0i32, 2i32, POI_BED, 32u32), dist_sq: 0u64 })
+    assert sm.entries_checked == 32u32 && sm.shells_checked == 1u32
+
+    // First inserted (i = 0, (0, 0, 0)) is at tail: inspects all 64 entries.
+    let (mt, st_tail) = PoiSpatialIndex.find_nearest_in_range_stats(idx, 0i32, 0i32, 0i32, 16i32, POI_BED)
+    assert mt == .Some(PoiMatch { entry: PoiEntry.new(0i32, 0i32, 0i32, POI_BED, 0u32), dist_sq: 0u64 })
+    assert st_tail.entries_checked == 64u32 && st_tail.shells_checked == 1u32
+
+    // Non-matching kind at the query origin must not stop the scan; farther matching entry wins.
+    assert !PoiSpatialIndex.insert(mut idx, PoiEntry.new(15i32, 0i32, 3i32, POI_BELL, 99u32))
+    let (mn, sn) = PoiSpatialIndex.find_nearest_in_range_stats(idx, 15i32, 0i32, 3i32, 16i32, POI_BED)
+    // Both (14, 0, 3) and (15, 0, 2) are at dist_sq = 1; (14, 0, 3) wins lexicographically.
+    assert mn == .Some(PoiMatch { entry: PoiEntry.new(14i32, 0i32, 3i32, POI_BED, 62u32), dist_sq: 1u64 })
+    assert sn.entries_checked == 64u32
+
+    // Nonzero-distance tie-breaking stays exact when the lower coordinate lies deeper in the list.
+    let tidx: PoiSpatialIndex = PoiSpatialIndex.with_capacity(2u64, 4u64)
+    assert PoiSpatialIndex.insert(mut tidx, PoiEntry.new(4i32, 5i32, 5i32, POI_BED, 1u32))
+    assert PoiSpatialIndex.insert(mut tidx, PoiEntry.new(5i32, 4i32, 5i32, POI_BED, 2u32))
+    assert PoiSpatialIndex.insert(mut tidx, PoiEntry.new(6i32, 5i32, 5i32, POI_BED, 3u32))
+    let (mtie, stie) = PoiSpatialIndex.find_nearest_in_range_stats(tidx, 5i32, 5i32, 5i32, 8i32, POI_BED)
+    assert mtie == .Some(PoiMatch { entry: PoiEntry.new(4i32, 5i32, 5i32, POI_BED, 1u32), dist_sq: 1u64 })
+    assert stie.entries_checked == 3u32
+}

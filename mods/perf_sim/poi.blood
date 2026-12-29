@@ -569,6 +569,10 @@ priv fn scan_section_bucket(
                     st.found = true
                     st.best_sq = d_sq
                     st.best = e
+                    // Coordinates are unique in the index, so nothing can beat or tie distance 0.
+                    if d_sq == 0u64 {
+                        return
+                    }
                 }
             }
         }
