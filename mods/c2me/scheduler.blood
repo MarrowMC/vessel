@@ -642,6 +642,14 @@ pub struct ChunkGenScheduler {
     priv cw_len: u32
     /// `cw_occ.len() - 1` (power of two minus one).
     priv cw_mask: u64
+    /// Pre-allocated hash-bucket heads for intrusive per-chunk pending-ticket lists (`C2ME_NONE_SLOT` when empty).
+    priv ck_heads: Vec<u32>
+    /// `ck_heads.len() - 1` (power of two minus one, or `0` when empty).
+    priv ck_mask: u64
+    /// Intrusive previous pending slot in the same `ck_heads` bucket.
+    priv ck_prev: Vec<u32>
+    /// Intrusive next pending slot in the same `ck_heads` bucket.
+    priv ck_next: Vec<u32>
 }
 
 /// Creates a new pre-allocated `ChunkGenScheduler` configured by `cfg`.
@@ -658,6 +666,7 @@ pub fn ChunkGenScheduler.new(cfg: C2meConfig) -> ChunkGenScheduler {
     }
     let cw_cap: u32 = if status_cap < 4096u32 { 4096u32 } else { status_cap }
     let cw_table_len: u64 = next_pow2_u64(cw_cap.to_u64() * 2u64, 64u64)
+    let ck_table_len: u64 = if cap_u64 == 0u64 { 0u64 } else { next_pow2_u64(cap_u64 * 2u64, 16u64) }
     let free_stack: Vec<u32> = Vec.filled<u32>(cap_u64, 0u32)
     let i: u64 = 0u64
     while i < cap_u64 {
@@ -718,6 +727,10 @@ pub fn ChunkGenScheduler.new(cfg: C2meConfig) -> ChunkGenScheduler {
         cw_cap: cw_cap,
         cw_len: 0u32,
         cw_mask: cw_table_len - 1u64,
+        ck_heads: Vec.filled<u32>(ck_table_len, C2ME_NONE_SLOT),
+        ck_mask: if ck_table_len > 0u64 { ck_table_len - 1u64 } else { 0u64 },
+        ck_prev: Vec.filled<u32>(cap_u64, C2ME_NONE_SLOT),
+        ck_next: Vec.filled<u32>(cap_u64, C2ME_NONE_SLOT),
     }
 }
 
@@ -1009,6 +1022,7 @@ pub fn ChunkGenScheduler.enqueue_with(
     sched.t_kind[si] = kind.tag()
     sched.t_sy[si] = 0i32
     sched.t_gen[si] = sched_alloc_gen(mut sched)
+    sched_ck_link(mut sched, slot)
     let pos: u64 = sched.pending_len.to_u64()
     sched.order[pos] = slot
     sched.pending_len += 1u32
@@ -1083,8 +1097,50 @@ pub fn ChunkGenScheduler.clear_sync_load(mut sched: ChunkGenScheduler) {
     }
 }
 
+priv const C2ME_NONE_SLOT: u32 = 0xFFFF_FFFFu32
+
+@budget(max_heap_allocs: 0)
+priv fn sched_ck_link(mut sched: ChunkGenScheduler, slot: u32) {
+    if sched.ck_heads.len() == 0u64 {
+        return
+    }
+    let si: u64 = slot.to_u64()
+    let b: u64 = hash_chunk_token(sched.t_world_id[si], 0u8, sched.t_cx[si], sched.t_cz[si]) & sched.ck_mask
+    let head: u32 = sched.ck_heads[b]
+    sched.ck_prev[si] = C2ME_NONE_SLOT
+    sched.ck_next[si] = head
+    if head != C2ME_NONE_SLOT {
+        sched.ck_prev[head.to_u64()] = slot
+    }
+    sched.ck_heads[b] = slot
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sched_ck_unlink(mut sched: ChunkGenScheduler, slot: u32) {
+    if sched.ck_heads.len() == 0u64 {
+        return
+    }
+    let si: u64 = slot.to_u64()
+    let prev: u32 = sched.ck_prev[si]
+    let next: u32 = sched.ck_next[si]
+    if prev != C2ME_NONE_SLOT {
+        sched.ck_next[prev.to_u64()] = next
+    } else {
+        let b: u64 = hash_chunk_token(sched.t_world_id[si], 0u8, sched.t_cx[si], sched.t_cz[si]) & sched.ck_mask
+        if sched.ck_heads[b] == slot {
+            sched.ck_heads[b] = next
+        }
+    }
+    if next != C2ME_NONE_SLOT {
+        sched.ck_prev[next.to_u64()] = prev
+    }
+    sched.ck_prev[si] = C2ME_NONE_SLOT
+    sched.ck_next[si] = C2ME_NONE_SLOT
+}
+
 /// Updates `ticket_level` for every queued ticket at `(world_id, cx, cz)`.
 /// Returns the number of queued tickets modified.
+@budget(max_heap_allocs: 0)
 pub fn ChunkGenScheduler.update_ticket_level(
     mut sched: ChunkGenScheduler,
     world_id: u32,
@@ -1092,20 +1148,23 @@ pub fn ChunkGenScheduler.update_ticket_level(
     cz: i32,
     new_level: i32,
 ) -> u32 {
+    if sched.pending_len == 0u32 || sched.ck_heads.len() == 0u64 {
+        return 0u32
+    }
     let changed: u32 = 0u32
-    let i: u64 = 0u64
-    let n: u64 = sched.pending_len.to_u64()
-    while i < n {
-        let si: u64 = sched.order[i].to_u64()
+    let b: u64 = hash_chunk_token(world_id, 0u8, cx, cz) & sched.ck_mask
+    let cur: u32 = sched.ck_heads[b]
+    while cur != C2ME_NONE_SLOT {
+        let si: u64 = cur.to_u64()
         if sched.t_cx[si] == cx && sched.t_cz[si] == cz && sched.t_world_id[si] == world_id {
             if sched.t_level[si] != new_level {
                 sched.t_level[si] = new_level
                 changed += 1u32
             }
         }
-        i += 1u64
+        cur = sched.ck_next[si]
     }
-    if changed > 0u32 && n > 1u64 {
+    if changed > 0u32 && sched.pending_len > 1u32 {
         sched.order_dirty = true
     }
     changed
@@ -1124,6 +1183,7 @@ pub fn ChunkGenScheduler.cancel_ticket(mut sched: ChunkGenScheduler, seq: u64) -
                 sched.order[k] = sched.order[k + 1u64]
                 k += 1u64
             }
+            sched_ck_unlink(mut sched, slot)
             sched.pending_len -= 1u32
             sched.free_stack[sched.free_len.to_u64()] = slot
             sched.free_len += 1u32
@@ -1180,6 +1240,7 @@ pub fn ChunkGenScheduler.try_pop_ready(
                 sched.order[dk] = sched.order[dk + 1u64]
                 dk += 1u64
             }
+            sched_ck_unlink(mut sched, slot)
             sched.pending_len -= 1u32
             n -= 1u64
             sched.free_stack[sched.free_len.to_u64()] = slot
@@ -1229,6 +1290,7 @@ pub fn ChunkGenScheduler.try_pop_ready(
                     sched.order[k] = sched.order[k + 1u64]
                     k += 1u64
                 }
+                sched_ck_unlink(mut sched, slot)
                 sched.pending_len -= 1u32
                 sched.free_stack[sched.free_len.to_u64()] = slot
                 sched.free_len += 1u32
@@ -1519,6 +1581,7 @@ pub fn ChunkGenScheduler.cancel_chunk(
                 sched.order[k] = sched.order[k + 1u64]
                 k += 1u64
             }
+            sched_ck_unlink(mut sched, slot)
             n -= 1u64
             sched.pending_len -= 1u32
             sched.free_stack[sched.free_len.to_u64()] = slot
@@ -1564,6 +1627,7 @@ pub fn ChunkGenScheduler.cancel_section_mesh(
                 sched.order[k] = sched.order[k + 1u64]
                 k += 1u64
             }
+            sched_ck_unlink(mut sched, slot)
             n -= 1u64
             sched.pending_len -= 1u32
             sched.free_stack[sched.free_len.to_u64()] = slot
@@ -1588,7 +1652,9 @@ pub fn ChunkGenScheduler.cancel_all(mut sched: ChunkGenScheduler) -> u32 {
     let removed: u32 = sched.pending_len
     let i: u64 = 0u64
     while i < removed.to_u64() {
-        sched.free_stack[sched.free_len.to_u64()] = sched.order[i]
+        let slot: u32 = sched.order[i]
+        sched_ck_unlink(mut sched, slot)
+        sched.free_stack[sched.free_len.to_u64()] = slot
         sched.free_len += 1u32
         i += 1u64
     }
@@ -1647,6 +1713,7 @@ pub fn ChunkGenScheduler.enqueue_mesh(
     sched.t_kind[si] = C2meJobKind.ChunkMesh.tag()
     sched.t_sy[si] = section_y
     sched.t_gen[si] = sched_alloc_gen(mut sched)
+    sched_ck_link(mut sched, slot)
     let pos: u64 = sched.pending_len.to_u64()
     sched.order[pos] = slot
     sched.pending_len += 1u32

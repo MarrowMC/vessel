@@ -1039,3 +1039,48 @@ test "c2me_seq_wrap_invalid_worker_task_and_zero_bucket_guards" {
     sched.set_sync_load(0u32, 0i32, 0i32)
     assert sched.effective_level(0u32, 100i32, 0i32, 33i32) == 33i32
 }
+@budget(max_heap_allocs: 0)
+priv fn probe_issue_37_update_zero_alloc(mut sched: ChunkGenScheduler, n: i32, level: i32) -> u32 {
+    let sum: u32 = 0u32
+    let i: i32 = 0i32
+    while i < n {
+        sum += sched.update_ticket_level(1u32, i, 0i32, level)
+        i += 1i32
+    }
+    sum
+}
+
+test "issue_37_indexed_update_ticket_level_dups_worlds_cancel_reuse_and_zero_alloc" {
+    let cfg: C2meConfig = C2meConfig.default(4u32)
+    cfg.max_pending_tickets = 512u32
+    let sched: ChunkGenScheduler = ChunkGenScheduler.new(cfg)
+    sched.enforce_dependencies = false
+    let i: i32 = 0i32
+    while i < 256i32 {
+        assert sched.enqueue(1u32, i, 0i32, .StructureStarts, 33i32) is .Some(_)
+        i += 1i32
+    }
+    assert probe_issue_37_update_zero_alloc(mut sched, 256i32, 31i32) == 256u32
+    // Unchanged level returns 0.
+    assert probe_issue_37_update_zero_alloc(mut sched, 256i32, 31i32) == 0u32
+
+    // Duplicate coordinates, separate world, mesh job, cancellation, and slot reuse.
+    let .Some(s_dup) = sched.enqueue(1u32, 5i32, 0i32, .Biomes, 33i32) else { assert false; return }
+    let .Some(_s_w2) = sched.enqueue(2u32, 5i32, 0i32, .StructureStarts, 33i32) else { assert false; return }
+    let .Some(_s_mesh) = sched.enqueue_mesh(1u32, 5i32, 2i32, 0i32, 33i32, 5u32, 0u32) else { assert false; return }
+    assert sched.update_ticket_level(1u32, 5i32, 0i32, 20i32) == 3u32
+    assert sched.update_ticket_level(2u32, 5i32, 0i32, 20i32) == 1u32
+    assert sched.cancel_ticket(s_dup)
+    assert sched.update_ticket_level(1u32, 5i32, 0i32, 10i32) == 2u32
+
+    // Highest-priority (level 10) chunk (1, 5, 0) dispatches first.
+    let .Some(first) = sched.try_pop_ready(0u32) else { assert false; return }
+    assert first.world_id == 1u32 && first.cx == 5i32 && first.cz == 0i32 && first.ticket_level == 10i32
+    assert sched.update_ticket_level(1u32, 5i32, 0i32, 9i32) == 1u32
+
+    // cancel_all unlinks every pending slot cleanly and allows slot reuse.
+    let _ = sched.cancel_all()
+    assert sched.update_ticket_level(1u32, 5i32, 0i32, 1i32) == 0u32
+    assert sched.enqueue(1u32, 5i32, 0i32, .StructureStarts, 33i32) is .Some(_)
+    assert sched.update_ticket_level(1u32, 5i32, 0i32, 25i32) == 1u32
+}
