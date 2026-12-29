@@ -1468,3 +1468,137 @@ test "issue_83_sweep_axis_z_empty_layer_fast_reject_and_trim" {
     assert probe_issue_83_sweep_z_zero_alloc(fwd, grid, 40.0f64) == 40.0f64
     assert probe_issue_83_sweep_z_zero_alloc(back, grid, -40.0f64) == -40.0f64
 }
+
+priv fn assert_poi_section_kind_union_exact(idx: PoiSpatialIndex, sx: i32, sy: i32, sz: i32) {
+    if idx.buckets.len() == 0u64 {
+        return
+    }
+    let (found, slot) = find_section_slot(idx.buckets.view_of(), sx, sy, sz)
+    if !found {
+        return
+    }
+    let b: SectionBucket = idx.buckets[slot]
+    let exact: u32 = 0u32
+    let cur: u32 = b.head
+    while cur != NONE_IDX {
+        let node: PoiNode = idx.entries[cur.to_u64()]
+        exact = exact | node.entry.kind
+        cur = node.next
+    }
+    assert b.kind_union == exact
+}
+
+@overflow(wrap)
+priv fn i80_next_u64(mut s: u64) -> u64 {
+    s = s ^ (s << 13u64)
+    s = s ^ (s >> 7u64)
+    s = s ^ (s << 17u64)
+    s
+}
+
+@budget(max_heap_allocs: 0)
+priv fn probe_issue_80_zero_alloc(mut idx: PoiSpatialIndex) -> bool {
+    // Add-only update, overlapping bit-drop update, disjoint update, head and tail removals.
+    let u1: bool = !PoiSpatialIndex.insert(mut idx, PoiEntry.new(3i32, 0i32, 0i32, POI_BED | POI_WORKSTATION, 10u32))
+    let u2: bool = !PoiSpatialIndex.insert(mut idx, PoiEntry.new(3i32, 0i32, 0i32, POI_WORKSTATION | POI_BELL, 11u32))
+    let u3: bool = !PoiSpatialIndex.insert(mut idx, PoiEntry.new(3i32, 0i32, 0i32, POI_NETHER_PORTAL, 12u32))
+    let r1: bool = PoiSpatialIndex.remove(mut idx, 3i32, 0i32, 0i32)
+    let r2: bool = PoiSpatialIndex.remove(mut idx, 0i32, 0i32, 0i32)
+    u1 && u2 && u3 && r1 && r2
+}
+
+test "issue_80_poi_kind_union_bounded_rebuild" {
+    let idx: PoiSpatialIndex = PoiSpatialIndex.with_capacity(4u64, 16u64)
+    // Tail holds a rare high bit; head holds duplicate POI_BED entries and a zero-mask entry.
+    let hi: u32 = 1u32 << 31u32
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(0i32, 0i32, 0i32, hi, 0u32))
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(1i32, 0i32, 0i32, POI_BED, 1u32))
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(2i32, 0i32, 0i32, 0u32, 2u32))
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(3i32, 0i32, 0i32, POI_BED, 3u32))
+    assert_poi_section_kind_union_exact(idx, 0i32, 0i32, 0i32)
+
+    // Add-only, overlapping, disjoint, and clear-to-zero updates at head and middle.
+    assert !PoiSpatialIndex.insert(mut idx, PoiEntry.new(3i32, 0i32, 0i32, POI_BED | POI_BELL, 4u32))
+    assert_poi_section_kind_union_exact(idx, 0i32, 0i32, 0i32)
+    assert !PoiSpatialIndex.insert(mut idx, PoiEntry.new(3i32, 0i32, 0i32, POI_BELL | POI_WORKSTATION, 5u32))
+    assert_poi_section_kind_union_exact(idx, 0i32, 0i32, 0i32)
+    assert !PoiSpatialIndex.insert(mut idx, PoiEntry.new(3i32, 0i32, 0i32, 0u32, 6u32))
+    assert_poi_section_kind_union_exact(idx, 0i32, 0i32, 0i32)
+    assert PoiSpatialIndex.find_nearest_in_range(idx, 0i32, 0i32, 0i32, 32i32, POI_BELL) is .None
+    assert PoiSpatialIndex.find_nearest_in_range(idx, 0i32, 0i32, 0i32, 32i32, POI_WORKSTATION) is .None
+    assert PoiSpatialIndex.find_nearest_in_range(idx, 0i32, 0i32, 0i32, 32i32, POI_BED) is .Some(_)
+    assert PoiSpatialIndex.find_nearest_in_range(idx, 0i32, 0i32, 0i32, 32i32, hi) is .Some(_)
+
+    // Zero-mask removal, last-occurrence tail removal, and draining to empty.
+    assert PoiSpatialIndex.remove(mut idx, 2i32, 0i32, 0i32)
+    assert_poi_section_kind_union_exact(idx, 0i32, 0i32, 0i32)
+    assert PoiSpatialIndex.remove(mut idx, 0i32, 0i32, 0i32)
+    assert_poi_section_kind_union_exact(idx, 0i32, 0i32, 0i32)
+    assert PoiSpatialIndex.find_nearest_in_range(idx, 0i32, 0i32, 0i32, 32i32, hi) is .None
+    assert PoiSpatialIndex.remove(mut idx, 3i32, 0i32, 0i32)
+    assert_poi_section_kind_union_exact(idx, 0i32, 0i32, 0i32)
+    assert PoiSpatialIndex.remove(mut idx, 1i32, 0i32, 0i32)
+    assert PoiSpatialIndex.is_empty(idx) && PoiSpatialIndex.section_count(idx) == 0u64
+
+    // Zero-alloc @budget probe.
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(0i32, 0i32, 0i32, POI_BED, 0u32))
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(1i32, 0i32, 0i32, POI_BED, 1u32))
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(2i32, 0i32, 0i32, POI_BELL, 2u32))
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(3i32, 0i32, 0i32, POI_BED, 3u32))
+    assert probe_issue_80_zero_alloc(mut idx)
+    assert_poi_section_kind_union_exact(idx, 0i32, 0i32, 0i32)
+
+    // Deterministic single-section differential check across multi-bit, zero, and full masks.
+    let fidx: PoiSpatialIndex = PoiSpatialIndex.with_capacity(4u64, 64u64)
+    let ref_items: Vec<PoiEntry> = Vec.new<PoiEntry>()
+    let masks: [u32; 8] = [0u32, 1u32, 2u32, 3u32, 6u32, 8u32, 0x8000_0001u32, 0xFFFF_FFFFu32]
+    let rng: u64 = 0x51A7_E80D_1234_5678u64
+    let step: u64 = 0u64
+    while step < 400u64 {
+        let r: u64 = i80_next_u64(mut rng)
+        let x: i32 = (r & 3u64).to_i32() - 16i32
+        let y: i32 = ((r >> 2u64) & 3u64).to_i32()
+        let z: i32 = ((r >> 4u64) & 3u64).to_i32() - 16i32
+        let op: u64 = (r >> 6u64) % 3u64
+        if op < 2u64 {
+            let mk: u32 = masks[(r >> 9u64) & 7u64]
+            let e: PoiEntry = PoiEntry.new(x, y, z, mk, step.to_u32())
+            let added: bool = PoiSpatialIndex.insert(mut fidx, e)
+            let ri: u64 = 0u64
+            let replaced: bool = false
+            while ri < ref_items.len() {
+                if ref_items[ri].x == x && ref_items[ri].y == y && ref_items[ri].z == z {
+                    ref_items[ri] = e
+                    replaced = true
+                    break
+                }
+                ri += 1u64
+            }
+            if !replaced {
+                ref_items.push(e)
+            }
+            assert added == !replaced
+        } else {
+            let removed: bool = PoiSpatialIndex.remove(mut fidx, x, y, z)
+            let ri: u64 = 0u64
+            let found_ref: bool = false
+            while ri < ref_items.len() {
+                if ref_items[ri].x == x && ref_items[ri].y == y && ref_items[ri].z == z {
+                    let last: u64 = ref_items.len() - 1u64
+                    ref_items[ri] = ref_items[last]
+                    let _ = try { ref_items.pop()? } catch { std.NotFound { .. } => empty_poi_entry() }
+                    found_ref = true
+                    break
+                }
+                ri += 1u64
+            }
+            assert removed == found_ref
+        }
+        assert_poi_section_kind_union_exact(fidx, -1i32, 0i32, -1i32)
+        let qm: u32 = masks[(r >> 12u64) & 7u64]
+        let got: Option<PoiMatch> = PoiSpatialIndex.find_nearest_in_range(fidx, -15i32, 1i32, -15i32, 32i32, qm)
+        let want: Option<PoiMatch> = brute_poi_nearest(ref_items.view_of(), -15i32, 1i32, -15i32, 32i32, qm)
+        assert got == want
+        step += 1u64
+    }
+}

@@ -295,11 +295,12 @@ priv fn alloc_poi_node(mut idx: PoiSpatialIndex, entry: PoiEntry, next: u32) -> 
     ni
 }
 
-/// Recomputes the bitwise-OR `kind_union` of all nodes linked from `head`.
-priv fn recompute_kind_union(entries: [PoiNode], head: u32) -> u32 {
-    let acc: u32 = 0u32
+/// Completes a section's bitwise-OR `kind_union` from `seed` over nodes linked from `head`,
+/// stopping early once `acc` reaches `upper_bound` (no remaining node can add new bits).
+priv fn recompute_kind_union(entries: [PoiNode], head: u32, seed: u32, upper_bound: u32) -> u32 {
+    let acc: u32 = seed
     let cur: u32 = head
-    while cur != NONE_IDX {
+    while cur != NONE_IDX && acc != upper_bound {
         let node: PoiNode = entries[cur.to_u64()]
         acc = acc | node.entry.kind
         cur = node.next
@@ -340,16 +341,27 @@ pub fn PoiSpatialIndex.insert(mut idx: PoiSpatialIndex, entry: PoiEntry) -> bool
         if found {
             let b: SectionBucket = idx.buckets[slot]
             let cur: u32 = b.head
+            let prefix_kind: u32 = 0u32
             while cur != NONE_IDX {
                 let ci: u64 = cur.to_u64()
                 let prev: PoiEntry = idx.entries[ci].entry
                 if prev.x == entry.x && prev.y == entry.y && prev.z == entry.z {
                     idx.entries[ci].entry = entry
                     if prev.kind != entry.kind {
-                        idx.buckets[slot].kind_union = recompute_kind_union(idx.entries.view_of(), b.head)
+                        let upper: u32 = b.kind_union | entry.kind
+                        let dropped: u32 = prev.kind ^ (prev.kind & entry.kind)
+                        idx.buckets[slot].kind_union = if dropped == 0u32 {
+                            upper
+                        } else {
+                            // Bits in `upper ^ dropped` are guaranteed to remain (from `entry` or
+                            // another node), and `prefix_kind` covers nodes strictly before `cur`.
+                            let seed: u32 = (upper ^ dropped) | prefix_kind
+                            recompute_kind_union(idx.entries.view_of(), idx.entries[ci].next, seed, upper)
+                        }
                     }
                     return false
                 }
+                prefix_kind = prefix_kind | prev.kind
                 cur = idx.entries[ci].next
             }
             if idx.free_head == NONE_IDX && idx.entries.len() >= 0xFFFF_FFFEu64 {
@@ -400,6 +412,7 @@ pub fn PoiSpatialIndex.remove(mut idx: PoiSpatialIndex, x: i32, y: i32, z: i32) 
     let b: SectionBucket = idx.buckets[slot]
     let prev_idx: u32 = NONE_IDX
     let cur: u32 = b.head
+    let prefix_kind: u32 = 0u32
     while cur != NONE_IDX {
         let ci: u64 = cur.to_u64()
         let node: PoiNode = idx.entries[ci]
@@ -419,10 +432,19 @@ pub fn PoiSpatialIndex.remove(mut idx: PoiSpatialIndex, x: i32, y: i32, z: i32) 
             } else {
                 idx.buckets[slot].head = new_head
                 idx.buckets[slot].len = b.len - 1u32
-                idx.buckets[slot].kind_union = recompute_kind_union(idx.entries.view_of(), new_head)
+                // `b.kind_union` is exact, so bits outside `node.entry.kind` are guaranteed to
+                // remain; combined with `prefix_kind`, only the suffix from `node.next` is needed.
+                let seed: u32 = (b.kind_union ^ node.entry.kind) | prefix_kind
+                idx.buckets[slot].kind_union = recompute_kind_union(
+                    idx.entries.view_of(),
+                    node.next,
+                    seed,
+                    b.kind_union,
+                )
             }
             return true
         }
+        prefix_kind = prefix_kind | node.entry.kind
         prev_idx = cur
         cur = node.next
     }
