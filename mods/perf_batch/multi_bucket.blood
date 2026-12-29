@@ -827,18 +827,31 @@ priv fn flush_translucent_queue(mut b: MultiBucketBatcher, reason: FlushReason) 
     }
     let n: u64 = count.to_u64()
     if n > 1u64 {
-        let start: u64 = n >> 1u64
-        while start > 0u64 {
-            start -= 1u64
-            translucent_sift_down(mut b.translucent_queue, start, n)
+        // Skip heapsort when every adjacent pair already satisfies the full painter order
+        // (descending depth_key, ascending first_seq for ties).
+        let already_sorted: bool = true
+        let k: u64 = 1u64
+        while k < n {
+            if translucent_comes_before(b.translucent_queue[k], b.translucent_queue[k - 1u64]) {
+                already_sorted = false
+                break
+            }
+            k += 1u64
         }
-        let end: u64 = n
-        while end > 1u64 {
-            end -= 1u64
-            let tmp: EmittedBatch = b.translucent_queue[0u64]
-            b.translucent_queue[0u64] = b.translucent_queue[end]
-            b.translucent_queue[end] = tmp
-            translucent_sift_down(mut b.translucent_queue, 0u64, end)
+        if !already_sorted {
+            let start: u64 = n >> 1u64
+            while start > 0u64 {
+                start -= 1u64
+                translucent_sift_down(mut b.translucent_queue, start, n)
+            }
+            let end: u64 = n
+            while end > 1u64 {
+                end -= 1u64
+                let tmp: EmittedBatch = b.translucent_queue[0u64]
+                b.translucent_queue[0u64] = b.translucent_queue[end]
+                b.translucent_queue[end] = tmp
+                translucent_sift_down(mut b.translucent_queue, 0u64, end)
+            }
         }
     }
     let i: u64 = 0u64

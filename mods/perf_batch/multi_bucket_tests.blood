@@ -1252,3 +1252,50 @@ test "depth_key_from_f32 orders strictly and submit_sorted flushes opaque F2B an
     let acc: u64 = budget_state_hashing_and_sorted_flush(mut mb, mut ctx)
     assert acc >= 14u64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn i61_flush_zero_alloc(mut b: MultiBucketBatcher) -> u32 {
+    b.flush()
+}
+
+test "issue_61_translucent_flush_preserves_order_ties_and_late_inversion" {
+    let b: MultiBucketBatcher = MultiBucketBatcher.with_capacity(16u32)
+    let key: BucketKey = BucketKey.new(1u64, 17u32, TOPO_QUADS, BlendMode.Opaque.code(), true)
+
+    // 1. Already ordered back-to-front with equal-depth ties preserves exact submission order.
+    let depths: [u32; 5] = [100u32, 50u32, 50u32, 50u32, 10u32]
+    for i in 0u64..5u64 {
+        let _ = b.submit_sorted(BucketDraw.translucent(key, (i * 32u64).to_u32(), 32u32, 4u32, 0u32).with_depth(depths[i]))
+    }
+    assert i61_flush_zero_alloc(mut b) == 5u32
+    for i in 0u64..5u64 {
+        let .Some(e) = b.get_emitted(i.to_u32()) else { assert false; return }
+        assert e.depth_key == depths[i] && e.first_ring_offset == (i * 32u64).to_u32()
+    }
+    let _ = b.clear_emitted()
+
+    // 2. Late inversion on the final element still triggers full heapsort and preserves tie order.
+    let late: [u32; 5] = [100u32, 80u32, 60u32, 60u32, 90u32]
+    for i in 0u64..5u64 {
+        let _ = b.submit_sorted(BucketDraw.translucent(key, (i * 32u64).to_u32(), 32u32, 4u32, 0u32).with_depth(late[i]))
+    }
+    assert i61_flush_zero_alloc(mut b) == 5u32
+    let want_d: [u32; 5] = [100u32, 90u32, 80u32, 60u32, 60u32]
+    let want_off: [u32; 5] = [0u32, 128u32, 32u32, 64u32, 96u32]
+    for i in 0u64..5u64 {
+        let .Some(e) = b.get_emitted(i.to_u32()) else { assert false; return }
+        assert e.depth_key == want_d[i] && e.first_ring_offset == want_off[i]
+    }
+    let _ = b.clear_emitted()
+
+    // 3. Equal-depth first_seq inversion (manual swap in queue) is still caught by the full comparator.
+    let _ = b.submit_sorted(BucketDraw.translucent(key, 0u32, 32u32, 4u32, 0u32).with_depth(42u32))
+    let _ = b.submit_sorted(BucketDraw.translucent(key, 32u32, 32u32, 4u32, 0u32).with_depth(42u32))
+    let tmp: EmittedBatch = b.translucent_queue[0u64]
+    b.translucent_queue[0u64] = b.translucent_queue[1u64]
+    b.translucent_queue[1u64] = tmp
+    assert i61_flush_zero_alloc(mut b) == 2u32
+    let .Some(e0) = b.get_emitted(0u32) else { assert false; return }
+    let .Some(e1) = b.get_emitted(1u32) else { assert false; return }
+    assert e0.first_seq < e1.first_seq && e0.first_ring_offset == 0u32 && e1.first_ring_offset == 32u32
+}
