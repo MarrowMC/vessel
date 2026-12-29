@@ -320,6 +320,34 @@ pub fn compute_section_visibility_into(
     }
 
     let vis: SectionVisMatrix = SectionVisMatrix.none()
+    // Fast path for sections with a completely passable Y end plane (`section_idx` is
+    // `(y << 8) | (z << 4) | x`, so `y = 0` is words `0..4` and `y = 15` is words `60..64`).
+    // One unobstructed Y plane connects its own face and all four side faces in one component.
+    let down_open: bool = (opaque_bits[0u64] | opaque_bits[1u64] | opaque_bits[2u64] | opaque_bits[3u64]) == 0u64
+    let up_open: bool = (opaque_bits[60u64] | opaque_bits[61u64] | opaque_bits[62u64] | opaque_bits[63u64]) == 0u64
+    if down_open || up_open {
+        let opp: u64 = if down_open { 60u64 } else { 0u64 }
+        let opp_sealed: bool = (opaque_bits[opp] & opaque_bits[opp + 1u64] & opaque_bits[opp + 2u64] & opaque_bits[opp + 3u64]) == std.u64.MAX
+        if opp_sealed {
+            let sealed_face: u8 = if down_open { chunk.FACE_UP } else { chunk.FACE_DOWN }
+            vis.connect_mask(0x3Fu8 ^ (1u8 << sealed_face))
+            return vis.bits
+        }
+        // Any single unblocked vertical `(x, z)` column connects both Y faces and thus all 6 faces.
+        let band: u64 = 0u64
+        while band < 4u64 {
+            let blocked: u64 = opaque_bits[band]
+            let row: u64 = band + 4u64
+            while row < 64u64 && blocked != std.u64.MAX {
+                blocked = blocked | opaque_bits[row]
+                row += 4u64
+            }
+            if blocked != std.u64.MAX {
+                return VIS_ALL
+            }
+            band += 1u64
+        }
+    }
     // Only boundary voxels can start a component touching any section face.
     // Scan y = 0 and y = 15 (full 16x16 slices).
     let a: u32 = 0u32

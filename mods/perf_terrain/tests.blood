@@ -2127,3 +2127,101 @@ test "issue_36_dirty_queue_eviction_heap_exact_victim_and_zero_alloc" {
     assert !qs.enqueue(3i32, 0i32, 0i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32)
     assert qs.dropped_full == before_drop + 1u64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn i70_vis_zero_alloc(bits: [u64; 64], mut q: [u16; 4096], mut v: [u64; 64]) -> u32 {
+    compute_section_visibility_into(bits, mut q, mut v)
+}
+
+priv fn i70_ref_bfs(bits: [u64; 64], mut q: [u16; 4096], mut v: [u64; 64]) -> u32 {
+    for w in 0u64..64u64 {
+        v[w] = bits[w]
+    }
+    let vis: SectionVisMatrix = SectionVisMatrix.none()
+    for y in 0u32..16u32 {
+        for z in 0u32..16u32 {
+            for x in 0u32..16u32 {
+                if x == 0u32 || x == 15u32 || y == 0u32 || y == 15u32 || z == 0u32 || z == 15u32 {
+                    let fm: u8 = flood_component(chunk.section_idx(x, y, z), mut q, mut v)
+                    if fm != 0u8 {
+                        vis.connect_mask(fm)
+                    }
+                }
+            }
+        }
+    }
+    vis.bits
+}
+
+priv fn i70_set(mut bits: [u64; 64], x: u32, y: u32, z: u32, solid: bool) {
+    let idx: u64 = chunk.section_idx(x, y, z).to_u64()
+    let m: u64 = 1u64 << (idx & 63u64)
+    if solid {
+        bits[idx >> 6u64] = bits[idx >> 6u64] | m
+    } else {
+        bits[idx >> 6u64] = bits[idx >> 6u64] & (~m)
+    }
+}
+
+test "issue_70_open_end_plane_visibility_parity_and_zero_alloc" {
+    let q: [u16; 4096] = [0u16; 4096]
+    let v: [u64; 64] = [0u64; 64]
+
+    // 0: solid floor, 1: solid ceiling, 2: varying floor, 3: varying ceiling,
+    // 4: floor + single open column in last band (15, 15), 5: ceiling + single open column (0, 0),
+    // 6: interior shelf (both ends open, disconnected), 7: staggered shelves (no straight col, still VIS_ALL),
+    // 8: open top + sealed 1-voxel pocket on y=0, 9: internal wall x=8, 10: sealed shell.
+    for case_id in 0u32..11u32 {
+        let bits: [u64; 64] = [0u64; 64]
+        for y in 0u32..16u32 {
+            for z in 0u32..16u32 {
+                for x in 0u32..16u32 {
+                    let h: u32 = (x * 5u32 + z * 3u32 + 2u32) % 12u32
+                    let s: bool = if case_id == 0u32 { y == 0u32 }
+                        else if case_id == 1u32 { y == 15u32 }
+                        else if case_id == 2u32 { y <= h }
+                        else if case_id == 3u32 { y >= 15u32 - h }
+                        else if case_id == 4u32 { y <= 10u32 && !(x == 15u32 && z == 15u32) }
+                        else if case_id == 5u32 { y >= 5u32 && !(x == 0u32 && z == 0u32) }
+                        else if case_id == 6u32 { y == 8u32 }
+                        else if case_id == 7u32 { (y == 5u32 && !(x == 1u32 && z == 1u32)) || (y == 10u32 && !(x == 14u32 && z == 14u32)) }
+                        else if case_id == 8u32 { y <= 1u32 && !(x == 7u32 && y == 0u32 && z == 7u32) }
+                        else if case_id == 9u32 { x == 8u32 }
+                        else { x == 0u32 || x == 15u32 || y == 0u32 || y == 15u32 || z == 0u32 || z == 15u32 }
+                    if s { i70_set(mut bits, x, y, z, true) }
+                }
+            }
+        }
+        let got: u32 = i70_vis_zero_alloc(bits, mut q, mut v)
+        let want: u32 = i70_ref_bfs(bits, mut q, mut v)
+        assert got == want
+        if case_id == 4u32 || case_id == 5u32 || case_id == 7u32 {
+            assert got == VIS_ALL
+        }
+        if case_id == 6u32 || case_id == 8u32 {
+            assert (got & vis_pair_bit(chunk.FACE_DOWN, chunk.FACE_UP)) == 0u32
+        }
+        if case_id == 8u32 {
+            // Down face has 1 open voxel (diagonal set), isolated from all other faces.
+            assert (got & vis_pair_bit(chunk.FACE_DOWN, chunk.FACE_DOWN)) != 0u32
+            assert (got & vis_pair_bit(chunk.FACE_DOWN, chunk.FACE_NORTH)) == 0u32
+        }
+    }
+
+    // Deterministic density-varied masks with open end planes (24 cases).
+    for seed in 0u64..24u64 {
+        let bits: [u64; 64] = [0u64; 64]
+        let thresh: u64 = 32u64 + (seed % 6u64) * 40u64
+        for i in 0u64..4096u64 {
+            if (std.rand.splitmix_mix(i ^ (seed * 0x9E37_79B9u64)) & 255u64) < thresh {
+                bits[i >> 6u64] = bits[i >> 6u64] | (1u64 << (i & 63u64))
+            }
+        }
+        if (seed & 1u64) == 0u64 {
+            bits[0u64] = 0u64; bits[1u64] = 0u64; bits[2u64] = 0u64; bits[3u64] = 0u64
+        } else {
+            bits[60u64] = 0u64; bits[61u64] = 0u64; bits[62u64] = 0u64; bits[63u64] = 0u64
+        }
+        assert i70_vis_zero_alloc(bits, mut q, mut v) == i70_ref_bfs(bits, mut q, mut v)
+    }
+}
