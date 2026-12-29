@@ -1299,3 +1299,42 @@ test "issue_61_translucent_flush_preserves_order_ties_and_late_inversion" {
     let .Some(e1) = b.get_emitted(1u32) else { assert false; return }
     assert e0.first_seq < e1.first_seq && e0.first_ring_offset == 0u32 && e1.first_ring_offset == 32u32
 }
+
+@budget(max_heap_allocs: 0)
+priv fn i62_submit_zero_alloc(mut b: MultiBucketBatcher, d: BucketDraw) -> BucketSubmit {
+    b.submit(d)
+}
+
+test "issue_62_last_slot_hint_revalidates_key_indexed_collision_barrier_and_eviction" {
+    let b: MultiBucketBatcher = MultiBucketBatcher.with_capacity(128u32)
+    // Open all 64 slots; last_slot points at slot 63.
+    for i in 0u64..64u64 {
+        let k: BucketKey = BucketKey.new(i + 1u64, 17u32, TOPO_QUADS, BlendMode.Opaque.code(), true)
+        assert i62_submit_zero_alloc(mut b, BucketDraw.new(k, (i * 32u64).to_u32(), 32u32, 4u32, 0u32)) is BucketSubmit.Opened { .. }
+    }
+    let k64: BucketKey = BucketKey.new(64u64, 17u32, TOPO_QUADS, BlendMode.Opaque.code(), true)
+    assert i62_submit_zero_alloc(mut b, BucketDraw.new(k64, 2048u32, 32u32, 4u32, 0u32)) is BucketSubmit.Merged { .. }
+
+    // Same key with indexed != non-indexed must NOT merge into the hinted non-indexed slot (evicts largest = slot 63).
+    let idx_res: BucketSubmit = i62_submit_zero_alloc(mut b, BucketDraw.new(k64, 2080u32, 32u32, 4u32, 6u32))
+    assert idx_res is BucketSubmit.EvictedAndOpened { .. }
+    // Next indexed draw for k64 merges into the newly hinted slot.
+    assert i62_submit_zero_alloc(mut b, BucketDraw.new(k64, 2112u32, 32u32, 4u32, 6u32)) is BucketSubmit.Merged { .. }
+
+    // Barrier clears active_mask and resets hint; subsequent submit opens slot 0 cleanly.
+    let _ = b.barrier()
+    assert b.open_count() == 0u32 && b.last_slot == 0u32
+    let k_a: BucketKey = BucketKey.new(100u64, 1u32, TOPO_QUADS, BlendMode.Opaque.code(), true)
+    let k_b: BucketKey = BucketKey.new(200u64, 1u32, TOPO_QUADS, BlendMode.Opaque.code(), true)
+    assert i62_submit_zero_alloc(mut b, BucketDraw.new(k_a, 0u32, 32u32, 4u32, 0u32)) is BucketSubmit.Opened { .. }
+    // Simulate a hash collision on the hinted slot 0: full key check must still reject k_b.
+    b.bucket_hashes[0u64] = k_b.hash()
+    assert i62_submit_zero_alloc(mut b, BucketDraw.new(k_b, 32u32, 32u32, 4u32, 0u32)) is BucketSubmit.Opened { .. }
+    assert b.open_count() == 2u32
+    // Restore k_a's hash and verify interleaving between slot 0 and slot 1.
+    b.bucket_hashes[0u64] = k_a.hash()
+    assert i62_submit_zero_alloc(mut b, BucketDraw.new(k_a, 64u32, 32u32, 4u32, 0u32)) is BucketSubmit.Merged { .. }
+    assert i62_submit_zero_alloc(mut b, BucketDraw.new(k_b, 96u32, 32u32, 4u32, 0u32)) is BucketSubmit.Merged { .. }
+    b.reset()
+    assert b.open_count() == 0u32 && b.last_slot == 0u32
+}

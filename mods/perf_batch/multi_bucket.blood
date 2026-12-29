@@ -517,6 +517,9 @@ pub struct MultiBucketBatcher {
     pub active_mask: u64
     /// Number of currently occupied bucket slots (`0..=64`).
     pub active_count: u32
+    /// Last matched or opened bucket slot index (`0..64`), always revalidated against `active_mask`,
+    /// hash, full `BucketKey`, and indexed mode before reuse.
+    priv last_slot: u32 = 0u32
     /// Deferred translucent draw buffer flushed back-to-front after opaque buckets on `flush`/`barrier`.
     pub translucent_queue: Vec<EmittedBatch>
     /// Number of queued deferred translucent draws occupying `translucent_queue[0..translucent_count]`.
@@ -765,6 +768,19 @@ priv fn find_matching_bucket(
     is_indexed: bool,
 ) -> Option<u32> {
     let mask: u64 = b.active_mask
+    let hint: u32 = b.last_slot
+    let h_idx: u64 = hint.to_u64()
+    let h_bit: u64 = 1u64 << h_idx
+    if (mask & h_bit) != 0u64 {
+        if b.bucket_hashes[h_idx] == key_hash {
+            let hc: DrawBucket = b.buckets[h_idx]
+            if hc.key == key && (hc.index_count > 0u32) == is_indexed {
+                return .Some(hint)
+            }
+        }
+        // Skip the already-checked hint slot during the fallback scan.
+        mask = mask ^ h_bit
+    }
     while mask != 0u64 {
         let slot: u32 = ctz64(mask)
         mask = mask ^ (1u64 << slot.to_u64())
@@ -916,6 +932,7 @@ priv fn flush_open_buckets(mut b: MultiBucketBatcher, reason: FlushReason) -> u3
         i += 1u32
     }
     b.active_mask = 0u64
+    b.last_slot = 0u32
     b.active_count = 0u32
     count
 }
@@ -998,6 +1015,7 @@ priv fn submit_internal(
     let key_hash: u64 = draw.key.hash()
     match find_matching_bucket(b, draw.key, key_hash, is_indexed) {
         .Some(slot) => {
+            b.last_slot = slot
             let cur: DrawBucket = b.buckets[slot.to_u64()]
             if !can_merge_counts(cur, draw) {
                 let _ = push_emitted(mut b, batch_from_bucket(cur, b.bucket_min_depths[slot.to_u64()], FlushReason.Overflow))
@@ -1040,6 +1058,7 @@ priv fn submit_internal(
                 b.buckets[victim.to_u64()] = bucket_from_draw(draw, seq)
                 b.bucket_hashes[victim.to_u64()] = key_hash
                 b.bucket_min_depths[victim.to_u64()] = draw.depth_key
+                b.last_slot = victim
                 return BucketSubmit.EvictedAndOpened { bucket_index: victim, evicted_key: evicted_key }
             }
             let free_mask: u64 = MB_U64_MAX ^ b.active_mask
@@ -1049,6 +1068,7 @@ priv fn submit_internal(
             b.bucket_min_depths[slot.to_u64()] = draw.depth_key
             b.active_mask = b.active_mask | (1u64 << slot.to_u64())
             b.active_count += 1u32
+            b.last_slot = slot
             BucketSubmit.Opened { bucket_index: slot }
         },
     }
@@ -1135,6 +1155,7 @@ pub fn MultiBucketBatcher.reset_stats(mut b: MultiBucketBatcher) {
 /// while retaining the backing `emitted` capacity.
 pub fn MultiBucketBatcher.reset(mut b: MultiBucketBatcher) {
     b.active_mask = 0u64
+    b.last_slot = 0u32
     b.active_count = 0u32
     b.translucent_count = 0u32
     b.emitted_count = 0u32
