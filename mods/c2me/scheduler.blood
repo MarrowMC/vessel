@@ -443,6 +443,8 @@ pub struct ChunkStatusMap {
     pub max_entries: u32
     /// Current number of tracked chunks.
     pub count: u32
+    /// Monotonic revision bumped whenever a chunk status is inserted, changed, or cleared.
+    priv rev: u64
 }
 
 /// Creates a pre-allocated `ChunkStatusMap` holding up to `max_entries` chunks.
@@ -458,6 +460,7 @@ pub fn ChunkStatusMap.with_capacity(max_entries: u32) -> ChunkStatusMap {
         status: Vec.filled<u8>(cap, 0u8),
         max_entries: safe_max,
         count: 0u32,
+        rev: 0u64,
     }
 }
 
@@ -510,10 +513,15 @@ pub fn ChunkStatusMap.set(
             m.cz[idx] = cz
             m.status[idx] = st.index()
             m.count += 1u32
+            m.rev = if m.rev == std.u64.MAX { 1u64 } else { m.rev + 1u64 }
             return true
         }
         if m.cx[idx] == cx && m.cz[idx] == cz && m.world_id[idx] == world_id {
-            m.status[idx] = st.index()
+            let next_st: u8 = st.index()
+            if m.status[idx] != next_st {
+                m.status[idx] = next_st
+                m.rev = if m.rev == std.u64.MAX { 1u64 } else { m.rev + 1u64 }
+            }
             return true
         }
         idx = (idx + 1u64) & mask
@@ -529,6 +537,9 @@ pub fn ChunkStatusMap.clear(mut m: ChunkStatusMap) {
     while i < n {
         m.occ[i] = 0u8
         i += 1u64
+    }
+    if m.count > 0u32 {
+        m.rev = if m.rev == std.u64.MAX { 1u64 } else { m.rev + 1u64 }
     }
     m.count = 0u32
 }
@@ -652,6 +663,14 @@ pub struct ChunkGenScheduler {
     priv ck_prev: Vec<u32>
     /// Intrusive next pending slot in the same `ck_heads` bucket.
     priv ck_next: Vec<u32>
+    /// Whether the last full `try_pop_ready` scan failed strictly on unmet dependencies.
+    priv dep_blocked_valid: bool
+    /// `statuses.rev` captured when `dep_blocked_valid` became `true`.
+    priv dep_blocked_status_rev: u64
+    /// `next_generation` captured when `dep_blocked_valid` became `true`.
+    priv dep_blocked_gen: u64
+    /// `global_epoch` captured when `dep_blocked_valid` became `true`.
+    priv dep_blocked_epoch: u64
 }
 
 /// Creates a new pre-allocated `ChunkGenScheduler` configured by `cfg`.
@@ -734,6 +753,10 @@ pub fn ChunkGenScheduler.new(cfg: C2meConfig) -> ChunkGenScheduler {
         ck_mask: if ck_table_len > 0u64 { ck_table_len - 1u64 } else { 0u64 },
         ck_prev: Vec.filled<u32>(cap_u64, C2ME_NONE_SLOT),
         ck_next: Vec.filled<u32>(cap_u64, C2ME_NONE_SLOT),
+        dep_blocked_valid: false,
+        dep_blocked_status_rev: 0u64,
+        dep_blocked_gen: 0u64,
+        dep_blocked_epoch: 0u64,
     }
 }
 
@@ -883,6 +906,7 @@ priv fn sched_order_compact(mut sched: ChunkGenScheduler) {
 
 @budget(max_heap_allocs: 0)
 priv fn sched_order_push(mut sched: ChunkGenScheduler, slot: u32) {
+    sched.dep_blocked_valid = false
     let len: u64 = sched.pending_len.to_u64()
     if sched.order_head.to_u64() + len >= sched.order.len() {
         sched_order_compact(mut sched)
@@ -1272,10 +1296,20 @@ pub fn ChunkGenScheduler.try_pop_ready(
     if sched.total_in_flight >= sched.max_in_flight || sched.pending_len == 0u32 {
         return .None
     }
+    if sched.enforce_dependencies
+        && sched.dep_blocked_valid
+        && sched.dep_blocked_status_rev == sched.statuses.rev
+        && sched.dep_blocked_gen == sched.next_generation
+        && sched.dep_blocked_epoch == sched.global_epoch
+    {
+        return .None
+    }
+    sched.dep_blocked_valid = false
     if sched.order_dirty {
         sort_pending_order(mut sched)
     }
     let n: u64 = sched.pending_len.to_u64()
+    let saw_non_dep_block: bool = false
     let i: u64 = 0u64
     while i < n {
         let slot: u32 = sched.order[sched.order_head.to_u64() + i]
@@ -1351,12 +1385,19 @@ pub fn ChunkGenScheduler.try_pop_ready(
             },
             .Contended { .. } => {
                 sched.lock_skip_count += 1u64
+                saw_non_dep_block = true
             },
-            .TableFull => {},
-            .RadiusTooLarge => {},
-            .InvalidOwner => {},
+            .TableFull => { saw_non_dep_block = true },
+            .RadiusTooLarge => { saw_non_dep_block = true },
+            .InvalidOwner => { saw_non_dep_block = true },
         }
         i += 1u64
+    }
+    if sched.enforce_dependencies && !saw_non_dep_block && sched.pending_len > 0u32 {
+        sched.dep_blocked_valid = true
+        sched.dep_blocked_status_rev = sched.statuses.rev
+        sched.dep_blocked_gen = sched.next_generation
+        sched.dep_blocked_epoch = sched.global_epoch
     }
     .None
 }
@@ -1703,6 +1744,7 @@ pub fn ChunkGenScheduler.cancel_all(mut sched: ChunkGenScheduler) -> u32 {
     sched.order_head = 0u32
     sched.pending_len = 0u32
     sched.order_dirty = false
+    sched.dep_blocked_valid = false
     sched.cancelled_count += removed.to_u64()
     sched.global_epoch = if sched.global_epoch == std.u64.MAX { 1u64 } else { sched.global_epoch + 1u64 }
     sched_clear_watermarks(mut sched)

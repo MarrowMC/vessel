@@ -1151,3 +1151,63 @@ test "issue_38_logical_head_drain_compaction_and_contention_order" {
     let .Some(unblocked) = s2.try_pop_ready(0u32) else { assert false; return }
     assert unblocked.cx == 40i32 && unblocked.ticket_level == 1i32
 }
+@budget(max_heap_allocs: 0)
+priv fn probe_issue_39_blocked_polls_zero_alloc(mut sched: ChunkGenScheduler, polls: u32) -> u32 {
+    let misses: u32 = 0u32
+    let i: u32 = 0u32
+    while i < polls {
+        if sched.try_pop_ready(0u32) is .None {
+            misses += 1u32
+        }
+        i += 1u32
+    }
+    misses
+}
+
+test "issue_39_skip_unchanged_dep_blocked_polls_and_wake_immediately" {
+    let n: u32 = 64u32
+    let cfg: C2meConfig = C2meConfig.default(4u32)
+    cfg.max_pending_tickets = 128u32
+    let sched: ChunkGenScheduler = ChunkGenScheduler.new(cfg)
+    sched.enforce_dependencies = true
+    let i: u32 = 0u32
+    while i < n {
+        assert sched.enqueue(1u32, i.to_i32(), 0i32, .Features, 33i32) is .Some(_)
+        i += 1u32
+    }
+    // 32 repeated polls scan the 64 blocked tickets only once (dep_skip_count == 64, not 32 * 64).
+    assert probe_issue_39_blocked_polls_zero_alloc(mut sched, 32u32) == 32u32
+    assert sched.dep_skip_count == n.to_u64()
+    assert sched.pending_count() == n
+
+    // 1. Direct status mutation wakes immediately (add a StructureStarts needing only Empty at (100, 0)).
+    assert sched.enqueue(1u32, 100i32, 0i32, .StructureStarts, 33i32) is .Some(_)
+    assert sched.try_pop_ready(0u32) is .None
+    let skips_before: u64 = sched.dep_skip_count
+    assert sched.try_pop_ready(0u32) is .None
+    assert sched.dep_skip_count == skips_before
+    assert sched.statuses.set(1u32, 100i32, 0i32, .Empty)
+    let .Some(ready) = sched.try_pop_ready(0u32) else { assert false; return }
+    assert ready.cx == 100i32 && ready.target_status == .StructureStarts
+
+    // 2. Transient lock contention is never cached as a dependency-only miss.
+    assert sched.enqueue(1u32, 100i32, 0i32, .StructureStarts, 33i32) is .Some(_)
+    assert sched.try_pop_ready(1u32) is .None
+    let _ = sched.complete_ticket(ready, false)
+    let .Some(after_unlock) = sched.try_pop_ready(1u32) else { assert false; return }
+    assert after_unlock.cx == 100i32
+    let _ = sched.complete_ticket(after_unlock, false)
+
+    // 3. New runnable mesh ticket wakes immediately.
+    assert sched.try_pop_ready(0u32) is .None
+    assert sched.enqueue_mesh(1u32, 200i32, 0i32, 0i32, 33i32, 0u32, 0u32) is .Some(_)
+    let .Some(mesh_job) = sched.try_pop_ready(0u32) else { assert false; return }
+    assert mesh_job.job_kind == .ChunkMesh
+    let _ = sched.complete_ticket(mesh_job, false)
+
+    // 4. Disabling enforce_dependencies wakes immediately without status changes.
+    assert sched.try_pop_ready(0u32) is .None
+    sched.enforce_dependencies = false
+    let .Some(forced) = sched.try_pop_ready(0u32) else { assert false; return }
+    assert forced.target_status == .Features
+}
