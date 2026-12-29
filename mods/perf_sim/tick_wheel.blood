@@ -527,9 +527,11 @@ pub fn TickWheel.drain_due_into(
     if wheel.occupied_mask != 0u64 {
         if span >= WHEEL_MASK {
             // Every one of the 64 direct slots falls at or before up_to_tick.
-            let rem: u64 = wheel.occupied_mask
+            // Rotate by cur_tick % 64 so slots drain in chronological order and avoid spurious sorts.
+            let rot: u64 = wheel.cur_tick & WHEEL_MASK
+            let rem: u64 = std.u64.rotate_right(wheel.occupied_mask, rot)
             while rem != 0u64 {
-                let s: u64 = std.u64.trailing_zeros(rem)
+                let s: u64 = (rot + std.u64.trailing_zeros(rem)) & WHEEL_MASK
                 rem = std.u64.clear_lowest(rem)
                 let sh: u32 = wheel.slot_heads[s]
                 wheel.slot_heads[s] = NONE_IDX
