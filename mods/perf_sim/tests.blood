@@ -1516,6 +1516,63 @@ test "issue_84_disabled_throttled_step_returns_directly_and_transitions" {
     assert st.ticks.len() == 1u64 && st.ticks_processed == 3u64 && st.scheduled_drained == 10u64
 }
 
+test "issue_85_consecutive_same_chunk_cadence_reuse_and_per_event_budget" {
+    let cfg: ChunkTickThrottleConfig = ChunkTickThrottleConfig.default()
+    cfg.max_scheduled_ticks_per_tick = 3u32
+    let th: ChunkTickThrottler = ChunkTickThrottler.new(cfg)
+    let st: PerfSimState = PerfSimState.with_capacity(20u64, 0u64, 0u64, 64u64, 64u64)
+    let anchors: [ChunkAnchor; 3] = [
+        ChunkAnchor { cx: 0i32, cz: 0i32 },
+        ChunkAnchor { cx: 200i32, cz: 0i32 },
+        ChunkAnchor { cx: -200i32, cz: 0i32 },
+    ]
+
+    // 5 consecutive events in full-rate chunk (1, 0): first 3 kept, next 2 deferred by budget.
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let _ = st.ticks.schedule(20u64, PRIO_NORMAL, 16i32 + i.to_i32(), 64i32, 0i32, i.to_u32())
+        i += 1u64
+    }
+    // 2 consecutive events in suspended chunk (50, 0).
+    let _ = st.ticks.schedule(20u64, PRIO_NORMAL, 800i32, 64i32, 0i32, 10u32)
+    let _ = st.ticks.schedule(20u64, PRIO_NORMAL, 801i32, 64i32, 0i32, 11u32)
+    // 2 consecutive events in periodic chunk (8, 0) (interval > 1) and 1 in (-1, 0).
+    let _ = st.ticks.schedule(20u64, PRIO_NORMAL, 128i32, 64i32, 0i32, 20u32)
+    let _ = st.ticks.schedule(20u64, PRIO_NORMAL, 129i32, 64i32, 0i32, 21u32)
+    let _ = st.ticks.schedule(20u64, PRIO_NORMAL, -1i32, 64i32, 0i32, 30u32)
+
+    let kept: u64 = probe_issue_84_step_zero_alloc(mut st, mut th, anchors, 1u64)
+    assert kept == 3u64
+    assert st.drained[0u64].target_id == 0u32 && st.drained[1u64].target_id == 1u32 && st.drained[2u64].target_id == 2u32
+    assert th.stats.suspended == 2u64
+    assert th.stats.ticks_deferred == 7u64
+    let iv8: u32 = chunk_tick_interval(cfg, 8u32)
+    let due8: bool = chunk_should_tick_at_dist(cfg, 8i32, 0i32, 8u32, 20u64)
+    if due8 {
+        assert th.stats.throttled_distance == 0u64 && th.stats.throttled_budget == 5u64
+    } else {
+        assert th.stats.throttled_distance == 2u64 && th.stats.throttled_budget == 3u64
+    }
+
+    // Deferred periodic events land on the exact next phase-due tick >= 21.
+    let exp8_tick: u64 = if iv8 > 1u32 {
+        next_phase_due_tick(21u64, chunk_phase_hash(8i32, 0i32), iv8.to_u64())
+    } else {
+        21u64
+    }
+    let rest: Vec<ScheduledTick> = Vec.with_capacity<ScheduledTick>(16u64)
+    assert TickWheel.drain_due_into(mut st.ticks, 200u64, mut rest) == 7u64
+    let r: u64 = 0u64
+    while r < rest.len() {
+        if rest[r].target_id == 20u32 || rest[r].target_id == 21u32 {
+            assert rest[r].trigger_tick == exp8_tick
+        } else {
+            assert rest[r].trigger_tick == 21u64
+        }
+        r += 1u64
+    }
+}
+
 priv fn assert_poi_section_kind_union_exact(idx: PoiSpatialIndex, sx: i32, sy: i32, sz: i32) {
     if idx.buckets.len() == 0u64 {
         return

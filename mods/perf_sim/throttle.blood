@@ -373,36 +373,63 @@ pub fn step_server_tick_throttled(
         return raw_count
     }
     let delay: u64 = if defer_delay == 0u64 { 1u64 } else { defer_delay }
+    let earliest: u64 = std.u64.saturating_add(tick, delay)
+    let norm: ChunkTickThrottleConfig = th.config.normalized()
+    let stop_at: u32 = if norm.full_rate_radius < norm.max_active_radius {
+        norm.full_rate_radius
+    } else {
+        norm.max_active_radius
+    }
+    let has_anchors: bool = anchors.len() > 0u64
+    let last_cx: i32 = 0i32
+    let last_cz: i32 = 0i32
+    let interval: u32 = 0u32
+    let allow_chunk: bool = false
+    let defer_tick: u64 = earliest
     let keep: u64 = 0u64
     let i: u64 = 0u64
     while i < raw_count {
         let item: ScheduledTick = st.drained[i]
         let cx: i32 = floor_div_16(item.x)
         let cz: i32 = floor_div_16(item.z)
-        let dist: u32 = if anchors.len() == 0u64 { std.u32.MAX } else { chunk_min_anchor_dist(cx, cz, anchors) }
-        let allow_chunk: bool = !th.config.enabled
-            || (anchors.len() > 0u64 && chunk_should_tick_at_dist(th.config, cx, cz, dist, tick))
+        if i == 0u64 || cx != last_cx || cz != last_cz {
+            last_cx = cx
+            last_cz = cz
+            if !has_anchors {
+                interval = 0u32
+                allow_chunk = false
+                defer_tick = earliest
+            } else {
+                let dist: u32 = chunk_min_anchor_dist_at_most(cx, cz, anchors, stop_at)
+                interval = chunk_tick_interval(norm, dist)
+                if interval == 0u32 {
+                    allow_chunk = false
+                    defer_tick = earliest
+                } else if interval == 1u32 {
+                    allow_chunk = true
+                    defer_tick = earliest
+                } else {
+                    let phase: u64 = chunk_phase_hash(cx, cz)
+                    let iv: u64 = interval.to_u64()
+                    allow_chunk = phase_due(tick, phase, iv)
+                    defer_tick = next_phase_due_tick(earliest, phase, iv)
+                }
+            }
+        }
         if allow_chunk && th.try_consume_scheduled_tick() {
             if keep != i {
                 st.drained[keep] = item
             }
             keep += 1u64
         } else {
-            let interval: u32 = if anchors.len() == 0u64 { 0u32 } else { chunk_tick_interval(th.config, dist) }
-            if th.config.enabled && !allow_chunk {
+            if !allow_chunk {
                 if interval == 0u32 {
                     th.stats.suspended = std.u64.saturating_add(th.stats.suspended, 1u64)
                 } else {
                     th.stats.throttled_distance = std.u64.saturating_add(th.stats.throttled_distance, 1u64)
                 }
             }
-            let earliest: u64 = std.u64.saturating_add(tick, delay)
-            let target_tick: u64 = if interval > 1u32 {
-                next_phase_due_tick(earliest, chunk_phase_hash(cx, cz), interval.to_u64())
-            } else {
-                earliest
-            }
-            let _ = TickWheel.schedule(mut st.ticks, target_tick, item.priority, item.x, item.y, item.z, item.target_id)
+            let _ = TickWheel.schedule(mut st.ticks, defer_tick, item.priority, item.x, item.y, item.z, item.target_id)
             th.stats.ticks_deferred = std.u64.saturating_add(th.stats.ticks_deferred, 1u64)
         }
         i += 1u64
