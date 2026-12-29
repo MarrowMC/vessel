@@ -5,7 +5,7 @@ Mod {
     id: "flight-prefetch"
     namespaces: ["flight_prefetch"]
     name: "Vessel Flight Prefetch"
-    version: "0.0.2"
+    version: "0.0.3"
     side: .Server
     sdk: "^0.3.12"
     mc: ["26.4.1"]

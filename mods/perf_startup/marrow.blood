@@ -4,7 +4,7 @@ Mod {
     id: "perf-startup"
     namespaces: ["perf_startup"]
     name: "Perf Startup"
-    version: "0.0.2"
+    version: "0.0.3"
     side: .Both
     sdk: "^0.3.1"
     mc: ["26.4.1"]
