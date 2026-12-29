@@ -997,25 +997,65 @@ pub fn DynamicModelCache.invalidate_state(mut c: DynamicModelCache, state_id: u3
 /// Advances `generation` (skipping `0`) and increments `reload_count` so previously
 /// handed-out `BakedModel` descriptors resolve to `missing_quads` via `quads()`.
 /// Retains existing slot and arena allocations and does not increment `eviction_count`.
+@budget(max_heap_allocs: 0)
 pub fn DynamicModelCache.invalidate_all(mut c: DynamicModelCache) {
     let n: u64 = c.cap.to_u64()
-    let i: u64 = 0u64
-    while i < n {
-        c.slot_used[i] = 0u8
-        c.slot_ref[i] = 0u8
-        c.slot_flags[i] = MODEL_FLAG_NONE
-        c.slot_model_id[i] = MISSING_MODEL_ID
-        c.slot_quad_count[i] = 0u32
-        c.slot_quad_cap[i] = 0u32
-        i += 1u64
-    }
     let idx_cap: u64 = c.index_slots.len()
-    i = 0u64
-    while i < idx_cap {
-        c.index_slots[i] = CACHE_EMPTY_SLOT
-        i += 1u64
+    if c.live_count > 0u32 {
+        if c.live_count.to_u64() <= (n >> 3u64) {
+            // Sparse reload: visit only occupied slots via `~free_bits`, stopping once all
+            // `live_count` rows are cleared. Because `index_slots` uses tombstone-free
+            // backward-shift deletion, zeroing each contiguous occupied run from its home
+            // bucket clears every live index entry in O(live_count).
+            let idx_mask: u64 = idx_cap - 1u64
+            let nw: u64 = c.free_bits.len()
+            let remaining: u32 = c.live_count
+            let w: u64 = 0u64
+            while w < nw && remaining > 0u32 {
+                let full: u64 = if w + 1u64 == nw { mask_last_word(c.cap) } else { std.u64.MAX }
+                let occ: u64 = full & (~c.free_bits[w])
+                if occ != 0u64 {
+                    while occ != 0u64 {
+                        let bit: u64 = std.u64.trailing_zeros(occ)
+                        occ = occ & (occ - 1u64)
+                        let i: u64 = (w << 6u64) + bit
+                        let pos: u64 = hash_state_id(c.slot_state_id[i]) & idx_mask
+                        while c.index_slots[pos] != CACHE_EMPTY_SLOT {
+                            c.index_slots[pos] = CACHE_EMPTY_SLOT
+                            pos = (pos + 1u64) & idx_mask
+                        }
+                        c.slot_used[i] = 0u8
+                        c.slot_ref[i] = 0u8
+                        c.slot_flags[i] = MODEL_FLAG_NONE
+                        c.slot_model_id[i] = MISSING_MODEL_ID
+                        c.slot_quad_count[i] = 0u32
+                        c.slot_quad_cap[i] = 0u32
+                        remaining -= 1u32
+                    }
+                    c.free_bits[w] = full
+                    c.unpinned_bits[w] = 0u64
+                }
+                w += 1u64
+            }
+        } else {
+            let i: u64 = 0u64
+            while i < n {
+                c.slot_used[i] = 0u8
+                c.slot_ref[i] = 0u8
+                c.slot_flags[i] = MODEL_FLAG_NONE
+                c.slot_model_id[i] = MISSING_MODEL_ID
+                c.slot_quad_count[i] = 0u32
+                c.slot_quad_cap[i] = 0u32
+                i += 1u64
+            }
+            i = 0u64
+            while i < idx_cap {
+                c.index_slots[i] = CACHE_EMPTY_SLOT
+                i += 1u64
+            }
+            mask_reset_all(mut c.free_bits, mut c.unpinned_bits, c.cap)
+        }
     }
-    mask_reset_all(mut c.free_bits, mut c.unpinned_bits, c.cap)
     c.quad_arena.clear()
     c.free_off.clear()
     c.free_len.clear()

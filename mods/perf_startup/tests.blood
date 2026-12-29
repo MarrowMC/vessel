@@ -1172,3 +1172,68 @@ test "issue_47_max_free_len_tracks_release_split_tighten_and_odd_strides" {
     c.invalidate_all()
     assert c.max_free_len == 0u32
 }
+
+@budget(max_heap_allocs: 0)
+priv fn i48_invalidate_all_zero_alloc(mut c: DynamicModelCache) {
+    c.invalidate_all()
+}
+
+test "issue_48_invalidate_all_sparse_empty_collisions_and_gen_wrap" {
+    let cap: u32 = 256u32
+    let c: DynamicModelCache = DynamicModelCache.new(cap)
+    let q: [u8; 32] = [0xABu8; 32]
+
+    // Empty reload still advances generation and reload_count with zero allocations.
+    i48_invalidate_all_zero_alloc(mut c)
+    assert c.is_empty() && c.reload_count == 1u64 && c.generation == 2u32
+
+    // Empty reload after invalidate_state still resets arena, free list, and clock_hand.
+    let m_tmp: BakedModel = c.insert(1u32, q[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    assert !m_tmp.is_missing()
+    assert c.invalidate_state(1u32)
+    assert c.is_empty() && c.stats().arena_bytes == 32u64 && c.max_free_len == 32u32
+    i48_invalidate_all_zero_alloc(mut c)
+    assert c.stats().arena_bytes == 0u64 && c.max_free_len == 0u32 && c.clock_hand == 0u32 && c.reload_count == 2u64
+
+    // Sparse reload with colliding state_ids wrapping around index_slots (mask = 511).
+    let idx_mask: u64 = c.index_slots.len() - 1u64
+    let tail_ids: Vec<u32> = Vec.new<u32>()
+    let head_ids: Vec<u32> = Vec.new<u32>()
+    let sid: u32 = 1u32
+    while (tail_ids.len() < 3u64 || head_ids.len() < 2u64) && sid < 100000u32 {
+        let b: u64 = hash_state_id(sid) & idx_mask
+        if b == idx_mask && tail_ids.len() < 3u64 {
+            tail_ids.push(sid)
+        } else if b == 0u64 && head_ids.len() < 2u64 {
+            head_ids.push(sid)
+        }
+        sid += 1u32
+    }
+    assert tail_ids.len() == 3u64 && head_ids.len() == 2u64
+
+    // Insert head_ids first so the middle of the wrap-around probe run clears before its start.
+    let old_models: Vec<BakedModel> = Vec.new<BakedModel>()
+    for k in 0u64..head_ids.len() {
+        old_models.push(c.insert(head_ids[k], q[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_PINNED))
+    }
+    for k in 0u64..tail_ids.len() {
+        old_models.push(c.insert(tail_ids[k], q[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE))
+    }
+    // Also test generation wrap-around skipping 0.
+    c.generation = std.u32.MAX
+    i48_invalidate_all_zero_alloc(mut c)
+    assert c.generation == 1u32 && c.reload_count == 3u64
+    assert c.is_empty() && c.pinned_len() == 0u32 && c.clock_hand == 0u32
+    for p in 0u64..c.index_slots.len() {
+        assert c.index_slots[p] == CACHE_EMPTY_SLOT
+    }
+    for s in 0u64..cap.to_u64() {
+        assert c.slot_used[s] == 0u8 && c.slot_flags[s] == MODEL_FLAG_NONE && c.slot_model_id[s] == MISSING_MODEL_ID
+    }
+    for w in 0u64..c.free_bits.len() {
+        assert c.free_bits[w] == std.u64.MAX && c.unpinned_bits[w] == 0u64
+    }
+    for k in 0u64..old_models.len() {
+        assert c.quads(old_models[k]).len() == MISSING_QUAD_COUNT.to_u64() * QUAD_STRIDE_BYTES.to_u64()
+    }
+}
