@@ -642,3 +642,60 @@ test "entitycull_exempt_flags_parity_stride_and_direct_nan_fail_open" {
     assert aabb_rays_visible(g, cam, vec3d(nan, 5.0f64, 5.0f64), vec3d(6.8f64, 6.0f64, 6.0f64), 32u32)
     assert aabb_rays_visible(g, cam, vec3d(6.2f64, 5.0f64, 5.0f64), vec3d(std.f64.INFINITY, 6.0f64, 6.0f64), 32u32)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn i60_fill_box_zero_alloc(mut g: OpacityGrid, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, v: bool) {
+    g.fill_box(x0, y0, z0, x1, y1, z1, v)
+}
+
+test "issue_60_fill_box_packed_single_section_parity_and_zero_alloc" {
+    let g: OpacityGrid = OpacityGrid.with_capacity(8u64)
+    let ref_g: OpacityGrid = OpacityGrid.with_capacity(8u64)
+
+    // Clearing an absent section is a zero-alloc no-op and creates no section.
+    i60_fill_box_zero_alloc(mut g, -16i32, -16i32, -16i32, -1i32, -1i32, -1i32, false)
+    assert g.section_count() == 0u64 && g.edit_generation() == 0u64
+
+    // Inverted bounds are a no-op.
+    i60_fill_box_zero_alloc(mut g, 5i32, 0i32, 0i32, 4i32, 2i32, 2i32, true)
+    assert g.section_count() == 0u64 && g.edit_generation() == 0u64
+
+    // Differential check against per-voxel set_opaque: negative coords, partial rows,
+    // z-word boundaries, full 16^3, single voxel, overlaps, clears, and cross-section boxes.
+    let ops: [(i32, i32, i32, i32, i32, i32, bool); 9] = [
+        (-16i32, -16i32, -16i32, -1i32, -1i32, -1i32, true),
+        (-15i32, -14i32, -13i32, -2i32, -3i32, -4i32, false),
+        (-10i32, -10i32, -10i32, -10i32, -10i32, -10i32, true),
+        (-16i32, -16i32, -16i32, -1i32, -1i32, -1i32, true),
+        (1i32, 2i32, 3i32, 14i32, 7i32, 9i32, true),
+        (1i32, 2i32, 3i32, 14i32, 7i32, 9i32, true),
+        (0i32, 2i32, 4i32, 15i32, 5i32, 7i32, false),
+        (-2i32, -1i32, -2i32, 2i32, 1i32, 2i32, true),
+        (-2i32, -1i32, -2i32, 2i32, 1i32, 2i32, false),
+    ]
+    for op in ops {
+        i60_fill_box_zero_alloc(mut g, op.0, op.1, op.2, op.3, op.4, op.5, op.6)
+        let y: i32 = op.1
+        while y <= op.4 {
+            let z: i32 = op.2
+            while z <= op.5 {
+                let x: i32 = op.0
+                while x <= op.3 {
+                    ref_g.set_opaque(x, y, z, op.6)
+                    x += 1i32
+                }
+                z += 1i32
+            }
+            y += 1i32
+        }
+        assert g.edit_generation() == ref_g.edit_generation()
+        assert g.section_count() == ref_g.section_count()
+    }
+    for y in -16i32..16i32 {
+        for z in -16i32..16i32 {
+            for x in -16i32..16i32 {
+                assert g.is_opaque(x, y, z) == ref_g.is_opaque(x, y, z)
+            }
+        }
+    }
+}

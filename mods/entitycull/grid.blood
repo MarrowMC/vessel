@@ -413,6 +413,67 @@ pub fn OpacityGrid.fill_box(
     if min_x > max_x || min_y > max_y || min_z > max_z {
         return
     }
+    if min_x == max_x && min_y == max_y && min_z == max_z {
+        grid.set_opaque(min_x, min_y, min_z, opaque)
+        return
+    }
+    let sx: i32 = section_coord(min_x)
+    let sy: i32 = section_coord(min_y)
+    let sz: i32 = section_coord(min_z)
+    if sx == section_coord(max_x) && sy == section_coord(max_y) && sz == section_coord(max_z) {
+        let slot_idx: u64 = if opaque {
+            let (idx, is_new): (u64, bool) = acquire_slot(mut grid, sx, sy, sz)
+            if is_new {
+                zero_slot_words(mut grid, idx)
+            }
+            idx
+        } else {
+            let .Some(idx) = grid.find_section(sx, sy, sz) else {
+                return
+            }
+            idx
+        }
+        // Each u64 word packs 4 consecutive z-rows of 16 x-bits: (ly << 8) | (lz << 4) | lx.
+        // Build the XZ word masks once so each covered word in the box is touched at most once.
+        let x0: u32 = local_coord(min_x)
+        let x_len: u32 = local_coord(max_x) - x0 + 1u32
+        let row_mask: u64 = ((1u64 << x_len) - 1u64) << x0
+        let z0: u32 = local_coord(min_z)
+        let z1: u32 = local_coord(max_z)
+        let zw_masks: [u64; 4] = [0u64; 4]
+        let lz: u32 = z0
+        while lz <= z1 {
+            let zw: u64 = (lz >> 2u32).to_u64()
+            zw_masks[zw] = zw_masks[zw] | (row_mask << ((lz & 3u32) << 4u32))
+            lz += 1u32
+        }
+        let zw0: u64 = (z0 >> 2u32).to_u64()
+        let zw1: u64 = (z1 >> 2u32).to_u64()
+        let base: u64 = slot_idx * SECTION_WORDS
+        let ly: u64 = local_coord(min_y).to_u64()
+        let ly_end: u64 = local_coord(max_y).to_u64()
+        let changed: u64 = 0u64
+        while ly <= ly_end {
+            let y_base: u64 = base + (ly << 2u64)
+            let zw: u64 = zw0
+            while zw <= zw1 {
+                let mask: u64 = zw_masks[zw]
+                let w_idx: u64 = y_base + zw
+                let prev: u64 = grid.words[w_idx]
+                let next: u64 = if opaque { prev | mask } else { prev & (~mask) }
+                if next != prev {
+                    grid.words[w_idx] = next
+                    changed += std.u64.popcount(prev ^ next)
+                }
+                zw += 1u64
+            }
+            ly += 1u64
+        }
+        if changed != 0u64 {
+            grid.edit_gen = grid.edit_gen.wrapping_add(changed)
+        }
+        return
+    }
     let y: i64 = min_y.to_i64()
     let y_end: i64 = max_y.to_i64()
     while y <= y_end {
