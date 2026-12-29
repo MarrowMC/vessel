@@ -419,8 +419,8 @@ pub fn on_init() -> bool needs { marrow.Core } {
             let box_val: PerfSimLiveBox = move slot
             if !fresh {
                 box_val.generation = psk_next_gen(box_val.generation)
+                box_val.state = PerfSimV2State.new()
             }
-            box_val.state = PerfSimV2State.new()
             box_val.enabled = psk_apply_cfg(mut box_val.state)
             let log_init: bool = box_val.enabled
             psk_release_live_box(handle, persisted, move box_val)

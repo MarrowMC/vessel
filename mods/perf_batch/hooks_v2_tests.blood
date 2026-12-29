@@ -570,3 +570,37 @@ test "perf_batch_hooks_v2_on_vessel_state_dedup_zero_alloc" {
         assert on_shutdown()
     }
 }
+test "issue_55_perf_batch_fresh_init_reuses_box_and_reinit_resets" {
+    let b0: u64 = std.perf.heap_bytes()
+    let _probe: PerfBatchV2State = PerfBatchV2State.new()
+    let one_bytes: u64 = std.perf.heap_bytes() - b0
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let s0: u64 = std.perf.heap_bytes()
+        assert on_init()
+        let init_bytes: u64 = std.perf.heap_bytes() - s0
+        if one_bytes > 0u64 {
+            assert init_bytes < one_bytes + one_bytes / 2u64
+        }
+        assert live_generation() == 1u64 && live_enabled()
+
+        // Mutate retained state, then re-init and confirm full reset + generation bump.
+        match pbk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let bv: PerfBatchLiveBox = move slot
+                bv.state.ctx.on_vanilla_boundary()
+                bv.has_viewport = true
+                bv.in_frame = true
+                pbk_release_live_box(handle, persisted, move bv)
+            }
+            _ => assert false,
+        }
+        assert on_init()
+        assert live_generation() == 2u64 && live_enabled()
+        let .Some(snap) = live_snapshot() else { assert false; return }
+        assert snap == PerfBatchV2State.new().snapshot()
+        assert on_shutdown()
+    }
+}

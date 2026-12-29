@@ -493,8 +493,8 @@ pub fn on_init() -> bool needs { marrow.Core } {
             let box_val: PerfBatchLiveBox = move slot
             if !fresh {
                 box_val.generation = pbk_next_gen(box_val.generation)
+                box_val.state = PerfBatchV2State.new()
             }
-            box_val.state = PerfBatchV2State.new()
             box_val.has_viewport = false
             box_val.in_frame = false
             box_val.enabled = pbk_apply_cfg(mut box_val.state)
