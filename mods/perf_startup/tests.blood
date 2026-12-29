@@ -1076,3 +1076,52 @@ test "zero_alloc_hot_paths" {
     assert c.hit_count == 32u64
     assert c.miss_count == 16u64
 }
+
+test "issue_46_eligibility_masks_preserve_cyclic_order_and_pin_toggles" {
+    // Non-multiple-of-64 capacity exercises partial last-word masking and wrap-around.
+    let cap: u32 = 130u32
+    let c: DynamicModelCache = DynamicModelCache.new(cap)
+    let q: [u8; 32] = [9u8; 32]
+    for i in 0u32..cap {
+        let m: BakedModel = c.insert(i, q[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_PINNED)
+        assert !m.is_missing()
+    }
+    // All pinned: insert is rejected and increments pin_reject_count.
+    assert c.insert(999u32, q[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE).is_missing()
+    assert c.pin_reject_count == 1u64
+
+    // Unpin slots 65 and 129 (spanning words 1 and 2); cyclic CLOCK from hand 0 evicts 65 then 129.
+    assert c.set_pinned(65u32, false)
+    assert c.set_pinned(129u32, false)
+    assert c.pinned_len() == 128u32
+    let m1: BakedModel = c.insert(1000u32, q[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    assert !m1.is_missing() && c.peek(65u32) is .None && c.peek(129u32) is .Some(_)
+    let m2: BakedModel = c.insert(1001u32, q[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    assert !m2.is_missing() && c.peek(129u32) is .None && c.peek(1000u32) is .Some(_)
+
+    // Re-pin 1000 via in-place insert update; only 1001 (slot 129) may be evicted.
+    let m1_pin: BakedModel = c.insert(1000u32, q[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_PINNED)
+    assert m1_pin.is_pinned() && c.pinned_len() == 129u32
+    let m3: BakedModel = c.insert(1002u32, q[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_PINNED)
+    assert !m3.is_missing() && c.peek(1001u32) is .None && c.peek(1000u32) is .Some(_)
+    assert c.pinned_len() == 130u32
+    assert c.insert(1003u32, q[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE).is_missing()
+
+    // Invalidate slot 129 (behind hand 0) and slot 63 (word 0 boundary); cyclic free scan picks 63 then 129.
+    assert c.invalidate_state(1002u32)
+    assert c.invalidate_state(63u32)
+    assert c.len() == 128u32 && c.pinned_len() == 128u32
+    let f1: BakedModel = c.insert(2000u32, q[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    let f2: BakedModel = c.insert(2001u32, q[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    assert !f1.is_missing() && !f2.is_missing()
+    assert c.eviction_count == 3u64 && c.len() == 130u32
+
+    // Reload resets both masks and invalidates old descriptors.
+    c.invalidate_all()
+    assert c.is_empty() && c.pinned_len() == 0u32
+    assert c.quads(m1_pin).len() == MISSING_QUAD_COUNT.to_u64() * QUAD_STRIDE_BYTES.to_u64()
+    for i in 0u32..cap {
+        assert !c.insert(3000u32 + i, q[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE).is_missing()
+    }
+    assert c.len() == cap && c.eviction_count == 3u64
+}

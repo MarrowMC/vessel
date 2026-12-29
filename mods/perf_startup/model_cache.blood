@@ -182,6 +182,10 @@ pub struct DynamicModelCache {
     priv slot_ref: Vec<u8>
     /// SoA slot column: occupancy marker (`0` = free, `1` = occupied).
     priv slot_used: Vec<u8>
+    /// Bitset of empty slots (`1` = free for `slot < cap`; padding bits `>= cap` stay `0`).
+    priv free_bits: Vec<u64>
+    /// Bitset of occupied, unpinned slots eligible for CLOCK eviction.
+    priv unpinned_bits: Vec<u64>
     /// Free-span offsets inside `quad_arena`.
     priv free_off: Vec<u32>
     /// Free-span byte lengths inside `quad_arena`.
@@ -214,6 +218,95 @@ priv fn index_cap_for(cap: u32) -> u64 {
         n = n << 1u64
     }
     n
+}
+
+/// Returns the number of `u64` words needed to cover `cap` slot bits.
+@budget(max_heap_allocs: 0)
+priv fn mask_word_count(cap: u32) -> u64 {
+    (cap.to_u64() + 63u64) >> 6u64
+}
+
+/// Returns the valid-bit mask for the final `u64` word of a `cap`-slot bitset.
+@budget(max_heap_allocs: 0)
+priv fn mask_last_word(cap: u32) -> u64 {
+    if cap == 0u32 {
+        return 0u64
+    }
+    let rem: u64 = cap.to_u64() & 63u64
+    if rem == 0u64 { std.u64.MAX } else { (1u64 << rem) - 1u64 }
+}
+
+/// Sets bit `slot` in `bits`.
+@budget(max_heap_allocs: 0)
+priv fn mask_set(mut bits: Vec<u64>, slot: u32) {
+    let s: u64 = slot.to_u64()
+    let w: u64 = s >> 6u64
+    bits[w] = bits[w] | (1u64 << (s & 63u64))
+}
+
+/// Clears bit `slot` in `bits`.
+@budget(max_heap_allocs: 0)
+priv fn mask_clear(mut bits: Vec<u64>, slot: u32) {
+    let s: u64 = slot.to_u64()
+    let w: u64 = s >> 6u64
+    bits[w] = bits[w] & (~(1u64 << (s & 63u64)))
+}
+
+/// Resets `free_bits` to all-free (with padding bits `>= cap` zeroed) and `unpinned_bits` to empty.
+@budget(max_heap_allocs: 0)
+priv fn mask_reset_all(mut free_bits: Vec<u64>, mut unpinned_bits: Vec<u64>, cap: u32) {
+    let nw: u64 = free_bits.len()
+    if nw == 0u64 {
+        return
+    }
+    let last: u64 = nw - 1u64
+    let w: u64 = 0u64
+    while w < last {
+        free_bits[w] = std.u64.MAX
+        unpinned_bits[w] = 0u64
+        w += 1u64
+    }
+    free_bits[last] = mask_last_word(cap)
+    unpinned_bits[last] = 0u64
+}
+
+/// Returns the first set bit index in `bits` scanning cyclically from `start`, or `.None`.
+@budget(max_heap_allocs: 0)
+priv fn mask_find_next_cyclic(bits: Vec<u64>, start: u32) -> Option<u32> {
+    let nw: u64 = bits.len()
+    if nw == 0u64 {
+        return .None
+    }
+    let s: u64 = start.to_u64()
+    let sw: u64 = s >> 6u64
+    let sb: u64 = s & 63u64
+    let hi: u64 = bits[sw] & (std.u64.MAX << sb)
+    if hi != 0u64 {
+        return .Some(((sw << 6u64) + std.u64.trailing_zeros(hi)).to_u32())
+    }
+    let w: u64 = sw + 1u64
+    while w < nw {
+        let word: u64 = bits[w]
+        if word != 0u64 {
+            return .Some(((w << 6u64) + std.u64.trailing_zeros(word)).to_u32())
+        }
+        w += 1u64
+    }
+    w = 0u64
+    while w < sw {
+        let word: u64 = bits[w]
+        if word != 0u64 {
+            return .Some(((w << 6u64) + std.u64.trailing_zeros(word)).to_u32())
+        }
+        w += 1u64
+    }
+    if sb > 0u64 {
+        let lo: u64 = bits[sw] & ((1u64 << sb) - 1u64)
+        if lo != 0u64 {
+            return .Some(((sw << 6u64) + std.u64.trailing_zeros(lo)).to_u32())
+        }
+    }
+    .None
 }
 
 /// Builds the deterministic 6-quad (`192 B`) magenta/black missing-model cube payload.
@@ -251,6 +344,12 @@ pub fn DynamicModelCache.new(cap: u32) -> DynamicModelCache {
     let bounded: u32 = if cap > MAX_CACHE_CAP { MAX_CACHE_CAP } else { cap }
     let n: u64 = bounded.to_u64()
     let idx_cap: u64 = index_cap_for(bounded)
+    let nw: u64 = mask_word_count(bounded)
+    let free_bits: Vec<u64> = Vec.filled<u64>(nw, std.u64.MAX)
+    if nw > 0u64 {
+        free_bits[nw - 1u64] = mask_last_word(bounded)
+    }
+    let unpinned_bits: Vec<u64> = Vec.filled<u64>(nw, 0u64)
     DynamicModelCache {
         hit_count: 0u64,
         miss_count: 0u64,
@@ -276,6 +375,8 @@ pub fn DynamicModelCache.new(cap: u32) -> DynamicModelCache {
         slot_gen: Vec.filled<u32>(n, 0u32),
         slot_ref: Vec.filled<u8>(n, 0u8),
         slot_used: Vec.filled<u8>(n, 0u8),
+        free_bits: move free_bits,
+        unpinned_bits: move unpinned_bits,
         free_off: Vec.new<u32>(),
         free_len: Vec.new<u32>(),
         quad_arena: std.bytes.Bytes.new(),
@@ -569,52 +670,41 @@ priv fn write_quad_span(mut c: DynamicModelCache, data: [u8]) -> Option<(u32, u3
 
 /// Finds an empty slot if available, or selects and evicts an unpinned victim using
 /// the second-chance CLOCK algorithm. Returns `.None` if all slots are pinned.
+@budget(max_heap_allocs: 0)
 priv fn acquire_slot(mut c: DynamicModelCache) -> Option<(u32, bool)> {
     let cap: u32 = c.cap
     if cap == 0u32 {
         return .None
     }
     if c.live_count < cap {
-        let hand: u32 = c.clock_hand
-        let step: u32 = 0u32
-        while step < cap {
-            if c.slot_used[hand.to_u64()] == 0u8 {
-                let next: u32 = hand + 1u32
-                c.clock_hand = if next >= cap { 0u32 } else { next }
-                return .Some((hand, false))
-            }
-            hand += 1u32
-            if hand >= cap {
-                hand = 0u32
-            }
-            step += 1u32
+        if mask_find_next_cyclic(c.free_bits, c.clock_hand) is .Some(slot) {
+            let next: u32 = slot + 1u32
+            c.clock_hand = if next >= cap { 0u32 } else { next }
+            return .Some((slot, false))
         }
     }
-    if c.pinned_count >= cap {
+    if c.pinned_count >= cap || c.pinned_count >= c.live_count {
         return .None
     }
-    // At most two full sweeps: sweep 1 clears ref bits on unpinned slots; sweep 2 evicts.
-    let max_steps: u64 = cap.to_u64() * 2u64
+    // Word-scan only occupied unpinned slots in cyclic order from `clock_hand`.
+    // At most `unpinned + 1` visits: the first pass clears ref bits; the next visit evicts.
+    let max_visits: u64 = (c.live_count - c.pinned_count).to_u64() + 1u64
     let hand: u32 = c.clock_hand
-    let step: u64 = 0u64
-    while step < max_steps {
-        let i: u64 = hand.to_u64()
-        let next: u32 = hand + 1u32
+    let visit: u64 = 0u64
+    while visit < max_visits {
+        let .Some(slot) = mask_find_next_cyclic(c.unpinned_bits, hand) else {
+            return .None
+        }
+        let i: u64 = slot.to_u64()
+        let next: u32 = slot + 1u32
         let wrapped: u32 = if next >= cap { 0u32 } else { next }
-        if c.slot_used[i] == 0u8 {
+        if c.slot_ref[i] == 0u8 {
             c.clock_hand = wrapped
-            return .Some((hand, false))
+            return .Some((slot, true))
         }
-        let is_pinned: bool = (c.slot_flags[i] & MODEL_FLAG_PINNED) != 0u16
-        if !is_pinned {
-            if c.slot_ref[i] == 0u8 {
-                c.clock_hand = wrapped
-                return .Some((hand, true))
-            }
-            c.slot_ref[i] = 0u8
-        }
+        c.slot_ref[i] = 0u8
         hand = wrapped
-        step += 1u64
+        visit += 1u64
     }
     .None
 }
@@ -682,8 +772,10 @@ pub fn DynamicModelCache.insert(
         let was_pin: bool = (c.slot_flags[i] & MODEL_FLAG_PINNED) != 0u16
         if !was_pin && want_pin {
             c.pinned_count += 1u32
+            mask_clear(mut c.unpinned_bits, slot)
         } else if was_pin && !want_pin {
             c.pinned_count -= 1u32
+            mask_set(mut c.unpinned_bits, slot)
         }
         c.quad_bytes_resident = std.u64.saturating_add(
             std.u64.saturating_sub(c.quad_bytes_resident, old_bytes),
@@ -731,6 +823,13 @@ pub fn DynamicModelCache.insert(
             // Allocate after retiring the victim's span into the free list.
             index_remove(mut c, old_state)
             c.slot_used[i] = 0u8
+            c.slot_ref[i] = 0u8
+            c.slot_flags[i] = MODEL_FLAG_NONE
+            c.slot_model_id[i] = MISSING_MODEL_ID
+            c.slot_quad_count[i] = 0u32
+            c.slot_quad_cap[i] = 0u32
+            mask_set(mut c.free_bits, slot)
+            mask_clear(mut c.unpinned_bits, slot)
             c.live_count -= 1u32
             c.quad_bytes_resident = std.u64.saturating_sub(c.quad_bytes_resident, old_bytes)
             release_span(mut c, old_off, old_cap)
@@ -749,9 +848,12 @@ pub fn DynamicModelCache.insert(
             c.slot_gen[i] = c.generation
             c.slot_ref[i] = 1u8
             c.slot_used[i] = 1u8
+            mask_clear(mut c.free_bits, slot)
             c.live_count += 1u32
             if want_pin {
                 c.pinned_count += 1u32
+            } else {
+                mask_set(mut c.unpinned_bits, slot)
             }
             c.quad_bytes_resident = std.u64.saturating_add(c.quad_bytes_resident, quad_bytes.len())
             index_insert(mut c, state_id, slot)
@@ -774,6 +876,7 @@ pub fn DynamicModelCache.insert(
         c.slot_used[i] = 1u8
         if want_pin {
             c.pinned_count += 1u32
+            mask_clear(mut c.unpinned_bits, slot)
         }
         index_insert(mut c, state_id, slot)
         return read_slot_model(c, slot)
@@ -794,9 +897,12 @@ pub fn DynamicModelCache.insert(
     c.slot_gen[i] = c.generation
     c.slot_ref[i] = 1u8
     c.slot_used[i] = 1u8
+    mask_clear(mut c.free_bits, slot)
     c.live_count += 1u32
     if want_pin {
         c.pinned_count += 1u32
+    } else {
+        mask_set(mut c.unpinned_bits, slot)
     }
     c.quad_bytes_resident = std.u64.saturating_add(c.quad_bytes_resident, quad_bytes.len())
     index_insert(mut c, state_id, slot)
@@ -826,9 +932,11 @@ pub fn DynamicModelCache.set_pinned(mut c: DynamicModelCache, state_id: u32, pin
     if pinned && !was_pin {
         c.slot_flags[i] = c.slot_flags[i] | MODEL_FLAG_PINNED
         c.pinned_count += 1u32
+        mask_clear(mut c.unpinned_bits, slot)
     } else if !pinned && was_pin {
         c.slot_flags[i] = c.slot_flags[i] & (~MODEL_FLAG_PINNED)
         c.pinned_count -= 1u32
+        mask_set(mut c.unpinned_bits, slot)
     }
     true
 }
@@ -854,6 +962,8 @@ pub fn DynamicModelCache.invalidate_state(mut c: DynamicModelCache, state_id: u3
     c.slot_model_id[i] = MISSING_MODEL_ID
     c.slot_quad_count[i] = 0u32
     c.slot_quad_cap[i] = 0u32
+    mask_set(mut c.free_bits, slot)
+    mask_clear(mut c.unpinned_bits, slot)
     c.live_count -= 1u32
     c.quad_bytes_resident = std.u64.saturating_sub(c.quad_bytes_resident, old_bytes)
     release_span(mut c, old_off, old_cap)
@@ -883,6 +993,7 @@ pub fn DynamicModelCache.invalidate_all(mut c: DynamicModelCache) {
         c.index_slots[i] = CACHE_EMPTY_SLOT
         i += 1u64
     }
+    mask_reset_all(mut c.free_bits, mut c.unpinned_bits, c.cap)
     c.quad_arena.clear()
     c.free_off.clear()
     c.free_len.clear()
