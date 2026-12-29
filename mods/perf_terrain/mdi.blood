@@ -893,6 +893,34 @@ priv fn batch_heapsort_range(mut b: MdiBatchBuilder, base: u64, count: u64, is_t
     }
 }
 
+/// Attempts to repair a nearly sorted `b.work_order[0..n]` starting at its first inversion
+/// `first_inv` using insertion shifts bounded by `2 + n / 32`. Always writes the held index
+/// back before returning `false` so `b.work_order[0..n]` remains a valid permutation for
+/// the heapsort fallback.
+@budget(max_heap_allocs: 0)
+priv fn work_try_bounded_insert(mut b: MdiBatchBuilder, first_inv: u64, n: u64) -> bool {
+    let budget: u64 = 2u64 + (n >> 5u64)
+    let i: u64 = first_inv
+    while i < n {
+        let key: u32 = b.work_order[i]
+        let pos: u64 = i
+        while pos > 0u64 && work_less(b, key, b.work_order[pos - 1u64]) {
+            if budget == 0u64 {
+                b.work_order[pos] = key
+                return false
+            }
+            b.work_order[pos] = b.work_order[pos - 1u64]
+            pos -= 1u64
+            budget -= 1u64
+        }
+        if pos != i {
+            b.work_order[pos] = key
+        }
+        i += 1u64
+    }
+    true
+}
+
 @budget(max_heap_allocs: 0)
 priv fn mdi_finalize(
     mut b: MdiBatchBuilder,
@@ -921,7 +949,7 @@ priv fn mdi_finalize(
         let k: u64 = 1u64
         while k < n64 {
             if work_less(b, b.work_order[k], b.work_order[k - 1u64]) {
-                work_sorted = false
+                work_sorted = work_try_bounded_insert(mut b, k, n64)
                 break
             }
             k += 1u64
