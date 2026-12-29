@@ -1368,3 +1368,58 @@ test "issue_78_wrapped_full_wheel_drains_chronologically" {
         j += 1u64
     }
 }
+@budget(max_heap_allocs: 0)
+priv fn probe_issue_79_should_tick_zero_alloc(
+    mut th: ChunkTickThrottler,
+    cx: i32,
+    cz: i32,
+    anchors: [ChunkAnchor],
+) -> bool {
+    th.should_tick_chunk(cx, cz, anchors)
+}
+
+test "issue_79_anchor_search_early_exit_preserves_exact_decisions_and_budget" {
+    // Public chunk_min_anchor_dist remains exact (does not stop at full_rate_radius).
+    let anchors: [ChunkAnchor; 4] = [
+        ChunkAnchor { cx: 3i32, cz: 0i32 },
+        ChunkAnchor { cx: 1i32, cz: -1i32 },
+        ChunkAnchor { cx: 100i32, cz: 100i32 },
+        ChunkAnchor { cx: -50i32, cz: 20i32 },
+    ]
+    assert chunk_min_anchor_dist(0i32, 0i32, anchors) == 1u32
+    assert chunk_min_anchor_dist_at_most(0i32, 0i32, anchors, 4u32) == 3u32
+    assert chunk_min_anchor_dist_at_most(0i32, 0i32, anchors, 0u32) == 1u32
+
+    // Full-rate early exit still enforces max_chunks_per_tick and matches exact-distance cadence.
+    let cfg: ChunkTickThrottleConfig = ChunkTickThrottleConfig.default()
+    cfg.full_rate_radius = 4u32
+    cfg.max_chunks_per_tick = 2u32
+    let th: ChunkTickThrottler = ChunkTickThrottler.new(cfg)
+    th.begin_tick(10u64)
+    assert probe_issue_79_should_tick_zero_alloc(mut th, 0i32, 0i32, anchors)
+    assert probe_issue_79_should_tick_zero_alloc(mut th, 2i32, 2i32, anchors)
+    assert !probe_issue_79_should_tick_zero_alloc(mut th, 1i32, 0i32, anchors)
+    assert th.stats.allowed == 2u64 && th.stats.throttled_budget == 1u64
+
+    // Empty anchors suspend; disabled config allows.
+    let empty: [ChunkAnchor; 0] = []
+    assert !probe_issue_79_should_tick_zero_alloc(mut th, 0i32, 0i32, empty)
+    assert th.stats.suspended == 1u64
+
+    // Parity against chunk_should_tick_at_dist(exact dist) across signed coords and unnormalized config.
+    let cfg2: ChunkTickThrottleConfig = ChunkTickThrottleConfig.default()
+    cfg2.max_chunks_per_tick = 0u32
+    let th2: ChunkTickThrottler = ChunkTickThrottler.new(cfg2)
+    let tick: u64 = 0u64
+    while tick < 8u64 {
+        th2.begin_tick(tick)
+        let cx: i32 = -16i32
+        while cx <= 16i32 {
+            let exact_d: u32 = chunk_min_anchor_dist(cx, 3i32, anchors)
+            let exp: bool = chunk_should_tick_at_dist(th2.config, cx, 3i32, exact_d, tick)
+            assert probe_issue_79_should_tick_zero_alloc(mut th2, cx, 3i32, anchors) == exp
+            cx += 1i32
+        }
+        tick += 1u64
+    }
+}

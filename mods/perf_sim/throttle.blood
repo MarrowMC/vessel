@@ -114,23 +114,28 @@ pub fn chunk_chebyshev_dist(ax: i32, az: i32, bx: i32, bz: i32) -> u32 {
     if m > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { m.to_u32() }
 }
 
-/// Returns the minimum Chebyshev chunk distance from `(cx, cz)` to any entry in `anchors`,
-/// or `std.u32.MAX` when `anchors` is empty.
 @budget(max_heap_allocs: 0)
-pub fn chunk_min_anchor_dist(cx: i32, cz: i32, anchors: [ChunkAnchor]) -> u32 {
+priv fn chunk_min_anchor_dist_at_most(cx: i32, cz: i32, anchors: [ChunkAnchor], stop_at: u32) -> u32 {
     let best: u32 = std.u32.MAX
     let i: u64 = 0u64
     while i < anchors.len() {
         let d: u32 = chunk_chebyshev_dist(cx, cz, anchors[i].cx, anchors[i].cz)
         if d < best {
             best = d
-            if best == 0u32 {
-                return 0u32
+            if best <= stop_at {
+                return best
             }
         }
         i += 1u64
     }
     best
+}
+
+/// Returns the minimum Chebyshev chunk distance from `(cx, cz)` to any entry in `anchors`,
+/// or `std.u32.MAX` when `anchors` is empty.
+@budget(max_heap_allocs: 0)
+pub fn chunk_min_anchor_dist(cx: i32, cz: i32, anchors: [ChunkAnchor]) -> u32 {
+    chunk_min_anchor_dist_at_most(cx, cz, anchors, 0u32)
 }
 
 @overflow(wrap)
@@ -273,8 +278,14 @@ pub fn ChunkTickThrottler.should_tick_chunk(
         th.stats.suspended = std.u64.saturating_add(th.stats.suspended, 1u64)
         return false
     }
-    let dist: u32 = chunk_min_anchor_dist(cx, cz, anchors)
-    let interval: u32 = chunk_tick_interval(th.config, dist)
+    let norm: ChunkTickThrottleConfig = th.config.normalized()
+    let stop_at: u32 = if norm.full_rate_radius < norm.max_active_radius {
+        norm.full_rate_radius
+    } else {
+        norm.max_active_radius
+    }
+    let dist: u32 = chunk_min_anchor_dist_at_most(cx, cz, anchors, stop_at)
+    let interval: u32 = chunk_tick_interval(norm, dist)
     if interval == 0u32 {
         th.stats.suspended = std.u64.saturating_add(th.stats.suspended, 1u64)
         return false
