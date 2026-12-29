@@ -1242,3 +1242,52 @@ test "issue 24 even and aliasing defer delays never starve active periodic chunk
     assert probe_issue_24_defer_zero_alloc(mut st_z, mut th_z, anchors) == 0u64
     assert th_z.stats.ticks_deferred == 1u64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn probe_issue_34_stream_zero_alloc(mut w: TickWheel, n: u64, mut out: Vec<ScheduledTick>) -> u64 {
+    let i: u64 = 0u64
+    while i < n {
+        let _ = TickWheel.schedule(mut w, 64u64 + i, PRIO_NORMAL, i.to_i32(), 0i32, 0i32, 1u32)
+        i += 1u64
+    }
+    let step: u64 = 0u64
+    while step < n + 64u64 {
+        let _ = TickWheel.drain_current_into(mut w, mut out)
+        step += 1u64
+    }
+    out.len()
+}
+
+test "issue_34_tick_wheel_overflow_heap_order_jumps_and_zero_alloc" {
+    let n: u64 = 512u64
+    let w: TickWheel = TickWheel.with_capacity(0u64, n)
+    let out: Vec<ScheduledTick> = Vec.with_capacity<ScheduledTick>(n)
+    assert probe_issue_34_stream_zero_alloc(mut w, n, mut out) == n
+    assert TickWheel.is_empty(w) && TickWheel.overflow_len(w) == 0u64
+    let i: u64 = 0u64
+    while i < n {
+        assert out[i].trigger_tick == 64u64 + i && out[i].x == i.to_i32()
+        i += 1u64
+    }
+
+    // Equal-time priority + FIFO sub_order, overdue, distant burst, large cursor jump, and u64::MAX.
+    let w2: TickWheel = TickWheel.with_capacity(100u64, 16u64)
+    let _ = TickWheel.schedule(mut w2, 500u64, PRIO_LOW, 1i32, 0i32, 0i32, 1u32)
+    let _ = TickWheel.schedule(mut w2, 500u64, PRIO_HIGH, 2i32, 0i32, 0i32, 1u32)
+    let _ = TickWheel.schedule(mut w2, 500u64, PRIO_HIGH, 3i32, 0i32, 0i32, 1u32)
+    let _ = TickWheel.schedule(mut w2, 520u64, PRIO_NORMAL, 4i32, 0i32, 0i32, 1u32)
+    let _ = TickWheel.schedule(mut w2, std.u64.MAX, PRIO_NORMAL, 5i32, 0i32, 0i32, 1u32)
+    let _ = TickWheel.schedule(mut w2, 50u64, PRIO_NORMAL, 0i32, 0i32, 0i32, 1u32)
+    assert TickWheel.overflow_len(w2) == 5u64
+    assert TickWheel.next_due_tick(w2) == .Some(50u64)
+
+    let out2: Vec<ScheduledTick> = Vec.with_capacity<ScheduledTick>(16u64)
+    assert TickWheel.drain_due_into(mut w2, 500u64, mut out2) == 4u64
+    assert out2[0u64].x == 0i32 && out2[1u64].x == 2i32 && out2[2u64].x == 3i32 && out2[3u64].x == 1i32
+    // 520 was promoted into the direct wheel; only u64::MAX remains in overflow.
+    assert TickWheel.overflow_len(w2) == 1u64
+    assert TickWheel.next_due_tick(w2) == .Some(520u64)
+    assert TickWheel.drain_due_into(mut w2, std.u64.MAX, mut out2) == 2u64
+    assert out2[4u64].x == 4i32 && out2[5u64].x == 5i32
+    assert TickWheel.is_empty(w2) && TickWheel.next_due_tick(w2) is .None
+}
