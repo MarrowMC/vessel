@@ -149,6 +149,14 @@ pub struct DirtyQueue {
     priv hash_mask: u32,
     /// Pre-allocated index permutation scratch for zero-allocation bucket sorting.
     priv order: Vec<u32>,
+    /// Lazily-built indexed max-heap of non-immediate entry indices for O(log N) full-queue eviction.
+    priv evict_heap: Vec<u32>,
+    /// Reverse map from dense entry index to `evict_heap` position (`EVICT_NONE` when absent).
+    priv evict_pos: Vec<u32>,
+    /// Number of live entries in `evict_heap`.
+    priv evict_len: u32,
+    /// Whether `evict_heap` currently reflects all non-immediate entries.
+    priv evict_valid: bool,
 }
 
 priv fn next_pow2_u32(v: u32) -> u32 {
@@ -184,6 +192,10 @@ pub fn DirtyQueue.new(capacity: u32) -> DirtyQueue {
         hash_slots: Vec.filled<u32>(table_len.to_u64(), 0u32),
         hash_mask: if table_len > 0u32 { table_len - 1u32 } else { 0u32 },
         order: Vec.filled<u32>(cap64, 0u32),
+        evict_heap: Vec.filled<u32>(cap64, 0u32),
+        evict_pos: Vec.filled<u32>(cap64, EVICT_NONE),
+        evict_len: 0u32,
+        evict_valid: false,
     }
 }
 
@@ -255,6 +267,9 @@ priv fn dirty_hash_remove_at(mut q: DirtyQueue, start_pos: u32) {
 priv fn dirty_swap_remove(mut q: DirtyQueue, idx: u32) {
     let last: u32 = q.len - 1u32
     let i64v: u64 = idx.to_u64()
+    if q.evict_valid {
+        dirty_evict_remove_entry(mut q, idx)
+    }
     let (found, hpos): (bool, u32) = dirty_find_slot(q, q.sx[i64v], q.sy[i64v], q.sz[i64v])
     if found {
         dirty_hash_remove_at(mut q, hpos)
@@ -271,6 +286,16 @@ priv fn dirty_swap_remove(mut q: DirtyQueue, idx: u32) {
         q.dist_sq[i64v] = q.dist_sq[l64]
         if lfound {
             q.hash_slots[lhpos.to_u64()] = idx + 1u32
+        }
+        if q.evict_valid {
+            let lp: u32 = q.evict_pos[l64]
+            if lp != EVICT_NONE {
+                q.evict_heap[lp.to_u64()] = idx
+                q.evict_pos[i64v] = lp
+                q.evict_pos[l64] = EVICT_NONE
+                // Dense index decreased (idx < last), so tie-break priority can only decrease.
+                dirty_evict_sift_down(mut q, lp)
+            }
         }
     }
     q.len = last
@@ -298,6 +323,8 @@ pub fn DirtyQueue.clear(mut q: DirtyQueue) {
         i += 1u64
     }
     q.len = 0u32
+    q.evict_len = 0u32
+    q.evict_valid = false
 }
 
 /// Removes `(sx, sy, sz)` from `q` if present, returning `true` when removed.
@@ -320,6 +347,8 @@ pub fn DirtyQueue.reprioritize(mut q: DirtyQueue, cam_sx: i32, cam_sy: i32, cam_
     q.last_cam_sy = cam_sy
     q.last_cam_sz = cam_sz
     q.has_cam = true
+    q.evict_len = 0u32
+    q.evict_valid = false
     let i: u64 = 0u64
     let n: u64 = q.len.to_u64()
     while i < n {
@@ -330,27 +359,136 @@ pub fn DirtyQueue.reprioritize(mut q: DirtyQueue, cam_sx: i32, cam_sy: i32, cam_
     }
 }
 
-priv fn dirty_find_farthest_non_immediate(q: DirtyQueue) -> Option<u32> {
-    let best_idx: u32 = 0u32
-    let best_bucket: u8 = BUCKET_IMMEDIATE
-    let best_d2: u64 = 0u64
-    let found: bool = false
+priv const EVICT_NONE: u32 = 0xFFFF_FFFFu32
+
+/// Returns `true` when non-immediate entry `a` should be evicted strictly before `b`,
+/// matching the linear scan's `(bucket, dist_sq, dense_idx)` max order.
+@budget(max_heap_allocs: 0)
+priv fn dirty_evict_worse(q: DirtyQueue, a: u32, b: u32) -> bool {
+    let ai: u64 = a.to_u64()
+    let bi: u64 = b.to_u64()
+    let ba: u8 = q.bucket[ai]
+    let bb: u8 = q.bucket[bi]
+    if ba != bb {
+        return ba > bb
+    }
+    let da: u64 = q.dist_sq[ai]
+    let db: u64 = q.dist_sq[bi]
+    if da != db {
+        return da > db
+    }
+    a > b
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dirty_evict_swap(mut q: DirtyQueue, hp_a: u32, hp_b: u32) {
+    let ea: u32 = q.evict_heap[hp_a.to_u64()]
+    let eb: u32 = q.evict_heap[hp_b.to_u64()]
+    q.evict_heap[hp_a.to_u64()] = eb
+    q.evict_heap[hp_b.to_u64()] = ea
+    q.evict_pos[eb.to_u64()] = hp_a
+    q.evict_pos[ea.to_u64()] = hp_b
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dirty_evict_sift_up(mut q: DirtyQueue, start: u32) {
+    let pos: u32 = start
+    while pos > 0u32 {
+        let parent: u32 = (pos - 1u32) / 2u32
+        if !dirty_evict_worse(q, q.evict_heap[pos.to_u64()], q.evict_heap[parent.to_u64()]) {
+            return
+        }
+        dirty_evict_swap(mut q, pos, parent)
+        pos = parent
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dirty_evict_sift_down(mut q: DirtyQueue, start: u32) {
+    let len: u32 = q.evict_len
+    let pos: u32 = start
+    loop {
+        let left: u32 = pos * 2u32 + 1u32
+        if left >= len {
+            return
+        }
+        let best: u32 = pos
+        if dirty_evict_worse(q, q.evict_heap[left.to_u64()], q.evict_heap[best.to_u64()]) {
+            best = left
+        }
+        let right: u32 = left + 1u32
+        if right < len && dirty_evict_worse(q, q.evict_heap[right.to_u64()], q.evict_heap[best.to_u64()]) {
+            best = right
+        }
+        if best == pos {
+            return
+        }
+        dirty_evict_swap(mut q, pos, best)
+        pos = best
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dirty_evict_remove_entry(mut q: DirtyQueue, idx: u32) {
+    let hp: u32 = q.evict_pos[idx.to_u64()]
+    if hp == EVICT_NONE {
+        return
+    }
+    q.evict_pos[idx.to_u64()] = EVICT_NONE
+    let last_hp: u32 = q.evict_len - 1u32
+    q.evict_len = last_hp
+    if hp != last_hp {
+        let moved: u32 = q.evict_heap[last_hp.to_u64()]
+        q.evict_heap[hp.to_u64()] = moved
+        q.evict_pos[moved.to_u64()] = hp
+        dirty_evict_sift_up(mut q, hp)
+        dirty_evict_sift_down(mut q, hp)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dirty_evict_push_entry(mut q: DirtyQueue, idx: u32) {
+    let hp: u32 = q.evict_len
+    q.evict_heap[hp.to_u64()] = idx
+    q.evict_pos[idx.to_u64()] = hp
+    q.evict_len = hp + 1u32
+    dirty_evict_sift_up(mut q, hp)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dirty_evict_build(mut q: DirtyQueue) {
+    let n: u32 = 0u32
     let i: u32 = 0u32
     while i < q.len {
-        let i64v: u64 = i.to_u64()
-        let b: u8 = q.bucket[i64v]
-        if b != BUCKET_IMMEDIATE {
-            let d2: u64 = q.dist_sq[i64v]
-            if !found || b > best_bucket || (b == best_bucket && d2 >= best_d2) {
-                best_idx = i
-                best_bucket = b
-                best_d2 = d2
-                found = true
-            }
+        let iu: u64 = i.to_u64()
+        if q.bucket[iu] != BUCKET_IMMEDIATE {
+            q.evict_heap[n.to_u64()] = i
+            q.evict_pos[iu] = n
+            n += 1u32
+        } else {
+            q.evict_pos[iu] = EVICT_NONE
         }
         i += 1u32
     }
-    if found { .Some(best_idx) } else { .None }
+    q.evict_len = n
+    let start: u32 = n / 2u32
+    while start > 0u32 {
+        start -= 1u32
+        dirty_evict_sift_down(mut q, start)
+    }
+    q.evict_valid = true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dirty_find_farthest_non_immediate(mut q: DirtyQueue) -> Option<u32> {
+    if !q.evict_valid {
+        dirty_evict_build(mut q)
+    }
+    if q.evict_len == 0u32 {
+        .None
+    } else {
+        .Some(q.evict_heap[0u64])
+    }
 }
 
 /// Inserts or updates `(sx, sy, sz)` in `q`. Duplicate entries merge `flags` (so a player
@@ -379,13 +517,20 @@ pub fn DirtyQueue.enqueue(
         let (b, d2): (u8, u64) = classify_dirty_section(sx, sy, sz, merged, cam_sx, cam_sy, cam_sz)
         q.bucket[idx] = b
         q.dist_sq[idx] = d2
+        if q.evict_valid {
+            let iu: u32 = idx.to_u32()
+            dirty_evict_remove_entry(mut q, iu)
+            if b != BUCKET_IMMEDIATE {
+                dirty_evict_push_entry(mut q, iu)
+            }
+        }
         return true
     }
 
     let insert_pos: u32 = hpos
     if q.len >= q.cap {
         if (flags & DIRTY_FLAG_PLAYER_EDIT) != 0u8 {
-            if dirty_find_farthest_non_immediate(q) is .Some(victim) {
+            if dirty_find_farthest_non_immediate(mut q) is .Some(victim) {
                 dirty_swap_remove(mut q, victim)
                 q.dropped_full += 1u64
                 insert_pos = dirty_find_slot(q, sx, sy, sz).1
@@ -412,6 +557,12 @@ pub fn DirtyQueue.enqueue(
     q.next_seq = sat_add_u64(q.next_seq, 1u64)
     q.hash_slots[insert_pos.to_u64()] = idx + 1u32
     q.len = idx + 1u32
+    if q.evict_valid {
+        q.evict_pos[i64v] = EVICT_NONE
+        if b != BUCKET_IMMEDIATE {
+            dirty_evict_push_entry(mut q, idx)
+        }
+    }
     if !q.has_cam {
         q.last_cam_sx = cam_sx
         q.last_cam_sy = cam_sy

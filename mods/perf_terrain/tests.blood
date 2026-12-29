@@ -2073,3 +2073,57 @@ test "issue_35_dirty_queue_bounded_selection_matches_full_order_and_zero_alloc" 
         c += 1u64
     }
 }
+@budget(max_heap_allocs: 0)
+priv fn probe_issue_36_burst_zero_alloc(mut q: DirtyQueue, edits: u32) -> u64 {
+    let i: u32 = 0u32
+    while i < edits {
+        let ok: bool = q.enqueue(-500i32 - i.to_i32(), 0i32, 0i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32)
+        if !ok { return 0u64 }
+        i += 1u32
+    }
+    q.dropped_full
+}
+
+test "issue_36_dirty_queue_eviction_heap_exact_victim_and_zero_alloc" {
+    let n: u32 = 256u32
+    let q: DirtyQueue = DirtyQueue.new(n)
+    let i: u32 = 0u32
+    while i < n {
+        assert q.enqueue(30i32 + i.to_i32(), 0i32, 0i32, 0u8, 0i32, 0i32, 0i32)
+        i += 1u32
+    }
+    // Drain 16 one at a time and re-enqueue them to scramble dense indices.
+    let one: [DirtyTask; 1] = [DirtyTask { sx: 0i32, sy: 0i32, sz: 0i32, bucket: 0u8, flags: 0u8, dist_sq: 0u64 }]
+    let d: u32 = 0u32
+    while d < 16u32 {
+        let _ = q.drain_frame(0i32, 0i32, 0i32, RebuildBudget { max_immediate: 0u32, max_async: 1u32 }, mut one)
+        d += 1u32
+    }
+    let r: u32 = 0u32
+    while r < 16u32 {
+        assert q.enqueue(30i32 + r.to_i32(), 0i32, 0i32, 0u8, 0i32, 0i32, 0i32)
+        r += 1u32
+    }
+    // Burst of 64 player edits evicts the 64 farthest sections (sx = 222..=285) with zero allocations.
+    assert probe_issue_36_burst_zero_alloc(mut q, 64u32) == 64u64
+    assert q.len() == n
+    assert !q.contains(285i32, 0i32, 0i32) && !q.contains(222i32, 0i32, 0i32)
+    assert q.contains(221i32, 0i32, 0i32) && q.contains(30i32, 0i32, 0i32)
+
+    // Promotion, camera move, tie-breaking (higher dense idx), and all-immediate refusal.
+    let qs: DirtyQueue = DirtyQueue.new(3u32)
+    assert qs.enqueue(50i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32)
+    assert qs.enqueue(-50i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32)
+    assert qs.enqueue(5i32, 0i32, 0i32, 0u8, 0i32, 0i32, 0i32)
+    // Equal dist_sq (2500) between idx 0 (50) and idx 1 (-50): higher dense idx (-50) is evicted first.
+    assert qs.enqueue(1i32, 0i32, 0i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32)
+    assert !qs.contains(-50i32, 0i32, 0i32) && qs.contains(50i32, 0i32, 0i32)
+    // Promote (50, 0, 0) to immediate; next player edit must evict (5, 0, 0).
+    assert qs.enqueue(50i32, 0i32, 0i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32)
+    assert qs.enqueue(2i32, 0i32, 0i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32)
+    assert !qs.contains(5i32, 0i32, 0i32) && qs.contains(50i32, 0i32, 0i32)
+    // Now all 3 entries are immediate: further player edit must fail and bump dropped_full.
+    let before_drop: u64 = qs.dropped_full
+    assert !qs.enqueue(3i32, 0i32, 0i32, DIRTY_FLAG_PLAYER_EDIT, 0i32, 0i32, 0i32)
+    assert qs.dropped_full == before_drop + 1u64
+}
