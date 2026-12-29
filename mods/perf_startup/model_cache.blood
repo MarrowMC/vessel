@@ -190,6 +190,8 @@ pub struct DynamicModelCache {
     priv free_off: Vec<u32>
     /// Free-span byte lengths inside `quad_arena`.
     priv free_len: Vec<u32>
+    /// Upper bound on the largest byte length currently stored in `free_len` (`0` when empty).
+    priv max_free_len: u32
     /// Contiguous backing byte slab storing resident cached model quads.
     priv quad_arena: std.bytes.Bytes
     /// Immutable 6-quad fallback payload returned for `MISSING_MODEL_ID` and stale handles.
@@ -379,6 +381,7 @@ pub fn DynamicModelCache.new(cap: u32) -> DynamicModelCache {
         unpinned_bits: move unpinned_bits,
         free_off: Vec.new<u32>(),
         free_len: Vec.new<u32>(),
+        max_free_len: 0u32,
         quad_arena: std.bytes.Bytes.new(),
         missing_quads: build_missing_quads(),
     }
@@ -573,6 +576,9 @@ priv fn release_span(mut c: DynamicModelCache, off: u32, span_cap: u32) {
     }
     c.free_off.push(off)
     c.free_len.push(span_cap)
+    if span_cap > c.max_free_len {
+        c.max_free_len = span_cap
+    }
     c.dead_bytes = std.u64.saturating_add(c.dead_bytes, span_cap.to_u64())
 }
 
@@ -594,6 +600,7 @@ pub fn DynamicModelCache.compact(mut c: DynamicModelCache) {
         c.quad_arena.clear()
         c.free_off.clear()
         c.free_len.clear()
+        c.max_free_len = 0u32
         c.dead_bytes = 0u64
         return
     }
@@ -616,6 +623,7 @@ pub fn DynamicModelCache.compact(mut c: DynamicModelCache) {
     c.quad_arena = move fresh
     c.free_off.clear()
     c.free_len.clear()
+    c.max_free_len = 0u32
     c.dead_bytes = 0u64
 }
 
@@ -631,26 +639,40 @@ priv fn write_quad_span(mut c: DynamicModelCache, data: [u8]) -> Option<(u32, u3
         return .None
     }
     let need_u32: u32 = need.to_u32()
-    // First-fit lookup in the free list.
-    let fi: u64 = 0u64
-    let flen: u64 = c.free_len.len()
-    while fi < flen {
-        let avail: u32 = c.free_len[fi]
-        if avail >= need_u32 {
-            let off: u32 = c.free_off[fi]
-            c.quad_arena.copy_from_slice(off.to_u64(), data, 0u64, need)
-            let rem: u32 = avail - need_u32
-            if rem >= COMPACT_QUAD_BYTES.to_u32() {
-                c.free_off[fi] = off + need_u32
-                c.free_len[fi] = rem
-                c.dead_bytes = std.u64.saturating_sub(c.dead_bytes, need)
-                return .Some((off, need_u32))
+    // First-fit lookup in the free list, skipped in O(1) when no hole can fit `need_u32`.
+    if need_u32 <= c.max_free_len {
+        let fi: u64 = 0u64
+        let flen: u64 = c.free_len.len()
+        let observed_max: u32 = 0u32
+        while fi < flen {
+            let avail: u32 = c.free_len[fi]
+            if avail >= need_u32 {
+                let off: u32 = c.free_off[fi]
+                c.quad_arena.copy_from_slice(off.to_u64(), data, 0u64, need)
+                let rem: u32 = avail - need_u32
+                if rem >= COMPACT_QUAD_BYTES.to_u32() {
+                    c.free_off[fi] = off + need_u32
+                    c.free_len[fi] = rem
+                    if flen == 1u64 {
+                        c.max_free_len = rem
+                    }
+                    c.dead_bytes = std.u64.saturating_sub(c.dead_bytes, need)
+                    return .Some((off, need_u32))
+                }
+                remove_free_entry(mut c, fi)
+                if c.free_len.len() == 0u64 {
+                    c.max_free_len = 0u32
+                }
+                c.dead_bytes = std.u64.saturating_sub(c.dead_bytes, avail.to_u64())
+                return .Some((off, avail))
             }
-            remove_free_entry(mut c, fi)
-            c.dead_bytes = std.u64.saturating_sub(c.dead_bytes, avail.to_u64())
-            return .Some((off, avail))
+            if avail > observed_max {
+                observed_max = avail
+            }
+            fi += 1u64
         }
-        fi += 1u64
+        // Tighten the upper bound after a full miss so subsequent oversized inserts skip the scan.
+        c.max_free_len = observed_max
     }
     // Compact dead gaps before growing past the threshold or hitting the u32 ceiling.
     let cur: u64 = c.quad_arena.len()
@@ -997,6 +1019,7 @@ pub fn DynamicModelCache.invalidate_all(mut c: DynamicModelCache) {
     c.quad_arena.clear()
     c.free_off.clear()
     c.free_len.clear()
+    c.max_free_len = 0u32
     c.dead_bytes = 0u64
     c.live_count = 0u32
     c.pinned_count = 0u32

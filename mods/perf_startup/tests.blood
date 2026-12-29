@@ -1125,3 +1125,50 @@ test "issue_46_eligibility_masks_preserve_cyclic_order_and_pin_toggles" {
     }
     assert c.len() == cap && c.eviction_count == 3u64
 }
+
+test "issue_47_max_free_len_tracks_release_split_tighten_and_odd_strides" {
+    let c: DynamicModelCache = DynamicModelCache.new(16u32)
+    let q24: [u8; 24] = [0x11u8; 24]
+    let q30: [u8; 30] = [0x22u8; 30] // odd stride 15 * 2
+    let q72: [u8; 72] = [0x33u8; 72] // compact 24 * 3
+    let q96: [u8; 96] = [0x44u8; 96]
+
+    let m0: BakedModel = c.insert(0u32, q72[0..72], COMPACT_QUAD_BYTES, MODEL_FLAG_COMPACT)
+    let m1: BakedModel = c.insert(1u32, q30[0..30], 15u16, MODEL_FLAG_NONE)
+    let m2: BakedModel = c.insert(2u32, q24[0..24], COMPACT_QUAD_BYTES, MODEL_FLAG_COMPACT)
+    assert !m0.is_missing() && !m1.is_missing() && !m2.is_missing()
+    assert c.max_free_len == 0u32
+
+    // Release 72-byte span and split it with a 24-byte compact quad -> remaining 48 bytes.
+    assert c.invalidate_state(0u32)
+    assert c.max_free_len == 72u32
+    let s1: BakedModel = c.insert(10u32, q24[0..24], COMPACT_QUAD_BYTES, MODEL_FLAG_COMPACT)
+    assert s1.quad_offset == 0u32 && c.max_free_len == 48u32
+
+    // Release 30-byte odd-stride span (bound stays 48), consume the 48-byte span with 30 bytes
+    // (remainder 18 < 24 is absorbed), then insert 48 bytes to verify bound tightens to 30.
+    assert c.invalidate_state(1u32)
+    assert c.max_free_len == 48u32
+    let s2: BakedModel = c.insert(11u32, q30[0..30], 15u16, MODEL_FLAG_NONE)
+    assert s2.quad_offset == 24u32
+    let q48: [u8; 48] = [0x55u8; 48]
+    let s3: BakedModel = c.insert(12u32, q48[0..48], COMPACT_QUAD_BYTES, MODEL_FLAG_COMPACT)
+    assert !s3.is_missing() && c.max_free_len == 30u32
+
+    // Larger 96-byte insert bypasses the 30-byte hole and appends cleanly; 30-byte hole is still reusable.
+    let before_arena: u64 = c.stats().arena_bytes
+    let s4: BakedModel = c.insert(13u32, q96[0..96], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    assert s4.quad_offset.to_u64() == before_arena
+    let s5: BakedModel = c.insert(14u32, q30[0..30], 15u16, MODEL_FLAG_NONE)
+    assert s5.quad_offset == 72u32 && c.max_free_len == 0u32
+
+    // Verify compact and invalidate_all both reset max_free_len.
+    assert c.invalidate_state(13u32)
+    assert c.max_free_len == 96u32
+    c.compact()
+    assert c.max_free_len == 0u32
+    assert c.invalidate_state(12u32)
+    assert c.max_free_len == 48u32
+    c.invalidate_all()
+    assert c.max_free_len == 0u32
+}
