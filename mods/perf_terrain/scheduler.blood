@@ -1406,6 +1406,23 @@ priv fn arena_sift_down(a: RegionArena, mut order: [u16; 768], start: u64, end: 
 /// `completed: false` and leaves the arena completely untouched. Zero heap allocations.
 pub fn RegionArena.compact(mut a: RegionArena, mut out_moves: [ArenaMove]) -> CompactStats {
     let before_spans: u32 = a.free_len
+    // When the arena is full or its sole free span covers `[used_units, capacity)`,
+    // the live prefix `[0, used_units)` is already contiguous and no span can move.
+    if (before_spans == 0u32 && a.used_units == a.capacity)
+        || (before_spans == 1u32
+            && a.free_list[0u64].offset == a.used_units
+            && a.free_list[0u64].len == a.capacity - a.used_units)
+    {
+        a.compactions_run += 1u64
+        return CompactStats {
+            moved_spans: 0u32,
+            needed_moves: 0u32,
+            units_moved: 0u64,
+            free_spans_before: before_spans,
+            free_spans_after: before_spans,
+            completed: true,
+        }
+    }
     let order: [u16; 768] = [0u16; 768]
     let live_n: u64 = 0u64
     let sub: u32 = 0u32

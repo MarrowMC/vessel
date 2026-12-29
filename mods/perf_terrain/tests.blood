@@ -2300,3 +2300,59 @@ test "issue_71_mdi_skip_sorted_mixed_passes_and_late_inversion" {
     assert b_ord.batches[s_off.to_u64()].sort_dist_sq < b_ord.batches[(s_off + 1u32).to_u64()].sort_dist_sq
     assert b_ord.batches[(s_off + 1u32).to_u64()].sort_dist_sq < b_ord.batches[(s_off + 2u32).to_u64()].sort_dist_sq
 }
+
+@budget(max_heap_allocs: 0)
+priv fn i72_compact_zero_alloc(mut a: RegionArena, mut out: [ArenaMove]) -> CompactStats {
+    a.compact(mut out)
+}
+
+test "issue_72_region_arena_compact_tail_fast_path_and_interior_hole" {
+    let empty_out: [ArenaMove; 0] = []
+    let out: [ArenaMove; 4] = [ArenaMove { slot: 99u16, pass: 0u8, pad: 0u8, src_offset: 777u32, dst_offset: 0u32, len: 0u32 }; 4]
+
+    // Zero-capacity arena: immediate no-op with 0 free spans.
+    let z: RegionArena = RegionArena.new(1u64, 0u32)
+    let zs: CompactStats = i72_compact_zero_alloc(mut z, mut empty_out[0..0])
+    assert zs.completed && zs.moved_spans == 0u32 && zs.needed_moves == 0u32 && zs.units_moved == 0u64
+    assert zs.free_spans_before == 0u32 && zs.free_spans_after == 0u32 && z.compactions_run == 1u64
+
+    // Empty non-zero arena: single free span at offset 0 == used_units.
+    let a: RegionArena = RegionArena.new(2u64, 24u32)
+    let es: CompactStats = i72_compact_zero_alloc(mut a, mut out[0..4])
+    assert es.completed && es.moved_spans == 0u32 && es.free_spans_before == 1u32 && es.free_spans_after == 1u32
+    assert a.compactions_run == 1u64 && out[0u64].src_offset == 777u32
+
+    // Contiguous prefix + free tail (2 of 3 spans allocated).
+    assert a.alloc_pass(0u16, RenderPass.Solid, 8u32).is_some()
+    assert a.alloc_pass(1u16, RenderPass.Cutout, 8u32).is_some()
+    let ts: CompactStats = i72_compact_zero_alloc(mut a, mut empty_out[0..0])
+    assert ts.completed && ts.moved_spans == 0u32 && ts.free_spans_before == 1u32 && ts.free_spans_after == 1u32
+    assert a.compactions_run == 2u64 && a.units_moved_total == 0u64
+
+    // Full arena (0 free spans).
+    assert a.alloc_pass(2u16, RenderPass.Translucent, 8u32).is_some()
+    let fs: CompactStats = i72_compact_zero_alloc(mut a, mut empty_out[0..0])
+    assert fs.completed && fs.moved_spans == 0u32 && fs.free_spans_before == 0u32 && fs.free_spans_after == 0u32
+    assert a.compactions_run == 3u64 && a.units_moved_total == 0u64
+
+    // Single interior hole at [0, 8) (free_len == 1, offset 0 != used_units 16): must still compact.
+    assert a.free_pass(0u16, RenderPass.Solid)
+    assert a.free_len == 1u32 && a.used_units == 16u32
+    let fail: CompactStats = i72_compact_zero_alloc(mut a, mut out[0..1])
+    assert !fail.completed && fail.needed_moves == 2u32 && fail.moved_spans == 0u32
+    assert a.compactions_run == 3u64 && out[0u64].src_offset == 777u32
+
+    let ok: CompactStats = i72_compact_zero_alloc(mut a, mut out[0..4])
+    assert ok.completed && ok.moved_spans == 2u32 && ok.needed_moves == 2u32 && ok.units_moved == 16u64
+    assert ok.free_spans_before == 1u32 && ok.free_spans_after == 1u32
+    assert out[0u64].src_offset == 8u32 && out[0u64].dst_offset == 0u32 && out[0u64].len == 8u32
+    assert out[1u64].src_offset == 16u32 && out[1u64].dst_offset == 8u32 && out[1u64].len == 8u32
+    assert a.compactions_run == 4u64 && a.units_moved_total == 16u64
+
+    // Immediate follow-up compaction takes the tail fast path and leaves totals/output unchanged.
+    out[0u64].src_offset = 555u32
+    let again: CompactStats = i72_compact_zero_alloc(mut a, mut out[0..4])
+    assert again.completed && again.moved_spans == 0u32 && again.units_moved == 0u64
+    assert again.free_spans_before == 1u32 && again.free_spans_after == 1u32
+    assert a.compactions_run == 5u64 && a.units_moved_total == 16u64 && out[0u64].src_offset == 555u32
+}
