@@ -1689,3 +1689,89 @@ test "perf_terrain_hooks_v2_live_entrypoints_need_no_worldread" {
         assert on_shutdown()
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn pt_budget_issue_56_rebuild_and_draw() -> (u32, u32) needs { marrow.Core, marrow.WorldRead, marrow.Gpu } {
+    (on_vessel_terrain_rebuild_with_world(), on_vessel_terrain_draw())
+}
+
+test "issue_56_defer_local_mesh_buffers_when_host_owned" {
+    // 1. Compare fresh local vs host-owned init heap bytes.
+    let sim_local: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim_local)
+    let local_bytes: u64 = 0u64
+    provide { marrow.SimHost(sim_local) } {
+        let b0: u64 = std.perf.heap_bytes()
+        assert on_init()
+        local_bytes = std.perf.heap_bytes() - b0
+        match prk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                assert slot.local_mesh_reserved && !slot.host_terrain_owned
+                prk_release_live_box(handle, persisted, move slot)
+            }
+            _ => assert false,
+        }
+        assert on_shutdown()
+    }
+
+    // 2. Host-owned start defers mesh_scratch and draw_batch_*; first host->local reload reserves
+    //    once so the first local rebuild/draw allocates 0 bytes; second toggle retains storage.
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    provide { marrow.SimHost(sim) } {
+        marrow.WorldWrite.set_block(0i32, 2i32, 66i32, 2i32, 1u32)
+        marrow.Save.cfg_set("perf_terrain.enabled", "true")
+        marrow.Save.cfg_set("vessel.mdi_terrain", "true")
+        marrow.Save.cfg_set("render.accel.host", "1")
+
+        let hb0: u64 = std.perf.heap_bytes()
+        assert on_init()
+        let host_bytes: u64 = std.perf.heap_bytes() - hb0
+        if local_bytes > 0u64 {
+            assert host_bytes + 500_000u64 < local_bytes
+        }
+        match prk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                assert slot.host_terrain_owned && !slot.local_mesh_reserved
+                prk_release_live_box(handle, persisted, move slot)
+            }
+            _ => assert false,
+        }
+        assert on_client_tick_with_world() == 0u32
+        assert on_vessel_terrain_rebuild_with_world() == 0u32
+        assert live_resident_section_count() == 0u32
+
+        // First host -> local transition reserves buffers during on_config_reload (outside render loop).
+        marrow.Save.cfg_set("render.accel.host", "0")
+        assert on_config_reload()
+        match prk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                assert !slot.host_terrain_owned && slot.local_mesh_reserved
+                prk_release_live_box(handle, persisted, move slot)
+            }
+            _ => assert false,
+        }
+        assert on_client_tick_with_world() == 1u32
+        let (rb1, dr1): (u32, u32) = pt_budget_issue_56_rebuild_and_draw()
+        assert rb1 == 1u32 && dr1 == 3u32
+        assert live_resident_section_count() == 1u32
+
+        // Toggle local -> host -> local: retained buffers are not reallocated.
+        marrow.Save.cfg_set("render.accel.host", "1")
+        assert on_config_reload()
+        assert live_resident_section_count() == 0u32
+
+        marrow.Save.cfg_set("render.accel.host", "0")
+        let rb0: u64 = std.perf.heap_bytes()
+        assert on_config_reload()
+        let second_reload_bytes: u64 = std.perf.heap_bytes() - rb0
+        assert second_reload_bytes < 4096u64
+        assert on_client_tick_with_world() == 1u32
+        let (rb2, dr2): (u32, u32) = pt_budget_issue_56_rebuild_and_draw()
+        assert rb2 == 1u32 && dr2 == 3u32
+        assert live_resident_section_count() == 1u32
+
+        assert on_shutdown()
+    }
+}

@@ -1133,6 +1133,7 @@ priv struct PerfTerrainLiveBox {
     pub enabled: bool
     pub mdi_enabled: bool
     pub host_terrain_owned: bool
+    pub local_mesh_reserved: bool
     pub has_world_seed: bool
     pub world_seed: u64
     pub has_center_probe: bool
@@ -1413,6 +1414,20 @@ priv fn prk_sync_world_seed(mut box_val: PerfTerrainLiveBox) -> bool needs { mar
     changed
 }
 
+/// Reserves local meshing scratch and per-pass multi-draw buffers once when local terrain
+/// meshing is active. Retained across later host/local toggles to avoid oscillating allocations.
+priv fn prk_ensure_local_mesh_buffers(mut box_val: PerfTerrainLiveBox) {
+    if box_val.local_mesh_reserved || !box_val.enabled || box_val.host_terrain_owned {
+        return
+    }
+    box_val.draw_batch_solid = chunk.multi_draw_batch_new(V2_PASS_BATCH_CAP)
+    box_val.draw_batch_cutout = chunk.multi_draw_batch_new(V2_PASS_BATCH_CAP)
+    box_val.draw_batch_translucent = chunk.multi_draw_batch_new(V2_PASS_BATCH_CAP)
+    box_val.draw_batch_tripwire = chunk.multi_draw_batch_new(V2_PASS_BATCH_CAP)
+    box_val.mesh_scratch = chunk.baked_section_mesh_with_capacity(V2_MESH_SCRATCH_QUADS)
+    box_val.local_mesh_reserved = true
+}
+
 priv fn prk_fresh_box(gen: u64) -> PerfTerrainLiveBox {
     PerfTerrainLiveBox {
         tag: PERF_TERRAIN_LIVE_BOX_TAG,
@@ -1420,6 +1435,7 @@ priv fn prk_fresh_box(gen: u64) -> PerfTerrainLiveBox {
         enabled: true,
         mdi_enabled: true,
         host_terrain_owned: false,
+        local_mesh_reserved: false,
         has_world_seed: false,
         world_seed: 0u64,
         has_center_probe: false,
@@ -1434,16 +1450,16 @@ priv fn prk_fresh_box(gen: u64) -> PerfTerrainLiveBox {
         terrain_sections_removed: 0u64,
         terrain_sections_stale: 0u64,
         last_pass_draws: [0u32; 4],
-        draw_batch_solid: chunk.multi_draw_batch_new(V2_PASS_BATCH_CAP),
-        draw_batch_cutout: chunk.multi_draw_batch_new(V2_PASS_BATCH_CAP),
-        draw_batch_translucent: chunk.multi_draw_batch_new(V2_PASS_BATCH_CAP),
-        draw_batch_tripwire: chunk.multi_draw_batch_new(V2_PASS_BATCH_CAP),
+        draw_batch_solid: chunk.multi_draw_batch_new(0u64),
+        draw_batch_cutout: chunk.multi_draw_batch_new(0u64),
+        draw_batch_translucent: chunk.multi_draw_batch_new(0u64),
+        draw_batch_tripwire: chunk.multi_draw_batch_new(0u64),
         staged_tasks: Vec.with_capacity<SectionBuildTask>(V2_STAGED_TASK_CAP),
         digest_len: 0u32,
         digests: Vec.filled<PrkSectionDigest>(V2_DIGEST_TABLE_LEN, prk_empty_digest()),
         mesher: prk_build_default_mesher(),
         padded: chunk.padded_section_new(),
-        mesh_scratch: chunk.baked_section_mesh_with_capacity(V2_MESH_SCRATCH_QUADS),
+        mesh_scratch: chunk.baked_section_mesh_with_capacity(0u64),
         state: PerfTerrainV2State.new(),
     }
 }
@@ -1488,6 +1504,7 @@ priv fn prk_acquire_live_box(load_cfg: bool) -> PerfTerrainLiveClaim needs { mar
         initial.enabled = prk_apply_cfg(mut initial.state)
         initial.mdi_enabled = prk_cfg_mdi_enabled(initial.enabled)
         initial.host_terrain_owned = if initial.enabled { prk_host_owns_terrain() } else { false }
+        prk_ensure_local_mesh_buffers(mut initial)
     }
     let new_h: u64 = match std.hot.try_box_new_shared<PerfTerrainLiveBox>(move initial) {
         .Ok(val) => val,
@@ -1498,12 +1515,21 @@ priv fn prk_acquire_live_box(load_cfg: bool) -> PerfTerrainLiveClaim needs { mar
     marrow.Core.state_handle_set(new_h)
     if marrow.Core.state_handle_get() != new_h {
         let fallback: PerfTerrainLiveBox = std.hot.try_box_into_inner<PerfTerrainLiveBox>(new_h) ?? prk_fresh_box(1u64)
+        if load_cfg {
+            prk_ensure_local_mesh_buffers(mut fallback)
+        }
         return .Ready { handle: 0u64, persisted: false, fresh: true, slot: move fallback }
     }
     match std.hot.try_box_claim<PerfTerrainLiveBox>(new_h) {
         .Claimed { value } => .Ready { handle: new_h, persisted: true, fresh: true, slot: move value },
         .Busy => .Busy,
-        .Invalid => .Ready { handle: 0u64, persisted: false, fresh: true, slot: prk_fresh_box(1u64) },
+        .Invalid => {
+            let fallback: PerfTerrainLiveBox = prk_fresh_box(1u64)
+            if load_cfg {
+                prk_ensure_local_mesh_buffers(mut fallback)
+            }
+            .Ready { handle: 0u64, persisted: false, fresh: true, slot: move fallback }
+        },
     }
 }
 
@@ -2356,6 +2382,7 @@ pub fn on_init() -> bool needs { marrow.Core } {
             box_val.enabled = prk_apply_cfg(mut box_val.state)
             box_val.mdi_enabled = prk_cfg_mdi_enabled(box_val.enabled)
             box_val.host_terrain_owned = if box_val.enabled { prk_host_owns_terrain() } else { false }
+            prk_ensure_local_mesh_buffers(mut box_val)
             prk_release_live_box(handle, persisted, move box_val)
             marrow.Core.log(marrow.LogLevel.Info, "perf_terrain: initialized resident state")
             true
@@ -2488,6 +2515,7 @@ pub fn on_config_reload() -> bool needs { marrow.Core } {
             box_val.enabled = prk_apply_cfg(mut box_val.state)
             box_val.mdi_enabled = prk_cfg_mdi_enabled(box_val.enabled)
             box_val.host_terrain_owned = if box_val.enabled { prk_host_owns_terrain() } else { false }
+            prk_ensure_local_mesh_buffers(mut box_val)
             let new_mdi_active: bool = box_val.enabled && box_val.mdi_enabled
             if !fresh && (prev_mdi_active != new_mdi_active || prev_host_owned != box_val.host_terrain_owned) {
                 if box_val.host_terrain_owned {
