@@ -1423,3 +1423,48 @@ test "issue_79_anchor_search_early_exit_preserves_exact_decisions_and_budget" {
         tick += 1u64
     }
 }
+@budget(max_heap_allocs: 0)
+priv fn probe_issue_83_sweep_z_zero_alloc(aabb: Aabb, grid: VoxelGrid, delta: f64) -> f64 {
+    sweep_axis_z(aabb, grid, delta)
+}
+
+test "issue_83_sweep_axis_z_empty_layer_fast_reject_and_trim" {
+    let .Some(grid) = VoxelGrid.new(-4i32, 0i32, -2i32, 16u32, 24u32, 64u32) else {
+        assert false
+        return
+    }
+    // Occupied floor below the swept box keeps grid.solid_count > 0.
+    assert grid.set_solid(-4i32, 0i32, -2i32, true)
+    let fwd: Aabb = Aabb.new(0.2f64, 10.0f64, 0.1f64, 0.8f64, 18.0f64, 0.9f64)
+    let back: Aabb = fwd.offset(0.0f64, 0.0f64, 40.0f64)
+
+    // Short (< 3.0) and long (>= 3.0) sweeps through empty layers return exact delta.
+    assert probe_issue_83_sweep_z_zero_alloc(fwd, grid, 2.0f64) == 2.0f64
+    assert probe_issue_83_sweep_z_zero_alloc(back, grid, -2.0f64) == -2.0f64
+    assert probe_issue_83_sweep_z_zero_alloc(fwd, grid, 40.0f64) == 40.0f64
+    assert probe_issue_83_sweep_z_zero_alloc(back, grid, -40.0f64) == -40.0f64
+
+    // Solid on an intersected Y layer outside the X span does not block.
+    assert grid.set_solid(8i32, 14i32, 10i32, true)
+    assert probe_issue_83_sweep_z_zero_alloc(fwd, grid, 40.0f64) == 40.0f64
+    assert probe_issue_83_sweep_z_zero_alloc(back, grid, -40.0f64) == -40.0f64
+
+    // Obstacles on lowest (10), middle (14), and highest (17) intersected Y layers all stop both directions.
+    let ys: [i32; 3] = [10i32, 14i32, 17i32]
+    let yi: u64 = 0u64
+    while yi < ys.len() {
+        let y: i32 = ys[yi]
+        assert grid.set_solid(0i32, y, 20i32, true)
+        let gf: f64 = probe_issue_83_sweep_z_zero_alloc(fwd, grid, 40.0f64)
+        let gb: f64 = probe_issue_83_sweep_z_zero_alloc(back, grid, -40.0f64)
+        assert std.f64.abs(gf - (20.0f64 - 0.9f64)) < 1.0e-9f64
+        assert std.f64.abs(gb - (21.0f64 - 40.1f64)) < 1.0e-9f64
+        assert grid.set_solid(0i32, y, 20i32, false)
+        yi += 1u64
+    }
+
+    // Clearing the remaining intersected-layer solid returns to the full delta.
+    assert grid.set_solid(8i32, 14i32, 10i32, false)
+    assert probe_issue_83_sweep_z_zero_alloc(fwd, grid, 40.0f64) == 40.0f64
+    assert probe_issue_83_sweep_z_zero_alloc(back, grid, -40.0f64) == -40.0f64
+}

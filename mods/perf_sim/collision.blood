@@ -702,6 +702,19 @@ pub fn sweep_axis_z(aabb: Aabb, grid: VoxelGrid, delta: f64) -> f64 {
     if !y_ok {
         return delta
     }
+    let eff_y_lo: u64 = y_lo
+    let eff_y_hi: u64 = y_hi_excl
+    if std.f64.abs(delta) >= 3.0f64 {
+        while eff_y_lo < eff_y_hi && grid.layer_counts[eff_y_lo] == 0u32 {
+            eff_y_lo += 1u64
+        }
+        if eff_y_lo == eff_y_hi {
+            return delta
+        }
+        while eff_y_hi > eff_y_lo && grid.layer_counts[eff_y_hi - 1u64] == 0u32 {
+            eff_y_hi -= 1u64
+        }
+    }
     let words: [u64] = grid.words.view_of()
     if delta > 0.0f64 {
         let (z_ok, z_lo, z_hi_incl) = clamp_sweep_pos(aabb.max_z, delta, oz, oz + sz.to_i64())
@@ -710,8 +723,8 @@ pub fn sweep_axis_z(aabb: Aabb, grid: VoxelGrid, delta: f64) -> f64 {
         }
         let z: u64 = z_lo
         while z <= z_hi_incl {
-            let y: u64 = y_lo
-            while y < y_hi_excl {
+            let y: u64 = eff_y_lo
+            while y < eff_y_hi {
                 if grid.layer_counts[y] != 0u32 {
                     if has_any_in_x_span(words, (y * sz + z) * sx, x_lo, x_hi_excl) {
                         let gap: f64 = (oz + z.to_i64()).to_f64() - aabb.max_z
@@ -733,8 +746,8 @@ pub fn sweep_axis_z(aabb: Aabb, grid: VoxelGrid, delta: f64) -> f64 {
         }
         let z: u64 = z_hi_incl
         loop {
-            let y: u64 = y_lo
-            while y < y_hi_excl {
+            let y: u64 = eff_y_lo
+            while y < eff_y_hi {
                 if grid.layer_counts[y] != 0u32 {
                     if has_any_in_x_span(words, (y * sz + z) * sx, x_lo, x_hi_excl) {
                         let gap: f64 = (oz + z.to_i64() + 1i64).to_f64() - aabb.min_z
