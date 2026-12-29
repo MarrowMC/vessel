@@ -1314,3 +1314,61 @@ test "issue_63_direct_clock_sweep_full_unpinned_exact_order" {
     assert !c.insert(6u32, q[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE).is_missing()
     assert c.peek(3u32) is .Some(_) && c.peek(1u32) is .None
 }
+
+test "issue_64_tail_span_fast_path_preserves_first_fit_split_and_resets" {
+    let c: DynamicModelCache = DynamicModelCache.new(32u32)
+    let q32: [u8; 32] = [0x11u8; 32]
+    let q64: [u8; 64] = [0x22u8; 64]
+    let q96: [u8; 96] = [0x33u8; 96]
+    let empty: [u8; 0] = []
+
+    // Seed 8 small (32 B) models and 1 large (96 B) model; free 4 small ones (prefix max = 32).
+    for i in 0u32..8u32 {
+        assert !c.insert(i, q32[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE).is_missing()
+    }
+    let big: BakedModel = c.insert(100u32, q96[0..96], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    assert big.quad_offset == 256u32
+    for i in 0u32..4u32 {
+        assert c.invalidate_state(i * 2u32)
+    }
+    assert c.max_free_len == 32u32
+
+    // Repeatedly free and reinsert the 96 B model: tail fast path reuses offset 256 and restores max_free_len = 32.
+    for _k in 0u32..8u32 {
+        assert c.invalidate_state(100u32)
+        assert c.prefix_max_free_len == 32u32 && c.max_free_len == 96u32
+        let nx: BakedModel = c.insert(100u32, q96[0..96], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+        assert nx.quad_offset == 256u32 && c.max_free_len == 32u32
+    }
+
+    // Tail split: free 96 B, insert 64 B -> tail shrinks to 32 B, max_free_len becomes 32, prefix stays 32.
+    assert c.invalidate_state(100u32)
+    let mid: BakedModel = c.insert(101u32, q64[0..64], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    assert mid.quad_offset == 256u32 && c.max_free_len == 32u32 && c.prefix_max_free_len == 32u32
+
+    // First-fit preserved when an earlier hole CAN fit: inserting 32 B picks offset 0, not the tail at 320.
+    let small: BakedModel = c.insert(102u32, q32[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    assert small.quad_offset == 0u32
+    // Swap-remove invalidated prefix_max_free_len.
+    assert c.prefix_max_free_len == std.u32.MAX
+
+    // Empty payload does not disturb bounds.
+    let ze: BakedModel = c.insert(103u32, empty[0..0], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    assert !ze.is_missing() && ze.quad_count == 0u32
+
+    // Two large holes: earlier 64 B hole must be chosen before a newly freed 96 B tail for a 64 B insert.
+    let big2: BakedModel = c.insert(104u32, q96[0..96], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    assert !big2.is_missing()
+    assert c.invalidate_state(101u32) // 64 B at offset 256
+    assert c.invalidate_state(104u32) // 96 B at tail
+    assert c.prefix_max_free_len == 64u32 && c.max_free_len == 96u32
+    let pick64: BakedModel = c.insert(105u32, q64[0..64], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    assert pick64.quad_offset == 256u32
+
+    // compact and invalidate_all both reset prefix_max_free_len to 0.
+    c.compact()
+    assert c.max_free_len == 0u32 && c.prefix_max_free_len == 0u32
+    assert c.invalidate_state(105u32)
+    c.invalidate_all()
+    assert c.max_free_len == 0u32 && c.prefix_max_free_len == 0u32
+}

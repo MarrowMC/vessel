@@ -192,6 +192,9 @@ pub struct DynamicModelCache {
     priv free_len: Vec<u32>
     /// Upper bound on the largest byte length currently stored in `free_len` (`0` when empty).
     priv max_free_len: u32
+    /// Upper bound on `free_len[0 .. free_len.len() - 1]` when `free_len.len() > 1`
+    /// (`std.u32.MAX` when unknown). Allows O(1) reuse of the tail span while preserving first-fit.
+    priv prefix_max_free_len: u32 = 0u32
     /// Contiguous backing byte slab storing resident cached model quads.
     priv quad_arena: std.bytes.Bytes
     /// Immutable 6-quad fallback payload returned for `MISSING_MODEL_ID` and stale handles.
@@ -574,6 +577,7 @@ priv fn release_span(mut c: DynamicModelCache, off: u32, span_cap: u32) {
     if span_cap == 0u32 {
         return
     }
+    c.prefix_max_free_len = c.max_free_len
     c.free_off.push(off)
     c.free_len.push(span_cap)
     if span_cap > c.max_free_len {
@@ -591,6 +595,7 @@ priv fn remove_free_entry(mut c: DynamicModelCache, idx: u64) {
     }
     c.free_off.truncate(last)
     c.free_len.truncate(last)
+    c.prefix_max_free_len = if last == 0u64 { 0u32 } else { std.u32.MAX }
 }
 
 /// Compacts all live resident quad spans tightly from offset `0` of `quad_arena`,
@@ -607,6 +612,7 @@ pub fn DynamicModelCache.compact(mut c: DynamicModelCache) {
         c.free_off.clear()
         c.free_len.clear()
         c.max_free_len = 0u32
+        c.prefix_max_free_len = 0u32
         c.dead_bytes = 0u64
         return
     }
@@ -633,6 +639,7 @@ pub fn DynamicModelCache.compact(mut c: DynamicModelCache) {
     c.free_off.clear()
     c.free_len.clear()
     c.max_free_len = 0u32
+    c.prefix_max_free_len = 0u32
     c.dead_bytes = 0u64
 }
 
@@ -650,38 +657,65 @@ priv fn write_quad_span(mut c: DynamicModelCache, data: [u8]) -> Option<(u32, u3
     let need_u32: u32 = need.to_u32()
     // First-fit lookup in the free list, skipped in O(1) when no hole can fit `need_u32`.
     if need_u32 <= c.max_free_len {
-        let fi: u64 = 0u64
         let flen: u64 = c.free_len.len()
-        let observed_max: u32 = 0u32
-        while fi < flen {
-            let avail: u32 = c.free_len[fi]
+        if flen > 1u64 && c.prefix_max_free_len < need_u32 {
+            // Every entry before the tail is strictly smaller than `need_u32`, so the tail is
+            // the only possible first-fit candidate.
+            let last: u64 = flen - 1u64
+            let avail: u32 = c.free_len[last]
+            let pmax: u32 = c.prefix_max_free_len
             if avail >= need_u32 {
-                let off: u32 = c.free_off[fi]
+                let off: u32 = c.free_off[last]
                 c.quad_arena.copy_from_slice(off.to_u64(), data, 0u64, need)
                 let rem: u32 = avail - need_u32
                 if rem >= COMPACT_QUAD_BYTES.to_u32() {
-                    c.free_off[fi] = off + need_u32
-                    c.free_len[fi] = rem
-                    if flen == 1u64 {
-                        c.max_free_len = rem
-                    }
+                    c.free_off[last] = off + need_u32
+                    c.free_len[last] = rem
+                    c.max_free_len = if rem > pmax { rem } else { pmax }
                     c.dead_bytes = std.u64.saturating_sub(c.dead_bytes, need)
                     return .Some((off, need_u32))
                 }
-                remove_free_entry(mut c, fi)
-                if c.free_len.len() == 0u64 {
-                    c.max_free_len = 0u32
-                }
+                c.free_off.truncate(last)
+                c.free_len.truncate(last)
+                c.max_free_len = pmax
+                c.prefix_max_free_len = std.u32.MAX
                 c.dead_bytes = std.u64.saturating_sub(c.dead_bytes, avail.to_u64())
                 return .Some((off, avail))
             }
-            if avail > observed_max {
-                observed_max = avail
+            c.max_free_len = if avail > pmax { avail } else { pmax }
+        } else {
+            let fi: u64 = 0u64
+            let observed_max: u32 = 0u32
+            while fi < flen {
+                let avail: u32 = c.free_len[fi]
+                if avail >= need_u32 {
+                    let off: u32 = c.free_off[fi]
+                    c.quad_arena.copy_from_slice(off.to_u64(), data, 0u64, need)
+                    let rem: u32 = avail - need_u32
+                    if rem >= COMPACT_QUAD_BYTES.to_u32() {
+                        c.free_off[fi] = off + need_u32
+                        c.free_len[fi] = rem
+                        if flen == 1u64 {
+                            c.max_free_len = rem
+                        }
+                        c.dead_bytes = std.u64.saturating_sub(c.dead_bytes, need)
+                        return .Some((off, need_u32))
+                    }
+                    remove_free_entry(mut c, fi)
+                    if c.free_len.len() == 0u64 {
+                        c.max_free_len = 0u32
+                    }
+                    c.dead_bytes = std.u64.saturating_sub(c.dead_bytes, avail.to_u64())
+                    return .Some((off, avail))
+                }
+                if avail > observed_max {
+                    observed_max = avail
+                }
+                fi += 1u64
             }
-            fi += 1u64
+            // Tighten the upper bound after a full miss so subsequent oversized inserts skip the scan.
+            c.max_free_len = observed_max
         }
-        // Tighten the upper bound after a full miss so subsequent oversized inserts skip the scan.
-        c.max_free_len = observed_max
     }
     // Compact dead gaps before growing past the threshold or hitting the u32 ceiling.
     let cur: u64 = c.quad_arena.len()
@@ -1091,6 +1125,7 @@ pub fn DynamicModelCache.invalidate_all(mut c: DynamicModelCache) {
     c.free_off.clear()
     c.free_len.clear()
     c.max_free_len = 0u32
+    c.prefix_max_free_len = 0u32
     c.dead_bytes = 0u64
     c.live_count = 0u32
     c.pinned_count = 0u32
