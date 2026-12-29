@@ -1573,6 +1573,62 @@ test "issue_85_consecutive_same_chunk_cadence_reuse_and_per_event_budget" {
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn probe_issue_86_clear_zero_alloc(mut grid: VoxelGrid) {
+    grid.clear()
+}
+
+priv fn assert_grid_all_zero(grid: VoxelGrid) {
+    assert grid.solid_count == 0u64
+    let wi: u64 = 0u64
+    while wi < grid.words.len() {
+        assert grid.words[wi] == 0u64
+        wi += 1u64
+    }
+    let li: u64 = 0u64
+    while li < grid.layer_counts.len() {
+        assert grid.layer_counts[li] == 0u32
+        li += 1u64
+    }
+}
+
+test "issue_86_voxel_grid_sparse_clear_aligned_unaligned_and_dense" {
+    // 1. Small grid (32^3 = 512 words < VOXEL_SPARSE_CLEAR_MIN_WORDS) uses contiguous clear.
+    let .Some(small) = VoxelGrid.new(0i32, 0i32, 0i32, 32u32, 32u32, 32u32) else { assert false; return }
+    probe_issue_86_clear_zero_alloc(mut small)
+    assert small.set_solid(31i32, 17i32, 31i32, true)
+    probe_issue_86_clear_zero_alloc(mut small)
+    assert_grid_all_zero(small)
+
+    // 2. Large unaligned grid (65 x 64 x 63, stride = 4095 bits, not a multiple of 64):
+    //    place solids on exact first/last bits of adjacent layers sharing a boundary word.
+    let .Some(un) = VoxelGrid.new(0i32, 0i32, 0i32, 65u32, 64u32, 63u32) else { assert false; return }
+    assert un.set_solid(0i32, 0i32, 0i32, true)
+    assert un.set_solid(64i32, 0i32, 62i32, true)
+    assert un.set_solid(0i32, 1i32, 0i32, true)
+    assert un.set_solid(64i32, 31i32, 62i32, true)
+    assert un.set_solid(64i32, 63i32, 62i32, true)
+    assert un.solid_count == 5u64
+    probe_issue_86_clear_zero_alloc(mut un)
+    assert_grid_all_zero(un)
+
+    // 3. Large aligned sparse grid (64^3 = 4096 words), then dense (> layers / 4 = 16 solids).
+    let .Some(big) = VoxelGrid.new(-10i32, 0i32, -10i32, 64u32, 64u32, 64u32) else { assert false; return }
+    assert big.set_solid(-10i32, 5i32, -10i32, true)
+    assert big.set_solid(53i32, 5i32, 53i32, true)
+    probe_issue_86_clear_zero_alloc(mut big)
+    assert_grid_all_zero(big)
+
+    let y: i32 = 0i32
+    while y < 64i32 {
+        assert big.set_solid(0i32, y, 0i32, true)
+        y += 1i32
+    }
+    assert big.solid_count == 64u64
+    probe_issue_86_clear_zero_alloc(mut big)
+    assert_grid_all_zero(big)
+}
+
 priv fn assert_poi_section_kind_union_exact(idx: PoiSpatialIndex, sx: i32, sy: i32, sz: i32) {
     if idx.buckets.len() == 0u64 {
         return

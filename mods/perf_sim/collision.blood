@@ -182,18 +182,50 @@ pub fn VoxelGrid.is_empty(grid: VoxelGrid) -> bool {
     grid.solid_count == 0u64
 }
 
+/// Minimum packed word count before `VoxelGrid.clear` considers the sparse per-layer path
+/// (keeps `16^3` = 64 and `32^3` = 512 word grids on the contiguous clear).
+priv const VOXEL_SPARSE_CLEAR_MIN_WORDS: u64 = 1024u64
+
 /// Clears every solid voxel back to air while preserving dimensions and backing storage.
 pub fn VoxelGrid.clear(mut grid: VoxelGrid) {
     if grid.solid_count == 0u64 {
         return
     }
     let wn: u64 = grid.words.len()
+    let ln: u64 = grid.layer_counts.len()
+    if wn >= VOXEL_SPARSE_CLEAR_MIN_WORDS
+        && ln > 1u64
+        && wn / 32u64 >= ln
+        && grid.solid_count <= ln / 4u64
+    {
+        let stride: u64 = grid.size_x.to_u64() * grid.size_z.to_u64()
+        let rem_solids: u64 = grid.solid_count
+        let y: u64 = 0u64
+        while y < ln && rem_solids > 0u64 {
+            let lc: u32 = grid.layer_counts[y]
+            if lc != 0u32 {
+                let bit_lo: u64 = y * stride
+                let bit_hi_incl: u64 = bit_lo + stride - 1u64
+                let sw: u64 = bit_lo >> 6u64
+                let sw_hi: u64 = bit_hi_incl >> 6u64
+                while sw <= sw_hi {
+                    grid.words[sw] = 0u64
+                    sw += 1u64
+                }
+                grid.layer_counts[y] = 0u32
+                let lcu: u64 = lc.to_u64()
+                rem_solids = if rem_solids >= lcu { rem_solids - lcu } else { 0u64 }
+            }
+            y += 1u64
+        }
+        grid.solid_count = 0u64
+        return
+    }
     let wi: u64 = 0u64
     while wi < wn {
         grid.words[wi] = 0u64
         wi += 1u64
     }
-    let ln: u64 = grid.layer_counts.len()
     let li: u64 = 0u64
     while li < ln {
         grid.layer_counts[li] = 0u32
