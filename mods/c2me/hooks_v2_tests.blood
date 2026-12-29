@@ -518,3 +518,90 @@ test "c2me_hooks_v2_vanilla_parity_stays_cold_and_first_reload_initializes" {
     let logs: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.logs.len() })
     assert logs == 0u64
 }
+
+test "issue_54_fresh_init_builds_single_scheduler_and_reinit_resets" {
+    // Measure one standalone default scheduler and one overridden (8-worker) scheduler.
+    let def_cfg: C2meConfig = cmk_default_env_cfg().normalized()
+    let b0: u64 = std.perf.heap_bytes()
+    let _probe_def: ChunkGenScheduler = ChunkGenScheduler.new(def_cfg)
+    let def_sched_bytes: u64 = std.perf.heap_bytes() - b0
+
+    // 1. Fresh default on_init allocates only one scheduler (not two).
+    let sim1: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim1)
+    provide { marrow.SimHost(sim1) } {
+        let s0: u64 = std.perf.heap_bytes()
+        assert on_init()
+        let init_bytes: u64 = std.perf.heap_bytes() - s0
+        if def_sched_bytes > 0u64 {
+            assert init_bytes < def_sched_bytes + def_sched_bytes / 2u64
+        }
+        assert live_generation() == 1u64
+        assert live_enabled()
+
+        // Seed pending and in-flight work, then re-init: must reset scheduler and bump generation.
+        match cmk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                let bv: C2meLiveBox = move slot
+                bv.state.scheduler.enforce_dependencies = false
+                assert bv.state.scheduler.enqueue(1u32, 0i32, 0i32, .StructureStarts, 33i32) is .Some(_)
+                assert bv.state.scheduler.enqueue(1u32, 10i32, 0i32, .StructureStarts, 33i32) is .Some(_)
+                assert bv.state.scheduler.try_pop_ready(0u32) is .Some(_)
+                assert bv.state.scheduler.pending_count() == 1u32
+                cmk_release_live_box(handle, persisted, move bv)
+            }
+            _ => assert false,
+        }
+        marrow.Save.cfg_set("c2me.worker_threads", "6")
+        assert on_init()
+        assert live_generation() == 2u64
+        match cmk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                assert slot.state.initialized
+                assert slot.state.scheduler.pending_count() == 0u32
+                assert slot.state.config.global_executor_parallelism == 6u32
+                cmk_release_live_box(handle, persisted, move slot)
+            }
+            _ => assert false,
+        }
+        assert on_shutdown() == 0u32
+    }
+
+    // 2. Fresh on_init with worker override builds only one scheduler (not three).
+    let ov_cfg: C2meConfig = cmk_default_env_cfg()
+    ov_cfg.global_executor_parallelism = 8u32
+    let ov_norm: C2meConfig = ov_cfg.normalized()
+    let ob0: u64 = std.perf.heap_bytes()
+    let _probe_ov: ChunkGenScheduler = ChunkGenScheduler.new(ov_norm)
+    let ov_sched_bytes: u64 = std.perf.heap_bytes() - ob0
+
+    let sim2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim2)
+    provide { marrow.SimHost(sim2) } {
+        marrow.Save.cfg_set("c2me.worker_threads", "8")
+        let s0: u64 = std.perf.heap_bytes()
+        assert on_init()
+        let init_bytes: u64 = std.perf.heap_bytes() - s0
+        if ov_sched_bytes > 0u64 {
+            assert init_bytes < ov_sched_bytes + ov_sched_bytes / 2u64
+        }
+        match cmk_try_claim_existing() {
+            .Ready { handle, persisted, fresh: _, slot } => {
+                assert slot.state.config.global_executor_parallelism == 8u32
+                cmk_release_live_box(handle, persisted, move slot)
+            }
+            _ => assert false,
+        }
+        assert on_shutdown() == 0u32
+    }
+
+    // 3. Disabled fresh on_init does not anchor a live box.
+    let sim3: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim3)
+    provide { marrow.SimHost(sim3) } {
+        marrow.Save.cfg_set("c2me.enabled", "false")
+        assert on_init()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert !live_enabled()
+    }
+}
