@@ -590,7 +590,9 @@ pub struct ChunkGenScheduler {
     priv max_pending: u32
     /// Current number of queued tickets.
     priv pending_len: u32
-    /// Sorted list of active ticket slot indices (`0..pending_len`).
+    /// Logical start offset of live entries inside `order` (`order_head..order_head + pending_len`).
+    priv order_head: u32
+    /// Sorted list of active ticket slot indices (`order_head..order_head + pending_len`).
     priv order: Vec<u32>
     /// Free-slot stack for `O(1)` zero-alloc slot reuse.
     priv free_stack: Vec<u32>
@@ -701,6 +703,7 @@ pub fn ChunkGenScheduler.new(cfg: C2meConfig) -> ChunkGenScheduler {
         stale_dropped_count: 0u64,
         max_pending: n.max_pending_tickets,
         pending_len: 0u32,
+        order_head: 0u32,
         order: Vec.filled<u32>(cap_u64, 0u32),
         free_stack: move free_stack,
         free_len: n.max_pending_tickets,
@@ -863,7 +866,76 @@ priv fn slot_less(sched: ChunkGenScheduler, a_slot: u32, b_slot: u32) -> bool {
     sched.t_seq[a] < sched.t_seq[b]
 }
 
+@budget(max_heap_allocs: 0)
+priv fn sched_order_compact(mut sched: ChunkGenScheduler) {
+    let head: u64 = sched.order_head.to_u64()
+    if head == 0u64 {
+        return
+    }
+    let n: u64 = sched.pending_len.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        sched.order[i] = sched.order[head + i]
+        i += 1u64
+    }
+    sched.order_head = 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sched_order_push(mut sched: ChunkGenScheduler, slot: u32) {
+    let len: u64 = sched.pending_len.to_u64()
+    if sched.order_head.to_u64() + len >= sched.order.len() {
+        sched_order_compact(mut sched)
+    }
+    let head: u64 = sched.order_head.to_u64()
+    let abs_pos: u64 = head + len
+    sched.order[abs_pos] = slot
+    sched.pending_len += 1u32
+    if !sched.order_dirty && len > 0u64 {
+        let prev_slot: u32 = sched.order[abs_pos - 1u64]
+        if slot_less(sched, slot, prev_slot) {
+            sched.order_dirty = true
+        }
+    }
+}
+
+/// Removes the pending entry at logical offset `rel_i` (`0..pending_len`).
+/// Front removal (`rel_i == 0`) is O(1); interior removal shifts the shorter side.
+@budget(max_heap_allocs: 0)
+priv fn sched_order_remove_at(mut sched: ChunkGenScheduler, rel_i: u64) {
+    let n: u64 = sched.pending_len.to_u64()
+    let head: u64 = sched.order_head.to_u64()
+    if rel_i == 0u64 {
+        sched.pending_len -= 1u32
+        if sched.pending_len == 0u32 {
+            sched.order_head = 0u32
+        } else {
+            sched.order_head += 1u32
+        }
+        return
+    }
+    if rel_i * 2u64 < n {
+        let k: u64 = rel_i
+        while k > 0u64 {
+            sched.order[head + k] = sched.order[head + k - 1u64]
+            k -= 1u64
+        }
+        sched.order_head += 1u32
+    } else {
+        let k: u64 = rel_i
+        while k + 1u64 < n {
+            sched.order[head + k] = sched.order[head + k + 1u64]
+            k += 1u64
+        }
+    }
+    sched.pending_len -= 1u32
+    if sched.pending_len == 0u32 {
+        sched.order_head = 0u32
+    }
+}
+
 priv fn sort_pending_order(mut sched: ChunkGenScheduler) {
+    sched_order_compact(mut sched)
     let n: u64 = sched.pending_len.to_u64()
     if n <= 1u64 {
         sched.order_dirty = false
@@ -1023,15 +1095,7 @@ pub fn ChunkGenScheduler.enqueue_with(
     sched.t_sy[si] = 0i32
     sched.t_gen[si] = sched_alloc_gen(mut sched)
     sched_ck_link(mut sched, slot)
-    let pos: u64 = sched.pending_len.to_u64()
-    sched.order[pos] = slot
-    sched.pending_len += 1u32
-    if !sched.order_dirty && pos > 0u64 {
-        let prev_slot: u32 = sched.order[pos - 1u64]
-        if slot_less(sched, slot, prev_slot) {
-            sched.order_dirty = true
-        }
-    }
+    sched_order_push(mut sched, slot)
     .Some(seq)
 }
 
@@ -1059,8 +1123,9 @@ pub fn ChunkGenScheduler.set_focus(mut sched: ChunkGenScheduler, fx: i32, fz: i3
     sched.focus_z = fz
     let i: u64 = 0u64
     let n: u64 = sched.pending_len.to_u64()
+    let head: u64 = sched.order_head.to_u64()
     while i < n {
-        let si: u64 = sched.order[i].to_u64()
+        let si: u64 = sched.order[head + i].to_u64()
         sched.t_dist[si] = chebyshev_dist(sched.t_cx[si], sched.t_cz[si], fx, fz)
         i += 1u64
     }
@@ -1176,15 +1241,10 @@ pub fn ChunkGenScheduler.cancel_ticket(mut sched: ChunkGenScheduler, seq: u64) -
     let i: u64 = 0u64
     let n: u64 = sched.pending_len.to_u64()
     while i < n {
-        let slot: u32 = sched.order[i]
+        let slot: u32 = sched.order[sched.order_head.to_u64() + i]
         if sched.t_seq[slot.to_u64()] == seq {
-            let k: u64 = i
-            while k + 1u64 < n {
-                sched.order[k] = sched.order[k + 1u64]
-                k += 1u64
-            }
+            sched_order_remove_at(mut sched, i)
             sched_ck_unlink(mut sched, slot)
-            sched.pending_len -= 1u32
             sched.free_stack[sched.free_len.to_u64()] = slot
             sched.free_len += 1u32
             sched.cancelled_count += 1u64
@@ -1218,7 +1278,7 @@ pub fn ChunkGenScheduler.try_pop_ready(
     let n: u64 = sched.pending_len.to_u64()
     let i: u64 = 0u64
     while i < n {
-        let slot: u32 = sched.order[i]
+        let slot: u32 = sched.order[sched.order_head.to_u64() + i]
         let si: u64 = slot.to_u64()
         let st: ChunkStatus = match ChunkStatus.from_index(sched.t_status[si]) {
             .Some(v) => v,
@@ -1235,13 +1295,8 @@ pub fn ChunkGenScheduler.try_pop_ready(
         let sy: i32 = sched.t_sy[si]
         let gen: u64 = sched.t_gen[si]
         if !sched_is_gen_live(sched, world_id, kind, cx, sy, cz, gen) {
-            let dk: u64 = i
-            while dk + 1u64 < n {
-                sched.order[dk] = sched.order[dk + 1u64]
-                dk += 1u64
-            }
+            sched_order_remove_at(mut sched, i)
             sched_ck_unlink(mut sched, slot)
-            sched.pending_len -= 1u32
             n -= 1u64
             sched.free_stack[sched.free_len.to_u64()] = slot
             sched.free_len += 1u32
@@ -1285,13 +1340,8 @@ pub fn ChunkGenScheduler.try_pop_ready(
                     generation: gen,
                     epoch: sched.global_epoch,
                 }
-                let k: u64 = i
-                while k + 1u64 < n {
-                    sched.order[k] = sched.order[k + 1u64]
-                    k += 1u64
-                }
+                sched_order_remove_at(mut sched, i)
                 sched_ck_unlink(mut sched, slot)
-                sched.pending_len -= 1u32
                 sched.free_stack[sched.free_len.to_u64()] = slot
                 sched.free_len += 1u32
                 sched.worker_in_flight[wi] += 1u32
@@ -1524,8 +1574,9 @@ pub fn ChunkGenScheduler.tier_counts(sched: ChunkGenScheduler) -> [u32; 4] {
     let counts: [u32; 4] = [0u32; 4]
     let i: u64 = 0u64
     let n: u64 = sched.pending_len.to_u64()
+    let head: u64 = sched.order_head.to_u64()
     while i < n {
-        let si: u64 = sched.order[i].to_u64()
+        let si: u64 = sched.order[head + i].to_u64()
         let eff: i32 = sched.effective_level(sched.t_world_id[si], sched.t_cx[si], sched.t_cz[si], sched.t_level[si])
         let ti: u64 = C2mePriorityTier.from_level(eff).index().to_u64()
         counts[ti] += 1u32
@@ -1573,17 +1624,12 @@ pub fn ChunkGenScheduler.cancel_chunk(
     let i: u64 = 0u64
     let n: u64 = sched.pending_len.to_u64()
     while i < n {
-        let slot: u32 = sched.order[i]
+        let slot: u32 = sched.order[sched.order_head.to_u64() + i]
         let si: u64 = slot.to_u64()
         if sched.t_world_id[si] == world_id && sched.t_cx[si] == cx && sched.t_cz[si] == cz {
-            let k: u64 = i
-            while k + 1u64 < n {
-                sched.order[k] = sched.order[k + 1u64]
-                k += 1u64
-            }
+            sched_order_remove_at(mut sched, i)
             sched_ck_unlink(mut sched, slot)
             n -= 1u64
-            sched.pending_len -= 1u32
             sched.free_stack[sched.free_len.to_u64()] = slot
             sched.free_len += 1u32
             removed += 1u32
@@ -1614,7 +1660,7 @@ pub fn ChunkGenScheduler.cancel_section_mesh(
     let i: u64 = 0u64
     let n: u64 = sched.pending_len.to_u64()
     while i < n {
-        let slot: u32 = sched.order[i]
+        let slot: u32 = sched.order[sched.order_head.to_u64() + i]
         let si: u64 = slot.to_u64()
         if sched.t_kind[si] == mesh_tag
             && sched.t_world_id[si] == world_id
@@ -1622,14 +1668,9 @@ pub fn ChunkGenScheduler.cancel_section_mesh(
             && sched.t_sy[si] == section_y
             && sched.t_cz[si] == cz
         {
-            let k: u64 = i
-            while k + 1u64 < n {
-                sched.order[k] = sched.order[k + 1u64]
-                k += 1u64
-            }
+            sched_order_remove_at(mut sched, i)
             sched_ck_unlink(mut sched, slot)
             n -= 1u64
-            sched.pending_len -= 1u32
             sched.free_stack[sched.free_len.to_u64()] = slot
             sched.free_len += 1u32
             removed += 1u32
@@ -1651,13 +1692,15 @@ pub fn ChunkGenScheduler.cancel_section_mesh(
 pub fn ChunkGenScheduler.cancel_all(mut sched: ChunkGenScheduler) -> u32 {
     let removed: u32 = sched.pending_len
     let i: u64 = 0u64
+    let head: u64 = sched.order_head.to_u64()
     while i < removed.to_u64() {
-        let slot: u32 = sched.order[i]
+        let slot: u32 = sched.order[head + i]
         sched_ck_unlink(mut sched, slot)
         sched.free_stack[sched.free_len.to_u64()] = slot
         sched.free_len += 1u32
         i += 1u64
     }
+    sched.order_head = 0u32
     sched.pending_len = 0u32
     sched.order_dirty = false
     sched.cancelled_count += removed.to_u64()
@@ -1714,15 +1757,7 @@ pub fn ChunkGenScheduler.enqueue_mesh(
     sched.t_sy[si] = section_y
     sched.t_gen[si] = sched_alloc_gen(mut sched)
     sched_ck_link(mut sched, slot)
-    let pos: u64 = sched.pending_len.to_u64()
-    sched.order[pos] = slot
-    sched.pending_len += 1u32
-    if !sched.order_dirty && pos > 0u64 {
-        let prev_slot: u32 = sched.order[pos - 1u64]
-        if slot_less(sched, slot, prev_slot) {
-            sched.order_dirty = true
-        }
-    }
+    sched_order_push(mut sched, slot)
     .Some(seq)
 }
 

@@ -1084,3 +1084,70 @@ test "issue_37_indexed_update_ticket_level_dups_worlds_cancel_reuse_and_zero_all
     assert sched.enqueue(1u32, 5i32, 0i32, .StructureStarts, 33i32) is .Some(_)
     assert sched.update_ticket_level(1u32, 5i32, 0i32, 25i32) == 1u32
 }
+@budget(max_heap_allocs: 0)
+priv fn probe_issue_38_drain_zero_alloc(mut sched: ChunkGenScheduler, n: u32) -> u64 {
+    let sum: u64 = 0u64
+    let i: u32 = 0u32
+    while i < n {
+        let .Some(job) = sched.try_pop_ready(0u32) else { return 0u64 }
+        sum += job.seq
+        let _ = sched.complete_ticket(job, false)
+        i += 1u32
+    }
+    sum
+}
+
+test "issue_38_logical_head_drain_compaction_and_contention_order" {
+    let n: u32 = 512u32
+    let cfg: C2meConfig = C2meConfig.default(4u32)
+    cfg.max_pending_tickets = n
+    let sched: ChunkGenScheduler = ChunkGenScheduler.new(cfg)
+    sched.enforce_dependencies = false
+    let i: u32 = 0u32
+    while i < n {
+        assert sched.enqueue(1u32, i.to_i32(), 0i32, .StructureStarts, 33i32) is .Some(_)
+        i += 1u32
+    }
+    let u: u32 = 0u32
+    while u < n {
+        assert sched.update_ticket_level(1u32, u.to_i32(), 0i32, 31i32) == 1u32
+        u += 1u32
+    }
+    assert probe_issue_38_drain_zero_alloc(mut sched, n) == (512u64 * 513u64) / 2u64
+    assert sched.pending_count() == 0u32
+
+    // Interleaved enqueue/pop past capacity forces amortized compaction and preserves FIFO/priority order.
+    let cfg2: C2meConfig = C2meConfig.default(4u32)
+    cfg2.max_pending_tickets = 8u32
+    let s2: ChunkGenScheduler = ChunkGenScheduler.new(cfg2)
+    s2.enforce_dependencies = false
+    let k: i32 = 0i32
+    while k < 6i32 {
+        assert s2.enqueue(1u32, k * 10i32, 0i32, .StructureStarts, 33i32) is .Some(_)
+        k += 1i32
+    }
+    let r: i32 = 0i32
+    while r < 4i32 {
+        let .Some(j) = s2.try_pop_ready(0u32) else { assert false; return }
+        assert j.cx == r * 10i32
+        let _ = s2.complete_ticket(j, false)
+        r += 1i32
+    }
+    // 2 remain (40, 50) at order_head=4; pushing 6 more hits cap=8 and compacts.
+    let m: i32 = 6i32
+    while m < 12i32 {
+        assert s2.enqueue(1u32, m * 10i32, 0i32, .StructureStarts, 33i32) is .Some(_)
+        m += 1i32
+    }
+    assert s2.pending_count() == 8u32
+    // Contend on chunk (40, 0) while popping (50, 0) from interior (prefix-shift path).
+    let .Some(hold) = s2.try_pop_ready(0u32) else { assert false; return }
+    assert hold.cx == 40i32
+    assert s2.enqueue(1u32, 40i32, 0i32, .Biomes, 1i32) is .Some(_)
+    let .Some(next) = s2.try_pop_ready(1u32) else { assert false; return }
+    assert next.cx == 50i32
+    let _ = s2.complete_ticket(hold, false)
+    let _ = s2.complete_ticket(next, false)
+    let .Some(unblocked) = s2.try_pop_ready(0u32) else { assert false; return }
+    assert unblocked.cx == 40i32 && unblocked.ticket_level == 1i32
+}
