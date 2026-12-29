@@ -1867,3 +1867,126 @@ test "issue_82_poi_cumulative_shell_budget_fallback" {
     assert rn == .Some(PoiMatch { entry: PoiEntry.new(8i32, 0i32, 0i32, POI_BED, 3u32), dist_sq: 64u64 })
     assert !sn.used_bucket_scan
 }
+
+@budget(max_heap_allocs: 0)
+priv fn probe_issue_99_select_zero_alloc(
+    mut th: ChunkTickThrottler,
+    cands: [ChunkCoord],
+    anchors: [ChunkAnchor],
+    mut out: [u32],
+) -> u32 {
+    th.select_chunks_into(cands, anchors, mut out)
+}
+
+priv fn assert_issue_99_select_parity(
+    cfg: ChunkTickThrottleConfig,
+    raw_override_full: Option<u32>,
+    raw_override_max: Option<u32>,
+    tick: u64,
+    cands: [ChunkCoord],
+    anchors: [ChunkAnchor],
+    out_cap: u64,
+) {
+    let th_b: ChunkTickThrottler = ChunkTickThrottler.new(cfg)
+    let th_r: ChunkTickThrottler = ChunkTickThrottler.new(cfg)
+    if raw_override_full is .Some(fr) {
+        th_b.config.full_rate_radius = fr
+        th_r.config.full_rate_radius = fr
+    }
+    if raw_override_max is .Some(mr) {
+        th_b.config.max_active_radius = mr
+        th_r.config.max_active_radius = mr
+    }
+    th_b.begin_tick(tick)
+    th_r.begin_tick(tick)
+
+    let out_b: Vec<u32> = Vec.filled<u32>(out_cap, 0xDEAD_BEEFu32)
+    let out_r: Vec<u32> = Vec.filled<u32>(out_cap, 0xDEAD_BEEFu32)
+    let wb: u32 = probe_issue_99_select_zero_alloc(mut th_b, cands, anchors, mut out_b.view_of_mut())
+    let wr: u32 = 0u32
+    let i: u64 = 0u64
+    while i < cands.len() {
+        if th_r.should_tick_chunk(cands[i].cx, cands[i].cz, anchors) {
+            if wr.to_u64() < out_cap {
+                out_r[wr.to_u64()] = i.to_u32()
+                wr += 1u32
+            }
+        }
+        i += 1u64
+    }
+    assert wb == wr
+    assert th_b == th_r
+    let k: u64 = 0u64
+    while k < out_cap {
+        assert out_b[k] == out_r[k]
+        k += 1u64
+    }
+}
+
+test "issue_99_select_chunks_into_hint_parity_and_zero_alloc" {
+    // 32 anchors in reversed order so (0, 0) is last (index 31).
+    let anchors: Vec<ChunkAnchor> = Vec.with_capacity<ChunkAnchor>(32u64)
+    let a: u64 = 0u64
+    while a < 32u64 {
+        let j: u64 = 31u64 - a
+        anchors.push(ChunkAnchor { cx: (j * 40u64).to_i32(), cz: 0i32 })
+        a += 1u64
+    }
+
+    // 160 candidates: clustered around last anchor, then shuffled (triggers miss-streak pause),
+    // then clustered around anchor index 10 (recovers after re-arm), plus periodic/far chunks.
+    let cands: Vec<ChunkCoord> = Vec.with_capacity<ChunkCoord>(160u64)
+    let i: u64 = 0u64
+    while i < 160u64 {
+        if i < 32u64 {
+            cands.push(ChunkCoord { cx: (i % 5u64).to_i32() - 2i32, cz: (i / 5u64 % 5u64).to_i32() - 2i32 })
+        } else if i < 96u64 {
+            let pick: u64 = (i * 17u64 + 5u64) % 32u64
+            let off_z: i32 = if (i % 4u64) == 0u64 { 9i32 } else if (i % 4u64) == 1u64 { 500i32 } else { 1i32 }
+            cands.push(ChunkCoord { cx: (pick * 40u64).to_i32() + 1i32, cz: off_z })
+        } else {
+            cands.push(ChunkCoord { cx: 21i32 * 40i32 + (i % 3u64).to_i32(), cz: -1i32 })
+        }
+        i += 1u64
+    }
+
+    let def: ChunkTickThrottleConfig = ChunkTickThrottleConfig.default()
+    assert_issue_99_select_parity(def, .None, .None, 24u64, cands.view_of(), anchors.view_of(), 160u64)
+    assert_issue_99_select_parity(def, .None, .None, 25u64, cands.view_of(), anchors.view_of(), 5u64)
+    assert_issue_99_select_parity(def, .None, .None, 26u64, cands.view_of(), anchors.view_of(), 0u64)
+
+    // Finite budget, zero full-rate radius, disabled, and disordered direct config mutation.
+    let bud: ChunkTickThrottleConfig = ChunkTickThrottleConfig.default()
+    bud.max_chunks_per_tick = 11u32
+    assert_issue_99_select_parity(bud, .None, .None, 27u64, cands.view_of(), anchors.view_of(), 160u64)
+
+    let zr: ChunkTickThrottleConfig = ChunkTickThrottleConfig.default()
+    zr.full_rate_radius = 0u32
+    assert_issue_99_select_parity(zr, .None, .None, 28u64, cands.view_of(), anchors.view_of(), 160u64)
+
+    let off: ChunkTickThrottleConfig = ChunkTickThrottleConfig.default()
+    off.enabled = false
+    assert_issue_99_select_parity(off, .None, .None, 29u64, cands.view_of(), anchors.view_of(), 160u64)
+
+    assert_issue_99_select_parity(def, .Some(50u32), .Some(2u32), 30u64, cands.view_of(), anchors.view_of(), 160u64)
+
+    // 0 and 1 anchor, plus signed coordinate extremes.
+    let empty_a: [ChunkAnchor; 0] = []
+    let one_a: [ChunkAnchor; 1] = [ChunkAnchor { cx: 0i32, cz: 0i32 }]
+    assert_issue_99_select_parity(def, .None, .None, 31u64, cands.view_of(), empty_a, 160u64)
+    assert_issue_99_select_parity(def, .None, .None, 31u64, cands.view_of(), one_a, 160u64)
+
+    let ext_a: [ChunkAnchor; 2] = [
+        ChunkAnchor { cx: std.i32.MAX, cz: std.i32.MIN },
+        ChunkAnchor { cx: std.i32.MIN, cz: std.i32.MAX },
+    ]
+    let ext_c: [ChunkCoord; 3] = [
+        ChunkCoord { cx: std.i32.MIN + 1i32, cz: std.i32.MAX - 1i32 },
+        ChunkCoord { cx: std.i32.MIN, cz: std.i32.MAX },
+        ChunkCoord { cx: std.i32.MAX, cz: std.i32.MIN },
+    ]
+    assert_issue_99_select_parity(def, .None, .None, 32u64, ext_c, ext_a, 3u64)
+
+    // Public chunk_min_anchor_dist stays exact.
+    assert chunk_min_anchor_dist(1i32, 0i32, anchors.view_of()) == 1u32
+}

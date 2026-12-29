@@ -181,7 +181,11 @@ pub fn chunk_tick_interval(cfg: ChunkTickThrottleConfig, dist: u32) -> u32 {
     if !cfg.enabled {
         return 1u32
     }
-    let n: ChunkTickThrottleConfig = cfg.normalized()
+    chunk_tick_interval_norm(cfg.normalized(), dist)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chunk_tick_interval_norm(n: ChunkTickThrottleConfig, dist: u32) -> u32 {
     if dist > n.max_active_radius {
         0u32
     } else if dist <= n.full_rate_radius {
@@ -285,7 +289,17 @@ pub fn ChunkTickThrottler.should_tick_chunk(
         norm.max_active_radius
     }
     let dist: u32 = chunk_min_anchor_dist_at_most(cx, cz, anchors, stop_at)
-    let interval: u32 = chunk_tick_interval(norm, dist)
+    let interval: u32 = chunk_tick_interval_norm(norm, dist)
+    apply_chunk_tick_interval(mut th, cx, cz, interval)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn apply_chunk_tick_interval(
+    mut th: ChunkTickThrottler,
+    cx: i32,
+    cz: i32,
+    interval: u32,
+) -> bool {
     if interval == 0u32 {
         th.stats.suspended = std.u64.saturating_add(th.stats.suspended, 1u64)
         return false
@@ -303,6 +317,11 @@ pub fn ChunkTickThrottler.should_tick_chunk(
     true
 }
 
+/// Consecutive full-rate hint misses before `select_chunks_into` pauses probing the cached anchor.
+priv const SELECT_HINT_MAX_MISSES: u32 = 8u32
+/// Candidate-index mask controlling periodic re-arming of the anchor hint after a miss streak.
+priv const SELECT_HINT_REARM_MASK: u64 = 63u64
+
 /// Filters `candidates` against `th.should_tick_chunk` and writes matching `candidates`
 /// indices into `out_indices`, returning the count written. Strictly zero heap allocations.
 @budget(max_heap_allocs: 0)
@@ -314,10 +333,66 @@ pub fn ChunkTickThrottler.select_chunks_into(
 ) -> u32 {
     let written: u32 = 0u32
     let cap: u64 = out_indices.len()
+    let use_hint: bool = th.config.enabled && anchors.len() >= 2u64 && candidates.len() >= 2u64
+    if !use_hint {
+        let i: u64 = 0u64
+        while i < candidates.len() {
+            let c: ChunkCoord = candidates[i]
+            if th.should_tick_chunk(c.cx, c.cz, anchors) {
+                if written.to_u64() < cap {
+                    out_indices[written.to_u64()] = i.to_u32()
+                    written += 1u32
+                }
+            }
+            i += 1u64
+        }
+        return written
+    }
+    let norm: ChunkTickThrottleConfig = th.config.normalized()
+    let stop_at: u32 = if norm.full_rate_radius < norm.max_active_radius {
+        norm.full_rate_radius
+    } else {
+        norm.max_active_radius
+    }
+    // Call-local index of the most recent full-rate anchor witness; never retained across calls.
+    let hint: u64 = 0u64
+    let miss_streak: u32 = 0u32
     let i: u64 = 0u64
     while i < candidates.len() {
         let c: ChunkCoord = candidates[i]
-        if th.should_tick_chunk(c.cx, c.cz, anchors) {
+        if miss_streak >= SELECT_HINT_MAX_MISSES && (i & SELECT_HINT_REARM_MASK) == 0u64 {
+            miss_streak = 0u32
+        }
+        let best: u32 = std.u32.MAX
+        let hit: bool = false
+        if hint > 0u64 && miss_streak < SELECT_HINT_MAX_MISSES {
+            let hd: u32 = chunk_chebyshev_dist(c.cx, c.cz, anchors[hint].cx, anchors[hint].cz)
+            if hd <= stop_at {
+                best = hd
+                hit = true
+                miss_streak = 0u32
+            } else {
+                best = hd
+                miss_streak += 1u32
+            }
+        }
+        if !hit {
+            let j: u64 = 0u64
+            while j < anchors.len() {
+                let d: u32 = chunk_chebyshev_dist(c.cx, c.cz, anchors[j].cx, anchors[j].cz)
+                if d < best {
+                    best = d
+                    if best <= stop_at {
+                        hint = j
+                        break
+                    }
+                }
+                j += 1u64
+            }
+        }
+        th.stats.evaluated = std.u64.saturating_add(th.stats.evaluated, 1u64)
+        let interval: u32 = chunk_tick_interval_norm(norm, best)
+        if apply_chunk_tick_interval(mut th, c.cx, c.cz, interval) {
             if written.to_u64() < cap {
                 out_indices[written.to_u64()] = i.to_u32()
                 written += 1u32
