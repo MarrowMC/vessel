@@ -1651,3 +1651,59 @@ test "issue_81_poi_stop_bucket_scan_at_distance_zero" {
     assert mtie == .Some(PoiMatch { entry: PoiEntry.new(4i32, 5i32, 5i32, POI_BED, 1u32), dist_sq: 1u64 })
     assert stie.entries_checked == 3u32
 }
+
+@budget(max_heap_allocs: 0)
+priv fn probe_issue_82_zero_alloc(idx: PoiSpatialIndex) -> bool {
+    let (res, stats) = PoiSpatialIndex.find_nearest_in_range_stats(idx, 0i32, 0i32, 0i32, 2048i32, POI_BED)
+    res is .None && stats.used_bucket_scan
+}
+
+test "issue_82_poi_cumulative_shell_budget_fallback" {
+    assert shell_cube_cells(0u64) == 1u64
+    assert shell_cube_cells(1u64) == 27u64
+    assert shell_cube_cells(2u64) == 125u64
+    assert shell_cube_cells(5u64) == 1_331u64
+    assert shell_cube_cells(6u64) == 2_197u64
+    assert shell_cube_cells(1_000_000u64) == 8_000_012_000_006_000_001u64
+    assert shell_cube_cells(1_000_001u64) == std.u64.MAX
+    assert shell_cube_cells(std.u64.MAX) == std.u64.MAX
+
+    // 1,024 distant sections produce a 2,048-slot bucket table: 11^3 = 1,331 <= 2,048 < 13^3 = 2,197,
+    // so shell expansion probes shells 0..=5 (6 shells) and switches to the bucket scan at k = 6.
+    let idx: PoiSpatialIndex = PoiSpatialIndex.with_capacity(1024u64, 1030u64)
+    assert idx.buckets.len() == 2048u64
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        let sx: i32 = 800i32 + (i % 64u64).to_i32()
+        let sz: i32 = 800i32 + (i / 64u64).to_i32()
+        assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(sx * 16i32, 0i32, sz * 16i32, POI_BED, i.to_u32()))
+        i += 1u64
+    }
+
+    assert probe_issue_82_zero_alloc(idx)
+
+    let (rm, sm) = PoiSpatialIndex.find_nearest_in_range_stats(idx, 0i32, 0i32, 0i32, 2048i32, POI_BED)
+    assert rm is .None && sm.used_bucket_scan && sm.shells_checked == 6u32 && sm.sections_probed <= 1_331u32
+
+    // Absent kind also switches at k = 6 without inspecting any entry.
+    let (ra, sa) = PoiSpatialIndex.find_nearest_in_range_stats(idx, 0i32, 0i32, 0i32, 2048i32, POI_BELL)
+    assert ra is .None && sa.used_bucket_scan && sa.shells_checked == 6u32 && sa.entries_checked == 0u32
+
+    // Small radius stops on `shell_min_d > r_u64` before the cumulative budget triggers.
+    let (rs, ss) = PoiSpatialIndex.find_nearest_in_range_stats(idx, 0i32, 0i32, 0i32, 48i32, POI_BED)
+    assert rs is .None && !ss.used_bucket_scan
+
+    // Equidistant tie straddling the k = 5 / k = 6 crossover: (81, 0, 0) is in section +5 (probed
+    // during shell 5), while (-81, 0, 0) is in section -6 (visited during the k = 6 bucket scan).
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(81i32, 0i32, 0i32, POI_BED, 1u32))
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(-81i32, 0i32, 0i32, POI_BED, 2u32))
+    let (rt, st_tie) = PoiSpatialIndex.find_nearest_in_range_stats(idx, 0i32, 0i32, 0i32, 2048i32, POI_BED)
+    assert rt == .Some(PoiMatch { entry: PoiEntry.new(-81i32, 0i32, 0i32, POI_BED, 2u32), dist_sq: 6_561u64 })
+    assert st_tie.used_bucket_scan
+
+    // Nearby hit stops on `shell_min_sq > st.best_sq` before the cumulative budget triggers.
+    assert PoiSpatialIndex.insert(mut idx, PoiEntry.new(8i32, 0i32, 0i32, POI_BED, 3u32))
+    let (rn, sn) = PoiSpatialIndex.find_nearest_in_range_stats(idx, 0i32, 0i32, 0i32, 2048i32, POI_BED)
+    assert rn == .Some(PoiMatch { entry: PoiEntry.new(8i32, 0i32, 0i32, POI_BED, 3u32), dist_sq: 64u64 })
+    assert !sn.used_bucket_scan
+}

@@ -514,12 +514,14 @@ priv fn min_axis_dist_to_shell(local: u64, k: u64) -> u64 {
     (k - 1u64) * 16u64 + edge
 }
 
-/// Returns the number of surface cells in Chebyshev shell `k >= 1`, saturating to `std.u64.MAX` for huge `k`.
-priv fn shell_surface_cells(k: u64) -> u64 {
-    if k > 65_535u64 {
+/// Returns the cumulative number of section cells in Chebyshev shells `0..=k` (`(2*k + 1)^3`),
+/// saturating to `std.u64.MAX` for huge `k` without overflow.
+priv fn shell_cube_cells(k: u64) -> u64 {
+    if k > 1_000_000u64 {
         return std.u64.MAX
     }
-    24u64 * k * k + 2u64
+    let side: u64 = 2u64 * k + 1u64
+    side * side * side
 }
 
 /// Returns `true` if candidate `(d_sq, e)` strictly beats `(best_sq, best)` under deterministic tie-breaking.
@@ -741,9 +743,10 @@ pub fn PoiSpatialIndex.find_nearest_in_range_stats(
         if st.found && shell_min_sq > st.best_sq {
             break
         }
-        // For very sparse worlds queried with a huge radius, avoid enumerating millions of empty
-        // shell coordinates once a single shell's surface exceeds the flat bucket table length.
-        if shell_surface_cells(k) > buckets.len() {
+        // For sparse worlds queried with a large radius, switch to scanning the flat bucket table
+        // once cumulative shell volume `(2*k + 1)^3` exceeds `buckets.len()`, bounding total
+        // empty-shell probing to `O(buckets.len())` instead of `O(buckets.len()^(3/2))`.
+        if shell_cube_cells(k) > buckets.len() {
             stats.used_bucket_scan = true
             let bn: u64 = buckets.len()
             let bi: u64 = 0u64
