@@ -510,6 +510,97 @@ priv fn dirty_heapsort_range(mut q: DirtyQueue, base: u64, count: u64) {
     }
 }
 
+/// Selects up to `limit` highest-priority entries belonging to `bucket` into
+/// `q.order[base..base + found]` in ascending `dirty_less` order, returning `found`.
+/// Uses a single linear scan for `limit == 1` and a bounded max-heap of size `limit` otherwise.
+@budget(max_heap_allocs: 0)
+priv fn dirty_select_bucket_top(mut q: DirtyQueue, bucket: u8, limit: u32, base: u64) -> u32 {
+    if limit == 0u32 || q.len == 0u32 {
+        return 0u32
+    }
+    if limit == 1u32 {
+        let found: bool = false
+        let best: u32 = 0u32
+        let i: u32 = 0u32
+        while i < q.len {
+            if q.bucket[i.to_u64()] == bucket {
+                if !found || dirty_less(q, i, best) {
+                    best = i
+                    found = true
+                }
+            }
+            i += 1u32
+        }
+        if !found {
+            return 0u32
+        }
+        q.order[base] = best
+        return 1u32
+    }
+    let k: u64 = limit.to_u64()
+    let found: u64 = 0u64
+    let heapified: bool = false
+    let i: u32 = 0u32
+    while i < q.len {
+        if q.bucket[i.to_u64()] == bucket {
+            if found < k {
+                q.order[base + found] = i
+                found += 1u64
+                if found == k {
+                    let start: u64 = k / 2u64
+                    while start > 0u64 {
+                        start -= 1u64
+                        dirty_sift_down(mut q, start, k, base)
+                    }
+                    heapified = true
+                }
+            } else if dirty_less(q, i, q.order[base]) {
+                q.order[base] = i
+                dirty_sift_down(mut q, 0u64, k, base)
+            }
+        }
+        i += 1u32
+    }
+    if !heapified {
+        dirty_heapsort_range(mut q, base, found)
+    } else {
+        let end: u64 = found
+        while end > 1u64 {
+            end -= 1u64
+            let tmp: u32 = q.order[base]
+            q.order[base] = q.order[base + end]
+            q.order[base + end] = tmp
+            dirty_sift_down(mut q, 0u64, end, base)
+        }
+    }
+    found.to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dirty_emit_selected(
+    mut q: DirtyQueue,
+    base: u64,
+    take: u32,
+    bucket: u8,
+    mut out: [DirtyTask],
+    written_start: u32,
+) {
+    let t: u32 = 0u32
+    while t < take {
+        let idx: u64 = q.order[base + t.to_u64()].to_u64()
+        out[(written_start + t).to_u64()] = DirtyTask {
+            sx: q.sx[idx],
+            sy: q.sy[idx],
+            sz: q.sz[idx],
+            bucket: bucket,
+            flags: q.flags[idx],
+            dist_sq: q.dist_sq[idx],
+        }
+        q.bucket[idx] = BUCKET_POPPED
+        t += 1u32
+    }
+}
+
 /// Drains up to `budget.max_immediate` immediate sections and up to `budget.max_async`
 /// near-then-far sections into `out` (in strict priority order), reprioritizing first
 /// if the camera moved to a different section. Strictly zero heap allocations.
@@ -541,115 +632,50 @@ pub fn DirtyQueue.drain_frame(
         }
     }
 
-    let n: u64 = q.len.to_u64()
-    let c_imm: u64 = 0u64
-    let c_near: u64 = 0u64
-    let i: u64 = 0u64
-    while i < n {
-        let b: u8 = q.bucket[i]
-        if b == BUCKET_IMMEDIATE { c_imm += 1u64 }
-        else if b == BUCKET_NEAR { c_near += 1u64 }
-        i += 1u64
-    }
-    let c_far: u64 = n - c_imm - c_near
-
-    let p_imm: u64 = 0u64
-    let p_near: u64 = c_imm
-    let p_far: u64 = c_imm + c_near
-    let k: u32 = 0u32
-    while k < q.len {
-        let b: u8 = q.bucket[k.to_u64()]
-        if b == BUCKET_IMMEDIATE {
-            q.order[p_imm] = k
-            p_imm += 1u64
-        } else if b == BUCKET_NEAR {
-            q.order[p_near] = k
-            p_near += 1u64
-        } else {
-            q.order[p_far] = k
-            p_far += 1u64
-        }
-        k += 1u32
-    }
-
     let written: u32 = 0u32
     let imm_pop: u32 = 0u32
     let near_pop: u32 = 0u32
     let far_pop: u32 = 0u32
 
-    if c_imm > 0u64 && budget.max_immediate > 0u32 && written < out_cap {
-        dirty_heapsort_range(mut q, 0u64, c_imm)
-        let take: u32 = c_imm.to_u32()
-        if take > budget.max_immediate { take = budget.max_immediate }
-        if take > out_cap - written { take = out_cap - written }
-        let t: u32 = 0u32
-        while t < take {
-            let idx: u64 = q.order[t.to_u64()].to_u64()
-            out[written.to_u64()] = DirtyTask {
-                sx: q.sx[idx],
-                sy: q.sy[idx],
-                sz: q.sz[idx],
-                bucket: BUCKET_IMMEDIATE,
-                flags: q.flags[idx],
-                dist_sq: q.dist_sq[idx],
-            }
-            q.bucket[idx] = BUCKET_POPPED
-            written += 1u32
-            imm_pop += 1u32
-            t += 1u32
+    if budget.max_immediate > 0u32 && written < out_cap {
+        let lim: u32 = if budget.max_immediate < out_cap - written { budget.max_immediate } else { out_cap - written }
+        let take: u32 = dirty_select_bucket_top(mut q, BUCKET_IMMEDIATE, lim, 0u64)
+        if take > 0u32 {
+            dirty_emit_selected(mut q, 0u64, take, BUCKET_IMMEDIATE, mut out, written)
+            written += take
+            imm_pop = take
         }
     }
 
     let async_rem: u32 = budget.max_async
-    if c_near > 0u64 && async_rem > 0u32 && written < out_cap {
-        dirty_heapsort_range(mut q, c_imm, c_near)
-        let take: u32 = c_near.to_u32()
-        if take > async_rem { take = async_rem }
-        if take > out_cap - written { take = out_cap - written }
-        let t: u32 = 0u32
-        while t < take {
-            let idx: u64 = q.order[c_imm + t.to_u64()].to_u64()
-            out[written.to_u64()] = DirtyTask {
-                sx: q.sx[idx],
-                sy: q.sy[idx],
-                sz: q.sz[idx],
-                bucket: BUCKET_NEAR,
-                flags: q.flags[idx],
-                dist_sq: q.dist_sq[idx],
-            }
-            q.bucket[idx] = BUCKET_POPPED
-            written += 1u32
-            near_pop += 1u32
-            t += 1u32
-        }
-        async_rem -= take
-    }
-
-    if c_far > 0u64 && async_rem > 0u32 && written < out_cap {
-        dirty_heapsort_range(mut q, c_imm + c_near, c_far)
-        let take: u32 = c_far.to_u32()
-        if take > async_rem { take = async_rem }
-        if take > out_cap - written { take = out_cap - written }
-        let t: u32 = 0u32
-        while t < take {
-            let idx: u64 = q.order[c_imm + c_near + t.to_u64()].to_u64()
-            out[written.to_u64()] = DirtyTask {
-                sx: q.sx[idx],
-                sy: q.sy[idx],
-                sz: q.sz[idx],
-                bucket: BUCKET_FAR,
-                flags: q.flags[idx],
-                dist_sq: q.dist_sq[idx],
-            }
-            q.bucket[idx] = BUCKET_POPPED
-            written += 1u32
-            far_pop += 1u32
-            t += 1u32
+    if async_rem > 0u32 && written < out_cap {
+        let lim: u32 = if async_rem < out_cap - written { async_rem } else { out_cap - written }
+        let base: u64 = written.to_u64()
+        let take: u32 = dirty_select_bucket_top(mut q, BUCKET_NEAR, lim, base)
+        if take > 0u32 {
+            dirty_emit_selected(mut q, base, take, BUCKET_NEAR, mut out, written)
+            written += take
+            near_pop = take
+            async_rem -= take
         }
     }
 
-    // Single linear compaction pass using swap-remove on marked entries.
-    if written > 0u32 {
+    if async_rem > 0u32 && written < out_cap {
+        let lim: u32 = if async_rem < out_cap - written { async_rem } else { out_cap - written }
+        let base: u64 = written.to_u64()
+        let take: u32 = dirty_select_bucket_top(mut q, BUCKET_FAR, lim, base)
+        if take > 0u32 {
+            dirty_emit_selected(mut q, base, take, BUCKET_FAR, mut out, written)
+            written += take
+            far_pop = take
+        }
+    }
+
+    // Remove popped entries: O(1) when a single task was popped, else one linear compaction pass.
+    if written == 1u32 {
+        let only: u32 = q.order[0u64]
+        dirty_swap_remove(mut q, only)
+    } else if written > 1u32 {
         let ci: u32 = 0u32
         while ci < q.len {
             if q.bucket[ci.to_u64()] == BUCKET_POPPED {

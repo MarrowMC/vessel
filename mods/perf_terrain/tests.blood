@@ -2001,3 +2001,75 @@ test "twenty_eight_buckets_slanted_unculled_and_tripwire_visibility" {
     // Zero heap allocations on all 28-bucket steady-state emit and MDI routing helpers.
     assert probe_buckets28_zero_alloc(mesh_out, origin_tbl, mut masks, mut batch, mut mb, fin) == 7u64 + 7u64 + 6u64 + 7u64 + 19u64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn probe_issue_35_drain_one_zero_alloc(mut q: DirtyQueue, rounds: u32, mut out: [DirtyTask]) -> i32 {
+    let sum: i32 = 0i32
+    let r: u32 = 0u32
+    let b: RebuildBudget = RebuildBudget { max_immediate: 0u32, max_async: 1u32 }
+    while r < rounds {
+        let st: DrainStats = q.drain_frame(0i32, 0i32, 0i32, b, mut out)
+        sum += st.far_popped.to_i32() + out[0u64].sx
+        r += 1u32
+    }
+    sum
+}
+
+test "issue_35_dirty_queue_bounded_selection_matches_full_order_and_zero_alloc" {
+    let n: u32 = 256u32
+    let q: DirtyQueue = DirtyQueue.new(n)
+    let i: u32 = 0u32
+    while i < n {
+        assert q.enqueue(30i32 + i.to_i32(), 0i32, 0i32, 0u8, 0i32, 0i32, 0i32)
+        i += 1u32
+    }
+    let one: [DirtyTask; 1] = [DirtyTask { sx: 0i32, sy: 0i32, sz: 0i32, bucket: 0u8, flags: 0u8, dist_sq: 0u64 }]
+    assert probe_issue_35_drain_one_zero_alloc(mut q, 32u32, mut one) == 1488i32
+    assert q.len() == n - 32u32
+
+    // Parity between full drain (k = 64), k = 3, and k = 1 across mixed buckets, ties, and promotions.
+    let q_full: DirtyQueue = DirtyQueue.new(64u32)
+    let q_k3: DirtyQueue = DirtyQueue.new(64u32)
+    let q_k1: DirtyQueue = DirtyQueue.new(64u32)
+    let coords: [(i32, i32, u8); 10] = [
+        (40i32, 0i32, 0u8), (-40i32, 0i32, 0u8), (5i32, 0i32, 0u8), (-5i32, 0i32, 0u8),
+        (1i32, 0i32, 0u8), (25i32, 0i32, DIRTY_FLAG_PLAYER_EDIT), (3i32, 0i32, 0u8),
+        (100i32, 0i32, 0u8), (0i32, 1i32, 0u8), (40i32, 0i32, DIRTY_FLAG_PLAYER_EDIT),
+    ]
+    for (x, z, fl) in coords {
+        assert q_full.enqueue(x, 0i32, z, fl, 0i32, 0i32, 0i32)
+        assert q_k3.enqueue(x, 0i32, z, fl, 0i32, 0i32, 0i32)
+        assert q_k1.enqueue(x, 0i32, z, fl, 0i32, 0i32, 0i32)
+    }
+    let empty_t: DirtyTask = DirtyTask { sx: 0i32, sy: 0i32, sz: 0i32, bucket: 0u8, flags: 0u8, dist_sq: 0u64 }
+    let full_out: [DirtyTask; 16] = [empty_t; 16]
+    let sf: DrainStats = q_full.drain_frame(0i32, 0i32, 0i32, RebuildBudget { max_immediate: 16u32, max_async: 16u32 }, mut full_out)
+    let total: u32 = sf.immediate_popped + sf.near_popped + sf.far_popped
+    assert total == 9u32
+
+    let k3_out: [DirtyTask; 16] = [empty_t; 16]
+    let k3_pos: u64 = 0u64
+    while q_k3.len() > 0u32 {
+        let tmp: [DirtyTask; 3] = [empty_t; 3]
+        let st: DrainStats = q_k3.drain_frame(0i32, 0i32, 0i32, RebuildBudget { max_immediate: 3u32, max_async: 3u32 }, mut tmp)
+        let got: u64 = (st.immediate_popped + st.near_popped + st.far_popped).to_u64()
+        let j: u64 = 0u64
+        while j < got { k3_out[k3_pos + j] = tmp[j]; j += 1u64 }
+        k3_pos += got
+    }
+    let k1_out: [DirtyTask; 16] = [empty_t; 16]
+    let k1_pos: u64 = 0u64
+    while q_k1.len() > 0u32 {
+        let tmp: [DirtyTask; 1] = [empty_t]
+        let st: DrainStats = q_k1.drain_frame(0i32, 0i32, 0i32, RebuildBudget { max_immediate: 1u32, max_async: 1u32 }, mut tmp)
+        assert st.immediate_popped + st.near_popped + st.far_popped == 1u32
+        k1_out[k1_pos] = tmp[0u64]
+        k1_pos += 1u64
+    }
+    let c: u64 = 0u64
+    while c < total.to_u64() {
+        assert k3_out[c].sx == full_out[c].sx && k3_out[c].sz == full_out[c].sz && k3_out[c].bucket == full_out[c].bucket
+        assert k1_out[c].sx == full_out[c].sx && k1_out[c].sz == full_out[c].sz && k1_out[c].bucket == full_out[c].bucket
+        c += 1u64
+    }
+}
