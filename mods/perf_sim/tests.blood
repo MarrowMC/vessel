@@ -1990,3 +1990,98 @@ test "issue_99_select_chunks_into_hint_parity_and_zero_alloc" {
     // Public chunk_min_anchor_dist stays exact.
     assert chunk_min_anchor_dist(1i32, 0i32, anchors.view_of()) == 1u32
 }
+test "issue_100_select_chunks_into_lazy_anchor_bounds_parity" {
+    // 1. Direct bounds helper check at signed i32 extremes and u32::MAX radius (no overflow).
+    let ext_a: [ChunkAnchor; 4] = [
+        ChunkAnchor { cx: std.i32.MIN, cz: 10i32 },
+        ChunkAnchor { cx: std.i32.MAX, cz: -20i32 },
+        ChunkAnchor { cx: 0i32, cz: std.i32.MIN },
+        ChunkAnchor { cx: 5i32, cz: std.i32.MAX },
+    ]
+    let (bx0, bx1, bz0, bz1) = compute_expanded_anchor_bounds(ext_a, std.u32.MAX)
+    assert bx0 == std.i32.MIN.to_i64() - std.u32.MAX.to_i64()
+    assert bx1 == std.i32.MAX.to_i64() + std.u32.MAX.to_i64()
+    assert bz0 == std.i32.MIN.to_i64() - std.u32.MAX.to_i64()
+    assert bz1 == std.i32.MAX.to_i64() + std.u32.MAX.to_i64()
+
+    // 2. 16 anchors grouped along [0..150] x [0..0]; test all-outside X, all-outside Z,
+    //    exact max_active_radius boundary (r and r+1), alternating near/distant, and hollow interior.
+    let anchors: Vec<ChunkAnchor> = Vec.with_capacity<ChunkAnchor>(16u64)
+    let a: u64 = 0u64
+    while a < 16u64 {
+        anchors.push(ChunkAnchor { cx: (a * 10u64).to_i32(), cz: 0i32 })
+        a += 1u64
+    }
+    let def: ChunkTickThrottleConfig = ChunkTickThrottleConfig.default()
+    let r: i32 = def.normalized().max_active_radius.to_i32()
+
+    let cands: Vec<ChunkCoord> = Vec.with_capacity<ChunkCoord>(64u64)
+    // First few far outside on X and Z (triggers lazy bounds on index 0, skips the rest).
+    let i: u64 = 0u64
+    while i < 16u64 {
+        cands.push(ChunkCoord { cx: -r - 1i32 - i.to_i32(), cz: 0i32 })
+        cands.push(ChunkCoord { cx: 150i32 + r + 1i32 + i.to_i32(), cz: 0i32 })
+        cands.push(ChunkCoord { cx: 50i32, cz: if (i & 1u64) == 0u64 { r + 1i32 } else { -r - 1i32 } })
+        // Exact boundary (must NOT be rejected by bounds; passes through normal cadence/phase).
+        cands.push(ChunkCoord { cx: if (i & 1u64) == 0u64 { -r } else { 150i32 + r }, cz: if (i % 3u64) == 0u64 { r } else { 0i32 } })
+        i += 1u64
+    }
+    assert_issue_99_select_parity(def, .None, .None, 40u64, cands.view_of(), anchors.view_of(), 64u64)
+    assert_issue_99_select_parity(def, .None, .None, 41u64, cands.view_of(), anchors.view_of(), 2u64)
+
+    let bud: ChunkTickThrottleConfig = ChunkTickThrottleConfig.default()
+    bud.max_chunks_per_tick = 3u32
+    assert_issue_99_select_parity(bud, .None, .None, 42u64, cands.view_of(), anchors.view_of(), 64u64)
+
+    // Disordered direct config mutation (uses normalized max_active_radius).
+    assert_issue_99_select_parity(def, .Some(50u32), .Some(2u32), 43u64, cands.view_of(), anchors.view_of(), 64u64)
+
+    // 3. Hollow interior: 4 corner anchors at (+/-500, +/-500), candidates at origin (inside box, far from all).
+    let corners: [ChunkAnchor; 4] = [
+        ChunkAnchor { cx: -500i32, cz: -500i32 },
+        ChunkAnchor { cx: 500i32, cz: -500i32 },
+        ChunkAnchor { cx: -500i32, cz: 500i32 },
+        ChunkAnchor { cx: 500i32, cz: 500i32 },
+    ]
+    let hollow: Vec<ChunkCoord> = Vec.with_capacity<ChunkCoord>(24u64)
+    let h: u64 = 0u64
+    while h < 24u64 {
+        if h < 16u64 {
+            hollow.push(ChunkCoord { cx: h.to_i32(), cz: -h.to_i32() })
+        } else if h < 20u64 {
+            hollow.push(ChunkCoord { cx: 2000i32, cz: 2000i32 })
+        } else {
+            hollow.push(ChunkCoord { cx: 500i32, cz: 500i32 })
+        }
+        h += 1u64
+    }
+    assert_issue_99_select_parity(def, .None, .None, 44u64, hollow.view_of(), corners, 24u64)
+
+    // 4. Alternating near (last anchor) and far outside, plus i32 extreme anchors with normal radius.
+    let ext_far: [ChunkAnchor; 4] = [
+        ChunkAnchor { cx: std.i32.MAX - 3i32, cz: std.i32.MIN + 3i32 },
+        ChunkAnchor { cx: std.i32.MAX - 2i32, cz: std.i32.MIN + 2i32 },
+        ChunkAnchor { cx: std.i32.MAX - 1i32, cz: std.i32.MIN + 1i32 },
+        ChunkAnchor { cx: std.i32.MAX, cz: std.i32.MIN },
+    ]
+    let ext_c: Vec<ChunkCoord> = Vec.with_capacity<ChunkCoord>(20u64)
+    let e: u64 = 0u64
+    while e < 20u64 {
+        if (e & 1u64) == 0u64 {
+            ext_c.push(ChunkCoord { cx: std.i32.MIN, cz: std.i32.MAX })
+        } else {
+            ext_c.push(ChunkCoord { cx: std.i32.MAX, cz: std.i32.MIN })
+        }
+        e += 1u64
+    }
+    assert_issue_99_select_parity(def, .None, .None, 45u64, ext_c.view_of(), ext_far, 20u64)
+
+    // 5. Stat saturation on bounds-rejected chunks.
+    let th_sat: ChunkTickThrottler = ChunkTickThrottler.new(def)
+    th_sat.begin_tick(50u64)
+    th_sat.stats.evaluated = std.u64.MAX - 1u64
+    th_sat.stats.suspended = std.u64.MAX - 1u64
+    let out_sat: Vec<u32> = Vec.filled<u32>(64u64, 0u32)
+    let _ = probe_issue_99_select_zero_alloc(mut th_sat, cands.view_of(), anchors.view_of(), mut out_sat.view_of_mut())
+    assert th_sat.stats.evaluated == std.u64.MAX && th_sat.stats.suspended == std.u64.MAX
+}

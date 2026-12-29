@@ -322,6 +322,31 @@ priv const SELECT_HINT_MAX_MISSES: u32 = 8u32
 /// Candidate-index mask controlling periodic re-arming of the anchor hint after a miss streak.
 priv const SELECT_HINT_REARM_MASK: u64 = 63u64
 
+/// Minimum anchor/candidate counts before `select_chunks_into` lazily computes expanded anchor bounds.
+priv const SELECT_BOUNDS_MIN_ANCHORS: u64 = 4u64
+priv const SELECT_BOUNDS_MIN_CANDIDATES: u64 = 16u64
+
+/// Computes the conservative `i64` bounding box `[min_x, max_x] x [min_z, max_z]` of non-empty
+/// `anchors`, expanded on every side by `max_active_radius` without overflow.
+@budget(max_heap_allocs: 0)
+priv fn compute_expanded_anchor_bounds(anchors: [ChunkAnchor], max_active_radius: u32) -> (i64, i64, i64, i64) {
+    let lo_x: i32 = anchors[0u64].cx
+    let hi_x: i32 = lo_x
+    let lo_z: i32 = anchors[0u64].cz
+    let hi_z: i32 = lo_z
+    let k: u64 = 1u64
+    while k < anchors.len() {
+        let a: ChunkAnchor = anchors[k]
+        if a.cx < lo_x { lo_x = a.cx }
+        if a.cx > hi_x { hi_x = a.cx }
+        if a.cz < lo_z { lo_z = a.cz }
+        if a.cz > hi_z { hi_z = a.cz }
+        k += 1u64
+    }
+    let pad: i64 = max_active_radius.to_i64()
+    (lo_x.to_i64() - pad, hi_x.to_i64() + pad, lo_z.to_i64() - pad, hi_z.to_i64() + pad)
+}
+
 /// Filters `candidates` against `th.should_tick_chunk` and writes matching `candidates`
 /// indices into `out_indices`, returning the count written. Strictly zero heap allocations.
 @budget(max_heap_allocs: 0)
@@ -357,9 +382,28 @@ pub fn ChunkTickThrottler.select_chunks_into(
     // Call-local index of the most recent full-rate anchor witness; never retained across calls.
     let hint: u64 = 0u64
     let miss_streak: u32 = 0u32
+    // Conservative expanded anchor bounds, built lazily on the first suspended candidate so
+    // all-nearby batches never pay an upfront scan of all anchors.
+    let allow_bounds: bool = anchors.len() >= SELECT_BOUNDS_MIN_ANCHORS
+        && candidates.len() >= SELECT_BOUNDS_MIN_CANDIDATES
+    let has_bounds: bool = false
+    let min_x: i64 = 0i64
+    let max_x: i64 = 0i64
+    let min_z: i64 = 0i64
+    let max_z: i64 = 0i64
     let i: u64 = 0u64
     while i < candidates.len() {
         let c: ChunkCoord = candidates[i]
+        if has_bounds {
+            let cx64: i64 = c.cx.to_i64()
+            let cz64: i64 = c.cz.to_i64()
+            if cx64 < min_x || cx64 > max_x || cz64 < min_z || cz64 > max_z {
+                th.stats.evaluated = std.u64.saturating_add(th.stats.evaluated, 1u64)
+                th.stats.suspended = std.u64.saturating_add(th.stats.suspended, 1u64)
+                i += 1u64
+                continue
+            }
+        }
         if miss_streak >= SELECT_HINT_MAX_MISSES && (i & SELECT_HINT_REARM_MASK) == 0u64 {
             miss_streak = 0u32
         }
@@ -388,6 +432,14 @@ pub fn ChunkTickThrottler.select_chunks_into(
                     }
                 }
                 j += 1u64
+            }
+            if allow_bounds && !has_bounds && best > norm.max_active_radius && i + 1u64 < candidates.len() {
+                let (bx0, bx1, bz0, bz1) = compute_expanded_anchor_bounds(anchors, norm.max_active_radius)
+                min_x = bx0
+                max_x = bx1
+                min_z = bz0
+                max_z = bz1
+                has_bounds = true
             }
         }
         th.stats.evaluated = std.u64.saturating_add(th.stats.evaluated, 1u64)
