@@ -594,14 +594,23 @@ priv fn remove_free_entry(mut c: DynamicModelCache, idx: u64) {
 }
 
 /// Compacts all live resident quad spans tightly from offset `0` of `quad_arena`,
-/// eliminating dead gaps left by unequal-sized evictions.
+/// eliminating dead gaps and unused trailing slack inside partially filled spans.
+///
+/// Returns immediately with zero heap allocations when the arena is already dense
+/// (`arena_bytes == quad_bytes_resident` with no queued free spans). Guarantees
+/// removal of all dead space and slack, not a specific slot-index byte order when
+/// the arena is already tightly packed. Existing `BakedModel` descriptors remain
+/// valid through `quads()`.
 pub fn DynamicModelCache.compact(mut c: DynamicModelCache) {
-    if c.live_count == 0u32 {
+    if c.live_count == 0u32 || c.quad_bytes_resident == 0u64 {
         c.quad_arena.clear()
         c.free_off.clear()
         c.free_len.clear()
         c.max_free_len = 0u32
         c.dead_bytes = 0u64
+        return
+    }
+    if c.dead_bytes == 0u64 && c.free_len.len() == 0u64 && c.quad_arena.len() == c.quad_bytes_resident {
         return
     }
     let fresh: std.bytes.Bytes = std.bytes.Bytes.with_capacity(c.quad_bytes_resident)

@@ -1237,3 +1237,47 @@ test "issue_48_invalidate_all_sparse_empty_collisions_and_gen_wrap" {
         assert c.quads(old_models[k]).len() == MISSING_QUAD_COUNT.to_u64() * QUAD_STRIDE_BYTES.to_u64()
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn i49_compact_zero_alloc(mut c: DynamicModelCache) {
+    c.compact()
+}
+
+test "issue_49_compact_dense_arena_is_zero_alloc_and_reclaims_partial_slack" {
+    let c: DynamicModelCache = DynamicModelCache.new(16u32)
+    let q32_a: [u8; 32] = [0xA1u8; 32]
+    let q32_b: [u8; 32] = [0xB2u8; 32]
+    let q24: [u8; 24] = [0xC3u8; 24]
+    let empty: [u8; 0] = []
+
+    let ma: BakedModel = c.insert(1u32, q32_a[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    let mb: BakedModel = c.insert(2u32, q32_b[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    assert c.stats().arena_bytes == 64u64 && c.stats().quad_bytes_resident == 64u64
+
+    // Already dense: zero heap allocations, descriptors remain valid.
+    i49_compact_zero_alloc(mut c)
+    assert c.stats().arena_bytes == 64u64
+    assert std.bytes.eq(c.quads(ma), q32_a[0..32])
+    assert std.bytes.eq(c.quads(mb), q32_b[0..32])
+
+    // Shrink state 1 from 32 B to 24 B: 8 B slack is below COMPACT_QUAD_BYTES (24), so
+    // dead_bytes stays 0 and free_len stays empty, yet arena_bytes (64) > resident (56).
+    let ma2: BakedModel = c.insert(1u32, q24[0..24], COMPACT_QUAD_BYTES, MODEL_FLAG_COMPACT)
+    assert c.dead_bytes == 0u64 && c.free_len.len() == 0u64
+    assert c.stats().arena_bytes == 64u64 && c.stats().quad_bytes_resident == 56u64
+    c.compact()
+    assert c.stats().arena_bytes == 56u64 && c.stats().quad_bytes_resident == 56u64
+    assert std.bytes.eq(c.quads(ma2), q24[0..24])
+    assert std.bytes.eq(c.quads(mb), q32_b[0..32])
+
+    // Second compact is now dense and zero-alloc again.
+    i49_compact_zero_alloc(mut c)
+    assert c.stats().arena_bytes == 56u64
+
+    // Non-empty cache holding only 0-byte models clears dead arena bytes without allocating.
+    let _ = c.insert(1u32, empty[0..0], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    let _ = c.insert(2u32, empty[0..0], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE)
+    assert c.len() == 2u32 && c.stats().quad_bytes_resident == 0u64 && c.stats().arena_bytes == 56u64
+    i49_compact_zero_alloc(mut c)
+    assert c.len() == 2u32 && c.stats().arena_bytes == 0u64 && c.max_free_len == 0u32
+}
