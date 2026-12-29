@@ -362,6 +362,16 @@ pub fn step_server_tick_throttled(
     th.begin_tick(tick)
     st.drained.clear()
     let raw_count: u64 = TickWheel.drain_current_into(mut st.ticks, mut st.drained)
+    if !th.config.enabled {
+        th.ticks_allowed_this_tick = if raw_count > std.u32.MAX.to_u64() {
+            std.u32.MAX
+        } else {
+            raw_count.to_u32()
+        }
+        st.ticks_processed = std.u64.saturating_add(st.ticks_processed, 1u64)
+        st.scheduled_drained = std.u64.saturating_add(st.scheduled_drained, raw_count)
+        return raw_count
+    }
     let delay: u64 = if defer_delay == 0u64 { 1u64 } else { defer_delay }
     let keep: u64 = 0u64
     let i: u64 = 0u64
