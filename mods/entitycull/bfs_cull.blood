@@ -820,8 +820,12 @@ pub fn AdaptiveCullCache.query_at(
     let p: u64 = 0u64
     while p < CACHE_PROBE_WINDOW {
         let idx: u64 = base.wrapping_add(p) & mask
-        if cache.entries[idx].epoch == ep
-            && cache.entries[idx].state != STATE_EMPTY
+        // A slot from another epoch was never written in `ep`, so `entity_id` cannot lie beyond it.
+        // Same-epoch `STATE_EMPTY` entries are tombstones and must still be probed past.
+        if cache.entries[idx].epoch != ep {
+            return .None
+        }
+        if cache.entries[idx].state != STATE_EMPTY
             && cache.entries[idx].entity_id == entity_id
         {
             if cache.entries[idx].cam_sx != cam_section.sx
@@ -936,7 +940,15 @@ priv fn adaptive_cache_store_if_fresh(
     let p: u64 = 0u64
     while p < CACHE_PROBE_WINDOW {
         let idx: u64 = base.wrapping_add(p) & mask
-        if cache.entries[idx].epoch == ep && cache.entries[idx].state != STATE_EMPTY {
+        if cache.entries[idx].epoch != ep {
+            // Never written in `ep`; stop probing and keep any earlier tombstone in `free_idx`.
+            if !free_found {
+                free_found = true
+                free_idx = idx
+            }
+            break
+        }
+        if cache.entries[idx].state != STATE_EMPTY {
             if cache.entries[idx].entity_id == entity_id {
                 let same_ctx: bool = cache.entries[idx].cam_sx == cam_section.sx
                     && cache.entries[idx].cam_sy == cam_section.sy
@@ -973,8 +985,10 @@ pub fn AdaptiveCullCache.invalidate(mut cache: AdaptiveCullCache, entity_id: u64
     let p: u64 = 0u64
     while p < CACHE_PROBE_WINDOW {
         let idx: u64 = base.wrapping_add(p) & mask
-        if cache.entries[idx].epoch == ep
-            && cache.entries[idx].state != STATE_EMPTY
+        if cache.entries[idx].epoch != ep {
+            return false
+        }
+        if cache.entries[idx].state != STATE_EMPTY
             && cache.entries[idx].entity_id == entity_id
         {
             cache.entries[idx].state = STATE_EMPTY

@@ -699,3 +699,92 @@ test "issue_60_fill_box_packed_single_section_parity_and_zero_alloc" {
         }
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn i73_query_zero_alloc(c: AdaptiveCullCache, id: u64, pos: Vec3d, cam: SectionPos, tick: u64, gen: u64) -> Option<CullResult> {
+    c.query_at(id, pos, cam, 160.0f64, tick, gen)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn i73_invalidate_zero_alloc(mut c: AdaptiveCullCache, id: u64) -> bool {
+    c.invalidate(id)
+}
+
+test "issue_73_adaptive_cache_early_stop_tombstones_wrap_and_epoch_overflow" {
+    let c: AdaptiveCullCache = AdaptiveCullCache.with_capacity(16u64)
+    let mask: u64 = c.slot_mask
+    // Pick a bucket at the end of the table so the 8-slot probe window wraps around slot 0.
+    let target: u64 = mask
+    let keys: [u64; 10] = [0u64; 10]
+    let found: u64 = 0u64
+    let cand: u64 = 1u64
+    while found < 10u64 {
+        if (std.rand.splitmix_mix(cand) & mask) == target {
+            keys[found] = cand
+            found += 1u64
+        }
+        cand += 1u64
+    }
+
+    let cam: SectionPos = section_pos(0i32, 0i32, 0i32)
+    let pos: Vec3d = vec3d(12.0f64, 4.0f64, 0.0f64)
+    let _ = c.sync_context(cam, 1u64)
+
+    // Empty-epoch miss and invalidation.
+    assert i73_query_zero_alloc(c, keys[0u64], pos, cam, 10u64, 1u64) is .None
+    assert !i73_invalidate_zero_alloc(mut c, keys[0u64])
+
+    // Insert 3 colliding keys at target, 0, 1 (wrapping around the end of the table).
+    c.store(keys[0u64], pos, cam, 10u64, 1u64, CullResult.Visible)
+    c.store(keys[1u64], pos, cam, 10u64, 1u64, CullResult.Visible)
+    c.store(keys[2u64], pos, cam, 10u64, 1u64, CullResult.Visible)
+    assert c.entries[target].entity_id == keys[0u64]
+    assert c.entries[0u64].entity_id == keys[1u64]
+    assert c.entries[1u64].entity_id == keys[2u64]
+
+    // Invalidate keys[0]: leaves a same-epoch tombstone at `target`.
+    assert i73_invalidate_zero_alloc(mut c, keys[0u64])
+    assert c.entries[target].epoch == c.epoch && c.entries[target].state == STATE_EMPTY
+
+    // Colliding keys beyond the tombstone must still be found; absent key misses.
+    assert i73_query_zero_alloc(c, keys[0u64], pos, cam, 10u64, 1u64) is .None
+    assert i73_query_zero_alloc(c, keys[1u64], pos, cam, 10u64, 1u64) is .Some(_)
+    assert i73_query_zero_alloc(c, keys[2u64], pos, cam, 10u64, 1u64) is .Some(_)
+    assert i73_query_zero_alloc(c, keys[9u64], pos, cam, 10u64, 1u64) is .None
+
+    // Stale update for keys[2] (same context, older tick) must be ignored, not placed in tombstone.
+    c.store(keys[2u64], pos, cam, 5u64, 1u64, CullResult.Visible)
+    assert c.entries[target].state == STATE_EMPTY && c.entries[1u64].tick == 10u64
+
+    // Newer update for keys[2] updates slot 1 in place without duplicating into the tombstone.
+    c.store(keys[2u64], pos, cam, 12u64, 1u64, CullResult.Visible)
+    assert c.entries[target].state == STATE_EMPTY && c.entries[1u64].tick == 12u64
+
+    // New colliding key reuses the earlier tombstone at `target`, not the never-used slot 2.
+    c.store(keys[3u64], pos, cam, 11u64, 1u64, CullResult.Visible)
+    assert c.entries[target].entity_id == keys[3u64] && c.entries[target].state != STATE_EMPTY
+    assert c.entries[2u64].epoch != c.epoch
+
+    // Invalidate keys[1] (tombstone at 0), then invalidate keys[2] past that tombstone.
+    assert i73_invalidate_zero_alloc(mut c, keys[1u64])
+    assert i73_invalidate_zero_alloc(mut c, keys[2u64])
+    assert !i73_invalidate_zero_alloc(mut c, keys[2u64])
+    assert !i73_invalidate_zero_alloc(mut c, keys[9u64])
+
+    // Fill the entire 8-slot window and verify oldest-tick eviction still works.
+    c.clear()
+    for i in 0u64..8u64 {
+        c.store(keys[i], pos, cam, 100u64 + i, 1u64, CullResult.Visible)
+    }
+    c.store(keys[8u64], pos, cam, 200u64, 1u64, CullResult.Visible)
+    assert i73_query_zero_alloc(c, keys[0u64], pos, cam, 100u64, 1u64) is .None
+    assert i73_query_zero_alloc(c, keys[8u64], pos, cam, 200u64, 1u64) is .Some(_)
+
+    // Epoch wraparound resets all slots cleanly and preserves early-stop misses.
+    c.epoch = std.u64.MAX
+    c.store(keys[0u64], pos, cam, 10u64, 1u64, CullResult.Visible)
+    c.clear()
+    assert c.epoch == 1u64
+    assert i73_query_zero_alloc(c, keys[0u64], pos, cam, 10u64, 1u64) is .None
+    assert c.entries[target].epoch == 0u64
+}
