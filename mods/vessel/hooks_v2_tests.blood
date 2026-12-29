@@ -828,10 +828,12 @@ priv layer V2ZeroAllocDormantCore(
     }
     fn job_state_take() -> Option<u64> { .None }
     fn job_state_put(_handle: u64) -> bool { false }
+    fn job_state_lease_id() -> u64 { 0u64 }
     fn terrain_plan_publish_raw(_dim: i32, _seed: u64, _data_revision: u64, _handle: u64) -> Option<u64> { .None }
     fn terrain_plan_get_raw(_dim: i32, _seed: u64, _data_revision: u64) -> u64 { 0u64 }
     fn terrain_scratch_take() -> Option<u64> { .None }
     fn terrain_scratch_put(_handle: u64) -> bool { false }
+    fn terrain_scratch_drain(mut _out_handles: [u64]) -> u32 { 0u32 }
     fn dev_emit(_tag: u32, _payload: [u8]) -> bool { false }
     fn note_sim_activity() {}
     fn command_suggestions_set(_command: str, _argument: str, _player_id: u32, _words: str) -> bool { false }
