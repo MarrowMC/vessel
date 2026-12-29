@@ -1281,3 +1281,36 @@ test "issue_49_compact_dense_arena_is_zero_alloc_and_reclaims_partial_slack" {
     i49_compact_zero_alloc(mut c)
     assert c.len() == 2u32 && c.stats().arena_bytes == 0u64 && c.max_free_len == 0u32
 }
+
+test "issue_63_direct_clock_sweep_full_unpinned_exact_order" {
+    let q: [u8; 32] = [0x17u8; 32]
+    for cap in [1u32, 8u32, 64u32, 65u32] {
+        let c: DynamicModelCache = DynamicModelCache.new(cap)
+        for i in 0u32..cap {
+            assert !c.insert(i, q[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE).is_missing()
+        }
+        // All ref bits start at 1; inserting `cap` new entries sweeps once and evicts 0..cap in order.
+        for i in 0u32..cap {
+            assert !c.insert(cap + i, q[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE).is_missing()
+            assert c.peek(i) is .None
+        }
+        assert c.len() == cap && c.pinned_len() == 0u32 && c.eviction_count == cap.to_u64()
+    }
+
+    // Second-chance check with a mid-ring reference bit cleared then refreshed.
+    let c: DynamicModelCache = DynamicModelCache.new(4u32)
+    for i in 0u32..4u32 {
+        assert !c.insert(i, q[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE).is_missing()
+    }
+    // Insert 4 clears ref bits 0..3 and evicts slot 0 (hand -> 1).
+    assert !c.insert(4u32, q[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE).is_missing()
+    assert c.peek(0u32) is .None
+    // Touch slot 1 (state 1) so it gets a second chance; insert 5 must skip 1 and evict 2.
+    assert !c.get(1u32).is_missing()
+    assert !c.insert(5u32, q[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE).is_missing()
+    assert c.peek(1u32) is .Some(_) && c.peek(2u32) is .None
+    // Pinning one entry transitions cleanly back to the bitset-scan path.
+    assert c.set_pinned(3u32, true)
+    assert !c.insert(6u32, q[0..32], QUAD_STRIDE_BYTES, MODEL_FLAG_NONE).is_missing()
+    assert c.peek(3u32) is .Some(_) && c.peek(1u32) is .None
+}

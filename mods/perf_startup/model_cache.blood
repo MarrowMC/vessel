@@ -717,6 +717,28 @@ priv fn acquire_slot(mut c: DynamicModelCache) -> Option<(u32, bool)> {
     if c.pinned_count >= cap || c.pinned_count >= c.live_count {
         return .None
     }
+    // Fast path for a full cache with no pinned entries: every slot is eligible, so step
+    // `clock_hand` directly instead of calling `mask_find_next_cyclic` per referenced row.
+    if c.pinned_count == 0u32 && c.live_count == cap {
+        let hand: u32 = c.clock_hand
+        let step: u32 = 0u32
+        while step < cap {
+            let i: u64 = hand.to_u64()
+            let next: u32 = hand + 1u32
+            let wrapped: u32 = if next >= cap { 0u32 } else { next }
+            if c.slot_ref[i] == 0u8 {
+                c.clock_hand = wrapped
+                return .Some((hand, true))
+            }
+            c.slot_ref[i] = 0u8
+            hand = wrapped
+            step += 1u32
+        }
+        // All `cap` slots had ref == 1 and are now 0; `hand` wrapped back to the start.
+        let next: u32 = hand + 1u32
+        c.clock_hand = if next >= cap { 0u32 } else { next }
+        return .Some((hand, true))
+    }
     // Word-scan only occupied unpinned slots in cyclic order from `clock_hand`.
     // At most `unpinned + 1` visits: the first pass clears ref bits; the next visit evicts.
     let max_visits: u64 = (c.live_count - c.pinned_count).to_u64() + 1u64
