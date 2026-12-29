@@ -916,18 +916,30 @@ priv fn mdi_finalize(
 
     let n64: u64 = n.to_u64()
     if n64 > 1u64 {
-        let st: u64 = n64 / 2u64
-        while st > 0u64 {
-            st -= 1u64
-            work_sift_down(mut b, st, n64)
+        // Skip heapsort when adjacent entries already satisfy the complete `work_less` order.
+        let work_sorted: bool = true
+        let k: u64 = 1u64
+        while k < n64 {
+            if work_less(b, b.work_order[k], b.work_order[k - 1u64]) {
+                work_sorted = false
+                break
+            }
+            k += 1u64
         }
-        let en: u64 = n64
-        while en > 1u64 {
-            en -= 1u64
-            let tmp: u32 = b.work_order[0u64]
-            b.work_order[0u64] = b.work_order[en]
-            b.work_order[en] = tmp
-            work_sift_down(mut b, 0u64, en)
+        if !work_sorted {
+            let st: u64 = n64 / 2u64
+            while st > 0u64 {
+                st -= 1u64
+                work_sift_down(mut b, st, n64)
+            }
+            let en: u64 = n64
+            while en > 1u64 {
+                en -= 1u64
+                let tmp: u32 = b.work_order[0u64]
+                b.work_order[0u64] = b.work_order[en]
+                b.work_order[en] = tmp
+                work_sift_down(mut b, 0u64, en)
+            }
         }
     }
 
@@ -940,6 +952,9 @@ priv fn mdi_finalize(
     let cutout_c: u32 = 0u32
     let trans_c: u32 = 0u32
     let tripwire_c: u32 = 0u32
+    // Track per-pass batch ordering inline while appending runs so already-ordered passes
+    // skip `batch_heapsort_range` without an extra scan.
+    let pass_sorted: [bool; 4] = [true; 4]
 
     while i < n64 {
         let first_idx: u64 = b.work_order[i].to_u64()
@@ -963,7 +978,8 @@ priv fn mdi_finalize(
             i += 1u64
         }
         let run_len: u32 = i.to_u32() - run_start
-        b.batches[bn.to_u64()] = MdiRegionBatch {
+        let b_idx: u64 = bn.to_u64()
+        let next_batch: MdiRegionBatch = MdiRegionBatch {
             region_id: cur_region,
             pass: cur_pass,
             cmd_offset: run_start,
@@ -971,9 +987,14 @@ priv fn mdi_finalize(
             quad_count: run_quads,
             sort_dist_sq: rep_dist,
         }
+        b.batches[b_idx] = next_batch
         let pi: u64 = cur_pass_u8.to_u64()
         if b.pass_count[pi] == 0u32 {
             b.pass_start[pi] = bn
+        } else if pass_sorted[pi]
+            && batch_less(next_batch, b.batches[b_idx - 1u64], cur_pass_u8 == chunk.LAYER_TRANSLUCENT)
+        {
+            pass_sorted[pi] = false
         }
         b.pass_count[pi] = b.pass_count[pi] + 1u32
         bn += 1u32
@@ -991,10 +1012,18 @@ priv fn mdi_finalize(
     b.batch_len = bn
 
     // Sort region batches within each pass (front-to-back for Solid/Cutout/Tripwire, back-to-front for Translucent).
-    batch_heapsort_range(mut b, b.pass_start[0u64].to_u64(), b.pass_count[0u64].to_u64(), false)
-    batch_heapsort_range(mut b, b.pass_start[1u64].to_u64(), b.pass_count[1u64].to_u64(), false)
-    batch_heapsort_range(mut b, b.pass_start[2u64].to_u64(), b.pass_count[2u64].to_u64(), true)
-    batch_heapsort_range(mut b, b.pass_start[3u64].to_u64(), b.pass_count[3u64].to_u64(), false)
+    if !pass_sorted[0u64] {
+        batch_heapsort_range(mut b, b.pass_start[0u64].to_u64(), b.pass_count[0u64].to_u64(), false)
+    }
+    if !pass_sorted[1u64] {
+        batch_heapsort_range(mut b, b.pass_start[1u64].to_u64(), b.pass_count[1u64].to_u64(), false)
+    }
+    if !pass_sorted[2u64] {
+        batch_heapsort_range(mut b, b.pass_start[2u64].to_u64(), b.pass_count[2u64].to_u64(), true)
+    }
+    if !pass_sorted[3u64] {
+        batch_heapsort_range(mut b, b.pass_start[3u64].to_u64(), b.pass_count[3u64].to_u64(), false)
+    }
 
     // Materialize `MdiCommand` entries in final sorted batch execution order.
     let out_pos: u32 = 0u32

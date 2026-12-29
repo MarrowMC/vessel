@@ -2225,3 +2225,78 @@ test "issue_70_open_end_plane_visibility_parity_and_zero_alloc" {
         assert i70_vis_zero_alloc(bits, mut q, mut v) == i70_ref_bfs(bits, mut q, mut v)
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn i71_build_zero_alloc(mut b: MdiBatchBuilder, inputs: [SectionDrawInput], cull: TraverseStats) -> MdiStats {
+    b.build(inputs, 0.0f64, 0.0f64, 0.0f64, DrawMode.InstancedQuadStrip, cull)
+}
+
+priv fn i71_mk(sx: i32, pass: RenderPass, first_quad: u32) -> SectionDrawInput {
+    SectionDrawInput {
+        region_id: section_region_id(sx, 0i32, 0i32),
+        sx: sx,
+        sy: 0i32,
+        sz: 0i32,
+        pass: pass,
+        facing: FacingBucket.Unassigned,
+        first_quad: first_quad,
+        quad_count: 4u32,
+    }
+}
+
+test "issue_71_mdi_skip_sorted_mixed_passes_and_late_inversion" {
+    // Mixed Solid (front-to-back), Cutout (front-to-back), and Translucent (back-to-front)
+    // across positive and negative regions with unequal depths and same-section offset ties.
+    let ordered: [SectionDrawInput; 9] = [
+        i71_mk(0i32, RenderPass.Solid, 0u32),
+        i71_mk(0i32, RenderPass.Solid, 8u32),
+        i71_mk(8i32, RenderPass.Solid, 16u32),
+        i71_mk(16i32, RenderPass.Solid, 24u32),
+        i71_mk(0i32, RenderPass.Cutout, 32u32),
+        i71_mk(8i32, RenderPass.Cutout, 40u32),
+        i71_mk(0i32, RenderPass.Translucent, 48u32),
+        i71_mk(8i32, RenderPass.Translucent, 56u32),
+        i71_mk(16i32, RenderPass.Translucent, 64u32),
+    ]
+    let reversed: [SectionDrawInput; 9] = [
+        ordered[8u64], ordered[7u64], ordered[6u64],
+        ordered[5u64], ordered[4u64], ordered[3u64],
+        ordered[2u64], ordered[1u64], ordered[0u64],
+    ]
+    let late_swap: [SectionDrawInput; 9] = [
+        ordered[0u64], ordered[1u64], ordered[2u64],
+        ordered[3u64], ordered[4u64], ordered[5u64],
+        ordered[6u64], ordered[8u64], ordered[7u64],
+    ]
+    let cull: TraverseStats = TraverseStats.all_visible(9u32)
+    let b_ord: MdiBatchBuilder = MdiBatchBuilder.new(16u32)
+    let b_rev: MdiBatchBuilder = MdiBatchBuilder.new(16u32)
+    let b_late: MdiBatchBuilder = MdiBatchBuilder.new(16u32)
+    let s_ord: MdiStats = i71_build_zero_alloc(mut b_ord, ordered[0..9], cull)
+    let s_rev: MdiStats = i71_build_zero_alloc(mut b_rev, reversed[0..9], cull)
+    let s_late: MdiStats = i71_build_zero_alloc(mut b_late, late_swap[0..9], cull)
+    assert s_ord.commands_emitted == 9u32 && s_rev.commands_emitted == 9u32 && s_late.commands_emitted == 9u32
+    assert b_ord.batch_len == b_rev.batch_len && b_ord.batch_len == b_late.batch_len
+    for i in 0u64..b_ord.batch_len.to_u64() {
+        assert b_ord.batches[i].region_id == b_rev.batches[i].region_id
+        assert b_ord.batches[i].region_id == b_late.batches[i].region_id
+        assert b_ord.batches[i].sort_dist_sq == b_rev.batches[i].sort_dist_sq
+        assert b_ord.batches[i].cmd_offset == b_rev.batches[i].cmd_offset
+        assert b_ord.batches[i].cmd_count == b_rev.batches[i].cmd_count
+    }
+    for i in 0u64..9u64 {
+        assert b_ord.commands[i].base_instance == b_rev.commands[i].base_instance
+        assert b_ord.commands[i].base_instance == b_late.commands[i].base_instance
+    }
+    // Translucent region batches must be back-to-front (sx=16, then 8, then 0) even though
+    // `work_order` was sorted in ascending `region_id` order (0, 8, 16).
+    let (t_off, t_cnt): (u32, u32) = b_ord.pass_batch_range(RenderPass.Translucent)
+    assert t_cnt == 3u32
+    assert b_ord.batches[t_off.to_u64()].sort_dist_sq > b_ord.batches[(t_off + 1u32).to_u64()].sort_dist_sq
+    assert b_ord.batches[(t_off + 1u32).to_u64()].sort_dist_sq > b_ord.batches[(t_off + 2u32).to_u64()].sort_dist_sq
+    // Solid region batches must be front-to-back (sx=0, then 8, then 16).
+    let (s_off, s_cnt): (u32, u32) = b_ord.pass_batch_range(RenderPass.Solid)
+    assert s_cnt == 3u32
+    assert b_ord.batches[s_off.to_u64()].sort_dist_sq < b_ord.batches[(s_off + 1u32).to_u64()].sort_dist_sq
+    assert b_ord.batches[(s_off + 1u32).to_u64()].sort_dist_sq < b_ord.batches[(s_off + 2u32).to_u64()].sort_dist_sq
+}
