@@ -2,7 +2,7 @@
 
 The performance mod for [Marrow](https://github.com/MarrowMC/marrow), for Minecraft 26.4.1. All performance work for Marrow lives here.
 
-**Status: live on Minecraft 26.4.1.** Vessel `v0.0.3` pairs with Marrow `v0.3.23+` (Blood `0.0.27`) on Vulkan (Windows and Linux) and native Metal 3 (macOS). Note that `v0.0.2` predates Marrow's hyphenated mod-ID rule (`[a-z][a-z0-9-]{1,62}`); use `v0.0.3+` on Marrow `0.3.23+`. Note that [`MarrowMC/marrow#355`](https://github.com/MarrowMC/marrow/pull/355) (Hi-Z software occlusion, `zbuf` reuse, and the motion-budget gate), measured below at `d3f39e78`, landed right after `v0.3.6` and ships in the next Marrow patch release.
+**Status: live on Minecraft 26.4.1.** Vessel `v0.0.3` pairs with Marrow `v0.3.23+` (Blood `0.0.28`) on Vulkan (Windows and Linux) and native Metal 3 (macOS). Note that `v0.0.2` predates Marrow's hyphenated mod-ID rule (`[a-z][a-z0-9-]{1,62}`); use `v0.0.3+` on Marrow `0.3.23+`. Note that [`MarrowMC/marrow#355`](https://github.com/MarrowMC/marrow/pull/355) (Hi-Z software occlusion, `zbuf` reuse, and the motion-budget gate), measured below at `d3f39e78`, landed right after `v0.3.6` and ships in the next Marrow patch release.
 
 ## Measured Minecraft 26.4.1 benchmarks
 
