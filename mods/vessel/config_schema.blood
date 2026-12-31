@@ -32,6 +32,23 @@ priv fn vessel_light_residency_choices() -> Vec<str> {
     choices
 }
 
+priv fn vessel_storage_compression_choices() -> Vec<str> {
+    let choices: Vec<str> = Vec.new<str>()
+    choices.push("auto")
+    choices.push("deflate1")
+    choices.push("deflate2")
+    choices.push("deflate3")
+    choices.push("deflate4")
+    choices.push("deflate5")
+    choices.push("deflate6")
+    choices.push("deflate7")
+    choices.push("deflate8")
+    choices.push("deflate9")
+    choices.push("lz4")
+    choices.push("vanilla")
+    choices
+}
+
 priv fn add_bool_field(
     mut s: content.CfgSchema,
     key: str,
@@ -155,6 +172,14 @@ pub fn config_schema() -> content.CfgSchema {
         content.CfgScope.Common,
         "false",
     )
+    add_bool_field(
+        mut s,
+        "cold_spill_unload",
+        "Cold Spill RSS Unload (restart)",
+        "Opt-in MADV_DONTNEED RSS release on sealed cold slabs (restart required)",
+        content.CfgScope.Common,
+        "false",
+    )
     add_enum_field(
         mut s,
         "light_residency",
@@ -173,6 +198,23 @@ pub fn config_schema() -> content.CfgSchema {
         MIN_LOCAL_MAX_CHUNKS_PER_TICK.to_i64(),
         MAX_LOCAL_MAX_CHUNKS_PER_TICK.to_i64(),
         "64",
+    )
+    add_bool_field(
+        mut s,
+        "features_parallel",
+        "Parallel Feature Placement (restart)",
+        "Opt-in parallel ChunkStatus.FEATURES dispatch (changes cross-chunk decoration order; restart required)",
+        content.CfgScope.Common,
+        "false",
+    )
+    add_enum_field(
+        mut s,
+        "storage_compression",
+        "Anvil Compression Mode (restart)",
+        "Host Anvil chunk compression mode (auto, deflate1..deflate9, lz4, vanilla; restart required)",
+        content.CfgScope.Common,
+        "auto",
+        move vessel_storage_compression_choices(),
     )
 
     // Host-side accelerators.
@@ -205,6 +247,14 @@ pub fn config_schema() -> content.CfgSchema {
         "net_sync_accel",
         "Host Net-Sync Accelerator",
         "Enables Marrow 26.4.1 host-side NetSyncAccel",
+        content.CfgScope.Common,
+        "true",
+    )
+    add_bool_field(
+        mut s,
+        "storage_accel",
+        "Host Storage Accelerator",
+        "Enables Marrow 26.4.1 host-side StorageAccel (Anvil I/O)",
         content.CfgScope.Common,
         "true",
     )

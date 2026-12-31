@@ -545,7 +545,7 @@ test "vessel_hooks_v2_bridge_config_projection_and_save_publish" {
         assert summary.contains("net_sync_accel=true")
 
         // Explicit Save publisher writes the 15 canonical VesselConfigBridge and PerfAccelConfig keys once.
-        assert sync_effective_config() == 15u32
+        assert sync_effective_config() == 16u32
         assert sync_effective_config() == 0u32
         assert marrow.Save.cfg_get("vessel.light_accel", "") == "true"
         assert marrow.Save.cfg_get("vessel.worldgen_accel", "") == "true"
@@ -1263,7 +1263,7 @@ test "vessel_hooks_v2_feature_and_net_sync_accel_alias_precedence" {
             return
         }
         assert !b2.feature_accel && !b2.net_sync_accel
-        assert sync_effective_config() == 13u32
+        assert sync_effective_config() == 14u32
         assert marrow.Save.cfg_get("vessel.feature_accel", "") == "false"
         assert marrow.Save.cfg_get("vessel.net_sync_accel", "") == "false"
         assert on_shutdown()
@@ -1279,8 +1279,12 @@ test "vessel_hooks_v2_loads_extended_rd_and_residency_knobs" {
         marrow.Save.cfg_set("vessel.max_render_distance", "80")
         marrow.Save.cfg_set("vessel.compress_dormant", "true")
         marrow.Save.cfg_set("vessel.cold_spill", "true")
+        marrow.Save.cfg_set("vessel.cold_spill_unload", "true")
         marrow.Save.cfg_set("vessel.light_residency", "mmap_col")
         marrow.Save.cfg_set("vessel.local_max_chunks_per_tick", "256")
+        marrow.Save.cfg_set("vessel.features_parallel", "true")
+        marrow.Save.cfg_set("vessel.storage_compression", "deflate1")
+        marrow.Save.cfg_set("storage_accel.enabled", "false")
         assert on_init()
 
         let .Some(c0) = control_snapshot() else {
@@ -1288,9 +1292,27 @@ test "vessel_hooks_v2_loads_extended_rd_and_residency_knobs" {
             return
         }
         assert c0.max_render_distance == 80u32
-        assert c0.compress_dormant && c0.cold_spill
+        assert c0.compress_dormant && c0.cold_spill && c0.cold_spill_unload
         assert c0.light_residency == .MmapCol
         assert c0.local_max_chunks_per_tick == 256u32
+        assert c0.features_parallel
+        assert c0.storage_compression == .Deflate1
+        assert !c0.storage_accel
+
+        // Canonical vessel.storage_accel overrides storage_accel.enabled alias.
+        marrow.Save.cfg_set("vessel.storage_accel", "true")
+        assert on_config_reload() == 16u32
+        let .Some(c1) = control_snapshot() else {
+            assert false
+            return
+        }
+        assert c1.storage_accel
+        let .Some(b1) = effective_bridge_config() else {
+            assert false
+            return
+        }
+        assert b1.storage_accel
+        assert format_bridge_config_summary(b1).contains("storage_accel=true")
         assert on_shutdown()
     }
 }

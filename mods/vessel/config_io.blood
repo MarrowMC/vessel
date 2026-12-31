@@ -144,6 +144,86 @@ pub const CONFIG_RC_INVALID_VALUE: i32 = -2i32
 
 priv const EXPECTED_PROFILES: str = "full|vanilla_parity|off|safe_mode|safe|custom|balanced|max_fps|max|ultra|low_memory"
 priv const EXPECTED_LIGHT_RESIDENCY: str = "off|uniform|ram|mmap|mmap_col"
+priv const EXPECTED_STORAGE_COMPRESSION: str = "auto|deflate1..deflate9|lz4|vanilla"
+
+/// Host Anvil chunk compression mode for Marrow 26.4.1 `StorageAccel` (restart required).
+@derive(Copy, Eq)
+pub enum VesselStorageCompression {
+    /// Preserves non-default server compression and accelerates `VERSION_DEFLATE` to level 1 (default).
+    Auto
+    /// Forces Anvil `VERSION_DEFLATE` at zlib level 1.
+    Deflate1
+    /// Forces Anvil `VERSION_DEFLATE` at zlib level 2.
+    Deflate2
+    /// Forces Anvil `VERSION_DEFLATE` at zlib level 3.
+    Deflate3
+    /// Forces Anvil `VERSION_DEFLATE` at zlib level 4.
+    Deflate4
+    /// Forces Anvil `VERSION_DEFLATE` at zlib level 5.
+    Deflate5
+    /// Forces Anvil `VERSION_DEFLATE` at zlib level 6.
+    Deflate6
+    /// Forces Anvil `VERSION_DEFLATE` at zlib level 7.
+    Deflate7
+    /// Forces Anvil `VERSION_DEFLATE` at zlib level 8.
+    Deflate8
+    /// Forces Anvil `VERSION_DEFLATE` at zlib level 9.
+    Deflate9
+    /// Selects vanilla Minecraft `VERSION_LZ4` (id=4).
+    Lz4
+    /// Disables compression override entirely, leaving vanilla defaults untouched.
+    Vanilla
+}
+
+/// Returns the canonical lowercase `.bcfg` token for `mode`.
+pub fn VesselStorageCompression.name(mode: VesselStorageCompression) -> str {
+    match mode {
+        .Auto => "auto",
+        .Deflate1 => "deflate1",
+        .Deflate2 => "deflate2",
+        .Deflate3 => "deflate3",
+        .Deflate4 => "deflate4",
+        .Deflate5 => "deflate5",
+        .Deflate6 => "deflate6",
+        .Deflate7 => "deflate7",
+        .Deflate8 => "deflate8",
+        .Deflate9 => "deflate9",
+        .Lz4 => "lz4",
+        .Vanilla => "vanilla",
+    }
+}
+
+/// Parses a `StorageAccel` compression token (`auto`, `deflate1`..`deflate9`, `lz4`, `vanilla`, trimmed and ASCII case-insensitive).
+pub fn VesselStorageCompression.from_name(raw: str) -> Option<VesselStorageCompression> {
+    let trimmed: str = raw.trim()
+    if prim.ascii_eq_ignore_case(trimmed, "auto") {
+        .Some(.Auto)
+    } else if prim.ascii_eq_ignore_case(trimmed, "deflate1") {
+        .Some(.Deflate1)
+    } else if prim.ascii_eq_ignore_case(trimmed, "deflate2") {
+        .Some(.Deflate2)
+    } else if prim.ascii_eq_ignore_case(trimmed, "deflate3") {
+        .Some(.Deflate3)
+    } else if prim.ascii_eq_ignore_case(trimmed, "deflate4") {
+        .Some(.Deflate4)
+    } else if prim.ascii_eq_ignore_case(trimmed, "deflate5") {
+        .Some(.Deflate5)
+    } else if prim.ascii_eq_ignore_case(trimmed, "deflate6") {
+        .Some(.Deflate6)
+    } else if prim.ascii_eq_ignore_case(trimmed, "deflate7") {
+        .Some(.Deflate7)
+    } else if prim.ascii_eq_ignore_case(trimmed, "deflate8") {
+        .Some(.Deflate8)
+    } else if prim.ascii_eq_ignore_case(trimmed, "deflate9") {
+        .Some(.Deflate9)
+    } else if prim.ascii_eq_ignore_case(trimmed, "lz4") {
+        .Some(.Lz4)
+    } else if prim.ascii_eq_ignore_case(trimmed, "vanilla") {
+        .Some(.Vanilla)
+    } else {
+        .None
+    }
+}
 
 /// Opt-in Marrow 26.4.1 host lighting residency mode (restart required).
 @derive(Copy, Eq)
@@ -259,6 +339,8 @@ pub struct VesselControlConfig {
     pub feature_accel: bool = true
     /// Enables Marrow 26.4.1 host-side chunk-sync acceleration (`NetSyncAccel`, `v0.3.26+`, Marrow `#3985`).
     pub net_sync_accel: bool = true
+    /// Enables Marrow 26.4.1 host-side Anvil region-file storage acceleration (`StorageAccel`, Marrow `#4142`).
+    pub storage_accel: bool = true
     /// Worker thread count (`0` selects automatic CPU sizing, or `1..=32767`).
     pub worker_threads: u32 = 0u32
     /// Offscreen HUD refresh cadence in Hertz (`1..=240`).
@@ -273,10 +355,16 @@ pub struct VesselControlConfig {
     pub compress_dormant: bool = false
     /// Opt-in Ring 2 whole-chunk NVMe mmap cold spill (default `false`, restart required).
     pub cold_spill: bool = false
+    /// Opt-in `MADV_DONTNEED` RSS release on sealed cold slabs (default `false`, restart required).
+    pub cold_spill_unload: bool = false
     /// Opt-in host light residency mode (`off|uniform|ram|mmap|mmap_col`, default `off`, restart required).
     pub light_residency: VesselLightResidency = .Off
     /// Integrated-server local chunk-send burst cap per tick (`64..=512`, default `64`, restart required).
     pub local_max_chunks_per_tick: u32 = DEFAULT_LOCAL_MAX_CHUNKS_PER_TICK
+    /// Opt-in parallel `ChunkStatus.FEATURES` placement (default `false`, restart required).
+    pub features_parallel: bool = false
+    /// Host Anvil chunk compression mode (`auto|deflate1..deflate9|lz4|vanilla`, default `auto`, restart required).
+    pub storage_compression: VesselStorageCompression = .Auto
 }
 
 /// Returns the default `VesselControlConfig` (`VesselProfile.Balanced`).
@@ -389,6 +477,7 @@ pub fn VesselControlConfig.for_profile(p: VesselProfile) -> VesselControlConfig 
             worldgen_accel: false,
             feature_accel: false,
             net_sync_accel: false,
+            storage_accel: false,
             worker_threads: 1u32,
             hud_hz: 20u32,
             idle_fps: MAX_DYNAMIC_FPS_UNFOCUSED,
@@ -582,6 +671,7 @@ pub fn VesselControlConfig.from_vessel_config(v: VesselConfig) -> VesselControlC
         worldgen_accel: base.worldgen_accel,
         feature_accel: base.feature_accel,
         net_sync_accel: base.net_sync_accel,
+        storage_accel: base.storage_accel,
         worker_threads: c.c2me_threads,
         hud_hz: c.hudcache_hz,
         idle_fps: base.idle_fps,
@@ -612,6 +702,7 @@ pub fn encode_vessel_bcfg_doc(cfg: VesselControlConfig) -> bcfg.BcfgDoc {
     doc.set_bool("worldgen_accel", c.worldgen_accel)
     doc.set_bool("feature_accel", c.feature_accel)
     doc.set_bool("net_sync_accel", c.net_sync_accel)
+    doc.set_bool("storage_accel", c.storage_accel)
     doc.set_i64("worker_threads", c.worker_threads.to_i64())
     doc.set_i64("hud_hz", c.hud_hz.to_i64())
     doc.set_i64("idle_fps", c.idle_fps.to_i64())
@@ -619,8 +710,11 @@ pub fn encode_vessel_bcfg_doc(cfg: VesselControlConfig) -> bcfg.BcfgDoc {
     doc.set_i64("max_render_distance", c.max_render_distance.to_i64())
     doc.set_bool("compress_dormant", c.compress_dormant)
     doc.set_bool("cold_spill", c.cold_spill)
+    doc.set_bool("cold_spill_unload", c.cold_spill_unload)
     doc.set("light_residency", c.light_residency.name())
     doc.set_i64("local_max_chunks_per_tick", c.local_max_chunks_per_tick.to_i64())
+    doc.set_bool("features_parallel", c.features_parallel)
+    doc.set("storage_compression", c.storage_compression.name())
     doc
 }
 
@@ -764,6 +858,10 @@ priv fn apply_field(
         cfg.net_sync_accel = parse_bool_field(full_key, value)?
         return
     }
+    if slice_eq_str(name, "storage_accel") {
+        cfg.storage_accel = parse_bool_field(full_key, value)?
+        return
+    }
     if slice_eq_str(name, "worker_threads") {
         cfg.worker_threads = parse_u32_range(
             full_key,
@@ -822,6 +920,10 @@ priv fn apply_field(
         cfg.cold_spill = parse_bool_field(full_key, value)?
         return
     }
+    if slice_eq_str(name, "cold_spill_unload") {
+        cfg.cold_spill_unload = parse_bool_field(full_key, value)?
+        return
+    }
     if slice_eq_str(name, "light_residency") {
         let .Some(mode) = VesselLightResidency.from_name(value) else {
             fail VesselConfigError.InvalidValue {
@@ -841,6 +943,21 @@ priv fn apply_field(
             MAX_LOCAL_MAX_CHUNKS_PER_TICK,
             "integer 64..=512",
         )?
+        return
+    }
+    if slice_eq_str(name, "features_parallel") {
+        cfg.features_parallel = parse_bool_field(full_key, value)?
+        return
+    }
+    if slice_eq_str(name, "storage_compression") {
+        let .Some(mode) = VesselStorageCompression.from_name(value) else {
+            fail VesselConfigError.InvalidValue {
+                key: full_key.clone(),
+                value: value.clone(),
+                expected: EXPECTED_STORAGE_COMPRESSION,
+            }
+        }
+        cfg.storage_compression = mode
         return
     }
     fail VesselConfigError.UnknownKey { key: full_key.clone() }

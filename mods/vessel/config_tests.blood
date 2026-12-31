@@ -857,8 +857,14 @@ test "vessel_extended_rd_residency_knobs_and_config_schema" {
     assert def.max_render_distance == 32u32
     assert !def.compress_dormant
     assert !def.cold_spill
+    assert !def.cold_spill_unload
     assert def.light_residency == .Off
     assert def.local_max_chunks_per_tick == 64u32
+    assert !def.features_parallel
+    assert def.storage_accel
+    assert def.storage_compression == .Auto
+    assert !VesselControlConfig.for_profile(.VanillaParity).storage_accel
+    assert VesselControlConfig.for_profile(.SafeMode).storage_accel
 
     // Normalization clamps out-of-range numeric startup knobs.
     let wild: VesselControlConfig = def
@@ -878,32 +884,45 @@ test "vessel_extended_rd_residency_knobs_and_config_schema" {
     assert apply_marrow_set_config(mut cfg, "vessel.max_render_distance", "96") == CONFIG_RC_OK
     assert apply_marrow_set_config(mut cfg, "vessel.compress_dormant", "true") == CONFIG_RC_OK
     assert apply_marrow_set_config(mut cfg, "vessel.cold_spill", "true") == CONFIG_RC_OK
+    assert apply_marrow_set_config(mut cfg, "vessel.cold_spill_unload", "true") == CONFIG_RC_OK
     assert apply_marrow_set_config(mut cfg, "vessel.light_residency", "MMAP_COL") == CONFIG_RC_OK
     assert apply_marrow_set_config(mut cfg, "vessel.local_max_chunks_per_tick", "256") == CONFIG_RC_OK
+    assert apply_marrow_set_config(mut cfg, "vessel.features_parallel", "true") == CONFIG_RC_OK
+    assert apply_marrow_set_config(mut cfg, "vessel.storage_accel", "false") == CONFIG_RC_OK
+    assert apply_marrow_set_config(mut cfg, "vessel.storage_compression", "LZ4") == CONFIG_RC_OK
     assert cfg.max_render_distance == 96u32
-    assert cfg.compress_dormant && cfg.cold_spill
+    assert cfg.compress_dormant && cfg.cold_spill && cfg.cold_spill_unload
     assert cfg.light_residency == .MmapCol
     assert cfg.local_max_chunks_per_tick == 256u32
+    assert cfg.features_parallel
+    assert !cfg.storage_accel
+    assert cfg.storage_compression == .Lz4
 
     assert apply_marrow_set_config(mut cfg, "vessel.max_render_distance", "31") == CONFIG_RC_INVALID_VALUE
     assert apply_marrow_set_config(mut cfg, "vessel.max_render_distance", "126") == CONFIG_RC_INVALID_VALUE
     assert apply_marrow_set_config(mut cfg, "vessel.light_residency", "bogus") == CONFIG_RC_INVALID_VALUE
     assert apply_marrow_set_config(mut cfg, "vessel.local_max_chunks_per_tick", "63") == CONFIG_RC_INVALID_VALUE
     assert apply_marrow_set_config(mut cfg, "vessel.local_max_chunks_per_tick", "513") == CONFIG_RC_INVALID_VALUE
+    assert apply_marrow_set_config(mut cfg, "vessel.storage_compression", "deflate0") == CONFIG_RC_INVALID_VALUE
+    assert apply_marrow_set_config(mut cfg, "vessel.storage_compression", "deflate10") == CONFIG_RC_INVALID_VALUE
 
     let encoded: str = encode_vessel_bcfg(cfg)
     assert encoded.contains("max_render_distance = 96")
     assert encoded.contains("compress_dormant = true")
     assert encoded.contains("cold_spill = true")
+    assert encoded.contains("cold_spill_unload = true")
     assert encoded.contains("light_residency = mmap_col")
     assert encoded.contains("local_max_chunks_per_tick = 256")
+    assert encoded.contains("features_parallel = true")
+    assert encoded.contains("storage_accel = false")
+    assert encoded.contains("storage_compression = lz4")
     let decoded: VesselControlConfig = parse_vessel_bcfg(encoded)?
     assert decoded == cfg
 
     // Pure config_schema() encodes/decodes cleanly and every declared field maps onto VesselControlConfig.
     let schema: content.CfgSchema = config_schema()
     assert schema.mod_id == VESSEL_MOD_ID
-    assert schema.fields.len() == 22u64
+    assert schema.fields.len() == 26u64
     let wire_bytes: Vec<u8> = content.encode_cfg_schema(schema)?
     let rt_schema: content.CfgSchema = content.decode_cfg_schema(wire_bytes.view_of())?
     assert rt_schema.fields.len() == schema.fields.len()

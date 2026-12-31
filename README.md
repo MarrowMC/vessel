@@ -144,32 +144,36 @@ Across all 9 `air` suites, Vessel Metal 3 full-frame MAE is 0.0100-0.2191 (upper
 
 The full history from Marrow, 139 commits, is on the branch [`marrow-history`](https://github.com/MarrowMC/vessel/tree/marrow-history).
 
-Still in Marrow: the `Renderpearl` / `MRHI` renderer and host hooks (`Mc264Hooks`, `Mc264RenderAccelHooks`, `Mc264TerrainHooks`, `Mc264SceneHooks`, `Mc264LightAccelHooks`, `Mc264WorldgenAccelHooks`, `Mc264FeatureAccelHooks`, and `Mc264NetSyncAccelHooks`).
+Still in Marrow: the `Renderpearl` / `MRHI` renderer and host hooks (`Mc264Hooks`, `Mc264RenderAccelHooks`, `Mc264TerrainHooks`, `Mc264SceneHooks`, `Mc264LightAccelHooks`, `Mc264WorldgenAccelHooks`, `Mc264FeatureAccelHooks`, `Mc264NetSyncAccelHooks`, and `Mc264StorageAccelHooks`).
 
-### Host-side accelerators (Marrow `v0.3.23+` and `v0.3.26+`)
+### Host-side accelerators (Marrow `v0.3.23+`, `v0.3.26+`, and `#4142`)
 
 When Vessel is installed locally (never from a server-pushed packsync `.clot`), Marrow detects `vessel` (or the owning module) in the local baseline `.clot` mod table and activates its paired host-side accelerators automatically before `ServerLevel` creation on both integrated and dedicated servers:
 
 - **Marrow `v0.3.23+`:** `LightAccel` (`vessel` or `perf-sim`) and `WorldgenAccel` (`vessel` or `c2me`).
-- **Marrow `v0.3.26+` (`MarrowMC/marrow#3985`):** Single-threaded `FeatureAccel` (`vessel` or `c2me`) and `NetSyncAccel` (`vessel` or `perf-sim`). Parallel feature placement (`marrow.accel.features.parallel`) remains strictly opt-in and default-off.
+- **Marrow `v0.3.26+` (`MarrowMC/marrow#3985`):** Single-threaded `FeatureAccel` (`vessel` or `c2me`) and `NetSyncAccel` (`vessel` or `perf-sim`). Parallel feature placement (`features_parallel` / `-Dmarrow.accel.features.parallel`) remains strictly opt-in and default-off.
+- **Marrow `#4142`:** `StorageAccel` (`vessel` or `c2me`) for Anvil region-file I/O (`deflate1`/`lz4` compression, skip-empty reads, batched headers, skip-clean-force).
 
-This uses zero primary `HostAbi` hook bits and keeps stock `vessel.clot` at `caps: 0xb9` and `hooks: 0x00001f400000030f`. On older Marrow releases (`v0.3.22` for lighting/worldgen, `v0.3.25` and earlier for features/net-sync), newer config keys are ignored cleanly and those accelerators remain manual-flag-only.
+This uses zero primary `HostAbi` hook bits and keeps stock `vessel.clot` at `caps: 0xb9` and `hooks: 0x00001f400000030f`. On older Marrow releases, newer config keys are ignored cleanly and those accelerators remain manual-flag-only.
 
 - **Profiles:** Enabled by default in `safe`/`safe_mode`, `balanced`, `low_memory`, `full`, `max`/`max_fps`/`ultra`, and `custom`. Disabled when `vessel.enabled=false` or `vessel.profile` is `off` or `vanilla_parity`.
-- **Per-module toggles:** `vessel.light_accel` (alias `light_accel.enabled`), `vessel.worldgen_accel` (alias `worldgen_accel.enabled`), `vessel.feature_accel` (alias `feature_accel.enabled`), and `vessel.net_sync_accel` (alias `net_sync_accel.enabled`), via `-Dmarrow.vessel.<key>=false` or `vessel.bcfg` (`light_accel`, `worldgen_accel`, `feature_accel`, `net_sync_accel`). Canonical `vessel.*` keys take precedence over `*.enabled` aliases.
-- **Explicit JVM opt-out:** `-Dmarrow.accel.light=false`, `-Dmarrow.accel.worldgen=false`, `-Dmarrow.accel.features=false`, and `-Dmarrow.accel.net_sync=false` keep each accelerator off even when Vessel is mounted (or `-Dmarrow.accel.force=true` is set). Bare Marrow without Vessel stays strictly off unless the matching `-Dmarrow.accel.<name>=true` flag or `-Dmarrow.accel.force=true` is passed.
+- **Per-module toggles:** `vessel.light_accel` (alias `light_accel.enabled`), `vessel.worldgen_accel` (alias `worldgen_accel.enabled`), `vessel.feature_accel` (alias `feature_accel.enabled`), `vessel.net_sync_accel` (alias `net_sync_accel.enabled`), and `vessel.storage_accel` (alias `storage_accel.enabled`), via `-Dmarrow.vessel.<key>=false` or `vessel.bcfg` (`light_accel`, `worldgen_accel`, `feature_accel`, `net_sync_accel`, `storage_accel`). Canonical `vessel.*` keys take precedence over `*.enabled` aliases.
+- **Explicit JVM opt-out:** `-Dmarrow.accel.light=false`, `-Dmarrow.accel.worldgen=false`, `-Dmarrow.accel.features=false`, `-Dmarrow.accel.net_sync=false`, and `-Dmarrow.accel.storage=false` keep each accelerator off even when Vessel is mounted (or `-Dmarrow.accel.force=true` is set). Bare Marrow without Vessel stays strictly off unless the matching `-Dmarrow.accel.<name>=true` flag or `-Dmarrow.accel.force=true` is passed.
 
 ### In-game config screen & persisted startup knobs (`vessel.bcfg`)
 
 Vessel declares `has_config_screen: true` with a pure `config_schema()` so players can configure Vessel directly from Marrow's built-in **Mods -> Configure** screen with zero extra capabilities (`caps: 0xb9` and `hooks: 0x00001f400000030f` unchanged). Edits persist to `<gameDir>/config/vessel.bcfg`.
 
-When paired with Marrow's premain `vessel.bcfg` bridge (loaded only when a local Vessel `.clot` is installed, never for bare Marrow or server-pushed packsync), the following opt-in, default-off startup knobs apply automatically on the next restart without manual JVM flags (with strict precedence **`explicit -Dmarrow.* JVM property > vessel.bcfg > default`**, and full bypass on `vessel.enabled=false` or `vessel.profile=off|vanilla_parity`):
+When paired with Marrow's premain `vessel.bcfg` bridge (`MarrowMC/marrow#4105` + `#4142`, loaded only when a local umbrella `vessel` `.clot` is installed, never for bare Marrow, standalone `c2me`/`perf-sim`, or server-pushed packsync), the following opt-in startup knobs apply automatically on the next restart without manual JVM flags (with strict precedence **`explicit -Dmarrow.* JVM property > vessel.bcfg > default`**, and full bypass on `vessel.enabled=false` or `vessel.profile=off|vanilla_parity`):
 
 - `max_render_distance` (`32..125`, default `32`): lifts the real render-distance slider ceiling (`-Dmarrow.max_render_distance`).
 - `compress_dormant` (`bool`, default `false`): Ring 1 dormant chunk `BitStorage` compression (`-Dmarrow.accel.worldgen.compress_dormant`).
 - `cold_spill` (`bool`, default `false`): Ring 2 whole-chunk NVMe mmap cold spill (`-Dmarrow.accel.worldgen.cold_spill`).
+- `cold_spill_unload` (`bool`, default `false`): `MADV_DONTNEED` RSS release on sealed cold slabs (`-Dmarrow.accel.worldgen.cold_spill.unload`).
 - `light_residency` (`off|uniform|ram|mmap|mmap_col`, default `off`): compact lighting residency (`-Dmarrow.accel.light.residency`).
 - `local_max_chunks_per_tick` (`64..512`, default `64`): integrated-server chunk-send burst cap (`-Dmarrow.accel.net_sync.local_max_chunks_per_tick`).
+- `features_parallel` (`bool`, default `false`): opt-in parallel `ChunkStatus.FEATURES` placement (`-Dmarrow.accel.features.parallel`).
+- `storage_compression` (`auto|deflate1..deflate9|lz4|vanilla`, default `auto`): host Anvil chunk compression mode (`-Dmarrow.storage.compression`).
 
 ## Build and test
 
