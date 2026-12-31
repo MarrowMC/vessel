@@ -9,6 +9,7 @@ Pack {
     mc: ["26.4.1"]
     caps: []
     hooks: []
+    has_config_screen: true
     deps: [
         "ferrite",
         "dynamicfps",

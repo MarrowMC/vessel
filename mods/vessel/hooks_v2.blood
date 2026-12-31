@@ -276,7 +276,7 @@ priv const V2_CFG_ALIAS_KEYS: [str; 11] = [
 ]
 
 // Canonical `vessel.bcfg` control-plane overrides accepted by `apply_marrow_set_config`.
-priv const V2_CFG_CONTROL_KEYS: [str; 21] = [
+priv const V2_CFG_CONTROL_KEYS: [str; 26] = [
     "vessel.enabled",
     "vessel.aot_state_matrix",
     "vessel.aot_quad_dedup",
@@ -298,6 +298,11 @@ priv const V2_CFG_CONTROL_KEYS: [str; 21] = [
     "vessel.hud_hz",
     "vessel.idle_fps",
     "vessel.unfocused_fps",
+    "vessel.max_render_distance",
+    "vessel.compress_dormant",
+    "vessel.cold_spill",
+    "vessel.light_residency",
+    "vessel.local_max_chunks_per_tick",
 ]
 
 priv fn count_enabled_mods() -> u32 needs { marrow.Core } {

@@ -1269,3 +1269,28 @@ test "vessel_hooks_v2_feature_and_net_sync_accel_alias_precedence" {
         assert on_shutdown()
     }
 }
+
+test "vessel_hooks_v2_loads_extended_rd_and_residency_knobs" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    provide { marrow.SimHost(sim) } {
+        marrow.Save.cfg_set("vessel.profile", "balanced")
+        marrow.Save.cfg_set("vessel.max_render_distance", "80")
+        marrow.Save.cfg_set("vessel.compress_dormant", "true")
+        marrow.Save.cfg_set("vessel.cold_spill", "true")
+        marrow.Save.cfg_set("vessel.light_residency", "mmap_col")
+        marrow.Save.cfg_set("vessel.local_max_chunks_per_tick", "256")
+        assert on_init()
+
+        let .Some(c0) = control_snapshot() else {
+            assert false
+            return
+        }
+        assert c0.max_render_distance == 80u32
+        assert c0.compress_dormant && c0.cold_spill
+        assert c0.light_residency == .MmapCol
+        assert c0.local_max_chunks_per_tick == 256u32
+        assert on_shutdown()
+    }
+}

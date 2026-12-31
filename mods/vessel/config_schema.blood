@@ -1,0 +1,310 @@
+namespace vessel
+
+// Pure declarative `config_schema()` for Marrow's built-in Mod Config UI
+// (`has_config_screen: true`, zero extra capabilities or hooks).
+//
+// Values saved through the Mods -> Configure screen persist to
+// `<gameDir>/config/vessel.bcfg` under bare subkeys (`max_render_distance`,
+// `compress_dormant`, `cold_spill`, `light_residency`,
+// `local_max_chunks_per_tick`, plus runtime toggles). Premain-only settings
+// take effect on the next game restart; explicit `-Dmarrow.*` JVM properties
+// always take precedence over `vessel.bcfg`.
+
+priv fn vessel_profile_choices() -> Vec<str> {
+    let choices: Vec<str> = Vec.new<str>()
+    choices.push("balanced")
+    choices.push("full")
+    choices.push("max_fps")
+    choices.push("low_memory")
+    choices.push("safe_mode")
+    choices.push("vanilla_parity")
+    choices.push("custom")
+    choices
+}
+
+priv fn vessel_light_residency_choices() -> Vec<str> {
+    let choices: Vec<str> = Vec.new<str>()
+    choices.push("off")
+    choices.push("uniform")
+    choices.push("ram")
+    choices.push("mmap")
+    choices.push("mmap_col")
+    choices
+}
+
+priv fn add_bool_field(
+    mut s: content.CfgSchema,
+    key: str,
+    label: str,
+    comment: str,
+    scope: content.CfgScope,
+    def_str: str,
+) {
+    s.add(content.CfgField {
+        key: key.clone(),
+        label: label.clone(),
+        comment: comment.clone(),
+        scope: scope,
+        kind: content.CfgKind.Bool,
+        min_i: 0i64,
+        max_i: 0i64,
+        min_f: 0.0f64,
+        max_f: 0.0f64,
+        def_str: def_str.clone(),
+        choices: Vec.new<str>(),
+    })
+}
+
+priv fn add_int_field(
+    mut s: content.CfgSchema,
+    key: str,
+    label: str,
+    comment: str,
+    scope: content.CfgScope,
+    min_i: i64,
+    max_i: i64,
+    def_str: str,
+) {
+    s.add(content.CfgField {
+        key: key.clone(),
+        label: label.clone(),
+        comment: comment.clone(),
+        scope: scope,
+        kind: content.CfgKind.Int,
+        min_i: min_i,
+        max_i: max_i,
+        min_f: 0.0f64,
+        max_f: 0.0f64,
+        def_str: def_str.clone(),
+        choices: Vec.new<str>(),
+    })
+}
+
+priv fn add_enum_field(
+    mut s: content.CfgSchema,
+    key: str,
+    label: str,
+    comment: str,
+    scope: content.CfgScope,
+    def_str: str,
+    move choices: Vec<str>,
+) {
+    s.add(content.CfgField {
+        key: key.clone(),
+        label: label.clone(),
+        comment: comment.clone(),
+        scope: scope,
+        kind: content.CfgKind.Enum,
+        min_i: 0i64,
+        max_i: 0i64,
+        min_f: 0.0f64,
+        max_f: 0.0f64,
+        def_str: def_str.clone(),
+        choices: move choices,
+    })
+}
+
+/// Returns Vessel's typed configuration schema for Marrow's built-in Mod Config screen.
+pub fn config_schema() -> content.CfgSchema {
+    let s: content.CfgSchema = content.CfgSchema.new()
+    s.mod_id = VESSEL_MOD_ID
+
+    // Master switch & preset.
+    add_bool_field(
+        mut s,
+        "enabled",
+        "Enable Vessel",
+        "Master switch enabling or bypassing all Vessel optimizations",
+        content.CfgScope.Common,
+        "true",
+    )
+    add_enum_field(
+        mut s,
+        "profile",
+        "Profile",
+        "Base optimization preset (balanced, full, max_fps, low_memory, safe_mode, vanilla_parity, custom)",
+        content.CfgScope.Common,
+        "balanced",
+        move vessel_profile_choices(),
+    )
+
+    // Extended render distance & high-RD residency / local chunk-send knobs (restart required).
+    add_int_field(
+        mut s,
+        "max_render_distance",
+        "Max Render Distance (restart)",
+        "Lifts the real render-distance slider ceiling up to 125 chunks (32..125, restart required)",
+        content.CfgScope.Common,
+        MIN_MAX_RENDER_DISTANCE.to_i64(),
+        MAX_MAX_RENDER_DISTANCE.to_i64(),
+        "32",
+    )
+    add_bool_field(
+        mut s,
+        "compress_dormant",
+        "Compress Dormant Chunks (restart)",
+        "Opt-in Ring 1 BitStorage compression for settled chunks (restart required)",
+        content.CfgScope.Common,
+        "false",
+    )
+    add_bool_field(
+        mut s,
+        "cold_spill",
+        "Cold Chunk NVMe Spill (restart)",
+        "Opt-in Ring 2 whole-chunk mmap cold spill for high render distances (restart required)",
+        content.CfgScope.Common,
+        "false",
+    )
+    add_enum_field(
+        mut s,
+        "light_residency",
+        "Light Residency (restart)",
+        "Opt-in compact lighting storage mode (off, uniform, ram, mmap, mmap_col; restart required)",
+        content.CfgScope.Common,
+        "off",
+        move vessel_light_residency_choices(),
+    )
+    add_int_field(
+        mut s,
+        "local_max_chunks_per_tick",
+        "Local Chunk Send Burst (restart)",
+        "Max chunks per tick sent on the integrated server (64..512, restart required)",
+        content.CfgScope.Common,
+        MIN_LOCAL_MAX_CHUNKS_PER_TICK.to_i64(),
+        MAX_LOCAL_MAX_CHUNKS_PER_TICK.to_i64(),
+        "64",
+    )
+
+    // Host-side accelerators.
+    add_bool_field(
+        mut s,
+        "light_accel",
+        "Host Lighting Accelerator",
+        "Enables Marrow 26.4.1 host-side LightAccel",
+        content.CfgScope.Common,
+        "true",
+    )
+    add_bool_field(
+        mut s,
+        "worldgen_accel",
+        "Host Worldgen Accelerator",
+        "Enables Marrow 26.4.1 host-side WorldgenAccel",
+        content.CfgScope.Common,
+        "true",
+    )
+    add_bool_field(
+        mut s,
+        "feature_accel",
+        "Host Feature Accelerator",
+        "Enables Marrow 26.4.1 single-threaded FeatureAccel",
+        content.CfgScope.Common,
+        "true",
+    )
+    add_bool_field(
+        mut s,
+        "net_sync_accel",
+        "Host Net-Sync Accelerator",
+        "Enables Marrow 26.4.1 host-side NetSyncAccel",
+        content.CfgScope.Common,
+        "true",
+    )
+
+    // Client render & pacing modules.
+    add_bool_field(
+        mut s,
+        "terrain_region_arena",
+        "Terrain Region Arena",
+        "Off-heap terrain region arena and occlusion pipeline",
+        content.CfgScope.Client,
+        "true",
+    )
+    add_bool_field(
+        mut s,
+        "entity_cull_bfs",
+        "Entity Occlusion Culling",
+        "Off-heap BFS and 3D DDA entity occlusion culling",
+        content.CfgScope.Client,
+        "true",
+    )
+    add_bool_field(
+        mut s,
+        "perf_batch",
+        "Draw-Call Batching",
+        "Multi-bucket draw-call state deduplication and batching",
+        content.CfgScope.Client,
+        "true",
+    )
+    add_bool_field(
+        mut s,
+        "hud_cache",
+        "Offscreen HUD Cache",
+        "Offscreen 2D HUD framebuffer cache",
+        content.CfgScope.Client,
+        "true",
+    )
+    add_int_field(
+        mut s,
+        "hud_hz",
+        "HUD Cache Refresh Hz",
+        "Offscreen HUD refresh cadence in Hertz (1..240)",
+        content.CfgScope.Client,
+        MIN_HUDCACHE_HZ.to_i64(),
+        MAX_HUDCACHE_HZ.to_i64(),
+        "20",
+    )
+    add_bool_field(
+        mut s,
+        "dynamic_fps",
+        "Dynamic FPS Throttling",
+        "Reduces frame rate while unfocused or idle",
+        content.CfgScope.Client,
+        "true",
+    )
+    add_int_field(
+        mut s,
+        "idle_fps",
+        "Idle FPS Cap",
+        "Target FPS cap while idle/abandoned (0..260, 260 is unlimited)",
+        content.CfgScope.Client,
+        0i64,
+        MAX_DYNAMIC_FPS_UNFOCUSED.to_i64(),
+        "10",
+    )
+    add_int_field(
+        mut s,
+        "unfocused_fps",
+        "Unfocused FPS Cap",
+        "Target FPS cap while window is unfocused (0..260, 260 is unlimited)",
+        content.CfgScope.Client,
+        0i64,
+        MAX_DYNAMIC_FPS_UNFOCUSED.to_i64(),
+        "15",
+    )
+    add_bool_field(
+        mut s,
+        "badopt",
+        "Lightmap & Sky Dirty Caching",
+        "Caches lightmap and sky color updates when dirty flags are clear",
+        content.CfgScope.Client,
+        "true",
+    )
+    add_bool_field(
+        mut s,
+        "c2me_workers",
+        "Chunk Worker Pool",
+        "Concurrent chunk worker pool scheduling",
+        content.CfgScope.Common,
+        "true",
+    )
+    add_int_field(
+        mut s,
+        "worker_threads",
+        "Worker Threads",
+        "Chunk worker thread count (0 selects automatic CPU sizing)",
+        content.CfgScope.Common,
+        0i64,
+        MAX_C2ME_THREADS.to_i64(),
+        "0",
+    )
+    s
+}

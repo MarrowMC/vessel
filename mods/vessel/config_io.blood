@@ -10,6 +10,24 @@ namespace vessel
 /// Default frame-rate cap in FPS while idle/abandoned (matches Dynamic FPS `Abandoned`).
 pub const DEFAULT_DYNAMIC_FPS_IDLE: u32 = 10u32
 
+/// Default real render-distance ceiling in chunks (vanilla 32; restart required to raise).
+pub const DEFAULT_MAX_RENDER_DISTANCE: u32 = 32u32
+
+/// Minimum allowed real render-distance ceiling in chunks.
+pub const MIN_MAX_RENDER_DISTANCE: u32 = 32u32
+
+/// Maximum safe real render-distance ceiling in chunks (signed-byte `FixedPlayerDistanceChunkTracker` limit).
+pub const MAX_MAX_RENDER_DISTANCE: u32 = 125u32
+
+/// Default integrated-server local chunk-send burst cap per tick.
+pub const DEFAULT_LOCAL_MAX_CHUNKS_PER_TICK: u32 = 64u32
+
+/// Minimum allowed integrated-server local chunk-send burst cap per tick.
+pub const MIN_LOCAL_MAX_CHUNKS_PER_TICK: u32 = 64u32
+
+/// Maximum allowed integrated-server local chunk-send burst cap per tick.
+pub const MAX_LOCAL_MAX_CHUNKS_PER_TICK: u32 = 512u32
+
 /// Header comment written at the top of encoded `vessel.bcfg` files.
 pub const VESSEL_CONTROL_HEADER: str = "Vessel control-plane configuration (vessel.bcfg)"
 
@@ -125,6 +143,51 @@ pub const CONFIG_RC_UNKNOWN_KEY: i32 = -1i32
 pub const CONFIG_RC_INVALID_VALUE: i32 = -2i32
 
 priv const EXPECTED_PROFILES: str = "full|vanilla_parity|off|safe_mode|safe|custom|balanced|max_fps|max|ultra|low_memory"
+priv const EXPECTED_LIGHT_RESIDENCY: str = "off|uniform|ram|mmap|mmap_col"
+
+/// Opt-in Marrow 26.4.1 host lighting residency mode (restart required).
+@derive(Copy, Eq)
+pub enum VesselLightResidency {
+    /// Disabled (vanilla `DataLayer` storage; default).
+    Off
+    /// Compact uniform light layers only.
+    Uniform
+    /// Compressed in-RAM light residency.
+    Ram
+    /// Memory-mapped cold light residency.
+    Mmap
+    /// Column-oriented memory-mapped cold light residency.
+    MmapCol
+}
+
+/// Returns the canonical lowercase `.bcfg` token for `mode`.
+pub fn VesselLightResidency.name(mode: VesselLightResidency) -> str {
+    match mode {
+        .Off => "off",
+        .Uniform => "uniform",
+        .Ram => "ram",
+        .Mmap => "mmap",
+        .MmapCol => "mmap_col",
+    }
+}
+
+/// Parses a light residency token (`off`, `uniform`, `ram`, `mmap`, `mmap_col`, trimmed and ASCII case-insensitive).
+pub fn VesselLightResidency.from_name(raw: str) -> Option<VesselLightResidency> {
+    let trimmed: str = raw.trim()
+    if prim.ascii_eq_ignore_case(trimmed, "off") {
+        .Some(.Off)
+    } else if prim.ascii_eq_ignore_case(trimmed, "uniform") {
+        .Some(.Uniform)
+    } else if prim.ascii_eq_ignore_case(trimmed, "ram") {
+        .Some(.Ram)
+    } else if prim.ascii_eq_ignore_case(trimmed, "mmap") {
+        .Some(.Mmap)
+    } else if prim.ascii_eq_ignore_case(trimmed, "mmap_col") {
+        .Some(.MmapCol)
+    } else {
+        .None
+    }
+}
 
 /// Error returned by strict `vessel.bcfg` parsing and override application.
 @derive(Eq)
@@ -204,6 +267,16 @@ pub struct VesselControlConfig {
     pub idle_fps: u32 = DEFAULT_DYNAMIC_FPS_IDLE
     /// Target frame-rate cap in FPS while unfocused (`0..=260`, `260` is unlimited).
     pub unfocused_fps: u32 = 15u32
+    /// Real render-distance slider ceiling (`32..=125`, default `32`, restart required).
+    pub max_render_distance: u32 = DEFAULT_MAX_RENDER_DISTANCE
+    /// Opt-in Ring 1 dormant chunk `BitStorage` compression (default `false`, restart required).
+    pub compress_dormant: bool = false
+    /// Opt-in Ring 2 whole-chunk NVMe mmap cold spill (default `false`, restart required).
+    pub cold_spill: bool = false
+    /// Opt-in host light residency mode (`off|uniform|ram|mmap|mmap_col`, default `off`, restart required).
+    pub light_residency: VesselLightResidency = .Off
+    /// Integrated-server local chunk-send burst cap per tick (`64..=512`, default `64`, restart required).
+    pub local_max_chunks_per_tick: u32 = DEFAULT_LOCAL_MAX_CHUNKS_PER_TICK
 }
 
 /// Returns the default `VesselControlConfig` (`VesselProfile.Balanced`).
@@ -341,6 +414,16 @@ pub fn VesselControlConfig.normalized(cfg: VesselControlConfig) -> VesselControl
     }
     if out.unfocused_fps > MAX_DYNAMIC_FPS_UNFOCUSED {
         out.unfocused_fps = MAX_DYNAMIC_FPS_UNFOCUSED
+    }
+    if out.max_render_distance < MIN_MAX_RENDER_DISTANCE {
+        out.max_render_distance = MIN_MAX_RENDER_DISTANCE
+    } else if out.max_render_distance > MAX_MAX_RENDER_DISTANCE {
+        out.max_render_distance = MAX_MAX_RENDER_DISTANCE
+    }
+    if out.local_max_chunks_per_tick < MIN_LOCAL_MAX_CHUNKS_PER_TICK {
+        out.local_max_chunks_per_tick = MIN_LOCAL_MAX_CHUNKS_PER_TICK
+    } else if out.local_max_chunks_per_tick > MAX_LOCAL_MAX_CHUNKS_PER_TICK {
+        out.local_max_chunks_per_tick = MAX_LOCAL_MAX_CHUNKS_PER_TICK
     }
     out
 }
@@ -533,6 +616,11 @@ pub fn encode_vessel_bcfg_doc(cfg: VesselControlConfig) -> bcfg.BcfgDoc {
     doc.set_i64("hud_hz", c.hud_hz.to_i64())
     doc.set_i64("idle_fps", c.idle_fps.to_i64())
     doc.set_i64("unfocused_fps", c.unfocused_fps.to_i64())
+    doc.set_i64("max_render_distance", c.max_render_distance.to_i64())
+    doc.set_bool("compress_dormant", c.compress_dormant)
+    doc.set_bool("cold_spill", c.cold_spill)
+    doc.set("light_residency", c.light_residency.name())
+    doc.set_i64("local_max_chunks_per_tick", c.local_max_chunks_per_tick.to_i64())
     doc
 }
 
@@ -713,6 +801,45 @@ priv fn apply_field(
             0u32,
             MAX_DYNAMIC_FPS_UNFOCUSED,
             "integer 0..=260",
+        )?
+        return
+    }
+    if slice_eq_str(name, "max_render_distance") {
+        cfg.max_render_distance = parse_u32_range(
+            full_key,
+            value,
+            MIN_MAX_RENDER_DISTANCE,
+            MAX_MAX_RENDER_DISTANCE,
+            "integer 32..=125",
+        )?
+        return
+    }
+    if slice_eq_str(name, "compress_dormant") {
+        cfg.compress_dormant = parse_bool_field(full_key, value)?
+        return
+    }
+    if slice_eq_str(name, "cold_spill") {
+        cfg.cold_spill = parse_bool_field(full_key, value)?
+        return
+    }
+    if slice_eq_str(name, "light_residency") {
+        let .Some(mode) = VesselLightResidency.from_name(value) else {
+            fail VesselConfigError.InvalidValue {
+                key: full_key.clone(),
+                value: value.clone(),
+                expected: EXPECTED_LIGHT_RESIDENCY,
+            }
+        }
+        cfg.light_residency = mode
+        return
+    }
+    if slice_eq_str(name, "local_max_chunks_per_tick") {
+        cfg.local_max_chunks_per_tick = parse_u32_range(
+            full_key,
+            value,
+            MIN_LOCAL_MAX_CHUNKS_PER_TICK,
+            MAX_LOCAL_MAX_CHUNKS_PER_TICK,
+            "integer 64..=512",
         )?
         return
     }
