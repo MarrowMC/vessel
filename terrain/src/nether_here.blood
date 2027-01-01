@@ -1,0 +1,52 @@
+/// Tests that ask for nothing but the block itself and its height, answered with one look into a set.
+///
+/// The Nether asks such tests thousands of times per chunk. Walking the tree of `terrain.check.Test` for
+/// each block took a seventh of the time of all its features.
+namespace terrain.nether_here
+
+/// From height `from[i]` on, up to the next one, the states in `has[i]` pass.
+pub struct Here { from: Vec<i32>, has: Vec<terrain.blocks.Set> }
+
+/// Whether a block with this state and height passes.
+@inline(always)
+pub fn Here.has(h: Here, state: u16, y: i32) -> bool {
+    let i = h.from.len() - 1
+    while y < h.from[i] { i = i - 1 }
+    h.has[i].has(state)
+}
+
+/// Turns a test into sets. Refuses tests about other blocks.
+pub fn of(b: terrain.blocks.Blocks, t: terrain.check.Test) -> Here fails { terrain.Unsupported } {
+    let from: Vec<i32> = [-2147483648]
+    cuts(t, mut from)
+    from.sort()
+    let has: Vec<terrain.blocks.Set> = []
+    for y in from {
+        let s = b.none()
+        for state in 0..b.many { if passes(t, state.to_u16(), y)? { s.add(state.to_u16()) } }
+        has.push(move s)
+    }
+    Here { from: move from, has: move has }
+}
+
+/// The heights at which the answer may change.
+priv fn cuts(t: terrain.check.Test, mut from: Vec<i32>) {
+    match t {
+        .Heights { lo, hi } => { from.push(lo); if hi < 2147483647 { from.push(hi + 1) } }
+        .All { of } | .Any { of } | .Not { of } => { for r in of { cuts(r, mut from) } }
+        _ => {}
+    }
+}
+
+priv fn passes(t: terrain.check.Test, state: u16, y: i32) -> bool fails { terrain.Unsupported } {
+    match t {
+        .Always => true
+        .Never => false
+        .At { x: 0, y: 0, z: 0, has } => has.has(state)
+        .Heights { lo, hi } => y >= lo && y <= hi
+        .All { of } => { for r in of { if !passes(r, state, y)? { return false } }; true }
+        .Any { of } => { for r in of { if passes(r, state, y)? { return true } }; false }
+        .Not { of } => !passes(of[0], state, y)?
+        _ => { fail terrain.Unsupported { why: "a test about other blocks or the biome, where only the block itself is asked" } }
+    }
+}

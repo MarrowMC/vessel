@@ -1,0 +1,343 @@
+/// Holes in the ground: lakes of water and lava, and rooms with a spawner and chests.
+namespace terrain.rooms
+
+// ---- lakes ----
+
+pub struct Lake {
+    fluid: terrain.provider.Provider
+    barrier: terrain.provider.Provider
+    /// The three questions of the data pack: where a lake may be, what may become air or fluid, and what may
+    /// become the barrier.
+    allowed: terrain.check.Test
+    dug: terrain.check.Test
+    walled: terrain.check.Test
+    liquid: terrain.blocks.Set
+    solid: terrain.blocks.Set
+    water: terrain.blocks.Set
+    cave_air: u16
+    frost: terrain.frost.Frost
+}
+
+/// A lake fills a part of a box of `SIDE` x `TALL` x `SIDE` blocks: fluid below `LEVEL`, air from there up.
+const SIDE: i32 = 16
+const TALL: i32 = 8
+const LEVEL: i32 = 4
+
+/// Some blocks of the box: for each column, x before z, a bit per height.
+priv struct Shape { columns: [u8; 256] }
+
+@inline(always)
+@overflow(wrap)
+priv fn Shape.column(s: Shape, x: i32, z: i32) -> u64 { s.columns[(x * SIDE + z).to_u64()].to_u64() }
+
+/// Takes the lowest height out of a column that is not empty.
+@inline(always)
+@overflow(wrap)
+priv fn take_lowest(mut column: u64) -> i32 {
+    let y = std.u64.trailing_zeros(column).to_i32()
+    column = column & (column - 1)
+    y
+}
+
+/// How far a ball reaches along one side of the box.
+@derive(Copy)
+priv struct Reach { middle: f64, half: f64 }
+
+/// The square of the distance from the middle, 1 at the rim.
+@inline(always)
+priv fn Reach.square(r: Reach, at: i32) -> f64 { let far = (at.to_f64() - r.middle) / r.half; far * far }
+
+/// Balls that run into each other and leave the outermost layer of the box free.
+@overflow(wrap)
+priv fn balls(mut d: terrain.dice.Dice) -> Shape {
+    let s = Shape { columns: [0u8; 256] }
+    for _ in 0..4 + d.below(4) {
+        let wide = d.unit64() * 6.0 + 3.0
+        let tall = d.unit64() * 4.0 + 2.0
+        let deep = d.unit64() * 6.0 + 3.0
+        let across = Reach { middle: d.unit64() * (16.0 - wide - 2.0) + 1.0 + wide / 2.0, half: wide / 2.0 }
+        let up = Reach { middle: d.unit64() * (8.0 - tall - 4.0) + 2.0 + tall / 2.0, half: tall / 2.0 }
+        let along = Reach { middle: d.unit64() * (16.0 - deep - 2.0) + 1.0 + deep / 2.0, half: deep / 2.0 }
+        for x in 1..SIDE - 1 {
+            let far_x = across.square(x)
+            if far_x >= 1.0 { continue }
+            for z in 1..SIDE - 1 {
+                let far_z = along.square(z)
+                if far_x + far_z >= 1.0 { continue }
+                let column = (x * SIDE + z).to_u64()
+                for y in 1..TALL - 1 { if far_x + up.square(y) + far_z < 1.0 { s.columns[column] = s.columns[column] | (1u8 << y.to_u8()) } }
+            }
+        }
+    }
+    s
+}
+
+/// The blocks of the box around a shape that touch it with a side.
+priv fn Shape.shore(s: Shape) -> Shape {
+    let out = Shape { columns: [0u8; 256] }
+    for c in 0..256u64 {
+        let own = s.columns[c]
+        let near = (own << 1) | (own >> 1)
+        if c >= 16 { near = near | s.columns[c - 16] }
+        if c < 240 { near = near | s.columns[c + 16] }
+        if c % 16 > 0 { near = near | s.columns[c - 1] }
+        if c % 16 < 15 { near = near | s.columns[c + 1] }
+        out.columns[c] = near & ~own
+    }
+    out
+}
+
+/// A lake with a shore, and ice on it where it is cold.
+@overflow(wrap)
+pub fn Lake.place(it: Lake, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    if y <= w.min_y + LEVEL { return false }
+    let (x0, y0, z0) = (x - SIDE / 2, y - LEVEL, z - SIDE / 2)
+    let lake = balls(mut d)
+    let shore = lake.shore()
+    let fluid = it.fluid.certain(mut w, mut d, x0, y0, z0)
+    if !it.is_tight(mut w, shore, fluid, x0, y0, z0) { return false }
+    it.dig(mut w, lake, fluid, x0, y0, z0)
+    let wall = it.barrier.certain(mut w, mut d, x0, y0, z0)
+    if !w.is_air(wall) { it.wall_in(mut w, mut d, shore, wall, x0, y0, z0) }
+    if it.water.has(fluid) { it.freeze(mut w, x0, y0 + LEVEL, z0) }
+    true
+}
+
+/// Whether the shore holds the fluid, no other fluid runs in from above, and the lake is allowed there.
+@overflow(wrap)
+priv fn Lake.is_tight(it: Lake, mut w: terrain.world.World, shore: Shape, fluid: u16, x0: i32, y0: i32, z0: i32) -> bool {
+    for x in 0..SIDE { for z in 0..SIDE {
+        let column = shore.column(x, z)
+        while column != 0 {
+            let y = take_lowest(mut column)
+            let s = w.get(x0 + x, y0 + y, z0 + z)
+            let leaks = if y >= LEVEL { it.liquid.has(s) } else { !it.solid.has(s) && s != fluid }
+            if leaks || !it.allowed.holds(mut w, x0 + x, y0 + y, z0 + z) { return false }
+        }
+    } }
+    true
+}
+
+@overflow(wrap)
+priv fn Lake.dig(it: Lake, mut w: terrain.world.World, lake: Shape, fluid: u16, x0: i32, y0: i32, z0: i32) {
+    for x in x0..x0 + SIDE { for z in z0..z0 + SIDE {
+        let column = lake.column(x - x0, z - z0)
+        while column != 0 {
+            let y = y0 + take_lowest(mut column)
+            if !it.dug.holds(mut w, x, y, z) { continue }
+            if y < y0 + LEVEL { w.set(x, y, z, fluid); continue }
+            w.set(x, y, z, it.cave_air)
+            w.ticks.push(terrain.world.Tick { x, y, z, state: it.cave_air, fluid: false })
+            terrain.plants.look_above(mut w, x, y, z)
+        }
+    } }
+}
+
+/// Makes the shore of `wall`, ragged above the fluid.
+@overflow(wrap)
+priv fn Lake.wall_in(it: Lake, mut w: terrain.world.World, mut d: terrain.dice.Dice, shore: Shape, wall: u16, x0: i32, y0: i32, z0: i32) {
+    for x in x0..x0 + SIDE { for z in z0..z0 + SIDE {
+        let column = shore.column(x - x0, z - z0)
+        while column != 0 {
+            let y = y0 + take_lowest(mut column)
+            if y >= y0 + LEVEL && d.below(2) == 0 { continue }
+            if !it.solid.has(w.get(x, y, z)) || !it.walled.holds(mut w, x, y, z) { continue }
+            w.set(x, y, z, wall)
+            terrain.plants.look_above(mut w, x, y, z)
+        }
+    } }
+}
+
+/// Lays ice on one layer of the whole box, also beside the lake.
+@overflow(wrap)
+priv fn Lake.freeze(it: Lake, mut w: terrain.world.World, x0: i32, y: i32, z0: i32) {
+    for x in x0..x0 + SIDE { for z in z0..z0 + SIDE {
+        if it.frost.freezes(mut w, x, y, z, y) && it.dug.holds(mut w, x, y, z) { w.set(x, y, z, it.frost.ice()) }
+    } }
+}
+
+pub fn read_lake(doc: std.json.Value, n: terrain.check.Names, v: std.json.Value) -> Lake fails { terrain.Unsupported } {
+    let b = n.blocks
+    Lake {
+        liquid: b.mark("liquid")?, solid: b.mark("solid")?, water: b.mark("fluid #minecraft:water")?, cave_air: b.named("cave_air")?.default, frost: terrain.frost.read(doc, n)?
+        fluid: terrain.provider.read(doc, n, terrain.amount.part(v, "fluid")?)?, barrier: terrain.provider.read(doc, n, terrain.amount.part(v, "barrier")?)?
+        allowed: terrain.check.read(n, terrain.amount.part(v, "can_place_feature")?)?, dug: terrain.check.read(n, terrain.amount.part(v, "can_replace_with_air_or_fluid")?)?
+        walled: terrain.check.read(n, terrain.amount.part(v, "can_replace_with_barrier")?)?
+    }
+}
+
+// ---- monster rooms ----
+
+/// The data pack says nothing about it.
+pub struct Room {
+    /// How many mobs a spawner is drawn from, see `terrain.facts`.
+    mobs: i32
+    solid: terrain.blocks.Set
+    full: terrain.blocks.Set
+    chest: terrain.blocks.Set
+    spawner: terrain.blocks.Set
+    protected: terrain.blocks.Set
+    /// What stays inside a room: chests, spawners and protected blocks.
+    kept: terrain.blocks.Set
+    cobblestone: u16
+    mossy: u16
+    cave_air: u16
+    mob_spawner: u16
+    /// A chest by the side it looks to, from north on in the order of `terrain.world.beside`.
+    chests: [u16; 4]
+}
+
+/// The box of a room with its walls, floor and ceiling. All ends belong to it.
+@derive(Copy)
+priv struct Hall { x0: i32, x1: i32, y0: i32, y1: i32, z0: i32, z1: i32 }
+
+@inline(always)
+priv fn Hall.in_wall(h: Hall, x: i32, z: i32) -> bool { x == h.x0 || x == h.x1 || z == h.z0 || z == h.z1 }
+
+/// The sides of the world, see `terrain.world.beside`. The opposite of a side differs in the lowest bit.
+const NORTH: u64 = 2
+const SOUTH: u64 = 3
+const WEST: u64 = 4
+const EAST: u64 = 5
+const AROUND: [u64; 4] = [NORTH, EAST, SOUTH, WEST]
+
+/// A room of cobblestone beside a cave, with a spawner in the middle and up to two chests at its walls.
+@overflow(wrap)
+pub fn Room.place(it: Room, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    let a = d.between(2, 3)
+    let b = d.between(2, 3)
+    let h = Hall { x0: x - a - 1, x1: x + a + 1, y0: y - 1, y1: y + 4, z0: z - b - 1, z1: z + b + 1 }
+    // Most rooms are refused. The openings come first, because they are fewer blocks and nearly always decide it.
+    if !is_open(mut w, h) || !it.is_closed(mut w, h) { return false }
+    it.build(mut w, mut d, h)
+    for _ in 0..2 { it.furnish(mut w, mut d, x, y, z, a, b) }
+    it.haunt(mut w, mut d, x, y, z)
+    true
+}
+
+/// Puts the spawner in the middle and chooses its mob.
+priv fn Room.haunt(it: Room, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) {
+    let at = [x, y, z]
+    let here = w.get(x, y, z)
+    // The spawner of an earlier room at the same spot stays, but it gets another mob.
+    if it.spawner.has(here) { w.extras.push(terrain.world.Extra.Gone { at }) } else if it.protected.has(here) { return } else { w.set(x, y, z, it.mob_spawner) }
+    w.extras.push(terrain.world.Extra.Spawner { at, mob: d.below(it.mobs) })
+}
+
+/// Whether the walls have at least one opening of two blocks above the floor, and not too many.
+@overflow(wrap)
+priv fn is_open(mut w: terrain.world.World, h: Hall) -> bool {
+    let y = h.y0 + 1
+    let openings: i32 = 0
+    for x in h.x0..=h.x1 {
+        // Between the first and the last row only the two ends belong to the walls.
+        let step = if x == h.x0 || x == h.x1 { 1 } else { h.z1 - h.z0 }
+        let z = h.z0
+        while z <= h.z1 {
+            if is_free(mut w, x, y, z) && is_free(mut w, x, y + 1, z) {
+                openings = openings + 1
+                if openings > 5 { return false }
+            }
+            z = z + step
+        }
+    }
+    openings > 0
+}
+
+priv fn is_free(mut w: terrain.world.World, x: i32, y: i32, z: i32) -> bool { let s = w.get(x, y, z); w.is_air(s) }
+
+/// Whether floor and ceiling have no hole.
+priv fn Room.is_closed(it: Room, mut w: terrain.world.World, h: Hall) -> bool {
+    for x in h.x0..=h.x1 { for z in h.z0..=h.z1 {
+        if !it.solid.has(w.get(x, h.y0, z)) || !it.solid.has(w.get(x, h.y1, z)) { return false }
+    } }
+    true
+}
+
+/// Hollows out the room and lays its walls and its floor. The ceiling stays as it is.
+@overflow(wrap)
+priv fn Room.build(it: Room, mut w: terrain.world.World, mut d: terrain.dice.Dice, h: Hall) {
+    for x in h.x0..=h.x1 {
+        // Downwards, so that a wall sees the block below it as it was.
+        let y = h.y1 - 1
+        while y >= h.y0 {
+            for z in h.z0..=h.z1 {
+                if y == h.y0 || h.in_wall(x, z) { it.lay(mut w, mut d, x, y, z, y == h.y0); continue }
+                if !it.kept.has(w.get(x, y, z)) { w.set(x, y, z, it.cave_air) }
+            }
+            y = y - 1
+        }
+    }
+}
+
+/// One block of the walls or of the floor: stone where there was something solid, and nothing that hangs in the air.
+@overflow(wrap)
+priv fn Room.lay(it: Room, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, floor: bool) {
+    if y >= w.min_y && !it.solid.has(w.get(x, y - 1, z)) { w.set(x, y, z, it.cave_air); return }
+    let here = w.get(x, y, z)
+    if !it.solid.has(here) || it.chest.has(here) { return }
+    // The draw comes before the question whether the block may go.
+    let stone = if floor && d.below(4) != 0 { it.mossy } else { it.cobblestone }
+    if !it.protected.has(here) { w.set(x, y, z, stone) }
+}
+
+/// Puts a chest at a wall, if one of three tries finds a place with exactly one solid block beside it.
+@overflow(wrap)
+priv fn Room.furnish(it: Room, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, a: i32, b: i32) {
+    for _ in 0..3 {
+        let px = x + d.between(-a, a)
+        let pz = z + d.between(-b, b)
+        if !is_free(mut w, px, y, pz) || !it.is_at_wall(mut w, px, y, pz) { continue }
+        let side = it.outlook(mut w, px, y, pz)
+        w.set(px, y, pz, it.chests[side - NORTH])
+        w.extras.push(terrain.world.Extra.Chest { at: [px, y, pz], seed: d.long() })
+        return
+    }
+}
+
+priv fn Room.is_at_wall(it: Room, mut w: terrain.world.World, x: i32, y: i32, z: i32) -> bool {
+    let walls: i32 = 0
+    for side in AROUND { if it.solid.has(beside(mut w, x, y, z, side)) { walls = walls + 1 } }
+    walls == 1
+}
+
+/// The state of the block at a side.
+@inline
+priv fn beside(mut w: terrain.world.World, x: i32, y: i32, z: i32, side: u64) -> u16 {
+    let (ax, ay, az) = terrain.world.beside(x, y, z, side)
+    w.get(ax, ay, az)
+}
+
+/// The side a chest looks to: away from the only full block, north beside another chest, else the first free side.
+priv fn Room.outlook(it: Room, mut w: terrain.world.World, x: i32, y: i32, z: i32) -> u64 {
+    let wall: Option<u64> = .None
+    let walls: i32 = 0
+    for side in AROUND {
+        let s = beside(mut w, x, y, z, side)
+        if it.chest.has(s) { return NORTH }
+        if !it.full.has(s) { continue }
+        walls = walls + 1
+        if walls > 1 { break }
+        wall = .Some(side)
+    }
+    if walls == 1 { if wall is .Some(side) { return side ^ 1 } }
+    for side in [NORTH, SOUTH, WEST] { if !it.full.has(beside(mut w, x, y, z, side)) { return side } }
+    EAST
+}
+
+pub fn read_room(doc: std.json.Value, n: terrain.check.Names) -> Room fails { terrain.Unsupported } {
+    let mobs = (terrain.facts.find(doc, "room_mobs")?.as_i64() ?? 0).to_i32()
+    if mobs < 1 { fail terrain.Unsupported { why: "a monster room without mobs" } }
+    let b = n.blocks
+    let chest = b.block("chest")?
+    let spawner = b.block("spawner")?
+    let protected = b.tag("features_cannot_replace")?
+    let kept = protected.or(chest).or(spawner)
+    let plain = b.named("chest")?.default
+    let chests = [0u16; 4]
+    for i in 0..4u64 { chests[i] = b.must(plain, "facing", terrain.provider.WAYS[NORTH + i])? }
+    Room {
+        mobs, solid: b.mark("solid")?, full: b.mark("solid render")?, chest, spawner, protected, kept, cobblestone: b.named("cobblestone")?.default
+        mossy: b.named("mossy_cobblestone")?.default, cave_air: b.named("cave_air")?.default, mob_spawner: b.named("spawner")?.default, chests
+    }
+}

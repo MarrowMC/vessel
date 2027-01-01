@@ -1,0 +1,116 @@
+/// Which structures reach into a chunk. The game keeps this list in every chunk, as the chunks where they
+/// start.
+namespace terrain.structures
+
+/// No structure starts further away than this from a chunk it reaches, in chunks.
+pub const FARTHEST: i32 = 8
+
+/// The game's number of a chunk.
+@overflow(wrap)
+pub fn chunk_key(x: i32, z: i32) -> u64 { x.to_u32().to_u64() | (z.to_u32().to_u64() << 32) }
+
+/// Lists the starts that reach into a chunk in `near`: by structure in the order of the pack, and within one
+/// structure in the order in which the game's hash set returns them.
+@overflow(wrap)
+fn Mason.touching(mut m: Mason, pack: Pack, cx: i32, cz: i32) {
+    m.near.clear()
+    let here = Box { x0: cx * 16, y0: std.i32.MIN, z0: cz * 16, x1: cx * 16 + 15, y1: std.i32.MAX, z1: cz * 16 + 15 }
+    for i in 0..m.starts.len() {
+        let s = m.starts[i]
+        if s.asks || std.i32.abs(s.x - cx) > FARTHEST || std.i32.abs(s.z - cz) > FARTHEST || !s.around.hits(here) { continue }
+        // The game goes through the chunks around by x and then by z.
+        let k = m.near.len()
+        m.near.push(i)
+        while k > 0 {
+            let t = m.starts[m.near[k - 1]]
+            if t.what < s.what || (t.what == s.what && (t.x < s.x || (t.x == s.x && t.z <= s.z))) { break }
+            m.near[k] = m.near[k - 1]
+            k = k - 1
+        }
+        m.near[k] = i
+    }
+    let from = 0u64
+    while from < m.near.len() {
+        let to = from + 1
+        while to < m.near.len() && m.starts[m.near[to]].what == m.starts[m.near[from]].what { to = to + 1 }
+        if to - from > 1 { m.scatter(from, to) }
+        from = to
+    }
+}
+
+/// Brings starts of one structure into the order of a `LongOpenHashSet` they were added to.
+@overflow(wrap)
+priv fn Mason.scatter(mut m: Mason, from: u64, to: u64) {
+    let size = 32u64
+    while (to - from) * 4 > size * 3 { size = size * 2 }
+    let slots: Vec<u64> = std.Vec.filled(size, std.u64.MAX)
+    let zero = std.u64.MAX
+    for i in from..to {
+        let s = m.starts[m.near[i]]
+        let key = chunk_key(s.x, s.z)
+        if key == 0 { zero = m.near[i]; continue }
+        let h = key * 0x9e37_79b9_7f4a_7c15
+        h = h ^ (h >> 32)
+        let at = (h ^ (h >> 16)) & (size - 1)
+        while slots[at] != std.u64.MAX { at = (at + 1) & (size - 1) }
+        slots[at] = m.near[i]
+    }
+    // Zero comes first, then the slots from the last to the first.
+    let k = from
+    if zero != std.u64.MAX { m.near[k] = zero; k = k + 1 }
+    let at = size
+    while at > 0 {
+        at = at - 1
+        if slots[at] != std.u64.MAX { m.near[k] = slots[at]; k = k + 1 }
+    }
+}
+
+/// Whether only the game can tell what starts near the chunk of `at`.
+pub fn Mason.asks_near(m: Mason) -> bool { for s in m.starts { if s.asks { return true } }; false }
+
+/// Tells about the chunk of `at` in the form of the handover: `words` gets how many structures reach into it, and for each its
+/// number, how many of them, and where they start. `starts` gets the tag with those that begin here, if there are any.
+@overflow(wrap)
+pub fn Mason.tell_chunk(mut m: Mason, pack: Pack, cx: i32, cz: i32, mut words: Vec<u64>, mut starts: terrain.structures.nbt.Writer) {
+    words.push(0)
+    if m.starts.is_empty() { return }
+    m.touching(pack, cx, cz)
+    let from = 0u64
+    while from < m.near.len() {
+        let what = m.starts[m.near[from]].what
+        let to = from
+        while to < m.near.len() && m.starts[m.near[to]].what == what { to = to + 1 }
+        words[0] = words[0] + 1
+        words.push(what | ((to - from) << 32))
+        for i in from..to { let s = m.starts[m.near[i]]; words.push(chunk_key(s.x, s.z)) }
+        from = to
+    }
+    let any = false
+    for s in m.starts { any = any || (s.x == cx && s.z == cz) }
+    if any { m.save_chunk(pack, cx, cz, mut starts) }
+}
+
+/// Writes what the game saves under `structures` in a chunk of the last area.
+pub fn Mason.save_chunk(mut m: Mason, pack: Pack, cx: i32, cz: i32, mut w: terrain.structures.nbt.Writer) {
+    w.open("")
+    w.open("starts")
+    for s in m.starts {
+        if s.asks || s.x != cx || s.z != cz { continue }
+        pack.save(m.tiles[s.home].draft, s, mut w)
+    }
+    w.close()
+    w.open("References")
+    m.touching(pack, cx, cz)
+    let from = 0u64
+    while from < m.near.len() {
+        let what = m.starts[m.near[from]].what
+        let to = from
+        while to < m.near.len() && m.starts[m.near[to]].what == what { to = to + 1 }
+        w.head(terrain.structures.nbt.LONGS, pack.structures[what].id)
+        w.out.push_u32_be((to - from).to_u32())
+        for i in from..to { let s = m.starts[m.near[i]]; w.out.push_u64_be(chunk_key(s.x, s.z)) }
+        from = to
+    }
+    w.close()
+    w.close()
+}

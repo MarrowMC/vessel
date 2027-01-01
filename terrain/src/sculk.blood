@@ -1,0 +1,259 @@
+/// Sculk patches: charges that wander over the walls of a cave, turn them into sculk and lose strength.
+namespace terrain.sculk
+
+pub struct Sculk {
+    charges: i32
+    strength: i32
+    walks: i32
+    growth_rounds: i32
+    spread_rounds: i32
+    vein: terrain.lichen.Crust
+    block: terrain.blocks.Set
+    plain: u16
+    /// Blocks that turn into sculk, and those that a vein may lead to.
+    eaten: terrain.blocks.Set
+    lead: terrain.blocks.Set
+    full: terrain.blocks.Set
+    inhibitors: terrain.blocks.Set
+    dry: terrain.blocks.Set
+    water: u16
+    sensor: [u16; 2]
+    shrieker: [u16; 2]
+    /// Entry i draws one of i + 1.
+    bounds: Vec<terrain.dice.Bound>
+}
+
+/// A charge on its way.
+@derive(Copy)
+priv struct Charge {
+    x: i32
+    y: i32
+    z: i32
+    left: i32
+    wait: i32
+    /// How often it may still stand on a block that is not sculk.
+    decay: i32
+    /// The faces of the vein it came to, or `NONE` as long as it has not been anywhere.
+    faces: u8
+}
+
+/// The steps of a charge: all blocks around but the corners, x first, then y, then z.
+priv fn steps() -> [[i32; 3]; 18] {
+    let out: [[i32; 3]; 18] = [[0i32; 3]; 18]
+    let n: u64 = 0
+    for z in -1..=1i32 { for y in -1..=1i32 { for x in -1..=1i32 {
+        if (x == 0 || y == 0 || z == 0) && !(x == 0 && y == 0 && z == 0) { out[n] = [x, y, z]; n = n + 1 }
+    } } }
+    out
+}
+
+pub fn Sculk.place(it: Sculk, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    let here = w.get(x, y, z)
+    if !it.block.has(here) && it.vein.of(here) == terrain.lichen.NONE {
+        if !w.is_air(here) && !(it.vein.water.has(here) && it.vein.source.has(here)) { return false }
+        let wall = false
+        for side in 0..6u64 { let (ax, ay, az) = terrain.world.beside(x, y, z, side); if !wall && it.full.has(w.get(ax, ay, az)) { wall = true } }
+        if !wall { return false }
+    }
+    let around = steps()
+    for round in 0..it.spread_rounds + it.growth_rounds {
+        let all: Vec<Charge> = []
+        for _ in 0..it.charges {
+            // The game knows no more than 32 charges at a time.
+            if all.len() < 32 { all.push(Charge { x, y, z, left: it.strength, wait: 0, decay: 1, faces: terrain.lichen.NONE }) }
+        }
+        for _ in 0..it.walks {
+            let next: Vec<Charge> = []
+            for c in all {
+                let moved = c
+                it.step(mut w, mut d, mut moved, x, y, z, round < it.spread_rounds, around)
+                if moved.left > 0 { next.push(moved) }
+            }
+            all = move next
+        }
+    }
+    true
+}
+
+/// One step of a charge that began at `(x, y, z)`.
+priv fn Sculk.step(it: Sculk, mut w: terrain.world.World, mut d: terrain.dice.Dice, mut c: Charge, x: i32, y: i32, z: i32, spreading: bool, around: [[i32; 3]; 18]) {
+    if c.wait > 0 { c.wait = c.wait - 1; return }
+    let here = w.get(c.x, c.y, c.z)
+    let kind = it.kind(here)
+    // Sculk itself does not change by giving off veins; everything else may.
+    if spreading && it.veins(mut w, c, here, kind) && kind != BLOCK {
+        here = w.get(c.x, c.y, c.z)
+        kind = it.kind(here)
+    }
+    if kind == BLOCK {
+        c.left = it.grow(mut w, mut d, c, x, y, z)
+    } else if kind == VEIN {
+        c.left = if spreading && it.eat(mut w, mut d, c) { c.left - 1 } else if d.below(5) == 0 { half(c.left) } else { c.left }
+    } else if c.decay <= 0 { c.left = 0 }
+    if c.left <= 0 { if kind == VEIN { it.trim(mut w, here, c.x, c.y, c.z) }; return }
+    let to = it.way(mut w, mut d, c, x, z, around)
+    if kind == VEIN { it.trim(mut w, here, c.x, c.y, c.z) }
+    let .Some(p) = to else { c.left = 0; return }
+    c.x = p[0]
+    c.y = p[1]
+    c.z = p[2]
+    let new = w.get(p[0], p[1], p[2])
+    let faces = it.vein.of(new)
+    if faces != terrain.lichen.NONE { c.faces = faces } else if it.block.has(new) { c.faces = 0 }
+    c.decay = if kind == OTHER { std.num.max(c.decay - 1, 0i32) } else { 1 }
+    c.wait = 1
+}
+
+const OTHER: u8 = 0
+const BLOCK: u8 = 1
+const VEIN: u8 = 2
+
+priv fn Sculk.kind(it: Sculk, state: u16) -> u8 { if it.block.has(state) { BLOCK } else if it.vein.of(state) != terrain.lichen.NONE { VEIN } else { OTHER } }
+
+priv fn half(n: i32) -> i32 { (n.to_f32() * 0.5).to_i32() }
+
+/// Gives off veins around a charge. Says whether there are new ones.
+priv fn Sculk.veins(it: Sculk, mut w: terrain.world.World, c: Charge, here: u16, kind: u8) -> bool {
+    if kind != OTHER || c.faces == 0 { return it.vein.spread_all(mut w, here, c.x, c.y, c.z, true) }
+    if c.faces == terrain.lichen.NONE { return it.vein.spread_all(mut w, here, c.x, c.y, c.z, false) }
+    // The vein that was here grows again.
+    if !w.is_air(here) && !it.vein.source.has(here) { return false }
+    let faces: u8 = 0
+    for side in 0..6u64 { if (c.faces >> side.to_u8()) & 1 == 1 && it.vein.clings(mut w, c.x, c.y, c.z, side) { faces = faces | (1u8 << side.to_u8()) } }
+    if faces == 0 { return false }
+    w.set(c.x, c.y, c.z, it.vein.state(faces, !it.dry.has(here)))
+    true
+}
+
+/// Turns a block that the vein at a charge hangs on into sculk.
+priv fn Sculk.eat(it: Sculk, mut w: terrain.world.World, mut d: terrain.dice.Dice, c: Charge) -> bool {
+    let faces = it.vein.of(w.get(c.x, c.y, c.z))
+    for side in terrain.lichen.shuffled(mut d) {
+        if faces == terrain.lichen.NONE || (faces >> side.to_u8()) & 1 == 0 { continue }
+        let (sx, sy, sz) = terrain.world.beside(c.x, c.y, c.z, side)
+        if !it.eaten.has(w.get(sx, sy, sz)) { continue }
+        w.set(sx, sy, sz, it.plain)
+        let _ = it.vein.spread_all(mut w, it.plain, sx, sy, sz, true)
+        for other in 0..6u64 {
+            if other == terrain.lichen.BACK[side] { continue }
+            let (vx, vy, vz) = terrain.world.beside(sx, sy, sz, other)
+            let s = w.get(vx, vy, vz)
+            if it.vein.of(s) != terrain.lichen.NONE { it.trim(mut w, s, vx, vy, vz) }
+        }
+        return true
+    }
+    false
+}
+
+/// Takes away the faces of a vein that hang on sculk.
+priv fn Sculk.trim(it: Sculk, mut w: terrain.world.World, state: u16, x: i32, y: i32, z: i32) {
+    let faces = it.vein.of(state)
+    if faces == terrain.lichen.NONE { return }
+    let left = faces
+    for side in 0..6u64 {
+        if (faces >> side.to_u8()) & 1 == 0 { continue }
+        let (ax, ay, az) = terrain.world.beside(x, y, z, side)
+        if it.block.has(w.get(ax, ay, az)) { left = left & ~(1u8 << side.to_u8()) }
+    }
+    if left == 0 { let dry = it.dry.has(w.get(x, y, z)); w.set(x, y, z, if dry { 0 } else { it.water }) } else { w.set(x, y, z, it.vein.state(left, !it.dry.has(state))) }
+}
+
+/// What a charge on sculk is worth afterwards. It may leave a sensor or a shrieker behind.
+@overflow(wrap)
+priv fn Sculk.grow(it: Sculk, mut w: terrain.world.World, mut d: terrain.dice.Dice, c: Charge, x: i32, y: i32, z: i32) -> i32 {
+    if d.below(5) != 0 { return c.left }
+    let (dx, dy, dz) = (c.x - x, c.y - y, c.z - z)
+    let far = dx * dx + dy * dy + dz * dz
+    // Closer than one block means the first block itself.
+    let near = far < 1
+    if !near && it.can_grow(mut w, c) {
+        if d.below(50) < c.left {
+            let states = if d.below(11) == 0 { it.shrieker } else { it.sensor }
+            let above = w.get(c.x, c.y + 1, c.z)
+            w.set(c.x, c.y + 1, c.z, if it.dry.has(above) { states[0] } else { states[1] })
+        }
+        return std.num.max(0i32, c.left - 50)
+    }
+    if d.below(10) != 0 { return c.left }
+    if near { return c.left - 1 }
+    let out = std.f64.sqrt(far.to_f64()).to_f32() - 1.0
+    let share = std.num.min(1.0f32, out * out / 529.0)
+    c.left - std.num.max(1i32, (c.left.to_f32() * share * 0.5).to_i32())
+}
+
+@overflow(wrap)
+priv fn Sculk.can_grow(it: Sculk, mut w: terrain.world.World, c: Charge) -> bool {
+    let above = w.get(c.x, c.y + 1, c.z)
+    if !w.is_air(above) && !(it.vein.water.has(above) && it.vein.source.has(above)) { return false }
+    let seen: i32 = 0
+    for dx in -4..=4i32 { for dz in -4..=4i32 { for dy in 0..3i32 {
+        if it.inhibitors.has(w.get(c.x + dx, c.y + dy, c.z + dz)) { seen = seen + 1 }
+    } } }
+    seen <= 2
+}
+
+/// Where a charge goes: to a vein that still hangs on something to eat, else to the last sculk it finds.
+@overflow(wrap)
+priv fn Sculk.way(it: Sculk, mut w: terrain.world.World, mut d: terrain.dice.Dice, c: Charge, x: i32, z: i32, around: [[i32; 3]; 18]) -> Option<[i32; 3]> {
+    // Shuffled by number: a step is twelve times as large.
+    let all: [u8; 18] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+    for k in 0..17u64 {
+        let i = 17 - k
+        let j = d.within(it.bounds[i]).to_u64()
+        let old = all[i]
+        all[i] = all[j]
+        all[j] = old
+    }
+    let to: Option<[i32; 3]> = .None
+    for i in all {
+        let s = around[i.to_u64()]
+        let (px, py, pz) = (c.x + s[0], c.y + s[1], c.z + s[2])
+        if (px - x) * (px - x) + (pz - z) * (pz - z) > 144 { continue }
+        let state = w.get(px, py, pz)
+        if it.kind(state) == OTHER || !it.open(mut w, c, s) { continue }
+        to = .Some([px, py, pz])
+        if it.leads(mut w, state, px, py, pz) { break }
+    }
+    to
+}
+
+/// Whether one of the two ways around a corner is not closed.
+@overflow(wrap)
+priv fn Sculk.open(it: Sculk, mut w: terrain.world.World, c: Charge, s: [i32; 3]) -> bool {
+    let moves: i32 = 0
+    for v in s { if v != 0 { moves = moves + 1 } }
+    if moves == 1 { return true }
+    for axis in 0..3u64 {
+        if s[axis] == 0 { continue }
+        // West and east, down and up, north and south.
+        let side = [4u64, 0, 2][axis] + (if s[axis] > 0 { 1 } else { 0 })
+        let (ax, ay, az) = terrain.world.beside(c.x, c.y, c.z, side)
+        if !it.vein.closed(w.get(ax, ay, az), side) { return true }
+    }
+    false
+}
+
+priv fn Sculk.leads(it: Sculk, mut w: terrain.world.World, state: u16, x: i32, y: i32, z: i32) -> bool {
+    let faces = it.vein.of(state)
+    if faces == terrain.lichen.NONE { return false }
+    for side in 0..6u64 {
+        if (faces >> side.to_u8()) & 1 == 0 { continue }
+        let (ax, ay, az) = terrain.world.beside(x, y, z, side)
+        if it.lead.has(w.get(ax, ay, az)) { return true }
+    }
+    false
+}
+
+pub fn read(n: terrain.check.Names, v: std.json.Value) -> Sculk fails { terrain.Unsupported } {
+    let b = n.blocks
+    let sensor = b.named("sculk_sensor")?.default
+    let shrieker = b.must(b.named("sculk_shrieker")?.default, "can_summon", "true")?
+    Sculk {
+        charges: terrain.tree.whole(v, "charge_count", .None)?, strength: terrain.tree.whole(v, "amount_per_charge", .None)?, walks: terrain.tree.whole(v, "spread_attempts", .None)?
+        growth_rounds: terrain.tree.whole(v, "growth_rounds", .None)?, spread_rounds: terrain.tree.whole(v, "spread_rounds", .None)?
+        vein: terrain.lichen.crust(b, "sculk_vein")?, block: b.block("sculk")?, plain: b.named("sculk")?.default, eaten: b.tag("sculk_replaceable_world_gen")?, lead: b.tag("sculk_replaceable")?
+        full: b.mark("full block")?, inhibitors: b.tag("sculk_growth_inhibitors")?, dry: b.mark("dry")?, water: b.named("water")?.default
+        sensor: [sensor, b.must(sensor, "waterlogged", "true")?], shrieker: [shrieker, b.must(shrieker, "waterlogged", "true")?]
+        bounds: [terrain.dice.Bound.new(i + 1) for i in 0..18i32]
+    }
+}

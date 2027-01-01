@@ -1,4 +1,5 @@
 .blood/
+__pycache__/
 .empryo/
 .toolchain/
 dist/

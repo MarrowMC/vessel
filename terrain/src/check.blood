@@ -1,0 +1,201 @@
+/// Questions about the blocks around a position: the block predicates of data packs, and what plants need.
+///
+/// Almost all of them ask whether the state at some offset is in a set that is known beforehand, so that
+/// is what they become. Questions about the same block are joined while they are read.
+namespace terrain.check
+
+pub enum Test {
+    Always
+    Never
+    /// The state at an offset is one of these.
+    At { x: i32, y: i32, z: i32, has: terrain.blocks.Set }
+    /// The height, plus an offset, is in the world.
+    Inside { y: i32 }
+    Heights { lo: i32, hi: i32 }
+    /// Below the first free height of a map.
+    Under { map: u64 }
+    Biomes { has: [bool; 256] }
+    All { of: Vec<Test> }
+    Any { of: Vec<Test> }
+    Not { of: Vec<Test> }
+    /// Always holds, but nobody here knows the answer of the game if one of these is there: the shape of
+    /// some blocks depends on where they stand.
+    Doubt { x: i32, y: i32, z: i32, has: terrain.blocks.Set }
+    /// Holds for every position of a box, x first, then z, then y.
+    Box { from: [i32; 3], to: [i32; 3], of: Vec<Test> }
+}
+
+@overflow(wrap)
+pub fn Test.holds(t: Test, mut w: terrain.world.World, x: i32, y: i32, z: i32) -> bool {
+    match t {
+        .Always => true
+        .Never => false
+        .At { x: dx, y: dy, z: dz, has } => { let s = w.get(x + dx, y + dy, z + dz); has.has(s) }
+        .Doubt { x: dx, y: dy, z: dz, has } => { if has.has(w.get(x + dx, y + dy, z + dz)) { w.strayed = true }; true }
+        .Inside { y: dy } => w.inside(y + dy)
+        .Heights { lo, hi } => y >= lo && y <= hi
+        .Under { map } => y < w.top(map, x, z)
+        .Biomes { has } => has[w.biome(x, y, z).to_u64()]
+        .All { of } => { for r in of { if !r.holds(mut w, x, y, z) { return false } }; true }
+        .Any { of } => { for r in of { if r.holds(mut w, x, y, z) { return true } }; false }
+        .Not { of } => !of[0].holds(mut w, x, y, z)
+        .Box { from, to, of } => {
+            for px in from[0]..to[0] + 1 { for pz in from[2]..to[2] + 1 { for py in from[1]..to[1] + 1 { if !of[0].holds(mut w, x + px, y + py, z + pz) { return false } } } }
+            true
+        }
+    }
+}
+
+// ---- putting together ----
+
+pub fn at(x: i32, y: i32, z: i32, move has: terrain.blocks.Set) -> Test { .At { x, y, z, has } }
+
+/// All of them. Sets at the same place become one.
+pub fn all(move of: Vec<Test>) -> Test { join(move of, true) }
+pub fn any(move of: Vec<Test>) -> Test { join(move of, false) }
+
+pub fn not(move t: Test) -> Test {
+    if t is .At { x, y, z, has } { return .At { x, y, z, has: has.not() } }
+    .Not { of: [move t] }
+}
+
+priv fn join(move of: Vec<Test>, every: bool) -> Test {
+    let out: Vec<Test> = []
+    for t in move of {
+        let done = false
+        if t is .At { x, y, z, has } {
+            for o in mut out {
+                if done { break }
+                if o is .At { x: ox, y: oy, z: oz, has: old } {
+                    if ox == x && oy == y && oz == z {
+                        let both = if every { old.and(has) } else { old.or(has) }
+                        o = .At { x, y, z, has: both }
+                        done = true
+                    }
+                }
+            }
+        }
+        if !done { out.push(move t) }
+    }
+    if out.len() == 1 { if out[0] is .At { x, y, z, has } { return .At { x, y, z, has: has.clone() } } }
+    if every { .All { of: move out } } else { .Any { of: move out } }
+}
+
+/// The same question about another position.
+pub fn Test.moved(t: Test, x: i32, y: i32, z: i32) -> Test fails { terrain.Unsupported } {
+    match t {
+        .Always => .Always
+        .Never => .Never
+        .At { x: a, y: b, z: c, has } => .At { x: a + x, y: b + y, z: c + z, has: has.clone() }
+        .Doubt { x: a, y: b, z: c, has } => .Doubt { x: a + x, y: b + y, z: c + z, has: has.clone() }
+        .All { of } => { let out: Vec<Test> = []; for r in of { out.push(r.moved(x, y, z)?) }; .All { of: move out } }
+        .Any { of } => { let out: Vec<Test> = []; for r in of { out.push(r.moved(x, y, z)?) }; .Any { of: move out } }
+        .Not { of } => .Not { of: [of[0].moved(x, y, z)?] }
+        _ => { fail terrain.Unsupported { why: "a question about heights or biomes at an offset" } }
+    }
+}
+
+// ---- reading ----
+
+/// What a data pack's names stand for, while it is read.
+pub struct Names {
+    pub blocks: terrain.blocks.Blocks
+    pub span: terrain.amount.Span
+    /// The number of each biome and the biomes of each tag.
+    pub biomes: Map<str, u64>
+    pub biome_tags: Map<str, Vec<u64>>
+    /// The noises of the weather, or why the host could not find them.
+    pub weather: Result<terrain.cold.Cold, str>
+}
+
+priv fn number(v: std.json.Value, i: u64) -> i32 fails { terrain.Unsupported } {
+    if v.at_view(i) is .Some(n) { if n.as_i64() is .Some(k) { return k.to_i32() } }
+    fail terrain.Unsupported { why: "an offset that is not three whole numbers" }
+}
+
+pub fn pair(v: std.json.Value) -> [i32; 2] fails { terrain.Unsupported } { [number(v, 0)?, number(v, 1)?] }
+pub fn triple(v: std.json.Value) -> [i32; 3] fails { terrain.Unsupported } { [number(v, 0)?, number(v, 1)?, number(v, 2)?] }
+
+/// Three whole numbers under `key`, or zeros.
+pub fn offset(v: std.json.Value, key: str) -> [i32; 3] fails { terrain.Unsupported } {
+    if v.get_view(key) is .Some(o) { return triple(o)? }
+    [0, 0, 0]
+}
+
+pub fn height_map(name: str) -> u64 fails { terrain.Unsupported } {
+    match name {
+        "WORLD_SURFACE" => terrain.world.SURFACE
+        "OCEAN_FLOOR" => terrain.world.FLOOR
+        "MOTION_BLOCKING" => terrain.world.MOTION
+        "MOTION_BLOCKING_NO_LEAVES" => terrain.world.NO_LEAVES
+        "WORLD_SURFACE_WG" => terrain.world.SURFACE_WG
+        "OCEAN_FLOOR_WG" => terrain.world.FLOOR_WG
+        _ => { fail terrain.Unsupported { why: "height map $name" } }
+    }
+}
+
+/// Reads a block predicate.
+pub fn read(n: Names, v: std.json.Value) -> Test fails { terrain.Unsupported } {
+    let k = terrain.amount.kind(v, "type")
+    let o = offset(v, "offset")?
+    let b = n.blocks
+    match k {
+        // Nothing stands in the way while the terrain is made.
+        "true" | "unobstructed" => .Always
+        "all_of" => all(several(n, v)?)
+        "any_of" => any(several(n, v)?)
+        "not" => not(read(n, terrain.amount.part(v, "predicate")?)?)
+        "matching_blocks" => at(o[0], o[1], o[2], b.set(terrain.amount.part(v, "blocks")?)?)
+        "matching_block_tag" => at(o[0], o[1], o[2], b.tag(terrain.tree.text(v, "tag"))?)
+        "matching_fluids" => at(o[0], o[1], o[2], fluids(b, v)?)
+        "solid" => at(o[0], o[1], o[2], b.mark("solid")?)
+        "replaceable" => at(o[0], o[1], o[2], b.mark("replaceable")?)
+        "has_sturdy_face" => at(o[0], o[1], o[2], b.mark("sturdy ${terrain.tree.text(v, "direction")}")?)
+        "would_survive" => terrain.asked.ground(b, b.state(terrain.amount.part(v, "state")?)?)?.moved(o[0], o[1], o[2])?
+        "inside_world_bounds" => .Inside { y: o[1] }
+        "height_range" => .Heights { lo: n.span.anchor(terrain.amount.part(v, "min_inclusive")?)?, hi: n.span.anchor(terrain.amount.part(v, "max_inclusive")?)? }
+        "below_heightmap" => .Under { map: height_map(terrain.tree.text(v, "heightmap"))? }
+        "volume_match" => .Box { from: offset(v, "min")?, to: offset(v, "max")?, of: [read(n, terrain.amount.part(v, "match")?)?] }
+        "matching_biomes" => .Biomes { has: biomes(n, terrain.amount.part(v, "biomes")?)? }
+        _ => { fail terrain.Unsupported { why: "block predicate $k" } }
+    }
+}
+
+priv fn several(n: Names, v: std.json.Value) -> Vec<Test> fails { terrain.Unsupported } {
+    let of: Vec<Test> = []
+    let list = terrain.amount.part(v, "predicates")?
+    for i in 0..list.len() { if list.at_view(i) is .Some(p) { of.push(read(n, p)?) } }
+    of
+}
+
+priv fn fluids(b: terrain.blocks.Blocks, v: std.json.Value) -> terrain.blocks.Set fails { terrain.Unsupported } {
+    let list = terrain.amount.part(v, "fluids")?
+    let s = b.none()
+    if list.as_str() is .Some(name) { s = b.mark("fluid $name")? } else { for i in 0..list.len() { if list.at_view(i) is .Some(f) { s = s.or(b.mark("fluid ${f.as_str() ?? ""}")?) } } }
+    if v.get_view("state") is .Some(want) {
+        if want is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let on = values[i].as_str() ?? ""
+                if keys[i] != "source" || (on != "true" && on != "false") { fail terrain.Unsupported { why: "a fluid with ${keys[i]}" } }
+                let source = b.mark("source")?
+                s = s.and(if on == "true" { source } else { source.not() })
+            }
+        }
+    }
+    s
+}
+
+/// A set of biomes: a tag, a biome or a list of them. Biomes that the dimension does not have play no part.
+pub fn biomes(n: Names, v: std.json.Value) -> [bool; 256] fails { terrain.Unsupported } {
+    let has: [bool; 256] = [false; 256]
+    if v.as_str() is .Some(name) {
+        if name.starts_with("#") {
+            if n.biome_tags.get_view(terrain.tree.full(name.replace("#", ""))) is .Some(list) { for b in list.view_of() { has[b] = true }; return has }
+            fail terrain.Unsupported { why: "biome tag $name is not in the document" }
+        }
+        if n.biomes.lookup(terrain.tree.full(name)) is .Some(b) { has[b] = true }
+        return has
+    }
+    for i in 0..v.len() { if v.at_view(i) is .Some(one) { if n.biomes.lookup(terrain.tree.full(one.as_str() ?? "")) is .Some(b) { has[b] = true } } }
+    has
+}

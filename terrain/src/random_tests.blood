@@ -1,0 +1,19 @@
+namespace terrain.random_tests
+
+/// Values printed by java.util.Random(42): nextInt(10) three times gives 0, 3, 8.
+test "legacy stream equals java.util.Random" {
+    let r = terrain.random.Rng.legacy(42)
+    assert r.below(10) == 0
+    assert r.below(10) == 3
+    assert r.below(10) == 8
+}
+
+test "a position always gives the same stream" {
+    let w = terrain.random.Rng.of_world(7, false)
+    let p = w.fork()
+    let a = p.at(-5, 60, 30_000_000)
+    let b = p.at(-5, 60, 30_000_000)
+    assert a.unit64() == b.unit64()
+    let c = p.at(-5, 61, 30_000_000)
+    assert a.below(1 << 30) != c.below(1 << 30)
+}

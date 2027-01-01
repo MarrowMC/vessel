@@ -1,0 +1,212 @@
+/// Which chunks may start a structure, before anybody looks at the land.
+namespace terrain.structures
+
+priv struct Placement {
+    way: Way
+    chance: f32
+    thin: Thin
+    salt: i32
+    /// No start this near to a possible start of another set. The number of the set is filled in once all
+    /// are read.
+    zone: Option<Zone>
+}
+
+priv struct Zone { name: str, set: u64, reach: i32 }
+
+priv enum Way {
+    Grid { spacing: i32, gap: i32, middle: bool }
+    Rings { distance: i32, spread: i32, count: i32, liked: Vec<bool> }
+    Origin
+}
+
+/// How the game thins out starts.
+@derive(Copy)
+priv enum Thin { Plain, Outpost, Salted, Chunk }
+
+fn Reader.placement(r: Reader, t: terrain.structures.nbt.Tag) -> Placement fails { terrain.Unsupported } {
+    let kind = r.text(t, "type")?
+    if kind == "minecraft:dimension_origin" { return Placement { way: .Origin, chance: 1.0, thin: .Plain, salt: 0, zone: .None } }
+    let way = match kind {
+        "minecraft:random_spread" => {
+            let spread = terrain.structures.nbt.text_of(r.doc, t, "spread_type") ?? "linear"
+            if spread != "linear" && spread != "triangular" { fail terrain.Unsupported { why: "spread type $spread" } }
+            Way.Grid { spacing: r.whole(t, "spacing")?, gap: r.whole(t, "separation")?, middle: spread == "triangular" }
+        }
+        "minecraft:concentric_rings" => {
+            Way.Rings {
+                distance: r.whole(t, "distance")?, spread: r.whole(t, "spread")?, count: r.whole(t, "count")?
+                liked: r.biomes(terrain.structures.nbt.need(r.doc, t, "preferred_biomes")?)?
+            }
+        }
+        _ => { fail terrain.Unsupported { why: "structure placement $kind" } }
+    }
+    let thin: Thin = match terrain.structures.nbt.text_of(r.doc, t, "frequency_reduction_method") ?? "default" {
+        "default" => .Plain
+        "legacy_type_1" => .Outpost
+        "legacy_type_2" => .Salted
+        "legacy_type_3" => .Chunk
+        _ => { fail terrain.Unsupported { why: "an unknown way to thin out structures" } }
+    }
+    let zone: Option<Zone> = .None
+    if terrain.structures.nbt.find(r.doc, t, "exclusion_zone") is .Some(z) { zone = .Some(Zone { name: r.text(z, "other_set")?, set: 0, reach: r.whole(z, "chunk_count")? }) }
+    Placement { way: move way, chance: (terrain.structures.nbt.number_of(r.doc, t, "frequency") ?? 1.0).to_f32(), thin, salt: r.whole(t, "salt")?, zone: move zone }
+}
+
+fn link_zone(mut sets: Vec<Group>, i: u64) fails { terrain.Unsupported } {
+    let name = if sets[i].place.zone is .Some(z) { z.name.clone() } else { return }
+    for k in 0..sets.len() {
+        if sets[k].id == name {
+            if sets[i].place.zone is .Some(z) { sets[i].place.zone = .Some(Zone { name: move name, set: k, reach: z.reach }) }
+            return
+        }
+    }
+    fail terrain.Unsupported { why: "structure set $name is missing" }
+}
+
+/// Whether a chunk survives the thinning.
+@overflow(wrap)
+priv fn Placement.kept(q: Placement, seed: i64, x: i32, z: i32) -> bool {
+    if !(q.chance < 1.0) { return true }
+    match q.thin {
+        .Plain => { let r = Dice.of_cell(seed, q.salt, x, z); r.unit32() < q.chance }
+        .Outpost => {
+            let r = Dice.new(((x >> 4) ^ (z >> 4) << 4).to_i64() ^ seed)
+            let _ = r.int()
+            r.below((1.0f32 / q.chance).to_i32()) == 0
+        }
+        .Salted => { let r = Dice.of_cell(seed, x, z, 10387320); r.unit32() < q.chance }
+        .Chunk => { let r = Dice.of_chunk(seed, x, z); r.unit64() < q.chance.to_f64() }
+    }
+}
+
+/// The one chunk of a grid cell that may start.
+@overflow(wrap)
+priv fn grid_chunk(seed: i64, salt: i32, gx: i32, gz: i32, spacing: i32, gap: i32, middle: bool) -> (i32, i32) {
+    let r = Dice.of_cell(seed, gx, gz, salt)
+    let limit = spacing - gap
+    let dx = r.below(limit)
+    if middle { dx = (dx + r.below(limit)) / 2 }
+    let dz = r.below(limit)
+    if middle { dz = (dz + r.below(limit)) / 2 }
+    (gx * spacing + dx, gz * spacing + dz)
+}
+
+fn floor_div(a: i32, b: i32) -> i32 { if a >= 0 { a / b } else { 0 - (b - 1 - a) / b } }
+
+/// Adds the chunks of an area where set `at` may start, both ends of the area inside.
+@overflow(wrap)
+fn candidates(pack: Pack, rings: Vec<Vec<Ring>>, seed: i64, at: u64, x0: i32, z0: i32, x1: i32, z1: i32, mut out: Vec<(i32, i32)>) {
+    let q = pack.sets[at].place
+    let first = out.len()
+    match q.way {
+        .Grid { spacing, gap, middle } => {
+            for gx in floor_div(x0, spacing)..=floor_div(x1, spacing) {
+                for gz in floor_div(z0, spacing)..=floor_div(z1, spacing) {
+                    // Thinning is cheaper than placing where every chunk is a cell of its own.
+                    if spacing == 1 && !q.kept(seed, gx, gz) { continue }
+                    let (x, z) = grid_chunk(seed, q.salt, gx, gz, spacing, gap, middle)
+                    if x >= x0 && x <= x1 && z >= z0 && z <= z1 && (spacing == 1 || q.kept(seed, x, z)) { out.push((x, z)) }
+                }
+            }
+        }
+        .Rings { .. } => {
+            for r in rings[at] {
+                if !r.found { continue }
+                let c = (r.x, r.z)
+                let (x, z) = c
+                if x >= x0 && x <= x1 && z >= z0 && z <= z1 && q.kept(seed, x, z) && !out.contains(c) { out.push(c) }
+            }
+        }
+        .Origin => {
+            let (x, z) = pack.origin
+            if x >= x0 && x <= x1 && z >= z0 && z <= z1 { out.push(pack.origin) }
+        }
+    }
+    if q.zone is .Some(zone) {
+        let near: Vec<(i32, i32)> = []
+        let k = first
+        while k < out.len() {
+            let (x, z) = out[k]
+            near.clear()
+            candidates(pack, rings, seed, zone.set, x - zone.reach, z - zone.reach, x + zone.reach, z + zone.reach, mut near)
+            if near.is_empty() { k = k + 1 } else { let _ = out.remove(k) ?? NO_CHUNK }
+        }
+    }
+}
+
+/// How far around a place of a ring the game looks for a biome it likes, in cells of 4 blocks.
+const RING_SEARCH: i32 = 28
+/// How many chunks a start on a ring can be away from the place it was drawn at.
+const RING_REACH: i32 = 8
+
+/// A place on a ring. Until somebody comes near, it is where it was drawn: to find the biome it likes takes
+/// more than 3,000 looks at the land, and most rings are never seen.
+@derive(Copy)
+priv struct Ring { x: i32, z: i32, search: i64, found: bool }
+
+/// Finds the starts on rings that may lie in an area, both ends inside, for set `at` and the sets that it
+/// must stay away from. `candidates` can only be asked after that.
+@overflow(wrap)
+fn settle(pack: Pack, mut g: Ground, p: terrain.Program, mut rings: Vec<Vec<Ring>>, at: u64, x0: i32, z0: i32, x1: i32, z1: i32) {
+    let q = pack.sets[at].place
+    if q.way is .Rings { liked, .. } {
+        for i in 0..rings[at].len() {
+            let r = rings[at][i]
+            if r.found || r.x < x0 - RING_REACH || r.x > x1 + RING_REACH || r.z < z0 - RING_REACH || r.z > z1 + RING_REACH { continue }
+            let search = Dice.new(r.search)
+            let (x, z) = ring_chunk(mut g, p, mut search, r.x, r.z, liked)
+            rings[at][i] = Ring { x, z, search: 0, found: true }
+        }
+    }
+    if q.zone is .Some(zone) { settle(pack, mut g, p, mut rings, zone.set, x0 - zone.reach, z0 - zone.reach, x1 + zone.reach, z1 + zone.reach) }
+}
+
+/// Draws the places of all rings of a set.
+@overflow(wrap)
+fn ring_places(seed: i64, way: Way) -> Vec<Ring> {
+    let out: Vec<Ring> = []
+    let .Rings { distance, spread: first_spread, count, liked } = way else { return out }
+    let any = false
+    for b in liked { any = any || b }
+    let spread = first_spread
+    let r = Dice.new(seed)
+    let angle = r.unit64() * std.f64.PI * 2.0
+    let placed = 0i32
+    let circle = 0i32
+    for i in 0..count {
+        let reach = (4 * distance + distance * circle * 6).to_f64() + (r.unit64() - 0.5) * (distance.to_f64() * 2.5)
+        let x = round(std.f64.cos(angle) * reach)
+        let z = round(std.f64.sin(angle) * reach)
+        out.push(Ring { x, z, search: r.long(), found: !any })
+        angle = angle + std.f64.PI * 2.0 / spread.to_f64()
+        placed = placed + 1
+        if placed == spread {
+            circle = circle + 1
+            placed = 0
+            spread = spread + 2 * spread / (circle + 1)
+            spread = least(spread, count - i)
+            angle = angle + r.unit64() * std.f64.PI * 2.0
+        }
+    }
+    out
+}
+
+/// `Math.round` of Java.
+priv fn round(v: f64) -> i32 { std.f64.floor(v + 0.5).to_i32() }
+
+/// One of the liked cells around a chunk, each as likely as the others.
+@overflow(wrap)
+priv fn ring_chunk(mut g: Ground, p: terrain.Program, mut r: Dice, x: i32, z: i32, liked: Vec<bool>) -> (i32, i32) {
+    let (qx, qz) = (x * 4 + 2, z * 4 + 2)
+    let best = (x, z)
+    let seen = 0i32
+    for dz in -RING_SEARCH..=RING_SEARCH {
+        for dx in -RING_SEARCH..=RING_SEARCH {
+            g.biomes(p, qx + dx, 0, qz + dz, 1)
+            if !liked[g.found[0].to_u64()] { continue }
+            if seen == 0 || r.below(seen + 1) == 0 { best = ((qx + dx) >> 2, (qz + dz) >> 2) }
+            seen = seen + 1
+        }
+    }
+    best
+}

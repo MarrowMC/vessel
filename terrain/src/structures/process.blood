@@ -1,0 +1,201 @@
+/// What happens to the blocks of a template on their way into the world: the processors of a pack.
+namespace terrain.structures
+
+/// A block of a template on its way.
+@derive(Copy)
+struct Load {
+    at: Spot
+    state: u32
+    /// The content of its block entity: a place in `Stamp.contents`, or `NONE`.
+    nbt: u32
+    /// A loot table that a rule gives it, and the seed for it.
+    loot: u32
+    seed: i64
+}
+
+/// One step. Steps run in order, each for every block; the game does the same block by block.
+enum Step {
+    /// Leaves out the blocks that only editors see, and perhaps air.
+    Drop { blocks: terrain.blocks.Set }
+    Rules { rules: Vec<Change> }
+    Rot { keep: f32, only: Option<terrain.blocks.Set> }
+    /// Never replaces these blocks of the world.
+    Spare { blocks: terrain.blocks.Set }
+    /// Runs on a few blocks only, chosen after all others are done.
+    Few { rules: Vec<Change>, low: i32, high: i32, drawn: bool }
+}
+
+struct Change {
+    input: Test
+    ground: Test
+    place: Where
+    output: u32
+    /// A loot table for the block entity, or `NONE`.
+    loot: u32
+}
+
+enum Test {
+    Always
+    Block { blocks: terrain.blocks.Set, chance: Option<f32> }
+    State { state: u32, chance: Option<f32> }
+    Height { low: i32, high: i32 }
+    All { of: Vec<Test> }
+    Any { of: Vec<Test> }
+    Not { of: Vec<Test> }
+}
+
+/// Where a change may happen, by the distance from the middle of the first piece.
+enum Where {
+    Anywhere
+    Far { axis: i32, low: i32, high: i32, near: f32, far: f32 }
+}
+
+fn Test.holds(t: Test, s: Stock, state: u32, y: i32, mut r: Dice) -> bool {
+    match t {
+        .Always => true
+        .Block { blocks, chance } => blocks.has(state.to_u16()) && (if chance is .Some(c) { r.unit32() < c } else { true })
+        .State { state: want, chance } => state == want && (if chance is .Some(c) { r.unit32() < c } else { true })
+        .Height { low, high } => low <= y && y <= high
+        .All { of } => {
+            for x in of { if !x.holds(s, state, y, mut r) { return false } }
+            true
+        }
+        .Any { of } => {
+            for x in of { if x.holds(s, state, y, mut r) { return true } }
+            false
+        }
+        .Not { of } => !of[0].holds(s, state, y, mut r)
+    }
+}
+
+/// Whether a test can hold for a state, or draws a number for it. If not, it need not be asked.
+fn Test.stirs(t: Test, s: Stock, state: u32) -> bool {
+    match t {
+        .Block { blocks, .. } => blocks.has(state.to_u16())
+        .State { state: want, .. } => state == want
+        .All { of } => of.is_empty() || of[0].stirs(s, state)
+        .Any { of } => {
+            for x in of { if x.stirs(s, state) { return true } }
+            false
+        }
+        _ => true
+    }
+}
+
+fn Where.holds(w: Where, at: Spot, middle: Spot, mut r: Dice) -> bool {
+    match w {
+        .Anywhere => true
+        .Far { axis, low, high, near, far } => {
+            let (dx, dy, dz) = (std.i32.abs(at.x - middle.x), std.i32.abs(at.y - middle.y), std.i32.abs(at.z - middle.z))
+            let d = if axis == 0 { dx } else if axis == 1 { dy } else if axis == 2 { dz } else { dx + dy + dz }
+            let pick = r.unit32()
+            let f = (d.to_f32() - low.to_f32()) / (high.to_f32() - low.to_f32())
+            pick <= (if f < 0.0 { near } else if f > 1.0 { far } else { near + f * (far - near) })
+        }
+    }
+}
+
+// ---- reading ----
+
+fn Reader.test(r: Reader, s: Stock, t: terrain.structures.nbt.Tag) -> Test fails { terrain.Unsupported } {
+    let kind = r.text(t, "predicate_type")?
+    match kind {
+        "minecraft:always_true" => Test.Always
+        "minecraft:block_match" => Test.Block { blocks: s.blocks.block(r.text(t, "block")?)?, chance: .None }
+        "minecraft:random_block_match" => Test.Block { blocks: s.blocks.block(r.text(t, "block")?)?, chance: .Some(r.float(t, "probability")?) }
+        "minecraft:tag_match" => Test.Block { blocks: s.blocks.tag(r.text(t, "tag")?)?, chance: .None }
+        "minecraft:blockstate_match" => Test.State { state: s.state(r.doc, terrain.structures.nbt.need(r.doc, t, "block_state")?)?, chance: .None }
+        "minecraft:random_blockstate_match" => {
+            Test.State { state: s.state(r.doc, terrain.structures.nbt.need(r.doc, t, "block_state")?)?, chance: .Some(r.float(t, "probability")?) }
+        }
+        "minecraft:height_match" => Test.Height { low: r.whole(t, "min_inclusive")?, high: r.whole(t, "max_inclusive")? }
+        "minecraft:all_of" => Test.All { of: r.tests(s, terrain.structures.nbt.items(r.doc, terrain.structures.nbt.need(r.doc, t, "rules")?))? }
+        "minecraft:any_of" => Test.Any { of: r.tests(s, terrain.structures.nbt.items(r.doc, terrain.structures.nbt.need(r.doc, t, "rules")?))? }
+        "minecraft:not" => Test.Not { of: r.tests(s, [terrain.structures.nbt.need(r.doc, t, "rule")?])? }
+        _ => { fail terrain.Unsupported { why: "rule test $kind" } }
+    }
+}
+
+priv fn Reader.tests(r: Reader, s: Stock, list: Vec<terrain.structures.nbt.Tag>) -> Vec<Test> fails { terrain.Unsupported } {
+    let out: Vec<Test> = []
+    for x in list { out.push(r.test(s, x)?) }
+    out
+}
+
+priv fn Reader.changes(mut r: Reader, s: Stock, t: terrain.structures.nbt.Tag) -> Vec<Change> fails { terrain.Unsupported } {
+    let out: Vec<Change> = []
+    for x in terrain.structures.nbt.items(r.doc, terrain.structures.nbt.need(r.doc, t, "rules")?) {
+        let place: Where = .Anywhere
+        if terrain.structures.nbt.find(r.doc, x, "position_predicate") is .Some(q) {
+            let kind = r.text(q, "predicate_type")?
+            let axis = match kind {
+                "minecraft:always_true" => -1i32
+                "minecraft:linear_pos" => 3
+                "minecraft:axis_aligned_linear_pos" => match terrain.structures.nbt.text_of(r.doc, q, "axis") ?? "y" { "x" => 0i32, "z" => 2, _ => 1 }
+                _ => { fail terrain.Unsupported { why: "position test $kind" } }
+            }
+            if axis >= 0 {
+                place = Where.Far {
+                    axis, low: (terrain.structures.nbt.whole_of(r.doc, q, "min_dist") ?? 0).to_i32(), high: (terrain.structures.nbt.whole_of(r.doc, q, "max_dist") ?? 0).to_i32()
+                    near: (terrain.structures.nbt.number_of(r.doc, q, "min_chance") ?? 0.0).to_f32(), far: (terrain.structures.nbt.number_of(r.doc, q, "max_chance") ?? 0.0).to_f32()
+                }
+            }
+        }
+        let loot = NONE
+        if terrain.structures.nbt.find(r.doc, x, "block_entity_modifier") is .Some(q) {
+            let kind = r.text(q, "type")?
+            match kind {
+                "minecraft:passthrough" => {}
+                "minecraft:append_loot" => { loot = r.names.of(r.text(q, "loot_table")?) }
+                _ => { fail terrain.Unsupported { why: "block entity modifier $kind" } }
+            }
+        }
+        out.push(Change {
+            input: r.test(s, terrain.structures.nbt.need(r.doc, x, "input_predicate")?)?, ground: r.test(s, terrain.structures.nbt.need(r.doc, x, "location_predicate")?)?
+            place: move place, output: s.state(r.doc, terrain.structures.nbt.need(r.doc, x, "output_state")?)?, loot
+        })
+    }
+    out
+}
+
+/// Reads a list of processors, or the ones of a named list.
+fn Reader.steps(mut r: Reader, s: Stock, lists: Map<str, terrain.structures.nbt.Tag>, t: terrain.structures.nbt.Tag, mut out: Vec<Step>) fails { terrain.Unsupported } {
+    let from = t
+    if terrain.structures.nbt.text(r.doc, t) is .Some(name) {
+        let .Some(found) = lists.lookup(full(name)) else { fail terrain.Unsupported { why: "processor list $name is missing" } }
+        from = found
+    }
+    if terrain.structures.nbt.find(r.doc, from, "processors") is .Some(inner) { from = inner }
+    for x in terrain.structures.nbt.items(r.doc, from) {
+        let kind = r.text(x, "processor_type")?
+        match kind {
+            // `stamp` turns joints into the block they stand for, with or without this.
+            "minecraft:nop" | "minecraft:jigsaw_replacement" => {}
+            "minecraft:rule" => { out.push(Step.Rules { rules: r.changes(s, x)? }) }
+            "minecraft:block_ignore" => { out.push(Step.Drop { blocks: s.meant(r.doc, terrain.structures.nbt.need(r.doc, x, "blocks")?)? }) }
+            "minecraft:protected_blocks" => { out.push(Step.Spare { blocks: s.meant(r.doc, terrain.structures.nbt.need(r.doc, x, "value")?)? }) }
+            "minecraft:block_rot" => {
+                let only: Option<terrain.blocks.Set> = .None
+                if terrain.structures.nbt.find(r.doc, x, "rottable_blocks") is .Some(b) { only = .Some(s.meant(r.doc, b)?) }
+                out.push(Step.Rot { keep: r.float(x, "integrity")?, only: move only })
+            }
+            "minecraft:capped" => {
+                let inner = terrain.structures.nbt.need(r.doc, x, "delegate")?
+                if r.text(inner, "processor_type")? != "minecraft:rule" { fail terrain.Unsupported { why: "a cap on something else than rules" } }
+                let limit = terrain.structures.nbt.need(r.doc, x, "limit")?
+                let (low, high) = (0i32, 0i32)
+                let drawn = false
+                if terrain.structures.nbt.whole(r.doc, limit) is .Some(v) { low = v.to_i32(); high = low } else if terrain.structures.nbt.whole_of(r.doc, limit, "value") is .Some(v) {
+                    low = v.to_i32()
+                    high = low
+                } else if r.text(limit, "type")? == "minecraft:uniform" {
+                    low = r.whole(limit, "min_inclusive")?
+                    high = r.whole(limit, "max_inclusive")?
+                    drawn = true
+                } else { fail terrain.Unsupported { why: "a cap that is drawn in an unknown way" } }
+                out.push(Step.Few { rules: r.changes(s, inner)?, low, high, drawn })
+            }
+            _ => { fail terrain.Unsupported { why: "processor $kind" } }
+        }
+    }
+}

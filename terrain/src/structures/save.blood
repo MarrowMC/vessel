@@ -1,0 +1,169 @@
+/// Writes structures the way the game saves them in a chunk. Java reads them back with the same code that
+/// loads a chunk from disk, so it needs to know nothing about how they were made.
+namespace terrain.structures
+
+const TURNS: [str; 4] = ["NONE", "CLOCKWISE_90", "CLOCKWISE_180", "COUNTERCLOCKWISE_90"]
+const MIRRORS: [str; 3] = ["NONE", "LEFT_RIGHT", "FRONT_BACK"]
+
+/// Writes one start under the name of its structure.
+fn Pack.save(pack: Pack, d: Draft, s: Start, mut w: terrain.structures.nbt.Writer) {
+    if s.given_to > s.given_from {
+        w.head(terrain.structures.nbt.COMPOUND, pack.structures[s.what].id)
+        w.out.push_bytes(d.given.view_of()[s.given_from..s.given_to])
+        return
+    }
+    w.open(pack.structures[s.what].id)
+    w.int("ChunkX", s.x)
+    w.int("ChunkZ", s.z)
+    w.int("references", 0)
+    w.list("Children", terrain.structures.nbt.COMPOUND, s.to - s.from)
+    for i in s.from..s.to { pack.save_piece(d, pack.structures[s.what], d.pieces[i], mut w) }
+    w.close()
+}
+
+/// The game's name for the kind of a piece.
+priv fn Kind.id(k: Kind) -> str {
+    match k {
+        .Jigsaw => "minecraft:jigsaw"
+        .Portal => "minecraft:rupo"
+        .Ruin => "minecraft:orp"
+        .Shipwreck => "minecraft:shipwreck"
+        .Igloo => "minecraft:iglu"
+        .Fossil => "minecraft:nefos"
+        .Treasure => "minecraft:btp"
+        .SwampHut => "minecraft:tesh"
+        .JungleTemple => "minecraft:tejp"
+        .DesertPyramid => "minecraft:tedp"
+        .Monument => "minecraft:omb"
+        .ShaftRoom => "minecraft:msroom"
+        .ShaftCorridor => "minecraft:mscorridor"
+        .ShaftCrossing => "minecraft:mscrossing"
+        .ShaftStairs => "minecraft:msstairs"
+        // Its start was saved by the game.
+        .Given { .. } => ""
+    }
+}
+
+priv fn Pack.save_piece(pack: Pack, d: Draft, s: Structure, p: Piece, mut w: terrain.structures.nbt.Writer) {
+    w.text("id", p.kind.id())
+    w.ints("BB", [p.box.x0, p.box.y0, p.box.z0, p.box.x1, p.box.y1, p.box.z1])
+    w.int("O", p.facing)
+    w.int("GD", p.depth)
+    match p.kind {
+        .Jigsaw => pack.save_joined(d, p, mut w)
+        .Portal => {
+            pack.save_template(p, mut w)
+            w.text("Rotation", TURNS[p.turns.to_u64()])
+            w.text("Mirror", MIRRORS[p.mirror.to_u64()])
+            if s.rule is .Portal { setups, .. } {
+                let k = setups[p.number.to_u64()]
+                w.text("VerticalPlacement", match k.side {
+                    .Nether => "in_nether"
+                    .Mountain => "in_mountain"
+                    .Underground => "underground"
+                    .Buried => "partly_buried"
+                    .Seafloor => "on_ocean_floor"
+                    .Land => "on_land_surface"
+                })
+                w.open("Properties")
+                w.flag("cold", p.flags & COLD != 0)
+                w.float("mossiness", k.moss)
+                w.flag("air_pocket", p.flags & AIR_POCKET != 0)
+                w.flag("overgrown", k.overgrown)
+                w.flag("vines", k.vines)
+                w.flag("replace_with_blackstone", k.black)
+                w.close()
+            }
+        }
+        .Ruin => {
+            pack.save_template(p, mut w)
+            w.text("Rot", TURNS[p.turns.to_u64()])
+            w.float("Integrity", match p.number { 90 => 0.9f32, 80 => 0.8, 70 => 0.7, _ => 0.5 })
+            w.text("BiomeType", if p.flags & 1 != 0 { "WARM" } else { "COLD" })
+            w.flag("IsLarge", p.flags & 2 != 0)
+        }
+        .Shipwreck => {
+            pack.save_template(p, mut w)
+            w.text("Rot", TURNS[p.turns.to_u64()])
+            w.flag("isBeached", p.flags & 1 != 0)
+            w.flag("height_adjusted", p.flags & 2 != 0)
+        }
+        .Igloo | .Fossil => {
+            pack.save_template(p, mut w)
+            w.text("Rot", TURNS[p.turns.to_u64()])
+        }
+        .Treasure | .Monument | .Given { .. } => {}
+        .SwampHut => save_lone(p, 7, 7, 9, ["Witch", "Cat"], mut w)
+        .JungleTemple => save_lone(p, 12, 10, 15, ["placedMainChest", "placedHiddenChest", "placedTrap1", "placedTrap2"], mut w)
+        .DesertPyramid => save_lone(p, 21, 15, 21, ["hasPlacedChest0", "hasPlacedChest1", "hasPlacedChest2", "hasPlacedChest3"], mut w)
+        .ShaftRoom => {
+            w.int("MST", (p.flags & MESA).to_i32())
+            let n = 0u64
+            let k = p.first
+            while k != NONE { n = n + 1; k = d.links[k.to_u64()].next }
+            w.list("Entrances", terrain.structures.nbt.INTS, n)
+            k = p.first
+            while k != NONE {
+                let b = d.links[k.to_u64()].door
+                w.item_ints([b.x0, b.y0, b.z0, b.x1, b.y1, b.z1])
+                k = d.links[k.to_u64()].next
+            }
+        }
+        .ShaftCorridor => {
+            w.int("MST", (p.flags & MESA).to_i32())
+            w.flag("hr", p.flags & RAILS != 0)
+            w.flag("sc", p.flags & SPIDERS != 0)
+            w.flag("hps", false)
+            w.int("Num", p.number)
+        }
+        .ShaftCrossing => {
+            w.int("MST", (p.flags & MESA).to_i32())
+            w.flag("tf", p.flags & TWO_FLOORS != 0)
+            w.byte("D", p.number.to_u8())
+        }
+        .ShaftStairs => w.int("MST", (p.flags & MESA).to_i32())
+    }
+    w.close()
+}
+
+/// The place and the name of a template.
+priv fn Pack.save_template(pack: Pack, p: Piece, mut w: terrain.structures.nbt.Writer) {
+    w.int("TPX", p.spot.x)
+    w.int("TPY", p.spot.y)
+    w.int("TPZ", p.spot.z)
+    w.text("Template", pack.templates[p.what.to_u64()].id)
+}
+
+priv fn save_lone(p: Piece, wide: i32, tall: i32, deep: i32, flags: [str], mut w: terrain.structures.nbt.Writer) {
+    w.int("Width", wide)
+    w.int("Height", tall)
+    w.int("Depth", deep)
+    w.int("HPos", -1)
+    for f in flags { w.flag(f, false) }
+}
+
+@overflow(wrap)
+priv fn Pack.save_joined(pack: Pack, d: Draft, p: Piece, mut w: terrain.structures.nbt.Writer) {
+    w.int("PosX", p.spot.x)
+    w.int("PosY", p.spot.y)
+    w.int("PosZ", p.spot.z)
+    w.int("ground_level_delta", p.ground)
+    w.quote("pool_element", pack.doc, pack.elements[p.what.to_u64()].at)
+    w.text("rotation", TURNS[p.turns.to_u64()])
+    let n = 0u64
+    let k = p.first
+    while k != NONE { n = n + 1; k = d.links[k.to_u64()].next }
+    w.list("junctions", terrain.structures.nbt.COMPOUND, n)
+    k = p.first
+    while k != NONE {
+        let j = d.links[k.to_u64()]
+        w.int("source_x", j.at.x)
+        w.int("source_ground_y", j.at.y)
+        w.int("source_z", j.at.z)
+        w.int("delta_y", j.rise)
+        w.text("dest_proj", if j.rigid { "rigid" } else { "terrain_matching" })
+        w.close()
+        k = j.next
+    }
+    if p.number != 0 { w.text("liquid_settings", "ignore_waterlogging") }
+}

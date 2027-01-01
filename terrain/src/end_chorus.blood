@@ -1,0 +1,94 @@
+/// Chorus plants: stems that climb, branch at most four times and end in a flower.
+namespace terrain.end_chorus
+
+/// How far a branch may end from the root, and how often a plant branches.
+const REACH: i32 = 8
+const FORKS: i32 = 4
+
+pub struct Chorus {
+    /// The stem by the sides on which it is joined: bit 0 down, then up, north, east, south, west.
+    stems: [u16; 64]
+    flower: u16
+    /// What a stem joins, and what it joins below itself.
+    joins: terrain.blocks.Set
+    roots: terrain.blocks.Set
+    ground: terrain.blocks.Set
+}
+
+pub fn read(b: terrain.blocks.Blocks) -> Chorus fails { terrain.Unsupported } {
+    let ground = b.tag("supports_chorus_plant")?
+    let joins = b.block("chorus_plant")?.or(b.block("chorus_flower")?)
+    let stems: [u16; 64] = [0u16; 64]
+    for sides in 0..64u64 {
+        let s = b.named("chorus_plant")?.default
+        let bit: u64 = 0
+        for side in ["down", "up", "north", "east", "south", "west"] {
+            s = b.must(s, side, if (sides >> bit.to_u32()) & 1 == 1 { "true" } else { "false" })?
+            bit = bit + 1
+        }
+        stems[sides] = s
+    }
+    Chorus { stems, flower: b.must(b.named("chorus_flower")?.default, "age", "5")?, roots: joins.or(ground), joins: move joins, ground: move ground }
+}
+
+pub fn Chorus.place(c: Chorus, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    if !w.is_air(w.get(x, y, z)) || !c.ground.has(w.get(x, y - 1, z)) { return false }
+    c.join(mut w, x, y, z)
+    c.grow(mut w, mut d, x, y, z, x, z, 0)
+    true
+}
+
+/// Grows a stem on top of a block, and the branches from its end.
+priv fn Chorus.grow(c: Chorus, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, root_x: i32, root_z: i32, forks: i32) {
+    let high = d.below(4) + 1
+    if forks == 0 { high = high + 1 }
+    for up in 1..high + 1 {
+        if !open(mut w, x, y + up, z, 4) { return }
+        c.join(mut w, x, y + up, z)
+        c.join(mut w, x, y + up - 1, z)
+    }
+    let top = y + high
+    let branched = false
+    if forks < FORKS {
+        let tries = d.below(4)
+        if forks == 0 { tries = tries + 1 }
+        for _ in 0..tries {
+            let side = d.below(4)
+            let (bx, bz) = beside(x, z, side)
+            if (bx - root_x).abs() >= REACH || (bz - root_z).abs() >= REACH { continue }
+            if !w.is_air(w.get(bx, top, bz)) || !w.is_air(w.get(bx, top - 1, bz)) || !open(mut w, bx, top, bz, side ^ 2) { continue }
+            branched = true
+            c.join(mut w, bx, top, bz)
+            c.join(mut w, x, top, z)
+            c.grow(mut w, mut d, bx, top, bz, root_x, root_z, forks + 1)
+        }
+    }
+    if !branched { w.set(x, top, z, c.flower) }
+}
+
+/// Sets a stem that is joined to what stands around it now.
+priv fn Chorus.join(c: Chorus, mut w: terrain.world.World, x: i32, y: i32, z: i32) {
+    let sides: u64 = if c.roots.has(w.get(x, y - 1, z)) { 1 } else { 0 }
+    if c.joins.has(w.get(x, y + 1, z)) { sides = sides | 2 }
+    for side in 0i32..4 {
+        let (bx, bz) = beside(x, z, side)
+        if c.joins.has(w.get(bx, y, bz)) { sides = sides | (4u64 << side.to_u32()) }
+    }
+    w.set(x, y, z, c.stems[sides])
+}
+
+/// True if there is air on all four sides but `except`.
+priv fn open(mut w: terrain.world.World, x: i32, y: i32, z: i32, except: i32) -> bool {
+    for side in 0i32..4 {
+        if side == except { continue }
+        let (bx, bz) = beside(x, z, side)
+        if !w.is_air(w.get(bx, y, bz)) { return false }
+    }
+    true
+}
+
+/// The column next to one: north, east, south, west.
+@inline(always)
+priv fn beside(x: i32, z: i32, side: i32) -> (i32, i32) {
+    match side { 0 => (x, z - 1), 1 => (x + 1, z), 2 => (x, z + 1), _ => (x - 1, z) }
+}

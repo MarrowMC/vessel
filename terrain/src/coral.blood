@@ -1,0 +1,83 @@
+/// Corals: a trunk with branches, and a claw. Each places another feature again and again, one block of
+/// coral with what grows on it.
+namespace terrain.coral
+
+/// North, east, south, west as in `terrain.world.beside`: the next one is the next clockwise.
+const COMPASS: [u64; 4] = [2, 5, 3, 4]
+const UP: u64 = 1
+
+/// One step towards a side.
+priv fn step(side: u64) -> (i32, i32, i32) { terrain.world.beside(0, 0, 0, side) }
+
+// ---- a tree ----
+
+/// A coral like a tree: a short trunk, and around its top branches that climb outwards.
+@overflow(wrap)
+pub fn tree(part: terrain.feature.Placed, mut k: terrain.feature.Worker, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    let trunk = 1 + d.below(3)
+    for up in 0..trunk { if !part.set_down(mut k, mut w, mut d, x, y + up, z) { return true } }
+    let branches = 2 + d.below(3)
+    let sides = COMPASS.to_vec()
+    terrain.lichen.shuffle(mut sides, mut d)
+    for i in 0..branches.to_u64() { branch(part, mut k, mut w, mut d, x, y + trunk, z, sides[i]) }
+    true
+}
+
+/// A branch that climbs with every piece and steps away from the trunk now and then. `(x, y, z)` is the block
+/// above the trunk.
+@overflow(wrap)
+priv fn branch(part: terrain.feature.Placed, mut k: terrain.feature.Worker, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, side: u64) {
+    let (dx, _, dz) = step(side)
+    let pieces = 2 + d.below(5)
+    let out: i32 = 1
+    // How many pieces stand above each other since the last step outwards.
+    let upright: i32 = 0
+    for up in 0..pieces {
+        if !part.set_down(mut k, mut w, mut d, x + dx * out, y + up, z + dz * out) { return }
+        upright = upright + 1
+        if up == 0 || (upright >= 2 && d.unit32() < 0.25) {
+            out = out + 1
+            upright = 0
+        }
+    }
+}
+
+// ---- a claw ----
+
+/// A coral like a claw: a foot, and two or three fingers that all bend to the same front.
+@overflow(wrap)
+pub fn claw(part: terrain.feature.Placed, mut k: terrain.feature.Worker, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    if !part.set_down(mut k, mut w, mut d, x, y, z) { return false }
+    let facing = d.below(4).to_u64()
+    let front = COMPASS[facing]
+    let fingers = 2 + d.below(2)
+    let sides: Vec<u64> = [front, COMPASS[(facing + 1) & 3], COMPASS[(facing + 3) & 3]]
+    terrain.lichen.shuffle(mut sides, mut d)
+    for i in 0..fingers.to_u64() { finger(part, mut k, mut w, mut d, x, y, z, sides[i], front) }
+    true
+}
+
+/// A finger that leaves the foot at `(x, y, z)` on `side`, then bends to the front and rises now and then.
+@overflow(wrap)
+priv fn finger(
+    part: terrain.feature.Placed, mut k: terrain.feature.Worker, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, side: u64, front: u64
+) {
+    let ahead = side == front
+    let root = 1 + d.below(2)
+    let (dx, dy, dz) = step(if ahead || d.below(2) == 0 { side } else { UP })
+    let tip = (if ahead { 2 } else { 3 }) + d.below(3)
+    // The last piece that was set, at first the block before the finger.
+    let (px, py, pz) = terrain.world.beside(x - dx, (if ahead { y } else { y + 1 }) - dy, z - dz, side)
+    for _ in 0..root {
+        if !part.set_down(mut k, mut w, mut d, px + dx, py + dy, pz + dz) { break }
+        px = px + dx
+        py = py + dy
+        pz = pz + dz
+    }
+    let (fx, _, fz) = step(front)
+    let height = py + 1
+    for i in 1..=tip {
+        if !part.set_down(mut k, mut w, mut d, px + fx * i, height, pz + fz * i) { return }
+        if d.unit32() < 0.25 { height = height + 1 }
+    }
+}

@@ -1,0 +1,69 @@
+/// Many tries for one block around a spot, such as fire or mushrooms, sorted out in one go.
+///
+/// Nearly all tries fail, and each looks at a block that is not in the cache. That wait is nine tenths of
+/// the time. If the block that is placed never makes room for a later try, all tries can be drawn first and
+/// then looked at together, so that the processor waits for many blocks at once.
+namespace terrain.nether_scatter
+
+pub struct Scatter {
+    count: terrain.amount.Amount
+    x: terrain.amount.Amount
+    y: terrain.amount.Amount
+    z: terrain.amount.Amount
+    /// How far a try can end from the spot.
+    reach: i32
+    /// What must be there and what must be below, as far as sets can say it.
+    own: terrain.blocks.Set
+    below: terrain.blocks.Set
+}
+
+/// Joins `count`, `offset` and a filter before a feature that draws nothing. `need` are all tests that must
+/// hold, `placed` the states it can place. Nothing if a placed block could make room for another try.
+pub fn of(b: terrain.blocks.Blocks, count: terrain.amount.Amount, x: terrain.amount.Amount, y: terrain.amount.Amount, z: terrain.amount.Amount, need: [terrain.check.Test], placed: [u16]) -> Option<Scatter> {
+    let own = b.none().not()
+    let below = b.none().not()
+    let doubt = b.none()
+    for t in need { narrow(t, mut own, mut below, mut doubt) }
+    // Where nobody here knows the answer the test itself must be asked, so that it can say so.
+    below = below.or(doubt)
+    for s in placed { if (own.has(s) && !own.not().same(b.none())) || (below.has(s) && !below.not().same(b.none())) { return .None } }
+    // Where a section holds nothing but air, other kinds of air read as plain air.
+    if own.has(0) { for s in 0..b.airs { own.add(s) } }
+    if below.has(0) { for s in 0..b.airs { below.add(s) } }
+    let reach = std.num.max(std.num.max(x.most(), -x.least()), std.num.max(z.most(), -z.least()))
+    .Some(Scatter { count: count.clone(), x: x.clone(), y: y.clone(), z: z.clone(), reach, own: move own, below: move below })
+}
+
+/// Takes from both sets what a test refuses, and notes what it does not know about the block below.
+priv fn narrow(t: terrain.check.Test, mut own: terrain.blocks.Set, mut below: terrain.blocks.Set, mut doubt: terrain.blocks.Set) {
+    match t {
+        .At { x: 0, y: 0, z: 0, has } => { own = own.and(has) }
+        .At { x: 0, y: -1, z: 0, has } => { below = below.and(has) }
+        .Doubt { x: 0, y: -1, z: 0, has } => { doubt = doubt.or(has) }
+        .All { of } => { for r in of { narrow(r, mut own, mut below, mut doubt) } }
+        _ => {}
+    }
+}
+
+/// Draws all tries and tells those that may work. The tests are still to be asked for them.
+@overflow(wrap)
+pub fn Scatter.spread(s: Scatter, w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, mut all: Vec<[i32; 3]>) {
+    for _ in 0..s.count.draw(mut d) {
+        let px = x + s.x.draw(mut d)
+        let py = y + s.y.draw(mut d)
+        all.push([px, py, z + s.z.draw(mut d)])
+    }
+    if !w.near(x - s.reach, z - s.reach) || !w.near(x + s.reach, z + s.reach) { return }
+    let n: u64 = 0
+    for i in 0..all.len() {
+        let p = all[i]
+        if w.inside(p[1]) && w.inside(p[1] - 1) {
+            let at = w.first(p[0], p[2]) + (p[1] - w.min_y).to_u64()
+            // One branch for both blocks, and it is nearly always taken.
+            if (s.own.bit(w.block(at)) & s.below.bit(w.block(at - 1))) == 0 { continue }
+        }
+        all[n] = p
+        n = n + 1
+    }
+    all.truncate(n)
+}

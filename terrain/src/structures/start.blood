@@ -1,0 +1,485 @@
+/// Decides for a whole area which chunks start a structure, and builds its pieces.
+namespace terrain.structures
+
+/// A structure that starts in a chunk. Its pieces are `from..to` of the draft.
+@derive(Copy)
+pub struct Start {
+    pub x: i32
+    pub z: i32
+    /// The number of the structure in the pack, or of the set if `asks`.
+    pub what: u64
+    /// The set came to a structure that only the game's code can lay out. The host must let the game decide for this
+    /// set and this chunk, and say what came of it with `Mason.answer`.
+    pub asks: bool
+    pub from: u64
+    pub to: u64
+    /// The blocks it changes, together with the ground it shapes.
+    pub around: Box
+    /// The tile that keeps its pieces.
+    home: u64
+    /// What the game saved of it: a range of `Draft.given`, empty if it was laid out here.
+    given_from: u64 = 0
+    given_to: u64 = 0
+}
+
+/// The starts of a square of chunks. Neighbouring areas need the same ones, because a structure reaches
+/// further than an area ends.
+pub struct Tile { x: i32, z: i32, starts: Vec<Start>, draft: Draft }
+
+/// Chunks along the side of a tile, and tiles that are kept along each axis.
+pub const TILE: i32 = 8
+const KEPT: i32 = 16
+
+/// How many chunks an area may have along a side.
+pub const WIDEST: i32 = TILE * (KEPT - 1) - 2 * FARTHEST
+
+/// The memory of one thread for the structures of one world.
+pub struct Mason {
+    pub ground: Ground
+    yard: Yard
+    seed: i64
+    /// The starts of every set that is placed on rings, see `settle`.
+    rings: Vec<Vec<Ring>>
+    chunks: Vec<(i32, i32)>
+    beards: Beards
+    tiles: Vec<Tile>
+    /// The tile that is being filled.
+    fresh: Vec<Start>
+    draft: Draft
+    /// What the last area gave: all starts that can reach into it.
+    pub starts: Vec<Start>
+    /// The numbers of the starts that reach into the last chunk somebody asked about.
+    near: Vec<u64>
+    works: Works
+}
+
+pub fn Mason.new(pack: Pack, p: terrain.Program, seed: i64) -> Mason {
+    let ground = Ground.new(p)
+    let rings = [if pack.lives(s) { ring_places(seed, s.place.way) } else { [] } for s in pack.sets]
+    Mason { ground: move ground, yard: Yard.new(), seed, rings: move rings, chunks: [], beards: Beards.new(), starts: [], near: [], works: Works.new()
+        tiles: [Tile { x: NO_CHUNK.0, z: 0, starts: [], draft: Draft.new() } for _ in 0..KEPT * KEPT], fresh: [], draft: Draft.new()
+    }
+}
+
+/// Whether any structure of a set can stand in a biome of this dimension.
+priv fn Pack.lives(pack: Pack, s: Group) -> bool {
+    for c in s.choices { for b in pack.structures[c.0].biomes { if b { return true } } }
+    false
+}
+
+/// Finds everything that is built in the chunks from `x0`, `z0` to `x1`, `z1`, both ends inside, wherever
+/// it starts. An area has at most `WIDEST` chunks along a side.
+pub fn Mason.area(mut m: Mason, pack: Pack, p: terrain.Program, x0: i32, z0: i32, x1: i32, z1: i32) {
+    assert x1 - x0 < WIDEST && z1 - z0 < WIDEST
+    m.starts.clear()
+    let (ax, az, bx, bz) = (x0 - FARTHEST, z0 - FARTHEST, x1 + FARTHEST, z1 + FARTHEST)
+    for tx in floor_div(ax, TILE)..=floor_div(bx, TILE) {
+        for tz in floor_div(az, TILE)..=floor_div(bz, TILE) {
+            let home = ((tx & (KEPT - 1)) * KEPT + (tz & (KEPT - 1))).to_u64()
+            if m.tiles[home].x != tx || m.tiles[home].z != tz { m.fill(pack, p, tx, tz, home) }
+            for s in m.tiles[home].starts { if s.x >= ax && s.x <= bx && s.z >= az && s.z <= bz { m.starts.push(s) } }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn Mason.home_of(tx: i32, tz: i32) -> u64 { ((tx & (KEPT - 1)) * KEPT + (tz & (KEPT - 1))).to_u64() }
+
+/// Goes to the starts of the tile with chunk `(x, z)`. Says whether some of them are still questions for the game, see `answer`.
+pub fn Mason.seek(mut m: Mason, pack: Pack, p: terrain.Program, x: i32, z: i32) -> bool {
+    let t = m.find(pack, p, x, z)
+    m.starts.clear()
+    for s in t.starts { m.starts.push(s) }
+    m.asks_near()
+}
+
+/// The starts of the tile with chunk `(x, z)`, for `learn` on every thread that shares the work.
+pub fn Mason.find(mut m: Mason, pack: Pack, p: terrain.Program, x: i32, z: i32) -> Tile {
+    let (tx, tz) = (floor_div(x, TILE), floor_div(z, TILE))
+    let home = Mason.home_of(tx, tz)
+    if m.tiles[home].x != tx || m.tiles[home].z != tz { m.fill(pack, p, tx, tz, home) }
+    m.tiles[home].clone()
+}
+
+/// Whether the starts of the tile with chunk `(x, z)` are here.
+pub fn Mason.knows(m: Mason, x: i32, z: i32) -> bool {
+    let (tx, tz) = (floor_div(x, TILE), floor_div(z, TILE))
+    let t: view Tile = m.tiles[Mason.home_of(tx, tz)]
+    t.x == tx && t.z == tz
+}
+
+pub fn Mason.learn(mut m: Mason, move t: Tile) { let home = Mason.home_of(t.x, t.z); m.tiles[home] = move t }
+
+/// Goes to one chunk: from now on all calls are about it. The tiles of all chunks up to `FARTHEST` away must be here.
+pub fn Mason.at(mut m: Mason, cx: i32, cz: i32) {
+    m.starts.clear()
+    for i in -1i32..=1 {
+        for j in -1i32..=1 {
+            let (tx, tz) = (floor_div(cx + i * FARTHEST, TILE), floor_div(cz + j * FARTHEST, TILE))
+            let home = Mason.home_of(tx, tz)
+            assert m.tiles[home].x == tx && m.tiles[home].z == tz
+            for s in m.tiles[home].starts { if std.i32.abs(s.x - cx) <= FARTHEST && std.i32.abs(s.z - cz) <= FARTHEST { m.starts.push(s) } }
+        }
+    }
+}
+
+/// Finds the starts of a tile.
+priv fn Mason.fill(mut m: Mason, pack: Pack, p: terrain.Program, tx: i32, tz: i32, home: u64) {
+    let (x0, z0) = (tx * TILE, tz * TILE)
+    for at in 0..pack.sets.len() {
+        if !pack.lives(pack.sets[at]) { continue }
+        m.chunks.clear()
+        settle(pack, mut m.ground, p, mut m.rings, at, x0, z0, x0 + TILE - 1, z0 + TILE - 1)
+        candidates(pack, m.rings, m.seed, at, x0, z0, x0 + TILE - 1, z0 + TILE - 1, mut m.chunks)
+        for i in 0..m.chunks.len() { let (x, z) = m.chunks[i]; m.choose(pack, p, at, x, z, home) }
+    }
+    m.tiles[home] = Tile { x: tx, z: tz, starts: std.mem.take(mut m.fresh), draft: std.mem.replace(mut m.draft, Draft.new()) }
+}
+
+/// Tries the structures of a set by weight until one can stand in the chunk.
+priv fn Mason.choose(mut m: Mason, pack: Pack, p: terrain.Program, at: u64, x: i32, z: i32, home: u64) {
+    let left = pack.sets[at].choices.clone()
+    let r = Dice.of_chunk(m.seed, x, z)
+    let total = 0i32
+    for c in left { total = total + c.1 }
+    while !left.is_empty() {
+        let i = 0u64
+        if pack.sets[at].choices.len() > 1 {
+            let pick = r.below(total) - left[0].1
+            while pick >= 0 { i = i + 1; pick = pick - left[i].1 }
+        }
+        let (what, weight) = left[i]
+        m.draft.from = m.draft.pieces.len()
+        let from = m.draft.from
+        if m.must_ask(p, pack.structures[what], x, z) {
+            m.fresh.push(Start { x, z, what: at, asks: true, from, to: from, around: Box.none(), home })
+            return
+        }
+        if m.begin(pack, p, pack.structures[what], x, z) && m.draft.pieces.len() > from {
+            m.fresh.push(m.draft.started(pack, x, z, what, home))
+            return
+        }
+        m.draft.drop()
+        let _ = left.remove(i) ?? (0u64, 0i32)
+        total = total - weight
+    }
+}
+
+/// The structure that was just laid out, as a start.
+priv fn Draft.started(d: Draft, pack: Pack, x: i32, z: i32, what: u64, home: u64) -> Start {
+    let b = d.around()
+    if pack.structures[what].adapt != .None { b = Box { x0: b.x0 - 12, y0: b.y0 - 12, z0: b.z0 - 12, x1: b.x1 + 12, y1: b.y1 + 12, z1: b.z1 + 12 } }
+    Start { x, z, what, asks: false, from: d.from, to: d.pieces.len(), around: b, home }
+}
+
+/// Whether only the game can go on: with a structure that nobody here knows, or with a rare one that can stand here.
+@overflow(wrap)
+priv fn Mason.must_ask(mut m: Mason, p: terrain.Program, s: Structure, cx: i32, cz: i32) -> bool {
+    let (x, z) = (cx * 16, cz * 16)
+    match s.rule {
+        .Refused { .. } => true
+        .Asked { look } => match look {
+            .Biome { y } => m.likes(p, s, Spot { x, y, z })
+            .Corners => { let r = Dice.of_chunk(m.seed, cx, cz); m.corners_fit(p, s, mut r, x + 7, z + 7) }
+        }
+        _ => false
+    }
+}
+
+/// Takes the game's answer to a question of the last area: in chunk `(x, z)` the set `set` starts structure `what`, and
+/// `saved` is the start as the game saves it; or nothing starts there. `area` must be called again before anything else.
+/// Returns false if there was no such question.
+///
+/// A structure that is known here is laid out here, so `saved` only counts for the others.
+pub fn Mason.answer(mut m: Mason, pack: Pack, p: terrain.Program, set: u64, x: i32, z: i32, what: Option<u64>, saved: [u8]) -> bool {
+    let (tx, tz) = (floor_div(x, TILE), floor_div(z, TILE))
+    let home = ((tx & (KEPT - 1)) * KEPT + (tz & (KEPT - 1))).to_u64()
+    if m.tiles[home].x != tx || m.tiles[home].z != tz { return false }
+    let i = 0u64
+    while i < m.tiles[home].starts.len() && !(m.tiles[home].starts[i].asks && m.tiles[home].starts[i].what == set && m.tiles[home].starts[i].x == x && m.tiles[home].starts[i].z == z) { i = i + 1 }
+    if i == m.tiles[home].starts.len() { return false }
+    let .Some(k) = what else { let _ = m.tiles[home].starts.remove(i) ?? m.tiles[home].starts[i]; return true }
+    if k >= pack.structures.len() { return false }
+    // Its pieces go to those of its tile.
+    m.draft = std.mem.replace(mut m.tiles[home].draft, Draft.new())
+    m.draft.from = m.draft.pieces.len()
+    let from = m.draft.given.len()
+    let known = match pack.structures[k].rule { .Refused { .. } | .Asked { .. } => false, _ => true }
+    let fine = if known { m.begin(pack, p, pack.structures[k], x, z) } else { m.draft.take(saved) }
+    if fine && m.draft.pieces.len() > m.draft.from { m.tiles[home].starts[i] = Start { given_from: from, given_to: m.draft.given.len(), ..m.draft.started(pack, x, z, k, home) } } else { fine = false }
+    m.tiles[home].draft = std.mem.replace(mut m.draft, Draft.new())
+    fine
+}
+
+/// Adds the pieces of a start that the game has saved.
+priv fn Draft.take(mut d: Draft, saved: [u8]) -> bool {
+    if saved.len() < 4 || saved[0] != terrain.structures.nbt.COMPOUND { return false }
+    let root = terrain.structures.nbt.root(saved)
+    let .Some(pieces) = terrain.structures.nbt.find(saved, root, "Children") else { return false }
+    for t in terrain.structures.nbt.items(saved, pieces) {
+        let .Some(box) = terrain.structures.nbt.find(saved, t, "BB") else { return false }
+        let b = terrain.structures.nbt.wholes(saved, box)
+        if b.len() != 6 { return false }
+        let element = terrain.structures.nbt.find(saved, t, "pool_element")
+        let rigid = if element is .Some(e) { (terrain.structures.nbt.text_of(saved, e, "projection") ?? "") == "rigid" } else { false }
+        let piece = d.pieces.len()
+        d.pieces.push(Piece {
+            kind: .Given { joined: element is .Some(_), rigid }, box: Box { x0: b[0], y0: b[1], z0: b[2], x1: b[3], y1: b[4], z1: b[5] }, facing: NOWHERE, depth: 0
+            ground: (terrain.structures.nbt.whole_of(saved, t, "ground_level_delta") ?? 0).to_i32()
+        })
+        let .Some(joints) = terrain.structures.nbt.find(saved, t, "junctions") else { continue }
+        for j in terrain.structures.nbt.items(saved, joints) {
+            let n = [(terrain.structures.nbt.whole_of(saved, j, name) ?? 0).to_i32() for name in ["source_x", "source_ground_y", "source_z"]]
+            d.link(piece, Link { at: Spot { x: n[0], y: n[1], z: n[2] }, rise: 0, rigid: false, door: Box.none(), next: NONE })
+        }
+    }
+    d.given.push_bytes(saved[root.at..terrain.structures.nbt.end(saved, root)])
+    true
+}
+
+/// Lays out the pieces of a structure if it can stand in the chunk.
+@overflow(wrap)
+priv fn Mason.begin(mut m: Mason, pack: Pack, p: terrain.Program, s: Structure, cx: i32, cz: i32) -> bool {
+    let r = Dice.of_chunk(m.seed, cx, cz)
+    let (x, z) = (cx * 16, cz * 16)
+    match s.rule {
+        // The game lays these out, see `must_ask`.
+        .Refused { .. } | .Asked { .. } => false
+        .Jigsaw { plan } => {
+            let .Some(o) = m.yard.open(pack, mut m.ground, p, mut r, plan, m.seed, cx, cz, s.biomes) else { return false }
+            if !m.likes(p, s, o.centre) { return false }
+            m.yard.build(pack, mut m.ground, p, mut r, plan, move o, mut m.draft)
+            true
+        }
+        .Shaft { mesa } => {
+            // Only the height depends on the pieces, so most places are out before anything is dug.
+            if !m.ground.may_be(p, x + 8, z, p.world_min_y, p.world_min_y + p.world_height - 1, s.biomes) { return false }
+            let _ = r.unit64()
+            m.draft.shaft(mut r, cx, cz, mesa)
+            let sea = p.sea.level
+            let dy = 0i32
+            if mesa {
+                let c = m.draft.around().centre()
+                let top = m.ground.top(p, c.x, c.z, false)
+                dy = (if top <= sea { sea } else { r.between(sea, top) }) - c.y
+                m.draft.lift(dy)
+            } else { dy = m.draft.sink(mut r, sea, p.min_y, 10) }
+            m.likes(p, s, Spot { x: x + 8, y: 50 + dy, z })
+        }
+        .Fossil { height, templates } => {
+            let bx = x + r.below(16)
+            let bz = z + r.below(16)
+            let y = height.draw(mut r)
+            if y <= p.sea.level || !m.ground.may_be(p, bx, bz, p.sea.level, y, s.biomes) { return false }
+            while y > p.sea.level {
+                y = y - 1
+                if m.ground.block(p, bx, y + 1, bz) == terrain.AIR && is_solid(m.ground.block(p, bx, y, bz)) { break }
+            }
+            let at = Spot { x: bx, y, z: bz }
+            if y <= p.sea.level || !m.likes(p, s, at) { return false }
+            let turns = r.below(4)
+            m.put(pack, .Fossil, templates[r.below(templates.len().to_i32()).to_u64()], at, turns, 0, 0)
+            true
+        }
+        .Portal { setups, templates, giants } => m.portal(pack, p, s, setups, templates, giants, mut r, x, z)
+        .JungleTemple => m.lone(p, s, mut r, x, z, .JungleTemple, 12, 10, 15, true)
+        .DesertPyramid => m.lone(p, s, mut r, x, z, .DesertPyramid, 21, 15, 21, true)
+        .SwampHut => m.lone(p, s, mut r, x, z, .SwampHut, 7, 7, 9, false)
+        .Monument => {
+            for qx in (x + 9 - 29) >> 2..=(x + 9 + 29) >> 2 {
+                for qz in (z + 9 - 29) >> 2..=(z + 9 + 29) >> 2 {
+                    let low = (p.sea.level - 29) >> 2
+                    m.ground.biomes(p, qx, low, qz, ((p.sea.level + 29) >> 2) - low + 1)
+                    for id in m.ground.found { if !pack.deep[id.to_u64()] { return false } }
+                }
+            }
+            if !m.centre(p, s, x, z, true) { return false }
+            m.draft.pieces.push(Piece { kind: .Monument, facing: r.facing(), depth: 0, box: Box { x0: x - 29, y0: 39, z0: z - 29, x1: x + 28, y1: 61, z1: z + 28 } })
+            true
+        }
+        .Treasure => {
+            if !m.centre(p, s, x, z, true) { return false }
+            m.draft.pieces.push(Piece { kind: .Treasure, box: Box.at(x + 9, 90, z + 9), facing: NOWHERE, depth: 0 })
+            true
+        }
+        .Igloo { bottom, middle, top } => {
+            if !m.centre(p, s, x, z, false) { return false }
+            let turns = r.below(4)
+            if r.unit64() < 0.5 {
+                let deep = r.below(8) + 4
+                m.put(pack, .Igloo, bottom, Spot { x, y: 87 - deep * 3, z: z - 2 }, turns, 3, 7)
+                for i in 0..deep - 1 { m.put(pack, .Igloo, middle, Spot { x: x + 2, y: 87 - i * 3, z: z + 4 }, turns, 1, 1) }
+            }
+            m.put(pack, .Igloo, top, Spot { x, y: 90, z }, turns, 3, 5)
+            true
+        }
+        .Shipwreck { beached, templates } => {
+            if !m.centre(p, s, x, z, !beached) { return false }
+            let turns = r.below(4)
+            let t = templates[r.below(templates.len().to_i32()).to_u64()]
+            let size = pack.templates[t.to_u64()].size
+            m.put(pack, .Shipwreck, t, Spot { x, y: 90, z }, turns, 4, 15)
+            let last = m.draft.pieces.len() - 1
+            if beached { m.draft.pieces[last].flags = 1 }
+            // The game writes the box before it moves the piece, and finds the right one again later.
+            if size.x > 32 || size.y > 32 {
+                let b = m.draft.pieces[last].box
+                let h = m.corners(p, b.x0, b.z0, b.wide(), b.deep())
+                let y = if beached { least(least(h[0], h[1]), least(h[2], h[3])) - size.y / 2 - r.below(3) } else { (h[0] + h[1] + h[2] + h[3]) / 4 }
+                m.draft.pieces[last].spot.y = y
+                m.draft.pieces[last].flags = m.draft.pieces[last].flags | 2
+            }
+            true
+        }
+        .Ruin { warm, large, cluster, small, big, places } => {
+            if !m.centre(p, s, x, z, true) { return false }
+            let turns = r.below(4)
+            let is_big = r.unit32() <= large
+            m.ruin(pack, mut r, warm, if is_big { big } else { small }, is_big, Spot { x, y: 90, z }, turns)
+            if is_big && r.unit32() <= cluster { m.ruins(pack, mut r, warm, small, places, Spot { x, y: 90, z }, turns) }
+            true
+        }
+    }
+}
+
+/// Whether a structure accepts the biome at a block.
+priv fn Mason.likes(mut m: Mason, p: terrain.Program, s: Structure, at: Spot) -> bool { s.biomes[m.ground.biome(p, at)] }
+
+/// The common test: the biome on top of the middle of the chunk.
+@overflow(wrap)
+priv fn Mason.centre(mut m: Mason, p: terrain.Program, s: Structure, x: i32, z: i32, solid: bool) -> bool {
+    if !m.ground.may_be(p, x + 8, z + 8, p.world_min_y - 1, p.world_min_y + p.world_height - 1, s.biomes) { return false }
+    let y = m.ground.top(p, x + 8, z + 8, solid) - 1
+    m.likes(p, s, Spot { x: x + 8, y, z: z + 8 })
+}
+
+/// The highest blocks at the corners of a rectangle.
+@overflow(wrap)
+priv fn Mason.corners(mut m: Mason, p: terrain.Program, x: i32, z: i32, wide: i32, deep: i32) -> [i32; 4] {
+    [
+        m.ground.top(p, x, z, false) - 1, m.ground.top(p, x, z + deep, false) - 1
+        m.ground.top(p, x + wide, z, false) - 1, m.ground.top(p, x + wide, z + deep, false) - 1
+    ]
+}
+
+/// Whether an end city or a mansion can stand here: on the lowest of four corners 5 blocks apart, if it is high enough.
+@overflow(wrap)
+priv fn Mason.corners_fit(mut m: Mason, p: terrain.Program, s: Structure, mut r: Dice, x: i32, z: i32) -> bool {
+    if !m.ground.may_be(p, x, z, p.world_min_y - 1, p.world_min_y + p.world_height - 1, s.biomes) { return false }
+    let turns = r.below(4)
+    let h = m.corners(p, x, z, if turns == 1 || turns == 2 { -5 } else { 5 }, if turns >= 2 { -5 } else { 5 })
+    let y = least(least(h[0], h[1]), least(h[2], h[3]))
+    y >= 60 && m.likes(p, s, Spot { x, y, z })
+}
+
+/// A structure of one piece that the game keeps in code.
+@overflow(wrap)
+priv fn Mason.lone(mut m: Mason, p: terrain.Program, s: Structure, mut r: Dice, x: i32, z: i32, kind: Kind, wide: i32, tall: i32, deep: i32, dry: bool) -> bool {
+    if !m.centre(p, s, x, z, false) { return false }
+    if dry {
+        for h in m.corners(p, x, z, wide, deep) { if h < p.sea.level { return false } }
+    }
+    let facing = r.facing()
+    let (w, d) = if facing == NORTH || facing == SOUTH { (wide, deep) } else { (deep, wide) }
+    m.draft.pieces.push(Piece { kind, box: Box { x0: x, y0: 64, z0: z, x1: x + w - 1, y1: 63 + tall, z1: z + d - 1 }, facing, depth: 0 })
+    true
+}
+
+/// Adds a piece that is a template, turned around a pivot.
+priv fn Mason.put(mut m: Mason, pack: Pack, kind: Kind, template: u32, at: Spot, turns: i32, px: i32, pz: i32) {
+    m.draft.pieces.push(Piece { kind, box: at.covers(pack.templates[template.to_u64()].size, PLAIN, turns, px, pz), facing: NORTH, depth: 0, spot: at, turns, what: template })
+}
+
+/// Adds an ocean ruin: one template, or three on top of each other in the cold.
+@overflow(wrap)
+priv fn Mason.ruin(mut m: Mason, pack: Pack, mut r: Dice, warm: bool, list: Vec<u32>, big: bool, at: Spot, turns: i32) {
+    let layers = if warm { 1u64 } else { 3 }
+    let each = list.len() / layers
+    let pick = r.below(each.to_i32()).to_u64()
+    for i in 0..layers {
+        m.put(pack, .Ruin, list[i * each + pick], at, turns, 0, 0)
+        let last = m.draft.pieces.len() - 1
+        m.draft.pieces[last].flags = (if warm { 1 } else { 0 }) | (if big { 2 } else { 0 })
+        // How many percent of its blocks remain.
+        m.draft.pieces[last].number = if i == 1 { 70 } else if i == 2 { 50 } else if big { 90 } else { 80 }
+    }
+}
+
+/// Adds small ruins around a big one.
+@overflow(wrap)
+priv fn Mason.ruins(mut m: Mason, pack: Pack, mut r: Dice, warm: bool, small: Vec<u32>, around: Vec<Nearby>, at: Spot, turns: i32) {
+    let far = Spot { x: 15, y: 0, z: 15 }.turn(PLAIN, turns, 0, 0).plus(at)
+    let main = Box.of(at, far)
+    let places: Vec<Spot> = []
+    for a in around {
+        let x = main.x0 + a.x + r.below(a.more_x)
+        places.push(Spot { x, y: at.y, z: main.z0 + a.z + r.below(a.more_z) })
+    }
+    for _ in 0..r.between(4, 8) {
+        if places.is_empty() { break }
+        let q = places.remove(r.below(places.len().to_i32()).to_u64()) ?? at
+        let way = r.below(4)
+        let end = Spot { x: 5, y: 0, z: 6 }.turn(PLAIN, way, 0, 0).plus(q)
+        if !Box.of(q, end).hits(main) { m.ruin(pack, mut r, warm, small, false, q, way) }
+    }
+}
+
+/// Bits of `Piece.flags` of a ruined portal. The number holds the index of its setup.
+pub const COLD: u32 = 1
+pub const AIR_POCKET: u32 = 2
+
+@overflow(wrap)
+priv fn Mason.portal(
+    mut m: Mason, pack: Pack, p: terrain.Program, s: Structure, setups: Vec<Setup>, templates: Vec<u32>, giants: Vec<u32>, mut r: Dice, x: i32, z: i32
+) -> bool {
+    if !m.ground.may_be(p, x, z, p.world_min_y, p.world_min_y + p.world_height - 1, s.biomes) { return false }
+    let which = 0u64
+    if setups.len() > 1 {
+        let total: f32 = 0.0
+        for k in setups { total = total + k.weight }
+        let pick = r.unit32()
+        for i in 0..setups.len() { pick = pick - setups[i].weight / total; if pick < 0.0 { which = i; break } }
+    }
+    let k = setups[which]
+    let air = k.air != 0.0 && (k.air == 1.0 || r.unit32() < k.air)
+    let list = if r.unit32() < 0.05 { giants } else { templates }
+    let t = list[r.below(list.len().to_i32()).to_u64()]
+    let size = pack.templates[t.to_u64()].size
+    let turns = r.below(4)
+    let mirror = if r.unit32() < 0.5 { PLAIN } else { FRONT_BACK }
+    let (px, pz) = (size.x / 2, size.z / 2)
+    let box = Spot { x, y: 0, z }.covers(size, mirror, turns, px, pz)
+    let c = box.centre()
+    let sea_floor = k.side is .Seafloor
+    let top = m.ground.top(p, c.x, c.z, sea_floor) - 1
+    let y = match k.side {
+        .Nether => if air { r.between(32, 100) } else if r.unit32() < 0.5 { r.between(27, 29) } else { r.between(29, 100) }
+        .Mountain => r.toward(70, top - box.tall())
+        .Underground => r.toward(p.world_min_y + 15, top - box.tall())
+        .Buried => top - box.tall() + r.between(2, 8)
+        _ => top
+    }
+    // Down until three of the four corners stand on something.
+    while y > p.world_min_y + 15 {
+        let held = 0i32
+        for (cx, cz) in [(box.x0, box.z0), (box.x1, box.z0), (box.x0, box.z1), (box.x1, box.z1)] {
+            let b = m.ground.block(p, cx, y, cz)
+            if if sea_floor { is_solid(b) } else { b != terrain.AIR } { held = held + 1 }
+        }
+        if held >= 3 { break }
+        y = y - 1
+    }
+    let at = Spot { x, y, z }
+    let biome = m.ground.biome(p, at)
+    if !s.biomes[biome] { return false }
+    let cold = false
+    if k.cold { if p.weather is .Some(w) { let there = pack.kinds[biome]; cold = !(w.temperature(there.warmth, there.patchy, x, y, z, p.sea.level) >= 0.15) } }
+    m.draft.pieces.push(Piece {
+        kind: .Portal, box: at.covers(size, mirror, turns, px, pz), facing: NORTH, depth: 0, spot: at, turns, mirror, what: t, number: which.to_i32()
+        flags: (if cold { COLD } else { 0 }) | (if air { AIR_POCKET } else { 0 })
+    })
+    true
+}
+
+/// A height between two others, or the upper one if they are the wrong way round.
+priv fn Dice.toward(mut r: Dice, low: i32, high: i32) -> i32 { if low < high { r.between(low, high) } else { high } }

@@ -1,0 +1,433 @@
+/// Trunks: the ten shapes of the game. Each puts its logs and says where leaves are attached.
+///
+/// Random numbers are drawn exactly as the game draws them. A log that finds no room draws nothing for
+/// its state, but the shape goes on.
+namespace terrain.tree_trunk
+
+/// The hands of the placers: where blocks go, and what decides them.
+pub struct Wood {
+    pub logs: terrain.tree_kit.Stuff
+    pub below: terrain.provider.Provider
+    /// What this trunk may replace besides the usual.
+    pub through: Option<terrain.blocks.Set>
+}
+
+pub struct Trunk {
+    pub base: i32
+    pub more_a: i32
+    pub more_b: i32
+    pub shape: Shape
+}
+
+pub enum Shape {
+    Straight { width: terrain.amount.Amount }
+    Forking
+    /// Two blocks wide.
+    Giant
+    MegaJungle
+    DarkOak
+    /// Branches that end in balls of leaves.
+    Fancy
+    Bending { leaves_from: i32, length: terrain.amount.Amount }
+    Poplar { above: terrain.amount.Amount, branches: terrain.amount.Amount }
+    Upwards { steps: terrain.amount.Amount, chance: f32, length: terrain.amount.Amount }
+    Cherry { branches: terrain.amount.Amount, length: terrain.amount.Amount, start: [i32; 2], end: terrain.amount.Amount }
+}
+
+/// Along an axis, or as the provider says.
+const AS_IS: u64 = 3
+
+/// The axis of a side.
+@inline(always)
+priv fn along(side: u64) -> u64 { if side & 1 == 1 { 0 } else { 2 } }
+
+pub fn Trunk.height(t: Trunk, mut d: terrain.dice.Dice) -> i32 { t.base + d.below(t.more_a + 1) + d.below(t.more_b + 1) }
+
+/// Whether a trunk or a root may take the place of a state.
+@inline
+pub fn Wood.fits(o: Wood, k: terrain.tree_kit.Kit, s: u16) -> bool {
+    if k.is(s, terrain.tree_kit.FREE) { return true }
+    if o.through is .Some(more) { more.has(s) } else { false }
+}
+
+/// Whether a trunk can pass a state: it may also be a log.
+@inline
+pub fn Wood.passes(o: Wood, k: terrain.tree_kit.Kit, s: u16) -> bool { o.fits(k, s) || k.is(s, terrain.tree_kit.LOG) }
+
+@inline
+pub fn put(mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, kind: terrain.tree_grove.Kind, x: i32, y: i32, z: i32, s: u16) {
+    if !g.note(kind, x, y, z) { w.strayed = true }
+    w.put(x, y, z, s)
+}
+
+/// Turns the ground under a trunk to soil.
+pub fn Wood.soil(o: Wood, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) {
+    if o.below.draw(mut w, mut d, x, y, z) is .Some(s) { put(mut w, mut g, .Log, x, y, z, s) }
+}
+
+/// One log, if there is room.
+priv fn Wood.log(o: Wood, k: terrain.tree_kit.Kit, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, axis: u64) -> bool {
+    if !o.fits(k, w.get(x, y, z)) { return false }
+    let s = o.logs.draw(mut w, mut d, x, y, z)
+    put(mut w, mut g, .Log, x, y, z, if axis == AS_IS { s } else { o.logs.turned(s, axis) })
+    true
+}
+
+priv fn crown(mut g: terrain.tree_grove.Grove, x: i32, y: i32, z: i32, wider: i32, double: bool) {
+    g.crowns.push(terrain.tree_grove.Crown { x, y, z, wider, double })
+}
+
+/// Places a trunk `h` blocks high and fills in the crowns.
+@overflow(wrap)
+pub fn Trunk.place(t: Trunk, o: Wood, k: terrain.tree_kit.Kit, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice, h: i32, x: i32, y: i32, z: i32) {
+    match t.shape {
+        .Straight { width } => {
+            let wide = width.draw(mut d)
+            let from = -((wide - 1) / 2)
+            let to = wide / 2
+            // The game goes through a square row by row, x fastest.
+            for c in from..to + 1 { for a in from..to + 1 { o.soil(mut w, mut g, mut d, x + a, y - 1, z + c) } }
+            for i in 0..h { for c in from..to + 1 { for a in from..to + 1 { let _ = o.log(k, mut w, mut g, mut d, x + a, y + i, z + c, AS_IS) } } }
+            crown(mut g, x + from, y + h, z + from, 0, wide == 2)
+        }
+        .Forking => forking(o, k, mut w, mut g, mut d, h, x, y, z)
+        .Giant => giant(o, k, mut w, mut g, mut d, h, x, y, z)
+        .MegaJungle => {
+            giant(o, k, mut w, mut g, mut d, h, x, y, z)
+            let up = h - 2 - d.below(4)
+            while up > h / 2 {
+                let angle = (d.unit32() * 6.2831855f32).to_f64()
+                let bx: i32 = 0
+                let bz: i32 = 0
+                for b in 0..5i32 {
+                    bx = (1.5f32 + cosine(k.sine, angle) * b.to_f32()).to_i32()
+                    bz = (1.5f32 + terrain.angle.coarse(k.sine, angle) * b.to_f32()).to_i32()
+                    let _ = o.log(k, mut w, mut g, mut d, x + bx, y + up - 3 + b / 2, z + bz, AS_IS)
+                }
+                crown(mut g, x + bx, y + up, z + bz, -2, false)
+                up = up - (2 + d.below(4))
+            }
+        }
+        .DarkOak => dark_oak(o, k, mut w, mut g, mut d, h, x, y, z)
+        .Fancy => fancy(o, k, mut w, mut g, mut d, h, x, y, z)
+        .Bending { leaves_from, length } => {
+            let side = d.below(4).to_u64()
+            let dx = terrain.tree_kit.SIDE_X[side]
+            let dz = terrain.tree_kit.SIDE_Z[side]
+            let px = x
+            let pz = z
+            o.soil(mut w, mut g, mut d, x, y - 1, z)
+            for i in 0..h {
+                if i + 1 >= h - 1 + d.below(2) { px = px + dx; pz = pz + dz }
+                let _ = o.log(k, mut w, mut g, mut d, px, y + i, pz, AS_IS)
+                if i >= leaves_from { crown(mut g, px, y + i, pz, 0, false) }
+            }
+            for _ in 0..length.draw(mut d) + 1 {
+                let _ = o.log(k, mut w, mut g, mut d, px, y + h, pz, AS_IS)
+                crown(mut g, px, y + h, pz, 0, false)
+                px = px + dx
+                pz = pz + dz
+            }
+        }
+        .Poplar { above, branches } => {
+            o.soil(mut w, mut g, mut d, x, y - 1, z)
+            let top = h - above.draw(mut d)
+            for i in 0..h {
+                let _ = o.log(k, mut w, mut g, mut d, x, y + i, z, AS_IS)
+                let sides = shuffled_sides(mut d)
+                if top - 1 != i { continue }
+                for n in 0..branches.draw(mut d).to_u64() {
+                    let s = sides[n]
+                    let _ = o.log(k, mut w, mut g, mut d, x + terrain.tree_kit.SIDE_X[s], y + i, z + terrain.tree_kit.SIDE_Z[s], along(s))
+                }
+            }
+            crown(mut g, x, y + top, z, 0, false)
+        }
+        .Upwards { steps, chance, length } => {
+            for i in 0..h {
+                let at = y + i
+                if o.log(k, mut w, mut g, mut d, x, at, z, AS_IS) && i < h - 1 && d.unit32() < chance {
+                    let side = d.below(4).to_u64()
+                    let long = length.draw(mut d)
+                    let first = std.num.max(0, long - length.draw(mut d) - 1)
+                    let many = steps.draw(mut d)
+                    upward_branch(o, k, mut w, mut g, mut d, h, x, at, z, side, first, many)
+                }
+                if i == h - 1 { crown(mut g, x, at + 1, z, 0, false) }
+            }
+        }
+        .Cherry { branches, length, start, end } => {
+            o.soil(mut w, mut g, mut d, x, y - 1, z)
+            let one = std.num.max(0, h - 1 + d.between(start[0], start[1]))
+            let two = std.num.max(0, h - 1 + d.between(start[0], start[1] - 1))
+            if two >= one { two = two + 1 }
+            let many = branches.draw(mut d)
+            let tall = if many == 3 { h } else if many >= 2 { std.num.max(one, two) + 1 } else { one + 1 }
+            for i in 0..tall { let _ = o.log(k, mut w, mut g, mut d, x, y + i, z, AS_IS) }
+            if many == 3 { crown(mut g, x, y + tall, z, 0, false) }
+            let side = d.below(4).to_u64()
+            cherry_branch(o, k, mut w, mut g, mut d, h, x, y, z, side, one, one < tall - 1, length, end)
+            if many >= 2 { cherry_branch(o, k, mut w, mut g, mut d, h, x, y, z, side ^ 2, two, two < tall - 1, length, end) }
+        }
+    }
+}
+
+@inline
+priv fn cosine(sine: Vec<f32>, x: f64) -> f32 { sine[((x * 10430.378350470453 + 16384.0 + 0.5).to_i64() & 65535).to_u64()] }
+
+/// The four sides in an order that the game draws by shuffling all six directions.
+priv fn shuffled_sides(mut d: terrain.dice.Dice) -> [u64; 4] {
+    // down, up, north, south, west, east; sides are north, east, south, west.
+    let all: [u64; 6] = [9, 9, 0, 2, 3, 1]
+    let i: u64 = 6
+    while i > 1 {
+        let to = d.below(i.to_i32()).to_u64()
+        let held = all[i - 1]
+        all[i - 1] = all[to]
+        all[to] = held
+        i = i - 1
+    }
+    let out: [u64; 4] = [0; 4]
+    let n: u64 = 0
+    for s in all { if s < 4 { out[n] = s; n = n + 1 } }
+    out
+}
+
+/// A trunk that leans near its top, mostly with a branch to another side.
+@overflow(wrap)
+priv fn forking(o: Wood, k: terrain.tree_kit.Kit, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice, h: i32, x: i32, y: i32, z: i32) {
+    o.soil(mut w, mut g, mut d, x, y - 1, z)
+    let side = d.below(4).to_u64()
+    let bend = h - 1 - d.below(4)
+    let lean = 3 - d.below(3)
+    leaning(o, k, mut w, mut g, mut d, x, y, z, side, 0, h, bend, lean, 1)
+    let other = d.below(4).to_u64()
+    if other == side { return }
+    let from = bend - 1 - d.below(2)
+    let length = 1 + d.below(3)
+    // What would lie below height 1 is lost, but counts for the length.
+    let first = std.num.max(from, 1)
+    leaning(o, k, mut w, mut g, mut d, x, y, z, other, first, std.num.min(from + length, h), first, length, 0)
+}
+
+/// Upright logs at heights `from..to`. From `bend` on each lies one block further to `side`, until they have
+/// leaned by `lean`. A crown sits on the highest log that found room.
+@overflow(wrap)
+priv fn leaning(o: Wood, k: terrain.tree_kit.Kit, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, side: u64, from: i32, to: i32, bend: i32, lean: i32, wider: i32) {
+    let px = x
+    let pz = z
+    let left = lean
+    let top: Option<i32> = .None
+    for i in from..to {
+        if i >= bend && left > 0 {
+            px = px + terrain.tree_kit.SIDE_X[side]
+            pz = pz + terrain.tree_kit.SIDE_Z[side]
+            left = left - 1
+        }
+        if o.log(k, mut w, mut g, mut d, px, y + i, pz, AS_IS) { top = .Some(y + i) }
+    }
+    if top is .Some(at) { crown(mut g, px, at + 1, pz, wider, false) }
+}
+
+priv fn soil_of_four(o: Wood, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) {
+    o.soil(mut w, mut g, mut d, x, y - 1, z)
+    o.soil(mut w, mut g, mut d, x + 1, y - 1, z)
+    o.soil(mut w, mut g, mut d, x, y - 1, z + 1)
+    o.soil(mut w, mut g, mut d, x + 1, y - 1, z + 1)
+}
+
+priv fn giant(o: Wood, k: terrain.tree_kit.Kit, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice, h: i32, x: i32, y: i32, z: i32) {
+    soil_of_four(o, mut w, mut g, mut d, x, y, z)
+    // The game asks whether a log could pass and then whether it fits; the second answer decides.
+    for i in 0..h {
+        let _ = o.log(k, mut w, mut g, mut d, x, y + i, z, AS_IS)
+        if i < h - 1 {
+            let _ = o.log(k, mut w, mut g, mut d, x + 1, y + i, z, AS_IS)
+            let _ = o.log(k, mut w, mut g, mut d, x + 1, y + i, z + 1, AS_IS)
+            let _ = o.log(k, mut w, mut g, mut d, x, y + i, z + 1, AS_IS)
+        }
+    }
+    crown(mut g, x, y + h, z, 0, true)
+}
+
+/// Two blocks wide, with a lean near the top and short pieces of trunk hanging around it.
+@overflow(wrap)
+priv fn dark_oak(o: Wood, k: terrain.tree_kit.Kit, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice, h: i32, x: i32, y: i32, z: i32) {
+    soil_of_four(o, mut w, mut g, mut d, x, y, z)
+    let side = d.below(4).to_u64()
+    let bend = h - d.below(4)
+    let lean = 2 - d.below(3)
+    let px = x
+    let pz = z
+    for i in 0..h {
+        if i >= bend && lean > 0 {
+            px = px + terrain.tree_kit.SIDE_X[side]
+            pz = pz + terrain.tree_kit.SIDE_Z[side]
+            lean = lean - 1
+        }
+        // One corner answers for the whole layer.
+        if !k.is(w.get(px, y + i, pz), terrain.tree_kit.AIR | terrain.tree_kit.LEAF) { continue }
+        for c in 0..2i32 { for a in 0..2i32 { let _ = o.log(k, mut w, mut g, mut d, px + a, y + i, pz + c, AS_IS) } }
+    }
+    crown(mut g, px, y + h - 1, pz, 0, true)
+    hanging(o, k, mut w, mut g, mut d, x, y + h - 1, z)
+}
+
+/// Pieces of trunk under some of the twelve columns around a foot of 2 x 2, each with a crown at height `y`.
+@overflow(wrap)
+priv fn hanging(o: Wood, k: terrain.tree_kit.Kit, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) {
+    for a in -1..3i32 {
+        for c in -1..3i32 {
+            let foot = a >= 0 && a < 2 && c >= 0 && c < 2
+            if foot || d.below(3) != 0 { continue }
+            for down in 1..3 + d.below(3) { let _ = o.log(k, mut w, mut g, mut d, x + a, y - down, z + c, AS_IS) }
+            crown(mut g, x + a, y, z + c, 0, false)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn upward_branch(o: Wood, k: terrain.tree_kit.Kit, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice, h: i32, x: i32, y: i32, z: i32, side: u64, first: i32, many: i32) {
+    let end = y + first
+    let px = x
+    let pz = z
+    let i = first
+    let steps = many
+    while i < h && steps > 0 {
+        if i >= 1 {
+            px = px + terrain.tree_kit.SIDE_X[side]
+            pz = pz + terrain.tree_kit.SIDE_Z[side]
+            end = y + i
+            if o.log(k, mut w, mut g, mut d, px, y + i, pz, AS_IS) { end = y + i + 1 }
+            crown(mut g, px, y + i, pz, 0, false)
+        }
+        i = i + 1
+        steps = steps - 1
+    }
+    if end - y > 1 {
+        crown(mut g, px, end, pz, 0, false)
+        crown(mut g, px, end - 2, pz, 0, false)
+    }
+}
+
+@overflow(wrap)
+priv fn cherry_branch(o: Wood, k: terrain.tree_kit.Kit, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice, h: i32, x: i32, y: i32, z: i32, side: u64, start: i32, middle: bool, length: terrain.amount.Amount, end: terrain.amount.Amount) {
+    let dx = terrain.tree_kit.SIDE_X[side]
+    let dz = terrain.tree_kit.SIDE_Z[side]
+    let goal = h - 1 + end.draw(mut d)
+    let far = middle || goal < start
+    let out = length.draw(mut d) + (if far { 1 } else { 0 })
+    // How far from the trunk, and how high.
+    let a: i32 = 0
+    let up = start
+    for _ in 0..if far { 2i32 } else { 1i32 } {
+        a = a + 1
+        let _ = o.log(k, mut w, mut g, mut d, x + dx * a, y + up, z + dz * a, along(side))
+    }
+    let step = if goal > up { 1 } else { -1 }
+    loop {
+        let rise = std.num.max(goal - up, up - goal)
+        // A branch that has gone past its end goes on for ever in the game, too; no data pack does that.
+        let left = rise + std.num.max(out - a, a - out)
+        if left == 0 { break }
+        if left > 64 { w.strayed = true; break }
+        let climbs = d.unit32() < rise.to_f32() / left.to_f32()
+        if climbs { up = up + step } else { a = a + 1 }
+        let _ = o.log(k, mut w, mut g, mut d, x + dx * a, y + up, z + dz * a, if climbs { AS_IS } else { along(side) })
+    }
+    crown(mut g, x + dx * a, y + goal + 1, z + dz * a, 0, false)
+}
+
+/// A trunk with slanting branches that end in balls of leaves.
+///
+/// A branch whose root is too low gets neither logs nor a crown, and asking whether it is free draws
+/// nothing. So it is dropped at once, and what is left are the crowns: they are the list of the branches.
+@overflow(wrap)
+priv fn fancy(o: Wood, k: terrain.tree_kit.Kit, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice, h: i32, x: i32, y: i32, z: i32) {
+    o.soil(mut w, mut g, mut d, x, y - 1, z)
+    let tall = h + 2
+    let top = y + std.f64.floor(tall.to_f64() * 0.618).to_i32()
+    let lowest = tall.to_f64() * 0.2
+    let first = g.crowns.len()
+    crown(mut g, x, y + tall - 5, z, 0, false)
+    let up = tall - 5
+    while up >= 0 && up.to_f32() >= tall.to_f32() * 0.3 {
+        let distance = leaf_reach(tall, up).to_f64() * (d.unit32().to_f64() + 0.328)
+        let angle = (d.unit32() * 2.0).to_f64() * std.f64.PI
+        let tx = x + std.f64.floor(distance * terrain.angle.sin(angle) + 0.5).to_i32()
+        let tz = z + std.f64.floor(distance * terrain.angle.cos(angle) + 0.5).to_i32()
+        let ty = y + up - 1
+        let root = root_of(x, z, top, tx, ty, tz)
+        if (root - y).to_f64() >= lowest
+            && Line.between(tx, ty, tz, tx, ty + 5, tz).free(o, k, mut w)
+            && Line.between(x, root, z, tx, ty, tz).free(o, k, mut w) { crown(mut g, tx, ty, tz, 0, false) }
+        up = up - 1
+    }
+    Line.between(x, y, z, x, top, z).logs(o, k, mut w, mut g, mut d)
+    for i in first..g.crowns.len() {
+        let tip = g.crowns[i]
+        // The first tip stands above the trunk and hangs on its top, even where that is higher.
+        let root = if i == first { top } else { root_of(x, z, top, tip.x, tip.y, tip.z) }
+        if root == tip.y && tip.x == x && tip.z == z { continue }
+        Line.between(x, root, z, tip.x, tip.y, tip.z).logs(o, k, mut w, mut g, mut d)
+    }
+}
+
+/// How far from the trunk leaves reach at a height: half a circle around the middle of the tree.
+priv fn leaf_reach(tall: i32, up: i32) -> f32 {
+    let half = tall.to_f32() / 2.0
+    let off = half - up.to_f32()
+    if std.f32.abs(off) >= half { 0.0 } else { std.f32.sqrt(half * half - off * off) * 0.5 }
+}
+
+/// The height in the column `(x, z)` where the branch to a tip leaves the trunk.
+@overflow(wrap)
+priv fn root_of(x: i32, z: i32, top: i32, tx: i32, ty: i32, tz: i32) -> i32 {
+    let dx = tx - x
+    let dz = tz - z
+    let away = std.f64.sqrt((dx * dx + dz * dz).to_f64())
+    // Cut towards 0 in heights of the world, so below 0 it comes out a block higher.
+    std.num.min((ty.to_f64() - away * 0.381).to_i32(), top)
+}
+
+/// A straight line of blocks: where it starts, and how far each of its steps goes.
+@derive(Copy)
+priv struct Line { x: i32, y: i32, z: i32, steps: i32, dx: f32, dy: f32, dz: f32 }
+
+@overflow(wrap)
+priv fn Line.between(x: i32, y: i32, z: i32, tx: i32, ty: i32, tz: i32) -> Line {
+    let dx = tx - x
+    let dy = ty - y
+    let dz = tz - z
+    let steps = std.num.max(std.num.max(dx.abs(), dy.abs()), dz.abs())
+    // A single block has no steps to divide by.
+    let n = std.num.max(steps, 1).to_f32()
+    Line { x, y, z, steps, dx: dx.to_f32() / n, dy: dy.to_f32() / n, dz: dz.to_f32() / n }
+}
+
+/// How far block `i` of a line is from its first one.
+@inline(always)
+priv fn Line.offset(l: Line, i: i32) -> (i32, i32, i32) {
+    let s = i.to_f32()
+    (std.f32.floor(0.5 + s * l.dx).to_i32(), std.f32.floor(0.5 + s * l.dy).to_i32(), std.f32.floor(0.5 + s * l.dz).to_i32())
+}
+
+/// Whether logs could pass along all of it.
+@overflow(wrap)
+priv fn Line.free(l: Line, o: Wood, k: terrain.tree_kit.Kit, mut w: terrain.world.World) -> bool {
+    for i in 0..=l.steps {
+        let (a, b, c) = l.offset(i)
+        if !o.passes(k, w.get(l.x + a, l.y + b, l.z + c)) { return false }
+    }
+    true
+}
+
+/// Logs along all of it, each lying the way the line has gone so far.
+@overflow(wrap)
+priv fn Line.logs(l: Line, o: Wood, k: terrain.tree_kit.Kit, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice) {
+    for i in 0..=l.steps {
+        let (a, b, c) = l.offset(i)
+        let axis: u64 = if a == 0 && c == 0 { 1 } else if a.abs() >= c.abs() { 0 } else { 2 }
+        let _ = o.log(k, mut w, mut g, mut d, l.x + a, l.y + b, l.z + c, axis)
+    }
+}

@@ -1,0 +1,114 @@
+/// Logarithm and power to the last bit as Java's `StrictMath` gives them, for numbers above 0.
+///
+/// The method is the one of FreeBSD's msun (fdlibm), whose notice stands in `terrain.angle`; that of the
+/// power is from 2004. A library of the system may round the last bit differently.
+namespace terrain.curve
+
+const LN2_HI: f64 = 0.693147180369123816490
+const LN2_LO: f64 = 0.000000000190821492927058770002
+
+priv fn top(x: f64) -> i32 { (std.f64.to_bits(x) >> 32).to_u32().to_i32() }
+/// The same number with other upper bits.
+priv fn with_top(x: f64, hi: i32) -> f64 { std.f64.from_bits((hi.to_u32().to_u64() << 32) | (std.f64.to_bits(x) & 0xffff_ffff)) }
+/// The number without its lower 32 bits, so that a product with another such number is exact.
+priv fn short(x: f64) -> f64 { std.f64.from_bits(std.f64.to_bits(x) & 0xffff_ffff_0000_0000) }
+
+@overflow(wrap)
+pub fn ln(x: f64) -> f64 {
+    let hx = top(x)
+    let k = (hx >> 20) - 1023
+    hx = hx & 0xf_ffff
+    let up = (hx + 0x9_5f64) & 0x10_0000
+    let f = with_top(x, hx | (up ^ 0x3ff0_0000)) - 1.0
+    k = k + (up >> 20)
+    let n = k.to_f64()
+    if (0xf_ffff & (2 + hx)) < 3 {
+        if f == 0.0 { return if k == 0 { 0.0 } else { n * LN2_HI + n * LN2_LO } }
+        let r = f * f * (0.5 - 0.33333333333333333 * f)
+        return if k == 0 { f - r } else { n * LN2_HI - ((r - n * LN2_LO) - f) }
+    }
+    let s = f / (2.0 + f)
+    let z = s * s
+    let w = z * z
+    let t1 = w * (0.3999999999940941908 + w * (0.2222219843214978396 + w * 0.1531383769920937332))
+    let t2 = z * (0.6666666666666735130 + w * (0.2857142874366239149 + w * (0.1818357216161805012 + w * 0.1479819860511658591)))
+    let r = t2 + t1
+    if ((hx - 0x6_147a) | (0x6_b851 - hx)) > 0 {
+        let half = 0.5 * f * f
+        return if k == 0 { f - (half - s * (half + r)) } else { n * LN2_HI - ((half - (s * (half + r) + n * LN2_LO)) - f) }
+    }
+    if k == 0 { f - s * (f - r) } else { n * LN2_HI - ((s * (f - r) - n * LN2_LO) - f) }
+}
+
+const LG2: f64 = 0.693147180559945286227
+const LG2_H: f64 = 0.693147182464599609375
+const LG2_L: f64 = -0.00000000190465429995776804525
+/// Two thirds of the logarithm of e to base 2, whole and in two parts.
+const CP: f64 = 0.961796693925975554329
+const CP_H: f64 = 0.961796700954437255859
+const CP_L: f64 = -0.00000000702846165095275826516
+
+/// `x` to the power of `y`, for ordinary numbers whose result is an ordinary number, too.
+@overflow(wrap)
+pub fn pow(x: f64, y: f64) -> f64 {
+    if x == 1.0 || x == 0.0 { return x }
+    // The logarithm of x to base 2 in two parts, t1 and t2.
+    let ix = top(x)
+    let n = (ix >> 20) - 0x3ff
+    let j = ix & 0xf_ffff
+    ix = j | 0x3ff0_0000
+    let above = false
+    if j > 0x3_988e { if j < 0xb_b67a { above = true } else { n = n + 1; ix = ix - 0x10_0000 } }
+    let ax = with_top(x, ix)
+    let (base, dp_h, dp_l) = if above { (1.5f64, 0.584962487220764160156f64, 0.0000000135003920212974897128f64) } else { (1.0f64, 0.0f64, 0.0f64) }
+    let u = ax - base
+    let v = 1.0 / (ax + base)
+    let ss = u * v
+    let s_h = short(ss)
+    let t_h = with_top(0.0, ((ix >> 1) | 0x2000_0000) + 0x8_0000 + (if above { 0x4_0000 } else { 0 }))
+    let t_l = ax - (t_h - base)
+    let s_l = v * ((u - s_h * t_h) - s_h * t_l)
+    let s2 = ss * ss
+    let r = s2 * s2 * (0.599999999999994648725 + s2 * (0.428571428578550184252 + s2 * (0.333333329818377432918
+        + s2 * (0.272728123808534006489 + s2 * (0.230660745775561754067 + s2 * 0.206975017800338417784)))))
+    r = r + s_l * (s_h + ss)
+    s2 = s_h * s_h
+    t_h = short(3.0 + s2 + r)
+    t_l = r - ((t_h - 3.0) - s2)
+    u = s_h * t_h
+    v = s_l * t_h + t_l * ss
+    let p_h = short(u + v)
+    let p_l = v - (p_h - u)
+    let z_h = CP_H * p_h
+    let z_l = CP_L * p_h + p_l * CP + dp_l
+    let whole = n.to_f64()
+    let t1 = short(((z_h + z_l) + dp_h) + whole)
+    let t2 = z_l - (((t1 - whole) - dp_h) - z_h)
+
+    // Times y, then two to that power: the whole part goes into the exponent.
+    let y1 = short(y)
+    p_l = (y - y1) * t1 + y * t2
+    p_h = y1 * t1
+    let hz = top(p_l + p_h)
+    let most = hz & 0x7fff_ffff
+    let turns: i32 = 0
+    if most > 0x3fe0_0000 {
+        let k = (most >> 20) - 0x3ff
+        let near = hz + (0x10_0000i32 >> (k + 1))
+        k = ((near & 0x7fff_ffff) >> 20) - 0x3ff
+        let t = with_top(0.0, near & ~(0xf_ffffi32 >> k))
+        turns = ((near & 0xf_ffff) | 0x10_0000) >> (20 - k)
+        if hz < 0 { turns = -turns }
+        p_h = p_h - t
+    }
+    let t = short(p_l + p_h)
+    u = t * LG2_H
+    v = (p_l - (t - p_h)) * LG2 + t * LG2_L
+    let z = u + v
+    let w = v - (z - u)
+    t = z * z
+    let e = z - t * (0.166666666666666019037 + t * (-0.00277777777770155933842 + t * (0.0000661375632143793436117 + t * (-0.00000165339022054652515390 + t * 0.0000000413813679705723846039))))
+    let rest = (z * e) / (e - 2.0) - (w + z * w)
+    z = 1.0 - (rest - z)
+    with_top(z, top(z) + (turns << 20))
+}

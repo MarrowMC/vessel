@@ -1,0 +1,104 @@
+/// Wrecks, ruins in the sea and bones in the Nether: single templates, and what each does besides placing it.
+namespace terrain.structures
+
+/// The place in `Pack.work` of the processors of these structures.
+priv struct Ways {
+    /// Leaves out the notes of editors and air.
+    airless: u32
+    /// Ocean ruins, cold and warm: 0.9, 0.8, 0.7 and 0.5 of the blocks stay.
+    ruins: [[u32; 4]; 2]
+}
+
+fn Ways.read(s: Stock, mut names: Names, mut work: Vec<Vec<Step>>) -> Ways fails { terrain.Unsupported } {
+    let nothing = s.blocks.block("structure_block")?.or(s.blocks.block("air")?)
+    let out = Ways { airless: work.len().to_u32(), ruins: [[0; 4]; 2] }
+    work.push([Step.Drop { blocks: nothing.clone() }])
+    for warm in 0..2u64 {
+        let (from, to, loot) = if warm == 1 { ("sand", "suspicious_sand", "archaeology/ocean_ruin_warm") } else { ("gravel", "suspicious_gravel", "archaeology/ocean_ruin_cold") }
+        for i in 0..4u64 {
+            let rule = Change { input: Test.Block { blocks: s.blocks.block(from)?, chance: .None }, ground: .Always, place: .Anywhere, output: s.parse(to)?, loot: names.of(full(loot)) }
+            out.ruins[warm][i] = work.len().to_u32()
+            work.push([Step.Rot { keep: [0.9f32, 0.8, 0.7, 0.5][i], only: .None }, Step.Drop { blocks: nothing.clone() }, Step.Few { rules: [move rule], low: 5, high: 5, drawn: false }])
+        }
+    }
+    out
+}
+
+/// Bones in the Nether. Every chunk that a fossil touches places all of it.
+@overflow(wrap)
+fn Mason.fossil(mut m: Mason, pack: Pack, s: Stock, p: Piece, box: Box, middle: Spot, mut lot: terrain.dice.Dice, mut w: terrain.world.World) {
+    let all = box.join(p.box)
+    let _ = m.place(pack, s, Put { template: p.what, spot: p.spot, turns: p.turns, work: pack.ways.airless, beings: true }, all, middle, mut lot, mut w)
+    let c = p.box.centre()
+    let r = Dice.new(m.seed)
+    r = Dice.new(block_seed(c.x, c.y, c.z) ^ r.long())
+    if !(r.unit32() < 0.5) { return }
+    let x = p.box.x0 + r.below(p.box.wide())
+    let at = Spot { x, y: p.box.y0, z: p.box.z0 + r.below(p.box.deep()) }
+    if s.fact(state_at(mut w, at), IS_AIR) && all.has(at) { m.works.set(s, mut w, at, pack.lore_of().ghast[r.below(4).to_u64()], false) }
+}
+
+/// A wreck lies on the mean of the sea floor, or in the beach by chance. The first chunk decides.
+@overflow(wrap)
+fn Mason.shipwreck(mut m: Mason, pack: Pack, s: Stock, start: Start, p: Piece, note: u32, box: Box, middle: Spot, mut lot: terrain.dice.Dice, mut w: terrain.world.World) {
+    let q = Put { template: p.what, spot: p.spot, turns: p.turns, px: 4, pz: 15, work: pack.ways.airless, beings: true }
+    if p.flags & 2 == 0 {
+        let known = w.note_of(start.x, start.z, start.what.to_u32(), note)
+        if known is .None {
+            let size = pack.templates[p.what.to_u64()].size
+            let beached = p.flags & 1 != 0
+            let (low, sum) = (w.min_y + w.ny, 0i32)
+            for x in 0..size.x { for z in 0..size.z {
+                let top = w.ground(if beached { terrain.world.SURFACE_WG } else { terrain.world.FLOOR_WG }, p.spot.x + x, p.spot.z + z)
+                sum = sum + top
+                low = least(low, top)
+            } }
+            let y = if beached { low - size.y / 2 - lot.below(3) } else { sum / (size.x * size.z) }
+            known = .Some(y)
+            w.notes.push(terrain.world.Note { x: start.x, z: start.z, what: start.what.to_u32(), piece: note, value: y, cx: w.cx, cz: w.cz })
+        }
+        q.spot.y = known ?? 0
+    }
+    let _ = m.place(pack, s, q, box, middle, mut lot, mut w)
+    for (at, what) in m.marks(q, box) {
+        for l in pack.wreck_loot { if l.0 == what { m.works.stock_up(s, at.beside(DOWN), l.1, mut lot) } }
+    }
+}
+
+/// Whether a ruin has no drowned in the box: what those wear and ride is drawn by the game's own code.
+fn Mason.empty_ruin(m: Mason, p: Piece, box: Box) -> bool {
+    for (_, what) in m.marks(Put { template: p.what, spot: p.spot, turns: p.turns }, box) { if what == "drowned" { return false } }
+    true
+}
+
+/// A ruin on the sea floor, or lower where much of the floor under it is lower.
+@overflow(wrap)
+fn Mason.sunk_ruin(mut m: Mason, pack: Pack, s: Stock, p: Piece, box: Box, middle: Spot, mut lot: terrain.dice.Dice, mut w: terrain.world.World) {
+    let lore: view Lore = pack.lore_of()
+    let size = pack.templates[p.what.to_u64()].size
+    let top = w.ground(terrain.world.FLOOR_WG, p.spot.x, p.spot.z)
+    let far = Spot { x: size.x - 1, y: 0, z: size.z - 1 }.turn(PLAIN, p.turns, 0, 0).plus(p.spot)
+    let (low, deep) = (512i32, 0i32)
+    let land = Box.of(p.spot, far)
+    for x in land.x0..=land.x1 { for z in land.z0..=land.z1 {
+        let y = top - 1
+        while y > w.min_y + 1 {
+            let there = state_at(mut w, Spot { x, y, z })
+            if !(s.fact(there, IS_AIR) || lore.waters.has(there.to_u16()) || lore.ice.has(there.to_u16())) { break }
+            y = y - 1
+        }
+        low = least(low, y)
+        if y < top - 3 { deep = deep + 1 }
+    } }
+    let stays = match p.number { 90 => 0u64, 80 => 1, 70 => 2, _ => 3 }
+    let q = Put { template: p.what, spot: Spot { y: top, ..p.spot }, turns: p.turns, work: pack.ways.ruins[(p.flags & 1).to_u64()][stays], beings: true }
+    if top - 1 - low > 2 && deep > std.i32.abs(far.x - p.spot.x) - 2 { q.spot.y = low + 1 }
+    let _ = m.place(pack, s, q, box, middle, mut lot, mut w)
+    for (at, what) in m.marks(q, box) {
+        if what == "chest" {
+            let here = state_at(mut w, at).to_u16()
+            m.works.set(s, mut w, at, if lore.waters.has(here) { lore.sunk_chest } else { lore.dry_chest }, false)
+            m.works.stock_up(s, at, pack.word(if p.flags & 2 != 0 { "chests/underwater_ruin_big" } else { "chests/underwater_ruin_small" }), mut lot)
+        }
+    }
+}

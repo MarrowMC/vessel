@@ -1,0 +1,501 @@
+/// Writes a finished chunk the way the game keeps it in a region file, straight from the record that is handed
+/// over (`handover/README.md`). The game reads it without knowing that it did not write it.
+///
+/// The order of entries and of palettes differs from the game's, which has none it relies on. The game turns a
+/// chunk into some thousand objects first; here every byte goes to its place at once.
+namespace terrain.save
+
+/// The parts of the game's names, in this order in `Names.first`.
+pub const STATES: u64 = 0
+pub const BIOMES: u64 = 1
+pub const BLOCKS: u64 = 2
+pub const FLUIDS: u64 = 3
+pub const STRUCTURES: u64 = 4
+
+/// Tags of the format.
+const BYTE: u8 = 1
+const SHORT: u8 = 2
+const INT: u8 = 3
+const LONG: u8 = 4
+const BYTES: u8 = 7
+const TEXT: u8 = 8
+const LIST: u8 = 9
+const COMPOUND: u8 = 10
+const INTS: u8 = 11
+const LONGS: u8 = 12
+
+const SECTOR: u64 = 4096
+/// More than a section or a whole light array needs, so that room is asked for once per part.
+const PART: u64 = 70000
+
+/// What the game calls its things. Texts are kept as the format has them: two bytes of length, then the bytes.
+///
+/// A block state is the inside of a compound. If it has no properties that is one text without a name,
+/// which is how the format puts texts into a list of compounds.
+pub struct Names {
+    bytes: Vec<u8>
+    /// Where each name starts, and where the last ends.
+    starts: Vec<u32>
+    /// The first name of each part.
+    first: Vec<u64>
+    data_version: i32
+}
+
+/// Memory for one thread.
+pub struct Saver {
+    names: Names
+    /// The chunk before it is made small.
+    pub text: Vec<u8>
+    at: u64
+    small: Vec<u8>
+    lz4: lz4.CompressScratch
+    deflate: std.compress.deflate.CompressScratch
+}
+
+/// What the record does not say: the height of the world, its time, and for how many ticks players have been
+/// near the chunk.
+@derive(Copy)
+pub struct Place { sections: u64, min_section: i32, time: i64, inhabited: i64 }
+
+/// How the chunk is made small. The numbers are the game's; it reads all of them, whatever it writes itself.
+pub enum Method { Deflate, None, Lz4 }
+
+pub enum Refused { Malformed, TooLarge, Animals }
+
+pub fn Saver.new(move names: Names) -> Saver {
+    Saver {
+        names: move names, text: std.Vec.zeroed_u8(1 << 20), at: 0, small: [],
+        lz4: lz4.CompressScratch.new(), deflate: std.compress.deflate.CompressScratch.new()
+    }
+}
+
+// ---- the record ----
+
+/// Reads a record from front to back.
+priv struct Reader { at: u64 }
+
+@inline(always)
+priv fn Reader.half(mut r: Reader, d: [u8]) -> u16 { let v = std.bytes.load_u16_le(d, r.at); r.at = r.at + 2; v }
+@inline(always)
+priv fn Reader.int(mut r: Reader, d: [u8]) -> u32 { let v = std.bytes.load_u32_le(d, r.at); r.at = r.at + 4; v }
+@inline(always)
+priv fn Reader.word(mut r: Reader, d: [u8]) -> u64 { let v = std.bytes.load_u64_le(d, r.at); r.at = r.at + 8; v }
+@inline(always)
+priv fn Reader.byte(mut r: Reader, d: [u8]) -> u8 { let v = d[r.at]; r.at = r.at + 1; v }
+priv fn Reader.align(mut r: Reader) { r.at = (r.at + 7) / 8 * 8 }
+
+// ---- the format ----
+
+/// Makes sure that `more` bytes fit.
+priv fn Saver.room(mut s: Saver, more: u64) {
+    if s.at + more > s.text.len() { s.text.resize_u8((s.at + more) * 2, 0) }
+}
+
+@inline(always)
+priv fn Saver.byte(mut s: Saver, v: u8) { s.text[s.at] = v; s.at = s.at + 1 }
+@inline(always)
+priv fn Saver.half(mut s: Saver, v: u16) { std.bytes.store_u16_be_slice(mut s.text, s.at, v); s.at = s.at + 2 }
+@inline(always)
+priv fn Saver.int(mut s: Saver, v: u32) { std.bytes.store_u32_be_slice(mut s.text, s.at, v); s.at = s.at + 4 }
+@inline(always)
+priv fn Saver.long(mut s: Saver, v: u64) { std.bytes.store_u64_be_slice(mut s.text, s.at, v); s.at = s.at + 8 }
+
+priv fn Saver.bytes(mut s: Saver, d: [u8], from: u64, to: u64) {
+    s.text.copy_from_slice(s.at, d, from, to - from)
+    s.at = s.at + to - from
+}
+
+priv fn Saver.word(mut s: Saver, v: str) {
+    s.half(v.len().to_u16())
+    s.text.copy_from_str(s.at, v, 0, v.len())
+    s.at = s.at + v.len()
+}
+
+/// Begins an entry of a compound.
+priv fn Saver.entry(mut s: Saver, tag: u8, name: str) { s.byte(tag); s.word(name) }
+
+priv fn Saver.list(mut s: Saver, name: str, of: u8, many: u64) {
+    s.entry(LIST, name)
+    s.byte(if many == 0 { 0u8 } else { of })
+    s.int(many.to_u32())
+}
+
+/// Numbers from the record, in the other order of bytes.
+@overflow(wrap)
+priv fn Saver.longs(mut s: Saver, name: str, d: [u8], mut r: Reader, many: u64) {
+    s.entry(LONGS, name)
+    s.int(many.to_u32())
+    let from = d[r.at..r.at + many * 8]
+    let to = s.text.items.slice_mut(s.at, s.at + many * 8)
+    for i in 0..many { std.bytes.store_u64_be_slice(mut to, i * 8, std.bytes.load_u64_le(from, i * 8)) }
+    s.at = s.at + many * 8
+    r.at = r.at + many * 8
+}
+
+priv fn Saver.name(mut s: Saver, part: u64, number: u64) fails { Refused } {
+    let k = s.names.first[part] + number
+    if k >= s.names.first[part + 1] { fail .Malformed }
+    s.name_at(k, 0, 0)
+}
+
+/// A name without its first and last bytes.
+@inline(always)
+priv fn Saver.name_at(mut s: Saver, k: u64, head: u64, tail: u64) {
+    let (from, to) = (s.names.starts[k].to_u64() + head, s.names.starts[k + 1].to_u64() - tail)
+    s.text.copy_from_slice(s.at, s.names.bytes, from, to - from)
+    s.at = s.at + to - from
+}
+
+/// The end of a value of the format that starts at `at`.
+priv fn past(d: [u8], tag: u8, at: u64, depth: u64) -> u64 fails { Refused } {
+    // The bytes that say how long the value is.
+    let head: u64 = if tag == TEXT { 2 } else if tag == BYTES || tag == INTS || tag == LONGS { 4 } else if tag == LIST { 5 } else { 1 }
+    if depth > 512 || at + head > d.len() { fail .Malformed }
+    let end = match tag {
+        1 => at + 1
+        2 => at + 2
+        3 => at + 4
+        5 => at + 4
+        4 => at + 8
+        6 => at + 8
+        7 => at + 4 + std.bytes.load_u32_be(d, at).to_u64()
+        8 => at + 2 + std.bytes.load_u16_be(d, at).to_u64()
+        11 => at + 4 + std.bytes.load_u32_be(d, at).to_u64() * 4
+        12 => at + 4 + std.bytes.load_u32_be(d, at).to_u64() * 8
+        9 => {
+            let (of, many) = (d[at], std.bytes.load_u32_be(d, at + 1).to_u64())
+            let p = at + 5
+            if of != 0 { for i in 0..many { p = past(d, of, p, depth + 1)? } }
+            p
+        }
+        10 => {
+            let p = at
+            while d[p] != 0 {
+                let name = p + 1
+                if name + 2 > d.len() { fail .Malformed }
+                p = past(d, d[p], name + 2 + std.bytes.load_u16_be(d, name).to_u64(), depth + 1)?
+                if p >= d.len() { fail .Malformed }
+            }
+            p + 1
+        }
+        _ => fail .Malformed
+    }
+    if end > d.len() { fail .Malformed }
+    end
+}
+
+// ---- a chunk ----
+
+/// Writes the chunk whose record is `d` into `s.text`, `s.at` bytes. A chunk with animals is refused: a chunk
+/// that is done has them in the file for entities.
+pub fn Saver.write(mut s: Saver, d: [u8], p: Place) fails { Refused } {
+    s.at = 0
+    let r = Reader { at: 0 }
+    s.room(PART)
+    s.byte(COMPOUND)
+    s.half(0)
+    s.entry(INT, "DataVersion"); s.int(s.names.data_version.to_u32())
+    s.entry(INT, "xPos"); s.int(r.int(d))
+    s.entry(INT, "zPos"); s.int(r.int(d))
+    s.entry(INT, "yPos"); s.int(p.min_section.to_u32())
+    s.entry(LONG, "LastUpdate"); s.long(p.time.to_u64())
+    s.entry(LONG, "InhabitedTime"); s.long(p.inhabited.to_u64())
+    s.entry(TEXT, "status"); s.word("minecraft:full")
+    s.entry(BYTE, "isLightOn"); s.byte(1)
+    s.entry(COMPOUND, "Heightmaps")
+    s.longs("WORLD_SURFACE", d, mut r, 37)
+    s.longs("OCEAN_FLOOR", d, mut r, 37)
+    s.longs("MOTION_BLOCKING", d, mut r, 37)
+    s.longs("MOTION_BLOCKING_NO_LEAVES", d, mut r, 37)
+    s.byte(0)
+    r.at = r.at + 37 * 8
+    s.sections(d, mut r, p)?
+    s.fluids(d, mut r, p.sections)
+    let (blocks, fluids) = (r.int(d).to_u64(), r.int(d).to_u64())
+    s.ticks("block_ticks", BLOCKS, d, mut r, blocks)?
+    s.ticks("fluid_ticks", FLUIDS, d, mut r, fluids)?
+    s.structures(d, mut r)?
+    let (many, bytes) = (r.int(d).to_u64(), r.int(d).to_u64())
+    s.room(bytes + 64)
+    s.list("block_entities", COMPOUND, many)
+    s.inside(d[..r.at + bytes], r.at, many)?
+    s.byte(0)
+    r.at = r.at + bytes
+    r.align()
+    if r.int(d) != 0 { fail .Animals }
+}
+
+/// Compounds one after another, without the tag and the empty name each begins with.
+priv fn Saver.inside(mut s: Saver, d: [u8], from: u64, many: u64) fails { Refused } {
+    let at = from
+    for i in 0..many {
+        let end = past(d, COMPOUND, at + 3, 0)?
+        s.bytes(d, at + 3, end)
+        at = end
+    }
+}
+
+@overflow(wrap)
+priv fn Saver.sections(mut s: Saver, d: [u8], mut r: Reader, p: Place) fails { Refused } {
+    // Light lies behind the blocks in the record and between them in the file.
+    let sky = Light { kinds: after_blocks(d, r.at, p.sections)?, at: 0 }
+    sky.at = (sky.kinds + p.sections + 2 + 7) / 8 * 8
+    let block = Light { kinds: sky.end(d, p.sections + 2), at: 0 }
+    block.at = (block.kinds + p.sections + 2 + 7) / 8 * 8
+    let end = block.end(d, p.sections + 2)
+    s.entry(LIST, "sections")
+    s.byte(COMPOUND)
+    let count = s.at
+    s.int(0)
+    let many: u32 = 0
+    for i in 0..p.sections + 2 {
+        s.room(PART)
+        let known = i > 0 && i <= p.sections
+        // A list of nothing: light that is dark everywhere is not written, as the game does it.
+        if !known && d[sky.kinds + i] < 2 && d[block.kinds + i] < 2 { continue }
+        if known { s.section(d, mut r)? }
+        s.light("SkyLight", d, mut sky, i)
+        s.light("BlockLight", d, mut block, i)
+        s.entry(BYTE, "Y")
+        s.byte((p.min_section - 1 + i.to_i32()).to_u8())
+        s.byte(0)
+        many = many + 1
+    }
+    std.bytes.store_u32_be_slice(mut s.text, count, many)
+    if many == 0 { s.text[count - 1] = 0 }
+    r.at = end
+}
+
+/// Where the light of a chunk is: a byte for each section, and the next array.
+priv struct Light { kinds: u64, at: u64 }
+
+/// Where the record goes on behind this light.
+priv fn Light.end(l: Light, d: [u8], many: u64) -> u64 {
+    let at = l.at
+    for i in 0..many { if d[l.kinds + i] == 17 { at = at + 2048 } }
+    at
+}
+
+priv fn Saver.light(mut s: Saver, name: str, d: [u8], mut l: Light, i: u64) {
+    let kind = d[l.kinds + i]
+    if kind < 2 { return }
+    s.entry(BYTES, name)
+    s.int(2048)
+    if kind == 17 {
+        s.bytes(d, l.at, l.at + 2048)
+        l.at = l.at + 2048
+    } else {
+        let v = (kind - 1) * 17
+        for k in 0..2048u64 { s.text[s.at + k] = v }
+        s.at = s.at + 2048
+    }
+}
+
+@overflow(wrap)
+priv fn words(bits: u64) -> u64 { if bits == 0 { 0 } else { (4096 + 64 / bits - 1) / (64 / bits) } }
+
+/// Where the sections of a chunk end that start at `from`.
+priv fn after_blocks(d: [u8], from: u64, sections: u64) -> u64 fails { Refused } {
+    let at = from
+    for i in 0..sections {
+        if d[at + 8] > 32 || d[at + 9] > 32 { fail .Malformed }
+        let entries = std.bytes.load_u16_le(d, at + 12).to_u64() + std.bytes.load_u16_le(d, at + 14).to_u64()
+        at = at + 16 + (entries * 4 + 7) / 8 * 8 + (words(d[at + 8].to_u64()) + words(d[at + 9].to_u64())) * 8
+    }
+    at
+}
+
+@overflow(wrap)
+priv fn Saver.section(mut s: Saver, d: [u8], mut r: Reader) fails { Refused } {
+    r.at = r.at + 8
+    let (bits, climate_bits) = (r.byte(d).to_u64(), r.byte(d).to_u64())
+    r.at = r.at + 2
+    let (kinds, climates) = (r.half(d).to_u64(), r.half(d).to_u64())
+    let palette = r.at
+    let climate = palette + kinds * 4
+    r.at = climate + climates * 4
+    r.align()
+    // Without a palette the numbers of the game are in the blocks. The file always has names.
+    if kinds == 0 || climates == 0 { fail .Malformed }
+    s.entry(COMPOUND, "block_states")
+    s.palette(d, palette, kinds)?
+    s.data(d, mut r, bits, kinds, 4)
+    s.byte(0)
+    s.entry(COMPOUND, "biomes")
+    s.list("palette", TEXT, climates)
+    for i in 0..climates { s.name(BIOMES, std.bytes.load_u32_le(d, climate + i * 4).to_u64())? }
+    s.data(d, mut r, climate_bits, climates, 1)
+    s.byte(0)
+}
+
+/// The blocks. The file does not say how many bits each has; the game works that out from the palette. In
+/// memory it sometimes has one more than it needs, then they are packed again.
+@overflow(wrap)
+priv fn Saver.data(mut s: Saver, d: [u8], mut r: Reader, bits: u64, kinds: u64, least: u64) {
+    if bits == 0 { return }
+    let need: u64 = 64 - (kinds - 1).leading_zeros()
+    if need != 0 && need < least { need = least }
+    if need == bits { s.longs("data", d, mut r, words(bits)); return }
+    if need != 0 {
+        s.entry(LONGS, "data")
+        s.int(words(need).to_u32())
+        let (per, wide, word, held) = (64 / bits, 64 / need, 0u64, 0u64)
+        for n in 0..4096u64 {
+            let code = (std.bytes.load_u64_le(d, r.at + n / per * 8) >> (n % per * bits)) & ((1u64 << bits) - 1)
+            word = word | (code << (held * need))
+            held = held + 1
+            if held == wide || n == 4095 { s.long(word); word = 0; held = 0 }
+        }
+    }
+    r.at = r.at + words(bits) * 8
+}
+
+/// Names alone are a list of texts. If one state has properties all are compounds.
+@overflow(wrap)
+priv fn Saver.palette(mut s: Saver, d: [u8], at: u64, kinds: u64) fails { Refused } {
+    let first = s.names.first[STATES]
+    let plain = true
+    s.room(kinds * 512 + PART)
+    for i in 0..kinds {
+        let k = first + std.bytes.load_u32_le(d, at + i * 4).to_u64()
+        if k >= s.names.first[STATES + 1] { fail .Malformed }
+        let start = s.names.starts[k].to_u64()
+        plain = plain && s.names.bytes[start] == TEXT && s.names.bytes[start + 1] == 0 && s.names.bytes[start + 2] == 0
+    }
+    s.list("palette", if plain { TEXT } else { COMPOUND }, kinds)
+    for i in 0..kinds {
+        let k = first + std.bytes.load_u32_le(d, at + i * 4).to_u64()
+        if plain { s.name_at(k, 3, 1) } else { s.name_at(k, 0, 0) }
+    }
+}
+
+/// Blocks the game must look at when the chunk first ticks.
+@overflow(wrap)
+priv fn Saver.fluids(mut s: Saver, d: [u8], mut r: Reader, sections: u64) {
+    let counts = r.at
+    r.at = r.at + sections * 4
+    s.room(PART)
+    s.list("PostProcessing", LIST, sections)
+    for i in 0..sections {
+        let many = std.bytes.load_u32_le(d, counts + i * 4).to_u64()
+        s.room(many * 2 + 64)
+        s.byte(if many == 0 { 0u8 } else { SHORT })
+        s.int(many.to_u32())
+        for k in 0..many { s.half(r.half(d)) }
+    }
+    r.align()
+}
+
+@overflow(wrap)
+priv fn Saver.ticks(mut s: Saver, name: str, part: u64, d: [u8], mut r: Reader, many: u64) fails { Refused } {
+    s.room(many * 512 + 64)
+    s.list(name, COMPOUND, many)
+    for i in 0..many {
+        let at = r.word(d).to_i64()
+        let kind = r.int(d).to_u64()
+        let when = r.int(d).to_i32()
+        s.entry(TEXT, "i"); s.name(part, kind)?
+        s.entry(INT, "x"); s.int((at >> 38).to_u32())
+        s.entry(INT, "y"); s.int((at << 52 >> 52).to_u32())
+        s.entry(INT, "z"); s.int((at << 26 >> 38).to_u32())
+        s.entry(INT, "t"); s.int((when >> 8).to_u32())
+        s.entry(INT, "p"); s.int((when << 24 >> 24).to_u32())
+        s.byte(0)
+    }
+}
+
+@overflow(wrap)
+priv fn Saver.structures(mut s: Saver, d: [u8], mut r: Reader) fails { Refused } {
+    let many = r.int(d).to_u64()
+    r.at = r.at + 4
+    s.room(PART)
+    s.entry(COMPOUND, "structures")
+    s.entry(COMPOUND, "References")
+    for i in 0..many {
+        let (kind, from) = (r.int(d).to_u64(), r.int(d).to_u64())
+        s.room(from * 8 + 512)
+        s.byte(LONGS)
+        s.name(STRUCTURES, kind)?
+        s.int(from.to_u32())
+        for k in 0..from { s.long(r.word(d)) }
+    }
+    s.byte(0)
+    s.room(PART)
+    s.entry(COMPOUND, "starts")
+    let (starts, bytes) = (r.int(d).to_u64(), r.int(d).to_u64())
+    if starts > 1 || r.at + bytes > d.len() { fail .Malformed }
+    s.room(bytes + PART)
+    if starts == 1 { s.starts(d[..r.at + bytes], r.at + 3)? } else { s.byte(0) }
+    r.at = r.at + bytes
+    r.align()
+    s.byte(0)
+}
+
+/// The inside of the entry `starts` of the compound at `from`.
+priv fn Saver.starts(mut s: Saver, d: [u8], from: u64) fails { Refused } {
+    let at = from
+    while d[at] != 0 {
+        let length = std.bytes.load_u16_be(d, at + 1).to_u64()
+        let value = at + 3 + length
+        let end = past(d, d[at], value, 0)?
+        if d[at] == COMPOUND && std.bytes.eq(d[at + 3..value], "starts") { s.bytes(d, value, end); return }
+        at = end
+    }
+    s.byte(0)
+}
+
+// ---- the entry of a region file ----
+
+/// Writes the entry of a chunk into `out`: length, method, the chunk made small, and zeros up to the next
+/// sector. Returns the bytes without the zeros.
+pub fn Saver.entry_of(mut s: Saver, d: [u8], p: Place, method: Method, mut out: [u8]) -> u64 fails { Refused } {
+    s.write(d, p)?
+    let used: u64 = 5
+    match method {
+        .Lz4 => {
+            let bound = lz4.compress_bound(s.at)
+            if used + bound + 42 > out.len() { fail .TooLarge }
+            // The stream of lz4-java: blocks with a head of 21 bytes, the last one empty.
+            let size = lz4.compress_block_slice(s.text[..s.at], mut out[26..], mut s.lz4) catch { _ => fail .TooLarge }
+            let sum = lz4.xxh32(s.text[..s.at], 0x9747b28c) & 0x0fffffff
+            // The low half of the mark is the size of the block it may need, from 1 KB up.
+            let level: u8 = 0
+            while (1024u64 << level) < s.at { level = level + 1 }
+            head(mut out, 5, 0x20 | level, size, s.at, sum)
+            head(mut out, 26 + size, 0x10 | level, 0, 0, 0)
+            used = 26 + size + 21
+            out[4] = 4
+        }
+        .Deflate => {
+            s.small.clear()
+            std.compress.deflate.deflate_zlib_level_with_scratch_into(s.text[..s.at], 1, mut s.deflate, mut s.small)
+            used = 5 + s.small.len()
+            if used > out.len() { fail .TooLarge }
+            put(mut out, 5, s.small, s.small.len())
+            out[4] = 2
+        }
+        .None => {
+            used = 5 + s.at
+            if used > out.len() { fail .TooLarge }
+            put(mut out, 5, s.text, s.at)
+            out[4] = 3
+        }
+    }
+    std.bytes.store_u32_be_slice(mut out, 0, (used - 4).to_u32())
+    let end = (used + SECTOR - 1) / SECTOR * SECTOR
+    // The game keeps chunks of a megabyte and more in files of their own.
+    if end > out.len() || end >= 256 * SECTOR { fail .TooLarge }
+    for i in used..end { out[i] = 0 }
+    used
+}
+
+priv fn put(mut out: [u8], at: u64, d: [u8], many: u64) { for i in 0..many { out[at + i] = d[i] } }
+
+priv fn head(mut out: [u8], at: u64, mark: u8, small: u64, whole: u64, sum: u32) {
+    let magic: [u8] = "LZ4Block"
+    for i in 0..8u64 { out[at + i] = magic[i] }
+    out[at + 8] = mark
+    std.bytes.store_u32_le_slice(mut out, at + 9, small.to_u32())
+    std.bytes.store_u32_le_slice(mut out, at + 13, whole.to_u32())
+    std.bytes.store_u32_le_slice(mut out, at + 17, sum)
+}

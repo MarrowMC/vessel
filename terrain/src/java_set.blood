@@ -1,0 +1,256 @@
+/// The order in which Java goes through a `HashSet`.
+///
+/// The game keeps blocks in such sets and draws random numbers while it goes through them, so the order
+/// decides what the world looks like. It is bucket by bucket, and in a bucket by age. Two things disturb
+/// that. A ninth entry in one bucket makes a table of less than 64 buckets twice as large before its time.
+/// In a larger table the bucket becomes a red and black tree, whose root always comes first and whose new
+/// entries come right after their parents.
+///
+/// `FeatureProof` compares the order with that of Java for 400,000 sets.
+namespace terrain.java_set
+
+const NONE: i32 = -1
+const FIRST_SIZE: u64 = 16
+/// So many entries in one bucket, and the next one makes a tree of them.
+const CROWD: u8 = 8
+/// Buckets of smaller tables do not become trees.
+const TREES_FROM: u64 = 64
+/// A tree with no more entries than this becomes a list again when the table grows.
+const FEW: u64 = 6
+
+/// Memory for one order after another.
+pub struct Scratch {
+    counts: Vec<u8>
+    starts: Vec<u32>
+    table: Table
+}
+
+pub fn Scratch.new() -> Scratch { Scratch { counts: [], starts: [], table: Table { nodes: [], heads: [], trees: [] } } }
+
+/// The hash of a block as the table uses it.
+@inline(always)
+@overflow(wrap)
+pub fn hash(x: i32, y: i32, z: i32) -> u32 { let h = ((y + z * 31) * 31 + x).to_u32(); h ^ (h >> 16) }
+
+@inline(always)
+priv fn bucket(hash: u32, size: u64) -> u64 { hash.to_u64() & (size - 1) }
+
+/// Writes the places of entries in `hashes` in the order in which Java gives them. The entries are all
+/// different and were added one after another. False if the game's own order is not certain: two entries
+/// of a tree with the same hash are told apart by where they lie in memory.
+pub fn order(mut s: Scratch, hashes: [u32], mut out: Vec<u32>) -> bool {
+    out.clear()
+    let .Some(size) = s.size_without_trees(hashes) else { return s.table.order(hashes, mut out) }
+    s.starts.clear()
+    for _ in 0..size + 1 { s.starts.push(0) }
+    for h in hashes { let b = bucket(h, size) + 1; s.starts[b] = s.starts[b] + 1 }
+    for b in 0..size { s.starts[b + 1] = s.starts[b + 1] + s.starts[b] }
+    for _ in 0..hashes.len() { out.push(0) }
+    for i in 0..hashes.len() {
+        let b = bucket(hashes[i], size)
+        out[s.starts[b].to_u64()] = i.to_u32()
+        s.starts[b] = s.starts[b] + 1
+    }
+    true
+}
+
+/// How many buckets the table has in the end, or nothing if one of them became a tree on the way.
+priv fn Scratch.size_without_trees(mut s: Scratch, hashes: [u32]) -> Option<u64> {
+    let size = FIRST_SIZE
+    s.count(hashes, 0, size)
+    for i in 0..hashes.len() {
+        let b = bucket(hashes[i], size)
+        s.counts[b] = s.counts[b] + 1
+        if s.counts[b] > CROWD {
+            if size >= TREES_FROM { return .None }
+            size = size * 2
+            s.count(hashes, i + 1, size)
+        }
+        if i + 1 > size / 4 * 3 { size = size * 2; s.count(hashes, i + 1, size) }
+    }
+    .Some(size)
+}
+
+/// Counts how many of the first `n` entries are in each bucket.
+priv fn Scratch.count(mut s: Scratch, hashes: [u32], n: u64, size: u64) {
+    s.counts.clear()
+    for _ in 0..size { s.counts.push(0) }
+    for h in hashes[0..n] { let b = bucket(h, size); s.counts[b] = s.counts[b] + 1 }
+}
+
+// ---- the table itself, for the rare sets with trees ----
+
+/// An entry. In a tree it is red or black and has a smaller and a larger child; `next` still gives the order.
+@derive(Copy)
+priv struct Node { hash: i32, next: i32, before: i32, parent: i32, child: [i32; 2], red: bool }
+
+priv struct Table {
+    nodes: Vec<Node>
+    /// The first entry of each bucket, and whether it is the root of a tree.
+    heads: Vec<i32>
+    trees: Vec<bool>
+}
+
+priv fn Table.order(mut t: Table, hashes: [u32], mut out: Vec<u32>) -> bool {
+    t.nodes.clear()
+    t.heads.clear()
+    t.trees.clear()
+    t.widen(FIRST_SIZE)
+    for i in 0..hashes.len() {
+        t.nodes.push(Node { hash: hashes[i].to_i32(), next: NONE, before: NONE, parent: NONE, child: [NONE, NONE], red: false })
+        if !t.add(i.to_i32()) { return false }
+        if i + 1 > t.heads.len() / 4 * 3 { if !t.grow() { return false } }
+    }
+    for head in t.heads {
+        let at = head
+        while at != NONE { out.push(at.to_u32()); at = t.nodes[at.to_u64()].next }
+    }
+    true
+}
+
+priv fn Table.widen(mut t: Table, more: u64) { for _ in 0..more { t.heads.push(NONE); t.trees.push(false) } }
+
+/// Adds entry `x` behind the others of its bucket or into its tree. False if a tree meets the same hash twice.
+priv fn Table.add(mut t: Table, x: i32) -> bool {
+    let b = bucket(t.nodes[x.to_u64()].hash.to_u32(), t.heads.len())
+    let last = t.heads[b]
+    if last == NONE { t.heads[b] = x; return true }
+    if t.trees[b] {
+        if !t.hang(last, x) { return false }
+        let parent = t.nodes[x.to_u64()].parent
+        t.link(x, t.nodes[parent.to_u64()].next)
+        t.link(parent, x)
+        let root = t.balance(last, x)
+        t.lead(b, root)
+        return true
+    }
+    let many: u8 = 1
+    while t.nodes[last.to_u64()].next != NONE { last = t.nodes[last.to_u64()].next; many = many + 1 }
+    t.link(last, x)
+    if many < CROWD { true } else if t.heads.len() < TREES_FROM { t.grow() } else { t.plant(b) }
+}
+
+priv fn Table.link(mut t: Table, a: i32, b: i32) {
+    t.nodes[a.to_u64()].next = b
+    if b != NONE { t.nodes[b.to_u64()].before = a }
+}
+
+/// Twice as many buckets: each is split in two, and entries keep their order.
+priv fn Table.grow(mut t: Table) -> bool {
+    let size = t.heads.len()
+    t.widen(size)
+    for b in 0..size {
+        let first = [NONE, NONE]
+        let last = [NONE, NONE]
+        let many = [0u64, 0]
+        let at = t.heads[b]
+        let was_tree = t.trees[b]
+        while at != NONE {
+            let n = t.nodes[at.to_u64()]
+            let half = if n.hash.to_u32().to_u64() & size == 0 { 0u64 } else { 1 }
+            t.nodes[at.to_u64()].before = NONE
+            if last[half] == NONE { first[half] = at } else { t.link(last[half], at) }
+            last[half] = at
+            many[half] = many[half] + 1
+            at = n.next
+        }
+        for half in 0..2u64 {
+            let to = b + half * size
+            t.heads[to] = first[half]
+            t.trees[to] = false
+            if last[half] != NONE { t.nodes[last[half].to_u64()].next = NONE }
+            if !was_tree || many[half] <= FEW { continue }
+            // A tree that nothing left stays as it is.
+            if many[1 - half] == 0 { t.trees[to] = true } else if !t.plant(to) { return false }
+        }
+    }
+    true
+}
+
+/// Makes a tree of the list in a bucket.
+priv fn Table.plant(mut t: Table, b: u64) -> bool {
+    let root = NONE
+    let x = t.heads[b]
+    while x != NONE {
+        let n = t.nodes[x.to_u64()]
+        t.nodes[x.to_u64()] = Node { hash: n.hash, next: n.next, before: n.before, parent: NONE, child: [NONE, NONE], red: false }
+        if root == NONE { root = x } else {
+            if !t.hang(root, x) { return false }
+            root = t.balance(root, x)
+        }
+        x = n.next
+    }
+    t.trees[b] = true
+    t.lead(b, root)
+    true
+}
+
+/// Puts the root of a tree before the other entries of its bucket.
+priv fn Table.lead(mut t: Table, b: u64, root: i32) {
+    let first = t.heads[b]
+    if first == root { return }
+    let n = t.nodes[root.to_u64()]
+    if n.before != NONE { t.link(n.before, n.next) }
+    t.link(root, first)
+    t.nodes[root.to_u64()].before = NONE
+    t.heads[b] = root
+}
+
+/// Hangs an entry below the leaf where its hash belongs. False if its hash is there already.
+priv fn Table.hang(mut t: Table, root: i32, x: i32) -> bool {
+    let hash = t.nodes[x.to_u64()].hash
+    let p = root
+    loop {
+        let n = t.nodes[p.to_u64()]
+        if n.hash == hash { return false }
+        let side = if n.hash > hash { 0u64 } else { 1 }
+        if n.child[side] != NONE { p = n.child[side]; continue }
+        t.nodes[p.to_u64()].child[side] = x
+        t.nodes[x.to_u64()].parent = p
+        return true
+    }
+}
+
+/// Repairs the colours of a tree above a new entry. Returns the root.
+priv fn Table.balance(mut t: Table, root0: i32, x0: i32) -> i32 {
+    let root = root0
+    let x = x0
+    t.nodes[x.to_u64()].red = true
+    loop {
+        let parent = t.nodes[x.to_u64()].parent
+        if parent == NONE { t.nodes[x.to_u64()].red = false; return x }
+        let above = t.nodes[parent.to_u64()].parent
+        if !t.nodes[parent.to_u64()].red || above == NONE { return root }
+        let side = if t.nodes[above.to_u64()].child[0] == parent { 0u64 } else { 1 }
+        let uncle = t.nodes[above.to_u64()].child[1 - side]
+        t.nodes[above.to_u64()].red = true
+        if uncle != NONE && t.nodes[uncle.to_u64()].red {
+            t.nodes[uncle.to_u64()].red = false
+            t.nodes[parent.to_u64()].red = false
+            x = above
+            continue
+        }
+        if t.nodes[parent.to_u64()].child[1 - side] == x {
+            root = t.turn(root, parent, side)
+            t.nodes[x.to_u64()].red = false
+            x = parent
+        } else { t.nodes[parent.to_u64()].red = false }
+        root = t.turn(root, above, 1 - side)
+    }
+}
+
+/// Turns a tree around entry `p`, which goes down to `side`. Returns the root.
+priv fn Table.turn(mut t: Table, root: i32, p: i32, side: u64) -> i32 {
+    let up = t.nodes[p.to_u64()].child[1 - side]
+    let inner = t.nodes[up.to_u64()].child[side]
+    let above = t.nodes[p.to_u64()].parent
+    t.nodes[p.to_u64()].child[1 - side] = inner
+    if inner != NONE { t.nodes[inner.to_u64()].parent = p }
+    t.nodes[up.to_u64()].parent = above
+    t.nodes[up.to_u64()].child[side] = p
+    t.nodes[p.to_u64()].parent = up
+    if above == NONE { t.nodes[up.to_u64()].red = false; return up }
+    let from = if t.nodes[above.to_u64()].child[0] == p { 0u64 } else { 1 }
+    t.nodes[above.to_u64()].child[from] = up
+    root
+}

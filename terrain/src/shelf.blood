@@ -1,0 +1,62 @@
+/// Columns of values that neighbouring chunks share.
+///
+/// A column is a place in the world and has several runs of rows, one per function. Rows are kept in
+/// groups of four, and each run knows which of its rows are filled.
+namespace terrain.shelf
+
+pub struct Shelf {
+    priv keys: Vec<(i32, i32)>
+    priv have: Vec<u64>
+    priv data: Vec<f32>
+    priv runs: u64
+    priv rows: u64
+    /// Columns along x and z before their places are used again, as bits.
+    priv wide: u32
+    priv deep: u32
+}
+
+/// A shelf without room.
+pub fn Shelf.none() -> Shelf { Shelf { keys: [], have: [], data: [], runs: 0, rows: 0, wide: 0, deep: 0 } }
+
+/// Room for `runs` runs of `rows` rows, a multiple of eight, in 2^wide by 2^deep columns.
+pub fn Shelf.new(runs: u64, rows: u64, wide: u32, deep: u32) -> Shelf {
+    let n = 1u64 << (wide + deep).to_u64()
+    Shelf { keys: std.Vec.filled(n, (std.i32.MIN, 0i32)), have: std.Vec.filled(n * runs, 0u64), data: std.Vec.filled(n * runs * rows + 8, 0.0f32), runs, rows, wide, deep }
+}
+
+pub fn Shelf.is_empty(s: Shelf) -> bool { s.keys.is_empty() }
+
+/// The place of column `(x, z)`, emptied if another column had it.
+@overflow(wrap)
+pub fn Shelf.column(mut s: Shelf, x: i32, z: i32) -> u64 {
+    let at = ((x.to_u32() & (1u32 << s.wide) - 1) << s.deep | z.to_u32() & (1u32 << s.deep) - 1).to_u64()
+    if s.keys[at].0 != x || s.keys[at].1 != z {
+        s.keys[at] = (x, z)
+        for i in at * s.runs..(at + 1) * s.runs { s.have[i] = 0 }
+    }
+    at
+}
+
+/// The filled rows of a run.
+@inline(always)
+@overflow(wrap)
+pub fn Shelf.filled(s: Shelf, column: u64, run: u64) -> u64 { s.have[column * s.runs + run] }
+
+/// Declares rows of a run filled.
+@inline(always)
+@overflow(wrap)
+pub fn Shelf.fill(mut s: Shelf, column: u64, run: u64, rows: u64) { s.have[column * s.runs + run] = s.have[column * s.runs + run] | rows }
+
+/// Where row 0 of a run is, for `load` and `store`.
+@inline(always)
+@overflow(wrap)
+pub fn Shelf.at(s: Shelf, column: u64, run: u64) -> u64 { (column * s.runs + run) * s.rows }
+
+@inline(always)
+pub fn Shelf.load(s: Shelf, at: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(s.data, at) }
+
+@inline(always)
+pub fn Shelf.store(mut s: Shelf, at: u64, x: simd<f32, 4>) { std.simd.f32x4.store_slice(x, mut s.data, at) }
+
+@inline(always)
+pub fn Shelf.put(mut s: Shelf, at: u64, x: f32) { s.data[at] = x }

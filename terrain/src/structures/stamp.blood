@@ -1,0 +1,260 @@
+/// Puts templates into the world: those of jigsaw structures, and those that coded structures use.
+namespace terrain.structures
+
+/// How a template is put into the world.
+@derive(Copy)
+struct Put {
+    template: u32
+    spot: Spot
+    turns: i32
+    mirror: i32 = PLAIN
+    /// What it is turned around.
+    px: i32 = 0
+    pz: i32 = 0
+    /// Its processors: a list of `Pack.work`.
+    work: u32 = 0
+    /// Water that was there stays in blocks that can hold it.
+    wet: bool = true
+    /// It belongs to a pool: joints turn into other blocks on the way, and its edges fit as they are.
+    pooled: bool = false
+    /// Neither the blocks of editors nor air count.
+    legacy: bool = false
+    /// Every column follows the ground.
+    sunk: bool = false
+    beings: bool = false
+}
+
+/// Reads a template from the shelf unless that was done before. Returns why it cannot be placed here, if so.
+fn Mason.read_template(mut m: Mason, pack: Pack, template: u32) -> Option<str> {
+    while m.works.stamps.len() < pack.templates.len() { m.works.stamps.push(.None) }
+    if m.works.stamps[template.to_u64()] is .Some(_) { return .None }
+    let .Some(shelf) = shelf_of(pack.shelf) else { return .Some("the shelf is closed") }
+    let read: Result<Stamp, str> = shelf.with { h => try { .Ok(h.stamp(template)?) } catch { terrain.Unsupported { why } => .Err(why) } }
+    Shared.release(move shelf)
+    match move read {
+        .Ok(t) => { m.works.stamps[template.to_u64()] = .Some(move t); .None }
+        .Err(why) => .Some(move why)
+    }
+}
+
+/// Why the blocks of an element cannot be placed here, if so. Reads its templates on the way.
+fn Mason.ready(mut m: Mason, pack: Pack, s: Stock, e: Element) -> Option<str> {
+    match e.shape {
+        .Empty => .None
+        .Feature => .Some("a feature inside a structure")
+        .Refused { why } => .Some(why.clone())
+        .List { parts } => {
+            for p in parts { if m.ready(pack, s, p) is .Some(why) { return .Some(move why) } }
+            .None
+        }
+        .Single { template, .. } => if e.work == NONE { .Some(e.unfit.clone()) } else { m.read_template(pack, template) }
+    }
+}
+
+/// Applies the first rule that fits. Returns whether it changed anything.
+@overflow(wrap)
+priv fn change(rules: Vec<Change>, s: Stock, mut w: terrain.world.World, middle: Spot, mut l: Load) -> bool {
+    let r = Dice.new(block_seed(l.at.x, l.at.y, l.at.z))
+    for c in rules {
+        if !c.input.holds(s, l.state, l.at.y, mut r) { continue }
+        if !(c.ground is .Always) { let there = state_at(mut w, l.at); if !c.ground.holds(s, there, l.at.y, mut r) { continue } }
+        if !c.place.holds(l.at, middle, mut r) { continue }
+        let new = l.state != c.output || c.loot != NONE
+        l.state = c.output
+        if c.loot != NONE { l.loot = c.loot; l.seed = r.long() }
+        return new
+    }
+    false
+}
+
+/// Whether a list of rules can do anything to a state.
+priv fn stirred(rules: Vec<Change>, s: Stock, state: u32) -> bool {
+    for c in rules { if c.input.stirs(s, state) { return true } }
+    false
+}
+
+/// Puts an element of a pool into the box. Returns false if there was nothing to put, as the game does.
+fn Mason.stamp(mut m: Mason, pack: Pack, s: Stock, e: Element, p: Piece, box: Box, middle: Spot, mut lot: terrain.dice.Dice, mut w: terrain.world.World) -> bool {
+    if e.shape is .Empty { return true }
+    if e.shape is .List { parts } {
+        for q in parts { if !m.stamp(pack, s, q, p, box, middle, mut lot, mut w) { return false } }
+        return true
+    }
+    let .Single { template, legacy } = e.shape else { return false }
+    let put = Put { template, spot: p.spot, turns: p.turns, work: e.work, pooled: true, legacy, sunk: !e.rigid, wet: e.water ?? (p.number == 0), beings: true }
+    m.place(pack, s, put, box, middle, mut lot, mut w)
+}
+
+/// Puts a template into the box. It must have been read. Returns false if there was nothing to put.
+@overflow(wrap)
+fn Mason.place(mut m: Mason, pack: Pack, s: Stock, q: Put, box: Box, middle: Spot, mut lot: terrain.dice.Dice, mut w: terrain.world.World) -> bool {
+    let .Some(t) = std.mem.take(mut m.works.stamps[q.template.to_u64()]) else { return false }
+    let loads = std.mem.take(mut m.works.loads)
+    loads.clear()
+    let size = pack.templates[q.template.to_u64()].size
+    let some = !t.looks.is_empty() && (!t.cells.is_empty() || q.beings && !t.beings.is_empty()) && size.x > 0 && size.y > 0 && size.z > 0
+    if some {
+        let steps = pack.work[q.work.to_u64()]
+        let look = 0u64
+        if t.looks.len() > 1 { let r = Dice.new(block_seed(q.spot.x, q.spot.y, q.spot.z)); look = r.below(t.looks.len().to_i32()).to_u64() }
+        let whole = false
+        for step in steps { if step is .Few { .. } { whole = true } }
+        // Most blocks of a piece lie in other chunks. The chunk is turned into the template once, instead of
+        // every block into the world.
+        let (back, low, high) = ((4 - q.turns) % 4, Spot { x: box.x0, y: box.y0, z: box.z0 }, Spot { x: box.x1, y: box.y1, z: box.z1 })
+        let mine = Box.of(low.minus(q.spot).turn(PLAIN, back, q.px, q.pz).turn(q.mirror, 0, 0, 0), high.minus(q.spot).turn(PLAIN, back, q.px, q.pz).turn(q.mirror, 0, 0, 0))
+        for k in 0..t.cells.len() {
+            let c = t.cells[k]
+            let own = Spot { x: c.x.to_i32(), y: c.y.to_i32(), z: c.z.to_i32() }
+            if !whole && !mine.has(own) { continue }
+            let at = own.turn(q.mirror, q.turns, q.px, q.pz).plus(q.spot)
+            let l = Load { at, state: t.looks[look][c.look.to_u64()], nbt: c.nbt, loot: NONE, seed: 0 }
+            if q.pooled {
+                if !q.legacy && s.editors.has(l.state.to_u16()) { continue }
+                if c.joint {
+                    if c.into == NO_STATE { continue }
+                    l.state = c.into
+                    l.nbt = NONE
+                }
+            }
+            if !prepare(steps, s, mut w, middle, mut l) { continue }
+            if q.sunk { l.at.y = w.top(terrain.world.SURFACE_WG, l.at.x, l.at.z) - 1 + own.y }
+            if q.legacy && (s.editors.has(l.state.to_u16()) || l.state == 0) { continue }
+            loads.push(l)
+        }
+        for step in steps { if step is .Few { rules, low, high, drawn } { few(rules, low, high, drawn, s, mut w, middle, m.seed, q.spot, mut loads) } }
+        m.works.pour_out(s, loads, box, q, mut lot, mut w)
+        if !q.pooled { m.works.fit_in(s, box, mut w) }
+        if q.beings {
+            for i in 0..t.beings.len() {
+                let at = t.beings[i].turn(q.mirror, q.turns, q.px, q.pz).plus(q.spot)
+                if box.has(at) { m.works.beings.push(Being { template: q.template, index: i.to_u32(), at, put: q }) }
+            }
+        }
+    }
+    m.works.loads = move loads
+    m.works.stamps[q.template.to_u64()] = .Some(move t)
+    some
+}
+
+/// The notes of a template in the box, with their places in the world.
+fn Mason.marks(m: Mason, q: Put, box: Box) -> Vec<(Spot, str)> {
+    let out: Vec<(Spot, str)> = []
+    if m.works.stamps[q.template.to_u64()] is .Some(t) {
+        for k in t.marks { let at = k.0.turn(q.mirror, q.turns, q.px, q.pz).plus(q.spot); if box.has(at) { out.push((at, k.1.clone())) } }
+    }
+    out
+}
+
+/// Runs the steps that look at one block. Returns false if the block is left out.
+priv fn prepare(steps: Vec<Step>, s: Stock, mut w: terrain.world.World, middle: Spot, mut l: Load) -> bool {
+    for t in steps {
+        match t {
+            .Drop { blocks: which } => { if which.has(l.state.to_u16()) { return false } }
+            .Rules { rules } => { if stirred(rules, s, l.state) { let _ = change(rules, s, mut w, middle, mut l) } }
+            .Rot { keep, only } => {
+                let touched = if only is .Some(o) { o.has(l.state.to_u16()) } else { true }
+                if touched { let r = Dice.new(block_seed(l.at.x, l.at.y, l.at.z)); if !(r.unit32() <= keep) { return false } }
+            }
+            .Spare { blocks: which } => { if which.has(state_at(mut w, l.at).to_u16()) { return false } }
+            .Few { .. } => {}
+        }
+    }
+    true
+}
+
+/// Applies rules to a few blocks of a piece, picked by chance.
+@overflow(wrap)
+priv fn few(rules: Vec<Change>, low: i32, high: i32, drawn: bool, s: Stock, mut w: terrain.world.World, middle: Spot, seed: i64, spot: Spot, mut loads: Vec<Load>) {
+    if high == 0 || loads.is_empty() { return }
+    let own = Dice.new(seed)
+    let r = Dice.new(block_seed(spot.x, spot.y, spot.z) ^ own.long())
+    let left = least(if drawn { r.between(low, high) } else { low }, loads.len().to_i32())
+    if left < 1 { return }
+    let order: Vec<u32> = []
+    for i in 0..loads.len() { order.push(i.to_u32()) }
+    r.shuffle(mut order)
+    for i in order {
+        if left == 0 { return }
+        let l = loads[i.to_u64()]
+        if stirred(rules, s, l.state) && change(rules, s, mut w, middle, mut l) { loads[i.to_u64()] = l; left = left - 1 }
+    }
+}
+
+const FILL_FROM: [i32; 5] = [UP, NORTH, EAST, SOUTH, WEST]
+
+/// Writes the blocks of a piece, then lets water that stood there flow into what can hold it.
+@overflow(wrap)
+priv fn Works.pour_out(mut k: Works, s: Stock, loads: Vec<Load>, box: Box, q: Put, mut lot: terrain.dice.Dice, mut w: terrain.world.World) {
+    k.thirsty.clear()
+    k.full.clear()
+    k.placed.clear()
+    for l in loads {
+        if !box.has(l.at) { continue }
+        let before = state_at(mut w, l.at)
+        let state = s.laid(l.state, q.mirror, q.turns)
+        // The game puts another block first, so that an old block entity is gone.
+        if l.nbt != NONE || l.loot != NONE { if s.fact(before, HAS_ENTITY) { k.empty(l.at) } }
+        // Pieces of pools say that the game need not look at them again.
+        k.set(s, mut w, l.at, state, q.pooled)
+        if !q.pooled { k.placed.push(l.at) }
+        if l.nbt != NONE || l.loot != NONE {
+            if k.open(l.at) is .Some(i) {
+                let own = s.fact(k.chests[i].state, HAS_LOOT)
+                k.chests[i].nbt = l.nbt
+                k.chests[i].from = q.template
+                k.chests[i].loot = l.loot
+                k.chests[i].seeded = own || l.loot != NONE
+                k.chests[i].seed = if own { lot.long().to_i64() } else { l.seed }
+            }
+        }
+        if !q.wet { continue }
+        if s.fact(state, IS_SOURCE) { k.full.push(l.at) } else if s.fact(state, TAKES_WATER) {
+            if s.fact(before, IS_WATER) { k.soak(s, mut w, l.at, state) }
+            if !s.fact(before, IS_SOURCE) { k.thirsty.push(l.at) }
+        }
+    }
+    let again = true
+    while again && !k.thirsty.is_empty() {
+        again = false
+        let i = 0u64
+        while i < k.thirsty.len() {
+            let at = k.thirsty[i]
+            let from = state_at(mut w, at)
+            for d in FILL_FROM {
+                if s.fact(from, IS_SOURCE) { break }
+                let beside = state_at(mut w, at.beside(d))
+                if s.fact(beside, IS_SOURCE) && !k.full.contains(at.beside(d)) { from = beside }
+            }
+            let state = state_at(mut w, at)
+            if !s.fact(from, IS_SOURCE) || !s.fact(state, TAKES_WATER) { i = i + 1; continue }
+            if s.fact(from, IS_WATER) { k.soak(s, mut w, at, state) }
+            again = true
+            let _ = k.thirsty.remove(i) ?? at
+        }
+    }
+}
+
+/// Puts water into a block that can hold it.
+priv fn Works.soak(mut k: Works, s: Stock, mut w: terrain.world.World, at: Spot, state: u32) {
+    let wet = s.wet[state.to_u64()].to_u32()
+    if wet == state { return }
+    k.set(s, mut w, at, wet, false)
+    w.ticks.push(terrain.world.Tick { x: at.x, y: at.y, z: at.z, state: wet.to_u16(), fluid: true })
+}
+
+/// Lets the blocks that were just placed and those around them answer to each other.
+@overflow(wrap)
+priv fn Works.fit_in(mut k: Works, s: Stock, box: Box, mut w: terrain.world.World) {
+    if k.placed.is_empty() { return }
+    let b = Box.none()
+    for p in k.placed { b = b.join(Box.at(p.x, p.y, p.z)) }
+    let (nz, ny) = (b.deep(), b.tall())
+    k.filled.clear()
+    for _ in 0..(b.wide() * nz * ny).to_u64() { k.filled.push(false) }
+    for p in k.placed { k.filled[(((p.x - b.x0) * nz + p.z - b.z0) * ny + p.y - b.y0).to_u64()] = true }
+    s.joints.surface(mut w, b, k.filled)
+    for p in k.placed { s.joints.settle(mut w, p) }
+    // A block that fell takes its block entity along.
+    for c in mut k.chests { if c.live && box.has(c.at) && !s.fact(state_at(mut w, c.at), HAS_ENTITY) { c.live = false } }
+}

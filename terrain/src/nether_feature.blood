@@ -1,0 +1,40 @@
+/// The features that only the Nether has, each in a file of its own.
+namespace terrain.nether_feature
+
+pub enum Nether {
+    Blob { it: terrain.nether_blob.Blob }
+    Columns { it: terrain.nether_columns.Columns }
+    Delta { it: terrain.nether_delta.Delta }
+    Fungus { it: terrain.nether_fungus.Fungus }
+    Spread { it: terrain.nether_spread.Spread }
+    Square { it: terrain.nether_pillar.Square }
+}
+
+/// Reads a feature of type `kind`.
+pub fn read(doc: std.json.Value, n: terrain.check.Names, kind: str, v: std.json.Value) -> Nether fails { terrain.Unsupported } {
+    match kind {
+        "netherrack_replace_blobs" => .Blob { it: terrain.nether_blob.read(n.blocks, v)? }
+        "stepped_column_cluster" => .Columns { it: terrain.nether_columns.read(n, block(doc, n, v)?, v)? }
+        "delta_feature" => .Delta { it: terrain.nether_delta.read(doc, n.blocks, v)? }
+        "huge_fungus" => .Fungus { it: terrain.nether_fungus.read(n, terrain.tree.whole(doc, "gen_depth", .None)?, v)? }
+        "random_neighbor_spread" => .Spread { it: terrain.nether_spread.read(n, block(doc, n, v)?, v)? }
+        "projected_random_patchy_square" => .Square { it: terrain.nether_pillar.read_square(n, block(doc, n, v)?, v)? }
+        _ => { fail terrain.Unsupported { why: "feature $kind" } }
+    }
+}
+
+priv fn block(doc: std.json.Value, n: terrain.check.Names, v: std.json.Value) -> terrain.provider.Provider fails { terrain.Unsupported } {
+    terrain.provider.read(doc, n, terrain.amount.part(v, "block")?)?
+}
+
+/// Places one. Says whether the game counts it as placed.
+pub fn Nether.place(f: Nether, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    match f {
+        .Blob { it } => it.place(mut w, mut d, x, y, z)
+        .Columns { it } => it.place(mut w, mut d, x, y, z)
+        .Delta { it } => it.place(mut w, mut d, x, y, z)
+        .Fungus { it } => it.place(mut w, mut d, x, y, z)
+        .Spread { it } => { it.place(mut w, mut d, x, y, z); true }
+        .Square { it } => { it.place(mut w, mut d, x, y, z); true }
+    }
+}

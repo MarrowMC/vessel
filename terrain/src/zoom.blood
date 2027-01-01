@@ -1,0 +1,210 @@
+/// The second biome step: every block takes the biome of one of the eight 4 x 4 x 4 cells around it,
+/// with borders moved by a hash of the seed.
+namespace terrain.zoom
+
+/// Reusable memory for one thread: the moved corners of a chunk.
+pub struct Corners {
+    priv known: Vec<bool>
+    priv at: Vec<[f64; 3]>
+    /// The same in steps of 0.9 / 1024 of a cell, for `mix`.
+    priv whole: Vec<[i32; 3]>
+}
+
+pub fn Corners.new() -> Corners { Corners { known: [], at: [], whole: [] } }
+
+@inline(always)
+@overflow(wrap)
+priv fn next(r: u64, by: i64) -> u64 { r * (r * 6364136223846793005 + 1442695040888963407) + by.to_u64() }
+
+@inline(always)
+priv fn offset(steps: i32) -> f64 { ((steps + 512).to_f64() / 1024.0 - 0.5) * 0.9 }
+
+/// Where the corner of biome cell `(x, y, z)` is moved to, in steps of 0.9 / 1024 of a cell.
+@overflow(wrap)
+priv fn moved_steps(seed: i64, x: i32, y: i32, z: i32) -> [i32; 3] {
+    let (a, b, c) = (x.to_i64(), y.to_i64(), z.to_i64())
+    let r = next(next(next(next(next(next(seed.to_u64(), a), b), c), a), b), c)
+    let s = next(r, seed)
+    let t = next(s, seed)
+    [((r >> 24) & 1023).to_i32() - 512, ((s >> 24) & 1023).to_i32() - 512, ((t >> 24) & 1023).to_i32() - 512]
+}
+
+/// The same as a part of a cell.
+priv fn moved(seed: i64, x: i32, y: i32, z: i32) -> [f64; 3] {
+    let s = moved_steps(seed, x, y, z)
+    [offset(s[0]), offset(s[1]), offset(s[2])]
+}
+
+/// Forgets the corners of the last chunk. `count` is how many cells the next one has, borders included.
+pub fn Corners.start(mut m: Corners, count: u64) {
+    if m.known.len() != count {
+        m.known = std.Vec.filled(count, false)
+        m.at = std.Vec.filled(count, [0.0f64; 3])
+        m.whole = std.Vec.filled(count, [0i32; 3])
+    } else { for k in mut m.known { k = false } }
+}
+
+/// Finds out where the corner of cell `q` of the list is moved to, if nobody has asked yet.
+@inline(always)
+@overflow(wrap)
+priv fn Corners.know(mut m: Corners, q: u64, n: u64, x: i32, y: i32, z: i32, seed: i64) {
+    if m.known[q] { return }
+    m.known[q] = true
+    let s = moved_steps(seed, x + (q / (6 * n)).to_i32(), y + (q % n).to_i32(), z + (q / n % 6).to_i32())
+    m.whole[q] = s
+    m.at[q] = [offset(s[0]), offset(s[1]), offset(s[2])]
+}
+
+/// The biomes of the 4 x 4 x 4 blocks between the eight cells around cell `i` of `ids`, y fastest, then z,
+/// then x, for eight cells that are not all alike. The parameters are those of `nearest`.
+///
+/// Distances are whole numbers here: a quarter of a cell is 2,560, a step of a corner is 9. They order the
+/// cells as the game's numbers do, except that the game rounds, so it decides for itself if two cells of
+/// different biomes are equally far.
+@overflow(wrap)
+pub fn Corners.mix(mut m: Corners, ids: [u16], i: u64, n: u64, x: i32, y: i32, z: i32, seed: i64, mut out: [u16; 64]) {
+    // The different biomes, and for each corner which of them it has.
+    let kinds: [u16; 8] = [0u16; 8]
+    let count: u64 = 0
+    let kind: [u64; 8] = [0u64; 8]
+    // The square of the distance along each axis, by corner and block.
+    let sx: [[u32; 4]; 8] = [[0u32; 4]; 8]
+    let sy: [[u32; 4]; 8] = [[0u32; 4]; 8]
+    let sz: [[u32; 4]; 8] = [[0u32; 4]; 8]
+    for k in 0..8u64 {
+        let q = i + (k >> 2) * 6 * n + ((k >> 1) & 1) + (k & 1) * n
+        m.know(q, n, x, y, z, seed)
+        let g: u64 = 0
+        while g < count && kinds[g] != ids[q] { g = g + 1 }
+        if g == count { kinds[g] = ids[q]; count = count + 1 }
+        kind[k] = g
+        let s = m.whole[q]
+        for f in 0..4u64 {
+            let step = f.to_i32() * 2560
+            let a = step - (k >> 2).to_i32() * 10240 + s[0] * 9
+            let b = step - ((k >> 1) & 1).to_i32() * 10240 + s[1] * 9
+            let c = step - (k & 1).to_i32() * 10240 + s[2] * 9
+            sx[k][f] = (a * a).to_u32()
+            sy[k][f] = (b * b).to_u32()
+            sz[k][f] = (c * c).to_u32()
+        }
+    }
+    let up: [simd<u32, 4>; 8] = [std.simd.u32x4.splat(0); 8]
+    for k in 0..8u64 { up[k] = std.simd.u32x4.from_array(sy[k]) }
+    for fx in 0..4u64 {
+        for fz in 0..4u64 {
+            let near: [simd<u32, 4>; 8] = [std.simd.u32x4.splat(0xffff_ffff); 8]
+            for k in 0..8u64 {
+                let d = std.simd.u32x4.wrapping_add(up[k], std.simd.u32x4.splat(sx[k][fx] + sz[k][fz]))
+                near[kind[k]] = std.simd.u32x4.min(near[kind[k]], d)
+            }
+            let best = near[0]
+            let who = std.simd.u32x4.splat(0)
+            let tied: u64 = 0
+            for g in 1..count {
+                let nearer = near[g] < best
+                tied = tied | (near[g] == best).bitmask().to_u64()
+                best = std.simd.u32x4.select(nearer, near[g], best)
+                who = std.simd.u32x4.select(nearer, std.simd.u32x4.splat(g.to_u32()), who)
+            }
+            let to = fx * 16 + fz * 4
+            if tied != 0 {
+                let exact = m.nearest(i, n, x, y, z, fx.to_i32(), fz.to_i32(), seed)
+                for f in 0..4u64 { out[to + f] = ids[exact[f]] }
+                continue
+            }
+            let w = std.simd.u32x4.to_array(who)
+            for f in 0..4u64 { out[to + f] = kinds[w[f].to_u64()] }
+        }
+    }
+}
+
+/// The cells that four blocks above each other belong to, as places in the list of cells of `choose`. `i`
+/// is the lowest of the eight cells around the blocks, `n` the cells per column, `(x, y, z)` the first
+/// cell of the list, and `(fx, fz)` how many blocks the blocks are into the space between the eight.
+@overflow(wrap)
+pub fn Corners.nearest(mut m: Corners, i: u64, n: u64, x: i32, y: i32, z: i32, fx: i32, fz: i32, seed: i64) -> [u64; 4] {
+    let best = std.simd.f64x4.splat(std.f64.INFINITY)
+    let found = std.simd.f64x4.splat(0.0)
+    let up = std.simd.f64x4.from_array([0.0, 0.25, 0.5, 0.75])
+    for k in 0..8u64 {
+        let q = i + (k >> 2) * 6 * n + ((k >> 1) & 1) + (k & 1) * n
+        m.know(q, n, x, y, z, seed)
+        let dx = fx.to_f64() / 4.0 - (k >> 2).to_f64() + m.at[q][0]
+        let dy = up - std.simd.f64x4.splat(((k >> 1) & 1).to_f64()) + std.simd.f64x4.splat(m.at[q][1])
+        let dz = fz.to_f64() / 4.0 - (k & 1).to_f64() + m.at[q][2]
+        let d = std.simd.f64x4.splat(dx * dx) + dy * dy + std.simd.f64x4.splat(dz * dz)
+        let nearer = d < best
+        best = std.simd.f64x4.select(nearer, d, best)
+        found = std.simd.f64x4.select(nearer, std.simd.f64x4.splat(k.to_f64()), found)
+    }
+    let out: [u64; 4] = [0u64; 4]
+    let at = std.simd.f64x4.to_array(found)
+    for r in 0..4u64 { let k = at[r].to_u64(); out[r] = i + (k >> 2) * 6 * n + ((k >> 1) & 1) + (k & 1) * n }
+    out
+}
+
+/// Picks a cell for every block of a chunk.
+///
+/// `ids` has the biomes of the chunk's cells and one more on every side: 6 along x, 6 along z and
+/// `ny + 2` along y, y fastest, then z. `(x, y, z)` is the cell of `ids[0]` in the world. `out` has one
+/// byte per block, y fastest, then z, then x: 4 if the cell is one further along x, plus 2 for y, plus 1
+/// for z. Bytes between eight equal biomes are left alone, because every choice is the same there.
+@overflow(wrap)
+pub fn choose(mut m: Corners, ids: [u16], x: i32, y: i32, z: i32, ny: u64, seed: i64, mut out: [u8]) {
+    let n = ny + 2
+    assert ids.len() == 36 * n && out.len() == 1024 * ny
+    if m.known.len() != ids.len() {
+        m.known = std.Vec.filled(ids.len(), false)
+        m.at = std.Vec.filled(ids.len(), [0.0f64; 3])
+    }
+    for k in mut m.known { k = false }
+    for cx in 0..5u64 {
+        for cz in 0..5u64 {
+            let col = (cx * 6 + cz) * n
+            for cy in 0..n - 1 {
+                let i = col + cy
+                let one = ids[i]
+                let near = [i, i + n, i + 1, i + n + 1, i + 6 * n, i + 7 * n, i + 6 * n + 1, i + 7 * n + 1]
+                let even = true
+                for q in near { even = even && ids[q] == one }
+                if even { continue }
+                for q in near {
+                    if !m.known[q] {
+                        m.known[q] = true
+                        m.at[q] = moved(seed, x + (q / (6 * n)).to_i32(), y + (q % n).to_i32(), z + (q / n % 6).to_i32())
+                    }
+                }
+                let corners = [m.at[q] for q in near]
+                cell(corners.view_of(), cx, cy, cz, ny, mut out)
+            }
+        }
+    }
+}
+
+/// The blocks between eight corners, listed z first, then y, then x.
+@overflow(wrap)
+priv fn cell(corners: [[f64; 3]], cx: u64, cy: u64, cz: u64, ny: u64, mut out: [u8]) {
+    for ix in 0..4u64 {
+        let bx = cx * 4 + ix
+        if bx < 2 || bx >= 18 { continue }
+        for iz in 0..4u64 {
+            let bz = cz * 4 + iz
+            if bz < 2 || bz >= 18 { continue }
+            for iy in 0..4u64 {
+                let by = cy * 4 + iy
+                if by < 2 || by >= ny * 4 + 2 { continue }
+                let best = std.f64.INFINITY
+                let found: u8 = 0
+                for k in 0..8u64 {
+                    let dx = ix.to_f64() / 4.0 - (k >> 2).to_f64() + corners[k][0]
+                    let dy = iy.to_f64() / 4.0 - ((k >> 1) & 1).to_f64() + corners[k][1]
+                    let dz = iz.to_f64() / 4.0 - (k & 1).to_f64() + corners[k][2]
+                    let d = dx * dx + dy * dy + dz * dz
+                    if d < best { best = d; found = k.to_u8() }
+                }
+                out[((bx - 2) * 16 + bz - 2) * ny * 4 + by - 2] = found
+            }
+        }
+    }
+}

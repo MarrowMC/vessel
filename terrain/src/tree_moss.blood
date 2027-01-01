@@ -1,0 +1,91 @@
+/// The carpet of pale moss: it climbs the blocks beside it, up to two blocks high.
+namespace terrain.tree_moss
+
+/// How high a carpet stands at one side.
+const NONE: u8 = 0
+const LOW: u8 = 1
+const TALL: u8 = 2
+
+pub struct Carpets {
+    /// The states by number: 1 for a carpet that lies on the ground, plus 2, 6, 18 and 54 times the height
+    /// at the north, east, south and west.
+    states: Vec<u16>
+    number_of: Map<u16, u8>
+    /// The lowest and the highest of them.
+    least: u16
+    most: u16
+    /// Blocks whose north, east, south or west face carries moss.
+    holds: Vec<terrain.blocks.Set>
+    loose: terrain.blocks.Set
+    air: terrain.blocks.Set
+    /// The carpet without anything beside it.
+    flat: u16
+}
+
+const WAYS: [str; 4] = ["north", "east", "south", "west"]
+const STEPS: [u8; 4] = [2, 6, 18, 54]
+
+pub fn read(b: terrain.blocks.Blocks) -> Carpets fails { terrain.Unsupported } {
+    let block = b.named("pale_moss_carpet")?
+    let c = Carpets { states: [], number_of: Map.new(), least: 65535, most: 0, holds: [], loose: b.mark("replaceable")?, air: b.mark("air")?, flat: block.default }
+    for n in 0..162u8 {
+        let s = b.must(block.default, "bottom", if n & 1 == 1 { "true" } else { "false" })?
+        for i in 0..4u64 { s = b.must(s, WAYS[i], ["none", "low", "tall"][(n / STEPS[i] % 3).to_u64()])? }
+        c.states.push(s)
+        c.number_of.insert(s, n)
+        c.least = std.num.min(c.least, s)
+        c.most = std.num.max(c.most, s)
+    }
+    for way in WAYS { c.holds.push(b.mark("holds $way")?) }
+    c
+}
+
+@inline(always)
+pub fn Carpets.has(c: Carpets, s: u16) -> bool { s >= c.least && s <= c.most && c.number_of.lookup(s) is .Some(_) }
+
+priv fn height(n: u8, side: u64) -> u8 { n / STEPS[side] % 3 }
+
+priv fn lies(n: u8) -> bool { n & 1 == 1 }
+
+/// The carpet as its neighbours have it. `climb`: at all sides that carry it, not only where it is.
+@overflow(wrap)
+priv fn Carpets.fitted(c: Carpets, mut w: terrain.world.World, x: i32, y: i32, z: i32, n: u8, climb: bool) -> u8 {
+    let everywhere = climb || lies(n)
+    let out: u8 = n & 1
+    for side in 0..4u64 {
+        // It hangs on the face that looks at it.
+        let holds = c.holds[side ^ 2].has(w.get(x + terrain.tree_kit.SIDE_X[side], y, z + terrain.tree_kit.SIDE_Z[side]))
+        let h = if !holds { NONE } else if everywhere { LOW } else { height(n, side) }
+        if h == LOW {
+            if c.number_of.lookup(w.get(x, y + 1, z)) is .Some(above) { if height(above, side) != NONE && !lies(above) { h = TALL } }
+            if !lies(n) { if c.number_of.lookup(w.get(x, y - 1, z)) is .Some(below) { if height(below, side) == NONE { h = NONE } } }
+        }
+        out = out + h * STEPS[side]
+    }
+    out
+}
+
+/// What a carpet becomes when a neighbour has changed, 0 if it can not stay.
+pub fn Carpets.answer(c: Carpets, mut w: terrain.world.World, x: i32, y: i32, z: i32, s: u16) -> u16 {
+    let n = c.number_of.lookup(s) ?? 0
+    let below = w.get(x, y - 1, z)
+    if lies(n) { if c.air.has(below) { return 0 } } else if !lies(c.number_of.lookup(below) ?? 0) { return 0 }
+    let now = c.fitted(mut w, x, y, z, n, false)
+    if now == 0 { 0 } else { c.states[now.to_u64()] }
+}
+
+/// Lays a carpet and lets it climb, at each side by chance. The chance comes from the world's own stream.
+pub fn Carpets.lay(c: Carpets, mut w: terrain.world.World, x: i32, y: i32, z: i32) {
+    let flat = c.number_of.lookup(c.flat) ?? 1
+    let n = c.fitted(mut w, x, y, z, flat, true)
+    w.set(x, y, z, c.states[n.to_u64()])
+    let was = w.get(x, y + 1, z)
+    let above = c.number_of.lookup(was)
+    if above is .Some(a) { if lies(a) { return } } else if !c.loose.has(was) { return }
+    let top = c.fitted(mut w, x, y + 1, z, flat & ~1u8, true)
+    for side in 0..4u64 { if height(top, side) != NONE { if !w.loose.flip() { top = top - height(top, side) * STEPS[side] } } }
+    if top == 0 || c.states[top.to_u64()] == was { return }
+    w.set(x, y + 1, z, c.states[top.to_u64()])
+    let last = c.fitted(mut w, x, y, z, n, true)
+    w.set(x, y, z, c.states[last.to_u64()])
+}

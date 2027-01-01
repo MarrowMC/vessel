@@ -1,0 +1,406 @@
+/// Large things of ice: spikes on snowy plains, blue ice, icebergs, and crevasses in glaciers.
+namespace terrain.ice
+
+priv fn ceil(x: f32) -> i32 { -terrain.ore.floor(-x.to_f64()) }
+
+// ---- spikes ----
+
+pub struct Spike { state: u16, ground: terrain.check.Test, soft: terrain.check.Test }
+
+/// Two cones with a common base in the layer of `y`, the middle. `width` is their radius there.
+@derive(Copy)
+priv struct Cones { y: i32, height: i32, width: i32 }
+
+/// Roots end at this height of the world, however deep the ground is.
+const ROOT_END: i32 = 50
+/// How long the roots away from the corners are before their first gap.
+const LONG_RUN: i32 = 50
+
+/// A spindle of ice that floats up to three blocks above the ground, or far above it, on roots with gaps.
+@overflow(wrap)
+pub fn Spike.place(it: Spike, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    let ground = ground_below(mut w, x, y, z)
+    if !it.ground.holds(mut w, x, ground, z) { return false }
+    let c = Cones.draw(mut d, ground)
+    it.build(mut w, mut d, c, x, z)
+    let wide: i32 = if c.width > 1 { 1 } else { 0 }
+    for dx in -wide..=wide { for dz in -wide..=wide {
+        let run = if dx != 0 && dz != 0 { d.below(5) } else { LONG_RUN }
+        it.root(mut w, mut d, run, x + dx, c.y - 1, z + dz)
+    } }
+    true
+}
+
+/// The first block that is not air, or the last one that is looked at.
+@overflow(wrap)
+priv fn ground_below(mut w: terrain.world.World, x: i32, y: i32, z: i32) -> i32 {
+    let last = w.min_y + 2
+    let py = y
+    while py > last {
+        let s = w.get(x, py, z)
+        if !w.is_air(s) { break }
+        py = py - 1
+    }
+    py
+}
+
+@overflow(wrap)
+priv fn Cones.draw(mut d: terrain.dice.Dice, ground: i32) -> Cones {
+    let y = ground + d.below(4)
+    let height = d.between(7, 10)
+    let width = height / 4 + d.below(2)
+    if width > 1 && d.below(60) == 0 { y = y + d.between(10, 39) }
+    Cones { y, height, width }
+}
+
+/// Whether ice may take the place of a block, whose state is `s`.
+@inline
+priv fn Spike.gives_way(it: Spike, mut w: terrain.world.World, s: u16, x: i32, y: i32, z: i32) -> bool { w.is_air(s) || it.soft.holds(mut w, x, y, z) }
+
+/// Makes a block ice if it gives way.
+priv fn Spike.freeze(it: Spike, mut w: terrain.world.World, x: i32, y: i32, z: i32) {
+    let s = w.get(x, y, z)
+    if it.gives_way(mut w, s, x, y, z) { w.set(x, y, z, it.state) }
+}
+
+@overflow(wrap)
+priv fn Spike.build(it: Spike, mut w: terrain.world.World, mut d: terrain.dice.Dice, c: Cones, x: i32, z: i32) {
+    for u in 0..c.height {
+        let size = (1.0f32 - u.to_f32() / c.height.to_f32()) * c.width.to_f32()
+        let r = ceil(size)
+        // Both cones are drawn at once, because a block that is missing above is missing below, too.
+        let mirrored = u > 0 && r > 1
+        for dx in -r..=r { for dz in -r..=r {
+            if !is_within(dx, dz, size) { continue }
+            let rim = dx == r || dx == -r || dz == r || dz == -r
+            if rim && d.unit32() > 0.75 { continue }
+            it.freeze(mut w, x + dx, c.y + u, z + dz)
+            if mirrored { it.freeze(mut w, x + dx, c.y - u, z + dz) }
+        } }
+    }
+}
+
+/// Whether a column is part of a layer. The one in the middle is, however thin the layer.
+@inline(always)
+priv fn is_within(dx: i32, dz: i32, size: f32) -> bool {
+    if dx == 0 && dz == 0 { return true }
+    let ax = std.f32.abs(dx.to_f32()) - 0.25
+    let az = std.f32.abs(dz.to_f32()) - 0.25
+    ax * ax + az * az <= size * size
+}
+
+/// One column of ice from `y` down to the first block that holds it up. `run` is what is left until its next gap.
+@overflow(wrap)
+priv fn Spike.root(it: Spike, mut w: terrain.world.World, mut d: terrain.dice.Dice, run: i32, x: i32, y: i32, z: i32) {
+    let (left, py) = (run, y)
+    while py > ROOT_END {
+        let s = w.get(x, py, z)
+        if s != it.state && !it.gives_way(mut w, s, x, py, z) { return }
+        w.set(x, py, z, it.state)
+        py = py - 1
+        left = left - 1
+        if left <= 0 {
+            py = py - d.below(5) - 1
+            left = d.below(5)
+        }
+    }
+}
+
+pub fn read_spike(n: terrain.check.Names, v: std.json.Value) -> Spike fails { terrain.Unsupported } {
+    Spike {
+        state: n.blocks.state(terrain.amount.part(v, "state")?)?, ground: terrain.check.read(n, terrain.amount.part(v, "can_place_on")?)?
+        soft: terrain.check.read(n, terrain.amount.part(v, "can_replace")?)?
+    }
+}
+
+// ---- blue ice ----
+
+/// The data pack says nothing about it. `sea` is the height of the sea level.
+pub struct Blue {
+    sea: i32
+    state: u16
+    blue: terrain.blocks.Set
+    packed: terrain.blocks.Set
+    water: terrain.blocks.Set
+    /// What a lump grows into.
+    soft: terrain.blocks.Set
+}
+
+/// How often a lump tries to grow by one block.
+const GROWTHS: i32 = 200
+
+/// A lump in the sea that starts at packed ice and grows block by block, narrower the deeper it hangs.
+@overflow(wrap)
+pub fn Blue.place(it: Blue, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    if y >= it.sea { return false }
+    if !it.water.has(w.get(x, y, z)) && !it.water.has(w.get(x, y - 1, z)) { return false }
+    // Side 0 is the one below, which does not count here.
+    if !touches(mut w, it.packed, 1, x, y, z) { return false }
+    w.set(x, y, z, it.state)
+    for _ in 0..GROWTHS {
+        let up = d.below(5) - d.below(6)
+        let range = if up >= 2 { 3 } else { 3 + up / 2 }
+        let px = x + d.below(range) - d.below(range)
+        let pz = z + d.below(range) - d.below(range)
+        if it.soft.has(w.get(px, y + up, pz)) && touches(mut w, it.blue, 0, px, y + up, pz) { w.set(px, y + up, pz, it.state) }
+    }
+    true
+}
+
+/// Whether a neighbour of a block is in a set, from side `first` on in the order of `terrain.world.beside`.
+priv fn touches(mut w: terrain.world.World, set: terrain.blocks.Set, first: u64, x: i32, y: i32, z: i32) -> bool {
+    for side in first..6 {
+        let (ax, ay, az) = terrain.world.beside(x, y, z, side)
+        if set.has(w.get(ax, ay, az)) { return true }
+    }
+    false
+}
+
+pub fn read_blue(n: terrain.check.Names) -> Blue fails { terrain.Unsupported } {
+    let b = n.blocks
+    let water = b.block("water")?
+    let packed = b.block("packed_ice")?
+    let soft = b.mark("air")?.or(water).or(packed).or(b.block("ice")?)
+    Blue { sea: n.span.sea, state: b.named("blue_ice")?.default, blue: b.block("blue_ice")?, packed, water, soft }
+}
+
+// ---- icebergs ----
+
+pub struct Berg {
+    /// What it is made of.
+    state: u16
+    sea: i32
+    /// What an iceberg grows into, and what of it a notch and the smoothing take away again.
+    soft: terrain.blocks.Set
+    ice: terrain.blocks.Set
+    thin_snow: terrain.blocks.Set
+    water: terrain.blocks.Set
+    snow_block: u16
+    still_water: u16
+}
+
+const FULL_TURN: f64 = 6.283185307179586
+const QUARTER_TURN: f64 = 1.5707963267948966
+
+/// An angle by its sine and cosine.
+@derive(Copy)
+priv struct Turn { sin: f64, cos: f64 }
+
+priv fn turn(angle: f64) -> Turn { Turn { sin: terrain.angle.sin(angle), cos: terrain.angle.cos(angle) } }
+
+/// How far a block is outside an oval around the origin: -1 in the middle, 0 at the rim. Half axes may be 0 or
+/// negative.
+@inline(always)
+priv fn Turn.outside(t: Turn, x: i32, z: i32, half_length: i32, half_width: i32) -> f64 {
+    let along = (x.to_f64() * t.cos - z.to_f64() * t.sin) / half_length.to_f64()
+    let across = (x.to_f64() * t.sin + z.to_f64() * t.cos) / half_width.to_f64()
+    along * along + across * across - 1.0
+}
+
+/// The measures of one iceberg, and the column it stands at. The long sort is an oval with a flat top, the other
+/// one a cone.
+@derive(Copy)
+priv struct Mass {
+    x: i32
+    z: i32
+    long: bool
+    snowy: bool
+    angle: f64
+    half_length: i32
+    half_width: i32
+    height: i32
+    depth: i32
+    width: i32
+}
+
+@overflow(wrap)
+priv fn measures(mut d: terrain.dice.Dice, x: i32, z: i32) -> Mass {
+    let snowy = d.unit64() > 0.7
+    let angle = d.unit64() * FULL_TURN
+    let half_length = 11 - d.below(5)
+    let half_width = 3 + d.below(3)
+    let long = d.unit64() > 0.7
+    let height = if long { 6 + d.below(6) } else { 3 + d.below(15) }
+    if !long && d.unit64() > 0.9 { height = height + 7 + d.below(19) }
+    let depth = std.num.min(height + d.below(11), 18)
+    let width = std.num.min(height + d.below(7) - d.below(5), 11)
+    Mass { x, z, long, snowy, angle, half_length, half_width, height, depth, width }
+}
+
+/// How far from the middle there can be ice.
+priv fn Mass.reach(m: Mass) -> i32 { if m.long { m.half_length } else { 11 } }
+
+/// The ragged radius of a cone at height `h`.
+@inline(always)
+@overflow(wrap)
+priv fn Mass.radius_above(m: Mass, mut d: terrain.dice.Dice, h: i32) -> i32 {
+    let steep = m.height.to_f32() * (3.5 - d.unit32())
+    let share = if m.height > 15 + d.below(5) {
+        // High ones are slim, with a foot that is less so.
+        let slim = if h < 3 + d.below(6) { h / 2 } else { h }
+        slim.to_f32() / (steep * 0.4)
+    } else { (h * h).to_f32() / steep }
+    ceil((1.0 - share) * m.width.to_f32() / 2.0)
+}
+
+/// The ragged radius `down` blocks below the sea level, of ice that ends at `depth`.
+@inline(always)
+@overflow(wrap)
+priv fn Mass.radius_below(m: Mass, mut d: terrain.dice.Dice, down: i32, depth: i32) -> i32 {
+    let steep = 1.0 + d.unit32() / 2.0
+    ceil((1.0 - down.to_f32() / (depth.to_f32() * steep)) * m.width.to_f32() / 2.0)
+}
+
+/// How far a block is outside a circle, roughened by a draw.
+@inline(always)
+@overflow(wrap)
+priv fn outside_circle(mut d: terrain.dice.Dice, x: i32, z: i32, radius: i32) -> f64 {
+    let rough = 10.0 * std.num.clamp(d.unit32(), 0.2f32, 0.8f32) / radius.to_f32()
+    rough.to_f64() + (x * x).to_f64() + (z * z).to_f64() - (radius * radius).to_f64()
+}
+
+/// An iceberg at sea level, whatever the height of the spot.
+pub fn Berg.place(it: Berg, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    let m = measures(mut d, x, z)
+    let t = turn(m.angle)
+    it.build_above(mut w, mut d, m, t)
+    it.smooth(mut w, m)
+    it.build_below(mut w, mut d, m, t)
+    if d.unit64() > (if m.long { 0.1 } else { 0.7 }) { it.notch(mut w, mut d, m) }
+    true
+}
+
+@overflow(wrap)
+priv fn Berg.build_above(it: Berg, mut w: terrain.world.World, mut d: terrain.dice.Dice, m: Mass, t: Turn) {
+    let reach = m.reach()
+    for x in -reach..reach { for z in -reach..reach {
+        // The oval only gets narrower with the height, and what is outside draws nothing.
+        let foot = if m.long { t.outside(x, z, reach, m.half_width) } else { 0.0 }
+        if m.long && foot >= 0.0 { continue }
+        for h in 0..m.height {
+            let left = m.height - h
+            let outside = foot
+            if !m.long {
+                let radius = m.radius_above(mut d, h)
+                if x >= radius { continue }
+                outside = outside_circle(mut d, x, z, radius)
+            } else if h > 0 && left <= 3 { outside = t.outside(x, z, reach, m.half_width - (4 - left)) }
+            if outside < 0.0 { it.build(mut w, mut d, m, x, h, z, outside, left, m.height) }
+        }
+    } }
+}
+
+@overflow(wrap)
+priv fn Berg.build_below(it: Berg, mut w: terrain.world.World, mut d: terrain.dice.Dice, m: Mass, t: Turn) {
+    let reach = m.reach()
+    for x in -reach..reach { for z in -reach..reach { for down in 1..m.depth {
+        let radius = m.radius_below(mut d, down, m.depth)
+        if x >= radius { continue }
+        let outside = if m.long {
+            let half_length = ceil(reach.to_f32() * (1.0 - (down * down).to_f32() / (m.depth.to_f32() * 8.0)))
+            t.outside(x, z, half_length, m.half_width)
+        } else { outside_circle(mut d, x, z, radius) }
+        if outside < 0.0 { it.build(mut w, mut d, m, x, -down, z, outside, m.depth + down, m.depth) }
+    } } }
+}
+
+/// Builds one block at height `h` over the sea level, which is `outside` the shape by less than 0: the rim has gaps.
+/// `left` layers of `size` are still to come.
+@overflow(wrap)
+priv fn Berg.build(it: Berg, mut w: terrain.world.World, mut d: terrain.dice.Dice, m: Mass, x: i32, h: i32, z: i32, outside: f64, left: i32, size: i32) {
+    let rim = if m.long { -0.5 } else { (-6 - d.below(3)).to_f64() }
+    if outside > rim && d.unit64() > 0.9 { return }
+    let (px, py, pz) = (m.x + x, it.sea + h, m.z + z)
+    let old = w.get(px, py, pz)
+    if !it.soft.has(old) { return }
+    let bare = m.long && d.unit64() <= 0.05
+    let state = it.state
+    if m.snowy && !it.water.has(old) {
+        let cover = d.below(std.num.max(1i32, size / (if m.long { 3 } else { 2 }))).to_f64() + size.to_f64() * 0.6
+        if !bare && left.to_f64() <= cover { state = it.snow_block }
+    }
+    w.set(px, py, pz, state)
+}
+
+/// Takes away what floats above the sea and single blocks that stick out.
+@overflow(wrap)
+priv fn Berg.smooth(it: Berg, mut w: terrain.world.World, m: Mass) {
+    let r = if m.long { m.half_length } else { m.width / 2 }
+    for x in m.x - r..=m.x + r { for z in m.z - r..=m.z + r { for y in it.sea..=it.sea + m.height {
+        let s = w.get(x, y, z)
+        let icy = it.ice.has(s)
+        if !icy && !it.thin_snow.has(s) { continue }
+        if w.is_air(w.get(x, y - 1, z)) {
+            w.set(x, y, z, 0)
+            w.set(x, y + 1, z, 0)
+        } else if icy && it.sticks_out(mut w, x, y, z) { w.set(x, y, z, 0) }
+    } } }
+}
+
+@overflow(wrap)
+priv fn Berg.sticks_out(it: Berg, mut w: terrain.world.World, x: i32, y: i32, z: i32) -> bool {
+    let bare: i32 = 0
+    for side in 2..6u64 { let (ax, ay, az) = terrain.world.beside(x, y, z, side); if !it.ice.has(w.get(ax, ay, az)) { bare = bare + 1 } }
+    bare >= 3
+}
+
+/// Cuts a notch through an iceberg, above the water and below.
+@overflow(wrap)
+priv fn Berg.notch(it: Berg, mut w: terrain.world.World, mut d: terrain.dice.Dice, m: Mass) {
+    let sign_x: i32 = if d.flip() { -1 } else { 1 }
+    let sign_z: i32 = if d.flip() { -1 } else { 1 }
+    let off_x = m.notch_offset(mut d)
+    let off_z = m.notch_offset(mut d)
+    if m.long {
+        off_x = d.below(std.num.max(1i32, m.half_length - 5))
+        off_z = off_x
+    }
+    let (mx, mz) = (sign_x * off_x, sign_z * off_z)
+    let t = turn(if m.long { m.angle + QUARTER_TURN } else { d.unit64() * FULL_TURN })
+    for h in 0..m.height - 3 {
+        let radius = m.radius_above(mut d, h)
+        it.cut(mut w, m, t, mx, mz, h, radius)
+    }
+    let down: i32 = 1
+    while down < m.height - d.below(5) {
+        let radius = m.radius_below(mut d, down, m.height)
+        it.cut(mut w, m, t, mx, mz, -down, radius)
+        down = down + 1
+    }
+}
+
+/// How far the middle of a notch is from that of the iceberg, along x or z.
+@overflow(wrap)
+priv fn Mass.notch_offset(m: Mass, mut d: terrain.dice.Dice) -> i32 {
+    let half = m.width / 2
+    let near = d.below(std.num.max(1i32, half - 2))
+    if d.flip() { half + 1 - d.below(std.num.max(1i32, m.width - half - 1)) } else { near }
+}
+
+/// Takes the ice out of an oval around `(mx, mz)` in the layer at height `h` over the sea level.
+@overflow(wrap)
+priv fn Berg.cut(it: Berg, mut w: terrain.world.World, m: Mass, t: Turn, mx: i32, mz: i32, h: i32, radius: i32) {
+    let half_length = radius + 1 + m.half_length / 3
+    let half_width = std.num.min(radius - 3, 3i32) + m.half_width / 2 - 1
+    let y = it.sea + h
+    // The square lies around the iceberg, not around the oval: that cuts the far end off, as in the game.
+    for x in -half_length..half_length { for z in -half_length..half_length {
+        if !(t.outside(x - mx, z - mz, half_length, half_width) < 0.0) { continue }
+        let (px, pz) = (m.x + x, m.z + z)
+        if !it.ice.has(w.get(px, y, pz)) { continue }
+        if h < 0 { w.set(px, y, pz, it.still_water); continue }
+        w.set(px, y, pz, 0)
+        if it.thin_snow.has(w.get(px, y + 1, pz)) { w.set(px, y + 1, pz, 0) }
+    } }
+}
+
+pub fn read_berg(n: terrain.check.Names, v: std.json.Value) -> Berg fails { terrain.Unsupported } {
+    let b = n.blocks
+    let water = b.block("water")?
+    let snow_blocks = b.block("snow_block")?
+    Berg {
+        state: b.state(terrain.amount.part(v, "state")?)?, sea: n.span.sea, soft: b.mark("air")?.or(snow_blocks).or(b.block("ice")?).or(water)
+        ice: b.block("packed_ice")?.or(b.block("blue_ice")?).or(snow_blocks), thin_snow: b.block("snow")?, water
+        snow_block: b.named("snow_block")?.default, still_water: b.named("water")?.default
+    }
+}

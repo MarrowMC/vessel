@@ -1,0 +1,263 @@
+/// The same calls for a host that is not written in Blood. See `README.md` for the contract.
+///
+/// Handles are checked numbers, not pointers. Calls on a worker return `INVALID` for a wrong or closed
+/// handle and `BUSY` while another thread uses the worker.
+namespace terrain.abi
+
+pub const INVALID: i32 = -1
+pub const BUSY: i32 = -2
+
+/// A program shared by its threads and the memory of one of them.
+priv linear struct Bench {
+    program: Shared<terrain.Program>
+    worker: terrain.Worker
+}
+
+/// Compiles a dimension. Returns a handle, or 0 with the reason in `why`, ended by a zero byte.
+@export("vessel_terrain_compile")
+pub fn compile(document: [u8], seed: i64, mut why: [u8]) -> u64 {
+    try {
+        let p = terrain.compile(document.to_str()?, seed)?
+        match std.hot.try_box_new_shared(Shared.new(move p)) {
+            .Ok(handle) => handle
+            .Err(p) => { Shared.release(move p); say(mut why, "out of memory"); 0 }
+        }
+    } catch {
+        terrain.Unsupported { why: reason } => { say(mut why, reason); 0 }
+        std.Malformed { .. } => { say(mut why, "the document is not text"); 0 }
+    }
+}
+
+/// Makes the memory for one thread that runs program `handle`. Returns a handle, or 0.
+///
+/// Many threads may start on one program at the same moment.
+@export("vessel_terrain_worker")
+pub fn worker(handle: u64) -> u64 {
+    match shared(handle) {
+        .Some(program) => {
+            let w = program.with { p => terrain.Worker.new(p) }
+            match std.hot.try_box_new_shared(Bench { program: move program, worker: move w }) {
+                .Ok(made) => made
+                .Err(b) => { drop(move b); 0 }
+            }
+        }
+        .None => 0
+    }
+}
+
+/// One more owner of a program. Another thread holds it only while it counts itself in, so this waits.
+pub fn shared(handle: u64) -> Option<Shared<terrain.Program>> {
+    loop {
+        match std.hot.try_box_lease(handle, std.hot.box_key<Shared<terrain.Program>>()) {
+            .Claimed(held) => {
+                let (lease, p) = move held
+                let mine = p.share()
+                std.hot.box_restore(move lease, move p)
+                return .Some(move mine)
+            }
+            .Invalid => return .None
+            .Busy => pause()
+        }
+    }
+}
+
+/// Lets other threads work for a moment, for a caller that waits for something short.
+pub fn pause() { let _ = std.sync.Semaphore.new(0).acquire_timeout(1, std.time.millis(1)) }
+
+priv fn drop(move b: Bench) {
+    let Bench { program, .. } = move b
+    Shared.release(move program)
+}
+
+/// Fills a chunk with block codes, see `terrain.Worker.blocks`. `beard` may be empty. Returns 1.
+@export("vessel_terrain_blocks")
+pub fn blocks(handle: u64, cx: i32, cz: i32, beard: [f32], mut out: [u8]) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Bench>()) {
+        .Claimed(held) => {
+            let (lease, b) = move held
+            let Bench { program, worker: w } = move b
+            program.with { p => w.blocks(p, cx, cz, beard, mut out) }
+            std.hot.box_restore(move lease, Bench { program: move program, worker: move w })
+            1
+        }
+        .Invalid => INVALID
+        .Busy => BUSY
+    }
+}
+
+/// Fills the biomes of a chunk, see `terrain.Worker.biomes`. Returns 1, or 0 without biomes.
+@export("vessel_terrain_biomes")
+pub fn biomes(handle: u64, cx: i32, cz: i32, mut out: [u16]) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Bench>()) {
+        .Claimed(held) => {
+            let (lease, b) = move held
+            let Bench { program, worker: w } = move b
+            let ok = program.with { p => w.biomes(p, cx, cz, mut out) }
+            std.hot.box_restore(move lease, Bench { program: move program, worker: move w })
+            if ok { 1 } else { 0 }
+        }
+        .Invalid => INVALID
+        .Busy => BUSY
+    }
+}
+
+/// Picks a biome cell for every block of a chunk, see `terrain.zoom.choose`. `cell` holds x, y and z of
+/// the first biome.
+@export("vessel_terrain_zoom")
+pub fn zoom(handle: u64, ids: [u16], cell: [i32], seed: i64, mut out: [u8]) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Bench>()) {
+        .Claimed(held) => {
+            let (lease, b) = move held
+            let Bench { program, worker: w } = move b
+            w.zoom(ids, cell[0], cell[1], cell[2], seed, mut out)
+            std.hot.box_restore(move lease, Bench { program: move program, worker: move w })
+            1
+        }
+        .Invalid => INVALID
+        .Busy => BUSY
+    }
+}
+
+/// The block at a solid place of the last chunk of `blocks` if a cave is dug there.
+@export("vessel_terrain_dug")
+pub fn dug(handle: u64, x: i32, y: i32, z: i32) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Bench>()) {
+        .Claimed(held) => {
+            let (lease, b) = move held
+            let Bench { program, worker: w } = move b
+            let code = program.with { p => w.dug(p, x, y, z) }
+            std.hot.box_restore(move lease, Bench { program: move program, worker: move w })
+            code.to_i32()
+        }
+        .Invalid => INVALID
+        .Busy => BUSY
+    }
+}
+
+/// Writes the block states of `terrain.Worker.surface` by number, one per line, ended by a zero byte.
+/// Returns how many there are, or 0 with the reason why the surface of this dimension is refused.
+@export("vessel_terrain_states")
+pub fn states(handle: u64, mut out: [u8]) -> i32 {
+    match shared(handle) {
+        .Some(program) => {
+            let count: i32 = 0
+            program.with { p =>
+                try {
+                    let names = p.states()?
+                    say(mut out, std.text.join(names, "\n"))
+                    count = names.len().to_i32()
+                } catch { terrain.Unsupported { why: reason } => { say(mut out, reason) } }
+            }
+            Shared.release(move program)
+            count
+        }
+        .None => INVALID
+    }
+}
+
+/// Finishes the last chunk of `blocks`, see `terrain.Worker.surface`. Returns 1, or 0 if the game's own
+/// code must do this chunk.
+@export("vessel_terrain_surface")
+pub fn surface(handle: u64, cx: i32, cz: i32, ids: [u16], seed: i64, facts: [u8], carve: i32, mut out: [u8], mut heights: [u16]) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Bench>()) {
+        .Claimed(held) => {
+            let (lease, b) = move held
+            let Bench { program, worker: w } = move b
+            let ok = program.with { p => w.surface(p, cx, cz, ids, seed, facts, carve != 0, mut out, mut heights) }
+            std.hot.box_restore(move lease, Bench { program: move program, worker: move w })
+            if ok { 1 } else { 0 }
+        }
+        .Invalid => INVALID
+        .Busy => BUSY
+    }
+}
+
+/// The marks of the carvers for a square of chunks, see `terrain.Worker.carve`. Returns 1, or 0 without
+/// carvers.
+@export("vessel_terrain_carve")
+pub fn carve(handle: u64, x: i32, z: i32, n: i32, mut out: [u64]) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Bench>()) {
+        .Claimed(held) => {
+            let (lease, b) = move held
+            let Bench { program, worker: w } = move b
+            let ok = program.with { p => w.carve(p, x, z, n, mut out) }
+            std.hot.box_restore(move lease, Bench { program: move program, worker: move w })
+            if ok { 1 } else { 0 }
+        }
+        .Invalid => INVALID
+        .Busy => BUSY
+    }
+}
+
+/// Finishes the last chunk of `blocks` like `surface`, with marks from `carve`: `cave` is the part of this
+/// chunk, or empty. Returns 1, or 0 if the game's own code must do this chunk.
+@export("vessel_terrain_finish")
+pub fn finish(handle: u64, cx: i32, cz: i32, ids: [u16], seed: i64, facts: [u8], cave: [u64], mut out: [u8], mut heights: [u16]) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Bench>()) {
+        .Claimed(held) => {
+            let (lease, b) = move held
+            let Bench { program, worker: w } = move b
+            let ok = program.with { p => w.finish(p, cx, cz, ids, seed, facts, cave, mut out, mut heights) }
+            std.hot.box_restore(move lease, Bench { program: move program, worker: move w })
+            if ok { 1 } else { 0 }
+        }
+        .Invalid => INVALID
+        .Busy => BUSY
+    }
+}
+
+/// Samples a function over a grid of nx, ny, nz, x, y, z, sx, sy, sz, see `terrain.Worker.sample`.
+@export("vessel_terrain_sample")
+pub fn sample(handle: u64, which: u32, grid: [i32], mut out: [f32]) -> i32 {
+    let v = terrain.Volume {
+        nx: grid[0], ny: grid[1], nz: grid[2], x: grid[3], y: grid[4], z: grid[5], sx: grid[6], sy: grid[7], sz: grid[8]
+    }
+    match std.hot.try_box_lease(handle, std.hot.box_key<Bench>()) {
+        .Claimed(held) => {
+            let (lease, b) = move held
+            let Bench { program, worker: w } = move b
+            program.with { p => w.sample(p, which.to_u64(), v, mut out) }
+            std.hot.box_restore(move lease, Bench { program: move program, worker: move w })
+            1
+        }
+        .Invalid => INVALID
+        .Busy => BUSY
+    }
+}
+
+/// Frees the memory of a thread. Returns 1, or why it was left as it is.
+@export("vessel_terrain_close_worker")
+pub fn close_worker(handle: u64) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Bench>()) {
+        .Claimed(held) => { let (lease, b) = move held; std.hot.box_retire(move lease); drop(move b); 1 }
+        .Invalid => INVALID
+        .Busy => BUSY
+    }
+}
+
+/// Frees a program once its workers are closed. Returns 1, or why it was left as it is.
+@export("vessel_terrain_close")
+pub fn close(handle: u64) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Shared<terrain.Program>>()) {
+        .Claimed(held) => { let (lease, p) = move held; std.hot.box_retire(move lease); Shared.release(move p); 1 }
+        .Invalid => INVALID
+        .Busy => BUSY
+    }
+}
+
+/// Frees the memory of a thread behind a handle, and its number for others. Returns 1, or why it was left as it is.
+pub fn shut<T: std.Portable + std.Storable>(handle: u64) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<T>()) {
+        .Claimed(held) => { let (lease, _) = move held; std.hot.box_retire(move lease); 1 }
+        .Invalid => INVALID
+        .Busy => BUSY
+    }
+}
+
+pub fn say(mut out: [u8], text: str) {
+    if out.len() == 0 { return }
+    let bytes: [u8] = text
+    let n = if bytes.len() < out.len() { bytes.len() } else { out.len() - 1 }
+    for i in 0..n { out[i] = bytes[i] }
+    out[n] = 0
+}

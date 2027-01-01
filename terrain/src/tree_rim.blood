@@ -1,0 +1,318 @@
+/// The last work on a tree: how far its leaves are from its logs, and what happens along its surface.
+///
+/// The game goes over every face between a block of the tree and one outside, and lets the two answer to
+/// each other. Most faces lie between a leaf and air, where the only answer is that the leaf wants to be
+/// looked at later, and that counts once. Most plants stand as they stood. So this finds out with bits
+/// which faces can matter at all and goes over those, in the game's order.
+namespace terrain.tree_rim
+
+/// The box of one tree with one more column on every side, column after column, a bit per height.
+pub struct Rim {
+    /// Blocks of the tree, with leaves of others that it has reached.
+    full: Vec<u64>
+    /// Its leaves that have not been scheduled yet.
+    leaves: Vec<u64>
+    /// Blocks on both sides of the surface that may answer to a neighbour.
+    loud: Vec<u64>
+    /// Seen, and no leaf that this tree could reach.
+    seen: Vec<u64>
+    now: Vec<u64>
+    next: Vec<u64>
+    /// The place in the world's blocks of height 0 of the box, for each column.
+    first: Vec<i64>
+    /// Faces to look at in one row, turned so that the game's innermost direction is one number.
+    rows: Vec<u64>
+    /// Columns per step along x, and how many there are.
+    wide: u64
+    cells: u64
+    /// The heights of the box that are in the world.
+    heights: u64
+    /// The block of the world at the lowest corner.
+    x: i32
+    y: i32
+    z: i32
+}
+
+pub fn Rim.new() -> Rim {
+    Rim { full: [], leaves: [], loud: [], seen: [], now: [], next: [], first: [], rows: std.Vec.filled(4096, 0u64), wide: 0, cells: 0, heights: 0, x: 0, y: 0, z: 0 }
+}
+
+/// A leaf farther from a log than this can not live.
+const LAST: u64 = 6
+
+const DOWN: u64 = 0
+const UP: u64 = 1
+const NORTH: u64 = 2
+const SOUTH: u64 = 3
+const WEST: u64 = 4
+const EAST: u64 = 5
+
+/// A column outside the 3 x 3 chunks.
+const OUTSIDE: i64 = -4611686018427387904
+
+priv fn clear(mut v: Vec<u64>, n: u64) {
+    while v.len() < n { v.push(0) }
+    for i in 0..n { v[i] = 0 }
+}
+
+/// Finishes the tree in the grove.
+@overflow(wrap)
+pub fn Rim.finish(mut r: Rim, e: terrain.tree_edge.Edges, k: terrain.tree_kit.Kit, mut w: terrain.world.World, g: terrain.tree_grove.Grove) {
+    let nx = (g.to[0] - g.from[0] + 1).to_u64()
+    let nz = (g.to[2] - g.from[2] + 1).to_u64()
+    r.wide = nz + 2
+    r.cells = (nx + 2) * r.wide
+    r.x = g.x + g.from[0] - 1
+    r.y = g.y
+    r.z = g.z + g.from[2] - 1
+    let cells = r.cells
+    clear(mut r.full, cells)
+    clear(mut r.leaves, cells)
+    clear(mut r.loud, cells)
+    clear(mut r.seen, cells)
+    clear(mut r.now, cells)
+    clear(mut r.next, cells)
+    r.first.clear()
+    r.heights = ~0u64
+    // Only few trees reach the lowest or the highest blocks of the world.
+    if !w.inside(g.y) || !w.inside(g.y + 63) {
+        r.heights = 0
+        for y in 0..64i32 { if w.inside(g.y + y) { r.heights = r.heights | (1u64 << y.to_u64()) } }
+    }
+    for i in 0..nx + 2 {
+        let x = r.x + i.to_i32()
+        let at = OUTSIDE
+        for j in 0..nz + 2 {
+            let z = r.z + j.to_i32()
+            // Inside a chunk the next column lies right behind the last one.
+            if j > 0 && (z & 15) != 0 && at != OUTSIDE { at = at + w.ny.to_i64() } else { at = if w.near(x, z) { w.first(x, z).to_i64() + (r.y - w.min_y).to_i64() } else { OUTSIDE } }
+            r.first.push(at)
+        }
+    }
+    for i in 1..nx + 1 {
+        let from = ((g.from[0] + i.to_i32() - 1) * terrain.tree_grove.SIDE + g.from[2] - 1).to_u64()
+        for j in 1..nz + 1 {
+            let c = i * r.wide + j
+            let logs = g.logs.bits[from + j]
+            let hard = logs | g.roots.bits[from + j] | g.others.bits[from + j]
+            r.now[c] = logs
+            r.full[c] = hard
+            if r.first[c] == OUTSIDE { w.strayed = true; continue }
+            r.leaves[c] = g.leaves.bits[from + j] & ~(hard | g.beams[from + j]) & r.heights
+        }
+    }
+    r.spread(k, mut w, g)
+    for i in 1..nx + 1 {
+        let from = ((g.from[0] + i.to_i32() - 1) * terrain.tree_grove.SIDE + g.from[2] - 1).to_u64()
+        for j in 1..nz + 1 { r.full[i * r.wide + j] = r.full[i * r.wide + j] | g.leaves.bits[from + j] }
+    }
+    r.listen(e, mut w, nx, nz)
+    r.along_z(e, k, mut w, nx, nz)
+    r.along_y(e, k, mut w, nx, nz)
+    r.along_x(e, k, mut w, nx, nz)
+}
+
+/// Tells leaves how far they are from a log: from log to leaf to leaf, all of one distance at once.
+@overflow(wrap)
+priv fn Rim.spread(mut r: Rim, k: terrain.tree_kit.Kit, mut w: terrain.world.World, g: terrain.tree_grove.Grove) {
+    let inside = ((2u64 << g.to[1].to_u64()) - 1) & ~((1u64 << g.from[1].to_u64()) - 1) & r.heights
+    let nx = r.cells / r.wide - 2
+    let nz = r.wide - 2
+    // The columns that have something new, at first those of the logs.
+    let a0 = nx + 1
+    let a1: u64 = 0
+    let c0 = nz + 1
+    let c1: u64 = 0
+    for i in 1..nx + 1 {
+        for j in 1..nz + 1 {
+            if r.now[i * r.wide + j] != 0 { a0 = std.num.min(a0, i); a1 = i; c0 = std.num.min(c0, j); c1 = std.num.max(c1, j) }
+        }
+    }
+    for far in 1..=LAST {
+        if a1 == 0 { return }
+        let (b0, b1, d0, d1) = (std.num.max(a0 - 1, 1), std.num.min(a1 + 1, nx), std.num.max(c0 - 1, 1), std.num.min(c1 + 1, nz))
+        a0 = nx + 1
+        a1 = 0
+        c0 = nz + 1
+        c1 = 0
+        for i in b0..b1 + 1 {
+            for j in d0..d1 + 1 {
+                let c = i * r.wide + j
+                let at = r.now[c]
+                let near = ((at << 1) | (at >> 1) | r.now[c - 1] | r.now[c + 1] | r.now[c - r.wide] | r.now[c + r.wide]) & inside & ~(r.full[c] | r.seen[c])
+                if near == 0 { continue }
+                let first = r.first[c]
+                if first == OUTSIDE { w.strayed = true; continue }
+                let got: u64 = 0
+                while near != 0 {
+                    let y = std.u64.trailing_zeros(near)
+                    let bit = 1u64 << y
+                    near = near ^ bit
+                    let p = (first + y.to_i64()).to_u64()
+                    let s = w.block(p)
+                    let was = k.far[s.to_u64()].to_u64()
+                    // What is no leaf, or is nearer to another log, will not change later either.
+                    if was < far { r.seen[c] = r.seen[c] | bit; continue }
+                    // No height map tells one distance from another.
+                    if was != far { w.keep(p, 1); w.write(p, k.at_distance(s, far)) }
+                    got = got | bit
+                }
+                if got == 0 { continue }
+                r.next[c] = got
+                r.full[c] = r.full[c] | got
+                r.leaves[c] = r.leaves[c] | got
+                a0 = std.num.min(a0, i)
+                a1 = i
+                c0 = std.num.min(c0, j)
+                c1 = std.num.max(c1, j)
+            }
+        }
+        // What was new is old now; its place is used for what comes next.
+        for i in b0..b1 + 1 { for j in d0..d1 + 1 { r.now[i * r.wide + j] = 0 } }
+        let held = std.mem.take(mut r.now)
+        r.now = std.mem.replace(mut r.next, move held)
+    }
+}
+
+/// Finds the blocks on both sides of the surface that can answer. Leaves of the tree are known already.
+@overflow(wrap)
+priv fn Rim.listen(mut r: Rim, e: terrain.tree_edge.Edges, mut w: terrain.world.World, nx: u64, nz: u64) {
+    for i in 0..nx + 2 {
+        for j in 0..nz + 2 {
+            let c = i * r.wide + j
+            let full = r.full[c]
+            let north = if j > 0 { r.full[c - 1] } else { 0 }
+            let south = if j <= nz { r.full[c + 1] } else { 0 }
+            let west = if i > 0 { r.full[c - r.wide] } else { 0 }
+            let east = if i <= nx { r.full[c + r.wide] } else { 0 }
+            let out = ((full << 1) | (full >> 1) | north | south | west | east) & ~full
+            let look = out | full & ~(r.leaves[c] | (full << 1) & (full >> 1) & north & south & west & east)
+            if look == 0 { continue }
+            let first = r.first[c]
+            if first == OUTSIDE { w.strayed = true; continue }
+            look = look & r.heights
+            // From above, because a vine hangs on the one above it.
+            let resting: u64 = 0
+            while look != 0 {
+                let y = 63 - std.u64.leading_zeros(look)
+                let bit = 1u64 << y
+                look = look ^ bit
+                let s = w.block((first + y.to_i64()).to_u64())
+                let n = e.nature(s)
+                if n & terrain.tree_edge.MAY_REST != 0 && e.rests(mut w, r.x + i.to_i32(), r.y + y.to_i32(), r.z + j.to_i32(), s, resting & (bit << 1) != 0) { resting = resting | bit; continue }
+                // A log answers to nobody, but leaves of the tree ask how near it is.
+                if n & terrain.tree_edge.HEARS != 0 || n & terrain.tree_edge.NEAR != 0 && out & bit != 0 { r.loud[c] = r.loud[c] | bit }
+            }
+        }
+    }
+}
+
+/// The two blocks at a face answer to each other. `i`, `j` is the column of the inner one, `d` the number
+/// of the outer one's column and `v` its height.
+@overflow(wrap)
+priv fn Rim.face(mut r: Rim, e: terrain.tree_edge.Edges, k: terrain.tree_kit.Kit, mut w: terrain.world.World, i: u64, j: u64, y: u64, d: u64, v: u64, side: u64) {
+    let c = i * r.wide + j
+    let bit = 1u64 << y
+    let x = r.x + i.to_i32()
+    let h = r.y + y.to_i32()
+    let z = r.z + j.to_i32()
+    if r.loud[c] & bit == 0 && (r.loud[d] >> v) & 1 == 0 {
+        if r.leaves[c] & bit != 0 {
+            r.leaves[c] = r.leaves[c] ^ bit
+            e.wake_leaf(mut w, x, h, z, w.block((r.first[c] + y.to_i64()).to_u64()))
+        }
+        return
+    }
+    let (ox, oy, oz) = terrain.world.beside(x, h, z, side)
+    let s = w.get(x, h, z)
+    let other = w.get(ox, oy, oz)
+    let now = e.answer(mut w, x, h, z, side, s, other)
+    if now != s { w.set(x, h, z, now) }
+    let then = e.answer(mut w, ox, oy, oz, side ^ 1, other, now)
+    if then != other { w.set(ox, oy, oz, then) }
+}
+
+/// The faces of column `c` towards column `d` that can matter.
+@inline(always)
+priv fn Rim.towards(r: Rim, c: u64, d: u64) -> u64 { r.full[c] & ~r.full[d] & (r.leaves[c] | r.loud[c] | r.loud[d]) }
+
+/// All faces to the north and the south: x, then y, then z.
+@overflow(wrap)
+priv fn Rim.along_z(mut r: Rim, e: terrain.tree_edge.Edges, k: terrain.tree_kit.Kit, mut w: terrain.world.World, nx: u64, nz: u64) {
+    for i in 1..nx + 1 {
+        let any: u64 = 0
+        for j in 1..nz + 1 {
+            let c = i * r.wide + j
+            if r.full[c] == 0 { continue }
+            let both = r.towards(c, c - 1) | r.towards(c, c + 1)
+            any = any | both
+            while both != 0 { let y = std.u64.trailing_zeros(both); both = both & (both - 1); r.rows[y] = r.rows[y] | (1u64 << (j - 1)) }
+        }
+        while any != 0 {
+            let y = std.u64.trailing_zeros(any)
+            any = any & (any - 1)
+            let row = r.rows[y]
+            r.rows[y] = 0
+            while row != 0 {
+                let j = std.u64.trailing_zeros(row) + 1
+                row = row & (row - 1)
+                let c = i * r.wide + j
+                if (r.full[c - 1] >> y) & 1 == 0 { r.face(e, k, mut w, i, j, y, c - 1, y, NORTH) }
+                if (r.full[c + 1] >> y) & 1 == 0 { r.face(e, k, mut w, i, j, y, c + 1, y, SOUTH) }
+            }
+        }
+    }
+}
+
+/// All faces below and above: z, then x, then y.
+@overflow(wrap)
+priv fn Rim.along_y(mut r: Rim, e: terrain.tree_edge.Edges, k: terrain.tree_kit.Kit, mut w: terrain.world.World, nx: u64, nz: u64) {
+    for j in 1..nz + 1 {
+        for i in 1..nx + 1 {
+            let c = i * r.wide + j
+            let full = r.full[c]
+            if full == 0 { continue }
+            let mine = r.leaves[c] | r.loud[c]
+            let low = full & ~(full << 1) & (mine | (r.loud[c] << 1))
+            let high = full & ~(full >> 1) & (mine | (r.loud[c] >> 1))
+            let both = low | high
+            while both != 0 {
+                let y = std.u64.trailing_zeros(both)
+                both = both & (both - 1)
+                if (low >> y) & 1 != 0 { r.face(e, k, mut w, i, j, y, c, y - 1, DOWN) }
+                if (high >> y) & 1 != 0 { r.face(e, k, mut w, i, j, y, c, y + 1, UP) }
+            }
+        }
+    }
+}
+
+/// All faces to the west and the east: y, then z, then x.
+@overflow(wrap)
+priv fn Rim.along_x(mut r: Rim, e: terrain.tree_edge.Edges, k: terrain.tree_kit.Kit, mut w: terrain.world.World, nx: u64, nz: u64) {
+    let any: u64 = 0
+    for i in 1..nx + 1 {
+        for j in 1..nz + 1 {
+            let c = i * r.wide + j
+            if r.full[c] == 0 { continue }
+            let both = r.towards(c, c - r.wide) | r.towards(c, c + r.wide)
+            any = any | both
+            while both != 0 { let y = std.u64.trailing_zeros(both); both = both & (both - 1); r.rows[y * 64 + j - 1] = r.rows[y * 64 + j - 1] | (1u64 << (i - 1)) }
+        }
+    }
+    while any != 0 {
+        let y = std.u64.trailing_zeros(any)
+        any = any & (any - 1)
+        for j in 1..nz + 1 {
+            let row = r.rows[y * 64 + j - 1]
+            if row == 0 { continue }
+            r.rows[y * 64 + j - 1] = 0
+            while row != 0 {
+                let i = std.u64.trailing_zeros(row) + 1
+                row = row & (row - 1)
+                let c = i * r.wide + j
+                if (r.full[c - r.wide] >> y) & 1 == 0 { r.face(e, k, mut w, i, j, y, c - r.wide, y, WEST) }
+                if (r.full[c + r.wide] >> y) & 1 == 0 { r.face(e, k, mut w, i, j, y, c + r.wide, y, EAST) }
+            }
+        }
+    }
+}

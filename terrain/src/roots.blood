@@ -1,0 +1,115 @@
+/// Root systems: something that stands on the land above a cave, with a column of roots down to the cave.
+namespace terrain.roots
+
+pub struct Roots {
+    /// What stands above.
+    top: Vec<terrain.feature.Placed>
+    space: i32
+    /// How far away the ground is measured, and by how much its height may differ there.
+    level: i32
+    deviation: i32
+    radius: i32
+    replaceable: terrain.blocks.Set
+    root: terrain.provider.Provider
+    tries: i32
+    tall: i32
+    hanging_radius: i32
+    hanging_span: i32
+    hanging: terrain.provider.Provider
+    /// Where each state that hangs can live.
+    lives: Vec<(u16, terrain.check.Test)>
+    hanging_tries: i32
+    flood: i32
+    allowed: terrain.check.Test
+    water: terrain.blocks.Set
+    lava: terrain.blocks.Set
+    solid: terrain.blocks.Set
+    sturdy: terrain.blocks.Set
+}
+
+/// South, west, north, east.
+const CORNERS: [u64; 4] = [3, 4, 2, 5]
+
+@overflow(wrap)
+pub fn Roots.place(it: Roots, mut k: terrain.feature.Worker, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    let here = w.get(x, y, z)
+    if !w.is_air(here) { return false }
+    for up in 0..it.tall {
+        let py = y + up + 1
+        if w.top(terrain.world.SURFACE, x, z) < py { return true }
+        if !it.allowed.holds(mut w, x, py, z) || !it.has_space(mut w, x, py, z) { continue }
+        let below = w.get(x, py - 1, z)
+        if it.lava.has(below) || !it.solid.has(below) { return true }
+        if !it.top[0].set_down(mut k, mut w, mut d, x, py, z) { continue }
+        for ry in y..y + up { it.dig(mut w, mut d, x, ry, z) }
+        it.hang(mut w, mut d, x, y, z)
+        return true
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn Roots.has_space(it: Roots, mut w: terrain.world.World, x: i32, y: i32, z: i32) -> bool {
+    for i in 1..=it.space {
+        let s = w.get(x, y + i, z)
+        if !w.is_air(s) && (i + 1 > it.flood || !it.water.has(s)) { return false }
+    }
+    if it.level <= 0 { return true }
+    for side in CORNERS {
+        let (sx, _, sz) = terrain.world.beside(0, 0, 0, side)
+        let (px, pz) = (x + sx * it.level, z + sz * it.level)
+        let below = w.get(px, y - it.deviation, pz)
+        let above = w.get(px, y + it.deviation, pz)
+        if w.is_air(below) || !w.is_air(above) { return false }
+    }
+    true
+}
+
+/// A drawn distance, mostly small.
+@overflow(wrap)
+priv fn off(mut d: terrain.dice.Dice, far: i32) -> i32 { let a = d.below(far); a - d.below(far) }
+
+@overflow(wrap)
+priv fn Roots.dig(it: Roots, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) {
+    for _ in 0..it.tries {
+        let px = x + off(mut d, it.radius)
+        let pz = z + off(mut d, it.radius)
+        if !it.replaceable.has(w.get(px, y, pz)) { continue }
+        let s = it.root.certain(mut w, mut d, px, y, pz)
+        w.set(px, y, pz, s)
+    }
+}
+
+@overflow(wrap)
+priv fn Roots.hang(it: Roots, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) {
+    for _ in 0..it.hanging_tries {
+        let px = x + off(mut d, it.hanging_radius)
+        let py = y + off(mut d, it.hanging_span)
+        let pz = z + off(mut d, it.hanging_radius)
+        let here = w.get(px, py, pz)
+        if !w.is_air(here) { continue }
+        let s = it.hanging.certain(mut w, mut d, px, py, pz)
+        for l in it.lives {
+            if l.0 != s { continue }
+            if l.1.holds(mut w, px, py, pz) && it.sturdy.has(w.get(px, py + 1, pz)) { w.set(px, py, pz, s) }
+        }
+    }
+}
+
+pub fn read(doc: std.json.Value, n: terrain.check.Names, seed: u64, v: std.json.Value) -> Roots fails { terrain.Unsupported } {
+    let b = n.blocks
+    let hanging = terrain.provider.read(doc, n, terrain.amount.part(v, "hanging_root_state_provider")?)?
+    if hanging.may_be_none() { fail terrain.Unsupported { why: "hanging roots that may stay as they are" } }
+    let lives: Vec<(u16, terrain.check.Test)> = []
+    for s in hanging.states() { lives.push((s, terrain.asked.ground(b, s)?)) }
+    Roots {
+        top: [terrain.feature.read(doc, n, seed, terrain.amount.part(v, "feature")?, .None)?], space: terrain.tree.whole(v, "required_vertical_space_for_tree", .None)?
+        level: terrain.tree.whole(v, "level_test_distance", .None)?, deviation: terrain.tree.whole(v, "max_level_deviation", .None)?
+        radius: terrain.tree.whole(v, "root_radius", .None)?, replaceable: b.set(terrain.amount.part(v, "root_replaceable")?)?
+        root: terrain.provider.read(doc, n, terrain.amount.part(v, "root_state_provider")?)?, tries: terrain.tree.whole(v, "root_placement_attempts", .None)?
+        tall: terrain.tree.whole(v, "root_column_max_height", .None)?, hanging_radius: terrain.tree.whole(v, "hanging_root_radius", .None)?
+        hanging_span: terrain.tree.whole(v, "hanging_roots_vertical_span", .None)?, hanging: move hanging, lives, hanging_tries: terrain.tree.whole(v, "hanging_root_placement_attempts", .None)?
+        flood: terrain.tree.whole(v, "allowed_vertical_water_for_tree", .None)?, allowed: terrain.check.read(n, terrain.amount.part(v, "allowed_tree_position")?)?
+        water: b.mark("fluid #minecraft:water")?, lava: b.mark("fluid #minecraft:lava")?, solid: b.mark("solid")?, sturdy: b.mark("sturdy down")?
+    }
+}

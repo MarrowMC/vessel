@@ -1,0 +1,56 @@
+/// Lumps of basalt or blackstone inside netherrack: `netherrack_replace_blobs`.
+namespace terrain.nether_blob
+
+pub struct Blob {
+    from: terrain.blocks.Set
+    /// The state in `from` if it is the only one.
+    only: Option<u16>
+    to: u16
+    radius: terrain.amount.Amount
+}
+
+pub fn read(b: terrain.blocks.Blocks, v: std.json.Value) -> Blob fails { terrain.Unsupported } {
+    let block = b.owner(b.state(terrain.amount.part(v, "target")?)?)
+    Blob {
+        from: b.block(block.name)?, only: if block.states.len() == 1 { .Some(block.default) } else { .None }
+        to: b.state(terrain.amount.part(v, "state")?)?, radius: terrain.amount.read(terrain.amount.part(v, "radius")?)?
+    }
+}
+
+/// Looks down from a block for the first one to replace and turns all of its kind around it. The lump is
+/// cut off by three radii and by the largest of them as a sum of the distances on the axes.
+pub fn Blob.place(b: Blob, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y0: i32, z: i32) -> bool {
+    let y = std.num.min(std.num.max(y0, w.min_y + 1), w.min_y + w.ny - 1)
+    loop {
+        if y <= w.min_y + 1 { return false }
+        if b.from.has(w.get(x, y, z)) { break }
+        y = y - 1
+    }
+    let rx = b.radius.draw(mut d)
+    let ry = b.radius.draw(mut d)
+    let rz = b.radius.draw(mut d)
+    let most = std.num.max(rx, std.num.max(ry, rz))
+    // Netherrack has one state, and no height map tells it from what it becomes: then only blocks change.
+    let near = w.near(x - rx, z - rz) && w.near(x + rx, z + rz)
+    let from: Option<u16> = if b.only is .Some(s) { if near && w.alike(s, b.to) { .Some(s) } else { .None } } else { .None }
+    for px in -rx..rx + 1 {
+        for pz in -rz..rz + 1 {
+            let high = std.num.min(ry, most - px.abs() - pz.abs())
+            if high < 0 { continue }
+            if from is .Some(s) { swap(mut w, s, b.to, x + px, y - high, y + high, z + pz); continue }
+            for py in -high..high + 1 { if b.from.has(w.get(x + px, y + py, z + pz)) { w.set(x + px, y + py, z + pz, b.to) } }
+        }
+    }
+    true
+}
+
+/// Turns one state into another between two heights of a column.
+@overflow(wrap)
+priv fn swap(mut w: terrain.world.World, from: u16, to: u16, x: i32, lo: i32, hi: i32, z: i32) {
+    let first = w.first(x, z)
+    let a = first + (std.num.max(lo - w.min_y, 0)).to_u64()
+    let b = first + (std.num.min(hi - w.min_y, w.ny - 1) + 1).to_u64()
+    if b > a { w.keep(a, b - a) }
+    // No branch: whether a block is netherrack is hard to guess at the edges of caves.
+    for i in a..b { let s = w.block(i); w.write(i, if s == from { to } else { s }) }
+}

@@ -1,0 +1,566 @@
+/// Underground water and lava: which fluid, or rock, fills a block whose density is not positive.
+namespace terrain.fluid
+
+pub const AIR: u8 = 0
+pub const SOLID: u8 = 1
+/// The dimension's own fluid, whatever block that is.
+pub const SEA: u8 = 2
+pub const LAVA: u8 = 3
+/// Set when the fluid must be asked to flow once the chunk is in the world.
+pub const FLOWS: u8 = 0x80
+
+/// What the dimension's own fluid is to the rules.
+@derive(Copy, Eq)
+pub enum Kind { Water, Lava, Air, Other }
+
+/// A fluid up to a height.
+@derive(Copy, Eq)
+priv struct Level {
+    top: i32
+    kind: Kind
+}
+
+/// The functions of a dimension with aquifers.
+@derive(Copy)
+pub struct Rules {
+    pub barrier: u32
+    /// No value of the barrier function is further from 0.
+    pub barrier_reach: f64
+    pub flooded: u32
+    pub spread: u32
+    pub lava: u32
+    pub exclusion: u32
+    pub surface: u32
+    /// Whether the land height at a single point is the same for every chunk that asks.
+    pub steady: bool
+    pub place: terrain.random.Place
+}
+
+/// The fluid below and above the sea level.
+@derive(Copy)
+pub struct Sea {
+    pub level: i32
+    pub kind: Kind
+}
+
+/// The aquifers around one chunk.
+pub struct Aquifers {
+    /// Above this height the dimension's own fluid is used.
+    pub skip_above: i32
+    priv gx: i32
+    priv gy: i32
+    priv gz: i32
+    priv nx: i32
+    priv ny: i32
+    priv nz: i32
+    priv x: Vec<i32>
+    priv y: Vec<i32>
+    priv z: Vec<i32>
+    priv known: Vec<bool>
+    priv levels: Vec<Level>
+    /// The twelve aquifers near a block, by the first of them.
+    priv rings: Vec<Ring>
+    priv surface_at: terrain.Volume
+    priv surface: Vec<i32>
+    priv heights: Vec<f32>
+    priv far: Map<(i32, i32), i32>
+}
+
+pub const NOWHERE: terrain.Volume = terrain.Volume { nx: 0, ny: 1, nz: 0, x: 0, y: 0, z: 0, sx: 4, sy: 1, sz: 4 }
+/// Twelve aquifers that are near the same blocks.
+@derive(Copy)
+priv struct Ring {
+    /// From this height on nothing but air can fill a block. `UNSEEN` if the ring is not made yet.
+    dry: i32
+    near: [u32; 12]
+    x: [i32; 12]
+    y: [i32; 12]
+    z: [i32; 12]
+}
+
+const UNMADE: Ring = Ring { dry: UNSEEN, near: [0u32; 12], x: [0i32; 12], y: [0i32; 12], z: [0i32; 12] }
+const NOTHING: Level = Level { top: 0, kind: .Air }
+const WAY_BELOW: i32 = -32512
+const UNSEEN: i32 = std.i32.MAX
+const LAVA_LEVEL: i32 = -54
+
+pub fn Aquifers.new() -> Aquifers {
+    Aquifers {
+        skip_above: 0, gx: 0, gy: 0, gz: 0, nx: 0, ny: 0, nz: 0, x: [], y: [], z: [], known: [], levels: [], rings: []
+        surface_at: NOWHERE, surface: [], heights: [], far: Map.new()
+    }
+}
+
+priv fn floor_div(a: i32, b: i32) -> i32 {
+    let q = a / b
+    if a % b != 0 && a < 0 { q - 1 } else { q }
+}
+
+/// The dimension's own fluid at a height.
+priv fn sea_at(s: Sea, y: i32) -> Level {
+    let edge = if s.level < LAVA_LEVEL { s.level } else { LAVA_LEVEL }
+    if y < edge { Level { top: LAVA_LEVEL, kind: .Lava } } else { Level { top: s.level, kind: s.kind } }
+}
+
+@inline(always)
+priv fn Level.at(l: Level, y: i32) -> Kind { if y < l.top { l.kind } else { .Air } }
+
+priv fn code(k: Kind, s: Sea) -> u8 {
+    if k is .Air { AIR } else if k == s.kind { SEA } else { LAVA }
+}
+
+/// The block the dimension's own fluid puts at a height.
+pub fn Sea.block(s: Sea, y: i32) -> u8 { code(sea_at(s, y).at(y), s) }
+
+/// Whether the dimension's own fluid is lava at a height.
+pub fn Sea.is_lava(s: Sea, y: i32) -> bool { sea_at(s, y).at(y) is .Lava }
+
+/// Places the aquifers of a chunk and samples the land height around it.
+@overflow(wrap)
+pub fn Aquifers.start(mut a: Aquifers, p: terrain.Program, r: Rules, mut w: terrain.sampler.Memory, v: terrain.Volume) {
+    a.gx = (v.x - 5) >> 4
+    a.gz = (v.z - 5) >> 4
+    a.gy = floor_div(v.y + 1, 12) - 1
+    a.nx = ((v.x + v.nx - 6) >> 4) + 1 - a.gx + 1
+    a.nz = ((v.z + v.nz - 6) >> 4) + 1 - a.gz + 1
+    a.ny = floor_div(v.y + v.ny, 12) + 1 - a.gy + 1
+    let n = (a.nx * a.ny * a.nz).to_u64()
+    if a.x.len() < n {
+        a.x = std.Vec.filled(n, 0i32)
+        a.y = std.Vec.filled(n, 0i32)
+        a.z = std.Vec.filled(n, 0i32)
+        a.known = std.Vec.filled(n, false)
+        a.levels = std.Vec.filled(n, NOTHING)
+        a.rings = std.Vec.filled(n, UNMADE)
+    }
+    let i: u64 = 0
+    for y in a.gy..a.gy + a.ny {
+        for z in a.gz..a.gz + a.nz {
+            for x in a.gx..a.gx + a.nx {
+                let s = r.place.at(x, y, z)
+                a.x[i] = x * 16 + s.below(10).to_i32()
+                a.y[i] = y * 12 + s.below(9).to_i32()
+                a.z[i] = z * 16 + s.below(10).to_i32()
+                a.known[i] = false
+                a.rings[i].dry = UNSEEN
+                i = i + 1
+            }
+        }
+    }
+    let x0 = a.gx * 4
+    let z0 = a.gz * 4
+    let x1 = ((a.gx + a.nx - 1) * 16 + 9) >> 2
+    let z1 = ((a.gz + a.nz - 1) * 16 + 9) >> 2
+    let g = terrain.Volume { nx: x1 - x0 + 1, ny: 1, nz: z1 - z0 + 1, x: x0 * 4, y: 0, z: z0 * 4, sx: 4, sy: 1, sz: 4 }
+    if a.heights.len() < g.size() { a.heights = std.Vec.filled(g.size() + 8, 0.0f32) }
+    let shared = false
+    if p.land is .Some(l) { w.tiles.ground(l, p.tree, g, mut a.heights); shared = true }
+    if !shared {
+        let at = w.room(g.size())
+        let all: Vec<terrain.Span> = std.Vec.filled(g.columns(), terrain.Span { lo: 0, hi: 1 })
+        terrain.sampler.grid(p.tree, p.marks, mut w, r.surface, g, all.view_of(), at)
+        for c in 0..g.size() { a.heights[c] = w.m[at + c] }
+        w.free(at)
+    }
+    a.surface_at = g
+    a.surface.clear()
+    // Neighbouring chunks share most of their aquifers and ask for the same heights again.
+    if !r.steady || a.far.len() > 8192 { a.far.clear() }
+    let top = std.i32.MIN
+    for c in 0..g.size() {
+        let h = std.f32.floor(a.heights[c]).to_i32()
+        a.surface.push(h)
+        if h > top { top = h }
+    }
+    a.skip_above = (floor_div(top + 8 + 12, 12) + 1) * 12 + 11 - 1
+}
+
+/// The columns whose ground `start` sampled.
+pub fn Aquifers.ground_at(a: Aquifers) -> terrain.Volume { a.surface_at }
+
+/// The land height near a block.
+@overflow(wrap)
+priv fn Aquifers.land(mut a: Aquifers, p: terrain.Program, r: Rules, mut w: terrain.sampler.Memory, x0: i32, z0: i32) -> i32 {
+    let x = x0 >> 2 << 2
+    let z = z0 >> 2 << 2
+    if a.surface_at.find(x, 0, z) is .Some(i) { return a.surface[i] }
+    // The kept land is computed by the formulas for grids. Most of it is far enough from the next step to be
+    // the same by those for single points.
+    if p.land is .Some(l) { if w.tiles.sure_ground(l, p.tree, x, z) is .Some(h) { return h } }
+    if a.far.lookup((x, z)) is .Some(h) { return h }
+    let h = std.f32.floor(terrain.sampler.point(p.tree, p.marks, mut w, r.surface, x, 0, z)).to_i32()
+    a.far.insert((x, z), h)
+    h
+}
+
+/// The fluid of the aquifer with number `i`.
+priv fn Aquifers.level(mut a: Aquifers, p: terrain.Program, r: Rules, mut w: terrain.sampler.Memory, i: u32) -> Level {
+    if !a.known[i] {
+        let x = a.x[i]
+        let y = a.y[i]
+        let z = a.z[i]
+        a.levels[i] = a.compute(p, r, mut w, x, y, z)
+        a.known[i] = true
+    }
+    a.levels[i]
+}
+
+@overflow(wrap)
+priv fn Aquifers.compute(
+    mut a: Aquifers, p: terrain.Program, r: Rules, mut w: terrain.sampler.Memory, x: i32, y: i32, z: i32
+) -> Level {
+    let sea = sea_at(p.sea, y)
+    let lowest = std.i32.MAX
+    let under_sea = false
+    for i in 0..p.land_around.len() {
+        let land = a.land(p, r, mut w, x + p.land_around[i][0], z + p.land_around[i][1])
+        let shore = land + 8
+        if i == 0 && y - 12 > shore { return sea }
+        let pokes_out = y + 12 > shore
+        if pokes_out || i == 0 {
+            let there = sea_at(p.sea, shore)
+            if !(there.at(shore) is .Air) {
+                if i == 0 { under_sea = true }
+                if pokes_out { return there }
+            }
+        }
+        if land < lowest { lowest = land }
+    }
+    let depth = (lowest + 8 - y).to_f64()
+    let share: f64 = 0.0
+    if under_sea {
+        let d = depth / 64.0
+        share = if d < 0.0 { 1.0 } else if d > 1.0 { 0.0 } else { 1.0 + d * (0.0 - 1.0) }
+    }
+    let n = terrain.sampler.point(p.tree, p.marks, mut w, r.flooded, x, y, z).to_f64()
+    let c = if n < -1.0 { -1.0 } else if n > 1.0 { 1.0 } else { n }
+    let u = (share - 1.0) / (0.0 - 1.0)
+    let fully = c - (-0.3 + u * (0.8 - -0.3))
+    let partly = c - (-0.8 + u * (0.4 - -0.8))
+    // The game asks for the exclusion first. It is the dearest question and changes nothing in dry places.
+    if (fully > 0.0 || partly > 0.0) && terrain.sampler.point(p.tree, p.marks, mut w, r.exclusion, x, y, z) > 0.0 {
+        fully = -1.0
+        partly = -1.0
+    }
+    let top = WAY_BELOW
+    if fully > 0.0 { top = sea.top } else if partly > 0.0 {
+        let ty = floor_div(y, 40)
+        let n = (terrain.sampler.point(p.tree, p.marks, mut w, r.spread, x >> 4, ty, z >> 4) * 10.0).to_f64()
+        let steps = std.f64.floor(n / 3.0).to_i32() * 3
+        let middle = ty * 40 + 20 + steps
+        top = if middle < lowest { middle } else { lowest }
+    }
+    let kind = sea.kind
+    if top <= -10 && top != WAY_BELOW && !(kind is .Lava) {
+        let n = terrain.sampler.point(p.tree, p.marks, mut w, r.lava, x >> 6, floor_div(y, 40), z >> 6).to_f64()
+        if std.f64.abs(n) > 0.3 { kind = .Lava }
+    }
+    Level { top, kind }
+}
+
+/// Whether two neighbouring fluids push rock between them: their pressure times `share` lifts the density
+/// `d` above 0. The barrier noise is computed only if it can decide.
+@overflow(wrap)
+priv fn pushes(
+    p: terrain.Program, r: Rules, mut w: terrain.sampler.Memory,
+    x: i32, y: i32, z: i32, mut noise: f64, l1: Level, l2: Level, d: f64, share: f64
+) -> bool {
+    let k1 = l1.at(y)
+    let k2 = l2.at(y)
+    if (k1 is .Lava && k2 is .Water) || (k1 is .Water && k2 is .Lava) { return d + share * 2.0 > 0.0 }
+    let gap = l1.top - l2.top
+    if gap < 0 { gap = -gap }
+    if gap == 0 { return d + share * 0.0 > 0.0 }
+    let middle = 0.5 * (l1.top + l2.top).to_f64()
+    let above = y.to_f64() + 0.5 - middle
+    let inside = gap.to_f64() / 2.0 - std.f64.abs(above)
+    let slope: f64 = 0.0
+    if above > 0.0 {
+        let c = 0.0 + inside
+        slope = if c > 0.0 { c / 1.5 } else { c / 2.5 }
+    } else {
+        let c = 3.0 + inside
+        slope = if c > 0.0 { c / 3.0 } else { c / 10.0 }
+    }
+    if slope < -2.0 || slope > 2.0 { return d + share * (2.0 * (0.0 + slope)) > 0.0 }
+    if noise != noise {
+        // The sum grows with the noise. The slack covers every rounding.
+        if d + share * (2.0 * (r.barrier_reach + slope)) < -0.000001 { return false }
+        if d + share * (2.0 * (slope - r.barrier_reach)) > 0.000001 { return true }
+        noise = terrain.sampler.point(p.tree, p.marks, mut w, r.barrier, x, y, z).to_f64()
+    }
+    d + share * (2.0 * (noise + slope)) > 0.0
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn likeness(near: i32, far: i32) -> f64 { 1.0 - (far - near).to_f64() / 25.0 }
+
+const FLOW_LIKENESS: f64 = 1.0 - 44.0 / 25.0
+
+/// The first of the twelve aquifers near a block.
+@inline(always)
+@overflow(wrap)
+priv fn Aquifers.group(a: Aquifers, x: i32, y: i32, z: i32) -> i32 {
+    ((floor_div(y + 1, 12) - a.gy) * a.nz + ((z - 5) >> 4) - a.gz) * a.nx + ((x - 5) >> 4) - a.gx
+}
+
+/// A height from which on a block near the twelve aquifers of a group is air if its density is not
+/// positive.
+///
+/// A fluid never reaches above the land at its aquifer or the sea, so above all of them there is air.
+/// The push between two fluids turns negative half a block above the higher one, and from five blocks
+/// above it does not depend on noise, so no rock forms there either.
+@inline(always)
+priv fn Aquifers.dry_from(mut a: Aquifers, p: terrain.Program, r: Rules, mut w: terrain.sampler.Memory, base: i32) -> i32 {
+    let known = a.rings[base.to_u64()].dry
+    if known != UNSEEN { return known }
+    a.make_ring(p, r, mut w, base)
+}
+
+@overflow(wrap)
+priv fn Aquifers.make_ring(mut a: Aquifers, p: terrain.Program, r: Rules, mut w: terrain.sampler.Memory, base: i32) -> i32 {
+    let ring = UNMADE
+    let top = if p.sea.level > LAVA_LEVEL { p.sea.level } else { LAVA_LEVEL }
+    let c: u64 = 0
+    for dx in 0..2i32 {
+        for dy in -1i32..2 {
+            for dz in 0..2i32 {
+                let i = (base + (dy * a.nz + dz) * a.nx + dx).to_u32()
+                let h = if a.known[i] { a.levels[i].top } else { a.land(p, r, mut w, a.x[i], a.z[i]) }
+                if h > top { top = h }
+                ring.near[c] = i
+                ring.x[c] = a.x[i]
+                ring.y[c] = a.y[i]
+                ring.z[c] = a.z[i]
+                c = c + 1
+            }
+        }
+    }
+    ring.dry = top + 5
+    a.rings[base.to_u64()] = ring
+    ring.dry
+}
+
+/// Whether a box, at most 12 high and 16 wide, holds nothing but air where it is not solid.
+@overflow(wrap)
+pub fn Aquifers.is_dry(
+    mut a: Aquifers, p: terrain.Program, r: Rules, mut w: terrain.sampler.Memory, b: Box
+) -> bool {
+    for x in [b.x0, b.x1] {
+        for z in [b.z0, b.z1] {
+            for y in [b.y0, b.y1] { if b.y0 < a.dry_from(p, r, mut w, a.group(x, y, z)) { return false } }
+        }
+    }
+    true
+}
+
+/// A box of blocks, both ends included.
+@derive(Copy)
+pub struct Box {
+    pub x0: i32
+    pub y0: i32
+    pub z0: i32
+    pub x1: i32
+    pub y1: i32
+    pub z1: i32
+}
+
+/// A box in which every block has the same twelve aquifers around it, and those of the twelve that can
+/// matter to a block in it.
+@derive(Copy)
+pub struct Part {
+    pub box: Box
+    /// How many matter. None do in a dry box.
+    priv count: u32
+    priv near: [u32; 12]
+    /// Its place in the list from the end: of two equally near aquifers the game takes the later one.
+    priv rank: [u32; 12]
+    /// Whether they all have the same fluid, and this row has no water right above the lava at the bottom.
+    pub calm: bool
+}
+
+/// An aquifer matters to a block if its squared distance is less than this above that of the nearest one.
+/// The game compares the second with the nearest up to 25 and the third with the second up to 44.
+const MATTERS: i32 = 69
+
+/// Cuts a box at the places where the twelve aquifers change. The box is at most 12 high and 16 wide.
+@overflow(wrap)
+pub fn cut(b: Box, mut parts: [Box; 8]) -> u64 {
+    let x = (((b.x1 - 5) >> 4) << 4) + 5
+    let z = (((b.z1 - 5) >> 4) << 4) + 5
+    let y = floor_div(b.y1 + 1, 12) * 12 - 1
+    parts[0] = b
+    let n: u64 = 1
+    if x > b.x0 {
+        parts[1] = Box { x0: x, ..b }
+        parts[0].x1 = x - 1
+        n = 2
+    }
+    if z > b.z0 {
+        for i in 0..n { parts[n + i] = Box { z0: z, ..parts[i] }; parts[i].z1 = z - 1 }
+        n = n * 2
+    }
+    if y > b.y0 {
+        for i in 0..n { parts[n + i] = Box { y0: y, ..parts[i] }; parts[i].y1 = y - 1 }
+        n = n * 2
+    }
+    n
+}
+
+/// Finds the aquifers that can matter in a box from `cut`.
+@overflow(wrap)
+pub fn Aquifers.look(
+    mut a: Aquifers, p: terrain.Program, r: Rules, mut w: terrain.sampler.Memory, b: Box
+) -> Part {
+    let part = Part { box: b, count: 0, near: [0u32; 12], rank: [0u32; 12], calm: true }
+    let base = a.group(b.x0, b.y0, b.z0)
+    if b.y0 >= a.dry_from(p, r, mut w, base) { return part }
+    let q = a.rings[base.to_u64()]
+    let (x0, x1) = (std.simd.i32x4.splat(b.x0), std.simd.i32x4.splat(b.x1))
+    let (y0, y1) = (std.simd.i32x4.splat(b.y0), std.simd.i32x4.splat(b.y1))
+    let (z0, z1) = (std.simd.i32x4.splat(b.z0), std.simd.i32x4.splat(b.z1))
+    let least = [y0; 3]
+    let most = y0
+    for i in 0..3u64 {
+        let (cx, cy, cz) = (std.simd.i32x4.load_slice(q.x, i * 4), std.simd.i32x4.load_slice(q.y, i * 4), std.simd.i32x4.load_slice(q.z, i * 4))
+        let (nx, fx) = ends(x0 - cx, x1 - cx)
+        let (ny, fy) = ends(y0 - cy, y1 - cy)
+        let (nz, fz) = ends(z0 - cz, z1 - cz)
+        least[i] = nx + ny + nz
+        let far = fx + fy + fz
+        most = if i == 0 { far } else { std.simd.i32x4.min(most, far) }
+    }
+    // The nearest aquifer of any block is not further than `most`.
+    let far = std.simd.i32x4.to_array(most)
+    let nearest = std.i32.MAX
+    for d in far { if d < nearest { nearest = d } }
+    let reach = std.simd.i32x4.splat(nearest + MATTERS)
+    let left: u32 = 0
+    for i in 0..3u64 { left = left | std.simd.boolx4.bitmask(least[i] <= reach) << (i * 4).to_u32() }
+    let n: u64 = 0
+    while left != 0 {
+        let i = std.u32.trailing_zeros(left)
+        left = left & (left - 1)
+        part.near[n] = q.near[i]
+        part.rank[n] = 15 - i
+        n = n + 1
+    }
+    part.count = n.to_u32()
+    let first = a.level(p, r, mut w, part.near[0])
+    for i in 1..n { if a.level(p, r, mut w, part.near[i]) != first { part.calm = false } }
+    // One row of water lies on the lava, and flows only near a second aquifer.
+    for y in b.y0..=b.y1 { if first.at(y) is .Water && p.sea.is_lava(y - 1) && !p.sea.is_lava(y) { part.calm = false } }
+    part
+}
+
+/// The smallest and largest square of a whole number from `lo` to `hi`.
+@inline(always)
+@overflow(wrap)
+priv fn ends(lo: simd<i32, 4>, hi: simd<i32, 4>) -> (simd<i32, 4>, simd<i32, 4>) {
+    let zero = std.simd.i32x4.splat(0)
+    let near = std.simd.i32x4.max(std.simd.i32x4.max(lo, zero - hi), zero)
+    let far = std.simd.i32x4.max(zero - lo, hi)
+    (near * near, far * far)
+}
+
+/// The block at height `y` of a calm part where it is not solid.
+pub fn Aquifers.calm_code(a: Aquifers, s: Sea, p: Part, y: i32) -> u8 {
+    if p.count == 0 { return AIR }
+    if s.is_lava(y) { code(.Lava, s) } else if y > a.skip_above { s.block(y) } else { code(a.levels[p.near[0]].at(y), s) }
+}
+
+/// `look` for a part that is known to be calm.
+@overflow(wrap)
+pub fn Aquifers.settled(mut a: Aquifers, p: terrain.Program, r: Rules, mut w: terrain.sampler.Memory, b: Box) -> Part {
+    let part = Part { box: b, count: 0, near: [0u32; 12], rank: [0u32; 12], calm: true }
+    let base = a.group(b.x0, b.y0, b.z0)
+    if b.y0 >= a.dry_from(p, r, mut w, base) { return part }
+    // All that matter agree, and the nearest to any block matters.
+    let q = a.rings[base.to_u64()]
+    let near = std.i32.MAX
+    for i in 0..12u64 {
+        let (dx, dy, dz) = (q.x[i] - b.x0, q.y[i] - b.y0, q.z[i] - b.z0)
+        let d = dx * dx + dy * dy + dz * dz
+        if d < near { near = d; part.near[0] = q.near[i] }
+    }
+    part.count = 1
+    part
+}
+
+/// The aquifers around one column of a part, as keys: 16 times the squared distance without the height,
+/// plus the rank.
+@derive(Copy)
+pub struct Column {
+    priv x: i32
+    priv z: i32
+    priv count: u64
+    priv near: [u32; 12]
+    priv up: [i32; 12]
+    priv flat: [i32; 12]
+}
+
+@overflow(wrap)
+pub fn Aquifers.column(a: Aquifers, p: Part, x: i32, z: i32) -> Column {
+    let c = Column { x, z, count: p.count.to_u64(), near: p.near, up: [0i32; 12], flat: [0i32; 12] }
+    for i in 0..c.count {
+        let j = p.near[i]
+        let (ex, ez) = (a.x[j] - x, a.z[j] - z)
+        c.up[i] = a.y[j]
+        c.flat[i] = (ex * ex + ez * ez) * 16 + p.rank[i].to_i32()
+    }
+    c
+}
+
+/// The block at a place, no higher than `skip_above`, with twelve aquifers around it, whose density `d` is
+/// not positive.
+@overflow(wrap)
+pub fn Aquifers.block(
+    mut a: Aquifers, p: terrain.Program, r: Rules, mut w: terrain.sampler.Memory, c: Column, y: i32, d: f64
+) -> u8 {
+    if p.sea.is_lava(y) { return code(.Lava, p.sea) }
+    if c.count == 0 { return AIR }
+    // The four nearest, the nearest first.
+    let far = std.i32.MAX
+    let (k1, k2, k3, k4) = (far, far, far, far)
+    let (i1, i2, i3, i4) = (0u32, 0u32, 0u32, 0u32)
+    for i in 0..c.count {
+        let e = c.up[i] - y
+        let key = c.flat[i] + e * e * 16
+        if key < k3 {
+            k4 = k3
+            i4 = i3
+            if key < k2 {
+                k3 = k2
+                i3 = i2
+                if key < k1 { k2 = k1; i2 = i1; k1 = key; i1 = c.near[i] } else { k2 = key; i2 = c.near[i] }
+            } else { k3 = key; i3 = c.near[i] }
+        } else if key < k4 { k4 = key; i4 = c.near[i] }
+    }
+    let d1 = k1 >> 4
+    let d2 = k2 >> 4
+    let l1 = a.level(p, r, mut w, i1)
+    let near12 = likeness(d1, d2)
+    let fluid = l1.at(y)
+    let block = code(fluid, p.sea)
+    // Air never flows.
+    let moving = if block == AIR { AIR } else { block | FLOWS }
+    if near12 <= 0.0 {
+        if near12 >= FLOW_LIKENESS && l1 != a.level(p, r, mut w, i2) { return moving }
+        return block
+    }
+    if fluid is .Water && p.sea.is_lava(y - 1) { return moving }
+    let noise = std.f64.NAN
+    let l2 = a.level(p, r, mut w, i2)
+    if pushes(p, r, mut w, c.x, y, c.z, mut noise, l1, l2, d, near12) { return SOLID }
+    let d3 = k3 >> 4
+    let near13 = likeness(d1, d3)
+    let near23 = likeness(d2, d3)
+    if near23 < FLOW_LIKENESS { return if l1 != l2 { moving } else { block } }
+    let l3 = a.level(p, r, mut w, i3)
+    if near13 > 0.0 && pushes(p, r, mut w, c.x, y, c.z, mut noise, l1, l3, d, near12 * near13) { return SOLID }
+    if near23 > 0.0 && pushes(p, r, mut w, c.x, y, c.z, mut noise, l2, l3, d, near12 * near23) { return SOLID }
+    if l1 != l2 || l2 != l3 || (near13 >= FLOW_LIKENESS && l1 != l3) { return moving }
+    if near13 >= FLOW_LIKENESS && likeness(d1, k4 >> 4) >= FLOW_LIKENESS && l1 != a.level(p, r, mut w, i4) { return moving }
+    block
+}

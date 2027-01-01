@@ -1,0 +1,746 @@
+/// The carvers: tunnels, cave rooms and canyons.
+///
+/// Carvers do not look at blocks. They only mark places, and the surface step decides what becomes of
+/// a marked block. So a whole region is marked in one go: every tunnel is walked once, although the
+/// game walks it again for each of up to 289 chunks around its start.
+///
+/// The game drops the rest of a tunnel for a chunk once it thinks the tunnel cannot come back to it.
+/// It is sometimes wrong about that, and the cut is then visible at the chunk border. `Walk.cut`
+/// repeats the mistake.
+namespace terrain.caves
+
+/// A random float of a data pack.
+@derive(Copy)
+priv enum Float {
+    Always { at: f32 }
+    Uniform { from: f32, to: f32 }
+    /// Rises over `edge`, stays level, and falls over `edge` again.
+    Trapezoid { from: f32, wide: f32, edge: f32 }
+}
+
+@inline(always)
+priv fn Float.draw(f: Float, mut r: terrain.random.Old) -> f32 {
+    match f {
+        .Always { at } => at
+        .Uniform { from, to } => r.unit() * (to - from) + from
+        .Trapezoid { from, wide, edge } => { let a = r.unit() * wide; from + a + r.unit() * edge }
+    }
+}
+
+/// No draw is above this.
+priv fn Float.most(f: Float) -> f32 {
+    match f {
+        .Always { at } => at
+        .Uniform { from, to } => std.num.max(from, to)
+        .Trapezoid { from, wide, edge } => from + wide + edge
+    }
+}
+
+/// A random whole number of a data pack.
+@derive(Copy)
+priv enum Whole {
+    Always { at: i32 }
+    Uniform { from: i32, count: i32 }
+    /// Two or three draws, each below the last.
+    Low { from: i32, count: i32, twice: bool }
+    /// `inner` is the least size of the second draw.
+    LowHeight { from: i32, count: i32, inner: i32 }
+    VeryLowHeight { from: i32, to: i32, inner: i32 }
+    Trapezoid { from: i32, wide: i32, edge: i32 }
+}
+
+priv fn between(mut r: terrain.random.Old, from: i32, to: i32) -> i32 { if from >= to { from } else { r.below(to - from + 1) + from } }
+
+priv fn Whole.draw(w: Whole, mut r: terrain.random.Old) -> i32 {
+    match w {
+        .Always { at } => at
+        .Uniform { from, count } => r.below(count) + from
+        .Low { from, count, twice } => {
+            let a = r.below(count) + 1
+            let b = r.below(a)
+            if twice { b = r.below(b + 1) }
+            from + b
+        }
+        .LowHeight { from, count, inner } => { let a = r.below(count); r.below(a + inner) + from }
+        .VeryLowHeight { from, to, inner } => {
+            let a = between(mut r, from + inner, to)
+            let b = between(mut r, from, a - 1)
+            between(mut r, from, b - 1 + inner)
+        }
+        .Trapezoid { from, wide, edge } => { let a = r.below(wide + 1); from + a + r.below(edge + 1) }
+    }
+}
+
+priv struct Tunnels {
+    count: Whole
+    thickness: Float
+    /// Some tunnels are up to four times as thick.
+    odd: bool
+    room: Float
+    across: Float
+    up: Float
+    start: Float
+    floor: Float
+}
+
+priv struct Canyon {
+    tilt: Float
+    length: Float
+    thickness: Float
+    /// The walls change their width about once in this many blocks of height.
+    smooth: i32
+    across: Float
+    edge: f32
+    middle: f32
+    up: Float
+}
+
+priv enum Shape { Tunnels { of: Tunnels }, Canyon { of: Canyon } }
+
+priv struct Carver {
+    chance: f32
+    y: Whole
+    shape: Shape
+    /// Two factors that the game draws from the world's seed for each carver.
+    a: i64
+    b: i64
+    seed: i64
+}
+
+/// The carvers of a dimension. They never change, so threads can share them.
+pub struct Caves {
+    priv carvers: Vec<Carver>
+    priv min_y: i32
+    priv height: i32
+    priv sin: Vec<f32>
+}
+
+/// How far carvers reach, in chunks, and the length of a tunnel in blocks.
+const REACH: i32 = 8
+const LENGTH: i32 = 112
+
+/// Which blocks of a square of chunks are marked.
+pub struct Marks {
+    /// 64 heights per word, lowest first, then the columns of a chunk, z fastest, then the chunks, z
+    /// fastest. Height 0 is the lowest block of the chunk.
+    pub words: Vec<u64>
+    priv per_column: u64
+    /// The first chunk and how many follow along x and z.
+    priv x: i32
+    priv z: i32
+    priv nx: i32
+    priv nz: i32
+    priv walk: Walk
+    /// The walls of the canyon at work, kept for their memory.
+    priv walls: Vec<f32>
+}
+
+/// The tunnel at work: where it was after each step, for the test that ends it.
+priv struct Walk {
+    x: Vec<f64>
+    z: Vec<f64>
+    /// Whether the game makes the test at this step.
+    asks: Vec<bool>
+    steps: i32
+    /// The square of the range of the test.
+    range: f64
+    /// The same of the tunnel this one branched off from, up to the branch, or a negative number.
+    old_range: f64
+    branch: i32
+}
+
+/// Marks without memory, for the moment while the real ones are lent out. They cannot `dig`.
+pub fn Marks.none() -> Marks {
+    Marks { words: [], per_column: 0, x: 0, z: 0, nx: 0, nz: 0, walls: [], walk: Walk { x: [], z: [], asks: [], steps: 0, range: 0.0, old_range: -1.0, branch: 0 } }
+}
+
+pub fn Marks.new() -> Marks {
+    let n = LENGTH.to_u64() + 1
+    Marks {
+        words: [], per_column: 0, x: 0, z: 0, nx: 0, nz: 0, walls: []
+        walk: Walk { x: std.Vec.filled(n, 0.0f64), z: std.Vec.filled(n, 0.0f64), asks: std.Vec.filled(n, false), steps: 0, range: 0.0, old_range: -1.0, branch: 0 }
+    }
+}
+
+// ---- reading ----
+
+priv fn need(v: std.json.Value, key: str) -> view std.json.Value fails { terrain.Unsupported } {
+    if v.get_view(key) is .Some(k) { return k }
+    fail terrain.Unsupported { why: "$key is missing" }
+}
+
+/// Reads the carvers of the dimension. All its biomes must have the same ones.
+pub fn compile(b: terrain.tree.Builder, doc: std.json.Value, seed: i64, min_y: i32, height: i32) -> Caves fails { terrain.Unsupported } {
+    let c = Caves { carvers: [], min_y, height, sin: [] }
+    for i in 0..65536u64 { c.sin.push(std.f64.sin(i.to_f64() / TURN).to_f32()) }
+    c.sin[0] = 0.0
+    c.sin[16384] = 1.0
+    c.sin[32768] = 0.0
+    c.sin[49152] = -1.0
+    let ids = need(doc, "biome_ids")?
+    let first: Option<view std.json.Value> = .None
+    for i in 0..ids.len() {
+        let name: str = ""
+        if ids.at_view(i) is .Some(k) { if k.as_str() is .Some(s) { name = terrain.tree.full(s) } }
+        if terrain.tree.entry(doc, "biome", name) is .Some(facts) {
+            let list = need(facts, "carvers")?
+            if first is .Some(f) { if list != f { fail terrain.Unsupported { why: "biomes with different carvers" } } } else { first = .Some(list) }
+        } else { fail terrain.Unsupported { why: "nothing is known about biome $name" } }
+    }
+    if first is .Some(list) {
+        // One carver stands for itself, several are a list.
+        if list.as_str() is .Some(_) { c.add(b, doc, list, seed)? }
+        for i in 0..list.len() { if list.at_view(i) is .Some(v) { c.add(b, doc, v, seed)? } }
+    }
+    c
+}
+
+priv fn Caves.add(mut c: Caves, b: terrain.tree.Builder, doc: std.json.Value, v: std.json.Value, seed: i64) fails { terrain.Unsupported } {
+    if v.as_str() is .Some(short) {
+        if short.starts_with("#") { fail terrain.Unsupported { why: "carver tag $short" } }
+        let name = terrain.tree.full(short)
+        if terrain.tree.entry(doc, "carver", name) is .Some(k) { return c.add(b, doc, k, seed)? }
+        fail terrain.Unsupported { why: "carver $name is not registered" }
+    }
+    let kind = terrain.tree.full(terrain.tree.text(v, "type"))
+    let shape: Shape = match kind {
+        "minecraft:cave" => .Tunnels { of: Tunnels {
+            count: read_whole(need(v, "count")?)?, thickness: read_float(need(v, "thickness")?)?
+            odd: v.get_view("weird_thickness_bias") is .Some(w) && (w.as_bool() ?? false)
+            room: read_float(need(v, "room_vertical_radius_multiplier")?)?, across: read_float(need(v, "horizontal_radius_multiplier")?)?
+            up: read_float(need(v, "vertical_radius_multiplier")?)?
+            start: if v.get_view("start_vertical_radius_multiplier") is .Some(s) { read_float(s)? } else { .Always { at: 1.0 } }
+            floor: read_float(need(v, "floor_level")?)?
+        } }
+        "minecraft:canyon" => {
+            let s = need(v, "shape")?
+            .Canyon { of: Canyon {
+                tilt: read_float(need(v, "vertical_rotation")?)?, length: read_float(need(s, "distance_factor")?)?
+                thickness: read_float(need(s, "thickness")?)?, smooth: terrain.tree.whole(s, "width_smoothness", .None)?
+                across: read_float(need(s, "horizontal_radius_factor")?)?, edge: terrain.tree.float(s, "vertical_radius_default_factor")?
+                middle: terrain.tree.float(s, "vertical_radius_center_factor")?, up: read_float(need(s, "y_scale")?)?
+            } }
+        }
+        _ => { fail terrain.Unsupported { why: "carver type $kind" } }
+    }
+    let own = seed.wrapping_add(c.carvers.len().to_i64())
+    let r = terrain.random.Old.new(own.to_u64())
+    let a = r.whole()
+    c.carvers.push(Carver { chance: terrain.tree.float(v, "probability")?, y: read_height(b, v)?, shape: move shape, a, b: r.whole(), seed: own })
+}
+
+priv fn read_float(v: std.json.Value) -> Float fails { terrain.Unsupported } {
+    if v is .Number { .. } { return .Always { at: terrain.tree.as_float(v)? } }
+    match terrain.tree.full(terrain.tree.text(v, "type")) {
+        "minecraft:constant" => .Always { at: terrain.tree.float(v, "value")? }
+        "minecraft:uniform" => .Uniform { from: terrain.tree.float(v, "min_inclusive")?, to: terrain.tree.float(v, "max_exclusive")? }
+        "minecraft:trapezoid" => {
+            let from = terrain.tree.float(v, "min")?
+            let wide = terrain.tree.float(v, "max")? - from
+            let edge = (wide - terrain.tree.float(v, "plateau")?) / 2.0
+            .Trapezoid { from, wide: wide - edge, edge }
+        }
+        _ => { fail terrain.Unsupported { why: "float provider ${terrain.tree.text(v, "type")}" } }
+    }
+}
+
+priv fn read_whole(v: std.json.Value) -> Whole fails { terrain.Unsupported } {
+    if v.as_i64() is .Some(at) { return .Always { at: at.to_i32() } }
+    let kind = terrain.tree.full(terrain.tree.text(v, "type"))
+    if kind == "minecraft:constant" { return .Always { at: terrain.tree.whole(v, "value", .None)? } }
+    let from = terrain.tree.whole(v, "min_inclusive", .Some(0))?
+    let count = terrain.tree.whole(v, "max_inclusive", .Some(0))? - from + 1
+    match kind {
+        "minecraft:uniform" => .Uniform { from, count }
+        "minecraft:biased_to_bottom" => .Low { from, count, twice: false }
+        "minecraft:very_biased_to_bottom" => .Low { from, count, twice: true }
+        _ => { fail terrain.Unsupported { why: "int provider $kind" } }
+    }
+}
+
+/// Reads the height provider of a carver.
+priv fn read_height(b: terrain.tree.Builder, carver: std.json.Value) -> Whole fails { terrain.Unsupported } {
+    let v = need(carver, "y")?
+    let kind = terrain.tree.text(v, "type")
+    if kind.is_empty() { return .Always { at: b.height(carver, "y")? } }
+    if terrain.tree.full(kind) == "minecraft:constant" { return .Always { at: b.height(v, "value")? } }
+    if terrain.tree.full(kind) == "minecraft:weighted_list" { fail terrain.Unsupported { why: "height provider $kind" } }
+    let from = b.height(v, "min_inclusive")?
+    let to = b.height(v, "max_inclusive")?
+    match terrain.tree.full(kind) {
+        "minecraft:uniform" => if from > to { .Always { at: from } } else { .Uniform { from, count: to - from + 1 } }
+        "minecraft:biased_to_bottom" | "minecraft:very_biased_to_bottom" => {
+            let inner = terrain.tree.whole(v, "inner", .Some(1))?
+            if to - from - inner + 1 <= 0 { return .Always { at: from } }
+            if terrain.tree.full(kind) == "minecraft:biased_to_bottom" { .LowHeight { from, count: to - from - inner + 1, inner } } else { .VeryLowHeight { from, to, inner } }
+        }
+        "minecraft:trapezoid" => {
+            let level = terrain.tree.whole(v, "plateau", .Some(0))?
+            if from > to { return .Always { at: from } }
+            if level >= to - from { return .Uniform { from, count: to - from + 1 } }
+            let edge = (to - from - level) / 2
+            .Trapezoid { from, wide: to - from - edge, edge }
+        }
+        _ => { fail terrain.Unsupported { why: "height provider $kind" } }
+    }
+}
+
+// ---- walking ----
+
+/// How many steps of the sine table make one radian.
+const TURN: f64 = 10430.378350470453
+
+@inline(always)
+@overflow(wrap)
+priv fn Caves.sin(c: Caves, x: f64) -> f32 {
+    if x >= 0.0 { c.sin[((x * TURN + 0.5).to_i64() & 65535).to_u64()] } else { -c.sin[((-x * TURN + 0.5).to_i64() & 65535).to_u64()] }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Caves.cos(c: Caves, x: f64) -> f32 {
+    let a = if x >= 0.0 { x } else { -x }
+    c.sin[((a * TURN + 16384.0 + 0.5).to_i64() & 65535).to_u64()]
+}
+
+/// Whether the dimension has carvers at all.
+pub fn Caves.any(c: Caves) -> bool { !c.carvers.is_empty() }
+
+/// Words of marks per chunk.
+pub fn Caves.words(c: Caves) -> u64 { 256 * ((c.height.to_u64() + 63) / 64) }
+
+/// Marks what the carvers remove from the `nx` x `nz` chunks from chunk `(x, z)` on.
+@overflow(wrap)
+pub fn Marks.dig(mut m: Marks, c: Caves, x: i32, z: i32, nx: i32, nz: i32) {
+    m.x = x
+    m.z = z
+    m.nx = nx
+    m.nz = nz
+    m.per_column = (c.height.to_u64() + 63) / 64
+    let size = (nx * nz).to_u64() * 256 * m.per_column
+    if m.words.len() != size { m.words = std.Vec.filled(size, 0u64) } else { for w in mut m.words { w = 0 } }
+    for k in 0..c.carvers.len() {
+        for sx in x - REACH..x + nx + REACH {
+            for sz in z - REACH..z + nz + REACH {
+                let mix = (sx.to_i64() * c.carvers[k].a) ^ (sz.to_i64() * c.carvers[k].b) ^ c.carvers[k].seed
+                let r = terrain.random.Old.new(mix.to_u64())
+                if r.unit() <= c.carvers[k].chance { m.start(c, c.carvers[k], sx, sz, mut r) }
+            }
+        }
+    }
+}
+
+/// Where in `words` the marks of a chunk of the last `dig` are: `from..to`, as
+/// `terrain.surface.Skin.paint` wants them.
+@overflow(wrap)
+pub fn Marks.chunk(m: Marks, x: i32, z: i32) -> (u64, u64) {
+    let size = 256 * m.per_column
+    let i = ((x - m.x) * m.nz + z - m.z).to_u64() * size
+    (i, i + size)
+}
+
+/// Whether chunk `(x, z)` is in the last `dig`.
+@overflow(wrap)
+pub fn Marks.has(m: Marks, x: i32, z: i32) -> bool { x >= m.x && x < m.x + m.nx && z >= m.z && z < m.z + m.nz }
+
+/// The part of a carver that all its steps share.
+@derive(Copy)
+priv struct Bore {
+    /// The chunk the carver started in.
+    sx: i32
+    sz: i32
+    across: f64
+    up: f64
+    /// Nothing is removed below this part of the radius.
+    floor: f64
+}
+
+const HALF_TURN: f32 = 3.1415927
+const QUARTER_TURN: f32 = 1.5707964
+const FULL_TURN: f32 = 6.2831855
+
+/// The head of a tunnel or canyon: where it is, where it goes, and how it bends.
+@derive(Copy)
+priv struct Head {
+    x: f64
+    y: f64
+    z: f64
+    direction: f32
+    slope: f32
+    /// How much the slope and the direction are changing.
+    climb: f32
+    turn: f32
+    thickness: f32
+    /// The steps of the whole way.
+    length: i32
+}
+
+/// How quickly a way forgets its slope and its bends.
+@derive(Copy)
+priv struct Bend { slope: f32, pull: f32, climb: f32, turn: f32 }
+
+const STEEP: Bend = Bend { slope: 0.92, pull: 0.1, climb: 0.9, turn: 0.75 }
+const LEVEL: Bend = Bend { slope: 0.7, pull: 0.1, climb: 0.9, turn: 0.75 }
+const CANYON: Bend = Bend { slope: 0.7, pull: 0.05, climb: 0.8, turn: 0.5 }
+
+/// The radius at step `i`: thin at both ends, thickest in the middle.
+@inline(always)
+priv fn Head.radius(h: Head, c: Caves, i: i32) -> f64 {
+    1.5 + (c.sin((HALF_TURN * i.to_f32() / h.length.to_f32()).to_f64()) * h.thickness).to_f64()
+}
+
+/// One block ahead.
+@inline(always)
+priv fn Head.advance(mut h: Head, c: Caves) {
+    let level = c.cos(h.slope.to_f64())
+    h.x = h.x + (c.cos(h.direction.to_f64()) * level).to_f64()
+    h.y = h.y + c.sin(h.slope.to_f64()).to_f64()
+    h.z = h.z + (c.sin(h.direction.to_f64()) * level).to_f64()
+}
+
+/// A random push to either side, mostly a small one.
+@inline(always)
+priv fn push(mut r: terrain.random.Old, most: f32) -> f32 {
+    let a = r.unit()
+    let b = r.unit()
+    (a - b) * r.unit() * most
+}
+
+@inline(always)
+priv fn Head.steer(mut h: Head, bend: Bend, mut r: terrain.random.Old) {
+    h.slope = h.slope * bend.slope + h.climb * bend.pull
+    h.direction = h.direction + h.turn * bend.pull
+    h.climb = h.climb * bend.climb + push(mut r, 2.0)
+    h.turn = h.turn * bend.turn + push(mut r, 4.0)
+}
+
+/// Whether a way can still touch the region. `left` steps of at most a block each are to come, and `wide` is
+/// more than any radius on them. Every way has a stream of its own, so nobody misses what is not walked.
+@inline(always)
+@overflow(wrap)
+priv fn Marks.reached(m: Marks, h: Head, left: i32, wide: f64) -> bool {
+    // Two blocks more, for the coarse sine and the rounding to blocks.
+    let far = left.to_f64() + wide + 2.0
+    h.x + far >= (m.x * 16).to_f64() && h.x - far <= ((m.x + m.nx) * 16).to_f64()
+        && h.z + far >= (m.z * 16).to_f64() && h.z - far <= ((m.z + m.nz) * 16).to_f64()
+}
+
+/// Begins to write down a way from step `from` on. The steps before it stay, for they are those of the
+/// tunnel with `old_range` that it branched off from.
+priv fn Walk.begin(mut w: Walk, h: Head, from: i32, old_range: f64) {
+    // Only a canyon that a data pack made longer than any tunnel needs more room, and only once.
+    while w.x.len().to_i32() < h.length { w.x.push(0.0); w.z.push(0.0); w.asks.push(false) }
+    let range = (h.thickness + 2.0 + 16.0).to_f64()
+    w.steps = h.length
+    w.range = range * range
+    w.old_range = old_range
+    w.branch = from
+}
+
+/// Notes the place of step `i`. One step in four marks nothing; says whether this one marks.
+@inline(always)
+priv fn Walk.note(mut w: Walk, h: Head, i: i32, mut r: terrain.random.Old) -> bool {
+    let p = i.to_u64()
+    let marks = r.below(4) != 0
+    w.x[p] = h.x
+    w.z[p] = h.z
+    w.asks[p] = marks
+    marks
+}
+
+/// All that a carver removes which starts in chunk `(sx, sz)`. `r` is its stream after the draw that decided
+/// that it starts.
+@overflow(wrap)
+priv fn Marks.start(mut m: Marks, c: Caves, k: Carver, sx: i32, sz: i32, mut r: terrain.random.Old) {
+    match k.shape {
+        .Tunnels { of } => { for _ in 0..of.count.draw(mut r) { m.cave(c, k.y, of, sx, sz, mut r) } }
+        .Canyon { of } => m.canyon(c, k.y, of, sx, sz, mut r)
+    }
+}
+
+/// A place in the start chunk.
+@overflow(wrap)
+priv fn origin(y: Whole, sx: i32, sz: i32, mut r: terrain.random.Old) -> (f64, f64, f64) {
+    let x = (sx * 16 + r.below(16)).to_f64()
+    let up = y.draw(mut r).to_f64()
+    (x, up, (sz * 16 + r.below(16)).to_f64())
+}
+
+/// Tunnels that start at the same place, now and then with a round room there.
+@overflow(wrap)
+priv fn Marks.cave(mut m: Marks, c: Caves, heights: Whole, t: Tunnels, sx: i32, sz: i32, mut r: terrain.random.Old) {
+    let (x, y, z) = origin(heights, sx, sz, mut r)
+    let across = t.across.draw(mut r).to_f64()
+    let up = t.up.draw(mut r).to_f64()
+    let start = t.start.draw(mut r).to_f64()
+    let bore = Bore { sx, sz, across, up, floor: t.floor.draw(mut r).to_f64() }
+    let many: i32 = 1
+    if r.below(4) == 0 {
+        let flatness = t.room.draw(mut r).to_f64()
+        let radius = 1.5 + (1.0f32 + r.unit() * 6.0f32).to_f64()
+        // The game never gives up a room.
+        m.walk.steps = 0
+        m.ball(c, bore, x + 1.0, y, z, radius, radius * flatness, 0)
+        many = many + r.below(4)
+    }
+    for _ in 0..many {
+        let direction = r.unit() * FULL_TURN
+        let slope = (r.unit() - 0.5) / 4.0
+        let thickness = t.thickness.draw(mut r)
+        if t.odd && r.below(10) == 0 {
+            let a = r.unit()
+            thickness = thickness * (a * r.unit() * 3.0 + 1.0)
+        }
+        let length = LENGTH - r.below(LENGTH / 4)
+        let own = terrain.random.Old.new(r.whole().to_u64())
+        m.tunnel(c, bore, Head { x, y, z, direction, slope, climb: 0.0, turn: 0.0, thickness, length }, start, 0, -1.0, mut own)
+    }
+}
+
+/// Walks a tunnel from step `from` on. `start` is one more factor for its height; `old_range` belongs to
+/// the tunnel it branched off from and is negative without one.
+@overflow(wrap)
+priv fn Marks.tunnel(mut m: Marks, c: Caves, bore: Bore, at: Head, start: f64, from: i32, old_range: f64, mut r: terrain.random.Old) {
+    let widest = (1.5 + at.thickness.to_f64()) * bore.across
+    if !m.reached(at, at.length - from, widest) { return }
+    m.walk.begin(at, from, old_range)
+    let h = at
+    let fork = r.below(h.length / 2) + h.length / 4
+    // Branches are never thick enough to fork again.
+    if h.thickness <= 1.0 { fork = -1 }
+    let bend = if r.below(6) == 0 { STEEP } else { LEVEL }
+    for i in from..h.length {
+        if !m.reached(h, h.length - i, widest) { return }
+        h.advance(c)
+        h.steer(bend, mut r)
+        if i == fork {
+            let range = m.walk.range
+            m.branch(c, bore, h, -QUARTER_TURN, i, range, mut r)
+            m.branch(c, bore, h, QUARTER_TURN, i, range, mut r)
+            return
+        }
+        if !m.walk.note(h, i, mut r) { continue }
+        let radius = h.radius(c, i)
+        m.ball(c, bore, h.x, h.y, h.z, radius * bore.across, radius * start * bore.up, i)
+    }
+}
+
+/// One of the two tunnels that go on where the tunnel with head `h` forks. `r` is the stream of that tunnel.
+priv fn Marks.branch(mut m: Marks, c: Caves, bore: Bore, h: Head, aside: f32, i: i32, range: f64, mut r: terrain.random.Old) {
+    let own = terrain.random.Old.new(r.whole().to_u64())
+    let b = h
+    b.thickness = r.unit() * 0.5 + 0.5
+    b.direction = h.direction + aside
+    b.slope = h.slope / 3.0
+    b.climb = 0.0
+    b.turn = 0.0
+    m.tunnel(c, bore, b, 1.0, i, range, mut own)
+}
+
+/// One chain of high, narrow slices with ragged walls.
+@overflow(wrap)
+priv fn Marks.canyon(mut m: Marks, c: Caves, heights: Whole, k: Canyon, sx: i32, sz: i32, mut r: terrain.random.Old) {
+    let (x, y, z) = origin(heights, sx, sz, mut r)
+    let direction = r.unit() * FULL_TURN
+    let slope = k.tilt.draw(mut r)
+    let up = k.up.draw(mut r).to_f64()
+    let thickness = k.thickness.draw(mut r)
+    let length = (LENGTH.to_f32() * k.length.draw(mut r)).to_i32()
+    let h = Head { x, y, z, direction, slope, climb: 0.0, turn: 0.0, thickness, length }
+    let widest = (1.5 + thickness.to_f64()) * k.across.most().to_f64()
+    if !m.reached(h, length, widest) { return }
+    let own = terrain.random.Old.new(r.whole().to_u64())
+    // Lent out, so that the slices can read them while they mark.
+    let walls = std.mem.take(mut m.walls)
+    ragged(mut walls, c.height, k.smooth, mut own)
+    m.walk.begin(h, 0, -1.0)
+    let bore = Bore { sx, sz, across: 1.0, up, floor: 0.0 }
+    for i in 0..length {
+        if !m.reached(h, length - i, widest) { break }
+        let across = k.across.draw(mut own).to_f64()
+        let uneven = (own.unit() * 0.25 + 0.75).to_f64()
+        h.advance(c)
+        h.steer(CANYON, mut own)
+        if !m.walk.note(h, i, mut own) { continue }
+        let radius = h.radius(c, i)
+        let middle = 1.0 - std.f32.abs(0.5 - i.to_f32() / length.to_f32()) * 2.0
+        let high = radius * up * (k.edge + k.middle * middle).to_f64() * uneven
+        m.slab(c, bore, walls, h.x, h.y, h.z, radius * across, high, i)
+    }
+    m.walls = move walls
+}
+
+/// Fills in how much narrower a canyon is at each height, squared, from the lowest up. It changes about
+/// once in `smooth` heights.
+@overflow(wrap)
+priv fn ragged(mut walls: Vec<f32>, height: i32, smooth: i32, mut r: terrain.random.Old) {
+    walls.clear()
+    let now: f32 = 1.0
+    for h in 0..height {
+        if h == 0 || r.below(smooth) == 0 {
+            let a = r.unit()
+            let narrower = 1.0 + a * r.unit()
+            now = narrower * narrower
+        }
+        walls.push(now)
+    }
+}
+
+/// Whether the game has given up the tunnel for the chunk with middle `(x, z)` at step `i` or before.
+///
+/// At every step the game asks if the way back is longer than what is left of the tunnel. A step is one
+/// block long, so a tunnel that is now nearer than its rest is long was never given up.
+@overflow(wrap)
+priv fn Walk.cut(w: Walk, x: f64, z: f64, i: i32) -> bool {
+    let p = i.to_u64()
+    let dx = w.x[p] - x
+    let dz = w.z[p] - z
+    let far = dx * dx + dz * dz
+    let rest = (w.steps - i).to_f64()
+    if far <= (rest - 0.01) * (rest - 0.01) { return false }
+    let range = if w.old_range >= 0.0 && w.old_range < w.range { w.old_range } else { w.range }
+    if far + 2.0 * i.to_f64() * (std.f64.sqrt(far) - rest) + 0.1 <= rest * rest + range && far > rest * rest { return false }
+    for k in 0..=i {
+        let j = k.to_u64()
+        if !w.asks[j] { continue }
+        let ex = w.x[j] - x
+        let ez = w.z[j] - z
+        let left = (w.steps - k).to_f64()
+        let most = if w.old_range >= 0.0 && k < w.branch { w.old_range } else { w.range }
+        if ex * ex + ez * ez - left * left > most { return true }
+    }
+    false
+}
+
+// ---- marking ----
+
+priv fn floor(x: f64) -> i32 { std.f64.floor(x).to_i32() }
+
+/// The blocks `lo..=hi` of a chunk row that a ball around `at` can touch.
+@overflow(wrap)
+priv fn touched(at: f64, radius: f64, corner: i32) -> (i32, i32) {
+    let lo = floor(at - radius) - corner - 1
+    let hi = floor(at + radius) - corner
+    (if lo < 0 { 0 } else { lo }, if hi > 15 { 15 } else { hi })
+}
+
+/// Marks heights `lo..=hi` of a column.
+@inline(always)
+@overflow(wrap)
+priv fn Marks.set(mut m: Marks, column: u64, lo: i32, hi: i32) {
+    let a = column + lo.to_u64() / 64
+    let b = column + hi.to_u64() / 64
+    let low = std.u64.MAX << (lo & 63).to_u32()
+    let high = std.u64.MAX >> (63 - (hi & 63)).to_u32()
+    if a == b { m.words[a] = m.words[a] | (low & high); return }
+    m.words[a] = m.words[a] | low
+    for w in a + 1..b { m.words[w] = std.u64.MAX }
+    m.words[b] = m.words[b] | high
+}
+
+/// The first and last chunk of the region that a ball can touch along an axis, and that the start of
+/// the carver may reach.
+@overflow(wrap)
+priv fn chunks(at: f64, radius: f64, first: i32, n: i32, start: i32) -> (i32, i32) {
+    let lo = (floor(at - radius) - 1) >> 4
+    let hi = floor(at + radius) >> 4
+    if lo < first { lo = first }
+    if lo < start - REACH { lo = start - REACH }
+    if hi > first + n - 1 { hi = first + n - 1 }
+    if hi > start + REACH { hi = start + REACH }
+    (lo, hi)
+}
+
+/// The lowest and the highest place, counted from the bottom of the chunk, that a carver may mark.
+const LOWEST: i32 = 2
+const BELOW_TOP: i32 = 8
+
+/// Marks a ball that is flat at the bottom. It belongs to step `i` of the walk.
+@overflow(wrap)
+priv fn Marks.ball(mut m: Marks, c: Caves, bore: Bore, x: f64, y: f64, z: f64, wide: f64, high: f64, i: i32) {
+    let (cx0, cx1) = chunks(x, wide, m.x, m.nx, bore.sx)
+    let (cz0, cz1) = chunks(z, wide, m.z, m.nz, bore.sz)
+    for cx in cx0..cx1 + 1 {
+        for cz in cz0..cz1 + 1 {
+            if m.walk.steps > 0 && m.walk.cut((cx * 16 + 8).to_f64(), (cz * 16 + 8).to_f64(), i) { continue }
+            let base = ((cx - m.x) * m.nz + cz - m.z).to_u64() * 256
+            let (bx0, bx1) = touched(x, wide, cx * 16)
+            let (bz0, bz1) = touched(z, wide, cz * 16)
+            for bx in bx0..bx1 + 1 {
+                let dx = ((cx * 16 + bx).to_f64() + 0.5 - x) / wide
+                for bz in bz0..bz1 + 1 {
+                    let dz = ((cz * 16 + bz).to_f64() + 0.5 - z) / wide
+                    let flat = dx * dx + dz * dz
+                    if flat >= 1.0 { continue }
+                    let (lo, hi) = heights(c, y, high, bore.floor, dx * dx, dz * dz, flat)
+                    if lo <= hi { m.set((base + (bx * 16 + bz).to_u64()) * m.per_column, lo, hi) }
+                }
+            }
+        }
+    }
+}
+
+/// The heights of a ball in a column, counted from the bottom of the chunk.
+@inline(always)
+@overflow(wrap)
+priv fn heights(c: Caves, y: f64, high: f64, floor_at: f64, xx: f64, zz: f64, flat: f64) -> (i32, i32) {
+    let reach = std.f64.sqrt(1.0 - flat) * high
+    let top = y + reach + 0.5
+    let low = y + 0.5 + (if floor_at * high > -reach { floor_at * high } else { -reach })
+    let hi = std.f64.ceil(top).to_i32() - 1
+    let lo = std.f64.floor(low).to_i32() + 1
+    // Next to a whole number the rounding of the game decides.
+    if near(top) {
+        hi = hi + 2
+        while hi >= lo - 1 && !inside(hi, y, high, floor_at, xx, zz) { hi = hi - 1 }
+    }
+    if near(low) {
+        lo = lo - 2
+        while lo <= hi && !inside(lo, y, high, floor_at, xx, zz) { lo = lo + 1 }
+    }
+    lo = lo - c.min_y
+    hi = hi - c.min_y
+    (if lo < LOWEST { LOWEST } else { lo }, if hi > c.height - BELOW_TOP { c.height - BELOW_TOP } else { hi })
+}
+
+@inline(always)
+priv fn near(x: f64) -> bool { std.f64.abs(x - std.f64.round(x)) < 0.00001 }
+
+/// The game's own question about one block.
+@overflow(wrap)
+priv fn inside(at: i32, y: f64, high: f64, floor_at: f64, xx: f64, zz: f64) -> bool {
+    let dy = (at.to_f64() - 0.5 - y) / high
+    dy > floor_at && xx + dy * dy + zz < 1.0
+}
+
+/// Marks a slice of a canyon, whose walls are narrower at some heights than at others.
+@overflow(wrap)
+priv fn Marks.slab(mut m: Marks, c: Caves, bore: Bore, walls: Vec<f32>, x: f64, y: f64, z: f64, wide: f64, high: f64, i: i32) {
+    let (cx0, cx1) = chunks(x, wide, m.x, m.nx, bore.sx)
+    let (cz0, cz1) = chunks(z, wide, m.z, m.nz, bore.sz)
+    let lo = floor(y - high) - c.min_y
+    let hi = floor(y + high) + 1 - c.min_y
+    if lo < LOWEST { lo = LOWEST }
+    if hi > c.height - BELOW_TOP { hi = c.height - BELOW_TOP }
+    for cx in cx0..cx1 + 1 {
+        for cz in cz0..cz1 + 1 {
+            if m.walk.cut((cx * 16 + 8).to_f64(), (cz * 16 + 8).to_f64(), i) { continue }
+            let base = ((cx - m.x) * m.nz + cz - m.z).to_u64() * 256
+            let (bx0, bx1) = touched(x, wide, cx * 16)
+            let (bz0, bz1) = touched(z, wide, cz * 16)
+            for bx in bx0..bx1 + 1 {
+                let dx = ((cx * 16 + bx).to_f64() + 0.5 - x) / wide
+                for bz in bz0..bz1 + 1 {
+                    let dz = ((cz * 16 + bz).to_f64() + 0.5 - z) / wide
+                    let flat = dx * dx + dz * dz
+                    if flat >= 1.0 { continue }
+                    let column = (base + (bx * 16 + bz).to_u64()) * m.per_column
+                    for h in lo..hi + 1 {
+                        let dy = ((h + c.min_y).to_f64() - 0.5 - y) / high
+                        if flat * walls[(h - 1).to_u64()].to_f64() + dy * dy / 6.0 < 1.0 { m.set(column, h, h) }
+                    }
+                }
+            }
+        }
+    }
+}

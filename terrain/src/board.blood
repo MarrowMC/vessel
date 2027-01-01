@@ -1,0 +1,85 @@
+/// Results that several threads share for a rectangle of places. Whoever needs one first makes it; the
+/// others wait for it or do something else meanwhile.
+namespace terrain.board
+
+const EMPTY: u32 = 0
+const BUSY: u32 = 1
+const THERE: u32 = 2
+/// Nothing on a board takes a thousandth of this. Longer means that the thread at it has failed.
+const PATIENCE: u64 = 30_000_000_000
+
+pub struct Board {
+    /// The first place and how many there are.
+    x: i32
+    z: i32
+    nx: i32
+    nz: i32
+    /// Words per place.
+    pub size: u64
+    state: Vec<std.sync.Atomic<u32>>
+    words: Vec<std.sync.Atomic<u64>>
+}
+
+pub fn Board.new(x: i32, z: i32, nx: i32, nz: i32, size: u64) -> Board {
+    let count = (nx * nz).to_u64()
+    Board { x, z, nx, nz, size, state: std.Vec.zeroed_atomic_u32(count), words: std.Vec.zeroed_atomic_u64(count * size) }
+}
+
+@overflow(wrap)
+pub fn Board.has(b: Board, x: i32, z: i32) -> bool { x >= b.x && z >= b.z && x < b.x + b.nx && z < b.z + b.nz }
+
+/// The number of a place, for the calls below.
+@inline(always)
+@overflow(wrap)
+pub fn Board.at(b: Board, x: i32, z: i32) -> u64 { ((x - b.x) * b.nz + z - b.z).to_u64() }
+
+/// True if nobody has made this yet: the caller must `put` it and then say `done`.
+pub fn Board.claim(b: Board, at: u64) -> bool {
+    let state = b.state.view_of()
+    if state[at].load(std.sync.Ordering.Relaxed) != EMPTY { return false }
+    let (_, mine) = state[at].compare_exchange(EMPTY, BUSY, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed)
+    mine
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Board.put(b: Board, at: u64, i: u64, word: u64) {
+    let words = b.words.view_of()
+    words[at * b.size + i].store(word, std.sync.Ordering.Relaxed)
+}
+
+pub fn Board.done(b: Board, at: u64) {
+    let state = b.state.view_of()
+    state[at].store(THERE, std.sync.Ordering.Release)
+}
+
+/// Waits until a place that somebody has claimed is done.
+pub fn Board.wait(b: Board, at: u64) {
+    let state = b.state.view_of()
+    if state[at].load(std.sync.Ordering.Acquire) == THERE { return }
+    let since = std.perf.now_ns()
+    while state[at].load(std.sync.Ordering.Acquire) != THERE { assert std.perf.now_ns() - since < PATIENCE }
+}
+
+/// A word of a place that is done.
+@inline(always)
+@overflow(wrap)
+pub fn Board.get(b: Board, at: u64, i: u64) -> u64 {
+    let words = b.words.view_of()
+    words[at * b.size + i].load(std.sync.Ordering.Relaxed)
+}
+
+/// Takes over what another board has of the same places. Only while nobody else uses either.
+pub fn Board.take_from(b: Board, old: Board) {
+    if old.size != b.size { return }
+    let state = old.state.view_of()
+    for x in old.x..old.x + old.nx {
+        for z in old.z..old.z + old.nz {
+            let from = old.at(x, z)
+            if !b.has(x, z) || state[from].load(std.sync.Ordering.Acquire) != THERE { continue }
+            let to = b.at(x, z)
+            for i in 0..b.size { b.put(to, i, old.get(from, i)) }
+            b.done(to)
+        }
+    }
+}

@@ -1,0 +1,388 @@
+/// Where blocks can stay, and what they become beside a new neighbour.
+///
+/// In the game this is code of each block. The host asks that code about every state when a level opens, see
+/// `life/Asked.java`, and hands over small trees of questions: at a place, to which group does the state
+/// there belong? At the end of each way is the answer. So nothing here knows any block or rule.
+namespace terrain.asked
+
+/// A question, or an answer. 16 bytes, because trees go through millions of them.
+@derive(Copy)
+priv struct Node {
+    /// Where to look: a place of the 5 x 5 x 5 blocks around the block that is asked about, x first, z last. Or `ANSWER`, `NUMBER` or `COIN`.
+    cell: u32
+    /// The first group number of this question in `groups`, by class of states. For an answer what is scheduled, the last one in the
+    /// lowest bits: two bits each, 1 for the fluid of the block and 2 for itself.
+    groups: u32
+    /// The first of the `many` places in `next`, by group or drawn number. For an answer its value, and in `many` what that means:
+    /// 0 the same block (or whether it can stay), 1 the place of another state in the list of the block, 2 a state, 3 nobody knows.
+    next: u32
+    many: u32
+}
+
+const ANSWER: u32 = 200
+const NUMBER: u32 = 201
+const COIN: u32 = 202
+/// The places of the six neighbours.
+const BESIDE: [u32; 6] = [57, 67, 61, 63, 37, 87]
+const ABOVE: u32 = 67
+
+@inline(always)
+priv fn Node.x(n: Node) -> i32 { (n.cell / 25).to_i32() - 2 }
+@inline(always)
+priv fn Node.y(n: Node) -> i32 { (n.cell / 5 % 5).to_i32() - 2 }
+@inline(always)
+priv fn Node.z(n: Node) -> i32 { (n.cell % 5).to_i32() - 2 }
+priv fn Node.is_answer(n: Node) -> bool { n.cell == ANSWER }
+priv fn Node.is_nothing(n: Node) -> bool { n.cell == ANSWER && n.many == 0 && n.groups == 0 }
+
+pub struct Asked {
+    /// States of one class are the same to every question.
+    classes: Vec<u16>
+    many: u32
+    groups: Vec<u8>
+    nodes: Vec<Node>
+    next: Vec<u32>
+    /// For each state the first question about a new neighbour on each of the six sides, then about its place. -1 where the host found no tree.
+    roots: Vec<i32>
+    /// For each state where the list of its block begins in `family`.
+    home: Vec<u32>
+    family: Vec<u16>
+    /// The answer that nothing happens.
+    nothing: u32
+}
+
+pub const SIDES: u64 = 6
+const STAYS: u64 = 6
+const ROW: u64 = 7
+
+/// Reads `asked` of the document: `classes` by state and how `many`, `splits` with a group for each class, `nodes`, and `roots`.
+pub fn read(v: std.json.Value, states: u64) -> Asked fails { terrain.Unsupported } {
+    let many = terrain.tree.whole(v, "many", .None)?.to_u32()
+    let classes = [c.to_u16() for c in terrain.facts.numbers(terrain.amount.part(v, "classes")?)?]
+    let groups = [g.to_u8() for g in terrain.facts.numbers(terrain.amount.part(v, "splits")?)?]
+    let roots = terrain.facts.numbers(terrain.amount.part(v, "roots")?)?
+    if classes.len() != states || roots.len() != states * ROW { fail terrain.Unsupported { why: "answers for another number of block states" } }
+    for c in classes { if c.to_u32() >= many { fail terrain.Unsupported { why: "a block state of no class" } } }
+    let a = Asked { classes, many, groups, nodes: [], next: [], roots, home: std.Vec.filled(states, 0u32), family: [], nothing: std.u32.MAX }
+    let all = terrain.facts.numbers(terrain.amount.part(v, "nodes")?)?
+    let i: u64 = 0
+    while i + 3 < all.len() {
+        if all[i] == 0 {
+            let n = Node { cell: ANSWER, groups: all[i + 3].to_u32(), next: all[i + 2].to_u32(), many: all[i + 1].to_u32() }
+            if n.is_nothing() && n.next == 0 { a.nothing = a.nodes.len().to_u32() }
+            a.nodes.push(n)
+            i = i + 4
+            continue
+        }
+        let count = all[i + 3].to_u64()
+        let from = all[i + 2].to_u32() * many
+        if i + 4 + count > all.len() || (all[i] == 1 && (from + many).to_u64() > a.groups.len()) { fail terrain.Unsupported { why: "a question that is cut off" } }
+        a.nodes.push(Node {
+            cell: match all[i] { 1 => all[i + 1].to_u32(), 2 => NUMBER, _ => COIN }
+            groups: if all[i] == 1 { from } else { 0 }, next: a.next.len().to_u32(), many: count.to_u32()
+        })
+        for k in 0..count { a.next.push(all[i + 4 + k].to_u32()) }
+        i = i + 4 + count
+    }
+    let n = a.nodes.len()
+    for k in a.next { if k.to_u64() >= n { fail terrain.Unsupported { why: "a question that leads nowhere" } } }
+    for r in a.roots { if r >= n.to_i32() { fail terrain.Unsupported { why: "a question that leads nowhere" } } }
+    a
+}
+
+/// No answers for no states.
+pub fn none() -> Asked { Asked { home: [], family: [], many: 0, nothing: 0, classes: [], groups: [], nodes: [], next: [], roots: [] } }
+
+/// Writes everything but the lists of the blocks, for `open`.
+pub fn Asked.write(a: Asked, mut out: std.bytes.Bytes) {
+    out.push_u32_be(a.many)
+    out.push_u32_be(a.nothing)
+    terrain.page.put_shorts(mut out, a.classes)
+    terrain.page.put_bytes(mut out, a.groups)
+    let nodes: Vec<u32> = []
+    for n in a.nodes { nodes.push(n.cell); nodes.push(n.groups); nodes.push(n.next); nodes.push(n.many) }
+    terrain.page.put_wholes(mut out, nodes)
+    terrain.page.put_wholes(mut out, a.next)
+    // One more, so that -1 is a number, too.
+    let roots: Vec<u32> = [(r + 1).to_u32() for r in a.roots]
+    terrain.page.put_wholes(mut out, roots)
+}
+
+/// Reads what `write` has written. Then every block must be told with `block`, in the same order.
+pub fn open(d: [u8], mut at: u64) -> Asked {
+    let many = terrain.page.whole(d, mut at)
+    let nothing = terrain.page.whole(d, mut at)
+    let classes = terrain.page.shorts(d, mut at)
+    let groups = terrain.page.octets(d, mut at)
+    let all = terrain.page.wholes(d, mut at)
+    let next = terrain.page.wholes(d, mut at)
+    let roots = [r.to_i32() - 1 for r in terrain.page.wholes(d, mut at)]
+    let nodes = [Node { cell: all[i * 4], groups: all[i * 4 + 1], next: all[i * 4 + 2], many: all[i * 4 + 3] } for i in 0..all.len() / 4]
+    Asked { home: std.Vec.filled(classes.len(), 0u32), family: [], many, nothing, classes, groups, nodes, next, roots }
+}
+
+/// Tells the states of one block, in the order of its list.
+pub fn Asked.block(mut a: Asked, states: Vec<u16>) {
+    let from = a.family.len().to_u32()
+    for s in states { a.home[s.to_u64()] = from; a.family.push(s) }
+}
+
+@inline(always)
+pub fn Asked.class(a: Asked, state: u16) -> u16 { a.classes[state.to_u64()] }
+
+@inline(always)
+priv fn Asked.root(a: Asked, state: u16, what: u64) -> i32 { a.roots[state.to_u64() * ROW + what] }
+
+/// The node that a state at the place of a question leads to.
+@inline(always)
+priv fn Asked.follow(a: Asked, n: Node, state: u16) -> u32 { a.next[(n.next + a.groups[(n.groups + a.classes[state.to_u64()].to_u32()).to_u64()].to_u32()).to_u64()] }
+
+/// The state that an answer means for `s`.
+@inline(always)
+priv fn Asked.state(a: Asked, n: Node, s: u16) -> u16 { if n.many == 1 { a.family[(a.home[s.to_u64()] + n.next).to_u64()] } else if n.many == 2 { n.next.to_u16() } else { s } }
+
+/// Whether the host has the answers of a state to its neighbours.
+pub fn Asked.knows(a: Asked, s: u16) -> bool { a.root(s, 0) >= 0 }
+
+/// What the block `s` becomes now that the neighbour on `side` is `other`. Sets `strayed` if nobody here knows.
+pub fn Asked.answer(a: Asked, mut w: terrain.world.World, x: i32, y: i32, z: i32, side: u64, s: u16, other: u16) -> u16 {
+    let root = a.root(s, side)
+    if root < 0 { w.strayed = true; return s }
+    let at = root.to_u32()
+    loop {
+        if at == a.nothing { return s }
+        let n = a.nodes[at.to_u64()]
+        if n.cell == BESIDE[side] { at = a.follow(n, other) }
+        else if n.cell < ANSWER { at = a.follow(n, w.get(x + n.x(), y + n.y(), z + n.z())) }
+        else if n.cell == ANSWER {
+            wish(mut w, x, y, z, s, n.groups)
+            if n.many == 3 { w.strayed = true }
+            return a.state(n, s)
+        }
+        // These come from the world's own stream, not from the one of the feature.
+        else { at = a.next[(n.next + (if n.cell == NUMBER { w.loose.below(n.many) } else if w.loose.flip() { 1u32 } else { 0 })).to_u64()] }
+    }
+}
+
+/// Notes what the block `s` schedules, see `Node.groups`. How long it wants to wait is lost: a chunk that is being made notes 0 for all.
+@inline
+pub fn wish(mut w: terrain.world.World, x: i32, y: i32, z: i32, s: u16, wishes: u32) {
+    if wishes > 3 { wish(mut w, x, y, z, s, wishes >> 2) }
+    if wishes & 3 != 0 { w.ticks.push(terrain.world.Tick { x, y, z, state: s, fluid: wishes & 3 == 1 }) }
+}
+
+/// What a state schedules beside air, if that is all that happens then.
+pub fn Asked.beside_air(a: Asked, s: u16) -> Option<u32> {
+    let r = a.root(s, 0)
+    if r < 0 { return .None }
+    let n = a.nodes[r.to_u64()]
+    if n.cell == BESIDE[0] { n = a.nodes[a.follow(n, 0).to_u64()] }
+    if n.is_answer() && n.many == 0 { .Some(n.groups) } else { .None }
+}
+
+// ---- what can happen at all ----
+
+/// Whether any neighbour can matter to a state.
+pub fn Asked.hears(a: Asked, s: u16) -> bool {
+    for side in 0..SIDES { let r = a.root(s, side); if r < 0 { return true }; if !a.nodes[r.to_u64()].is_nothing() { return true } }
+    false
+}
+
+/// All answers below a node, each once. `seen` holds `turn` for nodes that were visited.
+priv fn Asked.answers(a: Asked, at: u32, turn: u32, mut seen: Vec<u32>, mut out: Vec<Node>) {
+    if seen[at.to_u64()] == turn { return }
+    seen[at.to_u64()] = turn
+    let n = a.nodes[at.to_u64()]
+    if n.is_answer() { out.push(n); return }
+    for k in 0..n.many { a.answers(a.next[(n.next + k).to_u64()], turn, mut seen, mut out) }
+}
+
+/// For each state all others that it can turn into while its neighbours change, one after the other in one list, and where each begins.
+/// A state nobody knows turns into anything: it is marked with itself.
+pub fn Asked.futures(a: Asked) -> Futures {
+    let known: Map<u32, Vec<Node>> = Map.new()
+    let seen: Vec<u32> = std.Vec.filled(a.nodes.len(), 0u32)
+    let direct: Vec<Vec<u16>> = []
+    for i in 0..a.classes.len() {
+        let s = i.to_u16()
+        let out: Vec<u16> = []
+        for side in 0..SIDES {
+            let r = a.root(s, side)
+            if r < 0 { out = [s]; break }
+            if side > 0 && r == a.root(s, side - 1) { continue }
+            if known.get_view(r.to_u32()) is .None {
+                let all: Vec<Node> = []
+                a.answers(r.to_u32(), known.len().to_u32() + 1, mut seen, mut all)
+                known.insert(r.to_u32(), move all)
+            }
+            if known.get_view(r.to_u32()) is .Some(all) {
+                for n in all.view_of() { if n.many == 3 { out.push(s) } else { let t = a.state(n, s); if t != s && !out.contains(t) { out.push(t) } } }
+            }
+        }
+        direct.push(move out)
+    }
+    let first: Vec<u32> = [0]
+    let list: Vec<u16> = []
+    for i in 0..direct.len() {
+        let from = list.len()
+        for t in direct[i] { list.push(t) }
+        // What it turns into may turn into something else.
+        let at = from
+        while at < list.len() {
+            let t = list[at]
+            at = at + 1
+            if t.to_u64() == i { continue }
+            for u in direct[t.to_u64()] {
+                let new = u.to_u64() != i
+                for k in from..list.len() { if list[k] == u { new = false } }
+                if new { list.push(u) }
+            }
+        }
+        first.push(list.len().to_u32())
+    }
+    let f = Futures { steady: std.Vec.filled(a.classes.len(), true), only: std.Vec.filled(a.classes.len(), 0u32), first, list }
+    for i in 0..a.classes.len() {
+        let s = i.to_u16()
+        for k in f.first[i]..f.first[i + 1] { let t = f.list[k.to_u64()]; if t == s || a.class(t) != a.class(s) { f.steady[i] = false } }
+        let only: u32 = 0
+        for side in 0..SIDES {
+            let r = a.root(s, side)
+            if r >= 0 { if r.to_u32() == a.nothing { continue } }
+            if r < 0 || (only != 0 && only != r.to_u32() + 1) { only = 0; break }
+            only = r.to_u32() + 1
+        }
+        f.only[i] = only
+    }
+    f
+}
+
+/// What each state may turn into, as `Asked.futures` found it.
+pub struct Futures {
+    /// Whatever it turns into, no question tells the difference.
+    steady: Vec<bool>
+    /// One more than its only question, if all sides that can matter have the same. Else 0.
+    only: Vec<u32>
+    first: Vec<u32>
+    list: Vec<u16>
+}
+
+/// The node where a question leads now and after everything that the state there may turn into. Nothing if that differs.
+@inline(always)
+priv fn Asked.surely(a: Asked, f: Futures, n: Node, there: u16) -> Option<u32> {
+    let to = a.follow(n, there)
+    if f.steady[there.to_u64()] { return .Some(to) }
+    for i in f.first[there.to_u64()]..f.first[there.to_u64() + 1] {
+        let t = f.list[i.to_u64()]
+        if t == there || a.follow(n, t) != to { return .None }
+    }
+    .Some(to)
+}
+
+/// Whether nothing at all will happen to the block `s`, whatever its neighbours turn into. `above`: this was found out for the block above it.
+pub fn Asked.rests(a: Asked, f: Futures, mut w: terrain.world.World, x: i32, y: i32, z: i32, s: u16, above: bool) -> bool {
+    let only = f.only[s.to_u64()]
+    if only != 0 { return a.surely_nothing(f, mut w, x, y, z, only - 1, above) }
+    for side in 0..SIDES {
+        let r = a.root(s, side)
+        if side > 0 && r == a.root(s, side - 1) { continue }
+        if r < 0 { return false }
+        if !a.surely_nothing(f, mut w, x, y, z, r.to_u32(), above) { return false }
+    }
+    true
+}
+
+/// Whether a question leads to the answer that nothing happens, whatever its places turn into.
+@overflow(wrap)
+priv fn Asked.surely_nothing(a: Asked, f: Futures, mut w: terrain.world.World, x: i32, y: i32, z: i32, first: u32, above: bool) -> bool {
+    let at = first
+    loop {
+        if at == a.nothing { return true }
+        let n = a.nodes[at.to_u64()]
+        if n.cell >= ANSWER { return false }
+        let there = w.get(x + n.x(), y + n.y(), z + n.z())
+        if above && n.cell == ABOVE { at = a.follow(n, there); continue }
+        let .Some(to) = a.surely(f, n, there) else { return false }
+        at = to
+    }
+}
+
+/// Whether some leaf in `leaves` tells a neighbour apart from air.
+pub fn Asked.told_apart(a: Asked, leaves: terrain.blocks.Set, many: u64) -> Vec<bool> {
+    let out: Vec<bool> = std.Vec.filled(many, false)
+    let done: Vec<bool> = std.Vec.filled(a.nodes.len(), false)
+    for l in 0..many {
+        if !leaves.has(l.to_u16()) { continue }
+        for side in 0..SIDES {
+            let r = a.root(l.to_u16(), side)
+            if r < 0 { continue }
+            if done[r.to_u64()] { continue }
+            done[r.to_u64()] = true
+            let n = a.nodes[r.to_u64()]
+            if n.cell < ANSWER { let air = a.follow(n, 0); for s in 0..many { if a.follow(n, s.to_u16()) != air { out[s] = true } } }
+        }
+    }
+    out
+}
+
+// ---- where a block can stay ----
+
+/// What must hold around a position so that a state can stay there.
+pub fn ground(b: terrain.blocks.Blocks, state: u16) -> terrain.check.Test fails { terrain.Unsupported } {
+    let r = b.asked.root(state, STAYS)
+    if r < 0 { fail terrain.Unsupported { why: "where ${b.owner(state).name} can stay" } }
+    b.asked.question(b, r.to_u32())?
+}
+
+/// A tree of questions as a test.
+priv fn Asked.question(a: Asked, b: terrain.blocks.Blocks, at: u32) -> terrain.check.Test fails { terrain.Unsupported } {
+    let n = a.nodes[at.to_u64()]
+    if n.is_answer() {
+        if n.many == 3 { fail terrain.Unsupported { why: "a block whose place counts" } }
+        return if n.next == 1 { .Always } else { .Never }
+    }
+    if n.cell > ANSWER { fail terrain.Unsupported { why: "a block that stays by chance" } }
+    let (x, y, z) = (n.x(), n.y(), n.z())
+    let good = b.none()
+    let doubt = b.none()
+    // The other ways, those that lead to the same question together.
+    let ways: Vec<(u32, terrain.blocks.Set)> = []
+    for i in 0..b.many {
+        let s = i.to_u16()
+        let to = a.follow(n, s)
+        let k = a.nodes[to.to_u64()]
+        if k.is_answer() {
+            if k.many == 3 { doubt.add(s); good.add(s) } else if k.next == 1 { good.add(s) }
+            continue
+        }
+        let found = false
+        for way in mut ways { if way.0 == to { way.1.add(s); found = true } }
+        if !found { let set = b.none(); set.add(s); ways.push((to, move set)) }
+    }
+    let out = terrain.check.at(x, y, z, good.clone())
+    let rest = good.clone()
+    for way in ways { rest = rest.or(way.1) }
+    let everything = rest.not().same(b.none())
+    let any: Vec<terrain.check.Test> = []
+    if !good.same(b.none()) { any.push(move out) }
+    for way in ways {
+        let then = a.question(b, way.0)?
+        // If nothing refuses here, whoever is not `good` goes this way.
+        if everything && ways.len() == 1 { any.push(move then) } else { any.push(terrain.check.all(flat([terrain.check.at(x, y, z, way.1.clone()), move then], true))) }
+    }
+    let whole = if any.is_empty() { terrain.check.Test.Never } else if any.len() == 1 { any.pop() catch { NotFound => .Never } } else { terrain.check.any(flat(move any, false)) }
+    if doubt.same(b.none()) { return whole }
+    terrain.check.all(flat([.Doubt { x, y, z, has: doubt }, move whole], true))
+}
+
+/// Puts the parts of a test inside a list of the same kind into that list.
+priv fn flat(move of: Vec<terrain.check.Test>, every: bool) -> Vec<terrain.check.Test> {
+    let out: Vec<terrain.check.Test> = []
+    for t in move of {
+        match move t {
+            .All { of: parts } => { if every { for p in move parts { out.push(move p) } } else { out.push(.All { of: move parts }) } }
+            .Any { of: parts } => { if every { out.push(.Any { of: move parts }) } else { for p in move parts { out.push(move p) } } }
+            other => out.push(move other)
+        }
+    }
+    out
+}

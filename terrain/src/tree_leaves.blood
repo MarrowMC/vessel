@@ -1,0 +1,324 @@
+/// Leaves: the twelve shapes of the game, placed around the crowns that a trunk has left.
+///
+/// All but one are made of flat squares, from which each shape leaves out blocks. Some leave them out by
+/// chance, so a square is gone through in the game's order, x before z.
+namespace terrain.tree_leaves
+
+pub struct Leaves {
+    pub radius: terrain.amount.Amount
+    pub offset: terrain.amount.Amount
+    pub shape: Shape
+    pub of: terrain.tree_kit.Stuff
+}
+
+pub enum Shape {
+    Blob { height: i32 }
+    Fancy { height: i32 }
+    Bush { height: i32 }
+    Spruce { trunk: terrain.amount.Amount }
+    Pine { height: terrain.amount.Amount }
+    MegaPine { height: terrain.amount.Amount }
+    MegaJungle { height: i32 }
+    Acacia
+    DarkOak
+    Scattered { height: terrain.amount.Amount, tries: i32 }
+    Cherry { height: terrain.amount.Amount, hole: f32, corner: f32, hanging: f32, longer: f32 }
+    Poplar { height: terrain.amount.Amount, hole: f32 }
+}
+
+/// Which blocks of a square a shape leaves out.
+@derive(Copy)
+priv enum Cut {
+    Nothing
+    /// The corners, unless the square is a single block.
+    Corners
+    /// The corners, half of them by chance, all of them where `all` is set.
+    SomeCorners { all: bool }
+    /// All corners by chance, without exception for a single block.
+    BushCorners
+    /// All outside a circle through the middle of the blocks.
+    Fancy
+    /// All outside a circle.
+    Round
+    /// Acacia's top: a plus sign.
+    Plus
+    /// Dark oak: the corners; the corners and what is next to them; the outermost corners of a wide trunk.
+    AllCorners, Bevel, Notches
+    /// Cherry: holes in the corners, and in the whole rim of the lowest wide square.
+    Cherry { rim: f32, corner: f32 }
+}
+
+/// How high the leaves are. The game asks before it knows the radius.
+pub fn Leaves.height(l: Leaves, mut d: terrain.dice.Dice, tree: i32) -> i32 {
+    match l.shape {
+        .Blob { height } | .Fancy { height } | .Bush { height } | .MegaJungle { height } => height
+        .Spruce { trunk } => std.num.max(4, tree - trunk.draw(mut d))
+        .Pine { height } | .MegaPine { height } | .Scattered { height, .. } | .Cherry { height, .. } | .Poplar { height, .. } => height.draw(mut d)
+        .Acacia => 0
+        .DarkOak => 4
+    }
+}
+
+pub fn Leaves.width(l: Leaves, mut d: terrain.dice.Dice, trunk: i32) -> i32 {
+    let r = l.radius.draw(mut d)
+    if l.shape is .Pine { .. } { r = r + d.below(std.num.max(trunk + 1, 1)) }
+    r
+}
+
+/// One leaf, if there is room.
+@inline
+pub fn Leaves.put(l: Leaves, k: terrain.tree_kit.Kit, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    // The same leaf once more changes nothing. Crowns lie over each other, and some hit a block many times.
+    if l.of.steady() && g.has_leaf(x, y, z) { return true }
+    let was = k.bits[w.get(x, y, z).to_u64()]
+    if was & (terrain.tree_kit.FREE | terrain.tree_kit.KEPT) != terrain.tree_kit.FREE { return false }
+    let s = l.of.draw(mut w, mut d, x, y, z)
+    terrain.tree_trunk.put(mut w, mut g, .Leaf, x, y, z, l.of.soaked(s, was & terrain.tree_kit.SOURCE != 0))
+    true
+}
+
+/// Whether a square leaves out the block `a`, `c` from its middle, of which `r` is the reach.
+@inline(always)
+@overflow(wrap)
+priv fn Cut.skips(cut: Cut, mut d: terrain.dice.Dice, a: i32, c: i32, r: i32) -> bool {
+    match cut {
+        .Nothing => false
+        .Corners => a == r && c == r && r > 0
+        .AllCorners => a == r && c == r
+        .SomeCorners { all } => a == r && c == r && (d.below(2) == 0 || all)
+        .BushCorners => a == r && c == r && d.below(2) == 0
+        .Fancy => {
+            let u = a.to_f32() + 0.5f32
+            let v = c.to_f32() + 0.5f32
+            u * u + v * v > (r * r).to_f32()
+        }
+        .Round => a + c >= 7 || a * a + c * c > r * r
+        .Plus => (a > 1 || c > 1) && a != 0 && c != 0
+        .Bevel => a + c > r * 2 - 2
+        .Notches => false
+        .Cherry { rim, corner } => {
+            if rim >= 0.0f32 && (a == r || c == r) && d.unit32() < rim { return true }
+            let last = a == r && c == r
+            if r > 2 { last || a + c > r * 2 - 2 && d.unit32() < corner } else { last && d.unit32() < corner }
+        }
+    }
+}
+
+/// One square of leaves around a crown.
+@overflow(wrap)
+priv fn Leaves.square(l: Leaves, cut: Cut, k: terrain.tree_kit.Kit, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, r: i32, double: bool) {
+    let far = if double { r + 1 } else { r }
+    for i in -r..far + 1 {
+        for j in -r..far + 1 {
+            // With a trunk two blocks wide the nearer of its blocks counts.
+            let a = if double { std.num.min(std.num.max(i, -i), std.num.max(i - 1, 1 - i)) } else { std.num.max(i, -i) }
+            let c = if double { std.num.min(std.num.max(j, -j), std.num.max(j - 1, 1 - j)) } else { std.num.max(j, -j) }
+            if cut is .Notches { if (i == -r || i >= r) && (j == -r || j >= r) { continue } }
+            if !cut.skips(mut d, a, c, r) { let _ = l.put(k, mut w, mut g, mut d, x + i, y, z + j) }
+        }
+    }
+}
+
+/// Places the leaves of one crown. `h` is their height, `r` their radius.
+@overflow(wrap)
+pub fn Leaves.place(l: Leaves, o: terrain.tree_trunk.Wood, k: terrain.tree_kit.Kit, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice, at: terrain.tree_grove.Crown, h: i32, r: i32) {
+    let up = l.offset.draw(mut d)
+    let x = at.x
+    let y = at.y
+    let z = at.z
+    let two = at.double
+    let wide = r + at.wider
+    match l.shape {
+        .Blob { .. } => {
+            let i = up
+            while i >= up - h {
+                // Java rounds a half towards 0.
+                l.square(.SomeCorners { all: i == 0 }, k, mut w, mut g, mut d, x, y + i, z, std.num.max(wide - 1 - i / 2, 0), two)
+                i = i - 1
+            }
+        }
+        .Fancy { .. } => {
+            let i = up
+            while i >= up - h {
+                l.square(.Fancy, k, mut w, mut g, mut d, x, y + i, z, if i != up && i != up - h { r + 1 } else { r }, two)
+                i = i - 1
+            }
+        }
+        .Bush { .. } => {
+            let i = up
+            while i >= up - h { l.square(.BushCorners, k, mut w, mut g, mut d, x, y + i, z, wide - 1 - i, two); i = i - 1 }
+        }
+        .Spruce { .. } => {
+            let now = d.below(2)
+            let most: i32 = 1
+            let least: i32 = 0
+            let i = up
+            while i >= -h {
+                l.square(.Corners, k, mut w, mut g, mut d, x, y + i, z, now, two)
+                if now >= most {
+                    now = least
+                    least = 1
+                    most = std.num.min(most + 1, wide)
+                } else { now = now + 1 }
+                i = i - 1
+            }
+        }
+        .Pine { .. } => {
+            let now: i32 = 0
+            let i = up
+            while i >= up - h {
+                l.square(.Corners, k, mut w, mut g, mut d, x, y + i, z, now, two)
+                if now >= 1 && i == up - h + 1 { now = now - 1 } else if now < wide { now = now + 1 }
+                i = i - 1
+            }
+        }
+        .MegaPine { .. } => {
+            let last: i32 = 0
+            for v in y - h + up..y + up + 1 {
+                let i = y - v
+                // Nothing divided by nothing is 0 for Java's floor.
+                let smooth = wide + (if h == 0 { 0 } else { terrain.ore.floor((i.to_f32() / h.to_f32() * 3.5f32).to_f64()) })
+                l.square(.Round, k, mut w, mut g, mut d, x, v, z, if i > 0 && smooth == last && v & 1 == 0 { smooth + 1 } else { smooth }, two)
+                last = smooth
+            }
+        }
+        .MegaJungle { .. } => {
+            let high = if two { h } else { 1 + d.below(2) }
+            let i = up
+            while i >= up - high { l.square(.Round, k, mut w, mut g, mut d, x, y + i, z, wide + 1 - i, two); i = i - 1 }
+        }
+        .Acacia => {
+            // The shape goes by the height of a square above the crown, so with leaves of no height the
+            // middle one is a plus sign too.
+            l.square(if -1 - h == 0 { .Plus } else { .Corners }, k, mut w, mut g, mut d, x, y + up - 1 - h, z, wide, two)
+            l.square(if h == 0 { .Plus } else { .Corners }, k, mut w, mut g, mut d, x, y + up - h, z, r - 1, two)
+            l.square(.Plus, k, mut w, mut g, mut d, x, y + up, z, wide - 1, two)
+        }
+        .DarkOak => {
+            let v = y + up
+            if two {
+                l.square(.Nothing, k, mut w, mut g, mut d, x, v - 1, z, r + 2, true)
+                l.square(.Notches, k, mut w, mut g, mut d, x, v, z, r + 3, true)
+                l.square(.Bevel, k, mut w, mut g, mut d, x, v + 1, z, r + 2, true)
+                if d.flip() { l.square(.Nothing, k, mut w, mut g, mut d, x, v + 2, z, r, true) }
+            } else {
+                l.square(.AllCorners, k, mut w, mut g, mut d, x, v - 1, z, r + 2, false)
+                l.square(.Nothing, k, mut w, mut g, mut d, x, v, z, r + 1, false)
+            }
+        }
+        .Scattered { tries, .. } => {
+            let wide = terrain.dice.Bound.new(r)
+            let high = terrain.dice.Bound.new(h)
+            for _ in 0..tries {
+                let a = d.within(wide) - d.within(wide)
+                let b = d.within(high) - d.within(high)
+                let c = d.within(wide) - d.within(wide)
+                let _ = l.put(k, mut w, mut g, mut d, x + a, y + b, z + c)
+            }
+        }
+        .Cherry { hole, corner, hanging, longer, .. } => {
+            let v = y + up
+            let now = wide - 1
+            let usual = Cut.Cherry { rim: -1.0, corner }
+            l.square(usual, k, mut w, mut g, mut d, x, v + h - 3, z, now - 2, two)
+            l.square(usual, k, mut w, mut g, mut d, x, v + h - 4, z, now - 1, two)
+            let i = h - 5
+            while i >= 0 { l.square(usual, k, mut w, mut g, mut d, x, v + i, z, now, two); i = i - 1 }
+            l.square(.Cherry { rim: hole, corner }, k, mut w, mut g, mut d, x, v - 1, z, now, two)
+            l.hang(k, mut w, mut g, mut d, x, v, z, now, -1, two, hanging, longer)
+            l.square(usual, k, mut w, mut g, mut d, x, v - 2, z, now - 1, two)
+            l.hang(k, mut w, mut g, mut d, x, v, z, now - 1, -2, two, hanging, longer)
+        }
+        .Poplar { hole, .. } => {
+            let v = y + up
+            let now = wide - 1
+            // Its beams replace leaves only after all squares that could hit them.
+            let flip = d.flip()
+            let p = Rhombus { hole, flip, h, two }
+            l.rhombus(p, k, mut w, mut g, mut d, x, v, z, now - 2, h - 1)
+            l.rhombus(p, k, mut w, mut g, mut d, x, v, z, now - 1, h - 2)
+            l.rhombus(p, k, mut w, mut g, mut d, x, v, z, now - 1, h - 3)
+            let i = h - 4
+            while i >= 1 { l.rhombus(p, k, mut w, mut g, mut d, x, v, z, now, i); i = i - 1 }
+            l.beams(p, o, k, mut w, mut g, mut d, x, v, z, now, h - 4)
+            l.rhombus(p, k, mut w, mut g, mut d, x, v, z, now - 1, 0)
+            l.rhombus(p, k, mut w, mut g, mut d, x, v, z, std.num.clamp(now - 2, 1, 2), -1)
+        }
+    }
+}
+
+/// Leaves that hang from the rim of a square, one or two blocks down. `y + i` is the height of the square.
+@overflow(wrap)
+priv fn Leaves.hang(l: Leaves, k: terrain.tree_kit.Kit, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, r: i32, i: i32, double: bool, chance: f32, longer: f32) {
+    let more = if double { 1 } else { 0 }
+    for side in 0..4u64 {
+        let edge = (side + 1) & 3
+        // Only east and south have the second block of a wide trunk.
+        let out = if edge == 1 || edge == 2 { r + more } else { r }
+        for a in -r..r + more {
+            let dx = terrain.tree_kit.SIDE_X[edge] * out + terrain.tree_kit.SIDE_X[side] * a
+            let dz = terrain.tree_kit.SIDE_Z[edge] * out + terrain.tree_kit.SIDE_Z[side] * a
+            if !g.has_leaf(x + dx, y + i, z + dz) { continue }
+            // Leaves live up to six blocks from a log, which is right below the crown.
+            let flat = std.num.max(dx, -dx) + std.num.max(dz, -dz)
+            if l.hang_one(k, mut w, mut g, mut d, x + dx, y + i - 1, z + dz, flat - i, chance) {
+                let _ = l.hang_one(k, mut w, mut g, mut d, x + dx, y + i - 2, z + dz, flat - i + 1, longer)
+            }
+        }
+    }
+}
+
+priv fn Leaves.hang_one(l: Leaves, k: terrain.tree_kit.Kit, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, far: i32, chance: f32) -> bool {
+    if far >= 7 { return false }
+    if d.unit32() > chance { return false }
+    l.put(k, mut w, mut g, mut d, x, y, z)
+}
+
+/// The cut of a poplar's squares: a rhombus whose sides are not alike.
+@derive(Copy)
+priv struct Rhombus { hole: f32, flip: bool, h: i32, two: bool }
+
+/// How much is cut from the corner in which a block lies. `thin` is for the two top squares.
+@inline(always)
+@overflow(wrap)
+priv fn Rhombus.cut(p: Rhombus, i: i32, j: i32, r: i32, thin: bool) -> i32 {
+    let small = if p.flip { i > 0 && j > 0 || i < 0 && j < 0 } else { i > 0 && j < 0 || i < 0 && j > 0 }
+    if small { r - 1 } else if thin { r + 1 } else { r }
+}
+
+@overflow(wrap)
+priv fn Leaves.rhombus(l: Leaves, p: Rhombus, k: terrain.tree_kit.Kit, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, r: i32, v: i32) {
+    let thin = v == p.h - 1 || v == p.h - 2
+    let far = if p.two { r + 1 } else { r }
+    for i in -r..far + 1 {
+        for j in -r..far + 1 {
+            let a = std.num.max(i, -i)
+            let c = std.num.max(j, -j)
+            if thin && (a == r || c == r) { continue }
+            let less = if d.unit32() <= p.hole { 1 } else { 0 }
+            if a + c <= r * 2 - (p.cut(i, j, r, thin) + less) { let _ = l.put(k, mut w, mut g, mut d, x + i, y + v, z + j) }
+        }
+    }
+}
+
+/// Turns leaves far from the trunk of a poplar into logs that lie along the two axes, so that no leaf withers.
+@overflow(wrap)
+priv fn Leaves.beams(l: Leaves, p: Rhombus, o: terrain.tree_trunk.Wood, k: terrain.tree_kit.Kit, mut w: terrain.world.World, mut g: terrain.tree_grove.Grove, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, r: i32, v: i32) {
+    let thin = v == p.h - 1 || v == p.h - 2
+    let far = if p.two { r + 1 } else { r }
+    for i in -r..far + 1 {
+        for j in -r..far + 1 {
+            let a = std.num.max(i, -i)
+            let c = std.num.max(j, -j)
+            if a + c > r * 2 - (p.cut(i, j, r, thin) + 2) { continue }
+            if !(c == 0 && r - a >= 4 || a == 0 && r - c >= 4) { continue }
+            let there = w.get(x + i, y + v, z + j)
+            // The game takes a new leaf from the provider and compares. Under water that is another one.
+            if there == l.of.draw(mut w, mut d, x + i, y + v, z + j) {
+                let s = o.logs.draw(mut w, mut d, x + i, y + v, z + j)
+                terrain.tree_trunk.put(mut w, mut g, .Leaf, x + i, y + v, z + j, o.logs.turned(s, if c == 0 { 0 } else { 2 }))
+                g.note_beam(x + i, y + v, z + j)
+            }
+        }
+    }
+}

@@ -1,0 +1,150 @@
+/// What trees must know about block states, prepared once for a data pack.
+namespace terrain.tree_kit
+
+// What a state is, one bit each.
+pub const AIR: u32 = 0x1
+/// A trunk or a leaf may take its place.
+pub const FREE: u32 = 0x2
+pub const LOG: u32 = 0x4
+pub const VINE: u32 = 0x8
+pub const LEAF: u32 = 0x10
+/// A leaf that a player placed.
+pub const KEPT: u32 = 0x20
+/// Holds a source of water; holds any water; is the block of water itself.
+pub const SOURCE: u32 = 0x40
+pub const WET: u32 = 0x80
+pub const WATER: u32 = 0x100
+/// Hides all that is behind it.
+pub const SOLID: u32 = 0x200
+/// Gives way when a player builds there.
+pub const LOOSE: u32 = 0x400
+pub const SHELF: u32 = 0x800
+/// A mushroom's cap or stem may take its place.
+pub const SOFT: u32 = 0x1000
+/// Its top carries plants.
+pub const STURDY: u32 = 0x2000
+
+/// The four sides in the game's order: north, east, south, west.
+pub const SIDE_X: [i32; 4] = [0, 1, 0, -1]
+pub const SIDE_Z: [i32; 4] = [-1, 0, 1, 0]
+const SIDES: [str; 4] = ["north", "east", "south", "west"]
+
+pub struct Kit {
+    pub bits: Vec<u32>
+    /// For leaves one more than a row of `distances`, else 0. A row has the states for distance 0 to 7.
+    row_of: Vec<u8>
+    distances: Vec<[u16; 8]>
+    /// The distance each state shows, 0 for states without one.
+    pub far: Vec<u8>
+    /// A vine that holds on to one side.
+    pub vine: [u16; 4]
+    /// By age, then by the side it looks to.
+    pub cocoa: [[u16; 4]; 3]
+    pub shelf: [[u16; 4]; 2]
+    pub nest: u16
+    pub heart: u16
+    /// Hanging moss, and its tip.
+    pub moss: [u16; 2]
+    pub sine: Vec<f32>
+}
+
+priv fn Kit.mark(mut k: Kit, s: terrain.blocks.Set, bit: u32) {
+    for i in 0..k.bits.len() { if s.has(i.to_u16()) { k.bits[i] = k.bits[i] | bit } }
+}
+
+pub fn Kit.new(b: terrain.blocks.Blocks) -> Kit fails { terrain.Unsupported } {
+    let k = Kit {
+        bits: std.Vec.filled(b.many, 0u32), row_of: std.Vec.filled(b.many, 0u8), distances: [], far: std.Vec.filled(b.many, 0u8)
+        vine: [0; 4], cocoa: [[0; 4]; 3], shelf: [[0; 4]; 2], nest: 0, heart: 0, moss: [0; 2], sine: terrain.angle.table()
+    }
+    for i in 0..b.airs.to_u64() { k.bits[i] = AIR | FREE }
+    k.mark(b.tag("minecraft:replaceable_by_trees")?, FREE)
+    k.mark(b.tag("minecraft:logs")?, LOG)
+    k.mark(b.tag("minecraft:leaves")?, LEAF)
+    k.mark(b.tag("minecraft:replaceable_by_mushrooms")?, SOFT)
+    k.mark(b.block("minecraft:vine")?, VINE)
+    k.mark(b.block("minecraft:water")?, WATER)
+    k.mark(b.block("minecraft:shelf_mushroom")?, SHELF)
+    k.mark(b.mark("persistent")?, KEPT)
+    k.mark(b.mark("fluid minecraft:water")?.and(b.mark("source")?), SOURCE)
+    k.mark(b.mark("fluid #minecraft:water")?, WET)
+    k.mark(b.mark("solid render")?, SOLID)
+    k.mark(b.mark("replaceable")?, LOOSE)
+    k.mark(b.mark("sturdy up")?, STURDY)
+    let near = b.tag("minecraft:prevents_nearby_leaf_decay")?
+    let has = b.mark("distance")?
+    for i in 0..b.many {
+        let s = i.to_u16()
+        // The game takes a log for distance 0, and so for something whose distance never changes.
+        if !has.has(s) || near.has(s) { continue }
+        let shown = b.value(s, "distance") ?? "0"
+        for d in 1..=7u64 { if shown == "$d" { k.far[i] = d.to_u8() } }
+        let row: [u16; 8] = [s; 8]
+        for d in 1..=7u64 { row[d] = b.must(s, "distance", "$d")? }
+        let place: Option<u64> = .None
+        for r in 0..k.distances.len() { if k.distances[r][1] == row[1] { place = .Some(r) } }
+        if place is .None {
+            if k.distances.len() == 255 { fail terrain.Unsupported { why: "more than 255 kinds of leaves" } }
+            place = .Some(k.distances.len())
+            row[0] = row[1]
+            k.distances.push(row)
+        }
+        k.row_of[i] = ((place ?? 0) + 1).to_u8()
+    }
+    let vine = b.named("minecraft:vine")?.default
+    let cocoa = b.named("minecraft:cocoa")?.default
+    let shelf = b.named("minecraft:shelf_mushroom")?.default
+    for i in 0..4u64 {
+        k.vine[i] = b.must(vine, SIDES[i], "true")?
+        for age in 0..3u64 { k.cocoa[age][i] = b.must(b.must(cocoa, "age", "$age")?, "facing", SIDES[i])? }
+        for age in 0..2u64 { k.shelf[age][i] = b.must(b.must(shelf, "age", "$age")?, "facing", SIDES[i])? }
+    }
+    k.nest = b.must(b.named("minecraft:bee_nest")?.default, "facing", "south")?
+    k.heart = b.must(b.must(b.named("minecraft:creaking_heart")?.default, "creaking_heart_state", "dormant")?, "natural", "true")?
+    let moss = b.named("minecraft:pale_hanging_moss")?.default
+    k.moss = [b.must(moss, "tip", "false")?, b.must(moss, "tip", "true")?]
+    k
+}
+
+@inline(always)
+pub fn Kit.is(k: Kit, s: u16, bits: u32) -> bool { k.bits[s.to_u64()] & bits != 0 }
+
+/// A leaf with another distance.
+@inline(always)
+pub fn Kit.at_distance(k: Kit, s: u16, d: u64) -> u16 { k.distances[(k.row_of[s.to_u64()] - 1).to_u64()][d] }
+
+/// What a part of a tree is made of: a provider, and the variants of all its states.
+pub struct Stuff { of: terrain.provider.Provider, forms: Vec<Form> }
+
+/// A state lying along x, y and z, and dry and with water in it. Itself if the block has no such forms.
+@derive(Copy)
+priv struct Form { of: u16, along: [u16; 3], dry: u16, wet: u16 }
+
+pub fn Stuff.new(b: terrain.blocks.Blocks, move of: terrain.provider.Provider) -> Stuff {
+    let forms: Vec<Form> = []
+    for s in of.states() {
+        forms.push(Form {
+            of: s, along: [b.with(s, "axis", "x") ?? s, b.with(s, "axis", "y") ?? s, b.with(s, "axis", "z") ?? s]
+            dry: b.with(s, "waterlogged", "false") ?? s, wet: b.with(s, "waterlogged", "true") ?? s
+        })
+    }
+    Stuff { of: move of, forms }
+}
+
+/// The state for a position, upright and dry or however the data pack has it.
+@inline
+pub fn Stuff.draw(m: Stuff, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> u16 {
+    if m.of is .Same { state } { return state }
+    m.of.certain(mut w, mut d, x, y, z)
+}
+
+/// Whether it is always the same state, which draws no number.
+@inline(always)
+pub fn Stuff.steady(m: Stuff) -> bool { m.of is .Same { .. } }
+
+/// The state lying along an axis.
+pub fn Stuff.turned(m: Stuff, s: u16, axis: u64) -> u16 { for f in m.forms { if f.of == s { return f.along[axis] } }; s }
+
+/// The state with or without water in it.
+@inline
+pub fn Stuff.soaked(m: Stuff, s: u16, wet: bool) -> u16 { for f in m.forms { if f.of == s { return if wet { f.wet } else { f.dry } } }; s }

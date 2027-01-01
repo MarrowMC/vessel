@@ -1,0 +1,25 @@
+namespace terrain.world
+
+/// Two monster rooms that share a wall do this about once in 250 rooms: the second takes the spawner of the first away and
+/// puts a chest there.
+test "a spawner does not come back with a chest in its place" {
+    // Air, stone, spawner, chest.
+    let kinds: [u8; 4] = [0, 15, 15 | ENTITY, 15 | ENTITY]
+    let none = terrain.random.Rng.legacy(1)
+    let w = World.new(kinds, 1, 0, none.fork())
+    w.load(0, 0, 3, 3, 0, 16, std.Vec.filled(9 * 256 * 16, 0u16), std.Vec.filled(9 * 256, 0i16), std.Vec.filled(9 * 256, 0i16), std.Vec.filled(9 * 256 * 16, 0u8))
+    w.at(1, 1)
+    w.begin()
+    w.set(20, 5, 20, 2)
+    w.extras.push(Extra.Spawner { at: [20, 5, 20], mob: 1 })
+    assert w.is_current(0)
+    // Another state with a block entity keeps it, as in the game.
+    w.set(20, 5, 20, 3)
+    assert w.is_current(0)
+    w.set(20, 5, 20, 0)
+    assert !w.is_current(0)
+    w.set(20, 5, 20, 3)
+    w.extras.push(Extra.Chest { at: [20, 5, 20], seed: 7 })
+    let holds: Vec<bool> = [w.is_current(i) for i in 0..w.extras.len()]
+    assert holds == [false, false, true]
+}

@@ -1,0 +1,113 @@
+/// One chunk at work, spread out: its blocks, heights and biomes.
+///
+/// A plot belongs to one thread at a time. Threads hand whole plots over instead of sharing memory, so no two
+/// can write to one: `terrain.world.World` holds those that it may touch and nobody else has them meanwhile.
+namespace terrain.plot
+
+/// The maps of a column lie together, with room for two more. Their order is that of `terrain.world`.
+pub const MAPS: u64 = 8
+/// `Plot.climates` for a section with more than one biome.
+pub const MANY: u16 = 65535
+/// Sections with more biomes than this are not taken: nothing in the game comes near.
+pub const KINDS: u64 = 16
+
+/// The biome of every block of a section with several of them: 16 blocks along x in a word, four bits each. The rows
+/// go along z, then y. `kinds` says which biome each number means.
+priv struct Mixed { rows: [u64; 256], kinds: [u8; 16] }
+
+pub struct Plot {
+    /// Numbers of block states: y runs fastest, then z, then x. Who writes here without `World.put` calls
+    /// `World.keep` before.
+    pub blocks: Vec<u16>
+    /// Heights per column: the first free one above what the map counts.
+    pub heights: Vec<i16>
+    /// The biome of each section, or `MANY`. Then `mixed` has them, at the place that `mixed_at` tells.
+    pub climates: Vec<u16>
+    priv mixed_at: Vec<u16>
+    priv mixed: Vec<Mixed>
+    /// Which biomes there are.
+    pub present: terrain.world.Biomes
+    /// The highest FLOOR_WG.
+    pub peak: i16
+    /// How many sections from below may hold more than plain air, which is state 0.
+    pub top: i32
+    folded: bool
+}
+
+pub fn Plot.new() -> Plot { Plot { blocks: [], heights: [], climates: [], mixed_at: [], mixed: [], present: terrain.world.Biomes.of([]), peak: 0, top: 0, folded: false } }
+
+/// Makes room for a world `ny` blocks high and forgets the biomes. Blocks and heights are left as they are.
+pub fn Plot.reset(mut p: Plot, ny: u64) {
+    if p.blocks.len() != 256 * ny { p.blocks = std.Vec.filled(256 * ny, 0u16) }
+    if p.heights.len() != 256 * MAPS { p.heights = std.Vec.filled(256 * MAPS, 0i16) }
+    p.climates.clear()
+    p.mixed_at.clear()
+    p.mixed.clear()
+    p.present = terrain.world.Biomes.of([])
+    p.peak = -32768
+    p.top = 0
+    p.folded = false
+}
+
+/// Whether the blocks are folded: then only sections up to `top` are there, and nobody may read any.
+pub fn Plot.is_folded(p: Plot) -> bool { p.folded }
+
+/// Leaves out the air above the highest section, for as long as nobody works with the blocks. An Overworld chunk needs less
+/// than half of its memory then. Returns the memory that the blocks had, to be used again.
+@overflow(wrap)
+pub fn Plot.fold(mut p: Plot) -> Plot {
+    let ny = p.blocks.len() / 256
+    let low = std.num.min(p.top.to_u64() * 16, ny)
+    let some = std.Vec.filled(256 * low, 0u16)
+    for c in 0..256u64 {
+        let column = some.slice_mut(c * low, (c + 1) * low)
+        let _ = std.slice.copy_from(mut column, p.blocks.view_of()[c * ny..c * ny + low])
+    }
+    let room = Plot.new()
+    room.blocks = std.mem.replace(mut p.blocks, move some)
+    p.folded = true
+    room
+}
+
+/// Makes a folded chunk as it was in a world `ny` blocks high, in the memory of `room`.
+@overflow(wrap)
+pub fn Plot.unfold(mut p: Plot, move room: Plot, ny: u64) {
+    let all = std.mem.take(mut room.blocks)
+    if all.len() != 256 * ny { all = std.Vec.filled(256 * ny, 0u16) }
+    let low = p.blocks.len() / 256
+    for c in 0..256u64 {
+        let ground = all.slice_mut(c * ny, c * ny + low)
+        let _ = std.slice.copy_from(mut ground, p.blocks.view_of()[c * low..(c + 1) * low])
+        let air = all.slice_mut(c * ny + low, (c + 1) * ny)
+        air.fill(0)
+    }
+    p.blocks = move all
+    p.folded = false
+}
+
+/// Adds the next section from below, with one biome everywhere.
+pub fn Plot.one_biome(mut p: Plot, biome: u8) {
+    p.climates.push(biome.to_u16())
+    p.mixed_at.push(0)
+    p.present.add(biome.to_u64())
+}
+
+/// Adds the next section from below: `rows` as in `Mixed`, and which biome each number means. Every one of `kinds`
+/// must be there.
+pub fn Plot.mixed_biomes(mut p: Plot, rows: [u64; 256], kinds: [u8]) {
+    p.climates.push(MANY)
+    p.mixed_at.push(p.mixed.len().to_u16())
+    let own: [u8; 16] = [0u8; 16]
+    for i in 0..kinds.len() { own[i] = kinds[i]; p.present.add(kinds[i].to_u64()) }
+    p.mixed.push(Mixed { rows, kinds: own })
+}
+
+/// The biome of block `h` of column `c`, counted from the lowest one.
+@inline
+@overflow(wrap)
+pub fn Plot.biome(p: Plot, c: u64, h: u64) -> u8 {
+    let one = p.climates[h >> 4]
+    if one != MANY { return one.to_u8() }
+    let at = p.mixed_at[h >> 4].to_u64()
+    p.mixed[at].kinds[(p.mixed[at].rows[(h & 15) * 16 + (c & 15)] >> ((c >> 4) * 4).to_u32()) & 15]
+}

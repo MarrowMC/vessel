@@ -1,0 +1,44 @@
+/// The features that only the End has.
+namespace terrain.end_feature
+
+pub enum End {
+    Chorus { it: terrain.end_chorus.Chorus }
+    Island { stone: u16 }
+    Gateway { it: terrain.end_ground.Shape, exit: Option<[i32; 3]>, exact: bool }
+    Platform { it: terrain.end_ground.Shape }
+    Spikes { it: terrain.end_ground.Spikes }
+}
+
+/// Reads a feature of type `kind`.
+pub fn read(doc: std.json.Value, n: terrain.check.Names, kind: str, v: std.json.Value) -> End fails { terrain.Unsupported } {
+    let b = n.blocks
+    match kind {
+        "chorus_plant" => .Chorus { it: terrain.end_chorus.read(b)? }
+        "end_island" => .Island { stone: b.named("end_stone")?.default }
+        "end_gateway" => .Gateway { it: terrain.end_ground.read_shape(b, terrain.facts.find(doc, "gateway")?)?, exit: place(v, "exit")?, exact: truth(v, "exact") }
+        "end_platform" => .Platform { it: terrain.end_ground.read_shape(b, terrain.facts.find(doc, "platform")?)? }
+        "end_spike" => .Spikes { it: terrain.end_ground.read_spikes(b, terrain.facts.find(doc, "spikes")?, place(v, "crystal_beam_target")?, truth(v, "crystal_invulnerable"), terrain.amount.part(v, "spikes")?)? }
+        _ => { fail terrain.Unsupported { why: "feature $kind" } }
+    }
+}
+
+priv fn truth(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(t) { t.as_bool() ?? false } else { false } }
+
+priv fn place(v: std.json.Value, key: str) -> Option<[i32; 3]> fails { terrain.Unsupported } {
+    if v.get_view(key) is .Some(p) { .Some(terrain.check.triple(p)?) } else { .None }
+}
+
+/// Places one. Says whether the game counts it as placed.
+pub fn End.place(f: End, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    match f {
+        .Chorus { it } => { return it.place(mut w, mut d, x, y, z) }
+        .Island { stone } => terrain.end_ground.island(mut w, mut d, stone, x, y, z)
+        .Gateway { it, exit, exact } => {
+            it.place(mut w, x, y, z)
+            w.extras.push(terrain.world.Extra.Gateway { at: [x, y, z], exit, exact })
+        }
+        .Platform { it } => it.place(mut w, x, y, z)
+        .Spikes { it } => it.place(mut w, mut d)
+    }
+    true
+}

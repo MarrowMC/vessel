@@ -1,0 +1,114 @@
+/// The placement `count_on_every_layer`: some positions on every floor of a chunk, from the highest down.
+namespace terrain.nether_layers
+
+pub struct Layers {
+    count: terrain.amount.Amount
+    /// Air, water and lava as runs of state numbers, first and last; then bedrock, which is no floor either.
+    open: Vec<[u16; 2]>
+    bedrock: Vec<[u16; 2]>
+}
+
+/// The floors of a chunk's columns, one bit per height, each found when it is first asked for.
+pub struct Floors { bits: Vec<u64>, known: [bool; 256] }
+
+pub fn Floors.new() -> Floors { Floors { bits: [], known: [false; 256] } }
+
+pub fn read(b: terrain.blocks.Blocks, v: std.json.Value) -> Layers fails { terrain.Unsupported } {
+    let open = b.block("water")?.or(b.block("lava")?)
+    for s in 0..b.airs { open.add(s) }
+    Layers { count: terrain.amount.read(terrain.amount.part(v, "count")?)?, open: runs(b, open), bedrock: runs(b, b.block("bedrock")?) }
+}
+
+priv fn runs(b: terrain.blocks.Blocks, s: terrain.blocks.Set) -> Vec<[u16; 2]> {
+    let out: Vec<[u16; 2]> = []
+    for i in 0..b.many {
+        let state = i.to_u16()
+        if !s.has(state) { continue }
+        let last = out.len()
+        if last > 0 { if out[last - 1][1] + 1 == state { out[last - 1][1] = state; continue } }
+        out.push([state, state])
+    }
+    out
+}
+
+/// Finds the positions for the chunk whose corner is at `x`, `z`. Nothing is placed before all are found.
+pub fn Layers.spread(l: Layers, mut f: Floors, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, z: i32, mut all: Vec<[i32; 3]>) {
+    let words = w.ny.to_u64() / 64 + 1
+    if f.bits.len() != 256 * words { f.bits = std.Vec.filled(256 * words, 0u64) }
+    f.known = [false; 256]
+    let layer: u32 = 0
+    loop {
+        let any = false
+        let i: i32 = 0
+        // The game draws the number anew before every try.
+        while i < l.count.draw(mut d) {
+            let dx = d.below(16)
+            let dz = d.below(16)
+            let c = (dx * 16 + dz).to_u64()
+            if !f.known[c] { f.known[c] = true; l.find(mut f.bits, c * words, words, mut w, x + dx, z + dz) }
+            if pick(f.bits, c * words, words, layer) is .Some(h) { all.push([x + dx, w.min_y + h, z + dz]); any = true }
+            i = i + 1
+        }
+        layer = layer + 1
+        if !any { return }
+    }
+}
+
+/// The height of set bit number `layer`, counted from the highest.
+priv fn pick(bits: [u64], from: u64, words: u64, layer: u32) -> Option<i32> {
+    let left = layer
+    for k in 0..words {
+        let i = words - 1 - k
+        let m = bits[from + i]
+        let n = m.popcount().to_u32()
+        if n <= left { left = left - n; continue }
+        for _ in 0..left { m = m & ~(0x8000_0000_0000_0000u64 >> m.leading_zeros().to_u32()) }
+        return .Some((i * 64 + 63 - m.leading_zeros()).to_i32())
+    }
+    .None
+}
+
+/// Marks every height of a column that is open and stands on something, up to the top of the ground.
+@overflow(wrap)
+priv fn Layers.find(l: Layers, mut bits: Vec<u64>, at: u64, words: u64, mut w: terrain.world.World, x: i32, z: i32) {
+    for i in 0..words { bits[at + i] = 0 }
+    let top = (w.top(terrain.world.MOTION, x, z) - w.min_y).to_u64()
+    if !w.near(x, z) { return }
+    let first = w.first(x, z)
+    let below: u64 = 0
+    let ny = w.ny.to_u64()
+    for i in 0..top / 64 + 1 {
+        // Above the world there is air.
+        let open: u64 = ~0u64
+        let shut: u64 = 0
+        for part in 0..4u64 {
+            let h = i * 64 + part * 16
+            if h >= ny { break }
+            let v = w.sixteen(first + h)
+            let out = outside(v, l.open)
+            open = open ^ (some(out) << (part * 16).to_u32())
+            shut = shut | (some(least(out, outside(v, l.bedrock))) << (part * 16).to_u32())
+        }
+        bits[at + i] = open & ((shut << 1) | below)
+        below = shut >> 63
+    }
+    let rest = (top & 63).to_u32()
+    if rest < 63 { bits[at + top / 64] = bits[at + top / 64] & ((2u64 << rest) - 1) }
+}
+
+/// For each of sixteen states how far it is from the nearest run: 0 if it is in one.
+@inline(always)
+@overflow(wrap)
+priv fn outside(v: simd<u16, 16>, runs: Vec<[u16; 2]>) -> simd<u16, 16> {
+    let far = std.simd.u16x16.splat(65535)
+    for r in runs { far = least(far, std.simd.u16x16.sat_sub(v - std.simd.u16x16.splat(r[0]), std.simd.u16x16.splat(r[1] - r[0]))) }
+    far
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn least(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> { a - std.simd.u16x16.sat_sub(a, b) }
+
+/// One bit for each number that is not 0.
+@inline(always)
+priv fn some(v: simd<u16, 16>) -> u64 { ((v != std.simd.u16x16.splat(0)).bitmask()).to_u64() }

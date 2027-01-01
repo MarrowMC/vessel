@@ -1,0 +1,84 @@
+/// Which blocks the game must look at when a new chunk first ticks.
+///
+/// Terrain and features mark fluids beside caves and blocks that may have to fit their neighbours. Most have
+/// nothing to do: the game asks a dozen blocks around each and changes nothing. Those can be left out of the
+/// list, if the answer is certain now and stays the same until the chunk ticks.
+///
+/// It stays the same because no fluid enters a wall and the first tick of its neighbours does not turn it into
+/// something else, and because a source of the same fluid only ever turns into something a fluid does not
+/// enter either. Whoever breaks a wall later tells the fluid beside it, listed or not.
+namespace terrain.settle
+
+/// What a block state is here, one byte per state. A state without any mark is unknown: it stays in the
+/// list, and so does a fluid beside it.
+pub const WALL: u8 = 1
+/// Sources that fill their block.
+pub const WATER: u8 = 2
+pub const LAVA: u8 = 4
+/// Makes a column of bubbles in water above, or is one.
+pub const BUBBLES: u8 = 8
+/// A wall that has nothing to do for its own part.
+pub const STILL: u8 = 16
+
+/// A square of chunks. Blocks are numbers of states: y runs fastest, then z, then x, chunk after chunk,
+/// z before x.
+@derive(Copy)
+pub struct Square { nx: u64, nz: u64, ny: u64 }
+
+@inline(always)
+@overflow(wrap)
+priv fn Square.start(s: Square, x: u64, z: u64) -> u64 {
+    (((x >> 4) * s.nz + (z >> 4)) * 256 + (x & 15) * 16 + (z & 15)) * s.ny
+}
+
+/// Whether the game must look at the block `(x, h, z)`, counted from the lowest corner of the square.
+@overflow(wrap)
+pub fn needed(marks: [u8], blocks: [u16], s: Square, x: u64, h: u64, z: u64) -> bool {
+    let own = s.start(x, z) + h
+    if marks[blocks[own]] & STILL != 0 { return false }
+    let kind = marks[blocks[own]] & (WATER | LAVA)
+    if kind == 0 || h == 0 || h + 1 >= s.ny { return true }
+    // What lies beside the square is not known.
+    if x == 0 || z == 0 || x + 1 >= s.nx * 16 || z + 1 >= s.nz * 16 { return true }
+    let shut = kind | WALL
+    if marks[blocks[own - 1]] & shut == 0 { return true }
+    if marks[blocks[s.start(x - 1, z) + h]] & shut == 0 { return true }
+    if marks[blocks[s.start(x + 1, z) + h]] & shut == 0 { return true }
+    if marks[blocks[s.start(x, z - 1) + h]] & shut == 0 { return true }
+    if marks[blocks[s.start(x, z + 1) + h]] & shut == 0 { return true }
+    if kind == LAVA { return false }
+    if marks[blocks[own + 1]] & BUBBLES != 0 { return true }
+    // Bubbles rise from the ground below, through all the water between.
+    let below = own - 1
+    let left = h - 1
+    while left > 0 && marks[blocks[below]] & WATER != 0 { below = below - 1; left = left - 1 }
+    marks[blocks[below]] & (BUBBLES | WATER) != 0
+}
+
+/// Takes out of the lists of all chunks what is not needed, and returns how many are left. `counts` has the
+/// length of the list of each section, chunk after chunk, `places` the lists: x, then y and z times 16 and
+/// 256 inside the section.
+@overflow(wrap)
+pub fn sift(marks: [u8], blocks: [u16], s: Square, mut counts: [i32], mut places: [u16]) -> u64 {
+    let (from, to, sections) = (0u64, 0u64, s.ny / 16)
+    for c in 0..s.nx * s.nz {
+        for k in 0..sections {
+            let many = counts[c * sections + k].to_u64()
+            let before = to
+            for i in from..from + many {
+                let p = places[i].to_u64()
+                let (x, h, z) = (c / s.nz * 16 + (p & 15), k * 16 + (p >> 4 & 15), c % s.nz * 16 + (p >> 8 & 15))
+                if needed(marks, blocks, s, x, h, z) { places[to] = places[i]; to = to + 1 }
+            }
+            from = from + many
+            counts[c * sections + k] = (to - before).to_i32()
+        }
+    }
+    to
+}
+
+/// `sift` for a host in another language. `size` has the chunks in x and z and the height.
+@export("vessel_terrain_sift")
+pub fn sift_all(marks: [u8], blocks: [u16], size: [u64], mut counts: [i32], mut places: [u16]) -> u64 {
+    sift(marks, blocks, Square { nx: size[0], nz: size[1], ny: size[2] }, mut counts, mut places)
+}

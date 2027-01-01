@@ -1,0 +1,238 @@
+/// Bounds of steps: between which numbers a step stays in a whole box, when its inputs stay between
+/// theirs. Eight boxes above each other at a time.
+///
+/// Bounds are wide enough for every rounding on the way. A step whose exact value cannot matter gets
+/// its lower bound instead, so whoever decides that a value does not matter must do so for every number
+/// inside the bounds. The method is that of M. Keeter, "Massively Parallel Rendering of Complex
+/// Closed-Form Implicit Surfaces" (2020), on noise.
+namespace terrain.bounds
+
+/// More than any function reaches. Bounds are finite, so no step on them gives a number that is none.
+pub const ANY: f32 = 1000000000000.0
+
+/// Both bounds.
+@derive(Copy)
+pub struct Pair {
+    pub lo: simd<f32, 8>
+    pub hi: simd<f32, 8>
+}
+
+/// Where the bounds of a step are stored, and which rows of them count: whole groups of eight.
+@derive(Copy)
+pub struct Rows {
+    pub from: u64
+    pub to: u64
+}
+
+@inline(always)
+priv fn pick(m: simd<bool, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, a, b) }
+
+@inline(always)
+pub fn least(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.min(a, b) }
+
+@inline(always)
+pub fn most(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.max(a, b) }
+
+@inline(always)
+pub fn all(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+@inline(always)
+priv fn size(p: Pair) -> simd<f32, 8> { most(-p.lo, p.hi) }
+
+@inline(always)
+priv fn squeeze(x: simd<f32, 8>) -> simd<f32, 8> {
+    let c = least(most(x, all(-1.0)), all(1.0))
+    c / all(2.0) - c * c * c / all(24.0)
+}
+
+/// Widens bounds by more than the rounding of one step.
+@inline(always)
+pub fn loose(lo: simd<f32, 8>, hi: simd<f32, 8>) -> Pair {
+    let slack = most(std.simd.f32x8.abs(lo), std.simd.f32x8.abs(hi)) * all(0.000002) + all(0.000000000000000000000000000001)
+    Pair { lo: lo - slack, hi: hi + slack }
+}
+
+@inline(always)
+priv fn times(a: Pair, b: Pair) -> Pair {
+    let (w, x, y, z) = (a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi)
+    loose(least(least(w, x), least(y, z)), most(most(w, x), most(y, z)))
+}
+
+/// Between `b` and `c`, by `t`.
+@inline(always)
+priv fn mix(t: Pair, b: Pair, c: Pair) -> Pair {
+    let zero = all(0.0)
+    let one = all(1.0)
+    // From 0 to 1 the result stays between the ends. The rounding grows with the ends, not the result.
+    let end = most(size(b), size(c)) * all(0.000004)
+    let lo = least(b.lo, c.lo) - end
+    let hi = most(b.hi, c.hi) + end
+    let outside = most(-t.lo, t.hi - one) > zero
+    lo = pick(outside, all(-ANY), lo)
+    hi = pick(outside, all(ANY), hi)
+    let first = most(-t.lo, t.hi) <= zero
+    let last = most(one - t.lo, t.hi - one) <= zero
+    Pair { lo: pick(first, b.lo, pick(last, c.lo, lo)), hi: pick(first, b.hi, pick(last, c.hi, hi)) }
+}
+
+/// The bounds of a choice between `i` and `o` by whether `t` is in `from..to`. A side that `t` cannot
+/// choose does not count.
+@inline(always)
+priv fn either(t: Pair, from: simd<f32, 8>, to: simd<f32, 8>, i: Pair, o: Pair) -> Pair {
+    let never = pick(t.hi < from, all(1.0), pick(t.lo >= to, all(1.0), all(0.0))) > all(0.0)
+    let always = pick(t.lo >= from, pick(t.hi < to, all(1.0), all(0.0)), all(0.0)) > all(0.0)
+    Pair { lo: pick(never, o.lo, pick(always, i.lo, least(i.lo, o.lo))), hi: pick(never, o.hi, pick(always, i.hi, most(i.hi, o.hi))) }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn load(lo: [f32], hi: [f32], at: u64) -> Pair { Pair { lo: std.simd.f32x8.load_slice(lo, at), hi: std.simd.f32x8.load_slice(hi, at) } }
+
+@inline(always)
+@overflow(wrap)
+pub fn store(mut lo: [f32], mut hi: [f32], at: u64, p: Pair) {
+    std.simd.f32x8.store_slice(p.lo, mut lo, at)
+    std.simd.f32x8.store_slice(p.hi, mut hi, at)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn from_one(mut lo: [f32], mut hi: [f32], d: u64, a: u64, r: Rows, f: Pair -> Pair) {
+    let i = r.from
+    while i < r.to { store(mut lo, mut hi, d + i, f(load(lo, hi, a + i))); i = i + 8 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn from_two(mut lo: [f32], mut hi: [f32], d: u64, a: u64, b: u64, r: Rows, f: (Pair, Pair) -> Pair) {
+    let i = r.from
+    while i < r.to { store(mut lo, mut hi, d + i, f(load(lo, hi, a + i), load(lo, hi, b + i))); i = i + 8 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn from_three(mut lo: [f32], mut hi: [f32], d: u64, a: u64, b: u64, c: u64, r: Rows, f: (Pair, Pair, Pair) -> Pair) {
+    let i = r.from
+    while i < r.to { store(mut lo, mut hi, d + i, f(load(lo, hi, a + i), load(lo, hi, b + i), load(lo, hi, c + i))); i = i + 8 }
+}
+
+/// Whether `bound` knows an operation.
+pub fn knows(op: terrain.tree.Op) -> bool { !(op is .Div | .DivInto | .Sqrt | .Inverse) }
+
+/// Bounds a step at `d` from those of its inputs at `a`, `b` and `c`. Steps without inputs are not
+/// handled here.
+@overflow(wrap)
+pub fn bound(s: terrain.tape.Step, mut lo: [f32], mut hi: [f32], d: u64, a: u64, b: u64, c: u64, r: Rows) {
+    let k = all(s.k[0])
+    let zero = all(0.0)
+    match s.op {
+        .AddK => from_one(mut lo, mut hi, d, a, r) { p => loose(p.lo + k, p.hi + k) }
+        .MulK => from_one(mut lo, mut hi, d, a, r) { p => loose(least(p.lo * k, p.hi * k), most(p.lo * k, p.hi * k)) }
+        .SubFrom => from_one(mut lo, mut hi, d, a, r) { p => loose(k - p.hi, k - p.lo) }
+        .MinK => from_one(mut lo, mut hi, d, a, r) { p => Pair { lo: least(p.lo, k), hi: least(p.hi, k) } }
+        .MaxK => from_one(mut lo, mut hi, d, a, r) { p => Pair { lo: most(p.lo, k), hi: most(p.hi, k) } }
+        .Clamp => {
+            let top = all(s.k[1])
+            from_one(mut lo, mut hi, d, a, r) { p => Pair { lo: least(most(p.lo, k), top), hi: least(most(p.hi, k), top) } }
+        }
+        .Abs => from_one(mut lo, mut hi, d, a, r) { p => Pair { lo: most(most(p.lo, -p.hi), zero), hi: size(p) } }
+        .Negate => from_one(mut lo, mut hi, d, a, r) { p => Pair { lo: -p.hi, hi: -p.lo } }
+        .Square => from_one(mut lo, mut hi, d, a, r) { p => squares(most(most(p.lo, -p.hi), zero), size(p)) }
+        .Cube => from_one(mut lo, mut hi, d, a, r) { p => loose(p.lo * p.lo * p.lo, p.hi * p.hi * p.hi) }
+        .Leak => from_one(mut lo, mut hi, d, a, r) { p => ordered(pick(p.lo > zero, p.lo, p.lo * k), pick(p.hi > zero, p.hi, p.hi * k)) }
+        .Squeeze => from_one(mut lo, mut hi, d, a, r) { p => loose(squeeze(p.lo), squeeze(p.hi)) }
+        .ChooseK => {
+            let (to, x, y) = (all(s.k[1]), all(s.k[2]), all(s.k[3]))
+            from_one(mut lo, mut hi, d, a, r) { p => either(p, k, to, Pair { lo: x, hi: x }, Pair { lo: y, hi: y }) }
+        }
+        .Add => from_two(mut lo, mut hi, d, a, b, r) { p, q => loose(p.lo + q.lo, p.hi + q.hi) }
+        .Sub => from_two(mut lo, mut hi, d, a, b, r) { p, q => loose(p.lo - q.hi, p.hi - q.lo) }
+        .Mul => from_two(mut lo, mut hi, d, a, b, r) { p, q => times(p, q) }
+        .Min => from_two(mut lo, mut hi, d, a, b, r) { p, q => Pair { lo: least(p.lo, q.lo), hi: least(p.hi, q.hi) } }
+        .Max => from_two(mut lo, mut hi, d, a, b, r) { p, q => Pair { lo: most(p.lo, q.lo), hi: most(p.hi, q.hi) } }
+        .LerpFirstK => from_two(mut lo, mut hi, d, a, b, r) { p, q => mix(p, Pair { lo: k, hi: k }, q) }
+        .Lerp => from_three(mut lo, mut hi, d, a, b, c, r) { p, q, o => mix(p, q, o) }
+        .Choose => {
+            let to = all(s.k[1])
+            from_three(mut lo, mut hi, d, a, b, c, r) { p, q, o => either(p, k, to, q, o) }
+        }
+        _ => { assert false }
+    }
+}
+
+@inline(always)
+priv fn squares(l: simd<f32, 8>, h: simd<f32, 8>) -> Pair { loose(l * l, h * h) }
+
+@inline(always)
+priv fn ordered(x: simd<f32, 8>, y: simd<f32, 8>) -> Pair { loose(least(x, y), most(x, y)) }
+
+/// Which inputs of a step can still matter, as rows.
+@derive(Copy)
+pub struct Needs {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+}
+
+/// The rows of the run at `at` where a test on the bounds holds.
+@inline(always)
+@overflow(wrap)
+priv fn rows(lo: [f32], hi: [f32], at: u64, r: Rows, f: Pair -> simd<bool, 8>) -> u64 {
+    let m: u64 = 0
+    let i = r.from
+    while i < r.to { m = m | std.simd.boolx8.bitmask(f(load(lo, hi, at + i))).to_u64() << i; i = i + 8 }
+    m
+}
+
+/// The rows where the first run stays below the second.
+@inline(always)
+@overflow(wrap)
+priv fn under(lo: [f32], hi: [f32], a: u64, b: u64, r: Rows) -> u64 {
+    let m: u64 = 0
+    let i = r.from
+    while i < r.to { m = m | std.simd.boolx8.bitmask(std.simd.f32x8.load_slice(hi, a + i) < std.simd.f32x8.load_slice(lo, b + i)).to_u64() << i; i = i + 8 }
+    m
+}
+
+/// The rows where the lower bound is above 0, and those where the upper one is.
+@overflow(wrap)
+pub fn above_zero(lo: [f32], hi: [f32], at: u64, r: Rows) -> (u64, u64) {
+    let zero = all(0.0)
+    (rows(lo, hi, at, r) { p => p.lo > zero }, rows(lo, hi, at, r) { p => p.hi > zero })
+}
+
+/// Which inputs of step `s`, with bounds at `a`, `b` and `c`, can still matter in the rows `n` where the
+/// step itself does.
+@overflow(wrap)
+pub fn needs(s: terrain.tape.Step, lo: [f32], hi: [f32], a: u64, b: u64, c: u64, r: Rows, n: u64) -> Needs {
+    let k = all(s.k[0])
+    match s.op {
+        .Const | .Beard | .Ramp | .Slice | .Noise | .Upscale => Needs { a: 0, b: 0, c: 0 }
+        .Min => Needs { a: n & ~under(lo, hi, b, a, r), b: n & ~under(lo, hi, a, b, r), c: 0 }
+        .Max => Needs { a: n & ~under(lo, hi, a, b, r), b: n & ~under(lo, hi, b, a, r), c: 0 }
+        .MinK => Needs { a: n & rows(lo, hi, a, r) { p => p.lo < k }, b: 0, c: 0 }
+        .MaxK => Needs { a: n & rows(lo, hi, a, r) { p => p.hi >= k }, b: 0, c: 0 }
+        .Clamp => {
+            let top = all(s.k[1])
+            Needs { a: n & rows(lo, hi, a, r) { p => p.lo < top } & rows(lo, hi, a, r) { p => p.hi >= k }, b: 0, c: 0 }
+        }
+        .Squeeze => {
+            let one = all(1.0)
+            Needs { a: n & rows(lo, hi, a, r) { p => p.lo < one } & rows(lo, hi, a, r) { p => p.hi > -one }, b: 0, c: 0 }
+        }
+        .Choose | .ChooseK => {
+            let top = all(s.k[1])
+            let inside = rows(lo, hi, a, r) { p => p.lo >= k } & rows(lo, hi, a, r) { p => p.hi < top }
+            let outside = rows(lo, hi, a, r) { p => p.hi < k } | rows(lo, hi, a, r) { p => p.lo >= top }
+            Needs { a: n & ~inside & ~outside, b: n & ~outside, c: n & ~inside }
+        }
+        .Lerp | .LerpFirstK => {
+            let (zero, one) = (all(0.0), all(1.0))
+            let last = rows(lo, hi, a, r) { p => most(one - p.lo, p.hi - one) <= zero }
+            let first = rows(lo, hi, a, r) { p => most(-p.lo, p.hi) <= zero }
+            if s.op is .Lerp { Needs { a: n, b: n & ~last, c: n & ~first } } else { Needs { a: n, b: n & ~first, c: 0 } }
+        }
+        .Add | .Sub | .Mul | .Div => Needs { a: n, b: n, c: 0 }
+        _ => Needs { a: n, b: 0, c: 0 }
+    }
+}

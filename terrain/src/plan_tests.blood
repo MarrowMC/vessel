@@ -1,0 +1,323 @@
+/// Threads that are only played: they take and finish tasks in an order that chance decides. What a chunk is in the end must
+/// not depend on it, nor on the way a player takes.
+namespace terrain.plan_tests
+
+/// A world where a decoration leaves its mark on 3 x 3 chunks, and the order of marks counts.
+priv struct Toy {
+    plan: terrain.plan.Plan
+    /// What stands in each chunk, by its place in the plan.
+    marks: Map<u64, u64>
+    /// What it was when it was finished.
+    last: Map<u64, u64>
+    luck: u64
+    /// What the carvers remove, by squares of land.
+    caves: Map<u64, bool>
+    /// Pieces of 3 x 3 chunks remember which chunk began them, as those of structures do.
+    begun: Map<u64, (i32, i32)>
+    /// Chunks made without anything on them.
+    made: u64
+}
+
+priv fn toy(luck: u64) -> Toy { Toy { plan: terrain.plan.Plan.new(true), marks: Map.new(), last: Map.new(), caves: Map.new(), begun: Map.new(), luck, made: 0 } }
+
+@overflow(wrap)
+priv fn key(x: i32, z: i32) -> u64 { x.to_u32().to_u64() << 32 | z.to_u32().to_u64() }
+
+@overflow(wrap)
+priv fn mix(a: u64, b: u64) -> u64 { let h = (a ^ (b * 0x9e37_79b9_7f4a_7c15)) * 0xbf58_476d_1ce4_e5b9; h ^ (h >> 29) }
+
+@overflow(wrap)
+priv fn Toy.draw(mut t: Toy, n: u64) -> u64 { t.luck = mix(t.luck, 77) + 1; (t.luck >> 7) % n }
+
+/// The land before anything stands on it.
+priv fn Toy.lay(mut t: Toy, x: i32, z: i32) { t.marks.insert(key(x, z), mix(key(x, z), 1)); t.made = t.made + 1 }
+
+/// Goes on with another plan. What was decided by a chunk that is not done any more is forgotten with it.
+priv fn Toy.go_on_with(mut t: Toy, move next: terrain.plan.Plan) {
+    t.plan = move next
+    let old = std.mem.replace(mut t.begun, Map.new())
+    for k in old.keys_view() { if old.lookup(k) is .Some(at) { if t.plan.is_done(at.0, at.1) { t.begun.insert(k, at) } } }
+}
+
+priv fn Toy.keep(mut t: Toy, x: i32, z: i32, nx: i32, nz: i32) { t.go_on_with(t.plan.keep(x, z, nx, nz)) }
+
+/// Says whether the chunk begins its piece. Then it leaves another mark.
+@overflow(wrap)
+priv fn Toy.begins(mut t: Toy, x: i32, z: i32) -> bool {
+    let piece = key((x + 3000) / 3, (z + 3000) / 3)
+    if t.begun.contains(piece) { return false }
+    t.begun.insert(piece, (x, z))
+    true
+}
+
+/// Brings the chunks of a task back. The plan itself sees to it that nobody else got them meanwhile.
+@overflow(wrap)
+priv fn Toy.bring_back(mut t: Toy, k: terrain.plan.Task) {
+    for x in k.x - 1..k.x + terrain.plan.TILE + 1 { for z in k.z - 1..k.z + terrain.plan.TILE + 1 { if t.plan.needs(k, x, z) { t.plan.back(x, z) } } }
+}
+
+@overflow(wrap)
+priv fn Toy.end(mut t: Toy, k: terrain.plan.Task) {
+    match k.kind {
+        terrain.plan.LAND => {
+            let tile = key(k.x, k.z)
+            // Whoever walks the carvers leaves their marks for one use.
+            assert t.caves.remove(tile) == .Some(true)
+            let left = false
+            for x in k.x..k.x + terrain.plan.TILE {
+                for z in k.z..k.z + terrain.plan.TILE {
+                    if t.plan.wants_land(x, z) { t.lay(x, z); t.plan.made(x, z) } else { left = left || !t.plan.is_held(x, z) }
+                }
+            }
+            if left { t.caves.insert(tile, true) } else { t.plan.spend_caves(k.x, k.z) }
+        }
+        terrain.plan.CAVES => { for i in 0..16i32 { t.caves.insert(key(k.x + i / 4 * 4, k.z + i % 4 * 4), true) } }
+        terrain.plan.DECORATE => {
+            let own = mix(key(k.x, k.z), if t.begins(k.x, k.z) { 3 } else { 5 })
+            for i in 0..9i32 {
+                let (x, z) = (k.x + i / 3 - 1, k.z + i % 3 - 1)
+                let old = t.marks.lookup(key(x, z)) ?? 0
+                t.marks.insert(key(x, z), mix(old, own))
+            }
+            t.bring_back(k)
+        }
+        terrain.plan.FINISH => {
+            t.bring_back(k)
+            for x in k.x..k.x + terrain.plan.TILE {
+                for z in k.z..k.z + terrain.plan.TILE {
+                    if !t.plan.wants_finish(x, z) { continue }
+                    // Light looks at the eight chunks around, too.
+                    let all = 0u64
+                    for i in 0..9i32 { all = mix(all, t.marks.lookup(key(x + i / 3 - 1, z + i % 3 - 1)) ?? 0) }
+                    t.last.insert(key(x, z), all)
+                }
+            }
+            for x in k.x..k.x + terrain.plan.TILE {
+                for z in k.z..k.z + terrain.plan.TILE {
+                    if !t.plan.wants_finish(x, z) { continue }
+                    let free = t.plan.finished(x, z)
+                    for i in 0..9i32 { if free[i.to_u64()] { let _ = t.marks.remove(key(x + i / 3 - 1, z + i % 3 - 1)) } }
+                }
+            }
+        }
+        _ => {}
+    }
+    t.plan.done(k)
+}
+
+/// Makes some chunks with up to `threads` tasks at once.
+priv fn Toy.make(mut t: Toy, wanted: [i32], threads: u64) {
+    let (next, fresh) = t.plan.next(wanted)
+    if fresh { t.marks = Map.new() }
+    t.go_on_with(move next)
+    let out: Vec<terrain.plan.Task> = []
+    while t.plan.open > 0 {
+        let start = out.is_empty() || (out.len() < threads && t.draw(2) == 0)
+        if start {
+            if t.plan.take() is .Some(k) { out.push(k); continue }
+            assert !out.is_empty()
+        }
+        let i = t.draw(out.len())
+        let k = out[i]
+        out[i] = out[out.len() - 1]
+        out.truncate(out.len() - 1)
+        t.end(k)
+    }
+    assert out.is_empty()
+    for i in 0..wanted.len() / 2 { assert t.last.contains(key(wanted[2 * i], wanted[2 * i + 1])) }
+}
+
+@overflow(wrap)
+priv fn square(x: i32, z: i32, nx: i32, nz: i32) -> Vec<i32> {
+    let all: Vec<i32> = []
+    for i in 0..nx { for j in 0..nz { all.push(x + i); all.push(z + j) } }
+    all
+}
+
+/// How many chunks two worlds have finished differently, of those that both have.
+priv fn differ(a: Toy, b: Toy) -> u64 {
+    let n = 0u64
+    for k in a.last.keys_view() { if b.last.lookup(k) is .Some(v) { if a.last.lookup(k) != .Some(v) { n = n + 1 } } }
+    n
+}
+
+test "threads change nothing" {
+    let one = toy(1)
+    one.make(square(-7, 3, 13, 9), 1)
+    for luck in 2..6u64 {
+        let many = toy(luck)
+        many.make(square(-7, 3, 13, 9), 8)
+        assert many.last.len() == 13 * 9
+        assert differ(one, many) == 0
+    }
+}
+
+test "nor does the way of the player" {
+    let one = toy(1)
+    one.make(square(-10, -10, 30, 12), 1)
+    // Strip after strip, and what lies behind is forgotten.
+    let flight = toy(9)
+    for i in 0..6i32 {
+        flight.make(square(-10 + i * 5, -10, 5, 12), 5)
+        flight.keep(-10 + i * 5 - 12, -40, 60, 80)
+    }
+    assert differ(one, flight) == 0
+    // Around the middle, then what is around it, then back to a place that was forgotten.
+    let walk = toy(4)
+    walk.make(square(0, -6, 5, 5), 3)
+    walk.make(square(-4, -8, 4, 9), 3)
+    walk.keep(1, -7, 9, 9)
+    walk.make(square(8, -9, 6, 6), 3)
+    walk.make(square(-10, -10, 10, 5), 3)
+    assert differ(one, walk) == 0
+}
+
+test "nor does any way of chance, and what is forgotten is made again" {
+    let one = toy(1)
+    one.make(square(0, 0, 24, 24), 1)
+    for luck in 20..90u64 {
+        let t = toy(luck)
+        let left = 24 * 24u64
+        while left > 0 {
+            let part: Vec<i32> = []
+            let (x, z, nx, nz) = (t.draw(24).to_i32() - 3, t.draw(24).to_i32() - 3, 1 + t.draw(9).to_i32(), 1 + t.draw(9).to_i32())
+            for i in x..x + nx { for j in z..z + nz { if i >= 0 && j >= 0 && i < 24 && j < 24 && !t.last.contains(key(i, j)) { part.push(i); part.push(j) } } }
+            if part.is_empty() { continue }
+            if t.draw(2) == 0 { let by = t.draw(9).to_i32() - 1; t.keep(x - by, z - by, nx + 2 * by, nz + 2 * by) }
+            t.make(part, 1 + t.draw(12))
+            left = left - part.len() / 2
+        }
+        assert t.last.len() == 24 * 24 && differ(one, t) == 0
+    }
+}
+
+/// Then only a part of the ground is forgotten, and what is made again meets what is still known. Whether that is so depends on
+/// where the squares of land and caves lie, so every place counts.
+test "nor does it matter who comes back to a place that was forgotten while another part was kept" {
+    for at in 0..16i32 {
+        let one = toy(1)
+        one.make(square(at, 0, 30, 3), 1)
+        for far in 8..20i32 {
+            let t = toy((at * 32 + far).to_u64() + 1)
+            t.make(square(at, 0, 30, 3), 3)
+            t.keep(at + far, -20, 40, 40)
+            t.make(square(at, 0, 3, 3), 3)
+            assert differ(one, t) == 0
+        }
+    }
+}
+
+/// Some tasks are done and some are out.
+priv struct Moment { toy: Toy, out: Vec<terrain.plan.Task>, name: u64 }
+
+priv fn name_of(k: terrain.plan.Task, salt: u64) -> u64 { mix(mix(key(k.x, k.z), k.kind.to_u64()), salt) }
+
+/// Whether a task reads or changes the blocks of a chunk. Said here once more, so that the plan does not judge itself.
+@overflow(wrap)
+priv fn Toy.touches(t: Toy, k: terrain.plan.Task, x: i32, z: i32) -> bool {
+    if k.kind == terrain.plan.DECORATE { return std.i32.abs(x - k.x) <= 1 && std.i32.abs(z - k.z) <= 1 }
+    if k.kind != terrain.plan.FINISH { return false }
+    for cx in std.num.max(x - 1, k.x)..std.num.min(x + 2, k.x + terrain.plan.TILE) {
+        for cz in std.num.max(z - 1, k.z)..std.num.min(z + 2, k.z + terrain.plan.TILE) { if t.plan.wants_finish(cx, cz) { return true } }
+    }
+    false
+}
+
+/// What stands everywhere, whatever came first.
+@overflow(wrap)
+priv fn Toy.sum(t: Toy) -> u64 {
+    let all = 0u64
+    for k in t.marks.keys_view() { all = all + mix(k, t.marks.lookup(k) ?? 0) }
+    for k in t.last.keys_view() { all = all + mix(k ^ 1, t.last.lookup(k) ?? 0) }
+    all
+}
+
+/// One thread does the tasks for some chunks up to the last few. From there on this goes through every order in which `threads`
+/// threads can take and end them. No two may ever have the same chunk, somebody must always be able to go on, and what stands must
+/// depend only on what is done. Returns how many moments there are.
+@overflow(wrap)
+priv fn all_orders(wanted: [i32], threads: u64, last: u64) -> u64 {
+    let one = toy(1)
+    one.make(wanted, 1)
+    let begin = toy(1)
+    let (next, _) = begin.plan.next(wanted)
+    begin.go_on_with(move next)
+    while begin.plan.open > last { if begin.plan.take() is .Some(k) { begin.end(k) } }
+    // By what is done and what is out: what stood there when it was first reached.
+    let seen: Map<u64, u64> = Map.new()
+    seen.insert(0, begin.sum())
+    let left: Vec<Moment> = []
+    left.push(Moment { toy: move begin, out: [], name: 0 })
+    while !left.is_empty() {
+        let Moment { toy: here, out, name } = left.pop() ?? Moment { toy: toy(1), out: [], name: 0 }
+        if here.plan.open == 0 { assert out.is_empty() && here.last.len() == wanted.len() / 2 && differ(one, here) == 0; continue }
+        for i in 0..out.len() {
+            let t = here.clone()
+            let rest = out.clone()
+            let k = rest[i]
+            rest[i] = rest[rest.len() - 1]
+            rest.truncate(rest.len() - 1)
+            t.end(k)
+            let to = name - name_of(k, 1) + name_of(k, 2)
+            let sum = t.sum()
+            if seen.lookup(to) is .Some(old) { assert old == sum; continue }
+            seen.insert(to, sum)
+            left.push(Moment { toy: move t, out: move rest, name: to })
+        }
+        if out.len() == threads { continue }
+        let t = here.clone()
+        let .Some(k) = t.plan.take() else { assert !out.is_empty(); continue }
+        for o in out { for x in k.x - 1..k.x + 5 { for z in k.z - 1..k.z + 5 { assert !(here.touches(k, x, z) && here.touches(o, x, z)) } } }
+        let to = name + name_of(k, 1)
+        if seen.contains(to) { continue }
+        seen.insert(to, t.sum())
+        let more = out.clone()
+        more.push(k)
+        left.push(Moment { toy: move t, out: move more, name: to })
+    }
+    seen.len()
+}
+
+/// Two threads once took two squares of light that need the same chunk, because it was marked only when the first one came to
+/// fetch it. That needs wanted chunks on both sides of an edge between squares.
+test "two threads never get tasks that need the same chunk, in any order there is" {
+    let moments = 0u64
+    for at in 0..4i32 { moments = moments + all_orders(square(at, 1, 2, 1), 2, 40) + all_orders(square(1, at, 1, 2), 2, 40) }
+    moments = moments + all_orders(square(3, 3, 2, 2), 2, 40)
+    assert moments > 10_000
+}
+
+test "nor do three" { assert all_orders(square(3, 3, 2, 2), 3, 40) > 1_000 }
+
+test "the rim is used again and not made twice" {
+    let t = toy(3)
+    t.make(square(0, 0, 8, 40), 4)
+    let first = t.made
+    t.make(square(8, 0, 8, 40), 4)
+    // Without what the first strip left it would cost as much again.
+    assert t.made - first < first * 6 / 10
+}
+
+test "what the game must make takes with it only what needs it" {
+    let t = toy(5)
+    let (next, _) = t.plan.next(square(0, 0, 12, 12))
+    t.plan = move next
+    let bad = false
+    let given: Vec<terrain.plan.Task> = []
+    while t.plan.open > 0 {
+        let .Some(k) = t.plan.take() else { assert false; return }
+        if k.kind == terrain.plan.DECORATE && !bad && k.x >= 3 && k.x < 9 && k.z >= 3 && k.z < 9 {
+            bad = true
+            t.bring_back(k)
+            t.plan.lose(k.x, k.z)
+            t.plan.give_up()
+            continue
+        }
+        t.end(k)
+    }
+    assert bad && t.plan.lost.len() > 0 && t.last.len() > 0
+    assert t.plan.lost.len() / 2 + t.last.len() == 144
+    let whole = toy(1)
+    whole.make(square(0, 0, 12, 12), 1)
+    assert differ(whole, t) == 0
+}

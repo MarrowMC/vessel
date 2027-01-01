@@ -1,0 +1,267 @@
+/// Packs blocks or biomes the way the game keeps them in memory: a list of the values that occur, the
+/// palette, and a few bits per block that point into it. Java then only has to copy.
+namespace terrain.pack
+
+/// Blocks of a section.
+pub const COUNT: u64 = 4096
+
+/// Stands for a block whose value has no code yet.
+const NONE: u8 = 255
+
+/// How the game chooses the number of bits. With more than `most` bits it drops the palette and writes
+/// the values themselves with `whole` bits.
+@derive(Copy)
+pub struct Rule { least: u64, most: u64, whole: u64 }
+
+/// Memory for one thread.
+pub struct Packer {
+    /// The values of the section in the order they were met.
+    pub palette: Vec<u16>
+    /// How often each of them occurs.
+    pub count: Vec<u32>
+    /// The section at work, columns close together.
+    priv near: [i16; 4096]
+    /// Columns with blocks whose value has no code yet, in order.
+    priv open: [u8; 256]
+    /// For each block its place in the palette: y fastest, then z, then x, and again with x fastest, then z,
+    /// then y. The end of the second is only there to be read past the last block.
+    priv codes: [u8; 4096]
+    priv turned: Vec<u8>
+}
+
+pub fn Packer.new() -> Packer {
+    Packer { palette: [], count: [], near: [0i16; 4096], open: [0u8; 256], codes: [0u8; 4096], turned: std.Vec.filled(COUNT + 32, 0u8) }
+}
+
+/// Packs one section and returns the bits per block, 0 if all are the same. Then nothing is written.
+///
+/// `values` holds columns of `ny` blocks, y fastest, then z, then x, and the section starts at `y` in
+/// each. `out` gets the words of the game: x fastest, then z, then y, and no block across two words.
+@overflow(wrap)
+pub fn section(mut m: Packer, values: [i16], ny: u64, y: u64, rule: Rule, mut out: [u64]) -> u64 {
+    m.palette.clear()
+    m.count.clear()
+    let v = values[y]
+    // Most sections hold one value only, and most others begin with a run of columns that do.
+    let begin: u64 = 0
+    while begin < 256 && filled(values, begin * ny + y, v) { begin = begin + 1 }
+    m.palette.push(number(v).to_u16())
+    m.count.push(begin.to_u32() * 16)
+    if begin == 256 { return 0 }
+    for column in 0..256u64 {
+        std.simd.i16x16.store_slice(std.simd.i16x16.load_slice(values, column * ny + y), mut m.near, column * 16)
+        std.simd.u8x16.store_slice(std.simd.u8x16.splat(if column < begin { 0u8 } else { NONE }), mut m.codes, column * 16)
+        m.open[column] = column.to_u8()
+    }
+    // Value by value: a pass over the columns has nothing to guess, and few are left after the first values.
+    // Asking block by block for its value costs 2.8 times the cycles.
+    let left = m.mark(begin, 256, v)
+    while left > 0 && m.palette.len() < NONE.to_u64() {
+        let column = m.open[0].to_u64() * 16
+        let next = m.near[column + unknown(m.codes, column).trailing_zeros().to_u64()]
+        m.palette.push(number(next).to_u16())
+        m.count.push(0)
+        left = m.mark(0, left, next)
+    }
+    if left > 0 { m.rest(left) }
+    let bits: u64 = 64 - (m.palette.len() - 1).leading_zeros()
+    if bits < rule.least { bits = rule.least }
+    if bits > rule.most { whole(values, ny, y, rule.whole, mut out); return rule.whole }
+    if bits.popcount() == 1 { even(m.codes, bits, mut out) } else { turn(m.codes, mut m.turned); squeeze(m.turned, bits, mut out) }
+    bits
+}
+
+/// Gives all blocks of value `v` the last code, looking only at the columns `from..to` of `open`. Leaves
+/// those there that still have blocks without a code, and returns how many.
+@overflow(wrap)
+priv fn Packer.mark(mut m: Packer, from: u64, to: u64, v: i16) -> u64 {
+    let last = m.palette.len() - 1
+    let (key, code, ones, none) = (std.simd.i16x16.splat(v), std.simd.u8x16.splat(last.to_u8()), std.simd.u8x16.splat(1), std.simd.u8x16.splat(0))
+    let sum = std.simd.u32x4.splat(0)
+    let left: u64 = 0
+    for i in from..to {
+        let column = m.open[i & 255]
+        let at = column.to_u64() * 16
+        let here = std.simd.i16x16.load_slice(m.near, at) == key
+        std.simd.u8x16.store_slice(std.simd.u8x16.select(here, code, std.simd.u8x16.load_slice(m.codes, at)), mut m.codes, at)
+        sum = std.simd.u8x16.udot(sum, std.simd.u8x16.select(here, ones, none), ones)
+        m.open[left & 255] = column
+        if unknown(m.codes, at) != 0 { left = left + 1 }
+    }
+    m.count[last] = m.count[last] + std.simd.u32x4.reduce_add(sum)
+    left
+}
+
+/// A bit for each of the sixteen blocks from `at` on without a code.
+@inline(always)
+priv fn unknown(codes: [u8; 4096], at: u64) -> u32 {
+    std.simd.boolx16.bitmask(std.simd.u8x16.load_slice(codes, at) == std.simd.u8x16.splat(NONE))
+}
+
+/// More than 255 values: completes palette and counts. The 256th value has the right code already, and with
+/// more of them nobody asks for codes.
+@overflow(wrap)
+priv fn Packer.rest(mut m: Packer, left: u64) {
+    for i in 0..left {
+        let column = m.open[i].to_u64() * 16
+        for at in column..column + 16 {
+            if m.codes[at] != NONE { continue }
+            let v = number(m.near[at]).to_u16()
+            let k = NONE.to_u64()
+            while k < m.palette.len() && m.palette[k] != v { k = k + 1 }
+            if k == m.palette.len() { m.palette.push(v); m.count.push(0) }
+            m.count[k] = m.count[k] + 1
+        }
+    }
+}
+
+/// Writes the values themselves, for sections with too many kinds for a palette. This is rare.
+@overflow(wrap)
+priv fn whole(values: [i16], ny: u64, y: u64, bits: u64, mut out: [u64]) {
+    let per = 64 / bits
+    for k in 0..(COUNT + per - 1) / per { out[k] = 0 }
+    for n in 0..COUNT {
+        let v = number(values[((n & 15) * 16 + (n >> 4 & 15)) * ny + y + (n >> 8)])
+        out[n / per] = out[n / per] | (v << (n % per * bits))
+    }
+}
+
+/// One, two, four or eight bits per block, nearly all sections. Then a byte of a word holds the same few
+/// neighbours along x in every layer, so eight layers are put together at once and turned at the end.
+@overflow(wrap)
+priv fn even(codes: [u8; 4096], bits: u64, mut out: [u64]) {
+    let (in_byte, in_word) = (8 / bits, 64 / bits)
+    for w in 0..4 * bits {
+        for upper in 0..2u64 {
+            let rows: [u64; 8] = [0; 8]
+            for byte in 0..8u64 {
+                for k in 0..in_byte {
+                    let n = w * in_word + byte * in_byte + k
+                    let column = ((n & 15) << 4) | (n >> 4)
+                    rows[byte] = rows[byte] | (std.bytes.load_u64_le(codes, column * 16 + upper * 8) << (k * bits))
+                }
+            }
+            flip(mut rows)
+            for k in 0..8u64 { out[(upper * 8 + k) * 4 * bits + w] = rows[k] }
+        }
+    }
+}
+
+/// From y fastest to x fastest.
+@overflow(wrap)
+priv fn turn(codes: [u8; 4096], mut turned: [u8]) {
+    for z in 0..16u64 {
+        for part in 0..4u64 {
+            let (x, y) = ((part & 1) * 8, (part >> 1) * 8)
+            let rows: [u64; 8] = [0; 8]
+            for k in 0..8u64 { rows[k] = std.bytes.load_u64_le(codes, ((x + k) * 16 + z) * 16 + y) }
+            flip(mut rows)
+            for k in 0..8u64 { std.bytes.store_u64_le_slice(mut turned, (y + k) * 256 + z * 16 + x, rows[k]) }
+        }
+    }
+}
+
+/// Turns a square of 8 x 8 bytes: byte `b` of row `a` becomes byte `a` of row `b`.
+@inline(always)
+@overflow(wrap)
+priv fn flip(mut r: [u64; 8]) {
+    for k in 0..4u64 {
+        let t = ((r[k] >> 32) ^ r[k + 4]) & 0xffffffff
+        r[k] = r[k] ^ (t << 32)
+        r[k + 4] = r[k + 4] ^ t
+    }
+    for k in 0..4u64 {
+        let a = (k & 1) | ((k & 2) << 1)
+        let t = ((r[a] >> 16) ^ r[a + 2]) & 0x0000ffff0000ffff
+        r[a] = r[a] ^ (t << 16)
+        r[a + 2] = r[a + 2] ^ t
+    }
+    for k in 0..4u64 {
+        let a = k * 2
+        let t = ((r[a] >> 8) ^ r[a + 1]) & 0x00ff00ff00ff00ff
+        r[a] = r[a] ^ (t << 8)
+        r[a + 1] = r[a + 1] ^ t
+    }
+}
+
+/// Writes codes with 3, 5, 6 or 7 bits each. The last bits of a word stay empty.
+@overflow(wrap)
+priv fn squeeze(codes: [u8], bits: u64, mut out: [u64]) {
+    let per = 64 / bits
+    let one = ((1u64 << bits) - 1) * 0x0001000100010001
+    let two = ((1u64 << (2 * bits)) - 1) * 0x0000000100000001
+    let four = (1u64 << (4 * bits)) - 1
+    for k in 0..(COUNT + per - 1) / per {
+        let word: u64 = 0
+        let i: u64 = 0
+        while i < per {
+            // Eight bytes at a time: neighbours move together, then pairs, then fours.
+            let v = std.bytes.load_u64_le(codes, k * per + i)
+            v = (v & one) | ((v >> (8 - bits)) & (one << bits))
+            v = (v & two) | ((v >> (16 - 2 * bits)) & (two << (2 * bits)))
+            v = (v & four) | ((v >> (32 - 4 * bits)) & (four << (4 * bits)))
+            word = word | (v << (i * bits))
+            i = i + 8
+        }
+        out[k] = word & ((1u64 << (per * bits)) - 1)
+    }
+}
+
+/// Values are unsigned; the vector type for sixteen of them is not.
+@inline(always)
+@overflow(wrap)
+priv fn number(v: i16) -> u64 { v.to_u64() & 0xffff }
+
+/// Whether all sixteen values from `from` on equal `v`.
+@inline(always)
+priv fn filled(values: [i16], from: u64, v: i16) -> bool {
+    std.simd.boolx16.all(std.simd.i16x16.load_slice(values, from) == std.simd.i16x16.splat(v))
+}
+
+/// Packs all sections of a chunk into `out`: for each its bits, the length of its palette, the palette
+/// with four values in a word, and the packed words. Returns the words used.
+///
+/// DEMONSTRATION: `handover/README.md` has the whole layout, with counts, heights and light.
+@overflow(wrap)
+pub fn chunk(mut m: Packer, values: [i16], rule: Rule, mut out: [u64]) -> u64 {
+    let ny = values.len() / 256
+    let used: u64 = 0
+    for s in 0..ny / 16 {
+        let bits = section(mut m, values, ny, s * 16, rule, mut out[used + 1..])
+        // The palette is known only now, so it goes behind the words.
+        let words = if bits == 0 { 0u64 } else { (COUNT + 64 / bits - 1) / (64 / bits) }
+        let kinds = if bits > rule.most { 0u64 } else { m.palette.len() }
+        out[used] = bits | (kinds << 8)
+        used = used + 1 + words
+        for i in 0..kinds {
+            if i % 4 == 0 { out[used + i / 4] = 0 }
+            out[used + i / 4] = out[used + i / 4] | (m.palette[i].to_u64() << (i % 4 * 16))
+        }
+        used = used + (kinds + 3) / 4
+    }
+    used
+}
+
+/// `chunk` for a host in another language. `bits` holds the three numbers of the rule. Returns 0 if the
+/// memory for the thread cannot be had.
+@export("vessel_terrain_pack")
+pub fn pack(handle: u64, values: [i16], bits: [u64], mut out: [u64]) -> u64 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Packer>()) {
+        .Claimed(held) => {
+            let (lease, m) = move held
+            let used = chunk(mut m, values, Rule { least: bits[0], most: bits[1], whole: bits[2] }, mut out)
+            std.hot.box_restore(move lease, move m)
+            used
+        }
+        .Invalid => 0
+        .Busy => 0
+    }
+}
+
+@export("vessel_terrain_packer")
+pub fn packer() -> u64 {
+    match std.hot.try_box_new_shared(Packer.new()) {
+        .Ok(handle) => handle
+        .Err(m) => 0
+    }
+}

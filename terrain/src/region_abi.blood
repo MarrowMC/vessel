@@ -1,0 +1,277 @@
+/// `terrain.regions` for a host that is not written in Blood.
+///
+/// Handles are checked numbers. Calls return `terrain.abi.INVALID` for a wrong or closed handle and
+/// `terrain.abi.BUSY` while another thread uses it. A site is shared by all threads, a lane belongs to one.
+///
+/// Lists that are too short are refused with `SHORT` before anything happens. A call that traps nevertheless, which is a
+/// mistake in here, does not come back with a result. The host sees the trap and says `vessel_region_break`, so that no lane waits
+/// for what will never come. The thread that trapped closes its lane itself, only it can, and gets `LOST`: the number is free then,
+/// but the lane's memory and its share of the site are not. Blood can not free what a call held that never came back.
+namespace terrain.region_abi
+
+/// A list of the caller is too short.
+pub const SHORT: i64 = -4
+/// A lane is closed, but it had failed.
+pub const LOST: i32 = -5
+
+/// What the threads of a level share.
+priv linear struct Place {
+    program: Shared<terrain.Program>
+    pack: Shared<terrain.structures.Pack>
+    realm: Shared<terrain.regions.Realm>
+    board: Shared<std.sync.Mutex<terrain.regions.Board>>
+    bell: Shared<std.sync.Semaphore>
+}
+
+/// One thread with its share of the place, or what is put in its place when it is lost.
+priv linear struct Hand { place: Place, lane: terrain.regions.Lane }
+priv linear enum Seat { Taken { hand: Hand }, Empty }
+
+priv fn Place.share(p: Place) -> Place { Place { program: p.program.share(), pack: p.pack.share(), realm: p.realm.share(), board: p.board.share(), bell: p.bell.share() } }
+
+priv fn leave(move p: Place) {
+    let Place { program, pack, realm, board, bell } = move p
+    Shared.release(move program)
+    Shared.release(move pack)
+    Shared.release(move realm)
+    Shared.release_mutex(move board)
+    Shared.release(move bell)
+}
+
+/// Prepares a level. `program` and `structures` are handles of `vessel_terrain_compile` and `vessel_terrain_structures`, and
+/// `features` the document of `vessel_terrain_features_open`. `sizes` and the lists up to `words` are those of
+/// `terrain.record.Names.new`; `seeds` holds the world's, the one for the biomes of blocks, and whether there is sky.
+/// `states` and `closed` are those of `terrain.light.Table.new`. Returns a handle, or 0 with the reason in `why`.
+@export("vessel_region_open")
+pub fn open(
+    program: u64, structures: u64, features: [u8], seeds: [i64], sizes: [i64], shorts: [u16], ints: [u32], known: [u8], climate: [u8], facts: [u8], words: [u8]
+    states: [u8], closed: [u8], mut why: [u8]
+) -> u64 {
+    let .Some(p) = terrain.abi.shared(program) else { terrain.abi.say(mut why, "no such program"); return 0 }
+    let .Some(pack) = terrain.structures.abi.shared(structures) else { Shared.release(move p); terrain.abi.say(mut why, "no such structures"); return 0 }
+    let reason = p.with() { q => terrain.regions.unfit(q) }
+    try {
+        if !reason.is_empty() { fail terrain.Unsupported { why: move reason } }
+        let table = terrain.light.Table.new(states, closed)?
+        let names = terrain.record.Names.new(sizes, shorts, ints, known, climate, facts, words.to_str()?)
+        let realm = terrain.regions.Realm.new(move names, move table, terrain.feature.compile(features.to_str()?, seeds[0])?, seeds[0], seeds[1], seeds[2] != 0)
+        let board = p.with() { q => terrain.regions.Board.new(q) }
+        let made = Place { program: move p, pack: move pack, realm: Shared.new(move realm), board: Shared.new_mutex(move board), bell: Shared.new(std.sync.Semaphore.new(0)) }
+        match std.hot.try_box_new_shared(move made) {
+            .Ok(handle) => handle
+            .Err(t) => { leave(move t); terrain.abi.say(mut why, "out of memory"); 0 }
+        }
+    } catch {
+        terrain.Unsupported { why: reason } => { Shared.release(move p); Shared.release(move pack); terrain.abi.say(mut why, reason); 0 }
+        std.Malformed { .. } => { Shared.release(move p); Shared.release(move pack); terrain.abi.say(mut why, "a list is not text"); 0 }
+    }
+}
+
+/// One more share of a site. Another thread holds it only while it takes its own, so this waits a moment.
+priv fn join(handle: u64) -> Option<Place> {
+    loop {
+        match std.hot.try_box_lease(handle, std.hot.box_key<Place>()) {
+            .Claimed(held) => {
+                let (lease, p) = move held
+                let mine = p.share()
+                std.hot.box_restore(move lease, move p)
+                return .Some(move mine)
+            }
+            .Invalid => return .None
+            .Busy => terrain.abi.pause()
+        }
+    }
+}
+
+/// Makes the memory for one thread. For a world with strongholds it is ready at once; their places are looked for when somebody
+/// comes near. Returns a handle, or 0.
+@export("vessel_region_lane")
+pub fn lane(site: u64) -> u64 {
+    let .Some(place) = join(site) else { return 0 }
+    let made = place.program.with() { p => place.pack.with() { q => place.realm.with() { r => terrain.regions.Lane.new(p, q, r) } } }
+    match std.hot.try_box_new_shared(Seat.Taken { hand: Hand { place: move place, lane: move made } }) {
+        .Ok(handle) => handle
+        .Err(seat) => { give_up(move seat); 0 }
+    }
+}
+
+/// Lends the board of a site to `work`.
+priv fn at_board(site: u64, work: (mut terrain.regions.Board) -> i64) -> i64 {
+    let .Some(place) = join(site) else { return terrain.abi.INVALID.to_i64() }
+    let n = place.board.with_mutex() { mut b => work(mut b) }
+    leave(move place)
+    n
+}
+
+/// Plans finished chunks, x then z, those that are needed most first. Then every lane must `work` until it says that nothing is
+/// left. Returns 1, or 0 if a lane is still at work.
+@export("vessel_region_want")
+pub fn want(site: u64, chunks: [i32]) -> i64 { at_board(site) { mut b => if b.want(chunks) { 1 } else { 0 } } }
+
+/// Forgets the blocks of all chunks outside a rectangle. Returns 1, or 0 if a lane is still at work.
+@export("vessel_region_keep")
+pub fn keep(site: u64, x: i32, z: i32, nx: i32, nz: i32) -> i64 { at_board(site) { mut b => if b.keep(x, z, nx, nz) { 1 } else { 0 } } }
+
+/// Writes the wanted chunks that only the game can make, x then z, and in `why` the causes, one per line, ended by a zero byte.
+/// Returns how many there are.
+@export("vessel_region_lost")
+pub fn lost(site: u64, mut out: [i32], mut why: [u8]) -> i64 {
+    at_board(site) { mut b =>
+        terrain.abi.say(mut why, std.text.join(b.why, "\n"))
+        for i in 0..std.num.min(out.len(), b.plan.lost.len()) { out[i] = b.plan.lost[i] }
+        (b.plan.lost.len() / 2).to_i64()
+    }
+}
+
+/// Tells all lanes that one has failed: `work` returns `BROKEN` from now on.
+@export("vessel_region_break")
+pub fn break_down(site: u64) -> i64 {
+    let .Some(place) = join(site) else { return terrain.abi.INVALID.to_i64() }
+    // The lock may have been lost with the thread that failed.
+    let gone = place.board.with() { m => m.is_poisoned() }
+    if !gone { place.board.with_mutex() { mut b => b.broken = true } }
+    place.bell.with() { all => all.release(64) }
+    leave(move place)
+    1
+}
+
+/// Nanoseconds by part, summed over all threads, and counts anew.
+@export("vessel_region_clock")
+pub fn clock(site: u64, mut out: [i64]) -> i64 {
+    if out.len() < terrain.regions.PARTS { return SHORT }
+    at_board(site) { mut b =>
+        for i in 0..terrain.regions.PARTS { out[i] = b.clock[i].to_i64(); b.clock[i] = 0 }
+        1
+    }
+}
+
+/// For proofs: from now on lanes sleep up to `most` microseconds by chance wherever chunks change hands.
+@export("vessel_region_jitter")
+pub fn jitter(site: u64, most: i32) -> i64 { at_board(site) { mut b => b.jitter = most.to_u64(); 1 } }
+
+priv fn give_up(move seat: Seat) { match move seat { .Taken { hand } => { let Hand { place, .. } = move hand; leave(move place) }, .Empty => {} } }
+
+/// Lends a lane to `work`. Returns what `work` does, or why it could not. If it traps, the runtime sees that the lane was only
+/// lent and marks it, see `close_lane`.
+priv fn lend(handle: u64, work: (mut terrain.regions.Lane, Place) -> i64) -> i64 {
+    let n = std.hot.try_with_box_mut<Seat, i64>(handle) { mut seat =>
+        match move std.mem.replace(mut seat, Seat.Empty) {
+            .Taken { hand } => {
+                let Hand { place, lane: l } = move hand
+                let n = work(mut l, place)
+                give_up(std.mem.replace(mut seat, Seat.Taken { hand: Hand { place: move place, lane: move l } }))
+                n
+            }
+            .Empty => terrain.abi.INVALID.to_i64()
+        }
+    }
+    n ?? why_not(handle)
+}
+
+/// Whether nobody has such a lane, or somebody works with it.
+priv fn why_not(handle: u64) -> i64 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Seat>()) {
+        .Claimed(held) => { let (lease, seat) = move held; std.hot.box_restore(move lease, move seat); terrain.abi.BUSY.to_i64() }
+        .Invalid => terrain.abi.INVALID.to_i64()
+        .Busy => terrain.abi.BUSY.to_i64()
+    }
+}
+
+/// See `terrain.regions.Lane.work`. `ok` is 1 if the host has done what the last call asked for. If it has not, the
+/// chunk and all that need it are left to the game.
+@export("vessel_region_work")
+pub fn work(handle: u64, ok: i32) -> i64 {
+    lend(handle) { mut l, h =>
+        h.program.with() { p => h.pack.with() { q => h.realm.with() { r => l.work(terrain.regions.Site { p, pack: q, r, board: h.board, bell: h.bell }, ok != 0) } } }.to_i64()
+    }
+}
+
+/// Writes the chunk that the host is asked about, x and z, the step of decoration, and the number of the feature in it.
+@export("vessel_region_asked")
+pub fn asked(handle: u64, mut out: [i32]) -> i64 { if out.len() < 4 { return SHORT }; lend(handle) { mut l, _ => let at = l.place(); for i in 0..4u64 { out[i] = at[i] }; 1 } }
+
+/// Swaps the normal number that the last feature of the chunk has left for the next one, or not a number if there is none. The
+/// game's code needs it, and leaves one, too.
+@export("vessel_region_spare")
+pub fn spare(handle: u64, now: f64) -> f64 {
+    let old = std.f64.NAN
+    let _ = lend(handle) { mut l, _ => old = l.hand.spare ?? std.f64.NAN; l.hand.spare = if now == now { .Some(now) } else { .None }; 1 }
+    old
+}
+
+/// How many chunks the last `work` has finished, and how many words their records have together, as the two halves of a number.
+@export("vessel_region_made")
+pub fn made(handle: u64) -> i64 { lend(handle) { mut l, _ => (l.many() | (l.words().len() << 16)).to_i64() } }
+
+/// Copies the records of the finished chunks, and for each its x and z, its first word and how many.
+@export("vessel_region_take")
+pub fn take(handle: u64, mut places: [i64], mut out: [u64]) -> i64 {
+    lend(handle) { mut l, _ =>
+        if places.len() < 4 * l.many() || out.len() < l.words().len() { return SHORT }
+        l.tell(mut places)
+        let _ = std.slice.copy_from(mut out, l.words())
+        1
+    }
+}
+
+/// Gives the chunk at work the tag of a block entity at a block, or of something that lives there.
+@export("vessel_region_put")
+pub fn put(handle: u64, x: i32, y: i32, z: i32, lives: i32, tag: [u8]) -> i64 { lend(handle) { mut l, _ => l.belongings.put([x, y, z], lives != 0, tag); 1 } }
+
+/// The world of a lane, for `terrain.feature_abi.lend_world`.
+pub fn lend_world(handle: u64, work: (mut terrain.world.World) -> i32) -> i32 { lend(handle) { mut l, _ => work(mut l.world).to_i64() }.to_i32() }
+
+/// `terrain.structures.abi.build` for the chunk that a lane is at.
+pub fn build(handle: u64, step: i32, after: i32, mut left: [i32]) -> i64 {
+    lend(handle) { mut l, h =>
+        let open: Vec<u64> = []
+        h.pack.with() { q => l.mason.build(q, step, after, l.alone, mut l.world, mut open) }
+        for i in 0..std.num.min(open.len(), left.len() / 3) {
+            let s = l.mason.starts[open[i]]
+            left[i * 3] = s.what.to_i32()
+            left[i * 3 + 1] = s.x
+            left[i * 3 + 2] = s.z
+        }
+        if l.world.sure() { open.len().to_i64() } else { terrain.feature_abi.UNSURE.to_i64() }
+    }
+}
+
+/// The structures of a lane, for `terrain.structures.abi`.
+pub fn lend_mason(handle: u64, work: (terrain.structures.Pack, terrain.Program, mut terrain.structures.Mason, mut terrain.structures.nbt.Writer) -> i64) -> i64 {
+    lend(handle) { mut l, h => h.program.with() { p => h.pack.with() { q => work(q, p, mut l.mason, mut l.writer) } } }
+}
+
+/// Frees the memory of a thread. Returns 1, or `LOST` if this thread's last call with the lane has trapped, or why it was left as
+/// it is.
+@export("vessel_region_close_lane")
+pub fn close_lane(handle: u64) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Seat>()) {
+        .Claimed(held) => {
+            let (lease, seat) = move held
+            std.hot.box_retire(move lease)
+            give_up(move seat)
+            1
+        }
+        .Invalid => terrain.abi.INVALID
+        // Only a lane that was lent and never came back takes something else in its place.
+        .Busy => match std.hot.try_box_put(handle, Seat.Empty) {
+            .None => { let _ = close_lane(handle); LOST }
+            .Some(seat) => { give_up(move seat); terrain.abi.BUSY }
+        }
+    }
+}
+
+/// Lanes that are still open keep what they need.
+@export("vessel_region_close")
+pub fn close(handle: u64) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Place>()) {
+        .Claimed(held) => {
+            let (lease, p) = move held
+            std.hot.box_retire(move lease)
+            leave(move p)
+            1
+        }
+        .Invalid => terrain.abi.INVALID
+        .Busy => terrain.abi.BUSY
+    }
+}

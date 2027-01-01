@@ -1,0 +1,113 @@
+/// Clusters of basalt columns that get lower outwards: `stepped_column_cluster`.
+namespace terrain.nether_columns
+
+pub struct Columns {
+    block: terrain.provider.Provider
+    /// What a column may fill, and what it may grow through without filling it.
+    open: terrain.nether_here.Here
+    through: terrain.nether_here.Here
+    /// What no column stands on, with air and without.
+    no_floor: terrain.blocks.Set
+    banned: terrain.blocks.Set
+    cluster: terrain.amount.Amount
+    count: terrain.amount.Amount
+    reach: terrain.amount.Amount
+    height: terrain.amount.Amount
+}
+
+pub fn read(n: terrain.check.Names, move block: terrain.provider.Provider, v: std.json.Value) -> Columns fails { terrain.Unsupported } {
+    let banned = n.blocks.set(terrain.amount.part(v, "cannot_place_on")?)?
+    let no_floor = banned.clone()
+    for s in 0..n.blocks.airs { no_floor.add(s) }
+    Columns {
+        block: move block, no_floor: move no_floor, banned: move banned
+        open: terrain.nether_here.of(n.blocks, terrain.check.read(n, terrain.amount.part(v, "can_replace")?)?)?
+        through: terrain.nether_here.of(n.blocks, terrain.check.read(n, terrain.amount.part(v, "continue_through")?)?)?
+        cluster: terrain.amount.read(terrain.amount.part(v, "cluster_reach")?)?, count: terrain.amount.read(terrain.amount.part(v, "column_count")?)?
+        reach: terrain.amount.read(terrain.amount.part(v, "column_reach")?)?, height: terrain.amount.read(terrain.amount.part(v, "height")?)?
+    }
+}
+
+/// One column of blocks. A cluster asks the same columns many times, so where they lie is found once for each.
+@derive(Copy)
+priv struct Shaft { first: u64, x: i32, z: i32 }
+
+pub fn Columns.place(c: Columns, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    if !c.open.has(w.get(x, y, z), y) || c.no_floor.has(w.get(x, y - 1, z)) { return false }
+    let high = c.height.draw(mut d)
+    let far = std.num.min(high, c.cluster.draw(mut d))
+    let edge = far + c.reach.most()
+    if !w.near(x - edge, z - edge) || !w.near(x + edge, z + edge) { w.strayed = true; return false }
+    let done = false
+    for _ in 0..c.count.draw(mut d) {
+        let px = x - far + d.below(2 * far + 1)
+        // The game draws a height, too, though there is only one.
+        let _ = d.below(1)
+        let pz = z - far + d.below(2 * far + 1)
+        let left = high - (px - x).abs() - (pz - z).abs()
+        if left < 0 { continue }
+        let reach = c.reach.draw(mut d)
+        if c.group(mut w, mut d, px, y, pz, left, reach) { done = true }
+    }
+    done
+}
+
+/// One column and lower ones around it.
+priv fn Columns.group(c: Columns, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32, high: i32, reach: i32) -> bool {
+    let done = false
+    for pz in z - reach..z + reach + 1 {
+        for px in x - reach..x + reach + 1 {
+            let far = (px - x).abs() + (pz - z).abs()
+            // Nothing is looked for in the middle of the group.
+            if far == 0 { continue }
+            let s = Shaft { first: w.first(px, pz), x: px, z: pz }
+            let foot = if c.open.has(s.at(w, y), y) { c.surface(w, s, y, far) } else { c.air(w, s, y, far) }
+            if foot is .Some(from) { if c.build(mut w, mut d, s, from, high - far / 2 + 1) { done = true } }
+        }
+    }
+    done
+}
+
+/// Fills `most` blocks from the foot up, or fewer if something is in the way.
+priv fn Columns.build(c: Columns, mut w: terrain.world.World, mut d: terrain.dice.Dice, s: Shaft, from: i32, most: i32) -> bool {
+    let done = false
+    for y in from..from + most {
+        let old = s.at(w, y)
+        if c.open.has(old, y) {
+            let state = c.block.certain(mut w, mut d, s.x, y, s.z)
+            w.set(s.x, y, s.z, state)
+            done = true
+        } else if !c.through.has(old, y) { break }
+    }
+    done
+}
+
+/// The state at a height; above and below the world it is air.
+@inline(always)
+@overflow(wrap)
+priv fn Shaft.at(s: Shaft, w: terrain.world.World, y: i32) -> u16 {
+    if w.inside(y) { w.block(s.first + (y - w.min_y).to_u64()) } else { 0 }
+}
+
+/// Down to the ground, at most `most` looks.
+priv fn Columns.surface(c: Columns, w: terrain.world.World, s: Shaft, y: i32, most: i32) -> Option<i32> {
+    let own = s.at(w, y)
+    for at in 0..most {
+        let h = y - at
+        if h <= w.min_y + 1 { return .None }
+        let below = s.at(w, h - 1)
+        if c.open.has(own, h) && !c.no_floor.has(below) { return .Some(h) }
+        own = below
+    }
+    .None
+}
+
+/// Up to the first air, at most `most` looks.
+priv fn Columns.air(c: Columns, w: terrain.world.World, s: Shaft, y: i32, most: i32) -> Option<i32> {
+    for h in y..std.num.min(y + most, w.min_y + w.ny) {
+        let state = s.at(w, h)
+        if c.banned.has(state) { return .None }
+        if w.is_air(state) { return .Some(h) }
+    }
+    .None
+}

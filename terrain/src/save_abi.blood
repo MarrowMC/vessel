@@ -1,0 +1,46 @@
+/// `terrain.save` for a host that is not written in Blood. Handles as in `terrain.abi`.
+namespace terrain.save_abi
+
+/// Makes the memory for one thread. `first` has the first name of each of the five parts and the number of
+/// all names, `starts` where each name begins in `names` and where the last ends. Returns a handle, or 0.
+@export("vessel_terrain_saver")
+pub fn saver(names: [u8], starts: [u32], first: [u64], data_version: i32) -> u64 {
+    if first.len() != 6 || starts.len() != first[5] + 1 { return 0 }
+    let n = terrain.save.Names { bytes: names.to_vec(), starts: starts.to_vec(), first: first.to_vec(), data_version }
+    match std.hot.try_box_new_shared(terrain.save.Saver.new(move n)) {
+        .Ok(handle) => handle
+        .Err(s) => 0
+    }
+}
+
+/// Writes the entry of one chunk of a region file. `place` has the four numbers of
+/// `terrain.save.Place`. `method` is the game's number: 2, 3 or 4. Returns the bytes used without the zeros up to
+/// the sector, -1 for a wrong handle, -2 while another thread uses it. The game must save the chunk after -3 (the
+/// record is not understood, or a section has too many kinds for a palette), -4 (too large) and -5 (animals).
+@export("vessel_terrain_save")
+pub fn save(handle: u64, record: [u8], place: [i64], method: i32, mut out: [u8]) -> i64 {
+    let how = match method {
+        2 => terrain.save.Method.Deflate
+        3 => terrain.save.Method.None
+        4 => terrain.save.Method.Lz4
+        _ => return -3
+    }
+    match std.hot.try_box_lease(handle, std.hot.box_key<terrain.save.Saver>()) {
+        .Claimed(held) => {
+            let (lease, s) = move held
+            let p = terrain.save.Place { sections: place[0].to_u64(), min_section: place[1].to_i32(), time: place[2], inhabited: place[3] }
+            let used = try { s.entry_of(record, p, how, mut out)?.to_i64() } catch {
+                terrain.save.Refused.Malformed => -3
+                terrain.save.Refused.TooLarge => -4
+                terrain.save.Refused.Animals => -5
+            }
+            std.hot.box_restore(move lease, move s)
+            used
+        }
+        .Invalid => terrain.abi.INVALID.to_i64()
+        .Busy => terrain.abi.BUSY.to_i64()
+    }
+}
+
+@export("vessel_terrain_saver_close")
+pub fn close(handle: u64) -> i32 { terrain.abi.shut<terrain.save.Saver>(handle) }

@@ -1,0 +1,97 @@
+/// What structures ask about the land before it exists: heights, blocks and biomes of the bare noise,
+/// without anything built.
+namespace terrain.structures
+
+/// Answers questions about one world and remembers the chunks it had to look at.
+pub struct Ground {
+    pub worker: terrain.Worker
+    /// Per slot which chunk it holds, and the heights of its 256 columns: over all, then over solid
+    /// blocks.
+    heights: Vec<i16>
+    chunk_of: Vec<(i32, i32)>
+    /// The blocks of fewer chunks, which only a few structures need.
+    codes: Vec<u8>
+    codes_of: Vec<(i32, i32)>
+    /// The biomes of the last column.
+    found: Vec<u32>
+}
+
+const HEIGHT_SLOTS: u64 = 256
+const CODE_SLOTS: u64 = 4
+const NO_CHUNK: (i32, i32) = (2147483647, 2147483647)
+
+pub fn Ground.new(p: terrain.Program) -> Ground {
+    Ground {
+        worker: terrain.Worker.new(p)
+        heights: std.Vec.filled(HEIGHT_SLOTS * 512, 0i16), chunk_of: std.Vec.filled(HEIGHT_SLOTS, NO_CHUNK)
+        codes: std.Vec.filled(CODE_SLOTS * 256 * p.height.to_u64(), 0u8), codes_of: std.Vec.filled(CODE_SLOTS, NO_CHUNK), found: []
+    }
+}
+
+/// Whether a block code of `terrain.Worker.blocks` is solid.
+@inline(always)
+fn is_solid(code: u8) -> bool { code == terrain.SOLID || (code >= terrain.VEIN && code < terrain.FLOWS) }
+
+/// Computes the blocks of a chunk unless they are there. Returns where they start in `codes`.
+@overflow(wrap)
+priv fn Ground.look(mut g: Ground, p: terrain.Program, cx: i32, cz: i32) -> u64 {
+    let slot = ((cx & 1) * 2 + (cz & 1)).to_u64()
+    let size = 256 * p.height.to_u64()
+    let from = slot * size
+    if g.codes_of[slot] == (cx, cz) { return from }
+    g.worker.blocks(p, cx, cz, [], mut g.codes.slice_mut(from, from + size))
+    g.codes_of[slot] = (cx, cz)
+    from
+}
+
+/// The height of the first free block above a column: above everything, or above solid blocks only.
+@overflow(wrap)
+pub fn Ground.top(mut g: Ground, p: terrain.Program, x: i32, z: i32, solid: bool) -> i32 {
+    let (cx, cz) = (x >> 4, z >> 4)
+    let slot = ((cx & 15) * 16 + (cz & 15)).to_u64()
+    if g.chunk_of[slot] != (cx, cz) {
+        let from = g.look(p, cx, cz)
+        let ny = p.height.to_u64()
+        for c in 0..256u64 {
+            let at = from + c * ny
+            let y = ny
+            while y > 0 && g.codes[at + y - 1] == terrain.AIR { y = y - 1 }
+            g.heights[slot * 512 + c] = y.to_i16()
+            while y > 0 && !is_solid(g.codes[at + y - 1]) { y = y - 1 }
+            g.heights[slot * 512 + 256 + c] = y.to_i16()
+        }
+        g.chunk_of[slot] = (cx, cz)
+    }
+    let c = ((x & 15) * 16 + (z & 15)).to_u64()
+    p.min_y + g.heights[slot * 512 + c + (if solid { 256 } else { 0 })].to_i32()
+}
+
+/// The code of one block, see `terrain.Worker.blocks`.
+@overflow(wrap)
+pub fn Ground.block(mut g: Ground, p: terrain.Program, x: i32, y: i32, z: i32) -> u8 {
+    if y < p.min_y || y >= p.min_y + p.height { return terrain.AIR }
+    let from = g.look(p, x >> 4, z >> 4)
+    g.codes[from + ((x & 15) * 16 + (z & 15)).to_u64() * p.height.to_u64() + (y - p.min_y).to_u64()]
+}
+
+/// Finds the biomes of `n` cells above each other. Cells are 4 blocks wide. The numbers stay in `found`.
+fn Ground.biomes(mut g: Ground, p: terrain.Program, qx: i32, qy: i32, qz: i32, n: i32) {
+    g.found.truncate(n.to_u64())
+    while g.found.len() < n.to_u64() { g.found.push(0) }
+    // Which of two equally near biomes wins depends on what a thread found last, and that must not decide what is built.
+    g.worker.forget()
+    g.worker.biome_column(p, qx, qy, qz, mut g.found)
+}
+
+/// The number of the biome at a block.
+pub fn Ground.biome(mut g: Ground, p: terrain.Program, at: Spot) -> u64 {
+    g.biomes(p, at.x >> 2, at.y >> 2, at.z >> 2, 1)
+    g.found[0].to_u64()
+}
+
+/// Whether a column has one of the wanted biomes between two heights.
+pub fn Ground.may_be(mut g: Ground, p: terrain.Program, x: i32, z: i32, low: i32, high: i32, wanted: Vec<bool>) -> bool {
+    g.biomes(p, x >> 2, low >> 2, z >> 2, (high >> 2) - (low >> 2) + 1)
+    for id in g.found { if wanted[id.to_u64()] { return true } }
+    false
+}

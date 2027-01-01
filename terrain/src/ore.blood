@@ -1,0 +1,433 @@
+/// Ore blobs: `ore` and `scattered_ore`.
+namespace terrain.ore
+
+/// Between these heights a block becomes `state`.
+@derive(Copy)
+pub struct Swap { pub from: i32, pub to: i32, pub state: u16 }
+
+pub struct Ore {
+    pub scattered: bool
+    pub size: i32
+    /// How likely a block beside air stays as it is.
+    pub discard: f32
+    /// For each block state 0 if it never changes, else one more than a place in `swaps`.
+    pub change: Vec<u8>
+    pub swaps: Vec<Vec<Swap>>
+    /// For each ball how far along the blob it is, and how much of its size it gets there.
+    along: Vec<f64>
+    swell: Vec<f64>
+    /// Set if air and height play no part and few states change: those states and what they become.
+    plain: Option<Plain>
+}
+
+@derive(Copy)
+priv struct Plain { from: [u16; 8], to: [u16; 8] }
+
+/// Work space, for the largest blob the game allows.
+pub struct Scratch {
+    x: [f64; 64]
+    y: [f64; 64]
+    z: [f64; 64]
+    r: [f64; 64]
+    /// Where the blob begins and ends in every column of its square, `ROW` columns to a row.
+    low: Vec<f64>
+    high: Vec<f64>
+    /// The columns of the blob: the place of the lowest block, and how many there are.
+    first: Vec<u32>
+    many: Vec<u8>
+    /// The blocks of every column as bits, only for blobs that are torn.
+    bits: Vec<u64>
+}
+
+/// The largest side of a blob's square is twice the reach of size 64. Rows have three columns more, because
+/// four are written at once.
+const SIDE: u64 = 32
+const ROW: u64 = 36
+
+pub fn Scratch.new() -> Scratch {
+    Scratch {
+        x: [0.0; 64], y: [0.0; 64], z: [0.0; 64], r: [0.0; 64], low: std.Vec.filled(SIDE * ROW, 0.0f64), high: std.Vec.filled(SIDE * ROW, 0.0f64)
+        first: [], many: [], bits: []
+    }
+}
+
+@inline(always)
+pub fn floor(x: f64) -> i32 {
+    let i = x.to_i32()
+    if i.to_f64() > x { i - 1 } else { i }
+}
+
+@inline(always)
+priv fn ceil(x: f64) -> i32 { -floor(-x) }
+
+/// Places one blob at a block, and says whether it changed anything. Random numbers are drawn exactly as
+/// the game draws them.
+pub fn place(ore: Ore, mut s: Scratch, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    // The largest blob reaches this far.
+    if !w.near(x - 16, z - 16) || !w.near(x + 15, z + 15) { w.strayed = true; return false }
+    if ore.scattered { scatter(ore, mut w, mut d, x, y, z) } else { blob(ore, mut s, mut w, mut d, x, y, z) }
+}
+
+@overflow(wrap)
+priv fn blob(ore: Ore, mut s: Scratch, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    let size = ore.size.to_f32()
+    let angle = (d.unit32() * 3.1415927).to_f64()
+    let spread = size / 8.0
+    let reach = ceil(((size / 16.0 * 2.0 + 1.0) / 2.0).to_f64())
+    let sin = terrain.angle.sin(angle) * spread.to_f64()
+    let cos = terrain.angle.cos(angle) * spread.to_f64()
+    let x0 = x.to_f64() + sin
+    let x1 = x.to_f64() - sin
+    let z0 = z.to_f64() + cos
+    let z1 = z.to_f64() - cos
+    let y0 = (y + d.below(3) - 2).to_f64()
+    let y1 = (y + d.below(3) - 2).to_f64()
+    let out = ceil(spread.to_f64()) + reach
+    let from_x = x - out
+    let from_z = z - out
+    let side = 2 * out
+    // Blobs in the air are dropped before they draw the rest of their numbers.
+    if !w.ground_reaches(from_x, from_z, side, y - 2 - reach) { return false }
+
+    let n = ore.size.to_u64()
+    for i in 0..n {
+        let t = ore.along[i]
+        s.x[i] = x0 + t * (x1 - x0)
+        s.y[i] = y0 + t * (y1 - y0)
+        s.z[i] = z0 + t * (z1 - z0)
+        let ss = d.unit64() * ore.size.to_f64() / 16.0
+        let r = (ore.swell[i] * ss + 1.0) / 2.0
+        s.r[i] = r
+    }
+    s.drop_inner(n, std.f64.sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0) + (z1 - z0) * (z1 - z0)) / ore.size.to_f64())
+
+    // The part of each row that balls touch.
+    let from: [i32; 32] = [32; 32]
+    let to: [i32; 32] = [-1; 32]
+    if spans(s.x, s.y, s.z, s.r, n, from_x, from_z, side, mut s.low, mut s.high, mut from, mut to) { return torn_blob(ore, mut s, mut w, mut d, from_x, from_z, side, n) }
+
+    let any = false
+    let (bottom, top) = (w.min_y, w.min_y + w.ny - 1)
+    s.first.clear()
+    s.many.clear()
+    for gx in 0..side {
+        let q = gx.to_u64()
+        for gz in from[q]..to[q] + 1 {
+            let c = q * ROW + gz.to_u64()
+            if s.low[c] == std.f64.INFINITY { continue }
+            let lo = std.num.max(floor(s.low[c]) + 1, bottom)
+            let hi = std.num.min(ceil(s.high[c]) - 1, top)
+            if lo > hi { continue }
+            let column = w.first(from_x + gx, from_z + gz)
+            if ore.plain is .Some(_) {
+                if hi - lo < 16 && w.has_sixteen(column + (lo - bottom).to_u64()) {
+                    s.first.push((column + (lo - bottom).to_u64()).to_u32())
+                    s.many.push((hi - lo + 1).to_u8())
+                    continue
+                }
+            }
+            for py in lo..hi + 1 { if change(ore, mut w, mut d, column + (py - bottom).to_u64(), from_x + gx, py, from_z + gz) { any = true } }
+        }
+    }
+    if ore.plain is .Some(p) {
+        // Nearly every column has to come from far away. Asked for together they come together.
+        let near: u64 = 0
+        for i in s.first { near = near + w.block(i.to_u64()).to_u64() }
+        let _ = near.black_box()
+        for i in 0..s.first.len() { if p.fill(mut w, s.first[i].to_u64(), s.many[i].to_u64()) { any = true } }
+    }
+    any
+}
+
+/// Finds where balls begin and end in every column of a square, and which part of each row they touch. Says
+/// whether a column has a gap; then the result is not to be used.
+@overflow(wrap)
+priv fn spans(x: [f64], y: [f64], z: [f64], r: [f64], n: u64, from_x: i32, from_z: i32, side: i32, mut lows: [f64], mut highs: [f64], mut from: [i32], mut to: [i32]) -> bool {
+    let nowhere = std.simd.f64x4.splat(std.f64.INFINITY)
+    let none = std.simd.f64x4.splat(0.0)
+    let one = std.simd.f64x4.splat(1.0)
+    let torn = none
+    let across: [f64; 16] = [0.0; 16]
+    for i in 0..n {
+        let r = r[i]
+        if r < 0.0 { continue }
+        let rr = r * r
+        let xx = x[i]
+        let zz = z[i]
+        let ax = std.num.max(floor(xx - r), from_x) - from_x
+        let az = std.num.max(floor(zz - r), from_z) - from_z
+        let bx = std.num.max(ax, std.num.min(floor(xx + r) - from_x, side - 1))
+        let bz = std.num.max(az, std.num.min(floor(zz + r) - from_z, side - 1))
+        let groups = ((bz - az) / 4 + 1).to_u64()
+        for g in 0..groups {
+            let dz = std.simd.f64x4.splat((from_z + az).to_f64() + (4 * g).to_f64() + 0.5 - zz) + std.simd.f64x4.from_array([0.0, 1.0, 2.0, 3.0])
+            std.simd.f64x4.store_slice(dz * dz, mut across, 4 * g)
+        }
+        let middle = std.simd.f64x4.splat(y[i] - 0.5)
+        for gx in ax..bx + 1 {
+            let dx = (from_x + gx).to_f64() + 0.5 - xx
+            let left = rr - dx * dx
+            if left <= 0.0 { continue }
+            let q = gx.to_u64()
+            if to[q] < 0 {
+                for g in 0..ROW / 4 {
+                    std.simd.f64x4.store_slice(nowhere, mut lows, q * ROW + 4 * g)
+                    std.simd.f64x4.store_slice(-nowhere, mut highs, q * ROW + 4 * g)
+                }
+            }
+            from[q] = std.num.min(from[q], az)
+            to[q] = std.num.max(to[q], bz)
+            let c = q * ROW + az.to_u64()
+            let wide = std.simd.f64x4.splat(left)
+            for g in 0..groups {
+                // Columns after the last one are outside the ball, so they change nothing.
+                let rest = wide - std.simd.f64x4.load_slice(across, 4 * g)
+                let half = std.simd.f64x4.sqrt(std.simd.f64x4.max(rest, none))
+                let hit = rest > none
+                let low = std.simd.f64x4.select(hit, middle - half, nowhere)
+                let high = std.simd.f64x4.select(hit, middle + half, -nowhere)
+                let old_low = std.simd.f64x4.load_slice(lows, c + 4 * g)
+                let old_high = std.simd.f64x4.load_slice(highs, c + 4 * g)
+                // Two balls that do not meet: one is wholly above the other. In a column without any yet, or
+                // where this one is not, both or none of these hold.
+                let above = std.simd.f64x4.select(low > old_high, one, none)
+                let below = std.simd.f64x4.select(high < old_low, one, none)
+                torn = std.simd.f64x4.max(torn, (above - below) * (above - below))
+                std.simd.f64x4.store_slice(std.simd.f64x4.min(old_low, low), mut lows, c + 4 * g)
+                std.simd.f64x4.store_slice(std.simd.f64x4.max(old_high, high), mut highs, c + 4 * g)
+            }
+        }
+    }
+    std.simd.boolx4.any(torn > none)
+}
+
+/// Leaves out balls that lie inside another one. They add nothing, so this only saves time. The balls stand
+/// on a line, `gap` apart.
+priv fn Scratch.drop_inner(mut s: Scratch, n: u64, gap: f64) {
+    // Far more than rounding can move a ball, and far less than matters.
+    let safe: f64 = 0.000000001
+    let reach: f64 = 0.0
+    for i in 0..n {
+        let end = s.r[i] + i.to_f64() * gap
+        if reach > end + safe { s.r[i] = -1.0 } else { reach = std.num.max(reach, end) }
+    }
+    reach = -1000000.0
+    for k in 0..n {
+        let i = n - 1 - k
+        if s.r[i] < 0.0 { continue }
+        let end = s.r[i] - i.to_f64() * gap
+        if reach > end + safe { s.r[i] = -1.0 } else { reach = std.num.max(reach, end) }
+    }
+}
+
+/// A blob with a gap in one of its columns, block by block. Few are like that.
+@cold
+@overflow(wrap)
+priv fn torn_blob(ore: Ore, mut s: Scratch, mut w: terrain.world.World, mut d: terrain.dice.Dice, from_x: i32, from_z: i32, side: i32, n: u64) -> bool {
+    // No blob is higher than 64 blocks.
+    let low = floor(s.y[0]) - 32
+    s.bits.clear()
+    for _ in 0..side * side { s.bits.push(0) }
+    for i in 0..n {
+        if s.r[i] < 0.0 { continue }
+        for gx in 0..side {
+            let dx = (from_x + gx).to_f64() + 0.5 - s.x[i]
+            let left = s.r[i] * s.r[i] - dx * dx
+            if left <= 0.0 { continue }
+            for gz in 0..side {
+                let dz = (from_z + gz).to_f64() + 0.5 - s.z[i]
+                let rest = left - dz * dz
+                if rest <= 0.0 { continue }
+                let half = std.f64.sqrt(rest)
+                let lo = floor(s.y[i] - 0.5 - half) + 1 - low
+                let hi = ceil(s.y[i] - 0.5 + half) - 1 - low
+                let c = (gx * side + gz).to_u64()
+                for h in lo..hi + 1 { s.bits[c] = s.bits[c] | (1u64 << h.to_u32()) }
+            }
+        }
+    }
+    let any = false
+    for gx in 0..side {
+        for gz in 0..side {
+            let column = w.first(from_x + gx, from_z + gz)
+            let left = s.bits[(gx * side + gz).to_u64()]
+            while left != 0 {
+                let py = low + std.u64.trailing_zeros(left).to_i32()
+                left = left & (left - 1)
+                if w.inside(py) { if change(ore, mut w, mut d, column + (py - w.min_y).to_u64(), from_x + gx, py, from_z + gz) { any = true } }
+            }
+        }
+    }
+    any
+}
+
+/// Changes the block at place `i` if it may change. The game does not tell the height maps about blobs.
+@inline
+priv fn change(ore: Ore, mut w: terrain.world.World, mut d: terrain.dice.Dice, i: u64, x: i32, y: i32, z: i32) -> bool {
+    let kind = ore.change[w.block(i).to_u64()]
+    if kind == 0 { return false }
+    let .Some(state) = swapped(ore, w, mut d, kind, x, y, z) else { return false }
+    w.keep(i, 1)
+    w.write(i, state)
+    true
+}
+
+/// Replaces the first `many` of sixteen blocks above each other. Says whether one changed.
+@inline(always)
+priv fn Plain.fill(p: Plain, mut w: terrain.world.World, i: u64, many: u64) -> bool {
+    let old = w.sixteen(i)
+    let new = old
+    for k in 0..8u64 { new = std.simd.u16x16.select(old == std.simd.u16x16.splat(p.from[k]), std.simd.u16x16.splat(p.to[k]), new) }
+    let place = std.simd.u16x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    new = std.simd.u16x16.select(place < std.simd.u16x16.splat(many.to_u16()), new, old)
+    if !std.simd.boolx16.any(new != old) { return false }
+    w.keep(i, many)
+    w.write_sixteen(i, new)
+    true
+}
+
+/// What a block becomes, if its height and the air around it allow a change.
+@overflow(wrap)
+priv fn swapped(ore: Ore, w: terrain.world.World, mut d: terrain.dice.Dice, kind: u8, x: i32, y: i32, z: i32) -> Option<u16> {
+    for s in ore.swaps[kind.to_u64() - 1] {
+        if y < s.from || y > s.to { continue }
+        let careless = ore.discard <= 0.0 || (ore.discard < 1.0 && d.unit32() >= ore.discard)
+        return if careless || !w.beside_air(x, y, z) { .Some(s.state) } else { .None }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn scatter(ore: Ore, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    let tries = d.below(ore.size + 1)
+    for i in 0..tries {
+        let far = std.num.min(i, 7).to_f32()
+        let px = x + off(mut d, far)
+        let py = y + off(mut d, far)
+        let pz = z + off(mut d, far)
+        let kind = ore.change[w.get(px, py, pz).to_u64()]
+        if kind != 0 { if swapped(ore, w, mut d, kind, px, py, pz) is .Some(state) { w.set(px, py, pz, state) } }
+    }
+    true
+}
+
+/// A distance on one axis, mostly near 0. Java rounds halves up.
+priv fn off(mut d: terrain.dice.Dice, far: f32) -> i32 {
+    let a = d.unit32()
+    floor(((a - d.unit32()) * far).to_f64() + 0.5)
+}
+
+// ---- reading ----
+
+pub fn read(b: terrain.blocks.Blocks, v: std.json.Value, scattered: bool) -> Ore fails { terrain.Unsupported } {
+    let size = terrain.tree.whole(v, "size", .None)?
+    if size < 1 || size > 64 { fail terrain.Unsupported { why: "an ore of size $size" } }
+    let targets = terrain.amount.part(v, "targets")?
+    let rules: Vec<Rule> = []
+    let states: Vec<u16> = []
+    let cuts: Vec<i32> = [-2147483648]
+    for i in 0..targets.len() {
+        if targets.at_view(i) is .Some(t) {
+            rules.push(read_rule(b, terrain.amount.part(t, "target")?, mut cuts)?)
+            states.push(b.state(terrain.amount.part(t, "state")?)?)
+        }
+    }
+    cuts.sort()
+    // Between two cuts the height plays no part, so each state has one answer there.
+    let ore = Ore { scattered, size, discard: terrain.tree.float(v, "discard_chance_on_air_exposure")?, change: std.Vec.filled(65536, 0u8), swaps: [], along: [], swell: [], plain: .None }
+    let sine = terrain.angle.table()
+    for i in 0..size {
+        let step = i.to_f32() / size.to_f32()
+        ore.along.push(step.to_f64())
+        ore.swell.push((terrain.angle.coarse(sine, (3.1415927f32 * step).to_f64()) + 1.0f32).to_f64())
+    }
+    for s in 0..b.many {
+        let row: Vec<Swap> = []
+        for c in 0..cuts.len() {
+            let to = if c + 1 < cuts.len() { cuts[c + 1] - 1 } else { 2147483647 }
+            if to < cuts[c] { continue }
+            for t in 0..rules.len() {
+                if rules[t].holds(s.to_u16(), cuts[c]) { row.push(Swap { from: cuts[c], to, state: states[t] }); break }
+            }
+        }
+        if row.is_empty() { continue }
+        let at: Option<u64> = .None
+        for i in 0..ore.swaps.len() { if same(ore.swaps[i], row) { at = .Some(i) } }
+        if at is .None {
+            if ore.swaps.len() == 255 { fail terrain.Unsupported { why: "an ore with more than 255 kinds of targets" } }
+            ore.swaps.push(move row)
+        }
+        ore.change[s] = ((at ?? ore.swaps.len() - 1) + 1).to_u8()
+    }
+    ore.plain = plain(ore, b.many)
+    ore
+}
+
+priv fn plain(ore: Ore, many: u64) -> Option<Plain> {
+    if ore.discard > 0.0 { return .None }
+    // Free places repeat the first one.
+    let p = Plain { from: [0u16; 8], to: [0u16; 8] }
+    let n: u64 = 0
+    for s in 0..many {
+        if ore.change[s] == 0 { continue }
+        let row = ore.swaps[ore.change[s].to_u64() - 1]
+        if n == 8 || row.len() != 1 || row[0].from != -2147483648 || row[0].to != 2147483647 { return .None }
+        p.from[n] = s.to_u16()
+        p.to[n] = row[0].state
+        n = n + 1
+    }
+    if n == 0 { return .None }
+    for i in n..8u64 { p.from[i] = p.from[0]; p.to[i] = p.to[0] }
+    .Some(p)
+}
+
+priv fn same(a: Vec<Swap>, b: Vec<Swap>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].from != b[i].from || a[i].to != b[i].to || a[i].state != b[i].state { return false } }
+    true
+}
+
+/// Which blocks may be replaced.
+priv enum Rule {
+    States { has: terrain.blocks.Set }
+    Heights { lo: i32, hi: i32 }
+    All { of: Vec<Rule> }
+    Any { of: Vec<Rule> }
+    Not { of: Vec<Rule> }
+    Always
+}
+
+priv fn Rule.holds(t: Rule, state: u16, y: i32) -> bool {
+    match t {
+        .States { has } => has.has(state)
+        .Heights { lo, hi } => y >= lo && y <= hi
+        .All { of } => { for r in of { if !r.holds(state, y) { return false } }; true }
+        .Any { of } => { for r in of { if r.holds(state, y) { return true } }; false }
+        .Not { of } => !of[0].holds(state, y)
+        .Always => true
+    }
+}
+
+priv fn read_rule(b: terrain.blocks.Blocks, v: std.json.Value, mut cuts: Vec<i32>) -> Rule fails { terrain.Unsupported } {
+    let k = terrain.amount.kind(v, "predicate_type")
+    match k {
+        "always_true" => .Always
+        "tag_match" => .States { has: b.tag(terrain.tree.text(v, "tag"))? }
+        "block_match" => .States { has: b.block(terrain.tree.text(v, "block"))? }
+        "height_match" => {
+            let lo = terrain.tree.whole(v, "min_inclusive", .None)?
+            let hi = terrain.tree.whole(v, "max_inclusive", .None)?
+            cuts.push(lo)
+            if hi < 2147483647 { cuts.push(hi + 1) }
+            .Heights { lo, hi }
+        }
+        "all_of" | "any_of" => {
+            let of: Vec<Rule> = []
+            let rules = terrain.amount.part(v, "rules")?
+            for i in 0..rules.len() { if rules.at_view(i) is .Some(r) { of.push(read_rule(b, r, mut cuts)?) } }
+            if k == "all_of" { .All { of: move of } } else { .Any { of: move of } }
+        }
+        "not" => .Not { of: [read_rule(b, terrain.amount.part(v, "rule")?, mut cuts)?] }
+        _ => { fail terrain.Unsupported { why: "block test $k" } }
+    }
+}

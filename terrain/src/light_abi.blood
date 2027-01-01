@@ -1,0 +1,39 @@
+/// The light of `terrain.light` for a host that is not written in Blood.
+///
+/// Handles are checked numbers. Calls return `terrain.abi.INVALID` for a wrong or closed handle and
+/// `terrain.abi.BUSY` while another thread uses it.
+namespace terrain.light_abi
+
+/// The block states of a game and the memory of one thread.
+priv struct Lamp { table: terrain.light.Table, light: terrain.light.Light }
+
+/// Prepares the block states for one thread, see `terrain.light.Table.new`. Returns a handle, or 0 with
+/// the reason in `why`, ended by a zero byte.
+@export("vessel_terrain_light_open")
+pub fn open(states: [u8], closed: [u8], mut why: [u8]) -> u64 {
+    try {
+        let table = terrain.light.Table.new(states, closed)?
+        std.hot.box_new_shared(Lamp { table: move table, light: terrain.light.Light.new() })
+    } catch {
+        terrain.Unsupported { why: reason } => { terrain.abi.say(mut why, reason); 0 }
+    }
+}
+
+/// Lights a region, see `terrain.light.Light.region`. Returns 1.
+@export("vessel_terrain_light")
+pub fn light(handle: u64, blocks: [u16], tops: [u8], nx: i32, nz: i32, ny: i32, sky: i32, mut kinds: [u8], mut out: [u8]) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Lamp>()) {
+        .Claimed(held) => {
+            let (lease, b) = move held
+            let Lamp { table, light: l } = move b
+            l.region(table, blocks, tops, nx.to_u64(), nz.to_u64(), ny.to_u64(), sky != 0, mut kinds, mut out)
+            std.hot.box_restore(move lease, Lamp { table: move table, light: move l })
+            1
+        }
+        .Invalid => terrain.abi.INVALID
+        .Busy => terrain.abi.BUSY
+    }
+}
+
+@export("vessel_terrain_light_close")
+pub fn close(handle: u64) -> i32 { terrain.abi.shut<Lamp>(handle) }

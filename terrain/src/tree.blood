@@ -1,0 +1,1165 @@
+/// Reads the density functions of a data pack and turns them into samplers.
+///
+/// This follows the order in which the game rewrites a tree: references are replaced, equal caches
+/// become one cell, functions that ignore an axis are cut at 0 on it, and constants are folded.
+/// The order is visible in the result, because a cut or a shared cell changes which of the two noise
+/// formulas a value comes from.
+namespace terrain.tree
+
+@derive(Copy, Eq, Hash)
+pub enum Op {
+    Const, Ref, BlendAlpha, BlendOffset, Beard
+    Noise, Blended, Islands, Distance, Gradient, ShiftA, ShiftB, Shift
+    Abs, Square, Cube, Sqrt, Leak, Inverse, Negate, Squeeze, Sign, Round
+    Add, Sub, Mul, Div, Min, Max, Pow
+    Spline, Lerp, Clamp, Choose, Select, Cache, Cell, Blend, Upscale, Slice, Top
+    // Only after lowering:
+    AddK, MulK, MinK, MaxK, SubFrom, DivInto, RoundOne, ChooseK, LerpFirstK, LerpSecondK
+    Shifted2, Shifted3, SliceXz, Nearest, Ramp
+}
+
+/// One function. Which fields count depends on `op`; floats are stored as bits so that equal means
+/// the same bits. The same shape is used before and after lowering.
+@derive(Copy, Eq, Hash)
+pub struct Node {
+    pub op: Op
+    pub a: u32 = 0
+    pub b: u32 = 0
+    pub c: u32 = 0
+    pub i0: i32 = 0
+    pub i1: i32 = 0
+    pub i2: i32 = 0
+    pub i3: i32 = 0
+    pub f0: u32 = 0
+    pub f1: u32 = 0
+    pub f2: u32 = 0
+    pub f3: u32 = 0
+    pub d0: u64 = 0
+    pub d1: u64 = 0
+}
+
+/// The old terrain noise: two noises and a third one that mixes them.
+pub struct Blended {
+    pub low: terrain.noise.Stack
+    pub high: terrain.noise.Stack
+    pub mix: terrain.noise.Stack
+    pub xz: f64
+    pub y: f64
+    pub mix_xz: f64
+    pub mix_y: f64
+}
+
+@derive(Copy)
+priv struct Seeded {
+    stack: terrain.noise.Stack
+    range: f32
+}
+
+/// A finished set of samplers.
+pub struct Tree {
+    pub nodes: Vec<Node>
+    /// Splines and lists of functions, see `spline` and `select`.
+    pub lists: Vec<Vec<u32>>
+    pub blends: Vec<Blended>
+    pub stacks: Vec<terrain.noise.Stack>
+    pub noises: terrain.noise.Noises
+    /// How many caches there are.
+    pub cells: u32
+}
+
+/// The heights a world can use.
+@derive(Copy)
+pub struct Heights {
+    pub min_y: i32
+    pub height: i32
+    pub sea_level: i32
+}
+
+/// Builds samplers function by function.
+pub struct Builder {
+    pub tree: Tree
+    priv node_ids: Map<Node, u32>
+    priv list_ids: Map<Vec<u32>, u32>
+    priv refs: Map<str, u32>
+    priv ref_names: Vec<str>
+    priv ref_nodes: Vec<Option<u32>>
+    priv seeded: Vec<Seeded>
+    priv seeded_ids: Map<str, u32>
+    priv inlined: Map<u32, u32>
+    priv sliced: Map<(u32, u32), u32>
+    priv lowered: Map<u32, u32>
+    priv cells: Map<u32, u32>
+    priv ranges: Map<u32, terrain.range.Range>
+    priv heights: Heights
+    priv seed: u64
+    priv legacy: bool
+    priv place: terrain.random.Place
+}
+
+const X: u32 = 1
+const Y: u32 = 2
+const Z: u32 = 4
+
+pub const LINEAR: i32 = 1
+pub const CUBIC: i32 = 2
+pub const B_SPLINE: i32 = 3
+
+priv fn no(why: str) fails { terrain.Unsupported } { fail terrain.Unsupported { why: why.clone() } }
+
+pub fn Builder.new(seed: u64, legacy: bool, heights: Heights) -> Builder {
+    let world = terrain.random.Rng.of_world(seed, legacy)
+    Builder {
+        tree: Tree {
+            nodes: [], lists: [], blends: [], stacks: [],
+            noises: terrain.noise.Noises { octaves: [], perms: [] }, cells: 0
+        }
+        node_ids: Map.new(), list_ids: Map.new(), refs: Map.new(), ref_names: [], ref_nodes: [], seeded: []
+        seeded_ids: Map.new(), inlined: Map.new(), sliced: Map.new(), lowered: Map.new(), cells: Map.new()
+        ranges: Map.new(), heights, seed, legacy, place: world.fork()
+    }
+}
+
+/// The streams of a named part of the world, such as `minecraft:aquifer`.
+pub fn Builder.streams(b: Builder, name: str) -> terrain.random.Place {
+    let r = b.place.named(name)
+    r.fork()
+}
+
+/// The lowest block that vertical anchors know, and how many blocks of height there are.
+pub fn Builder.lowest(b: Builder) -> i32 { b.heights.min_y }
+pub fn Builder.tallest(b: Builder) -> i32 { b.heights.height }
+
+/// The streams of the world itself, one per block.
+pub fn Builder.blocks(b: Builder) -> terrain.random.Place { b.place }
+
+priv fn Builder.node(mut b: Builder, n: Node) -> u32 {
+    if b.node_ids.lookup(n) is .Some(i) { return i }
+    let i = b.tree.nodes.len().to_u32()
+    b.tree.nodes.push(n)
+    b.node_ids.insert(n, i)
+    i
+}
+
+priv fn Builder.list(mut b: Builder, move l: Vec<u32>) -> u32 {
+    if b.list_ids.lookup(l) is .Some(i) { return i }
+    let i = b.tree.lists.len().to_u32()
+    b.list_ids.insert(l.clone(), i)
+    b.tree.lists.push(move l)
+    i
+}
+
+priv fn Builder.constant(mut b: Builder, x: f32) -> u32 { b.node(Node { op: .Const, f0: x.to_bits() }) }
+
+priv fn Builder.op(b: Builder, id: u32) -> Op { b.tree.nodes[id].op }
+
+priv fn f(bits: u32) -> f32 { std.f32.from_bits(bits) }
+
+// ---- reading ----
+
+/// The number under `key` as the game's `float`.
+pub fn float(v: std.json.Value, key: str) -> f32 fails { terrain.Unsupported } {
+    if v.get_view(key) is .Some(n) { return as_float(n)? }
+    fail terrain.Unsupported { why: "$key is missing" }
+}
+
+/// A number as the game's `float`.
+pub fn as_float(v: std.json.Value) -> f32 fails { terrain.Unsupported } {
+    match v {
+        .Number(n) => std.num.parse_f32(n.text) catch { std.Malformed { .. } => { fail terrain.Unsupported { why: "${n.text} is not a number" } } }
+        _ => { fail terrain.Unsupported { why: "a number was expected" } }
+    }
+}
+
+/// The number under `key` as the game's `double`.
+pub fn double(v: std.json.Value, key: str, or: Option<f64>) -> f64 fails { terrain.Unsupported } {
+    match v.get_view(key) {
+        .Some(n) => match n {
+            .Number(t) => std.num.parse_f64(t.text) catch { std.Malformed { .. } => { fail terrain.Unsupported { why: "${t.text} is not a number" } } }
+            _ => { fail terrain.Unsupported { why: "$key is not a number" } }
+        }
+        .None => {
+            if or is .Some(d) { return d }
+            fail terrain.Unsupported { why: "$key is missing" }
+        }
+    }
+}
+
+/// The whole number under `key`.
+pub fn whole(v: std.json.Value, key: str, or: Option<i32>) -> i32 fails { terrain.Unsupported } {
+    if v.get_view(key) is .Some(n) {
+        if n.as_i64() is .Some(i) { return i.to_i32() }
+        fail terrain.Unsupported { why: "$key is not a whole number" }
+    }
+    if or is .Some(i) { return i }
+    fail terrain.Unsupported { why: "$key is missing" }
+}
+
+/// The text under `key`, or an empty text.
+pub fn text(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(t) { if t.as_str() is .Some(s) { return s } }
+    ""
+}
+
+/// The full name of a registry entry.
+pub fn full(name: str) -> str { if name.contains(":") { name.clone() } else { "minecraft:$name" } }
+
+/// The entry `name` of registry `kind` in the document.
+pub fn entry(doc: std.json.Value, kind: str, name: str) -> Option<view std.json.Value> {
+    if doc.get_view(kind) is .Some(all) { return all.get_view(name) }
+    .None
+}
+
+priv fn Builder.kid(mut b: Builder, doc: std.json.Value, v: std.json.Value, key: str) -> u32 fails { terrain.Unsupported } {
+    if v.get_view(key) is .Some(k) { return b.read(doc, k)? }
+    fail terrain.Unsupported { why: "$key is missing" }
+}
+
+priv fn axis(name: str) -> i32 fails { terrain.Unsupported } {
+    if name == "x" { return X.to_i32() }
+    if name == "y" { return Y.to_i32() }
+    if name == "z" { return Z.to_i32() }
+    fail terrain.Unsupported { why: "axis $name" }
+}
+
+/// The height that a vertical anchor under `key` stands for.
+pub fn Builder.height(b: Builder, v: std.json.Value, key: str) -> i32 fails { terrain.Unsupported } {
+    if v.get_view(key) is .Some(c) {
+        if c.as_i64() is .Some(i) { return i.to_i32() }
+        let h = b.heights
+        if c.get_view("absolute") is .Some(_) { return whole(c, "absolute", .None)? }
+        if c.get_view("above_bottom") is .Some(_) { return h.min_y + whole(c, "above_bottom", .None)? }
+        if c.get_view("below_top") is .Some(_) { return h.min_y + h.height - 1 - whole(c, "below_top", .None)? }
+        if c.get_view("relative_to_sea_level") is .Some(_) { return h.sea_level + whole(c, "relative_to_sea_level", .None)? }
+    }
+    fail terrain.Unsupported { why: "$key is not a coordinate" }
+}
+
+/// Reads a function: a number, the name of a registered function, or a description with a `type`.
+pub fn Builder.read(mut b: Builder, doc: std.json.Value, v: std.json.Value) -> u32 fails { terrain.Unsupported } {
+    if v.is_number() { return b.constant(as_float(v)?) }
+    if v.as_str() is .Some(short) { return b.reference(doc, full(short))? }
+    let kind = full(text(v, "type"))
+    let simple: Option<Op> = match kind {
+        "minecraft:blend_alpha" => .Some(.BlendAlpha)
+        "minecraft:blend_offset" => .Some(.BlendOffset)
+        "minecraft:beardifier" => .Some(.Beard)
+        _ => .None
+    }
+    if simple is .Some(op) { return b.node(Node { op }) }
+    let unary: Option<(Op, f32)> = match kind {
+        "minecraft:abs" => .Some((Op.Abs, 0.0))
+        "minecraft:square" => .Some((Op.Square, 0.0))
+        "minecraft:cube" => .Some((Op.Cube, 0.0))
+        "minecraft:sqrt" => .Some((Op.Sqrt, 0.0))
+        "minecraft:half_negative" => .Some((Op.Leak, 0.5))
+        "minecraft:quarter_negative" => .Some((Op.Leak, 0.25))
+        "minecraft:reciprocal" => .Some((Op.Inverse, 0.0))
+        "minecraft:negate" => .Some((Op.Negate, 0.0))
+        "minecraft:squeeze" => .Some((Op.Squeeze, 0.0))
+        "minecraft:sign" => .Some((Op.Sign, 0.0))
+        "minecraft:cache" => .Some((Op.Cache, 0.0))
+        "minecraft:blend_density" => .Some((Op.Blend, 0.0))
+        _ => .None
+    }
+    if unary is .Some(u) {
+        let a = b.kid(doc, v, "input")?
+        return b.node(Node { op: u.0, a, f0: u.1.to_bits() })
+    }
+    let binary: Option<Op> = match kind {
+        "minecraft:add" => .Some(.Add)
+        "minecraft:sub" => .Some(.Sub)
+        "minecraft:mul" => .Some(.Mul)
+        "minecraft:div" => .Some(.Div)
+        "minecraft:min" => .Some(.Min)
+        "minecraft:max" => .Some(.Max)
+        _ => .None
+    }
+    if binary is .Some(op) {
+        let a = b.kid(doc, v, "left")?
+        let c = b.kid(doc, v, "right")?
+        return b.node(Node { op, a, b: c })
+    }
+    let rounding: Option<i32> = match kind {
+        "minecraft:floor" => .Some(0)
+        "minecraft:round" => .Some(1)
+        "minecraft:ceil" => .Some(2)
+        "minecraft:truncate" => .Some(3)
+        _ => .None
+    }
+    if rounding is .Some(way) {
+        let a = b.kid(doc, v, "input")?
+        let c = if v.get_view("multiple") is .Some(m) { b.read(doc, m)? } else { b.constant(1.0) }
+        return b.node(Node { op: .Round, a, b: c, i0: way })
+    }
+    match kind {
+        "minecraft:constant" => { let x = float(v, "value")?; b.constant(x) }
+        "minecraft:noise" => b.read_noise(doc, v)?
+        "minecraft:shift_a" => { let a = b.noise(doc, v)?; b.node(Node { op: .ShiftA, i0: a }) }
+        "minecraft:shift_b" => { let a = b.noise(doc, v)?; b.node(Node { op: .ShiftB, i0: a }) }
+        "minecraft:shift" => { let a = b.noise(doc, v)?; b.node(Node { op: .Shift, i0: a }) }
+        "minecraft:old_blended_noise" => b.read_blended(v)?
+        "minecraft:end_outer_islands" => {
+            let perm = b.islands()
+            b.node(Node { op: .Islands, i0: perm })
+        }
+        "minecraft:distance_to_point" => read_distance(mut b, v)?
+        "minecraft:gradient" => {
+            let from = b.height(v, "from_coordinate")?
+            let to = b.height(v, "to_coordinate")?
+            let tiling = match text(v, "tiling") {
+                "" | "clamp_to_edge" => 0i32
+                "repeat" => 1
+                "mirrored_repeat" => 2
+                _ => { fail terrain.Unsupported { why: "gradient tiling ${text(v, "tiling")}" } }
+            }
+            let lo = float(v, "from_value")?
+            let hi = float(v, "to_value")?
+            b.node(Node { op: .Gradient, i0: axis(text(v, "axis"))?, i1: tiling, i2: from, i3: to, f0: lo.to_bits(), f1: hi.to_bits() })
+        }
+        "minecraft:pow" => {
+            let a = b.kid(doc, v, "base")?
+            let c = b.kid(doc, v, "exponent")?
+            b.node(Node { op: .Pow, a, b: c })
+        }
+        "minecraft:spline" => {
+            let code: Vec<u32> = []
+            if v.get_view("spline") is .Some(s) { b.read_spline(doc, s, mut code)? } else { no("a spline without points")? }
+            let l = b.list(move code)
+            b.node(Node { op: .Spline, a: l })
+        }
+        "minecraft:lerp" => {
+            let t = b.kid(doc, v, "alpha")?
+            let first = b.kid(doc, v, "first")?
+            let second = b.kid(doc, v, "second")?
+            b.node(Node { op: .Lerp, a: t, b: first, c: second })
+        }
+        "minecraft:clamp" => {
+            let a = b.kid(doc, v, "input")?
+            let lo = float(v, "min")?
+            let hi = float(v, "max")?
+            if lo.to_bits() == 0x8000_0000 || hi.to_bits() == 0x8000_0000 { no("a clamp to negative zero")? }
+            b.node(Node { op: .Clamp, a, f0: lo.to_bits(), f1: hi.to_bits() })
+        }
+        "minecraft:range_choice" => {
+            let a = b.kid(doc, v, "input")?
+            let inside = b.kid(doc, v, "when_in_range")?
+            let outside = b.kid(doc, v, "when_out_of_range")?
+            let lo = float(v, "min_inclusive")?
+            let hi = float(v, "max_exclusive")?
+            b.node(Node { op: .Choose, a, b: inside, c: outside, f0: lo.to_bits(), f1: hi.to_bits() })
+        }
+        "minecraft:interval_select" => b.read_select(doc, v)?
+        "minecraft:upscale" => {
+            let a = b.kid(doc, v, "input")?
+            b.node(Node { op: .Upscale, a, i0: scale(v, "x")?, i1: scale(v, "y")?, i2: scale(v, "z")? })
+        }
+        "minecraft:slice" => {
+            let a = b.kid(doc, v, "input")?
+            b.node(Node { op: .Slice, a, i0: axis(text(v, "axis"))?, i1: whole(v, "coordinate", .None)? })
+        }
+        "minecraft:find_top_surface" => {
+            let a = b.kid(doc, v, "density")?
+            let top = b.kid(doc, v, "upper_bound")?
+            b.node(Node { op: .Top, a, b: top, i0: whole(v, "lower_bound", .None)?, i1: whole(v, "cell_height", .None)? })
+        }
+        "minecraft:log" => { fail terrain.Unsupported { why: "log: Java does not promise the last bit of Math.log" } }
+        _ => { fail terrain.Unsupported { why: "density function type ${kind}" } }
+    }
+}
+
+priv fn Builder.reference(mut b: Builder, doc: std.json.Value, name: str) -> u32 fails { terrain.Unsupported } {
+    if b.refs.lookup_str(name) is .Some(at) {
+        if b.ref_nodes[at] is .None { fail terrain.Unsupported { why: "$name refers to itself" } }
+        return b.node(Node { op: .Ref, a: at })
+    }
+    let at = b.ref_nodes.len().to_u32()
+    b.refs.insert(name.clone(), at)
+    b.ref_nodes.push(.None)
+    if entry(doc, "density_function", name) is .Some(v) {
+        let id = b.read(doc, v)?
+        b.ref_nodes[at] = .Some(id)
+        return b.node(Node { op: .Ref, a: at })
+    }
+    fail terrain.Unsupported { why: "density function $name is not registered" }
+}
+
+priv fn read_distance(mut b: Builder, v: std.json.Value) -> u32 fails { terrain.Unsupported } {
+    let metric = match text(v, "metric") {
+        "euclidean" => 0i32
+        "euclidean_squared" => 1
+        "manhattan" => 2
+        "chebyshev" => 3
+        _ => { fail terrain.Unsupported { why: "distance metric ${text(v, "metric")}" } }
+    }
+    let at: [i32; 3] = [0, 0, 0]
+    if v.get_view("point") is .Some(p) {
+        for i in 0..3u64 {
+            if p.at_view(i) is .Some(n) { if n.as_i64() is .Some(k) { at[i] = k.to_i32() } } else { no("a point needs three numbers")? }
+        }
+    }
+    b.node(Node { op: .Distance, i0: at[0], i1: at[1], i2: at[2], i3: metric })
+}
+
+/// A scaling mode in the low byte and the cell size above it.
+priv fn scale(v: std.json.Value, key: str) -> i32 fails { terrain.Unsupported } {
+    if v.get_view(key) is .Some(a) {
+        let size = whole(a, "cell_size", .None)?
+        let mode = match text(a, "mode") {
+            "nearest_neighbor" => 0i32
+            "interpolate_linear" => LINEAR
+            "interpolate_cubic" => CUBIC
+            "b_spline_cubic" => B_SPLINE
+            _ => { fail terrain.Unsupported { why: "scaling mode ${text(a, "mode")}" } }
+        }
+        return mode | (size << 8)
+    }
+    fail terrain.Unsupported { why: "upscale without $key" }
+}
+
+priv fn Builder.read_select(mut b: Builder, doc: std.json.Value, v: std.json.Value) -> u32 fails { terrain.Unsupported } {
+    let a = b.kid(doc, v, "input")?
+    let l: Vec<u32> = []
+    if v.get_view("thresholds") is .Some(ts) {
+        l.push(ts.len().to_u32())
+        for i in 0..ts.len() { if ts.at_view(i) is .Some(t) { l.push(as_float(t)?.to_bits()) } }
+    }
+    if v.get_view("functions") is .Some(fs) {
+        if l.is_empty() || fs.len() != l[0].to_u64() + 1 { no("interval_select needs one function more than thresholds")? }
+        for i in 0..fs.len() { if fs.at_view(i) is .Some(k) { let id = b.read(doc, k)?; l.push(id) } }
+    } else { no("interval_select without functions")? }
+    let list = b.list(move l)
+    b.node(Node { op: .Select, a, b: list })
+}
+
+/// Appends a spline. Format: `0, value` or `1, coordinate, count`, then per point its place, its
+/// slope and the position of its value in the list, then those values.
+priv fn Builder.read_spline(mut b: Builder, doc: std.json.Value, v: std.json.Value, mut code: Vec<u32>) fails { terrain.Unsupported } {
+    if v.is_number() {
+        code.push(0)
+        code.push(as_float(v)?.to_bits())
+        return
+    }
+    let coordinate = b.kid(doc, v, "coordinate")?
+    if v.get_view("points") is .Some(ps) {
+        let n = ps.len()
+        if n == 0 { no("a spline without points")? }
+        code.push(1)
+        code.push(coordinate)
+        code.push(n.to_u32())
+        let at = code.len()
+        for _ in 0..n * 3 { code.push(0) }
+        for i in 0..n {
+            if ps.at_view(i) is .Some(p) {
+                code[at + i * 3] = float(p, "location")?.to_bits()
+                code[at + i * 3 + 1] = float(p, "derivative")?.to_bits()
+                code[at + i * 3 + 2] = code.len().to_u32()
+                if p.get_view("value") is .Some(k) { b.read_spline(doc, k, mut code)? } else { no("a spline point without value")? }
+            }
+        }
+    } else { no("a spline without points")? }
+}
+
+// ---- noises ----
+
+priv fn Builder.read_noise(mut b: Builder, doc: std.json.Value, v: std.json.Value) -> u32 fails { terrain.Unsupported } {
+    let i0 = b.noise(doc, v)?
+    let d0 = double(v, "xz_scale", .None)?.to_bits()
+    let d1 = double(v, "y_scale", .None)?.to_bits()
+    let zero = b.constant(0.0)
+    let sx = if v.get_view("shift_x") is .Some(k) { b.read(doc, k)? } else { zero }
+    let sy = if v.get_view("shift_y") is .Some(k) { b.read(doc, k)? } else { zero }
+    let sz = if v.get_view("shift_z") is .Some(k) { b.read(doc, k)? } else { zero }
+    b.node(Node { op: .Noise, a: sx, b: sy, c: sz, i0, d0, d1 })
+}
+
+/// The number of the seeded noise named under `noise`.
+priv fn Builder.noise(mut b: Builder, doc: std.json.Value, v: std.json.Value) -> i32 fails { terrain.Unsupported } {
+    let short = text(v, "noise")
+    if short.is_empty() { no("a noise that is not registered")? }
+    b.noise_named(doc, full(short))?
+}
+
+/// The number of the seeded noise `name`, which must be a full name. Seeds it on first use.
+pub fn Builder.noise_named(mut b: Builder, doc: std.json.Value, name: str) -> i32 fails { terrain.Unsupported } {
+    if b.seeded_ids.lookup_str(name) is .Some(i) { return i.to_i32() }
+    if entry(doc, "noise", name) is .Some(p) {
+        let s = b.seed_noise(name, p)?
+        let i = b.seeded.len().to_u32()
+        b.tree.stacks.push(s.stack)
+        b.seeded.push(move s)
+        b.seeded_ids.insert(name.clone(), i)
+        return i.to_i32()
+    }
+    fail terrain.Unsupported { why: "noise $name is not registered" }
+}
+
+@derive(Copy)
+priv struct Layer {
+    octave: i32
+    freq: f64
+    amp: f64
+}
+
+priv fn power(base: f64, n: i32) -> f64 {
+    let x: f64 = 1.0
+    let steps = if n < 0 { -n } else { n }
+    for _ in 0..steps { x = x * base }
+    if n < 0 { 1.0 / x } else { x }
+}
+
+/// Java adds up a stream of doubles with error compensation.
+priv fn java_sum(layers: Vec<Layer>) -> f64 {
+    let sum: f64 = 0.0
+    let lost: f64 = 0.0
+    for l in layers {
+        let x = std.f64.abs(l.amp) - lost
+        let next = sum + x
+        lost = (next - sum) - x
+        sum = next
+    }
+    sum - lost
+}
+
+/// The parameters of a noise in the data pack: its layers, and by what the game scales them.
+priv struct Recipe { first: i32, count: i32, base: f64, weights: Vec<f64>, layers: Vec<Layer>, target: f64, factor: f64 }
+
+priv fn recipe(p: std.json.Value) -> Recipe fails { terrain.Unsupported } {
+    let base = double(p, "base_amplitude", .Some(1.0))?
+    let first = whole(p, "base_octave", .None)?
+    let count = whole(p, "octave_count", .Some(1))?
+    let old = false
+    let normalize = true
+    if p.get_view("normalize") is .Some(n) {
+        if n.as_bool() is .Some(on) { normalize = on } else if text(p, "normalize") == "legacy" { old = true } else { no("noise normalization")? }
+    }
+    let weights: Vec<f64> = []
+    if p.get_view("amplitude_modifiers") is .Some(ms) {
+        for i in 0..ms.len() { if ms.at_view(i) is .Some(m) { weights.push(m.as_f64() ?? 0.0) } }
+    }
+    if !weights.is_empty() && weights.len() != count.to_u64() { no("amplitude_modifiers has the wrong size")? }
+    if weights.is_empty() { for _ in 0..count { weights.push(1.0) } }
+    let layers: Vec<Layer> = []
+    let freq = power(2.0, first)
+    let amp = base
+    if normalize { amp = base * (power(0.5, -(count - 1)) / (power(0.5, -count) - 1.0)) }
+    let low = std.i32.MAX
+    let high = std.i32.MIN
+    for i in 0..count {
+        let m = weights[i.to_u64()]
+        if m != 0.0 {
+            layers.push(Layer { octave: first + i, freq, amp: amp * m })
+            if i < low { low = i }
+            high = i
+        }
+        freq = freq * 2.0
+        amp = amp * 0.5
+    }
+    let target = java_sum(layers)
+    let variance: f64 = 0.0
+    for l in layers {
+        let d = 0.2702247831245211 * std.f64.abs(l.amp)
+        variance = variance + d * d
+    }
+    let deviation = std.f64.sqrt(variance)
+    let third: f64 = 0.3333333333333333
+    let factor = if deviation == 0.0 { 0.0 } else { target * third / (deviation * std.f64.sqrt(2.0)) }
+    if old && factor != 0.0 {
+        let parity = base * 0.5 * third / (0.1 * (1.0 + 1.0 / (high - low + 1).to_f64()))
+        target = target * (parity / factor)
+        factor = parity
+    }
+    Recipe { first, count, base, weights, layers, target, factor }
+}
+
+/// Adds a noise that takes its numbers from `r`.
+pub fn seed_layers(mut ns: terrain.noise.Noises, mut r: terrain.random.Rng, p: std.json.Value) -> terrain.noise.Stack fails { terrain.Unsupported } {
+    let it = recipe(p)?
+    it.seed(mut ns, mut r)
+}
+
+priv fn Recipe.seed(it: Recipe, mut ns: terrain.noise.Noises, mut r: terrain.random.Rng) -> terrain.noise.Stack {
+    let from = ns.octaves.len()
+    let one = r.fork()
+    let two = r.fork()
+    for l in it.layers {
+        let seed = "octave_${l.octave}"
+        let a = (it.factor * l.amp).to_f32()
+        let r1 = one.named(seed)
+        ns.push(mut r1, l.freq, a, 0.0)
+        let r2 = two.named(seed)
+        ns.push(mut r2, l.freq * SECOND, a, 0.0)
+    }
+    terrain.noise.Stack { from, to: ns.octaves.len() }
+}
+
+/// How much closer together the second of the two sums of a noise is.
+const SECOND: f64 = 1.0181268882175227
+
+/// Seeds a noise with the parameters of the data pack.
+priv fn Builder.seed_noise(mut b: Builder, name: str, p: std.json.Value) -> Seeded fails { terrain.Unsupported } {
+    let it = recipe(p)?
+    let third: f64 = 0.3333333333333333
+    let from = b.tree.noises.octaves.len()
+    if name == "minecraft:nether/temperature" || name == "minecraft:nether/vegetation" {
+        if -it.first < it.count - 1 { no("a Nether climate noise with positive octaves")? }
+        let r = terrain.random.Rng.legacy(if name == "minecraft:nether/temperature" { b.seed } else { b.seed.wrapping_add(1) })
+        let outer = (it.factor * it.base).to_f32()
+        b.old_layers(mut r, it.first, it.weights, 1.0, outer)
+        b.old_layers(mut r, it.first, it.weights, SECOND, outer)
+    } else {
+        let r = b.place.named(name)
+        let _ = it.seed(mut b.tree.noises, mut r)
+    }
+    Seeded { stack: terrain.noise.Stack { from, to: b.tree.noises.octaves.len() }, range: (it.target * third * 6.0).to_f32() }
+}
+
+/// The order in which old versions drew the layers of the Nether's climate noises.
+priv fn Builder.old_layers(mut b: Builder, mut r: terrain.random.Rng, first: i32, weights: Vec<f64>, freq: f64, amp: f32) {
+    let n = weights.len().to_i32()
+    let zero = -first
+    let made: Vec<Option<terrain.random.Rng>> = []
+    for _ in 0..n { made.push(.None) }
+    let start = r
+    r.skip(262)
+    if zero >= 0 && zero < n && weights[zero.to_u64()] != 0.0 { made[zero.to_u64()] = .Some(start) }
+    let i = zero - 1
+    while i >= 0 {
+        if i < n && weights[i.to_u64()] != 0.0 { made[i.to_u64()] = .Some(r) }
+        r.skip(262)
+        i = i - 1
+    }
+    let f = power(2.0, -zero)
+    let v = power(2.0, n - 1) / (power(2.0, n) - 1.0)
+    for k in 0..n.to_u64() {
+        if made[k] is .Some(stream) {
+            let own = stream
+            b.tree.noises.push(mut own, f * freq, (v * weights[k]).to_f32() * amp, 0.0)
+        }
+        f = f * 2.0
+        v = v / 2.0
+    }
+}
+
+priv fn Builder.read_blended(mut b: Builder, v: std.json.Value) -> u32 fails { terrain.Unsupported } {
+    let xz = 684.412 * double(v, "xz_scale", .None)?
+    let y = 684.412 * double(v, "y_scale", .None)?
+    let xz_factor = double(v, "xz_factor", .None)?
+    let y_factor = double(v, "y_factor", .None)?
+    let smear = y * double(v, "smear_scale_multiplier", .None)?
+    let r = if b.legacy { terrain.random.Rng.legacy(b.seed) } else { b.place.named("minecraft:terrain") }
+    let limit = (0.99998474f32).to_f64()
+    let low = b.old_stack(mut r, 16, smear, limit)
+    let high = b.old_stack(mut r, 16, smear, limit)
+    let mix = b.old_stack(mut r, 8, smear / y_factor, 12.75)
+    let i = b.tree.blends.len().to_i32()
+    b.tree.blends.push(Blended { low, high, mix, xz, y, mix_xz: xz / xz_factor, mix_y: y / y_factor })
+    let top = terrain.range.Range.exact(0.0)
+    let f: f64 = 1.0
+    let a = limit / (power(2.0, 16) - 1.0)
+    for _ in 0..16i32 {
+        let reach = (std.f64.abs(smear * f) + 2.0).to_f32()
+        top = top.add(terrain.range.Range { lo: -reach, hi: reach }.mul(terrain.range.Range.exact(a.to_f32())))
+        f = f / 2.0
+        a = a * 2.0
+    }
+    b.node(Node { op: .Blended, i0: i, f0: top.lo.to_bits(), f1: top.hi.to_bits() })
+}
+
+priv fn Builder.old_stack(mut b: Builder, mut r: terrain.random.Rng, octaves: i32, smear: f64, value: f64) -> terrain.noise.Stack {
+    let from = b.tree.noises.octaves.len()
+    let f: f64 = 1.0
+    let a = value / (power(2.0, octaves) - 1.0)
+    for _ in 0..octaves {
+        b.tree.noises.push(mut r, f, a.to_f32(), smear * f)
+        f = f / 2.0
+        a = a * 2.0
+    }
+    terrain.noise.Stack { from, to: b.tree.noises.octaves.len() }
+}
+
+/// Where the shuffle of the End's islands is stored.
+priv fn Builder.islands(mut b: Builder) -> i32 {
+    let r = terrain.random.Rng.legacy(b.seed)
+    r.skip(17292)
+    let at = b.tree.noises.perms.len()
+    b.tree.noises.push(mut r, 0.0, 0.0, 0.0)
+    at.to_i32()
+}
+
+// ---- axes and ranges ----
+
+priv fn Builder.axes(b: Builder, id: u32) -> u32 {
+    let n = b.tree.nodes[id]
+    match n.op {
+        .Const => 0
+        .BlendAlpha | .BlendOffset | .Islands | .ShiftA | .ShiftB => X | Z
+        .Beard | .Blended | .Distance | .Shift => X | Y | Z
+        .Noise => {
+            let own = X | Y | Z
+            if std.f64.from_bits(n.d1) == 0.0 { own = own & ~Y }
+            if std.f64.from_bits(n.d0) == 0.0 { own = own & ~(X | Z) }
+            own | b.axes(n.a) | b.axes(n.b) | b.axes(n.c)
+        }
+        .Gradient => n.i0.to_u32()
+        .Ref => if b.ref_nodes[n.a] is .Some(k) { b.axes(k) } else { 0 }
+        .Slice => b.axes(n.a) & ~n.i0.to_u32()
+        .Top => (b.axes(n.a) | b.axes(n.b)) & ~Y
+        .Select => {
+            let all = b.axes(n.a)
+            let l = b.tree.lists[n.b]
+            for k in l[0].to_u64() + 1..l.len() { all = all | b.axes(l[k]) }
+            all
+        }
+        .Spline => b.spline_axes(b.tree.lists[n.a], 0)
+        .Add | .Sub | .Mul | .Div | .Min | .Max | .Pow | .Round => b.axes(n.a) | b.axes(n.b)
+        .Lerp | .Choose => b.axes(n.a) | b.axes(n.b) | b.axes(n.c)
+        _ => b.axes(n.a)
+    }
+}
+
+priv fn Builder.spline_axes(b: Builder, l: Vec<u32>, at: u64) -> u32 {
+    if l[at] == 0 { return 0 }
+    let all = b.axes(l[at + 1])
+    for i in 0..l[at + 2].to_u64() { all = all | b.spline_axes(l, l[at + 5 + i * 3].to_u64()) }
+    all
+}
+
+/// The two, or for wide modes four, weights of a scaling mode at a fraction of a cell.
+pub fn weights(mode: i32, t: f32) -> [f32; 4] {
+    let square = t * t
+    let cube = t * t * t
+    if mode == 0 { return [1.0, 0.0, 0.0, 0.0] }
+    if mode == LINEAR { return [1.0 - t, t, 0.0, 0.0] }
+    if mode == CUBIC {
+        return [
+            -0.5 * cube + square - 0.5 * t
+            1.5 * cube - 2.5 * square + 1.0
+            -1.5 * cube + 2.0 * square + 0.5 * t
+            0.5 * cube - 0.5 * square
+        ]
+    }
+    let rest = 1.0 - t
+    [
+        rest * rest * rest / 6.0
+        (3.0 * cube - 6.0 * square + 4.0) / 6.0
+        (-3.0 * cube + 3.0 * square + 3.0 * t + 1.0) / 6.0
+        cube / 6.0
+    ]
+}
+
+/// How many samples a scaling mode reads.
+pub fn taps(mode: i32) -> u64 { if mode == 0 { 1 } else if mode == LINEAR { 2 } else { 4 } }
+
+priv fn scaled(r: terrain.range.Range, mode_size: i32) -> terrain.range.Range {
+    let mode = mode_size & 255
+    let size = mode_size >> 8
+    let all = terrain.range.UNKNOWN
+    for i in 0..size {
+        let w = weights(mode, i.to_f32() / size.to_f32())
+        let sum = terrain.range.Range.exact(0.0)
+        for k in 0..taps(mode) { sum = sum.add(terrain.range.Range.exact(w[k]).mul(r)) }
+        all = all.join(sum)
+    }
+    all
+}
+
+/// `x` squeezed into about -0.46..0.46.
+pub fn squeeze(x: f32) -> f32 {
+    let c = if x < -1.0 { -1.0 } else if x > 1.0 { 1.0 } else { x }
+    c / 2.0 - c * c * c / 24.0
+}
+
+/// Rounds down, to nearest, up, or toward zero.
+pub fn round(way: i32, x: f32) -> f32 {
+    let wide = x.to_f64()
+    if way == 0 { return std.f64.floor(wide).to_f32() }
+    if way == 1 { return std.f64.floor(wide + 0.5).to_i32().to_f32() }
+    if way == 2 { return std.f64.ceil(wide).to_f32() }
+    if x > 0.0 { std.f64.floor(wide).to_f32() } else { std.f64.ceil(wide).to_f32() }
+}
+
+priv fn Builder.range(mut b: Builder, id: u32) -> terrain.range.Range {
+    if b.ranges.lookup(id) is .Some(r) { return r }
+    let n = b.tree.nodes[id]
+    let all = terrain.range.ALL
+    let four = terrain.range.Range.exact(4.0)
+    let r = match n.op {
+        .Const => terrain.range.Range.exact(f(n.f0))
+        .BlendAlpha => terrain.range.Range { lo: 0.0, hi: 1.0 }
+        .BlendOffset | .Beard => all
+        .Noise => reach(b.seeded[n.i0.to_u64()].range)
+        .ShiftA | .ShiftB | .Shift => reach(b.seeded[n.i0.to_u64()].range).mul(four)
+        .Blended => terrain.range.Range { lo: f(n.f0), hi: f(n.f1) }
+        .Islands => terrain.range.Range { lo: -0.84375, hi: 0.5625 }
+        .Distance => terrain.range.Range { lo: 0.0, hi: std.f32.INFINITY }
+        .Gradient => terrain.range.Range.between(f(n.f0), f(n.f1))
+        .Ref => if b.ref_nodes[n.a] is .Some(k) { b.range(k) } else { terrain.range.UNKNOWN }
+        .Abs => { let x = b.range(n.a); x.even(std.f32.abs(x.lo), std.f32.abs(x.hi)) }
+        .Square => { let x = b.range(n.a); x.even(x.lo * x.lo, x.hi * x.hi) }
+        .Cube => { let x = b.range(n.a); terrain.range.Range.between(x.lo * x.lo * x.lo, x.hi * x.hi * x.hi) }
+        .Sqrt => { let x = b.range(n.a); power_range(x, 0.5) }
+        .Leak => {
+            let x = b.range(n.a)
+            let k = f(n.f0)
+            terrain.range.Range.between(if x.lo > 0.0 { x.lo } else { x.lo * k }, if x.hi > 0.0 { x.hi } else { x.hi * k })
+        }
+        .Inverse => b.range(n.a).inverse()
+        .Negate => terrain.range.Range.exact(0.0).sub(b.range(n.a))
+        .Squeeze => { let x = b.range(n.a); terrain.range.Range.between(squeeze(x.lo), squeeze(x.hi)) }
+        .Sign => { let x = b.range(n.a); terrain.range.Range.between(sign(x.lo), sign(x.hi)) }
+        .Round => {
+            let m = b.range(n.b)
+            let x = b.range(n.a).mul(m.inverse())
+            terrain.range.Range.between(round(n.i0, x.lo), round(n.i0, x.hi)).mul(m)
+        }
+        .Add => { let x = b.range(n.a); x.add(b.range(n.b)) }
+        .Sub => { let x = b.range(n.a); x.sub(b.range(n.b)) }
+        .Mul => { let x = b.range(n.a); x.mul(b.range(n.b)) }
+        .Div => { let x = b.range(n.a); x.mul(b.range(n.b).inverse()) }
+        .Min => { let x = b.range(n.a); x.min(b.range(n.b)) }
+        .Max => { let x = b.range(n.a); x.max(b.range(n.b)) }
+        .Pow => { let x = b.range(n.a); power_range(x, f(b.tree.nodes[n.b].f0)) }
+        .Lerp => { let t = b.range(n.a); let x = b.range(n.b); t.mix(x, b.range(n.c)) }
+        .Clamp => b.range(n.a).clamp(f(n.f0), f(n.f1))
+        .Choose => { let x = b.range(n.b); x.join(b.range(n.c)) }
+        .Select => {
+            let l = b.tree.lists[n.b].clone()
+            let x = terrain.range.UNKNOWN
+            for k in l[0].to_u64() + 1..l.len() { x = x.join(b.range(l[k])) }
+            x
+        }
+        .Spline => { let l = b.tree.lists[n.a].clone(); b.spline_range(l, 0) }
+        .Upscale => scaled(scaled(scaled(b.range(n.a), n.i2), n.i0), n.i1)
+        .Top => {
+            let x = b.range(n.b)
+            let lo = n.i0.to_f32()
+            terrain.range.Range { lo, hi: if x.hi > lo { x.hi } else { lo } }
+        }
+        _ => b.range(n.a)
+    }
+    b.ranges.insert(id, r)
+    r
+}
+
+priv fn reach(x: f32) -> terrain.range.Range { terrain.range.Range { lo: -x, hi: x } }
+
+/// -1, 0 or 1.
+pub fn sign(x: f32) -> f32 { if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x } }
+
+priv fn power_of(x: f32, e: f32) -> f32 {
+    let size = std.f32.abs(e)
+    let w = x.to_f64()
+    let p = if size == 0.5 { std.f64.sqrt(w) } else if size == 1.0 { w } else if size == 2.0 { w * w } else { w * w * w }
+    (if e < 0.0 { 1.0 / p } else { p }).to_f32()
+}
+
+priv fn power_range(x: terrain.range.Range, e: f32) -> terrain.range.Range {
+    if x.unknown() { return x }
+    let r = terrain.range.Range.between(power_of(x.lo, e), power_of(x.hi, e))
+    if x.lo != x.hi && x.holds(0.0) {
+        if x.hi > 0.0 { r = r.join(terrain.range.Range.exact(power_of(0.0, e))) }
+        if x.lo < 0.0 { r = r.join(terrain.range.Range.exact(power_of(-0.0, e))) }
+    }
+    r
+}
+
+priv fn Builder.spline_range(mut b: Builder, l: Vec<u32>, at: u64) -> terrain.range.Range {
+    if l[at] == 0 { return terrain.range.Range.exact(f(l[at + 1])) }
+    let input = b.range(l[at + 1])
+    if input.unknown() { return input }
+    let n = l[at + 2].to_u64()
+    let kids: Vec<terrain.range.Range> = []
+    for i in 0..n { kids.push(b.spline_range(l, l[at + 5 + i * 3].to_u64())) }
+    let all = terrain.range.UNKNOWN
+    let first = f(l[at + 3])
+    let last = f(l[at + 3 + (n - 1) * 3])
+    if input.lo < first {
+        let d = f(l[at + 4])
+        all = all.join(terrain.range.Range.between(extend(input.lo, first, kids[0].lo, d), extend(input.lo, first, kids[0].hi, d)))
+    }
+    if input.hi > last {
+        let d = f(l[at + 4 + (n - 1) * 3])
+        all = all.join(terrain.range.Range.between(extend(input.hi, last, kids[n - 1].lo, d), extend(input.hi, last, kids[n - 1].hi, d)))
+    }
+    for k in kids { all = all.join(k) }
+    for i in 0..n - 1 {
+        let wide = f(l[at + 3 + (i + 1) * 3]) - f(l[at + 3 + i * 3])
+        let d1 = f(l[at + 4 + i * 3])
+        let d2 = f(l[at + 4 + (i + 1) * 3])
+        if d1 != 0.0 || d2 != 0.0 {
+            let p = d1 * wide
+            let q = d2 * wide
+            let a = kids[i]
+            let c = kids[i + 1]
+            let base = a.join(c)
+            let bend = terrain.range.Range { lo: p - c.hi + a.lo, hi: p - c.lo + a.hi }
+                .join(terrain.range.Range { lo: -q + c.lo - a.hi, hi: -q + c.hi - a.lo })
+            all = all.join(terrain.range.Range { lo: base.lo + 0.25 * bend.lo, hi: base.hi + 0.25 * bend.hi })
+        }
+    }
+    all
+}
+
+/// Follows the slope at the end of a spline.
+pub fn extend(x: f32, at: f32, value: f32, slope: f32) -> f32 { if slope == 0.0 { value } else { value + slope * (x - at) } }
+
+// ---- rewriting ----
+
+/// Which of `a`, `b` and `c` are functions.
+priv fn kids(op: Op) -> u32 {
+    match op {
+        .Noise | .Lerp | .Choose => 7
+        .Add | .Sub | .Mul | .Div | .Min | .Max | .Pow | .Round | .Top => 3
+        .Abs | .Square | .Cube | .Sqrt | .Leak | .Inverse | .Negate | .Squeeze | .Sign | .Clamp | .Select => 1
+        .Cache | .Blend | .Upscale | .Slice => 1
+        _ => 0
+    }
+}
+
+/// Rewrites the inputs of a function: replaces references if `parent` is none, else cuts at `parent`.
+priv fn Builder.inputs(mut b: Builder, id: u32, parent: Option<u32>) -> u32 fails { terrain.Unsupported } {
+    let n = b.tree.nodes[id]
+    let mask = kids(n.op)
+    if (mask & 1) != 0 { n.a = b.rewrite(n.a, parent)? }
+    if (mask & 2) != 0 { n.b = b.rewrite(n.b, parent)? }
+    if (mask & 4) != 0 { n.c = b.rewrite(n.c, parent)? }
+    if n.op is .Select {
+        let l = b.tree.lists[n.b].clone()
+        for k in l[0].to_u64() + 1..l.len() { l[k] = b.rewrite(l[k], parent)? }
+        n.b = b.list(move l)
+    }
+    if n.op is .Spline {
+        let l = b.tree.lists[n.a].clone()
+        b.spline_inputs(mut l, 0, parent)?
+        n.a = b.list(move l)
+    }
+    b.node(n)
+}
+
+priv fn Builder.spline_inputs(mut b: Builder, mut l: Vec<u32>, at: u64, parent: Option<u32>) fails { terrain.Unsupported } {
+    if l[at] == 0 { return }
+    l[at + 1] = b.rewrite(l[at + 1], parent)?
+    for i in 0..l[at + 2].to_u64() { b.spline_inputs(mut l, l[at + 5 + i * 3].to_u64(), parent)? }
+}
+
+priv fn Builder.rewrite(mut b: Builder, id: u32, parent: Option<u32>) -> u32 fails { terrain.Unsupported } {
+    if parent is .Some(p) { b.cut(id, p)? } else { b.inline(id)? }
+}
+
+/// Replaces references and gives every distinct cache one cell.
+priv fn Builder.inline(mut b: Builder, id0: u32) -> u32 fails { terrain.Unsupported } {
+    if b.inlined.lookup(id0) is .Some(done) { return done }
+    let id = id0
+    if b.op(id) is .Ref { if b.ref_nodes[b.tree.nodes[id].a] is .Some(k) { id = k } }
+    let done = if b.op(id) is .Cache {
+        let raw = b.tree.nodes[id].a
+        if b.cells.lookup(raw) is .Some(c) { c } else {
+            let cell = b.tree.cells
+            b.tree.cells = cell + 1
+            let input = b.optimize(raw)?
+            let c = b.node(Node { op: .Cell, a: input, i0: cell.to_i32() })
+            b.cells.insert(raw, c)
+            c
+        }
+    } else { b.inputs(id, .None)? }
+    b.inlined.insert(id0, done)
+    done
+}
+
+/// Puts a cut at 0 around functions that ignore an axis their user has.
+priv fn Builder.cut(mut b: Builder, id: u32, parent: u32) -> u32 fails { terrain.Unsupported } {
+    if b.op(id) is .Const { return id }
+    if b.sliced.lookup((id, parent)) is .Some(done) { return done }
+    let own = b.axes(id)
+    let done = b.inputs(id, .Some(own))?
+    if own != parent {
+        let gone = parent & ~own
+        let k = done
+        while b.op(k) is .Slice {
+            gone = gone & ~b.tree.nodes[k].i0.to_u32()
+            k = b.tree.nodes[k].a
+        }
+        for axis in [X, Z, Y] {
+            if (gone & axis) != 0 { done = b.node(Node { op: .Slice, a: done, i0: axis.to_i32() }) }
+        }
+    }
+    b.sliced.insert((id, parent), done)
+    done
+}
+
+priv fn Builder.optimize(mut b: Builder, id: u32) -> u32 fails { terrain.Unsupported } {
+    let flat = b.inline(id)?
+    b.cut(flat, X | Y | Z)?
+}
+
+// ---- lowering ----
+
+/// The sampler of a function as read from the pack.
+pub fn Builder.sampler(mut b: Builder, id: u32) -> u32 fails { terrain.Unsupported } {
+    let best = b.optimize(id)?
+    b.lower(best)?
+}
+
+priv fn Builder.value(b: Builder, id: u32) -> Option<f32> {
+    let n = b.tree.nodes[id]
+    if n.op is .Const { .Some(f(n.f0)) } else { .None }
+}
+
+priv fn Builder.with(mut b: Builder, op: Op, a: u32, k: f32) -> u32 { b.node(Node { op, a, f0: k.to_bits() }) }
+
+priv fn Builder.lower(mut b: Builder, id: u32) -> u32 fails { terrain.Unsupported } {
+    if b.lowered.lookup(id) is .Some(done) { return done }
+    let done = b.lower_new(id)?
+    b.lowered.insert(id, done)
+    done
+}
+
+priv fn Builder.lower_new(mut b: Builder, id: u32) -> u32 fails { terrain.Unsupported } {
+    let n = b.tree.nodes[id]
+    match n.op {
+        .Const | .ShiftB | .Beard | .Blended | .Islands | .Distance => { return id }
+        .BlendAlpha => { return b.constant(1.0) }
+        .BlendOffset => { return b.constant(0.0) }
+        .Gradient => {
+            let to = if n.i3 == n.i2 { n.i2 + 1 } else { n.i3 }
+            let slope = (f(n.f1) - f(n.f0)) / (to - n.i2).to_f32()
+            return b.node(Node { op: .Ramp, i3: to, f1: slope.to_bits(), ..n })
+        }
+        .ShiftA | .Shift => {
+            let quarter: f64 = 0.25
+            let still: f64 = if n.op is .ShiftA { 0.0 } else { 0.25 }
+            let plain = b.node(Node { op: .Noise, i0: n.i0, d0: quarter.to_bits(), d1: still.to_bits() })
+            return b.with(.MulK, plain, 4.0)
+        }
+        
+        .Noise => {
+            let zero = (0.0f32).to_bits()
+            let still = [b.tree.nodes[k].op is .Const && b.tree.nodes[k].f0 == zero for k in [n.a, n.b, n.c]]
+            if still[0] && still[1] && still[2] { return b.node(Node { op: .Noise, i0: n.i0, d0: n.d0, d1: n.d1 }) }
+            let x = b.lower(n.a)?
+            let z = b.lower(n.c)?
+            if still[1] { return b.node(Node { op: .Shifted2, a: x, b: 0, c: z, ..n }) }
+            let y = b.lower(n.b)?
+            return b.node(Node { op: .Shifted3, a: x, b: y, c: z, ..n })
+        }
+        .Spline => {
+            let l = b.tree.lists[n.a].clone()
+            if l[0] == 0 { return b.node(Node { op: .Const, f0: l[1] }) }
+            b.spline_lower(mut l, 0)?
+            let list = b.list(move l)
+            return b.node(Node { op: .Spline, a: list })
+        }
+        .Slice => {
+            let inner = b.tree.nodes[n.a]
+            if inner.op is .Slice && (n.i0 | inner.i0) == (X | Z).to_i32() {
+                let a = b.lower(inner.a)?
+                let first = n.i0 == X.to_i32()
+                return b.node(Node { op: .SliceXz, a, i0: if first { n.i1 } else { inner.i1 }, i1: if first { inner.i1 } else { n.i1 } })
+            }
+            let a = b.lower(n.a)?
+            return b.node(Node { a, ..n })
+        }
+        .Select => {
+            let a = b.lower(n.a)?
+            let l = b.tree.lists[n.b].clone()
+            for k in l[0].to_u64() + 1..l.len() { l[k] = b.lower(l[k])? }
+            let list = b.list(move l)
+            return b.node(Node { op: .Select, a, b: list })
+        }
+        .Pow => {
+            if b.value(n.b) is .Some(e) {
+                let a = b.lower(n.a)?
+                let size = std.f32.abs(e)
+                let p = if size == 0.5 { b.node(Node { op: .Sqrt, a }) }
+                    else if size == 1.0 { a }
+                    else if size == 2.0 { b.node(Node { op: .Square, a }) }
+                    else if size == 3.0 { b.node(Node { op: .Cube, a }) }
+                    else { fail terrain.Unsupported { why: "pow: Java does not promise the last bit of Math.pow" } }
+                return if e >= 0.0 { p } else { b.node(Node { op: .Inverse, a: p }) }
+            }
+            fail terrain.Unsupported { why: "pow: Java does not promise the last bit of Math.pow" }
+        }
+        _ => {}
+    }
+    let left = b.value(n.a)
+    let right = if (kids(n.op) & 2) != 0 { b.value(n.b) } else { Option<f32>.None }
+    let a = b.lower(n.a)?
+    if (kids(n.op) & 2) == 0 {
+        if n.op is .Clamp {
+            let r = b.range(n.a)
+            let lo = f(n.f0)
+            let hi = f(n.f1)
+            if lo <= r.lo && hi >= r.hi { return a }
+            if hi >= r.hi { return b.with(.MaxK, a, lo) }
+            if lo <= r.lo { return b.with(.MinK, a, hi) }
+        }
+        if n.op is .Upscale {
+            if ((n.i0 | n.i1 | n.i2) & 255) == 0 { return b.node(Node { op: .Nearest, a, i0: n.i0 >> 8, i1: n.i1 >> 8, i2: n.i2 >> 8 }) }
+            return b.node(Node { a, ..n })
+        }
+        if n.op is .Blend { return a }
+        return b.node(Node { a, ..n })
+    }
+    let c = b.lower(n.b)?
+    match n.op {
+        .Add => {
+            if left is .Some(k) { return b.with(.AddK, c, k) }
+            if right is .Some(k) { return b.with(.AddK, a, k) }
+        }
+        .Sub => {
+            if left is .Some(k) { return b.with(.SubFrom, c, k) }
+            if right is .Some(k) { return b.with(.AddK, a, -k) }
+        }
+        .Mul => {
+            if left is .Some(k) { return b.with(.MulK, c, k) }
+            if right is .Some(k) { return b.with(.MulK, a, k) }
+        }
+        .Div => {
+            if left is .Some(k) { return b.with(.DivInto, c, k) }
+            if right is .Some(k) { return b.with(.MulK, a, 1.0 / k) }
+        }
+        .Min | .Max => {
+            let small = n.op is .Min
+            let l = b.range(n.a)
+            let r = b.range(n.b)
+            let below = l.hi < r.lo
+            let above = r.hi < l.lo
+            if below { return if small { a } else { c } }
+            if above { return if small { c } else { a } }
+            let fixed: Op = if small { .MinK } else { .MaxK }
+            if left is .Some(k) { return b.with(fixed, c, k) }
+            if right is .Some(k) { return b.with(fixed, a, k) }
+            return b.node(Node { op: n.op, a, b: c, f0: (if small { r.lo } else { r.hi }).to_bits() })
+        }
+        .Round => {
+            if right is .Some(k) { if k == 1.0 { return b.node(Node { op: .RoundOne, a, i0: n.i0 }) } }
+        }
+        .Lerp => {
+            let last = b.lower(n.c)?
+            if right is .Some(k) { return b.node(Node { op: .LerpFirstK, a, b: last, f0: k.to_bits() }) }
+            if b.value(n.c) is .Some(k) { return b.node(Node { op: .LerpSecondK, a, b: c, f0: k.to_bits() }) }
+            return b.node(Node { op: .Lerp, a, b: c, c: last })
+        }
+        .Choose => {
+            if right is .Some(inside) {
+                if b.value(n.c) is .Some(outside) {
+                    return b.node(Node { op: .ChooseK, a, f0: n.f0, f1: n.f1, f2: inside.to_bits(), f3: outside.to_bits() })
+                }
+            }
+            let last = b.lower(n.c)?
+            return b.node(Node { a, b: c, c: last, ..n })
+        }
+        .Top => {
+            let search = b.node(Node { a, b: c, ..n })
+            return b.node(Node { op: .Slice, a: search, i0: Y.to_i32() })
+        }
+        _ => {}
+    }
+    b.node(Node { a, b: c, ..n })
+}
+
+priv fn Builder.spline_lower(mut b: Builder, mut l: Vec<u32>, at: u64) fails { terrain.Unsupported } {
+    if l[at] == 0 { return }
+    l[at + 1] = b.lower(l[at + 1])?
+    for i in 0..l[at + 2].to_u64() { b.spline_lower(mut l, l[at + 5 + i * 3].to_u64())? }
+}

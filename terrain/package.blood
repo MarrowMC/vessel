@@ -1,0 +1,5 @@
+Package {
+    name: "terrain"
+    deps: [Dep { name: "lz4", source: .Blood }]
+    ffi: Ffi { symbols: ["vessel_terrain_*", "vessel_region_*"] }
+}

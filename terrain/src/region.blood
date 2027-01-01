@@ -1,0 +1,868 @@
+/// Makes finished chunks, from the seed to what the game keeps in memory: land, structures, features, light, records.
+///
+/// A `Site` is what all threads of a level share. Each thread has a `Lane` and calls `Lane.work` again and again. That
+/// makes whatever is most urgent and comes back when there is something for the host: finished chunks, or a thing that only
+/// the game can build. So the nearest chunks are there long before the rim, and the host's own threads do the work.
+///
+/// ## Where blocks are: the contract for every step after the terrain
+///
+/// - **One `u16` per block, numbered as `terrain.light.Table` sorts the states**: air first, then what light
+///   passes, what dims it, what stops it, and last what needs a look. One numbering per game, the same in
+///   all dimensions. Features and structures read and write these numbers and never the bytes.
+/// - **A chunk is a `terrain.plot.Plot`**: 256 columns of the whole height of the world, y fastest from the lowest block, then z,
+///   then x. Block `(x, y, z)` of a chunk is at `(x * 16 + z) * height + y - min_y`.
+/// - **Bytes exist only inside the terrain steps of one thread.** `Lane.widen` turns the numbers of
+///   `terrain.level` into these once, while the chunk is in the cache (`Names.number`), and takes the flow
+///   marks out of bit 7 into a list per section: `x | y << 4 | z << 8`, in the game's order, x, z, then y
+///   from the top. A step that makes a fluid flow adds to that list.
+/// - **Heights** are those of `terrain.world`: the first free block above the highest one that counts. A step that changes blocks
+///   keeps them right.
+///
+/// Why not bytes all the way: decorated chunks have more than 256 states, light would need a table look-up
+/// for each block, and all it would save is about 0.01 ms of a finished chunk. Why not cubes of 16 x 16 x 16,
+/// which would leave out the air: terrain and features go up and down columns.
+///
+/// ## Who has what
+///
+/// Nobody shares blocks. A thread takes the chunks of its task out of the `Board`, works, and puts them back; the lock is held
+/// only while they change hands. `terrain.plan` offers a task when all it needs is there and nobody has it, so a
+/// thread never waits for another one while it holds something. Chunks at the rim of the wanted ones stay on the board half
+/// decorated, and the next plan goes on from there.
+namespace terrain.regions
+
+const LAND: i32 = terrain.plan.TILE
+/// Chunks along a side of a square of land with those around it, whose biomes count, too.
+const WIDE: i32 = LAND + 2
+/// Carvers are walked for squares of 16 x 16 chunks and kept by squares of land.
+const CAVES: i32 = 16
+const PIECES: i32 = CAVES / LAND
+
+/// What a level needs besides its program. It never changes.
+pub struct Realm {
+    names: terrain.record.Names
+    table: terrain.light.Table
+    features: terrain.feature.Program
+    /// The seed of the world, and the one for the biomes of blocks.
+    seed: i64
+    biome_seed: i64
+    /// Whether the dimension has light from the sky.
+    sky: bool
+}
+
+pub fn Realm.new(
+    move names: terrain.record.Names, move table: terrain.light.Table, move features: terrain.feature.Program, seed: i64, biome_seed: i64, sky: bool
+) -> Realm { Realm { names, table, features, seed, biome_seed, sky } }
+
+/// What all lanes of a level share. The bell wakes those that found nothing to do.
+pub struct Site {
+    pub p: view terrain.Program
+    pub pack: view terrain.structures.Pack
+    pub r: view Realm
+    pub board: view Shared<std.sync.Mutex<Board>>
+    pub bell: view Shared<std.sync.Semaphore>
+}
+
+/// Says why regions can not be made in a dimension, or nothing.
+pub fn unfit(p: terrain.Program) -> str {
+    if !terrain.light.fits(p.world_height) { return "a world of ${p.world_height.to_i64()} blocks: light wants a multiple of 32, up to 480" }
+    if p.world_height > terrain.record.TALLEST || p.world_height > terrain.world.TALLEST { return "a world of ${p.world_height.to_i64()} blocks is too high" }
+    if p.min_y < p.world_min_y || p.min_y + p.height > p.world_min_y + p.world_height { return "the land is higher or lower than the world" }
+    if (p.min_y - p.world_min_y) % 16 != 0 || p.height % 16 != 0 { return "land that does not end where a section ends" }
+    if p.ground is .None { return "the surface is refused: ${p.refused}" }
+    ""
+}
+
+/// Everything that is there or on its way, and who does what. Threads change it under a lock.
+pub struct Board {
+    pub plan: terrain.plan.Plan
+    /// By their number in the plan. Of a chunk that is not held there may still be the biome cells.
+    chunks: Vec<terrain.chunk.Chunk>
+    starts: Vec<Option<terrain.structures.Tile>>
+    /// What the carvers remove, by squares of land; empty if it is not known or used up.
+    caves: Vec<Vec<u64>>
+    notes: Vec<terrain.world.Note>
+    /// Memory of chunks that are gone, to be used again.
+    spare: Vec<terrain.plot.Plot>
+    /// Why chunks of this plan were lost, one line for each cause.
+    pub why: Vec<str>
+    /// Lanes that are at work.
+    busy: u64
+    /// A thread has failed, or the host has: nothing here can be trusted any more.
+    pub broken: bool
+    /// Nanoseconds by part, summed over all threads.
+    pub clock: [u64; 12]
+    /// For proofs: lanes sleep by chance, up to this many microseconds, before and after each time they take or bring something.
+    pub jitter: u64
+}
+
+/// Spread out chunks whose memory is kept, 50 MB: with 64 of them a finished chunk costs 5% more, for new memory comes page by page.
+const SPARE: u64 = 256
+
+pub const CARVERS: u64 = 0
+pub const BIOMES: u64 = 1
+pub const NOISE: u64 = 2
+pub const SURFACE: u64 = 3
+pub const WIDEN: u64 = 4
+pub const PACK: u64 = 5
+pub const STRUCTURES: u64 = 6
+pub const FEATURES: u64 = 7
+pub const LIGHT: u64 = 8
+pub const HANDS: u64 = 9
+/// Not times but how many bare and how many decorated chunks were made.
+pub const BARE: u64 = 10
+pub const DECORATED: u64 = 11
+pub const PARTS: u64 = 12
+
+pub fn Board.new(p: terrain.Program) -> Board {
+    let caves = if p.ground is .Some(g) { g.caves.any() } else { false }
+    Board { plan: terrain.plan.Plan.new(caves), chunks: [], starts: [], caves: [], notes: [], spare: [], why: [], busy: 0, broken: false, clock: [0u64; 12], jitter: 0 }
+}
+
+/// Plans these chunks, x then z, those that are needed most first. Says false if lanes are still at work.
+pub fn Board.want(mut b: Board, wanted: [i32]) -> bool {
+    if b.busy != 0 { return false }
+    let (next, fresh) = b.plan.next(wanted)
+    b.why.clear()
+    b.become(move next, fresh)
+    true
+}
+
+/// Forgets the blocks of all chunks outside a rectangle. Says false if lanes are still at work.
+pub fn Board.keep(mut b: Board, x: i32, z: i32, nx: i32, nz: i32) -> bool {
+    if b.busy != 0 { return false }
+    let next = b.plan.keep(x, z, nx, nz)
+    b.become(move next, false)
+    true
+}
+
+/// Goes on with another plan and moves everything to its new place. `fresh`: nothing but what bare land needs is of use.
+priv fn Board.become(mut b: Board, move next: terrain.plan.Plan, fresh: bool) {
+    let old = std.mem.replace(mut b.plan, move next)
+    let all = std.mem.take(mut b.chunks)
+    let chunks: Vec<terrain.chunk.Chunk> = std.Vec.from_fn((b.plan.nx * b.plan.nz).to_u64()) { _ => terrain.chunk.Chunk.new() }
+    let i: u64 = 0
+    for c in move all {
+        let (x, z) = (old.x + (i / old.nz.to_u64()).to_i32(), old.z + (i % old.nz.to_u64()).to_i32())
+        i = i + 1
+        let one = move c
+        if !b.plan.is_held(x, z) || fresh {
+            if one.plot.blocks.len() != 0 && !one.plot.is_folded() && b.spare.len() < SPARE { b.spare.push(std.mem.replace(mut one.plot, terrain.plot.Plot.new())) }
+            if b.plan.has(x, z) { chunks[b.plan.at(x, z)].cells = std.mem.take(mut one.cells) }
+            continue
+        }
+        chunks[b.plan.at(x, z)] = move one
+    }
+    b.chunks = move chunks
+    let starts: Vec<Option<terrain.structures.Tile>> = std.Vec.from_fn(b.plan.start_count()) { _ => .None }
+    let i: u64 = 0
+    for t in move std.mem.take(mut b.starts) {
+        let (x, z) = old.start_place(i)
+        i = i + 1
+        if b.plan.has_start(x, z) { let to = b.plan.start_at(x, z); starts[to] = move t }
+    }
+    b.starts = move starts
+    let caves: Vec<Vec<u64>> = std.Vec.from_fn((b.plan.nx / LAND * (b.plan.nz / LAND)).to_u64()) { _ => [] }
+    let i: u64 = 0
+    for c in move std.mem.take(mut b.caves) {
+        let n = (old.nz / LAND).to_u64()
+        let (x, z) = (old.x + (i / n).to_i32() * LAND, old.z + (i % n).to_i32() * LAND)
+        i = i + 1
+        if b.plan.has(x, z) { let to = b.plan.land_at(x, z); caves[to] = move c }
+    }
+    b.caves = move caves
+    b.notes.retain() { n => b.plan.is_done(n.cx, n.cz) }
+}
+
+/// How a lane comes back from `work`.
+pub const OVER: i32 = 0
+/// Finished chunks are in the lane's record until its next call.
+pub const FINISHED: i32 = 1
+/// The game's pieces must build the structures of one step in the chunk of `Lane.place`, in the lane's world.
+pub const PIECES_WANTED: i32 = 2
+/// The game must place one feature there: it is refused here, or something in its way is not known.
+pub const FEATURE_WANTED: i32 = 3
+/// Only the game's code can lay out some starts near here: it must answer all that `Mason.starts` ask.
+pub const STARTS_WANTED: i32 = 4
+/// A thread has failed. The site can only be closed.
+pub const BROKEN: i32 = -3
+
+/// A chunk that is being decorated: the step where it stands and the feature that comes next, or -1 before the structures.
+@derive(Copy)
+priv struct Job { task: terrain.plan.Task, step: i32, next: i32 }
+
+/// Chunk `(x, z)`, `words` words from `at` in the thread's record.
+@derive(Copy)
+priv struct Made { x: i32, z: i32, at: u64, words: u64 }
+
+/// The memory of one thread.
+pub struct Lane {
+    press: terrain.record.Press
+    marks: terrain.caves.Marks
+    light: terrain.light.Light
+    /// Its worker makes the land, too: one is 12 MB, and nobody asks it for a start while a chunk is being made.
+    pub mason: terrain.structures.Mason
+    hand: terrain.feature.Worker
+    pub world: terrain.world.World
+    pub belongings: terrain.chunk.Belongings
+    pub writer: terrain.structures.nbt.Writer
+    /// One chunk: codes of the terrain steps, the shaping around structures, what carvers remove, and heights.
+    codes: Vec<u8>
+    shape: Vec<f32>
+    cave: Vec<u64>
+    heights: Vec<u16>
+    /// Chunks of the task, for land also those around with their biome cells.
+    chunks: Vec<terrain.chunk.Chunk>
+    /// The blocks of the chunks of a task on their way from the board and back, for light also those around.
+    held: Vec<terrain.plot.Plot>
+    /// Memory for blocks, to spread folded ones out in.
+    rooms: Vec<terrain.plot.Plot>
+    /// Light by section, see `terrain.light.Light.region`.
+    kinds: Vec<u8>
+    lit: Vec<u8>
+    out: terrain.record.Record
+    made: Vec<Made>
+    job: Option<Job>
+    /// The square of starts for which the game is asked.
+    asking: Option<terrain.plan.Task>
+    /// The game's pieces must build all structures of the step, because the engine has met something unknown.
+    pub alone: bool
+    clock: [u64; 12]
+    since: u64
+    jitter: u64
+    luck: terrain.random.Rng
+}
+
+pub fn Lane.new(p: terrain.Program, pack: terrain.structures.Pack, r: Realm) -> Lane {
+    let size = (256 * p.height).to_u64()
+    Lane {
+        press: terrain.record.Press.new(p.world_height), marks: terrain.caves.Marks.new(), light: terrain.light.Light.new()
+        mason: terrain.structures.Mason.new(pack, p, r.seed), hand: terrain.feature.Worker.new(r.features), world: r.features.world()
+        belongings: terrain.chunk.Belongings.new(), writer: terrain.structures.nbt.Writer.new()
+        codes: std.Vec.filled(size, 0u8), shape: std.Vec.filled(size, 0.0f32), cave: [], heights: std.Vec.filled(1024, 0u16)
+        chunks: [], held: [], rooms: [], kinds: [], lit: [], out: terrain.record.Record.new(), made: [], job: .None, asking: .None, alone: false, clock: [0u64; 12], since: 0, jitter: 0, luck: terrain.random.Rng.legacy(std.perf.now_ns())
+    }
+}
+
+/// Counts the time since the last call for a part.
+@overflow(wrap)
+priv fn Lane.lap(mut l: Lane, part: u64) {
+    let now = std.perf.now_ns()
+    l.clock[part] = l.clock[part] + now - l.since
+    l.since = now
+}
+
+/// The chunk that the host is asked about, the step of decoration, and the number of the feature in it.
+pub fn Lane.place(l: Lane) -> [i32; 4] { if l.job is .Some(j) { [j.task.x, j.task.z, j.step, j.next] } else { [0, 0, -1, -1] } }
+
+/// How many chunks `FINISHED` means, and where they are: x, z, first word, words.
+pub fn Lane.many(l: Lane) -> u64 { l.made.len() }
+pub fn Lane.tell(l: Lane, mut out: [i64]) {
+    for i in 0..l.made.len() {
+        let m = l.made[i]
+        out[4 * i] = m.x.to_i64()
+        out[4 * i + 1] = m.z.to_i64()
+        out[4 * i + 2] = m.at.to_i64()
+        out[4 * i + 3] = m.words.to_i64()
+    }
+}
+pub fn Lane.words(l: Lane) -> [u64] { l.out.words.view_of()[0..l.out.used] }
+
+/// How long a lane sleeps before it looks again by itself. It is woken earlier; this is for a thread that failed without a word.
+const NAP: i64 = 50
+
+/// Does what is most urgent until the host is needed or nothing is left. `ok` answers the last question to the host: whether
+/// it has built what was asked.
+pub fn Lane.work(mut l: Lane, h: Site, ok: bool) -> i32 {
+    l.out.used = 0
+    l.made.clear()
+    l.since = std.perf.now_ns()
+    if l.rests() { h.board.with_mutex() { mut s => s.busy = s.busy + 1 } }
+    let end = l.go_on(h, ok)
+    let clock = std.mem.replace(mut l.clock, [0u64; 12])
+    let resting = l.rests()
+    h.board.with_mutex() { mut s =>
+        if resting { s.busy = s.busy - 1 }
+        for i in 0..PARTS { s.clock[i] = s.clock[i] + clock[i] }
+    }
+    end
+}
+
+/// Whether the lane has nothing that others may wait for.
+priv fn Lane.rests(l: Lane) -> bool { l.job is .None && l.asking is .None }
+
+priv fn Lane.go_on(mut l: Lane, h: Site, ok: bool) -> i32 {
+    // What has no answer stays a question, and the chunks that it can reach are left to the game.
+    if l.asking is .Some(t) { l.asking = .None; l.know_starts(h, t) }
+    if l.job is .Some(j) {
+        if !ok { l.give_back(h, "the game's code went too far in ${j.task.x.to_i64()} ${j.task.z.to_i64()}, step ${j.step.to_i64()}") } else {
+            l.job = .Some(Job { next: j.next + 1, ..j })
+            let left = l.decorate(h)
+            if left != OVER { return left }
+        }
+    }
+    loop {
+        let (task, open, broken, jitter) = h.board.with_mutex() { mut s => let t = if s.broken { Option<terrain.plan.Task>.None } else { s.plan.take() }; (t, s.plan.open, s.broken, s.jitter) }
+        l.jitter = jitter
+        l.stumble()
+        if broken { return BROKEN }
+        let .Some(t) = task else {
+            if open == 0 { h.bell.with() { all => all.release(1) }; return OVER }
+            let _ = h.bell.with() { all => all.acquire_timeout(1, std.time.millis(NAP)) }
+            l.since = std.perf.now_ns()
+            continue
+        }
+        match t.kind {
+            terrain.plan.STARTS => {
+                if l.mason.seek(h.pack, h.p, t.x, t.z) { l.asking = .Some(t); l.lap(STRUCTURES); return STARTS_WANTED }
+                l.know_starts(h, t)
+            }
+            terrain.plan.CAVES => {
+                l.dig(h, t)
+                h.ring()
+            }
+            terrain.plan.LAND => {
+                l.land(h, t)
+                h.ring()
+            }
+            terrain.plan.DECORATE => {
+                l.fetch(h, t)
+                l.job = .Some(Job { task: t, step: 0, next: -1 })
+                let left = l.decorate(h)
+                if left != OVER { return left }
+            }
+            _ => {
+                l.finish(h, t)
+                h.ring()
+                if !l.made.is_empty() { return FINISHED }
+            }
+        }
+    }
+}
+
+/// For proofs, see `Board.jitter`.
+priv fn Lane.stumble(mut l: Lane) {
+    if l.jitter == 0 { return }
+    let _ = std.sync.Semaphore.new(0).acquire_timeout(1, std.time.nanos((l.luck.unit64() * l.jitter.to_f64() * 1000.0).to_u64()))
+}
+
+/// Wakes as many threads as there is work for.
+priv fn Site.ring(h: Site) {
+    let (many, open) = h.board.with_mutex() { mut s => (s.plan.waiting(), s.plan.open) }
+    let calls = if open == 0 { 1 } else { std.num.min(many, 4u64) }
+    h.bell.with() { all => if all.available_permits() < 64 && calls > 0 { all.release(calls) } }
+}
+
+/// Tells all lanes what starts in a square.
+priv fn Lane.know_starts(mut l: Lane, h: Site, t: terrain.plan.Task) {
+    let found = l.mason.find(h.pack, h.p, t.x, t.z)
+    l.lap(STRUCTURES)
+    h.board.with_mutex() { mut s => let i = s.plan.start_at(t.x, t.z); s.starts[i] = .Some(move found); s.plan.done(t) }
+    h.ring()
+}
+
+// ---- land ----
+
+/// Walks the carvers of 16 x 16 chunks and leaves what they remove by squares of land.
+priv fn Lane.dig(mut l: Lane, h: Site, t: terrain.plan.Task) {
+    let pieces: Vec<Vec<u64>> = []
+    if h.p.ground is .Some(g) {
+        l.marks.dig(g.caves, t.x, t.z, CAVES, CAVES)
+        let n = g.caves.words()
+        for i in 0..PIECES * PIECES {
+            let one: Vec<u64> = Vec.with_capacity((LAND * LAND).to_u64() * n)
+            for k in 0..LAND * LAND {
+                let from = ((i / PIECES * LAND + k / LAND) * CAVES + i % PIECES * LAND + k % LAND).to_u64() * n
+                one.append_copy(l.marks.words.view_of()[from..from + n].to_vec())
+            }
+            pieces.push(move one)
+        }
+    }
+    l.lap(CARVERS)
+    h.board.with_mutex() { mut s =>
+        for i in 0..PIECES * PIECES {
+            let at = s.plan.land_at(t.x + i / PIECES * LAND, t.z + i % PIECES * LAND)
+            s.caves[at] = std.mem.take(mut pieces[i.to_u64()])
+        }
+        s.plan.done(t)
+    }
+    l.lap(HANDS)
+}
+
+/// Makes sure that the lane knows all structures that can reach a chunk of the square of land with chunk `(x, z)`.
+@overflow(wrap)
+priv fn Lane.learn(mut l: Lane, s: Board, x: i32, z: i32) {
+    // Tiles of starts are as wide as structures reach, and the squares do not cross them.
+    for i in 0..9i32 {
+        let (cx, cz) = (x + (i / 3 - 1) * terrain.structures.FARTHEST, z + (i % 3 - 1) * terrain.structures.FARTHEST)
+        if l.mason.knows(cx, cz) { continue }
+        if s.starts[s.plan.start_at(cx, cz)] is .Some(t) { l.mason.learn(t.clone()) }
+    }
+}
+
+/// Makes the bare chunks of a square that are wanted.
+priv fn Lane.land(mut l: Lane, h: Site, t: terrain.plan.Task) {
+    let p: view terrain.Program = h.p
+    let wanted: [bool; 16] = [false; 16]
+    let known: [bool; 36] = [false; 36]
+    let cave: Vec<u64> = []
+    while l.chunks.len() < (WIDE * WIDE).to_u64() { l.chunks.push(terrain.chunk.Chunk.new()) }
+    h.board.with_mutex() { mut s =>
+        l.learn(s, t.x, t.z)
+        if s.plan.has_caves { let i = s.plan.land_at(t.x, t.z); cave = std.mem.take(mut s.caves[i]) }
+        for k in 0..LAND * LAND { wanted[k.to_u64()] = s.plan.wants_land(t.x + k / LAND, t.z + k % LAND) }
+        for k in 0..WIDE * WIDE {
+            l.chunks[k.to_u64()].cells.clear()
+            let (x, z) = (t.x + k / WIDE - 1, t.z + k % WIDE - 1)
+            if !s.plan.has(x, z) { continue }
+            let from: view terrain.chunk.Chunk = s.chunks[s.plan.at(x, z)]
+            if from.cells.is_empty() { continue }
+            known[k.to_u64()] = true
+            l.chunks[k.to_u64()].cells = from.cells.clone()
+        }
+        for k in 0..LAND * LAND {
+            if !wanted[k.to_u64()] { continue }
+            if !s.spare.is_empty() { l.chunks[inner(k)].plot = s.spare.pop() ?? terrain.plot.Plot.new() }
+        }
+    }
+    l.lap(HANDS)
+    l.stumble()
+    assert !cave.is_empty() || h.p.ground is .None || !h.board.with_mutex() { mut s => s.plan.has_caves }
+    // Biomes are asked for in the chunks around, too. Two threads may make the same ones at once; they are equal, and nobody waits.
+    let n = (p.world_height / 4).to_u64()
+    for k in 0..WIDE * WIDE {
+        let i = k.to_u64()
+        if known[i] { continue }
+        let needed = false
+        for d in 0..9i32 {
+            let (a, c) = (k / WIDE - 1 + d / 3 - 1, k % WIDE - 1 + d % 3 - 1)
+            needed = needed || (a >= 0 && c >= 0 && a < LAND && c < LAND && wanted[(a * LAND + c).to_u64()])
+        }
+        if !needed { continue }
+        // Which of two equally near biomes wins depends on what a thread found last. Here every chunk starts anew.
+        l.mason.ground.worker.forget()
+        l.chunks[i].cells = std.Vec.filled(n * 16, 0u16)
+        let _ = l.mason.ground.worker.biomes(p, t.x + k / WIDE - 1, t.z + k % WIDE - 1, mut l.chunks[i].cells)
+    }
+    l.lap(BIOMES)
+    let failed: [bool; 16] = [false; 16]
+    for k in 0..LAND * LAND {
+        if !wanted[k.to_u64()] { continue }
+        failed[k.to_u64()] = !l.bare(h, t.x + k / LAND, t.z + k % LAND, k, cave)
+    }
+    l.stumble()
+    h.board.with_mutex() { mut s =>
+        for k in 0..WIDE * WIDE {
+            let i = k.to_u64()
+            let (x, z) = (t.x + k / WIDE - 1, t.z + k % WIDE - 1)
+            if known[i] || l.chunks[i].cells.is_empty() || !s.plan.has(x, z) { continue }
+            let to = s.plan.at(x, z)
+            if s.chunks[to].cells.is_empty() { s.chunks[to].cells = std.mem.take(mut l.chunks[i].cells) }
+        }
+        let left = false
+        for k in 0..LAND * LAND {
+            let (x, z) = (t.x + k / LAND, t.z + k % LAND)
+            if !wanted[k.to_u64()] { left = left || !s.plan.is_held(x, z); continue }
+            if failed[k.to_u64()] { continue }
+            let to = s.plan.at(x, z)
+            let cells = std.mem.take(mut s.chunks[to].cells)
+            let made = std.mem.replace(mut l.chunks[inner(k)], terrain.chunk.Chunk.new())
+            made.cells = move cells
+            s.chunks[to] = move made
+            s.plan.made(x, z)
+            l.clock[BARE] = l.clock[BARE] + 1
+        }
+        if left { let i = s.plan.land_at(t.x, t.z); s.caves[i] = move cave } else { s.plan.spend_caves(t.x, t.z) }
+        s.plan.done(t)
+        for k in 0..LAND * LAND {
+            if !failed[k.to_u64()] { continue }
+            s.why.push("the land of ${(t.x + k / LAND).to_i64()} ${(t.z + k % LAND).to_i64()} has a surface or a structure that is not known")
+            s.plan.lose(t.x + k / LAND, t.z + k % LAND)
+        }
+    }
+    l.lap(HANDS)
+}
+
+/// The place of chunk `k` of a square among those with one more around.
+@inline(always)
+@overflow(wrap)
+priv fn inner(k: i32) -> u64 { ((k / LAND + 1) * WIDE + k % LAND + 1).to_u64() }
+
+/// Makes bare chunk `k` of the square at work. Returns false if the game must do it.
+@overflow(wrap)
+priv fn Lane.bare(mut l: Lane, h: Site, x: i32, z: i32, k: i32, cave: Vec<u64>) -> bool {
+    let p: view terrain.Program = h.p
+    l.gather(p, k)
+    l.lap(BIOMES)
+    l.mason.at(x, z)
+    if l.mason.asks_near() { return false }
+    let shaped = l.mason.beard(h.pack, p, x, z, mut l.shape)
+    l.lap(STRUCTURES)
+    l.mason.ground.worker.blocks(p, x, z, if shaped { l.shape.view_of() } else { l.shape.view_of()[0..0] }, mut l.codes)
+    l.lap(NOISE)
+    let n = cave.len() / (LAND * LAND).to_u64()
+    if !l.mason.ground.worker.finish(p, x, z, l.press.cells, h.r.biome_seed, h.r.names.facts, cave.view_of()[k.to_u64() * n..(k.to_u64() + 1) * n], mut l.codes, mut l.heights) { return false }
+    l.lap(SURFACE)
+    let c = terrain.chunk.Chunk.new()
+    c.plot = std.mem.replace(mut l.chunks[inner(k)].plot, terrain.plot.Plot.new())
+    // The chunks beside this one still want its biomes.
+    c.cells = std.mem.take(mut l.chunks[inner(k)].cells)
+    c.plot.reset(p.world_height.to_u64())
+    l.widen(h.r.names, p, mut c)
+    l.lap(WIDEN)
+    let fine = l.press.biomes(h.r.names, h.r.biome_seed, x, z, p.world_min_y, mut c.plot, mut c.climate)
+    l.lap(PACK)
+    l.chunks[inner(k)] = move c
+    fine
+}
+
+/// Collects the biome cells of chunk `k` of the square at work and one cell around it. Beyond the bottom and the top the last
+/// cell goes on.
+@overflow(wrap)
+priv fn Lane.gather(mut l: Lane, p: terrain.Program, k: i32) {
+    let n = (p.world_height / 4).to_u64()
+    for qx in 0..6i32 {
+        for qz in 0..6i32 {
+            let (cx, cz) = (k / LAND + ((qx + 3) >> 2), k % LAND + ((qz + 3) >> 2))
+            let from: view Vec<u16> = l.chunks[(cx * WIDE + cz).to_u64()].cells
+            let place = (((qx + 3) & 3) * 4 + ((qz + 3) & 3)).to_u64()
+            let to = (qx * 6 + qz).to_u64() * (n + 2)
+            for y in 0..n { l.press.cells[to + 1 + y] = from[y / 4 * 64 + place / 4 * 16 + y % 4 * 4 + place % 4] }
+            l.press.cells[to] = l.press.cells[to + 1]
+            l.press.cells[to + n + 1] = l.press.cells[to + n]
+        }
+    }
+}
+
+/// Spreads the chunk in `codes` out, with its heights, and notes which fluids must flow.
+@overflow(wrap)
+priv fn Lane.widen(mut l: Lane, names: terrain.record.Names, p: terrain.Program, mut to: terrain.chunk.Chunk) {
+    let (ny, tall, low) = (p.height.to_u64(), p.world_height.to_u64(), (p.min_y - p.world_min_y).to_u64())
+    for _ in 0..tall / 16 { to.flows.push([]) }
+    let air = names.number[terrain.AIR.to_u64()]
+    if ny != tall { let all = to.plot.blocks.view_of_mut(); all.fill(air) }
+    let highest: u64 = 0
+    for c in 0..256u64 {
+        let first = c * tall + low
+        let place = (c / 16 | c % 16 << 8).to_u16()
+        let s = ny / 16
+        while s > 0 {
+            s = s - 1
+            let from = c * ny + s * 16
+            let v = std.simd.u8x16.load_slice(l.codes, from)
+            let one = l.codes[from]
+            if one != terrain.AIR && s >= highest { highest = s + 1 }
+            if one < terrain.FLOWS && (v == std.simd.u8x16.splat(one)).bitmask() == 0xffff {
+                std.simd.u16x16.store_slice(std.simd.u16x16.splat(names.number[one.to_u64()]), mut to.plot.blocks, first + s * 16)
+                continue
+            }
+            if s >= highest { highest = s + 1 }
+            for y in 0..16u64 { to.plot.blocks[first + s * 16 + y] = names.number[(l.codes[from + y] & 127).to_u64()] }
+            let flows = (v >= std.simd.u8x16.splat(terrain.FLOWS)).bitmask()
+            // The game goes through a column from the top.
+            while flows != 0 {
+                let y = 31 - flows.leading_zeros()
+                flows = flows ^ (1u32 << y)
+                to.flows[s + low / 16].push(place | (y << 4).to_u16())
+            }
+        }
+        for m in 0..terrain.level.MAPS {
+            let h = l.heights[m * 256 + c].to_i32()
+            to.plot.heights[c * terrain.plot.MAPS + m] = (if h == 0 { p.world_min_y } else { p.min_y + h }).to_i16()
+        }
+        to.plot.heights[c * terrain.plot.MAPS + terrain.world.SURFACE_WG] = to.plot.heights[c * terrain.plot.MAPS + terrain.world.SURFACE]
+        let floor = to.plot.heights[c * terrain.plot.MAPS + terrain.world.FLOOR]
+        to.plot.heights[c * terrain.plot.MAPS + terrain.world.FLOOR_WG] = floor
+        to.plot.peak = std.num.max(to.plot.peak, floor)
+    }
+    to.plot.top = (highest + low / 16).to_i32()
+}
+
+// ---- decoration ----
+
+/// Takes the 3 x 3 chunks around a chunk into the lane's world.
+priv fn Lane.fetch(mut l: Lane, h: Site, t: terrain.plan.Task) {
+    h.board.with_mutex() { mut s => l.learn(s, t.x, t.z) }
+    l.mason.at(t.x, t.z)
+    let far: Vec<(i32, i32)> = []
+    l.mason.looks_at(h.pack, t.x, t.z, mut far)
+    l.world.around(t.x, t.z, h.p.world_min_y, h.p.world_height)
+    l.world.far.clear()
+    l.world.ticks.clear()
+    l.world.later.clear()
+    l.world.extras.clear()
+    l.world.notes.clear()
+    h.board.with_mutex() { mut s =>
+        for k in 0..9i32 {
+            let at = s.plan.at(t.x + k / 3 - 1, t.z + k % 3 - 1)
+            l.hold(mut s, at)
+        }
+        for n in s.notes { if std.i32.abs(n.x - t.x) <= 2 * terrain.structures.FARTHEST && std.i32.abs(n.z - t.z) <= 2 * terrain.structures.FARTHEST { l.world.notes.push(n) } }
+    }
+    l.unfold(h.p.world_height)
+    for k in 0..9u64 { let _ = l.world.trade(k, std.mem.replace(mut l.held[k], terrain.plot.Plot.new())) }
+    l.held.clear()
+    l.lap(HANDS)
+    l.stumble()
+    // The land of these is needed as it was before anything stood on it, and it may not be there yet. It is rare.
+    for c in far { let heights = l.ground(h, c.0, c.1); l.world.far.push(terrain.world.Far { x: c.0, z: c.1, heights: move heights }) }
+    if !far.is_empty() { l.mason.at(t.x, t.z) }
+    l.world.at(t.x, t.z)
+    l.world.begin()
+    l.hand.spare = .None
+    l.lap(SURFACE)
+}
+
+/// The heights of the land of a chunk: over all, then over solid blocks, by column.
+priv fn Lane.ground(mut l: Lane, h: Site, x: i32, z: i32) -> Vec<i16> {
+    let p: view terrain.Program = h.p
+    let out: Vec<i16> = []
+    h.board.with_mutex() { mut s =>
+        if s.plan.is_held(x, z) && !s.plan.is_lent(x, z) {
+            let from: view terrain.plot.Plot = s.chunks[s.plan.at(x, z)].plot
+            for m in [terrain.world.SURFACE_WG, terrain.world.FLOOR_WG] { for c in 0..256u64 { out.push(from.heights[c * terrain.plot.MAPS + m]) } }
+        }
+    }
+    if !out.is_empty() { return out }
+    let (tx, tz) = (x & -LAND, z & -LAND)
+    h.board.with_mutex() { mut s => l.learn(s, x, z) }
+    while l.chunks.len() < (WIDE * WIDE).to_u64() { l.chunks.push(terrain.chunk.Chunk.new()) }
+    let k = (x - tx) * LAND + z - tz
+    for i in 0..9i32 {
+        let (cx, cz) = (x + i / 3 - 1, z + i % 3 - 1)
+        let at = ((cx - tx + 1) * WIDE + cz - tz + 1).to_u64()
+        l.mason.ground.worker.forget()
+        l.chunks[at].cells = std.Vec.filled((p.world_height * 4).to_u64(), 0u16)
+        let _ = l.mason.ground.worker.biomes(p, cx, cz, mut l.chunks[at].cells)
+    }
+    let cave: Vec<u64> = []
+    if p.ground is .Some(g) {
+        if g.caves.any() {
+            l.marks.dig(g.caves, x, z, 1, 1)
+            let n = g.caves.words()
+            cave = std.Vec.filled(n * (LAND * LAND).to_u64(), 0u64)
+            for i in 0..n { cave[k.to_u64() * n + i] = l.marks.words[i] }
+        }
+    }
+    let here = l.bare(h, x, z, k, cave)
+    let from = std.mem.replace(mut l.chunks[inner(k)], terrain.chunk.Chunk.new())
+    if here { for m in [terrain.world.SURFACE_WG, terrain.world.FLOOR_WG] { for c in 0..256u64 { out.push(from.plot.heights[c * terrain.plot.MAPS + m]) } } }
+    out
+}
+
+/// Decorates the chunk of the job from the step where it stands. Returns `OVER`, or what the host must do first.
+priv fn Lane.decorate(mut l: Lane, h: Site) -> i32 {
+    let .Some(j) = l.job else { return OVER }
+    let (x, z) = (j.task.x, j.task.z)
+    let step = j.step
+    let next = j.next
+    while step < terrain.structures.DECORATIONS || step.to_u64() < h.r.features.step_count() {
+        if next < 0 {
+            let asks = false
+            l.alone = false
+            match l.mason.what_builds(h.pack, step, x, z, l.world.min_y, l.world.ny) {
+                .Nobody => {}
+                .Engine => {
+                    let (before, works) = (l.world.mark(), l.mason.keep_works())
+                    let left: Vec<u64> = []
+                    l.mason.build(h.pack, step, -1, false, mut l.world, mut left)
+                    if !l.world.sure() {
+                        l.world.undo_to(before)
+                        l.mason.restore_works(move works)
+                        l.alone = true
+                    }
+                }
+                .Game => { l.alone = false; asks = true }
+            }
+            l.lap(STRUCTURES)
+            if asks || l.alone {
+                l.job = .Some(Job { task: j.task, step, next })
+                return PIECES_WANTED
+            }
+            next = 0
+        }
+        let unknown = h.r.features.decorate_surely(mut l.hand, mut l.world, step.to_u64(), next.to_u64())
+        l.lap(FEATURES)
+        if unknown is .Some(i) {
+            l.job = .Some(Job { task: j.task, step, next: i.to_i32() })
+            return FEATURE_WANTED
+        }
+        step = step + 1
+        next = -1
+    }
+    l.belongings.of_structures(h.r.names, mut l.mason, h.pack)
+    l.belongings.of_features(h.r.names, l.world)
+    l.give_back(h, "")
+    OVER
+}
+
+/// Puts the chunks of the job back with what the decoration has left in them. If `why` says that nobody here can decorate the
+/// chunk, they are as they were.
+priv fn Lane.give_back(mut l: Lane, h: Site, why: str) {
+    let .Some(j) = l.job else { return }
+    let t = j.task
+    let done = why.is_empty()
+    l.stumble()
+    l.job = .None
+    l.clock[DECORATED] = l.clock[DECORATED] + 1
+    if !done {
+        l.world.undo()
+        l.mason.forget_works()
+    }
+    for k in 0..9u64 { l.held.push(l.world.trade(k, terrain.plot.Plot.new())) }
+    if done { l.fold(h, t, t.x - 1, t.z - 1, 3) }
+    h.board.with_mutex() { mut s =>
+        s.reuse(mut l.rooms)
+        for k in 0..9i32 {
+            let (x, z) = (t.x + k / 3 - 1, t.z + k % 3 - 1)
+            let at = s.plan.at(x, z)
+            s.chunks[at].plot = std.mem.replace(mut l.held[k.to_u64()], terrain.plot.Plot.new())
+            s.plan.back(x, z)
+            if done { s.chunks[at].receive(h.r.names, l.world, l.belongings, x, z) }
+        }
+        if done {
+            for n in l.world.notes { if !s.notes.contains(n) { s.notes.push(n) } }
+            s.plan.done(t)
+        } else {
+            s.why.push(why.clone())
+            s.plan.lose(t.x, t.z)
+            s.plan.give_up()
+        }
+    }
+    l.held.clear()
+    l.belongings.clear()
+    l.lap(HANDS)
+    h.ring()
+}
+
+// ---- chunks that rest ----
+
+/// Takes the blocks of a chunk from the board, and memory to unfold them in if they are folded.
+priv fn Lane.hold(mut l: Lane, mut s: Board, at: u64) {
+    let plot = std.mem.replace(mut s.chunks[at].plot, terrain.plot.Plot.new())
+    if plot.is_folded() && !s.spare.is_empty() { l.rooms.push(s.spare.pop() ?? terrain.plot.Plot.new()) }
+    l.held.push(move plot)
+}
+
+/// Spreads all chunks out that the lane holds.
+priv fn Lane.unfold(mut l: Lane, tall: i32) {
+    for i in 0..l.held.len() { if l.held[i].is_folded() { l.held[i].unfold(l.rooms.pop() ?? terrain.plot.Plot.new(), tall.to_u64()) } }
+}
+
+/// Folds those of a square of chunks that the lane holds, z before x, which nobody needs any more in this plan once `t` is done.
+/// They wait for the next one, and most of what waits is such a rim: it would need several times the memory of all else.
+priv fn Lane.fold(mut l: Lane, h: Site, t: terrain.plan.Task, x: i32, z: i32, side: i32) {
+    let rests: [bool; 36] = [false; 36]
+    h.board.with_mutex() { mut s => for k in 0..side * side { rests[k.to_u64()] = s.plan.rests_after(t, x + k / side, z + k % side) } }
+    for k in 0..(side * side).to_u64() { if rests[k] && l.held[k].blocks.len() != 0 { l.rooms.push(l.held[k].fold()) } }
+}
+
+/// Keeps memory that is free now for the next chunks.
+priv fn Board.reuse(mut s: Board, mut rooms: Vec<terrain.plot.Plot>) {
+    while !rooms.is_empty() { let one = rooms.pop() ?? terrain.plot.Plot.new(); if s.spare.len() < SPARE { s.spare.push(move one) } }
+}
+
+// ---- light and records ----
+
+/// Lights and packs the wanted chunks of a square.
+priv fn Lane.finish(mut l: Lane, h: Site, t: terrain.plan.Task) {
+    let wanted: [bool; 16] = [false; 16]
+    let taken: [bool; 36] = [false; 36]
+    while l.chunks.len() < (WIDE * WIDE).to_u64() { l.chunks.push(terrain.chunk.Chunk.new()) }
+    h.board.with_mutex() { mut s =>
+        l.learn(s, t.x, t.z)
+        for k in 0..LAND * LAND { wanted[k.to_u64()] = s.plan.wants_finish(t.x + k / LAND, t.z + k % LAND) }
+        for k in 0..WIDE * WIDE {
+            let i = k.to_u64()
+            let (x, z) = (t.x + k / WIDE - 1, t.z + k % WIDE - 1)
+            taken[i] = s.plan.needs(t, x, z)
+            if !taken[i] { l.held.push(terrain.plot.Plot.new()); continue }
+            let at = s.plan.at(x, z)
+            l.hold(mut s, at)
+            let (a, c) = (k / WIDE - 1, k % WIDE - 1)
+            if a >= 0 && c >= 0 && a < LAND && c < LAND && wanted[(a * LAND + c).to_u64()] { l.chunks[i] = std.mem.replace(mut s.chunks[at], terrain.chunk.Chunk.new()) }
+        }
+    }
+    l.unfold(h.p.world_height)
+    l.lap(HANDS)
+    l.stumble()
+    let left = wanted
+    for k in 0..LAND * LAND {
+        if !left[k.to_u64()] { continue }
+        // The largest rectangle that begins here, first along z.
+        let (i, j) = (k / LAND, k % LAND)
+        let nj = 1i32
+        while j + nj < LAND && left[(i * LAND + j + nj).to_u64()] { nj = nj + 1 }
+        let ni = 1i32
+        while i + ni < LAND {
+            let all = true
+            for c in j..j + nj { all = all && left[((i + ni) * LAND + c).to_u64()] }
+            if !all { break }
+            ni = ni + 1
+        }
+        for a in i..i + ni { for c in j..j + nj { left[(a * LAND + c).to_u64()] = false } }
+        l.light_up(h, t, i, j, ni, nj)
+    }
+    l.stumble()
+    l.fold(h, t, t.x - 1, t.z - 1, WIDE)
+    h.board.with_mutex() { mut s =>
+        s.reuse(mut l.rooms)
+        for k in 0..WIDE * WIDE {
+            let i = k.to_u64()
+            if !taken[i] { continue }
+            let (x, z) = (t.x + k / WIDE - 1, t.z + k % WIDE - 1)
+            // Of a finished chunk only the blocks still count, for the light beside it.
+            s.chunks[s.plan.at(x, z)].plot = std.mem.replace(mut l.held[i], terrain.plot.Plot.new())
+            l.chunks[i] = terrain.chunk.Chunk.new()
+            s.plan.back(x, z)
+        }
+        for k in 0..LAND * LAND {
+            if !wanted[k.to_u64()] { continue }
+            let (x, z) = (t.x + k / LAND, t.z + k % LAND)
+            let free = s.plan.finished(x, z)
+            for d in 0..9i32 {
+                if !free[d.to_u64()] { continue }
+                let at = s.plan.at(x + d / 3 - 1, z + d % 3 - 1)
+                let old = std.mem.replace(mut s.chunks[at], terrain.chunk.Chunk.new())
+                if !old.plot.is_folded() { l.rooms.push(std.mem.replace(mut old.plot, terrain.plot.Plot.new())) }
+            }
+        }
+        s.reuse(mut l.rooms)
+        s.plan.done(t)
+    }
+    l.held.clear()
+    l.lap(HANDS)
+}
+
+/// Lights and packs `ni` x `nj` chunks of a square from chunk `(i, j)` of it on.
+@overflow(wrap)
+priv fn Lane.light_up(mut l: Lane, h: Site, t: terrain.plan.Task, i: i32, j: i32, ni: i32, nj: i32) {
+    let p: view terrain.Program = h.p
+    let r: view Realm = h.r
+    let tall = p.world_height.to_u64()
+    let sections = terrain.light.sections(tall)
+    let inner_size = (ni * nj).to_u64() * sections * 2
+    if l.kinds.len() < inner_size { l.kinds = std.Vec.filled(inner_size, 0u8); l.lit = std.Vec.filled(inner_size * terrain.light.SECTION, 0u8) }
+    let kinds = l.kinds.view_of_mut()
+    let lit = l.lit.view_of_mut()
+    l.light.plots(r.table, l.held, (i * WIDE + j).to_u64(), WIDE.to_u64(), (ni + 2).to_u64(), (nj + 2).to_u64(), tall, r.sky, mut kinds[0..inner_size], mut lit[0..inner_size * terrain.light.SECTION])
+    l.lap(LIGHT)
+    for a in 0..ni {
+        for c in 0..nj {
+            let (x, z) = (t.x + i + a, t.z + j + c)
+            let from = inner((i + a) * LAND + j + c)
+            let slot = ((a + 1) * (nj + 2) + c + 1).to_u64()
+            let at = l.out.used
+            l.out.head(l.held[from], p.world_min_y, x, z, l.light.stops_of(slot))
+            let entities = l.press.sections(r.names, l.held[from].blocks, l.held[from].top, l.chunks[from].climate, mut l.out)
+            let first = (a * nj + c).to_u64() * sections * 2
+            l.out.light(l.kinds.view_of()[first..first + 2 * sections], l.lit.view_of()[first * terrain.light.SECTION..(first + 2 * sections) * terrain.light.SECTION])
+            let words: Vec<u64> = []
+            let starts = terrain.structures.nbt.Writer.new()
+            l.mason.at(x, z)
+            l.mason.tell_chunk(h.pack, x, z, mut words, mut starts)
+            l.chunks[from].write_tail(r.names, l.held[from].blocks, p.world_min_y, x, z, entities, words, starts.out.view_of(), mut l.writer, mut l.out)
+            l.made.push(Made { x, z, at, words: l.out.used - at })
+        }
+    }
+    l.lap(PACK)
+}

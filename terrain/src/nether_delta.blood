@@ -1,0 +1,114 @@
+/// Pools of lava with a rim of magma in the floor of basalt deltas: `delta_feature`.
+namespace terrain.nether_delta
+
+pub struct Delta {
+    contents: u16
+    rim: u16
+    size: terrain.amount.Amount
+    rim_size: terrain.amount.Amount
+    /// What a pool never replaces.
+    kept: terrain.blocks.Set
+}
+
+pub fn read(doc: std.json.Value, b: terrain.blocks.Blocks, v: std.json.Value) -> Delta fails { terrain.Unsupported } {
+    let contents = b.state(terrain.amount.part(v, "contents")?)?
+    let kept = b.block(b.owner(contents).name)?
+    kept = kept.or(b.set(terrain.facts.find(doc, "delta_keeps")?)?)
+    Delta {
+        contents, rim: b.state(terrain.amount.part(v, "rim")?)?
+        size: terrain.amount.read(terrain.amount.part(v, "size")?)?, rim_size: terrain.amount.read(terrain.amount.part(v, "rim_size")?)?
+        kept: move kept
+    }
+}
+
+/// The layer of blocks around a pool: for each x a row of bits, z from the lowest up. There are at most 51:
+/// the game allows 16 blocks each way and 16 more for the rim, and one more on each side is looked at.
+///
+/// Most pools end here: no block has air above and full ones on all four sides.
+priv struct Layer {
+    x: i32
+    y: i32
+    z: i32
+    /// Not air.
+    full: [u64; 51]
+    /// Air above. No pool changes that, as all of it lies in one layer.
+    open: [u64; 51]
+}
+
+pub fn Delta.place(p: Delta, mut w: terrain.world.World, mut d: terrain.dice.Dice, x: i32, y: i32, z: i32) -> bool {
+    let rimmed = d.unit64() < 0.9
+    let to_x = if rimmed { p.rim_size.draw(mut d) } else { 0 }
+    let to_z = if rimmed { p.rim_size.draw(mut d) } else { 0 }
+    rimmed = rimmed && to_x != 0 && to_z != 0
+    let rx = p.size.draw(mut d)
+    let rz = p.size.draw(mut d)
+    let l = Layer { x: x - rx - 1, y, z: z - rz - 1, full: [0u64; 51], open: [0u64; 51] }
+    if !l.look(mut w, 2 * rx + to_x + 3, 2 * rz + to_z + 3) { return false }
+    let done = false
+    // From the middle outwards: whether a block may change depends on the ones that have.
+    for far in 0..std.num.max(rx, rz) + 1 {
+        let side = std.num.min(rx, far)
+        for px in -side..side + 1 {
+            let pz = far - px.abs()
+            if pz > rz { continue }
+            for turn in 0..2 {
+                if turn == 1 { if pz == 0 { break }; pz = -pz }
+                if !p.clear(l, mut w, x + px, z + pz) { continue }
+                if rimmed { l.fill(mut w, p.rim, x + px, z + pz); done = true }
+                if p.clear(l, mut w, x + px + to_x, z + pz + to_z) { l.fill(mut w, p.contents, x + px + to_x, z + pz + to_z); done = true }
+            }
+        }
+    }
+    done
+}
+
+/// Reads the layer. Says whether any block has air above and full ones on all four sides.
+@overflow(wrap)
+priv fn Layer.look(mut l: Layer, mut w: terrain.world.World, nx: i32, nz: i32) -> bool {
+    // Below the world there is air, so its lowest layer never changes; its highest is left to the game.
+    if l.y <= w.min_y { return false }
+    if !w.inside(l.y + 1) { w.strayed = w.inside(l.y); return false }
+    if !w.near(l.x, l.z) || !w.near(l.x + nx - 1, l.z + nz - 1) { w.strayed = true; return false }
+    let ny = w.ny.to_u64()
+    for i in 0..nx {
+        let full: u64 = 0
+        let open: u64 = 0
+        let k: i32 = 0
+        // One chunk after the other: in each the columns follow one another.
+        while k < nz {
+            let at = w.first(l.x + i, l.z + k) + (l.y - w.min_y).to_u64()
+            let end = std.num.min(nz, k + 16 - ((l.z + k) & 15))
+            while k < end {
+                full = full | ((if w.block(at) >= w.airs() { 1u64 } else { 0u64 }) << k.to_u32())
+                open = open | ((if w.block(at + 1) < w.airs() { 1u64 } else { 0u64 }) << k.to_u32())
+                at = at + ny
+                k = k + 1
+            }
+        }
+        l.full[i.to_u64()] = full
+        l.open[i.to_u64()] = open
+    }
+    for i in 1..nx.to_u64() - 1 { if l.pits(i) != 0 { return true } }
+    false
+}
+
+/// The blocks of row `i` with air above and full ones on all four sides.
+@inline(always)
+@overflow(wrap)
+priv fn Layer.pits(l: Layer, i: u64) -> u64 { l.open[i] & (l.full[i] << 1) & (l.full[i] >> 1) & l.full[i - 1] & l.full[i + 1] }
+
+/// True for a block that lies open above and nowhere else.
+@inline(always)
+@overflow(wrap)
+priv fn Delta.clear(p: Delta, l: Layer, mut w: terrain.world.World, x: i32, z: i32) -> bool {
+    if ((l.pits((x - l.x).to_u64()) >> (z - l.z).to_u32()) & 1) == 0 { return false }
+    let below = w.get(x, l.y - 1, z)
+    !w.is_air(below) && !p.kept.has(w.get(x, l.y, z))
+}
+
+priv fn Layer.fill(mut l: Layer, mut w: terrain.world.World, state: u16, x: i32, z: i32) {
+    w.set(x, l.y, z, state)
+    let i = (x - l.x).to_u64()
+    let bit = 1u64 << (z - l.z).to_u32()
+    l.full[i] = if w.is_air(state) { l.full[i] & ~bit } else { l.full[i] | bit }
+}

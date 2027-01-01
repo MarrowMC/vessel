@@ -1,0 +1,710 @@
+/// The material rules of a dimension, turned into a small program.
+///
+/// The game asks its rule tree once per block. Here the tree is asked for a whole stretch of a column
+/// at a time (see `terrain.surface`), so each condition is stored in the form that answers a stretch.
+/// Conditions on the biome are answered at load time: the biomes are sorted into kinds that the tree
+/// cannot tell apart, and every place where it asks for the biome becomes one table with the rest of
+/// the tree for each kind.
+namespace terrain.rules
+
+/// What a rule asks. Floats are stored as bits so that equal means the same bits.
+@derive(Copy, Eq, Hash)
+pub enum Ask {
+    /// The surface depth of the column is not positive.
+    Hole
+    Steep
+    /// At or above the lowest level of the surface.
+    Land
+    /// Cold enough for snow. The biome kind says how warm it is.
+    Cold { kind: u32 }
+    Biome { set: u32 }
+    /// A noise on the level plane between two bounds.
+    Flat { plane: u32, lo: u64, hi: u64 }
+    /// A noise in space between two bounds.
+    Deep { line: u32, lo: u64, hi: u64 }
+    /// At most `reach` blocks below the first rock of the run, plus the surface depth if `depth`, plus up
+    /// to `range` more by the second surface noise.
+    Floor { reach: i32, depth: bool, range: i32 }
+    /// The same from below.
+    Ceiling { reach: i32, depth: bool, range: i32 }
+    /// At or above `y` plus `times` the surface depth. With `stone` the top of the run counts.
+    Height { y: i32, times: i32, stone: bool }
+    /// Not further below the water than that, or no water.
+    Water { offset: i32, times: i32, stone: bool }
+    /// Certain below, impossible above, random between, see `Fade`.
+    Fade { fade: u32 }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Node {
+    Nothing
+    Block { state: u8 }
+    /// The ore vein rules whose bits are set. They stand next to each other, and each has its own blocks.
+    Veins { rules: u64 }
+    /// Rules that ask for nothing but the height, with their answers.
+    Plain { plain: u32 }
+    /// The coloured layers of the badlands.
+    Bands
+    If { ask: Ask, not: bool, then: u32 }
+    /// The first rule that gives a block wins.
+    Seq { list: u32 }
+    ByBiome { table: u32 }
+}
+
+/// A ask that is true below `from`, false from `until` on, and random between them.
+pub struct Fade {
+    pub place: terrain.random.Place
+    pub from: i32
+    pub until: i32
+    /// For each height between: how many of 2^24 draws are true.
+    pub odds: Vec<u32>
+}
+
+/// The answers of rules that ask only for the height. Heights count from the lowest block of a chunk.
+pub struct Plain {
+    pub parts: Vec<Part>
+    pub draws: Vec<Draw>
+    /// The heights `first..first + 16 * steps` hold all draws.
+    pub first: i32
+    pub steps: u64
+    /// Every height has an answer.
+    pub total: bool
+}
+
+/// Heights `from..to` get a state.
+@derive(Copy)
+pub struct Part {
+    pub from: i32
+    pub to: i32
+    pub state: u8
+}
+
+/// The draw of a fade picks the state at a height, `OPEN` for none.
+@derive(Copy)
+pub struct Draw {
+    pub y: i32
+    pub fade: u32
+    pub yes: u8
+    pub no: u8
+}
+
+pub const OPEN: u8 = 255
+
+/// What the game does to the surface of a few biomes outside of the rules.
+@derive(Copy, Eq, Hash)
+pub enum Extra { None, Pillars, Icebergs }
+
+/// A group of biomes that the rules treat alike.
+@derive(Copy)
+pub struct Kind {
+    pub extra: Extra
+    pub warmth: f32
+    /// The temperature varies from place to place, as in the frozen oceans.
+    pub patchy: bool
+}
+
+/// The rules of a dimension. They never change, so threads can share them.
+pub struct Rules {
+    pub states: terrain.level.States
+    pub nodes: Vec<Node>
+    /// Which nodes ask how far a block is from the top, the bottom or the water of its run of rock.
+    pub runs: Vec<bool>
+    pub lists: Vec<Vec<u32>>
+    /// For each table and biome kind the rest of the tree.
+    pub tables: Vec<Vec<u32>>
+    pub plains: Vec<Plain>
+    pub root: u32
+    pub fades: Vec<Fade>
+    /// The noises of `Flat` and `Deep`, as numbers in `Tree.stacks`.
+    pub planes: Vec<i32>
+    pub lines: Vec<i32>
+    /// The kind of each biome number.
+    pub kind_of: Vec<u8>
+    pub kinds: Vec<Kind>
+    /// Ore, raw ore and filler of each ore vein rule.
+    pub veins: Vec<[u8; 3]>
+    /// Every block of an ore vein has its state before a rule can give dirt.
+    pub ores_first: bool
+    /// The layers of the badlands from the bottom up, or nothing if no rule uses them.
+    pub bands: Vec<u8>
+    pub depth_at: terrain.random.Place
+    pub sea: i32
+    pub snow: u8
+    pub ice: u8
+    /// The noises of the biome extras, as numbers in `Tree.stacks`: surface, pillar and roof.
+    pub pillars: [i32; 3]
+    pub icebergs: [i32; 3]
+    pub cold: Option<terrain.cold.Cold>
+}
+
+/// The planes every program has: the surface depth, its second noise, the shift of the bands.
+pub const DEPTH: u32 = 0
+pub const SECOND: u32 = 1
+pub const SHIFT: u32 = 2
+
+/// Reads the rules for chunks of `height` blocks from `min_y` up. `veins` counts the ore vein rules the
+/// noise stage knows.
+pub fn compile(mut b: terrain.tree.Builder, doc: std.json.Value, settings: std.json.Value, veins: u64, min_y: i32, height: i32) -> Rules fails { terrain.Unsupported } {
+    let r = Rules {
+        states: terrain.level.States.new(terrain.tree.full(terrain.tree.text(settings, "default_fluid")), veins)
+        nodes: [], runs: [], lists: [], tables: [], plains: [], root: 0, fades: [], planes: [], lines: [], kind_of: [], kinds: [], veins: [], ores_first: true, bands: []
+        depth_at: b.blocks(), sea: terrain.tree.whole(settings, "sea_level", .None)?, snow: 0, ice: 0, pillars: [-1; 3], icebergs: [-1; 3], cold: .None
+    }
+    for name in ["minecraft:surface", "minecraft:surface_secondary", "minecraft:clay_bands_offset"] { r.planes.push(b.noise_named(doc, name)?) }
+    let q = Reader { r: move r, min_y, height, ids: Map.new(), list_ids: Map.new(), sets: [], cold: false, depth: 0 }
+    let _ = q.node(.Nothing)
+    if settings.get_view("material_rule") is .Some(m) {
+        let raw = q.rule(mut b, doc, m)?
+        q.sort(doc)?
+        q.r.root = q.settle(q.place(raw))
+        for i in 0..q.r.tables.len() { for k in 0..q.r.tables[i].len() { q.r.tables[i][k] = q.settle(q.r.tables[i][k]) } }
+    } else { fail terrain.Unsupported { why: "material_rule is missing" } }
+    let Reader { r: done, .. } = move q
+    done.runs = needs_runs(done)
+    done.ores_first = ores_first(done)
+    if done.veins.len() != veins { fail terrain.Unsupported { why: "the ore vein rules were counted differently" } }
+    if done.bands.is_empty() == false { done.bands = bands(mut done.states, doc)? }
+    for k in done.kinds {
+        if k.extra is .Pillars {
+            let at: u64 = 0
+            for name in ["badlands_surface", "badlands_pillar", "badlands_pillar_roof"] { done.pillars[at] = b.noise_named(doc, "minecraft:$name")?; at = at + 1 }
+        }
+        if k.extra is .Icebergs {
+            let at: u64 = 0
+            for name in ["iceberg_surface", "iceberg_pillar", "iceberg_pillar_roof"] { done.icebergs[at] = b.noise_named(doc, "minecraft:$name")?; at = at + 1 }
+            done.snow = done.states.number("minecraft:snow_block")?
+            done.ice = done.states.number("minecraft:packed_ice")?
+        }
+    }
+    done
+}
+
+// ---- reading ----
+
+priv struct Reader {
+    r: Rules
+    min_y: i32
+    height: i32
+    ids: Map<Node, u32>
+    list_ids: Map<Vec<u32>, u32>
+    /// The biomes of each `Ask.Biome`, by full name.
+    sets: Vec<Vec<str>>
+    /// Some rule asks for the temperature.
+    cold: bool
+    depth: u32
+}
+
+const NOTHING: u32 = 0
+
+priv fn Reader.node(mut q: Reader, n: Node) -> u32 {
+    if q.ids.lookup(n) is .Some(i) { return i }
+    let i = q.r.nodes.len().to_u32()
+    q.r.nodes.push(n)
+    q.ids.insert(n, i)
+    i
+}
+
+/// A sequence without parts that can never matter.
+priv fn Reader.seq(mut q: Reader, kids: Vec<u32>) -> u32 {
+    let flat: Vec<u32> = []
+    for k in kids {
+        if flat.len() > 0 && gives_all(q.r, flat[flat.len() - 1]) { break }
+        match q.r.nodes[k] {
+            .Nothing => {}
+            .Seq { list } => { for i in 0..q.r.lists[list].len() { flat.push(q.r.lists[list][i]) } }
+            _ => { flat.push(k) }
+        }
+    }
+    if flat.is_empty() { return NOTHING }
+    if flat.len() == 1 { return flat[0] }
+    if q.list_ids.lookup(flat) is .Some(i) { return q.node(.Seq { list: i }) }
+    let i = q.r.lists.len().to_u32()
+    q.list_ids.insert(flat.clone(), i)
+    q.r.lists.push(move flat)
+    q.node(.Seq { list: i })
+}
+
+/// Whether a rule gives a block wherever it is asked.
+priv fn gives_all(r: Rules, id: u32) -> bool {
+    match r.nodes[id] {
+        .Block { .. } | .Bands => true
+        .Plain { plain } => r.plains[plain].total
+        .Seq { list } => gives_all(r, r.lists[list][r.lists[list].len() - 1])
+        _ => false
+    }
+}
+
+priv fn need(v: std.json.Value, key: str) -> view std.json.Value fails { terrain.Unsupported } {
+    if v.get_view(key) is .Some(k) { return k }
+    fail terrain.Unsupported { why: "$key is missing" }
+}
+
+priv fn flag(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(k) { return k.as_bool() ?? false }
+    false
+}
+
+/// Reads a rule: its name, or a description with a `type`. Ore vein rules are counted in the order of
+/// `terrain.find_veins`.
+priv fn Reader.rule(mut q: Reader, mut b: terrain.tree.Builder, doc: std.json.Value, v: std.json.Value) -> u32 fails { terrain.Unsupported } {
+    if q.depth > 64 { fail terrain.Unsupported { why: "material rules nested too deeply" } }
+    q.depth = q.depth + 1
+    let id = q.rule_inside(mut b, doc, v)?
+    q.depth = q.depth - 1
+    id
+}
+
+priv fn Reader.rule_inside(mut q: Reader, mut b: terrain.tree.Builder, doc: std.json.Value, v: std.json.Value) -> u32 fails { terrain.Unsupported } {
+    if v.as_str() is .Some(short) {
+        let name = terrain.tree.full(short)
+        if terrain.tree.entry(doc, "material_rule", name) is .Some(r) { return q.rule(mut b, doc, r)? }
+        fail terrain.Unsupported { why: "material rule $name is not registered" }
+    }
+    let kind = terrain.tree.full(terrain.tree.text(v, "type"))
+    match kind {
+        "minecraft:block" => {
+            let state = q.r.states.read(need(v, "result_state")?)?
+            q.node(.Block { state })
+        }
+        "minecraft:sequence" => {
+            let list = need(v, "sequence")?
+            let kids: Vec<u32> = []
+            for i in 0..list.len() { if list.at_view(i) is .Some(k) { kids.push(q.rule(mut b, doc, k)?) } }
+            q.seq(kids)
+        }
+        "minecraft:condition" => {
+            let not = false
+            let ask = q.ask(mut b, doc, need(v, "if_true")?, mut not)?
+            let then = q.rule(mut b, doc, need(v, "then_run")?)?
+            if then == NOTHING { NOTHING } else { q.node(.If { ask, not, then }) }
+        }
+        "minecraft:ore_vein" => {
+            let rule = q.r.veins.len().to_u8()
+            let ore = q.r.states.read(need(v, "ore_block")?)?
+            let raw = q.r.states.read(need(v, "raw_ore_block")?)?
+            q.r.veins.push([ore, raw, q.r.states.read(need(v, "filler_block")?)?])
+            q.node(.Veins { rules: 1u64 << rule.to_u32() })
+        }
+        "minecraft:bandlands" => {
+            // Filled in once all states are known.
+            q.r.bands = [0]
+            q.node(.Bands)
+        }
+        _ => { fail terrain.Unsupported { why: "material rule type $kind" } }
+    }
+}
+
+/// Reads a condition. `not` is turned around for each `minecraft:not` on the way.
+priv fn Reader.ask(mut q: Reader, mut b: terrain.tree.Builder, doc: std.json.Value, v: std.json.Value, mut not: bool) -> Ask fails { terrain.Unsupported } {
+    if v.as_str() is .Some(short) {
+        let name = terrain.tree.full(short)
+        q.depth = q.depth + 1
+        if q.depth > 64 { fail terrain.Unsupported { why: "material conditions nested too deeply" } }
+        if terrain.tree.entry(doc, "material_condition", name) is .Some(c) {
+            let t = q.ask(mut b, doc, c, mut not)?
+            q.depth = q.depth - 1
+            return t
+        }
+        fail terrain.Unsupported { why: "material condition $name is not registered" }
+    }
+    let kind = terrain.tree.full(terrain.tree.text(v, "type"))
+    match kind {
+        "minecraft:not" => {
+            not = !not
+            q.ask(mut b, doc, need(v, "invert")?, mut not)?
+        }
+        "minecraft:hole" => .Hole
+        "minecraft:steep" => .Steep
+        "minecraft:above_preliminary_surface" => .Land
+        "minecraft:temperature" => { q.cold = true; .Cold { kind: 0 } }
+        "minecraft:biome" => {
+            let names = biomes(doc, need(v, "biome_is")?)?
+            for i in 0..q.sets.len() { if q.sets[i] == names { return .Biome { set: i.to_u32() } } }
+            q.sets.push(move names)
+            .Biome { set: q.sets.len().to_u32() - 1 }
+        }
+        "minecraft:noise_threshold" => {
+            let noise = b.noise_named(doc, terrain.tree.full(terrain.tree.text(v, "noise")))?
+            let lo = terrain.tree.double(v, "min_threshold", .None)?.to_bits()
+            let hi = terrain.tree.double(v, "max_threshold", .None)?.to_bits()
+            if flag(v, "is_3d") { .Deep { line: slot(mut q.r.lines, noise), lo, hi } } else { .Flat { plane: slot(mut q.r.planes, noise), lo, hi } }
+        }
+        "minecraft:stone_depth" => {
+            let reach = terrain.tree.whole(v, "offset", .None)?
+            let depth = flag(v, "add_surface_depth")
+            let range = terrain.tree.whole(v, "secondary_depth_range", .None)?
+            match terrain.tree.text(v, "surface_type") {
+                "floor" => .Floor { reach, depth, range }
+                "ceiling" => .Ceiling { reach, depth, range }
+                _ => { fail terrain.Unsupported { why: "surface type ${terrain.tree.text(v, "surface_type")}" } }
+            }
+        }
+        "minecraft:y_above" => .Height {
+            y: b.height(v, "anchor")?, times: terrain.tree.whole(v, "surface_depth_multiplier", .None)?, stone: flag(v, "add_stone_depth")
+        }
+        "minecraft:water" => .Water {
+            offset: terrain.tree.whole(v, "offset", .None)?, times: terrain.tree.whole(v, "surface_depth_multiplier", .None)?
+            stone: flag(v, "add_stone_depth")
+        }
+        "minecraft:vertical_gradient" => {
+            let place = b.streams(terrain.tree.full(terrain.tree.text(v, "random_name")))
+            q.r.fades.push(fade(place, b.height(v, "true_at_and_below")?, b.height(v, "false_at_and_above")?))
+            .Fade { fade: q.r.fades.len().to_u32() - 1 }
+        }
+        _ => { fail terrain.Unsupported { why: "material condition type $kind" } }
+    }
+}
+
+priv fn slot(mut all: Vec<i32>, noise: i32) -> u32 {
+    for i in 0..all.len() { if all[i] == noise { return i.to_u32() } }
+    all.push(noise)
+    all.len().to_u32() - 1
+}
+
+priv fn fade(place: terrain.random.Place, sure: i32, never: i32) -> Fade {
+    let f = Fade { place, from: sure + 1, until: if never > sure { never } else { sure + 1 }, odds: [] }
+    for y in f.from..f.until {
+        let t = (y.to_f64() - sure.to_f64()) / (never.to_f64() - sure.to_f64())
+        let p = 1.0 + t * (0.0 - 1.0)
+        // A draw is a whole number of 2^-24 steps, so it is below `p` if the number is below this.
+        f.odds.push(std.f64.ceil(p * 16777216.0).to_u32())
+    }
+    f
+}
+
+/// The full names in a list of biomes: one name, a tag with `#`, or several names.
+priv fn biomes(doc: std.json.Value, v: std.json.Value) -> Vec<str> fails { terrain.Unsupported } {
+    let names: Vec<str> = []
+    if v.as_str() is .Some(one) {
+        if !one.starts_with("#") { return [terrain.tree.full(one)] }
+        let short: str = one[1..one.len()].clone()
+        let tag = terrain.tree.full(short)
+        if terrain.tree.entry(doc, "biome_tag", tag) is .Some(all) { return biomes(doc, all)? }
+        fail terrain.Unsupported { why: "biome tag $tag is not known" }
+    }
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(k) { if k.as_str() is .Some(name) { names.push(terrain.tree.full(name)) } else { fail terrain.Unsupported { why: "a biome that is not a name" } } }
+    }
+    names
+}
+
+// ---- biome kinds ----
+
+priv fn has(all: Vec<str>, name: str) -> bool {
+    for a in all { if a == name { return true } }
+    false
+}
+
+/// Sorts the biomes of the document into kinds. Rewrites nothing yet.
+priv fn Reader.sort(mut q: Reader, doc: std.json.Value) fails { terrain.Unsupported } {
+    let ids = need(doc, "biome_ids")?
+    let known: Map<Vec<u32>, u8> = Map.new()
+    let by_name: Map<str, u8> = Map.new()
+    let signs: Vec<Vec<u32>> = []
+    for i in 0..ids.len() {
+        let name: str = ""
+        if ids.at_view(i) is .Some(k) { if k.as_str() is .Some(s) { name = terrain.tree.full(s) } }
+        if by_name.lookup_str(name) is .Some(k) { q.r.kind_of.push(k); continue }
+        if terrain.tree.entry(doc, "biome", name) is .Some(facts) {
+            let extra: Extra = match name {
+                "minecraft:eroded_badlands" => .Pillars
+                "minecraft:frozen_ocean" | "minecraft:deep_frozen_ocean" => .Icebergs
+                _ => .None
+            }
+            let modifier = terrain.tree.text(facts, "temperature_modifier")
+            if modifier != "" && modifier != "none" && modifier != "frozen" { fail terrain.Unsupported { why: "temperature modifier $modifier" } }
+            let kind = Kind { extra, warmth: terrain.tree.float(facts, "temperature")?, patchy: modifier == "frozen" }
+            let sign: Vec<u32> = [if has(s, name) { 1u32 } else { 0 } for s in q.sets]
+            sign.push(match extra { .None => 0, .Pillars => 1, .Icebergs => 2 })
+            if q.cold || extra is .Icebergs { sign.push(kind.warmth.to_bits()); sign.push(if kind.patchy { 1 } else { 0 }) }
+            let number: u8 = 0
+            if known.lookup(sign) is .Some(k) { number = k } else {
+                if q.r.kinds.len() > 254 { fail terrain.Unsupported { why: "more than 255 kinds of biomes" } }
+                number = q.r.kinds.len().to_u8()
+                q.r.kinds.push(kind)
+                signs.push(sign.clone())
+                known.insert(move sign, number)
+            }
+            by_name.insert(name.clone(), number)
+            q.r.kind_of.push(number)
+        } else { fail terrain.Unsupported { why: "nothing is known about biome $name" } }
+    }
+    if q.r.kinds.is_empty() { fail terrain.Unsupported { why: "a dimension without biomes" } }
+    let icebergs = false
+    for k in q.r.kinds { if k.extra is .Icebergs { icebergs = true } }
+    if icebergs || q.cold { q.r.cold = .Some(terrain.cold.read(doc)?) }
+    // From here on a set lists kinds, one text per kind that is in it.
+    for s in 0..q.sets.len() {
+        let members: Vec<str> = []
+        for k in 0..signs.len() { if signs[k][s] == 1 { members.push("$k") } }
+        q.sets[s] = members
+    }
+}
+
+/// Whether a rule asks for the biome.
+priv fn Reader.asks(q: Reader, id: u32) -> bool {
+    match q.r.nodes[id] {
+        .If { ask, then, .. } => ask is .Biome { .. } | .Cold { .. } || q.asks(then)
+        .Seq { list } => {
+            for k in q.r.lists[list] { if q.asks(k) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Whether the table for the biome should stand before this rule: if it asks for the biome at once, or
+/// after a question that is cheaper to ask when the biome is known. Bounds on the height alone stay in
+/// front, because they save looking up biomes.
+priv fn Reader.early(q: Reader, id: u32) -> bool {
+    match q.r.nodes[id] {
+        .If { ask, .. } => q.asks(id) && !(ask is .Land | .Fade { .. } | .Height { stone: false, .. })
+        _ => false
+    }
+}
+
+/// Puts tables where a rule asks for the biome.
+priv fn Reader.place(mut q: Reader, id: u32) -> u32 {
+    if !q.asks(id) { return id }
+    if q.early(id) { return q.table(id) }
+    match q.r.nodes[id] {
+        .If { ask, not, then } => {
+            let t = q.place(then)
+            if t == NOTHING { NOTHING } else { q.node(.If { ask, not, then: t }) }
+        }
+        .Seq { list } => {
+            let kids: Vec<u32> = []
+            let group: Vec<u32> = []
+            for i in 0..q.r.lists[list].len() {
+                let k = q.r.lists[list][i]
+                if q.early(k) { group.push(k); continue }
+                if !group.is_empty() { let s = q.seq(group); kids.push(q.table(s)); group.clear() }
+                kids.push(q.place(k))
+            }
+            if !group.is_empty() { let s = q.seq(group); kids.push(q.table(s)) }
+            q.seq(kids)
+        }
+        _ => id
+    }
+}
+
+priv fn Reader.table(mut q: Reader, id: u32) -> u32 {
+    let rest: Vec<u32> = []
+    for k in 0..q.r.kinds.len() { rest.push(q.known(id, k.to_u32())) }
+    let same = true
+    for x in rest { same = same && x == rest[0] }
+    if same { return rest[0] }
+    for i in 0..q.r.tables.len() { if q.r.tables[i] == rest { return q.node(.ByBiome { table: i.to_u32() }) } }
+    q.r.tables.push(move rest)
+    q.node(.ByBiome { table: q.r.tables.len().to_u32() - 1 })
+}
+
+/// How early a question of a chain should be asked: first what holds for a whole column, then what cuts
+/// it short, then what needs the runs of rock, and last what every block must be asked.
+priv fn turn(ask: Ask) -> u32 {
+    match ask {
+        .Hole | .Steep => 0
+        .Land | .Height { stone: false, .. } => 1
+        .Flat { .. } => 2
+        .Floor { .. } | .Ceiling { .. } | .Water { .. } | .Height { .. } => 3
+        _ => 4
+    }
+}
+
+/// A condition in front of a rule. The order of conditions that follow each other does not matter, so
+/// the cheap ones go first.
+priv fn Reader.when(mut q: Reader, ask: Ask, not: bool, then: u32) -> u32 {
+    if then == NOTHING { return NOTHING }
+    if q.r.nodes[then] is .If { ask: inner, not: other, then: rest } {
+        if turn(inner) < turn(ask) { let k = q.when(ask, not, rest); return q.when(inner, other, k) }
+    }
+    q.node(.If { ask, not, then })
+}
+
+/// A rule for biomes of one kind.
+priv fn Reader.known(mut q: Reader, id: u32, kind: u32) -> u32 {
+    match q.r.nodes[id] {
+        .If { ask, not, then } => {
+            if ask is .Biome { set } {
+                if has(q.sets[set], "$kind") == not { return NOTHING }
+                return q.known(then, kind)
+            }
+            let t = q.known(then, kind)
+            q.when(if ask is .Cold { .. } { .Cold { kind } } else { ask }, not, t)
+        }
+        .Seq { list } => {
+            let kids: Vec<u32> = []
+            for i in 0..q.r.lists[list].len() { let k = q.r.lists[list][i]; kids.push(q.known(k, kind)) }
+            q.seq(kids)
+        }
+        _ => id
+    }
+}
+
+// ---- plain rules ----
+
+/// What a plain rule says at one height.
+@derive(Copy, Eq)
+priv enum Says { Open, State { state: u8 }, Draw { fade: u32, yes: u8, no: u8 }, Unclear }
+
+/// What rule `id` says at height `y` of the world.
+priv fn Reader.says(q: Reader, id: u32, y: i32) -> Says {
+    match q.r.nodes[id] {
+        .Nothing => .Open
+        .Block { state } => .State { state }
+        .If { ask, not, then } => {
+            let sure = false
+            match ask {
+                .Height { y: level, times: 0, stone: false } => { sure = y >= level }
+                .Fade { fade } => {
+                    if y >= q.r.fades[fade].from && y < q.r.fades[fade].until {
+                        return match q.says(then, y) {
+                            .Open => .Open
+                            .State { state } => if not { .Draw { fade, yes: OPEN, no: state } } else { .Draw { fade, yes: state, no: OPEN } }
+                            _ => .Unclear
+                        }
+                    }
+                    sure = y < q.r.fades[fade].from
+                }
+                _ => return .Unclear
+            }
+            if sure != not { q.says(then, y) } else { .Open }
+        }
+        .Seq { list } => {
+            let first: Says = .Open
+            for k in q.r.lists[list] {
+                let next = q.says(k, y)
+                if next is .Unclear { return .Unclear }
+                match first {
+                    .Open => { first = next }
+                    .Draw { fade, yes, no } => {
+                        if next is .Draw { .. } { return .Unclear }
+                        if next is .State { state } { first = .Draw { fade, yes: if yes == OPEN { state } else { yes }, no: if no == OPEN { state } else { no } } }
+                    }
+                    _ => {}
+                }
+                if first is .State { .. } { return first }
+            }
+            first
+        }
+        _ => .Unclear
+    }
+}
+
+/// Whether a rule asks for nothing but the height.
+priv fn Reader.is_plain(q: Reader, id: u32) -> bool {
+    for h in 0..q.height { if q.says(id, q.min_y + h) is .Unclear { return false } }
+    true
+}
+
+/// Turns a rule into its answers if it is plain.
+priv fn Reader.plain(mut q: Reader, id: u32) -> Option<u32> {
+    let p = Plain { parts: [], draws: [], first: 0, steps: 0, total: true }
+    for h in 0..q.height {
+        match q.says(id, q.min_y + h) {
+            .Unclear => return .None
+            .Open => { p.total = false }
+            .State { state } => {
+                let n = p.parts.len()
+                if n > 0 && p.parts[n - 1].to == h && p.parts[n - 1].state == state { p.parts[n - 1].to = h + 1 } else { p.parts.push(Part { from: h, to: h + 1, state }) }
+            }
+            .Draw { fade, yes, no } => {
+                p.draws.push(Draw { y: h, fade, yes, no })
+                p.total = p.total && yes != OPEN && no != OPEN
+            }
+        }
+    }
+    if !p.draws.is_empty() {
+        p.first = p.draws[0].y
+        p.steps = ((p.draws[p.draws.len() - 1].y - p.first).to_u64() + 16) / 16
+        // A chunk is as high as a number of sections, so there is room for whole steps.
+        if p.first + p.steps.to_i32() * 16 > q.height { p.first = q.height - p.steps.to_i32() * 16 }
+        if p.first < 0 { return .None }
+    }
+    q.r.plains.push(move p)
+    .Some(q.node(.Plain { plain: q.r.plains.len().to_u32() - 1 }))
+}
+
+/// Replaces plain rules by their answers, neighbours in a sequence together, and joins ore vein rules
+/// that follow each other.
+priv fn Reader.settle(mut q: Reader, id: u32) -> u32 {
+    match q.r.nodes[id] {
+        .If { ask, not, then } => {
+            if !q.is_plain(id) { let t = q.settle(then); return q.node(.If { ask, not, then: t }) }
+            q.plain(id) ?? id
+        }
+        .Seq { list } => {
+            let kids: Vec<u32> = []
+            let group: Vec<u32> = []
+            let veins: u64 = 0
+            for i in 0..=q.r.lists[list].len() {
+                let end = i == q.r.lists[list].len()
+                let k = if end { NOTHING } else { q.r.lists[list][i] }
+                let plain = !end && q.is_plain(k)
+                if !plain && !group.is_empty() {
+                    let s = q.seq(group)
+                    // Two fades at one height keep the rules as they are.
+                    if q.r.nodes[s] is .Block { .. } { kids.push(s) } else if q.plain(s) is .Some(p) { kids.push(p) } else { for g in group { kids.push(g) } }
+                    group.clear()
+                }
+                let vein: u64 = if q.r.nodes[k] is .Veins { rules } { rules } else { 0 }
+                if vein == 0 && veins != 0 { kids.push(q.node(.Veins { rules: veins })); veins = 0 }
+                veins = veins | vein
+                if plain { group.push(k) } else if !end && vein == 0 { kids.push(q.settle(k)) }
+            }
+            q.seq(kids)
+        }
+        _ => id
+    }
+}
+
+// ---- finishing ----
+
+priv fn needs_runs(r: Rules) -> Vec<bool> {
+    let out: Vec<bool> = std.Vec.filled(r.nodes.len(), false)
+    for i in 0..r.nodes.len() { out[i] = needs_run(r, i.to_u32()) }
+    out
+}
+
+priv fn needs_run(r: Rules, id: u32) -> bool {
+    match r.nodes[id] {
+        .If { ask, .. } => ask is .Floor { .. } | .Ceiling { .. } | .Water { .. } | .Height { stone: true, .. }
+        .Seq { list } => {
+            for k in r.lists[list] { if needs_run(r, k) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Whether all ore vein rules stand at the start of the tree, with nothing but plain rules without dirt
+/// before them.
+priv fn ores_first(r: Rules) -> bool {
+    let all: u64 = 0
+    for i in 0..r.veins.len() { all = all | (1u64 << i.to_u32()) }
+    if all == 0 { return true }
+    if r.nodes[r.root] is .Seq { list } {
+        for k in r.lists[list] {
+            match r.nodes[k] {
+                .Veins { rules } => return rules == all
+                .Plain { plain } => {
+                    for d in r.plains[plain].draws { if is_dirt(r, d.yes) || is_dirt(r, d.no) { return false } }
+                    for p in r.plains[plain].parts { if is_dirt(r, p.state) { return false } }
+                }
+                _ => return false
+            }
+        }
+    }
+    false
+}
+
+priv fn is_dirt(r: Rules, state: u8) -> bool { state != OPEN && r.states.is_block(state.to_u64(), "minecraft:dirt") }
+
+/// The coloured layers of the badlands of this world, as the game has drawn them.
+priv fn bands(mut s: terrain.level.States, doc: std.json.Value) -> Vec<u8> fails { terrain.Unsupported } {
+    let list = terrain.facts.find(doc, "bands")?
+    let all: Vec<u8> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(name) { all.push(s.number(terrain.tree.full(name.as_str() ?? ""))?) } }
+    if all.is_empty() { fail terrain.Unsupported { why: "badlands without layers" } }
+    all
+}

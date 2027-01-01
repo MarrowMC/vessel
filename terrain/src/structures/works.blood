@@ -1,0 +1,230 @@
+/// Puts single blocks into the world for all builders, and keeps what the host must add to them: the content
+/// of block entities, and things that live.
+namespace terrain.structures
+
+/// A block entity. While a chunk is made, the game only notes that a block has one. It makes it once
+/// somebody asks for it, and from then on it stays, also if a block with another one takes the place.
+@derive(Copy)
+priv struct Chest {
+    at: Spot
+    state: u32
+    /// Somebody has asked for it.
+    real: bool = false
+    live: bool = true
+    /// Its content: a place in the contents of template `from`, or `NONE`.
+    nbt: u32 = NONE
+    from: u32 = 0
+    /// A loot table by the number of its name, or `NONE`. `seeded` tells whether the seed counts.
+    loot: u32 = NONE
+    seed: i64 = 0
+    seeded: bool = false
+    /// What a spawner makes, by the number of its name.
+    mob: u32 = NONE
+}
+
+/// Something alive, or a painting, that a template brings along.
+@derive(Copy)
+priv struct Being { template: u32, index: u32, at: Spot, put: Put }
+
+/// A thing that a builder puts at a block without a template. The loot counts for carts.
+@derive(Copy)
+priv struct Guest { what: u32, at: Spot, loot: u32 = NONE, seed: i64 = 0 }
+
+/// What building leaves for the host besides blocks, and memory that is used again.
+struct Works {
+    stamps: Vec<Option<Stamp>>
+    loads: Vec<Load>
+    thirsty: Vec<Spot>
+    full: Vec<Spot>
+    placed: Vec<Spot>
+    filled: Vec<bool>
+    chests: Vec<Chest>
+    beings: Vec<Being>
+    guests: Vec<Guest>
+}
+
+fn Works.new() -> Works { Works { stamps: [], loads: [], thirsty: [], full: [], placed: [], filled: [], chests: [], beings: [], guests: [] } }
+
+/// Names of the game that builders use, by their place here. `Pack.words` has their numbers.
+const WORDS: [str; 5] = ["chests/abandoned_mineshaft", "cave_spider", "chest_minecart", "chests/underwater_ruin_big", "chests/underwater_ruin_small"]
+
+/// The number of a name in `WORDS`.
+fn Pack.word(pack: Pack, name: str) -> u32 {
+    let i = 0u64
+    while WORDS[i] != name { i = i + 1 }
+    pack.words[i]
+}
+
+@inline(always)
+fn state_at(mut w: terrain.world.World, p: Spot) -> u32 { w.get(p.x, p.y, p.z).to_u32() }
+
+/// Sets a block. `quiet`: the game does not look at it once the chunk is finished.
+fn Works.set(mut k: Works, s: Stock, mut w: terrain.world.World, at: Spot, state: u32, quiet: bool) {
+    let old = state_at(mut w, at)
+    if quiet { w.put(at.x, at.y, at.z, state.to_u16()) } else { w.set(at.x, at.y, at.z, state.to_u16()) }
+    if (s.facts[old.to_u64()] | s.facts[state.to_u64()]) & HAS_ENTITY == 0 { return }
+    if !s.fact(state, HAS_ENTITY) { k.empty(at); return }
+    for c in mut k.chests { if c.live && c.at == at { if !c.real { c.state = state }; return } }
+    k.chests.push(Chest { at, state })
+}
+
+/// The block entity at a place is gone.
+fn Works.empty(mut k: Works, at: Spot) { for c in mut k.chests { if c.at == at { c.live = false } } }
+
+/// The place in `chests` of the block entity at `at`, or nothing if there is none. It is real from now on.
+fn Works.open(mut k: Works, at: Spot) -> Option<u64> {
+    for i in 0..k.chests.len() { if k.chests[i].live && k.chests[i].at == at { k.chests[i].real = true; return .Some(i) } }
+    .None
+}
+
+/// Gives a chest or a dispenser a loot table and a seed.
+fn Works.stock_up(mut k: Works, s: Stock, at: Spot, loot: u32, mut lot: terrain.dice.Dice) {
+    let .Some(i) = k.open(at) else { return }
+    if !s.fact(k.chests[i].state, HAS_LOOT) { return }
+    k.chests[i].loot = loot
+    k.chests[i].seed = lot.long().to_i64()
+    k.chests[i].seeded = true
+}
+
+/// Sets a block as coded pieces do: fluids flow, and what holds on to its neighbours is looked at again.
+fn Works.lay(mut k: Works, s: Stock, mut w: terrain.world.World, at: Spot, state: u32) {
+    k.set(s, mut w, at, state, false)
+    let n = state.to_u16()
+    if s.wets.has(n) { w.ticks.push(terrain.world.Tick { x: at.x, y: at.y, z: at.z, state: n, fluid: true }) }
+    if s.checked.has(n) { w.look_later(at.x, at.y, at.z) }
+}
+
+/// A spawner for one kind of mob.
+fn Works.spawner(mut k: Works, s: Stock, mut w: terrain.world.World, at: Spot, mob: u32) {
+    k.set(s, mut w, at, s.spawner, false)
+    if k.open(at) is .Some(i) { k.chests[i].mob = mob }
+}
+
+/// What building has left so far, for `restore_works`.
+pub struct Left { chests: Vec<Chest>, beings: Vec<Being>, guests: Vec<Guest> }
+
+pub fn Mason.keep_works(m: Mason) -> Left { Left { chests: m.works.chests.clone(), beings: m.works.beings.clone(), guests: m.works.guests.clone() } }
+
+/// Forgets what was built since.
+pub fn Mason.restore_works(mut m: Mason, move old: Left) {
+    let Left { chests, beings, guests } = move old
+    m.works.chests = move chests
+    m.works.beings = move beings
+    m.works.guests = move guests
+}
+
+/// Nothing was built: the chunk is given back.
+pub fn Mason.forget_works(mut m: Mason) {
+    m.works.chests.clear()
+    m.works.beings.clear()
+    m.works.guests.clear()
+}
+
+/// Tells what building left since the last call. `chest` gets each block entity that is more than its block, by place and
+/// number of its state, and must write what the game saves with it before the content that `content` adds. `being` gets
+/// each thing that lives. One from a template has only `vessel` and where to find it: the game has to make it.
+pub fn Mason.tell_works(mut m: Mason, pack: Pack, chest: ([i32; 3], u16, mut terrain.structures.nbt.Writer) -> (), put: ([i32; 3], bool, [u8]) -> ()) {
+    let w = terrain.structures.nbt.Writer.new()
+    for c in m.works.chests {
+        if !c.live || (c.nbt == NONE && c.loot == NONE && !c.seeded && c.mob == NONE) { continue }
+        w.out.clear()
+        w.open("")
+        chest([c.at.x, c.at.y, c.at.z], c.state.to_u16(), mut w)
+        m.works.save_content(pack, c, mut w)
+        w.close()
+        put([c.at.x, c.at.y, c.at.z], false, w.out.view_of())
+    }
+    for b in m.works.beings {
+        w.out.clear()
+        w.open("")
+        w.text("vessel", "template")
+        pack.save_being(b, mut w)
+        w.close()
+        put([b.at.x, b.at.y, b.at.z], true, w.out.view_of())
+    }
+    for g in m.works.guests {
+        w.out.clear()
+        w.open("")
+        w.text("id", pack.names.all[g.what.to_u64()])
+        w.place("Pos", [g.at.x.to_f64() + 0.5, g.at.y.to_f64() + 0.5, g.at.z.to_f64() + 0.5])
+        pack.save_loot(g, mut w)
+        w.close()
+        put([g.at.x, g.at.y, g.at.z], true, w.out.view_of())
+    }
+    m.forget_works()
+}
+
+/// What a block entity holds.
+priv fn Works.save_content(k: Works, pack: Pack, c: Chest, mut out: terrain.structures.nbt.Writer) {
+    if c.nbt != NONE {
+        if k.stamps[c.from.to_u64()] is .Some(t) {
+            for e in terrain.structures.nbt.entries(t.contents, terrain.structures.nbt.Tag { kind: terrain.structures.nbt.COMPOUND, at: c.nbt.to_u64() }) {
+                let own = (c.loot != NONE && e.0 == "LootTable") || (c.seeded && e.0 == "LootTableSeed")
+                if !own { out.quote(e.0, t.contents, e.1) }
+            }
+        }
+    }
+    if c.loot != NONE { out.text("LootTable", pack.names.all[c.loot.to_u64()]) }
+    if c.seeded { out.long("LootTableSeed", c.seed) }
+    if c.mob != NONE { save_mob(pack.names.all[c.mob.to_u64()], mut out) }
+}
+
+/// What a spawner makes. Without the empty list the game would take the mob for the only one of a list.
+pub fn save_mob(name: str, mut out: terrain.structures.nbt.Writer) {
+    out.list("SpawnPotentials", terrain.structures.nbt.COMPOUND, 0)
+    out.open("SpawnData")
+    out.open("entity")
+    out.text("id", name)
+    out.close()
+    out.close()
+}
+
+priv fn Pack.save_being(pack: Pack, b: Being, mut out: terrain.structures.nbt.Writer) {
+    out.text("template", pack.templates[b.template.to_u64()].id)
+    out.int("index", b.index.to_i32())
+    out.ints("block", [b.at.x, b.at.y, b.at.z])
+    out.ints("template_at", [b.put.spot.x, b.put.spot.y, b.put.spot.z])
+    out.ints("pivot", [b.put.px, 0, b.put.pz])
+    out.text("rotation", TURNS[b.put.turns.to_u64()])
+    out.text("mirror", MIRRORS[b.put.mirror.to_u64()])
+}
+
+priv fn Pack.save_guest(pack: Pack, g: Guest, mut out: terrain.structures.nbt.Writer) {
+    out.text("id", pack.names.all[g.what.to_u64()])
+    out.ints("block", [g.at.x, g.at.y, g.at.z])
+    pack.save_loot(g, mut out)
+}
+
+priv fn Pack.save_loot(pack: Pack, g: Guest, mut out: terrain.structures.nbt.Writer) {
+    if g.loot != NONE {
+        out.text("LootTable", pack.names.all[g.loot.to_u64()])
+        out.long("LootTableSeed", g.seed)
+    }
+}
+
+/// Writes what building left for the host since the last call: contents of blocks and entities. A block
+/// entity counts only if its block still has one by the time the chunk is finished.
+@overflow(wrap)
+pub fn Mason.save_works(mut m: Mason, pack: Pack, mut out: terrain.structures.nbt.Writer) {
+    let n = 0u64
+    for c in m.works.chests { if c.live { n = n + 1 } }
+    out.open("")
+    out.list("block_entities", terrain.structures.nbt.COMPOUND, n)
+    for c in m.works.chests {
+        if !c.live { continue }
+        out.int("x", c.at.x)
+        out.int("y", c.at.y)
+        out.int("z", c.at.z)
+        out.int("state", c.state.to_i32())
+        out.open("nbt")
+        m.works.save_content(pack, c, mut out)
+        out.close()
+        out.close()
+    }
+    out.list("entities", terrain.structures.nbt.COMPOUND, m.works.beings.len())
+    for b in m.works.beings { pack.save_being(b, mut out); out.close() }
+    out.list("guests", terrain.structures.nbt.COMPOUND, m.works.guests.len())
+    for g in m.works.guests { pack.save_guest(g, mut out); out.close() }
+    out.close()
+    m.forget_works()
+}

@@ -1,0 +1,187 @@
+/// What one tree has put where: its trunk, leaves, roots and decorations, as bits over a box around it.
+///
+/// Each column of the box is one number, so a question about a whole column is one operation. The game
+/// keeps hash sets of positions instead, and goes through them in the order Java gives them. Where that
+/// order decides something, `sorted` finds it out.
+namespace terrain.tree_grove
+
+/// The box is this wide, and one tree stands in the middle of it.
+pub const SIDE: i32 = 64
+const HALF: i32 = 32
+/// How far the box reaches below the block a tree starts from. It is 64 blocks high.
+const BELOW: i32 = 20
+
+/// One of the sets: bits for asking, and a list in the order in which blocks were put there.
+pub struct Part {
+    pub bits: Vec<u64>
+    pub list: Vec<u32>
+}
+
+pub struct Grove {
+    /// The lowest corner of the box.
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub logs: Part
+    pub leaves: Part
+    pub roots: Part
+    /// Vines, moss, litter, nests. Nobody asks for their order.
+    pub others: Part
+    /// Those of the leaves that a poplar has turned into logs.
+    pub beams: Vec<u64>
+    /// The part of the box in use, both ends included.
+    pub from: [i32; 3]
+    pub to: [i32; 3]
+    /// Where the trunk ends and leaves begin.
+    pub crowns: Vec<Crown>
+    set: terrain.java_set.Scratch
+    hashes: Vec<u32>
+    places: Vec<u32>
+}
+
+/// The place where leaves are attached to a trunk.
+@derive(Copy)
+pub struct Crown { pub x: i32, pub y: i32, pub z: i32, pub wider: i32, pub double: bool }
+
+pub fn Part.new() -> Part { Part { bits: std.Vec.filled((SIDE * SIDE).to_u64(), 0u64), list: [] } }
+
+pub fn Grove.new() -> Grove {
+    let cells = (SIDE * SIDE).to_u64()
+    Grove {
+        x: 0, y: 0, z: 0, logs: Part.new(), leaves: Part.new(), roots: Part.new(), others: Part.new()
+        beams: std.Vec.filled(cells, 0u64), from: [SIDE; 3], to: [-1; 3], crowns: [], set: terrain.java_set.Scratch.new(), hashes: [], places: []
+    }
+}
+
+/// Empties the box and puts it around a block.
+@overflow(wrap)
+pub fn Grove.begin(mut g: Grove, x: i32, y: i32, z: i32) {
+    for i in g.from[0]..g.to[0] + 1 {
+        for k in g.from[2]..g.to[2] + 1 {
+            let c = (i * SIDE + k).to_u64()
+            g.logs.bits[c] = 0
+            g.leaves.bits[c] = 0
+            g.roots.bits[c] = 0
+            g.others.bits[c] = 0
+            g.beams[c] = 0
+        }
+    }
+    g.logs.list.clear()
+    g.leaves.list.clear()
+    g.roots.list.clear()
+    g.others.list.clear()
+    g.crowns.clear()
+    g.from = [SIDE; 3]
+    g.to = [-1; 3]
+    g.x = x - HALF
+    g.y = y - BELOW
+    g.z = z - HALF
+}
+
+/// The place of a block in the box: height, x and z in six bits each. Nothing outside.
+@inline(always)
+@overflow(wrap)
+priv fn Grove.spot(g: Grove, x: i32, y: i32, z: i32) -> u32 {
+    let i = (x - g.x).to_u32()
+    let j = (y - g.y).to_u32()
+    let k = (z - g.z).to_u32()
+    // The lowest and the highest bit of a column stay free for what is outside the tree.
+    if (i | k) > 63 || j - 1 > 61 { return OUTSIDE }
+    (j << 12) | (i << 6) | k
+}
+
+pub const OUTSIDE: u32 = 0xffff_ffff
+
+@inline(always)
+@overflow(wrap)
+pub fn Grove.block(g: Grove, spot: u32) -> (i32, i32, i32) {
+    (g.x + ((spot >> 6) & 63).to_i32(), g.y + (spot >> 12).to_i32(), g.z + (spot & 63).to_i32())
+}
+
+/// Adds a block to a set unless it is there. False if it lies outside the box.
+@inline(always)
+priv fn Part.add(mut p: Part, spot: u32) {
+    let c = (spot & 4095).to_u64()
+    let bit = 1u64 << (spot >> 12)
+    if p.bits[c] & bit == 0 {
+        p.bits[c] = p.bits[c] | bit
+        p.list.push(spot)
+    }
+}
+
+@inline(always)
+priv fn Grove.reach(mut g: Grove, spot: u32) {
+    let at = [((spot >> 6) & 63).to_i32(), (spot >> 12).to_i32(), (spot & 63).to_i32()]
+    for a in 0..3u64 {
+        if at[a] < g.from[a] { g.from[a] = at[a] }
+        if at[a] > g.to[a] { g.to[a] = at[a] }
+    }
+}
+
+/// Which set a block belongs to.
+@derive(Copy, Eq)
+pub enum Kind { Log, Leaf, Root, Other }
+
+/// Notes a block of the tree. False if the tree is too large for the box.
+@inline
+pub fn Grove.note(mut g: Grove, kind: Kind, x: i32, y: i32, z: i32) -> bool {
+    let spot = g.spot(x, y, z)
+    if spot == OUTSIDE { return false }
+    g.reach(spot)
+    match kind {
+        .Log => g.logs.add(spot)
+        .Leaf => g.leaves.add(spot)
+        .Root => g.roots.add(spot)
+        .Other => g.others.add(spot)
+    }
+    true
+}
+
+/// Notes that a leaf of the tree has become a log.
+pub fn Grove.note_beam(mut g: Grove, x: i32, y: i32, z: i32) {
+    let spot = g.spot(x, y, z)
+    if spot != OUTSIDE { let c = (spot & 4095).to_u64(); g.beams[c] = g.beams[c] | (1u64 << (spot >> 12)) }
+}
+
+/// Whether the tree has a leaf there.
+@inline
+pub fn Grove.has_leaf(g: Grove, x: i32, y: i32, z: i32) -> bool {
+    let spot = g.spot(x, y, z)
+    spot != OUTSIDE && (g.leaves.bits[(spot & 4095).to_u64()] >> (spot >> 12)) & 1 == 1
+}
+
+/// The height of the lowest and of the highest block of a list that is not empty.
+pub fn Grove.span(g: Grove, list: Vec<u32>) -> (i32, i32) {
+    let lo: u32 = 63
+    let hi: u32 = 0
+    for s in list { lo = std.num.min(lo, s >> 12); hi = std.num.max(hi, s >> 12) }
+    (g.y + lo.to_i32(), g.y + hi.to_i32())
+}
+
+/// Puts a set into the order in which the game's decorators see it: by height, and at one height as a
+/// `HashSet` of Java gives it. False if that order is not certain, see `terrain.java_set.order`.
+pub fn Grove.sorted(mut g: Grove, kind: Kind, mut out: Vec<u32>) -> bool {
+    // The list is lent out while the grove counts.
+    let list = match kind { .Log => std.mem.take(mut g.logs.list), .Leaf => std.mem.take(mut g.leaves.list), .Root => std.mem.take(mut g.roots.list), .Other => std.mem.take(mut g.others.list) }
+    g.hashes.clear()
+    let starts: [u32; 65] = [0u32; 65]
+    for spot in list {
+        let (x, y, z) = g.block(spot)
+        g.hashes.push(terrain.java_set.hash(x, y, z))
+        let h = (spot >> 12).to_u64() + 1
+        starts[h] = starts[h] + 1
+    }
+    let certain = terrain.java_set.order(mut g.set, g.hashes, mut g.places)
+    // The game sorts by height and leaves blocks of one height in the order of the set.
+    for h in 0..64u64 { starts[h + 1] = starts[h + 1] + starts[h] }
+    out.clear()
+    for _ in 0..list.len() { out.push(0) }
+    for i in g.places {
+        let spot = list[i.to_u64()]
+        let h = (spot >> 12).to_u64()
+        out[starts[h].to_u64()] = spot
+        starts[h] = starts[h] + 1
+    }
+    match kind { .Log => { g.logs.list = move list }, .Leaf => { g.leaves.list = move list }, .Root => { g.roots.list = move list }, .Other => { g.others.list = move list } }
+    certain
+}

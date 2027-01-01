@@ -1,0 +1,50 @@
+/// The two limits that let the engine leave corners out. A chunk that is wrong because of them is too rare
+/// for the proof against the game, so they are tested here on noise alone.
+namespace terrain.noise_tests
+
+/// The largest value and the furthest way out of the values at four columns around, both as parts of what
+/// `reach` and `bend` allow, over many places of 25 columns.
+@overflow(wrap)
+priv fn worst(freq: f64, smear: f64) -> (f32, f32) {
+    let ns = terrain.noise.Noises { octaves: [], perms: [] }
+    let r = terrain.random.Rng.legacy(42)
+    ns.push(mut r, freq, 1.0, smear)
+    let levels = terrain.noise.Levels.new()
+    let layers: Vec<terrain.noise.Layer> = [levels.add(ns, 0, 1.0, 1.0, -64, 8, 48)]
+    let groups: Vec<terrain.noise.Group> = []
+    for x in 0..5u32 { for z in 0..5u32 { for row in 0..12u32 { groups.push(terrain.noise.Group { ix: x.to_u8(), iz: z.to_u8(), row: row.to_u8(), tag: 0 }) } } }
+    let m: Vec<f32> = std.Vec.filled(25 * 48, 0.0f32)
+    let (value, way) = (0.0f32, 0.0f32)
+    for place in 0..4000i32 {
+        let c = terrain.noise.Columns { x: place * 52 - 100000, z: place * 36 - 70000, step_x: 4, step_z: 4 }
+        ns.batch(layers, levels, c, groups.view_of(), mut m.view_of_mut(), 0)
+        for row in 0..48u64 {
+            let (lo, hi) = (m[row], m[row])
+            for k in [4u64, 20, 24] {
+                let v = m[k * 48 + row]
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+            }
+            for k in 0..25u64 {
+                let v = m[k * 48 + row]
+                if std.f32.abs(v) > value { value = std.f32.abs(v) }
+                if lo - v > way { way = lo - v }
+                if v - hi > way { way = v - hi }
+            }
+        }
+    }
+    (value / layers[0].reach(), way / layers[0].bend(16.0))
+}
+
+test "a layer stays inside its reach and its bend, and not by far" {
+    // Lattice cells of 128, 64 and 48 blocks, plain and with the terraces of the old terrain noise.
+    for freq in [0.0078125f64, 0.015625, 0.0208333] {
+        for smear in [0.0f64, 0.02] {
+            let (value, way) = worst(freq, smear)
+            assert value < 1.0
+            assert way < 1.0
+            assert value > 0.5
+            assert way > 0.25
+        }
+    }
+}

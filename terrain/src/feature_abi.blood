@@ -1,0 +1,310 @@
+/// The placed features of `terrain.feature` for a host that is not written in Blood.
+///
+/// A handle holds the features of a dimension, the memory of one thread and a world: `load` gives it
+/// blocks, `place` and `decorate` work on them, `take` gives them back. Handles are checked numbers. Calls
+/// return `terrain.abi.INVALID` for a wrong or closed handle and `terrain.abi.BUSY` while another thread
+/// uses it.
+namespace terrain.feature_abi
+
+priv struct Bed { program: terrain.feature.Program, worker: terrain.feature.Worker, world: terrain.world.World }
+
+/// Prepares the features of a dimension for one thread, see `terrain.feature.compile`. Returns a handle, or
+/// 0 with the reason in `why`, ended by a zero byte.
+@export("vessel_terrain_features_open")
+pub fn open(document: [u8], seed: i64, mut why: [u8]) -> u64 {
+    try {
+        let program = terrain.feature.compile(document.to_str()?, seed)?
+        let world = program.world()
+        let worker = terrain.feature.Worker.new(program)
+        std.hot.box_new_shared(Bed { program: move program, worker: move worker, world: move world })
+    } catch {
+        terrain.Unsupported { why: reason } => { terrain.abi.say(mut why, reason); 0 }
+        std.Malformed { .. } => { terrain.abi.say(mut why, "the document is not text"); 0 }
+    }
+}
+
+/// Writes why a feature is refused, or an empty text if it is not. Returns 1 if it can be placed, else 0.
+@export("vessel_terrain_features_known")
+pub fn known(handle: u64, step: i32, index: i32, mut why: [u8]) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Bed>()) {
+        .Claimed(held) => {
+            let (lease, b) = move held
+            let reason = b.program.refusal(step.to_u64(), index.to_u64())
+            terrain.abi.say(mut why, reason)
+            std.hot.box_restore(move lease, move b)
+            if reason.is_empty() { 1 } else { 0 }
+        }
+        .Invalid => terrain.abi.INVALID
+        .Busy => terrain.abi.BUSY
+    }
+}
+
+/// Copies a rectangle of chunks into the world, see `terrain.world.World.load`. `frame` holds the first
+/// chunk (x, z), the number of chunks (x, z), the lowest height and the height.
+@export("vessel_terrain_features_load")
+pub fn load(handle: u64, frame: [i32], blocks: [u16], surface: [i16], floor: [i16], biomes: [u8]) -> i32 {
+    assert frame.len() == 6
+    match std.hot.try_box_lease(handle, std.hot.box_key<Bed>()) {
+        .Claimed(held) => {
+            let (lease, b) = move held
+            b.world.load(frame[0], frame[1], frame[2], frame[3], frame[4], frame[5], blocks, surface, floor, biomes)
+            std.hot.box_restore(move lease, move b)
+            1
+        }
+        .Invalid => terrain.abi.INVALID
+        .Busy => terrain.abi.BUSY
+    }
+}
+
+/// Places one feature for chunk `(x, z)`, see `terrain.feature.Program.place`. `spare` is the normal
+/// number that the feature before it has left, or not a number. Returns 1, or 0 if the feature is refused
+/// or something in its way is not known; then nothing has changed.
+@export("vessel_terrain_features_place")
+pub fn place(handle: u64, step: i32, index: i32, x: i32, z: i32, spare: f64) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Bed>()) {
+        .Claimed(held) => {
+            let (lease, b) = move held
+            let Bed { program, worker, world } = move b
+            world.at(x, z)
+            world.begin()
+            worker.spare = if spare == spare { .Some(spare) } else { .None }
+            let done = program.place(mut worker, mut world, step.to_u64(), index.to_u64()) && world.sure()
+            if !done { world.undo() }
+            std.hot.box_restore(move lease, Bed { program: move program, worker: move worker, world: move world })
+            if done { 1 } else { 0 }
+        }
+        .Invalid => terrain.abi.INVALID
+        .Busy => terrain.abi.BUSY
+    }
+}
+
+/// All features of steps `first..last` for chunk `(x, z)`, as the game decorates it. The first call for a
+/// chunk must begin with step 0. Returns 1, or 0 if a feature that the chunk needs is refused, or 2 if
+/// something in the way of one is not known. After 0 and 2 the world is as it was before the chunk's first
+/// step, and the game must decorate the chunk.
+@export("vessel_terrain_features_decorate")
+pub fn decorate(handle: u64, x: i32, z: i32, first: i32, last: i32) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Bed>()) {
+        .Claimed(held) => {
+            let (lease, b) = move held
+            let Bed { program, worker, world } = move b
+            world.at(x, z)
+            if first == 0 { world.begin() }
+            let known = program.knows(world)
+            if known {
+                if first == 0 { worker.spare = .None }
+                for s in first.to_u64()..last.to_u64() { let _ = program.decorate(mut worker, mut world, s, 0) }
+            }
+            let strayed = !world.sure()
+            if strayed { world.undo() }
+            std.hot.box_restore(move lease, Bed { program: move program, worker: move worker, world: move world })
+            if !known { 0 } else if strayed { 2 } else { 1 }
+        }
+        .Invalid => terrain.abi.INVALID
+        .Busy => terrain.abi.BUSY
+    }
+}
+
+/// The features of one step for chunk `(x, z)`, with help: where one is refused, the host lets the game place
+/// it in this world, see `terrain.guest_abi`.
+///
+/// Begins behind feature number `after`, or with the first one for -1. Returns 0 if the step is done, or 1
+/// more than the number of a feature that the game must place now; then the host calls again with that
+/// number as `after`. Returns `UNSURE` if something in the way of one is not known. `spare` holds the normal
+/// number that the last feature of the chunk has left, or not a number: it goes to the game and back.
+@export("vessel_terrain_features_step")
+pub fn step(handle: u64, x: i32, z: i32, step: i32, after: i32, mut spare: [f64]) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Bed>()) {
+        .Claimed(held) => {
+            let (lease, b) = move held
+            let Bed { program, worker, world } = move b
+            world.at(x, z)
+            worker.spare = if spare[0] == spare[0] { .Some(spare[0]) } else { .None }
+            let next = program.decorate(mut worker, mut world, step.to_u64(), (after + 1).to_u64())
+            spare[0] = worker.spare ?? std.f64.NAN
+            let sure = world.sure()
+            std.hot.box_restore(move lease, Bed { program: move program, worker: move worker, world: move world })
+            if !sure { UNSURE } else if next is .Some(i) { i.to_i32() + 1 } else { 0 }
+        }
+        .Invalid => terrain.abi.INVALID
+        .Busy => terrain.abi.BUSY
+    }
+}
+
+/// The game must decorate the chunk.
+pub const UNSURE: i32 = -100
+
+/// Lends the world of a handle to `work`, for what stands in it besides features. A lane of `terrain.region_abi` has one, too.
+pub fn lend_world(handle: u64, work: (mut terrain.world.World) -> i32) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Bed>()) {
+        .Claimed(held) => {
+            let (lease, b) = move held
+            let n = work(mut b.world)
+            std.hot.box_restore(move lease, move b)
+            n
+        }
+        .Invalid => terrain.region_abi.lend_world(handle) { mut w => work(mut w) }
+        .Busy => terrain.abi.BUSY
+    }
+}
+
+/// Copies the blocks of the world out, and the four height maps that follow them, map after map.
+@export("vessel_terrain_features_take")
+pub fn take(handle: u64, mut blocks: [u16], mut tops: [i16]) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Bed>()) {
+        .Claimed(held) => {
+            let (lease, b) = move held
+            let size = blocks.len() / b.world.many()
+            for k in 0..b.world.many() { let _ = std.slice.copy_from(mut blocks[k * size..(k + 1) * size], b.world.plot(k).blocks) }
+            b.world.tops(mut tops)
+            std.hot.box_restore(move lease, move b)
+            1
+        }
+        .Invalid => terrain.abi.INVALID
+        .Busy => terrain.abi.BUSY
+    }
+}
+
+/// Takes what the game must do later since the last call or `load`, five numbers each: x, y, z, then the
+/// block state's number and 0 for a block to update, 1 for a fluid, or -1 and 0 for a block to look at. One
+/// may be there twice. Returns how many. If that is more than fit, none was taken: ask again with more room.
+@export("vessel_terrain_features_later")
+pub fn later(handle: u64, mut out: [i32]) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Bed>()) {
+        .Claimed(held) => {
+            let (lease, b) = move held
+            let all = b.world.ticks.len() + b.world.later.len()
+            if all * 5 > out.len() { std.hot.box_restore(move lease, move b); return all.to_i32() }
+            let n: u64 = 0
+            for t in b.world.ticks {
+                let row = [t.x, t.y, t.z, t.state.to_i32(), if t.fluid { 1 } else { 0 }]
+                for i in 0..5u64 { out[n * 5 + i] = row[i] }
+                n = n + 1
+            }
+            for p in b.world.later {
+                let row = [p[0], p[1], p[2], -1, 0]
+                for i in 0..5u64 { out[n * 5 + i] = row[i] }
+                n = n + 1
+            }
+            b.world.ticks.clear()
+            b.world.later.clear()
+            std.hot.box_restore(move lease, move b)
+            n.to_i32()
+        }
+        .Invalid => terrain.abi.INVALID
+        .Busy => terrain.abi.BUSY
+    }
+}
+
+priv fn both(points: bool, sure: bool) -> i32 { (if points { 1 } else { 0 }) + (if sure { 2 } else { 0 }) }
+
+/// Takes what blocks alone can not say since the last call or `load`, nine numbers each: 1 for an end crystal
+/// or 2 for a gateway, its block (x, y, z), the block it points to (x, y, z), flags (1: it points to one, 2:
+/// the crystal is invulnerable or the gateway leads to exactly that block), and the bits of the crystal's
+/// turn in degrees. Or 3 for a dungeon chest, its block, and the low and the high half of the seed of its
+/// loot; or 4 for a spawner, its block, and its place in the list of mobs; or 5 for
+/// a nest, its block, and its bees. Returns how many. If that is more than fit, none was taken: ask again
+/// with more room.
+@export("vessel_terrain_features_extras")
+pub fn extras(handle: u64, mut out: [i32]) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Bed>()) {
+        .Claimed(held) => {
+            let (lease, b) = move held
+            if b.world.extras.len() * 9 > out.len() {
+                let all = b.world.extras.len().to_i32()
+                std.hot.box_restore(move lease, move b)
+                return all
+            }
+            let n: u64 = 0
+            for i in 0..b.world.extras.len() {
+                if !b.world.is_current(i) { continue }
+                let (kind, at, more, flags, turn) = match b.world.extras[i] {
+                    .Crystal { at, yaw, beam, invulnerable } => (1i32, at, beam ?? [0, 0, 0], both(beam is .Some(_), invulnerable), yaw)
+                    .Gateway { at, exit, exact } => (2i32, at, exit ?? [0, 0, 0], both(exit is .Some(_), exact), 0.0f32)
+                    .Chest { at, seed } => (3i32, at, [seed.to_u32().to_i32(), (seed >> 32).to_u32().to_i32(), 0], 0i32, 0.0f32)
+                    .Spawner { at, mob } => (4i32, at, [mob, 0, 0], 0i32, 0.0f32)
+                    .Nest { at, bees } => (5i32, at, [bees.to_i32(), 0, 0], 0i32, 0.0f32)
+                    .Gone { .. } => { continue }
+                }
+                let row = [kind, at[0], at[1], at[2], more[0], more[1], more[2], flags, turn.to_bits().to_i32()]
+                for k in 0..9u64 { out[n * 9 + k] = row[k] }
+                n = n + 1
+            }
+            b.world.extras.clear()
+            std.hot.box_restore(move lease, move b)
+            n.to_i32()
+        }
+        .Invalid => terrain.abi.INVALID
+        .Busy => terrain.abi.BUSY
+    }
+}
+
+@export("vessel_terrain_features_close")
+pub fn close(handle: u64) -> i32 { terrain.abi.shut<Bed>(handle) }
+
+/// For proofs, see `terrain.feature.Program.survives`: positions in the chunks around chunk `(x, z)`.
+/// Returns 1, or 0 if the rule is refused.
+@export("vessel_terrain_features_survives")
+pub fn survives(handle: u64, which: i32, x: i32, z: i32, at: [i32], mut out: [u8]) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Bed>()) {
+        .Claimed(held) => {
+            let (lease, b) = move held
+            let Bed { program, worker, world } = move b
+            world.at(x, z)
+            let known = program.survives(mut world, which.to_u64(), at, mut out)
+            std.hot.box_restore(move lease, Bed { program: move program, worker: move worker, world: move world })
+            if known { 1 } else { 0 }
+        }
+        .Invalid => terrain.abi.INVALID
+        .Busy => terrain.abi.BUSY
+    }
+}
+
+/// For proofs: five values for each number: its sine and cosine, and of the number without its sign the
+/// logarithm and the two powers that speleothems ask for.
+@export("vessel_terrain_curves")
+pub fn curves(at: [f64], mut out: [f64]) {
+    for i in 0..at.len() {
+        let far = std.f64.abs(at[i])
+        let row = [terrain.angle.sin(at[i]), terrain.angle.cos(at[i]), terrain.curve.ln(far), terrain.curve.pow(far, 1.3333333333333333), terrain.curve.pow(far, 0.6666666666666666)]
+        for k in 0..5u64 { out[5 * i + k] = row[k] }
+    }
+}
+
+/// For proofs: what blocks answer to a neighbour, see `terrain.tree_feature.Scratch.answer`. Four numbers
+/// for each question: x, y, z and the side.
+@export("vessel_terrain_features_answers")
+pub fn answers(handle: u64, x: i32, z: i32, at: [i32], mut out: [i32]) -> i32 {
+    match std.hot.try_box_lease(handle, std.hot.box_key<Bed>()) {
+        .Claimed(held) => {
+            let (lease, b) = move held
+            let Bed { program, worker, world } = move b
+            world.at(x, z)
+            for i in 0..out.len() { out[i] = worker.trees[0].answer(mut world, at[4 * i], at[4 * i + 1], at[4 * i + 2], at[4 * i + 3].to_u64()) }
+            std.hot.box_restore(move lease, Bed { program: move program, worker: move worker, world: move world })
+            1
+        }
+        .Invalid => terrain.abi.INVALID
+        .Busy => terrain.abi.BUSY
+    }
+}
+
+/// For proofs: the places of blocks (x, y, z after each other) in the order in which Java goes through a set
+/// of them. Returns 1, or 0 if that order is not certain.
+@export("vessel_terrain_set_order")
+pub fn set_order(blocks: [i32], mut out: [i32]) -> i32 {
+    let hashes: Vec<u32> = []
+    for i in 0..out.len() { hashes.push(terrain.java_set.hash(blocks[3 * i], blocks[3 * i + 1], blocks[3 * i + 2])) }
+    let scratch = terrain.java_set.Scratch.new()
+    let places: Vec<u32> = []
+    let certain = terrain.java_set.order(mut scratch, hashes, mut places)
+    for i in 0..places.len() { out[i] = places[i].to_i32() }
+    if certain { 1 } else { 0 }
+}
+
+/// For proofs: the game's table of sines.
+@export("vessel_terrain_sines")
+pub fn sines(mut out: [f32]) {
+    let t = terrain.angle.table()
+    for i in 0..out.len() { out[i] = t[i] }
+}

@@ -1,0 +1,16 @@
+namespace terrain.structures
+
+/// No structure of the game is as large as its only rule about places, so the proof beside the game never
+/// comes to the far end.
+test "the chance of a rule stays the same beyond its ends" {
+    let middle = Spot { x: 10, y: 60, z: -10 }
+    let rule = Where.Far { axis: 1, low: 10, high: 20, near: -1.0, far: 2.0 }
+    let r = Dice.new(1)
+    for dy in 0..100i32 {
+        for up in [dy, 0 - dy] {
+            let holds = rule.holds(Spot { x: 0, y: 60 + up, z: 99 }, middle, mut r)
+            if dy <= 13 { assert !holds }
+            if dy >= 17 { assert holds }
+        }
+    }
+}

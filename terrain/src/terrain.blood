@@ -1,0 +1,879 @@
+/// The terrain steps of Minecraft's chunk generation, bit for bit.
+///
+/// `compile` turns a dimension of a data pack and a seed into a `Program`. A `Worker` is the memory
+/// of one thread; `Worker.blocks` and `Worker.biomes` fill a chunk, and `Worker.surface` then applies
+/// the material rules and the carvers. A dimension that uses something this package does not know is
+/// refused with the reason, and the game's own code must be used.
+namespace terrain
+
+/// Why a data pack cannot be computed here. The caller must use the game's own code.
+pub struct Unsupported { pub why: str }
+
+/// The block codes of `Worker.blocks`. A fluid that must flow also has `FLOWS` set.
+pub const AIR: u8 = 0
+pub const SOLID: u8 = 1
+/// The dimension's own fluid.
+pub const SEA: u8 = 2
+pub const LAVA: u8 = 3
+/// Codes from here on are solid blocks in an ore vein: `VEIN + 3 * rule + kind`, where `rule` counts
+/// the ore vein rules of the dimension and `kind` is 0 for ore, 1 for raw ore, 2 for filler.
+pub const VEIN: u8 = 8
+/// A solid block that two ore vein rules claim. The game's own rules must decide.
+pub const VEIN_CONFLICT: u8 = 0x7f
+pub const FLOWS: u8 = 0x80
+
+@derive(Copy)
+priv struct Vein {
+    density: u32
+    richness: u32
+    gap: u32
+    raw: f32
+}
+
+priv enum Climate {
+    None
+    Nearest { index: terrain.biome.Index }
+    /// Up to the squared distance `near` in chunks there is only the biome `middle`. Further out comes the last of
+    /// `biomes` whose density in `from` is reached.
+    End { near: i64, middle: u16, from: Vec<f32>, biomes: Vec<u16> }
+}
+
+/// What `Worker.surface` needs of a dimension.
+priv struct Ground {
+    rules: terrain.rules.Rules
+    caves: terrain.caves.Caves
+    /// The function for the level of the land.
+    land: u32
+}
+
+/// A dimension of one world, ready to run. It never changes, so threads can share it.
+pub struct Program {
+    priv tree: terrain.tree.Tree
+    priv marks: terrain.sampler.Marks
+    priv density: u32
+    /// The density, one tape above the other. Empty if it does not fit a tape.
+    priv tapes: Vec<terrain.tape.Tape>
+    priv sea: terrain.fluid.Sea
+    /// Absent if the host does not know it. Whoever needs it is then refused.
+    pub weather: Option<terrain.cold.Cold>
+    priv aquifers: Option<terrain.fluid.Rules>
+    /// The land that counts for an aquifer: x and z in blocks from it, its own place first.
+    priv land_around: Vec<[i32; 2]>
+    priv veins: Vec<Vein>
+    /// Density and richness of every vein rule.
+    priv vein_tapes: Vec<terrain.tape.Tape>
+    /// Functions that ignore the height, if this package can keep them between chunks.
+    priv land: Option<terrain.land.Land>
+    /// The climate functions among them.
+    priv climate_land: [Option<u32>; 6]
+    priv ore: terrain.random.Place
+    priv climate: Climate
+    /// Temperature, humidity, continentalness, erosion, depth, weirdness.
+    priv router: [u32; 6]
+    /// Absent if `refused` says why.
+    priv ground: Option<Ground>
+    priv refused: str
+    priv min_y: i32
+    priv height: i32
+    priv world_min_y: i32
+    priv world_height: i32
+}
+
+/// The memory of one thread. The biome search remembers its last result here, as the game does per
+/// thread.
+pub struct Worker {
+    priv mem: terrain.sampler.Memory
+    /// One per tape.
+    priv fields: Vec<terrain.cells.Field>
+    priv vein_fields: Vec<terrain.cells.Field>
+    priv aquifers: terrain.fluid.Aquifers
+    priv last: i64
+    priv finder: Option<terrain.biome.Finder>
+    /// The results of the biome search by column and height.
+    priv found: Vec<u32>
+    priv depths: Vec<i64>
+    priv corners: terrain.zoom.Corners
+    /// Up to which height the last chunk has aquifers.
+    priv skip: i32
+    priv skin: Option<terrain.surface.Skin>
+    priv marks: terrain.caves.Marks
+}
+
+/// The lowest block the noise stage fills.
+pub fn Program.min_y(p: Program) -> i32 { p.min_y }
+
+/// How many blocks of height the noise stage fills.
+pub fn Program.height(p: Program) -> i32 { p.height }
+
+/// How many biome cells of height a chunk has.
+pub fn Program.biome_height(p: Program) -> i32 { p.world_height / 4 }
+
+priv fn part(doc: std.json.Value, key: str) -> view std.json.Value fails { terrain.Unsupported } {
+    if doc.get_view(key) is .Some(v) { return v }
+    fail terrain.Unsupported { why: "$key is missing" }
+}
+
+/// Collects the ore vein rules in the order the game meets them.
+priv fn find_veins(doc: std.json.Value, v: std.json.Value, depth: u32, mut out: Vec<std.json.Value>) {
+    if depth > 64 { return }
+    if v.as_str() is .Some(name) {
+        if terrain.tree.entry(doc, "material_rule", terrain.tree.full(name)) is .Some(r) { find_veins(doc, r, depth + 1, mut out) }
+        return
+    }
+    let kind = terrain.tree.full(terrain.tree.text(v, "type"))
+    if kind == "minecraft:ore_vein" { out.push(v.clone()) }
+    if kind == "minecraft:condition" { if v.get_view("then_run") is .Some(r) { find_veins(doc, r, depth + 1, mut out) } }
+    if kind == "minecraft:sequence" {
+        if v.get_view("sequence") is .Some(rs) {
+            for i in 0..rs.len() { if rs.at_view(i) is .Some(r) { find_veins(doc, r, depth + 1, mut out) } }
+        }
+    }
+}
+
+priv fn root(mut b: terrain.tree.Builder, doc: std.json.Value, v: std.json.Value, key: str) -> u32 fails { terrain.Unsupported } {
+    if v.get_view(key) is .Some(k) {
+        let id = b.read(doc, k)?
+        return b.sampler(id)?
+    }
+    fail terrain.Unsupported { why: "$key is missing" }
+}
+
+/// Reads a dimension and seeds it.
+///
+/// `document` is a JSON object:
+/// - `settings`: the noise settings, as in a data pack
+/// - `density_function`, `noise`, `material_rule`: all entries of those registries by full name, and for
+///   `Worker.surface` also `material_condition`, `carver` and `biome`. Of a biome only `temperature`,
+///   `temperature_modifier` and `carvers` are read
+/// - `biome_ids`: the biome names in the order of the numbers that `Worker.surface` gets
+/// - `biome_tag`: the biomes of each tag that a material rule names, if any does
+/// - `min_y`, `height`: the height of the dimension
+/// - `biomes`: `{"type": "points", "points": [..]}` with 13 whole numbers per biome (see
+///   `terrain.biome.Index.new`), `{"type": "end"}`, or absent
+/// - `facts`: what no data pack holds, see `terrain.facts`
+pub fn compile(document: str, seed: i64) -> Program fails { terrain.Unsupported } {
+    let doc = std.json.Value.parse(document) catch { std.json.Bad { .. } => { fail terrain.Unsupported { why: "the document is not JSON" } } }
+    let settings = part(doc, "settings")?
+    let noise = part(settings, "noise")?
+    let world_min_y = terrain.tree.whole(doc, "min_y", .None)?
+    let world_height = terrain.tree.whole(doc, "height", .None)?
+    let own_min = terrain.tree.whole(noise, "min_y", .None)?
+    let own_height = terrain.tree.whole(noise, "height", .None)?
+    let own_top = own_min + own_height
+    let min_y = if own_min > world_min_y { own_min } else { world_min_y }
+    let top = if own_top < world_min_y + world_height { own_top } else { world_min_y + world_height }
+    if top <= min_y { fail terrain.Unsupported { why: "the dimension has no height" } }
+    let level = terrain.tree.whole(settings, "sea_level", .None)?
+    let legacy = settings.get_view("legacy_random_source") is .Some(l) && (l.as_bool() ?? false)
+    let kind: terrain.fluid.Kind = match terrain.tree.full(terrain.tree.text(settings, "default_fluid")) {
+        "minecraft:water" => .Water
+        "minecraft:lava" => .Lava
+        "minecraft:air" => .Air
+        "minecraft:" => { fail terrain.Unsupported { why: "a default fluid with properties" } }
+        _ => .Other
+    }
+    let b = terrain.tree.Builder.new(seed.to_u64(), legacy, terrain.tree.Heights { min_y, height: if own_height < world_height { own_height } else { world_height }, sea_level: level })
+    let router = part(settings, "noise_router")?
+    let density = root(mut b, doc, router, "final_density")?
+    let climate = [
+        root(mut b, doc, router, "temperature")?, root(mut b, doc, router, "vegetation")?, root(mut b, doc, router, "continents")?
+        root(mut b, doc, router, "erosion")?, root(mut b, doc, router, "depth")?, root(mut b, doc, router, "ridges")?
+    ]
+    let points: Vec<u32> = []
+    let aquifers: Option<terrain.fluid.Rules> = .None
+    let land_around: Vec<[i32; 2]> = []
+    if settings.get_view("aquifers") is .Some(q) {
+        let r = terrain.fluid.Rules {
+            steady: false, barrier_reach: 0.0
+            barrier: root(mut b, doc, q, "barrier")?, flooded: root(mut b, doc, q, "fluid_level_floodedness")?
+            spread: root(mut b, doc, q, "fluid_level_spread")?, lava: root(mut b, doc, q, "lava")?
+            exclusion: root(mut b, doc, q, "exclusion")?, surface: root(mut b, doc, q, "surface_level")?
+            place: b.streams("minecraft:aquifer")
+        }
+        for id in [r.barrier, r.flooded, r.spread, r.lava, r.exclusion, r.surface] { points.push(id) }
+        aquifers = .Some(r)
+        let chunks = terrain.facts.numbers(terrain.facts.find(doc, "land_around")?)?
+        for i in 0..chunks.len() / 2 { land_around.push([chunks[2 * i] * 16, chunks[2 * i + 1] * 16]) }
+        if land_around.is_empty() || land_around[0] != [0, 0] { fail terrain.Unsupported { why: "aquifers that do not ask for their own land first" } }
+    }
+    let rules: Vec<std.json.Value> = []
+    if settings.get_view("material_rule") is .Some(m) { find_veins(doc, m, 0, mut rules) }
+    if rules.len() > 39 { fail terrain.Unsupported { why: "more than 39 ore vein rules" } }
+    let veins: Vec<Vein> = []
+    for r in rules {
+        veins.push(Vein {
+            density: root(mut b, doc, r, "density")?, richness: root(mut b, doc, r, "richness")?, gap: root(mut b, doc, r, "filler_gap")?
+            raw: terrain.tree.float(r, "raw_ore_chance")?
+        })
+    }
+    let ore = b.streams("minecraft:ore")
+    let refused = ""
+    let crust: Option<Ground> = try {
+        Option.Some(Ground {
+            rules: terrain.rules.compile(mut b, doc, settings, veins.len(), min_y, top - min_y)?
+            caves: terrain.caves.compile(b, doc, seed, b.lowest(), b.tallest())?
+            land: root(mut b, doc, router, "chunk_surface_level")?
+        })
+    } catch { terrain.Unsupported { why: reason } => { refused = reason; Option.None } }
+    let tree = b.tree
+    if aquifers is .Some(r) { aquifers = .Some(terrain.fluid.Rules { steady: !cuts_across(tree, r.surface), barrier_reach: reach(tree, r.barrier), ..r }) }
+    check_points(tree, points, density, veins)?
+    let marks = terrain.sampler.marks(tree, points.view_of())
+    let height = top - min_y
+    let ores: Vec<u32> = []
+    for v in veins { ores.push(v.density); ores.push(v.richness) }
+    let tapes = terrain.tape.build(tree, marks, [density], min_y, height)
+    let vein_tapes: Vec<terrain.tape.Tape> = if ores.is_empty() { [] } else { terrain.tape.build(tree, marks, ores.view_of(), min_y, height) }
+    let ground: Option<u32> = if aquifers is .Some(r) { .Some(r.surface) } else { .None }
+    let land: Option<terrain.land.Land> = .None
+    if !tapes.is_empty() { land = terrain.land.build(tree, marks, tapes[0].flats, ground) }
+    let climate_land: [Option<u32>; 6] = [Option<u32>.None; 6]
+    if land is .Some(l) {
+        let more = l.clone()
+        for i in 0..6u64 {
+            let n = tree.nodes[climate[i]]
+            if n.op is .Slice && n.i0 == 2 && n.i1 == 0 { climate_land[i] = more.keep(tree, climate[i]) }
+        }
+        land = .Some(move more)
+    }
+    Program {
+        land, climate_land, tapes, tree, marks, density, sea: terrain.fluid.Sea { level, kind }, weather: weather(doc), aquifers, land_around, veins, vein_tapes, ore, climate: read_climate(doc)?
+        router: climate, ground: move crust, refused, min_y, height, world_min_y, world_height
+    }
+}
+
+priv fn weather(doc: std.json.Value) -> Option<terrain.cold.Cold> { try { .Some(terrain.cold.read(doc)?) } catch { terrain.Unsupported { .. } => .None } }
+
+/// No value of a sampled function is further from 0.
+priv fn reach(t: terrain.tree.Tree, id: u32) -> f64 {
+    let n = t.nodes[id]
+    if !(n.op is .Noise) { return std.f64.INFINITY }
+    let s = t.stacks[n.i0.to_u64()]
+    let sum: f64 = 0.0
+    for i in s.from..s.to { sum = sum + std.f64.abs(t.noises.octaves[i].amp.to_f64()) * 1.05 }
+    sum + 0.000001
+}
+
+/// Refuses trees whose result would depend on the order in which the game asks for single points,
+/// and structures anywhere but at block scale.
+priv fn check_points(t: terrain.tree.Tree, points: Vec<u32>, density: u32, veins: Vec<Vein>) fails { terrain.Unsupported } {
+    for id in points {
+        if has(t, id, false, false) { fail terrain.Unsupported { why: "an aquifer function scales a cached function" } }
+        if has(t, id, false, true) { fail terrain.Unsupported { why: "an aquifer function depends on structures" } }
+    }
+    for v in veins {
+        if has(t, v.gap, true, false) { fail terrain.Unsupported { why: "an ore vein gap function with a cache" } }
+        for id in [v.density, v.richness, v.gap] { if has(t, id, false, true) { fail terrain.Unsupported { why: "an ore vein depends on structures" } } }
+        for u in veins { if v.gap == u.density || v.gap == u.richness { fail terrain.Unsupported { why: "an ore vein gap function that is also a density" } } }
+    }
+    if !beard_on_top(t, density) { fail terrain.Unsupported { why: "structures below a scaled or cut function" } }
+}
+
+/// Whether a function contains a cache (`any`), a cache below a scaling step, or structures (`beard`).
+priv fn has(t: terrain.tree.Tree, id: u32, any: bool, beard: bool) -> bool {
+    let n = t.nodes[id]
+    if beard && n.op is .Beard { return true }
+    if !beard && any && n.op is .Cell { return true }
+    let kids: Vec<u32> = []
+    terrain.sampler.inputs(t, n, mut kids)
+    let below = any || n.op is .Upscale
+    for k in kids { if has(t, k, below, beard) { return true } }
+    false
+}
+
+/// Whether a function reads a cache at a fixed x or z. Such a place can lie on the grid of one chunk and
+/// not of another, and a value from a grid can differ in the last bit.
+priv fn cuts_across(t: terrain.tree.Tree, id: u32) -> bool {
+    let n = t.nodes[id]
+    if n.op is .SliceXz || (n.op is .Slice && n.i0 != 2) { return has(t, n.a, true, false) }
+    let kids: Vec<u32> = []
+    terrain.sampler.inputs(t, n, mut kids)
+    for k in kids { if cuts_across(t, k) { return true } }
+    false
+}
+
+priv fn beard_on_top(t: terrain.tree.Tree, id: u32) -> bool {
+    let n = t.nodes[id]
+    let moved = n.op is .Upscale | .Nearest | .Slice | .SliceXz | .Top | .Cell
+    let kids: Vec<u32> = []
+    terrain.sampler.inputs(t, n, mut kids)
+    for k in kids { if if moved { has(t, k, false, true) } else { !beard_on_top(t, k) } { return false } }
+    true
+}
+
+priv fn read_climate(doc: std.json.Value) -> Climate fails { terrain.Unsupported } {
+    if doc.get_view("biomes") is .Some(v) {
+        let kind = terrain.tree.text(v, "type")
+        if kind == "end" {
+            let f = terrain.facts.find(doc, "end_biomes")?
+            let from: Vec<f32> = [std.f32.NEG_INFINITY]
+            let list = part(f, "from")?
+            for i in 0..list.len() { if list.at_view(i) is .Some(n) { from.push(terrain.tree.as_float(n)?) } }
+            let biomes = [b.to_u16() for b in terrain.facts.numbers(part(f, "biomes")?)?]
+            if from.len() != biomes.len() { fail terrain.Unsupported { why: "${biomes.len()} biomes of the End with ${from.len()} limits" } }
+            return Climate.End { near: terrain.tree.whole(f, "near", .None)?.to_i64(), middle: terrain.tree.whole(f, "middle", .None)?.to_u16(), from, biomes }
+        }
+        if kind == "points" {
+            let list = part(v, "points")?
+            let points: Vec<i64> = Vec.with_capacity(list.len())
+            for i in 0..list.len() { if list.at_view(i) is .Some(n) { points.push(n.as_i64() ?? 0) } }
+            if points.is_empty() || points.len() % 13 != 0 { fail terrain.Unsupported { why: "a biome needs 13 numbers" } }
+            return Climate.Nearest { index: terrain.biome.Index.new(points) }
+        }
+        fail terrain.Unsupported { why: "biome source $kind" }
+    }
+    Climate.None
+}
+
+/// The memory for one thread that runs `p`.
+pub fn Worker.new(p: Program) -> Worker {
+    Worker {
+        mem: terrain.sampler.Memory.new(p.tree.cells, if p.land is .Some(l) { terrain.land.Tiles.new(l) } else { terrain.land.Tiles.none() }), fields: [terrain.cells.Field.new() for _ in p.tapes], vein_fields: [terrain.cells.Field.new() for _ in p.vein_tapes]
+        aquifers: terrain.fluid.Aquifers.new(), last: -1
+        finder: if p.climate is .Nearest { index } { .Some(terrain.biome.Finder.new(index)) } else { .None }, found: [], depths: [], corners: terrain.zoom.Corners.new(), skip: std.i32.MIN
+        skin: if p.ground is .Some(g) { .Some(terrain.surface.Skin.new(g.rules, p.height)) } else { .None }, marks: terrain.caves.Marks.new()
+    }
+}
+
+/// Fills a chunk with block codes. `out` has one byte per block: y runs fastest from `min_y`, then z,
+/// then x. `beard` holds the terrain shaping around structures in the same order, or nothing.
+@overflow(wrap)
+pub fn Worker.blocks(mut w: Worker, p: Program, cx: i32, cz: i32, beard: [f32], mut out: [u8]) {
+    let v = terrain.Volume { nx: 16, ny: p.height, nz: 16, x: cx * 16, y: p.min_y, z: cz * 16, sx: 1, sy: 1, sz: 1 }
+    assert out.len() == v.size() && (beard.is_empty() || beard.len() == v.size())
+    w.mem.reset()
+    w.mem.beard.clear()
+    for b in beard { w.mem.beard.push(b) }
+    let skip = std.i32.MIN
+    if p.aquifers is .Some(r) {
+        w.aquifers.start(p, r, mut w.mem, v)
+        skip = w.aquifers.skip_above
+    }
+    w.skip = skip
+    out.fill(AIR)
+    let i: u64 = 0
+    for tape in p.tapes {
+        let shared = false
+        if p.land is .Some(l) {
+            w.fields[i].flats_of(tape, l, p.tree, mut w.mem.tiles, v, .Sign)
+            let ground = if p.aquifers is .Some(_) { w.aquifers.ground_at() } else { terrain.fluid.NOWHERE }
+            if i == 0 { terrain.land.remember(l, p.tree, ground, w.fields[i].corner_columns(tape), mut w.mem) }
+            shared = true
+        }
+        if !shared { w.fields[i].flats(tape, p.tree, p.marks, mut w.mem, v, .Sign) }
+        by_cell(mut w.fields[i], mut w.aquifers, mut w.mem, p, tape, v, skip, mut out)
+        i = i + 1
+    }
+    if p.tapes.is_empty() {
+        let at = w.mem.room(v.size())
+        let all: Vec<terrain.Span> = std.Vec.filled(256, terrain.Span { lo: 0, hi: v.ny.to_u32() })
+        terrain.sampler.grid(p.tree, p.marks, mut w.mem, p.density, v, all.view_of(), at)
+        let i: u64 = 0
+        for x in v.x..v.x + 16 {
+            for z in v.z..v.z + 16 {
+                for y in v.y..v.y + v.ny {
+                    out[i] = one(mut w.aquifers, mut w.mem, p, x, y, z, w.mem.m[at + i], skip)
+                    i = i + 1
+                }
+            }
+        }
+        w.mem.free(at)
+    }
+    if !p.veins.is_empty() { dig(mut w, p, v, mut out) }
+}
+
+/// The block of one place with density `d`.
+@inline(always)
+priv fn one(mut a: terrain.fluid.Aquifers, mut m: terrain.sampler.Memory, p: Program, x: i32, y: i32, z: i32, d: f32, skip: i32) -> u8 {
+    if d > 0.0 { return SOLID }
+    if y <= skip {
+        if p.aquifers is .Some(r) { 
+            let part = a.look(p, r, mut m, terrain.fluid.Box { x0: x, y0: y, z0: z, x1: x, y1: y, z1: z })
+            return a.block(p, r, mut m, a.column(part, x, z), y, d.to_f64())
+         }
+    }
+    p.sea.block(y)
+}
+
+@overflow(wrap)
+priv fn by_cell(
+    mut f: terrain.cells.Field, mut a: terrain.fluid.Aquifers, mut m: terrain.sampler.Memory, p: Program, tape: terrain.tape.Tape,
+    v: terrain.Volume, skip: i32, mut out: [u8]
+) {
+    let beard = !m.beard.is_empty()
+    let ny = v.ny.to_u64()
+    f.sample(tape, p.tree.noises, .Sign, beard) { x, z, wx, wz, rows => unsettled(mut a, mut m, p, tape, v, skip, x, z, wx, wz, rows) }
+    for x in 0..16i32 / tape.sx {
+        for z in 0..16i32 / tape.sz {
+            f.focus(tape, x, z, .Sign, beard) { bx, bz, wx, wz, rows => unsettled(mut a, mut m, p, tape, v, skip, bx, bz, wx, wz, rows) }
+            let (x0, z0) = (v.x + x * tape.sx, v.z + z * tape.sz)
+            let rest = f.solid()
+            // Runs of solid cells.
+            while rest != 0 {
+                let from = std.u64.trailing_zeros(rest)
+                let count = std.u64.trailing_zeros(~(rest >> from))
+                rest = if from + count >= 64 { 0 } else { rest >> (from + count) << (from + count) }
+                for ix in 0..tape.sx {
+                    for iz in 0..tape.sz {
+                        let at = ((x * tape.sx + ix) * 16 + z * tape.sz + iz).to_u64() * ny + tape.from.to_u64() + from * tape.sy.to_u64()
+                        solid_run(mut out, at, count * tape.sy.to_u64())
+                    }
+                }
+            }
+            for y in 0..tape.rows.to_i32() - 1 {
+                if (f.solid() >> y.to_u64() & 1) != 0 { continue }
+                let y0 = v.y + tape.from + y * tape.sy
+                let open = (f.open() >> y.to_u64() & 1) != 0
+                // The chunk starts as air.
+                let plain = y0 > skip || p.sea.is_lava(y0 + tape.sy - 1)
+                if plain && !open && y0 >= p.sea.level && y0 >= -54 { continue }
+                if open { f.values(tape, m.beard, y, v.ny) }
+                let box = terrain.fluid.Box { x0, y0, z0, x1: x0 + tape.sx - 1, y1: y0 + tape.sy - 1, z1: z0 + tape.sz - 1 }
+                if plain { by_height(f, p, tape, v, box, open, mut out) } else if p.aquifers is .Some(r) {
+                    let parts = [box; 8]
+                    let n = if tape.sy <= 12 { terrain.fluid.cut(box, mut parts) } else { 0 }
+                    for i in 0..n { by_aquifer(f, mut a, mut m, p, r, tape, v, parts[i], open, mut out) }
+                }
+            }
+        }
+    }
+}
+
+/// Makes `n` blocks above each other solid.
+@overflow(wrap)
+priv fn solid_run(mut out: [u8], at: u64, n: u64) {
+    let i: u64 = 0
+    while i + 16 <= n { std.simd.u8x16.store_slice(std.simd.u8x16.splat(SOLID), mut out, at + i); i = i + 16 }
+    while i < n { out[at + i] = SOLID; i = i + 1 }
+}
+
+const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// Writes up to eight blocks above each other: solid ones where `solid` has a bit, else those of `codes`,
+/// and only the rows in `rows`.
+@inline(always)
+@overflow(wrap)
+priv fn put(mut out: [u8], at: u64, codes: [u8; 16], solid: u32, rows: u32) {
+    if at + 16 > out.len() {
+        for i in 0..8u64 { if (rows >> i.to_u32() & 1) != 0 { out[at + i] = if (solid >> i.to_u32() & 1) != 0 { SOLID } else { codes[i] } } }
+        return
+    }
+    let bits = std.simd.u8x16.load_slice(BITS, 0)
+    let none = std.simd.u8x16.splat(0)
+    let mine = std.simd.u8x16.select((bits & std.simd.u8x16.splat(rows.to_u8())) == none, std.simd.u8x16.load_slice(out, at), std.simd.u8x16.load_slice(codes, 0))
+    std.simd.u8x16.store_slice(std.simd.u8x16.select((bits & std.simd.u8x16.splat((solid & rows).to_u8())) == none, mine, std.simd.u8x16.splat(SOLID)), mut out, at)
+}
+
+/// Fills the blocks of a cell that are not solid by their height only.
+@overflow(wrap)
+priv fn by_height(f: terrain.cells.Field, p: Program, tape: terrain.tape.Tape, v: terrain.Volume, b: terrain.fluid.Box, open: bool, mut out: [u8]) {
+    let codes: [u8; 16] = [AIR; 16]
+    for y in 0..tape.sy { codes[y.to_u64()] = p.sea.block(b.y0 + y) }
+    let i = f.start(tape, 0)
+    let rows = (1u32 << tape.sy.to_u32()) - 1
+    for x in b.x0..=b.x1 {
+        for z in b.z0..=b.z1 {
+            let at = (((x - v.x) * 16 + z - v.z) * v.ny + b.y0 - v.y).to_u64()
+            put(mut out, at, codes, if open { f.above_zero(i) } else { 0 }, rows)
+            i = i + tape.sy.to_u64()
+        }
+    }
+}
+
+/// Fills the blocks of a part of a cell that are not solid from the aquifers around it.
+@overflow(wrap)
+priv fn by_aquifer(
+    f: terrain.cells.Field, mut a: terrain.fluid.Aquifers, mut m: terrain.sampler.Memory, p: Program, r: terrain.fluid.Rules,
+    tape: terrain.tape.Tape, v: terrain.Volume, b: terrain.fluid.Box, open: bool, mut out: [u8]
+) {
+    let part = if open { a.look(p, r, mut m, b) } else { a.settled(p, r, mut m, b) }
+    // The rows of the cell, and those of the part in it.
+    let low = (b.y0 - v.y) % tape.sy
+    let base = b.y0 - low
+    let rows = ((1u32 << (b.y1 - b.y0 + 1).to_u32()) - 1) << low.to_u32()
+    let codes: [u8; 16] = [AIR; 16]
+    if part.calm { for y in b.y0..=b.y1 { codes[(y - base).to_u64()] = a.calm_code(p.sea, part, y) } }
+    let first = f.start(tape, 0)
+    for x in b.x0..=b.x1 {
+        for z in b.z0..=b.z1 {
+            // Where the column starts in the chunk and in the cell.
+            let at = (((x - v.x) * 16 + z - v.z) * v.ny + base - v.y).to_u64()
+            let i = first + (((x - v.x) % tape.sx * tape.sz + (z - v.z) % tape.sz) * tape.sy).to_u64()
+            let solid = if open { f.above_zero(i) } else { 0 }
+            put(mut out, at, codes, solid, rows)
+            let left = rows & ~solid
+            if part.calm || left == 0 { continue }
+            let c = a.column(part, x, z)
+            while left != 0 {
+                let k = std.u32.trailing_zeros(left)
+                left = left & (left - 1)
+                let y = base + k.to_i32()
+                out[at + k.to_u64()] = if y > a.skip_above { p.sea.block(y) } else { a.block(p, r, mut m, c, y, f.at(i + k.to_u64()).to_f64()) }
+            }
+        }
+    }
+}
+
+/// The rows, among `rows`, where a box without solid blocks is not filled by the height or by a single
+/// aquifer, so that the density decides between fluid and rock.
+@overflow(wrap)
+priv fn unsettled(
+    mut a: terrain.fluid.Aquifers, mut m: terrain.sampler.Memory, p: Program, tape: terrain.tape.Tape, v: terrain.Volume, skip: i32,
+    x: i32, z: i32, wx: i32, wz: i32, rows: u64
+) -> u64 {
+    let left = rows
+    let found: u64 = 0
+    if p.aquifers is .Some(r) {
+        while left != 0 {
+            let y = std.u64.trailing_zeros(left)
+            left = left & (left - 1)
+            let y0 = v.y + tape.from + y.to_i32() * tape.sy
+            let y1 = y0 + tape.sy - 1
+            if y0 > skip || p.sea.is_lava(y1) { continue }
+            let box = terrain.fluid.Box { x0: v.x + x, y0, z0: v.z + z, x1: v.x + x + wx - 1, y1, z1: v.z + z + wz - 1 }
+            let settled = tape.sy <= 12 && a.is_dry(p, r, mut m, box)
+            // Which fluids a cell has is worth finding out only for single cells.
+            if !settled && tape.sy <= 12 && wx == tape.sx && wz == tape.sz {
+                let parts = [box; 8]
+                settled = true
+                for i in 0..terrain.fluid.cut(box, mut parts) { settled = settled && a.look(p, r, mut m, parts[i]).calm }
+            }
+            if !settled { found = found | 1u64 << y }
+        }
+    }
+    found
+}
+
+/// Puts the ore of all vein rules into the solid blocks of a chunk.
+@overflow(wrap)
+priv fn dig(mut w: Worker, p: Program, v: terrain.Volume, mut out: [u8]) {
+    let mark = w.mem.room(0)
+    let section: u64 = 0
+    for tape in p.vein_tapes {
+        w.vein_fields[section].flats(tape, p.tree, p.marks, mut w.mem, v, .Positive)
+        w.vein_fields[section].sample(tape, p.tree.noises, .Positive, false) { _, _, _, _, _ => 0 }
+        let count = (tape.sx * tape.sy * tape.sz).to_u64()
+        for x in 0..16i32 / tape.sx {
+            for z in 0..16i32 / tape.sz {
+                w.vein_fields[section].focus(tape, x, z, .Positive, false) { _, _, _, _, _ => 0 }
+                let open = w.vein_fields[section].open()
+                while open != 0 {
+                    let y = std.u64.trailing_zeros(open).to_i32()
+                    open = open & (open - 1)
+                    w.vein_fields[section].values(tape, [], y, v.ny)
+                    for rule in 0..p.veins.len() {
+                        if (w.vein_fields[section].wants(tape, rule * 2) >> y.to_u64() & 1) == 0 { continue }
+                        let (first, second) = (w.vein_fields[section].start(tape, rule * 2), w.vein_fields[section].start(tape, rule * 2 + 1))
+                        for i in 0..count {
+                            let d = w.vein_fields[section].at(first + i)
+                            if d > 0.0 {
+                                let inside = i.to_i32()
+                                let iz = inside / tape.sy % tape.sz
+                                let ix = inside / tape.sy / tape.sz
+                                let at = ((x * tape.sx + ix) * 16 + z * tape.sz + iz) * v.ny + tape.from + y * tape.sy + inside % tape.sy
+                                let rich = w.vein_fields[section].at(second + i)
+                                pick(mut w, p, rule, v, d, rich, at.to_u64(), mut out)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        section = section + 1
+    }
+    if p.vein_tapes.is_empty() {
+        let d = w.mem.room(v.size())
+        let rich = w.mem.room(v.size())
+        for rule in 0..p.veins.len() {
+            whole(mut w, p, p.veins[rule].density, v, d)
+            whole(mut w, p, p.veins[rule].richness, v, rich)
+            for at in 0..v.size() { if w.mem.m[d + at] > 0.0 { pick(mut w, p, rule, v, w.mem.m[d + at], w.mem.m[rich + at], at, mut out) } }
+        }
+    }
+    w.mem.free(mark)
+}
+
+/// Computes a function for every block of a chunk.
+fn whole(mut w: Worker, p: Program, id: u32, v: terrain.Volume, at: u64) {
+    let all: Vec<terrain.Span> = std.Vec.filled(v.columns(), terrain.Span { lo: 0, hi: v.ny.to_u32() })
+    terrain.sampler.grid(p.tree, p.marks, mut w.mem, id, v, all.view_of(), at)
+}
+
+/// Draws the ore of one block in a vein with density `d` and richness `rich`.
+@overflow(wrap)
+priv fn pick(mut w: Worker, p: Program, rule: u64, v: terrain.Volume, d: f32, rich: f32, at: u64, mut out: [u8]) {
+    let old = out[at]
+    if old != SOLID && (old < VEIN || old >= FLOWS) { return }
+    let ny = v.ny.to_u64()
+    let x = v.x + (at / (ny * 16)).to_i32()
+    let y = v.y + (at % ny).to_i32()
+    let z = v.z + (at / ny % 16).to_i32()
+    let r = p.ore.at(x, y, z)
+    if r.unit32() > d { return }
+    let kind: u8 = 2
+    if r.unit32() < rich && terrain.sampler.point(p.tree, p.marks, mut w.mem, p.veins[rule].gap, x, y, z) < 0.0 {
+        kind = if r.unit32() < p.veins[rule].raw { 1 } else { 0 }
+    }
+    out[at] = if old == SOLID { VEIN + 3 * rule.to_u8() + kind } else { VEIN_CONFLICT }
+}
+
+/// Fills the biomes of a chunk, one number per 4 x 4 x 4 blocks: z runs fastest, then y inside a
+/// section of 4, then x, then the section. The numbers count the biomes given to `compile`. Returns false
+/// if the program has no biomes.
+@overflow(wrap)
+pub fn Worker.biomes(mut w: Worker, p: Program, cx: i32, cz: i32, mut out: [u16]) -> bool {
+    let ny = p.world_height / 4
+    assert out.len() == ny.to_u64() * 16
+    w.mem.reset()
+    match p.climate {
+        .None => { return false }
+        .End { near, middle, from, biomes } => {
+            let far = cx.to_i64() * cx.to_i64() + cz.to_i64() * cz.to_i64() > near
+            for y in 0..ny {
+                let id = middle
+                if far {
+                    let h = terrain.sampler.point(p.tree, p.marks, mut w.mem, p.router[3], (cx * 2 + 1) * 8, p.world_min_y + y * 4, (cz * 2 + 1) * 8)
+                    for i in 0..from.len() { if h >= from[i] { id = biomes[i] } }
+                }
+                for x in 0..4i32 { for z in 0..4i32 { out[cell_at(x, y, z)] = id } }
+            }
+        }
+        .Nearest { index } => {
+            let v = terrain.Volume { nx: 4, ny, nz: 4, x: cx * 16, y: p.world_min_y, z: cz * 16, sx: 4, sy: 4, sz: 4 }
+            nearest(mut w, p, index, v, mut out)
+        }
+    }
+    true
+}
+
+/// Forgets the last result of the biome search, which decides between two biomes that are equally near.
+/// For a caller whose chunks must not depend on what the thread did before.
+pub fn Worker.forget(mut w: Worker) { w.last = -1 }
+
+/// Fills the biomes of a chunk from the climate at the points of `v`.
+@overflow(wrap)
+priv fn nearest(mut w: Worker, p: Program, index: terrain.biome.Index, v: terrain.Volume, mut out: [u16]) {
+    let ny = v.ny.to_u64()
+    let at: [u64; 6] = [0u64; 6]
+    // How many values a column has: functions that ignore the height need one.
+    let rows: [u64; 6] = [ny; 6]
+    for i in 0..6u64 {
+        let n = p.tree.nodes[p.router[i]]
+        if p.climate_land[i] is .Some(k) {
+            if p.land is .Some(l) {
+                let from = w.mem.tiles.find(l, p.tree, v.x >> 4, v.z >> 4) + k.to_u64() * 16
+                rows[i] = 1
+                at[i] = w.mem.room(16)
+                for c in 0..16u64 { w.mem.m[at[i] + c] = w.mem.tiles.get(from + c) }
+                continue
+            }
+        }
+        let cut = n.op is .Slice && n.i0 == 2
+        if cut || n.op is .Const { rows[i] = 1 }
+        let g = if rows[i] == 1 { v.flat(n.i1) } else { v }
+        at[i] = w.mem.room(g.size())
+        whole(mut w, p, if cut { n.a } else { p.router[i] }, g, at[i])
+    }
+    if w.found.len() < ny * 16 { w.found = std.Vec.filled(ny * 16, 0u32); w.depths = std.Vec.filled(ny, 0i64) }
+    let .Some(finder) = std.mem.take(mut w.finder) else { return }
+    let steady = true
+    let same: u64 = 0
+    let climate: [[i64; 6]; 16] = [[0i64; 6]; 16]
+    for i in 0..6u64 { if i != 4 && rows[i] != 1 { steady = false } }
+    for c in 0..16u64 {
+        for i in 0..6u64 { climate[c][i] = (w.mem.m[at[i] + c * rows[i]] * 10000.0).to_i64() }
+        for y in 0..ny { w.depths[y] = (w.mem.m[at[4] + c * rows[4] + (if rows[4] == 1 { 0 } else { y })] * 10000.0).to_i64() }
+        if steady {
+            let from = finder.column(index, climate[c], w.depths.view_of()[0..ny], mut w.found, c * ny)
+            if from > same { same = from }
+        } else {
+            for y in 0..ny {
+                for i in 0..6u64 { if i != 4 { climate[c][i] = (w.mem.m[at[i] + c * rows[i] + (if rows[i] == 1 { 0 } else { y })] * 10000.0).to_i64() } }
+                let _ = finder.column(index, climate[c], w.depths.view_of()[y..y + 1], mut w.found, c * ny + y)
+            }
+            same = ny
+        }
+    }
+    for section in 0..ny / 4 {
+        let first = section * 64
+        if section * 4 >= same && all_alike(w.found, ny, section * 4, w.last) {
+            let id = index.biome(w.last)
+            for k in first..first + 64 { out[k] = id }
+            continue
+        }
+        for x in 0..4u64 {
+            for y in 0..4u64 {
+                for z in 0..4u64 {
+                    let c = x * 4 + z
+                    let row = section * 4 + y
+                    let leaf = w.found[c * ny + row]
+                    // Of two equally near biomes the last result of the thread stays.
+                    if leaf.to_i64() != w.last {
+                        let keep = w.last >= 0
+                        if keep {
+                            let here = climate[c]
+                            for i in 0..6u64 { here[i] = (w.mem.m[at[i] + c * rows[i] + (if rows[i] == 1 { 0 } else { row })] * 10000.0).to_i64() }
+                            keep = index.ties(leaf, w.last.to_u32(), here, here[4])
+                        }
+                        if !keep { w.last = leaf.to_i64() }
+                    }
+                    out[first + x * 16 + y * 4 + z] = index.biome(w.last)
+                }
+            }
+        }
+    }
+    w.finder = .Some(move finder)
+}
+
+/// Whether all columns found `leaf` at row `y`.
+priv fn all_alike(found: Vec<u32>, ny: u64, y: u64, leaf: i64) -> bool {
+    for c in 0..16u64 { if found[c * ny + y].to_i64() != leaf { return false } }
+    true
+}
+
+priv fn cell_at(x: i32, y: i32, z: i32) -> u64 { (y / 4 * 64 + x * 16 + y % 4 * 4 + z).to_u64() }
+
+/// What fills a solid block of the last chunk of `blocks` if a carver removes it: a fluid, air, or rock
+/// that holds back a fluid. Ask before the next chunk.
+pub fn Worker.dug(mut w: Worker, p: Program, x: i32, y: i32, z: i32) -> u8 { one(mut w.aquifers, mut w.mem, p, x, y, z, 0.0, w.skip) }
+
+/// `dug` for many blocks of a chunk, given by their places in it. The answers go to `fill`.
+///
+/// Holes hang together, so the blocks are sorted into boxes of up to 5 x 12 x 5 with the same twelve
+/// aquifers around them, and each box looks for the aquifers that matter once.
+@overflow(wrap)
+priv fn refill(
+    mut a: terrain.fluid.Aquifers, mut m: terrain.sampler.Memory, p: Program, v: terrain.Volume, skip: i32, digs: Vec<u32>, mut fill: Vec<u8>
+) {
+    let ny = v.ny.to_u32()
+    for d in digs { fill.push(p.sea.block(v.y + (d % ny).to_i32())) }
+    let .Some(r) = p.aquifers else { return }
+    // The first block of each box, counted from 1, and for each block the next one of its box.
+    let low = v.y + 1 - std.i64.rem_floor((v.y + 1).to_i64(), 12).to_i32()
+    let first: Vec<u32> = std.Vec.filled(((v.ny / 12 + 2) * 16).to_u64(), 0u32)
+    let next: Vec<u32> = std.Vec.filled(digs.len(), 0u32)
+    for i in 0..digs.len() {
+        let c = (digs[i] / ny).to_i32()
+        let y = v.y + (digs[i] % ny).to_i32()
+        if y > skip || p.sea.is_lava(y) { continue }
+        let at = ((y + 1 - low) / 12 * 16 + tile(c >> 4) * 4 + tile(c & 15)).to_u64()
+        next[i] = first[at]
+        first[at] = i.to_u32() + 1
+    }
+    for head in first {
+        if head == 0 { continue }
+        let b = terrain.fluid.Box { x0: std.i32.MAX, y0: std.i32.MAX, z0: std.i32.MAX, x1: std.i32.MIN, y1: std.i32.MIN, z1: std.i32.MIN }
+        let k = head
+        while k != 0 {
+            let (x, y, z) = place(v, digs[k - 1])
+            b = terrain.fluid.Box {
+                x0: std.num.min(b.x0, x), y0: std.num.min(b.y0, y), z0: std.num.min(b.z0, z), x1: std.num.max(b.x1, x), y1: std.num.max(b.y1, y), z1: std.num.max(b.z1, z)
+            }
+            k = next[k - 1]
+        }
+        let part = a.look(p, r, mut m, b)
+        let column = a.column(part, b.x0, b.z0)
+        let (cx, cz) = (b.x0, b.z0)
+        k = head
+        while k != 0 {
+            let (x, y, z) = place(v, digs[k - 1])
+            if part.calm { fill[k - 1] = a.calm_code(p.sea, part, y) } else {
+                if x != cx || z != cz { column = a.column(part, x, z); cx = x; cz = z }
+                fill[k - 1] = a.block(p, r, mut m, column, y, 0.0)
+            }
+            k = next[k - 1]
+        }
+    }
+}
+
+/// One of four parts of a chunk along x or z, cut where the aquifers around a block change.
+priv fn tile(x: i32) -> i32 { if x < 5 { 0 } else { (x - 1) / 4 } }
+
+/// The block of the world at a place of a chunk.
+@inline(always)
+@overflow(wrap)
+priv fn place(v: terrain.Volume, at: u32) -> (i32, i32, i32) {
+    let ny = v.ny.to_u32()
+    (v.x + (at / ny / 16).to_i32(), v.y + (at % ny).to_i32(), v.z + (at / ny % 16).to_i32())
+}
+
+/// The block states that `Worker.surface` writes, by number, see `terrain.level`. Fails with the reason
+/// if the material rules or the carvers of the dimension are refused.
+pub fn Program.states(p: Program) -> Vec<str> fails { Unsupported } {
+    if p.ground is .Some(g) { return g.rules.states.names().to_owned() }
+    fail Unsupported { why: p.refused.clone() }
+}
+
+/// How many chunks along x and z the carvers are walked for at once. The marks take 12 KB per chunk of
+/// the Overworld, 12 MB in all. With 16 x 16 chunks the step costs a sixth more.
+const REGION: i32 = 32
+
+/// Applies the material rules and, if `carve`, the carvers to the last chunk of `blocks`. Afterwards
+/// every byte is the number of a block state (see `terrain.level`), plus `FLOWS` for fluids that must be
+/// asked to flow.
+///
+/// `ids` has the biomes around the chunk as in `terrain.zoom.choose`, and `seed` is the seed of that
+/// step. `facts` has one byte per block state, see `terrain.level`. `heights` gets the height maps, see
+/// `terrain.surface.Skin.finish`. Returns false if the game's own code must do this chunk.
+@overflow(wrap)
+pub fn Worker.surface(
+    mut w: Worker, p: Program, cx: i32, cz: i32, ids: [u16], seed: i64, facts: [u8], carve: bool, mut blocks: [u8], mut heights: [u16]
+) -> bool {
+    let .Some(g) = p.ground else { return false }
+    if !carve || !g.caves.any() { return w.finish(p, cx, cz, ids, seed, facts, [], mut blocks, mut heights) }
+    let marks = std.mem.replace(mut w.marks, terrain.caves.Marks.none())
+    if !marks.has(cx, cz) { marks.dig(g.caves, cx & -REGION, cz & -REGION, REGION, REGION) }
+    let (first, last) = marks.chunk(cx, cz)
+    let ok = w.finish(p, cx, cz, ids, seed, facts, marks.words.view_of()[first..last], mut blocks, mut heights)
+    w.marks = move marks
+    ok
+}
+
+/// Writes the marks of the carvers for `n` x `n` chunks from `(x, z)` on, chunk after chunk, z fastest. For
+/// a host that shares them between its threads and gives each chunk its part with `finish`. Returns
+/// false, and writes nothing, if the dimension has no carvers.
+pub fn Worker.carve(mut w: Worker, p: Program, x: i32, z: i32, n: i32, mut out: [u64]) -> bool {
+    let .Some(g) = p.ground else { return false }
+    if !g.caves.any() { return false }
+    w.marks.dig(g.caves, x, z, n, n)
+    assert out.len() == w.marks.words.len()
+    let _ = std.slice.copy_from(mut out, w.marks.words)
+    true
+}
+
+/// `surface` with the marks of the carvers for this chunk, as `terrain.caves.Marks.chunk` gives them, or
+/// nothing. For a caller who shares the marks between workers.
+@overflow(wrap)
+pub fn Worker.finish(
+    mut w: Worker, p: Program, cx: i32, cz: i32, ids: [u16], seed: i64, facts: [u8], cave: [u64], mut blocks: [u8], mut heights: [u16]
+) -> bool {
+    let .Some(g) = p.ground else { return false }
+    let .Some(skin) = std.mem.replace(mut w.skin, .None) else { return false }
+    let from = w.mem.room(256)
+    whole(mut w, p, g.land, terrain.Volume { nx: 16, ny: 1, nz: 16, x: cx * 16, y: 0, z: cz * 16, sx: 1, sy: 1, sz: 1 }, from)
+    let at = terrain.surface.Site {
+        x: cx * 16, y: p.min_y, z: cz * 16, height: p.height
+        cell_x: cx * 4 - 1, cell_y: (p.world_min_y >> 2) - 1, cell_z: cz * 4 - 1, cells: (p.world_height / 4 + 2).to_u64(), seed
+    }
+    let ok = skin.paint(g.rules, p.tree, at, w.mem.m.view_of()[from..from + 256], ids, facts, cave, mut blocks)
+    if ok {
+        refill(mut w.aquifers, mut w.mem, p, terrain.Volume { nx: 16, ny: p.height, nz: 16, x: cx * 16, y: p.min_y, z: cz * 16, sx: 1, sy: 1, sz: 1 }, w.skip, skin.digs, mut skin.fill)
+        skin.finish(g.rules, p.tree, facts, cave, mut blocks, mut heights)
+    }
+    w.mem.free(from)
+    w.skin = .Some(move skin)
+    ok
+}
+
+/// Picks a biome cell for every block of a chunk, see `terrain.zoom.choose`.
+pub fn Worker.zoom(mut w: Worker, ids: [u16], x: i32, y: i32, z: i32, seed: i64, mut out: [u8]) {
+    terrain.zoom.choose(mut w.corners, ids, x, y, z, out.len() / 1024, seed, mut out)
+}
+
+/// Samples one named function of the router, for tests: 0 to 5 are the climate, 6 the density.
+pub fn Worker.sample(mut w: Worker, p: Program, which: u64, v: terrain.Volume, mut out: [f32]) {
+    let at = w.mem.room(v.size())
+    whole(mut w, p, if which < 6 { p.router[which] } else { p.density }, v, at)
+    for i in 0..v.size() { out[i] = w.mem.m[at + i] }
+    w.mem.free(at)
+}

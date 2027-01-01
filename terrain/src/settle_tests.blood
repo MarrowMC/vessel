@@ -1,0 +1,63 @@
+namespace terrain.settle_tests
+
+const AIR: u16 = 0
+const STONE: u16 = 1
+const WATER: u16 = 2
+const LAVA: u16 = 3
+const MAGMA: u16 = 4
+const SAND: u16 = 5
+const MARKS: [u8; 6] = [0, 17, 2, 4, 25, 1]
+const S: terrain.settle.Square = terrain.settle.Square { nx: 1, nz: 1, ny: 32 }
+
+/// Stone, with `kind` at (8, 8, 8) and `other` at one place.
+priv fn world(kind: u16, x: u64, h: u64, z: u64, other: u16) -> Vec<u16> {
+    let blocks: Vec<u16> = std.Vec.filled(256 * 32, STONE)
+    blocks[(8 * 16 + 8) * 32 + 8] = kind
+    blocks[(x * 16 + z) * 32 + h] = other
+    blocks
+}
+
+priv fn asks(blocks: Vec<u16>) -> bool { terrain.settle.needed(MARKS, blocks, S, 8, 8, 8) }
+
+test "a source with nowhere to go is left out" {
+    assert !asks(world(WATER, 8, 9, 8, AIR))
+    assert !asks(world(WATER, 7, 8, 8, WATER))
+    assert !asks(world(WATER, 8, 7, 8, SAND))
+    assert !asks(world(LAVA, 8, 8, 9, LAVA))
+    assert !asks(world(STONE, 0, 0, 0, STONE))
+}
+
+test "one open side is enough to stay" {
+    assert asks(world(WATER, 8, 7, 8, AIR))
+    assert asks(world(WATER, 7, 8, 8, AIR))
+    assert asks(world(WATER, 9, 8, 8, AIR))
+    assert asks(world(WATER, 8, 8, 7, AIR))
+    assert asks(world(WATER, 8, 8, 9, AIR))
+    assert asks(world(LAVA, 9, 8, 8, WATER))
+    assert asks(world(SAND, 0, 0, 0, STONE))
+}
+
+test "water above bubbles stays, lava does not care" {
+    assert asks(world(WATER, 8, 7, 8, MAGMA))
+    assert !asks(world(LAVA, 8, 7, 8, MAGMA))
+    let deep = world(WATER, 8, 7, 8, WATER)
+    deep[(8 * 16 + 8) * 32 + 6] = MAGMA
+    assert asks(deep)
+}
+
+test "what lies at the edge of the known blocks stays" {
+    let blocks: Vec<u16> = std.Vec.filled(256 * 32, WATER)
+    assert terrain.settle.needed(MARKS, blocks, S, 0, 8, 8)
+    assert terrain.settle.needed(MARKS, blocks, S, 8, 8, 15)
+    assert terrain.settle.needed(MARKS, blocks, S, 8, 0, 8)
+}
+
+test "lists get shorter and keep their order" {
+    let blocks = world(WATER, 7, 8, 8, AIR)
+    blocks[(3 * 16 + 3) * 32 + 20] = WATER
+    let counts: Vec<i32> = [2, 1]
+    let places: Vec<u16> = [0x222, 0x888, 0x343]
+    assert terrain.settle.sift(MARKS, blocks, S, mut counts, mut places) == 1
+    assert counts[0] == 1 && counts[1] == 0
+    assert places[0] == 0x888
+}
